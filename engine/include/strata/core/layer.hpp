@@ -310,7 +310,17 @@ int64_t qsa_cow_arena_bank();
 // expert cache is sized once and never re-sized, so the memory a deferred session has to `cudaMalloc` for
 // itself (its private buffers plus the arena window it maps) is priced into the cache's reserve here; unpriced,
 // the cache spends it and the admission that follows has nowhere to grow.
-void qsa_set_cow_arena_min_free_mib(int64_t mib);   // (dyn-conc P2 stage B) the growth line: STRATA_COW_ARENA_MIN_FREE_MIB
+void qsa_set_cow_arena_min_free_mib(int64_t mib);
+int64_t qsa_cow_arena_min_free_mib();
+// (dyn-conc P2 stage B) the deferred sessions' claim, as a budget rather than a subtraction.  The cache
+// sizing gives up cow_reserve bytes once; the admission that arrives later SPENDS them - its session
+// buffers and its arena window - and until it does, those bytes must not be read as "the line is crossed".
+// Without this the same GiB is charged twice: the private allocation passes (it fits), the window that
+// follows it is refused, and the session dies with 750 MiB free that was reserved for exactly this.
+void qsa_cow_arena_set_budget(int64_t bytes);
+int64_t qsa_cow_arena_budget_left();
+bool qsa_cow_arena_draw(int64_t bytes);          // claim what the reservation covers; false if it does not
+void qsa_cow_arena_give_back(int64_t bytes);     // a detached session's claim is available to the next one   // (dyn-conc P2 stage B) the growth line: STRATA_COW_ARENA_MIN_FREE_MIB
 void qsa_set_cow_arena_trim_debug(bool on);         // STRATA_COW_ARENA_TRIM_DEBUG: say why a trim gave up
 int64_t qsa_cow_arena_trim_calls();                 // how many detaches asked for one
 void qsa_cow_arena_note_deferred(int64_t demand_observed);

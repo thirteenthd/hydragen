@@ -8537,6 +8537,7 @@ int main(int argc, char** argv) {
         const int64_t cow_reserve = cow_deferred > 0
             ? cow_deferred * cow_sess_bytes + strata::core::qsa_cow_arena_deferred_bytes() : 0;
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + cow_reserve;
+        strata::core::qsa_cow_arena_set_budget(cow_reserve);   // (dyn-conc P2 stage B) the same bytes, now a claim they can spend
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
@@ -8563,6 +8564,15 @@ int main(int argc, char** argv) {
             slots = kMetalAutoCacheSlots;
         }
 #endif
+        std::fprintf(stderr, "strata generate: cache pricing ledger: free %.2f GiB; reserve line %d MiB + prefill(owned) "
+                             "%lld + draft-bind %lld + pipe %lld + cow-deferred %lld + late %lld = %.2f GiB; "
+                             "prefill_chunk %lld borrow=%d min_slots %lld; -> %lld slots\n",
+                     (double) free_b / 1073741824.0, o.vram_reserve_mib,
+                     (long long) (prefill_mib << 20 >> 20), (long long) (mtp_bind >> 20), (long long) (pipe_first >> 20),
+                     (long long) (cow_reserve >> 20), (long long) (strata::core::kLateAllocMib),
+                     (double) reserve / 1073741824.0,
+                     (long long) o.prefill_chunk, (int) (o.prefill_chunk > 0 && pf_borrow), (long long) min_slots,
+                     (long long) std::max<int64_t>(slots, 0));
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head%s) -> %d slots\n",
@@ -8974,6 +8984,12 @@ int main(int argc, char** argv) {
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
+        {   // (dyn-conc P2) the ledger's second mark: what the cache left behind
+            size_t fb2 = 0, tb2 = 0;
+            if (cudaMemGetInfo(&fb2, &tb2) == cudaSuccess)
+                std::fprintf(stderr, "strata generate: cache pricing ledger: after the cache: %.2f GiB free\n",
+                             (double) fb2 / 1073741824.0);
+        }
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
@@ -12690,6 +12706,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
+                mem_mark("the verifier's batch slot sessions");   // (dyn-conc P2) where the after-cache spend lands
                 // STRATA_PIPED_MTP: the rows a group's commit replays after the verdict, one hand-off row each
                 if (piped_mtp && bslot_ss.size() > 1 &&
                     !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT, (1 + pm_drafts) * o.batch), err)) {
@@ -15697,7 +15714,13 @@ int main(int argc, char** argv) {
                 const uint64_t reserve = (uint64_t) (nfreed - 1) * slot_bytes0 + (64ull << 20);
                 const uint64_t budget = cand == kv_resident0 ? fb : (fb > reserve ? fb - reserve : 0);
                 const uint64_t need = strata::core::session_bytes(g, o.max_context, K, lo0, hi0);
+                std::fprintf(stderr, "strata serve: conversation cache: re-carve ledger: asks %.2f GiB (cand %lld cells), "
+                                     "%.2f GiB free, budget %.2f GiB, %d freed slot%s, line %lld MiB\n",
+                             (double) need / 1073741824.0, (long long) cand, (double) fb / 1073741824.0,
+                             (double) budget / 1073741824.0, nfreed, nfreed == 1 ? "" : "s",
+                             strata::core::qsa_cow_arena_elastic() ? strata::core::qsa_cow_arena_min_free_mib() : 0ll);
                 void* buf = nullptr;
+                mem_mark("a deferred slot's turn to attach");   // (dyn-conc P2) the claim the pricing promised to cover
                 if (need <= budget && cudaMalloc(&buf, need) == cudaSuccess) {
                     strata::core::SessionState& su = *bslot_ss[0][(size_t) b];
                     if (strata::core::session_init(g, o.max_context, K, buf, su, lo0, hi0) != 0) {
@@ -15709,6 +15732,9 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: conversation cache: slot %d's session re-carved "
                                              "(kv-resident %lld, %.2f GiB)\n", b, (long long) cand,
                                              (double) need / 1073741824.0);
+                        // (dyn-conc P2 stage B) the buffers count against the reservation the sizing gave up; drawn
+                        // only once the attach SUCCEEDED, so a failed attempt cannot leak the claim.
+                        strata::core::qsa_cow_arena_draw((int64_t) need);
                         return true;
                     }
                     strata::core::session_release(su);   // (S8-v2) hand back any arena range the failed re-init claimed
@@ -15955,6 +15981,7 @@ int main(int argc, char** argv) {
                     bslot_arena[0][(size_t) b] = nullptr;
                     std::fprintf(stderr, "strata serve: conversation cache: slot %d detached idle: session arena "
                                          "returned (%.2f GiB back)\n", b, (double) slot_bytes0 / 1073741824.0);
+                    strata::core::qsa_cow_arena_give_back((int64_t) slot_bytes0);   // (dyn-conc P2) its claim is the next session's
                 }
             }
             // (dyn-conc P2 stage B) this slot's arena range came back with its session, so whatever the
@@ -15980,6 +16007,7 @@ int main(int argc, char** argv) {
             }
             size_t ncache = 0;
             for (const BSlot& s2 : bs) if (s2.cached && !s2.active) ++ncache;
+            mem_mark("a request completed (the serve's steady state)");   // (dyn-conc P2) the free-memory curve across serving
             std::fprintf(stderr, "strata batch: S4v2 sweep: detached %zu, idle-cached slots %zu, oldest idle %lld ms\n",
                          nsw, ncache, oldest);
             for (size_t b = 0; b < bs.size(); ++b) {

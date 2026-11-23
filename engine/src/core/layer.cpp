@@ -813,6 +813,8 @@ int64_t g_cow_floor_slots = 0;     // the boot floor: a trim never maps less tha
 int64_t g_cow_bank_mib = 0;        // STRATA_COW_ARENA_BANK_MIB: cap on parked chunks (0: no cap)
 int64_t g_cow_min_free_mib = 512;  // STRATA_COW_ARENA_MIN_FREE_MIB: an elastic grow stops above this line
 int64_t g_cow_declines = 0;        // grows the line refused
+int64_t g_cow_budget_bytes = 0;    // (dyn-conc P2 stage B) the deferred sessions' reservation, priced at cache sizing
+int64_t g_cow_budget_spent = 0;    // ... of which already spent on attached sessions
 bool g_cow_trim_debug = false;     // STRATA_COW_ARENA_TRIM_DEBUG: say why a trim had nothing to give back
 int64_t g_cow_trim_calls = 0;      // trims attempted (a detach asked)
 std::vector<strata::core::VmmChunk> g_cow_bank;   // chunks a shrink parked, waiting for the next grow
@@ -1070,6 +1072,19 @@ void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib) {
     g_cow_bank_mib = bank_mib > 0 ? bank_mib : 0;
 }
 void qsa_set_cow_arena_min_free_mib(int64_t mib) { g_cow_min_free_mib = mib > 0 ? mib : 512; }
+int64_t qsa_cow_arena_min_free_mib() { return g_cow_min_free_mib; }
+void qsa_cow_arena_set_budget(int64_t bytes) { g_cow_budget_bytes = bytes > 0 ? bytes : 0; g_cow_budget_spent = 0; }
+int64_t qsa_cow_arena_budget_left() { return g_cow_budget_bytes - g_cow_budget_spent; }
+bool qsa_cow_arena_draw(int64_t bytes) {
+    if (!g_cow_elastic || bytes <= 0 || bytes > qsa_cow_arena_budget_left()) return false;
+    g_cow_budget_spent += bytes;
+    return true;
+}
+void qsa_cow_arena_give_back(int64_t bytes) {
+    if (!g_cow_elastic || bytes <= 0) return;
+    g_cow_budget_spent -= bytes;
+    if (g_cow_budget_spent < 0) g_cow_budget_spent = 0;   // a session that never drew (it attached at boot)
+}
 void qsa_set_cow_arena_trim_debug(bool on) { g_cow_trim_debug = on; }
 // The top of the highest range still owned, over every ordinal.  A bump cursor sits above the windows its
 // sessions still hold whenever one released its tail; a zombie (an ended owner a sibling still pins) owns
@@ -1402,14 +1417,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 const int64_t chunks = qsa_cow_arena_need(so + p.slots);
                 const int64_t fresh = chunks - (int64_t) g_cow_bank.size();
                 const int64_t ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
+                const int64_t covered = ask > 0 ? std::min<int64_t>(ask, qsa_cow_arena_budget_left()) : 0;
                 size_t fb = 0, tb = 0;
                 // The line guards the ALLOCATION this grow would make, not the state the card is already in:
                 // chunks parked in the bank are mapped back for free, and refusing that refuses a session while
                 // giving nothing back (measured: bank 48 chunks, ask 0 MiB, 505 MiB free vs a 512 line -> the
                 // grow declined, the session died at the mapped-capacity gate, and three streams of the window
                 // ended at one token).
-                const bool priced = ask > 0 && cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
-                                    (int64_t) fb - ask < g_cow_min_free_mib * 1048576;
+                const int64_t uncov = ask - covered;   // only the part the reservation does not pay for meets the line
+                const bool priced = uncov > 0 && cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
+                                    (int64_t) fb - uncov < g_cow_min_free_mib * 1048576;
                 if (priced) {
                     ++g_cow_declines;
                     std::fprintf(stderr, "strata generate: cow: arena growth declined: %lld MiB of window, %llu MiB free, "
@@ -1423,8 +1440,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     return h;
                 })) {
                     ++g_cow_grows;
-                    std::fprintf(stderr, "strata generate: cow: arena grown to %lld of %lld window slots for a new session (%lld chunks in the bank)\n",
-                                 (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots, (long long) g_cow_bank.size());
+                    if (covered > 0) g_cow_budget_spent += covered;   // the reservation paid for this mapping
+                    std::fprintf(stderr, "strata generate: cow: arena grown to %lld of %lld window slots for a new session "
+                                         "(%lld chunks in the bank, %lld MiB of the %lld MiB ask on its reservation)\n",
+                                 (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots, (long long) g_cow_bank.size(),
+                                 (long long) (covered >> 20), (long long) (ask >> 20));
                 }
             }
             if (so + p.slots > g_cow_mapped_slots) {   // (dyn-conc P2) the gate is mapped capacity, not the reservation
