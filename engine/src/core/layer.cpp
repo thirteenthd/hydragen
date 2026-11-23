@@ -807,11 +807,21 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 int64_t g_cow_mapped_slots = 0;   // (dyn-conc P2) window slots mapped in every arena: the admission capacity
 int64_t g_cow_slot_b[5] = {0};    // (dyn-conc P2) per-slot bytes of the window arrays: k, v, ks, vs, use
+// (dyn-conc P2 stage B) the window follows the streams actually attached: grow at admission, trim on detach.
+bool g_cow_elastic = false;        // STRATA_COW_ARENA_ELASTIC
+int64_t g_cow_floor_slots = 0;     // the boot floor: a trim never maps less than this
+int64_t g_cow_bank_mib = 0;        // STRATA_COW_ARENA_BANK_MIB: cap on parked chunks (0: no cap)
+int64_t g_cow_min_free_mib = 512;  // STRATA_COW_ARENA_MIN_FREE_MIB: an elastic grow stops above this line
+int64_t g_cow_declines = 0;        // grows the line refused
+std::vector<strata::core::VmmChunk> g_cow_bank;   // chunks a shrink parked, waiting for the next grow
+int64_t g_cow_bank_out = 0, g_cow_grows = 0, g_cow_shrinks = 0;   // telemetry
 
 void qsa_set_cow_arena(int64_t slots_per_layer) {   // cow-m1 (extern scope; the globals are file-local)
     g_cow_arena = slots_per_layer > 0;
     g_cow_arena_slots = slots_per_layer;
     g_cow_next.clear(); g_cow_free.clear(); g_cow_zombie.clear(); g_cow_arena_gaps = 0; g_cow_mapped_slots = 0;   // (S8-v2) a fresh arena starts with a fresh map
+    for (const strata::core::VmmChunk h : g_cow_bank) strata::core::vmm_chunk_free(h);   // (P2-B) and with an empty bank
+    g_cow_bank.clear(); g_cow_floor_slots = 0;
 }
 void qsa_cow_session_begin() { ++g_cow_session_ctr; }
 void qsa_set_cow_slot_cells(int64_t cells) { g_cow_slot_cells = cells > 0 ? cells : 0; }
@@ -1043,6 +1053,91 @@ int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::cor
 }
 int64_t qsa_cow_arena_mapped() { return g_cow_mapped_slots; }
 
+// ---- (dyn-conc P2 stage B) the demand side.  The ceiling stays the scheduler's; the memory follows demand.
+int64_t qsa_cow_arena_demand(int64_t cells) {
+    if (!g_cow_arena) return 0;
+    int64_t hw = 0;
+    for (const int64_t n : g_cow_next) if (n > hw) hw = n;
+    const int64_t c = cells > 0 ? cells : g_cow_slot_cells;
+    return hw + (c > 0 ? c / 4 : 0);   // one session's window in slots (page = 4 cells)
+}
+int64_t qsa_cow_arena_bank() { return (int64_t) g_cow_bank.size(); }
+void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib) {
+    g_cow_elastic = on;
+    g_cow_bank_mib = bank_mib > 0 ? bank_mib : 0;
+}
+void qsa_set_cow_arena_min_free_mib(int64_t mib) { g_cow_min_free_mib = mib > 0 ? mib : 512; }
+// The top of the highest range still owned, over every ordinal.  A bump cursor sits above the windows its
+// sessions still hold whenever one released its tail; a zombie (an ended owner a sibling still pins) owns
+// its pages too, so it counts as owned.
+static int64_t cow_arena_owned_high() {
+    int64_t need = 0;
+    for (size_t o = 0; o < g_cow_next.size(); ++o) {
+        int64_t owned = 0;
+        for (const CowRange& r : g_cow_zombie[o])
+            if (r.base + r.n > owned) owned = r.base + r.n;
+        int64_t cur = g_cow_next[o];
+        for (;;) {   // step down over the released ranges stacked at the top
+            const CowRange* top = nullptr;
+            for (const CowRange& r : g_cow_free[o])
+                if (r.base + r.n == cur && r.base >= owned) { top = &r; break; }
+            if (top == nullptr) break;
+            cur = top->base;
+        }
+        if (cur > need) need = cur;
+    }
+    return need;
+}
+int64_t qsa_cow_arena_trim() {
+    if (!g_cow_arena || !g_cow_elastic) return 0;
+    int64_t target = cow_arena_owned_high();
+    if (target < g_cow_floor_slots) target = g_cow_floor_slots;
+    if (target >= g_cow_mapped_slots) return 0;
+    for (size_t o = 0; o < g_cow_next.size(); ++o) {   // the cursor and the free list follow the window down
+        if (g_cow_next[o] <= target) continue;
+        g_cow_next[o] = target;
+        std::vector<CowRange>& fl = g_cow_free[o];
+        for (size_t r = fl.size(); r-- > 0;) {
+            if (fl[r].base >= target) fl.erase(fl.begin() + (long) r);
+            else if (fl[r].base + fl[r].n > target) fl[r].n = target - fl[r].base;
+        }
+    }
+    const int64_t freed = qsa_cow_arena_shrink(target, [] (strata::core::VmmChunk h) {
+        const int64_t G = (int64_t) strata::core::vmm_granularity();
+        if (g_cow_bank_mib > 0 && ((int64_t) g_cow_bank.size() + 1) * G > g_cow_bank_mib * 1048576) {
+            ++g_cow_bank_out;
+            strata::core::vmm_chunk_free(h);   // the bank is full: the driver takes the VRAM back
+            return;
+        }
+        g_cow_bank.push_back(h);
+    });
+    if (freed > 0) {
+        ++g_cow_shrinks;
+        std::fprintf(stderr, "strata generate: cow: arena trimmed to %lld of %lld window slots (%lld chunks parked, %lld given back)\n",
+                     (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots,
+                     (long long) g_cow_bank.size(), (long long) g_cow_bank_out);
+    }
+    return freed;
+}
+
+// (dyn-conc P2 stage B) the deferred ledger.  A slot the boot left unattached printed the demand its window
+// would ask for; the first deferred one sits on the cursor, the next one sits a window behind it (a deferred
+// session never bumps the cursor), so each observation is priced at its own place in the arena.
+static int64_t g_cow_deferred = 0, g_cow_deferred_target = 0;
+void qsa_cow_arena_note_deferred(int64_t demand_observed) {
+    const int64_t win = g_cow_slot_cells > 0 ? g_cow_slot_cells / 4 : 0;   // one session's window, in slots
+    const int64_t target = demand_observed + g_cow_deferred * win;
+    ++g_cow_deferred;
+    if (g_cow_arena_slots > 0 && target > g_cow_arena_slots) return;   // past the ceiling: the gate says so
+    if (target > g_cow_deferred_target) g_cow_deferred_target = target;
+}
+int64_t qsa_cow_arena_deferred() { return g_cow_deferred; }
+int64_t qsa_cow_arena_deferred_bytes() {
+    if (!g_cow_arena || g_cow_deferred <= 0 || g_cow_deferred_target <= g_cow_mapped_slots) return 0;
+    return qsa_cow_arena_need(g_cow_deferred_target) * (int64_t) strata::core::vmm_granularity();
+}
+bool qsa_cow_arena_elastic() { return g_cow_elastic; }
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -1222,6 +1317,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 const char* fe = std::getenv("STRATA_COW_ARENA_FLOOR");
                 int64_t fl = fe ? std::atoll(fe) : g_cow_arena_slots;
                 if (fl < p.slots) fl = p.slots;   // never starve the first admission
+                g_cow_floor_slots = fe ? fl : 0;   // (dyn-conc P2-B) the floor is the trim's floor too
                 if (fe && fl > 0 && fl < g_cow_mapped_slots &&
                     qsa_cow_arena_shrink(fl, [] (strata::core::VmmChunk h) { strata::core::vmm_chunk_free(h); }) > 0)
                     std::fprintf(stderr, "strata generate: cow: arena floor: %lld of %lld window slots mapped; the rest stays free VRAM for the expert cache\n",
@@ -1262,6 +1358,39 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if (bumped) {
                 so = g_cow_next[(size_t) qsa_ordinal];
                 g_cow_next[(size_t) qsa_ordinal] += p.slots;
+            }
+            // (dyn-conc P2 stage B) an admission pays for its own window: the chunks a detach parked first,
+            // the driver's free VRAM after that.  Boot maps only the floor (see the --batch carve), so a live
+            // server's arena holds what its streams hold rather than the --batch ceiling.
+            if (g_cow_elastic && so + p.slots > g_cow_mapped_slots && so + p.slots <= g_cow_arena_slots) {
+                // An elastic grow is a claim on free VRAM the expert cache has not already taken, and the serve
+                // has a line it will not cross (below it the driver pages, decode falls to a few tok/s and a
+                // window never finishes - #2065).  Price the fresh chunks (bank chunks cost nothing) and stop
+                // above the line: the session then takes the gate's "no room" path instead of borrowing memory
+                // that a live stream needs.  ms01 without the line: two doubled windows grew the map to 14336
+                // of 18432, the card ended 145 MiB free, and every later admission was refused anyway.
+                const int64_t chunks = qsa_cow_arena_need(so + p.slots);
+                const int64_t fresh = chunks - (int64_t) g_cow_bank.size();
+                const int64_t ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
+                size_t fb = 0, tb = 0;
+                const bool priced = cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
+                                    (int64_t) fb - ask < g_cow_min_free_mib * 1048576;
+                if (priced) {
+                    ++g_cow_declines;
+                    std::fprintf(stderr, "strata generate: cow: arena growth declined: %lld MiB of window, %llu MiB free, "
+                                         "%lld MiB stays under the line (%lld slots in the bank)\n",
+                                 (long long) (ask >> 20), (unsigned long long) (fb >> 20),
+                                 (long long) g_cow_min_free_mib, (long long) g_cow_bank.size());
+                } else if (qsa_cow_arena_grow(so + p.slots, [] () -> strata::core::VmmChunk {
+                    if (g_cow_bank.empty()) return 0;   // 0: the range takes a fresh chunk from the driver
+                    const strata::core::VmmChunk h = g_cow_bank.back();
+                    g_cow_bank.pop_back();
+                    return h;
+                })) {
+                    ++g_cow_grows;
+                    std::fprintf(stderr, "strata generate: cow: arena grown to %lld of %lld window slots for a new session (%lld chunks in the bank)\n",
+                                 (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots, (long long) g_cow_bank.size());
+                }
             }
             if (so + p.slots > g_cow_mapped_slots) {   // (dyn-conc P2) the gate is mapped capacity, not the reservation
                 if (bumped) g_cow_next[(size_t) qsa_ordinal] = so;   // (S8-v2): a failed init claims nothing

@@ -4653,6 +4653,18 @@ int main(int argc, char** argv) {
                 slots = demand;
             }
             strata::core::qsa_set_cow_arena(slots);
+            {   // (dyn-conc P2 stage B) STRATA_COW_ARENA_ELASTIC: the arena window follows demand (grow at
+                // admission, trim when a slot detaches).  Off by default: every existing arm keeps P2-A behavior.
+                const char* el = hg_getenv("STRATA_COW_ARENA_ELASTIC");
+                const char* bm = hg_getenv("STRATA_COW_ARENA_BANK_MIB");
+                const char* mf = hg_getenv("STRATA_COW_ARENA_MIN_FREE_MIB");
+                if (el != nullptr && el[0] == '1') {
+                    strata::core::qsa_set_cow_arena_elastic(true, bm != nullptr ? std::atoll(bm) : 0);
+                    strata::core::qsa_set_cow_arena_min_free_mib(mf != nullptr ? std::atoll(mf) : 512);
+                    std::fprintf(stderr, "strata generate: cow: elastic arena windows on (bank %s, grows stop above %s MiB free)\n",
+                                 bm != nullptr ? bm : "unbounded", mf != nullptr ? mf : "512");
+                }
+            }
             const char* jh = hg_getenv("STRATA_COW_JOIN_HH");
             if (jh != nullptr) strata::core::qsa_set_cow_join_hh(std::atoll(jh));
             const char* csh = hg_getenv("STRATA_COW_SHARED");
@@ -7451,6 +7463,12 @@ int main(int argc, char** argv) {
         bslot_ss.resize(1 + stages.size());
         bslot_arena.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
+        // (dyn-conc P2 stage B) boot maps the arena's floor, never its ceiling: a slot whose window sits above
+        // the floor is left UNATTACHED (exactly the state a detach leaves) and attaches on demand, where the
+        // admission grows the window for it.  --batch keeps its ceiling either way.
+        const bool cow_elastic_on = [] { const char* e = hg_getenv("STRATA_COW_ARENA");
+            const char* x = hg_getenv("STRATA_COW_ARENA_ELASTIC");
+            return e != nullptr && e[0] == '1' && x != nullptr && x[0] == '1'; }();
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -7461,6 +7479,18 @@ int main(int argc, char** argv) {
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
+                if (cow_elastic_on &&
+                    strata::core::qsa_cow_arena_demand(0) > strata::core::qsa_cow_arena_mapped()) {
+                    std::fprintf(stderr, "strata generate: --batch: slot %d window needs %lld arena slots, "
+                                         "the floor maps %lld: unattached at boot, it attaches on demand\n",
+                                 b, (long long) strata::core::qsa_cow_arena_demand(0),
+                                 (long long) strata::core::qsa_cow_arena_mapped());
+                    if (k == 0)   // the arena is CUDA0's; a stage-split arm keeps its own question for later
+                        strata::core::qsa_cow_arena_note_deferred((int64_t) strata::core::qsa_cow_arena_demand(0));
+                    bslot_arena[k].push_back(nullptr);
+                    bslot_ss[k].push_back(std::make_unique<strata::core::SessionState>());
+                    continue;
+                }
                 void* buf = nullptr;
                 if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
                     cudaGetLastError();
@@ -8493,7 +8523,18 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // (dyn-conc P2 stage B) the slots the boot left unattached are claims on this VRAM that arrive later:
+        // each one cudaMallocs its session buffers and maps its arena window at its first admission.  The cache
+        // is sized now and never again, so both are priced into the reserve here.  Measured unpriced on ms01
+        // (floor 6144, batch 4): the cache took everything, C4's re-carve met 393 MiB free against a 0.44 GiB
+        // ask, the admission failed and the stream ended at one token.
+        const int64_t cow_deferred = strata::core::qsa_cow_arena_deferred();
+        const int64_t cow_lo = stages.empty() ? (int64_t) 0 : stages[0]->lb;
+        const int64_t cow_hi = stages.empty() ? (int64_t) -1 : stages[0]->le;
+        const int64_t cow_sess_bytes = (int64_t) strata::core::session_bytes(g, o.max_context, K, cow_lo, cow_hi);
+        const int64_t cow_reserve = cow_deferred > 0
+            ? cow_deferred * cow_sess_bytes + strata::core::qsa_cow_arena_deferred_bytes() : 0;
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + cow_reserve;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
@@ -8525,6 +8566,11 @@ int main(int argc, char** argv) {
                              "draft head%s) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
                      auto_slots.late_priced ? ", +256 MiB for what is allocated after the cache" : "", o.expert_cache);
+        if (cow_deferred > 0)
+            std::fprintf(stderr, "strata generate: expert cache auto: %lld slot session%s stand unattached at the arena "
+                                 "floor: %lld MiB (their buffers and their windows) stays out of the cache so their "
+                                 "admission can pay for itself\n",
+                         (long long) cow_deferred, cow_deferred == 1 ? "" : "s", (long long) (cow_reserve >> 20));
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
         // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
         // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
@@ -15635,7 +15681,12 @@ int main(int argc, char** argv) {
             int nfreed = 0;
             for (void* q : bslot_arena[0]) nfreed += q == nullptr;
             const strata::core::OnDevice on0(0);
-            const int64_t cands[2] = {kv_resident0 * 2, kv_resident0};
+            // (dyn-conc P2 stage B) with elastic windows the doubled candidate is not taken: a doubled window
+            // maps twice the arena chunks and the cache's reserve priced ONE window per deferred session.
+            // Measured on ms01 with both on: the map reached 14336 of 18432 slots, the card ended 145 MiB free,
+            // and the next admission died at one token.  KV-window doubling and elastic growth are one budget.
+            const int64_t dbl = strata::core::qsa_cow_arena_elastic() ? kv_resident0 : kv_resident0 * 2;
+            const int64_t cands[2] = {dbl, kv_resident0};
             for (int64_t cand : cands) {
                 strata::core::qsa_set_kv_resident(cand);
                 if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cand);   // (S8-v2) the cow window follows the candidate: the arena bump guard is the real budget
@@ -15904,6 +15955,9 @@ int main(int argc, char** argv) {
                                          "returned (%.2f GiB back)\n", b, (double) slot_bytes0 / 1073741824.0);
                 }
             }
+            // (dyn-conc P2 stage B) this slot's arena range came back with its session, so whatever the
+            // remaining attached slots no longer own goes back: parked in the bank, ready for the next grow.
+            (void) strata::core::qsa_cow_arena_trim();
             return true;
         };
         // a sweep over the idle slots; run where a request just ended (the completion has been emitted, so the

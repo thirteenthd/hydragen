@@ -297,6 +297,25 @@ int64_t qsa_cow_arena_need(int64_t slots);
 bool qsa_cow_arena_grow(int64_t slots, const std::function<strata::core::VmmChunk()>& take);
 int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::core::VmmChunk)>& give);
 int64_t qsa_cow_arena_mapped();
+/// (dyn-conc P2 stage B) the demand side of the elastic window.  demand() reports the window slots the NEXT
+/// session's range would need (the per-ordinal bump high-water plus its own window; cells 0 = the configured
+/// STRATA_COW_SLOT_CELLS window) - what the boot --batch carve compares against the mapped floor.  trim()
+/// drops the mapped window to the highest range still owned (never below the boot floor) and parks the chunks
+/// it releases for the next grow, returning how many it freed; bank() counts the parked chunks.  The policy is
+/// off unless qsa_set_cow_arena_elastic(true, ...) (STRATA_COW_ARENA_ELASTIC=1): grow at admission, trim on detach.
+int64_t qsa_cow_arena_demand(int64_t cells);
+int64_t qsa_cow_arena_trim();
+int64_t qsa_cow_arena_bank();
+// (dyn-conc P2 stage B) the sessions the boot left unattached, and what their admission will take back.  The
+// expert cache is sized once and never re-sized, so the memory a deferred session has to `cudaMalloc` for
+// itself (its private buffers plus the arena window it maps) is priced into the cache's reserve here; unpriced,
+// the cache spends it and the admission that follows has nowhere to grow.
+void qsa_set_cow_arena_min_free_mib(int64_t mib);   // (dyn-conc P2 stage B) the growth line: STRATA_COW_ARENA_MIN_FREE_MIB
+void qsa_cow_arena_note_deferred(int64_t demand_observed);
+int64_t qsa_cow_arena_deferred();
+int64_t qsa_cow_arena_deferred_bytes();
+bool qsa_cow_arena_elastic();
+void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib);
 void qsa_set_cow_join_hh(int64_t v);   // cow-m1d: STRATA_COW_JOIN_HH join headroom per range; 0 disables joins
 void qsa_set_cow_shared(int64_t v);    // cow-m1e: STRATA_COW_SHARED shared-region slots per QSA ordinal; 0 disables the region
 /// cow-m1: point `to`'s page table at `from`'s resident pages for the prefix [0, upto): shared pages
