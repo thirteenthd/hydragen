@@ -4661,6 +4661,8 @@ int main(int argc, char** argv) {
                 if (el != nullptr && el[0] == '1') {
                     strata::core::qsa_set_cow_arena_elastic(true, bm != nullptr ? std::atoll(bm) : 0);
                     strata::core::qsa_set_cow_arena_min_free_mib(mf != nullptr ? std::atoll(mf) : 512);
+                    const char* td = hg_getenv("STRATA_COW_ARENA_TRIM_DEBUG");
+                    strata::core::qsa_set_cow_arena_trim_debug(td != nullptr && td[0] == '1');
                     std::fprintf(stderr, "strata generate: cow: elastic arena windows on (bank %s, grows stop above %s MiB free)\n",
                                  bm != nullptr ? bm : "unbounded", mf != nullptr ? mf : "512");
                 }
@@ -15957,7 +15959,7 @@ int main(int argc, char** argv) {
             }
             // (dyn-conc P2 stage B) this slot's arena range came back with its session, so whatever the
             // remaining attached slots no longer own goes back: parked in the bank, ready for the next grow.
-            (void) strata::core::qsa_cow_arena_trim();
+            (void) strata::core::qsa_cow_arena_trim();   // the trim reports its own reason; nothing to add here
             return true;
         };
         // a sweep over the idle slots; run where a request just ended (the completion has been emitted, so the

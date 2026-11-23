@@ -813,6 +813,8 @@ int64_t g_cow_floor_slots = 0;     // the boot floor: a trim never maps less tha
 int64_t g_cow_bank_mib = 0;        // STRATA_COW_ARENA_BANK_MIB: cap on parked chunks (0: no cap)
 int64_t g_cow_min_free_mib = 512;  // STRATA_COW_ARENA_MIN_FREE_MIB: an elastic grow stops above this line
 int64_t g_cow_declines = 0;        // grows the line refused
+bool g_cow_trim_debug = false;     // STRATA_COW_ARENA_TRIM_DEBUG: say why a trim had nothing to give back
+int64_t g_cow_trim_calls = 0;      // trims attempted (a detach asked)
 std::vector<strata::core::VmmChunk> g_cow_bank;   // chunks a shrink parked, waiting for the next grow
 int64_t g_cow_bank_out = 0, g_cow_grows = 0, g_cow_shrinks = 0;   // telemetry
 
@@ -1054,6 +1056,7 @@ int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::cor
 int64_t qsa_cow_arena_mapped() { return g_cow_mapped_slots; }
 
 // ---- (dyn-conc P2 stage B) the demand side.  The ceiling stays the scheduler's; the memory follows demand.
+int64_t qsa_cow_arena_trim_calls() { return g_cow_trim_calls; }
 int64_t qsa_cow_arena_demand(int64_t cells) {
     if (!g_cow_arena) return 0;
     int64_t hw = 0;
@@ -1067,6 +1070,7 @@ void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib) {
     g_cow_bank_mib = bank_mib > 0 ? bank_mib : 0;
 }
 void qsa_set_cow_arena_min_free_mib(int64_t mib) { g_cow_min_free_mib = mib > 0 ? mib : 512; }
+void qsa_set_cow_arena_trim_debug(bool on) { g_cow_trim_debug = on; }
 // The top of the highest range still owned, over every ordinal.  A bump cursor sits above the windows its
 // sessions still hold whenever one released its tail; a zombie (an ended owner a sibling still pins) owns
 // its pages too, so it counts as owned.
@@ -1088,11 +1092,37 @@ static int64_t cow_arena_owned_high() {
     }
     return need;
 }
+// The same ledger trim acts on, read for the refusal message: where the cursors sit and what is stacked
+// released or still pinned.  Cheap: a dozen ordinals, a handful of ranges each.
+static void cow_arena_ledger(int64_t& cur_high, int64_t& free_n, int64_t& zombie_n) {
+    cur_high = 0; free_n = 0; zombie_n = 0;
+    for (size_t o = 0; o < g_cow_next.size(); ++o) {
+        if (g_cow_next[o] > cur_high) cur_high = g_cow_next[o];
+        free_n += (int64_t) g_cow_free[o].size();
+        zombie_n += (int64_t) g_cow_zombie[o].size();
+    }
+}
 int64_t qsa_cow_arena_trim() {
-    if (!g_cow_arena || !g_cow_elastic) return 0;
+    if (!g_cow_arena || !g_cow_elastic) {
+        if (g_cow_trim_debug)
+            std::fprintf(stderr, "strata generate: cow: arena trim asked with arena=%d elastic=%d - nothing to do\n",
+                         g_cow_arena ? 1 : 0, g_cow_elastic ? 1 : 0);
+        return 0;
+    }
+    ++g_cow_trim_calls;
     int64_t target = cow_arena_owned_high();
     if (target < g_cow_floor_slots) target = g_cow_floor_slots;
-    if (target >= g_cow_mapped_slots) return 0;
+    if (target >= g_cow_mapped_slots) {   // nothing to give back: say who still holds the top
+        if (g_cow_trim_debug) {
+            int64_t cur = 0, freen = 0, zon = 0;
+            cow_arena_ledger(cur, freen, zon);
+            std::fprintf(stderr, "strata generate: cow: arena trim asked, nothing above %lld of %lld window slots is "
+                                 "spare (cursor %lld, %lld ranges released, %lld pinned by a parked or joined owner)\n",
+                         (long long) target, (long long) g_cow_arena_slots, (long long) cur,
+                         (long long) freen, (long long) zon);
+        }
+        return 0;
+    }
     for (size_t o = 0; o < g_cow_next.size(); ++o) {   // the cursor and the free list follow the window down
         if (g_cow_next[o] <= target) continue;
         g_cow_next[o] = target;
@@ -1373,7 +1403,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 const int64_t fresh = chunks - (int64_t) g_cow_bank.size();
                 const int64_t ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
                 size_t fb = 0, tb = 0;
-                const bool priced = cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
+                // The line guards the ALLOCATION this grow would make, not the state the card is already in:
+                // chunks parked in the bank are mapped back for free, and refusing that refuses a session while
+                // giving nothing back (measured: bank 48 chunks, ask 0 MiB, 505 MiB free vs a 512 line -> the
+                // grow declined, the session died at the mapped-capacity gate, and three streams of the window
+                // ended at one token).
+                const bool priced = ask > 0 && cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
                                     (int64_t) fb - ask < g_cow_min_free_mib * 1048576;
                 if (priced) {
                     ++g_cow_declines;

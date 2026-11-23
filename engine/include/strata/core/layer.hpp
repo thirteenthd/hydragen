@@ -311,6 +311,8 @@ int64_t qsa_cow_arena_bank();
 // itself (its private buffers plus the arena window it maps) is priced into the cache's reserve here; unpriced,
 // the cache spends it and the admission that follows has nowhere to grow.
 void qsa_set_cow_arena_min_free_mib(int64_t mib);   // (dyn-conc P2 stage B) the growth line: STRATA_COW_ARENA_MIN_FREE_MIB
+void qsa_set_cow_arena_trim_debug(bool on);         // STRATA_COW_ARENA_TRIM_DEBUG: say why a trim gave up
+int64_t qsa_cow_arena_trim_calls();                 // how many detaches asked for one
 void qsa_cow_arena_note_deferred(int64_t demand_observed);
 int64_t qsa_cow_arena_deferred();
 int64_t qsa_cow_arena_deferred_bytes();
