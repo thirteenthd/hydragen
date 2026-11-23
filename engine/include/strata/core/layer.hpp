@@ -289,6 +289,14 @@ void qsa_cow_session_begin();
 /// cow-m1: streamed states after the first (the batch-slot sessions) get this smaller VRAM window; the
 /// first session keeps the full one and holds the shared prefix the forks point at. 0: off.
 void qsa_set_cow_slot_cells(int64_t cells);
+/// (dyn-conc P2) elastic arena windows: grow/shrink the CoW arenas' physical slots at runtime,
+/// quiesced like the elastic K/V (--kv-grow).  need() reports the chunks a grow to `slots` wants;
+/// grow takes chunk providers (0 = fresh), shrink hands released chunks to `give`.  shrink refuses
+/// while a live or zombie range reaches past the target.  Capacity is in window slots/layer.
+int64_t qsa_cow_arena_need(int64_t slots);
+bool qsa_cow_arena_grow(int64_t slots, const std::function<strata::core::VmmChunk()>& take);
+int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::core::VmmChunk)>& give);
+int64_t qsa_cow_arena_mapped();
 void qsa_set_cow_join_hh(int64_t v);   // cow-m1d: STRATA_COW_JOIN_HH join headroom per range; 0 disables joins
 void qsa_set_cow_shared(int64_t v);    // cow-m1e: STRATA_COW_SHARED shared-region slots per QSA ordinal; 0 disables the region
 /// cow-m1: point `to`'s page table at `from`'s resident pages for the prefix [0, upto): shared pages
