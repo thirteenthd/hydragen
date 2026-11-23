@@ -27,7 +27,9 @@ using namespace strata::core;
 namespace fs = std::filesystem;
 
 // The park-disk view-adoption call is engine-side (conversation_snapshot.cpp, which links GPU restore code);
-// this test spills no view children, so that branch never runs. A link stub keeps the test CPU-only.
+// since container v3 (S5b/186) NO writer emits kind==2 view table entries (sibling sharing is structural:
+// salted content-addressed chunks dedup identically-hashed blocks), so this branch never runs. A link stub
+// keeps the test CPU-only.
 namespace strata::core {
 bool conversation_kv_share_views(SavedConversation& img, const SavedConversation& donor,
                                  const std::vector<std::array<size_t, 5>>& keep, size_t* reused_bytes) {
@@ -92,6 +94,28 @@ SavedConversation make_image(uint8_t seed, size_t ntok) {
     }
     return s;
 }
+
+// live-shape geometry: 200k cells, 64 B/cell k/v, 4 B/cell scales (non-uniform size on
+// purpose: exercises the whole-buffer block path), 6 layers -> ~600 salted blocks/spill.
+SavedConversation make_live_image(uint8_t seed, size_t ntok) {
+    SavedConversation s;
+    for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(100 + i);
+    s.layer_lo = 0; s.layer_hi = 48;
+    s.cvec = false;
+    s.live = checkpoint(ntok, seed);
+    for (int layer = 0; layer < 6; ++layer) {
+        ConversationKv kv;
+        kv.format = 2; kv.cells = (int64_t) ntok; kv.heads = 2; kv.head_dim = 32;
+        kv.page_size = 64; kv.pooled_rows = 0; kv.idx_dim = 128;
+        kv.k = pattern(ntok * 64, uint8_t(seed + layer * 8));
+        kv.v = pattern(ntok * 64, uint8_t(seed + 1 + layer * 8));
+        kv.k_scale = pattern(ntok * 4 - 17, uint8_t(seed + 2 + layer * 8));   // non-uniform
+        kv.v_scale = pattern(ntok * 4, uint8_t(seed + 3 + layer * 8));
+        s.kv.push_back(std::move(kv));
+    }
+    return s;
+}
+
 
 bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
@@ -374,6 +398,40 @@ int main() {
         check(list_ses(dir).size() == 1, "boot8: no file was lost across the whole sequence");
     }
 
+
+    // ---- live-shape arm (live-N repro): thousands of salted blocks, non-uniform scale buffers,
+    // scalar regions > 1 MiB; spill, restart, and the boot validator must ACCEPT the files the
+    // v3 writer wrote (the live N pass refused 2 of 3 with "table and file size disagree").
+    const fs::path dir2 = fs::temp_directory_path() / "mc5_boot_test_store_live";
+    fs::remove_all(dir2);
+    fs::create_directories(dir2);
+    SavedConversation origL = make_live_image(21, 200000), origM = make_live_image(22, 200000);
+    {
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir2.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        g_pd = &pd;
+        pd.spill(SavedConversation(origL), -1);
+        wait_for([&] { return list_ses(dir2).size() == 1; }, "live: L published");
+        pd.spill(SavedConversation(origM), -1);
+        wait_for([&] { return list_ses(dir2).size() == 2; }, "live: M published");
+        std::printf("live arm: %zu chunks\n", list_chunks(dir2).size());
+        g_pd = nullptr;
+    }
+    {
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir2.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        check(pd.entries() == 2, "live: restart re-indexes both v3 files (live-N reject repro)");
+        std::string error;
+        const auto m = pd.best(origL.live.ids, {}, false);
+        check(m.tokens == (int64_t) origL.live.ids.size(), "live: L matches after restart");
+        const auto img = pd.load(m, error);
+        check(img && same(*img, origL), "live: byte-identical restore after restart");
+        if (!img) std::printf("live arm load error: %s\n", error.c_str());
+        g_pd = nullptr;
+    }
+    fs::remove_all(dir2);
+
+
     // ---- v1 arm (no chunk tier): foreign identity quarantines the plain file too
     const fs::path dir1 = fs::temp_directory_path() / "mc5_boot_test_store_v1";
     fs::remove_all(dir1);
@@ -393,6 +451,126 @@ int main() {
         check(pd.entries() == 0, "v1: foreign files are not indexed");
         check(list_ses(dir1).size() == 1, "M-C5: a foreign v1 file is QUARANTINED, not deleted");
     }
+
+    // ---- v3 lineage arm (S5c discovery, 2026-11-20): a RAM CoW view child spills through the
+    // lineage path, but container v3 writes NO kind==2 view entries: the child's blocks salt and
+    // digest IDENTICALLY to the parent's (prefix-ladder salt), so the store dedups them to zero new
+    // chunk files. Restoring the child re-reads only those shared chunks and is byte-identical.
+    // (Pre-v3 the child would reassemble its parent through view_image; that machinery is inert
+    // since 0ccaab99 - this arm pins the fact.)
+    const fs::path dirv = fs::temp_directory_path() / "mc5_boot_test_store_views";
+    fs::remove_all(dirv);
+    fs::create_directories(dirv);
+    {
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dirv.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        g_pd = &pd;
+        SavedConversation P = make_image(21, 1000);
+        const SavedConversation Pcopy(P);
+        SavedConversation C = make_image(22, 1000);
+        C.live.ids.push_back(2000);   // a distinct child conversation over the shared head bytes
+        for (size_t i = 0; i < C.kv.size(); ++i) {
+            const size_t n = P.kv[i].k.size();
+            check(C.kv[i].k.adopt_shared(P.kv[i].k, n), "v3lin: adopt_shared parent k prefix");
+            C.kv[i].k.resize_for_overwrite(n);   // fully shared: the whole k part views the parent
+        }
+        const SavedConversation Ccopy(C);
+        const std::vector<int32_t> cids = C.live.ids;
+        size_t nsp = 0;
+        C.kv[0].k.head_spans([&](const uint8_t* q, size_t l) { ++nsp; });
+        check(nsp > 0, "v3lin: child buffer has borrowed head spans pre-spill");
+        // The borrowed()/view contract: spans stay views only while the DONOR image is alive (prod
+        // pins view_donor holders in the RAM cache; the test mirrors that by keeping P alive here).
+        // The parent's park RECORD spills from an independent copy so P itself is never moved-from.
+        pd.spill(SavedConversation(Pcopy), 101);
+        wait_for([&] { return list_ses(dirv).size() == 1; }, "v3lin: parent published");
+        const size_t chunks_after_P = list_chunks(dirv).size();
+        C.view_donor = 101;
+        pd.spill(std::move(C), -1);
+        wait_for([&] { return list_ses(dirv).size() == 2; }, "v3lin: child published");
+        check(pd.entries() == 2, "v3lin: two entries");
+        check(list_chunks(dirv).size() == chunks_after_P,
+              "v3lin: v3 dedups the child's shared blocks to zero new chunks");
+        {
+            const auto m = pd.best(cids, {}, false);
+            check(m.tokens == (int64_t) cids.size(), "v3lin: child matches");
+            std::string error;
+            const auto img = pd.load(m, error);
+            check(img.has_value(), "v3lin: child restores reading only the shared chunks");
+            if (img) check(same(*img, Ccopy), "v3lin: restore is byte-identical");
+        }
+        // ---- S5c: salt-to-donor delta serve on live-shape geometry (chunked 256 KiB KV blocks;
+        // make_image's KV is too small to blob). (a) A donor that IS the spilled image's RAM twin:
+        // every salted KV block must serve from RAM and the restore stays byte-identical. (b) The
+        // same donor with one corrupted byte in a covered block: the salt still matches (ids are
+        // untouched) but the re-hash does not - the read retries on the store, the file is never
+        // blamed, and the restored bytes are exactly the ones that were written.
+        {
+            SavedConversation L = make_live_image(27, 200000);
+            const SavedConversation Lcopy(L);
+            pd.spill(SavedConversation(L), -1);
+            wait_for([&] { return list_ses(dirv).size() == 3; }, "s5c: L published");
+            const std::vector<const SavedConversation*> dlist{ &L };
+            const uint64_t db0 = pd.delta_blocks(), de0 = pd.delta_events();
+            const uint64_t rb0 = pd.delta_bytes(), dr0 = pd.disk_read_bytes();
+            const auto mL = pd.best(L.live.ids, {}, false);
+            std::string errA;
+            const auto imgA = pd.load(mL, errA, std::getenv("S5C_OFF") ? nullptr : &dlist);
+check(imgA.has_value() && same(*imgA, Lcopy), "s5c: RAM-twin restore is byte-identical");
+            // 6 layers x (k+v) x 48 COMPLETE 4096-cell blocks = 576; measured 582 (tails beyond
+            // the donor end and inline tails take other paths) - the assertion holds the floor.
+            check(pd.delta_blocks() - db0 >= 2 * L.kv.size() * 48, "s5c: every complete KV block served from RAM");
+            check(pd.delta_bytes() - rb0 >= (pd.delta_blocks() - db0) * 262144, "s5c: every served block carried its full 256 KiB");   // cumulative-safe: bytes scale with blocks
+            L.kv[3].k.visit((size_t) 10 * 4096 * 64 + 8, 1, [](uint8_t* q, size_t, size_t) { *q ^= 0xFF; return true; });
+            const auto imgB = pd.load(mL, errA, &dlist);
+            check(imgB.has_value() && same(*imgB, Lcopy), "s5c: a divergent donor retries from the store, byte-identical");
+            check(pd.delta_events() - de0 == 1, "s5c: divergence recorded exactly once");
+        }
+        // ---- S5d: the advisory expert-hit section rides the .ses manifest. It must (a) round-trip
+        // through spill+restore without disturbing the payload, and (b) a corrupted section must
+        // leave the restore byte-identical and the histogram simply refused - never a failed load.
+        {
+            SavedConversation D = make_image(41, 60000);
+            D.live.ids[5] = 999999;   // distinct id space: best() matches D's own conversation, not a prefix
+            std::vector<uint8_t> counts((size_t) D.kv.size() * 64, 0), blob;
+            counts[1 * 64 + 5] = 9; counts[3 * 64 + 7] = 200; counts[(D.kv.size() - 1) * 64 + 2] = 1;
+            check(hist_encode(counts, 64, blob) && !blob.empty(), "s5d: histogram encodes");
+            D.s5d_hist = blob;
+            const SavedConversation Dcopy(D);
+            pd.spill(SavedConversation(D), -1);
+            wait_for([&] { return list_ses(dirv).size() == 4; }, "s5d: D published");
+            const auto mD = pd.best(D.live.ids, {}, false);
+            std::string herr;
+            const auto imgD = pd.load(mD, herr);
+            check(imgD.has_value() && same(*imgD, Dcopy), "s5d: restore with histogram is byte-identical");
+            std::vector<uint8_t> got;
+            check(imgD && hist_decode(imgD->s5d_hist, D.kv.size(), 64, got) && got == counts,
+                  "s5d: histogram round-trips through the manifest");
+            // Break ONE byte inside the section: the file stays fully valid, the hint is refused.
+            bool broke = false;
+            for (const auto& p : list_ses(dirv)) {
+                std::fstream f((dirv / p).string(), std::ios::binary | std::ios::in | std::ios::out);
+                if (!f) continue;
+                uint8_t hb[128];
+                f.read((char*) hb, 128);
+                if (!f) continue;
+                uint64_t hoff = 0; std::memcpy(&hoff, hb + 88, 8);
+                if (!hoff) continue;   // only D carries a section
+                f.seekp((std::streamoff) (hoff + 6));
+                f.put('\x01');
+                f.close();
+                broke = (bool) f;
+                break;
+            }
+            check(broke, "s5d: one section byte corrupted");
+            const auto imgE = pd.load(mD, herr);
+            check(imgE.has_value() && same(*imgE, Dcopy), "s5d: a corrupted section never fails the restore");
+            std::vector<uint8_t> nogot;
+            check(!hist_decode(imgE->s5d_hist, D.kv.size(), 64, nogot), "s5d: corrupted section refused");
+        }
+        g_pd = nullptr;
+    }
+    fs::remove_all(dirv);
 
     std::printf("park_disk_boot_test: %d checks passed\n", checks);
     fs::remove_all(dir);

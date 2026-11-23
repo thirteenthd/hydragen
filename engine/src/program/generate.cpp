@@ -3443,6 +3443,29 @@ static void exit_if_gpu_fatal(const std::string& err) {
     }
 }
 
+namespace {   // S5d serve state: the park block and the solo token loop are sibling scopes inside
+              // engine_main, so the histogram arrays live at file scope. Advisory only: one serve
+              // process serves one model; nothing correctness rides on these.
+std::vector<uint8_t>* s5d_cur = nullptr;   // the count array of the slot most recently taken over
+std::vector<uint8_t> live_hist;            // the live conversation's own hits (solo windows record here)
+std::vector<uint8_t*> hps((size_t) strata::kernels::kVerifyMaxT, nullptr);   // window rows -> live_hist
+uint8_t* hps_hist = nullptr;               // the array hps points at; re-filled when that changes
+const bool pd_hist_on = [] { const char* v = hg_getenv("STRATA_PARK_HIST"); return v == nullptr || v[0] != '0'; }();
+// S5d: point this window's rows at the live conversation's own counts. Called after every
+// per-window reset; wherever the batch loop points per row (15857) it overwrites this, which is
+// exactly right: a batch window's rows belong to different conversations.
+void s5d_point(strata::core::ExpertDispatch& d, int64_t n_layers) {
+    if (!pd_hist_on || n_layers <= 0 || d.n_expert <= 0) return;
+    if (live_hist.empty()) live_hist.assign((size_t) n_layers * (size_t) d.n_expert, 0);
+    if (uint8_t* hd = live_hist.data(); hd != hps_hist) {
+        std::fill(hps.begin(), hps.end(), hd);   // every row of a single-conversation window is its conversation
+        hps_hist = hd;
+    }
+    d.hist_ptrs = hps.data();
+    d.hist_n = (int64_t) hps.size();
+}
+}   // S5d serve state
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -4606,13 +4629,34 @@ int main(int argc, char** argv) {
         const char* en = hg_getenv("STRATA_COW_ARENA");
         const char* ns = hg_getenv("STRATA_COW_ARENA_SLOTS");
         if (en != nullptr && en[0] == '1' && o.kv_resident > 0 && o.kv == "int8") {
-            strata::core::qsa_set_cow_arena(ns != nullptr ? std::atoll(ns)
-                                                          : 4 * (o.kv_resident / 4));   // page_size = 4 cells
+            const char* sc = hg_getenv("STRATA_COW_SLOT_CELLS");
+            const int64_t cells = sc != nullptr ? std::atoll(sc) : o.kv_resident;
+            const int64_t win = (cells > o.kv_resident ? cells : o.kv_resident) / 4;   // one session's window in slots (page = 4 cells)
+            const int64_t nb = o.batch > 0 ? (int64_t) o.batch : 1;
+            // S8-v2 sizing law: the arena must hold the main session's window, one window per batch slot,
+            // and room for one doubled re-carve window per slot (STRATA_SLOT_KV_GROW): (1 + 2B) x win.
+            // dyn-conc: STRATA_COW_ARENA_CONC sizes the arena for the streams expected resident,
+            // not the --batch ceiling: the ceiling stays the scheduler's, the memory follows demand.
+            // Streams above the hint pay the arena's normal pressure paths (park/re-carve); streams
+            // below the ceiling that never arrive were only ever reserved (the C1 tax).
+            const char* ac = hg_getenv("STRATA_COW_ARENA_CONC");
+            const int64_t conc = ac != nullptr ? std::atoll(ac) : nb;
+            const int64_t demand = (1 + 2 * (conc < nb ? conc : nb)) * win;
+            if (conc < nb)
+                std::fprintf(stderr, "strata generate: cow: arena sized for %lld resident streams (--batch %lld): streams above the hint take the arena's pressure paths\r\n",
+                             (long long) conc, (long long) nb);
+            int64_t slots = ns != nullptr ? std::atoll(ns) : 4 * (o.kv_resident / 4);
+            if (slots < demand) {
+                std::fprintf(stderr, "strata generate: cow: the arenas hold %lld slots/layer, live demand is %lld "
+                                     "(main + %lld slot windows + one doubled round): raising the arena\n",
+                             (long long) slots, (long long) demand, (long long) nb);
+                slots = demand;
+            }
+            strata::core::qsa_set_cow_arena(slots);
             const char* jh = hg_getenv("STRATA_COW_JOIN_HH");
             if (jh != nullptr) strata::core::qsa_set_cow_join_hh(std::atoll(jh));
             const char* csh = hg_getenv("STRATA_COW_SHARED");
             if (csh != nullptr) strata::core::qsa_set_cow_shared(std::atoll(csh));
-            const char* sc = hg_getenv("STRATA_COW_SLOT_CELLS");
             if (sc != nullptr) strata::core::qsa_set_cow_slot_cells(std::atoll(sc));
         }
     }
@@ -7355,6 +7399,9 @@ int main(int argc, char** argv) {
         return n;
     };
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    // KV-GROW (S4-v2 window recycling): the slot arenas `bslot_ss` carve, held so a detached slot can hand
+    // its arena back and an admitted slot's can be re-carved - see the sweep below.
+    std::vector<std::vector<void*>> bslot_arena;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
@@ -7402,6 +7449,7 @@ int main(int argc, char** argv) {
     }
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
+        bslot_arena.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -7426,6 +7474,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
+                bslot_arena[k].push_back(buf);
                 bslot_ss[k].push_back(std::move(u));
             }
             cudaDeviceSynchronize();
@@ -12982,6 +13031,12 @@ int main(int argc, char** argv) {
         }
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
+        // S5d: the expert-hit counts of the conversation currently being served. The batch windows
+        // record into each slot's exp_hist; this is the slot most recently taken over (a slot's
+        // exp_hist is reset by the takeover itself), so park_current can carry the outgoing
+        // conversation's histogram into its park. Advisory: nothing correctness rides on it.
+        // (s5d_cur, live_hist, hps, hps_hist and pd_hist_on are at file scope - the solo token
+        // loop reaches them from a sibling block; see above engine_main.)
         struct ParkSource {
             const std::vector<int32_t>& ids;
             const std::vector<ImgKey>& imgs;
@@ -12993,6 +13048,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            const std::vector<uint8_t>* counts = nullptr; ///< S5d: the slot's expert-hit counts (null: no manifest section)
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -13124,8 +13180,9 @@ int main(int argc, char** argv) {
             // park is not yet an entry the selectors (evict_oldest, the donor cascade) can see, so a
             // REGISTERED child leaving could cascade the donor out as its "last child" and the fresh
             // park's mount dies mid-admission (run63: 3 anchor losses per 3 passes with M-C10+M-C10b
-            // loaded - donors with no registered children at all). The guard is single-slot by design;
-            // parking and restoring never interleave in this loop.
+            // loaded - donors with no registered children at all). Guards nest (§191): when a borrow
+            // already holds the donor, this anchor guard stacks on top of it instead of replacing it -
+            // the single-slot version clobbered the donor guard and the restore died (prod crash).
             struct ParkAnchorGuard {
                 strata::core::ConversationCache& c; bool on;
                 ~ParkAnchorGuard() { if (on) c.unguard(); }
@@ -13299,6 +13356,17 @@ int main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
+                // S5d: the slot's expert-hit counts ride the park as the manifest's advisory section
+                // (encoded capped; never part of the payload or any hash - see hist_encode).
+                if (src.counts != nullptr) {
+                    std::vector<uint8_t> hb;
+                    if (strata::core::hist_encode(*src.counts, g.n_expert, hb)) {
+                        image.s5d_hist = std::move(hb);
+                        std::fprintf(stderr, "strata serve: park hist: %zu expert cells, %zu bytes (of %zu counts)%s\n",
+                                     image.s5d_hist.size() > 14 ? (image.s5d_hist.size() - 14) / 3 : 0,
+                                     image.s5d_hist.size(), src.counts->size(), src.what.empty() ? "" : src.what.c_str());
+                    }
+                }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
@@ -13325,6 +13393,11 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+            // S5d: the outgoing conversation's expert hits ride its park (the slot that served it)
+            if (pd_hist_on) {
+                if (!live_hist.empty()) src.counts = &live_hist;   // the live conversation's own hits
+                else if (s5d_cur != nullptr && !s5d_cur->empty()) src.counts = s5d_cur;   // a borrowed/continued read inside its slot
+            }
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -15071,7 +15144,8 @@ int main(int argc, char** argv) {
                     bool no_vram = false;
                     if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
-                    drive.d.layers = 0;
+                    drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
@@ -15082,7 +15156,8 @@ int main(int argc, char** argv) {
                 }
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
-                drive.d.layers = 0;
+                drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
@@ -15393,8 +15468,17 @@ int main(int argc, char** argv) {
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
+            // S5d: saturating u8 expert-hit counts ([layer*n_expert + expert]) this slot's windows routed.
+            // It rides the slot's park as the manifest's advisory histogram (see `hist_encode`), so a
+            // twin that restores from that park can pre-stage the experts this conversation was using.
+            std::vector<uint8_t> exp_hist;
+            // S4-v2: when it last went idle-cached (epoch: never). STRATA_SLOT_DETACH_MS parks and unattaches
+            // a conversation whose slot has been idle past this - the slot is then free for a waiting request
+            // instead of paying park-before-overwrite on its admission path.
+            Clock::time_point t_idle{};
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // (pd_hist_on and the S5d hist link are declared up by park_source; same body)
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
@@ -15514,7 +15598,82 @@ int main(int argc, char** argv) {
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
+        const int64_t slot_detach_ms = [] { const char* e = std::getenv("STRATA_SLOT_DETACH_MS");
+            return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : 0; }();   // 0 (default): off, byte-identical
+        // KV-GROW (the S4-v2 window-recycling follow-up): an idle DETACHED slot can hand its whole session
+        // arena back - the batch-window graphs re-capture on demand (Verifier::capture_batch, keyed by the row
+        // layout) and the resident KV window is per QSA state (QsaState.n_slots) - and the slot re-carved at
+        // admission can then hold a bigger resident window than its detached siblings freed. The pay-off band
+        // is the long-turn anatomy (C4: 597 tok / 335 s at 98.3% expert hit: KV streaming-bound at window 20480
+        // over a 102k prompt). v1: single stage, no --batch-mtp / STRATA_PIPED_MTP (their per-slot drafters bake
+        // slot pools in their own graphs), no STRATA_ROPE_TABLE=1 (a freed session unregisters the device-wide
+        // rope table another session may still answer through), and it needs STRATA_SLOT_DETACH_MS > 0.
+        const bool kv_grow_want = [] { const char* e = std::getenv("STRATA_SLOT_KV_GROW"); return e != nullptr && e[0] == '1'; }();
+        const bool rope_tab_on = [] { const char* e = std::getenv("STRATA_ROPE_TABLE"); return e != nullptr && e[0] == '1'; }();
+        const bool kv_grow = kv_grow_want && slot_detach_ms > 0 && !batch_mtp && !piped_mtp &&
+                             bslot_ss.size() == 1 && !rope_tab_on && strata::core::qsa_kv_resident() > 0;
+        if (kv_grow_want && !kv_grow)
+            std::fprintf(stderr, "strata serve: conversation cache: STRATA_SLOT_KV_GROW is off: it needs "
+                                 "STRATA_SLOT_DETACH_MS, one stage, no --batch-mtp/STRATA_PIPED_MTP and no "
+                                 "STRATA_ROPE_TABLE\n");
+        const int64_t kv_resident0 = strata::core::qsa_kv_resident();
+        // (S8-v2) with the cow arenas on, every session's window is pinned to STRATA_COW_SLOT_CELLS at
+        // state init (layer.cpp); a re-carve has to raise that global with the candidate window or the
+        // doubled session would silently re-init at the boot window.  The arena bump guard is the
+        // budget: when the arena cannot hold the bigger range the init fails and the boot size follows.
+        const bool cow_on = [] { const char* e = hg_getenv("STRATA_COW_ARENA"); return e != nullptr && e[0] == '1'; }();
+        const int64_t cow_cells0 = [] { const char* e = hg_getenv("STRATA_COW_SLOT_CELLS");
+                                        return e != nullptr ? std::atoll(e) : (int64_t) 0; }();
+        const int64_t lo0 = 0, hi0 = multi_gpu ? split_at[0] : (int64_t) -1;
+        const uint64_t slot_bytes0 = strata::core::session_bytes(g, o.max_context, K, lo0, hi0);
+        // Re-carve a freed slot's session, bigger where the budget allows: keep one ordinary session's bytes
+        // reserved for every OTHER freed slot (a later admission must find a home) plus a 64 MiB safety band,
+        // and try a doubled resident window first, falling back to the boot size. Returns false only when even
+        // the ordinary size fails to carve; the caller then treats the admission as it treats a failed copy.
+        auto ensure_slot_session = [&](int b) -> bool {
+            if (!kv_grow || bslot_arena[0][(size_t) b] != nullptr) return true;
+            int nfreed = 0;
+            for (void* q : bslot_arena[0]) nfreed += q == nullptr;
+            const strata::core::OnDevice on0(0);
+            const int64_t cands[2] = {kv_resident0 * 2, kv_resident0};
+            for (int64_t cand : cands) {
+                strata::core::qsa_set_kv_resident(cand);
+                if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cand);   // (S8-v2) the cow window follows the candidate: the arena bump guard is the real budget
+                size_t fb = 0, tb = 0;
+                cudaMemGetInfo(&fb, &tb);
+                const uint64_t reserve = (uint64_t) (nfreed - 1) * slot_bytes0 + (64ull << 20);
+                const uint64_t budget = cand == kv_resident0 ? fb : (fb > reserve ? fb - reserve : 0);
+                const uint64_t need = strata::core::session_bytes(g, o.max_context, K, lo0, hi0);
+                void* buf = nullptr;
+                if (need <= budget && cudaMalloc(&buf, need) == cudaSuccess) {
+                    strata::core::SessionState& su = *bslot_ss[0][(size_t) b];
+                    if (strata::core::session_init(g, o.max_context, K, buf, su, lo0, hi0) != 0) {
+                        strata::core::session_zero(su, g, nullptr, nullptr);
+                        bslot_arena[0][(size_t) b] = buf;
+                        ver.drop_batch_graphs();   // the row layouts holding this slot bake its OLD null pools
+                        strata::core::qsa_set_kv_resident(kv_resident0);
+                        if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cow_cells0);   // (S8-v2) boot window for the others
+                        std::fprintf(stderr, "strata serve: conversation cache: slot %d's session re-carved "
+                                             "(kv-resident %lld, %.2f GiB)\n", b, (long long) cand,
+                                             (double) need / 1073741824.0);
+                        return true;
+                    }
+                    strata::core::session_release(su);   // (S8-v2) hand back any arena range the failed re-init claimed
+                    if (buf != nullptr) cudaFree(buf);
+                    if (su.qsa_states != nullptr) delete[] su.qsa_states;
+                    su = strata::core::SessionState{};
+                    cudaGetLastError();
+                } else
+                    cudaGetLastError();
+                strata::core::qsa_set_kv_resident(kv_resident0);
+                if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cow_cells0);   // (S8-v2)
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: slot %d's session could not be re-carved\n", b);
+            return false;
+        };
+
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            if (!ensure_slot_session(b)) { e = "batch admission: the slot's session could not be re-carved"; return false; }
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
@@ -15663,37 +15822,37 @@ int main(int argc, char** argv) {
         // Parking is an optimization like a checkpoint (#3350): a skip and a failed snapshot (a host or device
         // allocation that ran out) are logged and the slot is overwritten as before.  Nothing here ends the request
         // or the engine.
-        auto park_slot = [&](int b) {
+        auto park_slot = [&](int b) -> bool {   // true: the conversation is now safe in the parked tier
             BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return false;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
+            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return true;   // already held: safe to detach
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
                                      "conversation holds checkpoints the slot does not; it stays)\n", b);
-                return;
+                return false;
             }
             if (use_mtp && !batch_mtp) {   // no draft K/V of its own: an image without it would not restore beside the drafter
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
                                      "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
-                return;
+                return false;
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (device sync "
                                      "failed)\n", b);
-                return;
+                return false;
             }
             std::string why;
             if (batch_mtp && !batch_df2 && !slot_mtp[(size_t) b]->idle(why)) {
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, why.c_str());
-                return;
+                return false;
             }
             const size_t n_st = stages.size();
             static const std::vector<ImgKey> no_imgs;
@@ -15701,9 +15860,10 @@ int main(int argc, char** argv) {
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
                            " from slot " + std::to_string(b)};
+            src.counts = sl.exp_hist.empty() ? nullptr : &sl.exp_hist;   // S5d: the park carries the slot's expert hits
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
-                if (park_source(src, 0)) return;
+                if (park_source(src, 0)) return true;
                 // the snapshot failed (the copy's own memory, as in #3350): the slot is not touched, so go on without
                 // the image; a non-sticky allocation error is cleared, a sticky one comes back from the next call
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
@@ -15712,6 +15872,66 @@ int main(int argc, char** argv) {
                 (void) checkpoint_failure_is_survivable();
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
+            }
+            return false;
+        };
+        // S4-v2: the attach/detach seam.  What an idle slot holds (its conversation and its checkpoints) belongs to
+        // the parked tier while the conversation waits between turns: park it, hand its checkpoints back, and the
+        // slot stands fully unattached, so a waiting request finds a free slot instead of paying park-before-
+        // overwrite on its admission path.  The slot's resident KV window (bslot_ss, sized at boot; the captured
+        // verify graphs hold its pointers) stays the slot's own - v1 detaches the conversation, not the bytes.
+        // This is also the single ownership point where S2b's shared-head adoption and its refcounts will live.
+        auto detach_slot = [&](int b) -> bool {
+            BSlot& sl = bs[(size_t) b];
+            if (!park_slot(b)) return false;   // the conversation must be safe in the parked tier first
+            const size_t ndet = sl.ids.size();
+            for (ConvCheckpoint& c : sl.checks)
+                if (ckpt_pool.on()) ckpt_pool.give(std::move(c));   // (STRATA_CKPT_POOL)
+            sl = BSlot{};
+            std::fprintf(stderr, "strata serve: conversation cache: slot %d detached idle (%zu tokens to the parked tier)\n",
+                         b, ndet);
+            if (kv_grow) {
+                ver.drop_batch_graphs();   // destroy the graphs that bake this slot's pools BEFORE freeing them
+                strata::core::SessionState& su = *bslot_ss[0][(size_t) b];
+                strata::core::session_release(su);
+                if (su.qsa_states != nullptr) delete[] su.qsa_states;
+                su = strata::core::SessionState{};
+                if (bslot_arena[0][(size_t) b] != nullptr) {
+                    const strata::core::OnDevice on0(0);
+                    cudaFree(bslot_arena[0][(size_t) b]);
+                    bslot_arena[0][(size_t) b] = nullptr;
+                    std::fprintf(stderr, "strata serve: conversation cache: slot %d detached idle: session arena "
+                                         "returned (%.2f GiB back)\n", b, (double) slot_bytes0 / 1073741824.0);
+                }
+            }
+            return true;
+        };
+        // a sweep over the idle slots; run where a request just ended (the completion has been emitted, so the
+        // park cost lands in the engine's idle time and never on an arrival's TTFT).  partial reads stay attached:
+        // their resend plan lives in the slot (v1 does not resume a yielded read from the parked tier).
+        auto sweep_idle_detach = [&] {
+            if (slot_detach_ms <= 0) return;
+            const Clock::time_point tsw = Clock::now();
+            size_t nsw = 0; long long oldest = -1;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                const BSlot& s2 = bs[b];
+                if (s2.active || !s2.cached || s2.partial ||
+                    s2.t_idle.time_since_epoch().count() == 0 ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count() < slot_detach_ms)
+                    continue;
+                oldest = std::max(oldest, (long long) std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count());
+                if (detach_slot((int) b)) ++nsw;
+            }
+            size_t ncache = 0;
+            for (const BSlot& s2 : bs) if (s2.cached && !s2.active) ++ncache;
+            std::fprintf(stderr, "strata batch: S4v2 sweep: detached %zu, idle-cached slots %zu, oldest idle %lld ms\n",
+                         nsw, ncache, oldest);
+            for (size_t b = 0; b < bs.size(); ++b) {
+                const BSlot& s2 = bs[b];
+                std::fprintf(stderr, "strata batch: S4v2 sweep slot %zu: active=%d cached=%d partial=%d idle_ms=%lld\n",
+                             b, (int) s2.active, (int) s2.cached, (int) s2.partial,
+                             s2.t_idle.time_since_epoch().count() == 0 ? (long long) -1
+                                 : (long long) std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count());
             }
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
@@ -15807,9 +16027,24 @@ int main(int argc, char** argv) {
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
-            drive.d.layers = 0;
+            drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
             drive.d.experts = 0;
             drive.d.failed = false;
+            // S5d: point this window's hits at each live slot's count array (row t -> slot rows[t];
+            // draft rows repeat their slot, and their hits counting for it is the honest reading).
+            // `hp` is persistent and never re-sized, so the pointers stay valid while a pipelined
+            // window still records from the last fill; entries past S are never read (hist_n bounds).
+            if (pd_hist_on) {
+                static std::vector<uint8_t*> hp((size_t) strata::kernels::kVerifyMaxT, nullptr);
+                for (int t = 0; t < S; ++t) {
+                    BSlot& q = bs[(size_t) rows[t]];
+                    if (q.exp_hist.empty()) q.exp_hist.assign((size_t) g.n_layers * (size_t) drive.d.n_expert, 0);
+                    hp[(size_t) t] = q.exp_hist.data();
+                }
+                drive.d.hist_ptrs = hp.data();
+                drive.d.hist_n = S;
+            }
             apply_pending(false);
             // --adapt-async: the round in flight moves on a step when its job and copies are done (or a due round starts).
             // Never between a prompt's chunks (its loan of cache slots and its chunks read the tables); a request drains
@@ -15845,7 +16080,7 @@ int main(int argc, char** argv) {
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : (err.empty() ? "a batch window failed without a reason" : err.c_str()));
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
@@ -15921,7 +16156,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;   // S4-v2: stamp idle, then sweep stale slots (off unless STRATA_SLOT_DETACH_MS)
+                    if (sl.cached) sl.t_idle = Clock::now();
+                    sweep_idle_detach();
                         break;
                     }
                     sl.x = y;
@@ -16231,7 +16468,9 @@ int main(int argc, char** argv) {
                         sl.draft_ready = false;
                         // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                         // (pmtp_settle, before anything reads the slot's sessions)
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;   // S4-v2: stamp idle, then sweep stale slots (off unless STRATA_SLOT_DETACH_MS)
+                    if (sl.cached) sl.t_idle = Clock::now();
+                    sweep_idle_detach();
                         break;
                     }
                     sl.x = y;
@@ -16378,7 +16617,9 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;   // S4-v2: stamp idle, then sweep stale slots (off unless STRATA_SLOT_DETACH_MS)
+                    if (sl.cached) sl.t_idle = Clock::now();
+                    sweep_idle_detach();
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -17505,7 +17746,28 @@ int main(int argc, char** argv) {
                 const auto d = deep_resume ? disk_best : park_disk.best(ids, req_imgs, want_cvec);
                 if (d.tokens > disk_gate) {
                     std::string derr;
-                    if (auto img = park_disk.load(d, derr)) {
+                    // S5c: hand the read a RAM donor. A parked sibling whose head agrees with this
+                    // prompt shares whole salt-named cell ranges with the file; the read serves those
+                    // from the sibling's buffers and touches the store only for the rest. The donor is
+                    // guarded across the load (guards nest, S191) so the room loop cannot move it.
+                    static const bool pd_delta = [] {
+                        const char* v = hg_getenv("STRATA_PARK_DELTA");
+                        return !(v && v[0] == '0');
+                    }();
+                    std::vector<const strata::core::SavedConversation*> dn_list;
+                    bool dn_guarded = false;
+                    if (pd_delta) {
+                        const auto m2 = conversations.common_best(ids, req_imgs, want_cvec);
+                        if (m2.tokens > 0 && m2.tokens < (int64_t) ids.size())
+                            if (const auto* dn2 = conversations.find(m2.serial)) {
+                                conversations.guard(m2.serial);
+                                dn_guarded = true;
+                                dn_list.push_back(dn2);
+                            }
+                    }
+                    auto img = park_disk.load(d, derr, dn_list.empty() ? nullptr : &dn_list);
+                    if (dn_guarded) conversations.unguard();
+                    if (img) {
                         // M-C3b2a: the restored image re-joins the RAM tier's CoW immediately: a parked
                         // donor with a longer shared token prefix turns the byte-identical aligned prefix
                         // into views (verify-then-view), so the fleet keeps owning only its tails.
@@ -17523,6 +17785,83 @@ int main(int argc, char** argv) {
                                                      "restored image as views (%lld shared tokens)\n",
                                                      (double) reused / 1048576.0, (long long) m.tokens);
                                 }
+                            }
+                        }
+                        // S5d: the park's histogram pre-stages the experts this conversation was routing
+                        // when it parked. Two halves:
+                        //  - free-slot claim (unchanged): a still-free cache slot is filled synchronously;
+                        //    on a saturated cache this claims nothing (this never evicts anyone).
+                        //  - S5d-v2 usage boost: the hot set is seeded into the adaptive tier's decayed
+                        //    `usage` counts, so the tier's OWN picker (measured policy: usage>=2.0 candidates,
+                        //    coldest victims, adapt_min_gain, adapt_swaps budget, pinned/peer/helper
+                        //    protected) swaps them in on its next round. One eviction policy, no second
+                        //    path, and the tier's protection of pinned experts is inherited.
+                        //    STRATA_PARK_PREWARM_BOOST=0 leaves the claim alone. Capped: 32 experts a
+                        //    layer, 512 total, and STRATA_PARK_PREWARM_MIB (default 256) of blobs, so the
+                        //    resume's synchronous host reads stay inside a window's stall budget.
+                        static const bool pd_prewarm = [] {
+                            const char* v = hg_getenv("STRATA_PARK_PREWARM");
+                            return v == nullptr || v[0] != '0';
+                        }();
+                        if (pd_prewarm && drive.d.cache != nullptr && drive.d.src != nullptr && !img->s5d_hist.empty()) {
+                            static const int64_t prewarm_mib = [] {
+                                const char* v = hg_getenv("STRATA_PARK_PREWARM_MIB");
+                                return v == nullptr ? (int64_t) 256 : std::max((int64_t) 0, (int64_t) std::atoll(v));
+                            }();
+                            std::vector<uint8_t> cnt;
+                            if (strata::core::hist_decode(img->s5d_hist, g.n_layers, g.n_expert, cnt)) {
+                                std::vector<std::pair<uint8_t, uint16_t>> hot;   // (count, layer*n_expert + expert)
+                                for (size_t i2 = 0; i2 < cnt.size(); ++i2)
+                                    if (cnt[i2]) hot.emplace_back(cnt[i2], (uint16_t) i2);
+                                std::sort(hot.begin(), hot.end(),
+                                          [](const std::pair<uint8_t, uint16_t>& a, const std::pair<uint8_t, uint16_t>& b)
+                                          { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                                std::vector<int64_t> per_layer((size_t) g.n_layers, 0);
+                                const auto& xpl = strata::kernels::cpu::expert_layout();
+                                const cudaStream_t cs = (cudaStream_t) drive.d.cache_stream;
+                                int64_t staged = 0, refused = 0, boosted = 0; double mib = 0.0;
+                                static const bool pd_boost = [] {
+                                    const char* v = hg_getenv("STRATA_PARK_PREWARM_BOOST");
+                                    return v == nullptr || v[0] != '0';
+                                }();
+                                bool stop_prewarm = false;
+                                for (const auto& hc : hot) {
+                                    if (staged >= 512 || mib >= (double) prewarm_mib) break;
+                                    const int64_t l2 = (int64_t) hc.second / g.n_expert, e2 = (int64_t) hc.second % g.n_expert;
+                                    if (l2 < 0 || l2 >= g.n_layers || per_layer[(size_t) l2] >= 32) continue;
+                                    if (drive.d.cache->slot_of(l2, e2) != strata::core::kNotResident) continue;
+                                    const int32_t cand = drive.d.cache->admit(l2, e2);
+                                    if (cand == strata::core::kNotResident) { ++refused; continue; }
+                                    const uint8_t* bb = drive.d.src->blob(l2, e2);
+                                    std::string ferr;
+                                    if (bb == nullptr ||
+                                            !drive.d.cache->fill_slot(cand, bb, cs, ferr, xpl.blob_bytes(l2))) {
+                                        stop_prewarm = true;   // same failure the window split would treat as fatal: stop the
+                                                                 // prewarm; the restore itself is untouched
+                                        break;
+                                    }
+                                    drive.d.src->note_async_read(bb, cs);
+                                    ++staged;
+                                    per_layer[(size_t) l2]++;
+                                    mib += (double) xpl.blob_bytes(l2) / (1024.0 * 1024.0);
+                                }
+                                // S5d-v2: seed the tier's usage counts with the park's hot set. The claim above
+                                // staged what was free for nothing; the boost makes the adaptive tier's own
+                                // picker swap in the rest on its next round, under its measured gain/budget
+                                // policy and its own protection of pinned, peer- and helper-held experts.
+                                if (pd_boost && !drive.d.usage.empty())
+                                    for (const auto& hc : hot) {
+                                        if (boosted >= 512) break;
+                                        float& uu = drive.d.usage[(size_t) hc.second];
+                                        const float want = 64.0f + (float) hc.first;
+                                        if (uu < want) { uu = want; ++boosted; }
+                                    }
+                                if (staged || refused || boosted || stop_prewarm)
+                                    std::fprintf(stderr, "strata serve: park prewarm: %lld experts staged (%.1f MiB), "
+                                                 "%lld refused (no slot free), %lld usage-boosted%s\n",
+                                                 (long long) staged, mib, (long long) refused,
+                                                 (long long) boosted,
+                                                 stop_prewarm ? " (stopped by a fill failure)" : "");
                             }
                         }
                         incoming.emplace(std::move(*img));
@@ -18147,7 +18486,8 @@ int main(int argc, char** argv) {
                 const size_t N = wins.size();
                 std::vector<int32_t> w0((size_t) S), w1((size_t) S), nx((size_t) S);
                 size_t l0 = 0, f0 = 0, l1 = 0, f1 = 0;   // stage 0 launched / finished, stage 1 launched / finished
-                drive.d.layers = 0;
+                drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 auto fail = [&](std::string why) -> bool {
@@ -18263,7 +18603,8 @@ int main(int argc, char** argv) {
                         win[(size_t) t] = (int32_t) cur[(size_t) (q + t)];
                         nxt[(size_t) t] = (int32_t) cur[(size_t) (q + t + 1)];
                     }
-                    drive.d.layers = 0;
+                    drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
@@ -18640,7 +18981,7 @@ int main(int argc, char** argv) {
                     std::vector<const CoReq*> used;
                     for (const CoReq& c : co_set) {
                         if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
-                            bs[(size_t) c.slot].partial)
+                            bs[(size_t) c.slot].partial || (kv_grow && bslot_arena[0][(size_t) c.slot] == nullptr))
                             continue;
                         bool dup = false;
                         for (const CoReq* u : used) dup = dup || u->slot == c.slot;
@@ -18662,6 +19003,7 @@ int main(int argc, char** argv) {
                             cudaDeviceSynchronize();
                         }
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                        s5d_cur = &bs[(size_t) c->slot].exp_hist;   // S5d: this slot now serves the incoming read
                     }
                     const auto tco = Clock::now();
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
@@ -18678,8 +19020,10 @@ int main(int argc, char** argv) {
                     for (const CoReq* c : used) {
                         BSlot& sl = bs[(size_t) c->slot];
                         sl = BSlot{};
+                        s5d_cur = &sl.exp_hist;   // S5d: this slot now serves the incoming read
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
-                        sl.cached = true;
+                        sl.cached = true;   // S4-v2: an admitted read's slot starts its idle clock too
+                        sl.t_idle = Clock::now();
                         sl.cvec = want_cvec;
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
@@ -18799,8 +19143,10 @@ int main(int argc, char** argv) {
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
                         sl = BSlot{};
+                        s5d_cur = &sl.exp_hist;   // S5d: the continued read owns this slot's hits now
                         sl.ids = std::move(pre);
-                        sl.cached = true;
+                        sl.cached = true;   // S4-v2: an admitted read's slot starts its idle clock too
+                        sl.t_idle = Clock::now();
                         sl.partial = true;
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
@@ -19419,7 +19765,8 @@ int main(int argc, char** argv) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
-                        std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                                            if (err.empty()) err = "a batch window died without a reason (no CUDA fault sticky)";
+                                            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
@@ -19584,6 +19931,7 @@ int main(int argc, char** argv) {
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
+            live_hist.clear();   // S5d: a switch's park already read the previous conversation's counts; this request records fresh
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
             const uint64_t file_bytes0 = src.file_read_bytes();
@@ -19669,7 +20017,8 @@ int main(int argc, char** argv) {
                 A.p = p;
                 A.tok[0] = x;
                 A.ready = true;
-                drive.d.layers = 0;
+                drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 // the adaptive tier beside the pipeline: the serial loop's rule and adapt() on a thread of its own (its
@@ -20465,7 +20814,8 @@ int main(int argc, char** argv) {
                                                     : drafts[(size_t) i - 1];
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                drive.d.layers = 0;
+                drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
@@ -20648,7 +20998,7 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : (err.empty() ? "a batch window failed without a reason" : err.c_str()));
                     return 1;
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
@@ -21161,8 +21511,9 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
+                    const size_t pool_w = qs.idx_dim * (qs.idx_pool_f16 ? 2 : 4);   // S7-3: the pool's bytes
+                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * pool_w, h_pool);
+                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * pool_w,
                                            h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {
@@ -21231,6 +21582,14 @@ int main(int argc, char** argv) {
                     cont = false;
                 }
                 const auto tc1 = Clock::now();
+                // S8-v2: the serial (pipelined) arm never enters a batch window, so a finished slot's idle clock
+                // was never stamped and no sweep ever ran on this arm - the S4-v2 detach was unreachable here.
+                // Stamp the finished slot, then sweep: slots that finished on EARLIER requests (idle past
+                // STRATA_SLOT_DETACH_MS) park and hand their arenas back NOW, before any arrival can steal them.
+                if (!cont && bs[(size_t) admit_slot].cached) {
+                    bs[(size_t) admit_slot].t_idle = Clock::now();
+                    sweep_idle_detach();
+                }
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
@@ -21241,6 +21600,8 @@ int main(int argc, char** argv) {
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
+                    s5d_cur = &sl.exp_hist;   // S5d: the admitted request's hits record here; park_current parks them with its conversation
+                    if (pd_hist_on) sl.exp_hist = live_hist;   // S5d: the prompt's counts ride with the conversation into the slot; its window hits add on top (15844 keeps the size)
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.x = x;
@@ -21851,7 +22212,18 @@ int main(int argc, char** argv) {
         // running across tokens asks for layer 48 of a 48-layer file on the second token - which
         // `FileExpertSource` REFUSES rather than wrapping into layer 0's experts, and that refusal is the only
         // reason this was a clean error instead of a silently wrong second token.
-        drive.d.layers = 0;
+        drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
+        if (pd_hist_on && g.n_layers > 0 && drive.d.n_expert > 0) {   // S5d: the solo window records at the live conversation's own array
+            if (live_hist.empty())
+                live_hist.assign((size_t) g.n_layers * (size_t) drive.d.n_expert, 0);
+            if (uint8_t* hd = live_hist.data(); hd != hps_hist) {
+                std::fill(hps.begin(), hps.end(), hd);   // every row of a solo window belongs to this conversation
+                hps_hist = hd;
+            }
+            drive.d.hist_ptrs = hps.data();
+            drive.d.hist_n = (int64_t) hps.size();
+        }
         drive.d.experts = 0;
         drive.d.failed = false;
         err.clear();
@@ -22633,7 +23005,8 @@ int main(int argc, char** argv) {
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
             }
-            drive.d.layers = 0;
+            drive.d.layers = 0; drive.d.hist_ptrs = nullptr; drive.d.hist_n = 0;   // S5d: windows record only where pointed
+                s5d_point(drive.d, g.n_layers);   // S5d: single-conversation windows point at the live counts (batch windows re-point per row)
             drive.d.experts = 0;
             drive.d.failed = false;
             // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
