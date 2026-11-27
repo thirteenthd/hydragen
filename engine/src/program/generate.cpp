@@ -25216,6 +25216,53 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        // Track 5 (HydraGen v0.0.2): persist what RAM still holds before the process ends.  A clean
+        // shutdown (QUIT, or the server closed stdin) otherwise destroys the live session, the idle
+        // batch slots and the RAM parked cache without ever reaching the disk tier: whenever host RAM
+        // can hold everything, nothing was ever evicted and ParkDisk never saw a byte of it, so the
+        // next boot re-prefills every conversation.  This uses the SAME capture path serving uses
+        // (park_slot / park_current -> park_source -> the RAM cache -> drain -> spill), so the images
+        // carry the same checkpoints, identity and lineage as mid-session spills.
+        // HG_PARK_DISK_ON_SHUTDOWN=0 (the STRATA_ spelling works too, via hg_getenv) turns it off;
+        // HG_PARK_DISK_SHUTDOWN_TIMEOUT_S bounds the writer wait (default 15 s; <= 0: no deadline).
+        // Nothing here may end the shutdown: every throw is caught, save_profile("exit") always runs.
+        if (park_disk.enabled()) {
+            const char* off = hg_getenv("STRATA_PARK_DISK_ON_SHUTDOWN");
+            const char* tmo = hg_getenv("STRATA_PARK_DISK_SHUTDOWN_TIMEOUT_S");
+            const bool pd_quit = off == nullptr || off[0] == '\0' || off[0] != '0';
+            const double pd_quit_s = tmo != nullptr && tmo[0] != '\0' ? std::atof(tmo) : 15.0;
+            if (!pd_quit)
+                std::fprintf(stderr, "strata serve: park disk: shutdown persistence off (HG_PARK_DISK_ON_SHUTDOWN=0)\n");
+            else try {
+                std::fprintf(stderr, "strata serve: park disk: shutdown flush: parking the live session and the idle slots\n");
+                strata::core::conversation_park_join();   // the last request's background park copy lands first
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    // an idle cached slot's conversation, through the SAME park_slot the detach sweep
+                    // uses: its guards decide per slot (already held by the main session or the cache,
+                    // a richer parked copy, no per-slot draft K/V without --batch-mtp, Metal).  Nothing
+                    // here reads a slot with kernels in flight: the serve loop only reaches this line
+                    // between requests, and park_slot's own device sync covers the gap.
+                    BSlot& sl = bs[b];
+                    if (!sl.active && sl.cached && !sl.img && !sl.ids.empty()) (void) park_slot((int) b);
+                }
+                if (live_ok && !live.empty()) (void) park_current(0);   // the main session's conversation
+                strata::core::conversation_park_join();   // STRATA_PARK_ASYNC: host buffers filled before the writer reads them
+                strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the same for the live running state
+                size_t skipped_dup = 0;
+                conversations.drain_for_shutdown([&](strata::core::SavedConversation&& img, int64_t slot_serial) {
+                    if (park_disk.contains_exact(img.live.ids, img.cvec)) { ++skipped_dup; return; }
+                    park_disk.spill(std::move(img), slot_serial);
+                });
+                if (skipped_dup)
+                    std::fprintf(stderr, "strata serve: park disk: shutdown: %zu conversation(s) already on disk, not re-spilled\n",
+                                 skipped_dup);
+                (void) park_disk.flush_shutdown(pd_quit_s);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "strata serve: park disk: shutdown flush skipped (out of memory)\n");
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata serve: park disk: shutdown flush skipped (%s)\n", e.what());
+            }
+        }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

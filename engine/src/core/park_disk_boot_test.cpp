@@ -823,6 +823,70 @@ check(imgA.has_value() && same(*imgA, Lcopy), "s5c: RAM-twin restore is byte-ide
     }
     fs::remove_all(dir11);
 
+    // ---- Track 5 (HydraGen v0.0.2): contains_exact + flush_shutdown.
+    // contains_exact answers for written AND queued conversations (the shutdown sweep asks it before
+    // re-spilling what the running server already pushed to the tier). flush_shutdown persists the
+    // queue, runs the superseded-prefix cleanup through the final drain, and on a deadline expiry
+    // discards only UNSTARTED writes - the in-flight one publishes atomically, so a restart never
+    // sees a partial file or .tmp debris.
+    const fs::path dir12 = fs::temp_directory_path() / "mc5_boot_test_store_t5";
+    fs::remove_all(dir12);
+    fs::create_directories(dir12);
+    {
+        SavedConversation A = make_image(101, 1000), B = make_image(102, 1200);
+        B.live.ids[0] = 888888;   // diverge: B must not supersede-drop A
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir12.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        g_pd = &pd;
+        pd.spill(SavedConversation(A), 11);
+        wait_for([&] { return list_ses(dir12).size() == 1; }, "t5: A published");
+        check(pd.contains_exact(A.live.ids, A.cvec), "t5: a written conversation is contains_exact");
+        check(!pd.contains_exact(B.live.ids, B.cvec), "t5: an unwritten conversation is not contains_exact");
+        pd.spill(SavedConversation(B), 12);
+        check(pd.contains_exact(B.live.ids, B.cvec), "t5: a queued conversation is contains_exact too");
+        const auto st = pd.flush_shutdown(15.0);   // no pressure: the queue drains inside the deadline
+        check(st.written == 1 && st.dropped_timeout == 0, "t5: flush_shutdown persisted the queued write");
+        check(st.written_bytes > 0, "t5: the flush counted the bytes it wrote");
+        check(pd.entries() == 2, "t5: both entries indexed after the flush");
+        g_pd = nullptr;
+    }
+    {   // superseded-prefix cleanup runs inside the flush: a longer copy drops the shorter one
+        SavedConversation A = make_image(101, 1000), A2 = make_image(101, 1400);   // same head, extended
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir12.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        g_pd = &pd;
+        check(pd.entries() == 2, "t5b: the restart re-indexed both flushed conversations");
+        pd.spill(SavedConversation(A2), 21);
+        const auto st = pd.flush_shutdown(15.0);
+        check(st.written == 1, "t5b: the extension published");
+        check(pd.entries() == 2, "t5b: the superseded shorter copy dropped during the flush");
+        g_pd = nullptr;
+    }
+    {   // deadline expiry: UNSTARTED writes are discarded with their index entries; the in-flight
+        // one finishes its atomic publish; a restart re-indexes exactly what landed, no .tmp debris
+        fs::remove_all(dir12);
+        fs::create_directories(dir12);
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir12.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        g_pd = &pd;
+        pd.spill(make_image(111, 1000), 31);
+        pd.spill(make_image(112, 1200), 32);
+        pd.spill(make_image(113, 1400), 33);
+        const auto st = pd.flush_shutdown(0.0001);   // three ~12 MiB writes cannot land in 0.1 ms
+        check(st.written + st.dropped_timeout == 3, "t5c: every queued write either landed or was discarded");
+        check(st.dropped_timeout >= 2, "t5c: the unstarted writes were discarded at the deadline");
+        check(pd.entries() == st.written, "t5c: the index kept exactly what published");
+        g_pd = nullptr;
+        for (const auto& de : fs::directory_iterator(dir12))
+            check(de.path().extension() != ".tmp", "t5c: no .tmp debris after an expired flush");
+    }
+    {
+        ParkDisk pd;
+        pd.init(ParkDisk::Options{dir12.string(), 0, 0, true}, ident(M1, C1), ok_limits());
+        check(pd.entries() == list_ses(dir12).size(), "t5c: the restart re-indexes exactly the published files");
+    }
+    fs::remove_all(dir12);
+
     std::printf("park_disk_boot_test: %d checks passed\n", checks);
     fs::remove_all(dir);
     fs::remove_all(dir1);

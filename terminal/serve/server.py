@@ -381,6 +381,16 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# Track 5 (HydraGen v0.0.2): STRATA_ENGINE_QUIT_WAIT_S overrides the QUIT step directly.  With the park-disk
+# tier on and no explicit override, close() waits at least this long instead (StrataEngine.quit_wait_s): a
+# clean QUIT first writes every RAM-parked conversation to the disk tier (the engine's shutdown flush, 15 s
+# default), and a terminate/kill before that lands throws the whole tier's worth of work away.
+PARK_DISK_QUIT_MIN_WAIT_S = 35.0
+if (v := os.environ.get("STRATA_ENGINE_QUIT_WAIT_S", "")).strip():
+    try:
+        ENGINE_QUIT_WAIT_S = float(v)
+    except ValueError:
+        pass
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -895,6 +905,7 @@ class StrataEngine:
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self.env = env or {}             # Track 5: close() reads this for the park-disk tier (STRATA_PARK_DISK)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
@@ -3330,6 +3341,18 @@ class StrataEngine:
                 continue
             raise out_of_step(line)
 
+    def quit_wait_s(self) -> float:
+        """Track 5 (HydraGen v0.0.2): how long close() waits for a QUITted engine.  With the park-disk tier on
+        (the engine's env or this process's), a clean QUIT first writes every RAM-parked conversation to disk -
+        the engine's shutdown flush - so the plain ENGINE_QUIT_WAIT_S is too short: give at least
+        PARK_DISK_QUIT_MIN_WAIT_S, unless STRATA_ENGINE_QUIT_WAIT_S says otherwise."""
+        if "STRATA_ENGINE_QUIT_WAIT_S" in os.environ:
+            return ENGINE_QUIT_WAIT_S
+        env = self.env if isinstance(getattr(self, "env", None), dict) else {}
+        tier = env.get("STRATA_PARK_DISK") or env.get("HG_PARK_DISK") or \
+            os.environ.get("STRATA_PARK_DISK") or os.environ.get("HG_PARK_DISK")
+        return max(ENGINE_QUIT_WAIT_S, PARK_DISK_QUIT_MIN_WAIT_S) if tier else ENGINE_QUIT_WAIT_S
+
     def close(self):
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
@@ -3346,7 +3369,7 @@ class StrataEngine:
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    self.proc.wait(timeout=self.quit_wait_s())
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)

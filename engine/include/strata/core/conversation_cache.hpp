@@ -612,6 +612,39 @@ public:
         return n;
     }
 
+    // Track 5 (HydraGen v0.0.2): the clean-shutdown drain.  Hands EVERY parked conversation to `fn` - pinned
+    // shared prefixes and guarded donors included: those rules protect a RUNNING server's working set, and this
+    // runs only as the process ends, where the tier (not the RAM budget) decides what is worth keeping.  The
+    // cache is empty afterwards.  The order is donor-first: an entry whose K/V views a donor's prefixes
+    // (view_donor names the donor's slot serial) is handed over only AFTER the entry with that serial, so a
+    // ParkDisk spill records the parent's DISK serial before the child's - the v2 lineage dedup depends on that
+    // even when LRU rotation moved the donor behind its child.  Pinned entries go first, then the rest
+    // most-recently-active first (entries_ is kept least-recently-active-first, so it is walked back-to-front).
+    void drain_for_shutdown(std::function<void(SavedConversation&&, int64_t)> fn) {
+        const size_t n = entries_.size();
+        std::vector<uint8_t> visited(n, 0), emitted(n, 0);
+        std::function<void(size_t)> emit = [&](size_t i) {
+            if (i >= n || visited[i]) return;
+            visited[i] = 1;   // cycle guard: view_donor serials strictly fall, so a chain cannot loop - but never hang
+            const int64_t donor = entries_[i].view_donor;
+            if (donor >= 0)
+                for (size_t j = 0; j < n; ++j)
+                    if (j != i && (int64_t) serials_[j] == donor) { emit(j); break; }
+            if (!emitted[i]) {
+                emitted[i] = 1;
+                SavedConversation img = std::move(entries_[i]);
+                fn(std::move(img), (int64_t) serials_[i]);
+            }
+        };
+        for (size_t i = 0; i < n; ++i)
+            if (entries_[i].pinned()) emit(i);
+        for (size_t i = n; i-- > 0;) emit(i);
+        entries_.clear();
+        serials_.clear();
+        bytes_ = 0;
+        reuse_ = {};
+    }
+
     // The slot count, so a caller that evicts in a loop has a bound it did not invent.
     size_t slots() const { return slots_; }
 

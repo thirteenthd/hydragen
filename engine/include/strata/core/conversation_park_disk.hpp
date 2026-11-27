@@ -160,6 +160,25 @@ public:
     std::optional<SavedConversation> load(Match m, std::string& error,
                                           const std::vector<const SavedConversation*>* donors = nullptr);
 
+    // Track 5 (HydraGen v0.0.2): does the index already hold this exact conversation - written or still queued?
+    // The clean-shutdown sweep asks it before re-spilling a conversation the running server already pushed to
+    // the tier, so a restart never pays twice for the same image.
+    bool contains_exact(const std::vector<int32_t>& ids, bool cvec);
+
+    // Track 5: the clean-shutdown flush.  Waits for the writer to finish everything queued (`timeout_s` bound;
+    // <= 0 waits without a deadline), then finalizes: every completed write is drained (index flip, superseded
+    // cleanup, chunk refs).  If the deadline expires, the UNSTARTED queue items are discarded - their index
+    // entries removed with them - and the ONE in-flight write is never interrupted: it gets a bounded grace to
+    // finish its atomic publish, so the boot scan can never see a half-written file.  Says what it persisted.
+    struct ShutdownStats {
+        size_t written = 0;         // writes that completed during the flush
+        size_t dropped_timeout = 0; // queued writes discarded when the deadline expired
+        uint64_t written_bytes = 0; // bytes those writes put on disk (post-dedup file sizes)
+        uint64_t saved_bytes = 0;   // bytes those writes skipped as chunks that already existed
+        double ms = 0.0;            // wall time the flush waited
+    };
+    ShutdownStats flush_shutdown(double timeout_s);
+
     // The matched entry's tokens: for the caller's own covers/prefix arithmetic.
     std::vector<int32_t> ids(uint64_t serial) const;
 
@@ -287,6 +306,9 @@ private:
     std::condition_variable cv_;
     std::deque<Write> queued_;
     std::deque<Finished> finished_;
+    bool writing_ = false;              // Track 5: the writer is inside one write (flush_shutdown never treats it as discardable)
+    std::condition_variable done_cv_;   // Track 5: signaled when a write finishes (writing_ back to false)
+    uint64_t completed_ok_ = 0, written_bytes_ = 0;   // Track 5: completed writes (drain_finished); flush_shutdown reads the delta
     bool v2_ = false;
     std::string chunks_dir_;                            // <dir>/chunks: the shared chunk store (v2)
     struct BlobRef { uint32_t refs = 0; uint64_t len = 0; };

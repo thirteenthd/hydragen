@@ -1363,5 +1363,39 @@ int main() {
               "the inner unguard releases only the inner: the donor still survives");
         cache.unguard();
     }
+    {
+        // Track 5 (HydraGen v0.0.2): drain_for_shutdown hands over EVERY entry - pinned shared
+        // prefixes and guarded donors included (those rules protect a running server, not a dying
+        // one) - and emits a view child only AFTER the entry its view_donor names, so a ParkDisk
+        // spill records the parent's disk serial before the child's (v2 lineage dedup) even though
+        // the MRU-first walk reaches the child first.  The cache is empty afterwards.
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation pin = image({1, 1});
+        pin.checkpoints.push_back(ConversationCheckpoint{});
+        pin.checkpoints.back().ids = {1};
+        pin.checkpoints.back().pinned = true;
+        pin.checkpoints.back().gdn.resize(64, 1);
+        check(cache.put(std::move(pin)) && cache.put(image({2, 2})), "Track 5: pinned prefix and donor parked");
+        const uint64_t ps = cache.best(std::vector<int64_t>{1, 1, 90}, {}, true).serial;
+        const uint64_t ds = cache.best(std::vector<int64_t>{2, 2, 90}, {}, true).serial;
+        check(ps != 0 && ds != 0 && ps != ds, "Track 5: both addressed by serial");
+        SavedConversation child = image({3, 3});
+        child.view_donor = (int64_t) ds;   // the child's K/V views the donor's prefixes (park CoW anchor)
+        check(cache.put(std::move(child)), "Track 5: the anchored child parked");
+        const uint64_t cs = cache.best(std::vector<int64_t>{3, 3, 90}, {}, true).serial;
+        cache.guard(ds);                   // a borrow guard: it protects a RUNNING server, never this drain
+        std::vector<uint64_t> order;
+        cache.drain_for_shutdown([&](SavedConversation&& img, int64_t slot_serial) {
+            order.push_back((uint64_t) slot_serial);
+            check(img.live.gdn.size() == 64, "Track 5: the drained image carries its payload");
+        });
+        cache.unguard();
+        check(order.size() == 3, "Track 5: every entry drained, the pinned and guarded ones included");
+        check(order.front() == ps, "Track 5: the pinned entry drains first");
+        const size_t di = (size_t) (std::find(order.begin(), order.end(), ds) - order.begin());
+        const size_t ci = (size_t) (std::find(order.begin(), order.end(), cs) - order.begin());
+        check(di < ci, "Track 5: the donor drains before the child that views it");
+        check(cache.size() == 0 && cache.bytes() == 0, "Track 5: the cache is empty after the drain");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

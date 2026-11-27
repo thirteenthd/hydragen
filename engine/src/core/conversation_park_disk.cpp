@@ -740,6 +740,9 @@ void ParkDisk::drain_finished() {
                 it->blob_keys = f.all_keys;
                 saved_bytes_ += f.saved;
             }
+            // Track 5: completed-write counters (flush_shutdown reports the delta across the shutdown flush).
+            ++completed_ok_;
+            written_bytes_ += it->bytes;
             std::fprintf(stderr, "strata serve: park disk: spilled %zu tokens, %.1f MiB in %.0f ms "
                                  "(%zu entries, %.1f GiB on disk)\n",
                          it->ids.size(), (double) it->bytes / (1024.0 * 1024.0), f.ms,
@@ -796,6 +799,7 @@ void ParkDisk::writer() {
             if (queued_.empty()) return;   // stop_ with nothing left: everything queued got written
             w = std::move(queued_.front());
             queued_.pop_front();
+            writing_ = true;               // Track 5: flush_shutdown never treats the in-flight write as discardable
         }
         const auto t0 = std::chrono::steady_clock::now();
         Finished f;
@@ -817,9 +821,80 @@ void ParkDisk::writer() {
             }
         }
         f.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::lock_guard<std::mutex> g(mtx_);
-        finished_.push_back(std::move(f));
+        {
+            std::lock_guard<std::mutex> g(mtx_);
+            finished_.push_back(std::move(f));
+            writing_ = false;
+        }
+        done_cv_.notify_all();   // Track 5: the shutdown flush waits on this
     }
+}
+
+// Track 5 (HydraGen v0.0.2): the shutdown sweep asks this before re-spilling a conversation the running
+// server already pushed to the tier.  Queued-but-unwritten entries count: their image is already handed
+// over, and re-spilling it would write the same conversation twice.
+bool ParkDisk::contains_exact(const std::vector<int32_t>& ids, bool cvec) {
+    drain_finished();
+    for (const auto& e : entries_)
+        if (e.cvec == cvec && e.ids == ids) return true;
+    return false;
+}
+
+// Track 5: the clean-shutdown flush.  The serve thread calls this once, after the serve loop ended and
+// everything still worth persisting was spilled; the writer keeps publishing while we wait.  Bounded by
+// `timeout_s` (<= 0: no deadline).  On expiry the UNSTARTED queue items are discarded with their index
+// entries - the ONE in-flight write is never interrupted, it gets a bounded grace to finish its atomic
+// publish, so the boot scan can never see a half-written file.
+ParkDisk::ShutdownStats ParkDisk::flush_shutdown(double timeout_s) {
+    ShutdownStats s;
+    if (dir_.empty() || !worker_.joinable()) return s;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t done0 = completed_ok_, bytes0 = written_bytes_, saved0 = saved_bytes_;
+    std::vector<uint64_t> discarded;
+    {
+        std::unique_lock<std::mutex> g(mtx_);
+        auto idle = [this] { return queued_.empty() && !writing_; };
+        if (timeout_s > 0.0) {
+            if (!done_cv_.wait_for(g, std::chrono::duration<double>(timeout_s), idle)) {
+                for (const auto& w : queued_) discarded.push_back(w.serial);
+                queued_.clear();   // the writer never sees these; their bytes leave the budget below
+            }
+        } else {
+            done_cv_.wait(g, idle);
+        }
+    }
+    if (!discarded.empty()) {
+        // the in-flight write (if any) finishes its publish: an atomic rename either landed or never started,
+        // never a partial file.  Bounded, because the caller's own deadline is the wrapper's patience.
+        std::unique_lock<std::mutex> g(mtx_);
+        done_cv_.wait_for(g, std::chrono::seconds(5), [this] { return !writing_; });
+        for (uint64_t ser : discarded) {
+            const auto it = std::find_if(entries_.begin(), entries_.end(),
+                                         [ser](const Entry& e) { return e.serial == ser; });
+            if (it == entries_.end()) continue;   // the room loop already took it
+            Entry e = std::move(*it);
+            entries_.erase(it);
+            release_entry(e);                     // an unstarted write published no chunks; harmless either way
+            bytes_ -= e.bytes;
+            ++drops_;
+            ++s.dropped_timeout;
+        }
+    }
+    drain_finished();   // finalize every completed write: index flip, superseded cleanup, chunk refs
+    s.written = (size_t) (completed_ok_ - done0);
+    s.written_bytes = written_bytes_ - bytes0;
+    s.saved_bytes = saved_bytes_ - saved0;
+    s.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    char tail[64] = "";
+    if (s.dropped_timeout) std::snprintf(tail, sizeof tail, ", %zu timed out", s.dropped_timeout);
+    std::fprintf(stderr,
+                 "strata serve: park disk: shutdown persisted %zu conversation(s), %.1f MiB written, "
+                 "%.1f MiB dedup-saved in %.0f ms (store %zu entries, %.1f GiB on disk%s)\n",
+                 s.written, (double) s.written_bytes / (1024.0 * 1024.0),
+                 (double) s.saved_bytes / (1024.0 * 1024.0), s.ms,
+                 entries_.size(), (double) bytes_ / (1024.0 * 1024.0 * 1024.0), tail);
+    std::fflush(stderr);
+    return s;
 }
 
 bool ParkDisk::free_guard_ok(size_t incoming) const {

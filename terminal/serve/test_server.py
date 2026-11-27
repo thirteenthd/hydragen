@@ -3202,6 +3202,28 @@ class StartFailureLog(unittest.TestCase):
             self.assertNotIn("an earlier start", text)
 
 
+class ParkDiskQuitWait(unittest.TestCase):
+    """Track 5 (HydraGen v0.0.2): with the park-disk tier on, close() must not cut the engine's
+    shutdown flush short - the QUIT wait rises to PARK_DISK_QUIT_MIN_WAIT_S; an explicit
+    STRATA_ENGINE_QUIT_WAIT_S always wins; without the tier the wait is byte-identical to before."""
+
+    def test_quit_wait_s(self):
+        import serve.server as server
+        with mock.patch.dict(os.environ):
+            for k in ("STRATA_ENGINE_QUIT_WAIT_S", "STRATA_PARK_DISK", "HG_PARK_DISK"):
+                os.environ.pop(k, None)
+            plain = StrataEngine("strata", [], lazy=True)
+            parked = StrataEngine("strata", [], lazy=True, env={"STRATA_PARK_DISK": "X:/pd"})
+            self.assertEqual(plain.quit_wait_s(), server.ENGINE_QUIT_WAIT_S)      # default path unchanged
+            self.assertGreaterEqual(parked.quit_wait_s(), server.PARK_DISK_QUIT_MIN_WAIT_S)
+            self.assertGreater(parked.quit_wait_s(), server.ENGINE_QUIT_WAIT_S)
+            os.environ["HG_PARK_DISK"] = "/pd"                                    # process env counts too
+            self.assertGreaterEqual(plain.quit_wait_s(), server.PARK_DISK_QUIT_MIN_WAIT_S)
+            with mock.patch.dict(os.environ, {"STRATA_ENGINE_QUIT_WAIT_S": "9"}), \
+                    mock.patch.object(server, "ENGINE_QUIT_WAIT_S", 9.0):         # explicit override wins
+                self.assertEqual(parked.quit_wait_s(), 9.0)
+
+
 class StartCrashReported(unittest.TestCase):
     """#2324: an engine the system ends at the start (SIGILL on a CPU without AVX, a bad memory access, the OOM killer)
     writes nothing to its log.  It used to be retried 3 times as "stopped while the GPU runtime was starting" and the
