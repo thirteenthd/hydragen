@@ -3032,3 +3032,56 @@ restart via `~/g9/restart_p5_live.sh` → `BOOTED`, no orphan held the GPU): `/m
 slots, 6.02 GiB`; `+0 MiB for the draft head`), `conversation_cache.budget_mib = 8192`,
 `park_disk.budget_mib = 16384`.
 counter 197.
+
+## §245 — v0.0.2 Track 5: a clean QUIT persists RAM-held conversations to the park-disk tier (`f92662e`, 2026-11-27)
+
+`ParkDisk::spill` only ever ran from the RAM cache's eviction hook. When host RAM
+could hold every live and parked conversation, nothing was ever evicted and a clean
+`QUIT` (or the server closing stdin) destroyed `main_ss`, the cached batch slots and
+the parked cache without writing a byte — the next boot re-prefilled everything.
+Verified on `ms01:8181` before the change: a 12k-token warm conversation with `0`
+evictions left a park-disk tier of `0` files.
+
+**Engine (`f92662e`)** — on a clean serve-loop exit, with the tier on:
+`ConversationCache::drain_for_shutdown` hands over every entry — pinned shared
+prefixes and guarded donors included (those rules protect a running server, not a
+dying one) — emitting a view child only after the entry its `view_donor` names, so
+`cache_to_park_` holds the parent's disk serial before any child spills (v2 lineage
+dedup survives LRU rotation). The serve tail parks the idle cached batch slots
+(`park_slot`, its own guards deciding per slot), parks the live session
+(`park_current`), joins the async park/ckpt copies, spills what `ParkDisk::
+contains_exact` says the tier does not already hold, and calls `flush_shutdown`
+(`HG_PARK_DISK_SHUTDOWN_TIMEOUT_S`, default `15 s`): on expiry only UNSTARTED writes
+are discarded with their index entries; the one in-flight write gets a bounded grace
+to finish its atomic publish, so the boot scan never sees a partial file.
+`HG_PARK_DISK_ON_SHUTDOWN=0` opts out; every throw is caught — `save_profile("exit")`
+always runs.
+
+**Wrapper** — with the tier on, `close()` waits at least `35 s` for `QUIT` instead of
+`20` (`PARK_DISK_QUIT_MIN_WAIT_S`, `StrataEngine.quit_wait_s()`) so the flush lands
+before `terminate()`/`kill()`; `STRATA_ENGINE_QUIT_WAIT_S` overrides directly.
+Without the tier the wait is byte-identical to before.
+
+**Tests** — `conversation_cache_test` `13,943` checks (Windows) / `14,431` (ms01):
+drain order pinned-first, donor before child after LRU reorder, cache empty after.
+`park_disk_boot_test` `122` checks (both): `contains_exact` for written and queued
+entries, `flush_shutdown` persists the queue, superseded-prefix cleanup inside the
+flush, deadline expiry discards only unstarted writes, leaves no `.tmp` debris, and a
+restart re-indexes exactly what published. `serve/test_server.py` `456` tests:
+`ParkDiskQuitWait` passes; the one failure (`WebApp.test_slots_lists_every_batch_slot`)
+fails identically at clean `67c1cd4` — pre-existing, untouched by this change.
+
+**ms01 live E2E** (`~/hydragen-t5` @ `f92662e`, canonical parity flags, `ms01:8181`,
+fresh tier): boot 1 `index 0 files`; warm conversation `12,184` prompt tokens, `0`
+evictions, `0` spills. Graceful stop (SIGTERM to the wrapper):
+`shutdown flush: parking the live session and the idle slots` →
+`spilled 12336 tokens, 1.0 MiB in 2214 ms` →
+`shutdown persisted 1 conversation(s), 1.0 MiB written, 0.0 MiB dedup-saved in 2213 ms
+(store 1 entries, 0.6 GiB on disk)`. Boot 2 `index 1 files ... rebuilt in 992 ms`;
+the very first turn after boot: `park disk: restored 12336 tokens, 1.0 MiB read in
+374 ms`, `conversation cache: restored 12179 tokens (checkpoint) in 34.7 ms`,
+`prompt 12184 tokens = 12179 reused + 5 read in 477 ms` — against `0 reused + 12184
+read in 7295 ms` for the same prompt cold (`15.4×`); the extension turn reused
+`12212 + 29 read in 423 ms`, and the answer quoted the restored manual exactly
+(section 91: `2,494` tide charts, shelf N1 crate 7).
+counter 198.
