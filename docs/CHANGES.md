@@ -3859,3 +3859,109 @@ token and the literal `serve/server.py` string — author locally, `scp` to ms01
 ship via ssh heredoc (terminal guard + pkill self-kill rule both bite on the heredoc
 text). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new files.
 counter 208.
+
+## §254 — v0.0.2 preset arm E `opt-e-f16-df2solo` (solo-only DFlash2 atop `opt-d-f16-nocoal`: `--draft-fallback none`, `STRATA_BATCH_DF2=0`): the drafter buys the field's best solo decode (N=1 74.9, +14.0% vs D; C=1 dec 80.3, +17.4%; accept 76.7%) and a field-best C=2 fleet (44.5) at −462 expert slots (−12.1%), but C=4 agentic falls back to ctrl level (27.8 vs 43.1, −35.5%) with 37 refusals, 3 503s and KV-tail OVERFLOW — a solo-first option, not a fleet preset (2026-11-28)
+
+Run track only (no engine/config edits): same ms01 track1 binary `939d9f2` (md5
+`51e112cb83f659287b286c425848715f`), one fresh-boot arm cloned from the §253
+`opt-d-f16-nocoal` config — the ONLY delta is the drafter: `"drafting": "dflash2"` plus
+pinned `user_args` `--draft dflash2 --draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack
+--draft-fallback none --mtp-draft-vocab ~/hydragen-track1/terminal/data/draft_vocab.bin
+--spec 6 --draft-conf 0.8` and `--kv-resident 8192`; `STRATA_BATCH_DF2=0` in `cfg["env"]`
+AND exported in the launch shell (batch windows carry no drafts); no `--mtp`, no
+`--batch-mtp` anywhere. Runner `~/g9/opt254_run.sh` + `~/g9/opt254_mkcfg.py`, artifacts
+`~/g9/opt254/`, per-arm scratch park/slot dirs under `~/g9/opt252/` (canonical stores
+untouched: 0 new files). Offline dry-run law (§247) held: `drafting.apply` + `user_args`
+merge run against the track1 tree before booting — merge law confirmed live: pinned
+`--spec 6` replaced the wrapper's `--spec 4`, wrapper-only MTP flag `--spec-min-p` dropped,
+`--coupled-draft` survives harmlessly (MTP-only). KV-pin law (§250) held: `--kv-resident
+8192` in `user_args` defeats `vram_fit.fit_start` shrinkage once `drafter_of()` prices the
+drafter (`DRAFTER_DELTA_MIB["dflash2"] = −119`) — boot line shows 8192 cells unchanged.
+Same two-phase suite: Phase 1 `bench_t4b_div.py` (N=1,2,4,8, uniform 400 tok, GAP 25) →
+25 s idle gap → Phase 2 `bench_agentic_v002.py` (MODULES=23, WAVES=1,2,4).
+
+Boot ledger E (all gates GATE-OK): `DFlash2 drafter on (...q4_0-selq4.pack, graphs
+captured in 98 ms); windows up to 8 tokens; no MTP layer is loaded (--draft-fallback
+none)`; ZERO `slot drafter` lines (solo only); engine line carries `--draft-fallback none
+--spec 6 --draft-conf 0.8 --kv-resident 8192`, no `--mtp`/`--batch-mtp`; server env has
+`STRATA_ADMIT_SHORT_FIRST=8192` + `STRATA_BATCH_DF2=0`, no COALESCE vars; `batched stage
+(--batch 8): pcie_frac 0.55 -> 0.25`; 7 unattached, tick on, arena floor 4096 of 34816;
+pool-boot k=5 live=3347 full=3347. Engine's own advisory fired as expected: "on a 12 GB
+NVIDIA card the MTP drafter was faster in most measurements (code prompts at a window of
+6 gained 3%); continuing as asked".
+
+| arm | expert cache | flex | slot MiB | K init (vram_cap) | drafter |
+|---|---|---|---|---|---|
+| ctrl | 3706 slots, 6.02 GiB | 901 | 411.74 | 3 of 8 (3) | none |
+| D (f16-nocoal) | 3809, 6.21 | 954 | 315.73 | 4 of 8 (4) | none |
+| E (f16+DF2-solo) | **3347, 5.46** | 826 | **315.73** | **5 of 8 (5)** | DFlash2 solo |
+
+The drafter costs 462 expert slots (−12.1% vs D) ≈ 0.75 GiB net after the pool re-sizes;
+slot row-state stays 315.73 MiB (FP16 pool intact) and `vram_cap` observed 4→5 (K starts
+5/8) despite the smaller cache — recorded as the engine computed it.
+
+Phase 1 divergent (agg tok/s at N=1/2/4/8; all arms token-uniform N×400, errs=0):
+
+| arm | N=1 | N=2 | N=4 | N=8 | N8/C1 |
+|---|---|---|---|---|---|
+| ctrl | 57.8 | 74.5 | 65.4 | 56.5 | 97.9% |
+| D (f16-nocoal) | 65.7 | 85.2 | **80.4** | **68.7** | **104.6%** |
+| E (f16+DF2-solo) | **74.9** | 81.5 | 71.4 | 66.6 | 88.9% |
+
+E is the field's best solo (+14.0% vs D, +29.6% vs ctrl) but loses the batched levels:
+N=2 −4.3%, N=4 −11.2%, N=8 −3.1%. Solo acceptance: warmup/N=1 streams 50/61, 159/201,
+48/55, 137/178 (77-87%); whole-run DONE total **1195 of 1559 = 76.7%**; batch windows
+carry no drafts (hard asserts: `slot drafter` 0, `DFlash2 slots:` 0, `MTP proposals` 0;
+dump est_tokens ≈ rows confirms 1 token/row advance).
+
+N=8 window economics: E's wave split into 4 dumps under autobatch churn (702+384+253+64
+= 1403 windows ≈ 3200 rows, ~24.4 ms/win); largest dump 702 win, **1.98 rows**, 25.16
+ms/win = GPU-wait 12.69 + CPU-experts 12.27, pure decode **78.7** t/s, routed VRAM 77.4 /
+PCIe 3.7 / CPU 18.9%. D: 1024 win, 2.72 rows, 28.90 = 14.19 + 13.55, pure **94.1**. E
+batches FEWER rows per window and −16.4% pure decode despite `vram_cap 5`: the 462-slot
+cache loss drops the expert hit (83.6% vs 86.1%) and the auto-batch controller oscillates
+`K_active 5 -> 1/2` repeatedly through the run (ups 20 / downs 11+ by the last dumps).
+
+Phase 2 agentic (prime 16,763 tok @ 2159 t/s; reuse 71.6-71.7%; errs=0, CUDA errors 0,
+WARNING lines 0, cross_leaks=0):
+
+| arm | C=1 fleet/dec/perstream | C=2 fleet (speedup) | C=4 fleet / wall / fill | C=4 TTFT T1 p50 / T2-4 p50 | canary | queue refusals | 503s | peak RSS MiB |
+|---|---|---|---|---|---|---|---|---|
+| ctrl | 39.6 / 58.4 / 58.7 | 43.9 (0.83) | 26.5 / 118.2 s / 0.75 | 20432 / 15688 ms | 7/7 | 43 | 0 | 52723 |
+| D (f16-nocoal) | **46.2** / 68.4 / 68.6 | 42.3 (1.01) | **43.1** / **88.6 s** / **0.91** | 21148 / **2785** ms | 7/7 | **23** | 0 | 53033 |
+| E (f16+DF2-solo) | 42.1 / **80.3** / **85.4** | **44.5** (1.06) | 27.8 / 118.4 s / 0.79 | **18826** / 14351 ms | 6/7 | 37 | 3 | 52576 |
+
+Telemetry E: ITL p50/p95 ms (C=1/2/4) 0.0/45.5, 25.3/32.2, 17.1/38.5; C=4 speedup-vs-C=1
+0.66 (D 0.91, ctrl 0.67); idle-silence sweeps 7 (= D/C, Track 3 tick fired); BGEN
+refusals 37 total; min slots left during lends 2866 (floor 2844; D 3256); joins-at-fetch
+840; KV-streaming tail **90.55% VRAM — OVERFLOW** (D 93.7% OVERFLOW, C 95.2% clean);
+last autobatch hit 75-84% band; peak RSS 52576 MiB — the drafter did NOT grow RSS.
+
+Verdict — does solo DFlash2 pay on the fleet-first preset? **Only below C=4.** (1) The
+drafter is a genuine solo win on this box: N=1 74.9 is +14.0% over D and +29.6% over
+ctrl, C=1 decode 80.3 / per-stream 85.4 are field bests (+17.4% / +24.5% vs D), accept
+76.7% at window 6-8 — the engine's 12 GB advisory ("MTP faster... gained 3%") understates
+DFlash2-solo here. (2) The cost is capacity: −462 expert slots (−12.1%), flex −128 MiB;
+the FP16-pool slot economics are untouched (315.73 MiB) and `vram_cap` even rose to 5.
+(3) At C=4 agentic the capacity loss dominates everything the drafter buys: fleet 27.8
+(−35.5% vs D, ≈ ctrl 26.5), wall back to 118.4 s, T2-4 TTFT p50 5.2× worse (14351 vs
+2785 ms), refusals 37, 3 503s, KV tail OVERFLOW, autobatch thrash — the §252/§253 fleet
+headline does NOT survive the drafter. (4) C=2 is the crossover: E's C=2 fleet 44.5 is
+the field best (D 42.3, ctrl 43.9) — at two concurrent streams the draft speedup still
+out-earns the slot loss; divergent N=8 (short contexts) is only −3.1%. (5) Preset call:
+**`opt-d-f16-nocoal` stays the fleet preset**; `opt-e-f16-df2solo` is a solo/low-N option
+(N≤2, C≤2) for latency-first use. Config promotion to `configs/` stays deferred per plan.
+
+Ops notes: first launch GATE-FAILed on an EMPTY engine log — the cloned `mkcfg` still
+pointed `cfg["log"]` at `~/g9/opt252/logs/` while the runner grepped `~/g9/opt254/logs/`;
+the boot itself passed every gate (verified from the orphan log) — law: when cloning an
+arm harness to a new artifacts dir, re-point `cfg["log"]`, not just park/slot paths.
+Solo-DF2 boot-gate law: assert `DFlash2 drafter on` + `no MTP layer is loaded` + ZERO
+`slot drafter` lines + engine line has `--draft-fallback none` and no `--mtp`;
+`STRATA_BATCH_DF2=0` must be exported in the launch shell (`drafting.slot_drafts_run`
+reads it at call time). GAP-WARN "no reclaim during 25 s silence" is the §252/§253
+sampling artifact again (slots already idle-detached during the bench's own 25 s gaps;
+pool at sample k=5 live=2983 full=3347). Canary 6/7 is temp-1.0 generation variance
+(cross_leaks 0). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new
+files.
+counter 209.
