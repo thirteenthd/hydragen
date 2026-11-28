@@ -3776,3 +3776,86 @@ SIGTERMed the ssh parent (exit 255; the detached runner survived) — no target 
 anywhere in the ssh command line, not just the pkill line. Canonical `:8181` restored
 loaded=1 after the run (canonical config carries cache-mib 16384 — untouched).
 counter 207.
+
+## §253 — v0.0.2 preset arm D `opt-d-f16-nocoal` (coalesce isolation atop `STRATA_IDX_POOL_F16=1`): the FP16 pool alone carries the §252 headline — C=4 fleet 26.5→43.1 (+63%), refusals 43→23, canary 7/7; coalesce on top buys only +2.8% C=4 fleet and a clean KV tail, and costs solo fleet −10%, divergent N=4/N=8 −5/−7%, pure decode −5% (2026-11-28)
+
+Run track only (no engine/config edits): same ms01 track1 binary `939d9f2` (md5
+`51e112cb83f659287b286c425848715f`), one fresh-boot arm cloned from the §252
+`opt-c-f16idx` config — diff verified: exactly the two `STRATA_COALESCE_*` env keys
+removed plus fresh park/slot/log paths under `~/g9/opt252/` (canonical stores
+untouched: 0 new files). Runner `~/g9/opt253_run.sh` + `~/g9/opt253_mkcfg.py`,
+status `~/g9/opt252/status253.txt`. Wrapper env law held: `STRATA_COALESCE_PREFILL` /
+`STRATA_COALESCE_WAIT_MS` explicitly unset in the shell that launches `server.py` AND
+absent from `cfg["env"]`; `STRATA_ADMIT_SHORT_FIRST=8192` exported in both;
+`HG_RESUME_DEEPEST=1` + `STRATA_IDX_POOL_F16=1` in `cfg["env"]`; `--pcie-frac` dropped
+(args and user_args) so the batched 0.25 cap fires. Same two-phase suite: Phase 1
+`bench_t4b_div.py` (N=1,2,4,8, uniform 400 tok, GAP 25) → 25 s idle gap → Phase 2
+`bench_agentic_v002.py` (MODULES=23, WAVES=1,2,4).
+
+Boot ledger D (all gates GATE-OK): expert cache **3809 slots, 6.21 GiB** (f16 range
+3800-3900), flex 954 MiB, slot **315.73 MiB**, `initial K_active 4 of 8 (vram_cap 4`,
+7 unattached, `batched stage (--batch 8): pcie_frac 0.55 -> 0.25`, tick on, 0 drafters,
+pool-boot k=4 live=3809 full=3809 — byte-identical boot posture to C, as expected:
+coalesce is a wrapper-admission knob and never touches boot sizing.
+
+Phase 1 divergent (agg tok/s at N=1/2/4/8; all arms token-uniform N×400, errs=0):
+
+| arm | N=1 | N=2 | N=4 | N=8 | N8/C1 |
+|---|---|---|---|---|---|
+| ctrl | 57.8 | 74.5 | 65.4 | 56.5 | 97.9% |
+| A | 67.0 | 86.0 | 78.4 | 63.2 | 94.3% |
+| B | 65.5 | 85.2 | 70.5 | 57.0 | 87.0% |
+| C (f16+coal) | 67.3 | 87.2 | 75.9 | 63.7 | 94.6% |
+| D (f16-nocoal) | 65.7 | 85.2 | **80.4** | **68.7** | **104.6%** |
+
+N=8 window economics (last cumulative `strata batch:` dump of the wave): D 1024 win,
+**2.72 rows** (most batching in the field), 28.90 ms/win = GPU-wait 14.19 + CPU-experts
+13.55, pure decode **94.1** t/s (best in field; C 89.5, A 83.5, ctrl 68.6), routed VRAM
+81.0 / PCIe 3.4 / CPU 15.6%. D is the only arm whose N=8 aggregate beats its own N=1.
+
+Phase 2 agentic (prime 16,763 tok @ 2233 t/s; reuse 71.5-71.6%; errs=0, CUDA errors 0,
+WARNING lines 0, cross_leaks=0, canary 7/7):
+
+| arm | C=1 fleet/dec/perstream | C=2 fleet (speedup) | C=4 fleet / wall / fill | C=4 TTFT T1 p50 / T2-4 p50 | queue refusals | peak RSS MiB |
+|---|---|---|---|---|---|---|
+| ctrl | 39.6 / 58.4 / 58.7 | 43.9 (0.83) | 26.5 / 118.2 s / 0.75 | 20432 / 15688 ms | 43 | 52723 |
+| A | 42.7 / 67.7 / 69.7 | 37.4 (0.95) | 26.1 / 109.3 s / 0.68 | 18196 / 18434 ms | 42 | 52454 |
+| B | 24.8 / 52.3 / 52.2 (T1 6867 ms) | 34.1 (1.22) | 34.6 / 93.4 s / 0.79 | 32857 / 9106 ms | 43 | 53072 |
+| C (f16+coal) | 41.7 / 66.4 / **70.6** | 37.0 (1.05) | **44.3** / 90.8 s / **0.96** | 23374 / 4798 ms | **23** | 53417 |
+| D (f16-nocoal) | **46.2** / **68.4** / 68.6 | **42.3** (1.01) | 43.1 / **88.6 s** / 0.91 | **21148 / 2785 ms** | **23** | 53033 |
+
+Telemetry D: ITL p50/p95 ms (C=1/2/4) 14.6/35.4, 23.5/32.5, 24.4/33.1; C=4
+speedup-vs-C=1 0.91 (ctrl 0.67, A 0.64, B 1.10, C 0.78); `[strata] coalesce:` lines
+**0** (hard assert passed); idle-silence sweeps 7 (= C); BGEN refusals p1/p2 **11/12**
+(identical split to C 11/12); min slots left during lends 3256 (= C); joins-at-fetch
+493 (C 463); last phase-2 batch dump 126 win, 1.98 rows, 24.52 ms/win, routed
+84.5/2.2/13.3; last autobatch hit= 78.1%; KV-streaming tail **93.7% VRAM — OVERFLOW**
+(C 95.2% no overflow; ctrl/A/B overflowed at 87.4/86.2/75.1%).
+
+Verdict — does `STRATA_COALESCE_PREFILL` help or hurt once `STRATA_IDX_POOL_F16=1`
+(`vram_cap=4`) is on? **Mostly inert, slightly net-negative on throughput; keep it
+only for the KV-tail margin.** (1) The pool alone (D) reproduces the §252 headline:
+C=4 fleet 26.5→43.1 (+63%; C 44.3 = +67%), refusals 43→23 (identical, same 11/12
+split), vram_cap 4, canary 7/7 — coalesce is NOT needed for the capacity/admission
+win. (2) C-vs-D head-to-head (coalesce atop the pool): C buys only +2.8% C=4 fleet
+(44.3 vs 43.1) and the clean KV tail (95.2% no overflow vs 93.7% OVERFLOW); it costs
+C=1 fleet −10% (41.7 vs 46.2 — D is the best solo fleet in the whole 5-arm field),
+divergent N=4 −5.3% / N=8 −7.3% (D 80.4/68.7 are field bests), pure decode −4.9%
+(89.5 vs 94.1), and C=4 speedup 0.78 vs 0.91. (3) Mechanism: with vram_cap=4 the
+engine already admits 4 streams without waiting, so coalesce's 100 ms wait mostly
+adds latency (its C=1 TTFT and the B-style 1-row serialization risk) while its
+admission upside is subsumed — D batches 2.72 rows/window at N=8 with no coalesce
+gate at all. (4) Preset call: **`opt-d-f16-nocoal`** (f16 pool + batched 0.25 cap +
+short-first + deep-resume, NO coalesce) is the cleanest preset — best solo fleet,
+best divergent N=4/N=8, best pure decode, near-tied C=4 fleet, fewest refusals.
+Config promotion to `configs/` stays deferred per plan.
+
+Ops notes: GAP-WARN "no reclaim during 25 s silence" on D is the same §252 sampling
+artifact (7 idle-silence sweeps fired across the run; the reclaim counter line lands
+after the 25 s sample; pool at sample k=4 live=3414 full=3809). D's KV-tail OVERFLOW
+at 93.7% is the one metric where C meaningfully beats D — watch it if agentic
+contexts grow past ~22K. Harness law extended: the runner body contains the `setsid`
+token and the literal `serve/server.py` string — author locally, `scp` to ms01, never
+ship via ssh heredoc (terminal guard + pkill self-kill rule both bite on the heredoc
+text). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new files.
+counter 208.
