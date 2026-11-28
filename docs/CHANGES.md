@@ -3183,3 +3183,93 @@ standalone, 122 checks), logic test on both hosts, ms01 driver + refuse arms
 (`HTTP ok in 71.1 s`, needle answered `stop`), zero errors, RAM back to 1 GiB
 used after clean shutdown.
 counter 199.
+
+## §247 — v0.0.2 Track 2: batch windows draft by hit rate, not by default — a per-slot acceptance EMA gates the spare window rows, and every slot's drafter now attaches with its session and detaches with it (`80b14e4`, 2026-11-28)
+
+A `--batch-mtp` window of eight streams spends half its rows on drafts; when a
+stream's drafts keep getting rejected, those rows and the drafter's GPU passes
+are pure loss. Track 2 puts a gate in front of the spare rows: each slot keeps
+an acceptance EMA, a slot that falls under `min_hit` pauses (no draft rows, zero
+drafter compute) and re-probes on a doubling interval (8 rounds, then 16, 32,
+64); the rows a paused slot gives up go, via one planner, to the slots with the
+highest EMA. The same planner now sizes both `--batch-mtp` and
+`STRATA_BATCH_DF2` spare rows.
+
+**Policy** — `batch_draft_gate.hpp` (header-only, CUDA-free, like
+decode_governor): `BatchDraftGateConfig` (defaults `min_hit 0.25`, resume at
+`min_hit+0.10`, `ema_alpha 0.25`, warmup 4 rounds, probe `8→64`),
+`SlotDraftGate` (`want_draft`, `observe_drafted/observe_undrafted`, counters),
+`plan_batch_draft_rows` (spare rows round-robin by descending EMA, tie-break
+ascending slot, capped per slot). Env: `HG_BATCH_DRAFT_GATE` /
+`STRATA_BATCH_DRAFT_GATE` (`0` = off: fixed always-draft window) and
+`HG_BATCH_DRAFT_MIN_HIT` (`<=0` keeps the EMA-priority packing but never
+pauses). The gate is on by default when batch drafting runs — this is a
+measured change to the batch default, table below.
+
+**Deferred per-slot drafters** — `slot_df2`/`slot_mtp`/`slot_mtp_rows` are
+per-slot `unique_ptr`s, null until `ensure_slot_session` attaches a drafter
+with its session (boot prices all slots, so the expert cache reserves for them;
+the arena pointer is published only once the drafter holds it — the rollback
+frees the buffer). `detach_slot` destroys each drafter on its own device and
+only for the drafter type in use (`mtp.device()` is `-1` under
+`--draft dflash2 --draft-fallback none`). A failed attach rolls the session
+back with it; a failed admission is non-fatal (`BADM`, the request ends solo)
+instead of `return 1`. `~MtpDrafter()` was leaking the drafter's private pinned
+host K/V (`qsa_state_release(st_)` now runs) — every destroyed `--batch-mtp`
+slot drafter ratcheted `g_kv_host_bytes` for the process's life.
+`drop_batch_slot_graphs()` clears `bm_graphs_`, which is keyed by raw
+`QsaState` pointers, on either side of a slot drafter's life.
+
+**Paused slots and the MTP ring** — a paused slot's ring gets a hole (the
+positions it skipped), so resume goes through the drafter's existing KVA cell
+floor: `set_cell_floor(p-1)` then `draft_first(1, …)` rebuilds one draft from
+the target's residual row; `copy_from_slot` carries the floor while the gap
+marker is live, and the floor drops once the ring wraps past the hole.
+`STRATA_BATCH_MTP_FUSED=1` alongside the gate falls back to per-slot drafting
+(`can_draft_slots` bails when the floor is enabled) — static reading, not run.
+DF2 needs none of this: its `defer_rows`/`catch_up` path is lossless. With the
+gate off, DF2's planner matches the old even share exactly when no slot is
+conf-trimmed; when one is, its rows now go to the others instead of idling.
+
+**Gates** — Windows (`run_gate247_win.bat`): CUDA `hydragen.exe` at `/WX`,
+ctest `182/182` (new `batch_draft_gate_test` #12), `park_disk_boot_test`
+standalone 122 checks. ms01: CUDA `hydragen` + `batch_draft_gate_test` build
+clean, ctest `219/219`, `park_disk_boot_test` standalone 122 checks.
+
+**ms01 live** (`~/hydragen-track1`, IQ3_XXS parity, `:8181`, `--batch 8
+--batch-mtp`, `HG_UNIFIED_POOL=1 STRATA_COW_ARENA_ELASTIC=1
+STRATA_SLOT_DETACH_MS=15000 STRATA_SLOT_KV_GROW=1`): boot `--batch-mtp: 8 slot
+drafters on CUDA0 (50 MiB … each; the deferred slots' drafters attach with
+their sessions)`, expert cache `956 slots` (the 8×50 MiB drafter price taken
+out of `967` auto slots), batch 8 unlocked at `0.19 GiB` pinned per slot. Five
+rounds of eight concurrent chats: `40/40 HTTP 200`, the sweep detached `26`
+slot-sessions (idle 15–218 s), `12` re-attaches logged `drafter included`, RSS
+across detach troughs `49.94→49.94→50.06 GiB` — no `0.19 GiB`-per-cycle
+ratchet, no host-RAM refusals, no attach failures. Gate telemetry on `118`
+`BDONE` lines, `26` with pauses: e.g. one slot `5 pause(s), 5 resume(s), 4
+probe reject(s)` (the backoff), EMA spread `0.19–1.00` across slots in the
+same window; gate-off arm logged zero gate lines and `914/1634` proposals vs
+the gate arm's `683` at the same load.
+
+**ms01 A/B** (agg tok/s, `N=1,2,4,8`, structured temp 0.2 vs random temp 1.3,
+`bench_t2.py`):
+
+| arm | mode | N=1 | N=2 | N=4 | N=8 |
+|---|---|---|---|---|---|
+| `--batch-mtp` gate 0 | structured | 51.3 | 47.1 | 48.9 | **50.1** |
+| `--batch-mtp` gate 1 | structured | 48.3 | 47.0 | 47.8 | 38.5 |
+| `--batch-mtp` gate 0 | random | 45.4 | 45.5 | 50.2 | 42.9 |
+| `--batch-mtp` gate 1 | random | 45.3 | 46.6 | 50.0 | **46.9** |
+| DF2 gate 0 | structured | 57.6 | 47.1 | 49.0 | 54.7 |
+| DF2 gate 1 | structured | 56.4 | 47.4 | 48.3 | 55.2 |
+| DF2 gate 0 | random | 52.3 | 53.2 | 60.3 | 70.2 |
+| DF2 gate 1 | random | 52.1 | 54.2 | 62.7 | 69.0 |
+
+The gate flips the `N=8` winner by acceptance: with high acceptance (structured)
+drafting pays and the gate's eight-streams-in-one-window packing costs `23%`;
+with low acceptance (random) the packing wins `+9%`. At `N≤4` the gate is
+neutral (±2%) and on DF2 it is neutral everywhere — DF2's lossless defer/catch-up
+already handled spare-row scarcity. Obvious tuning follow-up: widen
+`gov_slot_cap` only when slots are actually paused (their freed rows then fund
+the high-EMA slots' drafts) instead of whenever the gate is on.
+counter 200.
