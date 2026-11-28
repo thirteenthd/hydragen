@@ -131,16 +131,18 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
+    // the allocated range is [qsa_ord0, qsa_ord0 + qsa_alloc): states below qsa_ord0 are
+    // value-initialized nulls on a multi-GPU stage (same indexing as session_init/zero).
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
+            strata::kernels::rope_table_release(s.qsa_states[s.qsa_ord0 + j].cos_tab);
+            s.qsa_states[s.qsa_ord0 + j].owns_rope = false;
         }
     // (S8-v2) cow sessions hold a claimed range in their layer's arena: session end hands it back
     // (refcount-clean ranges only; a pinned range stays owned so a join can still read it).
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].cow_ordinal >= 0)
-            strata::core::qsa_cow_state_release(s.qsa_states[j]);
+        if (s.qsa_states[s.qsa_ord0 + j].cow_ordinal >= 0)
+            strata::core::qsa_cow_state_release(s.qsa_states[s.qsa_ord0 + j]);
     // (P5-5C.7) AND THE HOST SIDE: the pinned K/V copy (1.55 GiB per streamed slot at 131K), the
     // pinned step staging and the pinned pos staging are per-session allocations too.  A detach that
     // only returned the VRAM arena leaked them every cycle: ms01 live, RSS climbed 43 -> 54 GiB
@@ -148,11 +150,11 @@ void session_release(SessionState& s) {
     // staging are still read by in-flight device copies, so quiesce the device before unpinning.
     bool pinned = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].host_cpu_base != nullptr || s.qsa_states[j].host_step != nullptr ||
-            s.qsa_states[j].host_pos != nullptr) { pinned = true; break; }
+        if (s.qsa_states[s.qsa_ord0 + j].host_cpu_base != nullptr || s.qsa_states[s.qsa_ord0 + j].host_step != nullptr ||
+            s.qsa_states[s.qsa_ord0 + j].host_pos != nullptr) { pinned = true; break; }
     if (pinned) (void) cudaDeviceSynchronize();
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        strata::core::qsa_state_release(s.qsa_states[j]);
+        strata::core::qsa_state_release(s.qsa_states[s.qsa_ord0 + j]);
 }
 
 bool session_host_kv_ensure(SessionState& s, int64_t need_cells, std::string& err) {
@@ -161,7 +163,7 @@ bool session_host_kv_ensure(SessionState& s, int64_t need_cells, std::string& er
     uint64_t delta = 0;
     bool any_paged = false;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        strata::core::QsaState& st = s.qsa_states[j];
+        strata::core::QsaState& st = s.qsa_states[s.qsa_ord0 + j];   // allocated range is [qsa_ord0, qsa_ord0+qsa_alloc)
         if (!st.host_demand_paged) continue;
         any_paged = true;
         if (st.host_committed_cells < min_committed) min_committed = st.host_committed_cells;
@@ -172,13 +174,17 @@ bool session_host_kv_ensure(SessionState& s, int64_t need_cells, std::string& er
         if (err.empty()) err = "session_host_kv_ensure: host RAM admit refused";
         return false;
     }
+    // Growth unregisters each array's old prefix extent before re-registering the longer one, and
+    // an in-flight unstage/decode copy touching that extent would race with cudaHostUnregister.
+    // Quiesce the device ONCE for the whole session (a 12-layer growth must not sync 12 times).
+    if (min_committed > 0 || any_paged) (void) cudaDeviceSynchronize();
     uint64_t grown = 0, session_bytes = 0;
     int64_t max_cells = 0, committed = INT64_MAX;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        strata::core::QsaState& st = s.qsa_states[j];
+        strata::core::QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.host_demand_paged && need_cells > st.host_committed_cells) {
             const size_t before = st.host_allocation_bytes;
-            if (!strata::core::qsa_host_kv_grow_admitted(st, need_cells, err)) {
+            if (!strata::core::qsa_host_kv_grow_admitted(st, need_cells, err, false)) {
                 // Layers already grown in this call keep their chunks: every state stays individually
                 // valid, just larger than asked. A later ensure is a no-op for them.
                 err = "session_host_kv_ensure: layer " + std::to_string(j) + ": " + err;

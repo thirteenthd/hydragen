@@ -7892,7 +7892,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState& ps = ss.qsa_states[ss.qsa_primary()];
             if (ps.host_demand_paged) {
                 uint64_t reserved = 0;
-                for (int64_t j = 0; j < ss.qsa_alloc; ++j) reserved += ss.qsa_states[j].host_reserved_bytes;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) reserved += ss.qsa_states[ss.qsa_ord0 + j].host_reserved_bytes;
                 std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V "
                                      "demand-paged: %.2f GiB pinned (%lld cells committed), %.2f GiB reserved per slot, "
                                      "growing in %lld-cell steps\n",

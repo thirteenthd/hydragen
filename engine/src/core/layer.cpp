@@ -1391,7 +1391,7 @@ bool qsa_host_kv_ensure(QsaState& st, int64_t need_cells, std::string& err) {
     }
     return qsa_host_kv_grow_admitted(st, need_cells, err);
 }
-bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err) {
+bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err, bool sync_device) {
     if (!st.host_demand_paged) return true;
     if (need_cells <= st.host_committed_cells) return true;
     if (st.host_demand == nullptr) { err = "host K/V demand: state has no span"; return false; }
@@ -1400,6 +1400,10 @@ bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& er
     int64_t target = std::min(d.max_cells,
                               (need_cells / d.step_cells + (need_cells % d.step_cells ? 1 : 0)) * d.step_cells);
     const size_t before = d.committed_bytes();
+    // Growth unregisters the old prefix extent (pin_unregister on live pinned pages an in-flight
+    // unstage/decode copy is touching races with cudaHostUnregister), so quiesce the GPU first
+    // unless the caller already did it once for the whole session.
+    if (sync_device && d.committed_cells > 0) (void) cudaDeviceSynchronize();
     if (!d.grow_to(target, err)) return false;
     g_kv_host_bytes += d.committed_bytes() - before;
     st.host_allocation_bytes = d.committed_bytes();

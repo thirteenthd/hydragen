@@ -431,8 +431,10 @@ void qsa_state_release(QsaState& st);
 /// chunks registered by the failed call are rolled back. Cheap O(1) fast path on the hot decode loop.
 bool qsa_host_kv_ensure(QsaState& st, int64_t need_cells, std::string& err);
 /// The same growth WITHOUT the admit check: session_host_kv_ensure prices and admits the whole
-/// session delta once, then grows every layer through this.
-bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err);
+/// session delta once, then grows every layer through this. `sync_device` (default true) quiesces
+/// the GPU before the unregister/re-register dance on the pinned prefix; a session-wide growth
+/// syncs once up front and passes false for every layer.
+bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err, bool sync_device = true);
 /// The hook `--serve` wires so growth can reclaim first (evict parked conversations, spill to the
 /// park-disk tier, shrink the pools) before the engine refuses a request. Called with the delta a
 /// growth would add; returning false refuses it.

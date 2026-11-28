@@ -165,6 +165,7 @@ struct HostKvDemand {
                 }
                 if (from == 0) registered.clear();
                 uncommit_pages(from, to, num_arrays);
+                (void) cudaGetLastError();   // a refused pin must not leave a sticky error for later calls
                 return false;
             }
             registered[a] = {base + off[a], len};
@@ -208,7 +209,10 @@ struct HostKvDemand {
             if (ok2) registered.emplace_back(base + slack_off, kGran);
             else (void) pin_unregister(base + slack_off);
         } else ok2 = false;
-        if (!ok || !ok2) { err = "host K/V demand: slack pin failed"; release(); return false; }
+        if (!ok || !ok2) {
+            (void) cudaGetLastError();   // a refused slack pin must not leave a sticky error
+            err = "host K/V demand: slack pin failed"; release(); return false;
+        }
         return true;
     }
 
