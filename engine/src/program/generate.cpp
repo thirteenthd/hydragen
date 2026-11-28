@@ -158,6 +158,7 @@
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/par_counters.hpp"
 #include "strata/program/decode_governor.hpp"
+#include "strata/program/idle_detach_tick.hpp"   // §251: the idle-silence auto-detach tick planner
 #include "strata/core/auto_batch_controller.hpp"   // P5-5C.2: the admission-level auto batch-N controller
 #include "strata/program/fanout_prefix.hpp"   // HydraGen 2A: the fan-out prefix cut
 #if defined(__linux__)
@@ -16798,6 +16799,20 @@ int main(int argc, char** argv) {
             in_lines.pop_front();
             return true;
         };
+        // §251: the same wait with a deadline: a line, EOF, or the timeout (the idle-silence
+        // auto-detach tick sleeps to the next detach deadline instead of forever)
+        enum class LineWait { Line, Eof, Timeout };
+        auto next_line_for = [&](std::string& out, int64_t wait_ms) -> LineWait {
+            std::unique_lock<std::mutex> lk(in_mu);
+            in_cv.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(0, wait_ms)),
+                           [&] { return !in_lines.empty() || in_eof; });
+            if (!in_lines.empty()) {
+                out = std::move(in_lines.front());
+                in_lines.pop_front();
+                return LineWait::Line;
+            }
+            return in_eof ? LineWait::Eof : LineWait::Timeout;
+        };
         sp.should_stop = [&] { return stop_req.load(); };
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
@@ -17759,6 +17774,17 @@ int main(int argc, char** argv) {
         };
         const int64_t slot_detach_ms = [] { const char* e = std::getenv("STRATA_SLOT_DETACH_MS");
             return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : 0; }();
+        // §251: idle-silence auto-detach tick: while batch slots sit idle-cached, the serve's wait
+        // for the next stdin line wakes at the next detach deadline and runs the sweep, so a burst
+        // parks its conversations and returns its session arenas to the expert cache during the
+        // silence instead of holding them until the next request.  On unless HG_IDLE_DETACH_TICK=0.
+        const bool idle_detach_tick_on = [] { const char* e = hg_getenv("STRATA_IDLE_DETACH_TICK");
+            return e == nullptr || e[0] != '0'; }();
+        if (slot_detach_ms > 0 && !bs.empty()) {
+            const int64_t idle_coalesce_ms = std::min<int64_t>(1000, std::max<int64_t>(0, slot_detach_ms / 4));
+            std::fprintf(stderr, "strata serve: idle-silence auto-detach tick: %s (STRATA_SLOT_DETACH_MS=%lld ms, coalesce<=%lld ms)\n",
+                         idle_detach_tick_on ? "on" : "off", (long long) slot_detach_ms, (long long) idle_coalesce_ms);
+        }
         const strata::core::QsaState* main_rope0 =
             (ss.qsa_alloc > 0 && ss.qsa_states != nullptr) ? &ss.qsa_states[ss.qsa_ord0] : nullptr;
         const bool kv_grow_want = [] { const char* e = std::getenv("STRATA_SLOT_KV_GROW"); return e != nullptr && e[0] == '1'; }();
@@ -18257,8 +18283,8 @@ int main(int argc, char** argv) {
             // back — the sweep reclaims once, with all of it free.
             return true;
         };
-        auto sweep_idle_detach = [&] {
-            if (slot_detach_ms <= 0) return;
+        auto sweep_idle_detach = [&](const char* reason = nullptr) -> size_t {
+            if (slot_detach_ms <= 0) return 0;
             const Clock::time_point tsw = Clock::now();
             size_t nsw = 0; long long oldest = -1;
             for (size_t b = 0; b < bs.size(); ++b) {
@@ -18274,12 +18300,15 @@ int main(int argc, char** argv) {
             // the whole freed region in view (solo N=1 snaps toward full_slots in one step, not one slot
             // at a time).
             if (nsw > 0 && cow_pool.on) cow_reclaim(adapt_quiesce);
-            if (nsw > 0) ab_recover();   // P5-5C.6: the arenas are back and the cache grew — K may step up
+            // P5-5C.6: the arenas are back and the cache grew — K may step up.  §251: one step per
+            // detached slot (recover_toward caps at the initial K), so a coalesced multi-slot
+            // sweep walks K back toward the boot's value in one sweep, not one step per sweep.
+            for (size_t ri = 0; ri < nsw; ++ri) ab_recover();
             size_t ncache = 0;
             for (const BSlot& s2 : bs) if (s2.cached && !s2.active) ++ncache;
             mem_mark("a request completed (the serve's steady state)");
-            std::fprintf(stderr, "strata batch: S4v2 sweep: detached %zu, idle-cached slots %zu, oldest idle %lld ms\n",
-                         nsw, ncache, oldest);
+            std::fprintf(stderr, "strata batch: S4v2 sweep%s: detached %zu, idle-cached slots %zu, oldest idle %lld ms\n",
+                         reason ? (std::string(" (") + reason + ")").c_str() : "", nsw, ncache, oldest);
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& s2 = bs[b];
                 std::fprintf(stderr, "strata batch: S4v2 sweep slot %zu: active=%d cached=%d partial=%d idle_ms=%lld\n",
@@ -18287,6 +18316,7 @@ int main(int argc, char** argv) {
                              s2.t_idle.time_since_epoch().count() == 0 ? (long long) -1
                                  : (long long) std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count());
             }
+            return nsw;
         };
         // §247 Part D: one concise line when the draft gate touched a slot's run (its BDONE tail).
         auto gate_done_note = [&](int b) {
@@ -19793,6 +19823,58 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        // §251: the idle wait with the auto-detach tick.  While the serve sleeps between requests
+        // and batch slots sit idle-cached (STRATA_SLOT_DETACH_MS), sleep only to the next detach
+        // deadline (plan_idle_detach_tick), land any async adaptive round, and run the sweep: the
+        // burst's conversations park to the parked tier and their session arenas return to the
+        // expert cache during the silence.  Nothing idle-cached: the original unconditional wait
+        // (zero wakeups, zero log lines).  A line or EOF that races a wake-up goes to the caller.
+        enum class IdleWait { Line, Eof, Failed };
+        auto wait_next_line_with_idle_detach = [&](std::string& out) -> IdleWait {
+            for (;;) {
+                const int64_t now_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                    Clock::now().time_since_epoch()).count();
+                std::vector<strata::program::IdleSlotSnap> snaps;
+                snaps.reserve(bs.size());
+                for (const BSlot& s2 : bs) {
+                    strata::program::IdleSlotSnap sn;
+                    sn.active = s2.active;
+                    sn.cached = s2.cached;
+                    sn.partial = s2.partial;
+                    sn.has_idle_time = s2.t_idle.time_since_epoch().count() != 0;
+                    sn.idle_since_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                        s2.t_idle.time_since_epoch()).count();
+                    snaps.push_back(sn);
+                }
+                const strata::program::IdleTickPlan plan =
+                    strata::program::plan_idle_detach_tick(snaps, now_ms, slot_detach_ms, idle_detach_tick_on);
+                if (!plan.armed) return next_line(out) ? IdleWait::Line : IdleWait::Eof;
+                if (plan.wait_ms > 0) {
+                    const LineWait lw = next_line_for(out, plan.wait_ms);
+                    if (lw == LineWait::Line) return IdleWait::Line;
+                    if (lw == LineWait::Eof) return IdleWait::Eof;
+                }
+                // the deadline passed: a line or EOF that arrived at the same instant goes first
+                {
+                    const LineWait lw = next_line_for(out, 0);
+                    if (lw == LineWait::Line) return IdleWait::Line;
+                    if (lw == LineWait::Eof) return IdleWait::Eof;
+                }
+                // the same upkeep the command path runs before a command that may touch the cache
+                if (!adapt_tick(true)) return IdleWait::Failed;
+                const size_t nsw = sweep_idle_detach("idle-silence");
+                // anti-spin: the plan armed with a zero wait yet the sweep detached nothing (the
+                // deadline raced, or a detach declined): take a bounded beat before re-planning
+                if (nsw == 0 && plan.wait_ms == 0) {
+                    const LineWait lw = next_line_for(
+                        out, std::max<int64_t>(500, std::min<int64_t>(slot_detach_ms, (int64_t) 2000)));
+                    if (lw == LineWait::Line) return IdleWait::Line;
+                    if (lw == LineWait::Eof) return IdleWait::Eof;
+                }
+                // else: slots detached and more are still due — loop and re-plan (once they are all
+                // gone the next pass sees plan.armed == false and blocks cleanly on next_line)
+            }
+        };
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -19825,8 +19907,15 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
-            } else if (!next_line(line)) {
-                break;
+            } else {
+                // §251: with batch slots idle-cached, sleep to the next detach deadline and sweep
+                // instead of sleeping until the next request (plain next_line when nothing is due)
+                const IdleWait iw = wait_next_line_with_idle_detach(line);
+                if (iw == IdleWait::Failed) {
+                    std::printf("ERR an adaptive refill failed\n");
+                    return 1;
+                }
+                if (iw == IdleWait::Eof) break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
