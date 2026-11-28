@@ -27,6 +27,22 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+/// Track 4 (§248): cap a single-GPU batch prompt-read piece to `max_slice_tokens` (aligned down
+/// to `align`, default 256, at least `align`) so active decoding slots interleave
+/// (STRATA_BATCH_DECODE_SHARE) and waiting shorter requests can BYIELD within ~1 s instead of
+/// waiting for a monolithic 14K-token auto-sized prefill chunk (~5.5 s).
+/// Only slices single-GPU (`!layer_split`) when `max_slice_tokens > 0` and either slots are
+/// actively decoding (`beside_slots`) or `slice_when_idle` is true.
+inline int64_t batch_yield_slice_piece(int64_t piece, bool layer_split, bool beside_slots,
+                                       int64_t max_slice_tokens, int64_t align = 256,
+                                       bool slice_when_idle = false) {
+    if (piece <= 0 || layer_split || max_slice_tokens <= 0) return piece;
+    if (!beside_slots && !slice_when_idle) return piece;
+    const int64_t a = std::max<int64_t>(align, 1);
+    const int64_t cap = std::max<int64_t>(a, (max_slice_tokens / a) * a);
+    return std::min(piece, cap);
+}
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread

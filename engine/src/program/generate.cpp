@@ -22539,6 +22539,24 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_BATCH_YIELD_CHUNKS");
                     return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 8;
                 }();
+                // Track 4 (§248): HG_BATCH_PREFILL_SLICE caps a single-GPU batch prompt-read piece (aligned down to
+                // 256) so decoding slots interleave and a waiting shorter request can BYIELD within ~1 s instead of
+                // after a monolithic auto-sized chunk (~14K tokens, ~5.5 s).  0 (the default): off.
+                // HG_BATCH_PREFILL_SLICE_IDLE=1 also slices when no slot is decoding.
+                static const int64_t batch_prefill_slice = [] {
+                    const char* v = hg_getenv("STRATA_BATCH_PREFILL_SLICE");
+                    const int64_t s = v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0;
+                    if (s > 0)
+                        std::fprintf(stderr, "strata serve: batch prefill yield slice: %lld tokens (idle=%d)\n",
+                                     (long long) s,
+                                     (int) ([] { const char* w = hg_getenv("STRATA_BATCH_PREFILL_SLICE_IDLE");
+                                                 return w != nullptr && w[0] == '1'; }()));
+                    return s;
+                }();
+                static const bool batch_prefill_slice_idle = [] {
+                    const char* v = hg_getenv("STRATA_BATCH_PREFILL_SLICE_IDLE");
+                    return v != nullptr && v[0] == '1';
+                }();
                 // a piece's chunk: the buffers' chunk, or with a plan as many whole planned chunks as that holds (the
                 // stages still pipeline inside a piece, and every piece starts on the plan's grid)
                 const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
@@ -22549,9 +22567,14 @@ int main(int argc, char** argv) {
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+                    // Track 4 (§248): with a sliced single-GPU prefill the read stops every slice, so a waiting
+                    // shorter request can give way once more than a slice (not a whole auto-chunk) is left.
+                    const int64_t yield_min_rem = (stages.empty() && batch_prefill_slice > 0)
+                        ? std::min(C_read, std::max<int64_t>(256, (batch_prefill_slice / 256) * 256))
+                        : C_read;
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
+                                     b0 - q > std::max<int64_t>(yield_min_rem, o.short_read);
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -22873,9 +22896,14 @@ int main(int argc, char** argv) {
                 }();
                 const bool pr_on = piped && pr_piece > 0;
                 auto piece_now = [&]() -> int64_t {
-                    return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                    const int64_t p0 = pr_on
+                        ? strata::program::piped_read_piece(pr_piece, C)
+                        : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                                            yield_chunks);
+                    return pr_on ? p0
+                                 : strata::program::batch_yield_slice_piece(p0, !stages.empty(), batch_on(),
+                                                                           batch_prefill_slice, 256,
+                                                                           batch_prefill_slice_idle);
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
@@ -22918,10 +22946,12 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
                     }
                 }
-                int64_t piece = piece_now();
-                if (piece <= 0) return run(a0, b0);
+                if (piece_now() <= 0) return run(a0, b0);
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    // Track 4 (§248): re-decided every piece - when the decoding slots all finish mid-read the
+                    // rest goes on at the full chunk's speed again (the slice cap only applies beside them).
+                    const int64_t step_piece = piece_now();
+                    const int64_t r = step_piece > 0 ? std::min(b0, q + step_piece) : b0;
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();

@@ -6,6 +6,7 @@
 #include <iterator>
 
 using strata::program::batch_read_piece;
+using strata::program::batch_yield_slice_piece;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
 using strata::program::piped_decode_budget_ms;
@@ -34,6 +35,23 @@ int main() {
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
         for (int64_t k : {1, 3, 8, 16}) CHECK(batch_read_piece(true, false, true, false, c, k) % c == 0);
+    // batch_yield_slice_piece (Track 4, HG_BATCH_PREFILL_SLICE): off, or on a layer split, or no piece: unchanged
+    CHECK(batch_yield_slice_piece(14336, false, true, 0) == 14336);      // max_slice_tokens = 0: off
+    CHECK(batch_yield_slice_piece(14336, false, true, -5) == 14336);     // negative: off
+    CHECK(batch_yield_slice_piece(0, false, true, 2048) == 0);           // piece 0: unchanged
+    CHECK(batch_yield_slice_piece(-1, false, true, 2048) == -1);         // piece < 0: unchanged
+    CHECK(batch_yield_slice_piece(14336, true, true, 2048) == 14336);    // layer split: never slices here
+    CHECK(batch_yield_slice_piece(14336, true, false, 2048, 256, true) == 14336);   // layer split, idle: still unchanged
+    // solo prefill with nobody decoding and the idle opt-in off: zero impact
+    CHECK(batch_yield_slice_piece(14336, false, false, 2048) == 14336);
+    // single GPU with slots decoding: cap to the aligned slice
+    CHECK(batch_yield_slice_piece(14336, false, true, 2048) == 2048);
+    CHECK(batch_yield_slice_piece(14336, false, true, 4096) == 4096);
+    CHECK(batch_yield_slice_piece(14336, false, true, 3000) == 2816);    // aligned down to 256
+    CHECK(batch_yield_slice_piece(14336, false, true, 100) == 256);      // clamped up to the align
+    CHECK(batch_yield_slice_piece(1024, false, true, 4096) == 1024);     // never enlarges a smaller piece
+    // the idle opt-in slices even with no slot decoding
+    CHECK(batch_yield_slice_piece(14336, false, false, 4096, 256, true) == 4096);
     // concurrent_read_off (STRATA_PIPED_CONCURRENT): runs with nothing set; each setting alone keeps it off, named
     CHECK(concurrent_read_off({}) == nullptr);
     bool ConcurrentReadSetup::*const each[] = {
