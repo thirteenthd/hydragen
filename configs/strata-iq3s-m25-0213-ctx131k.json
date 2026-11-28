@@ -22,8 +22,6 @@
     "int8",
     "--vram-reserve-mib",
     "512",
-    "--pcie-frac",
-    "0.5",
     "--adapt-every",
     "1",
     "--adapt-swaps",
@@ -80,9 +78,13 @@
     "STRATA_BATCH_YIELD_CHUNKS": "0",
     "STRATA_COW_ARENA_ELASTIC": "1",
     "STRATA_COW_ARENA_FLOOR": "4096",
-    "STRATA_COW_SHARED": "0"
+    "STRATA_COW_SHARED": "0",
+    "STRATA_IDX_POOL_F16": "1",
+    "STRATA_ADMIT_SHORT_FIRST": "8192",
+    "HG_RESUME_DEEPEST": "1"
   },
   "parallel": 8,
+  "drafting": "off",
   "reasoning_loop_recovery": "recover",
   "reasoning_close_retry": true,
   "repeat_stop_tokens": 64

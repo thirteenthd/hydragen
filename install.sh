@@ -212,6 +212,7 @@ env["HG_PARK_COW"] = "1"
 env["HG_PARK_DISK"] = os.environ["PARK_DISK_DIR"]
 env.setdefault("HG_PARK_DISK_MIB", os.environ.get("DET_MIB") or "16384")
 env.setdefault("STRATA_ADMIT_SHORT_FIRST", "8192")
+env["STRATA_IDX_POOL_F16"] = "1"
 env["HG_PARK_DISK_V2"] = "1"
 env["HG_RESUME_DEEPEST"] = "1"
 env["HG_UNIFIED_POOL"] = "1"
@@ -245,7 +246,8 @@ Next steps
      expert residency; on 16 GB+ cards you can add "--mtp <model-dir>/mtp/rt" to the
      args for extra decode speed.
   2. Serve:
-       .venv/bin/python terminal/serve/server.py --engine hydragen --config hydragen-local.json
+       CUDA_MODULE_LOADING=LAZY STRATA_ADMIT_SHORT_FIRST=8192 .venv/bin/python terminal/serve/server.py --engine hydragen --config hydragen-local.json
+     (Export STRATA_ADMIT_SHORT_FIRST=8192 in the shell too — server.py reads it at import time.)
      Dashboard + Monitor (concurrency panel): http://127.0.0.1:8181/
      LAN serving: set "host": "0.0.0.0" and "api_key" in the config (the key gates the
      API; the dashboard page itself is open, so keep it on a trusted network).
@@ -267,6 +269,8 @@ Next steps
        HG_UNIFIED_POOL=1        one unified host pool for the arena + park tiers (Phase 5)
        STRATA_AUTO_BATCH=1      the batcher sizes itself from live traffic (Phase 5)
        CUDA_MODULE_LOADING=LAZY lazy CUDA module loading - faster boot (Phase 5)
+       STRATA_IDX_POOL_F16=1    FP16 QSA indexer pool (halves per-slot VRAM to 315.73 MiB,
+                                lifts 12 GB expert cache to 3,809 slots and vram_cap 3->4)
        STRATA_ADMIT_SHORT_FIRST=8192  short turns (typical agent follow-ups) take the
                                 prefill lane before big cold prompts; a long prompt that
                                 waited STRATA_ADMIT_MAX_WAIT_S (30 s) counts as short,

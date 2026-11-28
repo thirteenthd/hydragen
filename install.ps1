@@ -219,6 +219,7 @@ if (-not (Test-Path hydragen-local.json)) {
   $cfg.env | Add-Member -Force -NotePropertyMembers @{
     HG_PARK_COW = "1"; HG_PARK_DISK_V2 = "1"; HG_PARK_DISK_MIB = "$DetMib";
     STRATA_ADMIT_SHORT_FIRST = "8192";
+    STRATA_IDX_POOL_F16 = "1";
     HG_RESUME_DEEPEST = "1";
     HG_UNIFIED_POOL = "1"; STRATA_AUTO_BATCH = "1"; CUDA_MODULE_LOADING = "LAZY";
     HG_PARK_DISK = (Join-Path $PWD "park-disk") -replace '\\','/'
@@ -251,11 +252,13 @@ if (-not (Test-Path (Join-Path $ModelDir "packs\$ModelTag\tokenizer\vocab.json")
   Write-Host "     NOTE: the model pack (and with it the tokenizer serve checks for) does not exist yet" -ForegroundColor Yellow
   Write-Host "           under $ModelDir\packs\$ModelTag - serve will refuse to start until step 1 runs." -ForegroundColor Yellow
 }
-Write-Host "  2. .venv\Scripts\python.exe terminal\serve\server.py --engine hydragen --config hydragen-local.json --port 8181"
+Write-Host "  2. `$env:CUDA_MODULE_LOADING='LAZY'; `$env:STRATA_ADMIT_SHORT_FIRST='8192'; .venv\Scripts\python.exe terminal\serve\server.py --engine hydragen --config hydragen-local.json --port 8181"
+Write-Host "     (Setting STRATA_ADMIT_SHORT_FIRST=8192 in the launch shell ensures server.py reads it at import time.)"
 Write-Host "  3. dashboard + Monitor: http://127.0.0.1:8181/"
 Write-Host "  4. the canonical stack is pre-wired: HG_PARK_COW=1, park-disk v2 tier (park-disk\),"
 Write-Host "     HG_RESUME_DEEPEST=1, --prompt-cache-tail (tier budget: HG_PARK_DISK_MIB, default 16 GiB - the"
 Write-Host "     Phase 5 cap; a pinned bigger cap measurably decays throughput and slows boot), STRATA_ADMIT_SHORT_FIRST=8192,"
+Write-Host "     STRATA_IDX_POOL_F16=1 (315.73 MiB/slot, 3,809 expert slots, vram_cap=4 on 12 GB),"
 Write-Host "     HG_UNIFIED_POOL=1, STRATA_AUTO_BATCH=1, CUDA_MODULE_LOADING=LAZY; the Phase 5 CoW-arena block"
 Write-Host "     (STRATA_COW_ARENA*, STRATA_COW_FORK, STRATA_COW_JOIN_HH, STRATA_SLOT_*) ships in the configs' env."
 Write-Host "     --mtp is OPTIONAL: the shipped configs run with MTP OFF (lossless suffix drafting via"
