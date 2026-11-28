@@ -479,6 +479,56 @@ ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
 
 
+# §255: cfg["env"] reaches the engine's subprocess (the subprocess env is built from it), but some knobs are read by
+# THIS process - STRATA_ADMIT_SHORT_FIRST is the case that bit: the shipped config set it in "env", the engine never
+# reads it (0 hits in engine/src), and the wrapper had already bound its own copy from the launch shell at import, so
+# a config-only setting armed nothing. Lift the wrapper-side knobs from cfg["env"] into os.environ (the config wins
+# over the shell, exactly as it does for the engine's subprocess env) and re-bind the constants read at import time.
+# Engine-side knobs need nothing here: the subprocess env carries them. Knobs read at call time (STRATA_YIELD_UNREAD)
+# only need the lift. Each re-bind mirrors that constant's import-time expression - keep them in step.
+_CFG_ENV_WRAPPER = (
+    "STRATA_STREAM_WRITE_TIMEOUT_S", "STRATA_ENGINE_STALL_S",
+    "STRATA_ADMIT_SHORT_FIRST", "STRATA_ADMIT_MAX_WAIT_S", "STRATA_YIELD_AFTER_S", "STRATA_YIELD_UNREAD",
+    "STRATA_VISION_READY_S", "STRATA_VISION_ENCODE_S", "STRATA_ENGINE_READY_S", "STRATA_PEER_STALL_S",
+    "STRATA_COALESCE_PREFILL", "STRATA_COALESCE_TOKENS", "STRATA_COALESCE_WAIT_MS",
+    "STRATA_COALESCE_MIN_REQS", "STRATA_COALESCE_BURST_MS",
+)
+
+
+def _apply_cfg_env(cfg: dict) -> None:
+    env = cfg.get("env") if isinstance(cfg, dict) else None
+    if not isinstance(env, dict):
+        return
+    for name in _CFG_ENV_WRAPPER:
+        val = env.get(name)
+        if val is not None and str(val) != "":
+            os.environ[name] = str(val)
+    g = globals()
+    g["STREAM_WRITE_TIMEOUT_S"] = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
+    g["ENGINE_STALL_S"] = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
+    try:
+        g["ADMIT_SHORT_FIRST"] = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
+    except ValueError:
+        g["ADMIT_SHORT_FIRST"] = 0
+    g["ADMIT_MAX_WAIT_S"] = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+    try:
+        g["YIELD_AFTER_S"] = max(0.0, float(os.environ.get("STRATA_YIELD_AFTER_S") or 0))
+    except ValueError:
+        g["YIELD_AFTER_S"] = 0.0
+    g["VISION_READY_S"] = _timeout_env("STRATA_VISION_READY_S", 300.0)
+    g["VISION_ENCODE_S"] = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
+    g["ENGINE_READY_S"] = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
+    g["PEER_STALL_S"] = _timeout_env("STRATA_PEER_STALL_S", 120.0)
+    from serve.server_parts import base as b      # the module the COALESCE_* constants live in (server.py holds copies)
+    b.COALESCE_PREFILL = max(0, int(os.environ.get("STRATA_COALESCE_PREFILL") or 0))
+    b.COALESCE_TOKENS = max(256, int(os.environ.get("STRATA_COALESCE_TOKENS") or 16384))
+    b.COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))
+    b.COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
+    b.COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+    for n in ("COALESCE_PREFILL", "COALESCE_TOKENS", "COALESCE_WAIT_MS", "COALESCE_MIN_REQS", "COALESCE_BURST_MS"):
+        g[n] = getattr(b, n)
+
+
 # ------------------------------------------------------------------------------------------------ engines
 
 
@@ -8544,6 +8594,7 @@ def make_handler(svc: Service):
                     new, changed = runconfig.apply(cfg, req.get("set") if isinstance(req, dict) else None)
                     if changed:
                         bak = runconfig.save(svc.config_path, new)
+                        _apply_cfg_env(new)         # §255: a Settings edit of a wrapper knob arms the running server too
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -9738,6 +9789,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
     split_joined_args(cfg)
+    _apply_cfg_env(cfg)                             # §255: wrapper-side knobs in the config's "env" arm this process too
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)

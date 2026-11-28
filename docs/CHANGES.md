@@ -3965,3 +3965,24 @@ pool at sample k=5 live=2983 full=3347). Canary 6/7 is temp-1.0 generation varia
 (cross_leaks 0). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new
 files.
 counter 209.
+
+## §255 — v0.0.2 config/wrapper fixup: the shipped preset now arms its own headline features (cfg-env lift, park stack, `user_args` pin); `--kv-resident 8192 -> 6144` (6 GiB resident window — owner call: the tiering carries conversation restore) (2026-11-28)
+
+Review of the shipped preset against the live code paths. Findings are static analysis verified in source; the fixes are wrapper code + config + docs. No new ms01 measurement in this section.
+
+**Findings:**
+1. `STRATA_ADMIT_SHORT_FIRST=8192` in the shipped `env` block was inert: the engine never reads it (0 hits in `engine/src` + `engine/include`), and `server.py` binds its constant from its own process env at import; `cfg["env"]` only reaches the engine subprocess (`server.py:4436`). Short-first admission was armed only when the launch shell exported it.
+2. The shipped config did not arm the 3-tier park stack the README/CONFIG_REFERENCE Part 4 advertise: `HG_PARK_COW` default off (`generate.cpp:14823`), `STRATA_PARK_DISK` unset (`:14474`), `HG_PARK_DISK_V2` default 0 (`conversation_park_disk.cpp:309`). `HG_RESUME_DEEPEST=1` (which was set) is a no-op without the disk tier.
+3. No `user_args` pin: `vram_fit.fit_start()` could silently step `--kv-resident` down (`vram_fit.py:301-319`) while `STRATA_COW_SLOT_CELLS`/`ARENA_FLOOR` stayed fixed — the config broke the pinning rule its own Part 3 states.
+4. `--spec-min-p 0.45` was dead under `drafting: "off"` (`drafting.apply()` strips it).
+5. `STRATA_COW_ARENA_SLOTS=18432` sat below the demand floor ((1+2*8)*2048 = 34,816) — the engine silently raised it at boot (`generate.cpp:5085-5090`).
+6. `--conversation-cache-mib 8192` against the 16384 the measured arms ran with (§252 ops note).
+
+**Fixes:**
+- `server.py`: `_apply_cfg_env(cfg)` lifts the wrapper-side knobs (`STRATA_ADMIT_SHORT_FIRST`, `STRATA_ADMIT_MAX_WAIT_S`, `STRATA_YIELD_AFTER_S`/`_UNREAD`, `STRATA_COALESCE_*`, stream-write / engine-stall / ready / peer-stall timeouts) from `cfg["env"]` into the server's own env and re-binds the import-time constants; called at start and after a Settings edit. The config wins over the shell, as it does for the engine's subprocess env. New `serve/test_cfg_env_lift.py` 5/5; `serve/test_admit_order.py` 4/4 (9/9, py3.12).
+- Both shipped configs: `--kv-resident 6144` (a 6 GiB resident window per QSA layer; the parked RAM/SSD tiers carry conversation restore — owner call), pinned `user_args: ["--kv-resident","6144"]`; `STRATA_COW_SLOT_CELLS=6144`, `STRATA_COW_ARENA_FLOOR=3072` (~2*win), `STRATA_COW_ARENA_SLOTS=27648` ((1+2*8)*1536); park stack armed (`HG_PARK_COW=1`, `STRATA_PARK_DISK=park-disk`, `HG_PARK_DISK_MIB=65536`, `HG_PARK_DISK_V2=1`); `--conversation-cache-mib 16384`; dead `--spec-min-p` removed.
+- CONFIG_REFERENCE: layer note, `--kv-resident` row, CoW-arena rows, Part 3 pin row, Part 4 canonical row; install.sh note.
+
+**Not measured:** boot expert-slot count and `vram_cap` at `--kv-resident 6144` (the §252-§254 ledger numbers are for 8192: 3,809 slots, `vram_cap 4`). The smaller window frees VRAM for `ExpertCache` and moves more of the KV tail to the RAM/PCIe tier; the ms01 boot gate and divergent/agentic re-runs for this config are pending.
+
+counter 209 (no new measurement).

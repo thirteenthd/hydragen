@@ -247,7 +247,7 @@ Next steps
      args for extra decode speed.
   2. Serve:
        CUDA_MODULE_LOADING=LAZY STRATA_ADMIT_SHORT_FIRST=8192 .venv/bin/python terminal/serve/server.py --engine hydragen --config hydragen-local.json
-     (Export STRATA_ADMIT_SHORT_FIRST=8192 in the shell too — server.py reads it at import time.)
+     (The config's env block arms it too now — server.py lifts wrapper-side knobs from the config's env at start, §255.)
      Dashboard + Monitor (concurrency panel): http://127.0.0.1:8181/
      LAN serving: set "host": "0.0.0.0" and "api_key" in the config (the key gates the
      API; the dashboard page itself is open, so keep it on a trusted network).
