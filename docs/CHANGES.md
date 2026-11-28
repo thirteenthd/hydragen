@@ -3986,3 +3986,17 @@ Review of the shipped preset against the live code paths. Findings are static an
 **Not measured:** boot expert-slot count and `vram_cap` at `--kv-resident 6144` (the §252-§254 ledger numbers are for 8192: 3,809 slots, `vram_cap 4`). The smaller window frees VRAM for `ExpertCache` and moves more of the KV tail to the RAM/PCIe tier; the ms01 boot gate and divergent/agentic re-runs for this config are pending.
 
 counter 209 (no new measurement).
+
+## §256 — arm F `opt-f-ship6144` (the §255 shipped preset, `--kv-resident 6144`, on the track1 939d9f2 binary): the 6 GiB window buys boot slots (+58, `vram_cap` 4->5) and low-concurrency speed (C=2 fleet +16%, N=8 +3.1%), but the C=4 agentic fleet falls to 36.3 (-15.8% vs arm D) with 27 KV-tail OVERFLOW lines — the resident window governs the active KV streaming tail, which the park tiers do not serve (2026-11-28)
+
+One fresh-boot arm, ms01, same harness as §252-§254 (`bench_t4b_div.py` NS=1,2,4,8 MAXTOK=400 GAP=25; `bench_agentic_v002.py` MODULES=23 WAVES=1,2,4 GAP=25), per-arm scratch park-disk + `slot_save_path` under `~/g9/opt256`, canonical stores untouched. Wrapper = §255+`c857c4f` (md5 67d16d13...), engine unchanged (md5 51e112cb...). **§255 fixes proven live:** the shell exported NO wrapper knobs and the boot printed `[strata] admit: short-first ordering on (prompts <= 8192 tokens ...)` — the cfg-env lift armed it; `cow: arena floor: 3072 of 27648 window slots mapped` with NO 'raising the arena' line; `park disk: ON ... budget 65536 MiB` + the SSD-tier banner; `user_args` pin held.
+
+Boot ledger (vs §252 arm C / §253 arm D at 8192): expert cache **3,867 slots** (6.31 GiB; C/D 3,809), slot **295.00 MiB** (C/D 315.73), flex 971 MiB (954), **`vram_cap 5`, initial K_active 5 of 8** (4), host_cap 8 (15.1 GiB above the 2048 MiB floor, 0.19 GiB host K/V per slot), unattached-at-boot 7, batched 0.25 cap fired.
+
+Divergent agg tok/s N=1/2/4/8: **65.0 / 87.1 / 77.3 / 70.8** vs D 65.7 / 85.2 / 80.4 / 68.7 (-1.1 / +2.2 / -3.9 / **+3.1**%). Pure decode N=1 leg 94.2 (D 94.1); agentic legs 78.2-82.6 (D 78.0-83.7).
+
+Agentic (same harness, same day): PRIME 7,478 ms (D 7,506). C=1 fleet **46.4** dec 70.1 (D 46.2 / 68.4). C=2 fleet **49.1** dec 59.8 (D 42.3 / 36.9, **+16.1%**). C=4 fleet **36.3** dec **15.0** fill 0.60 wall 69.2 s (D **43.1** / 20.6 / 0.91 / 88.6 s, **-15.8%**); TTFT C=4 T1 p50/p95 20,902/43,072 ms (D 21,148/22,300), T2-4 4,846/12,811 (D 2,785/22,758). CANARY 6/7 cross_leaks 0 (temp-1.0 variance, §252 law). Peak RSS 54,165 MiB (D 53,033). **KV-tail OVERFLOW lines 27 (D 18)** — engine: "91-94% of block reads hit VRAM, 650-1,138 MiB read from RAM - OVERFLOW (too few resident cells)". Queue refusals 0, HTTP 503s 0, coalesce lines 0. GAP-WARN at the inter-phase gap is the §252/§253 sampling artifact again (pool k=5 live=3451 full=3867).
+
+Verdict: the owner's tiering bet holds where tiering lives — park/restore stayed clean (canary cross_leaks 0, PRIME unchanged) — but the resident window also sizes the ACTIVE KV streaming tail every window, and the RAM/SSD tiers do not serve that path; at 6,144 cells the 16.7K-prompt agentic wave pays it (dec 15.0 vs 20.6, fill 0.60). `opt-d-f16-nocoal` (8192) stays the fleet preset; `--kv-resident 6144` is a measured C<=2 / max-slots option (+58 boot slots, `vram_cap` 5, C=2 +16%). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new files.
+
+counter 210.
