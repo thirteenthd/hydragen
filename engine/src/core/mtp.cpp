@@ -262,6 +262,20 @@ MtpDrafter::~MtpDrafter() {
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
+    // §247: the drafter's own K/V state.  load() gave st_ a private host copy of its window (the
+    // demand-paged span since Track 1, or a pinned block before it) plus the host step/pos staging,
+    // all counted in g_kv_host_bytes.  Nothing here released it: a --batch-mtp slot drafter destroyed
+    // on detach leaked that pinned host KV for the process's life, and repeated attach/detach cycles
+    // ratcheted g_kv_host_bytes up every time.  qsa_state_release unpins and frees exactly what
+    // qsa_state_init allocated (it never touches the borrowed RoPE tables - owns_rope is false), and
+    // is null-safe, so a drafter whose load() never completed is fine too.
+    qsa_state_release(st_);
+}
+
+void MtpDrafter::drop_batch_slot_graphs() {
+    for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    bm_graphs_.clear();
+    bm_used_.clear();
 }
 
 const float* MtpDrafter::f32(const char* name) const {

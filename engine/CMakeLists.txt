@@ -254,6 +254,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     target_include_directories(host_kv_demand_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   endif()
   add_test(NAME host_kv_demand_test COMMAND host_kv_demand_test)
+  # Track 2 (§247): the batch draft gate - the per-slot acceptance policy and the spare-row
+  # window planner.  Header-only and CUDA-free (like unified_pool / decode_governor above), so
+  # the whole policy is pinned in this CPU test.
+  add_executable(batch_draft_gate_test src/core/batch_draft_gate_test.cpp)
+  target_include_directories(batch_draft_gate_test PRIVATE include)
+  add_test(NAME batch_draft_gate_test COMMAND batch_draft_gate_test)
   if(NOT TARGET decode_governor_test)
     add_executable(decode_governor_test tests/program/decode_governor_test.cpp)
     target_include_directories(decode_governor_test PRIVATE include)

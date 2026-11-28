@@ -177,6 +177,12 @@ public:
     /// Executes one batched multi-slot draft round (1 draft per slot) on this drafter's stream and workspace.
     bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err);
 
+    /// Track 2 (§247): destroy every cached batch-window graph exec.  bm_graphs_ is keyed by the raw
+    /// QsaState pointers of the slots in the window, so a slot drafter being attached or destroyed
+    /// must not leave a stale key behind: call this on both sides of a per-slot drafter's
+    /// attach/detach, alongside ver.drop_batch_graphs() on the target side.
+    void drop_batch_slot_graphs();
+
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
