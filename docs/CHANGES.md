@@ -3318,3 +3318,112 @@ Telemetry: decode hit rates off 59.2-98.5%, MTP 32.9-95.9%, DF2 44.2-96.9% (lows
 
 12 GB conclusion under canonical elastic serving: DF2 wins solo (structured N=1 110-116 vs MTP 96-102 vs off 89) and ties at random N=1; from N=4 up the no-drafter arm wins both modes (structured 54.5/52.5, random 83.4/71.7) - a drafter costs 540-650 expert-cache slots once its per-slot rings attach, and at batch 8 the acceptance gain does not pay for them; DF2 is the worst concurrency arm (random N=8 48.9: cold drafter log per fresh conversation plus temp-1.3 acceptance). The gate is near-neutral at structured N=8 (MTP 49.7->50.1, DF2 48.2->47.9) and mixed at random (MTP 62.6->58.7, DF2 48.9->52.5) - single-sample noise band. The earlier "the gate flips the N=8 winner by acceptance" reading was an artifact of the 960-slot eager-attach config; under the canonical floor the N=8 winner is the drafter-free arm in both modes.
 counter 202.
+
+## §248 — v0.0.2 Track 4: chunk-yielding batch prefill slice (`HG_BATCH_PREFILL_SLICE`) plus the batch-parallelism / expert-floor / shared-region matrix on ms01 (`5ccffaf`, 2026-11-28)
+
+**Leg 4.1 — engine (`5ccffaf`)** — `batch_yield_slice_piece` (`batch_read.hpp`):
+`HG_BATCH_PREFILL_SLICE` (via `hg_getenv`, `STRATA_BATCH_PREFILL_SLICE` fallback) caps a
+batch prompt-read piece to the slice (aligned down to 256, never enlarges) only single-GPU
+and only beside decoding slots; `HG_BATCH_PREFILL_SLICE_IDLE=1` opts in when the slots are
+idle. The BYIELD gate's remainder test drops from the whole auto-chunk to the slice on a
+sliced single-GPU read, and the piece cap re-decides every piece, so the rest of the prompt
+goes on at full chunk speed once the decoding slots drain. One boot line when on. Gates:
+Windows `hydragen.exe` (cuda-win) + `batch_read_test` (+13 checks) + `ctest 182/182` +
+`park_disk_boot_test` 122 standalone; ms01 track1 rebuild clean + `batch_read_test` ok.
+
+Leg 4.1 bench (ms01 `:8181`, canon-off elastic base, `WORDS=12500` ~16K tokens, runner
+`~/t4_run.sh`, artifacts `~/g9/t4/`): solo 16K prefill 2 runs/arm - slice 0 7249/6602 ms
+(2198/2433 tok/s), slice 2048 7267/6643 (2196/2411), slice 4096 7291/6616 (2195/2404) -
+inert solo (<=1%). Mixed (2 SSE decode streams `max_tokens=300` + 16K prefill at +1.0 s,
+medians of 3, errs=0): slice 0 decode p50 24 ms / p95 40-42 / max 2475-2500, dec agg
+37.8-38.6 tok/s, prefill TTFT 9246-9322 ms (1702-1716 tok/s); slice 2048 p50 30-33 / p95
+39-52 / max 2090-3181, dec agg 22.1-23.9, TTFT 22015-22335 (715-726); slice 4096 p50 24-25
+/ p95 35-36 / max 2319-2350, dec agg 34.4-35.0, TTFT 11792-11936 (1340-1357). The relaxed
+BYIELD gate proved live ("the prompt read gives way at 2048 of 16031 tokens"). Verdict:
+slicing is negative on this stack - per-piece pipeline fill plus expert re-streams per
+boundary dominate the finer yield points, and the unified pool already shrinks the auto
+chunk 14336->~7K under loan; `HG_BATCH_PREFILL_SLICE=0` stays the default.
+
+**Leg 4.2 — bench only, Matrix A (batch-parallelism flags + expert-floor sweep)**.
+Harness `~/g9/bench_t4b_div.py`: 8 distinct open-ended prompts, `max_tokens=400`,
+`reasoning_budget_tokens=64`, `temperature=1.0`, unique tag per request; the first pass
+showed early-EOS stragglers (193-332-token stops) skewing agg, so every prompt carries a
+"at least 450 words" tail - every stream then hit the 400-token cap exactly (`toks = N*400`
+on every level of every arm). Warmup N=1, then N=1/2/4/8 with 25 s idle between levels
+(detach 15 s + reclaim settle). Arms on the `5ccffaf` track1 binary
+(md5 `75a9373a339b3c59d88f1429255916a6`), canon-off elastic base, fresh boot each, boot
+gates green on all arms (arena floor 4096/34816, 7 unattached at boot, no slot drafters,
+floor-override line where set). Runner `~/t4b_run.sh`, artifacts `~/g9/t4b/`.
+
+The planned flag isolation was invalidated by a code reading before the sweep:
+`arch_defaults.cpp:248` (`apply_parallel_defaults_cuda`) applies the whole parallel stack
+- `STRATA_BATCH_GDN_GROUPS/ATTN_ROWS/SELF_COMMIT/QSA_SLOTS=1`, `STRATA_CKPT_POOL=1`,
+`STRATA_SLOT_COPY_DIRECT/BATCHSYNC=1` - by default on linux CUDA with `--batch >= 2`
+(user settings win, `=0` included). The base arm's boot log confirms it
+(`one-row windows keep their rows`, `GDN on (STRATA_BATCH_GDN_GROUPS)`), so `t4b-par`
+only added `STRATA_BATCH_QSA_STREAM_OPT=1` (not in the stack table, default off), and a
+`t4b-serial` arm setting the seven stack knobs to `0` explicitly measures what the sweep
+meant to measure. agg tok/s at N=1/2/4/8 (every arm errs=0, toks=N*400):
+
+| arm | env delta | boot K_active | N=1 | N=2 | N=4 | N=8 | N=8 %C=1 | min expert slots |
+|---|---|---|---|---|---|---|---|---|
+| t4b-base | (defaults) | 3 | 59.3 | 72.7 | 64.8 | 59.4 | 100% | 3171 |
+| t4b-par | +QSA_STREAM_OPT | 3 | 60.0 | 74.9 | 60.4 | 56.8 | 95% | 3171 |
+| t4b-serial | stack=0 explicit | 3 | 60.0 | 69.1 | 57.6 | 55.0 | 92% | 3171 |
+| t4b-f2400 | HG_EXPERT_FLOOR_SLOTS=2400 | 6 | 60.8 | 72.8 | 58.6 | 55.9 | 92% | 2436 |
+| t4b-f1850 | HG_EXPERT_FLOOR_SLOTS=1850 | 8 | 57.0 | 73.2 | 62.5 | 53.8 | 94% | 2240 |
+
+Window economics from the idle-burst `strata batch:` lines (N=8 burst): base 909 windows,
+avg 1.98 rows, 28.63 ms/window (GPU wait 21.09 + CPU experts 6.89), pure decode 69.2 tok/s,
+routed VRAM/PCIe/CPU 80.7/8.3/11.0%; par 1208 w, 1.99 rows, 27.51 ms, 72.3, 81.5%; serial
+898+244 w, ~1.98 rows, 28.2-28.4 ms, 70.0-70.2; f2400 1022 w, 2.91 rows, 41.94 ms, 69.4,
+76.2%; f1850 1490 w, 2.04 rows, 31.73 ms, 64.3, 77.2%. ms/row is flat at 13-15.6 across
+1-3 rows: the window's GPU wait grows linearly with rows, so the single 3080 Ti saturates
+per-row and more rows buy no aggregate - this, not the CPU serial loop, is the ~100%
+end-to-end ceiling. The floor arms priced K_active 6/8 at boot exactly as predicted
+(`vram_cap 6`/`8`), but the auto-batch controller clamped to 2-3 mid-wave through the
+`mem_refused` hard clamp (the structural cow_lend refusals during prompt loans, 4-7
+`BGEN: slot N session unavailable` per arm, wrapper queued all, zero client errors), and
+the smaller kept cache cut the routed-expert VRAM hit (86->76-77%) and pure decode
+(77.9->64.3). The default stack is worth +4-8% end-to-end at N>=4 over explicit serial;
+`STRATA_BATCH_QSA_STREAM_OPT` is neutral-to-negative (window ms unchanged, N=4/8 -4-7%).
+Reclaim snapped back on every arm (`N slots back to the expert cache (N experts refilled)`
+with equal counts); zero CUDA errors; N=8 completion snippets on-topic, no cross-stream
+bleed.
+
+**Leg 4.2 — Matrix B (`STRATA_COW_SHARED` 0/2048/4096 atop the winning base config)**.
+Fan-out harness `~/g9/bench_t4b_fan.py`: one byte-identical ~11.6K-token shared prompt
+(`prompt_tokens=11614-11618`) + 8 distinct questions, `max_tokens=300`, `temperature=0.7`;
+warm on 1 request (solo prefill 9.9-10.4 s), then N=4, then N=8, 25 s between waves.
+cs0fan reuses the Matrix A winner config (its divergent control is `t4b-base` itself);
+cs2048/cs4096 ran fan then divergent on the same boot (phase-order caveat below).
+
+| STRATA_COW_SHARED | expert cache at boot | fan N=4 agg | fan N=8 agg | joins-at-fetch | lineage fetches | BGEN refusals |
+|---|---|---|---|---|---|---|
+| 0 | 3686 slots / 6.02 GiB | 59.9 | 70.6 | 64 | 0 | 3 |
+| 2048 | 3548 / 5.79 | 56.7 | 73.4 | 256 | 10,951 | 20 |
+| 4096 | 3496 / 5.70 | 47.6 | 65.9 | 272 | 20,996 | 19 |
+
+The fork itself carries the fan-out with the region off: every fan admission logged
+`the admission fork points at 450-1100 of ~2904 prefix pages per K/V layer (upto 11616
+cells)` and the rest resolved through joins-at-fetch - fan N=8 (70.6) beats divergent
+N=8 (59.4) at cs=0 because 8x11.6K prompt tokens are never re-prefilled. The shared
+region fires (lineage fetches 10,951/20,996) but buys nothing measurable: fan N=8 +4% at
+2048 (noise band) and -7% at 4096; fork-time page coverage is unchanged (450-1100 of
+2904). Divergent on the cs arms read 53.1/53.0 at N=8 vs the base control's 59.4 - but
+those ran second-on-boot after the fan wave (the same-boot-low reading of §247), so the
+honest reading is "no gain, cost uncertain": the region costs 138-190 expert-cache slots
+at boot and tripled the attach refusals (20/19 vs 3-6). Zero cross-stream bleed (every
+question answered on-topic), zero CUDA errors.
+
+**Recommended v0.0.2 config verdict**: keep the canonical elastic base exactly as it
+ships - the engine's own linux-CUDA `--batch>=2` parallel stack stays on (explicit serial
+costs 4-8% at N>=4); do NOT add `STRATA_BATCH_QSA_STREAM_OPT`; keep
+`HG_EXPERT_FLOOR_SLOTS` unset (the 86% fallback ~3134 slots: deeper floors buy boot
+K_active 6/8 that the controller clamps back to 2-3 and cost hit-rate and end-to-end at
+N=8); keep `STRATA_COW_SHARED=0` (shared-prefix fan-out is already carried by CoW fork +
+joins-at-fetch); keep `HG_BATCH_PREFILL_SLICE=0`. The multi-stream ceiling on this box is
+per-row GPU cost (~13-15 ms/row, saturating at ~70-77 tok/s pure decode regardless of
+rows/window) - the next lever is cheaper per-row GPU work (attention/KV streaming), not
+more admission-level parallelism.
+counter 203.
