@@ -3085,3 +3085,83 @@ read in 7295 ms` for the same prompt cold (`15.4×`); the extension turn reused
 `12212 + 29 read in 423 ms`, and the answer quoted the restored manual exactly
 (section 91: `2,494` tide charts, shelf N1 crate 7).
 counter 198.
+
+## §246 — v0.0.2 Track 1: host K/V is demand-paged — 0.19 GiB pinned per slot at boot, growing in 16K-cell steps to the full 1.55 GiB span, graphs never re-captured (`3d42b28`, 2026-11-28)
+
+The static host K/V tier pinned the whole `max_cells` window per slot at boot:
+`131,072` cells = `1.55 GiB` per QSA slot, so eight slots cost `12.4 GiB` before a
+token moved, and `--batch 8` on the 60 GiB ms01 box priced itself out at boot.
+Track 1 reserves the full VA span once and commits+pins only what a conversation
+reaches. Base pointers (`st.host.*`) never move, so every captured CUDA graph stays
+valid with zero re-capture.
+
+**Phase 1A micro-probe** (standalone, ms01 CUDA 13.1 / RTX 3080 Ti and Windows WDDM):
+Linux `mmap(PROT_NONE)` + per-chunk `mprotect` + sub-range `cudaHostRegister` holds
+UVA 1:1 (`cudaHostGetDevicePointer == CPU address`) for every chunk; ONE graph
+captured while only the first 16K cells were backed replayed bit-exactly at cells
+20,000 / 65,000 / 130,000 / 131,071 after later chunks were committed — no
+re-capture. 384 concurrent registrations and clean unpin all `cudaSuccess`, RSS back
+to baseline. Windows WDDM breaks the invariant (`cudaHostGetDevicePointer` returns a
+different alias, `d != h`), so the engine gates demand-paging on the first chunk's
+UVA check and falls back to the static `kv_host_alloc` path automatically — verified
+live on Windows: boot logs `the driver refused the initial commit (UVA 1:1 not held
+for registered chunks (WDDM alias))` and the CUDA test arm exits `77` (skip).
+
+**Engine** — `HostKvDemand` (header-only, `core/host_kv_demand.hpp`): per-state VA
+span with 64 KiB-aligned array slots, commit lattice `lcm(65536/gcd(65536,
+per_cell[a]))`, `reserve_and_commit` / `grow_to` / `release`. Each array keeps ONE
+registered extent over its committed prefix: a `cudaMemcpyAsync` whose destination
+straddles two separate `cudaHostRegister` extents fails with `invalid argument`
+(found live on ms01 — the prefill unstage does exactly this), so growth unregisters
+the old prefix and re-registers the longer one as a single extent; mid-call failures
+roll every array back to the old prefix. `QsaState` gains
+`host_reserved_bytes` (span), `host_committed_cells`, `host_demand_paged`,
+`host_demand`; `host_allocation_bytes` stays the committed (pinned) bytes, so
+`g_kv_host_bytes`, `single_slot_host_kv_bytes`, boot `host_cap` and `ab_recover` all
+price a fresh slot at the small window unchanged. Env knobs
+`STRATA_HOST_KV_DEMAND` / `STRATA_HOST_KV_INIT` / `STRATA_HOST_KV_STEP` (both
+`HG_*` and `STRATA_*` spellings; defaults `1 / 16384 / 16384`, step rounded up to the
+lattice). Ensures sit at every host-write choke point: prefill (`run_impl`, `lm_run`
+segments, and `Prefill::draft_kv` — the drafter's host copy was the one that crashed
+first), verify, MTP decode/verify/prefill, session graph appends, and the
+conversation copy/restore/swap paths; `conversation_kv_swap_prepare` prices range
+and alias bounds against the span and refuses beyond the committed prefix. Growth
+goes through the conversation-cache RAM ladder via `qsa_set_host_kv_admit_fn`
+(sample → admit → shrink pools → release heap → evict/spill), so K/V growth and
+parking compete for the same floor. `session_host_kv_ensure` admits the whole
+session delta once, then grows every layer, logging one line:
+`strata: host K/V grown to 32768 of 131072 cells (+0.19 GiB, 0.39 GiB session, 1.96 GiB total)`.
+
+**Tests** — `host_kv_demand_test` (CPU logic arms: lattice, deltas, slack granule,
+refusal leaves state intact, release returns `g_kv_host_bytes` exactly) and
+`host_kv_demand_cuda_test` (driver arms: 16K→131K growth with bit-exact poke/verify
+across every boundary, a `cudaMemcpyAsync` straddling the former 16K commit edge —
+the regression that killed the first live run — plus the `refuse` arm under
+`STRATA_TEST_PIN_BUDGET_MIB=8`). Windows `ctest` gate green (181/181;
+`park_disk_boot_test` passes standalone — 122 checks — and only flakes under `-j 8`
+on a load-dependent checkpoint assertion, as it did before Track 1); ms01 CPU set
+green
+(`host_kv_demand_test`, `park_disk_boot_test`, `conversation_file_test`,
+`session_save_reclaim_test`, `conversation_cache_test`,
+`conversation_split_failure_test`, `conversation_memory_test` all RC=0); ms01 CUDA
+driver + refuse arms RC=0.
+
+**ms01 live E2E** (`~/hydragen-track1`, canonical IQ3_XXS parity flags, `:8181`):
+boot line `KV streaming: ... the K/V demand-paged: 0.19 GiB pinned (16384 cells
+committed), 1.55 GiB reserved per slot, growing in 16384-cell steps`;
+`--batch 8: the slots' K/V takes 0.19 GiB of pinned RAM each; 58.0 GiB are
+available` — batch 8 unlocked, all eight slots' graphs captured at boot. Boot RSS
+`48,626,000 KB` vs the static `--batch 4` t5 arm's `56,146,072 KB`. Eight sequential
+short chats: +`150 MB` total (slots pre-carved at 0.19 GiB each); eight concurrent:
++`685 MB` (~`85 MB`/stream), all HTTP 200. Deep conversations: a `47,943`-token
+prompt grew `16K→32K→48K` mid-prefill with zero re-capture (`101.7 s`, re-run `0.8 s`
+prompt-cache hit); three back-to-back batches of eight concurrent `~20.5K`-token
+needle conversations answered all 24 correctly (`finish=stop`) while RSS moved
+`50.05→57.66→58.09→58.20 GiB` — the plateau across evict/re-admit cycles is the
+detach/re-carve leak check: released slots return their pinned chunks. Track 5
+interop on the demand-paged arm: clean shutdown logged `park disk: shutdown flush:
+parking the live session and the idle slots` then `shutdown persisted 7
+conversation(s), 6.8 MiB written, 0.0 MiB dedup-saved in 15890 ms (store 13 entries,
+11.1 GiB on disk, 1 timed out)` — 24 deep conversations against the 15 s flush
+budget, so one in-flight write was dropped by the documented timeout, not a crash.
+counter 199.
