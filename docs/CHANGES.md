@@ -3683,3 +3683,96 @@ silence; the reclaim is one coalesced sweep at the deadline, the silent path is 
 before (plain `in_cv.wait`), and shutdown/QUIT semantics are untouched. Canonical `:8181`
 restored loaded after the run.
 counter 206.
+
+## §252 — v0.0.2 multi-stream preset A/B, 4 fresh-boot arms (divergent + agentic): the FP16 indexer pool is the headline — slot 411.74→315.73 MiB, expert cache 3706→3809, vram_cap 3→4, agentic C=4 fleet +67%, refusals halved; winner `opt-c-f16idx` (all knobs) (2026-11-28)
+
+Run track only (no engine/config edits): ms01 track1 binary `939d9f2` (md5
+`51e112cb83f659287b286c425848715f`), 4 fresh-boot arms from the track1 canon-off config
+(args byte-identical to live `cfg-p5-live.json`, drafting off), per-arm scratch park-disk +
+`slot_save_path` under `~/g9/opt252/` (canonical stores untouched: 0 new files), detached
+runner `~/g9/opt252_run.sh` + `~/g9/opt252_mkcfg.py`. Wrapper-knob law: `server.py` reads
+`STRATA_ADMIT_SHORT_FIRST` / `STRATA_COALESCE_PREFILL` / `STRATA_COALESCE_WAIT_MS` at Python
+import from its own process env — the runner exports them in the shell that launches
+`server.py` (unset on ctrl), not only in `cfg["env"]`. Per arm: Phase 1 `bench_t4b_div.py`
+(N=1,2,4,8, uniform 400 tok, GAP 25) → 25 s idle gap (Track 3 snap-back) → Phase 2
+`bench_agentic_v002.py` (MODULES=23, WAVES=1,2,4).
+
+Arms: ctrl = canonical args (`--pcie-frac 0.5`, no knobs); A `opt-a-pcie25` = drop
+`--pcie-frac` (auto 0.55 meets batched start cap `STRATA_PCIE_FRAC_BATCH_MAX=0.25`) +
+`STRATA_ADMIT_SHORT_FIRST=8192` + `HG_RESUME_DEEPEST=1`; B `opt-b-coal` = A +
+`STRATA_COALESCE_PREFILL=8` + `STRATA_COALESCE_WAIT_MS=100`; C `opt-c-f16idx` = B +
+`STRATA_IDX_POOL_F16=1`.
+
+Boot ledger (all arms: 7 unattached at boot, tick on, 0 drafters, errs 0):
+
+| arm | expert cache | flex | slot MiB | K init (vram_cap) | batched cap line |
+|---|---|---|---|---|---|
+| ctrl | 3706 slots, 6.02 GiB | 901 | 411.74 | 3 of 8 (3) | none — explicit `--pcie-frac` overrides the cap |
+| A | 3693, 6.02 | 921 | 411.74 | 3 of 8 (3) | `pcie_frac 0.55 -> 0.25` |
+| B | 3692, 6.02 | 922 | 411.74 | 3 of 8 (3) | `pcie_frac 0.55 -> 0.25` |
+| C | 3809, 6.21 | 954 | **315.73** | **4 of 8 (4)** | `pcie_frac 0.55 -> 0.25` |
+
+FP16 indexer pool saves 96.01 MiB row-state per slot → +103 expert slots over B and lifts
+`vram_cap` 3→4 (K starts 4/8). Gate law: f32 arms keep 3600-3800; the f16 arm legitimately
+boots above it — first attempt GATE-FAILed at 3809 and aborted the runner (by design), arm C
+re-ran solo with its own 3800-3900 range + `initial K_active 4 of 8 (vram_cap 4` assertion →
+GATE-OK, pool-boot k=4 live=3809 full=3809.
+
+Phase 1 divergent (agg tok/s at N=1/2/4/8; all arms token-uniform N×400, errs=0):
+
+| arm | N=1 | N=2 | N=4 | N=8 | N8/C1 |
+|---|---|---|---|---|---|
+| ctrl | 57.8 | 74.5 | 65.4 | 56.5 | 97.9% |
+| A | 67.0 | 86.0 | **78.4** | 63.2 | 94.3% |
+| B | 65.5 | 85.2 | 70.5 | 57.0 | 87.0% |
+| C | **67.3** | **87.2** | 75.9 | **63.7** | 94.6% |
+
+N=8 window economics (last cumulative `strata batch:` dump of the wave): ctrl 822 win, 1.98
+rows, 28.86 ms/win = GPU-wait 20.88 + CPU-experts 7.18, pure 68.6 t/s, routed VRAM 80.3 /
+PCIe 8.6 / CPU 11.1%; A 1466 win, 1.98 rows, 23.72 = 12.52 + 10.17, pure 83.5, 80.9/3.0/16.1
+— the 0.25 batched cap halves GPU wait and cuts PCIe-routed 8.6→3.0% by pushing experts to
+the CPU pool; B 317 win, **1.00 rows**, 15.08 — coalesce serialized the divergent wave to
+one row per window (its N=4/N=8 regression); C 1111 win, **2.17 rows**, 24.25 = 13.19 + 9.83,
+pure **89.5**, 82.5/2.8/14.7 — best pure decode of the field.
+
+Phase 2 agentic (prime 16,763 tok ≈ 2243-2286 t/s all arms; reuse 71.6-71.8% all arms;
+errs=0, CUDA errors 0, WARNING lines 0, cross_leaks=0 all arms):
+
+| arm | C=1 fleet/dec/perstream | C=2 fleet (speedup) | C=4 fleet / wall / fill | C=4 TTFT T1 p50 / T2-4 p50 | canary | queue refusals | peak RSS MiB |
+|---|---|---|---|---|---|---|---|
+| ctrl | 39.6 / 58.4 / 58.7 | 43.9 (0.83) | 26.5 / 118.2 s / 0.75 | 20432 / 15688 ms | 7/7 | 43 | 52723 |
+| A | 42.7 / 67.7 / 69.7 | 37.4 (0.95) | 26.1 / 109.3 s / 0.68 | 18196 / 18434 ms | 6/7 | 42 | 52454 |
+| B | 24.8 / 52.3 / 52.2 (T1 6867 ms) | 34.1 (1.22) | 34.6 / 93.4 s / 0.79 | 32857 / 9106 ms | 5/7 | 43 | 53072 |
+| C | 41.7 / 66.4 / **70.6** | 37.0 (1.05) | **44.3 / 90.8 s / 0.96** | 23374 / **4798** ms | 7/7 | **23** | 53417 |
+
+Telemetry: ITL p50/p95 ms (C=1/2/4) — ctrl 16.8/39.7, 28.7/38.8, 18.8/36.0; A 15.0/31.1,
+23.2/30.0, 16.7/35.3; B 17.2/22.2, 16.2/20.9, 16.7/23.2; C 15.0/38.1, 24.3/32.4, 23.7/31.1;
+C=4 speedup-vs-C=1 ctrl 0.67, A 0.64, B 1.10, C 0.78. `[strata] coalesce:` lines ctrl 0 / A 0 / B 4 / C 4 (max 3 prompts co-read);
+idle-silence sweeps ctrl 5 / A 6 / B 8 / C 7 — Track 3 tick fired in every gap on every arm;
+BGEN refusals p1/p2: ctrl 15/28, A 15/27, B 13/30, **C 11/12**; p2 expert hit 90.3/82.9/96.2/
+79.9%; KV-streaming tail ctrl/A/B OVERFLOW (87.4/86.2/75.1% VRAM), C 95.2% no overflow;
+min slots left during lends ctrl/A 3177, B 3139, C 3256; joins-at-fetch 745/788/344/463.
+Arm C greedy coherence probes (temp 0): "The capital of France is Paris." / correct 2-sentence
+photosynthesis / on-topic cache-pressure haiku — FP16 pool numerically clean, consistent with
+the s7-3 99.9864% cell-shared anchor.
+
+Verdict: (1) `STRATA_IDX_POOL_F16=1` is the headline win — cheaper slots buy capacity AND
+admission: +103 expert slots, vram_cap 3→4, agentic refusals 43→23, C=4 fleet 26.5→44.3
+(+67%) at −23% wall, canary 7/7, no tail KV overflow, +694 MiB RSS. (2) The batched PCIe cap
+0.25 + short-first + deep-resume (arm A) is a clean +11-16% across all N in Phase 1 (GPU
+wait 20.9→12.5 ms/win, PCIe-routed 8.6→3.0%) but neutral at C=4 agentic. (3) Coalesce
+WITHOUT the pool (arm B) is a trap: C=1 TTFT 6867 ms and divergent 1-row/window serialization,
+even though its C=2/C=4 speedups (1.22/1.10) show the admission upside — coalesce pays only
+when the pool makes room for the batch it waits for. (4) Winning preset = **opt-c-f16idx**
+(all knobs together): best-or-tied N=1/2/8, best C=1 per-stream decode, best C=4 fleet,
+fewest refusals. Config promotion to `configs/` deferred per plan.
+
+Ops notes: GAP-WARN "no reclaim during 25 s silence" on ctrl/A is sampling, not regression —
+the idle-silence sweep fired (detached 2, oldest idle ~15 s) but the reclaim counter line
+lands after the 25 s sample. Canary own-token misses (A 6/7, B 5/7) are temp-1.0 generation
+variance — cross_leaks stayed 0 everywhere. ssh law extended: the heredoc body containing the
+literal string `serve/server.py` matched the runner's own `pkill -f '[s]erve/server.py'` and
+SIGTERMed the ssh parent (exit 255; the detached runner survived) — no target substring
+anywhere in the ssh command line, not just the pkill line. Canonical `:8181` restored
+loaded=1 after the run (canonical config carries cache-mib 16384 — untouched).
+counter 207.
