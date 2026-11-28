@@ -17782,6 +17782,10 @@ int main(int argc, char** argv) {
                                         return e != nullptr ? std::atoll(e) : (int64_t) 0; }();
         const int64_t lo0 = 0, hi0 = multi_gpu ? split_at[0] : (int64_t) -1;
         const uint64_t slot_bytes0 = strata::core::session_bytes(g, o.max_context, K, lo0, hi0, main_rope0 == nullptr);
+        // §247 fixup: an attached --batch-mtp slot's full VRAM price — session arena plus the drafter's
+        // private bytes (allocated by the drafter itself, not out of the session buffer).  The reserve and
+        // the detach give-back both speak in these units.
+        const uint64_t slot_total0 = slot_bytes0 + (batch_mtp ? (uint64_t) slot_drafter_vram_bytes : 0);
         auto ensure_slot_session = [&](int b) -> bool {
             if (!slot_session_elastic || bslot_arena[0][(size_t) b] != nullptr) return true;
             {
@@ -17816,10 +17820,14 @@ int main(int argc, char** argv) {
                 if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cand);
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                const uint64_t reserve = (uint64_t) (nfreed - 1) * slot_bytes0 + (64ull << 20);
+                const uint64_t reserve = (uint64_t) (nfreed - 1) * slot_total0 + (64ull << 20);
                 const uint64_t budget = cand == kv_resident0 ? fb : (fb > reserve ? fb - reserve : 0);
-                const uint64_t need = strata::core::session_bytes(g, o.max_context, K, lo0, hi0, main_rope0 == nullptr)
-                                    + (batch_mtp ? (uint64_t) slot_drafter_vram_bytes : 0);   // §247: the attach's drafter rides with the session
+                const uint64_t sess_need = strata::core::session_bytes(g, o.max_context, K, lo0, hi0, main_rope0 == nullptr);
+                // §247 fixup: `need` is the attach's TOTAL price (session + drafter) for the budget and the
+                // arena ledger; the buffer itself is only sess_need — the drafter's private VRAM is
+                // allocated by the drafter's own load/bind below, and charging it to this cudaMalloc too
+                // double-allocated it per attached slot.
+                const uint64_t need = sess_need + (batch_mtp ? (uint64_t) slot_drafter_vram_bytes : 0);
                 std::fprintf(stderr, "strata serve: conversation cache: re-carve ledger: asks %.2f GiB (cand %lld cells), "
                                      "%.2f GiB free, budget %.2f GiB, %d freed slot%s, line %lld MiB\n",
                              (double) need / 1073741824.0, (long long) cand, (double) fb / 1073741824.0,
@@ -17827,7 +17835,7 @@ int main(int argc, char** argv) {
                              strata::core::qsa_cow_arena_elastic() ? strata::core::qsa_cow_arena_min_free_mib() : 0ll);
                 void* buf = nullptr;
                 mem_mark("a deferred slot's turn to attach");
-                if (need <= budget && cudaMalloc(&buf, need) == cudaSuccess) {
+                if (need <= budget && cudaMalloc(&buf, sess_need) == cudaSuccess) {
                     strata::core::SessionState& su = *bslot_ss[0][(size_t) b];
                     if (strata::core::session_init(g, o.max_context, K, buf, su, lo0, hi0, main_rope0) != 0) {
                         strata::core::session_zero(su, g, nullptr, nullptr);
@@ -17839,7 +17847,7 @@ int main(int argc, char** argv) {
                         if (cow_on && cow_cells0 > 0) strata::core::qsa_set_cow_slot_cells(cow_cells0);
                         std::fprintf(stderr, "strata serve: conversation cache: slot %d's session re-carved "
                                              "(kv-resident %lld, %.2f GiB)\n", b, (long long) cand,
-                                             (double) need / 1073741824.0);
+                                             (double) sess_need / 1073741824.0);
                     // §247: the slot's drafter attaches with its session: an unattached (deferred) slot
                     // kept 0 MiB of drafter VRAM and 0 MiB of drafter host KV until this point.  If the
                     // drafter cannot attach, the session rolls back with it and the cow_lend round
@@ -17927,7 +17935,7 @@ int main(int argc, char** argv) {
             if (lend_round == 0 && cow_pool.on) {
                 size_t fb2 = 0, tb2 = 0;
                 cudaMemGetInfo(&fb2, &tb2);
-                const uint64_t reserve2 = (uint64_t) (nfreed - 1) * slot_bytes0 + (64ull << 20);
+                const uint64_t reserve2 = (uint64_t) (nfreed - 1) * slot_total0 + (64ull << 20);
                 const uint64_t budget2 = fb2 > reserve2 ? fb2 - reserve2 : 0;
                 const uint64_t need2 = strata::core::session_bytes(g, o.max_context, K, lo0, hi0,
                                                                    main_rope0 == nullptr)
@@ -18107,12 +18115,19 @@ int main(int argc, char** argv) {
                     cudaDeviceSynchronize() != cudaSuccess)
                     return false;
                 mtp.set_prompt_len(upto);
-                // §247 Part D: the slot's draft ring can hold a hole where the draft gate paused it
-                // (draft_kv_gap_at): the solo drafter must not read below that hole, so it takes the
-                // same floor the resume path gives the slot's drafter.  Gate off: floor untouched (0).
-                if (mtp.cell_floor_enabled())
-                    mtp.set_cell_floor(bs[(size_t) b].draft_kv_gap_at >= 0 && upto > bs[(size_t) b].draft_kv_gap_at
-                                         ? upto : 0);
+                // §247 Part D + fixup: the slot's draft ring can hold a hole where the draft gate paused
+                // it (draft_kv_gap_at): the solo drafter must not read below that hole, so it takes the
+                // same floor the resume path gives the slot's drafter.  A slot that is not draft_ready has
+                // no live draft at all: the floor is the copy point (everything below it must be rebuilt).
+                // A draft_ready slot's ring is contiguous up to its position with everything >= the marker
+                // valid, so the floor is the marker itself.  Gate off: floor untouched (0).
+                if (mtp.cell_floor_enabled()) {
+                    const BSlot& s = bs[(size_t) b];
+                    const int64_t fl = !s.draft_ready
+                        ? upto
+                        : (s.draft_kv_gap_at >= 0 && upto > s.draft_kv_gap_at ? s.draft_kv_gap_at : 0);
+                    mtp.set_cell_floor(fl);
+                }
             }
             return true;
         };
@@ -18231,8 +18246,8 @@ int main(int argc, char** argv) {
                     cudaFree(bslot_arena[0][(size_t) b]);
                     bslot_arena[0][(size_t) b] = nullptr;
                     std::fprintf(stderr, "strata serve: conversation cache: slot %d detached idle: session arena "
-                                         "returned (%.2f GiB back)\n", b, (double) slot_bytes0 / 1073741824.0);
-                    strata::core::qsa_cow_arena_give_back((int64_t) (slot_bytes0 + (batch_mtp ? slot_drafter_vram_bytes : 0)));
+                                         "returned (%.2f GiB back)\n", b, (double) slot_total0 / 1073741824.0);
+                    strata::core::qsa_cow_arena_give_back((int64_t) slot_total0);
                 }
             }
             (void) strata::core::qsa_cow_arena_trim();
@@ -18295,10 +18310,17 @@ int main(int argc, char** argv) {
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
             const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
-            // §247 Part D: with the gate a slot may run its window row undrafted, so a cohort can hold up
-            // to win_cap slots, not just the fixed 2-rows-a-slot win_cap / 2.
+            // §247 Part D: with the gate a slot may run its window row undrafted, so a cohort can hold more
+            // than the fixed 2-rows-a-slot win_cap / 2 — but only as far as the paused slots' freed draft
+            // rows pay for it (mtp_cohort_slot_cap): all-active stays 4x2 drafting at win_cap 8, all-paused
+            // packs 8x1.
+            int n_paused_slots = 0;
+            if (batch_mtp && !batch_df2 && draft_gate_cfg.enabled) {
+                for (const BSlot& s2 : bs)
+                    if (s2.active && !s2.draft_gate.want_draft(draft_gate_cfg)) ++n_paused_slots;
+            }
             const int gov_slot_cap = (batch_mtp && !batch_df2)
-                ? (draft_gate_cfg.enabled ? win_cap : std::max(1, win_cap / 2))
+                ? strata::core::mtp_cohort_slot_cap(win_cap, n_paused_slots, draft_gate_cfg.enabled)
                 : win_cap;
             std::vector<int> gov_cohort;
             if (decode_gov.enabled()) {
@@ -18402,51 +18424,22 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
-            // §247 Part D: --batch-mtp with the gate: the fixed one draft row per slot becomes the window's
-            // spare rows, packed by the planner.  A slot the gate paused (or one with no draft to offer)
-            // runs its one row with zero drafter compute, and the row it frees goes to the eligible slot
-            // with the highest acceptance EMA.  Gate off: the fixed layout, byte-identical to before.
-            int mtp_extra[64] = {};
-            if (batch_mtp && !batch_df2 && draft_gate_cfg.enabled) {
-                int act_ids[64] = {}, nact = 0;
-                if (decode_gov.enabled()) {
-                    for (int b : gov_cohort) {
-                        if (nact < (int) (sizeof act_ids / sizeof act_ids[0])) act_ids[nact++] = b;
-                    }
-                } else {
-                    // the build loop's rotation order, so the plan covers exactly the slots that loop takes
-                    for (size_t off = 0; off < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++off) {
-                        const int b2 = (int) ((next_slot + off) % bs.size());
-                        if (bs[(size_t) b2].active) act_ids[nact++] = b2;
-                    }
-                }
-                std::vector<strata::core::DraftRowCandidate> cands;
-                cands.reserve((size_t) nact);
-                for (int k = 0; k < nact; ++k) {
-                    const BSlot& q = bs[(size_t) act_ids[k]];
-                    strata::core::DraftRowCandidate c;
-                    c.slot = act_ids[k];
-                    // a draft row needs room to be worth offering (the slot could keep it and one more row
-                    // fits the context), a drafter holding a draft, and the gate's go-ahead
-                    const bool room = q.produced + 2 <= strata::core::slot_cap(q.max_new, q.hold) &&
-                                      q.p + 3 <= (int64_t) o.max_context;
-                    c.eligible = q.draft_gate.want_draft(draft_gate_cfg) && q.draft_ready && room;
-                    c.ema = q.draft_gate.ema;
-                    c.max_extra = 1;
-                    cands.push_back(c);
-                }
-                const std::vector<int> prow = strata::core::plan_batch_draft_rows(cands, win_cap, 1);
-                for (size_t k = 0; k < cands.size() && k < prow.size(); ++k)
-                    if (cands[k].slot < (int) (sizeof mtp_extra / sizeof mtp_extra[0]))
-                        mtp_extra[cands[k].slot] = prow[k];
-            }
+            // §247 fixup: --batch-mtp with the gate no longer pre-plans spare rows through
+            // plan_batch_draft_rows: with a full cohort there are no spare rows to plan, and forcing every
+            // slot undrafted (spare = 0) doubled the unique expert reads per window.  The draft row is
+            // decided per slot in the build loop below: a slot takes its draft row when the gate says go,
+            // its drafter holds a draft, and it has room to keep it; the window then packs to win_cap and
+            // rotates (4x2 drafting at N=8 all-active, 8x1 all-paused, mixed windows in between).
             const size_t loop_n = decode_gov.enabled() ? gov_cohort.size() : bs.size();
             for (size_t offset = 0; offset < loop_n; ++offset) {
                 const int b = decode_gov.enabled() ? gov_cohort[offset] : (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
+                const int mtp_want_extra = !draft_gate_cfg.enabled ? 1
+                    : (bs[(size_t) b].draft_gate.want_draft(draft_gate_cfg) && bs[(size_t) b].draft_ready &&
+                       bs[(size_t) b].produced + 2 <= strata::core::slot_cap(bs[(size_t) b].max_new, bs[(size_t) b].hold) &&
+                       bs[(size_t) b].p + 3 <= (int64_t) o.max_context) ? 1 : 0;
                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
-                                : batch_mtp ? (draft_gate_cfg.enabled
-                                               ? (b < (int) (sizeof mtp_extra / sizeof mtp_extra[0]) ? mtp_extra[b] : 0) : 1)
+                                : batch_mtp ? mtp_want_extra
                                 : 0;
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
@@ -18680,20 +18673,26 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (batch_mtp && !batch_df2 && sl.active) {
-                    // §247 Part D: the gate's decision for the slot's NEXT window.  A slot the gate paused
-                    // (or a window that left it no spare row) skips the drafter pass entirely; its draft
-                    // ring then has a hole at the position it stopped drafting, and the resume's
-                    // set_cell_floor + draft_first must not read below it.
+                    // §247 Part D + fixup: the gate's decision for the slot's NEXT window.  A slot the gate
+                    // paused skips the drafter pass entirely; its draft ring then has a hole at the position
+                    // it stopped drafting, and the resume's set_cell_floor + draft_first must not read below
+                    // it.  The old `cur_active < win_cap` force-off is gone: an N=8 cohort keeps drafting
+                    // (the window rotates 4x2), and the room checks below still refuse a draft the slot
+                    // could not keep.
                     bool want_next = true;
                     if (draft_gate_cfg.enabled) {
-                        int cur_active = 0;
-                        for (const BSlot& s2 : bs) if (s2.active) ++cur_active;
-                        want_next = sl.draft_gate.want_draft(draft_gate_cfg) && cur_active < win_cap;
+                        const bool room_next = sl.produced + 2 <= strata::core::slot_cap(sl.max_new, sl.hold) &&
+                                               sl.p + 3 <= (int64_t) o.max_context;
+                        want_next = sl.draft_gate.want_draft(draft_gate_cfg) && room_next;
                     }
                     const bool contiguous = sl.draft_ready && nrow[t] > 1;
                     if (!want_next) {
                         sl.draft_ready = false;
-                        if (sl.draft_kv_gap_at < 0) sl.draft_kv_gap_at = pos[first[t]];
+                        // §247 fixup: the gap marker tracks the ring's last COMMITTED cell, not the pause
+                        // start: freezing it at the pause start made a resume after a long pause clear the
+                        // floor (the wrap check read `sl.p > gap + window + 64` against a stale marker)
+                        // while unwritten cells still sat in the ring.
+                        sl.draft_kv_gap_at = std::max<int64_t>(sl.draft_kv_gap_at, pos[first[t]] + keep[b] - 1);
                     } else if (contiguous) {
                         if (try_fused_mtp) {
                             pending_mtp.push_back({b, first[t], keep[b]});
@@ -18729,11 +18728,15 @@ int main(int argc, char** argv) {
                         strata::core::MtpDrafter* dm = slot_mtp[(size_t) b].get();
                         if (dm == nullptr) {
                             sl.draft_ready = false;
-                            if (sl.draft_kv_gap_at < 0) sl.draft_kv_gap_at = pos[first[t]];
+                            sl.draft_kv_gap_at = std::max<int64_t>(sl.draft_kv_gap_at, pos[first[t]] + keep[b] - 1);
                         } else {
                             const strata::core::OnDevice on_slot_mtp(dm->device());
                             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                             dm->set_cell_floor(sl.p - 1);
+                            // §247 fixup: the floor says every cell below sl.p - 1 is stale; the marker
+                            // moves with it, so the wrap-past-window check below only clears the floor once
+                            // a full window past the resume point has been overwritten.
+                            sl.draft_kv_gap_at = std::max<int64_t>(sl.draft_kv_gap_at, sl.p - 1);
                             if (!dm->draft_first(1, ver.final_R_all() + (size_t) (first[t] + keep[b] - 1) * stride,
                                                  sl.x, sl.p - 1, sl.draft.data(), err)) {
                                 std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
@@ -18779,8 +18782,16 @@ int main(int argc, char** argv) {
                             std::printf("ERR batch MTP fused: %s\n", err.c_str());
                             return false;
                         }
-                        for (const PendingSlotMtp& pm : pending_mtp)
-                            bs[(size_t) pm.b].draft_ready = true;
+                        for (const PendingSlotMtp& pm : pending_mtp) {
+                            BSlot& sl = bs[(size_t) pm.b];
+                            sl.draft_ready = true;
+                            // §247 fixup: same wrap-past-window floor drop the per-slot path runs.
+                            if (sl.draft_kv_gap_at >= 0 && slot_mtp[(size_t) pm.b]->window() > 0 &&
+                                sl.p > sl.draft_kv_gap_at + slot_mtp[(size_t) pm.b]->window() + 64) {
+                                slot_mtp[(size_t) pm.b]->set_cell_floor(0);
+                                sl.draft_kv_gap_at = -1;
+                            }
+                        }
                     } else {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             BSlot& sl = bs[(size_t) pm.b];
@@ -18795,6 +18806,12 @@ int main(int argc, char** argv) {
                                 return false;
                             }
                             sl.draft_ready = true;
+                            // §247 fixup: same wrap-past-window floor drop the per-slot path runs.
+                            if (sl.draft_kv_gap_at >= 0 && slot_mtp[(size_t) pm.b]->window() > 0 &&
+                                sl.p > sl.draft_kv_gap_at + slot_mtp[(size_t) pm.b]->window() + 64) {
+                                slot_mtp[(size_t) pm.b]->set_cell_floor(0);
+                                sl.draft_kv_gap_at = -1;
+                            }
                         }
                     }
                 }

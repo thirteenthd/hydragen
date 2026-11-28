@@ -161,4 +161,14 @@ inline std::vector<int> plan_batch_draft_rows(const std::vector<DraftRowCandidat
     return extra;
 }
 
+/// Cohort slot cap for --batch-mtp windows of `win_cap` rows: each non-paused slot wants 2
+/// rows (token + draft), each paused slot wants 1 row.  Zero paused slots -> win_cap / 2
+/// (preserving 4x2 drafting at N=8); all paused -> win_cap (8x1 packing).
+inline int mtp_cohort_slot_cap(int win_cap, int n_paused, bool gate_enabled) {
+    const int base = std::max(1, win_cap / 2);
+    if (!gate_enabled || n_paused <= 0) return base;
+    const int p = std::min(n_paused, win_cap);
+    return std::min(win_cap, std::max(base, (win_cap + p) / 2));
+}
+
 }  // namespace strata::core

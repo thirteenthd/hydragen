@@ -9,6 +9,7 @@
 
 using strata::core::BatchDraftGateConfig;
 using strata::core::DraftRowCandidate;
+using strata::core::mtp_cohort_slot_cap;
 using strata::core::plan_batch_draft_rows;
 using strata::core::SlotDraftGate;
 
@@ -160,9 +161,22 @@ static void planner_arms() {
     CHECK(r[0] == 1 && r[1] == 2);
 }
 
+static void cohort_cap_arms() {
+    // mtp_cohort_slot_cap: the cohort grows past win_cap / 2 only as slots actually pause -
+    // each paused slot frees its draft row, so its freed row funds the cap's extra slot.
+    const int p_exp[7] = {0, 1, 2, 4, 6, 8, 10};
+    const int cap_exp[7] = {4, 4, 5, 6, 7, 8, 8};
+    for (int i = 0; i < 7; ++i)
+        CHECK(mtp_cohort_slot_cap(8, p_exp[i], true) == cap_exp[i]);
+    // Gate off: the fixed 2-rows-a-slot layout, whatever the pause count.
+    for (int i = 0; i < 7; ++i)
+        CHECK(mtp_cohort_slot_cap(8, p_exp[i], false) == 4);
+}
+
 int main() {
     gate_arms();
     planner_arms();
+    cohort_cap_arms();
     if (failures != 0) {
         std::printf("%d checks FAILED\n", failures);
         return 1;
