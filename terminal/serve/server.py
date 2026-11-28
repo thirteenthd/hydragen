@@ -9790,6 +9790,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
     split_joined_args(cfg)
     _apply_cfg_env(cfg)                             # §255: wrapper-side knobs in the config's "env" arm this process too
+    if ADMIT_SHORT_FIRST:                           # gate-observable: the runner proves the cfg-env lift armed it
+        print(f"[strata] admit: short-first ordering on (prompts <= {ADMIT_SHORT_FIRST} tokens go first; "
+              f"waited >= {ADMIT_MAX_WAIT_S:.0f} s counts short)", flush=True)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
