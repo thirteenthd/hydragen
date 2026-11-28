@@ -3427,3 +3427,90 @@ per-row GPU cost (~13-15 ms/row, saturating at ~70-77 tok/s pure decode regardle
 rows/window) - the next lever is cheaper per-row GPU work (attention/KV streaming), not
 more admission-level parallelism.
 counter 203.
+
+## §249 — v0.0.2: realistic multi-turn shared-prefix agentic fleet bench on ms01 — the fleet is admission-bound, and the canonical config wins (2026-11-28)
+
+Bench only, on the `5ccffaf` track1 binary (md5 `75a9373a339b3c59d88f1429255916a6`), three
+fresh-boot arms, runner `~/g9/agentic_run.sh`, harness `~/g9/bench_agentic_v002.py`,
+artifacts `~/g9/agentic/`. Harness: one byte-identical system prompt (coding-agent operating
+rules + six JSON tool schemas + 23 diverse subsystem modules) shared by every agent -
+priming verified `prompt_tokens=16763`, cold 16.8K prefill 7.16-7.21 s = 2325-2343 tok/s on
+every arm; waves C=1/2/4/8 with 25 s idle between (detach 15 s + reclaim settle); 4 turns per
+agent (`temperature=0.2`, SSE with `stream_options.include_usage`, caps 250/250/250/300):
+T1 a unique task on the shared prefix, T2 ~1K tokens of grep/file output embedding a
+per-agent canary `AGENT_CANARY_c{C}_a{i}_{hex4}`, T3 ~1.5K tokens of diff/build/trace, T4
+~0.5K tokens of test output plus a summary that must quote the canary verbatim; per-agent
+context reaches ~20K by T4. Harness law learned: `chat_template_kwargs.enable_thinking=false`
+is mandatory for this model at these caps - with thinking on, the whole 250-token budget
+rides `reasoning_content` and the content stream stays empty (`reasoning_budget_tokens=64`
+does not rescue content at max_tokens<=300). Per-arm park-disk/slot-save scratch
+(`~/g9/agentic/park-<slug>`) so the canonical stores stayed untouched; engine VmHWM sampled
+every 10 s.
+
+Arms (all boot gates green: `cow: arena floor: 4096`, 7 unattached at boot, expert-slot
+floor per arm, parallel stack lines on canon-off, `--batch-mtp` survived the wrapper on the
+MTP arm):
+
+| arm | env/args delta | expert cache at boot | K_active/vram_cap | boot drafters |
+|---|---|---|---|---|
+| agent-canon-off | (canonical elastic) | 3689 slots / 6.02 GiB | 3/8 | 0 |
+| agent-cow-sh2048 | STRATA_COW_SHARED=2048 | 3550 / 5.79 | 3/8 | 0 |
+| agent-mtp-g1 | `--mtp .../mtp/rt --batch-mtp`, HG_BATCH_DRAFT_GATE=1 | 3036 / 4.97 | 3/8 | 1 (+7 deferred) |
+
+Fleet results (wall = 4-turn x C-agent fleet; TTFT split Turn-1 shared-prefix fork vs Turns
+2-4 private resume; decode-phase agg = per-turn `sum(comp)/(max(t_end)-min(t_first))`
+weighted over turns; errs=0 on every wave of every arm):
+
+| arm | C | wall s | comp tok | fleet t/s | dec-phase t/s | per-stream t/s | TTFT T1 p50/p95 ms | TTFT T2-4 p50/p95 ms | ITL p50/p95 ms | fill | speedup |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| canon-off | 1 | 18.8 | 768 | 40.9 | 61.7 | 70.5 | 691/691 | 1857/1983 | 15.8/24.3 | 0.72 | 1.00 |
+| canon-off | 2 | 41.1 | 1578 | 38.4 | 34.1 | 26.5 | 896/2047 | 2088/2338 | 27.3/37.6 | 0.76 | 0.91 |
+| canon-off | 4 | 89.4 | 3522 | 39.4 | 20.1 | 25.9 | 10462/36309 | 7189/18372 | 28.6/39.2 | 0.85 | 0.84 |
+| canon-off | 8 | 165.3 | 6123 | 37.0 | 18.6 | 23.7 | 21368/57245 | 24700/71290 | 28.3/38.8 | 0.74 | 0.91 |
+| cow-sh2048 | 1 | 21.4 | 904 | 42.2 | 61.4 | 64.1 | 724/724 | 1979/2093 | 17.0/31.1 | 0.85 | 1.00 |
+| cow-sh2048 | 2 | 42.3 | 1523 | 36.0 | 30.7 | 27.3 | 944/2092 | 2243/2475 | 26.3/37.4 | 0.73 | 1.01 |
+| cow-sh2048 | 4 | 65.3 | 1649 | 25.3 | 12.4 | 18.3 | 11045/26233 | 6812/14183 | 29.9/53.7 | 0.40 | 1.31 |
+| cow-sh2048 | 8 | 177.4 | 6222 | 35.1 | 18.0 | 22.8 | 16800/58208 | 30555/66867 | 30.8/43.3 | 0.75 | 0.97 |
+| mtp-g1 | 1 | 18.5 | 761 | 41.2 | 65.4 | 66.9 | 752/752 | 2014/2118 | 0.0/46.3 | 0.71 | 1.00 |
+| mtp-g1 | 2 | 48.0 | 1991 | 41.5 | 38.4 | 26.1 | 960/2293 | 2309/2554 | 39.2/60.1 | 0.95 | 0.77 |
+| mtp-g1 | 4 | 97.1 | 3771 | 38.8 | 18.3 | 27.9 | 14978/26738 | 13561/21088 | 42.0/61.8 | 0.90 | 0.76 |
+| mtp-g1 | 8 | 159.3 | 4892 | 30.7 | 12.5 | 20.8 | 23618/91963 | 12662/60711 | 43.3/64.8 | 0.59 | 0.93 |
+
+(mtp-g1 C=1 ITL p50 0.0 is a spec-batching artifact: accepted drafts land several tokens per
+SSE delta. The one sub-50% fill, cow-sh2048 C=4 at 0.40, is early-EOS variance - the wrapper
+logs zero repeat-stop/loop-recovery events, so nothing was truncated.)
+
+Prefix reuse and engine telemetry (C=8 wave: 60 requests, 633K prompt tokens processed,
+179K new-prompt delta -> 71.6-71.8% reuse on every arm; fork lines per admission point at
+~845-910 of ~4209 prefix pages per K/V layer, upto ~16.8K cells):
+
+| arm | fork lines | joins-at-fetch | lineage fetches | C=8 windows/rows/ms | pure decode t/s | routed VRAM/PCIe/CPU % | expert hit | BGEN refusals | reclaim snap-back | peak VmHWM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| canon-off | 92 | 500 | 0 | 1951 / 1.98 / 28.59 | 69.2 | 83.9/6.7/9.4 | 90.2% | 29 | 353->353 refilled | 54.4 GiB |
+| cow-sh2048 | 86 | 438 | 59,505 | 2876 / 1.98 / 31.12 | 63.6 | 81.9/7.7/10.5 | 92.2% | 28 | 349->349 | 54.0 GiB |
+| mtp-g1 | 75 | 307 | 0 | 1059 / 3.18 / 49.67 | 64.0 | 77.8/9.8/12.4 | 90.5% | 33 | 214+265 refilled | 53.5 GiB |
+
+MTP arm: draft gate 46 pause(s) / 40 resume(s) / 35 probe reject(s), 3642 drafted rounds vs
+1060 undrafted, ema 0.21-1.0; acceptance 681 of 1221 (55.8%) at temperature 0.2 over ~20K
+contexts. Safety: zero CUDA errors, zero WARNING lines, zero client errors on all 180
+requests (every BGEN refusal queued by the wrapper, `refusals=0/6`); KV streaming 79-97%
+VRAM hits with `OVERFLOW (too few resident cells)` on the 43K-block reads; canary isolation
+perfect - 0 cross-agent leaks across all replies on every arm, own-canary quotes 11/15 on
+every arm (identical across arms -> model paraphrase/truncation of the tag, not an engine
+isolation fault).
+
+Findings: (1) the agentic fleet is admission-bound, not decode-bound - end-to-end speedup at
+C=8 is 0.91/0.97/0.93 (no net gain over serialized C=1) because the 8x16K admission wave
+serializes on the single GPU (T1 TTFT p50 17-24 s, p95 57-92 s; 28-33 BGEN refusals queued;
+the fork covers only ~20% of prefix pages per layer and the rest resolves through
+joins-at-fetch and prompt loans). The engine still decodes at 63-69 pure tok/s, but the
+client-side decode-phase aggregate (12.5-18.6) is dominated by admission/prefill inside each
+turn window. (2) canon-off is the best arm end-to-end (37.0 fleet at C=8); COW_SHARED=2048
+again buys nothing (-5% at C=8, 139 expert slots and 59,505 lineage fetches the cost -
+consistent with the §248 keep-0 verdict); batch-MTP with the gate is the worst at C=8 (30.7,
+-17%): draft rows push windows to 3.18 rows but ms/window nearly doubles (49.7 vs 28.6 ms)
+and acceptance at temp 0.2 over long shared-prefix contexts is only 55.8% - the §247
+"drafter-free arm wins N>=4" verdict holds for agentic multi-turn too. (3) The canonical
+elastic config stands unchanged for this workload. Next lever: cheaper shared-prefix
+admission (fork page coverage ~20%, admission serialization), not more decode parallelism.
+counter 204.
