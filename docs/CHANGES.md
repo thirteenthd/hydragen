@@ -3272,4 +3272,40 @@ neutral (±2%) and on DF2 it is neutral everywhere — DF2's lossless defer/catc
 already handled spare-row scarcity. Obvious tuning follow-up: widen
 `gov_slot_cap` only when slots are actually paused (their freed rows then fund
 the high-EMA slots' drafts) instead of whenever the gate is on.
-counter 200.
+**Fixup (`09c1894`):** three targeted fixes on the above. (1) The `N=8` structured
+regression: with `decode_gov` off (`HG_UNIFIED_POOL=1`) all eight active slots
+entered `plan_batch_draft_rows` with `spare = 8 - 8 = 0`, so every slot ran
+undrafted, and `want_next` force-disabled drafting at `cur_active >= win_cap` —
+8x1 undrafted doubles the unique expert reads per window against 4x2 drafted. Now
+`mtp_cohort_slot_cap` widens the cohort past `win_cap / 2` only as far as the
+paused slots' freed rows pay for it (4 at zero paused, 8 at all paused), the draft
+row is decided per slot in the window build loop (gate go-ahead, drafter holding a
+draft, room to keep it), and `want_next` no longer reads the active count. (2)
+`ensure_slot_session` charged the drafter's private VRAM to the session's
+`cudaMalloc` while the drafter allocated it again: the buffer is now `sess_need`,
+the budget and arena ledger `need` (session + drafter), the reserve and the detach
+give-back `slot_total0` — live: re-carve `0.41 GiB`, attach `0.46 GiB, drafter
+included`, detach `0.46 GiB back`. (3) `draft_kv_gap_at` froze at the pause start,
+so a resume after a pause longer than `window + 64` tokens cleared the cell floor
+with unwritten cells still in the ring; the marker now tracks the ring's committed
+edge (pause `max(marker, pos+keep-1)`, resume `max(marker, p-1)` after
+`set_cell_floor(p-1)`, the fused and fallback flushes apply the same wrap check,
+`copy_from_slot` floors the solo drafter at the marker for a draft-ready slot and
+at the copy point otherwise).
+
+Gates after the fixup: Windows `run_gate247_win.bat` green (`hydragen.exe` at `/WX`,
+`batch_draft_gate_test` with 14 new `mtp_cohort_slot_cap` checks, ctest `182/182`,
+`park_disk_boot_test` 122 checks); ms01 `hydragen` + `batch_draft_gate_test` rebuild
+clean, test passes. ms01 A/B re-check (`t2-m1`, gate ON, two fresh boots):
+structured `53.3/47.0/49.2/50.2` and `54.2/47.2/48.3/50.2` at N=1/2/4/8 — the `N=8`
+regression is gone (`38.5 -> 50.2`, level with gate-0's `50.1`); random
+`48.0/47.6/55.8/48.0` and `48.3/46.3/52.3/47.1` — `N=8` holds `47-48`, above
+gate-0's `42.9`. Window logs show the 4x2 drafted rotation at a full cohort
+(`slots 1,1,2,2,3,3,0,0`) and mixed packing while the gate pauses slots; gate notes
+carry the backoff (structured ema `0.56-1.00`, no pauses; random ema `0.19-0.24`,
+4-6 pauses a slot). Five transient `BGEN: slot N session unavailable` refusals
+across the runs (`0.37 GiB` free against a `0.41 GiB` session while `cow_lend`
+declines with a prompt loan out) — the wrapper queued every one, zero client
+errors; a same-boot third pass measured structured `N=8` at `40.5` with three of
+those refusals stretching the wall, so the fresh-boot numbers are the quotable ones.
+counter 201.
