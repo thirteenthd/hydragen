@@ -3514,3 +3514,112 @@ and acceptance at temp 0.2 over long shared-prefix contexts is only 55.8% - the 
 elastic config stands unchanged for this workload. Next lever: cheaper shared-prefix
 admission (fork page coverage ~20%, admission serialization), not more decode parallelism.
 counter 204.
+
+## §250 — v0.0.2: agentic `--kv-resident 20480` + DFlash2 probe on ms01 — the 20480 window halves KV RAM reads and cuts refusals 80% on the drafter-free arm; DFlash2 wins solo, collapses at fleet (2026-11-28)
+
+Bench only, on the `5ccffaf` track1 binary (md5 `75a9373a339b3c59d88f1429255916a6`), fresh-boot
+arms, runner `~/g9/agentic250_run.sh`, harness `~/g9/bench_agentic_v002.py` (same §249 harness:
+16,763-token shared prefix, 4 turns/agent, canary + cross-leak scan, VmHWM sampler) at
+`MODULES=23 WAVES=1,2,4 GAP=25`, artifacts `~/g9/agentic/`. Per-arm park-disk/slot-save scratch
+(`~/g9/agentic/park-<slug>`) kept the canonical stores untouched; canonical `:8181` restored
+loaded after the run.
+
+Arms: `probe-kv20k-off` = canon-off + `--kv-resident 20480`, `STRATA_COW_SLOT_CELLS=20480`,
+`STRATA_COW_ARENA_FLOOR=10240`, `STRATA_COW_SHARED=0`; `probe-kv20k-df2` = same 20480 stack +
+the exact §247 canonical DFlash2 config (`"drafting": "dflash2"`, `--draft dflash2
+--draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --draft-fallback none`,
+`STRATA_BATCH_DF2=1`, `HG_BATCH_DRAFT_GATE=1`, no `--mtp`/`--batch-mtp`); `probe-kv8k-df2` =
+DFlash2 at the canonical 8192/8192/4096 as a bonus baseline (the planned fallback arm — the 20480
+DF2 arm booted clean with 3153 slots so the fallback was not needed, but the run had already
+completed and gives the first DF2 agentic datapoint at canonical kv). All gates green on the
+final arms: `KV streaming: 20480 of 131072 cells`, `cow: arena floor: 10240`, 7 unattached at
+boot, 0 / 1 drafters as specified, expert slots 3536 / 3153 (>= 2800 / >= 2000).
+
+Harness law learned (cost two wasted boots): the wrapper's `vram_fit.fit_start`
+(strata_control/vram_fit.py, `kv_fixed = "--kv-resident" in user_args`) SHRINKS `--kv-resident`
+on a 12 GB card unless the flag is pinned in the config's `user_args` — the first boots silently
+started at 8192 and only the boot gate caught it. Pin it exactly like the §247 draft pack.
+Second law: never scp over a runner script while bash is still executing it — bash reads the
+file by byte offset, and the live runner re-executed shifted bytes and re-ran an arm with the
+old (unpinned) mkcfg block.
+
+Boot summary (the 20480 window costs 153 expert slots but halves `vram_cap` — the elastic pool
+can keep only 2 fully-VRAM slots at 563-655 MiB/slot):
+
+| arm | kv-resident / floor | expert cache at boot | K_active/vram_cap | slot MiB | boot drafters |
+|---|---|---|---|---|---|
+| §249 agent-canon-off | 8192 / 4096 | 3689 slots / 6.02 GiB | 3/8 | 411.74 | 0 |
+| probe-kv20k-off | 20480 / 10240 | 3536 / 5.74 | 2/8 | 563.58 | 0 |
+| probe-kv20k-df2 | 20480 / 10240 | 3153 / 5.13 | 2/8 | 655.42 | 1 DF2 (+7 deferred) |
+| probe-kv8k-df2 | 8192 / 4096 | 3164 / 5.17 | 3/8 | 503.58 | 1 DF2 (+7 deferred) |
+
+Priming identical on every arm: 16,763 tokens, TTFT 7.08-7.12 s, 2355-2369 prefill tok/s.
+
+Fleet results (wall = 4-turn x C-agent fleet; errs=0 on every wave of every arm; DF2 C=1
+ITL p50 0.0 is the spec-batching multi-token-delta artifact, and DF2 C=1 fill 0.40-0.46 is
+early-EOS variance — T3/T4 generations ran short):
+
+| arm | C | wall s | comp tok | fleet t/s | dec-phase t/s | per-stream t/s | TTFT T1 p50/p95 ms | TTFT T2-4 p50/p95 ms | ITL p50/p95 ms | fill | speedup |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| §249 canon-off | 1 | 18.8 | 768 | 40.9 | 61.7 | 70.5 | 691/691 | 1857/1983 | 15.8/24.3 | 0.72 | 1.00 |
+| §249 canon-off | 2 | 41.1 | 1578 | 38.4 | 34.1 | 26.5 | 896/2047 | 2088/2338 | 27.3/37.6 | 0.76 | 0.91 |
+| §249 canon-off | 4 | 89.4 | 3522 | 39.4 | 20.1 | 25.9 | 10462/36309 | 7189/18372 | 28.6/39.2 | 0.85 | 0.84 |
+| kv20k-off | 1 | 19.4 | 820 | 42.4 | 63.0 | 63.1 | 696/696 | 1863/1959 | 15.6/23.0 | 0.77 | 1.00 |
+| kv20k-off | 2 | 45.5 | 2100 | 46.1 | 48.5 | 29.2 | 915/2045 | 2220/4197 | 27.3/36.0 | 1.00 | 0.85 |
+| kv20k-off | 4 | 89.7 | 3411 | 38.0 | 37.7 | 24.9 | 11571/12966 | 14284/15080 | 28.7/39.3 | 0.82 | 0.86 |
+| kv20k-df2 | 1 | 12.7 | 463 | 36.4 | 78.3 | 87.2 | 754/754 | 1996/2107 | 0.0/51.5 | 0.46 | 1.00 |
+| kv20k-df2 | 2 | 57.5 | 2100 | 36.5 | 34.7 | 24.4 | 928/2926 | 2248/5090 | 26.2/105.8 | 1.00 | 0.44 |
+| kv20k-df2 | 4 | 123.0 | 2951 | 24.0 | 17.6 | 30.0 | 25748/32662 | 23248/35864 | 18.5/85.7 | 0.71 | 0.41 |
+| kv8k-df2 | 1 | 12.2 | 407 | 33.4 | 76.1 | 90.1 | 745/745 | 2003/2120 | 0.0/46.9 | 0.40 | 1.00 |
+| kv8k-df2 | 2 | 56.4 | 2032 | 36.0 | 32.8 | 21.6 | 924/2129 | 2149/2408 | 0.2/105.3 | 0.97 | 0.43 |
+| kv8k-df2 | 4 | 94.7 | 3019 | 31.9 | 19.7 | 18.5 | 16285/17423 | 5776/15866 | 22.6/104.8 | 0.73 | 0.52 |
+
+Per-turn C=1 engine breakdown (engine log `strata serve: prompt ...` + KV streaming stats;
+decode tok/s T1-T4 and cumulative MiB read from RAM — the 20480 window roughly HALVES the RAM
+reads and lifts the hit rate ~3 pts, and the `OVERFLOW (too few resident cells)` notes that
+appear on 48 of the canon-off and 24 of the kv8k-df2 turns never fire at 20480):
+
+| arm | T1-T4 decode tok/s | T1-T4 RAM reads MiB | T1-T4 KV VRAM hit % |
+|---|---|---|---|
+| §249 canon-off (8192) | 56.8 / 61.7 / 94.5 / 62.1 | 364.8 / 517.8 / 559.5 / 752.8 | 94.9-96.4 |
+| kv20k-off | 58.3 / 60.4 / 65.0 / 67.0 | 170.8 / 195.6 / 224.5 / 246.3 | 97.6-98.9 |
+| kv20k-df2 | 68.5 / 91.9 / 85.8 / 94.6 | 162.4 / 187.7 / 212.6 / 225.0 | 97.8-98.4 |
+| kv8k-df2 | 69.4 / 76.9 / 88.6 / 113.9 | 265.0 / 306.5 / 344.9 / 366.0 | 96.3-97.0 |
+
+(canon-off T3 94.5 tok/s rode a 42-token generation — short-gen variance, same caveat as §249.)
+
+CoW / batch / safety telemetry (windows weighted over all waves; routed % from the last C=4
+window line; fork coverage at the 16.8K prefix is ~807-881 of ~4209 pages/layer on every arm —
+the same ~20% as §249 — but at 22.5K-cell contexts the 20480 window forks 2168 of 5635 pages,
+38%):
+
+| arm | fork lines | joins-at-fetch | OVERFLOW turns | expert hit | BGEN refusals | windows/rows/ms | pure decode t/s | routed VRAM/PCIe/CPU % | draft gate pause/resume/reject | draft accept | peak RSS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| §249 canon-off | 92 | 500 | 48 | 90.2% | 29 | 5333 / 1.98 / 28.8 | 69.3 | 83.9/6.7/9.4 | - | 57/110 (solo spec) | 53.2 GiB |
+| kv20k-off | 37 | 144 | 0 | 91.4% | 6 | 2673 / 1.99 / 28.6 | 71.9 | 85.7/5.9/8.4 | - | 49/87 (solo spec) | 52.6 GiB |
+| kv20k-df2 | 96 | 616 | 0 | 88.0% | 28 | 1837 / 2.49 / 50.3 | 56.4 | 88.8/4.3/6.9 | 25/20/11, 1447 drafted vs 872 undrafted, ema 0.00-1.00 | 445/588 (75.7%) | 51.7 GiB |
+| kv8k-df2 | 49 | 256 | 24 | 89.8% | 7 | 1201 / 3.95 / 71.3 | 55.4 | 80.5/8.6/10.9 | 13/12/6, 1532 vs 819, ema 0.08-0.82 | 373/472 (79.0%) | 53.4 GiB |
+
+Safety: zero CUDA errors, zero WARNING lines, zero client errors on all 84 probe requests
+(every BGEN refusal queued by the wrapper, `refusals=0/6`); canary isolation perfect — 0
+cross-agent leaks on every arm, own-canary T4 quotes 7/7, 6/7, 7/7 (paraphrase, not isolation).
+Reclaim snap-backs 121/156/158 slots -> fully refilled; expert-cache lends never went below
+2718 slots.
+
+Findings: (1) `--kv-resident 20480` + `COW_SLOT_CELLS=20480` + `ARENA_FLOOR=10240` boots clean
+on the 3080 Ti for ~nothing: -153 expert slots (3689->3536), but `vram_cap` 3->2 — the elastic
+pool keeps only 2 fully-VRAM slots at 563 MiB/slot. (2) On the drafter-free arm the bigger
+window is a real per-turn win: RAM reads halved (171-246 vs 365-753 MiB), KV hit 97.6-98.9%,
+zero OVERFLOW turns, BGEN refusals 6 vs 29 (-80%), decode-phase aggregate +42%/+88% at C=2/C=4
+(48.5/37.7 vs 34.1/20.1) — but end-to-end wall at C=4 is unchanged (89.7 vs 89.4 s) because the
+fleet stays admission-bound (§249 verdict holds). (3) DFlash2 acceptance over agentic
+shared-prefix contexts is high (75.7-79.0% at temp 0.2, vs batch-MTP's 55.8% in §249) and solo
+C=1 is the best seen (dec-phase 78.3, per-stream 87.2-90.1), but the fleet collapses at C>=2
+(speedup 0.41-0.52): draft rows push windows to 2.49-3.95 rows at 50-71 ms/window, 28 BGEN
+refusals, TTFT T1 p50 25.7 s at C=4. The §247 "drafter-free arm wins N>=4" verdict holds for
+agentic multi-turn. (4) At DF2 the 20480 window is NET NEGATIVE for the fleet (C=4 fleet 24.0
+vs 31.9 at 8192): the drafter's 655 MiB/slot + vram_cap 2 starve admission. (5) Canonical config
+unchanged: 20480 is the right knob for single-agent/low-C session latency (halved RAM reads,
+no overflow), not for fleet wall; keep 8192 + COW_SHARED=0. Next lever remains cheaper
+shared-prefix admission, not KV window or drafters.
+counter 205.
