@@ -3623,3 +3623,63 @@ unchanged: 20480 is the right knob for single-agent/low-C session latency (halve
 no overflow), not for fleet wall; keep 8192 + COW_SHARED=0. Next lever remains cheaper
 shared-prefix admission, not KV window or drafters.
 counter 205.
+
+## §251 — v0.0.2 Track 3: idle-silence auto-detach / ExpertCache snap-back tick — the serve's between-request sleep becomes a detach-deadline timer; a burst's slots return their VRAM in ONE coalesced sweep during client silence, zero wakeups otherwise (2026-11-28)
+
+Code track (`939d9f2`), live-proven on ms01 with the rebuilt track1 binary (md5
+`51e112cb83f659287b286c425848715f`). The serve loop's unconditional `in_cv.wait` for the next
+stdin line becomes `wait_next_line_with_idle_detach`: while batch slots sit idle-cached
+(`STRATA_SLOT_DETACH_MS`), snapshot the slots, ask the new header-only planner
+`plan_idle_detach_tick` (`include/strata/program/idle_detach_tick.hpp`) for the next detach
+deadline, sleep exactly there (deadlines coalesced within `min(1000, detach/4)` ms so a burst
+detaches in one sweep), then land the async adaptive round (`adapt_tick(true)`) and run
+`sweep_idle_detach("idle-silence")` — conversations park to the parked tier, session arenas
+return, `cow_reclaim` + one `ab_recover` per detached slot walk K back toward boot. Nothing
+idle-cached, tick off, or `slot_detach_ms<=0`: the original unconditional wait (zero wakeups,
+zero log lines). A line/EOF racing a wake-up goes to the caller, so `QUIT`/`STOP` stay prompt;
+anti-spin beat 500-2000 ms when a zero-wait plan detaches nothing. `sweep_idle_detach` gains a
+reason tag (bare format byte-identical for existing callers) and returns `nsw`; its single
+`ab_recover` becomes one step per detached slot (`recover_toward` caps at initial K). On unless
+`HG_IDLE_DETACH_TICK=0` (hg_getenv), one boot line.
+
+Gates: `idle_detach_tick_test` (12 CHECK groups: disarmed paths, exact deadline+pad, coalescing
+window, separated deadlines NOT coalesced, `detach/4` scaling, overdue→wait 0, pad clamps) green
+Windows + ms01; ctest 184/184 (4 skip); `cuda-win --target strata` links with zero new warnings
+(403 C4996 etc. all pre-existing); `test_kcap_admission` 16/16; ms01 `cmake+ninja` clean.
+
+Live A/B (`~/g9/t3_run.sh`, fresh-boot arms on the track1 canon-off config — `--batch 8`,
+`--kv-resident 8192`, `SLOT_DETACH_MS=15000`, `ARENA_FLOOR=4096`, drafting off — scratch
+park-disk `~/g9/t3/park-<slug>` + `slot_save_path` so the canonical stores stayed untouched:
+0 canonical park-disk files newer than the run), identical C=4 divergent burst (4×1,323 prompt
+tokens, `max_tokens=200`, `enable_thinking=false`, errs=0 both arms):
+
+| arm | boot | post-burst pool | silence window | verdict |
+|---|---|---|---|---|
+| t3-off (`HG_IDLE_DETACH_TICK=0`) | 3712 slots, K 3/8, 7 unattached | live 3538 of 3712 (174 shrunk) | 25 s: 0 sweeps, 0 reclaims, 0 new log lines, pool stays 3538 | control holds the shrunk cache — the bug, by design |
+| t3-on (default on) | 3706 slots, K 3/8, 7 unattached | live 3539 of 3706 (167 shrunk), reclaims=0 at burst end | 35 s: ONE `S4v2 sweep (idle-silence): detached 2, idle-cached slots 0, oldest idle 15051 ms` at ~15 s; ZERO wakeups between it and t=35 s | treatment snaps back |
+
+t3-on sweep block: both arena-holding slots detached (2×0.31 GiB session arenas back), `unified
+pool: 167 slots back to the expert cache (167 experts refilled from the profile), 3706 of 3706
+slots mapped` — full snap-back, KCAP back to k=3 live=3706 full=3706, one K-recovery line. Only
+2 of the 4 burst slots held arenas (the re-carve ladder refused slot 2's 0.31 GiB ask mid-burst
+— pre-existing VRAM budget behavior); its conversation was already parked during the burst, so
+detach correctly dropped the RAM copy ("not parked" = already on disk). Follow-ups: returning
+solo N=1 (1,456 tok) ran at 3706/3706 with 94.7% expert hit and 0 detaches mid-request;
+continuation of a detached burst conversation read `prompt 1431 tokens = 1396 reused + 35 read`
+— parked-tier reuse proves the idle detach parked cleanly before releasing VRAM. QUIT during the
+active 15 s countdown (SIGTERM→STOP+QUIT ~3 s after a parkable solo): engine gone in 8.1 s with
+~12 s of countdown left (the idle wait is interrupted immediately; 6.4 s of the 8.1 s is the
+ParkDisk v2 shutdown flush — `persisted 6 conversation(s), 4.8 MiB written`), NOT the remaining
+countdown.
+
+Boot-gate note: the rebuilt binary boots 3712/3706 expert slots where the §249/§250 `5ccffaf`
+binary booted 3689 (±6 boot-to-boot variance, binary-size delta); the arm gate now asserts
+3600-3800 and records the value. Harness law: never `pkill -f PATTERN` over ssh with a pattern
+that appears in the ssh command line itself — the sshd child matches and SIGTERMs itself
+(exit 255); use `t3_run[.]sh`-style classes that don't match their own spelling.
+
+Verdict: Track 3 lands on by default — idle batch slots are no longer VRAM hostages of client
+silence; the reclaim is one coalesced sweep at the deadline, the silent path is bit-identical to
+before (plain `in_cv.wait`), and shutdown/QUIT semantics are untouched. Canonical `:8181`
+restored loaded after the run.
+counter 206.
