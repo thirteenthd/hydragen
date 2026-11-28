@@ -3164,4 +3164,22 @@ parking the live session and the idle slots` then `shutdown persisted 7
 conversation(s), 6.8 MiB written, 0.0 MiB dedup-saved in 15890 ms (store 13 entries,
 11.1 GiB on disk, 1 timed out)` — 24 deep conversations against the 15 s flush
 budget, so one in-flight write was dropped by the documented timeout, not a crash.
+**Planner-review fixup (`039d114`):** three correctness fixes on the above. The
+session-wide loops — both passes of `session_host_kv_ensure` and the boot
+demand-paged line — index `qsa_states[qsa_ord0 + j]`: the allocated range is
+`[qsa_ord0, qsa_ord0 + qsa_alloc)` and states below `qsa_ord0` are nulls on a
+multi-GPU stage (same indexing applied to the four `session_release` loops,
+which would have leaked rope/cow/pinned state there). Growth quiesces the GPU
+before the unregister/re-register of the pinned prefix:
+`qsa_host_kv_grow_admitted` takes `sync_device` (default true; syncs when
+`committed_cells > 0`) and `session_host_kv_ensure` syncs once per session
+growth, passing false per layer — a 12-layer growth syncs once, not 12 times.
+A refused `cudaHostRegister` or UVA probe clears its sticky error during
+rollback (`cudaGetLastError()`), so a pin-budget refusal leaves nothing sticky
+for later CUDA calls; the refuse arm asserts `cudaGetLastError() == cudaSuccess`.
+Gates after the fixup: Windows ctest `181/181` (+`park_disk_boot_test`
+standalone, 122 checks), logic test on both hosts, ms01 driver + refuse arms
+`RC=0`; live smoke: a fresh `42,055`-token prompt grew `16K→49K` in one admit
+(`HTTP ok in 71.1 s`, needle answered `stop`), zero errors, RAM back to 1 GiB
+used after clean shutdown.
 counter 199.
