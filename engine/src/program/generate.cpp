@@ -7888,11 +7888,24 @@ int main(int argc, char** argv) {
         main_kv_host_bytes = strata::core::qsa_kv_host_bytes();
         // (P5-5C.7) the main session is the only one carved at this point: its own sum is one slot's price
         for (int64_t j = 0; j < ss.qsa_alloc; ++j) single_slot_host_kv_bytes += ss.qsa_states[j].host_allocation_bytes;
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            const strata::core::QsaState& ps = ss.qsa_states[ss.qsa_primary()];
+            if (ps.host_demand_paged) {
+                uint64_t reserved = 0;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) reserved += ss.qsa_states[j].host_reserved_bytes;
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V "
+                                     "demand-paged: %.2f GiB pinned (%lld cells committed), %.2f GiB reserved per slot, "
+                                     "growing in %lld-cell steps\n",
+                             (long long) (ps.n_slots * 4), (long long) o.max_context,
+                             (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                             (long long) ps.host_committed_cells, (double) reserved / 1073741824.0,
+                             (long long) strata::core::qsa_host_kv_step_cells());
+            } else
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ps.n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -14515,6 +14528,43 @@ int main(int argc, char** argv) {
             for (auto& d : spill_writer->take_done()) n += d.item.bytes();
             return n;
         };
+        // Track 1: host K/V growth runs the same physical-RAM guard as parking: sample first, and if the
+        // delta does not fit beside the floor, give back the pools' idle bytes and the heap, then evict
+        // the oldest parked conversations (spilling them to the disk tier when one is on) before refusing.
+        // A refusal leaves every state at its current window; the request that needed more ends in ERR.
+        strata::core::qsa_set_host_kv_admit_fn(
+            [&](uint64_t delta, std::string& aerr) -> bool {
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                auto fits = [&]() {
+                    const auto mem = strata::core::sample_host_memory();
+                    return strata::core::conversation_memory_admit(
+                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, delta, floor);
+                };
+                if (fits()) return true;
+                if (pools_budget.idle_bytes() > 0) { pools_budget.shrink((size_t) -1); if (fits()) return true; }
+                if (strata::core::release_free_heap() && fits()) return true;
+                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                    fits, [] { const auto m = strata::core::sample_host_memory();
+                               return m ? std::optional<uint64_t>(m->available) : std::nullopt; },
+                    [&]() -> size_t {
+                        const size_t b = conversations.oldest_evictable_bytes();
+                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                        if (spill_writer) { spill_writer->wait_idle(); spill_reclaim(); }
+                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                        return b;
+                    },
+                    conversations.slots(),
+                    delta > UINT64_MAX - floor ? UINT64_MAX : delta + floor,
+                    (uint64_t) conversations.evictable_bytes());
+                if (r.evicted)
+                    std::fprintf(stderr, "strata serve: host K/V growth: evicted %zu parked conversation%s to admit "
+                                 "%llu MiB\n", r.evicted, r.evicted == 1 ? "" : "s",
+                                 (unsigned long long) (delta >> 20));
+                if (!r.fits && aerr.empty())
+                    aerr = "host K/V growth refused: " + std::to_string(delta >> 20) + " MiB plus a "
+                           + std::to_string((long long) (floor >> 20)) + " MiB floor does not fit";
+                return r.fits;
+            });
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
         // flight once written).  How many conversations went.
         auto spill_clear = [&]() -> size_t {

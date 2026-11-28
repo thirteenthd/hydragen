@@ -1317,6 +1317,96 @@ int64_t qsa_cow_arena_deferred_bytes() {
 }
 bool qsa_cow_arena_elastic() { return g_cow_elastic; }
 
+// ============================ TRACK 1: the demand-paged host K/V copy ============================
+// STRATA_HOST_KV_DEMAND / HG_HOST_KV_DEMAND: default ON (1); "0" keeps the static full-capacity copy.
+// STRATA_HOST_KV_INIT (default 16384 cells ~ 0.19 GiB per session on ms01's 12 QSA layers) and
+// STRATA_HOST_KV_STEP (default 16384) size the initial window and the growth; both are rounded up to
+// the 64 KiB commit lattice inside HostKvDemand. The mechanism and its ms01 micro-probe are documented
+// in host_kv_demand.hpp; the first chunk's UVA 1:1 check is the gate, so a WDDM-style driver that gives
+// registered chunks a separate device alias falls back to the static path automatically.
+static const bool g_host_kv_demand = [] {
+    const char* e = hg_getenv("STRATA_HOST_KV_DEMAND");
+    return e == nullptr || e[0] != '0';
+}();
+static int64_t host_kv_init_cells() {
+    if (const auto v = hg_env_u64("STRATA_HOST_KV_INIT"); v && *v > 0) return (int64_t) *v;
+    return 16384;
+}
+static int64_t host_kv_step_cells() {
+    if (const auto v = hg_env_u64("STRATA_HOST_KV_STEP"); v && *v > 0) return (int64_t) *v;
+    return 16384;
+}
+int64_t qsa_host_kv_step_cells() { return host_kv_step_cells(); }
+// The per-cell byte size of each host array, in the order HostKvDemand lays them out (the same
+// order the carve below assigns them): hybrid {k_q, k_scale, v_q4}, q4 {k_q4, v_q4},
+// int8 {k_q, v_q, k_scale, v_scale}, fp16 {k_pool, v_pool}.
+static int host_kv_per_cell(const QsaShapes& s, const QsaState& st, size_t* per) {
+    const size_t q4b = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const size_t scale = (size_t) s.n_head_kv * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    if (st.kv_hybrid) { per[0] = (size_t) s.n_head_kv * s.head_dim; per[1] = scale; per[2] = q4b * s.n_head_kv; return 3; }
+    if (st.kv_q4) { per[0] = q4b * s.n_head_kv; per[1] = q4b * s.n_head_kv; return 2; }
+    if (st.kv_int8) {
+        per[0] = (size_t) s.n_head_kv * s.head_dim; per[1] = per[0];
+        per[2] = scale; per[3] = scale;
+        return 4;
+    }
+    per[0] = (size_t) s.n_head_kv * s.head_dim * 2; per[1] = per[0];
+    return 2;
+}
+// the host-RAM admit hook (--serve wires it; see qsa_set_host_kv_admit_fn)
+static std::function<bool(uint64_t, std::string&)> g_host_kv_admit;
+void qsa_set_host_kv_admit_fn(std::function<bool(uint64_t delta_bytes, std::string& err)> fn) {
+    g_host_kv_admit = std::move(fn);
+}
+bool qsa_host_kv_admit_query(uint64_t delta_bytes, std::string& err) {
+    return !g_host_kv_admit || g_host_kv_admit(delta_bytes, err);
+}
+size_t qsa_host_kv_committed_bytes(const QsaState& st) { return st.host_allocation_bytes; }
+size_t qsa_host_kv_reserved_bytes(const QsaState& st) {
+    return st.host_reserved_bytes ? st.host_reserved_bytes : st.host_allocation_bytes;
+}
+uint64_t qsa_host_kv_delta_bytes(const QsaState& st, int64_t need_cells) {
+    if (!st.host_demand_paged || st.host_demand == nullptr || need_cells <= st.host_committed_cells) return 0;
+    const int64_t L = HostKvDemand::lattice(st.host_demand->per_cell, st.host_demand->num_arrays);
+    int64_t target = std::min(st.host_demand->max_cells,
+                              (need_cells / L + (need_cells % L ? 1 : 0)) * L);
+    return st.host_demand->delta_bytes(target);
+}
+bool qsa_host_kv_ensure(QsaState& st, int64_t need_cells, std::string& err) {
+    if (!st.host_demand_paged) return true;                       // static copy: always fully backed
+    if (need_cells <= st.host_committed_cells) return true;       // hot decode fast path
+    if (st.host_demand == nullptr) { err = "host K/V demand: state has no span"; return false; }
+    if (need_cells > st.max_cells) {
+        err = "host K/V demand: need " + std::to_string(need_cells) + " cells exceeds the context ("
+              + std::to_string(st.max_cells) + ")";
+        return false;
+    }
+    HostKvDemand& d = *st.host_demand;
+    int64_t target = std::min(d.max_cells,
+                              (need_cells / d.step_cells + (need_cells % d.step_cells ? 1 : 0)) * d.step_cells);
+    const uint64_t delta = d.delta_bytes(target);
+    if (g_host_kv_admit && !g_host_kv_admit(delta, err)) {
+        if (err.empty()) err = "host K/V demand: host RAM admit refused";
+        return false;
+    }
+    return qsa_host_kv_grow_admitted(st, need_cells, err);
+}
+bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err) {
+    if (!st.host_demand_paged) return true;
+    if (need_cells <= st.host_committed_cells) return true;
+    if (st.host_demand == nullptr) { err = "host K/V demand: state has no span"; return false; }
+    if (need_cells > st.max_cells) { err = "host K/V demand: need exceeds the context"; return false; }
+    HostKvDemand& d = *st.host_demand;
+    int64_t target = std::min(d.max_cells,
+                              (need_cells / d.step_cells + (need_cells % d.step_cells ? 1 : 0)) * d.step_cells);
+    const size_t before = d.committed_bytes();
+    if (!d.grow_to(target, err)) return false;
+    g_kv_host_bytes += d.committed_bytes() - before;
+    st.host_allocation_bytes = d.committed_bytes();
+    st.host_committed_cells = std::min(st.max_cells, d.committed_cells);
+    return true;
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -1719,6 +1809,57 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        bool demand_ok = false;
+        if (g_host_kv_demand && max_cells > 0) {
+            // Track 1: reserve the whole context once, commit + pin the first window. The span must
+            // cover at least what the static allocation covered (pages * page_size cells), and the
+            // first chunk's UVA 1:1 check inside reserve_and_commit is the platform gate.
+            auto dem = std::make_shared<HostKvDemand>();
+            size_t per[4];
+            const int nper = host_kv_per_cell(s, st, per);
+            const int64_t cover = (int64_t) pages * s.page_size;   // exactly what the static allocation covered
+            const int64_t init = host_kv_init_cells();
+            std::string derr;
+            if (init < cover && dem->layout(per, nper, cover, init, host_kv_step_cells(), derr) &&
+                dem->reserve_and_commit(dem->init_cells, derr)) {
+                st.host_demand = dem;
+                st.host_demand_paged = true;
+                st.host_cpu_base = dem->base;
+                st.host_device_base = dem->base;          // UVA 1:1 verified chunk by chunk
+                st.host_reserved_bytes = dem->span_bytes;
+                st.host_allocation_bytes = dem->committed_bytes();
+                st.host_committed_cells = std::min(max_cells, dem->committed_cells);
+                st.host_registered = false;               // unpinned through the demand descriptor
+                g_kv_host_bytes += st.host_allocation_bytes;
+                uint8_t* b = dem->base;
+                if (st.kv_hybrid) {
+                    st.host.k_q = (int8_t*) (b + dem->off[0]);
+                    st.host.k_scale = (uint16_t*) (b + dem->off[1]);
+                    st.host.v_q4 = b + dem->off[2];
+                } else if (st.kv_q4) {
+                    st.host.k_q4 = b + dem->off[0];
+                    st.host.v_q4 = b + dem->off[1];
+                } else if (st.kv_int8) {
+                    st.host.k_q = (int8_t*) (b + dem->off[0]);
+                    st.host.v_q = (int8_t*) (b + dem->off[1]);
+                    st.host.k_scale = (uint16_t*) (b + dem->off[2]);
+                    st.host.v_scale = (uint16_t*) (b + dem->off[3]);
+                } else {
+                    st.host.k_pool = (uint16_t*) (b + dem->off[0]);
+                    st.host.v_pool = (uint16_t*) (b + dem->off[1]);
+                }
+                demand_ok = true;
+            } else {
+                static bool said = false;
+                if (!said && !derr.empty()) {
+                    said = true;
+                    std::fprintf(stderr, "strata: host K/V demand paging unavailable (%s) - using the static "
+                                 "full-capacity copy for this and later sessions\n", derr.c_str());
+                }
+                dem->release();   // free any half-built span before falling back
+            }
+        }
+        if (!demand_ok) {
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         bool registered = false;
@@ -1753,6 +1894,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
+        }   // !demand_ok: the static full-capacity copy
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
@@ -1794,7 +1936,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 // cudaHostAlloc'd memory cannot go through munmap), give the bytes back to the counter the boot and
 // ab_recover price host_cap with, and null every pointer so a second release is a no-op.
 void qsa_state_release(QsaState& st) {
-    if (st.host_cpu_base != nullptr) {
+    if (st.host_demand_paged) {
+        // Track 1: unpin every exact chunk the span registered, then release the whole reservation.
+        if (st.host_demand) { st.host_demand->release(); st.host_demand.reset(); }
+        g_kv_host_bytes = g_kv_host_bytes > st.host_allocation_bytes
+                              ? g_kv_host_bytes - st.host_allocation_bytes : 0;
+        st.host_cpu_base = nullptr;
+        st.host_device_base = nullptr;
+        st.host = strata::kernels::KvHostPools{};
+        st.host_allocation_bytes = 0;
+        st.host_reserved_bytes = 0;
+        st.host_committed_cells = 0;
+        st.host_demand_paged = false;
+    } else if (st.host_cpu_base != nullptr) {
 #if !defined(_WIN32)
         if (st.host_registered) {
             (void) cudaHostUnregister(st.host_cpu_base);

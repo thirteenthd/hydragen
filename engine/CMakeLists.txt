@@ -243,6 +243,17 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     endif()
   endif()
   add_test(NAME park_disk_boot_test COMMAND park_disk_boot_test)
+  # Track 1: the demand-paged host K/V span - logic arms (lattice/layout/byte accounting) run anywhere;
+  # the driver arm is registered in the GPU section as host_kv_demand_cuda_test. Include-only CUDA
+  # headers, like park_disk_boot_test above: the TU calls no CUDA function in this build.
+  add_executable(host_kv_demand_test src/core/host_kv_demand_test.cpp)
+  target_include_directories(host_kv_demand_test PRIVATE include)
+  if(EXISTS /usr/local/cuda-13.1/include)
+    target_include_directories(host_kv_demand_test PRIVATE /usr/local/cuda-13.1/include)
+  elseif(CUDAToolkit_FOUND)
+    target_include_directories(host_kv_demand_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  endif()
+  add_test(NAME host_kv_demand_test COMMAND host_kv_demand_test)
   if(NOT TARGET decode_governor_test)
     add_executable(decode_governor_test tests/program/decode_governor_test.cpp)
     target_include_directories(decode_governor_test PRIVATE include)

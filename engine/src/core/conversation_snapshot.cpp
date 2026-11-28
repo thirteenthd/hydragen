@@ -687,6 +687,13 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
+    // Track 1: the target's demand-paged host copy must be backed through `upto` before the copy writes it;
+    // the source's cells [0, upto) were written through an ensure, so reading them is already safe - say so.
+    if (!qsa_host_kv_ensure(const_cast<QsaState&>(to), upto, error)) return false;
+    if (from.host_demand_paged && from.host_committed_cells < upto) {
+        error = "conversation snapshot: source host K/V is not committed that far";
+        return false;
+    }
     if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
         lf.pooled_rows != lt.pooled_rows || lf.data != lt.data || lf.value_data != lt.value_data ||
         lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled) {
@@ -727,6 +734,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!qsa_host_kv_ensure(const_cast<QsaState&>(st), upto, error)) return false;   // Track 1: back the host copy first
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};
@@ -768,6 +776,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return false;
     }
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
+    if (!qsa_host_kv_ensure(const_cast<QsaState&>(st), upto, error)) return false;   // Track 1: back the host copy first
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -906,6 +915,13 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
     plan.layers.clear();
     plan.layers.reserve(incoming.kv.size());
     const int64_t incoming_tokens = (int64_t) incoming.live.ids.size();
+    // Track 1: the swap writes host cells [0, max(active, incoming)) in every participating state - back
+    // the demand-paged copies first, then the range/alias checks below price against the committed bytes.
+    const int64_t swap_need = std::max(active_tokens, incoming_tokens);
+    for (size_t j = 0; j < main_layers; ++j)
+        if (!qsa_host_kv_ensure(const_cast<QsaState&>(ss.qsa_states[(size_t) ss.qsa_ord0 + j]), swap_need, error))
+            return false;
+    if (draft != nullptr && !qsa_host_kv_ensure(const_cast<QsaState&>(*draft), swap_need, error)) return false;
     for (size_t j = 0; j < incoming.kv.size(); ++j) {
         const bool index = j < main_layers;
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
@@ -913,6 +929,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
+            (st.host_demand_paged && st.host_committed_cells < swap_need) ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
             !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {
@@ -934,8 +951,13 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const auto aliases = pools(st);
         const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
         const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
-        if (!swap_range(st.host_cpu_base, st.host_allocation_bytes) ||
-            !swap_range(st.host_device_base, st.host_allocation_bytes)) {
+        // Track 1: a demand-paged state's arrays are carved from the FULL reserved span (their offsets are
+        // sized for max_cells), while host_allocation_bytes counts only the committed prefix. The range and
+        // alias bounds are therefore priced against the span; the write extent itself is guaranteed by the
+        // ensure above (committed >= swap_need >= every cell this swap touches).
+        const size_t va_bytes = st.host_reserved_bytes ? st.host_reserved_bytes : st.host_allocation_bytes;
+        if (!swap_range(st.host_cpu_base, va_bytes) ||
+            !swap_range(st.host_device_base, va_bytes)) {
             error = "conversation swap: invalid mapped allocation";
             return false;
         }
@@ -943,8 +965,8 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
             const size_t n = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
             if (!n) continue;
             const uintptr_t alias = reinterpret_cast<uintptr_t>(aliases[i]);
-            if (alias < base || alias - base > st.host_allocation_bytes ||
-                n > st.host_allocation_bytes - (alias - base)) {
+            if (alias < base || alias - base > va_bytes ||
+                n > va_bytes - (alias - base)) {
                 error = "conversation swap: host alias outside its allocation";
                 return false;
             }

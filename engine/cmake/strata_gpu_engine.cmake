@@ -463,6 +463,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(conversation_validation_test PRIVATE strata_engine)
     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+    # Track 1: the demand-paged host K/V span against the real driver - reserve/commit/pin/UVA/grow/
+    # release at the int8 streamed geometry, and the pin-budget refusal arm under a simulated ceiling.
+    add_executable(host_kv_demand_cuda_test src/core/host_kv_demand_test.cpp)
+    target_compile_definitions(host_kv_demand_cuda_test PRIVATE STRATA_TEST_HAS_CUDA)
+    target_link_libraries(host_kv_demand_cuda_test PRIVATE strata_engine)
+    add_test(NAME host_kv_demand_cuda_test COMMAND host_kv_demand_cuda_test)
+    set_tests_properties(host_kv_demand_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME host_kv_demand_refuse_test COMMAND host_kv_demand_cuda_test refuse)
+    set_tests_properties(host_kv_demand_refuse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+                         ENVIRONMENT "STRATA_TEST_PIN_BUDGET_MIB=8")
     if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)

@@ -3011,6 +3011,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
     if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
     if (mtp.device() != m.device) return decline("the drafter is on another device than this prefill path");
+    // Track 1: the appends below mirror into the drafter's host copy at [cell0, cell0+n): back it first
+    if (!core::qsa_host_kv_ensure(st, cell0 + n, err)) return false;
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
@@ -4222,6 +4224,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    // Track 1: this run's appends mirror into the host copy at cells [pos0, pos0+n); grow it before any
+    // KV prefetch, kv_stage_from_host or kv_append touches it.
+    if (!core::session_host_kv_ensure(ss, pos0 + n, err)) return false;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
@@ -8444,6 +8449,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
     core::SessionState* ssp = ss_of(0);
+    // Track 1: every segment's appends mirror into ITS session's host copy at [sg.pos0, sg.pos0+sg.n)
+    for (size_t i = 0; i < segs.size(); ++i)
+        if (core::SessionState* sx = ss_of(i);
+            sx != nullptr && !core::session_host_kv_ensure(*sx, segs[i].pos0 + segs[i].n, err))
+            return false;
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;

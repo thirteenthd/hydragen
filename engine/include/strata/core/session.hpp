@@ -104,6 +104,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// Track 1: make sure the session's demand-paged host K/V copies are committed and pinned through
+/// cell `need_cells - 1` before anything writes them (prefill, decode, verify, restore, swap).
+/// Prices the whole session delta, admits it ONCE (so we never grow half the layers and fail on
+/// the rest), then grows every layer without re-admitting. O(1) when already covered.
+bool session_host_kv_ensure(SessionState& s, int64_t need_cells, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

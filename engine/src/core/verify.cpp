@@ -3828,6 +3828,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    // Track 1: the window's appends mirror into the host copy at cells [pos0, pos0+T)
+    if (!session_host_kv_ensure(ss, pos0 + T, err)) { err = "verify: " + err; return false; }
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
@@ -5312,6 +5314,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+    // Track 1: every row's append mirrors into its slot's host copy at cell pos[t]
+    for (int t = 0; t < S; ++t)
+        if (!session_host_kv_ensure(*slots_[(size_t) rows[t]], pos[t] + 1, err)) {
+            err = "verify(batch): slot " + std::to_string(rows[t]) + ": " + err;
+            return false;
+        }
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -5982,6 +5990,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    // Track 1: the window's appends mirror into the host copy at cells [pos0, pos0+T)
+    if (!session_host_kv_ensure(ss, pos0 + T, err)) { err = "verify: " + err; return false; }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";

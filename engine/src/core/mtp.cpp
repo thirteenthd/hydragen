@@ -1733,6 +1733,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
+    // Track 1: this pass appends the window's K/V at cells [cell0, cell0+n) (a no-op on the ring state)
+    if (!qsa_host_kv_ensure(st_, cell0 + n, err)) return false;
     // cells the window can never reach again need no K/V
     const int64_t first_needed = this->first_needed();
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
@@ -1892,6 +1894,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    // Track 1: draft j writes its K/V at cell p + a + j; make sure the host copy is backed that far
+    if (!qsa_host_kv_ensure(st_, p + a + max_steps + 1, err)) return false;
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     const Clock::time_point t0 = Clock::now();
@@ -2743,6 +2747,11 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         err = "mtp batch: preconditions not met";
         return false;
     }
+    // Track 1: each slot's round writes K/V into ITS state at cells [pos0, pos0 + keep + max_t)
+    for (int c = 0; c < n_items; ++c)
+        if (MtpDrafter* d = items[c].slot; d != nullptr &&
+            !qsa_host_kv_ensure(d->kv_state_rw(), items[c].pos0 + items[c].keep + d->max_t(), err))
+            return false;
     const OnDevice on_device(device_);
     if (!ensure_batch_mtp_buffers(err)) return false;
 

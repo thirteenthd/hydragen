@@ -155,6 +155,50 @@ void session_release(SessionState& s) {
         strata::core::qsa_state_release(s.qsa_states[j]);
 }
 
+bool session_host_kv_ensure(SessionState& s, int64_t need_cells, std::string& err) {
+    if (s.qsa_alloc <= 0 || s.qsa_states == nullptr) return true;
+    int64_t min_committed = INT64_MAX;
+    uint64_t delta = 0;
+    bool any_paged = false;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        strata::core::QsaState& st = s.qsa_states[j];
+        if (!st.host_demand_paged) continue;
+        any_paged = true;
+        if (st.host_committed_cells < min_committed) min_committed = st.host_committed_cells;
+        if (need_cells > st.host_committed_cells) delta += strata::core::qsa_host_kv_delta_bytes(st, need_cells);
+    }
+    if (!any_paged || need_cells <= min_committed || delta == 0) return true;   // hot-path fast exit
+    if (!strata::core::qsa_host_kv_admit_query(delta, err)) {
+        if (err.empty()) err = "session_host_kv_ensure: host RAM admit refused";
+        return false;
+    }
+    uint64_t grown = 0, session_bytes = 0;
+    int64_t max_cells = 0, committed = INT64_MAX;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        strata::core::QsaState& st = s.qsa_states[j];
+        if (st.host_demand_paged && need_cells > st.host_committed_cells) {
+            const size_t before = st.host_allocation_bytes;
+            if (!strata::core::qsa_host_kv_grow_admitted(st, need_cells, err)) {
+                // Layers already grown in this call keep their chunks: every state stays individually
+                // valid, just larger than asked. A later ensure is a no-op for them.
+                err = "session_host_kv_ensure: layer " + std::to_string(j) + ": " + err;
+                return false;
+            }
+            grown += st.host_allocation_bytes - before;
+        }
+        if (st.host_demand_paged) {
+            max_cells = st.max_cells;
+            if (st.host_committed_cells < committed) committed = st.host_committed_cells;
+        }
+        session_bytes += st.host_allocation_bytes;
+    }
+    std::fprintf(stderr, "strata: host K/V grown to %lld of %lld cells (+%.2f GiB, %.2f GiB session, %.2f GiB total)\n",
+                 (long long) committed, (long long) max_cells,
+                 (double) grown / 1073741824.0, (double) session_bytes / 1073741824.0,
+                 (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+    return true;
+}
+
 #if defined(STRATA_GPU_METAL)
 }  // namespace strata::core
 namespace strata::metal_engine {
@@ -309,6 +353,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (!session_host_kv_ensure(s, pos + 1, err)) return false;   // Track 1: the graph appends write the host copy at `pos`
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -327,6 +372,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         err = "session_replay_full: not captured with post graphs";
         return false;
     }
+    if (!session_host_kv_ensure(s, pos + 1, err)) return false;   // Track 1: the graph appends write the host copy at `pos`
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -612,6 +658,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
+    if (!session_host_kv_ensure(s, pos + 1, err)) return false;   // Track 1: the graph appends write the host copy at `pos`
 
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;
@@ -824,6 +871,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_host_kv_ensure(s, pos + 1, err)) return false;   // Track 1: qsa_layer appends write the host copy at `pos`
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
 

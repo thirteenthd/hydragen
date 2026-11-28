@@ -44,6 +44,8 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
+#include "strata/core/host_kv_demand.hpp"
+#include <memory>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
@@ -253,6 +255,15 @@ struct QsaState {
     /// (P5-5C.7) how `host_cpu_base` was pinned: true = anonymous mmap + cudaHostRegister (the WSL2 path),
     /// false = cudaHostAlloc.  qsa_state_release must unpin it the same way it was pinned.
     bool host_registered = false;
+    /// Track 1: demand-paged host K/V. When `host_demand_paged`, the host copy lives in a full-context
+    /// VA reservation committed and pinned in cell steps: `host_allocation_bytes` counts only the
+    /// COMMITTED bytes (so host_cap prices a fresh slot at its initial window), `host_reserved_bytes`
+    /// is the whole span the pointers were carved from, and `host_committed_cells` is how far the
+    /// copy is actually backed. The base pointers never move, so captured graphs stay valid as it grows.
+    bool host_demand_paged = false;
+    size_t host_reserved_bytes = 0;
+    int64_t host_committed_cells = 0;
+    std::shared_ptr<HostKvDemand> host_demand;   ///< the owned span descriptor when demand-paged
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -414,6 +425,28 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 /// subtracts the copy from qsa_kv_host_bytes().  The caller must have quiesced the device first: the
 /// mapped copy and the staging are still read by in-flight copies.  Idempotent on a null/unstreamed state.
 void qsa_state_release(QsaState& st);
+/// Track 1: commit + pin host K/V cells up to `need_cells` on a demand-paged state (no-op true on a
+/// static one, or when already committed). Refused (false, state untouched) when the need exceeds
+/// max_cells, the host-RAM admit callback refuses the delta, or the OS/driver refuses a chunk -
+/// chunks registered by the failed call are rolled back. Cheap O(1) fast path on the hot decode loop.
+bool qsa_host_kv_ensure(QsaState& st, int64_t need_cells, std::string& err);
+/// The same growth WITHOUT the admit check: session_host_kv_ensure prices and admits the whole
+/// session delta once, then grows every layer through this.
+bool qsa_host_kv_grow_admitted(QsaState& st, int64_t need_cells, std::string& err);
+/// The hook `--serve` wires so growth can reclaim first (evict parked conversations, spill to the
+/// park-disk tier, shrink the pools) before the engine refuses a request. Called with the delta a
+/// growth would add; returning false refuses it.
+void qsa_set_host_kv_admit_fn(std::function<bool(uint64_t delta_bytes, std::string& err)> fn);
+/// The configured growth step in cells (STRATA_HOST_KV_STEP / HG_HOST_KV_STEP, default 16384).
+int64_t qsa_host_kv_step_cells();
+/// Run the admit hook for one delta (true when no hook is installed). session_host_kv_ensure uses
+/// this to admit the whole session delta once before growing layers.
+bool qsa_host_kv_admit_query(uint64_t delta_bytes, std::string& err);
+/// Committed (pinned) and reserved (VA) bytes of one state's host copy; equal on a static state.
+size_t qsa_host_kv_committed_bytes(const QsaState& st);
+size_t qsa_host_kv_reserved_bytes(const QsaState& st);
+/// Bytes growing one state to `need_cells` would add (0 when already covered or not demand-paged).
+uint64_t qsa_host_kv_delta_bytes(const QsaState& st, int64_t need_cells);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
