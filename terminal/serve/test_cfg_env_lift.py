@@ -16,9 +16,10 @@ import serve.server as server  # noqa: E402
 from serve.server_parts import base  # noqa: E402
 
 _ENV_NAMES = ("STRATA_ADMIT_SHORT_FIRST", "STRATA_ADMIT_MAX_WAIT_S", "STRATA_YIELD_AFTER_S",
-              "STRATA_COALESCE_PREFILL", "STRATA_COALESCE_WAIT_MS")
+              "STRATA_COALESCE_PREFILL", "STRATA_COALESCE_WAIT_MS", "STRATA_CO_DEBUG")
 _CONSTS = [(server, "ADMIT_SHORT_FIRST"), (server, "ADMIT_MAX_WAIT_S"), (server, "YIELD_AFTER_S"),
-           (server, "COALESCE_PREFILL"), (base, "COALESCE_PREFILL"), (base, "COALESCE_WAIT_MS")]
+           (server, "COALESCE_PREFILL"), (base, "COALESCE_PREFILL"), (base, "COALESCE_WAIT_MS"),
+           (server, "CO_DEBUG"), (base, "CO_DEBUG")]
 
 
 class CfgEnvLift(unittest.TestCase):
@@ -40,12 +41,15 @@ class CfgEnvLift(unittest.TestCase):
     def test_config_env_arms_the_wrapper(self):
         server._apply_cfg_env({"env": {"STRATA_ADMIT_SHORT_FIRST": "8192",
                                        "STRATA_COALESCE_PREFILL": "4",
-                                       "STRATA_COALESCE_WAIT_MS": "120"}})
+                                       "STRATA_COALESCE_WAIT_MS": "120",
+                                       "STRATA_CO_DEBUG": "1"}})
         self.assertEqual(server.ADMIT_SHORT_FIRST, 8192)
         self.assertEqual(os.environ.get("STRATA_ADMIT_SHORT_FIRST"), "8192")
         self.assertEqual(base.COALESCE_PREFILL, 4)
         self.assertEqual(server.COALESCE_PREFILL, 4)      # the name server.py imported from base follows too
         self.assertEqual(base.COALESCE_WAIT_MS, 120)
+        self.assertTrue(base.CO_DEBUG)                    # §267: the diagnostic must ride cfg["env"] too
+        self.assertTrue(server.CO_DEBUG)
 
     def test_shell_value_without_config_env_stands(self):
         os.environ["STRATA_ADMIT_SHORT_FIRST"] = "4096"

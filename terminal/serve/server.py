@@ -82,6 +82,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_PREFILL,
     COALESCE_TOKENS,
     COALESCE_WAIT_MS,
+    CO_DEBUG,
     CTX_SLACK,
     ContextOverflow,
     EFFORT_TEXT,
@@ -491,7 +492,7 @@ _CFG_ENV_WRAPPER = (
     "STRATA_ADMIT_SHORT_FIRST", "STRATA_ADMIT_MAX_WAIT_S", "STRATA_YIELD_AFTER_S", "STRATA_YIELD_UNREAD",
     "STRATA_VISION_READY_S", "STRATA_VISION_ENCODE_S", "STRATA_ENGINE_READY_S", "STRATA_PEER_STALL_S",
     "STRATA_COALESCE_PREFILL", "STRATA_COALESCE_TOKENS", "STRATA_COALESCE_WAIT_MS",
-    "STRATA_COALESCE_MIN_REQS", "STRATA_COALESCE_BURST_MS",
+    "STRATA_COALESCE_MIN_REQS", "STRATA_COALESCE_BURST_MS", "STRATA_CO_DEBUG",
 )
 
 
@@ -525,7 +526,9 @@ def _apply_cfg_env(cfg: dict) -> None:
     b.COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))
     b.COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
     b.COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
-    for n in ("COALESCE_PREFILL", "COALESCE_TOKENS", "COALESCE_WAIT_MS", "COALESCE_MIN_REQS", "COALESCE_BURST_MS"):
+    b.CO_DEBUG = os.environ.get("STRATA_CO_DEBUG", "") != ""
+    for n in ("COALESCE_PREFILL", "COALESCE_TOKENS", "COALESCE_WAIT_MS", "COALESCE_MIN_REQS", "COALESCE_BURST_MS",
+              "CO_DEBUG"):
         g[n] = getattr(b, n)
 
 
@@ -2125,12 +2128,11 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _coalesce(self, cancel, lead_prompt, lead_slot=None):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         picked = []
-        total = len(lead_prompt)
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
@@ -2140,10 +2142,24 @@ class StrataEngine:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         if recent < COALESCE_MIN_REQS:
+            if CO_DEBUG:
+                print(f"[co-dbg] gate closed: seen {recent} need {COALESCE_MIN_REQS} "
+                      f"(wait_lens {len(self.wait_lens)}, arrivals {len(self.arrivals)})", flush=True)
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        if CO_DEBUG:
+            with self.slot_cv:
+                print(f"[co-dbg] gate open: seen {recent} wait_lens {len(self.wait_lens)}", flush=True)
         with self.slot_cv:
+            agreed: dict = {}
+            # §265: the token budget counts UNREAD tokens - what the pass actually reads.  A continuation of a
+            # conversation a slot already holds reads only its new turn (the engine adopts the held prefix into the
+            # slot's own sessions); counting raw prompt lengths kept the gate shut exactly for the agentic
+            # continuations the pass is worth most on (a ~20k context with ~5k unread lost its slot to the 16k cap).
+            lead_unread = len(lead_prompt) - (self._slot_prefix(lead_slot, lead_prompt, agreed)
+                                              if lead_slot is not None and 0 <= lead_slot < self.batch else 0)
+            total = lead_unread
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2151,23 +2167,31 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32:
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
                     break
+                unread = len(prompt) - self._slot_prefix(slot, prompt, agreed)
+                if total + unread > COALESCE_TOKENS:
+                    if CO_DEBUG:
+                        print(f"[co-dbg] follower slot {slot} unread {unread} over budget at total {total}: skip", flush=True)
+                    continue
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
-                self.slot_held[slot] = []
+                self.slot_held[slot] = list(prompt[:-1])   # §265: after the pass the slot holds the prompt minus its last token
                 rq._strata_preslot = slot
                 rq._strata_co = True
-                total += len(prompt)
+                total += unread
                 picked.append((slot, prompt))
+                if CO_DEBUG:
+                    print(f"[co-dbg] follower slot {slot} prompt {len(prompt)} prefix {len(prompt) - unread} unread {unread}",
+                          flush=True)
         for slot, prompt in picked:
             self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
         if picked:
-            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
-                  f"request's {len(lead_prompt)}", flush=True)
+            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) read with this request's {len(lead_prompt)} "
+                  f"tokens ({total} unread in the pass, lead {lead_unread})", flush=True)
 
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
@@ -2547,7 +2571,7 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
-                        self._coalesce(cancel, prompt)
+                        self._coalesce(cancel, prompt, slot)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None

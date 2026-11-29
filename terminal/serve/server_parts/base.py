@@ -288,6 +288,7 @@ COALESCE_PREFILL = max(0, int(os.environ.get("STRATA_COALESCE_PREFILL") or 0))
 
 
 COALESCE_TOKENS = max(256, int(os.environ.get("STRATA_COALESCE_TOKENS") or 16384))   # prompt tokens read together at most
+CO_DEBUG = os.environ.get("STRATA_CO_DEBUG", "") != ""   # §267: per-follower coalesce decisions on stderr; diagnostics only
 
 
 COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))       # a burst's later requests register within this long
