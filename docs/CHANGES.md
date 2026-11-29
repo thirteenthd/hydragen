@@ -4192,3 +4192,21 @@ mechanism: reuse holds at 71.8% across all waves. The next lever is decode-side 
 expert-cache tier under concurrent slot sessions (the trim floor named in §263).
 
 counter 217.
+
+## §270-§273 — decode-side mechanism arms T / U / fan-out / V (2026-11-29, ms01, binary `68a7fab7` unchanged throughout, phase 2 only): four hypotheses, four negatives — the C=4 decode ceiling is the batch step itself, not capacity, reads, hot-set overlap, or draft chains (counter 218)
+
+**§270 arm T `opt-t-kvhold` (`~/g9/opt273`): elastic K/V trim floor — NEGATIVE (inert).** The shipping shape runs with `kv_grow` off — no `K/V grown to` line exists in any arm log — so `STRATA_KV_GROW_HOLD=1` never reached a live path: `kvg_trim`'s hold floor (`generate.cpp:12017`) only runs when `kvg.on`. The S-vs-T wave deltas were run-to-run variance; arm T is not a result. The trim-floor idea from §263 is dead.
+
+**§271 arm U `opt-u-concread` (`~/g9/opt274`): read serialization via the prefill loan — NEGATIVE.** The shipped read loans the cache: `the prompt path borrows 3429 CUDA0 cache slots (5.57 GiB)` out of 3822 — during a read the batch windows' experts are gone, and `run_conc` (`STRATA_BATCH_CONCURRENT_READ=1`) refuses to overlap the read with batch windows unless `--no-prefill-borrow` (bail at `generate.cpp:22733`). Arm U = concurrent read + no-borrow + `--prefill auto:4096`. The withheld reserve is bigger than the chunk arithmetic suggested: `prefill(owned) 2880` MiB, expert cache down to **2070 slots**, decode hit **67.2%** (S: 86.6%). The witness armed (`the prompt path allocates its own buffers`), co-reads even attempted (`coread=2 declined=2`). Waves: C=1 dec 66.2, C=2 31.6, C=4 **19.2** (C4/C1 ratio 0.29 vs S's 0.30); C=4 `ttftT1 p95 31.4 s`. The capacity cost ate the overlap before the overlap could pay.
+
+**§272 fan-out wave (`4S`, harness patched): union saturation — NEGATIVE.** If C=4 decode were expert-fetch-bandwidth-bound, four streams of ONE conversation (identical routing distribution, union saturates at the solo set) should decode at solo rate. `run_wave` gained a shared-conversation mode (session id `fan0`, value-based canary dedup so the audit stays meaningful); run atop the arm-S shape: `WAVE C=4S dec=14.1 perstream=14.2` — **worse** than disjoint C=4 (18.5–30.0 the same night). Identical conversations add contention, not sharing: the batch step does not dedupe expert fetches across streams within a step.
+
+**§273 arm V `opt-v-spec2` (`~/g9/opt275`): per-session draft chain — NEGATIVE.** If the coupled-draft chain (spec 4 = four batch-1 forwards per session per window step, serial across sessions) were the ceiling, halving it would lift the C=4/C=1 ratio. C=1 dec 71.7, C=4 dec 28.3 — ratio **0.395** vs S′'s 0.41 (same night, spec 4). No change; the draft chain is not the ceiling.
+
+**The shape of the ceiling (itl vs perstream, all arms):** at C=4 the inter-token p50 only doubles (14.2→29.1 ms) while per-stream decode falls 3.4×. Two separable costs: (a) stepping scales sub-linearly — fleet ~138/s at C=4 vs 70/s solo (2× for 4 streams; per-stream ~0.5× solo) because fetches are not shared within a step (§272); (b) inter-turn waits inside the decode window — `ttftT234 p50 1.9 s -> 5.9 s` at C=4, the turn-boundary prefill/restore queueing across streams. Per-stream >100% needs both per-step fetch dedup and turn-boundary queue elimination; neither exists in the current batch step.
+
+**Cross-cutting artifacts logged for future arms:** (1) `--expert-profile-save` writes the learned profile back into the same bin the next boot reads — consecutive arms warm-start on the previous arm's learned routing (hit 86.6→89.1→89.9 across S→S′→V); cross-arm comparisons inherit this. (2) n=1 run-to-run variance is large (S vs S′ C=4 dec 18.5 vs 30.0). (3) Boot-poll flaw: `/v1/models` answers while the engine is still loading experts — gates then read an empty log (cost arm V two launches); fixed in `opt275_run.sh` by waiting for the `initial K_active` banner before gating. (4) A mkcfg slug rename must also rename the OUT paths or the engine log lands in the previous arm's directory.
+
+Next lever: per-step expert-fetch dedup in the batch window (`generate.cpp` batch-step region ~18404–18520) and/or turn-boundary queue elimination. The knobs are exhausted; the decode ceiling is mechanism.
+
+counter 218.
