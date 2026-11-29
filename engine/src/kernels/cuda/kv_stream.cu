@@ -546,6 +546,48 @@ void kv_stream_cow_release(const KvStreamMap& m, void* stream) {
     cow_release_kernel<<<128, 512, 0, (cudaStream_t) stream>>>(m);
 }
 
+// P2-C.6 (idle-release): the same pin drop for a holder that SURVIVES its pins: the borrowed entries
+// go cold (-1, the fork machinery's own cold marker: resolve re-adopts shared pages in one step,
+// cow-m1d, or reads them from the host copy) so the table never names a slot the holder no longer
+// holds a ref on.  Without the cold, a cached state's entries would dangle once the ended owner's
+// range is freed and re-claimed.
+__global__ void cow_release_cold_kernel(KvStreamMap m) {
+    const long long b0 = m.slot_base, n = m.n_slots;
+    for (long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x; b < m.n_blocks;
+         b += (long long) gridDim.x * blockDim.x) {
+        const int32_t s = m.page_table[b];
+        if (s >= 0 && !(s >= b0 && s < b0 + n)) {
+            atomicSub(&m.slot_use[s], 1);
+            m.page_table[b] = -1;
+        }
+    }
+}
+
+void kv_stream_cow_release_cold(const KvStreamMap& m, void* stream) {
+    if (m.slot_use == nullptr) return;
+    cow_release_cold_kernel<<<128, 512, 0, (cudaStream_t) stream>>>(m);
+}
+
+// P2-C.6 (zombie cure): one registered table's pins on a named range, dropped and colded.  The
+// cure driver (layer.cpp) skips the owner's own table, so the range's seed ref (use 1) survives
+// and cow_range_clean's use>1 test is the right gate afterwards.
+__global__ void cow_unpin_range_kernel(int32_t* pt, long long n_blocks, int* use,
+                                       long long base, long long n) {
+    for (long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x; b < n_blocks;
+         b += (long long) gridDim.x * blockDim.x) {
+        const int32_t s = pt[b];
+        if (s >= base && s < base + n) {
+            atomicSub(&use[s], 1);
+            pt[b] = -1;
+        }
+    }
+}
+
+void kv_stream_cow_unpin_range(int32_t* pt, long long n_blocks, int* use,
+                               long long base, long long n, void* stream) {
+    cow_unpin_range_kernel<<<128, 512, 0, (cudaStream_t) stream>>>(pt, n_blocks, use, base, n);
+}
+
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");

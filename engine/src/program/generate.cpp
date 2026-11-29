@@ -332,6 +332,10 @@ bool under_wddm() {
 static int64_t g_lend_keep = 128;
 // (dyn-conc P2 stage C.5) STRATA_COW_CACHE_FUND=1: collateralized arena admission reservation.
 static bool g_cow_cache_fund = false;
+// P2-C.6 (opt-in): the idle sweep drops stale CoW pins from idle sessions so ended owners' zombie
+// ranges go clean, the arena trims, and the expert cache reclaims the chunks.  Default off: the
+// path is byte-identical without the knob.
+static bool g_cow_idle_release = false;
 static bool g_unified_pool_want = false;   // P5-5B: the elastic arena asked for a VMM-backed expert cache (survives the --kv-grow block's set_vmm below)
 
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
@@ -5123,7 +5127,12 @@ int main(int argc, char** argv) {
                     if (g_cow_cache_fund) {
                         strata::core::ExpertCache::set_vmm(true);
                         std::fprintf(stderr, "strata generate: cow: cache-funded arena reservation collateral on (Stage C.5)\n");
-                    }
+                    }                    // P2-C.6 (opt-in): idle-release.
+                    const char* ir = hg_getenv("STRATA_COW_IDLE_RELEASE");
+                    g_cow_idle_release = ir != nullptr && ir[0] == '1';
+                    if (g_cow_idle_release)
+                        std::fprintf(stderr, "strata generate: cow: idle-release on (idle sweeps drop stale CoW "
+                                             "pins, trim and reclaim hand the chunks back)\n");
                     // P5-5B.2: the unified pool is ON by default.  An elastic arena implies a VMM-backed
                     // expert cache, so the pool can lend the cache's cold chunks to the arena and to a
                     // deferred session's cudaMalloc without the manual STRATA_COW_CACHE_FUND=1;
@@ -18289,6 +18298,44 @@ int main(int argc, char** argv) {
             // back — the sweep reclaims once, with all of it free.
             return true;
         };
+        // P2-C.6 (STRATA_COW_IDLE_RELEASE=1, opt-in): the detached slots released their own pins,
+        // but a sibling table that still names an ended owner's range leaves it a zombie, and a
+        // zombie counts as owned: trim refuses above it, free VRAM stays under the reserve line,
+        // and the reclaim no-ops (the §261 arm J witness: live stuck 323 slots under full with
+        // zero sessions attached, GAP-WARN reclaims 0).  This pass drops the foreign pins of every
+        // idle session, colding the borrowed entries (-1: the fork machinery's own cold marker;
+        // resolve re-adopts shared pages in one step, cow-m1d, or reads them from the host copy),
+        // cures any zombie pin held by a table the session walk cannot name (the peer registry
+        // scan), sweeps the zombies, and trims: the chunks go back and the reclaim that follows
+        // grows the cache with them.  The main session's pins and the cure run only when nothing
+        // is active; the sweep and trim are safe regardless.
+        auto cow_idle_release_pass = [&]() -> void {
+            if (!g_cow_idle_release || !cow_pool.on || xcache.slots() >= xcache.full_slots()) return;
+            const int64_t z0 = strata::core::qsa_cow_zombie_count();
+            bool any_active = false;
+            for (const BSlot& s2 : bs) if (s2.active) { any_active = true; break; }
+            size_t nrel = 0;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                if (bs[b].active || !bs[b].cached || !bslot_ss[0][(size_t) b]) continue;
+                strata::core::SessionState& su = *bslot_ss[0][(size_t) b];
+                for (int64_t qi = 0; qi < su.qsa_alloc; ++qi)
+                    strata::core::qsa_cow_release_cold(su.qsa_states[qi]);
+                ++nrel;
+            }
+            if (!any_active)
+                for (int64_t qi = 0; qi < ss.qsa_alloc; ++qi)
+                    strata::core::qsa_cow_release_cold(ss.qsa_states[qi]);
+            const int64_t cured = !any_active ? strata::core::qsa_cow_zombie_cure() : 0;
+            strata::core::qsa_cow_zombie_sweep();
+            const int64_t trimmed = strata::core::qsa_cow_arena_trim();
+            std::fprintf(stderr, "strata: cow: idle-release: %zu idle session(s) un-pinned, "
+                                 "%lld zombie pin(s) cured (zombies %lld -> %lld), "
+                                 "%lld window slot(s) trimmed (live %lld of %lld)%s\n",
+                         nrel, (long long) cured, (long long) z0,
+                         (long long) strata::core::qsa_cow_zombie_count(), (long long) trimmed,
+                         (long long) xcache.slots(), (long long) xcache.full_slots(),
+                         any_active ? " [active: cure and main-session pins held]" : "");
+        };
         auto sweep_idle_detach = [&](const char* reason = nullptr) -> size_t {
             if (slot_detach_ms <= 0) return 0;
             const Clock::time_point tsw = Clock::now();
@@ -18302,6 +18349,9 @@ int main(int argc, char** argv) {
                 oldest = std::max(oldest, (long long) std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count());
                 if (detach_slot((int) b)) ++nsw;
             }
+            if (g_cow_idle_release && cow_pool.on &&
+                (nsw > 0 || strata::core::qsa_cow_zombie_count() > 0))
+                cow_idle_release_pass();
             // P5-5C.2: every idle slot's arena is back now — reclaim once, so the expert cache grows with
             // the whole freed region in view (solo N=1 snaps toward full_slots in one step, not one slot
             // at a time).
@@ -19837,6 +19887,7 @@ int main(int argc, char** argv) {
         // (zero wakeups, zero log lines).  A line or EOF that races a wake-up goes to the caller.
         enum class IdleWait { Line, Eof, Failed };
         auto wait_next_line_with_idle_detach = [&](std::string& out) -> IdleWait {
+            int64_t zw_last = -1;   // P2-C.6: zombie-wake change detection (one wake per count change)
             for (;;) {
                 const int64_t now_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
                     Clock::now().time_since_epoch()).count();
@@ -19854,7 +19905,23 @@ int main(int argc, char** argv) {
                 }
                 const strata::program::IdleTickPlan plan =
                     strata::program::plan_idle_detach_tick(snaps, now_ms, slot_detach_ms, idle_detach_tick_on);
-                if (!plan.armed) return next_line(out) ? IdleWait::Line : IdleWait::Eof;
+                if (!plan.armed) {
+                    // P2-C.6: nothing is due for detach, but zombie-pinned arena may still be holding
+                    // the expert cache under its boot size: wake on a bounded beat while the zombie
+                    // count keeps changing, run the release pass, and re-plan.
+                    const int64_t zn = g_cow_idle_release && cow_pool.on &&
+                        xcache.slots() < xcache.full_slots()
+                        ? strata::core::qsa_cow_zombie_count() : (int64_t) 0;
+                    if (zn > 0 && zn != zw_last) {
+                        zw_last = zn;
+                        const LineWait lw = next_line_for(out, 2000);
+                        if (lw == LineWait::Line) return IdleWait::Line;
+                        if (lw == LineWait::Eof) return IdleWait::Eof;
+                        cow_idle_release_pass();
+                        continue;
+                    }
+                    return next_line(out) ? IdleWait::Line : IdleWait::Eof;
+                }
                 if (plan.wait_ms > 0) {
                     const LineWait lw = next_line_for(out, plan.wait_ms);
                     if (lw == LineWait::Line) return IdleWait::Line;

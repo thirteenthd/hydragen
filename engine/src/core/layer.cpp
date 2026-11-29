@@ -1068,6 +1068,65 @@ static void cow_free_push(int64_t ord, int64_t base, int64_t n) {
         else ++i;
 }
 
+// P2-C.6: the zombie sweep, public.  A zombie is an ended owner's range a sibling table still names;
+// it counts as owned, so trim refuses above it and the pool's reclaim starves.  Any release (or a
+// deliberate pin drop, qsa_cow_release_cold) can be the last one: re-sweep after each.
+void qsa_cow_zombie_sweep() {
+    for (size_t o = 0; o < g_cow_zombie.size(); ++o) {
+        std::vector<CowRange>& zl = g_cow_zombie[o];
+        for (size_t r = 0; r < zl.size();)
+            if (cow_range_clean((int64_t) o, zl[r].base, zl[r].n)) {
+                cow_free_push((int64_t) o, zl[r].base, zl[r].n);
+                zl.erase(zl.begin() + (long) r);
+            } else ++r;
+    }
+}
+
+// P2-C.6: how many ended owners wait in the zombie list (the serve's idle-release trigger).
+int64_t qsa_cow_zombie_count() {
+    int64_t n = 0;
+    for (const auto& zl : g_cow_zombie) n += (int64_t) zl.size();
+    return n;
+}
+
+// P2-C.6 (zombie cure): a zombie range is pinned by a table the serve-side sweep cannot name as
+// a session (a holder that outlived its own detach, a lineage member whose release raced).  The
+// peer registry names every live table, so the cure scans them all: for each registered table
+// other than the range's own owner, every entry naming a slot in the range loses its ref and
+// goes cold (-1) — the same cold contract as qsa_cow_release_cold, so the holder's own later
+// release sees -1 and cannot double-drop.  The owner's seed ref (use 1) survives by construction
+// (its own table is skipped), which is exactly what cow_range_clean needs to see clean.
+// Quiesce is the caller's contract: run only when no request is generating.
+int64_t qsa_cow_zombie_cure() {
+    if (g_cow_zombie.empty() || g_cow_arenas.empty()) return 0;
+    int64_t unpin = 0;
+    for (size_t o = 0; o < g_cow_zombie.size() && o < g_cow_arenas.size(); ++o) {
+        int* use = g_cow_arenas[o].use;
+        if (use == nullptr) continue;
+        for (const CowRange& r : g_cow_zombie[o]) {
+            for (const auto& pe : g_cow_reg_h) {
+                if (pe.pt == nullptr || pe.ord != (int32_t) o) continue;
+                if (pe.base == r.base && pe.n_slots == (int32_t) r.n) continue;   // the owner's seed
+                std::vector<int32_t> tbl((size_t) pe.n_blocks);
+                if (pe.n_blocks <= 0 ||
+                    cudaMemcpy(tbl.data(), pe.pt, sizeof(int32_t) * (size_t) pe.n_blocks,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) continue;
+                int k = 0;
+                for (int32_t s : tbl) if (s >= r.base && s < r.base + (int32_t) r.n) ++k;
+                if (k == 0) continue;
+                strata::kernels::kv_stream_cow_unpin_range(pe.pt, pe.n_blocks, use, r.base, r.n, nullptr);
+                unpin += k;
+                if (cow_debug_env())
+                    std::fprintf(stderr, "arena: UNPIN ord %d base %lld n %lld from table conv %d "
+                                         "base %d n %d: %d entries\n",
+                                 pe.ord, (long long) r.base, (long long) r.n,
+                                 pe.conv, pe.base, pe.n_slots, k);
+            }
+        }
+    }
+    return unpin;
+}
+
 void qsa_cow_state_release(QsaState& st) {   // S8-v2: a session ending releases its arena range
     if (st.cow_ordinal < 0 || st.n_slots <= 0) return;
     const int64_t ord = st.cow_ordinal;
@@ -1086,12 +1145,20 @@ void qsa_cow_state_release(QsaState& st) {   // S8-v2: a session ending releases
                std::fprintf(stderr, "arena: ZOMBIE ord %lld base %lld n %lld\n",
                             (long long) ord, (long long) base, (long long) n); }
     // (S8-v2) this release may have been the last pin on an ended owner's range: sweep the zombies.
-    std::vector<CowRange>& zl = g_cow_zombie[(size_t) ord];
-    for (size_t r = 0; r < zl.size();)
-        if (cow_range_clean(ord, zl[r].base, zl[r].n)) {
-            cow_free_push(ord, zl[r].base, zl[r].n);
-            zl.erase(zl.begin() + (long) r);
-        } else ++r;
+    qsa_cow_zombie_sweep();
+}
+
+// P2-C.6: release for a holder that SURVIVES its pins: drop the foreign refs and cold the borrowed
+// entries (-1) so no table names a slot it holds no ref on.  The lineage reset mirrors
+// qsa_cow_release: the holder's fork lineage is gone; the next request re-forks.
+void qsa_cow_release_cold(QsaState& st) {
+    if (st.kv_mode != 1 || st.map.slot_use == nullptr) return;
+    strata::kernels::kv_stream_cow_release_cold(st.map, nullptr);
+    if (strata::kernels::CowPeer* pe = cow_reg_entry(st.map.page_table)) {
+        pe->conv = -1; pe->hhead = (int32_t) std::min<int64_t>(g_cow_join_hh, pe->n_slots / 2);
+        pe->floor = 0x7FFFFFFF;
+        cow_reg_reset_fields(*pe);
+    }
 }
 
 // ---- (dyn-conc P2) elastic arena windows: physical slots move between the arenas and the

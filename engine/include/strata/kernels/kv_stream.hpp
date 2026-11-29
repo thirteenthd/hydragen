@@ -142,6 +142,11 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 /// map reset: drop the holds this map pins on foreign pages. Both grid-stride table scans.
 void kv_stream_cow_fork_join(const KvStreamMap& to, const KvStreamMap& from, void* stream);
 void kv_stream_cow_release(const KvStreamMap& m, void* stream);
+// P2-C.6: pin drop + cold (-1) of the borrowed entries, for holders that survive their pins.
+void kv_stream_cow_release_cold(const KvStreamMap& m, void* stream);
+// P2-C.6 (zombie cure): drop one table's pins on a named arena range, colding the entries.
+void kv_stream_cow_unpin_range(int32_t* pt, long long n_blocks, int* use,
+                               long long base, long long n, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

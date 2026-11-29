@@ -363,6 +363,15 @@ int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::stri
                      const std::vector<int32_t>* ids = nullptr);
 /// cow-m1: decrement the refcounts of the foreign pages `to`'s table names, before its map is reset.
 void qsa_cow_release(QsaState& st);
+// P2-C.6: pin drop + cold (-1) of the borrowed entries, for a holder that survives its pins.
+void qsa_cow_release_cold(QsaState& st);
+// P2-C.6: re-sweep ended owners' ranges whose last sibling pin just dropped; public so the
+// serve's idle-release can run it after deliberate pin drops.
+void qsa_cow_zombie_sweep();
+// P2-C.6: zombies waiting in the list (the serve's idle-release trigger).
+int64_t qsa_cow_zombie_count();
+// P2-C.6 (zombie cure): drop zombie-range pins held by any registered table (quiesce required).
+int64_t qsa_cow_zombie_cure();
 /// (S8-v2) session teardown hook: drops the state's fork refs AND hands its claimed arena range back
 /// to the bump cursor when nothing else pins it.  Ranges a sibling still pins stay owned (a counted gap).
 void qsa_cow_state_release(QsaState& st);
