@@ -4000,3 +4000,8 @@ Agentic (same harness, same day): PRIME 7,478 ms (D 7,506). C=1 fleet **46.4** d
 Verdict: the owner's tiering bet holds where tiering lives — park/restore stayed clean (canary cross_leaks 0, PRIME unchanged) — but the resident window also sizes the ACTIVE KV streaming tail every window, and the RAM/SSD tiers do not serve that path; at 6,144 cells the 16.7K-prompt agentic wave pays it (dec 15.0 vs 20.6, fill 0.60). `opt-d-f16-nocoal` (8192) stays the fleet preset; `--kv-resident 6144` is a measured C<=2 / max-slots option (+58 boot slots, `vram_cap` 5, C=2 +16%). Canonical `:8181` restored loaded=1; canonical park/slot stores 0 new files.
 
 counter 210.
+
+## §257 — shipped `v0.0.2` window reverted to `--kv-resident 8192` on the §256 evidence; the §255 fixups (cfg-env lift, park stack, explicit arena demand, `user_args` pin, cache-mib 16384) are window-independent and retained (2026-11-28)
+
+§256 measured the 6,144-cell window as a trade, not a win, for the fleet preset: `+58` boot slots and `C<=2` gains against `C=4` fleet `-15.8%` with `27` KV-tail `OVERFLOW`. Both shipped configs (`strata-iq3xxs-m25-0213-ctx131k.json`, `strata-iq3s-m25-0213-ctx131k.json`) now carry the §252/§253 measured shape: `--kv-resident 8192` (args + `user_args` pin), `STRATA_COW_SLOT_CELLS=8192`, `STRATA_COW_ARENA_FLOOR=4096`, and `STRATA_COW_ARENA_SLOTS=34816` — the explicit demand figure `(1+2*8)*(8192/4)` the engine was silently raising to in §252, so the raise never fires and the window/arena mismatch row in CONFIG_REFERENCE Part 3 is closed by construction. `6144` is documented as a measured opt-in row (Max-Slots / Light-Concurrency) in Part 4. No new measurement (this restores the arm C/D shape); counter stays 210.
+
