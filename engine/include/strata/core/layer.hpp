@@ -367,7 +367,7 @@ void qsa_cow_release(QsaState& st);
 void qsa_cow_release_cold(QsaState& st);
 // P2-C.6: re-sweep ended owners' ranges whose last sibling pin just dropped; public so the
 // serve's idle-release can run it after deliberate pin drops.
-void qsa_cow_zombie_sweep();
+int64_t qsa_cow_zombie_sweep(bool trim = false);
 // P2-C.6: zombies waiting in the list (the serve's idle-release trigger).
 int64_t qsa_cow_zombie_count();
 // P2-C.6 (zombie cure): drop zombie-range pins held by any registered table (quiesce required).

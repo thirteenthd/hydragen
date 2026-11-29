@@ -5133,6 +5133,10 @@ int main(int argc, char** argv) {
                     if (g_cow_idle_release)
                         std::fprintf(stderr, "strata generate: cow: idle-release on (idle sweeps drop stale CoW "
                                              "pins, trim and reclaim hand the chunks back)\n");
+                    // §263: the hand-back completes at the release EVENT only on the quiescent paths
+                    // (idle sweep and zombie wake now reclaim right after the pass). Engine-side
+                    // trim-on-release was measured and reverted: mid-wave it strips admission
+                    // headroom and races a live map against a trimmed chunk (arm M, §263).
                     // P5-5B.2: the unified pool is ON by default.  An elastic arena implies a VMM-backed
                     // expert cache, so the pool can lend the cache's cold chunks to the arena and to a
                     // deferred session's cudaMalloc without the manual STRATA_COW_CACHE_FUND=1;
@@ -18349,13 +18353,17 @@ int main(int argc, char** argv) {
                 oldest = std::max(oldest, (long long) std::chrono::duration_cast<std::chrono::milliseconds>(tsw - s2.t_idle).count());
                 if (detach_slot((int) b)) ++nsw;
             }
+            bool pass_ran = false;
             if (g_cow_idle_release && cow_pool.on &&
-                (nsw > 0 || strata::core::qsa_cow_zombie_count() > 0))
+                (nsw > 0 || strata::core::qsa_cow_zombie_count() > 0)) {
                 cow_idle_release_pass();
+                pass_ran = true;
+            }
             // P5-5C.2: every idle slot's arena is back now — reclaim once, so the expert cache grows with
             // the whole freed region in view (solo N=1 snaps toward full_slots in one step, not one slot
-            // at a time).
-            if (nsw > 0 && cow_pool.on) cow_reclaim(adapt_quiesce);
+            // at a time).  §263: the release pass frees bytes the same way a detach does — the reclaim
+            // must fire for it too, or the hand-back waits for an unrelated detach sweep.
+            if ((nsw > 0 || pass_ran) && cow_pool.on) cow_reclaim(adapt_quiesce);
             // P5-5C.6: the arenas are back and the cache grew — K may step up.  §251: one step per
             // detached slot (recover_toward caps at the initial K), so a coalesced multi-slot
             // sweep walks K back toward the boot's value in one sweep, not one step per sweep.
@@ -19918,6 +19926,8 @@ int main(int argc, char** argv) {
                         if (lw == LineWait::Line) return IdleWait::Line;
                         if (lw == LineWait::Eof) return IdleWait::Eof;
                         cow_idle_release_pass();
+                        // §263: the wake IS the release event — hand the freed bytes to the cache now.
+                        if (cow_pool.on) cow_reclaim(adapt_quiesce);
                         continue;
                     }
                     return next_line(out) ? IdleWait::Line : IdleWait::Eof;

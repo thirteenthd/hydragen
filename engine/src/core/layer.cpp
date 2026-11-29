@@ -648,6 +648,7 @@ bool cow_debug_env() {   // (dyn-conc §221 hunt) opt-in arena event log; the de
 }
 std::vector<std::vector<CowRange>> g_cow_free;    // (S8-v2) per ordinal: released ranges, sorted by base
 std::vector<std::vector<CowRange>> g_cow_zombie;  // (S8-v2) per ordinal: ended owners still pinned by a sibling
+
 int64_t g_cow_arena_gaps = 0;      // (S8-v2) cumulative pinned-at-release events (telemetry)
 }
 struct ElasticPool {
@@ -1071,15 +1072,23 @@ static void cow_free_push(int64_t ord, int64_t base, int64_t n) {
 // P2-C.6: the zombie sweep, public.  A zombie is an ended owner's range a sibling table still names;
 // it counts as owned, so trim refuses above it and the pool's reclaim starves.  Any release (or a
 // deliberate pin drop, qsa_cow_release_cold) can be the last one: re-sweep after each.
-void qsa_cow_zombie_sweep() {
+int64_t qsa_cow_zombie_sweep(bool trim) {
+    int64_t freed = 0;
     for (size_t o = 0; o < g_cow_zombie.size(); ++o) {
         std::vector<CowRange>& zl = g_cow_zombie[o];
         for (size_t r = 0; r < zl.size();)
             if (cow_range_clean((int64_t) o, zl[r].base, zl[r].n)) {
                 cow_free_push((int64_t) o, zl[r].base, zl[r].n);
                 zl.erase(zl.begin() + (long) r);
+                ++freed;
             } else ++r;
     }
+    // §263: the last-ref event completes the release. A cleaned range sits on the free list until
+    // something gives the arena top back; without this, the bytes wait for the next detach sweep or
+    // idle-release pass (the "extended wait"). trim is opt-in: the release-path call keeps the
+    // default path byte-identical, the idle-release pass asks for the full hand-back.
+    if (trim && freed > 0) qsa_cow_arena_trim();
+    return freed;
 }
 
 // P2-C.6: how many ended owners wait in the zombie list (the serve's idle-release trigger).
@@ -1145,6 +1154,10 @@ void qsa_cow_state_release(QsaState& st) {   // S8-v2: a session ending releases
                std::fprintf(stderr, "arena: ZOMBIE ord %lld base %lld n %lld\n",
                             (long long) ord, (long long) base, (long long) n); }
     // (S8-v2) this release may have been the last pin on an ended owner's range: sweep the zombies.
+    // §263 measured WHY the sweep must not trim here: a mid-wave release that hands the arena top
+    // back strips the headroom the next admission needs (arm M: grow-fail, 477 experts evicted,
+    // re-grow, and a kv_stream reset on a map whose chunk had been trimmed). The sweep frees to
+    // the free list; the serve's quiescent pass (idle sweep / zombie wake) completes the hand-back.
     qsa_cow_zombie_sweep();
 }
 

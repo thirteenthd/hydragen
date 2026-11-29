@@ -4068,3 +4068,62 @@ counter 214.
 **Verdict.** The elasticity hole is **mechanically closed** — idle bytes do return to the expert cache and the cache does reach its full boot size during silence. The remaining problem is **policy, not plumbing**: on this battery the idle gap is 25 s and the next wave has identical demand, so every release is paid back at wave start as re-fork churn (the `fill` drop, present in both arms at C=1 `0.64/0.68` vs control `0.92`) and, in arm L, as re-acquisition pressure against the lend floor (the `503`, the hit-rate collapse). Keep `STRATA_COW_IDLE_RELEASE` **opt-in, unset in every shipped config**; the default path stays byte-identical to v0.0.2. Next iteration if resumed: gate the pass on an idle-age threshold (`STRATA_COW_IDLE_RELEASE_MS`, release only what has been idle far past the wave cadence) and measure with a long-gap leg — the 25 s-gap battery structurally cannot show that win. The registry cure stays (it is the safety net for pins the session walk cannot name; it cost nothing when it found nothing).
 
 counter 215.
+
+## §263 — event-driven arena release: built twice, measured twice, the wait was the point (2026-11-29, ms01)
+
+**Ask (user):** "build the arena release into the 'last CoW anchor release' so the release
+event isn't blocked unnecessarily and is still able to release correctly without extended
+wait time." §262's release pass ran on a timer; the ask was to complete the hand-back at the
+release event itself.
+
+**Static finding first (why the named hook was the wrong one):** the park CoW anchor is
+host-tier — `conversation_snapshot.cpp:128-133` and `generate.cpp:14835-14836`: the parked
+image's K/V bytes become views of the donor's *host* buffers, and the park-VRAM slots are
+separate `cudaMalloc`s. The anchor holds **no arena refs**, so firing a sweep at the
+conversation-cache eviction edge would free nothing. Arm L's cure had already host-copied and
+counted every registered table and found 0 pins on the surviving zombie ranges — the holder is
+a table not in `g_cow_reg`. Wiring a release event into the wrong site does nothing; the
+event was built where the refs actually drop: `qsa_cow_state_release`.
+
+**Variant 1 (arm M `opt-m-evtrim`, binary 495287005697d0bf236db5d75b26e88b):** trim inside the
+release event (`qsa_cow_state_release` → `qsa_cow_zombie_sweep(trim=true)` → `qsa_cow_arena_trim()`
+when the sweep cleaned a range; serve knob propagates via `qsa_cow_set_release_trim`). Boot
+byte-identical (expert 3815, unattached 7, lend-down 3242, flex 952, `GATE-OK live=3815
+full=3815`). Phase 1: N=1 66.1, N=2 85.7, **N=4 78.7 with all four streams at 400 tokens and
+errs=0** — mid-wave trim did fix the N=4 admission that 503'd in L — then **N=8: wall 0.9 s,
+toks=0, errs=8 (HTTP 503)**: the engine died mid-wave (`kv_stream: reset: invalid argument`,
+log line 791 — a live map pointing into a chunk the event-trim had unmapped) and the wrapper
+restarted it (two boots in one log). Phase 2 on the restarted engine: PRIME ttft 26,766 ms,
+C=1 fleet 39.2 fill 0.60, C=2 48.0/0.98, C=4 43.5/0.77, **CANARY 5/7**, hit 73.2%, zombie 96,
+idle-release 29, reclaims 3. Verdict: trim-on-release is unsafe (races a live map against a
+trimmed chunk — the arena trim guards check *owned* ranges, not stale entries in colded
+tables) and uneconomic mid-wave (the unowned arena top is the next admission's headroom).
+Reverted.
+
+**Variant 2 (arm M2 `opt-m2-evtrim`, binary c86f56d26d69c261aa8bbb67f618e61e):** trim stays
+off the release event; the *quiescent* paths complete the hand-back at their own events —
+`sweep_idle_detach` reclaims when the release pass ran, not only when a slot detached
+(`pass_ran`), and the §262 zombie wake reclaims right after its pass. Boot byte-identical.
+Phase 1: 65.7 / 83.6 / 65.0 (the N=4 503 returns, as in L) / **N=8 50.6 with all 3,200 tokens
+— better than L's 47.7/2,899, no restart**. Gap: `live=3815 full=3815` — closed, and the
+hand-back lands at the event: `arena trimmed to 4096 of 34816 window slots (0 chunks parked,
+144 given back)` at the quiescent point (zombies 0→0). GAP-WARN still prints (`reclaims 1->1`)
+because live==full means there is nothing left to reclaim — the warn is cosmetic at that point.
+Phase 2 is the indictment: the wave re-mints from a fully-trimmed arena against a cache that
+the new reclaims just grew — `arena grow attempt failed: 48 chunks asked, 0 in the bank,
+1 MiB free (mapped 10240 of 34816)` three times, each paid by the pool giving up 115 slots
+(605, then 720, then 837 experts evicted to CPU). C=1 fill **0.50** (comp 506 vs J's 968),
+**CANARY 5/7** again, hit 79.2%. The decode columns look field-best (C=2 dec 57.8, C=4 dec
+26.8 vs J's 19.9) but §260's fill law voids the comparison: fill < ~0.7 with a broken canary
+is degraded generation, not a win.
+
+**Verdict:** the extended wait was hysteresis, not a bug. Keeping the arena top across the gap
+is what lets the next wave start warm; completing the release at the event — either at every
+release (unsafe + thrash) or at the quiescent event (safe but re-mint thrash: grow-fail →
+deep expert eviction → fill collapse + canary break) — is battery-negative on the 25 s-gap
+shape. `STRATA_COW_IDLE_RELEASE` stays unset in every shipped config. If this axis is
+revisited the lever is not a better trigger but a **trim floor**: never trim below the
+headroom the boot pricing says the next wave needs (the `cow-deferred 1538 MiB` reservation
+already names it) — recorded as the P2-C.6 boundary, not scheduled.
+
+counter 216.
