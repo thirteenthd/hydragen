@@ -5128,7 +5128,13 @@ int main(int argc, char** argv) {
                     // expert cache, so the pool can lend the cache's cold chunks to the arena and to a
                     // deferred session's cudaMalloc without the manual STRATA_COW_CACHE_FUND=1;
                     // HG_UNIFIED_POOL=0 puts the cache back on plain cudaMalloc.
-                    if (!g_cow_cache_fund) {
+                    // §261: the pool is NOT redundant with the fund.  The cache-pricing ledger subtracts the
+                    // deferred-window holdback (cow_win) unless g_cow_cache_fund specifically, while the pool
+                    // only makes the cache lendable - so the old `!g_cow_cache_fund` guard made an explicit
+                    // STRATA_COW_CACHE_FUND=1 silently drop the whole pool.  Fund and pool are complementary
+                    // (collateral at sizing, lending at runtime); the pool decision now stands alone.
+                    // Default path unchanged: g_cow_cache_fund is false unless the flag is set.
+                    {
                         const char* up = hg_getenv("STRATA_UNIFIED_POOL");
                         if ((up == nullptr || up[0] != '0') && strata::core::qsa_cow_arena_elastic() &&
                             strata::core::vmm_available()) {
