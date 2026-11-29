@@ -4127,3 +4127,68 @@ headroom the boot pricing says the next wave needs (the `cow-deferred 1538 MiB` 
 already names it) — recorded as the P2-C.6 boundary, not scheduled.
 
 counter 216.
+
+**§264-§269 co-read chain (arms O, P, Q, R, S; binaries b360e55d -> ff09821f -> 68a7fab7).**
+The M1 inversion (read waiting prompts inside the lead's pass) was executed stage by stage, one
+variable per arm, all on per-arm scratch parks under ~/g9, canonical stores untouched.
+
+**§265 adoption (arm O, b360e55d):** a BCO whose prompt continues what the slot already holds
+ADOPTS that prefix instead of parking + zeroing + cold re-minting it (the single-slot shape).
+The shared prefix is measured by the engine against its own `bs[slot].ids`, not the wrapper's
+bookkeeping; `STRATA_CO_ADOPT_MIN` (default 256) floors it. Wrapper gate switched from raw
+prompt length to unread tokens. Boot byte-identical (`live=3815 full=3815`); phase-1 parity
+with arm N within noise; `adopting_nz=0` everywhere. Phase 2 failed the new gate:
+`coalesce never fired - the unread gate did not open`.
+
+**§266 arrival race (arm P, config-only, `STRATA_COALESCE_WAIT_MS=80`):** the gate lost a race,
+not a logic error - `_coalesce` runs ~3 ms after the lead takes the control lines while the
+followers' ~80 KB bodies land 5-30 ms later. With the wait the gate opened on 16.8K prompts
+(`wrapper_lines=5 engine_coreads=2`) but `no co-read adopted a held prefix - adoption tested
+nothing`. Phase-2 C=4 regressed (wall 115.0 s fleet 26.6 vs N's 76.7/41.1) - attribution
+unconfirmed, single sample.
+
+**§267 gated diagnostics (`STRATA_CO_DEBUG`, default off, both sides):** static reading could
+not separate eligibility rejection vs empty slot ids vs LCP-0 vs the adopt floor, so named skip
+reasons (`bad-slot/lead-slot/active/partial/detached/dup`), the LCP `held` line, the BCO parse
+line, and wrapper budget/pick logs went in behind one flag. Arm Q run 1 printed nothing: the
+flag never reached the wrapper.
+
+**§268 wrapper-knob law, proven again:** `STRATA_CO_DEBUG` was armed in `cfg["env"]` but absent
+from `_CFG_ENV_WRAPPER`, so `CO_DEBUG` stayed False (`/proc/<pid>/environ` confirmed). Run 2
+printed 31 co-dbg lines: the gate opens (`seen 4 wait_lens 3`) and every follower dies at
+`COALESCE_TOKENS=32768` (lead ~16.8K + follower ~16.8K > budget). `test_cfg_env_lift.py` now
+covers `CO_DEBUG` end to end (5/5 both hosts). The `BCO parsed slot N ids 0` scare was an
+instrumentation artifact: the line printed `cr.ids.size()` after `std::move` - a moved-from
+vector. The ids arrived (`pending 1/2/3`).
+
+**§269 engine-authoritative follower decision (arm S, 68a7fab7):** arm R (`COALESCE_TOKENS=98304`)
+showed the wrapper picking 3 followers and the engine parsing all three BCOs, yet no pass ran:
+the co-read gate lives inside `read_part`, and a lead whose whole prompt the engine reuses never
+enters it (`read_from >= n-1` -> empty cuts). Two fixes: the `co_tried`/`co_run` block hoisted
+out of `read_part` to handler scope, and a standalone trigger before the segment loop that runs
+a **leadless** pass when the set is non-empty and the lead read nothing. Inside the pass the
+engine is now the authority on what it holds: `conversations.common_best` (parked tier) is
+consulted per follower - a prompt the parked tier covers whole is skipped (`warm-parked`), and
+where parked beats the slot's own ids the admission must mount it (`parked-better`); the pass
+never cold re-mints what is parked. Witness (clean run): `BCO parsed slot 3 ids 16832` (real
+counts), `follower slot 0 ids=16836 slot_ids=0 held=0 parked=16749 -> skipped: parked-better`,
+`co-read: all 3 follower(s) warm or ineligible: no pass`, `P2-COREAD: warmdeclines=1`,
+`ALL-DONE failed=0`. The wrapper's `unread 16836` fiction (it cannot see the parked tier) is
+neutralized: the engine declines the redundant read itself.
+
+**Arm S waves vs arm R (single samples, phase 2 only):** C=1 fleet 42.7 dec 71.3 (R 39.7/75.2);
+C=2 fleet 51.1 dec 62.1 (R 45.9/43.7); C=4 fleet 35.8 dec 18.5 (R 48.6/23.7); CANARY 5/7
+(R 7/7), overflow 18, refusals 1, zombie 72, hit 86.6%, peak RSS 55058 MiB. A first arm-S run
+was discarded: two runners executed the same arm concurrently (a partially-executed launch),
+doubling load; killed, artifacts moved to ~/g9/opt272-contaminated, re-run single. The C=4
+spread (35.8 vs 48.6 vs P's 26.6) is noise-dominated at n=1.
+
+**Verdict:** the co-read mechanism is now correctly wired on every read path and makes the
+right decision in the warm phase-2 shape - it declines, because the parked tier already covers
+the followers and their own admissions reuse it. Its win condition is cold fan-out (phase-1
+DIV shape), where it already produced the first-ever passes (arm N). The phase-2 decode
+collapse at C=4 (perstream ~21 vs solo ~75, fill 0.56, zombie 72) is NOT a prompt-read
+mechanism: reuse holds at 71.8% across all waves. The next lever is decode-side - the
+expert-cache tier under concurrent slot sessions (the trim floor named in §263).
+
+counter 217.
