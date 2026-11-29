@@ -17725,6 +17725,14 @@ int main(int argc, char** argv) {
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
         struct CoReq { int slot = -1; std::vector<int64_t> ids; };
         std::vector<CoReq> co_pending, co_set;
+        // §265: a BCO whose prompt continues what the slot already holds ADOPTS that prefix: the pass reads only
+        // the tokens past the shared prefix, into the slot's own mounted sessions (no park, no zero, no cold
+        // re-mint).  The prefix is measured by the engine against its own slot ids (the wrapper's bookkeeping
+        // can be a token off; the engine's cannot be wrong about itself).  Below this many shared tokens the
+        // cold read is used (STRATA_CO_ADOPT_MIN; 0: adopt any non-empty prefix).
+        const int64_t co_adopt_min = [] { const char* e = std::getenv("STRATA_CO_ADOPT_MIN");
+            return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) 256; }();
+        const bool co_dbg = std::getenv("STRATA_CO_DEBUG") != nullptr;   // §267: diagnostics only, default off
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
@@ -20019,6 +20027,8 @@ int main(int argc, char** argv) {
                     if (e2 == q) { cr.ids.clear(); break; }
                     q = e2;
                 }
+                if (co_dbg) std::fprintf(stderr, "strata co-dbg: BCO parsed slot %d ids %zu (pending %zu)\n",
+                                         cr.slot, cr.ids.size(), co_pending.size() + 1);
                 if (cr.slot >= 0 && cr.slot < (int) bs.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
                 continue;
             }
@@ -22510,6 +22520,141 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
                 }
             };
+            // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
+            bool co_tried = false;
+            auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
+                using PSeg = strata::prefill::Prefill::Seg;
+                std::vector<PSeg> segs;
+                PSeg lead;
+                if (q >= 0) {
+                    lead.tokens = ids.data() + q;
+                    lead.n = r - q;
+                    lead.pos0 = q;
+                    segs.push_back(lead);
+                }
+                std::vector<const CoReq*> used;
+                std::vector<int64_t> adopt;   // per used follower: adopted prefix tokens, or -1 for the cold read
+                for (const CoReq& c : co_set) {
+                    const char* skip = nullptr;
+                    if (c.slot < 0 || c.slot >= (int) bs.size()) skip = "bad-slot";
+                    else if (c.slot == admit_slot) skip = "lead-slot";
+                    else if (bs[(size_t) c.slot].active) skip = "active";
+                    else if (bs[(size_t) c.slot].partial) skip = "partial";
+                    else if (!bslot_arena.empty() && !bslot_arena[0].empty() &&
+                             bslot_arena[0][(size_t) c.slot] == nullptr) skip = "detached";
+                    if (skip) {
+                        if (co_dbg) std::fprintf(stderr, "strata co-dbg: follower slot %d (%zu ids) skipped: %s\n",
+                                                 c.slot, c.ids.size(), skip);
+                        continue;
+                    }
+                    bool dup = false;
+                    for (const CoReq* u : used) dup = dup || u->slot == c.slot;
+                    if (dup) {
+                        if (co_dbg) std::fprintf(stderr, "strata co-dbg: follower slot %d skipped: dup\n", c.slot);
+                        continue;
+                    }
+                    // §265: does this slot already hold the prompt's conversation?  Measure the shared prefix
+                    // against the engine's own ids; long enough, the segment starts AT the prefix and reads
+                    // only the new tokens into the mounted sessions (the cold path below would park the
+                    // conversation, zero the sessions and re-mint them cold - the single-slot shape, wrong
+                    // for a continuation and the shape that pins CoW anchors mid-burst).
+                    int64_t held = 0;
+                    {
+                        const std::vector<int>& have = bs[(size_t) c.slot].ids;
+                        const int64_t lim = std::min<int64_t>((int64_t) have.size(), (int64_t) c.ids.size() - 1);
+                        while (held < lim && have[(size_t) held] == c.ids[(size_t) held]) ++held;
+                    }
+                    const auto cb = conversations.common_best(c.ids, req_imgs, want_cvec);   // parked conversation
+                    if (co_dbg) std::fprintf(stderr, "strata co-dbg: follower slot %d ids=%zu slot_ids=%zu held=%lld parked=%lld\n",
+                                             c.slot, c.ids.size(), bs[(size_t) c.slot].ids.size(), (long long) held,
+                                             (long long) cb.tokens);
+                    // §269: the engine is the authority on what it already holds. A prompt the parked tier covers
+                    // needs no pass at all (its own admission reuses it), and where the parked prefix beats the
+                    // slot's own ids the admission must mount it - the pass would cold re-mint what is parked.
+                    if (cb.tokens + 1 >= (int64_t) c.ids.size()) {
+                        if (co_dbg) std::fprintf(stderr, "strata co-dbg: follower slot %d skipped: warm-parked "
+                                                 "(%lld of %zu tokens parked)\n", c.slot, (long long) cb.tokens,
+                                                 c.ids.size());
+                        continue;
+                    }
+                    if (cb.tokens > held) {
+                        if (co_dbg) std::fprintf(stderr, "strata co-dbg: follower slot %d skipped: parked-better "
+                                                 "(parked %lld over slot held %lld)\n", c.slot,
+                                                 (long long) cb.tokens, (long long) held);
+                        continue;
+                    }
+                    PSeg sg;
+                    if (held >= co_adopt_min) {
+                        if (held + 1 >= (int64_t) c.ids.size()) continue;   // nothing new to read: the admission takes the last token
+                        sg.tokens = c.ids.data() + held;
+                        sg.n = (int64_t) c.ids.size() - held - 1;   // (the last token goes through the slot's own first window)
+                        sg.pos0 = held;
+                    } else {
+                        held = -1;
+                        sg.tokens = c.ids.data();
+                        sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
+                        sg.pos0 = 0;
+                    }
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
+                    segs.push_back(sg);
+                    used.push_back(&c);
+                    adopt.push_back(held);
+                }
+                if (segs.empty()) {
+                    if (co_dbg) std::fprintf(stderr, "strata co-dbg: co-read: all %zu follower(s) warm or "
+                                             "ineligible: no pass\n", co_set.size());
+                    return true;
+                }
+                if (q >= 0 && segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                size_t n_adopt = 0;
+                for (size_t ui = 0; ui < used.size(); ++ui) {
+                    const CoReq* c = used[ui];
+                    s5d_cur = &bs[(size_t) c->slot].exp_hist;
+                    if (adopt[ui] >= 0) { ++n_adopt; continue; }   // §265: adopted: the sessions stay mounted
+                    park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
+                        cudaDeviceSynchronize();
+                    }
+                    bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                }
+                const auto tco = Clock::now();
+                std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens "
+                                     "(%zu adopting a held prefix)%s\n",
+                             used.size(), (long long) lead.n, n_adopt, q < 0 ? " [leadless]" : "");
+                std::fflush(stderr);
+                if (!sp.run_multi(segs, ce)) {
+                    if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
+                        std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
+                        ce.clear();
+                        return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                    }
+                    return false;
+                }
+                for (size_t ui = 0; ui < used.size(); ++ui) {
+                    const CoReq* c = used[ui];
+                    BSlot& sl = bs[(size_t) c->slot];
+                    if (adopt[ui] >= 0) {
+                        // §265: the slot kept its conversation; the pass appended the new tokens' KV, the ids
+                        // grow the same way (the last token still goes through the slot's own first window).
+                        sl.ids.insert(sl.ids.end(), c->ids.begin() + adopt[ui], c->ids.end() - 1);
+                    } else {
+                        sl = BSlot{};
+                        s5d_cur = &sl.exp_hist;
+                        sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
+                    }
+                    sl.cached = true;
+                    sl.t_idle = Clock::now();
+                    sl.cvec = want_cvec;
+                    std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
+                }
+                std::fflush(stdout);
+                std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
+                                     "(%.0f ms)\n", used.size(), (long long) lead.n,
+                             std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
+                return true;
+            };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -22555,72 +22700,6 @@ int main(int argc, char** argv) {
                     ConvCheckpoint::PromptPlan& p;
                     ~SegPlanScope() { p = {}; }
                 } seg_plan_scope{seg_plan};
-                // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
-                bool co_tried = false;
-                auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
-                    using PSeg = strata::prefill::Prefill::Seg;
-                    std::vector<PSeg> segs;
-                    PSeg lead;
-                    lead.tokens = ids.data() + q;
-                    lead.n = r - q;
-                    lead.pos0 = q;
-                    segs.push_back(lead);
-                    std::vector<const CoReq*> used;
-                    for (const CoReq& c : co_set) {
-                        if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
-                            bs[(size_t) c.slot].partial ||
-                            (!bslot_arena.empty() && !bslot_arena[0].empty() && bslot_arena[0][(size_t) c.slot] == nullptr))
-                            continue;
-                        bool dup = false;
-                        for (const CoReq* u : used) dup = dup || u->slot == c.slot;
-                        if (dup) continue;
-                        PSeg sg;
-                        sg.tokens = c.ids.data();
-                        sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
-                        sg.pos0 = 0;
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
-                        segs.push_back(sg);
-                        used.push_back(&c);
-                    }
-                    if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
-                    for (const CoReq* c : used) {
-                        park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                            strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
-                            cudaDeviceSynchronize();
-                        }
-                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
-                        s5d_cur = &bs[(size_t) c->slot].exp_hist;
-                    }
-                    const auto tco = Clock::now();
-                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
-                                 used.size(), (long long) lead.n);
-                    std::fflush(stderr);
-                    if (!sp.run_multi(segs, ce)) {
-                        if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
-                            std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
-                            ce.clear();
-                            return sp.run(lead.tokens, lead.n, lead.pos0, ce);
-                        }
-                        return false;
-                    }
-                    for (const CoReq* c : used) {
-                        BSlot& sl = bs[(size_t) c->slot];
-                        sl = BSlot{};
-                        s5d_cur = &sl.exp_hist;
-                        sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
-                        sl.cached = true;
-                        sl.t_idle = Clock::now();
-                        sl.cvec = want_cvec;
-                        std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
-                    }
-                    std::fflush(stdout);
-                    std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
-                                         "(%.0f ms)\n", used.size(), (long long) lead.n,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
-                    return true;
-                };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
@@ -22630,6 +22709,9 @@ int main(int argc, char** argv) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
+                        if (co_dbg && !co_set.empty())
+                            std::fprintf(stderr, "strata co-dbg: %zu co-read(s) held, plain run (tried %d, admit %d, imgs %zu)\n",
+                                         co_set.size(), (int) co_tried, admit_slot, req_imgs.size());
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
@@ -23376,6 +23458,17 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            // §269: a lead whose whole prompt the engine reuses never enters read_part, so the co-read set
+            // would die unread. Ask the engine's own reuse knowledge who still needs a pass and run it on
+            // its own before the (empty) segment loop.
+            if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty() && read_from >= n - 1) {
+                co_tried = true;
+                std::string ce;
+                if (!co_run(-1, -1, ce)) {
+                    std::printf("ERR co-read (leadless) failed: %s\n", ce.c_str());
+                    return 1;
+                }
+            }
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
