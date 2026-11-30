@@ -3705,14 +3705,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 void Verifier::pcie_balance_window(int64_t steps, int G) {
     const volatile unsigned long long* st = h_bal_;
     PcieModel& M = *bal_;
+    // §291 bal-tele (opt-in, STRATA_BAL_TELE=1): decompose the GPU's per-step wait into
+    // plan/stage wait (ta->tb: doorbell to PCIe share staged) and CPU-rows wait
+    // (tb->tw: the GPU's own expert work done, stalled for the CPU's rows).  This is
+    // the device-overlap question measured on the GPU's clock, not the host's accounting.
+    static const bool bal_tele = std::getenv("STRATA_BAL_TELE") != nullptr && std::getenv("STRATA_BAL_TELE")[0] == '1';
+    double wsum = 0, psum = 0, csum = 0, ncsum = 0, npsum = 0, poolsum = 0;
+    int ns = 0;
     for (int64_t k = 0; k < steps; ++k) {
         const size_t i = (size_t) ((k / G) * 2 + k % G);
         if (!bal_ok_[i]) continue;
         const unsigned long long ta = st[4 * i], tb = st[4 * i + 1], tw = st[4 * i + 2];
         if (ta == 0 || tb < ta || tw < tb || tw - ta > 1000000000ull) continue;   // not stamped in this window
         M.sample(bal_nc_[i], bal_np_[i], bal_p_[i], (double) (tw - ta) * 1e-6);
+        if (bal_tele) {
+            wsum += (double) (tw - ta) * 1e-6; psum += (double) (tb - ta) * 1e-6; csum += (double) (tw - tb) * 1e-6;
+            ncsum += bal_nc_[i]; npsum += bal_np_[i]; poolsum += bal_p_[i]; ++ns;
+        }
     }
     M.solve();
+    if (bal_tele && ns > 0)
+        std::fprintf(stderr, "strata bal-tele: steps %lld sampled %d | gpu-wait mean %.2f ms = plan/stage %.2f + cpu-rows %.2f | cpu-jobs %.1f pcie-jobs %.1f pool-ms %.2f\n",
+                     (long long) steps, ns, wsum / ns, psum / ns, csum / ns, ncsum / ns, npsum / ns, poolsum / ns);
 }
 
 void Verifier::set_plan_slot(int grp) {
@@ -4730,6 +4744,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // §291: this window's stamps only
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -4801,6 +4816,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+        if (h_bal_ != nullptr) {   // §291: mirror run()'s balance stamps for the batch loop (G == 1, grp 0)
+            const size_t bi = (size_t) k * 2;
+            bal_ok_[bi] = *(volatile uint32_t*) h_flagA_ == want;
+            bal_nc_[bi] = bal_ok_[bi] ? sink_.cpu_jobs : 0;
+            bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
+            sink_.cpu_jobs = 0;
+        }
         if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -4812,6 +4834,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
         *flag = want;
+        if (h_bal_ != nullptr) bal_p_[(size_t) k * 2] = ms_since(b);   // §291: batch mirror
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -4820,6 +4843,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
     ++windows;
+    if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, 1);   // §291: batch readback
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
