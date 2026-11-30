@@ -14507,6 +14507,12 @@ int main(int argc, char** argv) {
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
         std::vector<ASwap> aswaps;
+        // §290 adapt decision trace (opt-in: HG_ADAPT_TRACE=<file>): one line per swap the async tier chooses,
+        // epoch-stamped so it joins to the timestamped route dump offline (the engine's own next-window
+        // "predictor" - the decayed usage counters - as a trace, for the predictor study).
+        std::FILE* const adapt_trace = [] {
+            const char* f = hg_getenv("STRATA_ADAPT_TRACE");
+            return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr; }();
         std::vector<float> a_usage;
         std::vector<int32_t> a_res;
         int64_t a_win = 0, a_last = 0, a_rounds = 0, a_swapped = 0;
@@ -14784,6 +14790,15 @@ int main(int argc, char** argv) {
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
+                    if (adapt_trace != nullptr && !aswaps.empty()) {   // §290: the tier's own choice, epoch-stamped,
+                        const long long ts_us = std::chrono::duration_cast<std::chrono::microseconds>(   // for the
+                            std::chrono::system_clock::now().time_since_epoch()).count();                // predictor study
+                        for (const ASwap& w : aswaps)
+                            std::fprintf(adapt_trace, "R %lld T %lld L %d out %d in %d score %.4f\n",
+                                         (long long) a_rounds, (long long) ts_us, (int) w.layer, (int) w.out, (int) w.in,
+                                         (double) a_usage[(size_t) w.layer * (size_t) g.n_expert + (size_t) w.in]);
+                        std::fflush(adapt_trace);
+                    }
                     if (aswaps.empty()) {   // nothing to move (converged, or the table moved since the snapshot): the round ends here
                         a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
                         astate = AState::Idle;
@@ -15604,6 +15619,20 @@ int main(int argc, char** argv) {
         const bool batch_telemetry_enabled = batch_telemetry_env != nullptr &&
                                              batch_telemetry_env[0] == '1' && batch_telemetry_env[1] == '\0';
         strata::core::BatchWindowSampler batch_telemetry(batch_telemetry_enabled);
+        // §290 lane telemetry (opt-in: HG_LANE_TELEMETRY=1, STRATA_LANE_TELEMETRY fallback; off: gated bools,
+        // no clock reads on the per-window path).  Splits the batch serve loop's between-window chain by phase:
+        // the window's own phases (run/commit/emit, already in bt_*), the residency publish (apply_pending), the
+        // async tier's host ms per tick step, and the admission side: the tier drain before a request, the
+        // prompt-buffer loan (lend), the refill after it, the prefill read (sp.run/co_run), the windows a request
+        // runs beside its read, and the request's whole wall on the lane.  Printed with the timing line.
+        const char* lane_tele_env = hg_getenv("STRATA_LANE_TELEMETRY");
+        const bool lane_tele = lane_tele_env != nullptr && lane_tele_env[0] == '1';
+        double lt_apply = 0, lt_drain = 0, lt_lend = 0, lt_refill = 0, lt_prefill = 0, lt_step_in_req = 0;
+        double lt_req_total = 0, lt_house = 0;
+        int64_t lt_reqs = 0, lt_lend_n = 0, lt_refill_n = 0, lt_chunk_runs = 0;
+        double lt_step_ms[6] = {};   // indexed by the AState the tick ended in (a round ending Idle counts as Commit)
+        auto lt_ms = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count(); };
         strata::program::ParCounters pc;   // STRATA_PAR_COUNTERS=1: counters only (par_counters.hpp); off: a branch
         auto pc_ex = [&]() {
             strata::program::ParCounters::Ex e;
@@ -16352,18 +16381,27 @@ int main(int argc, char** argv) {
                 drive.d.hist_ptrs = hp.data();
                 drive.d.hist_n = S;
             }
+            const Clock::time_point lt_ap0 = lane_tele ? Clock::now() : Clock::time_point{};
             apply_pending(false);
+            if (lane_tele) lt_apply += lt_ms(lt_ap0, Clock::now());
             // --adapt-async: the round in flight moves on a step when its job and copies are done (or a due round starts).
             // Never between a prompt's chunks (its loan of cache slots and its chunks read the tables); a request drains
             // the round before its prompt starts (adapt_tick(true) where the request begins).  The main thread's part is
             // small (the table changes and uploads); the copies are on the helper thread and the cards' refill streams.
             if (ajob && !in_prompt_read) {
                 const Clock::time_point ta = Clock::now();
+                const int lt_st0 = lane_tele ? (int) astate : 0;
                 if (!adapt_tick(false)) {
                     std::printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 bt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                if (lane_tele) {   // §290: attribute the tick's host ms to the step it completed (a finished round
+                    int lt_st1 = (int) astate;   // lands back at Idle: count that tick as the round's Commit step
+                    if (lt_st1 == (int) AState::Idle && lt_st0 != (int) AState::Idle) lt_st1 = (int) AState::Commit;
+                    if (lt_st1 != (int) AState::Idle || lt_st0 == (int) AState::Idle)
+                        lt_step_ms[lt_st1] += lt_ms(ta, Clock::now());
+                }
             }
             if (bt_windows == 0) {
                 bt_start = Clock::now();
@@ -16588,6 +16626,25 @@ int main(int argc, char** argv) {
                              (drive.d.pcie_experts - bt_pcie0) / (w * L), e_vram / w, 100.0 * e_vram / e_all, e_pcie / w,
                              100.0 * e_pcie / e_all, e_cpu / w, 100.0 * e_cpu / e_all, adapt_txt,
                              1000.0 * bt_rows / std::max(wall, 1e-9), wall);
+                if (lane_tele) {   // §290: the between-window chain split by phase (see the knob's comment)
+                    const double rq = (double) std::max<int64_t>(lt_reqs, 1);
+                    std::fprintf(stderr, "strata lane-tele: %lld windows / %lld requests over %.0f ms wall; "
+                                         "per window: run %.2f (CUDA wait %.2f + pool %.2f) + commit %.2f + emit %.2f + "
+                                         "apply_pending %.2f + adapt tick %.2f [idle %.2f, pick %.2f, copy-back %.2f, "
+                                         "swap-in %.2f, ram-fence %.2f, commit %.2f]; per request: wall %.1f = prefill "
+                                         "%.1f (%lld runs) + lend %.1f (%lld) + refill %.1f (%lld) + tier drain %.1f + "
+                                         "windows-in-request %.1f + other %.1f; housekeeping %.1f ms total\n",
+                                 (long long) bt_windows, (long long) lt_reqs, wall,
+                                 bt_run / w, (ver.ms_wait - bt_wait0) / w, (ver.ms_pool - bt_pool0) / w,
+                                 bt_commit / w, bt_emit / w, lt_apply / w, bt_adapt_wait / w,
+                                 lt_step_ms[0] / w, lt_step_ms[1] / w, lt_step_ms[2] / w, lt_step_ms[3] / w,
+                                 lt_step_ms[4] / w, lt_step_ms[5] / w,
+                                 lt_req_total / rq, lt_prefill / rq, (long long) lt_chunk_runs,
+                                 lt_lend / rq, (long long) lt_lend_n, lt_refill / rq, (long long) lt_refill_n,
+                                 lt_drain / rq, lt_step_in_req / rq,
+                                 (lt_req_total - lt_prefill - lt_lend - lt_refill - lt_drain - lt_step_in_req) / rq,
+                                 lt_house);
+                }
                 for (size_t k = 0; k <= stages.size(); ++k) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
@@ -16607,6 +16664,10 @@ int main(int argc, char** argv) {
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                lt_apply = lt_drain = lt_lend = lt_refill = lt_prefill = lt_step_in_req = 0;
+                lt_req_total = lt_house = 0;
+                lt_reqs = lt_lend_n = lt_refill_n = lt_chunk_runs = 0;
+                for (double& x : lt_step_ms) x = 0;
             }
             return true;
         };
@@ -17115,8 +17176,10 @@ int main(int argc, char** argv) {
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
+                const Clock::time_point lt_h0 = lane_tele ? Clock::now() : Clock::time_point{};
                 pool_topup();
                 segpool_kick();
+                if (lane_tele) lt_house += lt_ms(lt_h0, Clock::now());
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -17183,10 +17246,12 @@ int main(int argc, char** argv) {
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
+            const Clock::time_point lt_dr0 = lane_tele ? Clock::now() : Clock::time_point{};
             if (!adapt_tick(true)) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
             }
+            if (lane_tele) lt_drain += lt_ms(lt_dr0, Clock::now());   // §290: the admission-side tier drain
             admit_slot = -1;
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
@@ -17225,6 +17290,10 @@ int main(int argc, char** argv) {
                     g_gpu_pause_idle.idle(gpu_pause_now());   // the gap to the next request starts here, whichever way this one ended
                 }
             } busy_scope;
+            struct LaneReqScope {   // §290: the request's whole wall on the lane (admission + prefill + its windows)
+                bool on; double& total; int64_t& n; Clock::time_point t0;
+                ~LaneReqScope() { if (on) { total += lt_ms(t0, Clock::now()); ++n; } }
+            } lane_req_scope{lane_tele, lt_req_total, lt_reqs, Clock::now()};
             {   // AMD on Linux: the driver's GPU pause counter, once per request; a pause since the engine went idle gets its own line
                 const int64_t pause_begin = gpu_pause_now();
                 const std::string gap_line = g_gpu_pause_idle.begin(pause_begin);
@@ -19023,6 +19092,7 @@ int main(int argc, char** argv) {
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
                 if (n_parts > 0) res_upload();
+                if (lane_tele && n_parts > 0) { lt_refill += lt_ms(t_rf, Clock::now()); ++lt_refill_n; }   // §290
                 if (trace && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
@@ -19039,6 +19109,10 @@ int main(int argc, char** argv) {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
+                struct LendScope {   // §290: the loan's wall on the lane (relayout + carve + table marks), any exit
+                    bool on; double& acc; int64_t& n; Clock::time_point t0;
+                    ~LendScope() { if (on) { acc += lt_ms(t0, Clock::now()); ++n; } }
+                } lt_lend_scope{lane_tele, lt_lend, lt_lend_n, t_ln};
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -19345,12 +19419,14 @@ int main(int argc, char** argv) {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
+                    const Clock::time_point lt_pr0 = lane_tele ? Clock::now() : Clock::time_point{};   // §290: prefill read wall
                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
+                    if (lane_tele) { lt_prefill += lt_ms(lt_pr0, Clock::now()); ++lt_chunk_runs; }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());
                         if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
@@ -19394,7 +19470,9 @@ int main(int argc, char** argv) {
                     const auto tc = Clock::now();
                     while (!done.load(std::memory_order_acquire)) {
                         if (step_ok && batch_on()) {
+                            const Clock::time_point lt_sr0 = lane_tele ? Clock::now() : Clock::time_point{};   // §290
                             step_ok = batch_step();
+                            if (lane_tele) lt_step_in_req += lt_ms(lt_sr0, Clock::now());
                         } else {
                             std::unique_lock<std::mutex> lk(in_mu);
                             in_cv.wait_for(lk, std::chrono::milliseconds(2),
@@ -19861,7 +19939,10 @@ int main(int argc, char** argv) {
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {
-                        if (!batch_step()) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
+                        const Clock::time_point lt_sr0 = lane_tele ? Clock::now() : Clock::time_point{};   // §290
+                        const bool lt_bstep_ok = batch_step();
+                        if (lane_tele) lt_step_in_req += lt_ms(lt_sr0, Clock::now());
+                        if (!lt_bstep_ok) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
                     } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
                     in_prompt_read = false;
                     ++il_parts;
