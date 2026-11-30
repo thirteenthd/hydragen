@@ -4338,3 +4338,26 @@ Counter semantics validated in source FIRST (user caveat): the dump line is emit
 - Harness laws (ms01): (1) bench_agentic_v002 appends /v1/chat/completions to --url itself — pass the BASE url (the on-disk opt277 run.sh carries the latent double-path bug; it was not the variant that produced the 04:10 wave); (2) this wrapper build prints no 'engine cmd' line — boot-poll 'initial K_active' in the ENGINE log (d["log"]); all gate banners live there, not in the wrapper .boot log; (3) a chat-probe HTTP 200 is required before the wave — the wrapper answers 404 on chat until its own ready state, even after engine banners appear; (4) FIFO-stamped STRATA_ROUTE_DUMP works with no rebuild: start the stamper before boot (the engine opens the FIFO at its first dispatch), expect flush-granularity timestamps.
 
 counter 224.
+
+## 280 — Q1 coalesce / Q2 admit-merge-first: both NEG — the ~48% C4 prefill stall is prefill WORK serialized with decode by design, not pass overhead; bench-only prefill levers exhausted
+
+Prompt (§279 lever order): prefill overlap/admission is primary — §279 measured ~49% of the C4 span with NO decode window (turn-boundary prefill chunks stall the cohort). Arms (config/env-only atop opt-x-attrib, binary 68a7fab7 unchanged, asserted env diff): **Q1** opt-z-q1 = + STRATA_COALESCE_PREFILL=1 TOKENS=16384 MIN_REQS=2 BURST_MS=150 WAIT_MS=150 (§252 tuning); **Q2** opt-z-q2 = + STRATA_ADMIT_MERGE_FIRST=1 (admission reads the last prompt tokens + first token in one window). P2 harness reused verbatim (§279 FIFO-stamped dump + arrival traces), waves 1,2,4, two full runs each. Artifacts ms01 ~/g9/opt280/ (status280.txt, *-p2report.txt, *-ag.out, dump-plain-q{1,2}.log).
+
+No-window span (≥0.3 s stretches, the §279 stall metric):
+
+| wave | control §279 | Q1 | Q2 |
+|---|---|---|---|
+| C1 | 32% | 28% | 33% |
+| C2 | 41% | 48% | 61% |
+| C4 | **49%** | **48%** | **45%** |
+
+C4 shape: S_mean 2.70/2.35/2.82, client co-residency 2.51/2.14/2.45, mean small gap 32.1/28.4/32.5 ms (control/Q1/Q2). Fleet C4 across the two runs: control 41.2 (n=1), Q1 44.3 & 40.5, Q2 37.9 & 46.7; per-stream 17.0 / 19.5-21.1 / 18.0-19.8 — every cell inside the ±15% n=1 band the base config itself spans (opt277 per-stream was 20.0, §279 17.0, same config).
+
+- **Both levers NEG.** Coalesce did not move the C4 stall (48 vs 49%) and its own activity is unverifiable from the log (one 'coalesce' line total = the config echo; MIN_REQS=2 requires ≥2 prompts pending together, and turn-boundary prefills arrive staggered — inference, not measurement). Merge-first is mechanistically one window per admission — far too small to move a 32 ms/step budget.
+- **The stall is prefill WORK, not pass overhead:** coalescing merges passes but the same ~90K new tokens/turn-boundary must stream through the pool either way; the design runs batch_step only BETWEEN chunks (generate.cpp:17585), so any single chunk ≥ the pending prompt = full cohort stall. Slicing the work finer is §248-NEG (pipeline fill + expert re-stream). Bench-only lever space for prefill is exhausted.
+- Intra-window expert sharing re-confirmed as already-amortized: nd_mean per S = 10.0/18.5/26.1 for S=1/2/3 (sublinear; consistent with §275's dedup-already-in-engine finding).
+- Q2's C2 wave (fill 0.36, comp 734) and control's C2 (comp 1390 vs arms' ~1900 run 1) show agentic generation-length variance swamps C2 metrics at n=1 — trust the stall % and C4 fleet band, not C2 absolutes.
+- Harness law (ms01, new): the engine opens STRATA_ROUTE_DUMP with fopen("a") — if the FIFO path in the config does not EXACTLY match the mkfifo'd path, the engine silently creates a REGULAR file and the stamper blocks forever (tell: ts_lines=0 with a healthy wave; the unstamped dump sits at the config path). Verify `ls -l` shows 'p' for the FIFO before trusting a stamped run; keep the FIFO name in ONE place (mkcfg derives it from the same slug the runner uses).
+- Next step is a CODE arm, not a config arm: true prefill/decode overlap (decode windows interleaved inside a prefill chunk read, or a second compute stream) — the only mechanism that can reclaim the ~48% stall without re-tripping §248's slicing cost.
+
+counter 225.
