@@ -677,6 +677,13 @@ struct ExpertDispatch {
     /// candidates to the admission under STRATA_ADAPT_FETCH=2, and swaps the rest itself)
     std::vector<uint8_t> fetch_avail;
     int64_t fetch_admitted = 0;
+    /// §292 M1 epoch-versioned cache (STRATA_EPOCH_CACHE=1; null = off, the default path is untouched):
+    /// the pool stamps `slot_last_plan[slot] = *epoch_ctr` for every cache slot a window plans, so the
+    /// supply path's L4 rule (a slot is restageable when epoch_now - last_plan >= in-flight depth + 1)
+    /// can replace the between-windows fence.  `epoch_ctr` is the driver's launched-window counter.
+    int64_t* epoch_ctr = nullptr;
+    int32_t* slot_last_plan = nullptr;
+    int64_t slot_last_plan_n = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows

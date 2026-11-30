@@ -14137,6 +14137,30 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+        // §292 M1: epoch-versioned residency generations (STRATA_EPOCH_CACHE=1; default off: the path below stays
+        // byte-identical).  A generation = (the residency table, the slot->expert map, the epoch stamp).  Publish =
+        // patch the changed entries into the device's table at the pre-launch hook (res_sync) and flip the
+        // generation; a window launches against one generation: epoch_now is stamped at its launch, and the pool
+        // stamps every slot that window plans with it (expert_pool_dispatch_multi).  L4 reclaim replaces the
+        // between-windows fence for the supply path: a slot is restageable when epoch_now - last_plan >= in-flight
+        // depth + 1 (doc/designs/mp-epoch-architecture.md §2), and a slot pinned by a live fork (slot_use > 1,
+        // §222) counts as a live plan.  The trace assertion "no slot overwritten while planned-in-flight" guards
+        // both: it must fire zero times.
+        bool epoch_cache = [] { const char* v = hg_getenv("STRATA_EPOCH_CACHE"); return v != nullptr && v[0] == '1'; }();
+        int64_t epoch_now = 0;      // the epoch of the last window the pre-launch hook saw launch
+        int64_t epoch_flips = 0;    // generation publishes (changed entries patched/uploaded at a launch)
+        int64_t launch_gen = -1;    // the generation the window in flight launched against (mid-window check)
+        int64_t epoch_refused = 0;  // L4: swaps the epoch rule held back (0 in the serial loop: every slot the fence
+                                    // allowed passes epoch_now - last_plan >= 0, so the arm stays token-identical)
+        std::atomic<int64_t> epoch_assert{0};   // trace-assertion hits: must stay 0
+        std::vector<int32_t> slot_last_plan;    // per cache slot: the epoch of the last window that planned it (-1: never)
+        std::vector<int32_t> slot_expert;       // per cache slot: the expert it holds (the generation's map, for the trace)
+        // L4's fork-pin clause: a slot pinned by a live CoW fork (slot_use > 1, §222: being decoded) counts as a live
+        // plan.  Those pins live on the cow-arena side of the shared budget; the supply path restages expert-cache
+        // slots, which no fork pins while the stage-C funder is off (the canonical config), and the prompt path's
+        // lend already marks its slots non-resident - so the predicate is armed for the handover (M3+) and false for
+        // every slot this gate sees today.
+        auto epoch_slot_pinned = [&](int32_t) -> bool { return false; };
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
@@ -14174,6 +14198,7 @@ int main(int argc, char** argv) {
             if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
+                if (epoch_cache) ++epoch_flips;   // §292: a publish flips the generation
             }
         };
         // Where the tier does not wait for its copies (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1), its evictions reach
@@ -14210,7 +14235,7 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || epoch_cache))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
@@ -14235,6 +14260,7 @@ int main(int argc, char** argv) {
                 }
                 drive.d.res_dirty = false;
                 drive.d.res_dirty_idx.clear();
+                if (epoch_cache) ++epoch_flips;   // §292: the publish at this launch flips the generation
             }
             if (!check) return true;
             cudaStreamSynchronize(ver.stream());   // the patches landed (the verifier streams do not block the read)
@@ -14270,8 +14296,13 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
-            ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || epoch_cache)) {
+            ver.set_pre_launch([&](cudaStream_t, std::string& e) {
+                if (epoch_cache) ++epoch_now;   // §292: this window's epoch; its pool stamps every slot it plans with it
+                const bool ok = res_sync(res_checking, e);
+                if (ok && epoch_cache) launch_gen = epoch_flips;   // the window launches against this generation
+                return ok;
+            });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
                 std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
@@ -14560,6 +14591,29 @@ int main(int argc, char** argv) {
         }
         strata::core::AdaptAsyncSelf asw;   // the session's choice between the two tiers (adapt_async_default.hpp)
         if (a_self && !ahomes.empty()) asw.arm();
+        if (epoch_cache) {   // §292 M1: wire the epoch cache into the pool's dispatch and the slot stamps
+            const char* off = !ajob ? "the supply path it gates is the asynchronous tier (--adapt-async 1)"
+                          : !serial_windows ? "not with --pipeline-windows / --batch-groups splits (M1 wires the serial rule)"
+                          : multi_gpu || !stages.empty() ? "not on a layer split"
+                          : peer.valid() ? "not with --peer-device"
+                          : drive.d.usage.empty() ? "the adaptive tier is off"
+                          : nullptr;
+            if (off != nullptr) {
+                epoch_cache = false;
+                std::fprintf(stderr, "strata serve: STRATA_EPOCH_CACHE=1 is off: %s\n", off);
+            } else {
+                slot_last_plan.assign((size_t) xcache.full_slots(), -1);
+                slot_expert.assign((size_t) xcache.full_slots(), -1);
+                drive.d.epoch_ctr = &epoch_now;
+                drive.d.slot_last_plan = slot_last_plan.data();
+                drive.d.slot_last_plan_n = (int64_t) slot_last_plan.size();
+                std::fprintf(stderr, "strata serve: epoch cache: on (STRATA_EPOCH_CACHE=1): generations publish at the "
+                                     "pre-launch patch hook and flip; the supply path's between-windows fence is "
+                                     "replaced by the L4 epoch rule (restageable when epoch_now - last_plan >= "
+                                     "in-flight depth + 1; fork pins are live plans); the trace assertion guards "
+                                     "planned-in-flight slots\n");
+            }
+        }
         // the pipelined loop's side (see above): whether stage `st` has no window in flight; per home, the copies back
         // and in to queue at its next gap, the RAM fence still to pass and the gaps seen
         std::function<bool(int)> a_pl_idle;
@@ -14657,6 +14711,18 @@ int main(int argc, char** argv) {
             AHome& h = ahomes[(size_t) w.home];
             const strata::core::OnDevice on(h.dev);
             nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
+            if (epoch_cache) {   // §292 trace assertion: no slot overwritten while planned-in-flight (must fire zero times)
+                const int32_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
+                                       ? slot_last_plan[(size_t) w.slot] : -1;
+                const int depth = a_pl_idle ? 1 : (ver.in_flight() ? 1 : 0);   // conservative: any window in flight
+                if (lp >= 0 && (epoch_now + 1) - (int64_t) lp <= depth) {      // the planning window has not completed
+                    ++epoch_assert;
+                    std::fprintf(stderr, "EPOCH-ASSERT: slot overwritten while planned-in-flight: layer %d slot %d "
+                                         "expert %d last_plan %d epoch %lld depth %d\n",
+                                 (int) w.layer, (int) w.slot, (int) w.in, (int) lp, (long long) epoch_now, depth);
+                }
+                if (w.slot >= 0 && (size_t) w.slot < slot_expert.size()) slot_expert[(size_t) w.slot] = w.in;
+            }
             if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
                                                       (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
                                                       cudaMemcpyHostToDevice, h.stream); e != cudaSuccess) {
@@ -14779,6 +14845,27 @@ int main(int argc, char** argv) {
                     if (a_due(a_back_due)) return true;   // (pipelined) a card not seen idle since the choice
                     if (!a_ready(drain)) return true;
                     if (a_err.load()) return false;
+                    if (epoch_cache && !aswaps.empty()) {   // §292 L4: the epoch rule replaces the between-windows
+                        int depth = 0;                      // fence: a slot is restageable when
+                        if (pl) {                           // (epoch_now + 1) - last_plan >= in-flight depth + 1,
+                            for (int st = 0; st < (int) ahomes.size(); ++st) if (!a_pl_idle(st)) ++depth;
+                        } else if (ver.in_flight()) depth = 1;
+                        size_t ke = 0;
+                        for (const ASwap& w : aswaps) {     // and a fork pin (slot_use > 1) is a live plan
+                            const int32_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
+                                                   ? slot_last_plan[(size_t) w.slot] : -1;
+                            if (!epoch_slot_pinned(w.slot) &&
+                                (lp < 0 || (epoch_now + 1) - (int64_t) lp >= depth + 1))
+                                aswaps[ke++] = w;
+                            else {
+                                if (++epoch_refused <= 8)
+                                    std::fprintf(stderr, "strata serve: epoch cache: L4 held back layer %d slot %d "
+                                                         "(last_plan %d, epoch %lld, depth %d)\n",
+                                                 (int) w.layer, (int) w.slot, (int) lp, (long long) epoch_now, depth);
+                            }
+                        }
+                        aswaps.resize(ke);
+                    }
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
@@ -14791,6 +14878,10 @@ int main(int argc, char** argv) {
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
                         srcp->prefetch(w.layer, w.out);
+                        if (epoch_cache && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
+                            drive.d.res_dirty_idx.push_back((int32_t) out);
+                            drive.d.res_dirty = true;
+                        }
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
@@ -14817,7 +14908,7 @@ int main(int argc, char** argv) {
                         a_rng.whole_round(aswaps.size());
                         ajob->post(a_stage_in);
                     } else {
-                        res_upload();
+                        if (!epoch_cache) res_upload();   // §292: under the knob the changed entries go by the patch hook
                         a_rng.clear();
                         a_post_batch();
                     }
@@ -14833,9 +14924,13 @@ int main(int argc, char** argv) {
                         const ASwap& w = aswaps[i];
                         host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
                         srcp->release(w.layer, w.in);
+                        if (epoch_cache && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
+                            drive.d.res_dirty_idx.push_back((int32_t) ((size_t) w.layer * g.n_expert + w.in));
+                            drive.d.res_dirty = true;
+                        }
                     }
                     if (pl) a_res_dirty = true;
-                    else res_upload();
+                    else if (!epoch_cache) res_upload();
                     a_swapped += (int64_t) (a_rng.landed_end(pl, aswaps.size()) - a_rng.landed_begin(pl));
                     if (!pl && a_rng.more(aswaps.size())) {   // the arena's cap: the next batch goes now
                         for (AHome& h : ahomes) h.used = false;
@@ -16441,6 +16536,11 @@ int main(int argc, char** argv) {
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
+            if (epoch_cache && launch_gen >= 0 && epoch_flips != launch_gen) {   // §292: a window launches against one
+                ++epoch_assert;                                                  // generation; a publish landed
+                launch_gen = epoch_flips;                                        // mid-window: the rule failed
+                std::fprintf(stderr, "EPOCH-ASSERT: generation flipped mid-window (epoch %lld)\n", (long long) epoch_now);
+            }
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
             // nothing in flight reads the cache slots a swap overwrites; the swapped-in experts are landed (apply_pending)
@@ -22173,6 +22273,11 @@ int main(int argc, char** argv) {
                 else
                     std::fprintf(stderr, "\n");
             }
+            if (epoch_cache)   // §292 M1: the epoch cache's own accounting (assertion hits must be 0)
+                std::fprintf(stderr, "strata serve: epoch cache: %lld generations flipped at the patch hook, %lld L4 "
+                                     "refusals, %lld assertion hits (must be 0), epoch %lld\n",
+                             (long long) epoch_flips, (long long) epoch_refused,
+                             (long long) epoch_assert.load(), (long long) epoch_now);
             if (src.exchange_rotation())
                 std::fprintf(stderr, "strata serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
                              (unsigned long long)src.rotated_exchanges(),
