@@ -105,3 +105,26 @@ byte-identical. No ms01 binaries in public commits; engine commits on ms01 featu
 referenced by hash in the ledger. Clone law per arm (args = parent + arm knobs; env diff = paths +
 knobs). One acceptance tree (sync180). 3090 off-limits. Build every backend a touched file touches
 before review.
+
+## 6. Architect review amendments (approved-with, 2026-11-30, msg_fc05a26d3e9c) — binding
+
+1. **Doorbell servicing deadline.** The kept flag protocol now has a SERVICING contract: the
+   LaneRunner adapter answers a doorbell within the layer's execution budget (gpu-section
+   ~1.6 ms/layer), no thread hop on the doorbell path. New gate metric: doorbell service latency
+   (flag-set → pool-response) p99 < 0.5 ms — else the wall reappears at per-layer scale.
+2. **M1→M2 dependency is load-bearing.** M2's win partly comes from dropping `in_prompt_read`
+   gating (reads beside in-flight windows), which is only safe on epoch generations. Order fixed.
+3. **Patch-flip risks policed:** (a) patch target = the exact mapped buffer the captured graph
+   reads, never a host-side copy; (b) table double-buffered so generation N+1 patching never
+   races a live launch, patch memcpy ordered before graph launch on the same stream; (c) the
+   ver_b two-stage split patches BOTH stage copies pre-launch. The zero-hit in-flight-overwrite
+   trace assertion fires in EVERY arm, not just parity.
+4. **L4 CoW/park rules:** park capture (donor lookup + capture) registers as a live plan for its
+   duration (else cow-m2fix anchor-lost class returns under epoch churn); donor `last_plan` = MAX
+   over all CoW aliases — restageable only when every user's plans retire; arena detach/trim is
+   epoch-gated — freeing VA an in-flight kernel touches is an L1 violation in VMM clothing.
+5. **Worker-split amendments:** W2's interface contract FREEZES before W1's M1 merges (M1's
+   publish API lands as a header in the skeleton); bench lock has a queue policy — W1 RUNS W3's
+   templates (W3 never benches); W1's parity control from `control-pre-0221` per law; W3's arm
+   templates encode the M2 gate numbers BEFORE M2 runs.
+
