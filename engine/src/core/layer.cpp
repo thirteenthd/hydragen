@@ -640,6 +640,10 @@ std::vector<CowArena> g_cow_arenas;
 int64_t g_cow_session_ctr = -1;
 std::vector<int64_t> g_cow_next;   // (S8-v2) per-ordinal bump high-water
 struct CowRange { int64_t base, n; };
+bool cow_debug_env() {   // (dyn-conc §221 hunt) opt-in arena event log; the default path is untouched
+    static const bool on = [] { const char* v = std::getenv("STRATA_COW_DEBUG"); return v && v[0] != '\0' && v[0] != '0'; }();
+    return on;
+}
 std::vector<std::vector<CowRange>> g_cow_free;    // (S8-v2) per ordinal: released ranges, sorted by base
 std::vector<std::vector<CowRange>> g_cow_zombie;  // (S8-v2) per ordinal: ended owners still pinned by a sibling
 int64_t g_cow_arena_gaps = 0;      // (S8-v2) cumulative pinned-at-release events (telemetry)
@@ -890,11 +894,95 @@ static void cow_lin_reset(int32_t conv) {
                               0xFF, (size_t) g_cow_lin_blocks * 4);
 }
 
-int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::string& error) {
+// §224: fork lineage identity is the CONVERSATION, not the state hosting it. Admission forks from
+// main_ss - one session state refilled per request - so inheriting its entry's conv merged EVERY
+// admitted session into one lineage: the floor then claimed [0,P) byte-identity across DIFFERENT
+// prompts and joins-at-fetch served sibling sessions' tail KV (their different final instructions)
+// under that claim - the §220-§223 corruption (4-up probe: 1/4; fork off or floor pinned to 0: 4/4;
+// lineage re-keyed per conversation: 4/4 + 3/4 with zero OVERFLOW lines).
+static uint64_t cow_ids_fingerprint(const std::vector<int32_t>& ids, int64_t upto) {
+    uint64_t h = 1469598103934665603ull;
+    const int64_t lim = upto <= 0 ? (int64_t) ids.size() : std::min<int64_t>(upto, (int64_t) ids.size());
+    for (int64_t i = 0; i < lim; i++) { h ^= (uint32_t) ids[(size_t) i]; h *= 1099511628211ull; }
+    h ^= (uint64_t) lim; h *= 1099511628211ull;
+    return h;
+}
+static std::vector<std::pair<uint64_t, int32_t>> g_cow_conv_by_ids;   // fingerprint -> lineage serial
+// cow-m1e/§225: the kernel picks the hint tab by conv % kCowLinTabs, and the hint path NEVER checks the
+// tab's owner. Distinct lineages that hash to one tab (or whose tab was recycled under them) join each
+// other's slots through stale hints - the §222-§223 corruption, even with honest fork lineage. So the
+// host makes the hash injective while a lineage is live: serials are allocated per tab (conv ≡ tab mod
+// kCowLinTabs), one live conv per tab, LRU handover invalidates the victim's entries BEFORE clearing
+// the tab, and the fresh holder claims only after. Entry invalidation is the cow-m1d 4 B conv law, so
+// every interleaving a pipelined kernel can observe is safe: a victim entry either still names its own
+// (uncleared) tab or is -1 and takes no join at all. Evicted lineages lose sharing (cold fetches),
+// never correctness; a re-admitted one re-keys and re-claims.
+static int32_t g_cow_lin_owner[strata::kernels::kCowLinTabs] = {0};
+static uint64_t g_cow_lin_clock[strata::kernels::kCowLinTabs] = {0};
+static int64_t g_cow_lin_clock_ctr = 0;
+static bool g_cow_lin_owner_init = false;
+static int32_t cow_conv_new() {   // claim a tab, return its fresh conv serial
+    if (!g_cow_lin_owner_init) {
+        for (int t = 0; t < strata::kernels::kCowLinTabs; ++t) g_cow_lin_owner[t] = -1;
+        g_cow_lin_owner_init = true;
+    }
+    int32_t tab = -1;
+    uint64_t oldest = ~0ull;
+    for (int t = 0; t < strata::kernels::kCowLinTabs; ++t)
+        if (g_cow_lin_owner[t] == -1) { tab = t; break; }
+        else if (g_cow_lin_clock[t] < oldest) { oldest = g_cow_lin_clock[t]; tab = t; }
+    const int32_t victim = g_cow_lin_owner[tab];
+    if (victim >= 0 && g_cow_reg != nullptr)
+        for (auto& pe : g_cow_reg_h)
+            if (pe.conv == victim) { pe.conv = -1; cow_reg_conv(pe); }   // (tab,conv) pair never torn: a victim never re-joins a tab it lost
+    if (victim >= 0) cow_lin_reset(victim);   // clears tab = victim % tabs, before the fresh holder claims
+    const int32_t c = (int32_t) (++g_cow_conv_serial) * strata::kernels::kCowLinTabs + tab;
+    g_cow_lin_owner[tab] = c;
+    g_cow_lin_clock[tab] = ++g_cow_lin_clock_ctr;
+    return c;
+}
+static int32_t cow_conv_for_ids(const std::vector<int32_t>& ids, int64_t upto) {
+    const uint64_t fp = cow_ids_fingerprint(ids, upto);
+    for (auto& kv : g_cow_conv_by_ids)
+        if (kv.first == fp) {
+            if (kv.second >= 0 && g_cow_lin_owner[kv.second % strata::kernels::kCowLinTabs] == kv.second)
+                return kv.second;   // still holds its tab: identity and hints intact
+            kv.second = cow_conv_new();   // evicted since: re-key (its tables re-fork and re-splice)
+            return kv.second;
+        }
+    const int32_t c = cow_conv_new();
+    g_cow_conv_by_ids.emplace_back(fp, c);
+    return c;
+}
+
+int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::string& error,
+                     const std::vector<int32_t>* ids) {
     if (from.kv_mode != 1 || to.kv_mode != 1 || from.map.slot_use == nullptr ||
         from.map.slot_use != to.map.slot_use) return 0;   // not a forkable pair: a silent no-op
     const int64_t P = std::min(to.map.n_blocks, std::min(from.map.n_blocks, upto / 4));   // only COMPLETE pages: the partial tail page stays cold, its cells read from the host copy; two sessions appending into one shared page would trample each other
     if (P <= 0) return 0;
+    // dyn-conc §222: every forked page pins one of the SOURCE's slots, and resolve never takes a
+    // pinned slot as the owner's victim (kv_stream.cu cow_hold): forking the whole window leaves the
+    // source no slot to refill, resolve overflows (page -1, ctl[3]), and attention silently masks the
+    // unresolvable blocks. Keep the source's window usable: pin at most its own count minus a headroom.
+    static const int64_t headroom_env = [] {
+        const char* v = hg_getenv("STRATA_COW_FORK_HEADROOM");
+        const int64_t h = v ? atoll(v) : 512;   // slots; the top-k window never needs more than kTopkMaxCells/4
+        return h < 0 ? (int64_t) 0 : h;
+    }();
+    int64_t allowed = P;
+    if (headroom_env > 0 && from.map.n_slots > 0) {
+        const int64_t fn0 = from.map.n_slots;
+        std::vector<int32_t> use((size_t) fn0, 0);
+        if (cudaMemcpy(use.data(), from.map.slot_use + from.map.slot_base,
+                       (size_t) fn0 * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            int64_t pinned = 0;
+            for (const int32_t u : use)
+                if (u > 1) ++pinned;
+            const int64_t room = fn0 - std::min(headroom_env, fn0 / 2) - pinned;
+            allowed = room <= 0 ? 0 : std::min(P, room);
+        } else cudaGetLastError();   // pins unreadable: fork everything (the pre-§222 behaviour)
+    }
     std::vector<int32_t> ftab((size_t) P);
     if (cudaMemcpy(ftab.data(), from.map.page_table, (size_t) P * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
         error = "cow fork: the source page table could not be read";
@@ -905,10 +993,11 @@ int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::stri
     int64_t shared = 0;
     for (int64_t b = 0; b < P; ++b) {
         const int32_t sl = ftab[b];
-        if (sl >= fb && sl < fb + fn) ++shared;                                   // the source's own page: fork it
+        if (sl >= fb && sl < fb + fn && shared < allowed) ++shared;                    // the source's own page: fork it
         else ftab[b] = -1;   // cow-m1e: everything else goes cold (to's own range, claims, a sibling's or
-                             // region page): a table may only name slots it (or the kernel right after the
-                             // splice) counted a ref for; siblings re-adopt shared pages at resolve in one step
+                             // region page, or a §222 headroom refusal): a table may only name slots it
+                             // (or the kernel right after the splice) counted a ref for; siblings re-adopt
+                             // shared pages at resolve in one step
     }
     if (cudaMemcpy(to.map.page_table, ftab.data(), (size_t) P * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         error = "cow fork: the table splice failed";
@@ -922,9 +1011,18 @@ int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::stri
         strata::kernels::CowPeer* pf = cow_reg_entry(from.map.page_table);
         strata::kernels::CowPeer* pt2 = cow_reg_entry(to.map.page_table);
         if (pf != nullptr && pt2 != nullptr) {
-            if (pf->conv < 0) { pf->conv = (int32_t) (++g_cow_conv_serial); cow_reg_conv(*pf); cow_lin_reset(pf->conv); }
-            pt2->conv = pf->conv; cow_reg_conv(*pt2);
-            if (g_cow_shared > 0) cow_lower_floor(pf->conv, (int32_t) P);   // cow-m1e: complete prefix pages only, floor never rises
+            // cow-m1e/§225: lineage identity is the CONVERSATION behind the fork (its token ids), not
+            // the state hosting it — main_ss is refilled per request and would merge every session
+            // into one lineage. Serials come from the hint-tab allocator: one live conv per tab, so
+            // the kernel's `conv % kCowLinTabs` tab choice is injective while a lineage is live.
+            // With ids absent, `from`'s lineage stands (set by the admitting fork that filled it).
+            const int32_t lineage = ids != nullptr ? cow_conv_for_ids(*ids, upto)
+                                                   : (pf->conv >= 0 ? pf->conv : cow_conv_new());
+            if (pf->conv != lineage) { pf->conv = lineage; cow_reg_conv(*pf); }   // tab cleared at claim; never wipe a live conv's hints on re-entry
+            pt2->conv = lineage; cow_reg_conv(*pt2);
+            cow_lower_floor(pf->conv, (int32_t) P);   // cow-m1e: complete prefix pages only, floor never rises.
+            // dyn-conc §222: unconditionally, not only when the cow-m1e shared region is on: the
+            // joins-at-fetch (cow-m1d) consult the same floor and must not join a sibling's divergent tail.
         }
     }
     return shared;
@@ -977,9 +1075,15 @@ void qsa_cow_state_release(QsaState& st) {   // S8-v2: a session ending releases
     if (ord < 0 || (size_t) ord >= g_cow_arenas.size() || (size_t) ord >= g_cow_next.size()) return;
     const int64_t base = st.map.slot_base, n = st.n_slots;
     if (base < 0 || n <= 0) return;
+    if (cow_debug_env())
+        std::fprintf(stderr, "arena: RELEASE ord %lld base %lld n %lld\n",
+                     (long long) ord, (long long) base, (long long) n);
     if (cow_range_clean(ord, base, n))
         cow_free_push(ord, base, n);
-    else { g_cow_zombie[(size_t) ord].push_back({base, n}); ++g_cow_arena_gaps; }
+    else { g_cow_zombie[(size_t) ord].push_back({base, n}); ++g_cow_arena_gaps;
+           if (cow_debug_env())
+               std::fprintf(stderr, "arena: ZOMBIE ord %lld base %lld n %lld\n",
+                            (long long) ord, (long long) base, (long long) n); }
     // (S8-v2) this release may have been the last pin on an ended owner's range: sweep the zombies.
     std::vector<CowRange>& zl = g_cow_zombie[(size_t) ord];
     for (size_t r = 0; r < zl.size();)
@@ -1035,6 +1139,8 @@ bool qsa_cow_arena_grow(int64_t slots, const std::function<strata::core::VmmChun
     }
     cudaDeviceSynchronize();
     if (ok) g_cow_mapped_slots = slots;
+    if (cow_debug_env())
+        std::fprintf(stderr, "arena: GROW %lld -> %lld ok %d\n", (long long) from, (long long) slots, (int) ok);
     return ok;
 }
 int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::core::VmmChunk)>& give) {
@@ -1053,6 +1159,8 @@ int64_t qsa_cow_arena_shrink(int64_t slots, const std::function<void(strata::cor
     }
     cudaDeviceSynchronize();
     g_cow_mapped_slots = slots;
+    if (cow_debug_env())
+        std::fprintf(stderr, "arena: SHRINK to %lld freed %lld\n", (long long) slots, (long long) freed);
     return freed;
 }
 int64_t qsa_cow_arena_mapped() { return g_cow_mapped_slots; }
@@ -1071,6 +1179,27 @@ void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib) {
     g_cow_elastic = on;
     g_cow_bank_mib = bank_mib > 0 ? bank_mib : 0;
 }
+// (dyn-conc P2 stage C) the cache-funded grow.  A bank park shared with the funder (the same cap rule as the
+// trim's park), the funder registration, and the failure counter the refusal line quotes.
+static std::function<int64_t(int64_t)> g_cow_funder;
+static int64_t g_cow_grow_fails = 0;
+void qsa_cow_arena_bank_give(strata::core::VmmChunk h) {
+    const int64_t G = (int64_t) strata::core::vmm_granularity();
+    if (g_cow_bank_mib > 0 && ((int64_t) g_cow_bank.size() + 1) * G > g_cow_bank_mib * 1048576) {
+        ++g_cow_bank_out;
+        strata::core::vmm_chunk_free(h);   // the bank is full: the driver takes the VRAM back
+        return;
+    }
+    g_cow_bank.push_back(h);
+}
+void qsa_cow_arena_set_funder(std::function<int64_t(int64_t)> fund) { g_cow_funder = std::move(fund); }
+strata::core::VmmChunk qsa_cow_arena_bank_take() {
+    if (g_cow_bank.empty()) return 0;
+    const strata::core::VmmChunk h = g_cow_bank.back();
+    g_cow_bank.pop_back();
+    return h;
+}
+int64_t qsa_cow_arena_grow_fails() { return g_cow_grow_fails; }
 void qsa_set_cow_arena_min_free_mib(int64_t mib) { g_cow_min_free_mib = mib > 0 ? mib : 512; }
 int64_t qsa_cow_arena_min_free_mib() { return g_cow_min_free_mib; }
 void qsa_cow_arena_set_budget(int64_t bytes) { g_cow_budget_bytes = bytes > 0 ? bytes : 0; g_cow_budget_spent = 0; }
@@ -1147,15 +1276,7 @@ int64_t qsa_cow_arena_trim() {
             else if (fl[r].base + fl[r].n > target) fl[r].n = target - fl[r].base;
         }
     }
-    const int64_t freed = qsa_cow_arena_shrink(target, [] (strata::core::VmmChunk h) {
-        const int64_t G = (int64_t) strata::core::vmm_granularity();
-        if (g_cow_bank_mib > 0 && ((int64_t) g_cow_bank.size() + 1) * G > g_cow_bank_mib * 1048576) {
-            ++g_cow_bank_out;
-            strata::core::vmm_chunk_free(h);   // the bank is full: the driver takes the VRAM back
-            return;
-        }
-        g_cow_bank.push_back(h);
-    });
+    const int64_t freed = qsa_cow_arena_shrink(target, [] (strata::core::VmmChunk h) { qsa_cow_arena_bank_give(h); });
     if (freed > 0) {
         ++g_cow_shrinks;
         std::fprintf(stderr, "strata generate: cow: arena trimmed to %lld of %lld window slots (%lld chunks parked, %lld given back)\n",
@@ -1316,12 +1437,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 a.off[3] = a.off[2] + al(sb2);
                 a.off[4] = a.off[3] + al(sb2);
                 a.off[5] = a.off[4] + al((uint64_t) T * 4);                                   // the join counter
+                // cow-m1e/§234: the hint-table tail (lin, sblk, sst, srf, sctr) exists ONLY when the
+                // shared region exists. With g_cow_shared == 0 these chunks are unmapped and every
+                // pointer stays null - the contract every map reader states and the kernel gates honor.
+                // (The pre-VMM cudaMalloc never allocated them; the VMM conversion did, and left the
+                // memset below gated, so cold misses read zero-filled pages and hint L=0: slot-0 aliasing.)
                 a.off[6] = a.off[5] + (int64_t) G64;                                          // cow-m1e: hint tables
                 a.off[7] = a.off[6] + al((uint64_t) strata::kernels::kCowLinTabs * (uint64_t) pages * 4);
                 a.off[8] = a.off[7] + al((uint64_t) g_cow_shared * 4);
                 a.off[9] = a.off[8] + al((uint64_t) g_cow_shared * 4);
                 a.off[10] = a.off[9] + al((uint64_t) g_cow_shared * 4);
-                const int64_t total = a.off[10] + (int64_t) G64;                              // + the fetch counter
+                const int64_t total = g_cow_shared > 0 ? a.off[10] + (int64_t) G64            // + the fetch counter
+                                                       : a.off[6];                            // shared OFF: the whole tail stays unmapped
                 a.vr = std::make_unique<strata::core::VmmRange>();
                 if (!a.vr->reserve((uint64_t) total)) ok = false;
                 else if (!a.vr->map_range(0, total / (int64_t) G64, [] { return (strata::core::VmmChunk) 0; })) ok = false;
@@ -1330,9 +1457,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     a.k = (int8_t*) (pb + a.off[0]); a.v = (int8_t*) (pb + a.off[1]);
                     a.ks = (uint16_t*) (pb + a.off[2]); a.vs = (uint16_t*) (pb + a.off[3]);
                     a.use = (int32_t*) (pb + a.off[4]); a.jctr = (unsigned long long*) (pb + a.off[5]);
-                    a.lin = (int32_t*) (pb + a.off[6]); a.sblk = (int32_t*) (pb + a.off[7]);
-                    a.sst = (int32_t*) (pb + a.off[8]); a.srf = (int32_t*) (pb + a.off[9]);
-                    a.sctr = (unsigned long long*) (pb + a.off[10]);
+                    if (g_cow_shared > 0) {   // §234: with the shared region off these stay null (unmapped tail)
+                        a.lin = (int32_t*) (pb + a.off[6]); a.sblk = (int32_t*) (pb + a.off[7]);
+                        a.sst = (int32_t*) (pb + a.off[8]); a.srf = (int32_t*) (pb + a.off[9]);
+                        a.sctr = (unsigned long long*) (pb + a.off[10]);
+                    }
                     ok = cudaMemset(a.use, 0, (size_t) T * 4) == cudaSuccess &&
                          cudaMemset(a.jctr, 0, 8) == cudaSuccess;
                     if (ok && g_cow_shared > 0)
@@ -1404,6 +1533,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 so = g_cow_next[(size_t) qsa_ordinal];
                 g_cow_next[(size_t) qsa_ordinal] += p.slots;
             }
+            if (cow_debug_env())
+                std::fprintf(stderr, "arena: CLAIM ord %lld base %lld n %lld %s mapped %lld\n",
+                             (long long) qsa_ordinal, (long long) so, (long long) p.slots,
+                             bumped ? "bump" : "reclaim", (long long) g_cow_mapped_slots);
             // (dyn-conc P2 stage B) an admission pays for its own window: the chunks a detach parked first,
             // the driver's free VRAM after that.  Boot maps only the floor (see the --batch carve), so a live
             // server's arena holds what its streams hold rather than the --batch ceiling.
@@ -1415,9 +1548,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 // that a live stream needs.  ms01 without the line: two doubled windows grew the map to 14336
                 // of 18432, the card ended 145 MiB free, and every later admission was refused anyway.
                 const int64_t chunks = qsa_cow_arena_need(so + p.slots);
-                const int64_t fresh = chunks - (int64_t) g_cow_bank.size();
-                const int64_t ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
-                const int64_t covered = ask > 0 ? std::min<int64_t>(ask, qsa_cow_arena_budget_left()) : 0;
+                // (dyn-conc P2 stage C) bank short: ask the serve's funder BEFORE pricing the ask.  The arena
+                // must be able to grow against the expert cache: chunks the cache hands over land in the bank
+                // and cost nothing against the line (stage B's lesson: bank chunks re-map free).  The funder
+                // returns how many it could give - zero when the cache is at its fund floor, and the admission
+                // then behaves exactly as it did before stage C (priced decline or silent driver failure, both
+                // now said out loud below).
+                int64_t short_n = chunks - (int64_t) g_cow_bank.size();
+                int64_t fresh = short_n;
+                int64_t ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
+                int64_t covered = ask > 0 ? std::min<int64_t>(ask, qsa_cow_arena_budget_left()) : 0;
+                // (dyn-conc P2 stage C) the cache funds only what the reservation does not cover: the claim
+                // stage B made at boot is the cheap money (VRAM the cache already agreed to leave out), and
+                // a cache slot is expensive (its expert pays a PCIe miss until a retake refills it).  Fund
+                // the uncovered part, then price what is still uncovered against the free-VRAM line.
+                if (ask - covered > 0 && g_cow_funder) {
+                    const int64_t want = (ask - covered + (int64_t) strata::core::vmm_granularity() - 1) /
+                                         (int64_t) strata::core::vmm_granularity();
+                    if (const int64_t got = g_cow_funder(want); got > 0) {
+                        std::fprintf(stderr, "strata generate: cow: the expert cache funded the arena: %lld chunks "
+                                             "to the bank\n", (long long) got);
+                        short_n = chunks - (int64_t) g_cow_bank.size();
+                        fresh = short_n;
+                        ask = (fresh > 0 ? fresh : 0) * (int64_t) strata::core::vmm_granularity();
+                        covered = ask > 0 ? std::min<int64_t>(ask, qsa_cow_arena_budget_left()) : 0;
+                    }
+                }
                 size_t fb = 0, tb = 0;
                 // The line guards the ALLOCATION this grow would make, not the state the card is already in:
                 // chunks parked in the bank are mapped back for free, and refusing that refuses a session while
@@ -1445,6 +1601,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                          "(%lld chunks in the bank, %lld MiB of the %lld MiB ask on its reservation)\n",
                                  (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots, (long long) g_cow_bank.size(),
                                  (long long) (covered >> 20), (long long) (ask >> 20));
+                } else if (so + p.slots > g_cow_mapped_slots) {   // (dyn-conc P2 stage C) the silent path no longer
+                    ++g_cow_grow_fails;                  // ...the driver could not satisfy the map
+                    const char* le = cudaGetErrorString(cudaGetLastError());
+                    size_t f2 = 0, t2 = 0;
+                    const bool had = cudaMemGetInfo(&f2, &t2) == cudaSuccess;
+                    char fbbuf[48];
+                    std::snprintf(fbbuf, sizeof fbbuf, "%llu MiB", had ? (unsigned long long) (f2 >> 20) : 0ull);
+                    std::fprintf(stderr, "strata generate: cow: arena grow attempt failed: %s, %lld chunks asked, "
+                                         "%lld in the bank, %s free (mapped %lld of %lld)\n",
+                                 le, (long long) (fresh > 0 ? fresh : 0), (long long) g_cow_bank.size(),
+                                 had ? fbbuf : "driver not answering",
+                                 (long long) g_cow_mapped_slots, (long long) g_cow_arena_slots);
                 }
             }
             if (so + p.slots > g_cow_mapped_slots) {   // (dyn-conc P2) the gate is mapped capacity, not the reservation
@@ -1613,6 +1781,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
+    // dyn-conc §222: a re-armed streamed state must let go of its fork pins first (mirrors
+    // refresh_residency): a stale pin leaked by a zeroed table starves the slots it names, and a
+    // stale registry stamp lets resolve join the previous conversation's pages into the next one's.
+    if (st.kv_mode == 1) qsa_cow_release(const_cast<QsaState&>(st));
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
@@ -1625,12 +1797,36 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
     } else if (st.kv_int8) {
         // cow-m1: an arena state zeroes only its own slot range inside the layer arena.
+        // dyn-conc §222: slots still pinned by a live fork (`slot_use > 1`) are being decoded by a
+        // batch slot; wiping them under the fork corrupts that session. Zero the mapped range in
+        // runs, skipping the pinned slots; a range with no pins zeroes exactly as before.
         const uint64_t zc = (uint64_t) st.cow_codes;
         const uint64_t zs = (uint64_t) st.cow_scale;
-        cudaMemsetAsync(st.k_q + zc, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.v_q + zc, 0, rows * s.head_dim, cs);
-        cudaMemsetAsync(st.k_scale + zs, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
-        cudaMemsetAsync(st.v_scale + zs, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        const uint64_t sq = (uint64_t) s.n_head_kv * s.page_size * s.head_dim;
+        const uint64_t ssz = (uint64_t) s.n_head_kv * s.page_size * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        std::vector<int32_t> use;
+        bool scan = st.map.slot_use != nullptr && live_slots > 0;
+        if (scan) {
+            use.assign((size_t) live_slots, 1);
+            if (cudaMemcpy(use.data(), st.map.slot_use + st.map.slot_base,
+                           (size_t) live_slots * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                scan = false;   // pins unreadable: fall back to the blanket zero (the pre-§222 behaviour)
+            }
+        }
+        for (int64_t i = 0; i < live_slots; ) {
+            int64_t j = i;
+            if (scan) { while (j < live_slots && use[(size_t) j] <= 1) ++j; }
+            else j = live_slots;
+            if (j > i) {
+                const uint64_t span = (uint64_t) (j - i);
+                cudaMemsetAsync(st.k_q + zc + (uint64_t) i * sq, 0, span * sq, cs);
+                cudaMemsetAsync(st.v_q + zc + (uint64_t) i * sq, 0, span * sq, cs);
+                cudaMemsetAsync(st.k_scale + zs + (uint64_t) i * ssz, 0, span * ssz, cs);
+                cudaMemsetAsync(st.v_scale + zs + (uint64_t) i * ssz, 0, span * ssz, cs);
+            }
+            i = (j > i) ? j : i + 1;   // skip a pinned slot
+        }
     } else {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);

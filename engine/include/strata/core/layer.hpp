@@ -328,12 +328,24 @@ int64_t qsa_cow_arena_deferred();
 int64_t qsa_cow_arena_deferred_bytes();
 bool qsa_cow_arena_elastic();
 void qsa_set_cow_arena_elastic(bool on, int64_t bank_mib);
+// (dyn-conc P2 stage C) the cache-funded grow.  An admission that finds the bank short and the price line
+// crossed asks a serve-registered funder for chunks: the funder quiesces the device, hands the expert cache's
+// coldest VRAM chunks to the bank, and the grow proceeds from it - the arena grows against the cache instead
+// of refusing.  The setter runs on the serve loop's thread at setup; the funder runs on the same thread from
+// an admission between decode rounds (the same contract as kvg_ensure's quiesce).
+void qsa_cow_arena_set_funder(std::function<int64_t(int64_t)> fund);
+void qsa_cow_arena_bank_give(strata::core::VmmChunk h);   // the funder's parking route (honours the bank cap)
+strata::core::VmmChunk qsa_cow_arena_bank_take();         // the reverse leg: the cache takes a parked chunk back
+int64_t qsa_cow_arena_grow_fails();                       // grow attempts the driver could not satisfy
 void qsa_set_cow_join_hh(int64_t v);   // cow-m1d: STRATA_COW_JOIN_HH join headroom per range; 0 disables joins
 void qsa_set_cow_shared(int64_t v);    // cow-m1e: STRATA_COW_SHARED shared-region slots per QSA ordinal; 0 disables the region
 /// cow-m1: point `to`'s page table at `from`'s resident pages for the prefix [0, upto): shared pages
 /// name from's arena slots (refcounts bumped); from's cold pages stay cold and stream into to's range.
 /// Returns the number of shared pages, -1 on failure. Requires both states on the same layer arena.
-int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::string& error);
+// §224: `ids` is the conversation being copied; the lineage is keyed by its fingerprint. A null ids
+// falls back to the from-state's lineage (legacy callers with no conversation identity in hand).
+int64_t qsa_cow_fork(const QsaState& from, QsaState& to, int64_t upto, std::string& error,
+                     const std::vector<int32_t>* ids = nullptr);
 /// cow-m1: decrement the refcounts of the foreign pages `to`'s table names, before its map is reset.
 void qsa_cow_release(QsaState& st);
 /// (S8-v2) session teardown hook: drops the state's fork refs AND hands its claimed arena range back
@@ -342,6 +354,7 @@ void qsa_cow_state_release(QsaState& st);
 /// cow-m1d: telemetry: joins-at-fetch this arena has served.
 uint64_t qsa_cow_joins(int64_t qsa_ordinal);
 uint64_t qsa_cow_shared_fetches(int64_t qsa_ordinal);   // cow-m1e: committed lineage fetches (telemetry)
+uint64_t qsa_cow_violations(int64_t qsa_ordinal, int32_t* ring_out, int ring_n);   // §230 diagnostic: wrong-naming fence count + ring
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully

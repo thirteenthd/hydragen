@@ -95,10 +95,12 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     // cow-m1e: this map's lineage hint table and byte-identity floor (found once in the registry)
     int32_t* lin = nullptr;
     int32_t fl = 0x7FFFFFFF;
-    if (m.reg != nullptr && m.lin_all != nullptr)
+    // dyn-conc §222: the floor gates joins-at-fetch (cow-m1d) and must be read whenever the registry
+    // exists; only the cow-m1e lineage hint table needs the shared region (lin_all) to be mapped.
+    if (m.reg != nullptr)
         for (int e = 0; e < m.reg_n; ++e)
             if (m.reg[e].pt == m.page_table) {
-                if (m.reg[e].conv >= 0)
+                if (m.reg[e].conv >= 0 && m.n_shared > 0 && m.lin_all != nullptr)   // §234: hint path is a shared-region mechanism; the floor (fl) below stays live regardless
                     lin = m.lin_all + (size_t) (m.reg[e].conv % kCowLinTabs) * (size_t) m.n_blocks;
                 fl = m.reg[e].floor;
                 break;
@@ -136,6 +138,10 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
                         if (lin != nullptr && b < fl) {
                             volatile int32_t* vlin = lin;
                             const int32_t L = vlin[b];
+                            // arm-227 KILL restored (§234): adoption is only reachable with a properly mapped+0xFF'd
+                            // hint tab (resolve wires lin only when n_shared > 0 && lin_all != nullptr, and the arena
+                            // leaves the tab unmapped/null when the shared region is off), so the zero-init aliasing
+                            // that armed-227 for cannot recur.
                             if (L >= 0) {
                                 // prev-gated add (the M-C1d protocol): an unpinned hint (a dead holder)
                                 // or an in-flight claim (-2) takes itself back; revalidate against a

@@ -122,6 +122,13 @@ struct KvStreamMap {
     int32_t* miss_sh = nullptr;       ///< (n_slots,) blocks whose lineage fetch this call claimed
     int32_t* miss_sh_slot = nullptr;  ///< (n_slots,) their arena-global slots (same slot_base basis as miss_slot)
     unsigned long long* sh_ctr = nullptr; ///< telemetry: committed lineage fetches
+    // §230 diagnostic (measurement only, remove before promotion): the wrong-naming fence. Every
+    // resolve probe that names one of the window's OWN slots checks slot_block == the probed block;
+    // a mismatch is the exact corruption signature (bytes of block X served for block Y).
+    unsigned long long* viol_ctr = nullptr;  ///< (1,) total mismatches
+    int32_t* viol_ring = nullptr;            ///< (64,5): [block, entry, slot_block, slot_base, tag]
+    int32_t* ablk = nullptr;                 ///< §231: (n_arena,) arena-wide owner block; foreign-range hits check it
+    int an = 0;                              ///< §231: arena slot count (gs in [0, an))
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
