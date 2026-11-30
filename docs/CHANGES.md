@@ -4394,3 +4394,9 @@ counter 226.
 - §281 stands as measured (22 GB/s in stall stretches; no headroom THERE); its "overlap zero-sum for fleet" conclusion is narrowed to the prefill phase only.
 
 counter 227.
+
+## 283 — eviction-churn gate measured from the existing opt281 dump: GREEN — post-prefill decode windows miss no more than deep-decode windows (1.42/1.24 vs 1.43 miss/row)
+
+§282's gate for the overlap arm (does interleaved prefill evict decode-hot experts?) measured with zero new runs, from ~/g9/opt281/routedump-ts.log (2,968 windows, churn2.py): windows classified by gap to previous window — dense decode (<50ms, n=2885) 1.43 miss/row; post-prefill >1s (n=25) 1.42; post-prefill 0.3-1s (n=16) 1.24; 100-300ms (n=21) 1.62 (n small). Prefill passes at the current between-chunk granularity do NOT evict the decode working set at these sizes (5.6K-token prefill + S≈3 decode coexist in 3,832 slots). Caveat: this is the existing coarse interleaving; window-level interleaving could churn more — the arm must re-measure miss/row under its own schedule. Overlap arm (prefill absorbs decode-phase headroom, §282 ceiling +30%) is un-gated pending design.
+
+counter 228.
