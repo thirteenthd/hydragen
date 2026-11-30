@@ -4361,3 +4361,25 @@ C4 shape: S_mean 2.70/2.35/2.82, client co-residency 2.51/2.14/2.45, mean small 
 - Next step is a CODE arm, not a config arm: true prefill/decode overlap (decode windows interleaved inside a prefill chunk read, or a second compute stream) — the only mechanism that can reclaim the ~48% stall without re-tripping §248's slicing cost.
 
 counter 225.
+
+## 281 — §281 pool-bandwidth probe (dmon 1 Hz joined to the stamped dump): the no-window stretches run the PCIe pipe at ~22 GB/s wire speed — prefill/decode overlap is ZERO-SUM for fleet; the C4 fleet number is a PCIe-bandwidth wall
+
+Prompt (§280 next step): the next lever was a code arm for true prefill/decode overlap. Gate before building: is the GPU/PCIe idle during the ~48% no-window stretches (headroom to overlap into), or saturated (overlap steals bytes, zero-sum)? Bench-side, no rebuild: re-boot the §279 control arm opt-y-p2 (waves 1,2,4), `nvidia-smi dmon -s pucmt -d 1 -o D -o T` at 1 Hz joined to the stamped route dump — each dmon second classified decode (≥1 window in the second) vs stall (inside wave bounds, no window). Artifacts ms01 ~/g9/opt281/ (dmon.log, routedump-ts.log 124,416 lines, bwreport.txt, status281.txt).
+
+| class | n (s) | sm % | mem % | rxpci MB/s | txpci MB/s | pwr W |
+|---|---|---|---|---|---|---|
+| C1 decode | 17 | 93 | 37 | 7,193 | 981 | 197 |
+| C1 stall | 3 | 67 | 15 | 10,455 | 1,969 | 164 |
+| C2 decode | 30 | 71 | 26 | 5,084 | 796 | 170 |
+| C2 stall | 6 | 83 | 22 | 21,761 | 2,265 | 173 |
+| C4 decode | 53 | 88 | 25 | 5,893 | 1,079 | 173 |
+| C4 stall | 14 | 80 | 16 | **22,047** | 2,760 | 150 |
+| outside (idle) | 84 | 11 | 3 | 1,779 | 212 | 110 |
+
+- **Saturated.** GPU-inbound PCIe during stall = 22.0 GB/s at C4 (21.8 at C2) — Gen4 x16 wire speed (bar1 maps the whole 11.6 GB pool; rxpci counts GPU-side traffic only, so this is expert streaming, not NVMe). Decode windows draw 5-7 GB/s. There is NO idle bandwidth in the stall stretches: interleaving decode there would steal PCIe bytes from prefill — zero-sum for fleet tok/s.
+- **The overlap code arm is NOT built** (gate NEG): the fleet wall is bytes, not scheduling. Fleet ceiling ≈ pipe ÷ bytes-per-token: 22 GB/s × ~33 s of stall / ~89K new tokens ≈ 8 MB/token amortized (chunk-level expert sharing already folds most of the pool once per prefill burst). Every scheduling lever measured so far — co-scheduling (already-on, §279), coalesce/merge-first (§280), overlap (this §281) — is zero-sum against this wall.
+- Remaining fleet levers are BYTES-PER-TOKEN only: VRAM residency (capacity — hard-capped by the 12 GB frame; §276 showed miss flat with S), expert quantization (model-level, out of program scope), routing locality (model-level). Chunk-size amortization is dead at these prompt sizes: turn-boundary prefills (~5.6K new tokens) are already single-chunk passes under the 16K cap.
+- What overlap WOULD buy is latency fairness, not fleet: itl 31-42 ms and ttftT234 ~5-8 s at C4 are serialized behind prefill bursts; a code arm could smooth those at constant fleet. That is a different objective than the fleet frame — decision left open.
+- Harness laws (ms01, new): (1) this nvidia-smi rejects `-oDT`; use `-o D -o T` (columns Time HH:MM:SS, sm, mem, rxpci/txpci MB/s — no date field, same-day join); (2) traces JSONL carries wave bounds as per-line records {"wave_bounds": name, "t_start", "t_end"} — parse line-by-line (p2agg style), not as one JSON doc; (3) when re-booting an EXISTING arm config, the engine log path is whatever the config says (opt-y-p2 → ~/g9/opt279/logs/...) — poll THAT path, don't re-derive it from the new OUT dir.
+
+counter 226.
