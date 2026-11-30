@@ -4210,3 +4210,41 @@ counter 217.
 Next lever: per-step expert-fetch dedup in the batch window (`generate.cpp` batch-step region ~18404–18520) and/or turn-boundary queue elimination. The knobs are exhausted; the decode ceiling is mechanism.
 
 counter 218.
+
+## §274 — arm W `opt-w-batchdf2`: batch-window DFlash2 slot drafts (`STRATA_BATCH_DF2=1`), the fetch-dedup re-scope — field-best solo decode, NEGATIVE at C>=2 (counter 219)
+
+**Setup (config-only, binary `68a7fab7` unchanged, `~/g9/opt276`):** §273 closed the knob and hypothesis phases with the C=4 ceiling being the batch step itself. The fetch-dedup patch was re-scoped to what the batch step actually budgets — rows per window step — and found already built in the engine: batch DFlash2 slot drafts, one drafter per active slot feeding draft rows into the shared window. Arm W = the arm-S shape (opt-d-f16-nocoal lineage: coalesce + `STRATA_IDX_POOL_F16=1`) + the opt-e fixed DFlash2 draft line (pack q4_0-selq4, `--spec 6 --draft-conf 0.8 --draft-fallback none`) + `STRATA_BATCH_DF2=1`.
+
+**Boot witness:** `STRATA_BATCH_DF2: 1 slot drafters on CUDA0 (85 MiB of private K/V ring and buffers each, sharing the solo drafter's pack; the deferred slots' drafters attach with their sessions); 6.94 GiB free there`. Expert cache **3297 slots** (arm V: 3831) with holdback **2852 MiB** (V: 2210) — the drafters' VRAM is charged to the expert cache exactly as the opt-e docstring claims: 8×85 MiB ≈ 680 MiB ≈ the 530-slot delta. `initial K_active 4 of 8 (vram_cap 4`, batched start cap 0.25 — identical to S.
+
+**Waves (phase 2, `bench_agentic_v002` MODULES=23 GAP=25):**
+- C=1: fleet 55.7 **dec 91.8** perstream 91.9 fill **0.93** itl 0.0/42.0 — **new field-best solo decode** (prior best opt-e 80.3; shipping shape 71–75). Draft gate: 705 drafted / 335 undrafted, accepted 575/724 = 79.4%.
+- C=2 (crossover wave): fleet 32.5 dec 22.3 perstream 20.6 fill **0.61** — same-night C=2 controls dec 43.7–57.8 at fill 0.92–0.97.
+- C=4: fleet 29.2 dec 13.4 perstream 21.1 fill **0.51** — controls 18.5–30.0; CANARY 3/5, 2 memory refusals, 14 KV OVERFLOW lines.
+
+**Verdict: NEGATIVE for the fleet goal, POSITIVE for solo.** The engine's own batch-df2 figures (+25%/+9% at 2/3 slots, flat at 4) come from 2× A6000 (`RESULTS-DF2MGPU.md` §3) where the drafters had a second device. On one 3080 Ti the per-slot drafter forwards contend with the verifier for the same GPU: window fill collapses monotonically with concurrency (0.93 → 0.61 → 0.51) while the controls hold 0.92–0.97, and decode falls below the draftless control at every C>=2. The batch window's spare rows are not spare compute — the draft that would dedup the next step's fetch costs GPU time on this step's device. At C=1 there is slack and the drafts pay (+28% over the shape's own draftless rate); at C>=2 there is none. opt-e's solo-first option is superseded: arm W's shape is the new solo-best at 91.8, valid only where concurrency is 1.
+
+**Runner artifacts:** (1) `DFL=[$DF]|[$SD]` is invalid bash — `set -u` killed the runner right after the boot gate; the witness line was captured manually. (2) The engine writes its banner to the config's own log path, not the shell redirect — a follow-up script that truncates a different file misses the banner (cost one boot; the C=2 wave was then run directly against the live engine). (3) The C=2 crossover wave is worth keeping as standard for decode-side arms: it separated solo-win/fleet-loss from monotonic loss in one extra wave.
+
+Next lever unchanged and now the only one: true per-step expert-fetch dedup across streams inside the batch step (`generate.cpp` ~18404–18520) — a code patch, not config — plus turn-boundary queue elimination.
+
+counter 219.
+
+## §274 — arm W `opt-w-batchdf2`: batch-window DFlash2 slot drafts (`STRATA_BATCH_DF2=1`), the fetch-dedup re-scope — field-best solo decode, NEGATIVE at C>=2 (counter 219)
+
+**Setup (config-only, binary `68a7fab7` unchanged, `~/g9/opt276`):** §273 closed the knob and hypothesis phases with the C=4 ceiling being the batch step itself. The fetch-dedup patch was re-scoped to what the batch step actually budgets — rows per window step — and found already built in the engine: batch DFlash2 slot drafts, one drafter per active slot feeding draft rows into the shared window. Arm W = the arm-S shape (opt-d-f16-nocoal lineage: coalesce + `STRATA_IDX_POOL_F16=1`) + the opt-e fixed DFlash2 draft line (pack q4_0-selq4, `--spec 6 --draft-conf 0.8 --draft-fallback none`) + `STRATA_BATCH_DF2=1`.
+
+**Boot witness:** `STRATA_BATCH_DF2: 1 slot drafters on CUDA0 (85 MiB of private K/V ring and buffers each, sharing the solo drafter's pack; the deferred slots' drafters attach with their sessions); 6.94 GiB free there`. Expert cache **3297 slots** (arm V: 3831) with holdback **2852 MiB** (V: 2210) — the drafters' VRAM is charged to the expert cache exactly as the opt-e docstring claims: 8x85 MiB = 680 MiB ~ the 530-slot delta. `initial K_active 4 of 8 (vram_cap 4`, batched start cap 0.25 — identical to S.
+
+**Waves (phase 2, `bench_agentic_v002` MODULES=23 GAP=25):**
+- C=1: fleet 55.7 **dec 91.8** perstream 91.9 fill **0.93** itl 0.0/42.0 — **new field-best solo decode** (prior best opt-e 80.3; shipping shape 71-75). Draft gate: 705 drafted / 335 undrafted, accepted 575/724 = 79.4%.
+- C=2 (crossover wave): fleet 32.5 dec 22.3 perstream 20.6 fill **0.61** — same-night C=2 controls dec 43.7-57.8 at fill 0.92-0.97.
+- C=4: fleet 29.2 dec 13.4 perstream 21.1 fill **0.51** — controls 18.5-30.0; CANARY 3/5, 2 memory refusals, 14 KV OVERFLOW lines.
+
+**Verdict: NEGATIVE for the fleet goal, POSITIVE for solo.** The engine's own batch-df2 figures (+25%/+9% at 2/3 slots, flat at 4) come from 2x A6000 (`RESULTS-DF2MGPU.md` §3) where the drafters had a second device. On one 3080 Ti the per-slot drafter forwards contend with the verifier for the same GPU: window fill collapses monotonically with concurrency (0.93 -> 0.61 -> 0.51) while the controls hold 0.92-0.97, and decode falls below the draftless control at every C>=2. The batch window's spare rows are not spare compute — the draft that would dedup the next step's fetch costs GPU time on this step's device. At C=1 there is slack and the drafts pay (+28% over the shape's own draftless rate); at C>=2 there is none. opt-e's solo-first option is superseded: arm W's shape is the new solo-best at 91.8, valid only where concurrency is 1.
+
+**Runner artifacts:** (1) `DFL=[$DF]|[$SD]` is invalid bash — `set -u` killed the runner right after the boot gate; the witness line was captured manually. (2) The engine writes its banner to the config's own log path, not the shell redirect — a follow-up script that truncates a different file misses the banner (cost one boot; the C=2 wave was then run directly against the live engine). (3) The C=2 crossover wave is worth keeping as standard for decode-side arms: it separated solo-win/fleet-loss from monotonic loss in one extra wave.
+
+Next lever unchanged and now the only one: true per-step expert-fetch dedup across streams inside the batch step (`generate.cpp` ~18404-18520) — a code patch, not config — plus turn-boundary queue elimination.
+
+counter 219.
