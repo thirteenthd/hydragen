@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -308,10 +309,57 @@ private:
 //
 // THE DOORBELL SERVICE (A1): the pool callback below runs ON THE LANE THREAD inside run_slot_rows -
 // no thread hop - and must answer a doorbell within the layer's execution budget (gpu-section
-// ~1.6 ms/layer, §291); the gate metric is doorbell service latency (flag-set -> pool-response)
-// p99 < 0.5 ms. The P6 plan-first publish order (plan/flagA -> GPU resident experts -> PCIe share
+// ~1.6 ms/layer, §291). GATE (calibrated, blueprint §6.1): adapter delta = p99 per-event
+// (flag-set -> pool-response) with lane-runtime ON MINUS the same-binary knob-OFF control, under
+// +0.1 ms, computed from the per-event stamps below, never cross-run. The 0.5 ms absolute is the
+// campaign end-state target (M4/M5 era), re-derived from per-event baseline once the stamps exist -
+// the §291 per-window proxy (p50 0.46 / p99 0.99 ms) understates the true tail and is not a
+// baseline. If the per-event baseline shows servicing eating materially into the ~1.6 ms
+// gpu-section budget, that is a FINDING pricing a future pool-dispatch optimization; it does not
+// gate §292. The P6 plan-first publish order (plan/flagA -> GPU resident experts -> PCIe share
 // staged/flagB -> streamed experts -> CPU rows/flag_ -> combine) is the CAPTURED GRAPH'S CONTRACT;
 // the adapter serves it by calling expert_pool_dispatch_multi, which owns that order internally.
+
+/// PER-EVENT DOORBELL STAMPS (W3 finding msg_a8c9b52ecd8f + Architect calibration): the real p99
+/// is only measurable per event - per-window means (the §291 bal-tele proxy) hide the tail. The
+/// adapter records, per layer event, the adapter-entry and adapter-return steady-clock stamps; the
+/// per-event service interval is return - entry, and the gate delta is that p99 ON minus the
+/// same-binary knob-OFF control's (the control arm must emit the same per-event stamps from the
+/// existing pool callback - an M2 bench obligation, see the prose contract). The GPU-side flag-set
+/// moment stays where it already lives: the kept balancer's per-step GPU-clock words
+/// (set_pcie_balance / h_bal_, verify.hpp:749) when active. Cost: two clock reads + one ring
+/// write per layer event - no lock, no allocation, no thread hop (A1 preserved).
+struct DoorbellStamp {
+    int64_t window_id = -1;   ///< the lane's monotonic window counter
+    int64_t layer = -1;       ///< the layer event (ExpertDispatch::layers at entry)
+    uint64_t entry_ns = 0;    ///< steady clock at adapter call
+    uint64_t return_ns = 0;   ///< steady clock at adapter return
+};
+
+/// Single-producer (lane thread) / single-consumer (telemetry drain) fixed ring: the stamp path
+/// never blocks and never allocates. Overwritten slots (reader too slow) count in dropped().
+class DoorbellStampRing {
+public:
+    explicit DoorbellStampRing(size_t cap_pow2 = 8192);
+    void write(const DoorbellStamp& s);            ///< producer; never blocks
+    size_t drain(std::vector<DoorbellStamp>& out); ///< consumer, oldest first; returns how many
+    uint64_t dropped() const;
+    size_t capacity() const;
+private:
+    std::vector<DoorbellStamp> slots_;
+    std::atomic<uint64_t> next_{0};                ///< producer index
+    uint64_t read_ = 0;                            ///< consumer index (single consumer)
+    size_t mask_ = 0;
+    std::atomic<uint64_t> dropped_{0};
+};
+
+/// The pool-callback context: `user` for the PoolMultiFn below. Kept tiny so the doorbell path is
+/// one indirection plus the kept dispatch call.
+struct PoolAdapter {
+    strata::core::ExpertDispatch* d = nullptr;
+    int64_t window_id = -1;
+    DoorbellStampRing* stamps = nullptr;   ///< null = stamps off (zero cost on the doorbell path)
+};
 
 class LaneRunner {
 public:
@@ -325,6 +373,9 @@ public:
         strata::core::ExpertDispatch* pool = nullptr;   ///< the kept CPU-pool dispatch state (owned by the composition)
         strata::core::SessionState* ss = nullptr;   ///< the lane's slot sessions (init_slots)
         int n_stages = 1;                           ///< ver_b layer split: BOTH stage copies patch pre-launch (A3c)
+        std::unique_ptr<DoorbellStampRing> stamps;  ///< per-lane per-event doorbell stamps (M2 gate source)
+        int64_t window_seq = 0;                     ///< monotonic window id for the stamps/journal join
+        PoolAdapter adapter;                        ///< the run_slot_rows `user`: refreshed per window
     };
 
     bool open(int m_lanes, std::string& err);
@@ -338,10 +389,15 @@ public:
     void stop();
 
     /// THE POOL CALLBACK (doorbell adapter) - the exact PoolMultiFn the kept graph machinery calls.
-    /// Body: set d.layers = layer, call strata::core::expert_pool_dispatch_multi(&d, ...) - nothing
-    /// else on this path (A1). Public so the contract is testable without a live lane.
+    /// `user` is a PoolAdapter. Body: stamp entry (if a ring is set), set d->layers = layer, call
+    /// strata::core::expert_pool_dispatch_multi(*d, ...), stamp return - nothing else on this path
+    /// (A1: direct call, no queue hop, no allocation). Public so the contract is testable without
+    /// a live lane.
     static void pool_doorbell(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                               float* out, int64_t layer);
+
+    /// The per-lane stamp ring: telemetry drains it (single consumer); the lane thread writes it.
+    DoorbellStampRing& doorbell_stamps(int lane);
 
     Queue<ReadyWindow>* ready_queue = nullptr;          ///< set by the composition (AdmissionService::ready())
     Queue<WindowCompletion>* completion_queue = nullptr;

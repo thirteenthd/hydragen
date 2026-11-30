@@ -35,9 +35,23 @@ layers, one graph — and `exec_bm_` caches the instantiated graph by row layout
    waits inside the pool callback: `expert_pool_dispatch_multi` publishes the plan first (P6),
    stages the PCIe share and raises flagB ordered behind the queued copies
    (`raise_flag_b_ordered`, flag_order.hpp), then lands the CPU rows and raises flag_.
-   **Servicing deadline (amendment §6.1):** the answer runs on the lane thread — no thread hop —
-   within the layer's execution budget (gpu-section ≈ 1.6 ms/layer, §291 measured); the gate metric
-   is doorbell service latency (flag-set → pool-response) p99 < 0.5 ms.
+   **Servicing contract (amendment §6.1, calibrated):** the answer runs on the lane thread — no
+   thread hop, no queue, no allocation — within the layer's execution budget (gpu-section ≈ 1.6
+   ms/layer, §291 measured). The M2 GATE is RELATIVE: adapter delta = p99 per-event (flag-set →
+   pool-response) with lane-runtime ON minus the same-binary knob-OFF control, under **+0.1 ms**,
+   computed from the per-event stamps below, never cross-run. The 0.5 ms absolute is the campaign
+   end-state target (M4/M5 era), to be re-derived from per-event baseline once the stamps exist.
+   **Per-event stamps (contract obligation):** the adapter records per layer event
+   `DoorbellStamp{window_id, layer, entry_ns, return_ns}` into a per-lane lock-free ring
+   (`DoorbellStampRing`: two steady-clock reads + one ring write, never blocks, drop-counted).
+   The GPU-side flag-set moment stays where it already lives — the kept balancer's per-step
+   GPU-clock words (`set_pcie_balance` / `h_bal_`, verify.hpp:749) when active. The knob-OFF
+   control arm must emit the same per-event stamps from the existing pool callback (an M2 bench
+   obligation on the control side, so the delta is computable same-binary). The §291 per-window
+   proxy (p50 0.46 / p90 0.75 / p99 0.99 / max 1.47 ms, n=1873) is a CEILING, not a baseline:
+   per-window means understate per-event tails. If the per-event baseline shows servicing eating
+   materially into the ~1.6 ms gpu-section budget, that is a FINDING pricing a future
+   pool-dispatch optimization — it does not gate §292.
 3. **P6 publish order is the graph's contract.** Plan-first publish is what makes the GPU's expert
    work overlap the CPU pool (§291: the flag-level host stall is 0.06 ms/layer). Any host that
    reorders plan publish behind the CPU work re-serializes the two devices and is rejected.
@@ -118,9 +132,13 @@ stage stream, no host wait, verify.hpp:294) stays as-is.
 4. **LaneRunner** — `open(m_lanes, err)`; `set_lane_verifier(lane, Verifier&, ExpertDispatch&)`
    (borrowed); `set_pcie_balance(PcieModel*)`; `run(lane)`; `stop()`; static
    `pool_doorbell(user, x_f, ids, n_tok, k, out, layer)` — the exact `PoolMultiFn` (verify.hpp:84),
-   body = set `d.layers`, call `expert_pool_dispatch_multi`, nothing else. The
-   `launch_queue`/`completion_queue` ARE the per-window launch/completion stamps the blueprint
-   requires (lane-tele per-interval aggregates are insufficient for the overlap gate).
+   `user` = `PoolAdapter{ExpertDispatch*, window_id, DoorbellStampRing*}`; body = stamp entry (if a
+   ring is set), set `d->layers`, call `expert_pool_dispatch_multi`, stamp return, nothing else.
+   `doorbell_stamps(lane)` exposes the per-lane ring for telemetry drain — the per-event stamps the
+   calibrated M2 gate (adapter delta p99 ON−OFF < +0.1 ms, same-binary, never cross-run) is
+   computed from. The `launch_queue`/`completion_queue` ARE the per-window launch/completion
+   stamps the blueprint requires (lane-tele per-interval aggregates are insufficient for the
+   overlap gate).
 5. **Scheduler** — `open(SchedulerBudgets{patch_budget_pairs, vmm_churn_cap_bytes, m_min, m_max},
    err)`; `run()`; `m_desired()` (placeholder: always m_min until M5).
 
@@ -165,6 +183,14 @@ contract states the resolution W2 assumed, and W1's M1 must confirm or amend it.
 5. **Coverage stats have no live source yet.** `CoverageStats` mirrors the offline route-dump
    res=1 metric (§290). W1/M3 must instrument it in the tier or derive it from the route dump; the
    §294 gate reads it live, so a stats source is a contract obligation, not a nice-to-have.
+
+FINDING (not a §292 gate, per the calibration ruling): the kept pool mechanics' servicing tail is
+already material against the layer budget — the §291 per-window proxy gives p99 0.99 ms / max
+1.47 ms against a ~1.6 ms gpu-section budget, and per-event tails are likely worse. The frozen
+contract does not weaken the gate; it makes the real number measurable (per-event stamps,
+same-binary delta). If the per-event baseline confirms servicing eats materially into the budget,
+the 0.5 ms absolute end-state target implies a future `expert_pool_dispatch_multi` optimization —
+priced by the stamps, owned by the campaign, not by this contract.
 
 ## 8. Build note
 

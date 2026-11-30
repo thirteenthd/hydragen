@@ -206,6 +206,39 @@ void LaneRunner::set_pcie_balance(strata::core::PcieModel* model) {
     (void) model;   // M2: forwards to every lane Verifier's set_pcie_balance (the kept balancer)
 }
 
+// ---- per-event doorbell stamps (M2 gate source) -------------------------------------------
+
+DoorbellStampRing::DoorbellStampRing(size_t cap_pow2) {
+    size_t cap = 8;
+    while (cap < cap_pow2) cap <<= 1;   // round up to a power of two
+    slots_.resize(cap);
+    mask_ = cap - 1;
+}
+
+void DoorbellStampRing::write(const DoorbellStamp& s) {
+    const uint64_t i = next_.fetch_add(1, std::memory_order_relaxed);
+    if (i - read_ >= slots_.size()) ++dropped_;   // reader too slow: the oldest unread is being overwritten
+    slots_[i & mask_] = s;                        // single producer; the consumer only reads below `next_`
+}
+
+size_t DoorbellStampRing::drain(std::vector<DoorbellStamp>& out) {
+    const uint64_t upto = next_.load(std::memory_order_acquire);
+    size_t n = 0;
+    while (read_ < upto) { out.push_back(slots_[read_ & mask_]); ++read_; ++n; }
+    return n;
+}
+
+uint64_t DoorbellStampRing::dropped() const { return dropped_.load(std::memory_order_relaxed); }
+size_t DoorbellStampRing::capacity() const { return slots_.size(); }
+
+DoorbellStampRing& LaneRunner::doorbell_stamps(int lane) {
+    if (lane < 0) lane = 0;
+    if (impl_->lanes.size() <= (size_t) lane) impl_->lanes.resize((size_t) lane + 1);
+    Lane& L = impl_->lanes[(size_t) lane];
+    if (!L.stamps) L.stamps = std::make_unique<DoorbellStampRing>();
+    return *L.stamps;
+}
+
 void LaneRunner::run(int lane) {
     (void) lane;   // M2: the body below runs against impl_->lanes[lane]
     // M2: the continuous-replay loop. try_pop ONLY (never blocks on supply/admission - §3); an
@@ -217,8 +250,9 @@ void LaneRunner::run(int lane) {
             continue;
         }
         // M2 body: publish WindowLaunch (epoch stamp, planned rows) -> Verifier::run_slot_rows(
-        // w.rows, S, w.tokens, w.pos, &LaneRunner::pool_doorbell, &lane.pool, out, err) ->
-        // publish WindowCompletion. The graph machinery serves flagA/flagB/flag_ around the callback.
+        // w.rows, S, w.tokens, w.pos, &LaneRunner::pool_doorbell, &lane.adapter, out, err) with
+        // lane.adapter = PoolAdapter{lane.pool, lane.window_seq++, lane.stamps.get()} -> publish
+        // WindowCompletion. The graph machinery serves flagA/flagB/flag_ around the callback.
         break;
     }
 }
@@ -229,11 +263,22 @@ void LaneRunner::pool_doorbell(void* user, const float* x_f, const int32_t* ids,
                                float* out, int64_t layer) {
     // THE DOORBELL ADAPTER (A1): runs on the lane thread inside run_slot_rows - no thread hop, no
     // queue, no allocation. It answers within the layer's execution budget (gpu-section ~1.6
-    // ms/layer, §291; gate: flag-set -> pool-response p99 < 0.5 ms). expert_pool_dispatch_multi
+    // ms/layer, §291). GATE (calibrated): adapter delta = per-event p99 ON minus same-binary
+    // knob-OFF control < +0.1 ms, from the stamps below - never cross-run. expert_pool_dispatch_multi
     // owns the P6 order (plan/flagA first, then the PCIe share/flagB, then the CPU rows/flag_).
-    strata::core::ExpertDispatch* d = (strata::core::ExpertDispatch*) user;
-    d->layers = layer;
-    strata::core::expert_pool_dispatch_multi(*d, x_f, ids, n_tok, k, out);
+    PoolAdapter* a = (PoolAdapter*) user;
+    const bool stamp = a->stamps != nullptr;
+    const uint64_t t0 = stamp ? std::chrono::steady_clock::now().time_since_epoch().count() : 0;
+    a->d->layers = layer;
+    strata::core::expert_pool_dispatch_multi(*a->d, x_f, ids, n_tok, k, out);
+    if (stamp) {
+        DoorbellStamp s;
+        s.window_id = a->window_id;
+        s.layer = layer;
+        s.entry_ns = t0;
+        s.return_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        a->stamps->write(s);
+    }
 }
 
 // --------------------------------------------------------------------------- Scheduler (M5) ----
