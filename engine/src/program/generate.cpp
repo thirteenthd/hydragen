@@ -15633,6 +15633,14 @@ int main(int argc, char** argv) {
         double lt_step_ms[6] = {};   // indexed by the AState the tick ended in (a round ending Idle counts as Commit)
         auto lt_ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count(); };
+        struct LaneReqScope {   // §290: the request's whole wall on the lane (admission + prefill + its windows)
+            bool on; double& total; int64_t& n; Clock::time_point t0;
+            ~LaneReqScope() { if (on) { total += std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); ++n; } }
+        };
+        struct LendScope {   // §290: the loan's wall on the lane (relayout + carve + table marks), any exit
+            bool on; double& acc; int64_t& n; Clock::time_point t0;
+            ~LendScope() { if (on) { acc += std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); ++n; } }
+        };
         strata::program::ParCounters pc;   // STRATA_PAR_COUNTERS=1: counters only (par_counters.hpp); off: a branch
         auto pc_ex = [&]() {
             strata::program::ParCounters::Ex e;
@@ -17290,10 +17298,7 @@ int main(int argc, char** argv) {
                     g_gpu_pause_idle.idle(gpu_pause_now());   // the gap to the next request starts here, whichever way this one ended
                 }
             } busy_scope;
-            struct LaneReqScope {   // §290: the request's whole wall on the lane (admission + prefill + its windows)
-                bool on; double& total; int64_t& n; Clock::time_point t0;
-                ~LaneReqScope() { if (on) { total += lt_ms(t0, Clock::now()); ++n; } }
-            } lane_req_scope{lane_tele, lt_req_total, lt_reqs, Clock::now()};
+            LaneReqScope lane_req_scope{lane_tele, lt_req_total, lt_reqs, Clock::now()};
             {   // AMD on Linux: the driver's GPU pause counter, once per request; a pause since the engine went idle gets its own line
                 const int64_t pause_begin = gpu_pause_now();
                 const std::string gap_line = g_gpu_pause_idle.begin(pause_begin);
@@ -19109,10 +19114,7 @@ int main(int argc, char** argv) {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
-                struct LendScope {   // §290: the loan's wall on the lane (relayout + carve + table marks), any exit
-                    bool on; double& acc; int64_t& n; Clock::time_point t0;
-                    ~LendScope() { if (on) { acc += lt_ms(t0, Clock::now()); ++n; } }
-                } lt_lend_scope{lane_tele, lt_lend, lt_lend_n, t_ln};
+                LendScope lt_lend_scope{lane_tele, lt_lend, lt_lend_n, t_ln};   // §290
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
