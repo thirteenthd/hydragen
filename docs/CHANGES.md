@@ -4295,3 +4295,23 @@ Housekeeping correction: `rdagg.py` parses the dump correctly (unparsed 0 on bot
 **Decision point:** solo verify economics on the 3060 Ti are marginal (ring-wait floor dominates); keep spec for fleet aggregation only. Next lever unchanged from §276: prefill admission/overlap at C4.
 
 counter 222.
+
+## 278 — Realized batch width from the route dump: decode/verify INTERLEAVES streams, it does not co-batch them; per-step fixed cost is paid per stream
+
+Prompt (user): "we can't be sure if concurrency is actually happening throughout the pipeline." Tested directly on the existing opt277 routedump.log — `n_tok` per layer-window IS the realized batch width; the `e:rows:res` tail gives rows-per-expert (co-batch sharing). Segmented by known window counts (C1 837 / C2 1000 / C4 1131 / tail 137; the §276 token-threshold split was mis-scaled — n_tok is per-layer, not per-token).
+
+| segment | n_tok mean | n_tok hist (per 48-layer windows) | max rows/expert mean |
+|---|---|---|---|
+| C1 (1 stream, spec=1) | 1.25 | 78% = 1 | 1.20 |
+| C2 (2 streams, spec=2) | 1.66 | 37% = 1, 61% = 2 | 1.40 |
+| C4 (4 streams, spec=4) | 1.95 | 51% = 1, 23% = 2, 36% = 3 | 1.57 |
+| tail (priming/canary) | 2.88 | mostly 3, some 6 | 2.13 |
+
+- **C4 windows carry ~2 tokens, max 6 anywhere in the wave.** Four co-resident spec-4 streams should yield windows of ~8-16 tokens. They don't: the decode/verify pipeline interleaves streams one(-and-a-half) at a time. §276's "at C4 the window is a batched step" is corrected — it is a per-stream step at a lower clock share.
+- Causal loop with §277 closes: the ~22.7 ms/round verify ring-wait floor is paid **per stream-step**, not amortized. C4: 16.8 steps/s x 22.7 ms = ~38% of wall is fixed per-step overhead. Per-stream decode collapse (68.8 -> 20 tok/s) = each stream paying full solo-step cost.
+- Co-batch machinery exists and is exercised elsewhere: multi-row dispatch (`run_slot_rows`/`drive_pool_multi`, §275 audit), rows field max 6 observed in priming/canary windows. The scheduler simply doesn't put ready streams in the same window.
+- **Remaining measurement gap (honest):** dump has no timestamps, so it cannot show whether streams were decode-READY simultaneously (the batching opportunity). fill_ratio 0.698 = ~2.8 streams resident on average, but residency != same-step readiness. Closing this needs a timestamped dump or a bench-side counter (steps/s vs resident-streams).
+
+**Re-framed next lever:** decode co-scheduling of ready streams (make the scheduler use the multi-row path it already has) is now the primary lever; prefill admission/overlap secondary (it owns TTFT, §276); capacity stays dead.
+
+counter 223.
