@@ -4430,3 +4430,13 @@ Run vs §279 control (C4): ENGAGED (40 concurrent reads, 1,005 decode windows ra
 Verdict: NEG as shipped, mechanism WIN. Decode no longer stops for admission, but the no-borrow gate makes prefill ~40% slower, and at C4 prefill time is the fleet denominator — TTFT explodes, the cohort decodes fewer streams longer. The overlap prize (32% no-window, 2x decode-phase wire) is real and uncollected; the cost is the forced chunk shape. Two scoped next steps: (a) one-line patch — env-gate prefill_own_keep_chunk (gfx1151-only today) and bench chunk 4096 (~2.9 GiB owned, cache ~2.1k slots): tests whether overlap survives a workable chunk; (b) the real surgery — concurrent read with borrow ON (drop the !no_prefill_borrow gate), where the loan tail must not evict window-hot experts; §283 churn gate is the pre-registered risk gate.
 
 counter 231.
+
+## 287 — overlap arm with a workable chunk (opt-z-cread4k, bench-only): stall nearly gone (no-window 44->16%), step rate best-ever 21.2/s — but the no-borrow capacity tax keeps C4 fleet NEG at 36.5
+
+The 2048-collapse at generate.cpp:5031 fires only for --prefill AUTO, so an explicit --prefill 4096 + --no-prefill-borrow + STRATA_BATCH_CONCURRENT_READ=1 keeps own buffers at 4096 with no rebuild (config-only arm, binary 68a7fab7 unchanged). Engaged: 21 concurrent reads, 793 windows beside reads.
+
+C4 vs §279 control: no-window gap time 44% -> 16% of span (the stall is nearly eliminated); step rate 21.2 vs 16.2 /s (best ever measured on this stack); decode-phase rxpci 9,608 vs 5,893 MB/s; perstream 20.7 vs 17.0. And fleet still 36.5 vs 41.2 (wall 75.2 vs 67.5): the prefill(owned) 2,880 MiB reserve cuts the expert cache 3,437 -> 2,079 slots (-40%), and decode pays — mean small gap 40.4 vs 32.1 ms, ITL p95 87.6 vs 45.9 ms. C1 anomaly: comp=232 (fill 0.23) — an early-EOS cascade at temp 0.2, canaries 5/7 with 0 cross-leaks, errs=0; C1 fleet 21.0 is garbage, C2 (39.3) and C4 usable.
+
+Verdict: the overlap mechanism is now proven twice (§286 + this): decode no longer stalls for prefill, step rate +31%, wire +63%. What blocks the fleet win is the no-borrow tax: own buffers cost 40% of expert-cache capacity, and per-window decode round-trips lengthen (more misses to host). The scoped next step is the borrow-ON patch: drop the !o.no_prefill_borrow gate on run_conc (generate.cpp:22744) and make the prompt loan safe beside live windows — the loan is already "the tail of the stage's own cache" (PfPart, 4942 comment), so the risk is the loan evicting window-hot experts; §283's churn gate (miss/row ~1.4) is the pre-registered pass/fail.
+
+counter 232.
