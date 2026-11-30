@@ -4420,3 +4420,13 @@ Two runs vs §279 control (C4): step rate 17.8/17.4 vs 16.2 /s (+7-10%, the only
 Verdict: WASH — the 0.25 batched cap is not what holds decode at 5.9 GB/s. Raising it buys a small step-rate bump and nothing decisive; the round-trip floor is ring/queue mechanics + the ~11 ms/row dispatch overhead (§284), not PCIe-vs-CPU miss routing. Decode-rate levers stand as: multi-ring / round-trip count, per-row dispatch cost split (needs engine-internal instrumentation), acceptance. The FLEVER lever remains the 44-53% no-window prefill stall (§282/283 overlap arm, still unbuilt).
 
 counter 230.
+
+## 286 — the overlap arm exists as a knob (opt-z-cread, STRATA_BATCH_CONCURRENT_READ=1): overlap ACHIEVED, NEG as shipped — the gate's forced 2048-chunk prefill eats the win
+
+§282's overlap direction is already implemented upstream: STRATA_BATCH_CONCURRENT_READ=1 (generate.cpp:22727) reads the prompt on its own thread while the decode slots keep running batch windows; engagement tell "read N tokens on a thread of its own ... the slots ran Y windows meanwhile". Gate conditions require --no-prefill-borrow, which on this card collapses --prefill auto:16384 to 2048-token chunks (5031; own buffers at 16K would price ~10.9 GiB, won't fit 12 GB) and re-prices the expert cache 3437 -> 2903 slots.
+
+Run vs §279 control (C4): ENGAGED (40 concurrent reads, 1,005 decode windows ran beside prompt reads). The overlap physics landed: no-window gap time 44% -> 32% of span, decode-phase rxpci 5,893 -> 11,054 MB/s (~2x — the wire finally carries prefill bytes beside decode), step rate 17.9/s. And the fleet collapsed anyway: wall 96.7 vs 67.5 s, fleet 27.9 vs 41.2, TTFT T234 16.5/28.3 s vs 5.6/9.1 s, residency 1.30 vs 2.51, S_mean 1.64 vs 2.70. C1 (solo, zero interference) fleet 30.7 vs 44.9 = the prefill cost alone: 2048-chunk own-buffer reads re-stream experts per chunk (§248's penalty shape).
+
+Verdict: NEG as shipped, mechanism WIN. Decode no longer stops for admission, but the no-borrow gate makes prefill ~40% slower, and at C4 prefill time is the fleet denominator — TTFT explodes, the cohort decodes fewer streams longer. The overlap prize (32% no-window, 2x decode-phase wire) is real and uncollected; the cost is the forced chunk shape. Two scoped next steps: (a) one-line patch — env-gate prefill_own_keep_chunk (gfx1151-only today) and bench chunk 4096 (~2.9 GiB owned, cache ~2.1k slots): tests whether overlap survives a workable chunk; (b) the real surgery — concurrent read with borrow ON (drop the !no_prefill_borrow gate), where the loan tail must not evict window-hot experts; §283 churn gate is the pre-registered risk gate.
+
+counter 231.
