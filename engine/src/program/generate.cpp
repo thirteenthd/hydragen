@@ -5191,6 +5191,10 @@ int main(int argc, char** argv) {
     // 16 workers: 12.2 either way.  One GPU, no batch slots, no --pcie-frac.
     auto pcie_balance = [&]() {
         const char* e = std::getenv("STRATA_PCIE_BALANCE");
+        // §291 (STRATA_PCIE_BALANCE=2): force past the solo-only gates (batch slots, --pcie-frac given)
+        // so the batch path stamps the GPU's per-layer waits and the model gets sampled; pick() then
+        // tunes the PCIe count around the fixed share from measured costs.
+        if (e != nullptr && std::strcmp(e, "2") == 0 && native_pack && !multi_gpu) return true;
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
     // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
