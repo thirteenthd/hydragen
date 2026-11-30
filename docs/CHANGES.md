@@ -4269,3 +4269,29 @@ Per-wave (all 48 layers):
 **Housekeeping:** server-side rdagg.py mis-parsed the dump (expected a literal `layer` token + timestamp prefix); authoritative parse is field order `L n_tok nd nmiss`, done locally.
 
 counter 221.
+
+## 277 — P1 solo-generate calibration (opt277b/c): verify ring-wait is a ~22.7 ms/round floor; route-dump miss% is confounded by verify width
+
+Arms: solo `generate` on the track1 engine, 246-token bench prompt, `--max-new 300 --stats`, env `STRATA_VERIFY_PROFILE=1 STRATA_ROUTE_STATS=1 STRATA_ROUTE_DUMP=...`. Two shapes were run:
+- **P1b (accidental)**: `--spec 4 --coupled-draft` only — the original opt277b.sh inline args dropped mkcfg's dflash2 block.
+- **P1c (canonical shape)**: `p1_args.txt` verbatim (canonical serve args minus serve-only flags) + `--draft dflash2 --draft-model ... --draft-fallback none --mtp-draft-vocab ... --spec 6 --draft-conf 0.8`.
+
+Runner bugs fixed en route: `tokenize.py` shadowed the stdlib `tokenize` module (renamed `tok_prompt.py`); opt277b.sh referenced a nonexistent `hydragen-agent01.service` (replaced with run.sh's proven pkill + `boot_canonical.sh` blocks); `p1_args.txt` carried two orphan value lines from a stripped flag (removed; 21 flags verified).
+
+Results (solo, 3060 Ti):
+
+| shape | accept | tok/round | decode tok/s | ring-wait ms/rd | pool ms/rd |
+|---|---|---|---|---|---|
+| coupled-draft spec4 (P1b) | 23/825 = 2.8% | 1.08 | 34.4 | 22.735 | 7.36 |
+| dflash2 spec6 conf0.8 (P1c) | 167/197 = 84.8% | 2.24 | 59.5 | 22.696 | 10.86 |
+
+- **Ring-wait floor ~22.7 ms/round regardless of window width or draft quality** (identical P1b vs P1c). At 37.4 ms/round, even 84.8% accept leaves solo spec6 decode (59.5 tok/s) *below* the serve C1 spec=1 shape (68.8): speculation is near-break-even solo on this card; the fleet spec win (speedup_vs_C1 1.31 at C4) is throughput aggregation, not per-stream speed.
+- draft-conf 0.8 gates width hard: window-size histogram T1:40 T2:47 T3:23 T4:7 T5:10 T6:6 T7:1 T8:1 over 135 rounds.
+- **Route-dump miss% rises monotonically with verify-window width** (n_tok 1..8): 22.7 / 23.9 / 27.9 / 33.2 / 36.9 / 40.8 / 44.8 / 43.2%; nd per layer-window 10.0 → 52.7. The dump's miss% is partly a mechanical artifact of verify width — it cannot be read as cache health across shapes. This sharpens §276's caveat: even *within* solo runs the counters move with verify width, so cross-wave comparisons must match on window width, not just stream count.
+- P1c n_tok=1 miss 22.7% vs serve C1 16.2%: prompt shape matters too (solo 246-token prompt vs bench 71.7% shared prefix).
+
+Housekeeping correction: `rdagg.py` parses the dump correctly (unparsed 0 on both P1 dumps); §276's mis-parse note was wrong — the earlier zeros came from the failed opt277c attempt's empty dump, not a parser bug.
+
+**Decision point:** solo verify economics on the 3060 Ti are marginal (ring-wait floor dominates); keep spec for fleet aggregation only. Next lever unchanged from §276: prefill admission/overlap at C4.
+
+counter 222.
