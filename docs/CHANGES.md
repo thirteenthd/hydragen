@@ -4410,3 +4410,13 @@ mtp3 vs §279 control (waves 1,2,4, same harness): C4 windows widen as designed 
 Verdict: NEG for fleet. The 7.4x wire headroom in decode (§282) is NOT reachable by widening windows — rows serialize through the pool at ~11 ms each regardless of dedup. Remaining decode levers, in order: (1) cut the per-row pool dispatch cost (the 11 ms constant — gather setup, slot lookup, ring entry: engine-internal, unmeasured split); (2) cut round-trip COUNT (multi-ring / deeper fetch queues, §277's 22.7 ms floor); (3) raise acceptance so each 11 ms row commits more tokens (better drafter, not wider). Spec/batch-MTP stays a solo lever.
 
 counter 229.
+
+## 285 — batched-stage PCIe cap un-tested at last (opt-z-pcf, STRATA_PCIE_FRAC_BATCH_MAX=0, 2 runs): the 0.25 cap is NOT the decode ceiling — WASH
+
+§282's "what shortens the round-trip?" audit found a lever never probed: the boot gate every arm asserts ('batched stage ... 0.25') is generate.cpp:5727 capping the solo-tuned pcie_frac 0.55 to 0.25 for --batch stages (PcieAuto does not refine with batch; the cap rationale is "the solo-tuned start share over-fills the link" — measured at SOLO). pcie_frac is the share of missed experts streamed for GPU compute (the rest run on the CPU pool), so 0.25 means 75% of decode misses compute on the 5900X while the wire idles at 5.9 GB/s vs a 24.7-25.7 GB/s probe. Arm = control + env STRATA_PCIE_FRAC_BATCH_MAX=0 (args identical; cap line absent in log = engagement proof; boot gate needs the pcf variant pattern).
+
+Two runs vs §279 control (C4): step rate 17.8/17.4 vs 16.2 /s (+7-10%, the only consistent signal); decode rxpci 6232/6551 vs 5893 MB/s (+6-11% — NOT the ~2x the share shift 0.25->0.55 predicts: pcie_frac is a planning share for verify-window miss routing, it does not directly set wire bytes); mean small gap 27.1/32.6 vs 32.1 ms (inconsistent); perstream 23.2/19.8 vs 17.0 (mean +26%, huge spread); fleet 34.7/46.6 vs 41.2 (comp sampled 2120/3304 vs 2783 — the n=1 law again); S_mean 2.11/2.79 vs 2.70; C1 perstream 73.2/90.2 vs 69.9 (solo decode likes the uncapped share, consistent with the cap being solo-tuned for the WRONG shape).
+
+Verdict: WASH — the 0.25 batched cap is not what holds decode at 5.9 GB/s. Raising it buys a small step-rate bump and nothing decisive; the round-trip floor is ring/queue mechanics + the ~11 ms/row dispatch overhead (§284), not PCIe-vs-CPU miss routing. Decode-rate levers stand as: multi-ring / round-trip count, per-row dispatch cost split (needs engine-internal instrumentation), acceptance. The FLEVER lever remains the 44-53% no-window prefill stall (§282/283 overlap arm, still unbuilt).
+
+counter 230.
