@@ -18371,7 +18371,10 @@ int main(int argc, char** argv) {
             // the whole freed region in view (solo N=1 snaps toward full_slots in one step, not one slot
             // at a time).  §263: the release pass frees bytes the same way a detach does — the reclaim
             // must fire for it too, or the hand-back waits for an unrelated detach sweep.
-            if ((nsw > 0 || pass_ran) && cow_pool.on) cow_reclaim(adapt_quiesce);
+            // §288: not beside a prompt read: the reclaim's refill writes cache slots the read is streaming
+            // through or reading in place, and its relend moves the loan out from under a laid-out one. The
+            // next sweep after the read takes the bytes back; a detach itself stays (it returns KV arenas).
+            if ((nsw > 0 || pass_ran) && cow_pool.on && !in_prompt_read) cow_reclaim(adapt_quiesce);
             // P5-5C.6: the arenas are back and the cache grew — K may step up.  §251: one step per
             // detached slot (recover_toward caps at the initial K), so a coalesced multi-slot
             // sweep walks K back toward the boot's value in one sweep, not one step per sweep.
@@ -22720,17 +22723,22 @@ int main(int argc, char** argv) {
                     }
                     return run_ok;
                 };
-                // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
-                // thread of its own while this thread keeps the slots' batch windows going, so the decoding slots do not
-                // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
-                // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
-                // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
+                // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch): the prompt is read on a thread of its
+                // own while this thread keeps the slots' batch windows going, so the decoding slots do not stop for an
+                // admission.  The prompt writes the main session, the windows the slots' sessions.  With the prompt
+                // path's own buffers (--no-prefill-borrow) the windows' experts stay where they are; with a loan (the
+                // default) the loan was laid out and its experts marked missing BEFORE this thread started, so the
+                // windows see the cache without the borrowed slots (those experts run on the CPU) and never a prompt
+                // buffer - and nothing that WRITES a cache slot runs beside the read: both adaptive-tier tick sites
+                // stand still while in_prompt_read, STRATA_ADAPT_FETCH is off under --batch (its own off-gate), and
+                // the unified pool's reclaim defers to the sweep after the read (§288).  The same bytes are computed
+                // as in the serial form (a window's rows do not depend on what else is on the GPU).
                 static const bool conc1 = [] {
                     const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !batch_on() ||
                         !req_imgs.empty() || kvg.on)
                         return run(q, r);
                     std::atomic<bool> done{false};
