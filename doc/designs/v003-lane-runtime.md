@@ -113,10 +113,16 @@ before review.
 
 ## 6. Architect review amendments (approved-with, 2026-11-30, msg_fc05a26d3e9c) — binding
 
-1. **Doorbell servicing deadline.** The kept flag protocol now has a SERVICING contract: the
-   LaneRunner adapter answers a doorbell within the layer's execution budget (gpu-section
-   ~1.6 ms/layer), no thread hop on the doorbell path. New gate metric: doorbell service latency
-   (flag-set → pool-response) p99 < 0.5 ms — else the wall reappears at per-layer scale.
+1. **Doorbell servicing deadline (calibrated msg_d045ed222ae2: RELATIVE).** The kept flag protocol
+   has a SERVICING contract: the LaneRunner adapter answers a doorbell within the layer's execution
+   budget (gpu-section ~1.6 ms/layer), no thread hop on the doorbell path. GATE: adapter delta =
+   p99 per-event (flag-set → pool-response) with lane-runtime ON **minus the same-binary knob-OFF
+   control**, under **+0.1 ms** — measured with per-event stamps from W2's frozen contract, never
+   cross-run. The 0.5 ms absolute is the campaign end-state target (M4/M5 era), re-derived from
+   per-event baseline once the stamps exist (§291 per-window proxy p99 0.99 ms understates the true
+   tail — do not treat it as baseline). If the per-event baseline shows servicing eating materially
+   into the ~1.6 ms gpu-section budget, report as a FINDING: it prices a future optimization, it
+   does not gate §292.
 2. **M1→M2 dependency is load-bearing.** M2's win partly comes from dropping `in_prompt_read`
    gating (reads beside in-flight windows), which is only safe on epoch generations. Order fixed.
 3. **Patch-flip risks policed:** (a) patch target = the exact mapped buffer the captured graph
