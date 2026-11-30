@@ -4383,3 +4383,14 @@ Prompt (§280 next step): the next lever was a code arm for true prefill/decode 
 - Harness laws (ms01, new): (1) this nvidia-smi rejects `-oDT`; use `-o D -o T` (columns Time HH:MM:SS, sm, mem, rxpci/txpci MB/s — no date field, same-day join); (2) traces JSONL carries wave bounds as per-line records {"wave_bounds": name, "t_start", "t_end"} — parse line-by-line (p2agg style), not as one JSON doc; (3) when re-booting an EXISTING arm config, the engine log path is whatever the config says (opt-y-p2 → ~/g9/opt279/logs/...) — poll THAT path, don't re-derive it from the new OUT dir.
 
 counter 226.
+
+## 282 — §281 interpretation refined (from user's question): decode is LATENCY-bound at 5.9 GB/s, not wire-bound — the 16 GB/s headroom sits in the DECODE phase; the overlap direction that matters is prefill-absorbs-decode-idle, predicted +30% fleet ceiling, gated on eviction churn
+
+§281's "overlap is zero-sum" was too broad. Recomputing bytes-per-token from the same wave: prefill ≈ 8 MB/new token (chunk-level expert sharing: a 5.6K-token burst streams most of the pool ONCE; 89K new tokens ≈ 720 GB), decode ≈ 112 MB/generated token (per-token routing, fresh fetches; 2,783 tokens ≈ 313 GB — half the wave's bytes from 3% of its tokens). Decode draws only 5.9 GB/s because it is LATENCY-bound (Little's law: a window = ~3 rows × a few missing experts = few MB in flight, each paying the §277 ring-wait round-trip; the flat 12 ms/row is that serialization) — NOT because it needs few bytes. Preffill saturates the wire because its fetch queue is thousands deep.
+
+- Zero-sum holds only INSIDE prefill bursts (pipe at 22). During decode windows the pipe idles at 16 GB/s. The overlap direction that matters: PREFILL absorbs decode-phase idle bytes (prefill is wire-bound and starved for time; decode is latency-bound and doesn't use the wire anyway). "Decode during prefill" remains zero-sum.
+- Ceiling: total wave bytes ≈ 1,033 GB / 22 GB/s ≈ 47 s vs 67.5 s actual → C4 fleet ~41 → ~55 tok/s (+30%) with continuous pipelining.
+- Gate for the code arm: EVICTION CHURN — interleaved prefill streaming evicts decode-hot experts, raising decode miss% and decode bytes/token (§248's slicing failure mode in miniature). The arm must measure decode miss% (route dump nd/nmiss) under interleaving; if miss inflation eats the headroom, NEG.
+- §281 stands as measured (22 GB/s in stall stretches; no headroom THERE); its "overlap zero-sum for fleet" conclusion is narrowed to the prefill phase only.
+
+counter 227.
