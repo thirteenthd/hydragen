@@ -69,6 +69,11 @@ ResidencyService (generations, epoch reclaim) ◄──supply-needs── Stagin
 - **StagingService** — one queue owning the copy engines with priority classes:
   miss-fill > prefill-read > adapt-prefetch > park/checkpoint, under the fund floor
   (STRATA_COW_CACHE_FUND / FUND_MIN_PCT). Every H2D/D2D/D2H in the system is a client (L5).
+  MUST emit a transfer journal — per-transfer {bytes, timestamp, client class, window id}: the
+  §295 overlap gate is unmeasurable without it (W3 finding: route-dump stamps are
+  stdio-flush-lagged to ~98% duty, dmon rxpci has no copy-engine attribution).
+- **LaneRunner** — emits per-window launch/completion stamps (lane-tele per-interval aggregates
+  are insufficient for the overlap gate).
 - **AdmissionService** — prefill read (chunked, as a staging client), slot allocation, KV layout,
   lend/refill, arena reservation collateral. Publishes ready slots to the LaneRunner queue.
   This is where the measured 1.2–1.4 s + 0.4–0.9 s per request moves OFF the lane.
