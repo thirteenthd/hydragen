@@ -4241,3 +4241,31 @@ counter 219.
 **Housekeeping:** this commit also removes an accidental double-paste of §274 (second ASCII copy, was lines 4232–4250).
 
 counter 220.
+
+## §276 — STRATA_ROUTE_DUMP attribution wave (opt277): expert miss is flat vs S; the C4 decode loss is prefill/turn scheduling; the route dump is confirmed solo-shaped instrumentation
+
+Wave: `opt-x-attrib` atop the opt-d-f16-nocoal config (f16 pool, no coalesce), `STRATA_ROUTE_DUMP=1`, bench-only, no rebuild. modelserver01, bins ff09821f/68a7fab7. Artifacts `~/g9/opt277/` (routedump.log 149,040 lines, opt-x-attrib-ag.json, logs/).
+
+Bench (waves spec=1/2/4, 4/8/16 requests, shared prefix 71.7%):
+- wall 22.05 / 39.80 / 67.34 s; completion 1050 / 1598 / 2923 tok
+- per-stream decode 68.8 / 36.1 / 20.0 tok/s; fleet agg 47.6 / 40.1 / 43.4; speedup_vs_C1 1.0 / 1.11 / 1.31
+- itl p50 14.2 / 22.2 / 31.2 ms; ttft_t1 p50 696 / 920 / 3475 ms; ttft_t234 p50 1997 / 2265 / 5696 ms
+- fill_ratio_mean 1.0 / 0.764 / 0.698; canary 7/7, cross_leaks 0; peak RSS 55.4 GiB
+
+Dump: one line per layer-window `layer n_tok nd nmiss | e:rows:res` (expert_source.cpp:5538); 3105 windows × 48 layers; no timestamps — split by cumulative n_tok against bench completion tokens (total n_tok 5914 vs 5571 wave tokens; priming/canary tail). Segments: C1 837 windows, C2 1000, C4 1131.
+
+Per-wave (all 48 layers):
+- nd per window (distinct expert loads per step): 538 / 713 / 1066 — +98% C1→C4, but still below the boot's 3832-slot / 6.21 GiB expert cache.
+- miss = nmiss/nd: 16.2% / 13.8% / 17.1% — flat. L0 outlier 42.8/43.0/46.9%; L47 12.4/11.8/15.6%.
+- absolute miss volume: 3314 / 2480 / 3055 per second — flat.
+- step rate (windows/s): 38.0 / 25.1 / 16.8.
+
+**Instrumentation caveat (user, standing):** Strata's pre-existing counters may be designed for solo stream speed. Confirmed on this dump: per-window n_tok_mean 1.3 (C1) is a solo decode step; at C4 the window is a batched step and its nd/miss stats normalize per step while the step count itself collapses 38→17/s. Read as fleet evidence, the dump's headline miss (~13–17%) would conclude the expert cache is fine at C4 — it cannot see the 3.4× per-stream decode collapse. The cross-checks that mattered came from bench-side counters (fill_ratio, ttft, step rate), not from the dump.
+
+**Attribution:** the C4 decode loss is not expert miss — miss rate flat (16.2→17.1), miss volume/s flat (3314→3055), while per-stream decode falls 3.4×. §275's capacity hypothesis (nd grows with S → cache-bound) is NEG as stated: nd/win grows +98% but stays under the 3832-slot cache, and the miss term never scales with the loss. What does scale with S: prefill share of wall (new_prompt_delta / 2384 tps: 43.4% → 47.3% → 55.7%), turn-boundary queueing (ttft_t1 3.5 s, ttft_t234 5.7 s at C4), fill_ratio 1.0→0.698. The §275 decision point resolves toward admission/overlap, not capacity slots.
+
+**Next lever:** prefill admission/overlap at C4 (chunked-prefill budget / decode-priority scheduling) and turn-boundary queueing (§273's second cost, now the headline). Capacity (slots/holdback) demoted.
+
+**Housekeeping:** server-side rdagg.py mis-parsed the dump (expected a literal `layer` token + timestamp prefix); authoritative parse is field order `L n_tok nd nmiss`, done locally.
+
+counter 221.
