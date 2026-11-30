@@ -1,0 +1,107 @@
+# v0.0.3 — the lane-runtime rewrite: keep the kernels and graphs, replace the host
+
+Status: pre-registered campaign §292+ (2026-11-30). Decision (owner): "squeeze nothing more out of
+generate.cpp/verify.cpp for pipeline efficiency — keep the speedy parts (CUDA kernels and graphs)
+and rewrite everything else on the dynamic-pipeline architecture." Campaign tree: ms01
+`~/hydragen-sync180` (dynconc-arena 76cf24e5 base — the arena/funder/VMM stage-C machinery lives
+there); acceptance tree = sync180 @ 1810 slots unless a milestone re-prices it. The old serve path
+stays buildable and is the parity control throughout (LAW: parity controls from `control-pre-0221`).
+
+## 1. What the measurements already decided (why this rewrite is not another scheduling arm)
+
+- §291: the per-layer device overlap (GPU resident experts ∥ CPU pool) already exists — P6
+  plan-first publish; the host's flag-level stall on the GPU is 0.06 ms/layer. Window mechanics
+  are NOT the wall. Any further "reorder the serial work" arm is dead on arrival.
+- §290: the wall is (a) the request path — prefill read 1217–1423 ms + admission block 358–944 ms,
+  both ON the lane; (b) lane idle 32–42 % of wave span; (c) capacity — coverage 0.69 @ 37
+  slots/layer, 0.84 @ 80, 0.94 @ 160 (offline replay), which prices both the pool term and the
+  GPU expert section. The predictor premise is dead (kill criterion fired): supply earns its keep
+  by CAPACITY and CONTINUITY, not by prediction.
+- The structural cause is unchanged: one host lane interleaves execute / supply / admit / dispatch
+  because the expert cache is one in-place-mutated structure whose only safe mutation point is
+  "execution idle". The rewrite removes that cause instead of scheduling around it.
+
+## 2. The keep/replace boundary (pinned to symbols)
+
+KEEP (the speedy parts — reused as a library, byte-identical):
+- `strata::kernels` — every CUDA kernel (attention/GDN, router, moe_route, combine, expert
+  grouped/streamed launches, commit kernels).
+- The graph machinery in `Verifier`: `record_window` (capture incl. the flagA/flagB/flag_ doorbell
+  waits and stamped waits), `exec_bm_` shape-keyed graph cache, `cudaGraphUpload`/`cudaGraphLaunch`
+  replay in `run_slot_rows`, the mapped-buffer input contract (h_x_, h_ids_, h_w_, plan slots,
+  seq/flag words), `set_stream`, GPU-side commit with no host wait.
+- The doorbell/flag protocol itself — §291 measured it tight (0.06 ms); the new host SERVES it,
+  it does not redesign it.
+- CPU expert pool (`expert_pool_dispatch_multi` + AVX kernels), PCIe staging primitives
+  (`pcie_layer`, DMA blobs), `PcieModel`/`set_pcie_balance` (spike-291 made it batch-live).
+- `ExpertCache` + VMM (`set_segment_bytes`, fixed virtual addresses, shrink/grow), cow-arena
+  windows + budget/claim/funder (stage C), `in_flight` tracking.
+
+REPLACE (the host — new source, new control flow):
+- The serve loop's phase chain in generate.cpp: batch_step → supply steps → admit → dispatch,
+  the 4-step `adapt_tick` state machine and its between-windows ticks, the `a_pl_idle` stage-idle
+  fence, `in_prompt_read` gating (supply/adapt stop during reads), §288-style reclaim gates,
+  ADAPT_FETCH-off-under-batch. These are DELETED from the new path, not patched.
+- The monolithic request path: prefill read, lend/refill, arena admission, session save inline
+  with the lane.
+
+## 3. The new runtime (five components, queues between them, no shared mutable state)
+
+```
+AdmissionService ──ready-queue──► LaneRunner ──window-completions──► (emit, KV commit)
+      ▲                                │                                  ▲
+      │ reservations                   │ per-layer doorbell service       │ KV/slot lifecycle
+      │                                ▼                                  │
+ResidencyService (generations, epoch reclaim) ◄──supply-needs── StagingService (one copy-engine queue)
+      ▲                                                          ▲
+      └────────────── VMM segments / ExpertCache ◄───────────────┘ (prefill reads, park, miss-fill, prefetch = clients)
+```
+
+- **LaneRunner** — owns M `Verifier` instances; replays windows continuously from the ready-queue;
+  its per-layer pool callback is a thin adapter over `expert_pool_dispatch_multi` + the plan
+  publish (the P6 order is the graph's contract). It NEVER blocks on admission, supply, or I/O:
+  if no ready rows exist it idles the lane (no fake work), and the scheduler sees that as demand.
+- **ResidencyService** — the only owner of the cache. A generation = (table contents, slot→expert
+  map, epoch). Publish = patch changed entries into the standby copy and flip pre-launch (the
+  existing hook, verify.cpp pre-launch patch); windows launch against one generation. L4 reclaim:
+  a slot is restageable when `epoch_now − last_plan ≥ in-flight depth + 1`; fork pins count as
+  live plans. No in-place overwrite of anything an in-flight window may read (L1).
+- **StagingService** — one queue owning the copy engines with priority classes:
+  miss-fill > prefill-read > adapt-prefetch > park/checkpoint, under the fund floor
+  (STRATA_COW_CACHE_FUND / FUND_MIN_PCT). Every H2D/D2D/D2H in the system is a client (L5).
+- **AdmissionService** — prefill read (chunked, as a staging client), slot allocation, KV layout,
+  lend/refill, arena reservation collateral. Publishes ready slots to the LaneRunner queue.
+  This is where the measured 1.2–1.4 s + 0.4–0.9 s per request moves OFF the lane.
+- **Scheduler** — budgets and the lane-count governor M (last milestone; M=1 + continuous supply
+  is the primary configuration, per the mp-epoch doc §3).
+
+## 4. Milestones and pre-registered gates (each is a bench arm on the canonical fleet shape)
+
+- **§292 — M1 epoch-versioned cache** (library-level, in ExpertCache/Verifier/apply_pending; both
+  paths can use it). Generations + patch-hook publish + L4 reclaim; the between-windows fence
+  becomes the epoch rule. GATE: token-identical outputs vs the same-binary knob-OFF control on the
+  fleet bench; C4 fleet within noise (±3); trace assertion "no slot overwritten while
+  planned-in-flight" fires zero times.
+- **§293 — M2 admission off-lane** (first new-runtime component; the big measured win). Prefill
+  read + lend/refill + arena admission run in AdmissionService; the lane replays other streams'
+  windows meanwhile. GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 %
+  vs §290 control 43.2; TTFT medians no worse than control; failed=0.
+- **§294 — M3 continuous supply.** adapt runs DURING windows (epoch-gated publish), no
+  in_prompt_read stop, no between-windows tick. GATE: at equal capacity, coverage (route-dump
+  res=1 fraction) rises ≥ 3 pp vs §290's 0.6892 and the pool term per window falls; no §288 gates.
+- **§295 — M4 one staging queue.** prefill/park/miss-fill/prefetch as clients of StagingService.
+  GATE: decode-window rxpci ≥ 18 GB/s mean (from 9.9–12.6, §290 bwagg); prefill read per request
+  overlaps ≥ 50 % with in-flight windows.
+- **§296 — M5 dynamic M + fleet validation.** GATE: fleet curve ≥ 0.7× linear to 8 streams
+  (§0.4 discriminator); the mp-epoch doc's §0 acceptance measured end to end.
+- Kill criteria: §293 fails its idle/fleet gate ⇒ off-lane admission does not pay on this engine —
+  bank and stop the runtime rewrite. §294 coverage does not move ⇒ continuous supply is a
+  non-starter, keep M1 epochs only for §293's safety.
+
+## 5. Laws honored
+
+Opt-in until it wins: `--lane-runtime` (or env) selects the new host; default path stays
+byte-identical. No ms01 binaries in public commits; engine commits on ms01 feature branches,
+referenced by hash in the ledger. Clone law per arm (args = parent + arm knobs; env diff = paths +
+knobs). One acceptance tree (sync180). 3090 off-limits. Build every backend a touched file touches
+before review.
