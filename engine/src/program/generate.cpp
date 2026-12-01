@@ -14311,11 +14311,24 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || epoch_cache)) {
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || epoch_cache || hg_getenv("STRATA_RES_SUM") != nullptr)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) {
                 if (epoch_cache) ++epoch_now;   // §292: this window's epoch; its pool stamps every slot it plans with it
                 const bool ok = res_sync(res_checking, e);
                 if (ok && epoch_cache) launch_gen = epoch_flips;   // the window launches against this generation
+                // §292 debug: STRATA_RES_SUM=1 - FNV checksum of the device table at every launch (both arms),
+                // to locate the first window whose published generation differs between control and epoch arm.
+                static const bool res_sum_log = hg_getenv("STRATA_RES_SUM") != nullptr && hg_getenv("STRATA_RES_SUM")[0] == '1';
+                if (ok && res_sum_log && d_res != nullptr) {
+                    static std::vector<int32_t> tab;
+                    if (tab.empty()) tab.resize((size_t) g.n_layers * g.n_expert);
+                    if (cudaMemcpy(tab.data(), d_res, tab.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        unsigned long long h = 1469598103934665603ull;
+                        for (int32_t v : tab) h = (h ^ (unsigned) v) * 1099511628211ull;
+                        std::fprintf(stderr, "strata serve: res-sum: launch %lld sum %lld\n",
+                                     (long long) ++res_windows, (long long) (long) (h >> 32));
+                    }
+                }
                 return ok;
             });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
