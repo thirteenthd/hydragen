@@ -103,8 +103,10 @@ ResidencyService (generations, epoch reclaim) ◄──supply-needs── Stagin
   full-upload-fallback decision (SchedulerBudgets::patch_budget_pairs has no consumer until then,
   W1 flag 4); resolve the uint64 epoch_now vs signed slot_last_plan comparison deliberately
   (M1 guards against unsigned-wraparound restageable reads).
-  GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 %
-  vs §290 control 43.2; TTFT medians no worse than control; failed=0.
+  GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 % vs the SAME-DAY
+  same-binary control arm (43.2 lineage; §292 conformance measured control at 46.9 at the
+  2026-11-30 machine state — comparator drifts, never gate cross-run); TTFT medians no worse
+  than control; failed=0.
 - **§294 — M3 continuous supply.** adapt runs DURING windows (epoch-gated publish), no
   in_prompt_read stop, no between-windows tick. GATE: at equal capacity, coverage (route-dump
   res=1 fraction) rises ≥ 3 pp vs §290's 0.6892 and the pool term per window falls; no §288 gates.
