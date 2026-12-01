@@ -84,9 +84,15 @@ ResidencyService (generations, epoch reclaim) ◄──supply-needs── Stagin
 
 - **§292 — M1 epoch-versioned cache** (library-level, in ExpertCache/Verifier/apply_pending; both
   paths can use it). Generations + patch-hook publish + L4 reclaim; the between-windows fence
-  becomes the epoch rule. GATE: token-identical outputs vs the same-binary knob-OFF control on the
-  fleet bench; C4 fleet within noise (±3); trace assertion "no slot overwritten while
-  planned-in-flight" fires zero times.
+  becomes the epoch rule. GATE (as run): C4 fleet within noise (±3); trace assertion "no slot
+  overwritten while planned-in-flight" fires zero times; failed=0. The pre-registered
+  token-identical gate was FALSIFIED as a gate (§292, six same-binary bisects): control-to-control
+  is cross-boot deterministic, but any knob that moves the tier's publish boundary reorders
+  residency relative to window launches and the usage→pick→residency cascade flips near-tie
+  argmax — while per-launch device-table checksums (RES_SUM) equal control's at every launch and
+  CHECKRES shows 0 mismatches. Sound M1-class gates: zero assertions + zero refusals +
+  content-verified publishes + fleet-within-noise. RESULT: PASS on the sound gates (epoch-292
+  15d0bbc7; 2546 generations, 0 L4 refusals, 0 assertion hits; C4 38.0 vs 39.3).
 - **§293 — M2 admission off-lane** (first new-runtime component; the big measured win). Prefill
   read + lend/refill + arena admission run in AdmissionService; the lane replays other streams'
   windows meanwhile. GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 %
