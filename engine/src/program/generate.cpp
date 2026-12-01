@@ -14244,7 +14244,10 @@ int main(int argc, char** argv) {
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
-                const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
+                // §292 bisect: STRATA_EPOCH_PATCH=0 - the publish stays deferred to the hook but goes by the
+                // whole-table upload: isolates the patch kernel's EXECUTION from the deferral itself.
+                static const bool epoch_patch = [] { const char* v = hg_getenv("STRATA_EPOCH_PATCH"); return v == nullptr || v[0] != '0'; }();
+                const int64_t n = epoch_patch ? res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap) : -1;
                 cudaError_t r = cudaSuccess;
                 if (n >= 0) {
                     if (d_res != nullptr) {
