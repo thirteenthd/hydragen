@@ -14147,6 +14147,10 @@ int main(int argc, char** argv) {
         // §222) counts as a live plan.  The trace assertion "no slot overwritten while planned-in-flight" guards
         // both: it must fire zero times.
         bool epoch_cache = [] { const char* v = hg_getenv("STRATA_EPOCH_CACHE"); return v != nullptr && v[0] == '1'; }();
+        // §292 bisect: STRATA_EPOCH_PUB=0 keeps the stamping and the L4 gate but leaves the tier's whole-table
+        // upload in place (publish NOT deferred to the patch hook) - separates a numeric effect of the deferred
+        // publish from one of the stamping path.
+        bool epoch_pub = [] { const char* v = hg_getenv("STRATA_EPOCH_PUB"); return v == nullptr || v[0] != '0'; }();
         int64_t epoch_now = 0;      // the epoch of the last window the pre-launch hook saw launch
         int64_t epoch_flips = 0;    // generation publishes (changed entries patched/uploaded at a launch)
         int64_t launch_gen = -1;    // the generation the window in flight launched against (mid-window check)
@@ -14878,7 +14882,7 @@ int main(int argc, char** argv) {
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
                         srcp->prefetch(w.layer, w.out);
-                        if (epoch_cache && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
+                        if (epoch_cache && epoch_pub && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
                             drive.d.res_dirty_idx.push_back((int32_t) out);
                             drive.d.res_dirty = true;
                         }
@@ -14908,7 +14912,7 @@ int main(int argc, char** argv) {
                         a_rng.whole_round(aswaps.size());
                         ajob->post(a_stage_in);
                     } else {
-                        if (!epoch_cache) res_upload();   // §292: under the knob the changed entries go by the patch hook
+                        if (!epoch_cache || !epoch_pub) res_upload();   // §292: under the knob the changed entries go by the patch hook
                         a_rng.clear();
                         a_post_batch();
                     }
@@ -14924,13 +14928,13 @@ int main(int argc, char** argv) {
                         const ASwap& w = aswaps[i];
                         host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
                         srcp->release(w.layer, w.in);
-                        if (epoch_cache && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
+                        if (epoch_cache && epoch_pub && !pl) {   // §292: publish by the pre-launch patch hook, not the whole-table upload
                             drive.d.res_dirty_idx.push_back((int32_t) ((size_t) w.layer * g.n_expert + w.in));
                             drive.d.res_dirty = true;
                         }
                     }
                     if (pl) a_res_dirty = true;
-                    else if (!epoch_cache) res_upload();
+                    else if (!epoch_cache || !epoch_pub) res_upload();
                     a_swapped += (int64_t) (a_rng.landed_end(pl, aswaps.size()) - a_rng.landed_begin(pl));
                     if (!pl && a_rng.more(aswaps.size())) {   // the arena's cap: the next batch goes now
                         for (AHome& h : ahomes) h.used = false;
