@@ -90,12 +90,16 @@ ResidencyService (generations, epoch reclaim) ◄──supply-needs── Stagin
   is cross-boot deterministic, but any knob that moves the tier's publish boundary reorders
   residency relative to window launches and the usage→pick→residency cascade flips near-tie
   argmax — while per-launch device-table checksums (RES_SUM) equal control's at every launch and
-  CHECKRES shows 0 mismatches. Sound M1-class gates: zero assertions + zero refusals +
-  content-verified publishes + fleet-within-noise. RESULT: PASS on the sound gates (epoch-292
-  15d0bbc7; 2546 generations, 0 L4 refusals, 0 assertion hits; C4 38.0 vs 39.3).
+  CHECKRES shows 0 mismatches. Ratified M1-class gate set (msg_5a1ca338bfbd answer): zero
+  assertions + zero refusals + content-verified publishes + fleet-within-noise + failed=0, PLUS a
+  mandatory PUB=0 leg (stamp+gate without publish deferral) byte-identical to control — the only
+  leg separating epoch-rule violations from timing-policy drift; required in every M1-class arm.
+  RESULT: PASS on the ratified set (epoch-292 15d0bbc7; 2546 generations, 0 L4 refusals, 0
+  assertion hits; C4 38.0 vs 39.3; PUB=0 bisect byte-identical).
 - **§293 — M2 admission off-lane** (first new-runtime component; the big measured win). Prefill
   read + lend/refill + arena admission run in AdmissionService; the lane replays other streams'
-  windows meanwhile. GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 %
+  windows meanwhile. Safety legs: the ratified M1-class set, PUB=0 byte-identical leg included.
+  GATE: lane idle (p2agg gaps ≥300 ms) < 20 % (from 32–42 %); C4 fleet ≥ +10 %
   vs §290 control 43.2; TTFT medians no worse than control; failed=0.
 - **§294 — M3 continuous supply.** adapt runs DURING windows (epoch-gated publish), no
   in_prompt_read stop, no between-windows tick. GATE: at equal capacity, coverage (route-dump
