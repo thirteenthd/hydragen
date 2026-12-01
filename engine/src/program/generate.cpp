@@ -14158,7 +14158,7 @@ int main(int argc, char** argv) {
         int64_t epoch_refused = 0;  // L4: swaps the epoch rule held back (0 in the serial loop: every slot the fence
                                     // allowed passes epoch_now - last_plan >= 0, so the arm stays token-identical)
         std::atomic<int64_t> epoch_assert{0};   // trace-assertion hits: must stay 0
-        std::vector<int32_t> slot_last_plan;    // per cache slot: the epoch of the last window that planned it (-1: never)
+        std::vector<int64_t> slot_last_plan;    // per cache slot: the epoch of the last window that planned it (-1: never)
         std::vector<int32_t> slot_expert;       // per cache slot: the expert it holds (the generation's map, for the trace)
         // L4's fork-pin clause: a slot pinned by a live CoW fork (slot_use > 1, §222: being decoded) counts as a live
         // plan.  Those pins live on the cow-arena side of the shared budget; the supply path restages expert-cache
@@ -14743,14 +14743,14 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on(h.dev);
             nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
             if (epoch_cache) {   // §292 trace assertion: no slot overwritten while planned-in-flight (must fire zero times)
-                const int32_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
+                const int64_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
                                        ? slot_last_plan[(size_t) w.slot] : -1;
                 const int depth = a_pl_idle ? 1 : (ver.in_flight() ? 1 : 0);   // conservative: any window in flight
                 if (lp >= 0 && (epoch_now + 1) - (int64_t) lp <= depth) {      // the planning window has not completed
                     ++epoch_assert;
                     std::fprintf(stderr, "EPOCH-ASSERT: slot overwritten while planned-in-flight: layer %d slot %d "
-                                         "expert %d last_plan %d epoch %lld depth %d\n",
-                                 (int) w.layer, (int) w.slot, (int) w.in, (int) lp, (long long) epoch_now, depth);
+                                         "expert %d last_plan %lld epoch %lld depth %d\n",
+                                 (int) w.layer, (int) w.slot, (int) w.in, (long long) lp, (long long) epoch_now, depth);
                 }
                 if (w.slot >= 0 && (size_t) w.slot < slot_expert.size()) slot_expert[(size_t) w.slot] = w.in;
             }
@@ -14883,7 +14883,7 @@ int main(int argc, char** argv) {
                         } else if (ver.in_flight()) depth = 1;
                         size_t ke = 0;
                         for (const ASwap& w : aswaps) {     // and a fork pin (slot_use > 1) is a live plan
-                            const int32_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
+                            const int64_t lp = (w.slot >= 0 && (size_t) w.slot < slot_last_plan.size())
                                                    ? slot_last_plan[(size_t) w.slot] : -1;
                             if (!epoch_slot_pinned(w.slot) &&
                                 (lp < 0 || (epoch_now + 1) - (int64_t) lp >= depth + 1))
@@ -14891,8 +14891,8 @@ int main(int argc, char** argv) {
                             else {
                                 if (++epoch_refused <= 8)
                                     std::fprintf(stderr, "strata serve: epoch cache: L4 held back layer %d slot %d "
-                                                         "(last_plan %d, epoch %lld, depth %d)\n",
-                                                 (int) w.layer, (int) w.slot, (int) lp, (long long) epoch_now, depth);
+                                                         "(last_plan %lld, epoch %lld, depth %d)\n",
+                                                 (int) w.layer, (int) w.slot, (long long) lp, (long long) epoch_now, depth);
                             }
                         }
                         aswaps.resize(ke);

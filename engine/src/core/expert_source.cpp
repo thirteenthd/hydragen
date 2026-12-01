@@ -5099,7 +5099,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (slot >= 0) {
                     kd = 0;
                     if (d.slot_last_plan != nullptr && d.epoch_ctr != nullptr && (int64_t) slot < d.slot_last_plan_n)
-                        d.slot_last_plan[(size_t) slot] = (int32_t) *d.epoch_ctr;   // §292: this window plans this slot
+                        d.slot_last_plan[(size_t) slot] = (int64_t) *d.epoch_ctr;   // §292: this window plans this slot
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {

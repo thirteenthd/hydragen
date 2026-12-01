@@ -682,7 +682,7 @@ struct ExpertDispatch {
     /// supply path's L4 rule (a slot is restageable when epoch_now - last_plan >= in-flight depth + 1)
     /// can replace the between-windows fence.  `epoch_ctr` is the driver's launched-window counter.
     int64_t* epoch_ctr = nullptr;
-    int32_t* slot_last_plan = nullptr;
+    int64_t* slot_last_plan = nullptr;
     int64_t slot_last_plan_n = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
