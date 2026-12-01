@@ -123,7 +123,9 @@ Opt-in until it wins: `--lane-runtime` (or env) selects the new host; default pa
 byte-identical. No ms01 binaries in public commits; engine commits on ms01 feature branches,
 referenced by hash in the ledger. Clone law per arm (args = parent + arm knobs; env diff = paths +
 knobs). One acceptance tree (sync180). 3090 off-limits. Build every backend a touched file touches
-before review.
+before review. Canonical restore on ms01 is NOT per-arm mandatory (owner ruling 2026-11-30 —
+experimental host): restore only when the canonical serve must be up afterwards; arms may leave the
+host in experiment state.
 
 ## 6. Architect review amendments (approved-with, 2026-11-30, msg_fc05a26d3e9c) — binding
 
