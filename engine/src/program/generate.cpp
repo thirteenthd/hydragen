@@ -14151,6 +14151,7 @@ int main(int argc, char** argv) {
         // upload in place (publish NOT deferred to the patch hook) - separates a numeric effect of the deferred
         // publish from one of the stamping path.
         bool epoch_pub = [] { const char* v = hg_getenv("STRATA_EPOCH_PUB"); return v == nullptr || v[0] != '0'; }();
+        const bool epoch_pub_sync = [] { const char* v = hg_getenv("STRATA_EPOCH_PUB"); return v != nullptr && v[0] == '2'; }();
         int64_t epoch_now = 0;      // the epoch of the last window the pre-launch hook saw launch
         int64_t epoch_flips = 0;    // generation publishes (changed entries patched/uploaded at a launch)
         int64_t launch_gen = -1;    // the generation the window in flight launched against (mid-window check)
@@ -14254,6 +14255,16 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(stages[k]->dev);
                         strata::kernels::res_patch(stages[k]->d_res, res_pairs, (int) n, stages[k]->ver.stream());
                         r = cudaGetLastError();
+                    }
+                    // §292 bisect: STRATA_EPOCH_PUB=2 - the patch is deferred to the hook but executed before the
+                    // window launches (lands like the tick-time upload): separates patch-vs-launch CONCURRENCY from
+                    // a content difference in the patch path.
+                    if (epoch_pub_sync && r == cudaSuccess) {
+                        r = cudaStreamSynchronize(ver.stream());
+                        for (size_t k = 0; k < stages.size() && r == cudaSuccess; ++k) {
+                            const strata::core::OnDevice on(stages[k]->dev);
+                            r = cudaStreamSynchronize(stages[k]->ver.stream());
+                        }
                     }
                 } else {
                     r = res_upload();
