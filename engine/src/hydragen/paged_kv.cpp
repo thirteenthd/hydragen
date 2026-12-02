@@ -295,6 +295,12 @@ uint8_t* PagedKvPool::comp_addr(PageId id, int comp) const {
            + (uint64_t) local * (uint64_t) geo_.comp_stride[comp];
 }
 
+void* PagedKvPool::arena_base(int layer, KvComp comp) const {
+    if (!open_ || layer < 0 || (size_t) layer * kCompCount >= comp_ranges_.size() || comp < 0 || comp >= kCompCount)
+        return nullptr;
+    return comp_ranges_[(size_t) layer * kCompCount + (size_t) comp]->base();
+}
+
 int64_t PagedKvPool::evict_cached(int64_t pages_wanted) {
     if (!open_) return 0;
     int64_t evicted = 0;

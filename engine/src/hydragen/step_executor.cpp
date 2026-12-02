@@ -184,6 +184,25 @@ bool WideBatchExecutor::capture(int64_t bucket, std::string& err) {
     return true;
 }
 
+// The eager window: the same fork/join as `capture`, but issued live because the hook's `fetch` runs the CPU
+// expert pool on the host.  The shipped engine captured a `doorbell_wait` kernel to bridge that host work - a
+// GPU spin-wait node, which the §308 gate forbids - so the live two-stream fork/join is the spin-free form.
+// The overlap is real: row r+1's pool runs on the host while row r's `block_layer_post` runs on the side stream.
+bool WideBatchExecutor::eager(std::string& err) {
+    for (int l = 0; l < n_layers_; ++l) {
+        hooks_[(size_t) l]->execute(l, table_, cap_);
+        if (!hooks_[(size_t) l]->all_resident(l)) {
+            if (cudaEventRecord(ev_join_, cap_) != cudaSuccess) { err = "record join"; return false; }
+            if (cudaStreamWaitEvent(side_, ev_join_, 0) != cudaSuccess) { err = "side wait"; return false; }
+            hooks_[(size_t) l]->fetch(l, table_, side_);
+            if (cudaEventRecord(ev_fetch_, side_) != cudaSuccess) { err = "record fetch"; return false; }
+            if (cudaStreamWaitEvent(cap_, ev_fetch_, 0) != cudaSuccess) { err = "join back"; return false; }
+            ++c_.overlap_layers;
+        }
+    }
+    return true;
+}
+
 bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& table, Stats& out, std::string& err) {
     out = Stats{};
     if (!open_) { err = "WideBatchExecutor::run: not open"; return false; }
@@ -200,6 +219,25 @@ bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& tab
     table_.assign_from(table);         // the graph reads the executor's table address; only its bytes change
     if (!table_.upload()) { err = "device table upload failed"; return false; }
 
+    // A hook whose fetch runs the host expert pool cannot be captured; run the window eager with the same
+    // event fork/join.  (The shipped engine's graph-bridging `doorbell_wait` is the spin node we forbid.)
+    bool host_fetch = false;
+    for (int l = 0; l < n_layers_; ++l)
+        if (!hooks_[(size_t) l]->all_resident(l) && hooks_[(size_t) l]->host_fetch(l)) { host_fetch = true; break; }
+
+    if (c_.wide_batches != c_.steps) ++c_.split_violations;    // a step that became two batches is counted, not hidden
+
+    if (host_fetch) {
+        ++c_.eager_windows;
+        cudaEventRecord(t0_, cap_);
+        if (!eager(err)) return false;
+        cudaEventRecord(t1_, cap_);
+        if (cudaEventSynchronize(t1_) != cudaSuccess) { err = "timing sync"; return false; }
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, t0_, t1_) == cudaSuccess) out.ms_window = (double) ms;
+        return true;
+    }
+
     auto it = graphs_.find(key);
     if (it == graphs_.end()) {
         if (!capture(key, err)) return false;
@@ -209,7 +247,6 @@ bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& tab
         ++c_.graph_reuses;
         out.graph_hit = true;
     }
-    if (c_.wide_batches != c_.steps) ++c_.split_violations;    // a step that became two batches is counted, not hidden
 
     cudaEventRecord(t0_, 0);
     if (cudaGraphLaunch(it->second.exec, 0) != cudaSuccess) { err = "graph launch"; return false; }

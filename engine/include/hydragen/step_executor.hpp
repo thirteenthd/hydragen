@@ -101,6 +101,11 @@ public:
     /// True when this layer's experts are all GPU-resident: nothing to overlap.  False means the executor must
     /// issue the CPU-miss fetch on the side stream and join it with an event.
     virtual bool all_resident(int layer) const { return true; }
+    /// True when `fetch` runs HOST work (the CPU expert pool): it cannot be captured into a graph, so the
+    /// executor runs the window EAGER on two streams with the same event fork/join.  The shipped engine put a
+    /// `doorbell_wait` kernel in the graph to solve this - a GPU spin-wait node, banned by the §308 gate - so
+    /// the eager fork/join is the spin-free form of the same overlap.
+    virtual bool host_fetch(int layer) const { (void) layer; return false; }
 };
 
 struct StepCensus {
@@ -116,6 +121,7 @@ struct StepCensus {
     int64_t graph_nodes = 0;         ///< node census across captured graphs
     int64_t graph_edges = 0;         ///< edges: > nodes - 1 means the fork/join made a real diamond
     int64_t overlap_layers = 0;      ///< layers where the CPU-miss fetch ran beside the GPU work
+    int64_t eager_windows = 0;       ///< windows run eager (host pool in the loop): same fork/join, no graph
 };
 
 class WideBatchExecutor {
@@ -155,6 +161,7 @@ private:
     };
 
     bool capture(int64_t bucket, std::string& err);
+    bool eager(std::string& err);                  ///< live fork/join for hooks whose fetch runs the host pool
     void count_nodes(Graph& g);
 
     int n_layers_ = 0;

@@ -98,6 +98,11 @@ public:
     /// The slot's index inside its layer's arena - the number the kernels multiply by `comp_stride`.
     int64_t slot_local(PageId id) const { return local_of(id); }
 
+    /// Base address of one layer's component arena (the kernel-addressable contiguous block: slot L sits at
+    /// base + L * comp_stride[comp]).  The composition wires these into the QsaStates, so the kernels' page
+    /// tables carry SLOT ids into this arena - the paged law, not a per-stream buffer.
+    void* arena_base(int layer, KvComp comp) const;
+
 private:
     /// The backing unit is a CODES group: `comp_ppc[kCompK]` slots (64 for the real geometry, exactly one
     /// 2 MiB codes chunk per tensor).  Backing a group maps K and V whole chunks plus the fractional scale
