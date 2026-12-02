@@ -19,6 +19,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope.hpp"
 #include "hydragen/v2_kernels.hpp"
