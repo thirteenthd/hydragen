@@ -107,17 +107,32 @@ ResidencyService (generations, epoch reclaim) ◄──supply-needs── Stagin
   same-binary control arm (43.2 lineage; §292 conformance measured control at 46.9 at the
   2026-11-30 machine state — comparator drifts, never gate cross-run); TTFT medians no worse
   than control; failed=0.
-- **§294 — M3 continuous supply.** adapt runs DURING windows (epoch-gated publish), no
+  RESULT: KILL GATE FIRED (ledger §293, 15a0959): the arm reads "0 prefill reads on the admission
+  thread, 0 lane cycles" — the acceptance shape's short reads satisfy windows_ok and dispatch
+  through read_windows_pl, never reaching the hook. idle 36.8–48.7 %, C4 0.812×, doorbell delta
+  +0.107 ms; integrity held throughout. RATIFIED (Architect): the kill stands as written — the
+  engagement zero falsifies the premise that reads block the lane on this shape; a re-arm at
+  read_windows_pl would be a new hypothesis under the old gate (gate shopping). The doorbell
+  delta and the C4 ratio read as ONE signal: the host restructure's own cost ≈ 0.1 ms per
+  doorbell event and ≈ 1/5 of fleet throughput WITH THE MECHANISM INERT — any successor
+  milestone must price that overhead first.
+- **§294 — M3 continuous supply.** NOT BUILT (§293 kill fired). Original shape: adapt runs DURING windows (epoch-gated publish), no
   in_prompt_read stop, no between-windows tick. GATE: at equal capacity, coverage (route-dump
   res=1 fraction) rises ≥ 3 pp vs §290's 0.6892 and the pool term per window falls; no §288 gates.
-- **§295 — M4 one staging queue.** prefill/park/miss-fill/prefetch as clients of StagingService.
+- **§295 — M4 one staging queue.** NOT BUILT (§293 kill fired). Original shape: prefill/park/miss-fill/prefetch as clients of StagingService.
   GATE: decode-window rxpci ≥ 18 GB/s mean (from 9.9–12.6, §290 bwagg); prefill read per request
   overlaps ≥ 50 % with in-flight windows.
-- **§296 — M5 dynamic M + fleet validation.** GATE: fleet curve ≥ 0.7× linear to 8 streams
+- **§296 — M5 dynamic M + fleet validation.** NOT BUILT (§293 kill fired). Original shape: GATE: fleet curve ≥ 0.7× linear to 8 streams
   (§0.4 discriminator); the mp-epoch doc's §0 acceptance measured end to end.
 - Kill criteria: §293 fails its idle/fleet gate ⇒ off-lane admission does not pay on this engine —
   bank and stop the runtime rewrite. §294 coverage does not move ⇒ continuous supply is a
   non-starter, keep M1 epochs only for §293's safety.
+  FIRED + RATIFIED 2026-12-02: §293 failed its gate, the rewrite stops, M1 epochs stay banked
+  opt-in. If the windows-read-path wall (the ~700–880 ms fixed admission block per request inside
+  read_windows_pl) is to be attacked, it is a NEW pre-registered milestone (§297): instrument the
+  block, move it off-lane, gates on idle/fleet/TTFT, plus a host-overhead leg that must show the
+  restructure's own cost under the C4 noise band BEFORE any mechanism claim is entertained; the
+  kill stands after that milestone's own gate.
 
 ## 5. Laws honored
 
