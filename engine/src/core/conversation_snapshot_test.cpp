@@ -366,6 +366,30 @@ void full_session(int fmt, int mode, int experts) {
 }
 }
 
+// (M-D3d §302) the guard that made a failed batch admission silent: a boot-deferred slot carries an
+// empty SessionState (qsa_alloc > 0, qsa_states == nullptr); the session-level checks must refuse it
+// with the NAMED error, and a re-carved (attached) session must pass the same guard.
+void md3_admission_guard(int fmt, int mode) {
+    Fixture f(fmt, mode);
+    SessionReadLimits lim{};
+    std::string err;
+    SessionState unattached{};
+    unattached.max_cells = f.state.max_cells;
+    unattached.qsa_alloc = 1;
+    unattached.qsa_states = nullptr;
+    bool ok = conversation_session_read_limits(lim, unattached, f.g, f.state, 64, 4, err);
+    check(!ok, "md3: unattached slot must be refused");
+    check(err.find("invalid session running-state targets") != std::string::npos, "md3: refusal must be named");
+    SessionState attached{};
+    attached.max_cells = f.state.max_cells;
+    attached.qsa_alloc = 1;
+    attached.qsa_states = &f.state;
+    err.clear();
+    ok = conversation_session_read_limits(lim, attached, f.g, f.state, 64, 4, err);
+    check(ok, "md3: attached slot must pass the guard");
+    if (!ok) std::fprintf(stderr, "md3 attached guard error: %s\n", err.c_str());
+}
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
@@ -470,5 +494,6 @@ int main() {
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {1,2}) cow_reanchor_reuse(fmt,mode);   // M-D2
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {1,2}) md3_admission_guard(fmt,mode);   // M-D3d
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

@@ -7255,7 +7255,10 @@ int main(int argc, char** argv) {
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
-            strata::core::ExpertCache::set_vmm(on);
+            // (M-D3b §302) the cache-funded arena needs the expert cache's VMM range even when --kv-grow
+            // itself is off (the batch slots carve their own K/V): this overwrite used to clobber vmm on
+            // every --batch 4 boot, leaving vmm_range() null and the arena funder never registered.
+            strata::core::ExpertCache::set_vmm(on || g_cow_cache_fund);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -7490,6 +7493,19 @@ int main(int argc, char** argv) {
         const bool cow_elastic_on = [] { const char* e = hg_getenv("STRATA_COW_ARENA");
             const char* x = hg_getenv("STRATA_COW_ARENA_ELASTIC");
             return e != nullptr && e[0] == '1' && x != nullptr && x[0] == '1'; }();
+        // (M-D3a §302) boot deferral is only safe when the deferred slot can be re-attached on demand:
+        // the classic kv-grow path, or the elastic-arena path with one stage, no per-slot drafters and
+        // no device rope table.  An unattachable deferred slot is what made V0b-v2/V0c-v2 admissions die
+        // at conversation_state.cpp:67/:700 (empty SessionState, qsa_states null).
+        const bool kv_grow_want_b = [] { const char* e = hg_getenv("STRATA_SLOT_KV_GROW"); return e != nullptr && e[0] == '1'; }();
+        const int64_t slot_detach_ms_b = [] { const char* e = std::getenv("STRATA_SLOT_DETACH_MS");
+            return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : 0; }();
+        const bool rope_tab_b = [] { const char* e = hg_getenv("STRATA_ROPE_TABLE"); return e != nullptr && e[0] == '1'; }();
+        const bool single_stage_b = stages.empty();
+        const bool kv_grow_b = kv_grow_want_b && slot_detach_ms_b > 0 && !batch_mtp && !piped_mtp &&
+                               single_stage_b && !rope_tab_b && strata::core::qsa_kv_resident() > 0;
+        const bool can_attach_slot_b = kv_grow_b || (cow_elastic_on && single_stage_b && !batch_mtp &&
+                               !piped_mtp && !rope_tab_b && strata::core::qsa_kv_resident() > 0);
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -7500,7 +7516,7 @@ int main(int argc, char** argv) {
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
-                if (cow_elastic_on &&
+                if (cow_elastic_on && can_attach_slot_b &&
                     strata::core::qsa_cow_arena_demand(0) > strata::core::qsa_cow_arena_mapped()) {
                     std::fprintf(stderr, "strata generate: --batch: slot %d window needs %lld arena slots, "
                                          "the floor maps %lld: unattached at boot, it attaches on demand\n",
@@ -15880,6 +15896,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: conversation cache: STRATA_SLOT_KV_GROW is off: it needs "
                                  "STRATA_SLOT_DETACH_MS, one stage, no --batch-mtp/STRATA_PIPED_MTP and no "
                                  "STRATA_ROPE_TABLE\n");
+        // (M-D3a §302) with the elastic arena on, a boot-deferred slot is attachable WITHOUT kv_grow: the
+        // re-carve at admission attaches it.  kv_grow alone (which needs STRATA_SLOT_DETACH_MS) made
+        // ensure_slot_session return true on an unattached nullptr slot and the copy hit :67/:700.
+        const bool cow_elastic_s = [] { const char* e = hg_getenv("STRATA_COW_ARENA");
+            const char* x = hg_getenv("STRATA_COW_ARENA_ELASTIC");
+            return e != nullptr && e[0] == '1' && x != nullptr && x[0] == '1'; }();
+        const bool can_attach_slot = kv_grow || (cow_elastic_s && bslot_ss.size() == 1 && !batch_mtp &&
+                                                 !piped_mtp && !rope_tab_on && strata::core::qsa_kv_resident() > 0);
         const int64_t kv_resident0 = strata::core::qsa_kv_resident();
         // (S8-v2) with the cow arenas on, every session's window is pinned to STRATA_COW_SLOT_CELLS at
         // state init (layer.cpp); a re-carve has to raise that global with the candidate window or the
@@ -15895,7 +15919,8 @@ int main(int argc, char** argv) {
         // and try a doubled resident window first, falling back to the boot size. Returns false only when even
         // the ordinary size fails to carve; the caller then treats the admission as it treats a failed copy.
         auto ensure_slot_session = [&](int b) -> bool {
-            if (!kv_grow || bslot_arena[0][(size_t) b] != nullptr) return true;
+            if (bslot_arena[0][(size_t) b] != nullptr) return true;
+            if (!can_attach_slot) return false;   // (M-D3a) never claim an unattachable slot is fine
             int nfreed = 0;
             for (void* q : bslot_arena[0]) nfreed += q == nullptr;
             const strata::core::OnDevice on0(0);
@@ -16204,7 +16229,12 @@ int main(int argc, char** argv) {
                 const long x = v != nullptr ? std::atol(v) : 50;
                 return x < 0 ? (int64_t) 0 : (x > 100 ? (int64_t) 100 : (int64_t) x);
             }();
-            const int64_t floor_slot = cf_top * fund_pct / 100;
+            // (M-D3c §302) fund_pct prices the WHOLE cache, not just the slice below the prompt loan:
+            // on V0b-v2 the old floor left ~150 slots (~250 MiB), short of the 288 MiB the deferred
+            // slots need at C4.  Keep >= 16 resident slots below the loan edge.
+            const int64_t total_floor = xcache.slots() * fund_pct / 100;
+            const int64_t above_top = xcache.slots() - cf_top;
+            const int64_t floor_slot = std::min<int64_t>(cf_top, std::max<int64_t>(16, total_floor - above_top));
             if (cf_lo < 0 || cf_lo > cf_top) cf_lo = cf_top;
             if (cf_lo <= floor_slot) { say("the cache reached its fund floor"); return 0; }
             const int64_t lo_entry = cf_lo;   // where this call's walk started, for the error path to undo to
@@ -16279,6 +16309,12 @@ int main(int argc, char** argv) {
                              cudaGetErrorString(cudaGetLastError()));
                 return 0;   // the chunks are parked; the next retake puts them back
             }
+            if (gave > 0 && d_res != nullptr) {
+                // (M-D3b §302) the fund just wrote the WHOLE residency table on the device: the epoch
+                // cache's dirty-delta bookkeeping must not replay a stale delta over it (STRATA_EPOCH_CACHE).
+                drive.d.res_dirty = false;
+                drive.d.res_dirty_idx.clear();
+            }
             if (parked > 0)
                 std::fprintf(stderr, "strata: cow: the expert cache gave %lld chunks (%.2f GiB) to the arena bank "
                                      "(%lld slots released, %lld hotter experts moved; cache at %lld of %lld slots)\n",
@@ -16344,10 +16380,23 @@ int main(int argc, char** argv) {
         };
         if (g_cow_cache_fund && o.batch > 0 && xcache.valid() && xcache.vmm_range() != nullptr) {
             strata::core::qsa_cow_arena_set_funder([&] (int64_t want) -> int64_t { return cow_fund(want); });
+            // (M-D3c §302) print the floor the fund will actually stop at: floor_slot below the loan edge
+            // AND the whole-cache live floor (floor_slot plus the slots above the edge, never funded).
+            const int64_t reg_pct = [] { const char* v = std::getenv("STRATA_COW_FUND_MIN_PCT");
+                const long x = v != nullptr ? std::atol(v) : 50;
+                return x < 0 ? (int64_t) 0 : (x > 100 ? (int64_t) 100 : (int64_t) x); }();
+            const int64_t reg_top = (borrow != nullptr && lend_first >= 0) ? (int64_t) lend_first : xcache.slots();
+            const int64_t reg_above = xcache.slots() - reg_top;
+            const int64_t reg_floor = std::min<int64_t>(reg_top, std::max<int64_t>(16, xcache.slots() * reg_pct / 100 - reg_above));
             std::fprintf(stderr, "strata generate: cow: arena admission is cache-funded: the expert cache gives what "
-                                 "a grow needs above the bank, down to %lld of its %lld slots (the prompt loan's "
-                                 "%lld stay its own)\n", (long long) (cf_top * 50 / 100), (long long) xcache.slots(),
-                         (long long) (xcache.slots() - cf_top));
+                                 "a grow needs above the bank, down to %lld of its %lld slots below the loan edge "
+                                 "(the prompt loan's %lld stay its own; the whole cache keeps at least %lld mapped)\n",
+                         (long long) reg_floor, (long long) xcache.slots(),
+                         (long long) reg_above, (long long) (reg_floor + reg_above));
+        } else if (g_cow_cache_fund && o.batch > 0 && xcache.valid() && xcache.vmm_range() == nullptr) {
+            // (M-D3b §302) the fund is armed but the cache is not VMM-backed: a grow can never be paid for.
+            std::fprintf(stderr, "strata generate: cow: WARNING: STRATA_COW_CACHE_FUND is armed but the expert "
+                                 "cache is not VMM-backed: arena admission cannot fund a grow\n");
         }
         auto detach_slot = [&](int b) -> bool {
             BSlot& sl = bs[(size_t) b];
@@ -19499,7 +19548,7 @@ int main(int argc, char** argv) {
                     std::vector<const CoReq*> used;
                     for (const CoReq& c : co_set) {
                         if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
-                            bs[(size_t) c.slot].partial || (kv_grow && bslot_arena[0][(size_t) c.slot] == nullptr))
+                            bs[(size_t) c.slot].partial || bslot_arena[0][(size_t) c.slot] == nullptr)
                             continue;
                         bool dup = false;
                         for (const CoReq* u : used) dup = dup || u->slot == c.slot;
@@ -22096,15 +22145,17 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
-            if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
+            if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues | 0 = done | 2 = admission failed (M-D3d)>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
+                bool admit_failed = false;   // (M-D3d §302) a failed copy is loud end-to-end, never a silent 1-token 200
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
+                    admit_failed = true;
                 }
                 const auto tc1 = Clock::now();
                 // S8-v2: the serial (pipelined) arm never enters a batch window, so a finished slot's idle clock
@@ -22227,7 +22278,7 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                std::printf("BADM %d %d\n", admit_slot, admit_failed ? 2 : (cont ? 1 : 0));
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
