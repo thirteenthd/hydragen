@@ -507,6 +507,13 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!gdn_state_in(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_in failed"; return; }
         }
         sc::QsaState& st = qsa ? c.qsa[(size_t) qsa_i] : c.qsa[0];
+        if (layer == 0) {   // diagnostic: the guard inputs of gdn_layer at execute time
+            auto* wq = model_->weights().find("blk.0.attn_qkv.weight");
+            auto* wg = model_->weights().find("blk.0.attn_gate.weight");
+            std::fprintf(stderr, "exec-diag qkv native=%p codes=%llu | gate native=%p codes=%llu\n",
+                         wq ? wq->native_data : nullptr, wq ? (unsigned long long) wq->codes_bytes : 0ull,
+                         wg ? wg->native_data : nullptr, wg ? (unsigned long long) wg->codes_bytes : 0ull);
+        }
         if (!sc::block_layer_pre(model_->weights(), g, layer, rows_[r].pos, 0, c.gb, st, c.qb, c.mb, 1, c.bb,
                                  (void*) s, lerr, &c.db, c.ple.ready() ? &c.ple : nullptr, 0, 0)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + lerr;

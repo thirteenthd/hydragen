@@ -829,8 +829,10 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
                                "blk.3.attn_q.weight", "blk.3.attn_output.weight"};
         for (const char* n : names) {
             auto* wr = mc.weights().find(n);
-            std::printf("diag %s: %s bytes=%llu code_bits=%d native=%p type=%d\n", n, wr ? "found" : "ABSENT",
+            std::printf("diag %s: %s bytes=%llu code_bits=%d codes=%llu scales=%llu native=%p type=%d\n", n, wr ? "found" : "ABSENT",
                         wr ? (unsigned long long) wr->bytes : 0ull, wr ? wr->code_bits : -1,
+                        wr ? (unsigned long long) wr->codes_bytes : 0ull,
+                        wr ? (unsigned long long) wr->scales_bytes : 0ull,
                         wr ? wr->native_data : nullptr, wr ? wr->native_type : -1);
         }
     }
