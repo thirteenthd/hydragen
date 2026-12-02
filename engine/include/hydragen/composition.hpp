@@ -148,8 +148,8 @@ private:
     void free_stream(StreamCtx& c);
     bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
-    bool gdn_state_in(StreamCtx& c, cudaStream_t s);     ///< bf16 block -> fp32 scratch
-    bool gdn_state_out(StreamCtx& c, cudaStream_t s);    ///< fp32 scratch -> bf16 block
+    bool gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s);    ///< bf16 block -> fp32 scratch
+    bool gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s);   ///< fp32 scratch -> bf16 block
 
     ModelCore* model_ = nullptr;
     PagedKvPool* kv_ = nullptr;

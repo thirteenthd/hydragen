@@ -11,6 +11,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope.hpp"
@@ -408,7 +409,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             // block itself in fp32 mode), and bring the durable state in when it is bf16.
             const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
             c.gb.state = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
-            c.gb.conv_state = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats;
+            c.gb.conv_state = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
             if (!gdn_state_in(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_in failed"; return; }
         }
         sc::QsaState& st = qsa ? c.qsa[(size_t) qsa_i] : c.qsa[0];
