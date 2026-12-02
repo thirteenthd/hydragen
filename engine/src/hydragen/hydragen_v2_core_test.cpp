@@ -974,6 +974,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     if (lf) std::fclose(lf);
 
     const auto& c = ex.census();
+    if (hook.failed()) std::printf("HOOK FAILED at first error: %s\n", hook.error().c_str());
     std::printf("windows %lld  mean %.2f ms/window  tok/s %.1f\n", (long long) windows,
                 windows ? window_ms_sum / (double) windows : 0.0,
                 windows && window_ms_sum > 0 ? (double) windows * (double) n_streams / (window_ms_sum / 1000.0) : 0.0);
