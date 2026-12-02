@@ -285,10 +285,9 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         cudaMalloc((void**) &c.d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
         free_stream(c); return false;
     }
-    if (!update_pages(stream_id, pages, err)) { free_stream(c); return false; }
-
     auto [it, ok] = streams_.emplace(stream_id, c);
     if (!ok) { free_stream(it->second); err = "CompositionHook::bind_stream: emplace failed"; return false; }
+    if (!update_pages(stream_id, pages, err)) { free_stream(it->second); streams_.erase(it); return false; }
     return true;
 }
 
