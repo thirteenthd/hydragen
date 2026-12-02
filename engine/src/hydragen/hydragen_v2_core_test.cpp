@@ -1029,6 +1029,7 @@ int main(int argc, char** argv) {
         } else if (a == "--decode") {
             if (i + 1 >= argc) { std::printf("--decode wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
+            mode = "--decode";
         } else if (a == "--max-new") {
             if (i + 1 >= argc) { std::printf("--max-new wants a count\n"); return 2; }
             max_new = std::atoll(argv[++i]);
