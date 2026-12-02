@@ -1,0 +1,46 @@
+# engine/cmake/hydragen_v2.cmake - the clean-sheet HydraGen v2 core (doc/designs/v007-hydragen-engine.md, §306).
+#
+# THE BOUNDARY, ENFORCED HERE: `hydragen_v2_core` links Strata's low-level model/pack/kernel/cache libraries
+# (`strata_core`, `strata_kernels`, `strata_artifact`) and NOTHING that carries the abandoned generation /
+# verification / drafting pipeline.  `strata_engine` is deliberately absent: it is the library that contains
+# `verify.cpp`, `mtp.cpp` and `dflash2.cpp`.  Where the composition layer is needed it is compiled into this
+# target from the specific keep-list sources, never by linking the library that also holds the abandoned ones.
+#
+# A macro, like every block in strata_gpu_engine.cmake: it runs in CMakeLists.txt's scope, so
+# `_strata_gpu_include_directories` and `_strata_gpu_runtime_target` are the ones that macro set.
+macro(hydragen_v2_engine)
+if(STRATA_ENABLE_CUDA)
+  # `vmm.cpp` is compiled into this target rather than reached through `strata_engine`: it is the keep-list VMM
+  # primitive (the entry-point query and `VmmRange`), while `strata_engine` is the library that also holds the
+  # abandoned `verify.cpp`, `mtp.cpp` and `dflash2.cpp`.
+  set(HYDRAGEN_V2_SOURCES src/core/vmm.cpp src/hydragen/vram_pool.cpp src/hydragen/paged_kv.cpp)
+  foreach(_hg_extra step_executor.cpp bulk_prefill.cpp)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
+      list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
+    endif()
+  endforeach()
+  add_library(hydragen_v2_core STATIC ${HYDRAGEN_V2_SOURCES})
+  target_include_directories(hydragen_v2_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(hydragen_v2_core PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact ${_strata_gpu_runtime_target})
+  # `strata_kernels` joins the link only when the target actually calls a kernel.  M0's executor schedules and
+  # captures graphs; the paged QSA/GDN kernels that call into `strata_kernels` are M1, and linking the kernel
+  # library before anything calls it would compile the whole library for nothing.  Flip the option when they land.
+  option(HYDRAGEN_V2_KERNELS "link strata_kernels into hydragen_v2_core (M1: paged QSA/GDN kernels)" OFF)
+  if(HYDRAGEN_V2_KERNELS)
+    target_link_libraries(hydragen_v2_core PUBLIC strata_kernels)
+  endif()
+
+  # The standalone test + microbench binary (§306 M0).  GPU runs are taken by hand under ~/g9/bench.lock, so
+  # only the no-GPU unit half is registered with ctest.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/hydragen_v2_core_test.cpp")
+    add_executable(hydragen_v2_core_test src/hydragen/hydragen_v2_core_test.cpp)
+    target_include_directories(hydragen_v2_core_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hydragen_v2_core_test PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
+    if(STRATA_BUILD_TESTS)
+      add_test(NAME hydragen_v2_core_unit COMMAND hydragen_v2_core_test --unit)
+      set_tests_properties(hydragen_v2_core_unit PROPERTIES TIMEOUT 300)
+    endif()
+  endif()
+endif()
+endmacro()

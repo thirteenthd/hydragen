@@ -588,6 +588,11 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
 
+# The clean-sheet HydraGen v2 core (doc/designs/v007-hydragen-engine.md, §306): its own targets, its own
+# boundary - it links the low-level libraries above and never the abandoned generation pipeline.
+include(cmake/hydragen_v2.cmake)
+hydragen_v2_engine()
+
 strata_cpu_kernels()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
