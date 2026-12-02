@@ -824,6 +824,12 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     mcfg.native_shards = {g_native_gguf, g_ple_gguf};
     mcfg.expert_profile = g_expert_profile;
     if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    {   // diagnostic: is the GDN qkv projection native-attached?
+        auto* wr = mc.weights().find("blk.0.attn_qkv.weight");
+        std::printf("diag blk.0.attn_qkv.weight: %s bytes=%llu native=%p type=%d\n", wr ? "found" : "ABSENT",
+                    wr ? (unsigned long long) wr->bytes : 0ull, wr ? wr->native_data : nullptr,
+                    wr ? wr->native_type : -1);
+    }
 
     const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
     if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
