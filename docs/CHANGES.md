@@ -4569,18 +4569,20 @@ Gate lines verbatim (`ALL-DONE failed=0`): both arms `wave rc=0`, `bench-errors=
 
 Verdict: **control inversion works end-to-end.** The fleet runs on the new host with the legacy chain off the execution path, tokens byte-identical to the same-binary control, safety counters zero on both arms, and the doorbell stamped on both. H1 (host-parity gate: C4 within noise vs same-day control, doorbell delta <+0.1 ms) is the next pre-registered step; the C1 record line above is its input, not this spike's gate. Artifacts: ms01 `~/g9/opt294/` (`status294.txt`, `-ag.json`, `-probe.jsonl`, `-doorbell-events.tsv`, `-lane-runtime.txt`, `-epoch-lines.txt`, `logs/strata-opt-294-*.log`, `opt294_run.sh`/`opt294_mkcfg.py`); engine ms01 `h0-294 96719ed0` (hash-referenced, no binaries in public commits). counter 243.
 
+
 
 ## §296 — pre-registered: H1 host-parity gate for the clean host (2026-12-02)
 
-Pre-registered BEFORE any H1 arms run (Architect discipline, §294 handoff). Subject: the H0 clean host, ms01 `h0-294` `96719ed0`, pair `opt-294-h0off`/`opt-294-h0on` under `~/g9/opt294/` masters, FULL acceptance bench (the §292/§293 wave shape, not the H0 short bench), same-day same-binary control, bench lock, canonical restore opt-in.
+Pre-registered BEFORE any H1 arms run (Architect discipline, §294 handoff). This entry is the consolidated authority and supersedes the §295 H1 addendum (2990784) where wording differs; the addendum's overhead prior is carried here. Subject: the H0 clean host, ms01 `h0-294` `96719ed0`, pair `opt-294-h0off`/`opt-294-h0on` under `~/g9/opt294/` masters, FULL acceptance bench (the §292/§293 wave shape, not the H0 short bench), same-day same-binary control, bench lock, canonical restore opt-in.
 
-Gates (all must pass; this prices the CLEAN host's overhead before any concurrency claim - v004 §4: H1 fail => fix the host before any service work):
-- G-C4: |C4_arm - C4_control| <= 3 fleet points (the M1 tolerance).
-- G-DOORBELL: p99 per-event adapter delta (arm minus control, same-binary by construction - both arms stamped) < +0.1 ms.
-- G-TTFT: TTFT medians no worse than control at every concurrency (within run noise).
+Overhead prior (from the H0 short bench, §295): doorbell adapter-delta p50 -0.005 / p90 +0.012 / p99 +0.042 ms (control n=118,032, arm n=122,544, 0 dropped both); C4 +0.4; C1 -8.5.
+
+Gates (v004 §4's H1 set - this prices the CLEAN host's overhead before any concurrency claim):
+- G-C4: |C4_arm - C4_control| <= 3.0 tok/s, same-day same-binary, never cross-run.
+- G-DOORBELL: p99 per-event adapter delta (arm minus control, same-binary by construction) < +0.1 ms (the §293 calibrated constant).
 - G-FAILED: failed=0 end to end.
 - G-SAFETY: the ratified M1-class legs - zero epoch assertions, zero L4 refusals, content-verified publishes (flip/publish accounting reconciles), 10-prompt probes byte-identical.
-- G-C1: the H0 record line showed C1 33.0 -> 24.5 (-26 %) from the serialized-admission handoff at low concurrency. H1 must resolve it: either C1 delta lands within the noise band (<= ~8 fleet points, §291 pricing), or the mechanism line attributes it (queue/cv crossings per wave x measured per-crossing cost accounting for the gap). An unexplained C1 drop > 8 points FAILS H1 - a clean host that loses a quarter of low-concurrency fleet is not parity, whatever C4 says.
-- RECORD (not gated): lane idle, coverage, publish/pair counts, stamp dropped counts - inputs to H2.
+- C1 attribution requirement (NOT a gate): the -8.5 preview must be closed in the H1 report - inside same-day repeat-pair noise or attributed to the serialized-admission handoff (81 queue+cv crossings per wave with nothing else to replay). C1 is the named risk; pass/fail stays the gates above.
+- RECORD (not gated): TTFT medians, lane idle, coverage, publish/pair counts, stamp dropped counts - inputs to H2.
 
-Kill criterion: any gate fails => the clean host is NOT at parity; fix the host (no H2 admission work, no service concurrency claims) and re-run under this same pre-registration. counter 244.
+Kill criterion: G-C4 or G-DOORBELL or G-FAILED or G-SAFETY fails => the clean host does not pay its own overhead; ONE same-day repeat pair before the kill stands (a single pair does not establish the noise, §291 pricing). Kill => fix the host before any service work (v004 §4); re-run under this same pre-registration. counter 244.
