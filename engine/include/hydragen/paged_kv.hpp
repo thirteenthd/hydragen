@@ -1,0 +1,242 @@
+// engine/include/hydragen/paged_kv.hpp - PagedKvPool + PrefixRadixIndex + StreamStatePool + admission gate
+// (v007 §3, §4.2).  Append-only sequence memory is paged and content-addressed; fixed-size recurrent running
+// state is allocated only while a stream is active.  Nothing here pre-allocates a per-slot context.
+//
+// THE DEDUP LAW, IN ONE LINE: identical content maps to ONE physical page, everywhere - admission prefix hit,
+// concurrent cold burst, and the page seal during decode/chunked prefill.  A page is immutable once sealed; only
+// the partial tail page is private.  Refcounts decide eviction; a refcount==0 page stays cached (it is a prefix
+// hit waiting to happen) until LRU eviction returns its chunks to the VramPool.
+//
+// WHY PAGES ARE SLOTS INSIDE 2 MiB CHUNKS: the driver's physical granularity is 2 MiB, a QSA page is ~70 KiB,
+// so pages are carved out of chunks and each slot keeps a STABLE device address - which is what a block table
+// and a captured graph need.  Sharing happens at page-slot granularity; capacity moves between KV and the
+// expert cache at chunk granularity, through VramPool.
+#pragma once
+
+#include "hydragen/vram_pool.hpp"
+
+#include "strata/core/geometry.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hydragen {
+
+/// The QSA page geometry, derived from ModelGeometry - never transcribed by hand.
+struct KvPageGeometry {
+    int64_t native_granule = 4;   ///< QSA's native KV granule in cells (one indexer block, qsa_real_shapes)
+    int64_t page_tokens = 64;     ///< the dedup page, a whole multiple of the native granule
+    int64_t n_qsa_layers = 12;
+    int64_t kv_codes_bytes = 0;   ///< one page, one layer: INT8 K and V codes
+    int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values
+    int64_t idx_key_bytes = 0;    ///< the co-paged FP16 indexer keys for the same page (one per idx_block cells)
+    int64_t page_bytes = 0;       ///< all three, one layer: the unit a slot holds
+    int64_t pages_per_chunk = 0;  ///< how many slots fit in one physical chunk
+
+    static KvPageGeometry for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err);
+    /// Bytes of KV+indexer one token costs across all QSA layers (the accounting the gates quote).
+    int64_t bytes_per_token_all_layers() const { return n_qsa_layers * page_bytes / page_tokens; }
+    std::string describe() const;
+};
+
+using PageId = int32_t;
+inline constexpr PageId kNoPage = -1;
+
+/// One arena per QSA layer: page slots carved from VramPool chunks, each slot a stable device address.
+class PagedKvPool {
+public:
+    bool open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pages_per_layer, std::string& err);
+    /// Unmaps everything back to the pool.  Returns the number of slots still claimed (the leak figure).
+    int64_t close();
+
+    PageId alloc_page(int layer);                 ///< a free slot, minting a chunk if the arena needs one
+    bool claim(PageId id);                        ///< an extra holder for an existing slot (re-backs it if evicted)
+    void release_page(PageId id);                 ///< refcount==0 path: cached, LRU-eligible, address kept
+    bool is_mapped(PageId id) const;              ///< its chunk is backed by physical VRAM
+    uint8_t* page_addr(PageId id) const;          ///< stable device address (null: never allocated)
+    int64_t slots_total() const { return (int64_t) slot_state_.size(); }
+    int64_t slots_free_cached() const { return free_cached_; }   ///< refcount==0 cached slots (still mapped)
+    int64_t chunks_held() const {
+        int64_t n = 0;
+        for (uint8_t m : chunk_mapped_) n += m != 0;
+        return n;
+    }
+    const KvPageGeometry& geometry() const { return geo_; }
+
+    /// LRU: unmap cached (refcount==0) slots until `pages_wanted` are unmapped or none are left.  A chunk whose
+    /// every slot is cached goes back to the VramPool whole.  Returns the number of slots actually unmapped.
+    int64_t evict_cached(int64_t pages_wanted);
+
+    /// The gate-2 census: slots claimed by a live refcount, cached-mapped slots, and leaked slots (a slot whose
+    /// refcount went negative or was released twice).
+    struct Census { int64_t slots_live = 0, slots_cached_mapped = 0, slots_cached_unmapped = 0, leaks = 0; };
+    Census census() const;
+
+    /// The per-slot refcount, exposed for the tests and the gate report.
+    int32_t refcount(PageId id) const { return id >= 0 && id < (int32_t) refs_.size() ? refs_[id] : -1; }
+
+private:
+    int64_t chunk_of(PageId id) const {
+        return (id / max_slots_per_layer_) * max_chunks_per_layer_ + (id % max_slots_per_layer_) / geo_.pages_per_chunk;
+    }
+    int64_t layer_of(PageId id) const { return id / max_slots_per_layer_; }
+    int64_t local_of(PageId id) const { return id % max_slots_per_layer_; }
+    bool ensure_chunk_backed(int64_t layer, int64_t chunk);
+    void touch_chunk(int64_t chunk);
+
+    KvPageGeometry geo_{};
+    VramPool* pool_ = nullptr;
+    // One reserved VA range per QSA layer; a chunk of that range is 2 MiB and holds `pages_per_chunk` slots.
+    std::vector<std::unique_ptr<strata::core::VmmRange>> layer_ranges_;
+    std::vector<int8_t> slot_state_;      ///< slot: 0 never allocated, 1 mapped+claimed, 2 mapped+cached, 3 cached+unmapped
+    std::vector<int32_t> refs_;           ///< slot -> refcount
+    std::vector<int32_t> chunk_live_;     ///< global chunk ordinal -> slots with refcount>0
+    std::vector<uint8_t> chunk_mapped_;   ///< global chunk ordinal -> backed by physical VRAM
+    std::deque<int64_t> lru_chunks_;      ///< chunks with live==0, oldest last-use first (eviction order)
+    std::unordered_map<int64_t, bool> in_lru_;
+    std::vector<int64_t> next_local_;   ///< per layer: the next slot to carve.  One shared counter would spread a
+                                        ///  layer's pages across the whole arena and pay a chunk per page.
+    int64_t free_cached_ = 0, leaks_ = 0;
+    int64_t max_slots_per_layer_ = 0, max_chunks_per_layer_ = 0;
+    bool open_ = false;
+};
+
+/// Content-addressed prefix index: key = hash64(parent_key, tokens[0..P-1]) per layer.
+struct Hash64PageKey {
+    uint64_t hash = 0;    ///< the content hash of (parent, tokens)
+    int32_t layer = -1;
+    bool operator==(const Hash64PageKey& o) const { return hash == o.hash && layer == o.layer; }
+};
+struct Hash64PageKeyHash { size_t operator()(const Hash64PageKey& k) const { return (size_t) k.hash; } };
+
+class PrefixRadixIndex {
+public:
+    /// FNV-1a over the parent key and the page's tokens: cheap, deterministic, and enough to key a cache whose
+    /// worst-case miss is a recompute, never a corruption (a collision would merge two prefixes' pages, which
+    /// the parity gate catches; 64-bit collision probability over 10^6 pages is ~3e-8).
+    static uint64_t page_hash(uint64_t parent, const int32_t* tokens, int64_t n);
+
+    struct AttachResult { int64_t pages_hit = 0, pages_new = 0, tokens_covered = 0; };
+
+    /// Admission / burst: walk the token prefix, attach existing pages (refcount++) and mint+insert the missing
+    /// ones.  `out_pages[i]` is the page and `out_keys[i]` the content key it was claimed under; handing both to
+    /// `release` is what gives the page back.
+    AttachResult attach_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
+                               std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys);
+    /// Page seal: a stream finished a full page of tokens.  If an identical (parent, tokens) page exists, rebind
+    /// to it and free the duplicate; otherwise claim this page under the key.  Returns the page now owning the
+    /// content and sets `deduped` when the caller's page was returned to the pool.
+    PageId seal_page(PagedKvPool& pool, int layer, uint64_t parent, const int32_t* tokens, PageId mine,
+                     bool& deduped);
+    /// One holder's release: the pool's refcount decides, and a key whose page reached 0 stops naming it.
+    void release(PagedKvPool& pool, int layer, uint64_t key, PageId id);
+    /// The key a page WOULD have, for a caller that grew it itself (the seal path).
+    static uint64_t seal_key(uint64_t parent, const int32_t* tokens, int64_t page_tokens) {
+        return page_hash(parent, tokens, page_tokens);
+    }
+    int64_t keyed_pages() const { return (int64_t) by_key_.size(); }
+    int64_t hits() const { return hits_; }
+    int64_t dedups() const { return dedups_; }
+    /// Drop cached (refcount==0) entries after the pool evicted their slots.
+    int64_t prune(PagedKvPool& pool);
+
+private:
+    std::unordered_map<Hash64PageKey, PageId, Hash64PageKeyHash> by_key_;
+    int64_t hits_ = 0, dedups_ = 0;
+};
+
+/// The fixed-size mutable running state of one ACTIVE stream: the 36 GDN layers' recurrence + conv history and
+/// the PLE history, minted from the VramPool while the stream is active and returned the moment it is not.
+struct StreamStateBytes {
+    int64_t gdn_floats_per_layer = 0;
+    int64_t gdn_bytes = 0;        ///< all GDN layers
+    int64_t ple_bytes = 0;        ///< the PLE history window
+    int64_t total = 0;
+    static StreamStateBytes for_model(const strata::core::ModelGeometry& g);
+};
+
+class StreamStatePool {
+public:
+    struct Handle {
+        int64_t stream_id = -1;
+        uint8_t* gdn_state = nullptr;    ///< device: (n_gdn_layers, gdn_floats_per_layer) floats
+        uint8_t* ple_hist = nullptr;     ///< device: the PLE history rows
+        int64_t chunks = 0;
+    };
+
+    bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err);
+    int64_t close();                                   ///< returns the number of still-active handles
+
+    /// Mint a state for a new active stream (null handle: refused by the pool's floor/budget).
+    Handle acquire(int64_t stream_id);
+    /// Return it: every chunk goes back to the VramPool.  `zero_on_release` is not done - the next owner zeroes.
+    bool release(Handle& h);
+    int64_t active() const { return active_; }
+    int64_t peak_active() const { return peak_active_; }
+    const StreamStateBytes& bytes() const { return bytes_; }
+
+    /// Branch checkpoint: copy a stream's running state into a pool-backed block keyed by a radix node, and the
+    /// reverse (a fork initialises from the checkpoint with zero prefix recompute).  Refcounted like a page.
+    int64_t checkpoint_bytes() const { return bytes_.total; }
+    int64_t save_checkpoint(uint64_t node_key, const Handle& h, void* stream);
+    int64_t load_checkpoint(uint64_t node_key, Handle& h, void* stream) const;
+    int64_t drop_checkpoint(uint64_t node_key);
+    int64_t checkpoints() const { return (int64_t) checkpoints_.size(); }
+
+private:
+    struct Ckpt { std::unique_ptr<strata::core::VmmRange> range; int32_t refs; };
+    StreamStateBytes bytes_{};
+    VramPool* pool_ = nullptr;
+    std::unordered_map<uint64_t, Ckpt> checkpoints_;
+    std::unordered_map<int64_t, std::unique_ptr<strata::core::VmmRange>> active_ranges_;  ///< stream -> its state range
+    int64_t active_ = 0, peak_active_ = 0;
+    bool open_ = false;
+};
+
+/// The loud admission gate (v007 §2.6): a new stream is refused BEFORE anything is minted, with a structured
+/// reason, when either the VramPool expert-cache floor or the interactive-SLA line would be breached.
+struct AdmissionDecision {
+    enum class Reason { Admit, OverloadedVramFloor, OverloadedSla, OverloadedBudget };
+    bool admit = false;
+    Reason reason = Reason::Admit;
+    int64_t need_chunks = 0;        ///< what the stream would have taken
+    int64_t free_chunks = 0;        ///< and what was free when it asked
+    int64_t floor_chunks = 0;
+    double est_step_ms = 0.0;       ///< the projected step time with this stream added
+    std::string describe() const;   ///< the structured OVERLOADED line the serve front-end will carry
+};
+
+class AdmissionGate {
+public:
+    struct Config {
+        int64_t max_interactive_step_ms = 40;   ///< the SLA floor: a step may not run past this
+        int64_t page_tokens = 64;
+        double sla_headroom = 1.15;             ///< refuse when the projection exceeds the line by this factor
+    };
+
+    void configure(const Config& c) { cfg_ = c; }
+    const Config& config() const { return cfg_; }
+
+    /// Feed the executor's measured step times: `ms` for a window of `rows` rows.  The projection is a linear
+    /// per-row model over the rolling window, which is what §298 measured to be the right shape (the wide-batch
+    /// cost is linear in rows once the miss union is taken).
+    void report_step(double ms, int64_t rows);
+
+    /// Ask before minting.  `new_stream_tokens` is the arriving conversation's expected working set.
+    AdmissionDecision check(const PagedKvPool& kv, const StreamStatePool& states, const VramPool& pool,
+                            const KvPageGeometry& geo, int64_t new_stream_tokens) const;
+
+    double last_step_ms() const { return last_step_ms_; }
+    double per_row_ms() const { return per_row_ms_; }
+
+private:
+    Config cfg_{};
+    double last_step_ms_ = 0.0, per_row_ms_ = 0.0;
+    int64_t last_rows_ = 0;
+};
+
+}  // namespace hydragen
