@@ -122,10 +122,10 @@ private:
         // per-QSA-layer states, wired onto the paged arenas
         std::vector<strata::core::QsaState> qsa;
         std::vector<int64_t> qsa_layers;        ///< the layer index behind each QsaState
+        std::vector<int32_t*> slot_tab;         ///< per QSA ordinal: 64-cell page -> SLOT id (-1: absent)
+        int64_t slot_slots = 0;
 
         // per-stream device staging the kernels read at fixed addresses
-        int32_t* page_table = nullptr;          ///< (n_page_slots,) logical page -> SLOT id (-1: absent)
-        int64_t page_slots = 0;
         float* gdn_state_f32 = nullptr;         ///< fp32 scratch the GDN kernels run on (bf16 mode)
         uint16_t* gdn_state_bf16 = nullptr;     ///< the StreamStatePool's bf16 state block
         float* ple_hist = nullptr;              ///< the PLE history rows (device)
