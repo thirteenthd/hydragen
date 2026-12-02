@@ -9,6 +9,9 @@
 #include "hydragen/composition.hpp"
 
 #include "strata/core/layout.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/model_family.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -78,6 +81,47 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
 
     sh_ = sc::qsa_shapes(g);
     if (!sh_.idx_pool_f16) { err = "CompositionHook: the indexer pool did not come up FP16"; return false; }
+
+    // The PLE hash constants and the rope config come from the model file, exactly as the oracle resolves
+    // them (generate.cpp:5272-5294): artifact defaults, overridden by the shard's own metadata keys.  Zeroed
+    // PleConsts is a divide-by-zero in ngram_rows - the SIGFPE this replaced.
+    ple_consts_ = sk::ple_artifact_consts();
+    rope_ = sk::rope_scaling();
+    if (!cfg_.native_gguf.empty()) {
+        try {
+            strata::GgufFile mg(cfg_.native_gguf);
+            const std::string pfx = std::string(strata::model_family_arch(g.family)) + ".";
+            if (const strata::MetaValue* v = mg.get(pfx + "rope.freq_base")) rope_.freq_base = v->num();
+            if (const strata::MetaValue* v = mg.get(pfx + "rope.scaling.type")) {
+                const std::string t = v->s;
+                if (t == "none") rope_.type = sk::RopeScalingType::None;
+                else if (t == "linear") rope_.type = sk::RopeScalingType::Linear;
+                else if (t == "yarn") rope_.type = sk::RopeScalingType::YaRN;
+                else { err = "CompositionHook: unknown rope.scaling.type '" + t + "'"; return false; }
+            }
+            if (const strata::MetaValue* v = mg.get(pfx + "rope.scaling.factor")) rope_.factor = v->num();
+            if (const strata::MetaValue* v = mg.get(pfx + "rope.scaling.original_context_length")) rope_.orig_ctx = v->num();
+            auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                const strata::MetaValue* v = mg.get(pfx + k);
+                if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                return true;
+            };
+            std::vector<uint64_t> pm, pv, po;
+            const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv),
+                         a3 = arr("ple.head_offsets", po);
+            if (a1 || a2 || a3) {
+                std::string perr;
+                if (!(a1 && a2 && a3) ||
+                    !sk::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_, perr)) {
+                    err = "CompositionHook: the PLE hash constants in the model file are not usable: " +
+                          ((a1 && a2 && a3) ? perr : std::string("one of the three arrays is missing"));
+                    return false;
+                }
+            }
+        } catch (const std::exception& e) { err = std::string("CompositionHook: metadata shard: ") + e.what(); return false; }
+    }
+
     n_qsa_ = 0; n_gdn_ = 0;
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (sc::is_qsa_layer(g, l)) ++n_qsa_; else ++n_gdn_;
@@ -108,10 +152,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
     {
         std::vector<float> hc((size_t) cfg.max_cells * (sh_.n_rot / 2)), hs((size_t) cfg.max_cells * (sh_.n_rot / 2));
-        sk::build_rope_table((int) sh_.n_rot, sk::rope_scaling(), (int) cfg.max_cells, hc.data(), hs.data());
+        sk::build_rope_table((int) sh_.n_rot, rope_, (int) cfg.max_cells, hc.data(), hs.data());
         cudaMemcpy(rope_cos_, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(rope_sin_, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-        if (sh_.n_rot == 64) sk::rope_table_set(rope_cos_, rope_sin_, (int) cfg.max_cells, sk::rope_scaling());
+        if (sh_.n_rot == 64) sk::rope_table_set(rope_cos_, rope_sin_, (int) cfg.max_cells, rope_);
     }
     open_ = true;
     return true;
@@ -274,7 +318,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         c.ple.emb_dev = c.ple_emb_dev;
         c.ple.emb_host = c.ple_emb_host;
         c.ple.scratch = c.ple_scratch;
-        c.ple.consts = sk::PleConsts{};
+        c.ple.consts = ple_consts_;
     }
 
     // Parts staging: pinned host -> device, at fixed addresses (the graph/upload law).

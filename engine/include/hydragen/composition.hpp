@@ -51,6 +51,7 @@ public:
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
         int pool_threads = 11;         ///< the CPU expert pool's workers
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
+        std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
     };
 
     CompositionHook() = default;
@@ -169,6 +170,8 @@ private:
     strata::kernels::PleTable ple_table_;         ///< shared across streams (host mapping)
     strata::core::ExpertDispatch disp_{};         ///< the CPU pool's adapter
     strata::kernels::cpu::ExpertPool* pool_ = nullptr;
+    strata::kernels::PleConsts ple_consts_{};     ///< the artifact constants, overridden by the model file's
+    strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;
     int64_t n_qsa_ = 0, n_gdn_ = 0;
     strata::kernels::QsaShapes sh_{};

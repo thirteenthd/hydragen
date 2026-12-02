@@ -842,6 +842,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     hcfg.gdn_bf16 = g_gdn_bf16;
     hcfg.use_hits = hits;
     hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
     int64_t max_cells = 0;
     for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + max_new + 64);
     max_cells = (max_cells + 63) / 64 * 64;
