@@ -150,6 +150,8 @@ public:
                             const std::vector<uint64_t>& state_base, StreamDeviceTable& out, std::string& err);
 
     const StepCensus& census() const { return c_; }
+    /// The stream windows run on (begin/finish window work must be ordered with `run`).
+    cudaStream_t stream() const { return cap_; }
     /// The graph keys ever captured, sorted - the gate reads this against {1,2,4,8,12,16}.
     std::vector<int64_t> graph_keys() const;
 

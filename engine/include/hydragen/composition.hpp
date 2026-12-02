@@ -91,6 +91,7 @@ public:
     void execute(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
     void fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
     bool all_resident(int layer) const override { return false; }   ///< the pool is always in the loop
+    bool host_fetch(int layer) const override { (void) layer; return true; }  ///< the pool runs on the host
 
     /// The rows of the window currently in flight (set by begin_window; read by execute/fetch).
     const std::vector<WindowRow>& window_rows() const { return rows_; }

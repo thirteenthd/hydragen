@@ -11,14 +11,18 @@
 #include "hydragen/model_core.hpp"
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
+#include "hydragen/composition.hpp"
 
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -785,10 +789,223 @@ int gate_model() {
     return g_failures ? 1 : 0;
 }
 
+// --decode: the M1-G2/G3 harness. One token file per stream; every window is ONE wide batch (one row per
+// stream, one token per row - the token path the frozen oracle runs with --prefill-until 1). Logits are
+// dumped in the oracle's LOGS record format (verify.cpp:3658) so the same comparator reads both sides.
+int decode_mode(const std::string& spec, int64_t max_new, const std::string& logits_out, bool hits) {
+    std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
+                (int) hits);
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {   // comma-separated token files
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_streams = (int64_t) prompts.size();
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.ple_gguf = g_ple_gguf;
+    int64_t max_cells = 0;
+    for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + max_new + 64);
+    max_cells = (max_cells + 63) / 64 * 64;
+    hcfg.max_cells = max_cells;
+    if (hits && !mc.open_expert_tier((int64_t) 1 << 60, 640 * MiB, err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+
+    WideBatchExecutor ex;
+    {   // one hook pointer per layer: execute(l)/fetch(l) dispatch on the layer index inside the hook
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+
+    struct StreamRun {
+        std::vector<int32_t> toks;         // prompt then sampled tokens
+        int64_t pos = 0;                   // next cell to write
+        std::vector<PageId> sealed;        // flat [logical][ordinal] via the radix seal
+        std::vector<PageId> cur;           // the page being written, one per ordinal
+        std::vector<uint64_t> keys;        // per-logical parent key chain (ordinal 0 chain keys the content)
+        std::vector<PageId> held_new;      // pages this stream minted (for release)
+    };
+    std::vector<StreamRun> runs((size_t) n_streams);
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+    for (int64_t s = 0; s < n_streams; ++s) {
+        runs[(size_t) s].toks = prompts[(size_t) s];
+        if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+    }
+
+    std::FILE* lf = logits_out.empty() ? nullptr : std::fopen(logits_out.c_str(), "wb");
+    int32_t lrec = 0;
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    double window_ms_sum = 0.0;
+    int64_t windows = 0;
+
+    auto claim_page = [&](StreamRun& r, int64_t logical) -> bool {
+        r.cur.assign((size_t) n_qsa, kNoPage);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            r.cur[(size_t) q] = kv.alloc_page((int) q);
+            if (r.cur[(size_t) q] == kNoPage) return false;
+            r.held_new.push_back(r.cur[(size_t) q]);
+        }
+        (void) logical;
+        return true;
+    };
+    auto seal_pages = [&](StreamRun& r, int64_t logical) {
+        // inline seal: hash the finished page's tokens; the radix rebinds to an identical page (refcount++)
+        // and frees the duplicate, or claims this page under the key.
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            if (deduped) for (auto& p : r.held_new)
+                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }   // the pool already returned it
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&](int64_t s) -> bool {
+        StreamRun& r = runs[(size_t) s];
+        std::vector<PageId> all = r.sealed;
+        for (PageId p : r.cur) all.push_back(p);
+        return hook.update_pages(s, all, err);
+    };
+
+    const int64_t total_steps = std::accumulate(prompts.begin(), prompts.end(), (int64_t) 0,
+                                                [](int64_t a, const std::vector<int32_t>& p) {
+                                                    return std::max(a, (int64_t) p.size());
+                                                }) + max_new;
+    for (int64_t step = 0; step < total_steps; ++step) {
+        std::vector<CompositionHook::WindowRow> wrows;
+        std::vector<StepRow> srows;
+        for (int64_t s = 0; s < n_streams; ++s) {
+            StreamRun& r = runs[(size_t) s];
+            if (r.pos >= (int64_t) r.toks.size()) continue;         // this stream is done
+            const int64_t pos = r.pos;
+            if (pos > 0 && pos % geo.page_tokens == 0) {
+                // the previous page's 64th token was written in the PREVIOUS window: seal it (inline dedup)
+                seal_pages(r, pos / geo.page_tokens - 1);
+            }
+            if (pos % geo.page_tokens == 0 && !claim_page(r, pos / geo.page_tokens)) {
+                std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) pos);
+                return 3;
+            }
+            if (pos % geo.page_tokens == 0 && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+            CompositionHook::WindowRow w;
+            w.stream_id = s; w.token = r.toks[(size_t) pos]; w.pos = pos; w.first = (pos == 0);
+            wrows.push_back(w);
+            StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+            srows.push_back(sr);
+        }
+        if (wrows.empty()) break;
+
+        StepBatch batch; batch.rows = srows;
+        if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return 2; }
+        WideBatchExecutor::Stats st;
+        if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail at step %lld: %s\n", (long long) step, err.c_str()); return 2; }
+        if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("sync fail\n"); return 2; }
+        window_ms_sum += st.ms_window; ++windows;
+
+        std::vector<float> row((size_t) n_vocab);
+        for (size_t i = 0; i < wrows.size(); ++i) {
+            const float* lg = hook.logits_dev(wrows[i].stream_id);
+            if (!lg) { std::printf("no logits for stream %lld\n", (long long) wrows[i].stream_id); return 2; }
+            cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+            if (lf) {
+                const int32_t hdr[4] = {0x53474F4C, 1, (int32_t) n_vocab, lrec};
+                const int64_t hpos = wrows[i].pos;
+                std::fwrite(hdr, sizeof hdr, 1, lf);
+                std::fwrite(&hpos, sizeof hpos, 1, lf);
+                std::fwrite(row.data(), sizeof(float), (size_t) n_vocab, lf);
+                ++lrec;
+            }
+            int64_t best = 0; float bv = row[0];
+            for (int64_t v = 1; v < n_vocab; ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+            StreamRun& r = runs[(size_t) wrows[i].stream_id];
+            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
+            ++r.pos;
+        }
+        if ((step + 1) % 16 == 0)
+            std::printf("step %lld/%lld  window %.1f ms  pool %.1f ms  leaks %lld\n", (long long) (step + 1),
+                        (long long) total_steps, st.ms_window, hook.stats().ms_pool / (double) (step + 1),
+                        (long long) (kv.census().leaks + pool.leak_count()));
+    }
+    if (lf) std::fclose(lf);
+
+    const auto& c = ex.census();
+    std::printf("windows %lld  mean %.2f ms/window  tok/s %.1f\n", (long long) windows,
+                windows ? window_ms_sum / (double) windows : 0.0,
+                windows && window_ms_sum > 0 ? (double) windows * (double) n_streams / (window_ms_sum / 1000.0) : 0.0);
+    std::printf("census: steps %lld wide_batches %lld split_violations %lld refused %lld eager_windows %lld "
+                "graph_captures %lld spin_wait_nodes %lld event_nodes %lld overlap_layers %lld\n",
+                (long long) c.steps, (long long) c.wide_batches, (long long) c.split_violations,
+                (long long) c.refused_over_t, (long long) c.eager_windows, (long long) c.graph_captures,
+                (long long) c.spin_wait_nodes, (long long) c.event_nodes, (long long) c.overlap_layers);
+    std::printf("pool: calls %lld routed %lld ms_total %.1f\n", (long long) hook.stats().pool_calls,
+                (long long) hook.stats().routed_entries, hook.stats().ms_pool);
+    for (int64_t s = 0; s < n_streams; ++s) {
+        std::printf("stream %lld tokens %lld:", (long long) s, (long long) runs[(size_t) s].toks.size());
+        const int64_t np = (int64_t) prompts[(size_t) s].size();
+        for (int64_t i = np; i < (int64_t) runs[(size_t) s].toks.size(); ++i)
+            std::printf(" %d", runs[(size_t) s].toks[(size_t) i]);
+        std::printf("\n");
+    }
+    std::printf("radix: hits %lld dedups %lld keyed %lld\n", (long long) radix.hits(), (long long) radix.dedups(),
+                (long long) radix.keyed_pages());
+    for (auto& r : runs) for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+    for (int64_t s = 0; s < n_streams; ++s) hook.unbind_stream(s);
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
+                (long long) pool.leak_count());
+    ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
+    return g_failures || leaks ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string mode = "--unit";
+    std::string decode_spec, logits_out;
+    int64_t max_new = 8;
+    bool hits = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -809,6 +1026,17 @@ int main(int argc, char** argv) {
         } else if (a == "--expert-profile") {
             if (i + 1 >= argc) { std::printf("--expert-profile wants a file\n"); return 2; }
             g_expert_profile = argv[++i];
+        } else if (a == "--decode") {
+            if (i + 1 >= argc) { std::printf("--decode wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+        } else if (a == "--max-new") {
+            if (i + 1 >= argc) { std::printf("--max-new wants a count\n"); return 2; }
+            max_new = std::atoll(argv[++i]);
+        } else if (a == "--logits-out") {
+            if (i + 1 >= argc) { std::printf("--logits-out wants a path\n"); return 2; }
+            logits_out = argv[++i];
+        } else if (a == "--hits") {
+            hits = true;                                // GPU-resident expert hits (the speed arm)
         } else {
             mode = a;
         }
@@ -820,7 +1048,9 @@ int main(int argc, char** argv) {
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
     if (mode == "--model-gates") return gate_model();
+    if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
-                "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates\n");
+                "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
+                "--decode FILES [--max-new N] [--logits-out PATH] [--hits]\n");
     return 2;
 }
