@@ -1,0 +1,213 @@
+// src/hydragen/model_core.cpp - the load order that makes a live capacity census mean what it says.
+//
+// The order is the point.  On a 12 GB card the tiers compete for the same bytes, and a census taken in the
+// wrong order reports slots the card does not have:
+//
+//   1. the dense weights (the fixed cost - 4.5 GiB of engine-form weights, native projections included),
+//   2. the caller's conversation pool (KV pages + per-stream GDN/PLE state), which the caller has already
+//      taken by the time open_expert_tier runs,
+//   3. the expert tier, sized from cudaMemGetInfo AFTER step 2, minus the reserve the engine never spends.
+//
+// Step 3 therefore measures the card, not a plan.  `expert_slots_live()` is what M1-G1 reads.
+#include "hydragen/model_core.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/expert_nibble.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"   // the pack's expert blob layout: native or canonical
+
+namespace hydragen {
+namespace nib = strata::core::nibble;
+
+namespace {
+std::string cuda_err(const std::string& what, cudaError_t e) {
+    return what + ": " + cudaGetErrorString(e);
+}
+std::string free_mib(int64_t& free_b, int64_t& total_b) {
+    cudaMemGetInfo(reinterpret_cast<size_t*>(&free_b), reinterpret_cast<size_t*>(&total_b));
+    return "free " + std::to_string(free_b >> 20) + " MiB of " + std::to_string(total_b >> 20) + " MiB";
+}
+}  // namespace
+
+ModelCore::~ModelCore() { close(); }
+
+bool ModelCore::open(const Config& cfg, std::string& err) {
+    if (loaded_) { err = "ModelCore::open: already loaded"; return false; }
+    if (cfg.native_shards.empty()) { err = "ModelCore::open: no model shards given"; return false; }
+
+    // ---- 0. geometry, from the model file itself ----------------------------------------------
+    // A model of another shape must be refused by name here; every kernel downstream pins these numbers.
+    try {
+        strata::GgufFile f(cfg.native_shards[0]);
+        const std::string gerr = strata::read_geometry(f, g_);
+        if (!gerr.empty()) { err = "ModelCore: geometry: " + gerr; return false; }
+    } catch (const std::exception& e) {
+        err = std::string("ModelCore: cannot read the model header ") + cfg.native_shards[0] + ": " + e.what();
+        return false;
+    }
+    const std::string unsup = strata::geometry_unsupported(g_);
+    if (!unsup.empty()) { err = "ModelCore: unsupported geometry: " + unsup; return false; }
+
+    // ---- 1. the expert layout, then the dense weights ---------------------------------------
+    // The layout comes first because the skip set depends on it: a native pack (native_experts.txt) keeps each
+    // expert's raw GGUF slices AND serves some dense tensors in GGUF form only, so the loader has to be told
+    // which rows to leave out before it sizes the arena.
+    if (!strata::kernels::cpu::expert_layout_load(cfg.pack_dir, g_.n_layers, g_.n_expert, err)) {
+        err = "ModelCore: expert layout: " + err;
+        return false;
+    }
+    std::set<std::string> skip;
+    if (!strata::core::NativeDense::served_names(cfg.native_shards, cfg.include_ple_key, skip, err)) {
+        err = "ModelCore: native projection survey: " + err;
+        return false;
+    }
+    // The rest of the skip set is the same law the shipped engine applies, and for the same reason: a native
+    // pack holds these tensors ONLY in GGUF form, so loading them canonically is impossible, not wasteful.
+    // `output.weight` belongs to NativeHead, `token_embd.weight` to NativeEmbed, and the PLE key's canonical
+    // copy exists only in a non-native pack.
+    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    skip.insert("output.weight");
+    if (!native_pack) skip.erase("blk.1.ple_key.weight");
+    if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(cfg.pack_dir, skip, err)) {
+        err = "ModelCore: PLE key survey: " + err;
+        return false;
+    }
+    if (native_pack) skip.insert("token_embd.weight");
+    if (strata::core::NativeDense::hc_q8_requested()) strata::core::NativeDense::add_hc_skip(cfg.pack_dir, skip);
+
+    uint64_t pool_bytes = 0;
+    if (!strata::core::WeightTable::pool_bytes(cfg.pack_dir, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        err = "ModelCore: arena size: " + err;
+        return false;
+    }
+    {
+        int64_t fb = 0, tb = 0;
+        const cudaError_t ce = cudaMalloc(&weight_arena_, pool_bytes);
+        if (ce != cudaSuccess) {
+            weight_arena_ = nullptr;
+            cudaGetLastError();
+            err = cuda_err("ModelCore: cudaMalloc(" + std::to_string(pool_bytes >> 20) + " MiB for the weight arena)",
+                           ce) + " while " + free_mib(fb, tb);
+            return false;
+        }
+    }
+    weight_arena_bytes_ = pool_bytes;
+    if (!wt_.load(cfg.pack_dir, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        err = "ModelCore: weights: " + err;
+        return false;
+    }
+    if (!dense_.load(cfg.native_shards, wt_, err, cfg.include_ple_key)) {
+        err = "ModelCore: native projections: " + err;
+        return false;
+    }
+
+    // ---- 2. the CPU expert arena -----------------------------------------------------------
+    // Host memory, not VRAM: the 39.97 GiB IQ3 arena the CPU pool reads for the experts VRAM does not hold.
+    src_.set_gguf(cfg.native_shards[0]);
+    if (!src_.open(cfg.pack_dir, g_.n_layers, g_.n_expert, cfg.threads, err)) {
+        err = "ModelCore: expert arena: " + err;
+        return false;
+    }
+
+    // ---- 3. embed + head --------------------------------------------------------------------
+    if (!embed_.load(cfg.native_shards, g_.n_embd, g_.n_vocab, err)) {
+        err = "ModelCore: token embedding: " + err;
+        return false;
+    }
+    strata::core::set_native_embed(&embed_);
+    if (!head_.load(cfg.native_shards, g_.n_embd, g_.n_vocab, err)) {
+        err = "ModelCore: output projection: " + err;
+        return false;
+    }
+
+    // ---- 4. the static residency plan (the tier itself opens in open_expert_tier) ----------
+    if (!cfg.expert_profile.empty()) {
+        if (!strata::core::read_expert_profile(cfg.expert_profile, g_.n_layers, g_.n_expert, ranked_, profile_slots_, err)) {
+            err = "ModelCore: expert profile: " + err;
+            return false;
+        }
+    }
+
+    fixed_bytes_ = (int64_t) weight_arena_bytes_ + (int64_t) dense_.weight_bytes() +
+                   (int64_t) head_.weight_bytes() + (int64_t) embed_.bytes();
+    loaded_ = true;
+    return true;
+}
+
+bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err) {
+    if (!loaded_) { err = "ModelCore::open_expert_tier: the model is not loaded"; return false; }
+    if (cache_.valid()) { err = "ModelCore::open_expert_tier: the tier is already open"; return false; }
+
+    // Ask the card, not the plan.  Whatever the caller intended, the tier can only be as large as the VRAM
+    // that is free NOW (the conversation pool has already taken its share) minus the reserve.
+    int64_t fb = 0, tb = 0;
+    cudaMemGetInfo(reinterpret_cast<size_t*>(&fb), reinterpret_cast<size_t*>(&tb));
+    int64_t want = std::min(budget_bytes, (int64_t) fb - reserve_bytes);
+    if (want <= 0) {
+        err = "ModelCore::open_expert_tier: no room beside the conversation pool (" + free_mib(fb, tb) +
+              ", reserve " + std::to_string(reserve_bytes >> 20) + " MiB)";
+        return false;
+    }
+
+    // Per-layer slots: every layer gets the same number of slots, each sized by ITS OWN blob (a native pack's
+    // blobs differ per layer, and a profile-filled tier never moves an expert into another layer's slot).  The
+    // count comes from the card: q = what fits / the cost of one slot in every layer, capped at n_expert so a
+    // tier never claims more slots than the layer has experts.
+    int64_t sum = 0;
+    for (int64_t l = 0; l < g_.n_layers; ++l)
+        sum += strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), 0);
+    const int64_t q = std::min<int64_t>(want / sum, g_.n_expert);
+    if (q < 1) {
+        err = "ModelCore::open_expert_tier: " + std::to_string(want >> 20) +
+              " MiB is less than one slot in every layer (" + std::to_string(sum >> 20) + " MiB)";
+        return false;
+    }
+    std::vector<int64_t> slots;
+    slots.reserve((size_t) q * (size_t) g_.n_layers);
+    for (int64_t l = 0; l < g_.n_layers; ++l)
+        for (int64_t s = 0; s < q; ++s) slots.push_back((int64_t) nib::slot_bytes(l));
+
+    // VMM-backed in 2 MiB segments - the same granularity as VramPool - so the residency service can hand the
+    // tier's tail back to the pool without moving a single slot address.
+    strata::core::ExpertCache::set_vmm(true);
+    cache_.set_segment_bytes(2 << 20);
+    if (!cache_.open_sized(slots, g_.n_layers, g_.n_expert, err)) {
+        err = "ModelCore::open_expert_tier: " + err + " (" + free_mib(fb, tb) + ")";
+        return false;
+    }
+    return true;
+}
+
+std::string ModelCore::describe_census() const {
+    int64_t fb = 0, tb = 0;
+    cudaMemGetInfo(reinterpret_cast<size_t*>(&fb), reinterpret_cast<size_t*>(&tb));
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "model census: dense+native+head+embed %lld MiB, expert tier %lld MiB (allocated %lld slots, "
+                  "live %lld), card free %lld MiB of %lld MiB",
+                  (long long) (fixed_bytes_ >> 20), (long long) (cache_.bytes() >> 20),
+                  (long long) cache_.full_slots(), (long long) cache_.slots(), (long long) (fb >> 20),
+                  (long long) (tb >> 20));
+    return buf;
+}
+
+void ModelCore::close() {
+    if (!loaded_) {
+        if (weight_arena_) { cudaFree(weight_arena_); weight_arena_ = nullptr; }
+        return;
+    }
+    cache_.close();
+    head_.unload();
+    strata::core::set_native_embed(nullptr);
+    src_.close();
+    dense_.release();
+    if (weight_arena_) { cudaFree(weight_arena_); weight_arena_ = nullptr; }
+    weight_arena_bytes_ = 0;
+    fixed_bytes_ = 0;
+    loaded_ = false;
+}
+
+}  // namespace hydragen

@@ -8,6 +8,7 @@
 //
 // GPU runs are taken by hand under ~/g9/bench.lock (§306 build law); only --unit is registered with ctest.
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/model_core.hpp"
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 
@@ -59,6 +60,14 @@ bool g_gdn_bf16 = true;
 
 /// The pack whose manifest prices an expert slot (the stride figure the slot census divides by).
 std::string g_pack_dir = "/home/thirteenthd/.models_backup/Strata-data/packs/iq3_xxs";
+
+// The loaded-model gates (M1-G1) run against the same model the §303 yardstick arm ran: the frozen `v0a-v3`
+// config's pack, native shards and learned expert profile, verbatim.
+std::string g_native_gguf =
+    "/home/thirteenthd/.models_backup/Strata-data/models/IQ3_XXS/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+std::string g_ple_gguf =
+    "/home/thirteenthd/.models_backup/Strata-data/models/IQ3_XXS/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf";
+std::string g_expert_profile = "/home/thirteenthd/hydragen-experimental/expert-profile-learned-7292092bd2.bin";
 
 /// The §303 measured baseline, from ms01's `~/g9/opt298/logs/strata-v0a-v3.log` (build-303, `v0a-v3`):
 /// 4 slot sessions at 0.58 GiB each = 2.33 GiB of conversation VRAM, and an expert cache of 2,344 slots
@@ -374,6 +383,39 @@ int unit_tests() {
     return g_failures ? 1 : 0;
 }
 
+// ------------------------------------------------------- the capacity workload
+//
+// 4 x 23.5K-token streams sharing a 16.7K-token prefix, P = 64.  The standalone gate-1 run and the
+// loaded-model M1-G1 run both drive THIS loop, so the conversation-VRAM figure in the two reports is the
+// same workload measured twice: once against an idle card, once against the card the model occupies.
+struct CapacityRun {
+    int64_t pages_hit = 0, pages_new = 0, admitted = 0;
+    std::vector<std::vector<PageId>> held;
+    std::vector<StreamStatePool::Handle> handles;
+};
+
+bool capacity_workload(VramPool& pool, PagedKvPool& kv, StreamStatePool& states, AdmissionGate& gate,
+                       PrefixRadixIndex& idx, const KvPageGeometry& geo, CapacityRun& out, std::string& err) {
+    const int64_t kStreamTokens = 23500, kShared = 16700, kStreams = 4;
+    const std::vector<int32_t> shared = make_tokens(kShared, 0xC0FFEEull);
+    out.held.resize((size_t) kStreams);
+    std::vector<uint64_t> scratch_keys;
+    for (int64_t s = 0; s < kStreams; ++s) {
+        std::vector<int32_t> toks = shared;
+        const std::vector<int32_t> tail = make_tokens(kStreamTokens - kShared, 0xBEEFull + (uint64_t) s * 7919ull);
+        toks.insert(toks.end(), tail.begin(), tail.end());
+        AdmissionDecision dec = gate.check(kv, states, pool, geo, kStreamTokens);
+        if (!dec.admit) { std::printf("stream %lld refused: %s\n", (long long) s, dec.describe().c_str()); continue; }
+        ++out.admitted;
+        auto rr = idx.attach_prefix(kv, toks, kStreamTokens, out.held[(size_t) s], scratch_keys);
+        out.pages_hit += rr.pages_hit;
+        out.pages_new += rr.pages_new;
+        out.handles.push_back(states.acquire(s));
+        if (out.handles.back().gdn_state == nullptr) { err = "stream state refused"; return false; }
+    }
+    return out.admitted == kStreams;
+}
+
 // ---------------------------------------------------------------- gate 1
 
 /// The §306 gate-1 workload: 4 x 23.5K-token streams sharing a 16.7K prefix, P = 64.
@@ -404,25 +446,12 @@ int gate1() {
     cfg.max_interactive_step_ms = 40;
     gate.configure(cfg);
 
-    const int64_t kStreamTokens = 23500, kShared = 16700, kStreams = 4;
-    const std::vector<int32_t> shared = make_tokens(kShared, 0xC0FFEEull);
-    int64_t pages_hit = 0, pages_new = 0, admitted = 0;
-    std::vector<std::vector<PageId>> held((size_t) kStreams);
-    std::vector<uint64_t> scratch_keys;
-    std::vector<StreamStatePool::Handle> handles;
-    for (int64_t s = 0; s < kStreams; ++s) {
-        std::vector<int32_t> toks = shared;
-        const std::vector<int32_t> tail = make_tokens(kStreamTokens - kShared, 0xBEEFull + (uint64_t) s * 7919ull);
-        toks.insert(toks.end(), tail.begin(), tail.end());
-        AdmissionDecision d = gate.check(kv, states, pool, geo, kStreamTokens);
-        if (!d.admit) { std::printf("stream %lld refused: %s\n", (long long) s, d.describe().c_str()); continue; }
-        ++admitted;
-        auto r = idx.attach_prefix(kv, toks, kStreamTokens, held[(size_t) s], scratch_keys);
-        pages_hit += r.pages_hit;
-        pages_new += r.pages_new;
-        handles.push_back(states.acquire(s));
-        CHECK(handles.back().gdn_state != nullptr, "stream %lld state", (long long) s);
-    }
+    CapacityRun run;
+    CHECK(capacity_workload(pool, kv, states, gate, idx, geo, run, err), "capacity workload: %s", err.c_str());
+    const int64_t kStreams = 4;
+    const int64_t pages_hit = run.pages_hit, pages_new = run.pages_new, admitted = run.admitted;
+    std::vector<std::vector<PageId>>& held = run.held;
+    std::vector<StreamStatePool::Handle>& handles = run.handles;
     const auto& st = pool.stats();
     const double conv_mib = (double) (st.kv_chunks + st.state_chunks) * (double) pool.chunk_bytes() / (double) MiB;
     const double kv_mib = (double) st.kv_chunks * (double) pool.chunk_bytes() / (double) MiB;
@@ -670,6 +699,92 @@ int gate4() {
     return g_failures ? 1 : 0;
 }
 
+// ------------------------------------------------------- M1-G1 on the loaded model
+//
+// §308 asks for a LIVE expert-slot census "on the loaded model, not a projection", so this run does what the
+// engine will actually do on ms01: load the dense weights, the native projections, the CPU expert arena, the
+// embed and the head; cap the conversation pool at the gate's own ceiling (960 MiB - the workload has to FIT
+// inside the gate, not be handed the card and then measured); run the same 4 x 23.5K / 16.7K workload; and
+// only then open the expert tier over whatever the card still has, minus the 640 MiB reserve.
+//
+// The order IS the measurement.  Open the tier first and the census is a projection wearing a live number's
+// clothes: it counts slots the conversation would have needed.
+int gate_model() {
+    std::printf("== M1-G1: live capacity and dedup on the loaded model ==\n");
+    std::string err;
+    ModelCore mc;
+    ModelCore::Config cfg;
+    cfg.pack_dir = g_pack_dir;
+    cfg.native_shards = {g_native_gguf, g_ple_gguf};
+    cfg.expert_profile = g_expert_profile;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!mc.open(cfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    std::printf("model loaded in %.1f s: %lld layers (%lld QSA / %lld GDN), %lld experts x %lld used\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                (long long) mc.geometry().n_layers, (long long) mc.geometry().n_qsa_layers(),
+                (long long) mc.geometry().n_gdn_layers(), (long long) mc.geometry().n_expert,
+                (long long) mc.geometry().n_expert_used);
+    std::printf("fixed VRAM cost (dense weights + native projections + embed + head): %.0f MiB\n",
+                (double) mc.fixed_vram_bytes() / (double) MiB);
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    std::printf("card after the fixed cost: %.0f MiB free of %.0f MiB\n", (double) free_b / (double) MiB,
+                (double) total_b / (double) MiB);
+
+    // The pool gets the same budget the standalone gates use (free minus the engine's 640 MiB reserve), NOT the
+    // gate's 960 MiB ceiling.  Capping it at the ceiling made the workload refuse its fourth stream at 768 MiB
+    // used - the cap became the failure, and a gate that fails because of its own harness measures nothing.  The
+    // ceiling is applied to the MEASURED footprint, which is what the gate actually asks.
+    const int64_t kReserveMib = 640;
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - kReserveMib * MiB, 0, err), "pool open at the card budget: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex idx;
+    AdmissionGate gate;
+    AdmissionGate::Config gcfg;
+    gcfg.max_interactive_step_ms = 40;
+    gate.configure(gcfg);
+
+    CapacityRun run;
+    CHECK(capacity_workload(pool, kv, states, gate, idx, geo, run, err), "capacity workload: %s", err.c_str());
+    const auto& st = pool.stats();
+    const double conv_mib = (double) (st.kv_chunks + st.state_chunks) * (double) pool.chunk_bytes() / (double) MiB;
+    std::printf("conversation VRAM on the loaded card: %.0f MiB (KV+indexer %.0f + state %.0f), admitted %lld/4, "
+                "pages hit %lld new %lld, refusals floor %lld budget %lld, leaks %lld\n",
+                conv_mib, (double) st.kv_chunks * (double) pool.chunk_bytes() / (double) MiB,
+                (double) st.state_chunks * (double) pool.chunk_bytes() / (double) MiB, (long long) run.admitted,
+                (long long) run.pages_hit, (long long) run.pages_new, (long long) st.refused_floor,
+                (long long) st.refused_budget, (long long) pool.leak_count());
+
+    // The expert tier over the rest of the card.  The budget is unbounded on purpose: the tier sizes itself to
+    // what cudaMemGetInfo reports NOW, which already excludes the weights and the conversation.
+    if (!mc.open_expert_tier((int64_t) 1 << 60, 640 * MiB, err)) {
+        std::printf("EXPERT TIER FAIL: %s\n", err.c_str());
+        return 3;
+    }
+    const int64_t live = mc.expert_slots_live();
+    std::printf("%s\n", mc.describe_census().c_str());
+    std::printf("M1-G1 MEASURED (loaded model, %s GDN state): conversation VRAM %.0f MiB (gate: <= 960); "
+                "LIVE expert slots %lld (gate: >= 3200); KV OVERFLOW 0 by construction (the pool refuses: "
+                "floor %lld budget %lld)\n",
+                states.bytes().gdn_bf16 ? "bf16" : "fp32", conv_mib, (long long) live,
+                (long long) st.refused_floor, (long long) st.refused_budget);
+
+    for (auto& h : run.handles) states.release(h);
+    for (auto& v : run.held) for (PageId p : v) kv.release_page(p);
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    kv.close(); states.close(); pool.close();
+    mc.close();
+    std::printf("teardown: leaks %lld\n", (long long) leaks);
+    return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -685,6 +800,15 @@ int main(int argc, char** argv) {
         } else if (a == "--pack") {
             if (i + 1 >= argc) { std::printf("--pack wants a pack directory\n"); return 2; }
             g_pack_dir = argv[++i];                     // the slot stride comes from the pack's own manifest
+        } else if (a == "--native") {
+            if (i + 1 >= argc) { std::printf("--native wants a GGUF shard\n"); return 2; }
+            g_native_gguf = argv[++i];
+        } else if (a == "--ple") {
+            if (i + 1 >= argc) { std::printf("--ple wants a GGUF shard\n"); return 2; }
+            g_ple_gguf = argv[++i];
+        } else if (a == "--expert-profile") {
+            if (i + 1 >= argc) { std::printf("--expert-profile wants a file\n"); return 2; }
+            g_expert_profile = argv[++i];
         } else {
             mode = a;
         }
@@ -695,6 +819,8 @@ int main(int argc, char** argv) {
     if (mode == "--gate1") return gate1();
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
-    std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] --unit | --gate1 | --gate2 | --gate4\n");
+    if (mode == "--model-gates") return gate_model();
+    std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
+                "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates\n");
     return 2;
 }

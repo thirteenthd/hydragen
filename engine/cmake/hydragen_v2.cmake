@@ -13,8 +13,19 @@ if(STRATA_ENABLE_CUDA)
   # `vmm.cpp` is compiled into this target rather than reached through `strata_engine`: it is the keep-list VMM
   # primitive (the entry-point query and `VmmRange`), while `strata_engine` is the library that also holds the
   # abandoned `verify.cpp`, `mtp.cpp` and `dflash2.cpp`.
-  set(HYDRAGEN_V2_SOURCES src/core/vmm.cpp src/hydragen/vram_pool.cpp src/hydragen/paged_kv.cpp)
-  foreach(_hg_extra step_executor.cpp bulk_prefill.cpp)
+  #
+  # The same rule covers the model tier M1a-2 wires up.  `expert_source.cpp` is the CPU expert arena, and its
+  # own dependency closure is listed with it - `remote_experts.cpp` / `remote_expert_opt.cu` / `peer_experts.cpp`
+  # (the expert sources that live on another device), `expert_cache.cpp` (slot storage + residency table),
+  # `native_dense.cpp` / `native_head.cpp` (native projections, embed, output head), and
+  # `conversation_memory.cpp` (the host-memory probe the arena sizes itself against).  Every one is a keep-list
+  # cache/model primitive; NONE is the generation, verification or drafting pipeline - `layer.cpp`, `session.cpp`,
+  # `verify.cpp`, `mtp.cpp` and `dflash2.cpp` stay out, and `strata_engine` stays out of the link line entirely.
+  set(HYDRAGEN_V2_SOURCES src/core/vmm.cpp src/hydragen/vram_pool.cpp src/hydragen/paged_kv.cpp
+      src/core/expert_cache.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+      src/core/remote_expert_opt.cu src/core/peer_experts.cpp src/core/conversation_memory.cpp
+      src/core/native_dense.cpp src/core/native_head.cpp)
+  foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
     endif()
@@ -22,7 +33,7 @@ if(STRATA_ENABLE_CUDA)
   add_library(hydragen_v2_core STATIC ${HYDRAGEN_V2_SOURCES})
   target_include_directories(hydragen_v2_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_include_directories(hydragen_v2_core PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact ${_strata_gpu_runtime_target})
+  target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact strata_kernels_cpu ${_strata_gpu_runtime_target})
   # `strata_kernels` joins the link only when the target actually calls a kernel.  M0's executor schedules and
   # captures graphs; the paged QSA/GDN kernels that call into `strata_kernels` are M1, and linking the kernel
   # library before anything calls it would compile the whole library for nothing.  Flip the option when they land.
