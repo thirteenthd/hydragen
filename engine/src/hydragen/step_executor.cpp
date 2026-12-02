@@ -115,9 +115,21 @@ bool WideBatchExecutor::build_table(const PagedKvPool& kv, int layer, const Step
         out.page_count[i] = (int64_t) pages.size();
         for (PageId p : pages) {
             if (out.page_table.size() >= (size_t) kMaxPageEntries) { err = "build_table: page table too large"; return false; }
-            out.page_table.push_back((uint64_t) (uintptr_t) kv.page_addr(p));
+            if (!kv.is_mapped(p)) { err = "build_table: a row's page is not backed"; return false; }
+            out.page_table.push_back((uint64_t) (int64_t) p);      // the slot id; the kernel applies the stride
         }
-        out.rows[i].kv_base = pages.empty() ? 0 : (uint64_t) (uintptr_t) kv.page_addr(pages.front());
+        // The row carries the arena bases its pages live in.  Every page of one row is in the same QSA layer, so
+        // one set of five bases covers the row; a mismatch is a bug in the caller's page lists, refused here.
+        if (!pages.empty()) {
+            for (int c = 0; c < kCompCount; ++c) {
+                uint8_t* base = kv.comp_addr(pages.front(), c);
+                if (!base) { err = "build_table: component arena is not reserved"; return false; }
+                // comp_addr = base + local * stride, so recover the arena base from the first page's slot.
+                const int64_t local = kv.slot_local(pages.front());
+                out.rows[i].comp_base[c] = (uint64_t) (uintptr_t) (base - (size_t) local * (size_t) kv.geometry().comp_stride[c]);
+                out.rows[i].comp_stride[c] = kv.geometry().comp_stride[c];
+            }
+        }
         out.rows[i].state_base = (size_t) i < state_base.size() ? state_base[(size_t) i] : 0;
         out.rows[i].prefix_cells = batch.rows[(size_t) i].prefix_cells;
         out.rows[i].tokens = batch.rows[(size_t) i].tokens;

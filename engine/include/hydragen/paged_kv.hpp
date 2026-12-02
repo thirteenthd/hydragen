@@ -26,6 +26,16 @@
 
 namespace hydragen {
 
+/// The five component arenas one QSA layer needs.  A page slot is NOT one interleaved region: the engine's
+/// paged kernels (`kv_append_step`, `qsa_attend_step`, `qsa_block_scores_slots`, `qsa_decode_attn_slots`)
+/// address a pool as `base + page * stride(component)` with the stride fixed by the shapes, so each component
+/// lives in its own contiguous arena and slot `L` sits at `L * stride` inside its component.  One shared slot
+/// index keeps the dedup law intact: a page is ONE id, backed (or evicted) across all five components at once.
+/// §307's geometry correction lands here: the co-paged indexer holds the POOLED FP16 rows (one per idx_block
+/// cells, `idx_key_dim` wide) - exactly what the oracle's `STRATA_IDX_POOL_F16` pool stores - not a raw key
+/// per token.  64 B/token/layer, zero indexer quantization against the oracle, zero top-K recall risk (§308).
+enum KvComp { kCompK = 0, kCompV, kCompKS, kCompVS, kCompIdx, kCompCount };
+
 /// The QSA page geometry, derived from ModelGeometry - never transcribed by hand.
 struct KvPageGeometry {
     int64_t native_granule = 4;   ///< QSA's native KV granule in cells (one indexer block, qsa_real_shapes)
@@ -33,9 +43,15 @@ struct KvPageGeometry {
     int64_t n_qsa_layers = 12;
     int64_t kv_codes_bytes = 0;   ///< one page, one layer: INT8 K and V codes
     int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values
-    int64_t idx_key_bytes = 0;    ///< the co-paged FP16 indexer keys for the same page (one per idx_block cells)
-    int64_t page_bytes = 0;       ///< all three, one layer: the unit a slot holds
-    int64_t pages_per_chunk = 0;  ///< how many slots fit in one physical chunk
+    int64_t idx_key_bytes = 0;    ///< the co-paged pooled FP16 indexer rows for the same page (one per idx_block cells)
+    int64_t page_bytes = 0;       ///< all three, one layer: the accounting unit a slot holds
+    int64_t pages_per_chunk = 0;  ///< how many slots fit in one physical chunk (the binding component)
+
+    /// Per-component: the kernel's stride law (bytes a slot advances inside that component's arena) and how
+    /// many slots of that component fit in one 2 MiB chunk.  Every stride divides 2 MiB exactly, so a
+    /// component arena has no packing slack and `base + L * stride` is the kernel's own addressing.
+    int64_t comp_stride[kCompCount] = {};
+    int64_t comp_ppc[kCompCount] = {};
 
     static KvPageGeometry for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err);
     /// Bytes of KV+indexer one token costs across all QSA layers (the accounting the gates quote).
@@ -57,12 +73,13 @@ public:
     bool claim(PageId id);                        ///< an extra holder for an existing slot (re-backs it if evicted)
     void release_page(PageId id);                 ///< refcount==0 path: cached, LRU-eligible, address kept
     bool is_mapped(PageId id) const;              ///< its chunk is backed by physical VRAM
-    uint8_t* page_addr(PageId id) const;          ///< stable device address (null: never allocated)
+    uint8_t* comp_addr(PageId id, int comp) const;  ///< stable device address in one component arena
+    uint8_t* page_addr(PageId id) const { return comp_addr(id, kCompK); }  ///< the K component (M0's slot address)
     int64_t slots_total() const { return (int64_t) slot_state_.size(); }
     int64_t slots_free_cached() const { return free_cached_; }   ///< refcount==0 cached slots (still mapped)
     int64_t chunks_held() const {
         int64_t n = 0;
-        for (uint8_t m : chunk_mapped_) n += m != 0;
+        for (uint8_t m : group_mapped_) n += m != 0;
         return n;
     }
     const KvPageGeometry& geometry() const { return geo_; }
@@ -78,30 +95,45 @@ public:
 
     /// The per-slot refcount, exposed for the tests and the gate report.
     int32_t refcount(PageId id) const { return id >= 0 && id < (int32_t) refs_.size() ? refs_[id] : -1; }
+    /// The slot's index inside its layer's arena - the number the kernels multiply by `comp_stride`.
+    int64_t slot_local(PageId id) const { return local_of(id); }
 
 private:
-    int64_t chunk_of(PageId id) const {
-        return (id / max_slots_per_layer_) * max_chunks_per_layer_ + (id % max_slots_per_layer_) / geo_.pages_per_chunk;
+    /// The backing unit is a CODES group: `comp_ppc[kCompK]` slots (64 for the real geometry, exactly one
+    /// 2 MiB codes chunk per tensor).  Backing a group maps K and V whole chunks plus the fractional scale
+    /// and indexer chunks that cover its slots; those fractional chunks are refcounted across groups.
+    int64_t group_of(PageId id) const {
+        return (id / max_slots_per_layer_) * n_groups_ + (id % max_slots_per_layer_) / group_slots_;
     }
     int64_t layer_of(PageId id) const { return id / max_slots_per_layer_; }
     int64_t local_of(PageId id) const { return id % max_slots_per_layer_; }
-    bool ensure_chunk_backed(int64_t layer, int64_t chunk);
-    void touch_chunk(int64_t chunk);
+    bool ensure_group_backed(int64_t layer, int64_t group);
+    void touch_group(int64_t ggroup);
+    /// The scale/indexer components pack several groups into one 2 MiB chunk, so their maps are refcounted.
+    int64_t frac_ordinal(int64_t layer, int comp, int64_t group) const;
+    bool map_frac(int64_t layer, int comp, int64_t group);
+    void unmap_frac(int64_t layer, int comp, int64_t group);
+    void unmap_group_components(int64_t layer, int64_t group);
 
     KvPageGeometry geo_{};
     VramPool* pool_ = nullptr;
-    // One reserved VA range per QSA layer; a chunk of that range is 2 MiB and holds `pages_per_chunk` slots.
-    std::vector<std::unique_ptr<strata::core::VmmRange>> layer_ranges_;
+    // One reserved VA range per (QSA layer, component); slot L sits at L * comp_stride inside its component.
+    std::vector<std::unique_ptr<strata::core::VmmRange>> comp_ranges_;  ///< [layer * kCompCount + comp]
     std::vector<int8_t> slot_state_;      ///< slot: 0 never allocated, 1 mapped+claimed, 2 mapped+cached, 3 cached+unmapped
     std::vector<int32_t> refs_;           ///< slot -> refcount
-    std::vector<int32_t> chunk_live_;     ///< global chunk ordinal -> slots with refcount>0
-    std::vector<uint8_t> chunk_mapped_;   ///< global chunk ordinal -> backed by physical VRAM
-    std::deque<int64_t> lru_chunks_;      ///< chunks with live==0, oldest last-use first (eviction order)
+    std::vector<int32_t> group_live_;     ///< global group ordinal -> slots with refcount>0
+    std::vector<uint8_t> group_mapped_;   ///< global group ordinal -> K/V chunks backed
+    std::vector<int32_t> frac_refs_;      ///< global fractional-chunk ordinal (scale/idx comps) -> map refcount
+    std::deque<int64_t> lru_groups_;      ///< groups with live==0, oldest last-use first (eviction order)
     std::unordered_map<int64_t, bool> in_lru_;
     std::vector<int64_t> next_local_;   ///< per layer: the next slot to carve.  One shared counter would spread a
                                         ///  layer's pages across the whole arena and pay a chunk per page.
     int64_t free_cached_ = 0, leaks_ = 0;
-    int64_t max_slots_per_layer_ = 0, max_chunks_per_layer_ = 0;
+    int64_t max_slots_per_layer_ = 0;
+    int64_t group_slots_ = 0;           ///< comp_ppc[kCompK]: slots per codes group
+    int64_t n_groups_ = 0;              ///< codes groups per layer
+    int64_t n_frac_[kCompCount] = {};   ///< chunk count per component (0 for K/V: whole-group chunks)
+    int64_t frac_base_ = 0;             ///< frac chunks per layer (scale + indexer components)
     bool open_ = false;
 };
 
@@ -151,24 +183,35 @@ private:
 
 /// The fixed-size mutable running state of one ACTIVE stream: the 36 GDN layers' recurrence + conv history and
 /// the PLE history, minted from the VramPool while the stream is active and returned the moment it is not.
+///
+/// §308 owner ruling: the GDN recurrent state is BF16 by DEFAULT (FP32 inner accumulation, FP32 conv state,
+/// FP32 PLE), with an fp32 mode kept as the oracle/debug form.  The toggle is decided at `open` and every
+/// handle follows it; a BF16 state costs 63.2 MiB and rounds up to one 64 MiB chunked range per stream.
 struct StreamStateBytes {
-    int64_t gdn_floats_per_layer = 0;
-    int64_t gdn_bytes = 0;        ///< all GDN layers
-    int64_t ple_bytes = 0;        ///< the PLE history window
+    int64_t gdn_floats_per_layer = 0;   ///< state + conv floats per GDN layer (the M0 census figure)
+    int64_t state_floats_per_layer = 0; ///< the recurrent state only: S * h_v * S
+    int64_t conv_floats_per_layer = 0;  ///< the conv history only: conv_channels * (d_conv - 1)
+    int64_t n_gdn_layers = 0;
+    int64_t state_bytes = 0;            ///< all GDN layers' recurrent state (BF16 or FP32 per `gdn_bf16`)
+    int64_t conv_bytes = 0;             ///< all GDN layers' conv history, FP32 (never BF16)
+    int64_t gdn_bytes = 0;              ///< state_bytes + conv_bytes (the region before the PLE)
+    int64_t ple_bytes = 0;              ///< the PLE history window (FP32)
+    bool gdn_bf16 = true;               ///< §308: bf16 default; fp32 = the oracle/debug mode
     int64_t total = 0;
-    static StreamStateBytes for_model(const strata::core::ModelGeometry& g);
+    static StreamStateBytes for_model(const strata::core::ModelGeometry& g, bool gdn_bf16 = true);
 };
 
 class StreamStatePool {
 public:
     struct Handle {
         int64_t stream_id = -1;
-        uint8_t* gdn_state = nullptr;    ///< device: (n_gdn_layers, gdn_floats_per_layer) floats
+        uint8_t* gdn_state = nullptr;    ///< (n_gdn_layers, gdn_floats_per_layer) BF16 or FP32 per open mode
+        uint8_t* gdn_conv = nullptr;     ///< (n_gdn_layers, conv_floats) FP32 always
         uint8_t* ple_hist = nullptr;     ///< device: the PLE history rows
         int64_t chunks = 0;
     };
 
-    bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err);
+    bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16 = true);
     int64_t close();                                   ///< returns the number of still-active handles
 
     /// Mint a state for a new active stream (null handle: refused by the pool's floor/budget).

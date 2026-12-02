@@ -58,10 +58,15 @@ struct StreamDeviceTable {
     struct Row {
         uint64_t kv_base;             ///< device VA of this row's KV span for the current layer
         uint64_t state_base;          ///< this row's GDN/PLE running state
-        int64_t prefix_cells;         ///< valid cells behind kv_base
+        uint64_t comp_base[kCompCount];   ///< this layer's component arena base, per component
+        int64_t comp_stride[kCompCount];  ///< the pool's slot stride, per component
+        int64_t prefix_cells;         ///< valid cells behind the page table
         int64_t tokens;               ///< cells this row writes
     };
-    // A page table follows the rows: row i's pages at page_ofs[i], each entry a device VA.
+    // A page table follows the rows: row i's pages at page_ofs[i].  Each entry is the pool's SLOT ID, not a raw
+    // address: the paged kernels address a slot as `comp_base[c] + slot * comp_stride[c]`, exactly as the pool
+    // lays its arenas out, so one table serves all five components and a page that moves only rewrites one id.
+    // (M0 stored the K component's VA, which could not address V, the scales or the indexer at all.)
     Row rows[kMaxRows];
     int64_t n_rows = 0;
     int64_t page_ofs[kMaxRows] = {};

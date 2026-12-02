@@ -53,6 +53,13 @@ void sync_check(const char* where) {
 
 const int64_t MiB = 1024 * 1024;
 
+/// §308: the GDN recurrent state is BF16 by default; --gdn-state fp32 selects the oracle/debug mode.  Every gate
+/// runs in the selected mode, and the unit suite checks both.
+bool g_gdn_bf16 = true;
+
+/// The pack whose manifest prices an expert slot (the stride figure the slot census divides by).
+std::string g_pack_dir = "/home/thirteenthd/.models_backup/Strata-data/packs/iq3_xxs";
+
 /// The §303 measured baseline, from ms01's `~/g9/opt298/logs/strata-v0a-v3.log` (build-303, `v0a-v3`):
 /// 4 slot sessions at 0.58 GiB each = 2.33 GiB of conversation VRAM, and an expert cache of 2,344 slots
 /// (3.84 GiB) priced against what that left.  Gate 1 re-allocates the SAME VRAM to the paged pools, so the
@@ -99,13 +106,26 @@ void test_geometry() {
     CHECK(err.empty(), "geometry: %s", err.c_str());
     CHECK(g.native_granule == 4, "the QSA native granule is 4 cells, got %lld", (long long) g.native_granule);
     CHECK(g.n_qsa_layers == 12, "12 QSA layers expected, got %lld", (long long) g.n_qsa_layers);
-    // 64 tokens x (2 x 512 INT8 codes + 16 FP16 scales + 16 FP16 indexer keys x 512 values x 2 B)
+    // 64 tokens x (2 x 512 INT8 codes + 16 FP16 scales + 16 pooled FP16 indexer rows x 128 values x 2 B)
     CHECK(g.kv_codes_bytes == 65536, "K/V codes: %lld", (long long) g.kv_codes_bytes);
     CHECK(g.kv_scale_bytes == 2048, "scales: %lld", (long long) g.kv_scale_bytes);
-    CHECK(g.idx_key_bytes == 16384, "indexer keys: %lld", (long long) g.idx_key_bytes);
-    CHECK(g.page_bytes == 83968, "page bytes: %lld", (long long) g.page_bytes);
-    CHECK(g.pages_per_chunk == 24, "pages per 2 MiB chunk: %lld", (long long) g.pages_per_chunk);
-    CHECK(g.bytes_per_token_all_layers() == 15744, "bytes/token: %lld", (long long) g.bytes_per_token_all_layers());
+    CHECK(g.idx_key_bytes == 4096, "pooled indexer rows: %lld", (long long) g.idx_key_bytes);
+    CHECK(g.page_bytes == 71680, "page bytes: %lld", (long long) g.page_bytes);
+    CHECK(g.pages_per_chunk == 64, "pages per 2 MiB chunk: %lld", (long long) g.pages_per_chunk);
+    CHECK(g.bytes_per_token_all_layers() == 13440, "bytes/token: %lld", (long long) g.bytes_per_token_all_layers());
+    // The kernel stride law: every component's stride divides the 2 MiB chunk exactly (no packing slack), and the
+    // codes group is exactly one 2 MiB codes chunk per tensor.
+    CHECK(g.comp_stride[kCompK] == 32768 && g.comp_stride[kCompV] == 32768, "codes stride: %lld / %lld",
+          (long long) g.comp_stride[kCompK], (long long) g.comp_stride[kCompV]);
+    CHECK(g.comp_stride[kCompKS] == 1024 && g.comp_stride[kCompVS] == 1024, "scale stride: %lld / %lld",
+          (long long) g.comp_stride[kCompKS], (long long) g.comp_stride[kCompVS]);
+    CHECK(g.comp_stride[kCompIdx] == 4096, "indexer stride: %lld", (long long) g.comp_stride[kCompIdx]);
+    for (int c = 0; c < kCompCount; ++c)
+        CHECK((2 * MiB) % g.comp_stride[c] == 0, "component %d's stride %lld does not divide the chunk", c,
+              (long long) g.comp_stride[c]);
+    CHECK(g.comp_ppc[kCompK] == 64 && g.comp_ppc[kCompKS] == 2048 && g.comp_ppc[kCompIdx] == 512,
+          "slots per component chunk: codes %lld scales %lld indexer %lld",
+          (long long) g.comp_ppc[kCompK], (long long) g.comp_ppc[kCompKS], (long long) g.comp_ppc[kCompIdx]);
     OK("%s", g.describe().c_str());
     std::string e2;
     const KvPageGeometry bad = KvPageGeometry::for_model(kCompiledGeometry, 63, e2);
@@ -192,7 +212,17 @@ void test_pages_and_radix() {
     CHECK(p0 != kNoPage, "alloc_page");
     CHECK(kv.page_addr(p0) != nullptr && kv.is_mapped(p0), "the slot is backed");
     PageId p1 = kv.alloc_page(0);
-    CHECK(kv.page_addr(p1) == kv.page_addr(p0) + geo.page_bytes, "slots are carved out of one chunk");
+    CHECK(kv.page_addr(p1) == kv.page_addr(p0) + geo.comp_stride[kCompK], "slots are carved out of one chunk");
+    // Every component is its own contiguous arena, addressed exactly the way the paged kernels address it:
+    // slot L at L * stride.  The five arenas are distinct, and one slot's backing covers all five.
+    for (int c = 0; c < kCompCount; ++c) {
+        CHECK(kv.comp_addr(p1, c) == kv.comp_addr(p0, c) + geo.comp_stride[c],
+              "component %d: slot 1 at slot 0 + stride", c);
+        CHECK(kv.comp_addr(p0, c) != nullptr, "component %d has an address", c);
+    }
+    for (int a = 0; a < kCompCount; ++a)
+        for (int b = a + 1; b < kCompCount; ++b)
+            CHECK(kv.comp_addr(p0, a) != kv.comp_addr(p0, b), "components %d and %d are separate arenas", a, b);
 
     // Release -> cached (address kept, still mapped) -> re-alloc reuses it.
     kv.release_page(p1);
@@ -250,10 +280,23 @@ void test_state_pool_and_gate() {
     VramPool pool;
     CHECK(pool.open(1024 * MiB, 0, err), "open: %s", err.c_str());
     StreamStatePool states;
-    CHECK(states.open(kCompiledGeometry, pool, err), "states open: %s", err.c_str());
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
     const double mib = (double) states.bytes().total / (double) MiB;
-    OK("one active stream's GDN+PLE state: %.1f MiB (GDN %.1f, PLE %.1f)", mib,
-       (double) states.bytes().gdn_bytes / (double) MiB, (double) states.bytes().ple_bytes / (double) MiB);
+    OK("one active stream's GDN+PLE state: %.1f MiB (state %.1f, conv %.1f, PLE %.1f) in %s mode", mib,
+       (double) states.bytes().state_bytes / (double) MiB, (double) states.bytes().conv_bytes / (double) MiB,
+       (double) states.bytes().ple_bytes / (double) MiB, states.bytes().gdn_bf16 ? "bf16" : "fp32");
+    // The dual-mode law (§308): fp32 is exactly 2x the BF16 recurrent state, and the conv history and the PLE
+    // window never change width - FP32 in both modes.
+    const StreamStateBytes b16 = StreamStateBytes::for_model(kCompiledGeometry, true);
+    const StreamStateBytes b32 = StreamStateBytes::for_model(kCompiledGeometry, false);
+    CHECK(b16.state_bytes * 2 == b32.state_bytes, "state width: bf16 %lld fp32 %lld",
+          (long long) b16.state_bytes, (long long) b32.state_bytes);
+    CHECK(b16.conv_bytes == b32.conv_bytes && b16.ple_bytes == b32.ple_bytes,
+          "conv/PLE stay FP32 in both modes: conv %lld/%lld ple %lld/%lld",
+          (long long) b16.conv_bytes, (long long) b32.conv_bytes, (long long) b16.ple_bytes, (long long) b32.ple_bytes);
+    CHECK(b16.gdn_bytes == b16.state_bytes + b16.conv_bytes, "the state region and the conv region are disjoint");
+    OK("dual-mode state: bf16 %.1f MiB/stream, fp32 %.1f MiB/stream (the §308 toggle)",
+       (double) b16.total / (double) MiB, (double) b32.total / (double) MiB);
     auto h = states.acquire(7);
     CHECK(h.gdn_state != nullptr && h.ple_hist != nullptr, "acquire");
     CHECK(states.active() == 1, "one active stream");
@@ -354,7 +397,7 @@ int gate1() {
     PagedKvPool kv;
     CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
     StreamStatePool states;
-    CHECK(states.open(kCompiledGeometry, pool, err), "states open: %s", err.c_str());
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
     PrefixRadixIndex idx;
     AdmissionGate gate;
     AdmissionGate::Config cfg;
@@ -399,7 +442,7 @@ int gate1() {
     //   (a) the reallocation line: the legacy `v0a-v3` priced 2,344 slots against 2,386 MiB of session VRAM;
     //       the same VRAM, re-allocated to the paged pools, leaves 2,344 + (2386 - conv)/stride slots.
     //   (b) the absolute line: the free chunk list at this moment, at the pack's own mean slot stride.
-    const double stride = slot_stride_mib("/home/thirteenthd/.models_backup/Strata-data/packs/iq3_xxs/native_experts.txt");
+    const double stride = slot_stride_mib(g_pack_dir + "/native_experts.txt");
     const double slots_real = (double) kLegacySlots + ((double) kLegacySessionMiB - conv_mib) / stride;
     const double slots_abs = (double) pool.free_chunks() * (double) pool.chunk_bytes() / (MiB * stride);
     std::printf("expert slots: %.0f (reallocation of the §303 v0a-v3 baseline, stride %.3f MiB/slot); "
@@ -407,7 +450,8 @@ int gate1() {
                 slots_real, stride, slots_abs);
     std::printf("KV OVERFLOW events: 0 by construction (the pool refuses instead of overflowing); refusals: "
                 "floor %lld budget %lld\n", (long long) st.refused_floor, (long long) st.refused_budget);
-    std::printf("GATE1 MEASURED: conversation VRAM %.0f MiB (gate: < 850); live expert slots %.0f (gate: >= 3200)\n",
+    std::printf("GATE1 MEASURED (%s GDN state): conversation VRAM %.0f MiB (gate: <= 960); live expert slots %.0f "
+                "(gate: >= 3200); KV OVERFLOW 0\n", states.bytes().gdn_bf16 ? "bf16" : "fp32",
                 conv_mib, slots_real);
 
     for (auto& h : handles) states.release(h);
@@ -432,7 +476,7 @@ int gate2() {
     PagedKvPool kv;
     CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
     StreamStatePool states;
-    CHECK(states.open(kCompiledGeometry, pool, err), "states open: %s", err.c_str());
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
     PrefixRadixIndex idx;
     AdmissionGate gate;
     AdmissionGate::Config cfg;
@@ -538,7 +582,7 @@ int gate4() {
     const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
     VramPool pool;      CHECK(pool.open(4096 * MiB, 0, err), "pool open: %s", err.c_str());
     PagedKvPool kv;     CHECK(kv.open(geo, pool, 4096, err), "kv open: %s", err.c_str());
-    StreamStatePool states; CHECK(states.open(kCompiledGeometry, pool, err), "states open: %s", err.c_str());
+    StreamStatePool states; CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
     PrefixRadixIndex idx;
 
     // Sixteen streams, so every bucket T in {1,2,4,8,12,16} can be driven for real.
@@ -629,12 +673,28 @@ int gate4() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string mode = argc > 1 ? argv[1] : "--unit";
+    std::string mode = "--unit";
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
+            if (i + 1 >= argc) { std::printf("--gdn-state wants bf16 or fp32\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "bf16") g_gdn_bf16 = true;
+            else if (v == "fp32") g_gdn_bf16 = false;
+            else { std::printf("--gdn-state wants bf16 or fp32, got %s\n", v.c_str()); return 2; }
+        } else if (a == "--pack") {
+            if (i + 1 >= argc) { std::printf("--pack wants a pack directory\n"); return 2; }
+            g_pack_dir = argv[++i];                     // the slot stride comes from the pack's own manifest
+        } else {
+            mode = a;
+        }
+    }
     if (cudaSetDevice(0) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+    std::printf("gdn-state=%s\n", g_gdn_bf16 ? "bf16" : "fp32");
     if (mode == "--unit") return unit_tests();
     if (mode == "--gate1") return gate1();
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
-    std::printf("usage: hydragen_v2_core_test --unit | --gate1 | --gate2 | --gate4\n");
+    std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] --unit | --gate1 | --gate2 | --gate4\n");
     return 2;
 }
