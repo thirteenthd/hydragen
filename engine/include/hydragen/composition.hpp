@@ -34,6 +34,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
 #include <deque>
