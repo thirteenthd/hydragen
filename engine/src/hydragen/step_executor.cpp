@@ -1,0 +1,218 @@
+// engine/src/hydragen/step_executor.cpp - see step_executor.hpp for the contract.
+#include "hydragen/step_executor.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace hydragen {
+
+namespace {
+constexpr int64_t kBuckets[] = {1, 2, 4, 8, 12, 16};
+constexpr int64_t kMaxPageEntries = 4096;      // 16 rows x up to 256 pages: the M0 arena's own ceiling
+constexpr int kNodeTypeBatchMemOp = 0x0c;      // CU_GRAPH_NODE_TYPE_BATCH_MEM_OP: skipped by cudaGraphNodeType
+
+/// The device-visible shape of `StreamDeviceTable`.  The graph reads THIS address; the pool may move a page
+/// and the graph survives, because only the bytes behind the address change.
+struct TableBlob {
+    int64_t n_rows;
+    StreamDeviceTable::Row rows[StreamDeviceTable::kMaxRows];
+    int64_t page_ofs[StreamDeviceTable::kMaxRows];
+    int64_t page_count[StreamDeviceTable::kMaxRows];
+    int64_t n_pages;
+};
+}  // namespace
+
+int64_t StepBatch::bucket() const {
+    const int64_t t = T();
+    if (t <= 0) return -1;
+    for (int64_t b : kBuckets) if (t <= b) return b;
+    return -1;                                  // T > 16: refuse the batch, never split it
+}
+
+// ---------------------------------------------------------------- StreamDeviceTable
+
+StreamDeviceTable::~StreamDeviceTable() {
+    if (dev_) { cudaFree(dev_); dev_ = nullptr; }
+    if (dev_pin_) { cudaFreeHost(dev_pin_); dev_pin_ = nullptr; }
+}
+
+void StreamDeviceTable::assign_from(const StreamDeviceTable& o) {
+    n_rows = o.n_rows;
+    for (int64_t i = 0; i < kMaxRows; ++i) { rows[i] = o.rows[i]; page_ofs[i] = o.page_ofs[i]; page_count[i] = o.page_count[i]; }
+    page_table = o.page_table;
+}
+
+bool StreamDeviceTable::upload(cudaStream_t s) {
+    if (n_rows <= 0) return true;
+    const int64_t bytes = (int64_t) sizeof(TableBlob) + (int64_t) page_table.size() * (int64_t) sizeof(uint64_t);
+    if (!dev_) {
+        if (cudaMalloc(&dev_, (size_t) sizeof(TableBlob) + kMaxPageEntries * sizeof(uint64_t)) != cudaSuccess)
+            return false;
+        if (cudaHostAlloc(&dev_pin_, (size_t) sizeof(TableBlob) + kMaxPageEntries * sizeof(uint64_t),
+                          cudaHostAllocDefault) != cudaSuccess) { dev_pin_ = nullptr; return false; }
+    }
+    if (bytes > (int64_t) sizeof(TableBlob) + kMaxPageEntries * (int64_t) sizeof(uint64_t)) return false;
+    TableBlob* b = (TableBlob*) dev_pin_;
+    b->n_rows = n_rows;
+    for (int64_t i = 0; i < n_rows; ++i) {
+        b->rows[i] = rows[i];
+        b->page_ofs[i] = page_ofs[i];
+        b->page_count[i] = page_count[i];
+    }
+    b->n_pages = (int64_t) page_table.size();
+    if (!page_table.empty())
+        std::memcpy((char*) dev_pin_ + sizeof(TableBlob), page_table.data(),
+                    page_table.size() * sizeof(uint64_t));
+    return cudaMemcpyAsync(dev_, dev_pin_, (size_t) bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+}
+
+// ---------------------------------------------------------------- WideBatchExecutor
+
+WideBatchExecutor::~WideBatchExecutor() { close(); }
+
+bool WideBatchExecutor::open(int n_layers, std::vector<LayerHook*> hooks, std::string& err) {
+    if (open_) { err = "WideBatchExecutor::open: already open"; return false; }
+    if (n_layers <= 0 || (int) hooks.size() != n_layers) { err = "WideBatchExecutor::open: one hook per layer"; return false; }
+    for (auto* h : hooks) if (!h) { err = "WideBatchExecutor::open: null layer hook"; return false; }
+    n_layers_ = n_layers;
+    hooks_ = std::move(hooks);
+    if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) { err = "side stream"; return false; }
+    if (cudaStreamCreateWithFlags(&cap_, cudaStreamNonBlocking) != cudaSuccess) { err = "capture stream"; return false; }
+    if (cudaEventCreate(&ev_join_) != cudaSuccess || cudaEventCreate(&ev_fetch_) != cudaSuccess) { err = "events"; return false; }
+    if (cudaEventCreate(&t0_) != cudaSuccess || cudaEventCreate(&t1_) != cudaSuccess) { err = "timing events"; return false; }
+    open_ = true;
+    return true;
+}
+
+void WideBatchExecutor::close() {
+    for (auto& kv : graphs_) {
+        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+        if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
+    }
+    graphs_.clear();
+    if (side_) { cudaStreamDestroy(side_); side_ = nullptr; }
+    if (cap_) { cudaStreamDestroy(cap_); cap_ = nullptr; }
+    if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
+    if (ev_fetch_) { cudaEventDestroy(ev_fetch_); ev_fetch_ = nullptr; }
+    if (t0_) { cudaEventDestroy(t0_); t0_ = nullptr; }
+    if (t1_) { cudaEventDestroy(t1_); t1_ = nullptr; }
+    open_ = false;
+}
+
+bool WideBatchExecutor::build_table(const PagedKvPool& kv, int layer, const StepBatch& batch,
+                                    const std::vector<std::vector<PageId>>& pages_per_row,
+                                    const std::vector<uint64_t>& state_base, StreamDeviceTable& out,
+                                    std::string& err) {
+    out.clear();
+    (void) layer;                       // a page id already carries its layer; the argument names the table's use
+    if (batch.T() > StreamDeviceTable::kMaxRows) { err = "build_table: T exceeds the 16-row window"; return false; }
+    if ((int64_t) pages_per_row.size() != batch.T()) { err = "build_table: one page list per row"; return false; }
+    out.n_rows = batch.T();
+    int64_t ofs = 0;
+    for (int64_t i = 0; i < batch.T(); ++i) {
+        const auto& pages = pages_per_row[(size_t) i];
+        out.page_ofs[i] = ofs;
+        out.page_count[i] = (int64_t) pages.size();
+        for (PageId p : pages) {
+            if (out.page_table.size() >= (size_t) kMaxPageEntries) { err = "build_table: page table too large"; return false; }
+            out.page_table.push_back((uint64_t) (uintptr_t) kv.page_addr(p));
+        }
+        out.rows[i].kv_base = pages.empty() ? 0 : (uint64_t) (uintptr_t) kv.page_addr(pages.front());
+        out.rows[i].state_base = (size_t) i < state_base.size() ? state_base[(size_t) i] : 0;
+        out.rows[i].prefix_cells = batch.rows[(size_t) i].prefix_cells;
+        out.rows[i].tokens = batch.rows[(size_t) i].tokens;
+        ofs += (int64_t) pages.size();
+    }
+    return true;
+}
+
+void WideBatchExecutor::count_nodes(Graph& g) {
+    size_t n = 0;
+    if (cudaGraphGetNodes(g.graph, nullptr, &n) != cudaSuccess) return;
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (cudaGraphGetNodes(g.graph, nodes.data(), &n) != cudaSuccess) return;
+    g.nodes_counted = (int64_t) n;
+    c_.graph_nodes += (int64_t) n;
+    for (cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType t = cudaGraphNodeTypeKernel;
+        if (cudaGraphNodeGetType(node, &t) == cudaSuccess) {
+            // A spin-wait is a batch-memop node (the cuStreamWaitValue32 family).  The runtime enum skips its
+            // value - 0x0c is CU_GRAPH_NODE_TYPE_BATCH_MEM_OP, absent from cudaGraphNodeType - so the census
+            // compares the value.  Nothing else in this engine waits by spinning: any hit is the P6 pattern
+            // coming back through the side door.
+            if ((int) t == kNodeTypeBatchMemOp) ++c_.spin_wait_nodes;
+            if (t == cudaGraphNodeTypeWaitEvent || t == cudaGraphNodeTypeEventRecord) ++c_.event_nodes;
+        }
+        size_t deg = 0;
+        if (cudaGraphNodeGetDependencies(node, nullptr, nullptr, &deg) == cudaSuccess) c_.graph_edges += (int64_t) deg;
+    }
+}
+
+bool WideBatchExecutor::capture(int64_t bucket, std::string& err) {
+    Graph g;
+    if (cudaStreamBeginCapture(cap_, cudaStreamCaptureModeRelaxed) != cudaSuccess) { err = "begin capture"; return false; }
+    for (int l = 0; l < n_layers_; ++l) {
+        hooks_[(size_t) l]->execute(l, table_, cap_);
+        if (!hooks_[(size_t) l]->all_resident(l)) {
+            // Fork the CPU-miss fetch beside the GPU work and rejoin by event.  The dependency is a graph edge,
+            // never a GPU loop watching a flag.
+            if (cudaEventRecord(ev_join_, cap_) != cudaSuccess) { err = "record join"; return false; }
+            if (cudaStreamWaitEvent(side_, ev_join_, 0) != cudaSuccess) { err = "side wait"; return false; }
+            hooks_[(size_t) l]->fetch(l, table_, side_);
+            if (cudaEventRecord(ev_fetch_, side_) != cudaSuccess) { err = "record fetch"; return false; }
+            if (cudaStreamWaitEvent(cap_, ev_fetch_, 0) != cudaSuccess) { err = "join back"; return false; }
+            ++c_.overlap_layers;
+        }
+    }
+    if (cudaStreamEndCapture(cap_, &g.graph) != cudaSuccess) { err = "end capture"; return false; }
+    if (cudaGraphInstantiate(&g.exec, g.graph, 0) != cudaSuccess) { cudaGraphDestroy(g.graph); err = "instantiate"; return false; }
+    count_nodes(g);
+    graphs_[bucket] = g;
+    c_.distinct_graph_keys = (int64_t) graphs_.size();
+    return true;
+}
+
+bool WideBatchExecutor::run(const StepBatch& batch, const StreamDeviceTable& table, Stats& out, std::string& err) {
+    out = Stats{};
+    if (!open_) { err = "WideBatchExecutor::run: not open"; return false; }
+    const int64_t key = batch.bucket();
+    if (key < 0) {                       // T > 16: the batch is refused.  Splitting it is the law this file
+        ++c_.refused_over_t;             // exists to prevent, so it is not a fallback here.
+        err = "step refused: T=" + std::to_string(batch.T()) + " exceeds the 16-row window";
+        return false;
+    }
+    ++c_.steps;
+    ++c_.wide_batches;                   // exactly one wide batch per step
+    out.rows = batch.T();
+    out.cells = batch.cells();
+    table_.assign_from(table);         // the graph reads the executor's table address; only its bytes change
+    if (!table_.upload()) { err = "device table upload failed"; return false; }
+
+    auto it = graphs_.find(key);
+    if (it == graphs_.end()) {
+        if (!capture(key, err)) return false;
+        it = graphs_.find(key);
+        ++c_.graph_captures;
+    } else {
+        ++c_.graph_reuses;
+        out.graph_hit = true;
+    }
+    if (c_.wide_batches != c_.steps) ++c_.split_violations;    // a step that became two batches is counted, not hidden
+
+    cudaEventRecord(t0_, 0);
+    if (cudaGraphLaunch(it->second.exec, 0) != cudaSuccess) { err = "graph launch"; return false; }
+    cudaEventRecord(t1_, 0);
+    if (cudaEventSynchronize(t1_) != cudaSuccess) { err = "timing sync"; return false; }
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, t0_, t1_) == cudaSuccess) out.ms_window = (double) ms;
+    return true;
+}
+
+std::vector<int64_t> WideBatchExecutor::graph_keys() const {
+    std::vector<int64_t> k;
+    for (const auto& kv : graphs_) k.push_back(kv.first);
+    std::sort(k.begin(), k.end());
+    return k;
+}
+
+}  // namespace hydragen
