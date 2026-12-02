@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <execinfo.h>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -1003,6 +1005,18 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
 
 int main(int argc, char** argv) {
     std::string mode = "--unit";
+    {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
+        auto crash = [](int sig) {
+            void* bt[64];
+            int n = backtrace(bt, 64);
+            std::fprintf(stderr, "\n*** signal %d; backtrace:\n", sig);
+            backtrace_symbols_fd(bt, n, 2);
+            std::fflush(stderr);
+            _exit(139);
+        };
+        signal(SIGFPE, crash);
+        signal(SIGSEGV, crash);
+    }
     std::string decode_spec, logits_out;
     int64_t max_new = 8;
     bool hits = false;
