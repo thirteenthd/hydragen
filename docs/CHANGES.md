@@ -4730,3 +4730,91 @@ GATE 1 ("V0b-v2 slots >= 3,000 and warm decode coverage >= 80%.") **PASS** at th
 3. **Authorized path (`V0-v3` on `v0-md3fix-303` / `build-303/hydragen`):**
    - Mandatory 2-minute pre-wave smoke gate before full waves: boot `V0b-v2` (confirm `arena floor: 4096 of 18432`, `arena admission is cache-funded:`, and `>= 2,900` boot slots) + run a quick C4 fixed-token smoke wave (e.g., 4×64 or 4×128 tokens, `ignore_eos`) confirming 3 `session re-carved` lines, `cow_fund` chunks transferred, `0` `batch admission failed:`, `0` `arena growth declined:` / `grow attempt failed:`, `fill == 1.000`, `0` hangs/restarts/asserts/L4. Stop before full series if smoke fails.
    - Same-binary comparator law: because `build-303/hydragen` is a new binary, `V0-ctrl` MUST be re-run on `build-303/hydragen` (do NOT reuse `build-301` `V0-ctrl` numbers). Mandatory same-binary series: `V0-ctrl` + `V0b-v2` + `V0c-v2` (`V0a-v2` optional on same binary if desired for the 4-point curve). All §301 + `b553527` gates and the `< +15%` C4 decode kill criterion (evaluated ONLY when Gate 1 holds AND `LEG B fill == 1.000`) remain unchanged. Report BOTH boot slots and post-C4-grow live cache slots (`cache at ...`) and C4 warm coverage in §303. counter 250 addendum.
+
+## §303 — V0-v3 executed: M-D3 fix landed (`6de06021`, suite green), C4 smoke gate PASSES, same-binary series on `build-303` — GATE1 PASS / GATE2 FAIL / GATE3 PASS, kill clause fires on CLEAN evidence (2026-12-02)
+
+Authority: §302 M-D3 adjudication addendum (`2d5d0e5`). Standing laws honored: opt-in knobs only, legacy
+path untouched; no ms01 binaries in public commits (engine commit on ms01 branch `v0-md3fix-303` off
+`v0-parkfix-301` `32bf7b0e`, referenced by hash); LEG A + LEG B fixed-512 on every arm; same-day
+same-binary comparators; `~/g9/bench.lock` honored; 3090 untouched.
+
+**M-D3 fix (engine commit `6de060217d39102244cb1264691ab4563635ef54`, ms01 `~/hydragen-sync180` branch
+`v0-md3fix-303`, source-only; all four parts together, no eager-attach workaround):**
+- M-D3a: `can_attach_slot` predicate decouples deferred-slot attach from `STRATA_SLOT_DETACH_MS`. Boot
+  deferral is guarded by it (an unattachable slot is never deferred); `ensure_slot_session(b)` returns
+  false — never true — on a `nullptr` `bslot_arena[0][b]` when attach is impossible; the co-read skip
+  guard on `nullptr` arena slots is unconditional (was gated on `kv_grow`).
+- M-D3b: `ExpertCache::set_vmm(on || g_cow_cache_fund)` at the `--kv-grow` overwrite (the clobber left
+  `vmm_range()` null on every `--batch 4` boot, so the arena funder never registered); loud WARNING when
+  `STRATA_COW_CACHE_FUND` is armed but the cache is not VMM-backed; `res_dirty`/`res_dirty_idx` cleared
+  after the fund uploads the whole `d_res` so `STRATA_EPOCH_CACHE` never replays a stale delta over it.
+- M-D3c: fund floor priced against the whole cache: `total_floor = slots*pct/100`,
+  `above_top = slots - cf_top`, `floor_slot = min(cf_top, max(16, total_floor - above_top))`; the
+  arena-admission line prints `floor_slot` AND the whole-cache live floor.
+- M-D3d: batch admission failure fails loud end-to-end: engine emits `BADM <slot> 2`; `server.py` raises
+  on status 2 (non-200, never a silent HTTP-200 one-token completion) and marks `_ctl_erred` in the drain
+  path. The serve tree (`~/hydragen-experimental/strata`) is gitignored, so the server.py change is local
+  on ms01 (patch script `~/g9/md3_server_patch.py`), recorded here for provenance.
+- Targeted test `md3_admission_guard` (deferred-slot attach + admission-refusal loudness at
+  `conversation_session_read_limits`): `conversation_snapshot_test` 4,267 checks passed (4,249 baseline
+  + 18 new); ctest `conversation_snapshot` 90/91/92 all Passed (the other 10 `conversation_*` entries are
+  not built in this configuration, same as §301/§302).
+- Harness tripwire: v0v3 runner fails any arm with `batch admission failed:` > 0 (`ADMISSION-FAIL`);
+  `v0v3_gates.py` prints per-arm `admission-fails`. Runner `wave rc` now captures the bench rc before the
+  restart-watcher teardown (clone defect from §302 fixed in the v0v3 master).
+
+**build-303:** `~/hydragen-sync180/build-303/hydragen`, md5 `453a0a7b8514989d37cedd47991bce24`. Configure
+note: first configure defaulted `CMAKE_CUDA_ARCHITECTURES=120` (no sm_86 kernels — caught by the snapshot
+test's "no kernel image" failure); reconfigured `-DCMAKE_CUDA_ARCHITECTURES=86-real` to match
+build-301/build-s180, rebuilt green.
+
+**C4 smoke gate (pre-bench, `~/g9/opt298/smoke-v0v3.txt`, SMOKE-PASS 2026-12-02T11:44:33Z):**
+`arena floor: 4096 of 18432 window slots mapped`; `arena admission is cache-funded: ... down to 16 of its
+2936 slots below the loan edge (the prompt loan's 2637 stay its own; the whole cache keeps at least 2653
+mapped)` (M-D3c print); boot slots 2936 (>= 2,900 per `b553527`); `3 slot sessions stand unattached at the
+arena floor: 1043 MiB`; 3x `the expert cache funded the arena: 48 chunks to the bank` + 3x `arena grown to
+6144/8192/... of 18432 window slots for a new session` + 3x `slot N's session re-carved (kv-resident 8192,
+0.34 GiB)` (N=1,2,3); ZERO `batch admission failed:` / `arena growth declined:` / `arena grow attempt
+failed:` / hangs / asserts / L4; C4 fixed-64 ignore_eos fill 1.000, errors 0.
+
+**V0-v3 series (`~/g9/opt298/status-v0v3.txt`, 11:46:36Z->12:35:51Z, `ALL-DONE failed=0`, holder
+`v0v3-calib`):** all four arms re-run on `build-303/hydragen` (same-binary law; build-301 numbers NOT
+reused), LEG A natural + LEG B fixed-512 ignore_eos, uniform 640 MiB, `--spec 4`, hardened harness
+(stamper EOF reopen, RESTART-FAIL watcher, lane-tele pool instrument, M-D3d admission tripwire).
+Per-arm (boot slots A/B; post-C4-grow live cache `cache at ...`; warm coverage A/B; LEG B lane-tele pool
+ms/win; LEG B C4 decode-agg / fleet / fill; #2065 count with min-free MiB; hangs/restarts/admission-fails):
+- `v0v3-ctrl` 1734/1734; post-grow none (no fund); 0.6782/0.6798; pool 26.54; C4 55.2 / 57.4 / 1.000;
+  #2065=4 (min-free 335 MiB); 0/0/0.
+- `v0a-v3` 2344/2344; none; 0.7571/0.7646; pool 19.99; C4 62.4 / 65.3 / 1.000; #2065=4 (345 MiB); 0/0/0.
+- `v0b-v3` 2936/2936; `cache at 130 of 299` (fund window after C4); 0.8070/0.8110; pool 16.26;
+  C4 62.4 / 65.6 / 1.000; #2065=2 (421 MiB); 0/0/0.
+- `v0c-v3` 2312/2312; `cache at 100 of 269`; 0.7341/0.7529; pool 21.99; C4 56.3 / 58.9 / 1.000;
+  #2065=2 (407 MiB); 0/0/0.
+
+**Gates (§301 verbatim lines + `b553527` re-anchor; full transcript in `status-v0v3.txt`):**
+- GATE 1 PASS: slots=2936 (LEG A boot; LEG B boot 2936) >= 2,900; coverage=0.8070 LEG A warm (LEG B
+  0.8110) >= 80%. Stated plainly per the `b553527` reporting rule: the boot-slot clause was RE-ANCHORED
+  from 3,000 to 2,900 by pre-wave ruling; the original 3,000 threshold did not pass.
+- GATE 2 FAIL: fill precondition HOLDS (ctrl 1.000, v0b-v3 1.000); LEG B C4 decode-agg 55.2 -> 62.4
+  (+13.0% < +25% FAIL); lane-tele CPU pool 26.54 -> 16.26 ms/win (-38.7% PASS); C4 fleet 57.4 -> 65.6
+  (+14.3% < +15% FAIL).
+- GATE 3 PASS on all four arms: failed=0, 0 epoch assertions, 0 L4 refusals, 0 cross-leaks, strict 0
+  hangs and 0 unexpected restarts; treatment #2065 <= ctrl #2065=4 (v0a 4, v0b 2, v0c 2; min-free
+  recorded).
+- KILL / PIVOT FIRES on clean evidence: Gate 1 holds AND LEG B fill == 1.000 AND LEG B C4 pure decode
+  lift +13.0% < +15%. Unlike §302 (kill void, M-D3 confound), this firing is on clean posture legs.
+
+**Diagnosis (kill clause: stop and report; V1-V3 not staged):** the M-D3 fix is validated — posture arms
+now run clean (fill 1.000, admission-fails 0 vs 19-20 in §302, decode +13.0% vs the confounded -74.3%).
+But the reclaimed capacity does not convert: `v0b-v3` (2,936 slots, 80.7% warm coverage) vs `v0a-v3`
+(2,344 slots, 75.7%) is decode-identical (62.4 vs 62.4), fleet +0.3, pool -18.7%. The +592 slots /
++5.0pt coverage bought by the Elastic CoW Floor beyond drafter removal converts to CPU-pool time only,
+not to C4 decode lift; §290's miss-fraction model predicted decode lift scaling with coverage, and at the
+640 MiB posture with C4 `--spec 4` it does not. `V0c-v3` (MTP kept) stays below `V0a-v3` on decode
+(+2.0%) — the drafter and the floor posture do not stack.
+
+Gates re-run note: the first `v0v3_gates.py` pass carried a clone defect (law-check hardcoded
+`exe == build-301/hydragen` while the arms run build-303); fixed and re-ran on the same artifacts
+(post-processing only, no bench re-run); corrected transcript appended to `status-v0v3.txt`.
+Box left clean: serve down (canonical restore opt-in, skipped), lock free, 12142 MiB free.
+counter 251.
