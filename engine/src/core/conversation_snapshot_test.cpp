@@ -126,6 +126,38 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
+void cow_reanchor_reuse(int fmt, int mode) {
+    // M-D2: a reused image whose leading bytes are borrowed CoW views (park-side anchor adoption)
+    // must survive a LATER save into the same image whose kept prefix is SHORTER than the borrowed
+    // run (keep < borrowed_prefix - the fixed-512 re-park shape). The mutable visit used to abort on
+    // the first borrowed segment with no message: the silent park-save abort (exit 1) on no-MTP arms.
+    Fixture f(fmt,mode);
+    const bool index=mode!=2;
+    const int64_t upto=65;
+    std::string err;
+    f.fill(13);
+    ConversationKv donor,image,fresh;
+    check(conversation_kv_save(donor,f.state,f.g,upto,index,err),"M-D2 fixture: donor save");
+    const ConversationKv donor_copy=donor;   // deep copy: the donor's bytes at save time
+    check(conversation_kv_save(image,f.state,f.g,upto,index,err,0,nullptr,&donor,upto),"M-D2 fixture: anchor-adopted save");
+    size_t borrowed=0;
+    for (const ConversationBuffer* b : {&image.k,&image.v,&image.k_scale,&image.v_scale,&image.pooled})
+        borrowed+=b->dbg_borrowed();
+    check(borrowed>0,"the anchored image holds borrowed CoW views");
+    // Rewind: the next park into the SAME image keeps 17 unchanged tokens - fewer than the borrowed
+    // run (64 whole-page tokens) covers. The session's bytes below cell 16 are untouched, so the
+    // kept view prefix stays valid and everything from cell 16 is rewritten from the pools.
+    f.fill_after(91,17);
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_save(fresh,f.state,f.g,upto,index,err),"M-D2 reference: full capture after the rewind");
+    err.clear();
+    check(conversation_kv_save(image,f.state,f.g,upto,index,err,17),"M-D2: re-save under the borrowed run succeeds (was a silent visit abort)");
+    check(err.empty(),"M-D2: the re-save carries no error string");
+    check(equal(image,fresh),"M-D2: the re-anchored save is byte-exact against a full capture");
+    check(equal(donor,donor_copy),"M-D2: the donor's bytes are untouched by the re-anchor");
+    check(image.k.dbg_borrowed()>0,"the kept prefix stays a borrowed view (the fix detaches only the overlap)");
+}
+
 void full_session(int fmt, int mode, int experts) {
     Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
     auto& g=main.g;
@@ -437,5 +469,6 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {1,2}) cow_reanchor_reuse(fmt,mode);   // M-D2
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

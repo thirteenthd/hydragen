@@ -363,6 +363,20 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             if (reused_bytes) *reused_bytes += anc;
             continue;
         }
+        // M-D2: a reused image can still hold borrowed CoW views - from an earlier park's
+        // anchor adoption just above, or from a restore that shared a donor's prefix
+        // (conversation_kv_share_views/share_prefix). Every path below writes [keep, sizes[i])
+        // through a MUTABLE visit, and visit_impl refuses a borrowed segment with NO message:
+        // the silent park-save abort (generate.cpp names it "the K/V save aborted without a
+        // message" and exits serve). When the kept prefix is SHORTER than the borrowed run - a
+        // rewound history re-parked into the same image - detach the overlap into owned storage
+        // first: the visit rewrites every byte of [keep, sizes[i]) from src (or zeroes it), so
+        // the view's bytes are not needed. Shrinking never writes (a borrowed tail segment only
+        // loses length; the donor's store is untouched), and [0, keep) stays a view.
+        if (dst[i]->has_borrowed(keep, sizes[i] - keep)) {
+            dst[i]->resize(keep);                       // shrink: pops/shrinks the overlap, never writes
+            dst[i]->resize_for_overwrite(sizes[i]);     // fresh OWNED segments cover the rewritten range
+        }
         {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
             // reads it from there) and the host buffer gets only the bytes past the kept prefix, read from the slot on
             // the background thread; a part the slot cannot take is copied synchronously - never through the stage,
