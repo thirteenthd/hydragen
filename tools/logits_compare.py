@@ -31,6 +31,7 @@ def load(path):
 
 def main():
     a_path, b_path = sys.argv[1], sys.argv[2]
+    per_pos = "--per-position" in sys.argv[3:]
     A, B = load(a_path), load(b_path)
     common = sorted(set(A) & set(B))
     if not common:
@@ -46,6 +47,7 @@ def main():
             mism += 1
             if argmax_pos is None:
                 argmax_pos, argmax_tok = p, (ga, gb)
+        pd = 0.0
         for v in range(n_vocab):
             x, y = ra[v], rb[v]
             if x != x or y != y:
@@ -54,6 +56,10 @@ def main():
             d = abs(x - y)
             if d > maxd:
                 maxd, maxpos = d, p
+            if d > pd:
+                pd = d
+        if per_pos:
+            print(f"  position {p}: max|d| = {pd:.6g}  argmax A={ga} B={gb}")
     print(f"A={a_path} records={len(A)}  B={b_path} records={len(B)}  common={len(common)} n_vocab={n_vocab}")
     print(f"max|dlogit| = {maxd:.6g} (position {maxpos})")
     print(f"greedy mismatches = {mism} / {len(common)}  agreement = {100.0*(len(common)-mism)/len(common):.2f}%")
