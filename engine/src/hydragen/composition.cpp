@@ -633,7 +633,11 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             const int32_t tok32 = (int32_t) r.token;
             sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
             v2_dump_host("plerow", -1, (const float*) (const void*) rows16, sk::PLE_N_HEADS);
-            v2_dump_host("pleprv", -1, (const float*) (const void*) c.ple_prev, 2);
+            {
+                int32_t aux[4] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1],
+                                   (int32_t) r.token, (int32_t) r.stream_id };
+                v2_dump_host("pleprv", -1, (const float*) (const void*) aux, 4);
+            }
             if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
             if (!ple_table_.collect(c.ple_emb_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
             if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4,
