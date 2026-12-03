@@ -819,6 +819,16 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     const int64_t n_streams = (int64_t) prompts.size();
 
     ModelCore mc;
+    if (getenv("HG2_DIAG_SKIP")) {
+        std::vector<std::string> shards{g_native_gguf, g_ple_gguf};
+        std::set<std::string> skip;
+        if (!strata::core::NativeDense::served_names(shards, true, skip, err))
+            std::printf("diag served_names fail: %s\n", err.c_str());
+        else
+            std::printf("diag skip set: size=%zu has_qkv=%d has_gate=%d has_ssm=%d\n", skip.size(),
+                        (int) skip.count("blk.0.attn_qkv.weight"), (int) skip.count("blk.0.attn_gate.weight"),
+                        (int) skip.count("blk.0.ssm_out.weight"));
+    }
     ModelCore::Config mcfg;
     mcfg.pack_dir = g_pack_dir;
     mcfg.native_shards = {g_native_gguf, g_ple_gguf};
