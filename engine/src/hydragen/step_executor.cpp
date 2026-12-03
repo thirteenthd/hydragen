@@ -191,8 +191,11 @@ bool WideBatchExecutor::capture(int64_t bucket, std::string& err) {
 bool WideBatchExecutor::eager(std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         hooks_[(size_t) l]->execute(l, table_, cap_);
-        if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
-            std::fprintf(stderr, "diag sticky after execute L%d: %s\n", l, cudaGetErrorString(le)), std::fflush(stderr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {            // localize the fault: execute vs fetch
+            cudaGetLastError();
+            std::fprintf(stderr, "diag sticky after execute L%d: illegal access (execute-side)\n", l), std::fflush(stderr);
+            err = "execute fault at layer"; err += std::to_string(l); return false;
+        }
         if (!hooks_[(size_t) l]->all_resident(l)) {
             if (cudaError_t er = cudaEventRecord(ev_join_, cap_); er != cudaSuccess) { err = std::string("record join: ") + cudaGetErrorString(er); return false; }
             if (cudaStreamWaitEvent(side_, ev_join_, 0) != cudaSuccess) { err = "side wait"; return false; }
