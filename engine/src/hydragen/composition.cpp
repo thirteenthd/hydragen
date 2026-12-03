@@ -1153,6 +1153,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute router layer " + std::to_string(layer) + ": " + e.what(); return;
     }
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "diag moe fault L28 after router\n"), std::fflush(stderr);
+        failed_ = true; err_ = "moe fault"; return;
+    }
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
@@ -1193,6 +1198,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     }
     if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
         failed_ = true; err_ = "execute: the shared-expert join could not be recorded"; return;
+    }
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "diag moe fault L28 after publish+shared-fork\n"), std::fflush(stderr);
+        failed_ = true; err_ = "moe fault"; return;
     }
 }
 
