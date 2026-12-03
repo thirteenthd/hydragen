@@ -899,6 +899,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             sk::PleOut po{};
             po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
             po.result = R_ + (size_t) t * HC * N;
+            po.conv = ple_key_win_;   // DIAGNOSTIC: capture the conv row (ple_key_win_ is unused at n == 1)
             float* hist = c.ple.hist;
             static bool ple_diag_done = false;
             if (!ple_diag_done) { ple_diag_done = true;   // one-shot: ple_block returns silently on any null input
@@ -912,7 +913,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             else
                 sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
             sk::ple_history_advance(hist, po.normalized, (void*) s);
-            if (t == 0) v2_dump_row("Rple", 1, R_, HC * N);
+            if (t == 0) {
+                v2_dump_row("Rple", 1, R_, HC * N);
+                v2_dump_row("plenorm", 1, po.normalized, sk::NG_HC_DIM);
+                if (po.conv) v2_dump_row("pleconv", 1, po.conv, sk::NG_HC_DIM);
+            }
         }
         (void) perr_ok;
     }
