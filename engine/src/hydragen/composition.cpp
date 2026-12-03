@@ -633,6 +633,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
     v2_dump_row("emb", -1, emb_, g.n_embd);
+    v2_dump_row("R0", -1, R_, g.hc * g.n_embd);
     v2_dump_row("ple", -1, ple_win_, g.n_embd);
     return true;
 }
@@ -738,6 +739,19 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             wu[half] = need((std::string(pfx[half]) + "up.weight").c_str());
             wi[half] = need((std::string(pfx[half]) + "inject.weight").c_str());
             if (!wn[half] || !wd[half] || !wu[half] || !wi[half]) return;
+        }
+    }
+    if (layer == 0) {   // one-time diag: the mixer weights as the dense table hands them over
+        for (int half = 0; half < 2; ++half) {
+            const float* p = (const float*) wn[half]->data;
+            std::fprintf(stderr, "diag hc w L0 half%d: norm=%p kind=%d first=(%.5f %.5f %.5f %.5f)\n", half,
+                         (const void*) p, (int) wn[half]->kind, p ? p[0] : 0.f, p ? p[1] : 0.f, p ? p[2] : 0.f,
+                         p ? p[3] : 0.f);
+            const uint16_t* q = (const uint16_t*) wu[half]->data;
+            std::fprintf(stderr, "diag hc w L0 half%d: up=%p first_bf16=(%04x %04x %04x %04x) inject=(%04x %04x)\n",
+                         half, (const void*) q, q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0,
+                         wi[half]->data ? ((const uint16_t*) wi[half]->data)[0] : 0,
+                         wi[half]->data ? ((const uint16_t*) wi[half]->data)[1] : 0);
         }
     }
     auto gr_read_group = [&](int half, bool apply, const float* inj_prev, float* inj_out) -> bool {
