@@ -1080,6 +1080,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
                                           (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
         }
+        if (qsa_i == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: KV arena carryover across windows
+            auto& sx0 = streams_.at(rows_[0].stream_id).qsa[0];
+            v2_dump_row("kva", layer, (const float*) sx0.k_q, 1024);
+            v2_dump_row("vva", layer, (const float*) sx0.v_q, 1024);
+        }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
