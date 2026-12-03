@@ -672,16 +672,6 @@ bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) 
                      (unsigned long long) sb.state_floats_per_layer, (long long) n_gdn_,
                      (unsigned long long) sb.state_bytes, (void*) c.handle.gdn_conv,
                      (unsigned long long) sb.conv_bytes, (void*) c.gdn_state_f32), std::fflush(stderr);
-    {   // what are the real allocations behind these two pointers?
-        cudaPointerAttributes ab{}, af{};
-        cudaError_t e1 = cudaPointerGetAttributes(&ab, c.gdn_state_bf16);
-        cudaError_t e2 = cudaPointerGetAttributes(&af, c.gdn_state_f32);
-        std::fprintf(stderr, "diag attrs: bf16 err=%s type=%d base=%p | f32 err=%s type=%d base=%p\n",
-                     cudaGetErrorString(e1), e1 == cudaSuccess ? (int) ab.type : -1,
-                     e1 == cudaSuccess ? ab.devicePointer : nullptr,
-                     cudaGetErrorString(e2), e2 == cudaSuccess ? (int) af.type : -1,
-                     e2 == cudaSuccess ? af.devicePointer : nullptr), std::fflush(stderr);
-    }
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -704,6 +694,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     if (failed_) return;
     if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
         std::fprintf(stderr, "diag sticky pre-execute L%d: %s\n", layer, cudaGetErrorString(le)), std::fflush(stderr);
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // fault carried in from layer 27's tail?
+        cudaError_t le = cudaGetLastError();
+        std::fprintf(stderr, "diag gdn fault carried into L28 entry: %s\n", cudaGetErrorString(le)), std::fflush(stderr);
+        failed_ = true; err_ = "gdn fault"; return;
+    }
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
     const sc::ModelGeometry& g = model_->geometry();
