@@ -619,7 +619,11 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
 bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
     const int64_t n_bid = pos / sh_.idx_block;          // sealed blocks behind this token
     if (n_bid <= 0) return true;
-    const int64_t rows_per_page = sh_.page_size / sh_.idx_block;
+    // The slot table is 64-CELL granular, one entry per pool page, and the co-paged IDX arena strides by the
+    // page's pooled rows, one per idx_block cells: rows-per-page is the POOL page (64 cells), not the KV
+    // streaming granule (sh_.page_size = 4 cells).  The granule figure indexed slot_tab past its end from
+    // block 13 on and faulted the first scatter past the rounded allocation: block 128, pos 515, window 516.
+    const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
     const int32_t* pt = c.slot_tab[(size_t) qsa_i];     // slot-granular (one entry per 64-cell pool page)
     const uint16_t* arena = (const uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx);
     uint16_t* dense = (uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled;
@@ -629,7 +633,7 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
 bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
     if ((pos + 1) % sh_.idx_block != 0) return true;    // no block sealed on this token
     const int64_t b = (pos + 1) / sh_.idx_block - 1;    // the row indexer_key_append just wrote
-    const int64_t rows_per_page = sh_.page_size / sh_.idx_block;
+    const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;   // see gather_indexer
     const uint16_t* dense = (const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled;
     uint16_t* arena = (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx);
     const int32_t* pt = c.slot_tab[(size_t) qsa_i];
