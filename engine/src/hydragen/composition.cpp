@@ -81,6 +81,29 @@ static bool env_on(const char* name, bool def) {
     return e == nullptr ? def : std::atoi(e) != 0;
 }
 
+// Debug aid (STRATA_V2_DUMP=path): row 0 of the current window at each block stage, to localize a parity
+// divergence.  Never set in a gate run.  Records: {int32 tag_len, tag, int32 layer, int32 n, n float32}.
+static void v2_dump_row(const char* tag, int layer, const float* dev, int64_t n) {
+    static const char* path = std::getenv("STRATA_V2_DUMP");
+    if (path == nullptr || dev == nullptr) return;
+    static FILE* f = nullptr;
+    static float* h = nullptr;
+    static int64_t cap = 0;
+    if (f == nullptr) { f = std::fopen(path, "wb"); if (f == nullptr) return; }
+    if (n > cap) {
+        if (h != nullptr) cudaFreeHost(h);
+        h = nullptr; cap = 0;
+        if (cudaMallocHost((void**) &h, (size_t) n * 4) != cudaSuccess) { cudaGetLastError(); return; }
+        cap = n;
+    }
+    if (cudaMemcpy(h, dev, (size_t) n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return; }
+    const int32_t tl = (int32_t) std::strlen(tag), nn = (int32_t) n;
+    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, tl, f);
+    std::fwrite(&layer, 4, 1, f); std::fwrite(&nn, 4, 1, f);
+    std::fwrite(h, 4, nn, f);
+    std::fflush(f);
+}
+
 // verify.cpp:415 device_is_sm75(), reimplemented (that TU is not linked): the STRATA_QIL default.
 static bool device_sm75() {
     static const bool ok = [] {
@@ -609,6 +632,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    v2_dump_row("emb", -1, emb_, g.n_embd);
+    v2_dump_row("ple", -1, ple_win_, g.n_embd);
     return true;
 }
 
@@ -820,6 +845,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
     const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
+    v2_dump_row("mix0", layer, mixed_, N);
 
     if (!qsa) {
         // ======================= GDN (verify.cpp:1660-1812, the batch_rec_ arms) =======================
@@ -864,6 +890,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
+        v2_dump_row("attn", layer, bo_, N);
         for (size_t r = 0; r < rows_.size(); ++r) {
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
@@ -1016,11 +1043,13 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
+        v2_dump_row("attn", layer, bo_, N);
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
     // expert's gate row does NOT ride in the router launch (sg_ready stays false, the flag word is 0).
     const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);
+    v2_dump_row("mix1", layer, mixed_, N);
     (void) q8_ffn;
     const sc::WeightRef* w_router = model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
     static const bool dec_batch_r = env_on("STRATA_DEC_BATCH", true);
@@ -1136,6 +1165,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    v2_dump_row("ffn", layer, bo_, N);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
     if (layer == (int) g.n_layers - 1) {
@@ -1146,6 +1176,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             for (int t = 0; t < n; ++t)
                 sk::gr_write(R_ + (size_t) t * g.hc * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * g.hc,
                              sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) t * g.hc * N, (void*) s);
+        v2_dump_row("Rf", layer, R_, g.hc * N);
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
@@ -1207,6 +1238,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             return false;
         }
         if (!model_->head().loaded()) { err = "finish_window: the native head is not loaded"; return false; }
+        if (h0 == 0) v2_dump_row("hmix", -2, head_mixed_, N);
         if (!q8_head) sk::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, (void*) s);
         if (mmvq_il && sk::native_mmvq_il_supported(model_->head().type(), HT, (int) g.n_vocab)) {
             if (HT >= 2) sk::native_q8_1_interleave(xq_, xil_, (int) N, HT, (void*) s);
@@ -1216,6 +1248,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             sk::native_mmvq(model_->head().type(), model_->head().weights(), xq_,
                             head_logits_ + (size_t) h0 * g.n_vocab, (int) N, (int) g.n_vocab, HT, (void*) s);
         }
+        if (h0 == 0) v2_dump_row("logits", -2, head_logits_, g.n_vocab);
     }
     for (int t = 0; t < T; ++t) {
         StreamCtx& c = streams_.at(rows[t].stream_id);
