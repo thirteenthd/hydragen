@@ -1231,11 +1231,12 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     const auto tp0 = std::chrono::steady_clock::now();
-    for (int t = 0; t < n; ++t) {
-        disp_.layers = layer;
-        sc::expert_pool_dispatch(&disp_, h_x_ + (size_t) t * N, h_ids_ + (size_t) t * K, h_w_ + (size_t) t * K,
-                                 g.n_embd, K, h_ymiss_ + (size_t) t * K * N);
-    }
+    // The verify-window pool path (expert_source.cpp:4933) - the arm the shipped engine runs for a native pack.
+    // The single-token `expert_pool_dispatch` REFUSES native packs (plan v0.3 P6); calling it left every layer's
+    // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
+    // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
+    disp_.layers = layer;
+    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
