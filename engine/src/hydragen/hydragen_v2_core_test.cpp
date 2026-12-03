@@ -838,8 +838,9 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         const char* names[] = {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
                                "blk.3.attn_q.weight", "blk.3.attn_output.weight",
                                "blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
-                               "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight",
-                               "blk.1.ple_conv1d.weight"};
+                               "blk.1.ple_norm_key.weight", "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight",
+                               "blk.1.ple_conv1d.weight",
+                               "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"};
         for (const char* n : names) {
             auto* wr = mc.weights().find(n);
             std::printf("diag %s: %s kind=%d bytes=%llu code_bits=%d codes=%llu scales=%llu data=%p native=%p type=%d\n", n, wr ? "found" : "ABSENT",
