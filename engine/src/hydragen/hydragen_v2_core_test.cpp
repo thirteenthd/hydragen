@@ -798,6 +798,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
                 (int) hits);
     std::string err;
+    static const bool prompt_window = [] { const char* e = std::getenv("STRATA_V2_PROMPT_WINDOW"); return e && e[0] == '1'; }();
     std::vector<std::vector<int32_t>> prompts;
     {   // comma-separated token files
         size_t at = 0;
@@ -949,20 +950,26 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;         // this stream is done
             const int64_t pos = r.pos;
-            if (pos > 0 && pos % geo.page_tokens == 0) {
-                // the previous page's 64th token was written in the PREVIOUS window: seal it (inline dedup)
-                seal_pages(r, pos / geo.page_tokens - 1);
+            // DIAGNOSTIC (STRATA_V2_PROMPT_WINDOW): feed the stream's first prompt rows in ONE window, so the
+            // chain is built inside the window from fresh state instead of across window boundaries.
+            const int64_t pw = (prompt_window && step == 0) ? std::min((int64_t) r.toks.size(), (int64_t) 16) : 1;
+            for (int64_t k = 0; k < pw; ++k) {
+                const int64_t p = pos + k;
+                if (p > 0 && p % geo.page_tokens == 0) {
+                    // the previous page's 64th token was written in the PREVIOUS window: seal it (inline dedup)
+                    seal_pages(r, p / geo.page_tokens - 1);
+                }
+                if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
+                    std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
+                    return 3;
+                }
+                if (p % geo.page_tokens == 0 && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                CompositionHook::WindowRow w;
+                w.stream_id = s; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+                wrows.push_back(w);
+                StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+                srows.push_back(sr);
             }
-            if (pos % geo.page_tokens == 0 && !claim_page(r, pos / geo.page_tokens)) {
-                std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) pos);
-                return 3;
-            }
-            if (pos % geo.page_tokens == 0 && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
-            CompositionHook::WindowRow w;
-            w.stream_id = s; w.token = r.toks[(size_t) pos]; w.pos = pos; w.first = (pos == 0);
-            wrows.push_back(w);
-            StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
-            srows.push_back(sr);
         }
         if (wrows.empty()) break;
 
@@ -976,6 +983,10 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
 
         std::vector<float> row((size_t) n_vocab);
         for (size_t i = 0; i < wrows.size(); ++i) {
+            if (i + 1 < wrows.size() && wrows[i + 1].stream_id == wrows[i].stream_id) {
+                ++runs[(size_t) wrows[i].stream_id].pos;   // DIAG (prompt-window): logits buffer = stream's LAST row
+                continue;
+            }
             const float* lg = hook.logits_dev(wrows[i].stream_id);
             if (!lg) { std::printf("no logits for stream %lld\n", (long long) wrows[i].stream_id); return 2; }
             cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
