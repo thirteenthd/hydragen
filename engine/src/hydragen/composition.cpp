@@ -1343,6 +1343,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         std::fprintf(stderr, "diag fetch fault L28 after combine\n"), std::fflush(stderr);
         failed_ = true; err_ = "fetch fault"; return;
     }
+    v2_dump_row("moeW", layer, w_dev_, K);
     v2_dump_row("ffn", layer, bo_, N);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
