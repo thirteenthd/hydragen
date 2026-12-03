@@ -1343,7 +1343,8 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         std::fprintf(stderr, "diag fetch fault L28 after combine\n"), std::fflush(stderr);
         failed_ = true; err_ = "fetch fault"; return;
     }
-    if (layer == 9) { v2_dump_row("parts", layer, parts_dev_, K * N); v2_dump_row("shrd", layer, shared_, N); }
+    if (layer == 9) { v2_dump_row("parts", layer, parts_dev_, K * N); v2_dump_row("shrd", layer, shared_, N);
+                      v2_dump_row("moeW2", layer, w_dev_, n * K); v2_dump_row("shrd2", layer, shared_, n * N); }
     v2_dump_row("moeW", layer, w_dev_, K);
     v2_dump_row("ffn", layer, bo_, N);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
