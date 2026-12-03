@@ -81,66 +81,6 @@ static bool env_on(const char* name, bool def) {
     return e == nullptr ? def : std::atoi(e) != 0;
 }
 
-// Debug aid (STRATA_V2_DUMP=path): row 0 of the current window at each block stage, to localize a parity
-// divergence.  Never set in a gate run.  Records: {int32 tag_len, tag, int32 layer, int32 n, n float32}.
-static void v2_dump_host(const char* tag, int layer, const float* host, int64_t n) {
-    static const char* path = std::getenv("STRATA_V2_DUMP");
-    if (path == nullptr || host == nullptr || !path[0]) return;
-    static FILE* f = nullptr;
-    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
-    const int32_t tl = (int32_t) std::strlen(tag), lv = (int32_t) layer, nn = (int32_t) n;
-    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, (size_t) tl, f);
-    std::fwrite(&lv, 4, 1, f); std::fwrite(&nn, 4, 1, f);
-    std::fwrite(host, 4, (size_t) n, f);
-    std::fflush(f);
-}
-static void v2_dump_row(const char* tag, int layer, const float* dev, int64_t n) {
-    static const char* path = std::getenv("STRATA_V2_DUMP");
-    if (path == nullptr || dev == nullptr) return;
-    static FILE* f = nullptr;
-    static float* h = nullptr;
-    static int64_t cap = 0;
-    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
-    if (n > cap) {
-        if (h != nullptr) cudaFreeHost(h);
-        h = nullptr; cap = 0;
-        if (cudaMallocHost((void**) &h, (size_t) n * 4) != cudaSuccess) { cudaGetLastError(); return; }
-        cap = n;
-    }
-    // Order the copy against the window stream: the composition runs on a non-default stream and a legacy-stream
-    // cudaMemcpy is NOT ordered against it - without this the dumps read stale/zero buffers (the exactly-zero
-    // mix0/hmix rows and the one-stage-lag duplication were this artifact).
-    if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return; }
-    if (cudaMemcpy(h, dev, (size_t) n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return; }
-    const int32_t tl = (int32_t) std::strlen(tag), nn = (int32_t) n;
-    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, tl, f);
-    std::fwrite(&layer, 4, 1, f); std::fwrite(&nn, 4, 1, f);
-    std::fwrite(h, 4, nn, f);
-    std::fflush(f);
-}
-
-static void v2_dump_bytes(const char* tag, int layer, const void* dev, int64_t nbytes) {
-    static const char* path = std::getenv("STRATA_V2_DUMP");
-    if (path == nullptr || dev == nullptr || (nbytes & 3) || nbytes <= 0) return;
-    static FILE* f = nullptr;
-    static unsigned char* h = nullptr;
-    static int64_t cap = 0;
-    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
-    if (nbytes > cap) {
-        if (h != nullptr) cudaFreeHost(h);
-        h = nullptr; cap = 0;
-        if (cudaMallocHost((void**) &h, (size_t) nbytes) != cudaSuccess) { cudaGetLastError(); return; }
-        cap = nbytes;
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return; }
-    if (cudaMemcpy(h, dev, (size_t) nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return; }
-    const int32_t tl = (int32_t) std::strlen(tag), nn = (int32_t) (nbytes >> 2);
-    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, tl, f);
-    std::fwrite(&layer, 4, 1, f); std::fwrite(&nn, 4, 1, f);
-    std::fwrite(h, 1, (size_t) nbytes, f);
-    std::fflush(f);
-}
-
 // verify.cpp:415 device_is_sm75(), reimplemented (that TU is not linked): the STRATA_QIL default.
 static bool device_sm75() {
     static const bool ok = [] {
@@ -599,30 +539,6 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
-    // Diagnostic ablations: zero a state stream at every window start (pos > 0) to measure that
-    // stream's contribution to the residual decode-step divergence. Never set for a gate run.
-    static const bool zero_gdn = env_on("STRATA_V2_ZERO_GDN", false);
-    static const bool zero_ple = env_on("STRATA_V2_ZERO_PLE", false);
-    static const bool zero_conv = env_on("STRATA_V2_ZERO_CONV", false);
-    if ((zero_gdn || zero_ple || zero_conv) && !rows.empty() && rows[0].pos > 0) {
-        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-        for (auto& kv : streams_) {
-            StreamCtx& c = kv.second;
-            if (zero_gdn) {
-                cudaMemsetAsync(c.handle.gdn_state, 0, (size_t) sb.state_bytes, s);
-                cudaMemsetAsync(c.handle.gdn_conv, 0, (size_t) sb.conv_bytes, s);
-                if (cfg_.gdn_bf16 && c.gdn_state_f32)
-                    cudaMemsetAsync(c.gdn_state_f32, 0,
-                                    (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4, s);
-            }
-            if (zero_conv) cudaMemsetAsync(c.handle.gdn_conv, 0, (size_t) sb.conv_bytes, s);
-            if (zero_ple) cudaMemsetAsync(c.handle.ple_hist, 0, (size_t) sb.ple_bytes, s);
-        }
-    }
-    if (!rows.empty() && rows[0].pos == 1)
-        for (auto& kv : streams_)
-            v2_dump_row("plehist", -3, (const float*) kv.second.handle.ple_hist,
-                        (int64_t) sk::NG_HIST * sk::NG_HC_DIM);
     if ((int64_t) rows_.size() > MT_) { err = "begin_window: the window is wider than kWindowMaxT"; return false; }
     for (const auto& r : rows) {
         auto it = streams_.find(r.stream_id);
@@ -657,14 +573,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             // callee read [lo(prev0), hi(prev0)] on little-endian - the second predecessor would be the high word of
             // the first (0 or -1), not prev1.  Materialize the int32 pair instead.
             const int32_t prev32[2] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1] };
-            v2_dump_host("pleconst", -9, (const float*) (const void*) &ple_consts_, (int) (sizeof(ple_consts_) / 4));
             sk::ngram_rows(&tok32, prev32, 1, ple_consts_, rows16);
-            v2_dump_host("plerow", -1, (const float*) (const void*) rows16, sk::PLE_N_HEADS);
-            {
-                int32_t aux[4] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1],
-                                   (int32_t) r.token, (int32_t) r.stream_id };
-                v2_dump_host("pleprv", -1, (const float*) (const void*) aux, 4);
-            }
             if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
             if (!ple_table_.collect(c.ple_emb_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
             if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4,
@@ -704,9 +613,6 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
-    v2_dump_row("emb", -1, emb_, g.n_embd);
-    v2_dump_row("R0", -1, R_, g.hc * g.n_embd);
-    v2_dump_row("ple", -1, ple_win_, g.n_embd);
     return true;
 }
 
@@ -733,20 +639,6 @@ bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, 
 bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
     const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
-    if (gdn_i == 20)
-        std::fprintf(stderr, "diag gdn_in gdn_i=%lld: bf16=%p off=%llu state_f/l=%llu n_gdn=%lld state_bytes=%llu conv=%p conv_bytes=%llu f32=%p\n",
-                     (long long) gdn_i, (const void*) c.gdn_state_bf16,
-                     (unsigned long long) (gdn_i * sb.state_floats_per_layer * 2),
-                     (unsigned long long) sb.state_floats_per_layer, (long long) n_gdn_,
-                     (unsigned long long) sb.state_bytes, (void*) c.handle.gdn_conv,
-                     (unsigned long long) sb.conv_bytes, (void*) c.gdn_state_f32), std::fflush(stderr);
-    if (gdn_i == 20 && cfg_.gdn_bf16) {   // same span through the driver's own copy engine
-        cudaError_t me = cudaMemcpy(c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                                    c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
-                                    (size_t) sb.state_floats_per_layer * 2, cudaMemcpyDeviceToDevice);
-        std::fprintf(stderr, "diag memcpy gdn_i=20: %s\n", cudaGetErrorString(me)), std::fflush(stderr);
-        if (me != cudaSuccess) cudaGetLastError();
-    }
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -767,13 +659,6 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
-    if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
-        std::fprintf(stderr, "diag sticky pre-execute L%d: %s\n", layer, cudaGetErrorString(le)), std::fflush(stderr);
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // fault carried in from layer 27's tail?
-        cudaError_t le = cudaGetLastError();
-        std::fprintf(stderr, "diag gdn fault carried into L28 entry: %s\n", cudaGetErrorString(le)), std::fflush(stderr);
-        failed_ = true; err_ = "gdn fault"; return;
-    }
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
     const sc::ModelGeometry& g = model_->geometry();
@@ -814,12 +699,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
-        } else if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // localize: the conversion itself
-            cudaGetLastError();
-            std::fprintf(stderr, "diag gdn fault L28 in the state-in conversion\n"), std::fflush(stderr);
-            failed_ = true; err_ = "gdn fault"; return;
-        } else if (layer == 28 && cfg_.gdn_bf16) {
-            std::fprintf(stderr, "diag gdn L28 state-in clean\n"), std::fflush(stderr);
         }
     }
 
@@ -838,18 +717,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             wu[half] = need((std::string(pfx[half]) + "up.weight").c_str());
             wi[half] = need((std::string(pfx[half]) + "inject.weight").c_str());
             if (!wn[half] || !wd[half] || !wu[half] || !wi[half]) return;
-        }
-    }
-    if (layer == 0) {   // one-time diag: the mixer weights as the dense table hands them over (metadata only -
-        // a shape-only pack row's data pointer can be unmapped, and dereferencing it is exactly what to catch)
-        for (int half = 0; half < 2; ++half) {
-            const sc::WeightRef* w4[4] = { wn[half], wd[half], wu[half], wi[half] };
-            const char* nm[4] = { "norm", "down", "up", "inject" };
-            for (int j = 0; j < 4; ++j)
-                std::fprintf(stderr, "diag hc w L0 half%d %s: kind=%d bytes=%lld data=%p native=%p ntype=%d\n", half,
-                             nm[j], (int) w4[j]->kind, (long long) w4[j]->bytes, (const void*) w4[j]->data,
-                             (const void*) w4[j]->native_data, (int) w4[j]->native_type);
-            std::fflush(stderr);
         }
     }
     auto gr_read_group = [&](int half, bool apply, const float* inj_prev, float* inj_out) -> bool {
@@ -933,7 +800,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         for (int t = 0; t < n && perr_ok; ++t) {
             StreamCtx& c = streams_.at(rows_[t].stream_id);
             sk::PleWeights pw = c.ple.w;
-            if (t == 0) v2_dump_row("Rpre", 1, R_, HC * N);
             if (batched) {
                 pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
                 pw.pre_value = ple_val_win_ + (size_t) t * N;
@@ -941,30 +807,16 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!multi_write)
                 sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
                              sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
-            if (t == 0) v2_dump_row("inj2", 1, inj2_ + (size_t) t * HC, HC);
-            if (t == 0) v2_dump_row("Rmid", 1, R_, HC * N);
             sk::PleOut po{};
             po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
             po.result = R_ + (size_t) t * HC * N;
-            po.conv = ple_key_win_;   // DIAGNOSTIC: capture the conv row (ple_key_win_ is unused at n == 1)
             float* hist = c.ple.hist;
-            static bool ple_diag_done = false;
-            if (!ple_diag_done) { ple_diag_done = true;   // one-shot: ple_block returns silently on any null input
-                std::fprintf(stderr, "diag ple L1 t%d: emb=%p hidden=%p hist=%p result=%p scratch=%p key=%p val=%p conv=%p\n",
-                             t, (const void*) (ple_win_ + (size_t) t * N), (const void*) po.result, (const void*) hist,
-                             (const void*) po.result, (const void*) ple_scratch_win_, (const void*) pw.key_bf16,
-                             (const void*) pw.value_bf16, (const void*) pw.conv1d_f16), std::fflush(stderr); }
             if (ple_batch_kv)
                 sk::ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, po.result, hist, pw, po,
                                         ple_scratch_win_, (void*) s);
             else
                 sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
             sk::ple_history_advance(hist, po.normalized, (void*) s);
-            if (t == 0) {
-                v2_dump_row("Rple", 1, R_, HC * N);
-                v2_dump_row("plenorm", 1, po.normalized, sk::NG_HC_DIM);
-                if (po.conv) v2_dump_row("pleconv", 1, po.conv, sk::NG_HC_DIM);
-            }
         }
         (void) perr_ok;
     }
@@ -972,12 +824,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
     const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
-    v2_dump_row("mix0", layer, mixed_, N);
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // localize: fault before quant_in?
-        cudaGetLastError();
-        std::fprintf(stderr, "diag gdn fault L28 before quant_in\n"), std::fflush(stderr);
-        failed_ = true; err_ = "gdn fault"; return;
-    }
 
     if (!qsa) {
         // ======================= GDN (verify.cpp:1660-1812, the batch_rec_ arms) =======================
@@ -993,49 +839,23 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return;
         if (!native_of(wqkv, "attn_qkv.weight") || !native_of(wg, "attn_gate.weight") ||
             !native_of(wout, "ssm_out.weight")) return;
-        if (layer == 28) {
-            std::fprintf(stderr, "diag gdnw L28: qkv kind=%d bytes=%llu data=%p native=%p type=%d | gate native=%p type=%d | out native=%p type=%d\n",
-                         (int) wqkv->kind, (unsigned long long) wqkv->bytes, (const void*) wqkv->data,
-                         (const void*) wqkv->native_data, wqkv->native_type,
-                         (const void*) wg->native_data, wg->native_type,
-                         (const void*) wout->native_data, wout->native_type);
-            FILE* m = fopen("/proc/self/maps", "r");   // which mapping holds the L28 native pointer?
-            char ln[512];
-            while (m && fgets(ln, sizeof ln, m))
-                if (strstr(ln, "gguf") || strstr(ln, "77a73")) fputs(ln, stderr);
-            if (m) fclose(m);
-            std::fflush(stderr);
-        }
         float* qkv = qkv_L_ + (size_t) gdn_i * MT_ * C;
         float* hb = h_L_ + (size_t) gdn_i * MT_ * C;
         float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
         float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
         const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-        #define V2_GDN_SYNC(tag) do { if (cfg_.gdn_bf16 && cudaDeviceSynchronize() != cudaSuccess) { \
-            cudaGetLastError(); std::fprintf(stderr, "diag gdn fault L%d after %s\n", layer, tag), std::fflush(stderr); \
-            failed_ = true; err_ = "gdn fault"; return; } } while (0)
         if (!q8_attn) quant_in(mixed_, (int) N);
-        V2_GDN_SYNC("mm-wqkv");
         mm(wqkv, qkv, (int) N, (int) C);
-        V2_GDN_SYNC("conv-loop");
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
         for (int t = 0; t < n; ++t) {
             StreamCtx& c = streams_.at(rows_[t].stream_id);
             const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
-            if (gdn_i == 0 && t == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: conv commit check
-                v2_dump_row("cx0", layer, cx, 8);
-                v2_dump_row("cx1", layer, cx + sb.conv_floats_per_layer / 3, 8);
-                v2_dump_row("cx2", layer, cx + 2 * (sb.conv_floats_per_layer / 3), 8);
-                v2_dump_row("qkv0", layer, qkv + (size_t) t * C, 8);
-            }
             sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
                                   (int) (2 * HK), EPS, 1, (void*) s, 0, true);
         }
-        V2_GDN_SYNC("conv-committed");
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
-        V2_GDN_SYNC("ab-multi");
         mm(wg, z_, (int) N, (int) ZV);
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
         // keeps its token, so n_keep = one).
@@ -1047,15 +867,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                     y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
         }
         quant_in(y_, (int) ZV);
-        V2_GDN_SYNC("recurrence");
         mm(wout, bo_, (int) ZV, (int) N);
-        v2_dump_row("attn", layer, bo_, N);
         for (size_t r = 0; r < rows_.size(); ++r) {
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
-        V2_GDN_SYNC("state-out");
-        #undef V2_GDN_SYNC
     } else {
         // ======================= QSA (verify.cpp:1812-2232, the batch_rec_ arms) =======================
         const sc::WeightRef* wik = need("indexer.k_proj.weight");
@@ -1133,15 +949,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
                                           (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
         }
-        if (qsa_i == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: KV arena carryover across windows
-            auto& sx0 = streams_.at(rows_[0].stream_id).qsa[0];
-            v2_dump_row("kva", layer, (const float*) sx0.k_q, 1024);
-            v2_dump_row("vva", layer, (const float*) sx0.v_q, 1024);
-            v2_dump_row("dead", layer, (const float*) sx0.idx_dead, 64);
-            v2_dump_row("tail", layer, (const float*) sx0.idx_tail, 256);
-            v2_dump_row("ksa", layer, (const float*) sx0.k_scale, 64);   // FP16 cells: decode as half on the host
-            v2_dump_row("vsa", layer, (const float*) sx0.v_scale, 64);
-        }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
@@ -1201,10 +1008,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                  1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
             sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
                                sh_, sel_ + (size_t) t * cap_, (void*) s);
-            if (qsa_i == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: block scores + selection
-                v2_dump_row("scor", layer, scores_ + (size_t) t * max_blocks_, 8);
-                v2_dump_row("sel", layer, (const float*) (sel_ + (size_t) t * cap_), 8);
-            }
             sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx), sel_ + (size_t) t * cap_,
                                       step_dev_ + t * sk::kStepCount, cap_, sh_,
                                       attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
@@ -1217,13 +1020,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
-        v2_dump_row("attn", layer, bo_, N);
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
     // expert's gate row does NOT ride in the router launch (sg_ready stays false, the flag word is 0).
     const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);
-    v2_dump_row("mix1", layer, mixed_, N);
     (void) q8_ffn;
     const sc::WeightRef* w_router = model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
     static const bool dec_batch_r = env_on("STRATA_DEC_BATCH", true);
@@ -1245,11 +1046,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         }
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute router layer " + std::to_string(layer) + ": " + e.what(); return;
-    }
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "diag moe fault L28 after router\n"), std::fflush(stderr);
-        failed_ = true; err_ = "moe fault"; return;
     }
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
@@ -1286,17 +1082,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
         sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
                                 shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
-        if (layer == 9) v2_dump_bytes("q81A", layer, xq_, 4096);
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
     }
     if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
         failed_ = true; err_ = "execute: the shared-expert join could not be recorded"; return;
-    }
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "diag moe fault L28 after publish+shared-fork\n"), std::fflush(stderr);
-        failed_ = true; err_ = "moe fault"; return;
     }
 }
 
@@ -1308,8 +1098,6 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
 void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
-    if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
-        std::fprintf(stderr, "diag sticky pre-fetch L%d: %s\n", layer, cudaGetErrorString(le)), std::fflush(stderr);
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
@@ -1334,9 +1122,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    if (layer == 0 && disp_.fail != nullptr)
-        std::fprintf(stderr, "diag pool fail L0: %s (fail_layer=%lld)\n", disp_.fail,
-                     (long long) disp_.fail_layer), std::fflush(stderr);
+    if (disp_.fail != nullptr) {   // a latched pool failure is fatal: never let stale parts ride on
+        failed_ = true;
+        err_ = "fetch layer " + std::to_string(layer) + ": expert pool: " + disp_.fail;
+        return;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
@@ -1346,11 +1136,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
     }
     sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "diag fetch fault L28 after copy_from_mapped\n"), std::fflush(stderr);
-        failed_ = true; err_ = "fetch fault"; return;
-    }
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
@@ -1361,15 +1146,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
-    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "diag fetch fault L28 after combine\n"), std::fflush(stderr);
-        failed_ = true; err_ = "fetch fault"; return;
-    }
-    if (layer == 9) { v2_dump_row("parts", layer, parts_dev_, K * N); v2_dump_row("shrd", layer, shared_, N); }
-    v2_dump_row("moeW2", layer, w_dev_, n * K); v2_dump_row("shrd2", layer, shared_, n * N);
-    v2_dump_row("moeW", layer, w_dev_, K);
-    v2_dump_row("ffn", layer, bo_, N);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
     if (layer == (int) g.n_layers - 1) {
@@ -1380,7 +1156,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             for (int t = 0; t < n; ++t)
                 sk::gr_write(R_ + (size_t) t * g.hc * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * g.hc,
                              sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) t * g.hc * N, (void*) s);
-        v2_dump_row("Rf", layer, R_, g.hc * N);
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
@@ -1442,7 +1217,6 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             return false;
         }
         if (!model_->head().loaded()) { err = "finish_window: the native head is not loaded"; return false; }
-        if (h0 == 0) v2_dump_row("hmix", -2, head_mixed_, N);
         if (!q8_head) sk::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, (void*) s);
         if (mmvq_il && sk::native_mmvq_il_supported(model_->head().type(), HT, (int) g.n_vocab)) {
             if (HT >= 2) sk::native_q8_1_interleave(xq_, xil_, (int) N, HT, (void*) s);
@@ -1452,7 +1226,6 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             sk::native_mmvq(model_->head().type(), model_->head().weights(), xq_,
                             head_logits_ + (size_t) h0 * g.n_vocab, (int) N, (int) g.n_vocab, HT, (void*) s);
         }
-        if (h0 == 0) v2_dump_row("logits", -2, head_logits_, g.n_vocab);
     }
     for (int t = 0; t < T; ++t) {
         StreamCtx& c = streams_.at(rows[t].stream_id);

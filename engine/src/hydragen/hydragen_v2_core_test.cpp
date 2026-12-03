@@ -798,7 +798,6 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
                 (int) hits);
     std::string err;
-    static const bool prompt_window = [] { const char* e = std::getenv("STRATA_V2_PROMPT_WINDOW"); return e && e[0] == '1'; }();
     std::vector<std::vector<int32_t>> prompts;
     {   // comma-separated token files
         size_t at = 0;
@@ -820,38 +819,11 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     const int64_t n_streams = (int64_t) prompts.size();
 
     ModelCore mc;
-    if (getenv("HG2_DIAG_SKIP")) {
-        std::vector<std::string> shards{g_native_gguf, g_ple_gguf};
-        std::set<std::string> skip;
-        if (!strata::core::NativeDense::served_names(shards, true, skip, err))
-            std::printf("diag served_names fail: %s\n", err.c_str());
-        else
-            std::printf("diag skip set: size=%zu has_qkv=%d has_gate=%d has_ssm=%d\n", skip.size(),
-                        (int) skip.count("blk.0.attn_qkv.weight"), (int) skip.count("blk.0.attn_gate.weight"),
-                        (int) skip.count("blk.0.ssm_out.weight"));
-    }
     ModelCore::Config mcfg;
     mcfg.pack_dir = g_pack_dir;
     mcfg.native_shards = {g_native_gguf, g_ple_gguf};
     mcfg.expert_profile = g_expert_profile;
     if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
-    {   // diagnostic: is the GDN qkv projection native-attached?
-        const char* names[] = {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
-                               "blk.3.attn_q.weight", "blk.3.attn_output.weight",
-                               "blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
-                               "blk.1.ple_norm_key.weight", "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight",
-                               "blk.1.ple_conv1d.weight",
-                               "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"};
-        for (const char* n : names) {
-            auto* wr = mc.weights().find(n);
-            std::printf("diag %s: %s kind=%d bytes=%llu code_bits=%d codes=%llu scales=%llu data=%p native=%p type=%d\n", n, wr ? "found" : "ABSENT",
-                        wr ? (int) wr->kind : -1, wr ? (unsigned long long) wr->bytes : 0ull, wr ? wr->code_bits : -1,
-                        wr ? (unsigned long long) wr->codes_bytes : 0ull,
-                        wr ? (unsigned long long) wr->scales_bytes : 0ull,
-                        wr ? (const void*) wr->data : nullptr,
-                        wr ? wr->native_data : nullptr, wr ? wr->native_type : -1);
-        }
-    }
 
     const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
     if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
@@ -950,11 +922,8 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;         // this stream is done
             const int64_t pos = r.pos;
-            // DIAGNOSTIC (STRATA_V2_PROMPT_WINDOW): feed the stream's first prompt rows in ONE window, so the
-            // chain is built inside the window from fresh state instead of across window boundaries.
-            const int64_t pw = (prompt_window && step == 0) ? std::min((int64_t) r.toks.size(), (int64_t) 16) : 1;
-            for (int64_t k = 0; k < pw; ++k) {
-                const int64_t p = pos + k;
+            {
+                const int64_t p = pos;
                 if (p > 0 && p % geo.page_tokens == 0) {
                     // the previous page's 64th token was written in the PREVIOUS window: seal it (inline dedup)
                     seal_pages(r, p / geo.page_tokens - 1);
@@ -983,10 +952,6 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
 
         std::vector<float> row((size_t) n_vocab);
         for (size_t i = 0; i < wrows.size(); ++i) {
-            if (i + 1 < wrows.size() && wrows[i + 1].stream_id == wrows[i].stream_id) {
-                ++runs[(size_t) wrows[i].stream_id].pos;   // DIAG (prompt-window): logits buffer = stream's LAST row
-                continue;
-            }
             const float* lg = hook.logits_dev(wrows[i].stream_id);
             if (!lg) { std::printf("no logits for stream %lld\n", (long long) wrows[i].stream_id); return 2; }
             cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
