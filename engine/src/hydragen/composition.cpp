@@ -894,8 +894,13 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
         float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
         const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        #define V2_GDN_SYNC(tag) do { if (cfg_.gdn_bf16 && cudaDeviceSynchronize() != cudaSuccess) { \
+            cudaGetLastError(); std::fprintf(stderr, "diag gdn fault L%d after %s\n", layer, tag), std::fflush(stderr); \
+            failed_ = true; err_ = "gdn fault"; return; } } while (0)
         if (!q8_attn) quant_in(mixed_, (int) N);
+        V2_GDN_SYNC("mm-wqkv");
         mm(wqkv, qkv, (int) N, (int) C);
+        V2_GDN_SYNC("conv-loop");
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
         for (int t = 0; t < n; ++t) {
@@ -904,8 +909,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
                                   (int) (2 * HK), EPS, 1, (void*) s, 0, true);
         }
+        V2_GDN_SYNC("conv-committed");
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
+        V2_GDN_SYNC("ab-multi");
         mm(wg, z_, (int) N, (int) ZV);
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
         // keeps its token, so n_keep = one).
@@ -917,12 +924,15 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                     y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
         }
         quant_in(y_, (int) ZV);
+        V2_GDN_SYNC("recurrence");
         mm(wout, bo_, (int) ZV, (int) N);
         v2_dump_row("attn", layer, bo_, N);
         for (size_t r = 0; r < rows_.size(); ++r) {
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
+        V2_GDN_SYNC("state-out");
+        #undef V2_GDN_SYNC
     } else {
         // ======================= QSA (verify.cpp:1812-2232, the batch_rec_ arms) =======================
         const sc::WeightRef* wik = need("indexer.k_proj.weight");
