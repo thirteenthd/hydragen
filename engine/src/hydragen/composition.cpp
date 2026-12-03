@@ -631,6 +631,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             *c.ple_token_host = (int32_t) r.token;
             uint32_t rows16[sk::PLE_N_HEADS];
             const int32_t tok32 = (int32_t) r.token;
+            v2_dump_host("pleconst", -9, (const float*) (const void*) &ple_consts_, (int) (sizeof(ple_consts_) / 4));
             sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
             v2_dump_host("plerow", -1, (const float*) (const void*) rows16, sk::PLE_N_HEADS);
             {
