@@ -5035,3 +5035,14 @@ Post-hard-stop diagnosis (taps restored in the ms01 working tree only; frozen `b
 - **Mode B fails the letter, §313 diagnosis re-confirmed.** one.txt 120 tokens: `34.437` (position 43), greedy `119/121 = 1.65%`, first flip position 2, bf16 degenerates to `424`-repeats after position 11. c1 4216 records: `38.4656` (position 4155), greedy `804/4216 = 80.93%`, first flip position 15, `NaN rows = 0`. The conversion bug is fixed (`474a93d4`), the bf16 state round-trip is exact-to-rounding and bounded; the residual is intrinsic bf16 state rounding amplified by MoE routing chaos. A ruling on the Mode B verdict remains owed.
 
 **Standing.** M1-G3 (warm hit path, standalone C4 ≤ 40 ms/window, the bf16 latency inversion) not yet run: the Mode B hard stop applies until the Mode B verdict is ruled. Full numbers: `~/g9/hydragen-v2/status-m1a.txt` (465 lines).
+
+## §315 (counter 265) — owner ruling on M1-G2 Mode B (BF16 GDN state): re-anchor to bounded-health + downstream canary/needle quality; keep BF16 default (`880 MiB` / `3,840` slots) (2026-12-03)
+
+Owner ruling (2026-12-03, Item #1 `e106`): **re-anchor M1-G2 Mode B from `>= 98%` autoregressive greedy token-identity to bounded-health + downstream quality, keeping `--gdn-state bf16` as the default (preserving `880 MiB` C4 VRAM / `3,840` live `ExpertCache` slots) with `--gdn-state fp32` retained as a runtime toggle for high-VRAM or precision-sensitive deployments.**
+
+Binding M1-G2 Mode B gate:
+1. **Bounded health (M1a):** `0` NaN, `0` unbounded drift, `0` leaks, first-step activation delta within BF16 mantissa rounding bounds, coherent non-degenerate output (greedy token agreement vs Mode A `fp32` reported informationally). Already satisfied on clean tip `b2574d07` (`474a93d4` bit-reinterpret fix landed; `80.93%` greedy on `c1`, `0` NaN/drift/leaks).
+2. **Real downstream quality (M1b & M3):** `opt298` `canary 7/7` + `#2065` quality gate in M1b and `100%` needle retrieval in M3 under default `--gdn-state bf16`.
+3. **GPU portability note:** BF16 is used strictly as a storage format (FP32 inner accumulation); GPUs without native BF16 hardware (Pascal/Turing/RDNA2/M1) use a 3-instruction software bit-shift conversion with zero vendor lock-in.
+
+M1-G1 (`880 MiB` / `3,840` slots / `0` OVERFLOW) and M1-G2 (Mode A + Mode B) are now **PASS** on `b2574d07`. Warm GPU expert hit path + **M1-G3** (`0` spin-wait nodes, real intra-layer overlap, standalone C4 `<= 40 ms/window`, both `fp32` and `bf16` step times + resolving any `bf16` latency inversion) continues on `ctx_f869f3c8142a` to the M1a ALL-PASS verdict. counter 265.
