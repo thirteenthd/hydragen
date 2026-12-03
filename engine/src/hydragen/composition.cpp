@@ -838,6 +838,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         for (int t = 0; t < n && perr_ok; ++t) {
             StreamCtx& c = streams_.at(rows_[t].stream_id);
             sk::PleWeights pw = c.ple.w;
+            if (t == 0) v2_dump_row("Rpre", 1, R_, HC * N);
             if (batched) {
                 pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
                 pw.pre_value = ple_val_win_ + (size_t) t * N;
@@ -845,16 +846,24 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!multi_write)
                 sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
                              sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
+            if (t == 0) v2_dump_row("Rmid", 1, R_, HC * N);
             sk::PleOut po{};
             po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
             po.result = R_ + (size_t) t * HC * N;
             float* hist = c.ple.hist;
+            static bool ple_diag_done = false;
+            if (!ple_diag_done) { ple_diag_done = true;   // one-shot: ple_block returns silently on any null input
+                std::fprintf(stderr, "diag ple L1 t%d: emb=%p hidden=%p hist=%p result=%p scratch=%p key=%p val=%p conv=%p\n",
+                             t, (const void*) (ple_win_ + (size_t) t * N), (const void*) po.result, (const void*) hist,
+                             (const void*) po.result, (const void*) ple_scratch_win_, (const void*) pw.key_bf16,
+                             (const void*) pw.value_bf16, (const void*) pw.conv1d_f16), std::fflush(stderr); }
             if (ple_batch_kv)
                 sk::ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, po.result, hist, pw, po,
                                         ple_scratch_win_, (void*) s);
             else
                 sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
             sk::ple_history_advance(hist, po.normalized, (void*) s);
+            if (t == 0) v2_dump_row("Rple", 1, R_, HC * N);
         }
         (void) perr_ok;
     }
