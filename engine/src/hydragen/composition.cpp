@@ -96,6 +96,10 @@ static void v2_dump_row(const char* tag, int layer, const float* dev, int64_t n)
         if (cudaMallocHost((void**) &h, (size_t) n * 4) != cudaSuccess) { cudaGetLastError(); return; }
         cap = n;
     }
+    // Order the copy against the window stream: the composition runs on a non-default stream and a legacy-stream
+    // cudaMemcpy is NOT ordered against it - without this the dumps read stale/zero buffers (the exactly-zero
+    // mix0/hmix rows and the one-stage-lag duplication were this artifact).
+    if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return; }
     if (cudaMemcpy(h, dev, (size_t) n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return; }
     const int32_t tl = (int32_t) std::strlen(tag), nn = (int32_t) n;
     std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, tl, f);
