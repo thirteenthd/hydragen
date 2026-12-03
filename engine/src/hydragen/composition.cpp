@@ -1264,6 +1264,8 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
         sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
                                 shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+        if (layer == 9) { v2_dump_row("shgt", layer, sh_gate_, 256); v2_dump_row("shup", layer, sh_up_, 256);
+                          v2_dump_row("shg", layer, sh_g_, 1); }
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
     }
