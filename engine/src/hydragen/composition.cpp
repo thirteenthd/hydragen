@@ -119,6 +119,28 @@ static void v2_dump_row(const char* tag, int layer, const float* dev, int64_t n)
     std::fflush(f);
 }
 
+static void v2_dump_bytes(const char* tag, int layer, const void* dev, int64_t nbytes) {
+    static const char* path = std::getenv("STRATA_V2_DUMP");
+    if (path == nullptr || dev == nullptr || (nbytes & 3) || nbytes <= 0) return;
+    static FILE* f = nullptr;
+    static unsigned char* h = nullptr;
+    static int64_t cap = 0;
+    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
+    if (nbytes > cap) {
+        if (h != nullptr) cudaFreeHost(h);
+        h = nullptr; cap = 0;
+        if (cudaMallocHost((void**) &h, (size_t) nbytes) != cudaSuccess) { cudaGetLastError(); return; }
+        cap = nbytes;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); return; }
+    if (cudaMemcpy(h, dev, (size_t) nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return; }
+    const int32_t tl = (int32_t) std::strlen(tag), nn = (int32_t) (nbytes >> 2);
+    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, tl, f);
+    std::fwrite(&layer, 4, 1, f); std::fwrite(&nn, 4, 1, f);
+    std::fwrite(h, 1, (size_t) nbytes, f);
+    std::fflush(f);
+}
+
 // verify.cpp:415 device_is_sm75(), reimplemented (that TU is not linked): the STRATA_QIL default.
 static bool device_sm75() {
     static const bool ok = [] {
@@ -1264,8 +1286,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
         sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
                                 shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
-        if (layer == 9) { v2_dump_row("shgt", layer, sh_gate_, 256); v2_dump_row("shup", layer, sh_up_, 256);
-                          v2_dump_row("shg", layer, sh_g_, 1); }
+        if (layer == 9) v2_dump_bytes("q81A", layer, xq_, 4096);
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
     }
