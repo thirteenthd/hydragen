@@ -24,12 +24,15 @@ if(STRATA_ENABLE_CUDA)
   set(HYDRAGEN_V2_SOURCES src/core/vmm.cpp src/hydragen/vram_pool.cpp src/hydragen/paged_kv.cpp
       src/core/expert_cache.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
       src/core/remote_expert_opt.cu src/core/peer_experts.cpp src/core/conversation_memory.cpp
-      src/core/native_dense.cpp src/core/native_head.cpp
-      # KEEP-LIST (coordinator ruling msg_3de656539418, 2026-12-02): `layer.cpp` is the ONE composition source
-      # compiled into this target, UNMODIFIED - the §306 ruling bans the pipeline layer (generate/verify/drafters),
-      # not the kernel-sequence composition, and the parity gate pins the fused-variant arithmetic this file owns.
-      # It compiles with zero patches; any needed edit is a boundary event, reported not patched.
-      src/core/layer.cpp)
+      src/core/native_dense.cpp src/core/native_head.cpp)
+      # KEEP-LIST RESCISSION (coordinator ruling msg_7ce1ecc3ad61, 2026-12-03; architect concurrence
+      # msg_be6b8853bba3): `layer.cpp` is OUT.  The measured chain: the iq3_xxs pack records the GDN/QSA dense
+      # projections as shape-only rows (dst_bytes 0), layer.cpp:258 calls plane_ptrs unconditionally and latches
+      # "the planes add up to 0 B" - the shipped engine never drives native packs through layer.cpp (the
+      # generate.cpp native_pack gates); its decode runs entirely through the Verifier's kernel sequence.  M1a-3
+      # therefore composes natively in engine/src/hydragen/composition.cpp against the allowed strata_kernels
+      # closure, with verify.cpp read-only as documentation, never linked or patched.  No core composition source
+      # from src/core/ enters this target; the composition lives entirely under engine/.
   foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp v2_kernels.cu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
@@ -40,10 +43,10 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(hydragen_v2_core PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact strata_kernels_cpu ${_strata_gpu_runtime_target})
   # `strata_kernels` joins the link when the target calls a kernel - M1a-3's composition does (the paged QSA/
-  # GDN/MoE sequence in layer.cpp, the gather/scatter in v2_kernels.cu).  `strata_plan` carries the staged-launch
-  # helpers layer.cpp's block stages call; both measured against the d08ec81c closure: layer.cpp's 107 undefined
-  # symbols resolve across strata_core + strata_artifact + strata_kernels + strata_kernels_cpu + strata_plan with
-  # ZERO new libraries beyond these, and `strata_engine` still never appears.
+  # GDN/MoE sequence transcribed natively in engine/src/hydragen/composition.cpp, the gather/scatter in
+  # v2_kernels.cu).  `strata_plan` stays for the staged-launch helpers; both measured against the d08ec81c
+  # closure, and `strata_engine` still never appears: the composition calls the kernels directly, exactly as the
+  # Verifier's windows do, and verify.cpp itself is never compiled into this target.
   option(HYDRAGEN_V2_KERNELS "link strata_kernels into hydragen_v2_core (M1: paged QSA/GDN kernels)" OFF)
   if(HYDRAGEN_V2_KERNELS)
     target_link_libraries(hydragen_v2_core PUBLIC strata_kernels strata_plan)

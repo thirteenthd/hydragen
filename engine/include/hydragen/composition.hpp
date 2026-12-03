@@ -1,29 +1,36 @@
-// engine/include/hydragen/composition.hpp - the real per-layer composition inside WideBatchExecutor (M1a-3).
+// engine/include/hydragen/composition.hpp - the real per-layer composition wired into WideBatchExecutor (M1a-3).
 //
-// This is the hook that replaces M0's EchoLayer: every layer of every window runs the shipped engine's own
-// composition - `block_layer_pre` / `block_layer_post` from layer.cpp - against the v2 paged pools.  layer.cpp
-// is the ONE composition source on the keep-list (coordinator ruling msg_3de656539418, 2026-12-02): it compiles
-// UNMODIFIED, and the §306 boundary still bans the pipeline layer (generate.cpp, verify.cpp, the drafters), so
-// `strata_engine` stays off the link line.
+// BOUNDARY (coordinator ruling msg_7ce1ecc3ad61, 2026-12-03, architect concurrence msg_be6b8853bba3): the
+// layer.cpp keep-list is RESCINDED.  This hook composes NATIVELY in engine/src/hydragen/ against the allowed
+// strata_kernels closure, transcribing the Verifier's observed per-layer kernel sequence (src/core/verify.cpp
+// read as documentation, never linked or patched).  The §306 boundary still bans the pipeline layer:
+// `strata_engine` never appears on the link line, and no legacy composition source (layer.cpp included) is
+// compiled into hydragen_v2_core.  The anti-bypass invariants stand (architect msg_c033b09a3490): the
+// composition runs through PagedKvPool (inline dedup, refcount > 1 on a shared prefix), StreamStatePool,
+// VramPool and the AdmissionGate - no private arenas, no bypass of the pools.
 //
-// WHAT A WINDOW IS: one wide batch, one row per active stream, one token per row (the token path - the same
-// shape the frozen oracle runs with `--prefill-until 1`).  Row-batching is bit-stable per row (the §297
-// "4 rows both sides" parity), so a C4 window and four solo runs agree, which is what makes the oracle's solo
-// dumps a valid reference for the batched gate cases.
+// THE WINDOW IS THE UNIT OF WORK.  One wide batch = one window: every row is ONE token of ONE stream (the
+// shipped engine's `batch_rec_` row shape, the §297 bit-stability law), the window is at most kWindowMaxT
+// rows, and the hook's per-layer sequence runs once per window, not once per stream.  All window buffers live
+// at FIXED addresses (the Verifier's own law: a captured graph replays those addresses), so a window graph
+// survives eviction and mint - the pool moves pages under the slot ids, the slot ids never move under the
+// kernels.
 //
-// THE EXPERT PATH, AND WHY IT IS THE PARITY PATH: routing comes off the device (the doorbell's pinned
-// publish), the CPU pool computes the routed experts into pinned staging at FIXED addresses, and the parts
-// ride onto the device with `copy_from_mapped` on the side stream - the same pinned-staging discipline the
-// shipped token graph uses.  The GPU hit path (`moe_hit_*`) is OFF for the parity runs: the oracle's frozen
-// config makes hits and CPU bit-identical (`--expert-cache-cpu-order`, R4.2h), so routing everything to the
-// pool is the same arithmetic with fewer moving parts.  `use_hits` turns the GPU hit path on for the speed
-// runs once parity is banked.
+// THE EXPERT PATH IS THE PARITY PATH.  The router runs on the GPU (the pinned native router); the routed
+// experts run through the CPU pool (`expert_pool_dispatch`, the same adapter the shipped drive uses), staged
+// across pinned host buffers at fixed addresses with a cudaEvent crossing - never a GPU wait node.  The
+// shared expert runs on its own stream, forked after the publish and joined before the combine: the shipped
+// STRATA_SH_FORK_LATE order, and the intra-layer GPU||CPU overlap M1-G3 measures.  `use_hits` (the GPU hit
+// path) is reserved for the speed runs; the parity runs keep it off, where the frozen oracle config makes the
+// two paths bit-identical (`--expert-cache-cpu-order`, R4.2h's parity quantizer).
 //
-// THE OVERLAP, WITHOUT A SPIN: `execute(layer)` enqueues the block front, the router and (optionally) the GPU
-// hits; the executor then calls `fetch(layer)` on the side stream, where the host waits for the doorbell's
-// sequence (a CPU wait, never a GPU one), runs the pool, and enqueues the parts upload plus `block_layer_post`
-// on the side stream.  The pool's wall time overlaps the GPU's hit work; the join is an event.  There is no
-// `doorbell_wait` kernel and no batch-memop anywhere in this file - the census proves it.
+// THE INDEXER IS CO-PAGED.  Pooled FP16 indexer rows live in the paged arena (kCompIdx); per window row the
+// sealed blocks are gathered into the stream's dense pooled buffer (gather_indexer), the shipped indexer
+// kernels run unchanged, and a block that seals on this token is scattered back (scatter_indexer).  Dense
+// per-stream indexer rows would cost 4 x 23500 x 64 x 12 = 721 MiB alone and break the 960 MiB gate;
+// co-paged (43,900 unique tokens) costs 34 MiB.
+//
+// There is no `doorbell_wait` kernel and no batch-memop anywhere in this hook - the census proves it.
 #pragma once
 
 #include "hydragen/model_core.hpp"
@@ -33,10 +40,13 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -88,8 +98,8 @@ public:
     bool finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err);
     const float* logits_dev(int64_t stream_id) const;
 
-    /// LayerHook.  `execute` runs the block front through the router (and the GPU hits when enabled);
-    /// `fetch` runs the CPU pool and the block tail on the side stream.
+    /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
+    /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
     void execute(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
     void fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
     bool all_resident(int layer) const override { return false; }   ///< the pool is always in the loop
@@ -114,14 +124,6 @@ private:
         int64_t id = 0;
         StreamStatePool::Handle handle{};          ///< the StreamStatePool block (GDN/PLE running state)
 
-        // the composition's buffers, one set per stream (k = 1 row per stream per window)
-        void* arena = nullptr;                  ///< one allocation: gdn + qsa bufs + moe bufs + block bufs
-        strata::core::GdnBuffers gb{};
-        strata::core::QsaBuffers qb{};
-        strata::core::MoEBuffers mb{};
-        strata::core::BlockBuffers bb{};
-        strata::core::Doorbell db{};
-
         // per-QSA-layer states, wired onto the paged arenas
         std::vector<strata::core::QsaState> qsa;
         std::vector<int64_t> qsa_layers;        ///< the layer index behind each QsaState
@@ -131,23 +133,16 @@ private:
         // per-stream device staging the kernels read at fixed addresses
         float* gdn_state_f32 = nullptr;         ///< fp32 scratch the GDN kernels run on (bf16 mode)
         uint16_t* gdn_state_bf16 = nullptr;     ///< the StreamStatePool's bf16 state block
-        float* ple_hist = nullptr;              ///< the PLE history rows (device)
         int32_t* ple_token_host = nullptr;      ///< pinned: the token being decoded
         int32_t* ple_prev_host = nullptr;       ///< pinned: (2,) predecessors, oldest first
         float* ple_emb_host = nullptr;          ///< pinned: the gathered PLE row
-        float* ple_emb_dev = nullptr;
-        float* ple_scratch = nullptr;
-        float* y_miss = nullptr;                ///< pinned: the pool's parts staging
-        float* parts_dev = nullptr;             ///< device: the parts the post consumes
-        float* logits = nullptr;                ///< device: (n_vocab,)
-        float* d_emb = nullptr;                 ///< device: the embedded row
-        strata::core::PleRun ple{};
+        strata::core::PleRun ple{};             ///< hist/emb_dev/scratch/w/table (window-bound where shared)
         int64_t ple_prev[2] = {-1, -1};
         int64_t ple_token = -1;
         int64_t pos_next = 0;                   ///< the next cell this stream will write
+        float* logits = nullptr;                ///< device: (n_vocab,)
     };
 
-    bool init_stream_buffers(StreamCtx& c, std::string& err);
     void free_stream(StreamCtx& c);
     bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
@@ -177,6 +172,33 @@ private:
     int64_t n_qsa_ = 0, n_gdn_ = 0;
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
+
+    // ---- the window buffers (the Verifier's set, verify.cpp:1339-1420 + the sizing at 946-948), fixed
+    // addresses for the whole hook lifetime: row t of the window owns index t of every buffer.
+    bool alloc_window(std::string& err);
+    void free_window();
+    int MT_ = 0;                                  ///< kWindowMaxT
+    int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0, n_vocab_ = 0;
+    float *R_ = nullptr, *xn_ = nullptr, *emb_ = nullptr, *mixed_ = nullptr, *head_mixed_ = nullptr;
+    float *bo_ = nullptr, *shared_ = nullptr, *ple_win_ = nullptr, *ple_val_win_ = nullptr;
+    float *ple_key_win_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *rs_ = nullptr, *lo_ = nullptr;
+    int32_t *tok_dev_ = nullptr, *step_dev_ = nullptr, *pos_dev_ = nullptr;
+    float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;
+    float *z_ = nullptr, *y_ = nullptr, *idx_raw_L_ = nullptr;
+    float *qfull_ = nullptr, *qidx_ = nullptr, *qcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
+    float *kcur_ = nullptr, *vcur_ = nullptr, *scores_ = nullptr, *sel_ = nullptr, *attn_scratch_ = nullptr;
+    float *head_logits_ = nullptr, *router_logits_ = nullptr;
+    int32_t* ids_dev_ = nullptr;
+    float *w_dev_ = nullptr, *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr, *parts_dev_ = nullptr;
+    void* ple_scratch_win_ = nullptr;
+    void *xq_ = nullptr, *xil_ = nullptr;         ///< the quantized-column staging (native_mmvq's input)
+    int32_t* one_dev_ = nullptr;                  ///< the keep-row constant the GDN kernels read
+    // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)
+    int32_t *h_tok_ = nullptr, *h_step_ = nullptr, *h_pos_ = nullptr, *h_ids_ = nullptr;
+    float *h_x_ = nullptr, *h_w_ = nullptr, *h_ymiss_ = nullptr;
+    cudaEvent_t ev_pub_ = nullptr;                ///< the publish crossing (a CPU wait, never a GPU one)
+    cudaEvent_t ev_sh_fork_ = nullptr, ev_sh_join_ = nullptr;   ///< the shared-expert stream's fork/join
+    cudaStream_t sh_stream_ = nullptr;            ///< the shared expert's stream (the G||C overlap)
 };
 
 }  // namespace hydragen

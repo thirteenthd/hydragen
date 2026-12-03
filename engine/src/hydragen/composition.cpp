@@ -1,6 +1,18 @@
 // engine/src/hydragen/composition.cpp - the real per-layer composition (M1a-3).  See composition.hpp for the
-// laws this file enforces; the numbers it must reproduce are the §308 M1-G2 gates, and the arithmetic it runs
-// is layer.cpp's, unmodified, on the v2 paged pools.
+// laws this file enforces; the numbers it must reproduce are the §308 M1-G2 gates.
+//
+// RULING (coordinator msg_7ce1ecc3ad61; architect concurrence msg_be6b8853bba3): the layer.cpp keep-list is
+// rescinded, and this file composes NATIVELY against the allowed strata_kernels closure.  The sequence below is
+// the Verifier's observed per-layer kernel sequence (src/core/verify.cpp:1339-2645, READ as documentation and
+// never compiled or linked here) transcribed onto the v2 paged pools: the same batched entries the shipped
+// engine runs for a decode window, in the shipped order, with the shipped env defaults.  The arms transcribed
+// are the oracle's arms: one row per stream (the `batch_rec_` row shape), G=1, the doorbell/rings plan arm,
+// pcie_num 0, tail-skip OFF, hits and CPU bit-identical (`--expert-cache-cpu-order`, R4.2h's parity
+// quantizer).  The Verifier's in-file branch streams (STRATA_DF_BRANCH / STRATA_SIDE_MIXER / the shared-expert
+// fork's event plumbing) are ORDER-OF-LAUNCH devices: with the sm_86 defaults (side mixer 0, DF_BRANCH off
+// under batch_rec_) the oracle itself runs everything in line on one stream; where the Verifier forks (the
+// shared expert), the same launches run on a dedicated stream here - stream placement changes timing, never
+// arithmetic.
 //
 // WHY THE CPU POOL PATH IS THE PARITY PATH: the frozen oracle config (§308, recorded in status-m1a.txt) makes
 // GPU hits and CPU-pool experts bit-identical (`--expert-cache-cpu-order`, R4.2h's parity quantizer), so the
@@ -11,41 +23,79 @@
 #include "strata/core/layout.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
-#include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/ngram.hpp"
-#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/rope.hpp"
+#include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "hydragen/v2_kernels.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
 
 namespace hydragen {
 
 namespace sk = strata::kernels;
 namespace sc = strata::core;
 
-// The pool's parts staging and the doorbell are pinned at FIXED addresses; the upload kernel reads the pinned
-// device mapping, exactly like the shipped token graph's `copy_from_mapped`.
+// The publish staging and the parts staging are pinned at FIXED addresses; the copies cross at those
+// addresses, exactly like the shipped token graph's mapped copies.
 static bool host_pin(void** p, size_t bytes, const char* what, std::string& err) {
     if (cudaHostAlloc(p, bytes, cudaHostAllocDefault | cudaHostAllocPortable) != cudaSuccess) {
         err = std::string("composition: pinning ") + what + " failed";
         return false;
     }
     return true;
+}
+
+// The Verifier's env switches, read the same way (verify.cpp:110-184, 415-473).  The names and defaults are
+// the shipped ones; the parity runs never set them, so both sides resolve to the same arms.
+static bool env_on(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    return e == nullptr ? def : std::atoi(e) != 0;
+}
+
+// verify.cpp:415 device_is_sm75(), reimplemented (that TU is not linked): the STRATA_QIL default.
+static bool device_sm75() {
+    static const bool ok = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        return major > 7 || (major == 7 && minor >= 5);
+    }();
+    return ok;
 }
 
 CompositionHook::~CompositionHook() { close(); }
@@ -57,9 +107,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     const sc::ModelGeometry& g = model.geometry();
 
     // The co-paged indexer stores POOLED FP16 rows (§308); the kernels read the flag from the environment at
-    // first use, so it must be set before any QSA shape is asked for.
+    // first use, so it must be set before any QSA shape is asked for.  (The shipped `qsa_set_kv_int8` global
+    // steers only the legacy session's KV-mode selection - layer.cpp, off the keep-list; this core wires the
+    // int8 pools explicitly in bind_stream, so it is not called.)
     setenv("STRATA_IDX_POOL_F16", "1", 1);
-    sc::qsa_set_kv_int8(true);
 
     // Parity contract with the build-303 oracle: the oracle runs the native pack, and `--native` pins the whole
     // arithmetic toggle set (generate.cpp:4782-4783 applied at 5693-5711/5730).  The v2 core must run the SAME
@@ -67,8 +118,9 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // shipped values (fast_attn/fast_select/publish_kernel/fused_gdn ON, native_flash_attn_short OFF).
     sk::gr_set_fp32_activations(false);
     sk::gr_set_native_mmvf(true);
-    sc::layer_set_fused_gr(true);
-    sc::layer_set_native_bf16(true);
+    // (The `sc::layer_set_fused_gr` / `sc::layer_set_native_bf16` toggles the committed composition pinned are
+    // layer.cpp's own block-path switches - defined in layer.cpp, read by no linked kernel.  With layer.cpp off
+    // the keep-list they are not called; the kernel-level toggles below are what pin this core's arithmetic.)
     sk::ple_set_native_bf16(true);
     sk::shared_expert_set_native_bf16(true);
     sk::native_moe_combine_set_enabled(true);
@@ -157,13 +209,134 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         cudaMemcpy(rope_sin_, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
         if (sh_.n_rot == 64) sk::rope_table_set(rope_cos_, rope_sin_, (int) cfg.max_cells, rope_);
     }
+    if (!alloc_window(err)) { close(); return false; }
     open_ = true;
     return true;
+}
+
+// The window buffers: the Verifier's own set (record_window's locals, verify.cpp:1339-1420 + the init sizing
+// at 946-948), sized by the same kWindowMaxT.  The v2 window is one wide batch, so these live once per hook,
+// not once per stream - the same law that makes the shipped window graph capturable (fixed addresses).
+bool CompositionHook::alloc_window(std::string& err) {
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
+                  HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads,
+                  ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
+    MT_ = sk::kWindowMaxT;
+    cap_ = sk::qsa_selection_width(sk::kTopkMaxCells, sh_);
+    max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
+    attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
+    n_vocab_ = g.n_vocab;
+    const int64_t zmax = std::max(N, ZV);
+    auto alloc = [&](void** p, size_t floats, int elem, const char* what) {
+        if (cudaMalloc(p, floats * (size_t) elem) != cudaSuccess) {
+            err = std::string("CompositionHook: the window buffer ") + what + " failed";
+            return false;
+        }
+        return true;
+    };
+    if (!alloc((void**) &R_, (size_t) MT_ * HC * N, 4, "R") ||
+        !alloc((void**) &xn_, (size_t) MT_ * HC * N, 4, "xn") ||
+        !alloc((void**) &emb_, (size_t) MT_ * N, 4, "emb") ||
+        !alloc((void**) &mixed_, (size_t) MT_ * N, 4, "mixed") ||
+        !alloc((void**) &head_mixed_, (size_t) MT_ * N, 4, "head_mixed") ||
+        !alloc((void**) &bo_, (size_t) MT_ * N, 4, "bo") ||
+        !alloc((void**) &shared_, (size_t) MT_ * N, 4, "shared") ||
+        !alloc((void**) &ple_win_, (size_t) MT_ * N, 4, "ple_win") ||
+        !alloc((void**) &ple_val_win_, (size_t) MT_ * N, 4, "ple_val") ||
+        !alloc((void**) &ple_key_win_, (size_t) MT_ * sk::NG_HC_DIM, 4, "ple_key") ||
+        !alloc((void**) &inj_, (size_t) MT_ * HC, 4, "inj") ||
+        !alloc((void**) &inj2_, (size_t) MT_ * HC, 4, "inj2") ||
+        !alloc((void**) &rs_, (size_t) MT_ * HC, 4, "rs") ||
+        !alloc((void**) &lo_, (size_t) MT_ * g.hc_lr, 4, "lo") ||
+        !alloc((void**) &tok_dev_, (size_t) MT_, 4, "tok") ||
+        !alloc((void**) &step_dev_, (size_t) MT_ * sk::kStepCount, 4, "step") ||
+        !alloc((void**) &pos_dev_, (size_t) MT_ * (NH + NKV + IQ), 4, "pos") ||
+        !alloc((void**) &qkv_L_, (size_t) n_gdn_ * MT_ * C, 4, "qkv_L") ||
+        !alloc((void**) &h_L_, (size_t) n_gdn_ * MT_ * C, 4, "h_L") ||
+        !alloc((void**) &gate_L_, (size_t) n_gdn_ * MT_ * HV, 4, "gate_L") ||
+        !alloc((void**) &beta_L_, (size_t) n_gdn_ * MT_ * HV, 4, "beta_L") ||
+        !alloc((void**) &z_, (size_t) MT_ * zmax, 4, "z") ||
+        !alloc((void**) &y_, (size_t) MT_ * zmax, 4, "y") ||
+        !alloc((void**) &idx_raw_L_, (size_t) n_qsa_ * MT_ * ID, 4, "idx_raw_L") ||
+        !alloc((void**) &qfull_, (size_t) MT_ * NH * 2 * HD, 4, "qfull") ||
+        !alloc((void**) &qidx_, (size_t) MT_ * IQ * ID, 4, "qidx") ||
+        !alloc((void**) &qcur_, (size_t) MT_ * NH * HD, 4, "qcur") ||
+        !alloc((void**) &attn_, (size_t) MT_ * NH * HD, 4, "attn") ||
+        !alloc((void**) &attn32_, (size_t) MT_ * NH * HD, 4, "attn32") ||
+        !alloc((void**) &kcur_, (size_t) MT_ * NKV * HD, 4, "kcur") ||
+        !alloc((void**) &vcur_, (size_t) MT_ * NKV * HD, 4, "vcur") ||
+        !alloc((void**) &scores_, (size_t) MT_ * max_blocks_, 4, "scores") ||
+        !alloc((void**) &sel_, (size_t) MT_ * cap_, 4, "sel") ||
+        !alloc((void**) &attn_scratch_, (size_t) MT_ * attn_scratch_floats_, 4, "attn_scratch") ||
+        !alloc((void**) &head_logits_, (size_t) MT_ * n_vocab_, 4, "head_logits") ||
+        !alloc((void**) &router_logits_, (size_t) MT_ * NE, 4, "router_logits") ||
+        !alloc((void**) &ids_dev_, (size_t) MT_ * K, 4, "ids") ||
+        !alloc((void**) &w_dev_, (size_t) MT_ * K, 4, "w") ||
+        !alloc((void**) &sh_gate_, (size_t) MT_ * NFF, 4, "sh_gate") ||
+        !alloc((void**) &sh_up_, (size_t) MT_ * NFF, 4, "sh_up") ||
+        !alloc((void**) &sh_g_, (size_t) MT_, 4, "sh_g") ||
+        !alloc((void**) &parts_dev_, (size_t) MT_ * K * N, 4, "parts") ||
+        cudaMalloc((void**) &ple_scratch_win_, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4) != cudaSuccess ||
+        cudaMalloc((void**) &xq_, (size_t) MT_ * (N / 32) * 36) != cudaSuccess ||
+        cudaMalloc((void**) &xil_, (size_t) MT_ * (N / 32) * 36) != cudaSuccess ||
+        cudaMalloc((void**) &one_dev_, 4) != cudaSuccess) {
+        if (err.empty()) err = "CompositionHook: a window buffer failed";
+        return false;
+    }
+    const int32_t one = 1;
+    cudaMemcpy(one_dev_, &one, 4, cudaMemcpyHostToDevice);
+    if (!host_pin((void**) &h_tok_, (size_t) MT_ * 4, "h_tok", err) ||
+        !host_pin((void**) &h_step_, (size_t) MT_ * sk::kStepCount * 4, "h_step", err) ||
+        !host_pin((void**) &h_pos_, (size_t) MT_ * (NH + NKV + IQ) * 4, "h_pos", err) ||
+        !host_pin((void**) &h_x_, (size_t) MT_ * N * 4, "h_x", err) ||
+        !host_pin((void**) &h_ids_, (size_t) MT_ * K * 4, "h_ids", err) ||
+        !host_pin((void**) &h_w_, (size_t) MT_ * K * 4, "h_w", err) ||
+        !host_pin((void**) &h_ymiss_, (size_t) MT_ * K * N * 4, "h_ymiss", err)) return false;
+    if (cudaEventCreate(&ev_pub_) != cudaSuccess ||
+        cudaEventCreate(&ev_sh_fork_) != cudaSuccess ||
+        cudaEventCreate(&ev_sh_join_) != cudaSuccess) {
+        err = "CompositionHook: the window events failed"; return false;
+    }
+    if (cudaStreamCreateWithFlags(&sh_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "CompositionHook: the shared-expert stream failed"; return false;
+    }
+    return true;
+}
+
+void CompositionHook::free_window() {
+    void* ps[] = { (void*) R_, (void*) xn_, (void*) emb_, (void*) mixed_, (void*) head_mixed_, (void*) bo_,
+                   (void*) shared_, (void*) ple_win_, (void*) ple_val_win_, (void*) ple_key_win_, (void*) inj_,
+                   (void*) inj2_, (void*) rs_, (void*) lo_, (void*) tok_dev_, (void*) step_dev_, (void*) pos_dev_,
+                   (void*) qkv_L_, (void*) h_L_, (void*) gate_L_, (void*) beta_L_, (void*) z_, (void*) y_,
+                   (void*) idx_raw_L_, (void*) qfull_, (void*) qidx_, (void*) qcur_, (void*) attn_, (void*) attn32_,
+                   (void*) kcur_, (void*) vcur_, (void*) scores_, (void*) sel_, (void*) attn_scratch_,
+                   (void*) head_logits_, (void*) router_logits_, (void*) ids_dev_, (void*) w_dev_,
+                   (void*) sh_gate_, (void*) sh_up_, (void*) sh_g_, (void*) parts_dev_, (void*) ple_scratch_win_,
+                   (void*) xq_, (void*) xil_, (void*) one_dev_ };
+    for (void* p : ps) if (p) cudaFree(p);
+    R_ = xn_ = emb_ = mixed_ = head_mixed_ = bo_ = shared_ = ple_win_ = ple_val_win_ = ple_key_win_ = nullptr;
+    inj_ = inj2_ = rs_ = lo_ = tok_dev_ = step_dev_ = pos_dev_ = nullptr;
+    qkv_L_ = h_L_ = gate_L_ = beta_L_ = z_ = y_ = idx_raw_L_ = nullptr;
+    qfull_ = qidx_ = qcur_ = attn_ = attn32_ = kcur_ = vcur_ = nullptr;
+    scores_ = sel_ = attn_scratch_ = head_logits_ = router_logits_ = ids_dev_ = w_dev_ = nullptr;
+    sh_gate_ = sh_up_ = sh_g_ = parts_dev_ = ple_scratch_win_ = nullptr;
+    xq_ = xil_ = nullptr; one_dev_ = nullptr;
+    void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
+                   (void*) h_ymiss_ };
+    for (void* p : hs) if (p) cudaFreeHost(p);
+    h_tok_ = h_step_ = h_pos_ = h_x_ = h_ids_ = h_w_ = h_ymiss_ = nullptr;
+    if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
+    if (ev_sh_fork_) { cudaEventDestroy(ev_sh_fork_); ev_sh_fork_ = nullptr; }
+    if (ev_sh_join_) { cudaEventDestroy(ev_sh_join_); ev_sh_join_ = nullptr; }
+    if (sh_stream_) { cudaStreamDestroy(sh_stream_); sh_stream_ = nullptr; }
+    MT_ = 0;
 }
 
 void CompositionHook::close() {
     for (auto& e : streams_) free_stream(e.second);
     streams_.clear();
+    free_window();
     if (rope_cos_) { cudaFree(rope_cos_); rope_cos_ = nullptr; }
     if (rope_sin_) { cudaFree(rope_sin_); rope_sin_ = nullptr; }
     if (ple_table_.is_open()) ple_table_.close();
@@ -181,29 +354,9 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     c.handle = states_->acquire(stream_id);
     if (c.handle.stream_id < 0) { err = "CompositionHook: the state pool refused a handle"; return false; }
 
-    // Buffer arenas, sized by the same helpers the shipped session uses (k = 1 row per stream per window).
-    const uint64_t gdn_b = sc::gdn_buffers_bytes(g);
-    const uint64_t qb_b = sc::qsa_buffers_bytes(g, cfg_.max_cells);
-    const uint64_t mb_b = sc::moe_buffers_bytes(g, 1);
-    const uint64_t bb_b = sc::block_buffers_bytes(g);
-    uint8_t* arena = nullptr;
-    if (cudaMalloc((void**) &arena, gdn_b + qb_b + mb_b + bb_b) != cudaSuccess) {
-        err = "CompositionHook: the buffer arena failed"; states_->release(c.handle); return false;
-    }
-    c.arena = arena;
-    uint8_t* p = arena;
-    p += sc::gdn_buffers_init(g, p, c.gb);
-    p += sc::qsa_buffers_init(g, cfg_.max_cells, p, c.qb);
-    p += sc::moe_buffers_init(g, 1, p, c.mb);
-    p += sc::block_buffers_init(g, p, c.bb);
-
-    if (sc::doorbell_init(g, topk_, c.db) == 0) {
-        err = "CompositionHook: doorbell_init failed"; cudaFree(arena); states_->release(c.handle); return false;
-    }
-
     // The GDN running state: the StreamStatePool block is the durable copy.  Mode A (fp32) runs the kernels
     // directly on it; Mode B (bf16, §308 default) keeps the durable block bf16 and runs the kernels on an fp32
-    // scratch slice, swapped around each gdn_layer call - the toggle changes the STORED precision, not the math.
+    // scratch slice, swapped around each GDN layer - the toggle changes the STORED precision, not the math.
     const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
     if (cfg_.gdn_bf16) {
         if (cudaMalloc((void**) &c.gdn_state_f32, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4) != cudaSuccess) {
@@ -215,8 +368,6 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         c.gdn_state_f32 = (float*) c.handle.gdn_state;   // the durable block IS fp32
         c.gdn_state_bf16 = nullptr;
     }
-    // conv history: FP32 always; the handle's block is the durable copy and the kernels' own store.
-    c.gb.conv_state = (float*) c.handle.gdn_conv;
 
     // Per-QSA-layer states on the paged arenas.  The kernels address at GRANULE granularity (s.page_size = 4
     // cells, kv_q8.cu: `page = table[cell / page_size]; row = (page*kv_heads + h)*page_size + off`), and one
@@ -258,9 +409,6 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         cudaMemset(st.idx_pooled, 0, (size_t) pooled_rows * sh_.idx_dim * 2);
         std::vector<int32_t> pt((size_t) granules, -1);
         cudaMemcpy(st.page_table, pt.data(), (size_t) granules * 4, cudaMemcpyHostToDevice);
-        if (!host_pin((void**) &st.host_step, sk::qsa_step_bytes() + sizeof(int32_t), "host_step", err) ||
-            !host_pin((void**) &st.host_pos, (size_t) g.n_head * 4, "host_pos", err)) { free_stream(c); return false; }
-        st.host_step[sk::kStepCount] = 0;
         st.n_pages = granules;
         st.max_cells = cfg_.max_cells;
         st.idx_pooled_rows = pooled_rows;
@@ -268,14 +416,15 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         st.cos_tab = rope_cos_;
         st.sin_tab = rope_sin_;
         st.owns_rope = false;
-        st.map = sk::KvStreamMap{};
-        st.host = sk::KvHostPools{};
+        st.map = {};
+        st.host = {};
         c.qsa.push_back(st);
         c.slot_tab.push_back(slot_tab);
         c.qsa_layers.push_back(qsa_layers[(size_t) qi]);
     }
 
     // PLE: the durable history lives in the state handle; the staging is per stream at fixed addresses.
+    // The run's emb_dev/scratch point at the WINDOW buffers (rebound per row in begin_window).
     if (ple_table_.is_open()) {
         c.ple.table = &ple_table_;
         const sc::WeightTable& wt = model_->weights();
@@ -307,27 +456,18 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         c.ple.hist = (float*) c.handle.ple_hist;
         if (!host_pin((void**) &c.ple_token_host, 4, "ple_token", err) ||
             !host_pin((void**) &c.ple_prev_host, 8, "ple_prev", err) ||
-            !host_pin((void**) &c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4, "ple_emb", err) ||
-            cudaMalloc((void**) &c.ple_emb_dev, (size_t) sk::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &c.ple_scratch, sc::ple_run_scratch_bytes()) != cudaSuccess) {
+            !host_pin((void**) &c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4, "ple_emb", err)) {
             free_stream(c); return false;
         }
         cudaMemset(c.ple.hist, 0, (size_t) sk::NG_HIST * sk::NG_HC_DIM * 4);
         c.ple.token = c.ple_token_host;
         c.ple.prev = c.ple_prev_host;
-        c.ple.emb_dev = c.ple_emb_dev;
         c.ple.emb_host = c.ple_emb_host;
-        c.ple.scratch = c.ple_scratch;
         c.ple.consts = ple_consts_;
     }
 
-    // Parts staging: pinned host -> device, at fixed addresses (the graph/upload law).
-    const size_t parts_floats = (size_t) topk_ * (size_t) g.n_embd;
-    if (!host_pin((void**) &c.y_miss, parts_floats * 4, "y_miss", err) ||
-        cudaMalloc((void**) &c.parts_dev, parts_floats * 4) != cudaSuccess ||
-        cudaMalloc((void**) &c.logits, (size_t) g.n_vocab * 4) != cudaSuccess ||
-        cudaMalloc((void**) &c.d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
-        free_stream(c); return false;
+    if (cudaMalloc((void**) &c.logits, (size_t) g.n_vocab * 4) != cudaSuccess) {
+        err = "CompositionHook: the logits buffer failed"; free_stream(c); return false;
     }
     auto [it, ok] = streams_.emplace(stream_id, c);
     if (!ok) { free_stream(it->second); err = "CompositionHook::bind_stream: emplace failed"; return false; }
@@ -345,25 +485,16 @@ void CompositionHook::free_stream(StreamCtx& c) {
         if (st.step) cudaFree(st.step);
         if (st.attention_status) cudaFree(st.attention_status);
         if (st.pos_dev) cudaFree(st.pos_dev);
-        if (st.host_step) cudaFreeHost(st.host_step);
-        if (st.host_pos) cudaFreeHost(st.host_pos);
     }
     c.qsa.clear();
     for (int32_t* t : c.slot_tab) if (t) cudaFree(t);
     c.slot_tab.clear();
-    sc::doorbell_free(c.db);
-    if (c.arena) cudaFree(c.arena);
     if (c.gdn_state_f32 && cfg_.gdn_bf16) cudaFree(c.gdn_state_f32);   // fp32 mode: owned by the state pool
     c.gdn_state_f32 = nullptr;
     if (c.ple_token_host) cudaFreeHost(c.ple_token_host);
     if (c.ple_prev_host) cudaFreeHost(c.ple_prev_host);
     if (c.ple_emb_host) cudaFreeHost(c.ple_emb_host);
-    if (c.ple_emb_dev) cudaFree(c.ple_emb_dev);
-    if (c.ple_scratch) cudaFree(c.ple_scratch);
-    if (c.y_miss) cudaFreeHost(c.y_miss);
-    if (c.parts_dev) cudaFree(c.parts_dev);
     if (c.logits) cudaFree(c.logits);
-    if (c.d_emb) cudaFree(c.d_emb);
     if (c.handle.stream_id >= 0 && states_) states_->release(c.handle);
     c.handle = StreamStatePool::Handle{};
 }
@@ -405,42 +536,76 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
+    if ((int64_t) rows_.size() > MT_) { err = "begin_window: the window is wider than kWindowMaxT"; return false; }
     for (const auto& r : rows) {
         auto it = streams_.find(r.stream_id);
         if (it == streams_.end()) { err = "begin_window: stream is not bound"; return false; }
-        StreamCtx& c = it->second;
         row_ctx_.push_back(r.stream_id);
+    }
+    const int64_t NH = g.n_head, NKV = g.n_head_kv, IQ = g.idx_q_heads;
+    for (size_t t = 0; t < rows_.size(); ++t) {
+        const WindowRow& r = rows_[t];
+        StreamCtx& c = streams_.at(r.stream_id);
         if (r.pos != c.pos_next) {
             err = "begin_window: stream " + std::to_string(r.stream_id) + " is at cell " +
                   std::to_string(c.pos_next) + ", the window asked for " + std::to_string(r.pos);
             return false;
         }
-        // The PLE token window advances before the stage: prev = the two tokens behind this one.
-        if (c.ple.ready()) {
-            c.ple_prev_host[0] = c.ple_prev[0];
-            c.ple_prev_host[1] = c.ple_prev[1];
-            *c.ple_token_host = (int32_t) r.token;
-            if (!sc::ple_stage_token(c.ple, (void*) s, err)) { err = "begin_window PLE: " + err; return false; }
-            c.ple_prev[0] = c.ple_prev[1];
-            c.ple_prev[1] = (int32_t) r.token;
-        }
-        if (!sc::embed_row(model_->weights(), g, r.token, c.d_emb, (void*) s, err)) {
-            err = "begin_window embed: " + err; return false;
-        }
-        for (int64_t h = 0; h < g.hc; ++h)
-            if (cudaMemcpyAsync(c.bb.R + (size_t) h * g.n_embd, c.d_emb, (size_t) g.n_embd * 4,
-                                cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
-                err = "begin_window: the residual broadcast failed"; return false;
-            }
-        // Step records and rope positions, in the pinned staging the captured uploads read.
-        for (auto& st : c.qsa) {
-            sk::qsa_step_fill(st.host_step, r.pos, sh_);
-            st.host_step[sk::kStepCount] = 0;
-            for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) r.pos;
-        }
-        sc::doorbell_reset(c.db);
         c.pos_next = r.pos + 1;
+        h_tok_[t] = (int32_t) r.token;
+        sk::qsa_step_fill(h_step_ + t * sk::kStepCount, r.pos, sh_);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) t * NH + h] = (int32_t) r.pos;
+        for (int64_t h = 0; h < NKV; ++h) h_pos_[(size_t) MT_ * NKV + t * NKV + h] = (int32_t) r.pos;
+        for (int64_t h = 0; h < IQ; ++h) h_pos_[(size_t) MT_ * (NH + NKV) + t * IQ + h] = (int32_t) r.pos;
+        // The PLE token window advances before the stage: prev = the two tokens behind this one.  The row is
+        // staged into the window's ple_ buffer (the Verifier's ple_ + t*N), the gather being the shipped
+        // ple_issue_token + ple_finish_token pair (layer.cpp, transcribed: ngram_rows + table issue/collect).
+        if (ple_table_.is_open()) {
+            c.ple_prev_host[0] = (int32_t) c.ple_prev[0];
+            c.ple_prev_host[1] = (int32_t) c.ple_prev[1];
+            *c.ple_token_host = (int32_t) r.token;
+            int32_t rows16[sk::PLE_N_HEADS];
+            const int32_t tok32 = (int32_t) r.token;
+            sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
+            if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
+            if (!ple_table_.collect(c.ple_emb_host)) { err = "begin_window PLE: the table collect failed"; return false; }
+            if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4,
+                                cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                err = "begin_window PLE: the row upload failed"; return false;
+            }
+            c.ple_prev[0] = c.ple_prev[1];
+            c.ple_prev[1] = r.token;
+            c.ple_token = r.token;
+            c.ple.emb_dev = ple_win_ + t * g.n_embd;
+            c.ple.scratch = ple_scratch_win_;
+        }
+        // Per-state step/position mirrors (the kernels take the window pointers; these keep the states honest).
+        for (auto& st : c.qsa) {
+            if (cudaMemcpyAsync(st.step, h_step_ + t * sk::kStepCount, (size_t) sk::kStepCount * 4,
+                                cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(st.pos_dev, h_pos_ + t * NH, (size_t) NH * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                err = "begin_window: a state mirror upload failed"; return false;
+            }
+        }
     }
+    const int n = (int) rows_.size();
+    if (cudaMemcpyAsync(tok_dev_, h_tok_, (size_t) n * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(step_dev_, h_step_, (size_t) n * sk::kStepCount * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(pos_dev_, h_pos_, (size_t) n * NH * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(pos_dev_ + MT_ * NH, h_pos_ + MT_ * NH, (size_t) n * NKV * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(pos_dev_ + MT_ * (NH + NKV), h_pos_ + MT_ * (NH + NKV), (size_t) n * IQ * 4,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        err = "begin_window: a window upload failed"; return false;
+    }
+    // Embeddings: the native gather (the pack's token_embd is served by NativeEmbed; the skip law at
+    // model_core.cpp keeps the quantized copy out of the dense table), then the residual broadcast
+    // (verify.cpp:1466-1470: gather_dev + broadcast_streams).
+    if (!model_->embed().loaded()) {
+        err = "begin_window: the native embedding gather is not loaded (the pack must be native)";
+        return false;
+    }
+    model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
+    sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
     return true;
 }
 
@@ -480,10 +645,20 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
                                 (size_t) sb.state_floats_per_layer, s);
 }
 
+// ------------------------------------------------------------------ execute: the block front (pre)
+// The Verifier's `pre(l, grp)` (verify.cpp:1490-2270) for the oracle's arms: G=1, batch_rec_ rows, side mixer
+// off (sm_86 default), DF_BRANCH off under batch_rec_, QFUSE off (so q8_attn/q8_ffn are always false and every
+// projection quantizes in line, exactly like the oracle's decode windows).
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
+    const int n = (int) rows_.size();
+    if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
     const sc::ModelGeometry& g = model_->geometry();
+    const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
+                  HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv,
+                  IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
+    constexpr float EPS = 1e-6f;   // verify.cpp:111
     const bool qsa = sc::is_qsa_layer(g, layer);
     int64_t qsa_i = -1, gdn_i = -1;
     {
@@ -493,90 +668,545 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         qsa_i = qsa ? qi : -1;
         gdn_i = qsa ? -1 : gi;
     }
+    const std::string bp = "blk." + std::to_string(layer) + ".";
+    auto need = [&](const char* name) -> const sc::WeightRef* {
+        const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
+        if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                                                     " is not in the dense table"; }
+        return w;
+    };
+    auto native_of = [&](const sc::WeightRef* w, const char* name) -> bool {
+        if (!w) return false;
+        if (!w->native_data) {
+            failed_ = true;
+            err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                   " has no native image (the oracle runs the native pack; so must this core)";
+            return false;
+        }
+        return true;
+    };
+    // The window's rows must all be bound; row t owns index t of every window buffer.
     for (size_t r = 0; r < rows_.size(); ++r) {
         StreamCtx& c = streams_.at(rows_[r].stream_id);
-        std::string lerr;
         if (qsa) {
             if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
-        } else {
-            // point the GDN buffers at this layer's fp32 state slice (scratch in bf16 mode, the durable
-            // block itself in fp32 mode), and bring the durable state in when it is bf16.
-            const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-            c.gb.state = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
-            c.gb.conv_state = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
-            if (!gdn_state_in(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_in failed"; return; }
+        } else if (!gdn_state_in(c, gdn_i, s)) {
+            failed_ = true; err_ = "gdn_state_in failed"; return;
         }
-        sc::QsaState& st = qsa ? c.qsa[(size_t) qsa_i] : c.qsa[0];
-        if (layer == 0) {   // diagnostic: the guard inputs of gdn_layer at execute time
-            auto* wq = model_->weights().find("blk.0.attn_qkv.weight");
-            auto* wg = model_->weights().find("blk.0.attn_gate.weight");
-            std::fprintf(stderr, "exec-diag qkv native=%p codes=%llu | gate native=%p codes=%llu\n",
-                         wq ? wq->native_data : nullptr, wq ? (unsigned long long) wq->codes_bytes : 0ull,
-                         wg ? wg->native_data : nullptr, wg ? (unsigned long long) wg->codes_bytes : 0ull);
+    }
+
+    // ---- the hyper-connection reads (verify.cpp:1596-1643, the gr_read_group lambda).  The fused read is the
+    // shipped multi launch; the q8_1 image (qcnt_) is off (STRATA_QFUSE default off), so the read returns false
+    // and every projection quantizes in line - the oracle's arm.
+    const sc::WeightRef* wn[2];
+    const sc::WeightRef* wd[2];
+    const sc::WeightRef* wu[2];
+    const sc::WeightRef* wi[2];
+    {
+        const char* pfx[2] = { "hc_attn_", "hc_ffn_" };
+        for (int half = 0; half < 2; ++half) {
+            wn[half] = need((std::string(pfx[half]) + "norm.weight").c_str());
+            wd[half] = need((std::string(pfx[half]) + "down.weight").c_str());
+            wu[half] = need((std::string(pfx[half]) + "up.weight").c_str());
+            wi[half] = need((std::string(pfx[half]) + "inject.weight").c_str());
+            if (!wn[half] || !wd[half] || !wu[half] || !wi[half]) return;
         }
-        if (!sc::block_layer_pre(model_->weights(), g, layer, rows_[r].pos, 0, c.gb, st, c.qb, c.mb, 1, c.bb,
-                                 (void*) s, lerr, &c.db, c.ple.ready() ? &c.ple : nullptr, 0, 0)) {
-            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + lerr;
-            ++st_.gpu_errors;
+    }
+    auto gr_read_group = [&](int half, bool apply, const float* inj_prev, float* inj_out) -> bool {
+        sk::FusedGrArgs fa[sk::kFusedGrWideT]{};
+        for (int t = 0; t < n; ++t) {
+            sk::FusedGrArgs& a = fa[t];
+            a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = apply;
+            a.bo_prev = bo_ + (size_t) t * N; a.inj_prev = inj_prev + (size_t) t * HC;
+            a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+            a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+            a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+            a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
+            a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+            a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
+            a.inject_out = inj_out + (size_t) t * HC; a.mixed = mixed_ + (size_t) t * N;
+        }
+        if (sk::fused_gr_read_persist(fa, n, (void*) s)) return false;
+        return sk::fused_gr_read_multi(fa, n, xn_, (void*) s, nullptr, 0);
+    };
+
+    // quant_in / mm: the Verifier's lambdas (verify.cpp:1643-1660), STRATA_QIL / STRATA_MMVQ_IL at their
+    // shipped defaults.  With one row per stream the interleave arms apply only to multi-row windows.
+    static const bool mmvq_il = env_on("STRATA_MMVQ_IL", true);
+    static const bool qil = [] {
+        const char* e = std::getenv("STRATA_QIL");
+        return e ? std::atoi(e) != 0 : device_sm75();
+    }();
+    bool il_ready = false;
+    auto quant_in = [&](const float* x, int n_in) {
+        if (qil && mmvq_il && n >= 2 && n <= 4) {
+            sk::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, (void*) s);
+            il_ready = true;
             return;
         }
-        if (!qsa && !gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
+        sk::native_quantize_q8_1(x, xq_, n_in, n, (void*) s);
+        il_ready = false;
+    };
+    auto mm = [&](const sc::WeightRef* w, float* out, int n_in, int n_out) {
+        if (mmvq_il && sk::native_mmvq_il_supported(w->native_type, n, n_out)) {
+            if (!il_ready && n >= 2) {
+                sk::native_q8_1_interleave(xq_, xil_, n_in, n, (void*) s);
+                il_ready = true;
+            }
+            sk::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, (void*) s);
+        } else {
+            sk::native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, (void*) s);
+        }
+    };
+
+    // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
+    // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's
+    // pending ffn write before the PLE block reads R.
+    if (layer == 1 && ple_table_.is_open()) {
+        bool perr_ok = true;
+        const sc::PleWeights& pw0 = streams_.at(rows_[0].stream_id).ple.w;
+        const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off
+        if (multi_write) sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, HC, g.hc_lr}, R_, n, (void*) s);
+        static const bool ple_batch = [] {
+            const char* e = std::getenv("STRATA_PLE_BATCH");
+            return e != nullptr && e[0] == '1';
+        }();
+        const bool nkey = pw0.key_native_data != nullptr && pw0.key_bf16 == nullptr;
+        const bool ple_batch_kv = n > 1 && pw0.key_bf16 != nullptr && pw0.value_bf16 != nullptr &&
+                                  sk::ple_native_bf16_enabled() && sk::ple_native_postops_enabled();
+        const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw0.key_bf16 || nkey) &&
+                             sk::ple_native_bf16_enabled();
+        if (ple_batch_kv) {
+            sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.key_bf16, xn_, HC * N, N, HC * N, n, (void*) s);
+            sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.value_bf16, z_, N, N, N, n, (void*) s);
+        } else if (batched) {
+            if (pw0.key_bf16)
+                sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.key_bf16, ple_key_win_, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n,
+                                              (void*) s);
+            else {
+                sk::native_quantize_q8_1(ple_win_, xq_, (int) N, n, (void*) s);
+                sk::native_mmvq(pw0.key_native_type, pw0.key_native_data, xq_, ple_key_win_, (int) N, (int) sk::NG_HC_DIM,
+                                n, (void*) s);
+            }
+            sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.value_bf16, ple_val_win_, N, N, N, n, (void*) s);
+        }
+        for (int t = 0; t < n && perr_ok; ++t) {
+            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            sc::PleWeights pw = c.ple.w;
+            if (batched) {
+                pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
+                pw.pre_value = ple_val_win_ + (size_t) t * N;
+            }
+            if (!multi_write)
+                sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
+                             sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
+            sc::PleOut po{};
+            po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
+            po.result = R_ + (size_t) t * HC * N;
+            float* hist = c.ple.hist;
+            if (ple_batch_kv)
+                sk::ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, po.result, hist, pw, po,
+                                        ple_scratch_win_, (void*) s);
+            else
+                sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
+            sk::ple_history_advance(hist, po.normalized, (void*) s);
+        }
+        (void) perr_ok;
+    }
+    const bool pending = layer > 0;
+    const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
+
+    if (!qsa) {
+        // ======================= GDN (verify.cpp:1660-1812, the batch_rec_ arms) =======================
+        const sc::WeightRef* wqkv = need("attn_qkv.weight");
+        const sc::WeightRef* wg = need("attn_gate.weight");
+        const sc::WeightRef* wout = need("ssm_out.weight");
+        const sc::WeightRef* wa = need("ssm_alpha.weight");
+        const sc::WeightRef* wb = need("ssm_beta.weight");
+        const sc::WeightRef* wc = need("ssm_conv1d.weight");
+        const sc::WeightRef* wnm = need("ssm_norm.weight");
+        const sc::WeightRef* wdt = need("ssm_dt.bias");
+        const sc::WeightRef* wsa = need("ssm_a");
+        if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return;
+        if (!native_of(wqkv, "attn_qkv.weight") || !native_of(wg, "attn_gate.weight") ||
+            !native_of(wout, "ssm_out.weight")) return;
+        float* qkv = qkv_L_ + (size_t) gdn_i * MT_ * C;
+        float* hb = h_L_ + (size_t) gdn_i * MT_ * C;
+        float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
+        float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
+        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        if (!q8_attn) quant_in(mixed_, (int) N);
+        mm(wqkv, qkv, (int) N, (int) C);
+        // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
+        // every row is its own slot, so each row advances its own conv history and commits it.
+        for (int t = 0; t < n; ++t) {
+            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
+            sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
+                                  (int) (2 * HK), EPS, 1, (void*) s, 0, true);
+        }
+        sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                         (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
+        mm(wg, z_, (int) N, (int) ZV);
+        // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
+        // keeps its token, so n_keep = one).
+        for (int t = 0; t < n; ++t) {
+            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
+            sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
+                                    beta + (size_t) t * HV, z_ + (size_t) t * ZV, (const float*) wnm->data, EPS,
+                                    y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
+        }
+        quant_in(y_, (int) ZV);
+        mm(wout, bo_, (int) ZV, (int) N);
+        for (size_t r = 0; r < rows_.size(); ++r) {
+            StreamCtx& c = streams_.at(rows_[r].stream_id);
+            if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
+        }
+    } else {
+        // ======================= QSA (verify.cpp:1812-2232, the batch_rec_ arms) =======================
+        const sc::WeightRef* wik = need("indexer.k_proj.weight");
+        const sc::WeightRef* wq = need("attn_q.weight");
+        const sc::WeightRef* wk = need("attn_k.weight");
+        const sc::WeightRef* wv = need("attn_v.weight");
+        const sc::WeightRef* wo = need("attn_output.weight");
+        const sc::WeightRef* wiq = need("indexer.q_proj.weight");
+        const sc::WeightRef* wqn = need("attn_q_norm.weight");
+        const sc::WeightRef* wkn = need("attn_k_norm.weight");
+        const sc::WeightRef* wiqn = need("indexer.q_norm.weight");
+        const sc::WeightRef* wikn = need("indexer.k_norm.weight");
+        if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return;
+        if (!native_of(wq, "attn_q.weight") || !native_of(wk, "attn_k.weight") || !native_of(wv, "attn_v.weight") ||
+            !native_of(wo, "attn_output.weight")) return;
+        sc::QsaState& st0 = streams_.at(rows_[0].stream_id).qsa[(size_t) qsa_i];
+        auto norm_rope_on = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos) {
+            if (sk::native_qsa_enabled())
+                sk::native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, (void*) s);
+            else
+                sk::rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, (void*) s);
+            if (sk::native_rope_enabled())
+                sk::native_rope_apply(data, data, rows, cols, (int) sh_.n_rot, rope_, pos, (void*) s);
+            else
+                sk::rope_neox_apply(data, data, rows, cols, (int) sh_.n_rot, st0.cos_tab, st0.sin_tab, pos, (void*) s);
+        };
+        const bool fuse_nr = sk::native_qsa_enabled() && sk::native_rope_enabled() &&
+                             sk::native_norm_rope_usable((int) HD, (int) sh_.n_rot);
+        auto norm_rope = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos) {
+            if (fuse_nr && sk::native_norm_rope_usable(cols, (int) sh_.n_rot)) {
+                sk::native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols,
+                                             (int) sh_.n_rot, EPS, rope_, pos, (void*) s);
+                return;
+            }
+            norm_rope_on(data, norm, rows, cols, pos);
+        };
+        float* idx_raw = idx_raw_L_ + (size_t) qsa_i * MT_ * ID;
+        static const bool qb_q4 = env_on("STRATA_DF_QB_Q4", true);
+        static const bool dec_batch = env_on("STRATA_DEC_BATCH", true);
+        const bool qb = dec_batch && n > 1 && sk::native_qsa_enabled() && sk::native_rope_enabled() &&
+                        (!st0.kv_q4 || qb_q4);
+        const int32_t* pos_k = pos_dev_ + MT_ * NH;
+        const int32_t* pos_i = pos_dev_ + MT_ * (NH + NKV);
+        if (!q8_attn) quant_in(mixed_, (int) N);
+        // The indexer's keys, then the K/V projections, their norms and RoPE, and the KV append (per row: the
+        // batch_rec_ arm; every row is its own slot, so every row's cells go to its own pools).
+        if (qb)
+            sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, (void*) s);
+        else
+            for (int t = 0; t < n; ++t)
+                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wik->data, idx_raw + (size_t) t * ID,
+                                        (int) N, (int) ID, (void*) s);
+        mm(wk, kcur_, (int) N, (int) (NKV * HD));
+        mm(wv, vcur_, (int) N, (int) (NKV * HD));
+        if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
+        else for (int t = 0; t < n; ++t)
+            norm_rope(kcur_ + (size_t) t * NKV * HD, wkn, (int) NKV, (int) HD, pos_dev_ + t * NH);
+        if (st0.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp); int8 KV: never
+            sk::fwht256_inplace_cuda(kcur_, (int64_t) n * NKV, (void*) s);
+            sk::fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, (void*) s);
+        } else if (st0.kv_hybrid) {
+            sk::fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, (void*) s);
+        }
+        // idx_snap: the batch_rec_ arm snapshots each slot's tail only when its rows do NOT keep (proposals);
+        // every v2 row keeps, so the snapshot is skipped exactly as the shipped code skips it (keep_rows).
+        for (int t = 0; t < n; ++t) {
+            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
+            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, step_dev_ + t * sk::kStepCount,
+                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, sh_, (void*) s,
+                                  &sx.host);
+        }
+        for (int t = 0; t < n; ++t) {
+            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
+            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
+                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+        }
+        // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
+        mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
+        if (qb) {
+            if (fuse_nr)
+                sk::native_qsa_rms_norm_rope(qfull_, 2 * HD, (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
+                                             (int) sh_.n_rot, EPS, rope_, pos_dev_, (void*) s);
+            else {
+                sk::copy_rows_strided(qcur_, qfull_, (int64_t) n * NH, HD, 2 * HD, (void*) s);
+                norm_rope(qcur_, wqn, (int) (n * NH), (int) HD, pos_dev_);
+            }
+            if (st0.kv_rot) sk::fwht256_inplace_cuda(qcur_, (int64_t) n * NH, (void*) s);
+        } else {
+            for (int t = 0; t < n; ++t) {
+                if (fuse_nr)
+                    sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, 2 * HD, (const float*) wqn->data,
+                                                 qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD, (int) sh_.n_rot, EPS,
+                                                 rope_, pos_dev_ + t * NH, (void*) s);
+                else {
+                    sk::copy_rows_strided(qcur_ + (size_t) t * NH * HD, qfull_ + (size_t) t * NH * 2 * HD, NH, HD, 2 * HD,
+                                          (void*) s);
+                    norm_rope(qcur_ + (size_t) t * NH * HD, wqn, (int) NH, (int) HD, pos_dev_ + t * NH);
+                }
+                if (st0.kv_rot) sk::fwht256_inplace_cuda(qcur_ + (size_t) t * NH * HD, NH, (void*) s);
+            }
+        }
+        // The indexer's query.
+        if (qb) {
+            sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wiq->data, qidx_, IQ * ID, N, IQ * ID, n,
+                                          (void*) s);
+            norm_rope(qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
+        } else {
+            for (int t = 0; t < n; ++t) {
+                float* qx = qidx_ + (size_t) t * IQ * ID;
+                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wiq->data, qx, (int) N,
+                                        (int) (IQ * ID), (void*) s);
+                norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_dev_ + t * NH);
+            }
+        }
+        // The selection and attention: the batch_rec_ per-row loop (verify.cpp:2110-2135).  Every row reads its
+        // own slot's pooled rows and pools.  `qsa_attn_pools` / `qsa_kv_resolve` are layer.cpp's helpers
+        // (core/layer.hpp:408-409), off the keep-list; their bodies are transcribed here.  The resolve is a
+        // no-op unless the state streams KV (kv_mode 1); the v2 pool maps every admitted page resident, so the
+        // shipped `if (st.kv_mode != 1) return;` guard is the whole arm.
+        auto attn_pools = [](const sc::QsaState& st) {
+            sk::QsaAttnPools p{};
+            p.page_table = st.page_table;
+            if (st.kv_hybrid) { p.k_q = st.k_q; p.k_scale = st.k_scale; p.v_q4 = st.v_q4; }
+            else if (st.kv_q4) { p.k_q4 = st.k_q4; p.v_q4 = st.v_q4; }
+            else if (st.kv_int8) { p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale; }
+            else { p.k_pool = st.k_pool; p.v_pool = st.v_pool; }
+            return p;
+        };
+        for (int t = 0; t < n; ++t) {
+            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
+            if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
+            sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
+                                 1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
+            sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
+                               sh_, sel_ + (size_t) t * cap_, (void*) s);
+            sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx), sel_ + (size_t) t * cap_,
+                                      step_dev_ + t * sk::kStepCount, cap_, sh_,
+                                      attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
+                                      (void*) s);
+        }
+        if (st0.kv_rot) sk::fwht256_inplace_cuda(attn_, (int64_t) n * NH, (void*) s);   // back: H^-1 = H
+        if (qb) sk::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (n * NH), (int) HD, (void*) s);
+        else for (int t = 0; t < n; ++t)
+            sk::native_qsa_gate_apply(attn_ + (size_t) t * NH * HD, qfull_ + (size_t) t * NH * 2 * HD,
+                                      attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
+        quant_in(attn32_, (int) (NH * HD));
+        mm(wo, bo_, (int) (NH * HD), (int) N);
+    }
+
+    // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
+    // expert's gate row does NOT ride in the router launch (sg_ready stays false, the flag word is 0).
+    const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);
+    (void) q8_ffn;
+    const sc::WeightRef* w_router = model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
+    static const bool dec_batch_r = env_on("STRATA_DEC_BATCH", true);
+    try {
+        if (dec_batch_r && n > 1 && w_router != nullptr && sk::native_router_enabled() && NE == 512 && K == 10) {
+            sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) w_router->data, router_logits_, NE, N, NE, n,
+                                          (void*) s);
+            sk::native_router_top10_multi(router_logits_, ids_dev_, w_dev_, n, (void*) s);
+        } else {
+            for (int t = 0; t < n; ++t) {
+                // moe_route (layer.cpp:172, transcribed): the bf16 router GEMV + the pinned native top-10.
+                const sc::WeightRef* wr = w_router ? w_router
+                                                   : model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
+                if (!wr) { failed_ = true; err_ = "execute: ffn_gate_inp.weight is missing"; return; }
+                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wr->data,
+                                        router_logits_ + (size_t) t * NE, (int) N, (int) NE, (void*) s);
+                sk::native_router_top10(router_logits_ + (size_t) t * NE, ids_dev_ + t * K, w_dev_ + t * K, (void*) s);
+            }
+        }
+    } catch (const std::exception& e) {
+        failed_ = true; err_ = "execute router layer " + std::to_string(layer) + ": " + e.what(); return;
+    }
+
+    // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
+    // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
+    // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
+    // behind it feeds the GPU grouped launch, which the parity path does not run.)
+    if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaEventRecord(ev_pub_, s) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the publish staging failed"; return;
+    }
+
+    // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
+    // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
+    const sc::WeightRef* wgi = need("ffn_gate_inp_shexp.weight");
+    const sc::WeightRef* wsg = need("ffn_gate_shexp.weight");
+    const sc::WeightRef* wsu = need("ffn_up_shexp.weight");
+    const sc::WeightRef* wsd = need("ffn_down_shexp.weight");
+    if (!wgi || !wsg || !wsu || !wsd) return;
+    if (!native_of(wsg, "ffn_gate_shexp.weight") || !native_of(wsu, "ffn_up_shexp.weight") ||
+        !native_of(wsd, "ffn_down_shexp.weight")) return;
+    sk::NativeSharedWeights nsw;
+    nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+    nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+    nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+    nsw.q8_1 = xq_;
+    if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
+        cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the shared-expert fork could not join"; return;
+    }
+    try {
+        // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
+        // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
+        sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
+                                shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+    } catch (const std::exception& e) {
+        failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
+    }
+    if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the shared-expert join could not be recorded"; return;
     }
 }
 
+// ------------------------------------------------------------------ fetch: the pool and the combine (post)
+// The Verifier's `post(l, grp)` expert path (verify.cpp:2350-2510) for the parity arms: the plan comes from the
+// host pool (the doorbell/rings arm), the parts cross at fixed pinned addresses, and the combine is the pinned
+// native multi arm.  The GPU grouped launch and the hit path are the residency optimization the parity runs
+// route around (bit-identical by `--expert-cache-cpu-order`, R4.2h).
 void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
+    const int n = (int) rows_.size();
+    if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
+    const int64_t N = g.n_embd, K = topk_;
     const bool qsa = sc::is_qsa_layer(g, layer);
     int64_t qsa_i = -1;
     if (qsa) { int64_t qi = 0; for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi; qsa_i = qi; }
 
-    for (size_t r = 0; r < rows_.size(); ++r) {
-        StreamCtx& c = streams_.at(rows_[r].stream_id);
-        // Wait for the router's publish: a CPU wait on pinned memory, never a GPU node.
-        volatile uint32_t* seq = c.db.h_seq;
-        const uint32_t want = (uint32_t) (layer + 1);
-        auto t0 = std::chrono::steady_clock::now();
-        while (*seq < want) {
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
-                failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the router never rang";
-                return;
-            }
-        }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+    // The publish event: a CPU wait, never a GPU one.
+    if (cudaEventSynchronize(ev_pub_) != cudaSuccess) {
+        failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the publish event failed"; return;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        const auto tp0 = std::chrono::steady_clock::now();
+    const auto tp0 = std::chrono::steady_clock::now();
+    for (int t = 0; t < n; ++t) {
         disp_.layers = layer;
-        strata::core::expert_pool_dispatch(&disp_, c.db.h_x_f, c.db.h_ids, c.db.h_weights, g.n_embd, 1, c.y_miss);
-        st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        ++st_.pool_calls;
-        st_.routed_entries += topk_;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        sc::expert_pool_dispatch(&disp_, h_x_ + (size_t) t * N, h_ids_ + (size_t) t * K, h_w_ + (size_t) t * K,
+                                 g.n_embd, K, h_ymiss_ + (size_t) t * K * N);
+    }
+    st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    st_.pool_calls += n;
+    st_.routed_entries += (int64_t) n * K;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        // The parts ride to the device with the same mapped-copy kernel the shipped graph captures, then the
-        // block tail runs on the side stream and rejoins by the executor's event.
-        float* y_dev = nullptr;
-        if (cudaHostGetDevicePointer((void**) &y_dev, c.y_miss, 0) != cudaSuccess || !y_dev) {
-            failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
+    // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
+    // stream and joins the shared expert by event; the executor's own event rejoins this stream to the window.
+    float* y_dev = nullptr;
+    if (cudaHostGetDevicePointer((void**) &y_dev, h_ymiss_, 0) != cudaSuccess || !y_dev) {
+        failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
+    }
+    sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+    if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
+        failed_ = true; err_ = "fetch: the shared expert could not join"; return;
+    }
+    static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
+    if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
+        sk::native_moe_combine_multi(parts_dev_, w_dev_, shared_, bo_, N, K, n, (void*) s);
+    else
+        for (int t = 0; t < n; ++t)
+            sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
+                                   bo_ + (size_t) t * N, N, K, (void*) s);
+    if (qsa) {
+        for (size_t r = 0; r < rows_.size(); ++r) {
+            StreamCtx& c = streams_.at(rows_[r].stream_id);
+            if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
         }
-        sk::copy_from_mapped(c.parts_dev, y_dev, (int64_t) topk_ * g.n_embd, (void*) s);
-        std::string lerr;
-        if (!sc::block_layer_post(model_->weights(), g, layer, 1, c.mb, c.bb, c.parts_dev, (void*) s, lerr)) {
-            failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": " + lerr; return;
-        }
-        if (qsa && !scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
     }
 }
 
+// ------------------------------------------------------------------ the head (verify.cpp:2530-2645)
 bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
+    if (failed_) { err = err_; return false; }
+    const int T = (int) rows.size();
+    if (T <= 0 || T > MT_) { err = "finish_window: the window is empty or wider than the buffers"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
-    for (const auto& r : rows) {
-        StreamCtx& c = streams_.at(r.stream_id);
-        if (!sc::lm_head_mix(model_->weights(), g, c.bb, (void*) s, err)) {
-            err = "finish_window lm_head_mix: " + err; return false;
+    const int64_t N = g.n_embd, HC = g.hc;
+    constexpr float EPS = 1e-6f;
+    const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
+    const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
+    const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
+    if (!hn || !hd || !hu) { err = "finish_window: an output_hc_* weight is missing"; return false; }
+    static const bool head_mix_multi = env_on("STRATA_HEAD_MIX_MULTI", true);
+    static const bool mmvq_il = env_on("STRATA_MMVQ_IL", true);
+    for (int h0 = 0; h0 < T; h0 += sk::kFusedGrMaxT) {
+        const int HT = std::min(T - h0, sk::kFusedGrMaxT);
+        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && model_->head().loaded();
+        bool q8_head = false;
+        if (mix_q8) {
+            sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
+            for (int t = h0; t < h0 + HT; ++t) {
+                sk::FusedGrArgs& a = fa[t - h0];
+                a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = false;
+                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
+                a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
+                a.mixed = head_mixed_ + (size_t) t * N;
+            }
+            q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
+        } else if (head_mix_multi && model_->head().loaded()) {
+            if (hn->kind != sc::WeightKind::F32 || hd->kind != sc::WeightKind::Bf16InF32 ||
+                hu->kind != sc::WeightKind::Bf16InF32) {
+                err = "finish_window: the output_hc_* weights have the wrong engine forms"; return false;
+            }
+            sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
+            for (int t = h0; t < h0 + HT; ++t) {
+                sk::FusedGrArgs& a = fa[t - h0];
+                a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = false;
+                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
+                a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC; a.mixed = head_mixed_ + (size_t) t * N;
+            }
+            q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
+        } else {
+            // The per-token mixer (lm_head_mix) lives in layer.cpp, off the keep-list; the pinned arms above
+            // cover the native pack (head_mix_multi defaults on for CUDA).  Anything else is a boundary event.
+            err = "finish_window: no head-mixer arm is available (head loaded=" +
+                  std::to_string((int) model_->head().loaded()) + ")";
+            return false;
         }
-        if (!model_->head().run(c.bb.mixed, c.logits, (void*) s, err)) { err = "finish_window head: " + err; return false; }
+        if (!model_->head().loaded()) { err = "finish_window: the native head is not loaded"; return false; }
+        if (!q8_head) sk::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, (void*) s);
+        if (mmvq_il && sk::native_mmvq_il_supported(model_->head().type(), HT, (int) g.n_vocab)) {
+            if (HT >= 2) sk::native_q8_1_interleave(xq_, xil_, (int) N, HT, (void*) s);
+            sk::native_mmvq_il(model_->head().type(), model_->head().weights(), xq_, xil_,
+                               head_logits_ + (size_t) h0 * g.n_vocab, (int) N, (int) g.n_vocab, HT, (void*) s);
+        } else {
+            sk::native_mmvq(model_->head().type(), model_->head().weights(), xq_,
+                            head_logits_ + (size_t) h0 * g.n_vocab, (int) N, (int) g.n_vocab, HT, (void*) s);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        StreamCtx& c = streams_.at(rows[t].stream_id);
+        if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) t * g.n_vocab, (size_t) g.n_vocab * 4,
+                            cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+            err = "finish_window: the logits copy-out failed"; return false;
+        }
     }
     return true;
 }
