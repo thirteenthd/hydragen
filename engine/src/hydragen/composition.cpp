@@ -28,7 +28,6 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mrope.hpp"
