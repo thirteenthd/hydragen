@@ -584,6 +584,10 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             if (zero_ple) cudaMemsetAsync(c.handle.ple_hist, 0, (size_t) sb.ple_bytes, s);
         }
     }
+    if (!rows.empty() && rows[0].pos == 1)
+        for (auto& kv : streams_)
+            v2_dump_row("plehist", -3, (const float*) kv.second.handle.ple_hist,
+                        (int64_t) sk::NG_HIST * sk::NG_HC_DIM);
     if ((int64_t) rows_.size() > MT_) { err = "begin_window: the window is wider than kWindowMaxT"; return false; }
     for (const auto& r : rows) {
         auto it = streams_.find(r.stream_id);
