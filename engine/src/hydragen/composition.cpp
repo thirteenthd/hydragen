@@ -678,9 +678,9 @@ bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) 
         cudaError_t e2 = cudaPointerGetAttributes(&af, c.gdn_state_f32);
         std::fprintf(stderr, "diag attrs: bf16 err=%s type=%d base=%p | f32 err=%s type=%d base=%p\n",
                      cudaGetErrorString(e1), e1 == cudaSuccess ? (int) ab.type : -1,
-                     e1 == cudaSuccess ? ab.base : nullptr,
+                     e1 == cudaSuccess ? ab.devicePointer : nullptr,
                      cudaGetErrorString(e2), e2 == cudaSuccess ? (int) af.type : -1,
-                     e2 == cudaSuccess ? af.base : nullptr), std::fflush(stderr);
+                     e2 == cudaSuccess ? af.devicePointer : nullptr), std::fflush(stderr);
     }
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
