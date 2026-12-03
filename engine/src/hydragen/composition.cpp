@@ -631,8 +631,12 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             *c.ple_token_host = (int32_t) r.token;
             uint32_t rows16[sk::PLE_N_HEADS];
             const int32_t tok32 = (int32_t) r.token;
+            // ngram_rows takes int32 predecessors.  c.ple_prev is int64[2]: casting it to int32_t* would make the
+            // callee read [lo(prev0), hi(prev0)] on little-endian - the second predecessor would be the high word of
+            // the first (0 or -1), not prev1.  Materialize the int32 pair instead.
+            const int32_t prev32[2] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1] };
             v2_dump_host("pleconst", -9, (const float*) (const void*) &ple_consts_, (int) (sizeof(ple_consts_) / 4));
-            sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
+            sk::ngram_rows(&tok32, prev32, 1, ple_consts_, rows16);
             v2_dump_host("plerow", -1, (const float*) (const void*) rows16, sk::PLE_N_HEADS);
             {
                 int32_t aux[4] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1],
