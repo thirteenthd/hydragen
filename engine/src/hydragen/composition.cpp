@@ -874,6 +874,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
     v2_dump_row("mix0", layer, mixed_, N);
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // localize: fault before quant_in?
+        cudaGetLastError();
+        std::fprintf(stderr, "diag gdn fault L28 before quant_in\n"), std::fflush(stderr);
+        failed_ = true; err_ = "gdn fault"; return;
+    }
 
     if (!qsa) {
         // ======================= GDN (verify.cpp:1660-1812, the batch_rec_ arms) =======================
