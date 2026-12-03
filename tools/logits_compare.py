@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # M1-G2 parity comparator for LOGS dumps (both engines write the same record:
 # {int32 magic 'LOGS', int32 T, int32 n_vocab, int32 rec}, int64 pos0, T*n_vocab float32 rows;
-# row i is the logits at position pos0+i).  Indexes position -> row (first write wins; a
-# position re-verified by a speculative window carries the same prefix, hence the same row),
-# then reports max|dlogit| and greedy agreement over the common positions.
+# row i is the logits at position pos0+i).  Indexes position -> row (LAST write wins: a
+# speculative round verifies a proposal row at position p conditioned on the draft prefix, and a
+# later round re-verifies p with the accepted chain; the LAST write is the row whose conditioning
+# is the greedy chain, which is what a sequential decode reproduces), then reports max|dlogit|
+# and greedy agreement over the common positions.
 import struct, sys
 
 def load(path):
@@ -25,8 +27,7 @@ def load(path):
                 a = array.array("f")
                 a.frombytes(buf)
                 p = pos0 + i
-                if p not in rows:
-                    rows[p] = a
+                rows[p] = a   # last write wins (the greedy-chain re-verification of p is the last one)
     return rows
 
 def main():
@@ -37,7 +38,7 @@ def main():
     if not common:
         sys.exit("no common positions")
     n_vocab = len(A[common[0]])
-    maxd, argmax_pos, argmax_tok, mism = 0.0, None, None, 0
+    maxd, maxpos, argmax_pos, argmax_tok, mism = 0.0, None, None, None, 0
     nan_rows = 0
     for p in common:
         ra, rb = A[p], B[p]
