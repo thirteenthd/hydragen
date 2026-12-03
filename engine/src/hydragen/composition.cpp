@@ -897,6 +897,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!multi_write)
                 sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
                              sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
+            if (t == 0) v2_dump_row("inj2", 1, inj2_ + (size_t) t * HC, HC);
             if (t == 0) v2_dump_row("Rmid", 1, R_, HC * N);
             sk::PleOut po{};
             po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
