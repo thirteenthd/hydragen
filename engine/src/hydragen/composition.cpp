@@ -685,6 +685,8 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
+    if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
+        std::fprintf(stderr, "diag sticky pre-execute L%d: %s\n", layer, cudaGetErrorString(le)), std::fflush(stderr);
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
     const sc::ModelGeometry& g = model_->geometry();
@@ -1149,6 +1151,8 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
 void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     (void) table;
     if (failed_) return;
+    if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
+        std::fprintf(stderr, "diag sticky pre-fetch L%d: %s\n", layer, cudaGetErrorString(le)), std::fflush(stderr);
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
