@@ -1239,6 +1239,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
+    if (layer == 0 && !disp_.fail.empty())
+        std::fprintf(stderr, "diag pool fail L0: %s (fail_layer=%lld)\n", disp_.fail.c_str(),
+                     (long long) disp_.fail_layer), std::fflush(stderr);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
