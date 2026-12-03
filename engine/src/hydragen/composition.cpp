@@ -566,6 +566,24 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
+    // Diagnostic ablations: zero a state stream at every window start (pos > 0) to measure that
+    // stream's contribution to the residual decode-step divergence. Never set for a gate run.
+    static const bool zero_gdn = env_on("STRATA_V2_ZERO_GDN", false);
+    static const bool zero_ple = env_on("STRATA_V2_ZERO_PLE", false);
+    if ((zero_gdn || zero_ple) && !rows.empty() && rows[0].pos > 0) {
+        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        for (auto& kv : streams_) {
+            StreamCtx& c = kv.second;
+            if (zero_gdn) {
+                cudaMemsetAsync(c.handle.gdn_state, 0, (size_t) sb.state_bytes, s);
+                cudaMemsetAsync(c.handle.gdn_conv, 0, (size_t) sb.conv_bytes, s);
+                if (cfg_.gdn_bf16 && c.gdn_state_f32)
+                    cudaMemsetAsync(c.gdn_state_f32, 0,
+                                    (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4, s);
+            }
+            if (zero_ple) cudaMemsetAsync(c.handle.ple_hist, 0, (size_t) sb.ple_bytes, s);
+        }
+    }
     if ((int64_t) rows_.size() > MT_) { err = "begin_window: the window is wider than kWindowMaxT"; return false; }
     for (const auto& r : rows) {
         auto it = streams_.find(r.stream_id);
