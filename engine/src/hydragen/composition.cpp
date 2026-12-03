@@ -570,7 +570,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // stream's contribution to the residual decode-step divergence. Never set for a gate run.
     static const bool zero_gdn = env_on("STRATA_V2_ZERO_GDN", false);
     static const bool zero_ple = env_on("STRATA_V2_ZERO_PLE", false);
-    if ((zero_gdn || zero_ple) && !rows.empty() && rows[0].pos > 0) {
+    static const bool zero_conv = env_on("STRATA_V2_ZERO_CONV", false);
+    if ((zero_gdn || zero_ple || zero_conv) && !rows.empty() && rows[0].pos > 0) {
         const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
         for (auto& kv : streams_) {
             StreamCtx& c = kv.second;
@@ -581,6 +582,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                     cudaMemsetAsync(c.gdn_state_f32, 0,
                                     (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4, s);
             }
+            if (zero_conv) cudaMemsetAsync(c.handle.gdn_conv, 0, (size_t) sb.conv_bytes, s);
             if (zero_ple) cudaMemsetAsync(c.handle.ple_hist, 0, (size_t) sb.ple_bytes, s);
         }
     }
