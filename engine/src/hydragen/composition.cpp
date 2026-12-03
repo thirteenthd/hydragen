@@ -889,6 +889,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return;
         if (!native_of(wqkv, "attn_qkv.weight") || !native_of(wg, "attn_gate.weight") ||
             !native_of(wout, "ssm_out.weight")) return;
+        if (layer == 28)
+            std::fprintf(stderr, "diag gdnw L28: qkv kind=%d bytes=%llu data=%p native=%p type=%d | gate native=%p type=%d | out native=%p type=%d\n",
+                         (int) wqkv->kind, (unsigned long long) wqkv->bytes, (const void*) wqkv->data,
+                         (const void*) wqkv->native_data, wqkv->native_type,
+                         (const void*) wg->native_data, wg->native_type,
+                         (const void*) wout->native_data, wout->native_type), std::fflush(stderr);
         float* qkv = qkv_L_ + (size_t) gdn_i * MT_ * C;
         float* hb = h_L_ + (size_t) gdn_i * MT_ * C;
         float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
