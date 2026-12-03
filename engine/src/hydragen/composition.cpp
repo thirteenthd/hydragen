@@ -698,12 +698,12 @@ bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) 
                      (unsigned long long) sb.conv_bytes, (void*) c.gdn_state_f32), std::fflush(stderr);
     if (gdn_i == 20 && cfg_.gdn_bf16) {   // same span through the driver's own copy engine
         cudaError_t me = cudaMemcpy(c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                                    c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
+                                    c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                     (size_t) sb.state_floats_per_layer * 2, cudaMemcpyDeviceToDevice);
         std::fprintf(stderr, "diag memcpy gdn_i=20: %s\n", cudaGetErrorString(me)), std::fflush(stderr);
         if (me != cudaSuccess) cudaGetLastError();
     }
-    return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
+    return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
 }
@@ -712,7 +712,7 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
     if (!cfg_.gdn_bf16) return true;
     const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
     return v2k::cvt_f32_to_bf16(c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                                c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
+                                c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
 }
 
