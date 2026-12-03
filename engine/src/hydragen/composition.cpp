@@ -1154,6 +1154,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                                  1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
             sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
                                sh_, sel_ + (size_t) t * cap_, (void*) s);
+            if (qsa_i == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: block scores + selection
+                v2_dump_row("scor", layer, scores_ + (size_t) t * max_blocks_, 8);
+                v2_dump_row("sel", layer, (const float*) (sel_ + (size_t) t * cap_), 8);
+            }
             sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx), sel_ + (size_t) t * cap_,
                                       step_dev_ + t * sk::kStepCount, cap_, sh_,
                                       attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
