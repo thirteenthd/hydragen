@@ -978,6 +978,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         for (int t = 0; t < n; ++t) {
             StreamCtx& c = streams_.at(rows_[t].stream_id);
             const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
+            if (gdn_i == 0 && t == 0 && !rows_.empty() && rows_[0].pos <= 2) {   // DIAGNOSTIC: conv commit check
+                v2_dump_row("cx0", layer, cx, 8);
+                v2_dump_row("cx1", layer, cx + sb.conv_floats_per_layer / 3, 8);
+                v2_dump_row("cx2", layer, cx + 2 * (sb.conv_floats_per_layer / 3), 8);
+                v2_dump_row("qkv0", layer, qkv + (size_t) t * C, 8);
+            }
             sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
                                   (int) (2 * HK), EPS, 1, (void*) s, 0, true);
         }
