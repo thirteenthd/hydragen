@@ -1248,6 +1248,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
     }
     sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "diag fetch fault L28 after copy_from_mapped\n"), std::fflush(stderr);
+        failed_ = true; err_ = "fetch fault"; return;
+    }
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
@@ -1258,6 +1263,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "diag fetch fault L28 after combine\n"), std::fflush(stderr);
+        failed_ = true; err_ = "fetch fault"; return;
+    }
     v2_dump_row("ffn", layer, bo_, N);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
