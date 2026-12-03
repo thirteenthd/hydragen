@@ -743,6 +743,8 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             cudaGetLastError();
             std::fprintf(stderr, "diag gdn fault L28 in the state-in conversion\n"), std::fflush(stderr);
             failed_ = true; err_ = "gdn fault"; return;
+        } else if (layer == 28 && cfg_.gdn_bf16) {
+            std::fprintf(stderr, "diag gdn L28 state-in clean\n"), std::fflush(stderr);
         }
     }
 
