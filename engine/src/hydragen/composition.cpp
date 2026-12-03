@@ -315,16 +315,20 @@ void CompositionHook::free_window() {
                    (void*) xq_, (void*) xil_, (void*) one_dev_ };
     for (void* p : ps) if (p) cudaFree(p);
     R_ = xn_ = emb_ = mixed_ = head_mixed_ = bo_ = shared_ = ple_win_ = ple_val_win_ = ple_key_win_ = nullptr;
-    inj_ = inj2_ = rs_ = lo_ = tok_dev_ = step_dev_ = pos_dev_ = nullptr;
+    inj_ = inj2_ = rs_ = lo_ = nullptr;
+    tok_dev_ = step_dev_ = pos_dev_ = nullptr;
     qkv_L_ = h_L_ = gate_L_ = beta_L_ = z_ = y_ = idx_raw_L_ = nullptr;
     qfull_ = qidx_ = qcur_ = attn_ = attn32_ = kcur_ = vcur_ = nullptr;
-    scores_ = sel_ = attn_scratch_ = head_logits_ = router_logits_ = ids_dev_ = w_dev_ = nullptr;
-    sh_gate_ = sh_up_ = sh_g_ = parts_dev_ = ple_scratch_win_ = nullptr;
+    scores_ = attn_scratch_ = head_logits_ = router_logits_ = w_dev_ = nullptr;
+    sel_ = ids_dev_ = nullptr;
+    sh_gate_ = sh_up_ = sh_g_ = parts_dev_ = nullptr;
+    ple_scratch_win_ = nullptr;
     xq_ = xil_ = nullptr; one_dev_ = nullptr;
     void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
                    (void*) h_ymiss_ };
     for (void* p : hs) if (p) cudaFreeHost(p);
-    h_tok_ = h_step_ = h_pos_ = h_x_ = h_ids_ = h_w_ = h_ymiss_ = nullptr;
+    h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
+    h_x_ = h_w_ = h_ymiss_ = nullptr;
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
     if (ev_sh_fork_) { cudaEventDestroy(ev_sh_fork_); ev_sh_fork_ = nullptr; }
     if (ev_sh_join_) { cudaEventDestroy(ev_sh_join_); ev_sh_join_ = nullptr; }
@@ -563,11 +567,11 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             c.ple_prev_host[0] = (int32_t) c.ple_prev[0];
             c.ple_prev_host[1] = (int32_t) c.ple_prev[1];
             *c.ple_token_host = (int32_t) r.token;
-            int32_t rows16[sk::PLE_N_HEADS];
+            uint32_t rows16[sk::PLE_N_HEADS];
             const int32_t tok32 = (int32_t) r.token;
             sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
             if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
-            if (!ple_table_.collect(c.ple_emb_host)) { err = "begin_window PLE: the table collect failed"; return false; }
+            if (!ple_table_.collect(c.ple_emb_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
             if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4,
                                 cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 err = "begin_window PLE: the row upload failed"; return false;
@@ -576,7 +580,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             c.ple_prev[1] = r.token;
             c.ple_token = r.token;
             c.ple.emb_dev = ple_win_ + t * g.n_embd;
-            c.ple.scratch = ple_scratch_win_;
+            c.ple.scratch = (float*) ple_scratch_win_;
         }
         // Per-state step/position mirrors (the kernels take the window pointers; these keep the states honest).
         for (auto& st : c.qsa) {
@@ -599,7 +603,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // Embeddings: the native gather (the pack's token_embd is served by NativeEmbed; the skip law at
     // model_core.cpp keeps the quantized copy out of the dense table), then the residual broadcast
     // (verify.cpp:1466-1470: gather_dev + broadcast_streams).
-    if (!model_->embed().loaded()) {
+    if (model_->embed().bytes() == 0) {
         err = "begin_window: the native embedding gather is not loaded (the pack must be native)";
         return false;
     }
@@ -715,9 +719,9 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         sk::FusedGrArgs fa[sk::kFusedGrWideT]{};
         for (int t = 0; t < n; ++t) {
             sk::FusedGrArgs& a = fa[t];
-            a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = apply;
+            a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = apply;
             a.bo_prev = bo_ + (size_t) t * N; a.inj_prev = inj_prev + (size_t) t * HC;
-            a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+            a.w_norm = const_cast<float*>((const float*) wn[half]->data); a.w_down = (const uint16_t*) wd[half]->data;
             a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
             a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
             a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
@@ -763,7 +767,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // pending ffn write before the PLE block reads R.
     if (layer == 1 && ple_table_.is_open()) {
         bool perr_ok = true;
-        const sc::PleWeights& pw0 = streams_.at(rows_[0].stream_id).ple.w;
+        const sk::PleWeights& pw0 = streams_.at(rows_[0].stream_id).ple.w;
         const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off
         if (multi_write) sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, HC, g.hc_lr}, R_, n, (void*) s);
         static const bool ple_batch = [] {
@@ -791,7 +795,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         }
         for (int t = 0; t < n && perr_ok; ++t) {
             StreamCtx& c = streams_.at(rows_[t].stream_id);
-            sc::PleWeights pw = c.ple.w;
+            sk::PleWeights pw = c.ple.w;
             if (batched) {
                 pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
                 pw.pre_value = ple_val_win_ + (size_t) t * N;
@@ -799,7 +803,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!multi_write)
                 sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
                              sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
-            sc::PleOut po{};
+            sk::PleOut po{};
             po.normalized = (float*) ((uint8_t*) ple_scratch_win_ + sk::ple_block_scratch_bytes());
             po.result = R_ + (size_t) t * HC * N;
             float* hist = c.ple.hist;
@@ -1160,7 +1164,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int t = h0; t < h0 + HT; ++t) {
                 sk::FusedGrArgs& a = fa[t - h0];
-                a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = false;
+                a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
@@ -1176,7 +1180,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int t = h0; t < h0 + HT; ++t) {
                 sk::FusedGrArgs& a = fa[t - h0];
-                a.R = R_ + (size_t) t * HC * N; a.R_out = a.R; a.apply = false;
+                a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                 a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC; a.mixed = head_mixed_ + (size_t) t * N;

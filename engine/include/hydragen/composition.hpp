@@ -186,7 +186,8 @@ private:
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;
     float *z_ = nullptr, *y_ = nullptr, *idx_raw_L_ = nullptr;
     float *qfull_ = nullptr, *qidx_ = nullptr, *qcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
-    float *kcur_ = nullptr, *vcur_ = nullptr, *scores_ = nullptr, *sel_ = nullptr, *attn_scratch_ = nullptr;
+    float *kcur_ = nullptr, *vcur_ = nullptr, *scores_ = nullptr, *attn_scratch_ = nullptr;
+    int32_t *sel_ = nullptr;                      // topk selection cells
     float *head_logits_ = nullptr, *router_logits_ = nullptr;
     int32_t* ids_dev_ = nullptr;
     float *w_dev_ = nullptr, *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr, *parts_dev_ = nullptr;
