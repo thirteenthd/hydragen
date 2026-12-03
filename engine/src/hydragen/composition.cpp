@@ -1094,6 +1094,8 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             v2_dump_row("vva", layer, (const float*) sx0.v_q, 1024);
             v2_dump_row("dead", layer, (const float*) sx0.idx_dead, 64);
             v2_dump_row("tail", layer, (const float*) sx0.idx_tail, 256);
+            v2_dump_row("ksa", layer, sx0.k_scale, 64);
+            v2_dump_row("vsa", layer, sx0.v_scale, 64);
         }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
