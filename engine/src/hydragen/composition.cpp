@@ -768,7 +768,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     if (layer == 1 && ple_table_.is_open()) {
         bool perr_ok = true;
         const sk::PleWeights& pw0 = streams_.at(rows_[0].stream_id).ple.w;
-        const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off
+        const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off, ple_post off (STRATA_DF_PLE default)
         if (multi_write) sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, HC, g.hc_lr}, R_, n, (void*) s);
         static const bool ple_batch = [] {
             const char* e = std::getenv("STRATA_PLE_BATCH");
@@ -816,7 +816,9 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         }
         (void) perr_ok;
     }
-    const bool pending = layer > 0;
+    // verify.cpp:1590: the PLE block's gr_write already applied layer 0's FFN half into R, so layer 1's first
+    // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
+    const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
 
     if (!qsa) {
@@ -1134,6 +1136,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
+    // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
+    if (layer == (int) g.n_layers - 1) {
+        static const bool no_multi_gr = env_on("STRATA_NO_MULTI_GR");
+        if (dec_batch_c && !no_multi_gr)
+            sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, HC, g.hc_lr}, R_, n, (void*) s);
+        else
+            for (int t = 0; t < n; ++t)
+                sk::gr_write(R_ + (size_t) t * HC * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
+                             sk::GrShapes{N, HC, g.hc_lr}, R_ + (size_t) t * HC * N, (void*) s);
+    }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
             StreamCtx& c = streams_.at(rows_[r].stream_id);
