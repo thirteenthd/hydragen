@@ -83,13 +83,24 @@ static bool env_on(const char* name, bool def) {
 
 // Debug aid (STRATA_V2_DUMP=path): row 0 of the current window at each block stage, to localize a parity
 // divergence.  Never set in a gate run.  Records: {int32 tag_len, tag, int32 layer, int32 n, n float32}.
+static void v2_dump_host(const char* tag, int layer, const float* host, int64_t n) {
+    static const char* path = std::getenv("STRATA_V2_DUMP");
+    if (path == nullptr || host == nullptr || !path[0]) return;
+    static FILE* f = nullptr;
+    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
+    const int32_t tl = (int32_t) std::strlen(tag), lv = (int32_t) layer, nn = (int32_t) n;
+    std::fwrite(&tl, 4, 1, f); std::fwrite(tag, 1, (size_t) tl, f);
+    std::fwrite(&lv, 4, 1, f); std::fwrite(&nn, 4, 1, f);
+    std::fwrite(host, 4, (size_t) n, f);
+    std::fflush(f);
+}
 static void v2_dump_row(const char* tag, int layer, const float* dev, int64_t n) {
     static const char* path = std::getenv("STRATA_V2_DUMP");
     if (path == nullptr || dev == nullptr) return;
     static FILE* f = nullptr;
     static float* h = nullptr;
     static int64_t cap = 0;
-    if (f == nullptr) { f = std::fopen(path, "wb"); if (f == nullptr) return; }
+    if (f == nullptr) { f = std::fopen(path, "ab"); if (f == nullptr) return; }
     if (n > cap) {
         if (h != nullptr) cudaFreeHost(h);
         h = nullptr; cap = 0;
@@ -621,6 +632,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             uint32_t rows16[sk::PLE_N_HEADS];
             const int32_t tok32 = (int32_t) r.token;
             sk::ngram_rows(&tok32, (const int32_t*) c.ple_prev, 1, ple_consts_, rows16);
+            v2_dump_host("plerow", -1, (const float*) (const void*) rows16, sk::PLE_N_HEADS);
+            v2_dump_host("pleprv", -1, (const float*) (const void*) c.ple_prev, 2);
             if (!ple_table_.issue(rows16)) { err = "begin_window PLE: the table has no slot for the row"; return false; }
             if (!ple_table_.collect(c.ple_emb_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
             if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4,
