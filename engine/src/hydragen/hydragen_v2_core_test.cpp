@@ -836,13 +836,17 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
     {   // diagnostic: is the GDN qkv projection native-attached?
         const char* names[] = {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
-                               "blk.3.attn_q.weight", "blk.3.attn_output.weight"};
+                               "blk.3.attn_q.weight", "blk.3.attn_output.weight",
+                               "blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_norm_key.weight",
+                               "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight",
+                               "blk.1.ple_conv1d.weight"};
         for (const char* n : names) {
             auto* wr = mc.weights().find(n);
-            std::printf("diag %s: %s bytes=%llu code_bits=%d codes=%llu scales=%llu native=%p type=%d\n", n, wr ? "found" : "ABSENT",
-                        wr ? (unsigned long long) wr->bytes : 0ull, wr ? wr->code_bits : -1,
+            std::printf("diag %s: %s kind=%d bytes=%llu code_bits=%d codes=%llu scales=%llu data=%p native=%p type=%d\n", n, wr ? "found" : "ABSENT",
+                        wr ? (int) wr->kind : -1, wr ? (unsigned long long) wr->bytes : 0ull, wr ? wr->code_bits : -1,
                         wr ? (unsigned long long) wr->codes_bytes : 0ull,
                         wr ? (unsigned long long) wr->scales_bytes : 0ull,
+                        wr ? (const void*) wr->data : nullptr,
                         wr ? wr->native_data : nullptr, wr ? wr->native_type : -1);
         }
     }
