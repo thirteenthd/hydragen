@@ -191,11 +191,13 @@ bool WideBatchExecutor::capture(int64_t bucket, std::string& err) {
 bool WideBatchExecutor::eager(std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         hooks_[(size_t) l]->execute(l, table_, cap_);
+        if (cudaError_t le = cudaGetLastError(); le != cudaSuccess)   // sticky-error probe
+            std::fprintf(stderr, "diag sticky after execute L%d: %s\n", l, cudaGetErrorString(le)), std::fflush(stderr);
         if (!hooks_[(size_t) l]->all_resident(l)) {
-            if (cudaEventRecord(ev_join_, cap_) != cudaSuccess) { err = "record join"; return false; }
+            if (cudaError_t er = cudaEventRecord(ev_join_, cap_); er != cudaSuccess) { err = std::string("record join: ") + cudaGetErrorString(er); return false; }
             if (cudaStreamWaitEvent(side_, ev_join_, 0) != cudaSuccess) { err = "side wait"; return false; }
             hooks_[(size_t) l]->fetch(l, table_, side_);
-            if (cudaEventRecord(ev_fetch_, side_) != cudaSuccess) { err = "record fetch"; return false; }
+            if (cudaError_t er = cudaEventRecord(ev_fetch_, side_); er != cudaSuccess) { err = std::string("record fetch: ") + cudaGetErrorString(er); return false; }
             if (cudaStreamWaitEvent(cap_, ev_fetch_, 0) != cudaSuccess) { err = "join back"; return false; }
             ++c_.overlap_layers;
         }
