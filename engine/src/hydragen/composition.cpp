@@ -741,17 +741,16 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!wn[half] || !wd[half] || !wu[half] || !wi[half]) return;
         }
     }
-    if (layer == 0) {   // one-time diag: the mixer weights as the dense table hands them over
+    if (layer == 0) {   // one-time diag: the mixer weights as the dense table hands them over (metadata only -
+        // a shape-only pack row's data pointer can be unmapped, and dereferencing it is exactly what to catch)
         for (int half = 0; half < 2; ++half) {
-            const float* p = (const float*) wn[half]->data;
-            std::fprintf(stderr, "diag hc w L0 half%d: norm=%p kind=%d first=(%.5f %.5f %.5f %.5f)\n", half,
-                         (const void*) p, (int) wn[half]->kind, p ? p[0] : 0.f, p ? p[1] : 0.f, p ? p[2] : 0.f,
-                         p ? p[3] : 0.f);
-            const uint16_t* q = (const uint16_t*) wu[half]->data;
-            std::fprintf(stderr, "diag hc w L0 half%d: up=%p first_bf16=(%04x %04x %04x %04x) inject=(%04x %04x)\n",
-                         half, (const void*) q, q ? q[0] : 0, q ? q[1] : 0, q ? q[2] : 0, q ? q[3] : 0,
-                         wi[half]->data ? ((const uint16_t*) wi[half]->data)[0] : 0,
-                         wi[half]->data ? ((const uint16_t*) wi[half]->data)[1] : 0);
+            const sc::WeightRef* w4[4] = { wn[half], wd[half], wu[half], wi[half] };
+            const char* nm[4] = { "norm", "down", "up", "inject" };
+            for (int j = 0; j < 4; ++j)
+                std::fprintf(stderr, "diag hc w L0 half%d %s: kind=%d bytes=%lld data=%p native=%p ntype=%d\n", half,
+                             nm[j], (int) w4[j]->kind, (long long) w4[j]->bytes, (const void*) w4[j]->data,
+                             (const void*) w4[j]->native_data, (int) w4[j]->native_type);
+            std::fflush(stderr);
         }
     }
     auto gr_read_group = [&](int half, bool apply, const float* inj_prev, float* inj_out) -> bool {
