@@ -33,7 +33,8 @@ __global__ void idx_scatter_kernel(const uint16_t* __restrict__ dense, uint16_t*
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    out[i] = (float) ((uint32_t) in[i] << 16);       // BF16 is the high half of an FP32
+    const uint32_t u = (uint32_t) in[i] << 16;       // BF16 is the high half of an FP32
+    out[i] = __int_as_float(u);                      // REINTERPRET the bits - (float)u would CONVERT the value
 }
 
 __device__ inline uint16_t pack_bf16(float f) {
