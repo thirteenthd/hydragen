@@ -665,6 +665,13 @@ bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, 
 bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
     const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
+    if (gdn_i == 20)
+        std::fprintf(stderr, "diag gdn_in gdn_i=%lld: bf16=%p off=%llu state_f/l=%llu n_gdn=%lld state_bytes=%llu conv=%p conv_bytes=%llu f32=%p\n",
+                     (long long) gdn_i, (const void*) c.gdn_state_bf16,
+                     (unsigned long long) (gdn_i * sb.state_floats_per_layer * 2),
+                     (unsigned long long) sb.state_floats_per_layer, (long long) n_gdn_,
+                     (unsigned long long) sb.state_bytes, (void*) c.handle.gdn_conv,
+                     (unsigned long long) sb.conv_bytes, (void*) c.gdn_state_f32), std::fflush(stderr);
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * (size_t) sb.state_floats_per_layer * 2,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -727,6 +734,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
+        } else if (layer == 28 && cudaDeviceSynchronize() != cudaSuccess) {   // localize: the conversion itself
+            cudaGetLastError();
+            std::fprintf(stderr, "diag gdn fault L28 in the state-in conversion\n"), std::fflush(stderr);
+            failed_ = true; err_ = "gdn fault"; return;
         }
     }
 
