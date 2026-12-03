@@ -277,8 +277,8 @@ bool CompositionHook::alloc_window(std::string& err) {
         !alloc((void**) &sh_g_, (size_t) MT_, 4, "sh_g") ||
         !alloc((void**) &parts_dev_, (size_t) MT_ * K * N, 4, "parts") ||
         cudaMalloc((void**) &ple_scratch_win_, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4) != cudaSuccess ||
-        cudaMalloc((void**) &xq_, (size_t) MT_ * (N / 32) * 36) != cudaSuccess ||
-        cudaMalloc((void**) &xil_, (size_t) MT_ * (N / 32) * 36) != cudaSuccess ||
+        cudaMalloc((void**) &xq_, (size_t) MT_ * (zmax / 32) * 36) != cudaSuccess ||
+        cudaMalloc((void**) &xil_, sk::native_q8_1_il_bytes((int) zmax, (int) MT_)) != cudaSuccess ||
         cudaMalloc((void**) &one_dev_, 4) != cudaSuccess) {
         if (err.empty()) err = "CompositionHook: a window buffer failed";
         return false;
