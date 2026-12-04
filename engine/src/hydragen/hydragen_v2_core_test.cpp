@@ -1012,10 +1012,19 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
             ++r.pos;
         }
-        if ((step + 1) % 16 == 0)
-            std::printf("step %lld/%lld  window %.1f ms  pool %.1f ms  leaks %lld\n", (long long) (step + 1),
-                        (long long) total_steps, st.ms_window, hook.stats().ms_pool / (double) (step + 1),
+        if ((step + 1) % 16 == 0) {
+            const auto& hs = hook.stats();
+            const long long htot = (long long) (hs.hit_entries + hs.miss_entries);
+            std::printf("step %lld/%lld  window %.1f ms  pool %.1f ms  hit%% %.1f  hit_layers %lld  "
+                        "ms_hit %.1f  epochs %lld swaps %lld  tier %lld  leaks %lld\n",
+                        (long long) (step + 1), (long long) total_steps, st.ms_window,
+                        hook.stats().ms_pool / (double) (step + 1),
+                        htot ? 100.0 * (double) hs.hit_entries / (double) htot : 0.0,
+                        (long long) hs.hit_layers, hook.stats().ms_hit,
+                        (long long) hs.res_epochs, (long long) hs.res_swaps,
+                        (long long) mc.expert_tier_filled(),
                         (long long) (kv.census().leaks + pool.leak_count()));
+        }
     }
     if (lf) std::fclose(lf);
 

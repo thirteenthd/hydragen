@@ -37,6 +37,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <poll.h>
+#include <errno.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -339,15 +343,32 @@ struct LineSource {
 };
 
 void reader_loop(LineSource& src) {
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        {
-            std::lock_guard<std::mutex> g(src.m);
-            src.q.push(std::move(line));
+    // Poll, never park.  A thread blocked in getline on a pipe the driver still holds open is the one shape
+    // the process cannot exit past: the census prints, main returns, and exit() waits forever.  With a 200 ms
+    // poll the thread leaves on QUIT (g_stop_run) or on stdin closing, so main's return is a real exit.
+    std::string acc;
+    char buf[8192];
+    for (;;) {
+        struct pollfd pf; pf.fd = 0; pf.events = POLLIN; pf.revents = 0;
+        const int pr = ::poll(&pf, 1, 200);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { if (g_stop_run.load()) break; continue; }
+        const ssize_t n = ::read(0, buf, sizeof buf);
+        if (n == 0) break;                                  // the driver closed stdin
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] != '\n') { acc.push_back(buf[i]); continue; }
+            std::string line;
+            line.swap(acc);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) {
+                {
+                    std::lock_guard<std::mutex> g(src.m);
+                    src.q.push(std::move(line));
+                }
+                src.cv.notify_all();
+            }
         }
-        src.cv.notify_all();
     }
     { std::lock_guard<std::mutex> g(src.m); src.eof = true; }
     src.cv.notify_all();
@@ -651,6 +672,16 @@ int main(int argc, char** argv) {
                 (long long) c.spin_wait_nodes, (long long) c.split_violations,
                 (long long) (E.kv.census().leaks + E.pool.leak_count()));
     std::fflush(stdout);
-    E.ex.close(); E.hook.close(); E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
+    // Staged, and only under HYDRAGEN_V2_SERVE_TRACE: a teardown that stalls should name the close it stalled
+    // in on its own, rather than leaving the next reader to read /proc.
+    const bool vtrace = getenv("HYDRAGEN_V2_SERVE_TRACE") != nullptr;
+    auto step = [&](const char* what) { if (vtrace) std::fprintf(stderr, "close: %s\n", what); };
+    step("executor");   E.ex.close();
+    step("hook");       E.hook.close();
+    step("kv");         E.kv.close();
+    step("states");     E.states.close();
+    step("pool");       E.pool.close();
+    step("model");      E.mc.close();
+    step("done");
     return 0;
 }
