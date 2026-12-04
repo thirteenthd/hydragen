@@ -79,7 +79,10 @@ namespace sc = strata::core;
 
 namespace {
 constexpr float EPS = 1e-6f;   // composition.cpp:752 (verify.cpp:111)
-constexpr int64_t kPfGdnBlock = 512;      // the GDN stage runs in row blocks: qkv/h are 10,240 channels wide
+// The GDN conv/ab/step kernels take at most kVerifyMaxT rows per launch (verify_kernels.cu:1134/1222/1269), so
+// the recurrence runs in window-sized row blocks; qkv/h stay narrow and the chunk's rows ride through them one
+// block at a time while the expert path below works at full chunk width.
+constexpr int64_t kPfGdnBlock = sk::kVerifyMaxT;
 inline bool pf_env_on(const char* n, bool d) {
     const char* v = std::getenv(n);
     return v ? (v[0] != '0') : d;
@@ -206,7 +209,10 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.sh_gate, (size_t) PF * NFF * 4, "sh_gate");
     dev((void**) &p.sh_up, (size_t) PF * NFF * 4, "sh_up");
     dev((void**) &p.sh_g, (size_t) PF * 4, "sh_g");
-    dev(&p.xq, (size_t) PF * (N / 32) * 36, "xq");
+    // The widest projection input the pass quantizes: n_embd, the GDN value dim, or the attention output
+    // (n_head * head_dim).  composition.cpp sizes its window buffers by the same zmax.
+    const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
+    dev(&p.xq, (size_t) PF * (zmax / 32) * 36, "xq");
     dev(&p.xq_e, (size_t) PF * (N / 32) * 36, "xq_e");
     if (had_gu_any_) dev((void**) &p.xr, (size_t) PF * N * 4, "xr");
     dev((void**) &p.scores, (size_t) pf_sel_batch_ * max_blocks_ * 4, "scores");
@@ -221,7 +227,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     // The head is the window's (kFusedGrWideT rows); the plan is the pool's layout at chunk width.
     dev((void**) &p.head_mixed, (size_t) sk::kFusedGrWideT * N * 4, "head_mixed");
     dev((void**) &p.head_logits, (size_t) sk::kFusedGrWideT * n_vocab_ * 4, "head_logits");
-    dev(&p.xil, (int64_t) sk::native_q8_1_il_bytes((int) N, (int) sk::kFusedGrMaxT), "xil");
+    dev(&p.xil, (int64_t) sk::native_q8_1_il_bytes((int) zmax, (int) sk::kFusedGrMaxT), "xil");
     dev((void**) &p.plan_dev, (size_t) plan_words * 4, "plan_dev");
     dev((void**) &p.ring, (size_t) pf_ring_slots_ * pf_slot_bytes_, "expert ring");
     dev((void**) &p.keep_dev, 16 * 4, "keep");
@@ -361,12 +367,40 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         return true;
     };
     auto quant_in = [&](const float* x, int n_in, int n_rows) {
-        sk::native_quantize_q8_1(x, p.xq, n_in, n_rows, (void*) s);
+        // Same column cap as the projection below: the q8_1 columns are independent and contiguous, so a chunk
+        // quantizes in groups of kVerifyMaxT and each group's bytes sit where the group's mm launch reads them.
+        const size_t col_bytes = sk::native_q8_1_bytes(n_in, 1);
+        for (int64_t b = 0; b < n_rows; b += sk::kVerifyMaxT) {
+            const int ng = (int) std::min<int64_t>(sk::kVerifyMaxT, n_rows - b);
+            sk::native_quantize_q8_1(x + (size_t) b * n_in, (char*) p.xq + (size_t) b * col_bytes, n_in, ng,
+                                     (void*) s);
+        }
+    };
+    // The MMVQ kernel serves at most MAX_NCOLS columns per launch (native_mmvq.cu:896, MAX_NCOLS =
+    // STRATA_VERIFY_MAX_T), and the q8_1 columns are contiguous (native_q8_1_bytes = ncols * (n_in/32) *
+    // sizeof(Q81Block)), so a chunk's activations are read in column groups of kVerifyMaxT.  Each group's
+    // result lands at its own row of `out`, exactly as the window's n-row call writes its rows.
+    auto mm_raw = [&](int ty, const void* data, float* out, int n_in, int n_out, int64_t n_rows) {
+        const size_t col_bytes = sk::native_q8_1_bytes(n_in, 1);
+        for (int64_t b = 0; b < n_rows; b += sk::kVerifyMaxT) {
+            const int ng = (int) std::min<int64_t>(sk::kVerifyMaxT, n_rows - b);
+            sk::native_mmvq(ty, data, (const char*) p.xq + (size_t) b * col_bytes, out + (size_t) b * n_out, n_in,
+                            n_out, ng, (void*) s);
+        }
     };
     auto mm = [&](const sc::WeightRef* w, float* out, int n_in, int n_out, int n_rows) {
         if (!w || !w->native_data) { err = "bulk: a projection has no native image"; return false; }
-        sk::native_mmvq(w->native_type, w->native_data, p.xq, out, n_in, n_out, n_rows, (void*) s);
+        mm_raw(w->native_type, w->native_data, out, n_in, n_out, n_rows);
         return true;
+    };
+    // The BF16 MMVF kernel carries the same column cap; its rows are the strided x/y planes the window uses.
+    auto bfmm = [&](const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                    int64_t n_out, int64_t n_rows) {
+        for (int64_t b = 0; b < n_rows; b += sk::kVerifyMaxT) {
+            const int ng = (int) std::min<int64_t>(sk::kVerifyMaxT, n_rows - b);
+            sk::bf16_gemv_fp32_mmvf_multi(x + (size_t) b * ldx, ldx, w, y + (size_t) b * ldy, ldy, n_in, n_out, ng,
+                                          (void*) s);
+        }
     };
     // The QSA norm+RoPE pair, transcribed from composition.cpp:975-994 (the fused arm and its fallback).
     const bool fuse_nr = sk::native_qsa_enabled() && sk::native_rope_enabled() &&
@@ -436,18 +470,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw0.key_bf16 || nkey) &&
                                  sk::ple_native_bf16_enabled();
             if (ple_batch_kv) {
-                sk::bf16_gemv_fp32_mmvf_multi(p.ple, N, pw0.key_bf16, p.xn, HC * N, N, HC * N, (int) n, (void*) s);
-                sk::bf16_gemv_fp32_mmvf_multi(p.ple, N, pw0.value_bf16, p.z, N, N, N, (int) n, (void*) s);
+                bfmm(p.ple, N, pw0.key_bf16, p.xn, HC * N, N, HC * N, n);
+                bfmm(p.ple, N, pw0.value_bf16, p.z, N, N, N, n);
             } else if (batched) {
                 if (pw0.key_bf16)
-                    sk::bf16_gemv_fp32_mmvf_multi(p.ple, N, pw0.key_bf16, p.head_key, sk::NG_HC_DIM, N, sk::NG_HC_DIM,
-                                                  (int) n, (void*) s);
+                    bfmm(p.ple, N, pw0.key_bf16, p.head_key, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n);
                 else {
-                    sk::native_quantize_q8_1(p.ple, p.xq, (int) N, (int) n, (void*) s);
-                    sk::native_mmvq(pw0.key_native_type, pw0.key_native_data, p.xq, p.head_key, (int) N,
-                                    (int) sk::NG_HC_DIM, (int) n, (void*) s);
+                    quant_in(p.ple, (int) N, (int) n);
+                    mm_raw(pw0.key_native_type, pw0.key_native_data, p.head_key, (int) N, (int) sk::NG_HC_DIM, n);
                 }
-                sk::bf16_gemv_fp32_mmvf_multi(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, (int) n, (void*) s);
+                bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             }
             for (int64_t t = 0; t < n; ++t) {
                 sk::PleWeights pw = c.ple.w;
@@ -525,8 +557,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             const int32_t* pos_k = p.pos + n * NH;
             const int32_t* pos_i = p.pos + n * (NH + NKV);
             if (!q8_attn) quant_in(p.mixed, (int) N, (int) n);
-            sk::bf16_gemv_fp32_mmvf_multi(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID,
-                                          (int) n, (void*) s);
+            bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
             if (!mm(wk, p.kcur, (int) N, (int) (NKV * HD), (int) n)) return false;
             if (!mm(wv, p.vcur, (int) N, (int) (NKV * HD), (int) n)) return false;
             norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx.cos_tab, sx.sin_tab);
@@ -553,8 +584,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 norm_rope(p.qcur, wqn, (int) (n * NH), (int) HD, p.pos, sx.cos_tab, sx.sin_tab);
             }
             if (sx.kv_rot) sk::fwht256_inplace_cuda(p.qcur, n * NH, (void*) s);
-            sk::bf16_gemv_fp32_mmvf_multi(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N,
-                                          (int) (IQ * ID), (int) n, (void*) s);
+            bfmm(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N, (int) (IQ * ID), n);
             norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx.cos_tab, sx.sin_tab);
             // Selection: the window's own block scorer and top-k, batched over sel_batch queries (prefill.cpp's
             // sel_batch law).
@@ -593,8 +623,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         (void) q8_ffn;
         const sc::WeightRef* w_router = need((int) layer, "ffn_gate_inp.weight");
         if (!w_router) return false;
-        sk::bf16_gemv_fp32_mmvf_multi(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N,
-                                      (int) NE, (int) n, (void*) s);
+        bfmm(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N, (int) NE, n);
         sk::native_router_top10_multi(p.router_logits, p.ids, p.w, (int) n, (void*) s);
         if (cudaMemcpyAsync(p.h_ids, p.ids, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
             cudaMemcpyAsync(p.h_w, p.w, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
@@ -615,8 +644,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         nsw.q8_1 = p.xq;
         if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
             cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) { err = "bulk: the shared fork failed"; return false; }
-        sk::shared_expert_multi((int) n, p.mixed, nullptr, nsw, (const uint16_t*) wgi->data, p.sh_gate, p.sh_up,
-                                p.sh_g, p.shared, N, NFF, (void*) sh_stream_, nullptr, 0);
+        for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
+            const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
+            sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
+                                    p.sh_gate + (size_t) b * NFF, p.sh_up + (size_t) b * NFF, p.sh_g + b,
+                                    p.shared + (size_t) b * N, N, NFF, (void*) sh_stream_, nullptr, 0);
+        }
         if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) { err = "bulk: the shared join failed"; return false; }
 
         if (cudaEventSynchronize(ev_pub_) != cudaSuccess) { err = "bulk: the publish event failed"; return false; }
