@@ -2,7 +2,7 @@
 
 ### Massive Mixture-of-Experts fleets with a floor-guarded unified VMM pool, deduplicated active VRAM KV, and a lossless 3-tier `VRAM ↔ RAM ↔ SSD` cache hierarchy — built on Strata `v0.2.21`.
 
-![engine: hydragen v0.0.2 (Strata v0.2.21)](https://img.shields.io/badge/engine-hydragen_v0.0.2_(Strata_v0.2.21)-2f81f7) ![context per chat: 131k tokens](https://img.shields.io/badge/context_per_chat-131k_tokens-2f81f7) ![fan-out decode: 164.6 tok/s (2.3x solo)](https://img.shields.io/badge/fan--out_decode-164.6_tok%2Fs_(2.3x_solo)-2f81f7) ![agentic isolation: 0/300 bleed · 0 503s](https://img.shields.io/badge/agentic_isolation-0%2F300_bleed_%C2%B7_0_503s-2ea043) ![3-tier KV: VRAM ↔ RAM ↔ SSD](https://img.shields.io/badge/3--tier_KV-VRAM_%E2%86%94_RAM_%E2%86%94_SSD-2f81f7) [![notarized experiments: 254](https://img.shields.io/badge/notarized_experiments-254_incl._failures-6e7681)](docs/CHANGES.md)
+![engine: hydragen v0.0.2 (Strata v0.2.21)](https://img.shields.io/badge/engine-hydragen_v0.0.2_(Strata_v0.2.21)-2f81f7) ![context per chat: 131k tokens](https://img.shields.io/badge/context_per_chat-131k_tokens-2f81f7) ![fan-out decode: 164.6 tok/s (2.3x solo)](https://img.shields.io/badge/fan--out_decode-164.6_tok%2Fs_(2.3x_solo)-2f81f7) ![agentic isolation: 0/300 bleed · 0 503s](https://img.shields.io/badge/agentic_isolation-0%2F300_bleed_%C2%B7_0_503s-2ea043) ![3-tier KV: VRAM ↔ RAM ↔ SSD](https://img.shields.io/badge/3--tier_KV-VRAM_%E2%86%94_RAM_%E2%86%94_SSD-2f81f7) [![notarized experiments: 271](https://img.shields.io/badge/notarized_experiments-271_incl._failures-6e7681)](docs/CHANGES.md)
 
 Every number is measured on one **12 GB RTX 3080 Ti** serving a **~40 GB MoE model (`Qwen3.8-Flash-Next IQ3_XXS`)** and quality-gated before it counts. No multi-GPU cluster. No datacenter card. No answer-quality compromise. On 12 GB cards, `v0.0.2` ships with **MTP/DFlash2 off by default** (`opt-d-f16-nocoal`) and the **FP16 QSA indexer pool (`STRATA_IDX_POOL_F16=1`)** enabled to maximize GPU `ExpertCache` residency (**`3,809` slots**, `vram_cap=4`); solo-only DFlash2 (`STRATA_BATCH_DF2=0`) is documented in [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) for `C ≤ 2` workloads.
 
@@ -91,7 +91,7 @@ HydraGen turns *"doesn't fit"* into true concurrent serving through four tightly
 | `configs/` + `bench/` | Canonical serving configs, quality batteries, and `probe222x` / concurrency ladders |
 | [docs/PATCH_STACK.md](docs/PATCH_STACK.md) | 5-layer rebase manifest (`control-pre-0221 → Strata v0.2.21`) |
 | [docs/UPSTREAM_DELTA.md](docs/UPSTREAM_DELTA.md) | File-by-file delta and `ParkDisk` vs upstream spill comparison |
-| [docs/CHANGES.md](docs/CHANGES.md) | Full 254-section engineering ledger (`§1`–`§254`), including negative results |
+| [docs/CHANGES.md](docs/CHANGES.md) | Full engineering ledger (`§1`–`§321`, 271 notarized entries), oldest-first, including negative results |
 | [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) | Complete CLI, JSON, and `HG_*`/`STRATA_*` parameter reference & 12 GB profiles |
 | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md), [docs/MODELS.md](docs/MODELS.md) | Layer architecture, env knobs, and one-command model blob setup |
 
@@ -124,6 +124,6 @@ Both installers fetch a SHA-256-verified prebuilt CUDA release binary when compa
 
 ## Provenance & License
 
-Forked from **[Strata](https://github.com/Niko1221/Strata)** (MIT, Niko1221) — rebased onto **Strata `v0.2.21` (engine `0.1.67`)** as **`hydragen v0.0.2`**. HydraGen-original orchestration and docs are **Apache-2.0** ([LICENSE](LICENSE)); Strata-derived engine code remains **MIT** ([NOTICE](NOTICE)). Every experiment, failure, and parity gate from day one is logged in [docs/CHANGES.md](docs/CHANGES.md) (§1–§254).
+Forked from **[Strata](https://github.com/Niko1221/Strata)** (MIT, Niko1221) — rebased onto **Strata `v0.2.21` (engine `0.1.67`)** as **`hydragen v0.0.2`**. HydraGen-original orchestration and docs are **Apache-2.0** ([LICENSE](LICENSE)); Strata-derived engine code remains **MIT** ([NOTICE](NOTICE)). Every experiment, failure, and parity gate from day one is logged in [docs/CHANGES.md](docs/CHANGES.md) (§1–§321).
 
 [^run10]: [§159](docs/CHANGES.md#159-c4c8-deep-re-bench-on-the-canonical-m-c9m-c10c-stack-run-conc8_run10-2026-11-15) — Nov-15 C4/C8 deep-fleet re-bench; source of the deep-fleet Before/After table. Phases 1–5 rebase, unified pool, isolation fixes, and `hydragen v0.0.1` verification live in `§238`–`§244`.
