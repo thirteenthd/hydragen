@@ -11368,3 +11368,215 @@ legs and the `ckdbg` tap output), `/var/tmp/opt120/` (the post-fix frozen-leg wa
 (`== unit: PASS (0 failures) ==`, rc=0, `grep -c ckdbg` = 0). Diagnostic probes `probe110/112/115/116/118/119/
 121/122/123`, `warm111`, `pc112`, `ck113/114`, `opt117b`, `opt119c`, `opt120` are uncommitted by design; the
 frozen `~/g9/opt298/` tree and the `build-303` oracle were read, never written. counter 271.
+
+## §322 (counter 272)
+
+Owner dispatch: continue the M1b defect series in the owner's order - (1) wrapper-path prefill 63 vs 2,269 tok/s,
+(2) reply-shape divergence, (3) tier profile fill at boot, (4) cache pin budget - then re-run the frozen opt298
+series and write this section.  Ledger 321 is merged to dev at 88e135d (counter 271).
+
+### Item 1 - the prefill ceiling: measured, hard-stopped, escalated
+
+The task set the rule for this item up front: measure the frozen arm's compute shape, compute v2's ceiling under the
+current build law, and if the gap is the window-shape law rather than a fixable defect, do not touch
+`STRATA_VERIFY_MAX_T` or the graph bucket keys - hard-stop and escalate.  It is the law.  Nothing was patched.
+
+The frozen arm's shape, verbatim from `~/g9/opt298/logs/strata-v0a-v3-fix.log`:
+
+    strata generate: cache pricing ledger: free 4.72 GiB; ... prefill_chunk 16384 borrow=1 min_slots 332; -> 1772 slots
+    strata: prompt kernels: chunks of 1024 tokens or more run 48 of 48 layers on the fused kernels;
+            shorter chunks run 48 on the staged fused entry.
+    strata serve: prompt chunk auto: 7168 tokens, a 512-slot ring
+    strata verify: window up to 6 tokens, 70.1 MiB of device buffers
+    strata verify: capturing the 6-token window (657 MiB of VRAM free)
+
+The frozen engine reads a prompt in ~7,168-row fused passes and its verify window - 6 tokens, `--spec 4` - is a
+separate machine.  Its wrapper log agrees: `reading the prompt: 5,632 of 16,763 tokens, 2 s so far`, 11,264 at 5 s,
+16,742 at 7 s.  The print is once per second (`server.py:6351-6363`), so those deltas are rates, not chunk sizes.
+
+v2's shape, from probe130 (the frozen harness's PRIME only, `WAVES=""`, one boot per arm, the same binary
+`ddd ed871f973ba0971a444ac61d4dab1` in all three arms, lock `probe130 15:01:18 -> 15:18:06`):
+
+    arm    --prefill-chunk   windows   rows    mean ms/window   window tok/s   PRIME tok/s
+    c8           8             2,099   16,766      128.70          62.1          57.8
+    c16         16             1,050   16,765      237.51          67.2          63.4
+    c32         32             1,051   16,766      237.37          67.2          63.0
+
+`--prefill-chunk 32` is accepted by the parser and then clamped by the scheduler: `hydragen_v2_serve.cpp:806` takes
+`min(chunk, share, prompt_remaining, kWindowMaxT - wrows.size())`, so a window never carries more than
+`kWindowMaxT` rows.  The census proves the clamp - c32 ran 1,051 windows for 16,766 rows, the same 16 rows per
+window as c16.
+
+The ceiling.  Two points give `window_ms(T) = 19.9 + 13.60*T` at this context length, so the window rate is
+`T / (0.0199 + 0.01360*T)`:
+
+    T =   8 ->  62.2 tok/s      T =  32 ->  70.3 (illegal, clamped to 16)     T = 128 ->  72.7
+    T =  16 ->  67.4 (legal max) T =  64 ->  71.9                             T -> inf -> 73.5
+
+T = 16 already sits at 92 percent of the asymptote, so no legal chunk size approaches the frozen arm's 2,269 tok/s:
+the gap is 30.9x the ceiling, not 36x the current setting.  The constant is `kWindowMaxT = STRATA_VERIFY_MAX_T`,
+statically asserted to 8/12/16 at `engine/include/strata/kernels/window_limits.hpp:23-25`, and the v2 core has no
+prompt-kernel path to route around it - grepping `engine/src/hydragen/composition.cpp` for a fused or prompt-kernel
+selection finds only the verify-path `fused_gr` reads (789-821, 1320-1382).  In the v2 core the prefill IS the
+window step.
+
+Escalated as `msg_82260bea622c`.  The coordinator's ruling (`msg_54a5d336b10a`): clean hard stop, option (a) -
+a larger-T window arm - rejected by the ceiling math, option (b) - a fused prompt-kernel path in the v2 core that
+reads the prompt in 1K-7K row passes outside the verify window, reusing the same `strata_kernels` fused prompt
+entries the frozen arm runs - recommended to the owner.  The prompt-kernel work does not start until that ruling
+arrives as a handoff, and the frozen-series re-run waits for the prefill arm.
+
+### Item 2 - the reply-shape divergence: it tracks concurrency, not the cache
+
+The frozen harness's `fill` clause is completion tokens over the cap, and its trace records the content deltas the
+wrapper emitted (`completion_tokens 3` with `itls 2` on every leg - the delta count is self-consistent, so a
+3-token reply really is three content deltas).  §321 left 13 of 48 replies cut at 3 tokens and asked whether the
+engine had generated more than the wrapper showed.  It had not, and the shape is not a cache effect.
+
+probe138b (`/var/tmp/probe138`, boot 15:42:29, item-4 binary, cache on, budget 65,536) replays the harness's own
+`c2_a1` conversation - the one that came back 3/3/2/3 in opt120's C2 wave - at concurrency 1.  The prompts are
+byte-identical to the wave's: the probe execs `bench_agentic_v002_ts.py` with its unguarded `main()` call removed
+and calls the module's own `turn1_user`/`turn2_user`/`turn3_user`/`turn4_user` and `agent_seed`.
+
+    turn  prompt_tokens  cached_tokens  engine_generated  content_chars  reasoning_chars  wall
+    1         16,832          0              512             2,037             0           265.9 s
+    2         18,360       17,280            498             1,862             0            16.9 s
+    3         20,748       19,328            172               711             0            37.1 s
+    4         21,713       21,888            378             1,436             0            12.9 s
+
+Nothing collapses: the engine generates a full answer, adoption fires on every turn after the first, turn 2 answers
+the canary.  `engine_generated` is the engine's own count, derived from the wrapper's timings block
+(`server.py:7013-7031`: `predicted_ms x predicted_per_second`, i.e. the engine's DONE figures), not from the parse.
+
+probe139 (`/var/tmp/probe139`, boot 15:51:03, same boot and binary) starts the same two conversations the C2 wave
+ran, together:
+
+    c2_a1  turn 1  gen 3  content 20 chars  cached 0       wall 267.1 s
+           turn 2  gen 3  content 25 chars  cached 16,832  wall  27.7 s
+           turn 3  gen 3  content 25 chars  cached 18,304  wall  61.6 s
+           turn 4  gen 3  content 16 chars  cached 20,736  wall  54.1 s
+    c2_a0  turn 1  gen 3  content 20 chars  cached 16,704  wall 269.4 s
+           turn 2  gen 3  content 25 chars  cached 16,832  wall  50.0 s
+           turn 3  gen 3  content 25 chars  cached 18,432  wall  75.4 s
+           turn 4  gen 3  content 25 chars  cached 20,992  wall  31.2 s
+
+The last leg of every request carries `predicted_n 3` and `predicted_ms 100-113 ms`: the engine really did produce
+three tokens in the leg that answered.  The mechanism is the wrapper's slot-sharing law.  A request that must give
+way is STOPped and continued as `BGEN <slot> <left> <ids>` (`server.py:2321`, head built at `:2516`), where the
+continuation prompt is `list(ids) + out` (`:2451`) and `left = int(max_new) - len(out)` (`:2438`); the v2 engine
+honours STOP by ending the slot with reason `stop` (`hydragen_v2_serve.cpp:666`, `:948`).  probe139's wrapper log
+shows the legs: the last leg of `c2_a1` turn 4 read a prompt of 22,027 tokens - the turn-4 prompt of 21,713 plus
+314 tokens an earlier leg had already produced - and printed `answering: 3 of max 512 tokens`.  The request was cut
+into legs and the reply the client keeps is what the last leg emitted.  No "reached max tokens while still thinking"
+note appears (0 occurrences) and no parallel/yield line, so the reasoning parser did not swallow the text.
+
+The frozen arm's C2 wave has fill 1.00 because its legs finish in seconds (the whole C1 wave is 41.3 s for 16
+requests) and are never preempted mid-answer.  v2's legs take 265 s for a cold prompt and 17-60 s for a continued
+turn, so every request is preempted and re-admitted several times before it finishes.
+
+Ruled out, each against the code: the sampling keys (the harness sends `temperature 0.2`, `ignore_eos`,
+`chat_template_kwargs{enable_thinking:False}` at `bench_agentic_v002_ts.py:506-512`; the v2 parser honours
+temperature/top_k/top_p/seed/ignore_eos and samples through `sample_row`, `hydragen_v2_serve.cpp:325-357` - greedy
+only at temperature <= 0, at most 64 candidates, top_p cut; the wrapper's extra keys `min_p`, `penalty_*`,
+`pcie_frac`, `spec_min_p`, `pipe`, `aux_cpus`, `hold` are never sent by this harness); the chat template and the EOS
+line (same `server.py`, same `--eos-ids 1000000`); cache adoption (probe138b answers fully with adoption firing,
+probe139 collapses with adoption firing); the reasoning parser (`reasoning_chars 0` on every probe138b turn, no
+recovery note in probe139).
+
+What the cache does change at C1 is the answer text, not its length: opt133's `p` arm (`--no-prefix-cache`, C1, cut
+at 15:41 to free the lock, wave line never printed so its fill is unmeasured) answered its first four replies
+4 / 512 / 155 / 76 tokens where opt120 (cache on) answered 4 / 512 / 72 / 74.  That is the cold-vs-warm divergence
+probe112 already measured - first difference at token index 1 even between two cache-off runs - not a length
+collapse.
+
+Verdict: item 2 needs no separate engine fix.  `fill` at C2/C4 is the wrapper's slot-sharing law applied to legs
+that are too slow, and it moves when the legs move.
+
+### Item 3 - the expert tier at boot: the fill exists, the cadence is not the lever
+
+Three C1 arms under the frozen LEG B law, one lever each, the same item-4 binary (`/var/tmp/opt133`), reference =
+opt120's `f1-fix`:
+
+    arm                              expert-cache hit      itl p50/p95 ms   dec tok/s   fill   wall s
+    reference (opt120 f1-fix)        61.3%                 31.1 / 54.9      31.6        0.34   108.4
+    e  --residency-epoch 1
+       --residency-swaps 400         46.4 -> 61.8%         51.1 / 63.0      20.0        0.49   140.2
+    n  --expert-profile dropped      0.0% every print      44.8 / 48.1      22.3        0.83   201.1
+
+The boot-time profile fill is present in the v2 core and worth real time: dropping `--expert-profile` takes the tier
+to 0.0% hit on every print and costs 13.7 ms/token at p50 (31.1 -> 44.8) and 9.3 tok/s of decode-agg.  The line the
+task pointed at - the frozen arm's `filling the GPU's expert cache (2344 experts, 3.84 GiB of VRAM) ...` - is a
+wrapper restatement that fires on the pattern `expert cache ` plus ` slots, ` (`server.py:820-822`); the frozen
+engine prints `expert cache 2344 slots, 3.84 GiB of VRAM; policy is` and the v2 engine prints `expert cache 3792
+slots` with no trailing clause.  v2's tier is the bigger of the two and the miss is print dialect, cosmetic.
+
+The frozen arm's adaptation cadence is not the lever.  Arm e reproduces its law (`up to 400 swaps per round, a
+round every 1 windows`) as `--residency-epoch 1 --residency-swaps 400`, and the boot line confirms `L4 epoch swap
+every 1 windows`.  The tier gets no better (61.8% against 61.3%) and the stream gets markedly worse: itl p50
+31.1 -> 51.1 ms, decode-agg 31.6 -> 20.0.  Retargeting every window spends GPU work the decode needed.
+
+The hit-rate gap against the frozen arm (61% against 75-89%) is real, and `residency_service.hpp` still carries the
+reason - the learned profile ranks a different corpus, sharing only 672 of its 3,936 ranked pairs with the C4
+traffic - but at C1 the hit rate is not what sets the 31 ms token: with the tier at 0.0% the token is 44.8 ms, not
+three times worse.
+
+### Item 4 - the cache pin budget: refuted in the opposite direction
+
+§321's hypothesis was that the 65,536-token pin budget churns at C4 - four conversations of ~20K tokens need ~80K
+pinned tokens - and that this is why `reuse` fell 70.7% -> 53.5%.  Two changes were built: the conversation-aware
+trim (`CkEntry::owner`, `ck_drop_owner`, `ck_trim` evicting the LRU conversation's whole boundary set instead of
+nibbling one entry at a time) and `--prefix-cache-tokens` as a knob.  opt136 (`/var/tmp/opt136`, item-4 binary
+`c2d8702e8d0fa4e2883b49ec164efa24`, frozen LEG B law, waves=4, one boot per arm, lock 16:41:02 -> 18:07:14) measures
+both.
+
+    arm                     budget   wall s    comp   reuse   fleet  dec   fill  canary  itl ms      ttftT1 ms
+    b131                   131,072   1,797.8   1,846   53.5%    1.0   0.5   0.26   1/4    138.8/189.2   4,548/7,190
+    b65                     65,536   2,607.4   4,186   71.5%    1.6   1.2   0.51   0/4    152.4/188.5   7,146/50,629
+    opt120 (entry trim)     65,536   2,069.4   2,133   53.5%    1.0   0.6   0.30   1/7    137.8/192.0  265,326/268,141
+
+    cache census                                        hits   cells    saves  evicts  pinned_kv  kv_slots_held
+    opt120 (65,536, entry-by-entry trim)                   5   101,696   1,717     10      33,536         7,152
+    b131   (131,072, conversation-aware trim)              5   101,056   1,717      2      33,536         6,300
+    b65    ( 65,536, conversation-aware trim)              9   158,464   2,821      7      41,152         7,728
+
+The trim is the fix.  At the same 65,536 budget, entry-by-entry against conversation-aware: adoption hits 5 -> 9,
+cells 101,696 -> 158,464, `reuse` 53.5% -> 71.5% - back to the pre-cache arm's 71.8% - `fill` 0.30 -> 0.51,
+completion 2,133 -> 4,186.  The wall grows (2,069.4 -> 2,607.4 s) because the conversations actually answer: the wave
+generates twice the completion tokens.  C4 turn-1 TTFT p50 also leaves its pathological corner, 265,326 -> 7,146 ms.
+
+The budget raise is the harm.  Same binary, same trim, 65,536 against 131,072: `reuse` 71.5% -> 53.5%, `fill`
+0.51 -> 0.26, adoption hits 9 -> 5, and b131 takes five engine errors b65 does not -
+`[strata] the engine reported an error: bind: CompositionHook: per-state staging failed` (5 occurrences in b131's
+wrapper log, 0 in b65's).  Pinning a wider boundary set per conversation takes VRAM the GDN state staging needs; a
+staging failure ends the leg, the leg collapse shortens the next turn's prompt, and adoption falls back to five hits.
+The census is counter-intuitive in a way that settles it: b131 pinned LESS (33,536) than b65 (41,152), because it
+adopted less.  The budget did not buy pins, it bought pressure.  The arm generator's `PREFIX_CACHE_TOKENS` default is
+back to 65536 (`~/g9/opt320/opt320_mkcfg.py:118`); the knob stays, the raise does not.
+
+Still open in item 4: `ck_drop_owner` does not bump `prefix_evicts`, so conversation-level evictions are invisible in
+the census, and at C4 adoption fires on 9 of 17 admissions against 3 of 4 turns at C1 (probe138b).
+
+### Where the gate stands, and what is next
+
+Nothing in this pass moves a failing clause.  The clause board after §322's measurements: canary 1/7 (LEG B) against
+7/7; C1 decode 31.6 against the 54.5 gate (52.2% of v0a's 60.5); C4 decode-agg 1.2 and fleet 1.6 - the best C4 arm
+this series has produced, b65 - against 62.4/65.3; passing: failed=0, errs=0 on the wave lines, census
+`refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`, overloaded 0, `#2065` inside the ctrl budget, LEG B fill
+1.00 on the pre-fix run, C4 gaps >= 300 ms 0.0% over 7,204 deltas.
+
+The three things the frozen-series re-run is waiting on, in the order the arithmetic puts them:
+
+1. The prefill arm (owner ruling, option b: fused prompt-kernel passes outside the verify window).  The window law
+   caps every leg at 73.5 tok/s of prompt; the leg length is what makes the wrapper preempt; the preemption is what
+   collapses `fill`; and `fill` is what the fleet and decode-agg clauses divide by.
+2. Cross-turn adoption at concurrency > 1: 9 hits out of 17 C4 admissions, against 3 of 4 turns at C1.
+3. The tier's corpus mismatch (item 3): 61% hit against the frozen arm's 75-89%, worth ~14 ms/token at p50, with the
+   cadence lever now measured out.
+
+Artifacts: probes `probe130` (prefill ceiling), `probe138b`/`probe139` (concurrency A/B on the harness's own
+conversation), arms `opt133` (p/e/n C1 levers) and `opt136` (b131/b65 C4 pin budget), all taken under
+`~/g9/bench.lock`; the frozen `~/g9/opt298/` tree and the `build-303` oracle were read, never written.  Engine work
+committed on `hydragen-v2` at `38392c68` (binary `c2d8702e8d0fa4e2883b49ec164efa24`,
+`== unit: PASS (0 failures) ==`, rc=0).  Status file `~/g9/hydragen-v2/status-m1b.txt` carries addenda 322a (the
+prefill hard stop), 322b (item 2), 322c (item 3), 322d (item 4).  The frozen opt298 re-run is held until the prefill
+ruling arrives as a handoff.  counter 272.
