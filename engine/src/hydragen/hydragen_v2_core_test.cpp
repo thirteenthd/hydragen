@@ -807,7 +807,8 @@ static int64_t tier_reserve_mib() {
     return (e ? (int64_t) atoll(e) : 640) * MiB;
 }
 
-int decode_mode(const std::string& spec, int64_t max_new, const std::string& logits_out, bool hits) {
+int decode_mode(const std::string& spec, int64_t max_new, const std::string& logits_out, bool hits,
+                           int64_t prefill_chunk) {
     std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
                 (int) hits);
     std::string err;
@@ -854,6 +855,16 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     CompositionHook::Config hcfg;
     hcfg.gdn_bf16 = g_gdn_bf16;
     hcfg.use_hits = hits;
+    // §308 M1b: the epoch swap is opt-in per run, and only ever beside the hit path.  The parity arms
+    // never set it, so the frozen oracle's static tier stays exactly as §312-§317 measured it.
+    {
+        const char* e = getenv("HYDRAGEN_V2_RESIDENCY");
+        hcfg.residency.enabled = hits && e != nullptr && atoi(e) > 0;
+        const char* p = getenv("HYDRAGEN_V2_RESIDENCY_EPOCH");
+        if (p != nullptr && atoi(p) > 0) hcfg.residency.epoch_windows = atoi(p);
+        const char* q = getenv("HYDRAGEN_V2_RESIDENCY_SWAPS");
+        if (q != nullptr && atoi(q) > 0) hcfg.residency.max_swaps_per_epoch = atoi(q);
+    }
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;
     int64_t max_cells = 0;
@@ -864,6 +875,12 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
     if (hits && !mc.fill_expert_tier(err))
         { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    {   // VRAM census for the residency study (diagnostic; stripped before gate runs)
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        std::printf("vram: free %zu MiB of %zu MiB  tier_live %lld\n", f0 >> 20, t0 >> 20,
+                    (long long) mc.expert_tier_filled());
+    }
     if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     WideBatchExecutor ex;
@@ -874,6 +891,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
 
     struct StreamRun {
         std::vector<int32_t> toks;         // prompt then sampled tokens
+        int64_t prompt_len = 0;            // tokens given up front, before any sampling
         int64_t pos = 0;                   // next cell to write
         std::vector<PageId> sealed;        // flat [logical][ordinal] via the radix seal
         std::vector<PageId> cur;           // the page being written, one per ordinal
@@ -884,6 +902,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
     for (int64_t s = 0; s < n_streams; ++s) {
         runs[(size_t) s].toks = prompts[(size_t) s];
+        runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) s].size();
         if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
     }
 
@@ -936,24 +955,33 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         for (int64_t s = 0; s < n_streams; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;         // this stream is done
+            // A stream inside its prompt may ride several rows of this window: the composition's
+            // row law is 'each row is that stream's next cell', and begin_window advances pos_next
+            // per row, so consecutive rows of one stream are exactly consecutive cells.  The answer
+            // stays one row per window - a row's input token has to exist before the window runs.
             const int64_t pos = r.pos;
-            {
-                const int64_t p = pos;
+            bool claimed = false;
+            int64_t want = 1;
+            if (prefill_chunk > 1 && pos < r.prompt_len)
+                want = std::min({prefill_chunk, r.prompt_len - pos, (int64_t) 16 - (int64_t) wrows.size()});
+            for (int64_t k = 0; k < want; ++k) {
+                const int64_t p = pos + k;
                 if (p > 0 && p % geo.page_tokens == 0) {
-                    // the previous page's 64th token was written in the PREVIOUS window: seal it (inline dedup)
+                    // the previous page's last token was written in an earlier row: seal it (inline dedup)
                     seal_pages(r, p / geo.page_tokens - 1);
                 }
                 if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
                     std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
                     return 3;
                 }
-                if (p % geo.page_tokens == 0 && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                if (p % geo.page_tokens == 0) claimed = true;
                 CompositionHook::WindowRow w;
                 w.stream_id = s; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
                 wrows.push_back(w);
                 StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
                 srows.push_back(sr);
             }
+            if (claimed && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
         }
         if (wrows.empty()) break;
 
@@ -967,8 +995,8 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
 
         std::vector<float> row((size_t) n_vocab);
         for (size_t i = 0; i < wrows.size(); ++i) {
-            const float* lg = hook.logits_dev(wrows[i].stream_id);
-            if (!lg) { std::printf("no logits for stream %lld\n", (long long) wrows[i].stream_id); return 2; }
+            const float* lg = hook.logits_row(i);
+            if (!lg) { std::printf("no logits for window row %zu\n", i); return 2; }
             cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
             if (lf) {
                 const int32_t hdr[4] = {0x53474F4C, 1, (int32_t) n_vocab, lrec};
@@ -1008,6 +1036,9 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
                 (long long) hook.stats().hit_layers, (long long) hook.stats().overlapped_layers,
                 (long long) hook.stats().hit_started_layers,
                 hook.stats().ms_hit, (long long) mc.expert_tier_filled());
+        std::printf("residency: epochs %lld swaps %lld copy_mb %lld\n",
+                    (long long) hook.stats().res_epochs, (long long) hook.stats().res_swaps,
+                    (long long) (hook.stats().res_copy_bytes >> 20));
     for (int64_t s = 0; s < n_streams; ++s) {
         std::printf("stream %lld tokens %lld:", (long long) s, (long long) runs[(size_t) s].toks.size());
         const int64_t np = (int64_t) prompts[(size_t) s].size();
@@ -1044,6 +1075,7 @@ int main(int argc, char** argv) {
     }
     std::string decode_spec, logits_out;
     int64_t max_new = 8;
+    int64_t prefill_chunk = 1;   // --prefill-chunk N: prompt cells per window row (M1b)
     bool hits = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1065,6 +1097,9 @@ int main(int argc, char** argv) {
         } else if (a == "--expert-profile") {
             if (i + 1 >= argc) { std::printf("--expert-profile wants a file\n"); return 2; }
             g_expert_profile = argv[++i];
+        } else if (a == "--prefill-chunk") {
+            if (i + 1 >= argc) { std::printf("--prefill-chunk wants a row count\n"); return 2; }
+            prefill_chunk = std::atoll(argv[++i]);
         } else if (a == "--decode") {
             if (i + 1 >= argc) { std::printf("--decode wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
@@ -1088,9 +1123,10 @@ int main(int argc, char** argv) {
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
     if (mode == "--model-gates") return gate_model();
-    if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits);
+    if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
-                "--decode FILES [--max-new N] [--logits-out PATH] [--hits]\n");
+                "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N]\n");
     return 2;
 }
+

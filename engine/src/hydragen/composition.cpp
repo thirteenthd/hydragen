@@ -108,6 +108,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                            std::string& err) {
     if (open_) { err = "CompositionHook::open: already open"; return false; }
     model_ = &model; kv_ = &kv; states_ = &states; cfg_ = cfg;
+    // §308 M1b: the residency service counts the routing from the first window and, at each epoch
+    // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
+    // path is on, because the table it updates (res_) is the hit path's residency view.
+    res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
     const sc::ModelGeometry& g = model.geometry();
 
     // The co-paged indexer stores POOLED FP16 rows (§308); the kernels read the flag from the environment at
@@ -1256,6 +1260,20 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
+    res_svc_.note(layer, h_ids_, (int64_t) n * K);
+    {   // HYDRAGEN_V2_TRACE=<path>: the routed pairs of every layer of every window, for the residency
+        // study (which hot set a slot budget must hold).  Diagnostic tap: stripped before gate runs.
+        static const char* trp = getenv("HYDRAGEN_V2_TRACE");
+        static FILE* tf = nullptr;
+        if (trp && *trp) {
+            if (!tf) tf = std::fopen(trp, "wb");
+            if (tf) {
+                const int32_t th[2] = { (int32_t) layer, (int32_t) (n * (int) K) };
+                std::fwrite(th, sizeof(int32_t), 2, tf);
+                std::fwrite(h_ids_, sizeof(int32_t), (size_t) n * (size_t) K, tf);
+            }
+        }
+    }
     if (hits_on) {
         st_.hit_entries += pub_entries_;
         st_.miss_entries += (int64_t) n * K - pub_entries_;
@@ -1387,6 +1405,16 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             err = "finish_window: the logits copy-out failed"; return false;
         }
     }
+    // The epoch boundary sits here, after every kernel of the window has been queued on this stream:
+    // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
+    // after its last read and before the next window's grouped launch.  No wait node, no host sync.
+    if (!res_.empty() && !res_svc_.epoch_window_end(model_->experts(), model_->expert_source(),
+                                                   res_, (void*) s, err)) {
+        failed_ = true; err_ = err; return false;
+    }
+    st_.res_epochs = res_svc_.stats().epochs;
+    st_.res_swaps = res_svc_.stats().swaps;
+    st_.res_copy_bytes = res_svc_.stats().copy_bytes;
     return true;
 }
 
@@ -1395,4 +1423,11 @@ const float* CompositionHook::logits_dev(int64_t stream_id) const {
     return it == streams_.end() ? nullptr : it->second.logits;
 }
 
+const float* CompositionHook::logits_row(size_t row) const {
+    // head_logits_ is MT_ rows wide; a row past the window is out of the window's data.
+    if (row >= (size_t) MT_) return nullptr;
+    return head_logits_ + row * (size_t) model_->geometry().n_vocab;
+}
+
 }  // namespace hydragen
+

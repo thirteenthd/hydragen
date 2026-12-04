@@ -1,0 +1,656 @@
+// engine/src/hydragen/hydragen_v2_serve.cpp - the v2 serve binary (§308 M1b item 2).
+//
+// WHAT THIS IS: the resident process `serve/server.py` drives over its line protocol, built on the v2 core
+// only - ModelCore + VramPool + PagedKvPool + StreamStatePool + PrefixRadixIndex + CompositionHook +
+// WideBatchExecutor.  `strata_engine` is still not on the link line: the serve loop is written here against
+// the same objects the standalone harness drives, not against the abandoned generation pipeline.
+//
+// THE PROTOCOL SUBSET (the grammar server.py's StrataEngine writes and reads):
+//   out:  READY <max_context> stop            (this engine honours STOP / BSTOP; no hold, no holdb)
+//         INFO ...                            (startup facts for the monitor)
+//         T <id> / DONE ...                   (a GEN-origin request's token stream and its end line)
+//         BT <slot> <id> / BDONE <slot> <produced> <finish> <ms>   (a BGEN-origin slot)
+//         PP <done> <total> <ms> <tok/s>      (prompt-read progress, solo requests)
+//         BSTAT <windows> <rows> 0 <elapsed_ms>                     (idle heartbeat; never during a request)
+//         BADM <slot> 1                       (the slot was busy: the server tries another one, #1994)
+//         ERR <reason>                        (this request is refused; no DONE follows)
+//   in:   GEN <max_new> [k=v ...] <ids ...> / BGEN <slot> <max_new> [k=v ...] <ids ...>
+//         STOP / BSTOP <slot> / QUIT
+//
+// THE SCHEDULER (M1b item 1, first form): every in-flight request owns one slot; every window is ONE wide
+// batch with one row per active slot, so C concurrent streams cost one window, not C.  A slot that finishes
+// leaves the next window; a request that arrives joins it.  T <= 16 is the executor's law, so --batch is
+// capped at kWindowMaxT and a BGEN onto a busy slot is refused with BADM rather than queued behind a full
+// window - the refusal is what the server turns into a structured OVERLOADED answer.
+//
+// WHAT IS NOT HERE YET, SAID PLAINLY: the prompt is read one cell per window (BulkPrefillPass, M1b item 1c,
+// replaces that), and there is no drafter, no session save/restore, no prompt-cache and no vision path.  A
+// config that asks for those gets a note at start-up, not a silent ignore.
+#include "hydragen/composition.hpp"
+#include "hydragen/model_core.hpp"
+#include "hydragen/paged_kv.hpp"
+#include "hydragen/step_executor.hpp"
+#include "hydragen/vram_pool.hpp"
+
+#include "strata/core/geometry.hpp"
+#include "strata/kernels/window_limits.hpp"
+
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <mutex>
+#include <queue>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace hydragen;
+using strata::core::kCompiledGeometry;
+
+std::atomic<bool> g_stop_run{false};
+void on_signal(int) { g_stop_run = true; }
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ------------------------------------------------------------------ options
+struct Options {
+    std::string pack_dir, native_gguf, ple_gguf, expert_profile;
+    std::string gdn_state = "bf16";
+    int64_t max_context = 16384;
+    int batch = 4;
+    bool hits = true;
+    int64_t tier_mib = 0;            // 0: everything the pools leave, minus the reserve
+    int64_t reserve_mib = 640;
+    bool residency = true;           // §308 M1b: the L4 epoch swap over the tier (with --hits)
+    int64_t res_epoch = 32, res_swaps = 384;
+    int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
+    std::vector<std::string> ignored;
+};
+
+// The flags a canonical serve config carries that the v2 core has no answer for.  They are reported, never
+// silently accepted: a gate that reads "spec 4" off a config and gets no drafter must not be able to miss it.
+bool takes_value(const std::string& f) {
+    static const char* kv[] = {"--max-context", "--batch", "--expert-cache", "--kv", "--spec", "--prefill",
+        "--prefill-until", "--pcie-frac", "--adapt-swaps", "--expert-cache-cpu-order", "--mtp-gguf",
+        "--dflash2-gguf", "--draft-conf", "--draft-vocab", "--prompt-cache", "--conversation-cache",
+        "--park", "--park-budget", "--park-min-tokens", "--epoch-cache", "--gdn-state", "--expert-profile",
+        "--pack", "--native", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
+        "--logits-out", "--threads", "--reserve", "--gpus", "--layer-split", "--vision-engine",
+        "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed"};
+    for (const char* k : kv) if (f == k) return true;
+    return false;
+}
+
+bool parse_args(int argc, char** argv, Options& o, std::string& err) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const std::string v = (i + 1 < argc) ? argv[i + 1] : std::string();
+        auto take = [&](const char* name) { if (v.empty()) { err = std::string(name) + " wants a value"; return false; } return true; };
+        if (a == "--serve") continue;
+        else if (a == "--pack") { if (!take("--pack")) return false; o.pack_dir = v; i += 1; }
+        else if (a == "--native") { if (!take("--native")) return false; o.native_gguf = v; i += 1; }
+        else if (a == "--ple" || a == "--ple-gguf") { if (!take("--ple")) return false; o.ple_gguf = v; i += 1; }
+        else if (a == "--expert-profile") { if (!take("--expert-profile")) return false; o.expert_profile = v; i += 1; }
+        else if (a == "--gdn-state") { if (!take("--gdn-state")) return false; o.gdn_state = v; i += 1; }
+        else if (a == "--max-context") { if (!take("--max-context")) return false; o.max_context = atoll(v.c_str()); i += 1; }
+        else if (a == "--batch") { if (!take("--batch")) return false; o.batch = atoi(v.c_str()); i += 1; }
+        else if (a == "--expert-cache") { if (!take("--expert-cache")) return false; i += 1; }   // the tier is sized in MiB here
+        else if (a == "--hits") o.hits = true;
+        else if (a == "--no-hits") o.hits = false;
+        else if (a == "--tier-mib") { if (!take("--tier-mib")) return false; o.tier_mib = atoll(v.c_str()); i += 1; }
+        else if (a == "--no-residency") o.residency = false;
+        else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
+        else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
+        else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
+        else if (a == "--reserve-vram-mib" || a == "--reserve") { if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1; }
+        else if (a.rfind("--", 0) == 0) {
+            o.ignored.push_back(a);
+            if (takes_value(a) && !v.empty() && v.rfind("--", 0) != 0) i += 1;
+        }
+        // a bare token list or a stray positional: serve takes none, so it is noted, not guessed at
+        else o.ignored.push_back(a);
+    }
+    if (o.pack_dir.empty() || o.native_gguf.empty()) { err = "--pack and --native are required"; return false; }
+    if (o.batch < 1) o.batch = 1;
+    if (o.batch > (int) strata::kernels::kWindowMaxT) o.batch = (int) strata::kernels::kWindowMaxT;
+    if (o.max_context < 512) o.max_context = 512;
+    return true;
+}
+
+// ------------------------------------------------------------------ the request line
+struct RequestLine {
+    bool ok = false;
+    bool is_batch = false;
+    int slot = -1;
+    int64_t max_new = 0;
+    std::vector<int32_t> ids;
+    // the sampling keys server.py writes into the line
+    double temperature = 0.0;
+    int top_k = -1;
+    double top_p = 1.0;
+    uint64_t seed = 0;
+    bool ignore_eos = false;
+    std::string raw_key_unsupported;
+};
+
+RequestLine parse_request(const std::string& line) {
+    RequestLine r;
+    std::istringstream ss(line);
+    std::string head;
+    ss >> head;
+    if (head == "GEN") r.is_batch = false;
+    else if (head == "BGEN") { r.is_batch = true; if (!(ss >> r.slot)) return r; }
+    else return r;
+    if (!(ss >> r.max_new)) return r;
+    std::string tok;
+    while (ss >> tok) {
+        const std::string eq = tok.substr(0, tok.find('='));
+        const bool is_key = tok.find('=') != std::string::npos && !tok.empty() &&
+                            (std::isdigit((unsigned char) tok[0]) == 0);
+        if (is_key) {
+            const std::string val = tok.substr(eq.size() + 1);
+            if (eq == "temperature") r.temperature = atof(val.c_str());
+            else if (eq == "top_k") r.top_k = atoi(val.c_str());
+            else if (eq == "top_p") r.top_p = atof(val.c_str());
+            else if (eq == "seed") r.seed = strtoull(val.c_str(), nullptr, 10);
+            else if (eq == "ignore_eos") r.ignore_eos = atoi(val.c_str()) != 0;
+            else if (eq == "prefill") { /* prefill=1: prompt only; the answer is the last logit, not a token */ }
+            else if (r.raw_key_unsupported.empty()) r.raw_key_unsupported = eq;
+            continue;
+        }
+        r.ids.push_back((int32_t) atoi(tok.c_str()));
+    }
+    r.ok = !r.ids.empty();
+    return r;
+}
+
+// ------------------------------------------------------------------ a slot
+struct Slot {
+    bool active = false;
+    bool solo = false;                 // GEN-origin: T/DONE.  BGEN-origin: BT/BDONE.
+    int id = 0;
+    std::vector<int32_t> toks;         // prompt, then every sampled token
+    int64_t prompt_tokens = 0;
+    int64_t pos = 0;                   // next cell to write
+    int64_t max_new = 0, produced = 0;
+    bool ignore_eos = false, stop_req = false;
+    double t_start = 0, t_first = 0;
+    int64_t prompt_ms = 0, decode_ms = 0;
+    // the sampling the request asked for
+    double temperature = 0.0;
+    int top_k = -1;
+    double top_p = 1.0;
+    uint64_t seed = 0;
+    std::mt19937_64 rng;                       // seeded at request start: a `seed=` request is reproducible
+    CompositionHook::Stats start_stats{};      // the hook counters at request start, for the DONE deltas
+    // pages
+    std::vector<PageId> sealed, cur, held_new;
+    std::vector<uint64_t> keys;
+    bool tables_pushed = false;
+};
+
+struct Engine {
+    Options o;
+    std::string err;
+    ModelCore mc;
+    VramPool pool;
+    PagedKvPool kv;
+    StreamStatePool states;
+    PrefixRadixIndex radix;
+    CompositionHook hook;
+    WideBatchExecutor ex;
+    std::vector<Slot> slots;
+    KvPageGeometry geo{};
+    int64_t n_qsa = 0;
+    std::vector<int64_t> eos_ids;
+    // telemetry
+    int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
+    double ms_window_sum = 0.0;
+    int64_t hits_lookups = 0, hits_hits = 0;
+};
+
+// ------------------------------------------------------------------ sampling
+// The sampled path keeps at most 64 candidates, exactly as the shipped engine's does: one pass over the row
+// holding an ascending top-k, so the cost is n_vocab comparisons plus the rare improvement.
+int32_t sample_row(const float* logits, int64_t n_vocab, Slot& s, std::mt19937_64& rng) {
+    if (s.temperature <= 0.0) {
+        int64_t best = 0;
+        float bv = logits[0];
+        for (int64_t v = 1; v < n_vocab; ++v) if (logits[v] > bv) { bv = logits[v]; best = v; }
+        return (int32_t) best;
+    }
+    const int want = s.top_k > 0 ? std::min(s.top_k, 64) : 64;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want + 1);
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        const float lg = logits[v] / (float) s.temperature;
+        if ((int) top.size() < want) {
+            size_t at = 0;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.insert(top.begin() + (long) at, {lg, (int) v});
+        } else if (lg > top.front().first) {
+            size_t at = 1;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.front() = {lg, (int) v};
+            std::rotate(top.begin(), top.begin() + 1, top.begin() + (long) at);
+        }
+    }
+    // ascending, so the mass is walked from the top down; exp() against the largest keeps it finite
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& c : top) sum += std::exp((double) c.first - mx);
+    double cut = sum;
+    if (s.top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= s.top_p * sum) { cut = acc; break; }
+        }
+    }
+    std::uniform_real_distribution<double> u(0.0, cut);
+    const double pick = u(rng);
+    double acc = 0.0;
+    for (size_t i = top.size(); i-- > 0;) {
+        acc += std::exp((double) top[i].first - mx);
+        if (acc >= pick) return (int32_t) top[i].second;
+    }
+    return (int32_t) top.back().second;
+}
+
+// ------------------------------------------------------------------ pages
+bool claim_page(Engine& E, Slot& r) {
+    r.cur.assign((size_t) E.n_qsa, kNoPage);
+    for (int64_t q = 0; q < E.n_qsa; ++q) {
+        r.cur[(size_t) q] = E.kv.alloc_page((int) q);
+        if (r.cur[(size_t) q] == kNoPage) return false;
+        r.held_new.push_back(r.cur[(size_t) q]);
+    }
+    return true;
+}
+
+void seal_pages(Engine& E, Slot& r, int64_t logical) {
+    const int32_t* toks = r.toks.data() + logical * E.geo.page_tokens;
+    const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+    const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, E.geo.page_tokens);
+    r.keys.push_back(key);
+    for (int64_t q = 0; q < E.n_qsa; ++q) {
+        bool deduped = false;
+        const PageId owner = E.radix.seal_page(E.kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+        if (deduped) for (auto& p : r.held_new)
+            if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+        r.sealed.push_back(owner);
+    }
+    r.cur.clear();
+}
+
+bool push_tables(Engine& E, Slot& r) {
+    std::vector<PageId> all = r.sealed;
+    for (PageId p : r.cur) all.push_back(p);
+    return E.hook.update_pages(r.id, all, E.err);
+}
+
+// ------------------------------------------------------------------ slot end
+void end_slot(Engine& E, Slot& r, const char* finish) {
+    if (!r.active) return;
+    r.decode_ms = (int64_t) (now_ms() - (r.t_first ? r.t_first : r.t_start));
+    const auto& st = E.hook.stats();
+    const long long hit_e = (long long) (st.hit_entries - r.start_stats.hit_entries);
+    const long long look = (long long) ((st.hit_entries + st.miss_entries) -
+                                        (r.start_stats.hit_entries + r.start_stats.miss_entries));
+    if (r.solo) {
+        // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
+        //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
+        std::printf("DONE %lld %lld %lld %lld %s 0 0 0 %lld %lld %lld %lld 0 %lld\n",
+                    (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
+                    (long long) r.decode_ms, finish,
+                    hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
+    } else {
+        std::printf("BDONE %d %lld %s %.1f\n", r.id, (long long) r.produced, finish,
+                    (double) (r.decode_ms + r.prompt_ms));
+    }
+    std::fflush(stdout);
+    E.hook.unbind_stream(r.id);
+    for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
+    r = Slot{};
+    r.active = false;
+}
+
+// ------------------------------------------------------------------ stdin
+struct LineSource {
+    std::mutex m;
+    std::condition_variable cv;
+    std::queue<std::string> q;
+    bool eof = false;
+};
+
+void reader_loop(LineSource& src) {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        {
+            std::lock_guard<std::mutex> g(src.m);
+            src.q.push(std::move(line));
+        }
+        src.cv.notify_all();
+    }
+    { std::lock_guard<std::mutex> g(src.m); src.eof = true; }
+    src.cv.notify_all();
+}
+
+bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
+    if (line == "QUIT" || line == "BYE") { g_stop_run = true; return false; }
+    if (line == "STOP") {
+        for (auto& r : E.slots) if (r.active && r.solo) r.stop_req = true;
+        return true;
+    }
+    if (line.rfind("BSTOP ", 0) == 0) {
+        const int b = atoi(line.c_str() + 6);
+        if (b >= 0 && b < (int) E.slots.size()) E.slots[(size_t) b].stop_req = true;
+        return true;
+    }
+    if (line.rfind("VRAM", 0) == 0) {           // the elastic-KV command: v2 sizes its pools at open
+        std::printf("VRAM refused: the v2 core sizes its pools at start\n");
+        std::fflush(stdout);
+        return true;
+    }
+    if (line.rfind("INFO", 0) == 0) return true;
+    RequestLine rq = parse_request(line);
+    if (!rq.ok) return true;                     // an unknown line: never answer with a guess
+    int slot = -1;
+    if (rq.is_batch) {
+        if (rq.slot < 0 || rq.slot >= (int) E.slots.size()) {
+            std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
+        }
+        if (E.slots[(size_t) rq.slot].active) {
+            std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
+        }
+        slot = rq.slot;
+    } else {
+        for (size_t i = 0; i < E.slots.size(); ++i)
+            if (!E.slots[i].active) { slot = (int) i; break; }
+        if (slot < 0) {
+            std::printf("ERR OVERLOADED no free slot\n"); std::fflush(stdout); ++E.refused; return true;
+        }
+    }
+    Slot& r = E.slots[(size_t) slot];
+    r = Slot{};
+    r.active = true;
+    r.id = slot;
+    r.solo = !rq.is_batch;
+    r.toks = rq.ids;
+    r.prompt_tokens = (int64_t) rq.ids.size();
+    r.pos = 0;
+    r.max_new = rq.max_new > 0 ? rq.max_new : E.o.max_context;
+    r.ignore_eos = rq.ignore_eos;
+    r.temperature = rq.temperature;
+    r.top_k = rq.top_k;
+    r.top_p = rq.top_p;
+    r.seed = rq.seed;
+    r.rng.seed(rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) slot + 0x5deece66dull));
+    r.start_stats = E.hook.stats();
+    r.t_start = now_ms();
+    if (r.prompt_tokens > E.o.max_context) {
+        std::printf("ERR prompt %lld exceeds the context %lld\n",
+                    (long long) r.prompt_tokens, (long long) E.o.max_context);
+        std::fflush(stdout);
+        r = Slot{};
+        return true;
+    }
+    if (!E.hook.bind_stream(slot, {}, E.err)) {
+        std::printf("ERR bind: %s\n", E.err.c_str()); std::fflush(stdout);
+        r = Slot{};
+        return true;
+    }
+    ++E.requests;
+    (void) rng;
+    return true;
+}
+
+// ------------------------------------------------------------------ the window
+bool run_window(Engine& E) {
+    std::vector<CompositionHook::WindowRow> wrows;
+    std::vector<StepRow> srows;
+    int n_feeding = 0;
+    for (const auto& r : E.slots) if (r.active && r.pos < (int64_t) r.toks.size()) ++n_feeding;
+    // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
+    // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
+    // stream still takes sixteen.  Without this a chunked prefill starves every other slot.
+    const int64_t share = std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
+    for (auto& r : E.slots) {
+        if (!r.active || r.pos >= (int64_t) r.toks.size()) continue;
+        const int64_t pos = r.pos;
+        // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
+        // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
+        // exactly consecutive cells; the GDN state is per stream and the recurrence walks the rows in order
+        // against it, so the chain is the one the one-token windows walked.  The block stops at the prompt's
+        // last cell: an answer token does not exist until its window ran.
+        const int64_t chunk = std::max<int64_t>(0, E.o.prefill_chunk);
+        int64_t want = 1;
+        if (chunk > 1 && pos < r.prompt_tokens)
+            want = std::min({chunk, share, r.prompt_tokens - pos,
+                             (int64_t) strata::kernels::kWindowMaxT - (int64_t) wrows.size()});
+        if (want < 1) continue;   // the window's row budget is spent; this slot rides the next window
+        bool claimed = false;
+        for (int64_t k = 0; k < want; ++k) {
+            const int64_t p = pos + k;
+            if (p > 0 && p % E.geo.page_tokens == 0) seal_pages(E, r, p / E.geo.page_tokens - 1);
+            if (p % E.geo.page_tokens == 0) {
+                if (!claim_page(E, r)) {
+                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                    std::fflush(stdout);
+                    return false;
+                }
+                claimed = true;
+            }
+            CompositionHook::WindowRow w;
+            w.stream_id = r.id; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+            wrows.push_back(w);
+            StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+            srows.push_back(sr);
+        }
+        if (r.tables_pushed && pos % E.geo.page_tokens == 0) {
+            // one table upload per slot per window, after every page the window's rows touch is claimed
+            if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+        }
+    }
+    if (wrows.empty()) return true;
+    StepBatch batch; batch.rows = srows;
+    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
+        std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
+    }
+    WideBatchExecutor::Stats st;
+    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+    }
+    if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
+        std::printf("ERR finish_window: %s\n", E.err.c_str()); return false;
+    }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    ++E.windows;
+    E.rows_total += (int64_t) wrows.size();
+    E.ms_window_sum += st.ms_window;
+
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    std::vector<float> row((size_t) n_vocab);
+    for (auto& w : wrows) {
+        Slot& r = E.slots[(size_t) w.stream_id];
+        const int64_t fed = w.pos;            // the row's own cell: a chunked window has several per slot
+        const float* lg = E.hook.logits_dev(r.id);
+        if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+        if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
+            r.t_first = now_ms();
+            r.prompt_ms = (int64_t) (r.t_first - r.t_start);
+        }
+        std::mt19937_64* use = &r.rng;
+        const int32_t best = sample_row(row.data(), n_vocab, r, *use);
+        ++r.pos;
+        // A prompt position feeds the model and answers nothing.  The answer starts at the position
+        // after the last prompt token; counting prompt positions against max_new ended the request
+        // inside its own prompt (first smoke: a 96-token prompt with max_new 40 stopped at 40).
+        if (fed + 1 >= r.prompt_tokens) {
+            ++r.produced;
+            const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
+            if (r.solo) std::printf("T %d\n", (int) best);
+            else std::printf("BT %d %d\n", r.id, (int) best);
+            std::fflush(stdout);
+            if (eos && !r.ignore_eos) { end_slot(E, r, "eos"); continue; }
+            if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
+            if (r.stop_req) { end_slot(E, r, "stop"); continue; }
+            r.toks.push_back(best);
+        }
+    }
+    return true;
+}
+
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    Options o;
+    std::string err;
+    if (!parse_args(argc, argv, o, err)) { std::printf("ERR %s\n", err.c_str()); return 2; }
+    Engine E;
+    E.o = o;
+    E.slots.resize((size_t) o.batch);
+    for (size_t i = 0; i < E.slots.size(); ++i) E.slots[i].id = (int) i;
+
+    std::printf("hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
+                o.batch, (long long) o.max_context, o.gdn_state.c_str(), (int) o.hits);
+    for (const auto& f : o.ignored) std::printf("hydragen v2 serve: note, %s is not implemented by the v2 core\n", f.c_str());
+
+    ModelCore::Config mc;
+    mc.pack_dir = o.pack_dir;
+    mc.native_shards = {o.native_gguf};
+    if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
+    mc.expert_profile = o.expert_profile;
+    if (!E.mc.open(mc, E.err)) { std::printf("ERR model load: %s\n", E.err.c_str()); return 3; }
+
+    E.geo = KvPageGeometry::for_model(kCompiledGeometry, 64, E.err);
+    E.n_qsa = kCompiledGeometry.n_qsa_layers();
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const int64_t reserve = o.reserve_mib * (1 << 20);
+    if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::printf("ERR pool open: %s\n", E.err.c_str()); return 3; }
+    if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::printf("ERR kv open: %s\n", E.err.c_str()); return 3; }
+    if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
+        { std::printf("ERR states open: %s\n", E.err.c_str()); return 3; }
+
+    CompositionHook::Config hc;
+    hc.max_cells = (o.max_context + 63) / 64 * 64;
+    hc.gdn_bf16 = o.gdn_state != "fp32";
+    hc.use_hits = o.hits;
+    hc.ple_gguf = o.ple_gguf;
+    hc.native_gguf = o.native_gguf;
+    // §308 M1b: the tier starts from the learned profile and the epoch swap retargets it at the traffic this
+    // server is actually serving.  The trace on the standalone arm says the profile's ranking is the limit,
+    // not the slots: 672 of 3,936 pairs overlap the C4 run's own hot set, and a per-layer LRU on the same
+    // slots is worth 84.6 percent against the fill's 9.6.
+    hc.residency.enabled = o.hits && o.residency;
+    hc.residency.epoch_windows = o.res_epoch;
+    hc.residency.max_swaps_per_epoch = o.res_swaps;
+    if (o.hits) {
+        const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
+                                              : ((int64_t) free_b - reserve);
+        if (!E.mc.open_expert_tier(budget, reserve, E.err))
+            { std::printf("ERR expert tier: %s\n", E.err.c_str()); return 3; }
+        if (!E.mc.fill_expert_tier(E.err))
+            { std::printf("ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
+    }
+    if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::printf("ERR hook open: %s\n", E.err.c_str()); return 3; }
+    std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
+    if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::printf("ERR executor open: %s\n", E.err.c_str()); return 3; }
+
+    // The end-of-reply ids for this tokenizer family (the same set serve/server.py's end_token_ids derives).
+    E.eos_ids = {248046, 248044};
+
+    std::printf("expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
+    std::printf("epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
+                hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
+    std::printf("prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
+                  "cells, so a prompt block rides one window and its routed experts co-read deduped per layer;\n"
+                  "0/1 is the M1a one-token arm)\n",
+            (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s");
+    {
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        std::printf("INFO context=%lld kv=pages batch_slots=%d expert_slots=%lld expert_cache_mib=%lld free_mib=%zu\n",
+                    (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
+                    (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20);
+    }
+    std::printf("READY %lld stop\n", (long long) o.max_context);
+    std::fflush(stdout);
+
+    LineSource src;
+    // Detached on purpose: it is parked in getline on stdin, which only closes when the process is
+    // leaving anyway (QUIT, or the server closing the pipe).  A joinable thread destroyed at main's
+    // return is std::terminate - the first smoke died that way after an otherwise clean census.
+    std::thread(reader_loop, std::ref(src)).detach();
+    std::mt19937_64 rng(0x9e3779b97f4a7c15ull);
+    double last_beat = now_ms();
+
+    while (!g_stop_run) {
+        std::vector<std::string> lines;
+        {
+            std::unique_lock<std::mutex> g(src.m);
+            if (src.q.empty() && !src.eof) {
+                // idle: no active request.  Wait for work rather than spin.
+                src.cv.wait_for(g, std::chrono::milliseconds(200));
+            }
+            while (!src.q.empty()) { lines.push_back(src.q.front()); src.q.pop(); }
+            if (src.eof && lines.empty()) break;
+        }
+        for (const auto& l : lines) if (!handle_line(E, l, rng)) break;
+        if (g_stop_run) break;
+
+        bool any = false;
+        for (auto& r : E.slots) if (r.active) { any = true; break; }
+        if (!any) {
+            // The heartbeat only prints with nothing in flight: server.py's batch-slot reader treats
+            // an unrecognised line as the engine answering out of step, so a BSTAT that landed between
+            // a BGEN and its BDONE would fail the request.  Idle is the only safe place for it.
+            if (now_ms() - last_beat >= 5000.0) {
+                last_beat = now_ms();
+                std::printf("BSTAT %lld %lld 0 %lld\n", (long long) E.windows, (long long) E.rows_total,
+                            (long long) 5000);
+                std::fflush(stdout);
+            }
+            continue;
+        }
+        if (!run_window(E)) {
+            for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
+            continue;
+        }
+    }
+
+    for (auto& r : E.slots) if (r.active) end_slot(E, r, "stop");
+    const auto& c = E.ex.census();
+    std::printf("v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
+                "spin_wait_nodes %lld split_violations %lld leaks %lld\n",
+                (long long) E.windows, (long long) E.rows_total,
+                E.windows ? E.ms_window_sum / (double) E.windows : 0.0,
+                (long long) E.requests, (long long) E.refused,
+                (long long) c.spin_wait_nodes, (long long) c.split_violations,
+                (long long) (E.kv.census().leaks + E.pool.leak_count()));
+    std::fflush(stdout);
+    E.ex.close(); E.hook.close(); E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
+    return 0;
+}

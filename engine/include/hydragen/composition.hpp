@@ -36,6 +36,7 @@
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/step_executor.hpp"
+#include "hydragen/residency_service.hpp"
 #include "hydragen/vram_pool.hpp"
 
 #include "strata/core/expert_source.hpp"
@@ -60,6 +61,9 @@ public:
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
         bool gdn_bf16 = true;          ///< §308: bf16 state (Mode B); false = fp32 (Mode A, the oracle form)
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
+        // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
+        // oracle's static tier, and only the speed arms retarget it from the live routing.
+        ResidencyService::Config residency;
         int pool_threads = 11;         ///< the CPU expert pool's workers
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
         std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
@@ -97,6 +101,11 @@ public:
     /// buffers (`logits_dev(stream_id)`).
     bool finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err);
     const float* logits_dev(int64_t stream_id) const;
+    /// The window's own row logits: head_logits_ holds one row per window row, in row
+    /// order.  logits_dev is the per-stream copy, where the stream's LAST row wins, so a
+    /// caller that wants every position's logits - the chunked-prefill parity comparison
+    /// against the one-token arm - reads them by row here.
+    const float* logits_row(size_t row) const;
 
     /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
@@ -119,6 +128,9 @@ public:
         int64_t overlapped_layers = 0;
         int64_t hit_started_layers = 0;   // the GPU reached the hit launch while the pool was still on the CPU  ///< hit launches still running when the CPU pool returned
         double ms_hit = 0.0;         ///< GPU hit-kernel time (event-measured, summed)
+        int64_t res_epochs = 0;        ///< epoch boundaries the residency service took
+        int64_t res_swaps = 0;         ///< slots it retargeted (each one a bounded PCIe copy)
+        int64_t res_copy_bytes = 0;    ///< the bytes those swaps pulled over PCIe
     };
     const Stats& stats() const { return st_; }
 
@@ -212,6 +224,7 @@ private:
     // works while the pool runs.  No wait node anywhere: the plan copy is a memcpy, the join is the stream.
     std::vector<int32_t> res_;                 ///< residency: layer*n_expert -> slot, or kNotResident (static)
     strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
+    ResidencyService res_svc_;   // §308 M1b: counts the routing, retargets the tier
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout

@@ -33,7 +33,7 @@ if(STRATA_ENABLE_CUDA)
       # therefore composes natively in engine/src/hydragen/composition.cpp against the allowed strata_kernels
       # closure, with verify.cpp read-only as documentation, never linked or patched.  No core composition source
       # from src/core/ enters this target; the composition lives entirely under engine/.
-  foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp v2_kernels.cu)
+foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp v2_kernels.cu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
     endif()
@@ -50,6 +50,15 @@ if(STRATA_ENABLE_CUDA)
   option(HYDRAGEN_V2_KERNELS "link strata_kernels into hydragen_v2_core (M1: paged QSA/GDN kernels)" OFF)
   if(HYDRAGEN_V2_KERNELS)
     target_link_libraries(hydragen_v2_core PUBLIC strata_kernels strata_plan)
+  endif()
+
+  # The serve binary: the resident process serve/server.py drives over its line protocol.  Same core,
+  # same boundary law - `strata_engine` is not on this link line either, and the serve loop is written in
+  # engine/src/hydragen/ against the same objects the standalone harness drives.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/hydragen_v2_serve.cpp")
+    add_executable(hydragen_v2_serve src/hydragen/hydragen_v2_serve.cpp)
+    target_include_directories(hydragen_v2_serve PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hydragen_v2_serve PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
   endif()
 
   # The standalone test + microbench binary (§306 M0).  GPU runs are taken by hand under ~/g9/bench.lock, so
