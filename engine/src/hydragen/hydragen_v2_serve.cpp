@@ -81,6 +81,8 @@ struct Options {
     int64_t tier_mib = 0;            // 0: everything the pools leave, minus the reserve
     int64_t reserve_mib = 640;
     bool residency = true;           // §308 M1b: the L4 epoch swap over the tier (with --hits)
+    std::vector<int64_t> eos_ids;    // --eos-ids: the reply-end ids this tokenizer uses (empty: the family default)
+    int64_t max_new_default = 0;     // --max-new: the budget a request line does not name
     int64_t res_epoch = 32, res_swaps = 384;
     int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
     std::vector<std::string> ignored;
@@ -95,7 +97,12 @@ bool takes_value(const std::string& f) {
         "--park", "--park-budget", "--park-min-tokens", "--epoch-cache", "--gdn-state", "--expert-profile",
         "--pack", "--native", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
         "--logits-out", "--threads", "--reserve", "--gpus", "--layer-split", "--vision-engine",
-        "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed"};
+        "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed",
+        "--vram-reserve-mib", "--eos-ids", "--max-new", "--mtp", "--mtp-gguf", "--spec-min-p",
+        "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
+        "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
+        "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
+        "--kv-resident"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -121,7 +128,18 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
-        else if (a == "--reserve-vram-mib" || a == "--reserve") { if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1; }
+        else if (a == "--reserve-vram-mib" || a == "--reserve" || a == "--vram-reserve-mib") {
+            if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1;
+        }
+        // (3) the fixed-completion leg arms an id above every vocab id; (4) the budget it declares.
+        else if (a == "--eos-ids") {
+            if (!take("--eos-ids")) return false;
+            std::istringstream vs(v);
+            std::string one;
+            while (std::getline(vs, one, ',')) if (!one.empty()) o.eos_ids.push_back(atoll(one.c_str()));
+            i += 1;
+        }
+        else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
         else if (a.rfind("--", 0) == 0) {
             o.ignored.push_back(a);
             if (takes_value(a) && !v.empty() && v.rfind("--", 0) != 0) i += 1;
@@ -177,7 +195,13 @@ RequestLine parse_request(const std::string& line) {
             else if (r.raw_key_unsupported.empty()) r.raw_key_unsupported = eq;
             continue;
         }
-        r.ids.push_back((int32_t) atoi(tok.c_str()));
+        // server.py writes the prompt as ONE comma-joined blob ("1,2,3"); a hand driver may space them.
+        std::istringstream ids(tok);
+        std::string one;
+        while (std::getline(ids, one, ',')) {
+            if (one.empty()) continue;
+            r.ids.push_back((int32_t) atoi(one.c_str()));
+        }
     }
     r.ok = !r.ids.empty();
     return r;
@@ -417,7 +441,8 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     r.toks = rq.ids;
     r.prompt_tokens = (int64_t) rq.ids.size();
     r.pos = 0;
-    r.max_new = rq.max_new > 0 ? rq.max_new : E.o.max_context;
+    r.max_new = rq.max_new > 0 ? rq.max_new
+              : (E.o.max_new_default > 0 ? E.o.max_new_default : E.o.max_context);
     r.ignore_eos = rq.ignore_eos;
     r.temperature = rq.temperature;
     r.top_k = rq.top_k;
@@ -507,6 +532,25 @@ bool run_window(Engine& E) {
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
 
+    // PP: prompt progress, one line per slot per window that read prompt cells.  server.py's #481 watchdog
+    // ends an engine that prints nothing for silence_s + tokens/PP_FLOOR_TOK_S (300 + 335 s on a 16,763-token
+    // prompt) unless a PP line resets it; a v2 prompt block is exactly the chunk that line reports.
+    {
+        std::vector<int64_t> hi(E.slots.size(), -1);
+        for (const auto& w : wrows) {
+            Slot& pr = E.slots[(size_t) w.stream_id];
+            if (w.pos < pr.prompt_tokens && w.pos + 1 > hi[(size_t) w.stream_id])
+                hi[(size_t) w.stream_id] = w.pos + 1;
+        }
+        for (size_t i = 0; i < E.slots.size(); ++i) {
+            if (hi[i] < 0) continue;
+            Slot& pr = E.slots[i];
+            std::printf("PP %lld %lld %.1f\n", (long long) hi[i], (long long) pr.prompt_tokens,
+                        (double) (now_ms() - pr.t_start));
+        }
+        std::fflush(stdout);
+    }
+
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab);
     for (auto& w : wrows) {
@@ -548,32 +592,32 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     Options o;
     std::string err;
-    if (!parse_args(argc, argv, o, err)) { std::printf("ERR %s\n", err.c_str()); return 2; }
+    if (!parse_args(argc, argv, o, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 2; }
     Engine E;
     E.o = o;
     E.slots.resize((size_t) o.batch);
     for (size_t i = 0; i < E.slots.size(); ++i) E.slots[i].id = (int) i;
 
-    std::printf("hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
+    std::fprintf(stderr, "hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
                 o.batch, (long long) o.max_context, o.gdn_state.c_str(), (int) o.hits);
-    for (const auto& f : o.ignored) std::printf("hydragen v2 serve: note, %s is not implemented by the v2 core\n", f.c_str());
+    for (const auto& f : o.ignored) std::fprintf(stderr, "hydragen v2 serve: note, %s is not implemented by the v2 core\n", f.c_str());
 
     ModelCore::Config mc;
     mc.pack_dir = o.pack_dir;
     mc.native_shards = {o.native_gguf};
     if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
     mc.expert_profile = o.expert_profile;
-    if (!E.mc.open(mc, E.err)) { std::printf("ERR model load: %s\n", E.err.c_str()); return 3; }
+    if (!E.mc.open(mc, E.err)) { std::fprintf(stderr, "ERR model load: %s\n", E.err.c_str()); return 3; }
 
     E.geo = KvPageGeometry::for_model(kCompiledGeometry, 64, E.err);
     E.n_qsa = kCompiledGeometry.n_qsa_layers();
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t reserve = o.reserve_mib * (1 << 20);
-    if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::printf("ERR pool open: %s\n", E.err.c_str()); return 3; }
-    if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::printf("ERR kv open: %s\n", E.err.c_str()); return 3; }
+    if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::fprintf(stderr, "ERR pool open: %s\n", E.err.c_str()); return 3; }
+    if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
     if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
-        { std::printf("ERR states open: %s\n", E.err.c_str()); return 3; }
+        { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
 
     CompositionHook::Config hc;
     hc.max_cells = (o.max_context + 63) / 64 * 64;
@@ -592,21 +636,33 @@ int main(int argc, char** argv) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
         if (!E.mc.open_expert_tier(budget, reserve, E.err))
-            { std::printf("ERR expert tier: %s\n", E.err.c_str()); return 3; }
+            { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
         if (!E.mc.fill_expert_tier(E.err))
-            { std::printf("ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
+            { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
     }
-    if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::printf("ERR hook open: %s\n", E.err.c_str()); return 3; }
+    if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::fprintf(stderr, "ERR hook open: %s\n", E.err.c_str()); return 3; }
     std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
-    if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::printf("ERR executor open: %s\n", E.err.c_str()); return 3; }
+    if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
 
     // The end-of-reply ids for this tokenizer family (the same set serve/server.py's end_token_ids derives).
     E.eos_ids = {248046, 248044};
+    if (!o.eos_ids.empty()) {
+        E.eos_ids.clear();
+        for (int64_t e : o.eos_ids) E.eos_ids.push_back(e);
+        std::fprintf(stderr, "eos ids:");
+        for (int64_t e : o.eos_ids) std::printf(" %lld", (long long) e);
+        std::fprintf(stderr, " (from --eos-ids; an id above the vocab means no EOS cut)\n");
+    }
+    // The wrapper sends sampling keys the v2 core has no answer for.  They are named here and counted in the
+    // census; a gate that reads a penalty off the config must be able to see that nothing applied it.
+    std::fprintf(stderr, "ignored sampling keys (v2 core has no path for them): pen_from, penalty_repeat, "
+                "penalty_freq, penalty_presence, min_p, slot_read, hold\n");
+    if (o.max_new_default > 0) std::fprintf(stderr, "max-new default: %lld cells\n", (long long) o.max_new_default);
 
-    std::printf("expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
-    std::printf("epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
+    std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
+    std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
                 hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
-    std::printf("prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
+    std::fprintf(stderr, "prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
                   "cells, so a prompt block rides one window and its routed experts co-read deduped per layer;\n"
                   "0/1 is the M1a one-token arm)\n",
             (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s");
@@ -668,7 +724,7 @@ int main(int argc, char** argv) {
 
     for (auto& r : E.slots) if (r.active) end_slot(E, r, "stop");
     const auto& c = E.ex.census();
-    std::printf("v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
+    std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
                 "spin_wait_nodes %lld split_violations %lld leaks %lld\n",
                 (long long) E.windows, (long long) E.rows_total,
                 E.windows ? E.ms_window_sum / (double) E.windows : 0.0,
