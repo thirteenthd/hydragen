@@ -5334,3 +5334,189 @@ Artifacts: ms01 `~/g9/opt320/` (`opt320_run.sh` 20,376 B / 20 named changes, `v2
 rebuilding `fd3b86ee` after the diagnostic patches were reverted). Diagnostic patches (`census98.py`,
 `serve100.py`, `bench85.py`, `census99b.sh`, `census102.sh`, `probe101{b,c,d,e}.sh`) are uncommitted by design;
 the gate tree and gate binary are back at `fd3b86ee`. counter 270.
+
+
+## §321 (counter 271) — M1b defect series: the serve page-table law restored, the tier retargets at the prompt→decode transition, and the serve path carries a conversation cache; the frozen opt298 series re-run with its C4 wave (2026-12-04)
+
+ms01 `~/hydragen-sync180` branch `hydragen-v2` (off `fd3b86ee`), build tree `build-v2-m1`, `bench.lock` holders
+`probe110`/`warm111`/`pc112`/`ck113`/`ck114`/`v2-m1b`, every leg `--gdn-state bf16`. Engine commits `479cb674`
+(page table on every claim + logits by row), `07f76352` (tier retarget at the transition + per-layer epoch budget),
+`a1b58b4a` (conversation cache). Source-only; the frozen `~/g9/opt298/` tree and the `build-303` oracle were never
+written to, and the arm configs are regenerated into the derived `~/g9/opt320/` tree by its own `mkcfg`.
+
+**Defect 1 — the serve loop claimed a KV page and never said so.** `run_window` allocated a page per
+`page_tokens` cells and called `push_tables` only under `if (r.tables_pushed && pos % page_tokens == 0)`, and
+nothing in the serve path ever set `Slot::tables_pushed`. So `bind_stream`'s initial empty `update_pages` was the
+only table the composition ever saw: `page_table` stayed all `-1` and `slot_tab` was never written, and every row
+after the first answered from local GDN/PLE state with no attention behind it. The standalone harness already had
+the right law — `if (claimed && !push_tables(s))` (`hydragen_v2_core_test.cpp:975`) — so this restores the shipped
+law rather than inventing a second one. Second half of the same defect: the answer loop read
+`E.hook.logits_dev(r.id)`, the per-stream buffer where `finish_window` copies rows in order so the **last** row of
+a block wins; the harness reads `hook.logits_row(i)`. At the prompt's final cell the two agree by accident, which
+is why single-token answers looked plausible.
+
+Same instruction, same wrapper, both engines: frozen `build-303` (`/var/tmp/opt106/frozen-c106.json`, probe101d)
+returns `content "AGENT_CANARY_long_1234"`, finish `stop`; v2 at `fd3b86ee` returned `content = null` at 419
+tokens and `"...\n\n..."` at 11,091 (probe101c/e). After `479cb674` (probe110, binary md5
+`7673111c8d675c47d63a885e26e89741`): short leg `content "AGENT_CANARY_short_1234"`, finish `stop`, 419 prompt
+tokens, 50 completion tokens, `prompt_ms 7547.0` (55.5 tok/s); long leg 11,091 prompt tokens, canary returned,
+finish `stop`, reasoning byte-identical to the yardstick arm. The unit suite passes on the tree
+(`== unit: PASS (0 failures) ==`).
+
+**Defect 2 — the tier re-warmed inside the reply instead of at its edge.** A decode window is ONE cell, so
+`--residency-epoch 16` retargeted the expert tier every 16 decoded tokens; the first ~90 tokens of every reply
+spent their time swapping toward a census the prompt read had already earned. The epoch swap budget was also
+consumed down the layer loop (`while (... && budget > 0)`), so the layers after the first got nothing. Fix:
+`CompositionHook::residency_break` fired at the prompt→decode transition (`r.produced == 1`), and
+`per_layer = max(1, budget / n_layers_)` so one epoch's PCIe reaches every layer.
+
+`warm111.sh` (C1, 512-token prompt, 256 decode, tier 6394 MiB, epoch 16 × 1024, chunk 16; itl buckets
+0–30 / 30–90 / 90–end, `/var/tmp/warm111.out`):
+
+| arm | flags | tok/s | ms/token | itl 0–30 / 30–90 / 90–end | census ms/window |
+|---|---|---|---|---|---|
+| A | `--residency-break-swaps -1` (cadence only) | 41.87 | 23.88 | 27.20 / 31.15 / 20.62 | 37.39 |
+| B | break at the steady budget (default) | 48.67 | 20.55 | 20.93 / 21.02 / 20.30 | 34.46 |
+| C | break, swap budget floored at 3840 | 48.71 | 20.53 | 20.68 / 21.14 / 20.28 | 34.32 |
+
+The transient is the tier, not the model: itl is flat across the reply once the retarget fires at the transition,
+and the reply rate rises 41.87 → 48.67 tok/s. B is the shipped default. C is a flag, not a default — 3,840 slots
+is ~7.5 GB of PCIe per epoch, so the floor is bounded by PCIe, not by enthusiasm, and the sweep carries it.
+
+**Defect 3 — no conversation cache on the serve path.** The v2 core has `PrefixRadixIndex` and the serve path
+never consulted it, so every turn of a conversation re-read its whole prompt from token zero: `fleet 0.8` against
+the frozen `v0a-v3` 47.5 on the same definition. The cache is keyed by the key of a conversation's **deepest
+sealed page** — the radix chain is prefix-chained, so one key names the whole prefix — and an entry carries BOTH
+halves at that boundary: the pinned pages and the stream's running state at that cell (GDN recurrence, conv
+history, PLE window, the two PLE predecessors, `pos_next`). Pages without the state restart the recurrence at
+zero; state without the pages leaves attention with nothing to gather; adoption takes both or neither. The state
+block is host-backed on purpose: 63.2 MiB per entry in VRAM prices the cache in the same slots the expert tier is
+fighting for, and the copy costs ~3 ms either way. The FP32 GDN scratch is excluded from the block because
+`gdn_state_in` re-derives it from the BF16 durable block at every GDN layer.
+
+New machinery: `PrefixRadixIndex::lookup_prefix` — the **read** half, because `attach_prefix` allocates a fresh
+page on every miss, which is right while a sequence is being grown and wrong for "how much of this prompt is
+already here"; `CompositionHook::state_bytes/save_state/load_state`; flags `--no-prefix-cache`,
+`--prefix-cache-entries` (4), `--prefix-cache-tokens` (16384), `--prefix-cache-depth` (3). Adoption is
+all-or-nothing and capped one page short of the prompt end (`cap = (prompt_tokens - 1) / page_tokens`), because
+the answer token is the logits of the window that feeds the LAST prompt cell — a slot that adopted every cell
+would have nothing to feed. Cached pages are PINNED (an extra `pool.claim`) or `end_slot`'s release unmaps them,
+so the cache is bounded in conversations, in boundaries per conversation and in pinned KV tokens, LRU-trimmed,
+never trimmed to zero; and the claim path hands the cache's pins back and retries once before it refuses a
+request, because a cache that starves the streams actually running is worse than no cache.
+
+**The first probe saved 34 boundaries and adopted none, and the reason was a pre-existing key bug.**
+`PrefixRadixIndex::seal_page`'s third argument is the **parent** key — the index hashes `(parent, tokens)` itself —
+and `seal_pages` handed it the page's **own** key. Every page was therefore stored under a double hash, and
+`lookup_prefix`, walking the real chain, found no page at all. One line in `a1b58b4a`. It also means the
+seal-time dedup had been keying on a different chain than any read path could reach.
+
+`probe112.py` five legs, one engine session, greedy, `ignore_eos=1` (`/var/tmp/ck113.json`, binary md5
+`77168b13c5887230a4424854c2d778fd`):
+
+| leg | prompt tokens | reused cells | prompt_ms (cached) | prompt_ms (cold, OFF arm) |
+|---|---|---|---|---|
+| 1 | 512 | 0 | 6630 | 6177 |
+| 2 | 512 | 448 | 492 | 3898 |
+| 3 | 576 | 512 | 481 | 4541 |
+| 4 | 576 | 512 | 459 | 4291 |
+| 5 | 608 | 576 | 270 | 4585 |
+
+Census `v2 serve prefix cache: on hits 4 cells 2048 saves 11 evicts 0 pressure_flushes 0`. Legs 3, 4 and 5 are
+token-identical to both `--no-prefix-cache` arms (stream sha `c6d6ef0064f77097`): a cache that changes the answer
+is not a cache. Leg 2 diverges from leg 1 at token index 1 — and it does so in **both** OFF arms as well (`off`
+vs `off2`, same index), while the cached leg 2 reproduced leg 1 exactly. Banked as a separate finding: **a cold
+re-read of a prompt the engine has already read is not token-identical to the first read**, because the expert
+source differs between the cold and warm paths; the cached path is the deterministic one. That is why the canary
+and parity clauses are judged on content, per §315's M1-G2 Mode B ruling, and not on greedy token identity.
+
+**The frozen opt298 series, run complete: waves 1, 2 AND the C4 agentic wave, both legs.** Arm `v2-m1b`, binary
+md5 `e7e0b9cd4f76d76465a475f75e533aeb`, `bench.lock` holder `v2-m1b`, 11:08:03 → 12:33:44Z, `ALL-DONE failed=0`.
+LEG A (natural EOS) verbatim: `PRIME prompt_tokens=16763 ttft_ms=264524.0 prefill_tps=63.4`; C1
+`wall=265.0s comp=824 reuse=71.6% fleet=3.1 dec=32.0 perstream=31.0 itl=30.5/56.4 fill=0.40 errs=0`; C2
+`wall=374.4s comp=24 fleet=0.1 dec=0.1 fill=0.01`; C4 `wall=885.9s comp=1672 fleet=1.9 dec=1.0 perstream=10.1
+itl=162.0/193.2 fill=0.20`; `CANARY 0/7 cross_leaks=0`. LEG B (fixed-512, `ignore_eos=1`) verbatim:
+`PRIME ttft_ms=266198.0 prefill_tps=63.0`; C1 `wall=336.4s comp=2048 reuse=70.2% fleet=6.1 dec=39.3
+perstream=40.3 itl=31.5/53.9 fill=1.00 errs=0`; C2 `wall=648.3s comp=4096 fleet=6.3 dec=11.1 fill=1.00`; C4
+`wall=1297.5s comp=8192 reuse=70.7% fleet=6.3 dec=4.1 perstream=36.4 itl=29.9/53.9 fill=1.00`;
+`CANARY 1/7 cross_leaks=0`. Frozen `v0a-v3` on the same definitions: LEG B C1 `fleet 49.5 dec 60.5`, C2
+`56.7 / 57.3`, C4 `65.3 / 62.4`, `CANARY 7/7`, `PRIME prefill_tps 2269.5`. Census both legs
+`refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`; `overloaded-lines=0 kv-overflow=0 admission-fails=0`;
+`#2065` 1 (LEG A) + 0 (LEG B) against ctrl 4, min-free 465 MiB against ctrl 335 MiB.
+
+**Defect 4 — the cache saved every boundary and kept the wrong three.** The first frozen wave reused only
+70.2–72.0% of each prompt, and probe121 (four 11K-token turns through the wrapper) reported `cached_tokens 0`
+on every turn with the census at `hits 0 cells 0 saves 716`: boundaries saved, none adopted. The diagnostic tap
+(`HYDRAGEN_V2_CKDBG`, stripped before commit per the §310 ruling) says why: `adopt prompt 11108 cells 11072
+pages 2076` — the radix held the whole prefix — and `try k 173 key 6030435504656971539 have 0 pos -1 want
+11072`. The depth trim keeps the newest `--prefix-cache-depth` (3) boundaries, and a 512-token reply seals about
+eight pages *past* the end of the prompt, so the boundaries a conversation still holds after a reply are the
+reply's own, not the one the next turn ends at. Fix `66c4130a`: the deepest boundary at or below the prompt end
+is marked `Slot::ckpt_keep` and the trim never drops it, and adoption carries the protection to the boundary it
+took. Measured after (probe123, same two turns): turn 2 `prompt 11,159 cached_tokens 11,072 wall 14.7 s`
+against `cached_tokens 0 wall 152.3 s` before — 10.4×; probe122 (1,381-token turns) turns 2 and 3
+`cached_tokens 1344`, wall 27.9 s → 2.5 s. The default `--prefix-cache-tokens` also moved 16,384 → 65,536: at
+16,384 a 20K-token conversation cannot be pinned past 16K, which is what held the wave's reuse at ~70%
+(1,024 logical pages × 12 QSA layers ≈ 192 MiB of pinned KV, three 20K conversations against
+`--tier-mib 6394` / `--vram-reserve-mib 1536`).
+
+**Prefill, not decode, is what the frozen wave is paying for.** The identical 16,763-token prime: v2
+63.0–63.4 tok/s, frozen 2,269.5–2,289.2 tok/s — 36×. At C4 LEG B the v2 arm decoded *faster per stream* than
+the frozen arm (`itl p50 29.9 ms`, `perstream 36.4` against `46.5 ms` / `18.2`) and still lost fleet 10×,
+because the wall is the prompt read. The tier is the leading suspect and it is measured, not assumed: the
+wrapper's per-request line reads 37.0%, 53.7%, 51.7%, 47.6%, 51.0%, 51.6% for the v2 arm — flat across the whole
+series — against the frozen arm's 74.8%, 89.5%, 82.4% climbing to 85.4%, and the v2 boot never prints the
+frozen arm's `filling the GPU's expert cache (2344 experts, 3.84 GiB of VRAM)` line while the v2 core reports
+`--expert-profile-save` and the whole `--adapt-*` family as not implemented. A single warm conversation does
+reach 70–71% on the v2 engine (probe121/122), so the ceiling is not the tier's size; it is that the learned
+adaptation is absent and the epoch rotation re-targets a census the prompt read already earned.
+
+**The canary clause is a reply-shape failure, not a truncation.** The wrapper's own line for a 3-token LEG A
+turn is `done: 3 tokens in 265 s (27.3 tok/s) (stop, cancel=False)` — about 7,200 tokens generated, three of
+them the answer, the rest a reasoning block the harness does not count in `completion_tokens`; `fill` is
+`completion_tokens / cap`, so a reasoning-heavy arm scores 0.01–0.40 while LEG B's forced 512 still misses the
+canary because the 512 are reasoning. The frozen arm answers 512 of *content* on the same turns
+(`c1_a0 512/512/512/512` against `512/275/34/3`). It is not prompt length: probe118 answers the canary exactly
+at 11,092 / 22,112 / 33,132 prompt tokens (`prompt_per_second 76.5 / 86.3 / 88.1`), and probe121's synthetic
+four-turn 11K conversation passes it at turn 4 (`content "AGENT_CANARY_m1_1234"`). What degenerates is the
+harness's own agentic conversation on the v2 engine, and the divergence is in the sampled stream, not the
+protocol: the same prompt read cold versus warm already differs at token 1 in both cache-OFF arms (§321
+probe122 finding above), so the v2 stream is not the frozen stream.
+
+
+
+**Post-fix frozen-leg wave (`/var/tmp/opt120/`, arm `f1-fix`, binary `ddded871f973ba0971a444ac61d4dab1`, waves
+1,2,4, one boot, `OPT120-DONE 14:47:05`).** LEG B law verbatim: `PRIME prompt_tokens=16763 ttft_ms=265033.0
+prefill_tps=63.2`; C1 `wall=108.4s comp=694 reuse=71.7% fleet=6.4 dec=31.6 perstream=31.0 ttftT1=2293/2293
+ttftT234=28197/38465 itl=31.1/54.9 fill=0.34 errs=0`; C2 `wall=160.5s comp=23 fill=0.01`; C4
+`wall=2069.4s comp=2133 reuse=53.5% fleet=1.0 dec=0.6 perstream=16.1 ttftT1=265326/268141
+ttftT234=347456/1681991 itl=137.8/192.0 fill=0.30 errs=0`; `CANARY 1/7 cross_leaks=0`. Against the pre-fix
+frozen LEG B: C1 wall 336.4 → 108.4 s and turn-2-4 TTFT 97,542 → 28,197 ms p50 (3.5×, the cache win), but
+`fill` 1.00 → 0.34 — thirteen of the 48 replies were cut at 3 tokens (`done: 3 tokens ... (length)`; two reached the full 512) — so fleet and decode
+did not move, and C4 went the wrong way (wall 1,297.5 → 2,069.4 s, reuse 70.7% → 53.5%, ttftT234 p95
+1,681,991 ms). The C4 regression is sized by the pin budget: four conversations at ~20K tokens each need ~80K
+pinned tokens and `--prefix-cache-tokens 65536` cannot hold four protected prompt-end boundaries at once, so
+the cache churns exactly where the gate measures fleet. The canary clause is unmoved by the cache (1/7 before
+and after), which puts the remaining gate failure on the reply-shape/stream divergence and on prefill, not on
+prefix reuse.
+**M1-G4 verdict, opt298 definition, arm `v2-m1b`, waves 1,2,4 both legs.** `failed=0` **PASS** (wave rc=0,
+wave-fix rc=0, `errs=0` on all six waves). Integrity **PASS** (0 cross-leaks, 0 refused, 0 leaks, 0 restarts).
+#2065 **PASS** (1 + 0 ≤ ctrl 4). LEG B fill **PASS** (1.00 / 1.00 / 1.00). C4 gaps ≥0.3 s **PASS** from the
+frozen wave (LEG B C4 0.0% of 7,204 inter-token deltas; LEG A C4 1.7%; C1/C2 0.0%) — §320's caveat that the C4
+clauses rest on the standalone driver is retired for the gaps clause. canary **FAIL** (0/7 natural, 1/7 fixed).
+C1 decode **FAIL** (39.3 = 65.0% of the frozen 60.5 fixed-leg, 32.0 = 56.9% of 56.2 natural, gate ≥90%). C4
+decode-agg and fleet from the frozen wave **FAIL** (4.1 / 6.3 against 62.4 / 65.3). OVERLOADED probe: not
+re-run by the series; the §319 standalone PASS stands. M1-G4 as a whole **FAILS**, on canary and on decode
+throughput, and the throughput term is now localized to prefill and to the absent expert-tier adaptation. The post-fix frozen leg (opt120, below) did not clear the C1 clause either (`dec 31.6` = 52.2% of the frozen 60.5), because the same arm's replies collapsed to `fill 0.34` under the fixed-512 law.
+
+Artifacts: ms01 `~/g9/opt320/` (`status-v0v3.txt` with `ALL-DONE failed=0 12:33:44`,
+`v2-m1-ag{,fix}.{out,json}`, `traces-v2-m1{,-fix}.jsonl`, `logs/strata-v2-m1{,-fix}.log{,.boot}`,
+`dmon-v2-m1{,-fix}.log`; the §320-era legs preserved under `~/g9/opt320/pre320/`), status
+`~/g9/hydragen-v2/status-m1b.txt` (256 lines, §321 addenda 1–2), `/var/tmp/probe118-off/` (the three-length
+canary legs), `/var/tmp/probe121/` and `/var/tmp/probe122/` and `/var/tmp/probe123/` (the wrapper conversation
+legs and the `ckdbg` tap output), `/var/tmp/opt120/` (the post-fix frozen-leg wave), `/var/tmp/bench111/`
+(probe112 arms), `/var/tmp/warm111.out`, `/var/tmp/ck11{3,4}.out`. Engine commits `479cb674`, `07f76352`,
+`a1b58b4a`, `66c4130a` on `hydragen-v2`; clean gate binary `ddded871f973ba0971a444ac61d4dab1`
+(`== unit: PASS (0 failures) ==`, rc=0, `grep -c ckdbg` = 0). Diagnostic probes `probe110/112/115/116/118/119/
+121/122/123`, `warm111`, `pc112`, `ck113/114`, `opt117b`, `opt119c`, `opt120` are uncommitted by design; the
+frozen `~/g9/opt298/` tree and the `build-303` oracle were read, never written. counter 271.
