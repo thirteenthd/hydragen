@@ -794,6 +794,19 @@ int gate_model() {
 // --decode: the M1-G2/G3 harness. One token file per stream; every window is ONE wide batch (one row per
 // stream, one token per row - the token path the frozen oracle runs with --prefill-until 1). Logits are
 // dumped in the oracle's LOGS record format (verify.cpp:3658) so the same comparator reads both sides.
+// The expert tier's VRAM budget. HYDRAGEN_V2_TIER_MIB caps it; HYDRAGEN_V2_TIER_RESERVE_MIB is what the
+// tier must leave for the pools (KV pages, stream state, window buffers). The default "take everything
+// but 640 MiB" starves a four-stream run: the AdmissionGate then refuses a KV page, which is the pool
+// correctly saying no rather than a hit-path fault.
+static int64_t tier_budget_mib(int64_t default_mib) {
+    const char* e = getenv("HYDRAGEN_V2_TIER_MIB");
+    return e ? (int64_t) atoll(e) : default_mib;
+}
+static int64_t tier_reserve_mib() {
+    const char* e = getenv("HYDRAGEN_V2_TIER_RESERVE_MIB");
+    return (e ? (int64_t) atoll(e) : 640) * MiB;
+}
+
 int decode_mode(const std::string& spec, int64_t max_new, const std::string& logits_out, bool hits) {
     std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
                 (int) hits);
@@ -847,8 +860,10 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + max_new + 64);
     max_cells = (max_cells + 63) / 64 * 64;
     hcfg.max_cells = max_cells;
-    if (hits && !mc.open_expert_tier((int64_t) 1 << 60, 640 * MiB, err))
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
         { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
     if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     WideBatchExecutor ex;
@@ -988,6 +1003,11 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
                 (long long) c.spin_wait_nodes, (long long) c.event_nodes, (long long) c.overlap_layers);
     std::printf("pool: calls %lld routed %lld ms_total %.1f\n", (long long) hook.stats().pool_calls,
                 (long long) hook.stats().routed_entries, hook.stats().ms_pool);
+    std::printf("hits: entries %lld misses %lld hit_layers %lld overlapped_layers %lld started_layers %lld ms_hit %.1f tier_live %lld\n",
+                (long long) hook.stats().hit_entries, (long long) hook.stats().miss_entries,
+                (long long) hook.stats().hit_layers, (long long) hook.stats().overlapped_layers,
+                (long long) hook.stats().hit_started_layers,
+                hook.stats().ms_hit, (long long) mc.expert_tier_filled());
     for (int64_t s = 0; s < n_streams; ++s) {
         std::printf("stream %lld tokens %lld:", (long long) s, (long long) runs[(size_t) s].toks.size());
         const int64_t np = (int64_t) prompts[(size_t) s].size();

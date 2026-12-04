@@ -113,6 +113,12 @@ public:
         int64_t pool_calls = 0;      ///< pool dispatches (layers x rows)
         int64_t routed_entries = 0;  ///< (token, expert) entries the pool computed
         int64_t gpu_errors = 0;
+        int64_t hit_entries = 0;     ///< routed entries the GPU computed from resident slots
+        int64_t miss_entries = 0;    ///< routed entries the CPU pool computed
+        int64_t hit_layers = 0;      ///< layer-windows that had at least one GPU hit
+        int64_t overlapped_layers = 0;
+        int64_t hit_started_layers = 0;   // the GPU reached the hit launch while the pool was still on the CPU  ///< hit launches still running when the CPU pool returned
+        double ms_hit = 0.0;         ///< GPU hit-kernel time (event-measured, summed)
     };
     const Stats& stats() const { return st_; }
 
@@ -198,6 +204,28 @@ private:
     int32_t *h_tok_ = nullptr, *h_step_ = nullptr, *h_pos_ = nullptr, *h_ids_ = nullptr;
     float *h_x_ = nullptr, *h_w_ = nullptr, *h_ymiss_ = nullptr;
     cudaEvent_t ev_pub_ = nullptr;                ///< the publish crossing (a CPU wait, never a GPU one)
+    static void publish_hit_plan(void* ctx);   ///< the plan sink's publish callback (M1-G3 hits)
+
+    // ---- the warm GPU hit path (M1-G3): resident slots computed by the GPU grouped kernels beside the CPU pool.
+    // The pool's own plan sink builds the groups (host_res decides, the pool skips resident rows); the publish
+    // callback copies the plan to the device and launches native_expert_grouped on the fetch stream, so the GPU
+    // works while the pool runs.  No wait node anywhere: the plan copy is a memcpy, the join is the stream.
+    std::vector<int32_t> res_;                 ///< residency: layer*n_expert -> slot, or kNotResident (static)
+    strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
+    std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
+    unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
+    int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout
+    int32_t* plan_dev_ = nullptr;              ///< the same block on the device (fixed address)
+    float* hit_out_ = nullptr;                 ///< device: the GPU experts' rows (MT x K x N)
+    void* hit_scratch_ = nullptr;              ///< native_expert_grouped's scratch
+    void* nat_xq_win_ = nullptr;               ///< device: per-token q8_1 activations (MT x (N/32) x 36)
+    float* nat_xr_win_ = nullptr;              ///< device: the Hadamard-rotated rows (only when a layer folds)
+    const float* had_sx_ = nullptr;            ///< device: the n_embd Hadamard signs (null: no folding)
+    const float* had_sh_ = nullptr;            ///< device: the n_ff Hadamard signs (null: no folding)
+    bool had_gu_any_ = false;
+    cudaEvent_t ev_hit_a_ = nullptr, ev_hit_b_ = nullptr;   ///< the hit launch's span (overlap evidence)
+    cudaStream_t pub_stream_ = nullptr;        ///< the fetch stream the publish callback launches on
+    int pub_entries_ = 0;                      ///< entries the last publish launched
     cudaEvent_t ev_sh_fork_ = nullptr, ev_sh_join_ = nullptr;   ///< the shared-expert stream's fork/join
     cudaStream_t sh_stream_ = nullptr;            ///< the shared expert's stream (the G||C overlap)
 };

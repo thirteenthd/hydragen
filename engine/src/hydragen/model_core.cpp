@@ -173,11 +173,65 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
     // VMM-backed in 2 MiB segments - the same granularity as VramPool - so the residency service can hand the
     // tier's tail back to the pool without moving a single slot address.
     strata::core::ExpertCache::set_vmm(true);
+    // The slots are sized per layer (a native pack's blobs differ per layer), so admission must be per layer
+    // too: a global cursor hands a hot layer-28 pair slot 0, which is sized for layer 0's blob, and the copy
+    // spills into the next slot - the read-back then differs deep inside the blob.
+    cache_.set_per_layer_admission(true);
     cache_.set_segment_bytes(2 << 20);
     if (!cache_.open_sized(slots, g_.n_layers, g_.n_expert, err)) {
         err = "ModelCore::open_expert_tier: " + err + " (" + free_mib(fb, tb) + ")";
         return false;
     }
+    return true;
+}
+
+bool ModelCore::fill_expert_tier(std::string& err) {
+    if (!loaded_) { err = "ModelCore::fill_expert_tier: the model is not loaded"; return false; }
+    if (!cache_.valid()) { err = "ModelCore::fill_expert_tier: the tier is not open"; return false; }
+    if (cache_.resident() > 0) return true;   // already filled
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    // The arena is one mmap of the pack (open_expert_tier sized the tier to fit its RAM); touch the ranking in
+    // blocks so the page cache has the blobs before each copy.  Without this the fill crawls at fault speed.
+    std::vector<std::pair<int32_t, int32_t>> block;
+    int64_t filled = 0, bytes = 0;
+    for (size_t i = 0; i < ranked_.size(); ++i) {
+        const auto& pr = ranked_[i];
+        const int32_t slot = cache_.admit(pr.first, pr.second);
+        if (slot == strata::core::kNotResident) continue;   // this layer's quota is full; other layers still have slots
+        if ((int64_t) block.size() >= 256) {
+            src_.advise_pairs(block.data(), (int64_t) block.size());
+            block.clear();
+        }
+        block.push_back(pr);
+        const uint8_t* b = src_.blob_stable(pr.first, pr.second);
+        if (b == nullptr) { err = "ModelCore::fill_expert_tier: the source has no blob for (" +
+                                  std::to_string(pr.first) + ", " + std::to_string(pr.second) + ")"; return false; }
+        if (!cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
+            err = "ModelCore::fill_expert_tier: " + err; return false;
+        }
+        bytes += (int64_t) lay.blob_bytes(pr.first);
+        ++filled;
+    }
+    if (!block.empty()) src_.advise_pairs(block.data(), (int64_t) block.size());
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "ModelCore::fill_expert_tier: the fills did not land"; return false; }
+    // One slot read back and compared (the shipped law): a residency table right about indices and wrong about
+    // bytes produces a plausible token, the most expensive failure mode this project keeps paying for.
+    if (filled > 0) {
+        const auto& pr = ranked_[0];
+        const int32_t slot = cache_.slot_of(pr.first, pr.second);
+        const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
+        std::vector<uint8_t> back((size_t) nb);
+        if (slot < 0 || cudaMemcpy(back.data(), cache_.device_slot(slot), (size_t) nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "ModelCore::fill_expert_tier: the slot read-back failed"; return false;
+        }
+        const uint8_t* b = src_.blob_stable(pr.first, pr.second);
+        if (b == nullptr || std::memcmp(back.data(), b, (size_t) nb) != 0) {
+            err = "ModelCore::fill_expert_tier: the read-back slot does not match its blob"; return false;
+        }
+    }
+    std::printf("expert tier fill: %lld slots claimed, %lld MiB of blobs, live %lld\n",
+                (long long) filled, (long long) (bytes >> 20), (long long) cache_.resident());
+    std::fflush(stdout);
     return true;
 }
 

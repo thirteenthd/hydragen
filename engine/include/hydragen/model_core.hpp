@@ -70,6 +70,13 @@ public:
     /// `reserve_bytes` stays unallocated - the card's headroom the engine never spends.
     bool open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err);
 
+    /// Fill the open tier from the profile ranking: admit + copy the hottest blobs into slots (the shipped
+    /// drive's profile fill, generate.cpp:9100-9125, same law: one slot per ranked pair until the tier is
+    /// full, then a read-back of one slot proves the residency table and the bytes agree).  Call AFTER
+    /// open_expert_tier.  Idempotent: a second call fills nothing.
+    bool fill_expert_tier(std::string& err);
+    int64_t expert_tier_filled() const { return cache_.resident(); }
+
     /// Live census: slots the tier actually has backed now, and the (layer, expert) pairs it can hold.
     int64_t expert_slots_live() const { return cache_.slots(); }
     int64_t expert_slots_allocated() const { return cache_.full_slots(); }

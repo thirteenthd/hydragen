@@ -28,6 +28,11 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -187,6 +192,64 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     disp_.hit_cpu_order = true;
     disp_.jobs.resize((size_t) g.n_expert);
 
+    // ---- the warm GPU hit path (M1-G3).  The tier is opened and profile-filled by the caller BEFORE open();
+    // the residency table is static for the run (no admission, no eviction - the frozen config's
+    // --adapt-swaps 0), so res_ is read-only from here.  host_res makes the pool skip resident rows; the plan
+    // sink hands back the GPU's groups, and the publish callback launches them on the fetch stream beside the
+    // pool (the intra-layer GPU||CPU overlap the gate measures).  Parity: the frozen oracle ran its own tier
+    // (--expert-cache 2048, --expert-cache-cpu-order), so hits are the oracle's arithmetic, not a deviation.
+    if (cfg_.use_hits) {
+        sc::ExpertCache& xc = model_->experts();
+        if (!xc.valid()) { err = "CompositionHook: use_hits needs an open expert tier"; close(); return false; }
+        res_.assign((size_t) g.n_layers * (size_t) g.n_expert, (int32_t) sc::kNotResident);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+        const int64_t cap = (int64_t) sk::kWindowMaxT * topk_;
+        // The pool writes every plan array unconditionally - start2[fetches] included, even with no PCIe share -
+        // so the block carries all of them: counts(4), start(cap+1), dst(cap), tok(cap), ptr(cap)+ptr2(cap) as
+        // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
+        plan_i32_ = 4 + (cap + 1) + 2 * cap;
+        ptr_off_ = (plan_i32_ + 1) & ~1ll;   // the u64 array starts on an even int32 index
+        const int64_t s2_off = ptr_off_ + 2 * cap;
+        const int64_t d2_off = (s2_off + (cap + 1) + 1) & ~1ll;
+        h_plan_.assign((size_t) d2_off + 2 * 64, 0);
+        h_ptr_ = (unsigned long long*) (h_plan_.data() + ptr_off_);
+        sink_.counts = h_plan_.data();
+        sink_.start = h_plan_.data() + 4;
+        sink_.dst = h_plan_.data() + 4 + (cap + 1);
+        sink_.tok = sink_.dst + cap;
+        sink_.ptr = h_ptr_;
+        sink_.ptr2 = h_ptr_ + cap;
+        sink_.start2 = h_plan_.data() + s2_off;
+        sink_.dst2 = (unsigned long long*) (h_plan_.data() + d2_off);
+        sink_.cap = cap;
+        sink_.publish = &CompositionHook::publish_hit_plan;
+        sink_.ctx = this;
+        disp_.host_res = res_.data();
+        disp_.cache_base = xc.device_slot(0);
+        disp_.cache_slot_off = xc.slot_offsets();
+        disp_.cache_blob = (int64_t) sk::cpu::expert_layout().max_blob;
+        disp_.plan = &sink_;
+        if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess ||
+            cudaMalloc(&nat_xq_win_, (size_t) sk::kWindowMaxT * (g.n_embd / 32) * 36) != cudaSuccess ||
+            cudaEventCreate(&ev_hit_a_) != cudaSuccess || cudaEventCreate(&ev_hit_b_) != cudaSuccess) {
+            err = "CompositionHook: the hit path could not allocate"; close(); return false;
+        }
+        const auto& lay = sk::cpu::expert_layout();
+        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any_ = had_gu_any_ || lay.fmt[l].had_gu;
+        if (had_gu_any_) {
+            if (cudaMalloc((void**) &nat_xr_win_, (size_t) sk::kWindowMaxT * g.n_embd * 4) != cudaSuccess) {
+                err = "CompositionHook: the Hadamard staging failed"; close(); return false;
+            }
+            had_sx_ = (const float*) sk::hadamard_device_signs(sk::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
+            had_sh_ = (const float*) sk::hadamard_device_signs(sk::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
+            if (had_sx_ == nullptr || had_sh_ == nullptr) { err = "CompositionHook: the Hadamard signs failed"; close(); return false; }
+        }
+    }
+
     if (!cfg_.ple_gguf.empty()) {
         sk::PleIoOptions pio;   // default: mmap the second shard
         if (!ple_table_.open(cfg_.ple_gguf, err, pio)) {
@@ -330,6 +393,19 @@ void CompositionHook::free_window() {
     h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
     h_x_ = h_w_ = h_ymiss_ = nullptr;
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
+    if (plan_dev_) cudaFree(plan_dev_);
+    if (hit_out_) cudaFree(hit_out_);
+    if (hit_scratch_) cudaFree(hit_scratch_);
+    if (nat_xq_win_) cudaFree(nat_xq_win_);
+    if (nat_xr_win_) cudaFree(nat_xr_win_);
+    plan_dev_ = nullptr;
+    hit_scratch_ = nullptr;
+    nat_xq_win_ = nullptr;
+    hit_out_ = nullptr;
+    nat_xr_win_ = nullptr;
+    if (ev_hit_a_) { cudaEventDestroy(ev_hit_a_); ev_hit_a_ = nullptr; }
+    if (ev_hit_b_) { cudaEventDestroy(ev_hit_b_); ev_hit_b_ = nullptr; }
+    res_.clear(); h_plan_.clear(); h_ptr_ = nullptr; sink_ = strata::core::GpuPlanSink{};
     if (ev_sh_fork_) { cudaEventDestroy(ev_sh_fork_); ev_sh_fork_ = nullptr; }
     if (ev_sh_join_) { cudaEventDestroy(ev_sh_join_); ev_sh_join_ = nullptr; }
     if (sh_stream_) { cudaStreamDestroy(sh_stream_); sh_stream_ = nullptr; }
@@ -1094,6 +1170,37 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     }
 }
 
+// The plan the pool published becomes a grouped launch on the fetch stream: one H2D copy of the plan block,
+// then native_expert_grouped writing this window's hit rows into hit_out_.  This runs INSIDE the pool dispatch
+// (the pool publishes before it starts its own jobs), so the GPU's experts and the CPU's misses are in flight
+// together.  A memcpy and a launch: no wait node, no doorbell.
+void CompositionHook::publish_hit_plan(void* ctx) {
+    CompositionHook& h = *(CompositionHook*) ctx;
+    if (h.failed_) return;
+    cudaStream_t s = h.pub_stream_;
+    h.pub_entries_ = h.sink_.counts[1];
+    if (cudaMemcpyAsync(h.plan_dev_, h.h_plan_.data(), h.h_plan_.size() * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        h.failed_ = true; h.err_ = "publish_hit_plan: the plan copy failed"; return;
+    }
+    if (h.sink_.counts[1] <= 0) return;   // nothing resident this layer: no GPU work
+    const sc::ModelGeometry& g = h.model_->geometry();
+    const auto& lay = sk::cpu::expert_layout();
+    const auto& f = lay.fmt[(size_t) h.disp_.layers];
+    sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, g.n_embd, g.n_ff);
+    if (f.had_d) { L.had_block = f.had_block; L.d_signs = h.had_sh_; }
+    int32_t* cnt = h.plan_dev_;
+    int32_t* gs = h.plan_dev_ + 4;
+    int32_t* dst = h.plan_dev_ + 4 + (h.sink_.cap + 1);
+    int32_t* tok = dst + h.sink_.cap;
+    unsigned long long* gp = (unsigned long long*) (h.plan_dev_ + h.ptr_off_);
+    if (cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return; }
+    sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
+                              h.hit_scratch_, h.hit_out_, (void*) s, 0);
+    if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
+    (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
+}
+
 // ------------------------------------------------------------------ fetch: the pool and the combine (post)
 // The Verifier's `post(l, grp)` expert path (verify.cpp:2350-2510) for the parity arms: the plan comes from the
 // host pool (the doorbell/rings arm), the parts cross at fixed pinned addresses, and the combine is the pinned
@@ -1117,6 +1224,29 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     const auto tp0 = std::chrono::steady_clock::now();
+    // ---- the warm hit split (M1-G3): the per-token q8_1 activations the grouped kernels read, the zeroed hit
+    // rows in the parts staging (v2 copies every row, so the host zeroes what the GPU owns), then the pool
+    // dispatch - whose plan block decides residency and calls publish_hit_plan, launching the GPU's experts on
+    // THIS stream before the pool's own jobs start.  The residency table is static, so the decision is exact.
+    const bool hits_on = cfg_.use_hits && !res_.empty();
+    int n_hit_rows = 0;
+    if (hits_on) {
+        const auto& lay = sk::cpu::expert_layout();
+        const auto& f = lay.fmt[(size_t) layer];
+        const float* xsrc = mixed_;
+        if (f.had_gu && had_gu_any_) {
+            sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
+            xsrc = nat_xr_win_;
+        }
+        sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+        for (int i = 0; i < n * (int) K; ++i)
+            if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
+                std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+                ++n_hit_rows;
+            }
+        pub_stream_ = s;
+        pub_entries_ = 0;
+    }
     // The verify-window pool path (expert_source.cpp:4933) - the arm the shipped engine runs for a native pack.
     // The single-token `expert_pool_dispatch` REFUSES native packs (plan v0.3 P6); calling it left every layer's
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
@@ -1126,6 +1256,15 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
+    if (hits_on) {
+        st_.hit_entries += pub_entries_;
+        st_.miss_entries += (int64_t) n * K - pub_entries_;
+        if (pub_entries_ > 0) {
+            ++st_.hit_layers;
+            if (cudaEventQuery(ev_hit_b_) == cudaErrorNotReady) ++st_.overlapped_layers;   // GPU still busy
+            if (cudaEventQuery(ev_hit_a_) == cudaSuccess) ++st_.hit_started_layers;   // GPU ran beside the pool
+        }
+    }
     if (disp_.fail != nullptr) {   // a latched pool failure is fatal: never let stale parts ride on
         failed_ = true;
         err_ = "fetch layer " + std::to_string(layer) + ": expert pool: " + disp_.fail;
@@ -1140,6 +1279,16 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
     }
     sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+    if (hits_on && pub_entries_ > 0) {
+        // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
+        // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
+        sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
+                        sink_.cap, N, (void*) s);
+        if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+        }
+    }
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
