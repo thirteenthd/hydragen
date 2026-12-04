@@ -219,6 +219,10 @@ struct Slot {
     bool ignore_eos = false, stop_req = false;
     double t_start = 0, t_first = 0;
     int64_t prompt_ms = 0, decode_ms = 0;
+    // a BGEN-origin slot answers its read and its first token on the CONTROL stream (T + DONE), exactly as a solo
+    // request does; only the tokens after that travel as BT/BDONE.  The wrapper's batch path is built on that.
+    bool admission_done = false;
+    double t_admission = 0;
     // the sampling the request asked for
     double temperature = 0.0;
     int top_k = -1;
@@ -333,23 +337,55 @@ bool push_tables(Engine& E, Slot& r) {
 }
 
 // ------------------------------------------------------------------ slot end
-void end_slot(Engine& E, Slot& r, const char* finish) {
+// HYDRAGEN_V2_SERVE_TRACE=1 mirrors the protocol to the log: what arrived, what was parsed, what was
+// answered.  Diagnostics only; a gate run never sets it, and it never changes what the engine sends.
+static bool v2_trace() { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_SERVE_TRACE") ? 1 : 0; return t == 1; }
+static void trace_in(const char* what, const std::string& s) {
+    if (!v2_trace()) return;
+    std::fprintf(stderr, "trace %s: %s\n", what, s.substr(0, 140).c_str());
+    std::fflush(stderr);
+}
+
+
+// The frozen engine's VRAM-pressure warning (issue #2065), at the same place in the request: the v1 core prints
+// it when the card has less than 512 MiB free as a request starts, and the frozen gate counts those lines.
+static int64_t g_reserve_mib = 640;   // the --vram-reserve-mib in force, for the advice in the warning
+static void warn_vram_pressure() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+    const long long free_mib = (long long) (free_b >> 20);
+    if (free_mib >= 512) return;
+    std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
+                         "(below 512 MiB): when the card is this full the driver can page GPU memory to system "
+                         "RAM, decode falls to a few tok/s and a window may never finish (#2065). Add "
+                         "--vram-reserve-mib %lld to the config's args, or lower --max-context / --batch\n",
+                 free_mib, (long long) g_reserve_mib + 512);
+    std::fflush(stderr);
+}
+
+void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     if (!r.active) return;
+    if (v2_trace()) {
+        std::fprintf(stderr, "trace end: slot=%d solo=%d finish=%s produced=%lld pos=%lld prompt=%lld\n",
+                     r.id, r.solo ? 1 : 0, finish, (long long) r.produced, (long long) r.pos,
+                     (long long) r.prompt_tokens);
+        std::fflush(stderr);
+    }
     r.decode_ms = (int64_t) (now_ms() - (r.t_first ? r.t_first : r.t_start));
     const auto& st = E.hook.stats();
     const long long hit_e = (long long) (st.hit_entries - r.start_stats.hit_entries);
     const long long look = (long long) ((st.hit_entries + st.miss_entries) -
                                         (r.start_stats.hit_entries + r.start_stats.miss_entries));
-    if (r.solo) {
+    if (r.solo && announce) {
         // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
         //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
         std::printf("DONE %lld %lld %lld %lld %s 0 0 0 %lld %lld %lld %lld 0 %lld\n",
                     (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
                     (long long) r.decode_ms, finish,
                     hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
-    } else {
+    } else if (announce) {
         std::printf("BDONE %d %lld %s %.1f\n", r.id, (long long) r.produced, finish,
-                    (double) (r.decode_ms + r.prompt_ms));
+                    (double) (now_ms() - (r.t_admission ? r.t_admission : r.t_start)));
     }
     std::fflush(stdout);
     E.hook.unbind_stream(r.id);
@@ -410,19 +446,31 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         return true;
     }
     if (line.rfind("VRAM", 0) == 0) {           // the elastic-KV command: v2 sizes its pools at open
+        trace_in("VRAM", line);
         std::printf("VRAM refused: the v2 core sizes its pools at start\n");
         std::fflush(stdout);
         return true;
     }
     if (line.rfind("INFO", 0) == 0) return true;
+    trace_in("in", line);
     RequestLine rq = parse_request(line);
-    if (!rq.ok) return true;                     // an unknown line: never answer with a guess
+    if (!rq.ok) { trace_in("unparsed", line); return true; }   // an unknown line: never answer with a guess
+    if (v2_trace()) {
+        std::fprintf(stderr, "trace parsed: batch=%d slot=%d max_new=%lld ids=%zu temperature=%g ignore_eos=%d%s%s\n",
+                     rq.is_batch ? 1 : 0, rq.slot, (long long) rq.max_new, rq.ids.size(), rq.temperature,
+                     rq.ignore_eos ? 1 : 0,
+                     rq.raw_key_unsupported.empty() ? "" : " first-unsupported-key=",
+                     rq.raw_key_unsupported.empty() ? "" : rq.raw_key_unsupported.c_str());
+        std::fflush(stderr);
+    }
     int slot = -1;
     if (rq.is_batch) {
         if (rq.slot < 0 || rq.slot >= (int) E.slots.size()) {
+            trace_in("out BADM slot-out-of-range", line);
             std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
         }
         if (E.slots[(size_t) rq.slot].active) {
+            trace_in("out BADM slot-busy", line);
             std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
         }
         slot = rq.slot;
@@ -433,8 +481,13 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             std::printf("ERR OVERLOADED no free slot\n"); std::fflush(stdout); ++E.refused; return true;
         }
     }
+    if (v2_trace()) {
+        std::fprintf(stderr, "trace admitted: slot=%d solo=%d\n", slot, rq.is_batch ? 0 : 1);
+        std::fflush(stderr);
+    }
     Slot& r = E.slots[(size_t) slot];
     r = Slot{};
+    warn_vram_pressure();
     r.active = true;
     r.id = slot;
     r.solo = !rq.is_batch;
@@ -498,6 +551,7 @@ bool run_window(Engine& E) {
             if (p > 0 && p % E.geo.page_tokens == 0) seal_pages(E, r, p / E.geo.page_tokens - 1);
             if (p % E.geo.page_tokens == 0) {
                 if (!claim_page(E, r)) {
+                    trace_in("out ERR pool refused a KV page", "");
                     std::printf("ERR OVERLOADED the pool refused a KV page\n");
                     std::fflush(stdout);
                     return false;
@@ -514,6 +568,15 @@ bool run_window(Engine& E) {
             // one table upload per slot per window, after every page the window's rows touch is claimed
             if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
         }
+    }
+    if (v2_trace()) {
+        std::fprintf(stderr, "trace window: rows=%zu feeding=%d", wrows.size(), n_feeding);
+        for (const auto& r : E.slots)
+            if (r.active) std::fprintf(stderr, " [slot %d pos=%lld toks=%zu prompt=%lld max_new=%lld produced=%lld]",
+                                       r.id, (long long) r.pos, r.toks.size(), (long long) r.prompt_tokens,
+                                       (long long) r.max_new, (long long) r.produced);
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
     }
     if (wrows.empty()) return true;
     StepBatch batch; batch.rows = srows;
@@ -572,8 +635,37 @@ bool run_window(Engine& E) {
         if (fed + 1 >= r.prompt_tokens) {
             ++r.produced;
             const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
-            if (r.solo) std::printf("T %d\n", (int) best);
-            else std::printf("BT %d %d\n", r.id, (int) best);
+            if (v2_trace()) {
+                std::fprintf(stderr, "trace out %s: slot=%d tok=%d fed=%lld produced=%lld\n",
+                             r.solo ? "T" : "BT", r.id, (int) best, (long long) fed, (long long) r.produced);
+                std::fflush(stderr);
+            }
+            if (r.solo || !r.admission_done) {
+                // The read's answer: the token and the read's figures, on the control stream.  A batch slot's
+                // first token is its admission token; the wrapper releases its control turn on the DONE and
+                // only then starts reading the slot's BT queue.
+                std::printf("T %d\n", (int) best);
+                if (!r.solo) {
+                    const auto& hs = E.hook.stats();
+                    const long long hit_e = (long long) (hs.hit_entries - r.start_stats.hit_entries);
+                    const long long look = (long long) ((hs.hit_entries + hs.miss_entries) -
+                                                        (r.start_stats.hit_entries + r.start_stats.miss_entries));
+                    std::printf("DONE 1 %lld %lld 0 length 0 0 0 %lld %lld %lld %lld 0 %lld\n",
+                                (long long) r.prompt_tokens, (long long) r.prompt_ms,
+                                hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
+                    r.admission_done = true;
+                    r.t_admission = now_ms();
+                    // The admission's answer closes with BADM <slot> <cont>: the wrapper's control reader returns
+                    // on it, and cont says whether the slot goes on with BT/BDONE or the reply ended here.
+                    const bool over = eos && !r.ignore_eos;
+                    const bool cont = !r.stop_req && r.produced == 1 && r.max_new > 1 && !over;
+                    std::printf("BADM %d %d\n", r.id, cont ? 1 : 0);
+                    trace_in("out BADM (the batch admission's answer)", "");
+                    if (!cont) { end_slot(E, r, over ? "eos" : "length", false); continue; }
+                }
+            } else {
+                std::printf("BT %d %d\n", r.id, (int) best);
+            }
             std::fflush(stdout);
             if (eos && !r.ignore_eos) { end_slot(E, r, "eos"); continue; }
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
@@ -613,6 +705,7 @@ int main(int argc, char** argv) {
     E.n_qsa = kCompiledGeometry.n_qsa_layers();
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    g_reserve_mib = o.reserve_mib;
     const int64_t reserve = o.reserve_mib * (1 << 20);
     if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::fprintf(stderr, "ERR pool open: %s\n", E.err.c_str()); return 3; }
     if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
@@ -672,6 +765,15 @@ int main(int argc, char** argv) {
         std::printf("INFO context=%lld kv=pages batch_slots=%d expert_slots=%lld expert_cache_mib=%lld free_mib=%zu\n",
                     (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
                     (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20);
+        // the same numbers for the log: INFO goes to the protocol pipe, and the runner's boot gates -
+        // and every later reader of this arm's geometry - read the log file.
+        std::fprintf(stderr,
+                     "v2 serve geometry: context=%lld kv=pages batch_slots=%d expert_slots=%lld "
+                     "expert_cache_mib=%lld free_mib=%zu reserve_mib=%lld tier_mib=%lld\n",
+                     (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
+                     (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
+                     (long long) o.reserve_mib, (long long) o.tier_mib);
+        std::fflush(stderr);
     }
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
