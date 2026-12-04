@@ -96,7 +96,12 @@ struct Options {
     // (fleet 0.8-2.0 tok/s against the frozen arm's 47.5).  The cache is bounded in conversations AND in pinned
     // KV tokens, because a pinned page is a page the KV window cannot use for the streams that are running.
     bool prefix_cache = true;
-    int64_t prefix_cache_entries = 4, prefix_cache_tokens = 16384;
+    // The budget is in logical KV tokens across the whole cache, and it caps how deep an adopted boundary can
+    // sit.  At 16,384 a 20K-token agentic conversation could not be pinned past 16K, so the frozen wave's turns
+    // 2-4 re-read ~6,200 tokens each (reuse 70.2%, ttftT234 97.5 s p50) and fleet stayed at 6.1 against the
+    // frozen arm's 49.5.  65,536 tokens is 1,024 logical pages x 12 QSA layers = 12,288 physical pages,
+    // ~192 MiB of pinned KV: enough to hold three 20K conversations at once.
+    int64_t prefix_cache_entries = 4, prefix_cache_tokens = 65536;
     // How many page boundaries of ONE conversation stay cached.  The next turn's prompt is the conversation so
     // far, and adoption may not adopt the prompt's last page (the answer token is that page's logits), so the
     // boundary the next turn needs is the one BELOW the deepest.  One boundary and every turn after the first
@@ -270,6 +275,12 @@ struct Slot {
     // ones that lose their pins.
     int64_t adopted_cells = 0;
     std::vector<uint64_t> ckpt_chain;
+    // The deepest page boundary at or below the PROMPT end - the boundary the NEXT turn of this conversation
+    // will adopt.  The decode phase keeps sealing pages past it, and the depth trim keeps only the newest
+    // `--prefix-cache-depth` keys, which after a 512-token reply are the reply's own boundaries: probe123
+    // found the whole prefix in the radix (`cells 11072 pages 2076`) and no state at any of the top four
+    // (`try k 173 ... have 0`), so an 11K-token turn re-read 11K tokens.  This key is protected from the trim.
+    uint64_t ckpt_keep = 0;
 };
 
 struct Engine {
@@ -509,9 +520,20 @@ void ck_save(Engine& E, Slot& r) {
         E.ckpt_lru.push_back(key);
     }
     r.ckpt_chain.push_back(key);
+    // Still inside the prompt, and the NEXT page would run past its end: this boundary is the one the next turn
+    // of this conversation will look for, so it must not be the one the depth trim throws away.
+    if (r.produced == 0 && ((int64_t) r.keys.size() + 1) * E.geo.page_tokens > r.prompt_tokens)
+        r.ckpt_keep = key;
     while ((int64_t) r.ckpt_chain.size() > std::max<int64_t>(1, E.o.prefix_cache_depth)) {
-        ck_drop(E, r.ckpt_chain.front());
-        r.ckpt_chain.erase(r.ckpt_chain.begin());
+        bool dropped = false;
+        for (size_t i = 0; i < r.ckpt_chain.size(); ++i) {
+            if (r.ckpt_chain[i] == r.ckpt_keep) continue;
+            ck_drop(E, r.ckpt_chain[i]);
+            r.ckpt_chain.erase(r.ckpt_chain.begin() + (long long) i);
+            dropped = true;
+            break;
+        }
+        if (!dropped) break;              // everything still held is protected
     }
     ++E.prefix_saves;
     ck_trim(E);
@@ -556,6 +578,7 @@ bool ck_adopt(Engine& E, Slot& r) {
     r.pos = take * E.geo.page_tokens;
     r.adopted_cells = r.pos;
     r.ckpt_chain = {use_key};   // the adopted boundary is the oldest one this conversation now holds
+    r.ckpt_keep = use_key;      // and it is the one the next turn will want, so it stays protected
     give_back((size_t) (take * Q));
     ++E.prefix_hits;
     E.prefix_cells += r.pos;
