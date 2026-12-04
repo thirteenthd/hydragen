@@ -107,6 +107,51 @@ public:
     /// against the one-token arm - reads them by row here.
     const float* logits_row(size_t row) const;
 
+    // ---- §323 M1b: the fused prompt-kernel pass (v007 §4 item 4, BulkPrefillPass) ----------------
+    //
+    // The verify window reads the prompt one cell per row, so its prompt rate is the window law's asymptote
+    // (73.5 tok/s measured, §322 item 1).  This pass reads a chunk of consecutive cells of ONE stream through
+    // the shipped prompt-kernel entries instead: the batched projections, `kv_append_q8_steps`,
+    // `native_qsa_indexer_append_batch`, the batched selection and `qsa_prompt_attn_batch`, the GDN recurrence
+    // in its multi-token form, and the grouped GPU experts.  It writes the same pools the window writes -
+    // PagedKvPool pages through the same page table, the StreamStatePool's GDN/PLE blocks, the pooled indexer
+    // rows - so a chunk and a window are interchangeable at any cell boundary.  It is not a second engine:
+    // same weights, same kernels where the arithmetic is shared, no private arenas.
+    //
+    // STRATA_WINDOW_MAX_T stays 16 and the decode path stays one cell per row: this pass only ever runs for a
+    // caller that has more than a mixed-batch's worth of fresh cells (v007 §4's N_fresh > 256 routing).
+
+    /// Allocate the pass's wide buffers for chunks of up to `max_rows` cells (0: the default).  Idempotent.
+    /// False with `err` when a layer's expert formats have no grouped kernel: the caller then keeps the window.
+    bool bulk_open(int64_t max_rows, std::string& err);
+    void bulk_close();
+    bool bulk_ready() const { return pf_ != nullptr; }
+    int64_t bulk_max_rows() const { return pf_rows_; }
+
+    /// Read `n` consecutive cells of one bound stream - absolute positions `pos0 .. pos0+n-1`, the stream's
+    /// `pos_next` must equal `pos0` - through the prompt-kernel entries.  The caller owns the pages exactly as
+    /// the window loop owns them: claim the page at every `page_tokens` boundary, seal the finished pages inline,
+    /// and `update_pages` before the call, so the device page table covers the whole chunk.
+    /// `logits_stride` > 0 also runs the head at every that-many-th cell of the chunk and calls
+    /// `on_logits(cb_ctx, absolute_position, logits)`; 0 runs it for the last cell only (the answer token).
+    bool bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
+                      std::string& err, int64_t logits_stride = 0,
+                      void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
+                      void* cb_ctx = nullptr);
+
+    struct BulkStats {
+        int64_t chunks = 0;           ///< prompt chunks the pass has read
+        int64_t rows = 0;             ///< cells it has read
+        int64_t entries = 0;          ///< routed (token, expert) entries the GPU computed
+        int64_t tier_hits = 0;        ///< expert groups served from a resident tier slot
+        int64_t ring_slots = 0;       ///< expert blobs pulled over PCIe into the ring
+        int64_t h2d_bytes = 0;        ///< the bytes those pulls moved
+        double ms = 0.0;              ///< wall time inside the pass (layers + head)
+        double ms_expert = 0.0;       ///< the grouped-expert launches (event-measured, summed)
+        double ms_copy = 0.0;         ///< the PCIe expert pulls (event-measured, summed)
+    };
+    const BulkStats& bulk_stats() const { return pf_stats_; }
+
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
     /// the census its reply is about to route, and waiting for the epoch cadence to notice spends the first
@@ -257,6 +302,59 @@ private:
     int pub_entries_ = 0;                      ///< entries the last publish launched
     cudaEvent_t ev_sh_fork_ = nullptr, ev_sh_join_ = nullptr;   ///< the shared-expert stream's fork/join
     cudaStream_t sh_stream_ = nullptr;            ///< the shared expert's stream (the G||C overlap)
+
+    // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
+    // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout
+    // (counts|start|dst|tok, then the u64 group pointers) so the grouped launch reads it the same way.
+    struct Pf {
+        // residual-stream and mixer buffers, one row per prompt cell
+        float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
+        float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr;
+        float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr;
+        float *idx_raw = nullptr, *qfull = nullptr, *qidx = nullptr, *qcur = nullptr;
+        float *attn = nullptr, *attn32 = nullptr, *kcur = nullptr, *vcur = nullptr;
+        float *scores = nullptr;                  ///< sel_batch x max_blocks
+        int32_t* sel = nullptr;                   ///< sel_batch x cap
+        float *head_mixed = nullptr, *head_logits = nullptr;   ///< kFusedGrWideT rows (the window's head)
+        float *head_key = nullptr, *head_val = nullptr;        ///< the batched PLE projections, chunk rows
+        float *router_logits = nullptr;
+        int32_t *ids = nullptr;                   ///< rows x K
+        float *w = nullptr;                       ///< rows x K
+        float *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr;
+        float *parts = nullptr;                   ///< rows x K x n_embd: the routed experts' rows
+        void *xq = nullptr;                       ///< rows x (n_embd/32) x 36: the q8_1 activations
+        void *xq_e = nullptr;                     ///< the grouped experts' q8_1 activations (same shape)
+        float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
+        void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
+        int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
+        uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
+        cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
+        cudaEvent_t ev_copy[2] = {nullptr, nullptr};
+        cudaEvent_t ev_calc[2] = {nullptr, nullptr};
+        cudaEvent_t ev_expert_a = nullptr, ev_expert_b = nullptr;
+        // pinned host staging
+        int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_ids = nullptr;
+        float *h_ple = nullptr, *h_w = nullptr;
+        int32_t* h_plan = nullptr;                ///< the plan block, pinned
+        unsigned long long* h_ptr = nullptr;
+        int32_t* h_ent_tok = nullptr;             ///< pinned: entry -> token (grouped order)
+        int32_t* h_ent_dst = nullptr;             ///< pinned: entry -> parts row (token*K + j)
+        int32_t* h_grp_start = nullptr;           ///< pinned: group -> first entry
+        unsigned long long* h_grp_ptr = nullptr;  ///< pinned: group -> device blob address
+        int32_t* keep_dev = nullptr;              ///< the GDN keep-row constants (16 ones)
+        void* ple_scratch = nullptr;
+        int64_t plan_i32 = 0, ptr_off = 0;
+    };
+    bool bulk_alloc(std::string& err);
+    Pf* pf_ = nullptr;
+    int64_t pf_rows_ = 0;                 ///< the pass's row capacity
+    int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
+    int64_t pf_ring_slots_ = 32;          ///< PCIe expert slots (two halves of 16)
+    int64_t pf_wave_ = 16;                ///< experts per grouped launch
+    int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)
+    int64_t pf_slot_bytes_ = 0;           ///< one expert blob
+    BulkStats pf_stats_{};
 };
 
 }  // namespace hydragen
