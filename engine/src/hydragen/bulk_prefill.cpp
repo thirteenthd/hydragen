@@ -266,6 +266,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
     pin((void**) &p.h_grp_start, (size_t) (capE + 1) * 4, "h_grp_start");
     pin((void**) &p.h_grp_ptr, (size_t) capE * 8, "h_grp_ptr");
+    if (p.h_plan) std::memset(p.h_plan, 0, (size_t) plan_words * 4);   // a plan slot that is never written reads as 0
     p.h_ptr = reinterpret_cast<unsigned long long*>(p.h_plan + p.ptr_off);
     if (ok) {
         for (int i = 0; i < 2; ++i) {
@@ -839,6 +840,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             e = cur;
             p.h_grp_start[n_groups] = (int32_t) n_entries;   // the sentinel the kernel's range read needs
+            // The group addresses go where the upload reads them: the plan's own pointer array, not the grouping
+            // scratch they were counted into.  Uploading the wrong array hands the kernel stale blob addresses.
+            std::memcpy(p.h_ptr, p.h_grp_ptr, (size_t) n_groups * 8);
             p.h_plan[0] = n_groups;
             p.h_plan[1] = (int32_t) n_entries;
             int32_t* dst_h = p.h_plan + 4 + (capE + 1);
