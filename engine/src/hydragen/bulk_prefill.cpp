@@ -760,9 +760,21 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                              (long long) wave, (int) layer, n_groups, (long long) n_entries, (long long) pf_wave_entries_,
                              L.gu_type, L.d_type, lay.blob_bytes((size_t) layer), (long long) pf_slot_bytes_,
                              L.gu_row, L.up_off, L.down_off, L.bytes, L.tail_off, (int) L.had_block);
-                for (int gg = 0; gg < n_groups; ++gg)
-                    std::fprintf(stderr, "  g%d ptr %llx start %d\n", gg, (unsigned long long) p.h_grp_ptr[gg],
-                                 p.h_grp_start[gg]);
+                int32_t tmin = INT32_MAX, tmax = INT32_MIN, dmin = INT32_MAX, dmax = INT32_MIN;
+                for (int64_t e = 0; e < n_entries; ++e) {
+                    tmin = std::min(tmin, p.h_ent_tok[e]); tmax = std::max(tmax, p.h_ent_tok[e]);
+                    dmin = std::min(dmin, p.h_ent_dst[e]); dmax = std::max(dmax, p.h_ent_dst[e]);
+                }
+                int in_ring = 0, out_ring = 0;
+                const unsigned long long ring_lo = (unsigned long long) p.ring, ring_hi = ring_lo + (unsigned long long) pf_ring_slots_ * pf_slot_bytes_;
+                for (int gg = 0; gg < n_groups; ++gg) {
+                    const unsigned long long q = (unsigned long long) p.h_grp_ptr[gg];
+                    if (q >= ring_lo && q < ring_hi) ++in_ring; else ++out_ring;
+                }
+                std::fprintf(stderr, "pf check: ent_tok [%d, %d] of %lld  ent_dst [%d, %d] of %lld  groups in-ring %d tier %d  xq %zu B scratch %zu B parts %zu B\n",
+                             tmin, tmax, (long long) pf_rows_, dmin, dmax, (long long) (pf_rows_ * K), in_ring, out_ring,
+                             (size_t) (pf_rows_ * (N / 32) * 36), (size_t) sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff),
+                             (size_t) (pf_rows_ * K * N * 4));
                 std::fflush(stderr);
             }
             sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
