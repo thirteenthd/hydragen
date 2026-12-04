@@ -33,7 +33,7 @@ if(STRATA_ENABLE_CUDA)
       # therefore composes natively in engine/src/hydragen/composition.cpp against the allowed strata_kernels
       # closure, with verify.cpp read-only as documentation, never linked or patched.  No core composition source
       # from src/core/ enters this target; the composition lives entirely under engine/.
-foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp v2_kernels.cu)
+foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp v2_kernels.cu pf_ffn.cu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
     endif()

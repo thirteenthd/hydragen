@@ -336,6 +336,13 @@ private:
         int32_t* bounds_dev = nullptr;            ///< {0, rows} for the single-group tensor-core GEMM
         void* x_i8 = nullptr;                     ///< the MMQ-form int8 activation image native_expert_i8 reads
         void* scratch_i8 = nullptr;               ///< native_expert_i8's scratch
+        // The FP16 tensor-core expert FFN (gemm_iq_f16_grouped over a contiguous ring run), sized by the wave's
+        // entry cap: the activations in sorted entry order, the gate/up product, its FP16 SwiGLU, and the down
+        // product before the scatter back into the token-major parts rows.
+        uint16_t* xf = nullptr;                   ///< wave_entries x n_embd: the FP16 activations, entry order
+        float* gu_out = nullptr;                  ///< wave_entries x 2*n_ff: the gate/up product
+        uint16_t* hh = nullptr;                   ///< wave_entries x n_ff: the SwiGLU output
+        float* dm = nullptr;                      ///< wave_entries x n_embd: the down product, entry order
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
         uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
         cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
@@ -366,11 +373,13 @@ private:
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
+    int64_t pf_f16_hits_ = 0, pf_f16_misses_ = 0;    ///< expert waves the FP16 FFN took / had to hand back
     static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
     int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
+    bool pf_f16ffn_ = true;               ///< HYDRAGEN_V2_PF_F16FFN=0: keep the staged (dp4a/int8) expert FFN
     int64_t pf_wave_ = 32;                ///< experts per grouped launch
     int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob

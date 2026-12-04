@@ -71,6 +71,7 @@
 #include "strata/core/expert_source.hpp"
 
 #include "hydragen/v2_kernels.hpp"
+#include "hydragen/pf_ffn.hpp"
 
 namespace hydragen {
 
@@ -97,6 +98,8 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     pf_i8_ = pf_env_on("HYDRAGEN_V2_PF_I8", false);
     pf_wmma_ = pf_env_on("HYDRAGEN_V2_PF_WMMA", true);
     pf_wmma_hits_ = pf_wmma_misses_ = 0;
+    pf_f16ffn_ = pf_env_on("HYDRAGEN_V2_PF_F16FFN", true);
+    pf_f16_hits_ = pf_f16_misses_ = 0;
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WMMA_MIN")) pf_wmma_min_ = std::atoll(v);
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
@@ -148,6 +151,7 @@ void CompositionHook::bulk_close() {
     f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8); f(p.xh); f(p.bounds_dev);
+    f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
@@ -251,6 +255,13 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev(&p.xh, (size_t) PF * N * 2, "fp16 activation image");
     dev((void**) &p.bounds_dev, 2 * sizeof(int32_t), "gemm bounds");
     dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
+    // The FP16 tensor-core FFN works in the plan's sorted ENTRY space, so these are sized by the wave's entry
+    // cap rather than by the chunk's rows: the gathered activations, the gate/up product, its FP16 SwiGLU, and
+    // the down product before the scatter back into token-major parts rows.
+    dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
+    dev((void**) &p.gu_out, (size_t) pf_wave_entries_ * 2 * g.n_ff * 4, "fp16 gate/up product");
+    dev((void**) &p.hh, (size_t) pf_wave_entries_ * g.n_ff * 2, "fp16 swiglu image");
+    dev((void**) &p.dm, (size_t) pf_wave_entries_ * N * 4, "fp16 down product");
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
@@ -826,35 +837,45 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (e >= NE) break;
             int n_groups = 0;
             int64_t n_entries = 0;
+            int64_t max_take = 0;              // the widest group in this wave: gemm_iq_f16_grouped max_rows
             ring_next[wave & 1] = 0;
             int64_t cur = e;
             int64_t done_in_cur = 0;
             while (cur < NE && n_groups < (int) pf_wave_ && n_entries < pf_wave_entries_) {
                 if (done_in_cur >= cnt[(size_t) cur]) { ++cur; done_in_cur = 0; continue; }
                 const int64_t take = std::min(cnt[(size_t) cur] - done_in_cur, pf_wave_entries_ - n_entries);
+                if (take > max_take) max_take = take;
                 p.h_grp_start[n_groups] = (int32_t) n_entries;
                 unsigned long long addr = 0;
                 const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) cur];
-                if (slot >= 0) {
+                if (slot >= 0) ++pf_stats_.tier_hits;
+                // gemm_iq_f16_grouped walks a group's experts at ONE stride, so with the FP16 FFN every group
+                // has to sit in one contiguous run: the ring is that run, and a tier-resident expert crosses
+                // into it device-side instead of over PCIe.  The staged routes take any address, so they keep
+                // reading a tier slot in place.
+                const bool seat = (slot < 0) || pf_f16ffn_;
+                if (!seat) {
                     addr = (unsigned long long) model_->experts().device_slot((size_t) slot);
-                    ++pf_stats_.tier_hits;
                 } else {
                     const int half = (int) (wave & 1);
                     if (ring_next[half] >= half_slots) { err = "bulk: the expert ring overflowed"; return false; }
                     const int64_t q = half_slots * half + ring_next[half]++;
                     addr = (unsigned long long) (p.ring + q * pf_slot_bytes_);
-                    const uint8_t* blob = model_->expert_source().blob_stable((int) layer, (int) cur);
-                    if (!blob) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                    const void* src = nullptr;
+                    cudaMemcpyKind kind = cudaMemcpyHostToDevice;
+                    if (slot >= 0) { src = model_->experts().device_slot((size_t) slot); kind = cudaMemcpyDeviceToDevice; }
+                    else src = model_->expert_source().blob_stable((int) layer, (int) cur);
+                    if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                     // Always wait: this half may still be computing in an earlier layer's last wave.
                     if (cudaStreamWaitEvent(p.copy_stream, p.ev_calc[wave & 1], 0) != cudaSuccess) {
                         err = "bulk: the ring wait failed"; return false;
                     }
-                    if (cudaMemcpyAsync(p.ring + q * pf_slot_bytes_, blob, lay.blob_bytes((size_t) layer),
-                                        cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+                    if (cudaMemcpyAsync(p.ring + q * pf_slot_bytes_, src, lay.blob_bytes((size_t) layer),
+                                        kind, p.copy_stream) != cudaSuccess) {
                         err = "bulk: the expert pull failed"; return false;
                     }
                     ++pf_stats_.ring_slots;
-                    pf_stats_.h2d_bytes += (int64_t) lay.blob_bytes((size_t) layer);
+                    if (kind == cudaMemcpyHostToDevice) pf_stats_.h2d_bytes += (int64_t) lay.blob_bytes((size_t) layer);
                 }
                 p.h_grp_ptr[n_groups] = addr;
                 for (int64_t r = 0; r < take; ++r) {
@@ -920,17 +941,48 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                              tmin, tmax, (long long) pf_rows_, dmin, dmax, (long long) (pf_rows_ * K), in_ring, out_ring,
                              (size_t) (pf_rows_ * (N / 32) * 36), (size_t) sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff),
                              (size_t) (pf_rows_ * K * N * 4));
+                std::fprintf(stderr, "pf f16 ffn: on %d  waves taken %lld handed back %lld  max_take %lld\n",
+                             (int) pf_f16ffn_, (long long) pf_f16_hits_, (long long) pf_f16_misses_,
+                             (long long) max_take);
                 std::fflush(stderr);
             }
-            if (use_i8)
-                sk::native_expert_i8(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
-                                     p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
-                                     (int) pf_wave_, (int) pf_wave_entries_, p.x_i8, p.scratch_i8, p.parts, (void*) s);
-            else
-                sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
-                                          p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
-                                          (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
-                                          p.parts, (void*) s, n_groups);   // grid_groups: this wave's groups, not the cap
+            // The FP16 tensor-core FFN: the same plan, the same ring, and the two grouped GEMMs the frozen
+            // prompt arm runs under STRATA_PF_WMMA=1 (prefill.cpp:6789-6800, read-only reference).  That GEMM
+            // indexes activations and outputs by ENTRY, so the chunk's rows are gathered into the plan's
+            // sorted entry order first, and the down product is scattered back onto the token-major parts rows
+            // the shipped combine reads.  A wave the GEMM will not take falls back to the staged route below.
+            bool ffn_f16 = false;
+            if (pf_f16ffn_ && n_groups > 0) {
+                const uint8_t* run = p.ring + (int64_t) (wave & 1) * half_slots * pf_slot_bytes_;
+                v2ffn::gather_f16_rows(xsrc, p.plan_dev + 4 + (capE + 1) + capE, p.xf, n_entries, (int) N, s);
+                bool ok = sk::gemm_iq_f16_grouped(L.gu_type, run, (size_t) pf_slot_bytes_, (int) (2 * g.n_ff),
+                                                  (int) N, p.xf, (int) N, p.plan_dev + 4, n_groups, (int) max_take,
+                                                  p.gu_out, (int) (2 * g.n_ff), (void*) s);
+                if (ok) {
+                    v2ffn::swiglu_split_f16(p.gu_out, p.hh, n_entries, (int) g.n_ff, false, s);
+                    if (f.had_d) sk::hadamard_rows_f16(p.hh, n_entries, (int) g.n_ff, L.had_block, had_sh_, (void*) s);
+                    ok = sk::gemm_iq_f16_grouped(L.d_type, run + L.down_off, (size_t) pf_slot_bytes_, (int) N,
+                                                 (int) g.n_ff, p.hh, (int) g.n_ff, p.plan_dev + 4, n_groups,
+                                                 (int) max_take, p.dm, (int) N, (void*) s);
+                    if (ok) {
+                        v2ffn::scatter_f32_rows(p.dm, p.plan_dev + 4 + (capE + 1), p.parts, n_entries, (int) N, s);
+                        ffn_f16 = true;
+                        ++pf_f16_hits_;
+                    }
+                }
+                if (!ffn_f16) ++pf_f16_misses_;
+            }
+            if (!ffn_f16) {
+                if (use_i8)
+                    sk::native_expert_i8(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
+                                         p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
+                                         (int) pf_wave_, (int) pf_wave_entries_, p.x_i8, p.scratch_i8, p.parts, (void*) s);
+                else
+                    sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
+                                              p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
+                                              (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
+                                              p.parts, (void*) s, n_groups);   // grid_groups: this wave's groups, not the cap
+            }
             // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
             if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
             if (pf_dbg_) { std::fprintf(stderr, "pf wave %lld launched\n", (long long) wave); std::fflush(stderr); }
