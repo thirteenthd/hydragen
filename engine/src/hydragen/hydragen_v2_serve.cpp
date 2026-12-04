@@ -306,6 +306,7 @@ struct Engine {
     struct CkEntry {
         char* block = nullptr;             // pinned host: the stream state at `pos_next`
         int64_t pos_next = 0;
+        int64_t owner = -1;                // the slot id whose conversation this boundary belongs to
         std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
         std::vector<uint64_t> keys;        // the key each page was sealed under (same interleaving)
     };
@@ -455,6 +456,29 @@ void ck_drop(Engine& E, uint64_t key) {
         if (*q == key) { E.ckpt_lru.erase(q); break; }
 }
 
+// Give back every boundary one conversation holds.  The budget is priced per conversation, not per entry: at C4
+// four conversations of ~20K tokens need ~80K pinned tokens, and an entry-by-entry trim nibbled one boundary
+// from each of them in turn, so NO conversation kept a checkpoint its next turn could adopt - the frozen C4
+// wave measured reuse 70.7% -> 53.5% and wall 1,297.5 -> 2,069.4 s on the post-fix binary. Dropping the oldest
+// conversation whole leaves the others usable and is the honest LRU: a conversation that has not been asked
+// about recently is the one whose state is worth least.
+void ck_drop_owner(Engine& E, int64_t owner) {
+    std::vector<uint64_t> keys;
+    for (uint64_t k : E.ckpt_lru) {
+        auto it = E.ckpt.find(k);
+        if (it != E.ckpt.end() && it->second.owner == owner) keys.push_back(k);
+    }
+    for (uint64_t k : keys) ck_drop(E, k);
+    // A slot whose protected boundary just went must stop protecting it, or its depth trim would keep trying to
+    // hold a key that no longer exists and the next save would drop nothing.
+    for (auto& s : E.slots) {
+        if (s.id != owner) continue;
+        for (auto q = s.ckpt_chain.begin(); q != s.ckpt_chain.end();)
+            q = (E.ckpt.count(*q) ? q + 1 : s.ckpt_chain.erase(q));
+        if (s.ckpt_keep && !E.ckpt.count(s.ckpt_keep)) s.ckpt_keep = 0;
+    }
+}
+
 void ck_trim(Engine& E) {
     // ck_pages counts PER-LAYER pins: one logical page of KV is Q of them.  The budget is spoken in KV tokens, so
     // the two meet at page_tokens * Q.
@@ -466,12 +490,22 @@ void ck_trim(Engine& E) {
            ((int64_t) E.ckpt.size() > E.o.prefix_cache_entries * std::max<int64_t>(1, E.o.prefix_cache_depth) ||
             E.ck_pages > page_budget)) {
         const uint64_t k = E.ckpt_lru.front();
-        E.ckpt_lru.pop_front();
         auto it = E.ckpt.find(k);
-        if (it == E.ckpt.end()) continue;
-        ck_release_pages(E, it->second);
-        if (it->second.block) E.ckpt_free.push_back(it->second.block);
-        E.ckpt.erase(it);
+        if (it == E.ckpt.end()) { E.ckpt_lru.pop_front(); continue; }
+        const int64_t owner = it->second.owner;
+        // One conversation owns everything: there is nobody else to evict, so price it entry by entry instead
+        // of emptying the cache (the guard above is what keeps a long conversation from evicting itself).
+        int64_t owned = 0;
+        for (const auto& kv : E.ckpt) if (kv.second.owner == owner) ++owned;
+        if (owner < 0 || owned >= (int64_t) E.ckpt.size()) {
+            E.ckpt_lru.pop_front();
+            ck_release_pages(E, it->second);
+            if (it->second.block) E.ckpt_free.push_back(it->second.block);
+            E.ckpt.erase(it);
+            ++E.prefix_evicts;
+            continue;
+        }
+        ck_drop_owner(E, owner);
         ++E.prefix_evicts;
     }
 }
@@ -502,6 +536,7 @@ void ck_save(Engine& E, Slot& r) {
     Engine::CkEntry e;
     e.block = blk;
     e.pos_next = pos;
+    e.owner = r.id;               // the budget is priced per conversation (see ck_trim / ck_drop_owner)
     for (int64_t i = 0; i < logical; ++i)
         for (int64_t q = 0; q < Q; ++q) {
             const PageId pg = r.sealed[(size_t) (i * Q + q)];
@@ -570,6 +605,7 @@ bool ck_adopt(Engine& E, Slot& r) {
             E.radix.release(E.kv, (int) (i % (size_t) Q), keys[i], pages[i]);
     };
     if (take == 0) { give_back(0); return false; }
+    E.ckpt[use_key].owner = r.id;    // the conversation continuing here owns this boundary from now on
     const Engine::CkEntry& e = E.ckpt[use_key];
     if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
     r.sealed.assign(pages.begin(), pages.begin() + (size_t) (take * Q));
