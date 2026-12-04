@@ -516,6 +516,9 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         r = Slot{};
         return true;
     }
+    // bind_stream's last step is update_pages(stream, {}): the tables exist and are empty.  From here every
+    // page the slot claims has to ride a push_tables, which run_window does on the window that claims it.
+    r.tables_pushed = true;
     ++E.requests;
     (void) rng;
     return true;
@@ -564,8 +567,13 @@ bool run_window(Engine& E) {
             StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
             srows.push_back(sr);
         }
-        if (r.tables_pushed && pos % E.geo.page_tokens == 0) {
-            // one table upload per slot per window, after every page the window's rows touch is claimed
+        if (claimed) {
+            // The hook's kernel-visible page table is filled at bind and re-uploaded by update_pages.  A stream
+            // that claims a page and never pushes its table writes the window's K/V into a slot the attention
+            // gather cannot name (page_table stays all -1, slot_tab never written), so every row after the first
+            // attends to nothing and the head answers from local GDN/PLE state alone: wrong logits, from token
+            // one.  The standalone harness has always pushed on claim (`if (claimed && !push_tables(s))`); the
+            // serve loop claimed the same law in words and gated it on a flag nothing ever set.
             if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
         }
     }
@@ -616,10 +624,16 @@ bool run_window(Engine& E) {
 
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab);
-    for (auto& w : wrows) {
+    for (size_t wi = 0; wi < wrows.size(); ++wi) {
+        CompositionHook::WindowRow& w = wrows[wi];
         Slot& r = E.slots[(size_t) w.stream_id];
         const int64_t fed = w.pos;            // the row's own cell: a chunked window has several per slot
-        const float* lg = E.hook.logits_dev(r.id);
+        // The row's OWN logits.  logits_dev(stream) is the per-stream copy finish_window fills in row order,
+        // so with a chunked prompt block every row of that slot reads the block's LAST row - the answer token
+        // happens to be right (the block stops at the prompt's last cell) but every other row of the block is
+        // the wrong row's distribution.  head_logits_ holds one row per window row; read it by row index, the
+        // way the standalone harness does.
+        const float* lg = E.hook.logits_row(wi);
         if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
         cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
         if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
