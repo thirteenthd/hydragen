@@ -374,6 +374,8 @@ private:
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
     int64_t pf_f16_hits_ = 0, pf_f16_misses_ = 0;    ///< expert waves the FP16 FFN took / had to hand back
+    int64_t pf_xh_cols_ = 0;  ///< widest projection input the FP16 activation image holds (zmax)
+    int64_t pf_xh_cap_ = 0;   ///< halves in p.xh: pf_rows_ * pf_xh_cols_
     static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
     int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections

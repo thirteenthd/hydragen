@@ -252,7 +252,11 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
     dev(&p.x_i8, (size_t) PF * (N / 32) * 36, "int8 activation image");
-    dev(&p.xh, (size_t) PF * N * 2, "fp16 activation image");
+    // Sized by zmax, not N: the widest projection input the tensor-core arm converts is the attention output
+    // (n_head * head_dim = 6144 here), which is wider than n_embd.  Sizing it by N wrote past the end of the
+    // buffer on every wo projection - invisible in the allocator's slack at 512 rows, an illegal access at 2048.
+    dev(&p.xh, (size_t) PF * zmax * 2, "fp16 activation image");
+    pf_xh_cols_ = zmax; pf_xh_cap_ = (int64_t) PF * zmax;
     dev((void**) &p.bounds_dev, 2 * sizeof(int32_t), "gemm bounds");
     dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
     // The FP16 tensor-core FFN works in the plan's sorted ENTRY space, so these are sized by the wave's entry
@@ -464,6 +468,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // own shapes and returns false when a shape or type is not covered, so the dp4a path stays the fallback.
     auto mm_tc = [&](const sc::WeightRef* w, float* out, int64_t n_in, int64_t n_out, int64_t n_rows) -> bool {
         if (!pf_wmma_ || n_rows < pf_wmma_min_ || q_nin != n_in || !q_src) return false;
+        // The image buffer holds PF * zmax halves; a shape that would not fit falls back to dp4a rather than
+        // writing past it.
+        if (n_rows > PF || n_in > pf_xh_cols_ || n_rows * n_in > pf_xh_cap_) return false;
         if (xh_gen != q_gen) {
             sk::f32_to_f16_bulk(q_src, (uint16_t*) p.xh, (int64_t) n_rows * n_in, (void*) s);
             xh_gen = q_gen;
