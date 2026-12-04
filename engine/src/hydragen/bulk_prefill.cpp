@@ -843,6 +843,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             // The group addresses go where the upload reads them: the plan's own pointer array, not the grouping
             // scratch they were counted into.  Uploading the wrong array hands the kernel stale blob addresses.
             std::memcpy(p.h_ptr, p.h_grp_ptr, (size_t) n_groups * 8);
+            // ...and so do the group's entry offsets: the plan's start array is words 4..4+n_groups, and the
+            // counting sort keeps them in its own scratch.
+            std::memcpy(p.h_plan + 4, p.h_grp_start, (size_t) (n_groups + 1) * 4);
             p.h_plan[0] = n_groups;
             p.h_plan[1] = (int32_t) n_entries;
             int32_t* dst_h = p.h_plan + 4 + (capE + 1);
