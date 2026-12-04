@@ -685,7 +685,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
         } else {
-            if (pf_dbg_) { tend(&t_pre); cudaEventRecord(p.te0, s); }
+            if (pf_dbg_) { tend(&t_pre, "pre"); cudaEventRecord(p.te0, s); }
             // ---- QSA (composition.cpp:959-1107) ---------------------------------------------------------
             sc::QsaState& sx = c.qsa[(size_t) qsa_i];
             const sc::WeightRef* wik = need((int) layer, "indexer.k_proj.weight");
@@ -717,11 +717,11 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, p.step,
                                         sk::kStepCount, p.kcur, p.vcur, (int) (NKV * HD), (int) n, sh_, (void*) s,
                                         &sx.host);
-            if (pf_dbg_) { tend(&t_q1); cudaEventRecord(p.te0, s); }
+            if (pf_dbg_) { tend(&t_q1, "q1"); cudaEventRecord(p.te0, s); }
             const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
             sk::native_qsa_indexer_append_batch(p.idx_raw, n, pos0, 0, (const float*) wikn->data, EPS, ib, sh_,
                                                 sx.max_cells, rope_, (void*) s);
-            if (pf_dbg_) { tend(&t_q2); cudaEventRecord(p.te0, s); }
+            if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
             if (fuse_nr)
                 sk::native_qsa_rms_norm_rope(p.qfull, 2 * HD, (const float*) wqn->data, p.qcur, (int) (n * NH),
@@ -733,7 +733,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (sx.kv_rot) sk::fwht256_inplace_cuda(p.qcur, n * NH, (void*) s);
             bfmm(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N, (int) (IQ * ID), n);
             norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx.cos_tab, sx.sin_tab);
-            if (pf_dbg_) { tend(&t_q3); cudaEventRecord(p.te0, s); }
+            if (pf_dbg_) { tend(&t_q3, "q3"); cudaEventRecord(p.te0, s); }
             // Selection: the window's own block scorer and top-k, batched over sel_batch queries (prefill.cpp's
             // sel_batch law).
             for (int64_t t0 = 0; t0 < n; t0 += pf_sel_batch_) {
@@ -744,7 +744,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
                                         (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s);
             }
-            if (pf_dbg_) { tend(&t_q4); cudaEventRecord(p.te0, s); }
+            if (pf_dbg_) { tend(&t_q4, "q4"); cudaEventRecord(p.te0, s); }
             if (pf_env_on("HYDRAGEN_V2_PF_ATTN_OLD", false)) {
                 for (int64_t t0 = 0; t0 < n; t0 += 32) {
                     const int nb = (int) std::min<int64_t>(32, n - t0);
@@ -767,7 +767,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
         }
 
-        if (pf_dbg_) { tend(&t_q5); tend(&t_qsa); cudaEventRecord(p.te0, s); }
+        if (pf_dbg_) { tend(&t_q5, "q5"); tend(&t_qsa, "qsa"); cudaEventRecord(p.te0, s); }
         // ---- the FFN-side read, the router, the grouped experts, the shared expert ----------------------
         bool q8_ffn = false;
         if (!gr_read((int) layer, 1, true, p.inj, p.inj2, &q8_ffn)) return false;
@@ -1022,7 +1022,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             return false;
     }
 
-    if (pf_dbg_) tend(&t_exp);
+    if (pf_dbg_) tend(&t_exp, "exp");
     if (pf_dbg_) cudaEventRecord(p.te0, s);
 
     if (cudaEventRecord(p.ev_expert_b, s) != cudaSuccess || cudaEventSynchronize(p.ev_expert_b) != cudaSuccess) {
@@ -1098,7 +1098,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (on_logits) on_logits(cb_ctx, pos0 + rows[r0 + t], p.head_logits + (size_t) t * n_vocab_);
     }
     if (pf_dbg_) {
-        tend(&t_head);
+        tend(&t_head, "head");
         std::fprintf(stderr, "pf stages: pre %.1f ms  qsa %.1f ms  expert %.1f ms  head %.1f ms  wmma %d/%d\n",
                      t_pre, t_qsa, t_exp, t_head, (int) pf_wmma_hits_, (int) (pf_wmma_hits_ + pf_wmma_misses_));
         std::fprintf(stderr, "pf qsa: kv+proj %.1f  indexer %.1f  q+qidx %.1f  select %.1f  attn %.1f  tail %.1f\n",
