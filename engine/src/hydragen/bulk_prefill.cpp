@@ -93,6 +93,7 @@ inline bool pf_env_on(const char* n, bool d) {
 
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
+    pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
     if (pf_) return true;
     if (max_rows <= 0) {
         const char* v = std::getenv("HYDRAGEN_V2_PF_ROWS");
@@ -750,13 +751,24 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 cudaMemcpyAsync(p.plan_dev + p.ptr_off, p.h_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 err = "bulk: the plan upload failed"; return false;
             }
-            if (cudaStreamWaitEvent(s, p.ev_copy[wave & 1], 0) != cudaSuccess ||
-                cudaEventRecord(p.ev_copy[wave & 1], p.copy_stream) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
-            if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
+            // The ring's copies were issued on the copy stream: record the event AFTER them and let the compute
+            // stream wait, so the launch cannot read a blob that is still in flight.
+            if (cudaEventRecord(p.ev_copy[wave & 1], p.copy_stream) != cudaSuccess ||
+                cudaStreamWaitEvent(s, p.ev_copy[wave & 1], 0) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
+            if (pf_dbg_) {
+                std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld cap %lld ptr0 %llx ring %llx xq_e %llx scratch %llx parts %llx tok0 %d dst0 %d\n",
+                             (long long) wave, (int) layer, n_groups, (long long) n_entries, (long long) pf_wave_entries_,
+                             (unsigned long long) p.h_grp_ptr[0], (unsigned long long) p.ring, (unsigned long long) p.xq_e,
+                             (unsigned long long) p.expert_scratch, (unsigned long long) p.parts,
+                             n_entries ? p.h_ent_tok[0] : -1, n_entries ? p.h_ent_dst[0] : -1);
+                std::fflush(stderr);
+            }
             sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
                                       p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
                                       (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
                                       p.parts, (void*) s, 0);
+            // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
+            if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
             pf_stats_.entries += n_entries;
             ++wave;
         }

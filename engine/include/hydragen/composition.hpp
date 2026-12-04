@@ -354,6 +354,7 @@ private:
     int64_t pf_rows_ = 0;                 ///< the pass's row capacity
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 32;          ///< PCIe expert slots (two halves of 16)
+    bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
     int64_t pf_wave_ = 16;                ///< experts per grouped launch
     int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
