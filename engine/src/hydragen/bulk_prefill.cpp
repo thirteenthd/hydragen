@@ -474,10 +474,29 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }();
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw0.key_bf16 || nkey) &&
                                  sk::ple_native_bf16_enabled();
+            // The projected arm's xn/z planes are the window's 16-row planes (kFusedGrWideT rows), so the
+            // projection and the per-row block walk the chunk in 16-row blocks: a 512-row write into a 16-row
+            // plane is the out-of-range store this pass used to take. ------------------------------------
+            const int64_t PB = sk::kVerifyMaxT;
             if (ple_batch_kv) {
-                bfmm(p.ple, N, pw0.key_bf16, p.xn, HC * N, N, HC * N, n);
-                bfmm(p.ple, N, pw0.value_bf16, p.z, N, N, N, n);
-            } else if (batched) {
+                for (int64_t b = 0; b < n; b += PB) {
+                    const int64_t nb = std::min(PB, n - b);
+                    bfmm(p.ple + (size_t) b * N, N, pw0.key_bf16, p.xn, HC * N, N, HC * N, nb);
+                    bfmm(p.ple + (size_t) b * N, N, pw0.value_bf16, p.z, N, N, N, nb);
+                    for (int64_t t = 0; t < nb; ++t) {
+                        const int64_t row = b + t;
+                        sk::PleWeights pw = c.ple.w;
+                        sk::PleOut po{};
+                        po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
+                        po.result = p.R + (size_t) row * HC * N;
+                        float* hist = c.ple.hist;
+                        sk::ple_block_projected(p.xn + (size_t) t * HC * N, p.z + (size_t) t * N, po.result, hist, pw, po,
+                                                p.ple_scratch, (void*) s);
+                        sk::ple_history_advance(hist, po.normalized, (void*) s);
+                    }
+                }
+            } else {
+            if (ple_batch_kv) { /* unreachable: the block above took this arm */ } else if (batched) {
                 if (pw0.key_bf16)
                     bfmm(p.ple, N, pw0.key_bf16, p.head_key, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n);
                 else {
@@ -496,12 +515,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
                 po.result = p.R + (size_t) t * HC * N;
                 float* hist = c.ple.hist;
-                if (ple_batch_kv)
-                    sk::ple_block_projected(p.xn + (size_t) t * HC * N, p.z + (size_t) t * N, po.result, hist, pw, po,
-                                            p.ple_scratch, (void*) s);
-                else
-                    sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
+                sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
                 sk::ple_history_advance(hist, po.normalized, (void*) s);
+            }
             }
         }
 
