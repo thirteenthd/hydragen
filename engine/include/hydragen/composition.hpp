@@ -367,6 +367,7 @@ private:
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
     static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
+    int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them

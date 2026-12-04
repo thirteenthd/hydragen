@@ -947,6 +947,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
     }
 
+    // The tier retargets on the pass's own routing census, exactly where finish_window does it: the swap's
+    // copies queue on this stream behind this chunk's last read and before the next chunk's launch, and the
+    // hook's residency table is updated in place.  A prompt pass that never reaches this line keeps the boot
+    // snapshot's residency and pays most of its blobs on PCIe.
+    if (!res_.empty() && res_svc_.enabled()) {
+        res_svc_.break_epoch(pf_res_swaps_);
+        if (!res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err))
+            return false;
+    }
+
     if (pf_dbg_) tend(&t_exp);
     if (pf_dbg_) cudaEventRecord(p.te0, s);
 
