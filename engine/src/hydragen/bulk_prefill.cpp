@@ -506,6 +506,21 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         err = "bulk: the ring open event failed"; return false;
     }
 
+    // A NaN census: where in the layer the first NaN appears.  Off unless HYDRAGEN_V2_PF_NANSCAN=1; it syncs, so
+    // it is a diagnostic, never a measurement.
+    const bool pf_nanscan_ = pf_env_on("HYDRAGEN_V2_PF_NANSCAN", false);
+    std::vector<float> nh;
+    auto nan_scan = [&](int64_t layer, const char* what, const float* dev, size_t nfloats) {
+        if (!pf_nanscan_) return;
+        const size_t take = std::min<size_t>(nfloats, (size_t) 1 << 20);
+        nh.resize(take);
+        if (cudaMemcpy(nh.data(), dev, take * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        size_t nn = 0;
+        for (size_t i = 0; i < take; ++i) if (!(nh[i] == nh[i])) ++nn;
+        if (nn) std::fprintf(stderr, "pf nan: layer %lld %s: %zu NaN of %zu\n",
+                             (long long) layer, what, nn, take);
+    };
+
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
         if (pf_dbg_) cudaEventRecord(p.te0, s);
         const bool qsa = sc::is_qsa_layer(g, layer);
@@ -713,6 +728,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
+            nan_scan(layer, "attn out", p.bo, (size_t) n * N);
             // The indexer rows the chunk sealed go back to the co-paged arena.
             for (int64_t pos = pos0; pos < pos0 + n; ++pos)
                 if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
@@ -902,6 +918,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
 
         if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) { err = "bulk: the shared expert could not join"; return false; }
         sk::native_moe_combine_multi(p.parts, p.w, p.shared, p.bo, N, K, (int) n, (void*) s);
+        nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
+        nan_scan(layer, "ffn out", p.bo, (size_t) n * N);
         if (layer + 1 == g.n_layers) {
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
         }
