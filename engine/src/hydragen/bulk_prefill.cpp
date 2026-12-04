@@ -369,13 +369,23 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // its own pair.  Each tend syncs, which serialises the stages: a diagnostic arm, not the default path.
     double t_pre = 0, t_qsa = 0, t_exp = 0, t_head = 0;
     double t_q1 = 0, t_q2 = 0, t_q3 = 0, t_q4 = 0, t_q5 = 0;   // the QSA arm's five sub-stages
-    auto tend = [&](double* acc) {
+    // The pass launches unchecked, so an async fault surfaces at the NEXT checked call and names the wrong
+    // kernel.  A sync plus the error read at a stage boundary names the stage that actually faulted.
+    auto pf_ck = [&](const char* tag) {
+        if (!pf_dbg_) return;
+        if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+            std::fprintf(stderr, "pf fault at %s: %s\n", tag, cudaGetErrorString(cudaGetLastError()));
+            std::fflush(stderr);
+        }
+    };
+    auto tend = [&](double* acc, const char* tag = "?") {
         if (!pf_dbg_) return;
         cudaEventRecord(p.te1, s);
         if (cudaEventSynchronize(p.te1) == cudaSuccess) {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, p.te0, p.te1) == cudaSuccess) *acc += ms;
         }
+        pf_ck(tag);
     };
 
     std::string bp = "blk.";
@@ -990,12 +1000,15 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             ++wave;
         }
 
+        if (pf_dbg_) pf_ck("waves");
         if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) { err = "bulk: the shared expert could not join"; return false; }
         sk::native_moe_combine_multi(p.parts, p.w, p.shared, p.bo, N, K, (int) n, (void*) s);
+        if (pf_dbg_) pf_ck("combine");
         nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
         nan_scan(layer, "ffn out", p.bo, (size_t) n * N);
         if (layer + 1 == g.n_layers) {
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
+            if (pf_dbg_) pf_ck("gr_write");
         }
     }
 
