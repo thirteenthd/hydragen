@@ -151,6 +151,9 @@ public:
         double ms_copy = 0.0;         ///< the PCIe expert pulls (event-measured, summed)
     };
     const BulkStats& bulk_stats() const { return pf_stats_; }
+    // The chunk width the open pass actually holds: a 12 GB card may have shrunk it (bulk_open's fit retry), so a
+    // caller that asks for a bigger chunk is refused.  0 when the pass is not open.
+    int64_t bulk_rows() const { return pf_ ? pf_rows_ : 0; }
 
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is

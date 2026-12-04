@@ -225,8 +225,12 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev(&p.xq, (size_t) PF * (zmax / 32) * 36, "xq");
     dev(&p.xq_e, (size_t) PF * (N / 32) * 36, "xq_e");
     if (had_gu_any_) dev((void**) &p.xr, (size_t) PF * N * 4, "xr");
+    // The scorer's scratch is one sel_batch wide and is reused by every batch (prefill.cpp's m.sel_scores); the
+    // selection array is NOT: the prompt attention takes the whole chunk at once and reads one row of `sel` per
+    // query, so `sel` must be pf_rows_ wide (prefill.cpp's m.sel_ids is T x cap).  Sizing it for the batch is what
+    // faulted a chunk wider than 256 rows.
     dev((void**) &p.scores, (size_t) pf_sel_batch_ * max_blocks_ * 4, "scores");
-    dev((void**) &p.sel, (size_t) pf_sel_batch_ * cap_ * 4, "sel");
+    dev((void**) &p.sel, (size_t) pf_rows_ * cap_ * 4, "sel");
     // Row-blocked: the GDN stage's wide channel buffers.
     dev((void**) &p.qkv, (size_t) GB * C * 4, "qkv");
     dev((void**) &p.h, (size_t) GB * C * 4, "h");
@@ -681,8 +685,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 const int nb = (int) std::min<int64_t>(pf_sel_batch_, n - t0);
                 sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
                                      p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
-                                     p.scores + (size_t) t0 * max_blocks_, (void*) s);
-                sk::qsa_block_topk(p.scores + (size_t) t0 * max_blocks_, p.step + t0 * sk::kStepCount, nb,
+                                     p.scores, (void*) s);
+                sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
                                         (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s);
             }
             if (pf_dbg_) { tend(&t_q4); cudaEventRecord(p.te0, s); }

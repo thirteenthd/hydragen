@@ -984,6 +984,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     for (int64_t step = 0; step < total_steps; ++step) {
         std::vector<CompositionHook::WindowRow> wrows;
         std::vector<StepRow> srows;
+        bool bulk_progress = false;   // this step read prompt cells through the fused pass
         for (int64_t s = 0; s < n_streams; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;         // this stream is done
@@ -995,7 +996,9 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             if (bulk_rows > 0 && pos < r.prompt_len && r.prompt_len - pos > 256) {
                 // The bulk arm: the whole chunk in one layer-major sweep.  Pages are the caller's, exactly as in
                 // the window loop, so PagedKvPool's seal/dedup/refcount law stays in one place.
-                const int64_t take = std::min(bulk_rows, r.prompt_len - pos);
+                if (!hook.bulk_open(bulk_rows, err)) { std::printf("bulk_open fail: %s\n", err.c_str()); return 3; }
+                // The pass may hold fewer rows than was asked (a 12 GB card shrinks it to fit): never ask for more.
+                const int64_t take = std::min({bulk_rows, hook.bulk_rows(), r.prompt_len - pos});
                 for (int64_t k = 0; k < take; ++k) {
                     const int64_t p = pos + k;
                     if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
@@ -1005,7 +1008,6 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
                     }
                 }
                 if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
-                if (!hook.bulk_open(bulk_rows, err)) { std::printf("bulk_open fail: %s\n", err.c_str()); return 3; }
                 BulkCb cb;
                 cb.lf = lf; cb.lrec = &lrec; cb.n_vocab = n_vocab;
                 const auto t_bulk = std::chrono::steady_clock::now();
@@ -1023,6 +1025,7 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
                 r.pos += take;
                 if (r.pos >= (int64_t) r.toks.size() && r.pos < total_steps && cb.last_best >= 0)
                     r.toks.push_back(cb.last_best);
+                bulk_progress = true;
                 continue;
             }
             bool claimed = false;
@@ -1048,7 +1051,12 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             }
             if (claimed && !push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
         }
-        if (wrows.empty()) break;
+        if (wrows.empty()) {
+            // A fused chunk filled this step: no window rows were queued, but the step is not empty and the next
+            // step takes the next chunk.  Only a step with neither is the end of the run.
+            if (!bulk_progress) break;
+            continue;
+        }
 
         StepBatch batch; batch.rows = srows;
         if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return 2; }
