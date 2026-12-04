@@ -470,7 +470,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (!pf_wmma_ || n_rows < pf_wmma_min_ || q_nin != n_in || !q_src) return false;
         // The image buffer holds PF * zmax halves; a shape that would not fit falls back to dp4a rather than
         // writing past it.
-        if (n_rows > PF || n_in > pf_xh_cols_ || n_rows * n_in > pf_xh_cap_) return false;
+        if (n_rows > pf_rows_ || n_in > pf_xh_cols_ || n_rows * n_in > pf_xh_cap_) return false;
         if (xh_gen != q_gen) {
             sk::f32_to_f16_bulk(q_src, (uint16_t*) p.xh, (int64_t) n_rows * n_in, (void*) s);
             xh_gen = q_gen;
