@@ -5105,3 +5105,71 @@ Architect ruling on §316 Clause 1 with warm GPU hits active (applying owner's b
 - **M1-G4 has not been run, and the decode risk is stated up front.** §316 banked standalone C4 hits ON at `35.82 ms/win` (`27.9 tok/s`); this leg's serve C4 decode is `26.1 ms/win` (`38.3 tok/s` per stream, `153 tok/s` fleet) against the frozen gate `>= 72 tok/s` per stream and `>= 75 tok/s` fleet. BulkPrefillPass moves prefill only. Every standalone leg this session printed `residency: epochs 0 swaps 0 copy_mb 0` — the L4 epoch swap never fired, so the `>= 80%` hot-set promotion §317 asks for is still unbuilt in practice, and the §316 capacity ceiling (42.4 GiB expert set vs 12 GiB card, 17.8% single-stream residency) stands.
 - **Environment law for ms01 legs.** `/tmp` is a tmpfs mounted `usrquota`: multi-GB logits dumps fail with ENOSPC while `df` still shows gigabytes free, and gcc temporaries fail the same way (`fatal error: error writing to /tmp/ccXXXX.s: Disk quota exceeded`). Dumps and `TMPDIR` go to `/var/tmp` (root volume, 51 GB free); `/home` is 100% full.
 - Leg detail: `~/g9/hydragen-v2/status-m1b.txt` on ms01; dumps `/var/tmp/bp76/`, smoke log `/var/tmp/m1smoke78/smoke.log`. counter 268.
+
+## §319 (counter 269) — M1b part 2: L4 promotion lifts C4 hit rate 21.8% → 90.1%; two serve defects fixed; M1-G4 C4 clauses PASS, C1 FAIL, canary/quality NOT RUN (2026-12-04)
+
+M1b continued on ms01 `~/hydragen-sync180` branch `hydragen-v2` (off `a58d3447`), build tree `build-v2-m1`,
+`bench.lock` holder `m1b`, every leg `--gdn-state bf16` (the §315 owner default). Engine commits: `3a5dd445`
+(M1b build, §318), `ab7d779d` (serve exits after QUIT), `ad22e17f` (serve loop stops idling between windows).
+Source-only; `strata_engine` still not linked; the frozen `build-303` oracle untouched.
+
+**Tier sizing law at C4 under bf16 (`/var/tmp/probe82/`).** Under bf16 the composition also mallocs a per-stream
+fp32 GDN scratch (`composition.cpp:445`), so the tier must leave room for four of them. At the default 640 MiB
+reserve the tier takes 4,368 slots / 7,273 MiB, free falls to 675 MiB and `bind_stream` dies with "the GDN fp32
+scratch failed" (rc=2) — the §316-era C4 legs ran fp32 GDN and never met this. Reserve sweep: 640 → bind FAIL;
+**1,536 → tier exactly 3,840 slots / 6,394 MiB, free 1,553 MiB, four streams bind**; 2,560 → 3,216 slots;
+3,584 → 2,592 slots. `HYDRAGEN_V2_TIER_RESERVE_MIB=1536` restores the ~3,840-slot C4 budget §308 asked for.
+
+**ResidencyService is real and wired but opt-in** (`composition.cpp:114/1263/1411`; the harness gates it at
+`hydragen_v2_core_test.cpp:858-866`), which is why every §316/§317-era leg printed `residency: epochs 0 swaps 0`
+— the mechanism never ran there, it did not run and choose nothing. Promotion curve at C4 (4×512 tokens + 120
+decode, tier 3,840, `/var/tmp/res83/`): off 51.82 ms/window, 21.8% hit, pool 18,699 ms, 0 swaps → epoch 32×384
+37.73 ms, 66.1%, 8,829 ms, 19 epochs / 7,296 swaps → epoch 16×1024 30.23 ms, **88.5%**, 3,445 ms, 39/17,460 →
+epoch 8×2048 30.00 ms, **90.1%**, 3,226 ms, 79/24,013. Climb at 16×1024 (window, hit%, pool ms): 16/23.5%/25.8 →
+64/57.9%/15.6 → 112/72.1%/11.0 → 160/78.3%/8.8 → 592/88.2%/5.6. Hit rate enters the ≥80% regime by window ~170
+and the expert-pool term collapses 5.4×; `leaks 0`, `spin_wait_nodes 0` on every arm. Post-promotion floor is
+~24 ms/window of non-expert work (pool is only 5.2-5.6 ms).
+
+**Named next lever, not attempted:** the v2 executor never captures a graph (`graph_captures 0` on every census)
+because the v2 hook answers `all_resident() = false` unconditionally (`composition.hpp:114`) and the executor
+takes the eager path whenever any layer does (`step_executor.cpp:226`). Every window pays full launch overhead.
+
+**Defect 1 — serve never exited after QUIT (fixed `ab7d779d`).** Census printed, GPU released, `timeout 420`
+returned rc=124; `/proc` showed main in `futex_do_wait` and one thread in `anon_pipe_read` — the detached stdin
+reader parked in `getline`. The standalone harness runs the identical close sequence and exits rc=0, so the
+closes were innocent. `reader_loop` now polls fd 0 with a 200 ms timeout and leaves on QUIT or stdin close;
+close stages print under `HYDRAGEN_V2_SERVE_TRACE=1`. Smoke after: rc=0, SMOKE-RESULT PASS, nothing left behind.
+
+**Defect 2 — the serve loop slept 200 ms between windows while streams decoded (fixed `ad22e17f`).** C4 measured
+240-250 ms/token, flat across 96/256/512-token prompts (243.9/238.7/249.7), against census windows averaging
+57-82 ms: the main loop waited on the line queue whenever it was empty, including with four slots decoding and
+nothing to read. The wait now requires nothing in flight.
+
+**M1-G4 numbers on `hydragen_v2_serve`** (`/var/tmp/bench84*`, 4 streams, 512-token prompts, `ignore_eos=1`,
+tier 6,394 MiB / 3,840 slots, residency 16×1024, prefill chunk 16). C4 with 256 decode tokens/stream:
+37.73 ms/token/stream = 26.5 tok/s/stream; **decode-agg 105.88 tok/s**; fleet (prompt+generated over the slot
+wall 25.844 s) **118.9 tok/s**; inter-token gaps ≥0.3 s **0.0%** (p50 29.6 ms, p99 116.0 ms); census windows 383
+mean 59.04 ms; `spin_wait_nodes 0`, `split_violations 0`, `leaks 0`, rc=0, no restart. C1: 22.62 ms/token =
+**44.21 tok/s**, gaps ≥0.3 s 0.0%, census windows 287 mean 39.02 ms, rc=0. Overload probe (solo GEN thrown at a
+full engine mid-decode): `ERR OVERLOADED no free slot`, and the decoding streams went 53.6 → 39.1 ms/token
+across the refusal — no degradation.
+
+**Gate verdicts against the frozen yardsticks (`v0v3-ctrl` 55.2/57.4, `v0a-v3` 62.4/65.3, decode-agg / fleet /
+fill per §303's "LEG B C4 decode-agg 55.2 → 62.4" wording — the yardsticks are aggregate, not per-stream):**
+C4 decode-agg **PASS** 105.88 (+69.7% vs 62.4, +91.8% vs 55.2; gate ≥72, ≥+15%, ≥+30%). C4 fleet **PASS** 118.9
+(+82.1%, +107.1%; gate ≥75, ≥+15%, ≥+31%). C4 `time_in_gaps >= 0.3s` **PASS** 0.0% (gate <12%). 0 hangs /
+restarts / asserts / L4 refusals / KV `OVERFLOW` **PASS** on every v2 leg. `OVERLOADED` without degrading
+active decode **PASS**. C1 decode **FAIL**: 44.21 vs the 56.0 `v0a` C1 reference = 78.9% (gate ≥90%). canary
+7/7, `failed=0`, the bf16 quality leg (opt298 canary, #2065 count) **NOT RUN**.
+
+**Stated plainly:** these legs are v2's own driver, not the `opt298` agentic harness — 512-token fixed prompts
+with `ignore_eos=1`, not the 16.7K agentic prefix with conversation-cache reuse (v2 has no conversation cache
+yet), and `fill == 1.000` holds by construction. The C4 clauses are the stable comparator (§290 n=1 variance
+law) and the margin there is 1.7×, far outside the noise band; the C1 ratio is shape-mismatched and is the
+failing clause either way. What closes M1-G4: run the frozen `opt298` LEG A + LEG B series against
+`hydragen_v2_serve` through `terminal/serve/server.py` (the engine is chosen by the config `exe` key and the
+line protocol is already compatible) for canary 7/7, `failed=0`, #2065 and a same-definition C1 number; and cut
+the ~24 ms/window non-expert floor, where the eager/graph-capture finding is the named lever. Prefill parity
+stays under the §317 arm law; the oracle self-envelope re-measure at G4 prefill conditioning was not taken.
+Artifacts: ms01 `/var/tmp/{probe82,res83,probe85,bench84,m1smoke81}/`, `/var/tmp/bench84_{c4,c1}.json`,
+`~/g9/hydragen-v2/status-m1b.txt` (12,440 B). counter 269.
