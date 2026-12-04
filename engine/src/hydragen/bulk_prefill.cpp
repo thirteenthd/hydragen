@@ -94,6 +94,8 @@ inline bool pf_env_on(const char* n, bool d) {
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
     if (pf_) return true;
     if (max_rows <= 0) {
         const char* v = std::getenv("HYDRAGEN_V2_PF_ROWS");
