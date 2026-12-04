@@ -94,6 +94,7 @@ inline bool pf_env_on(const char* n, bool d) {
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
+    pf_i8_ = pf_env_on("HYDRAGEN_V2_PF_I8", false);
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
@@ -143,7 +144,7 @@ void CompositionHook::bulk_close() {
     f(p.head_mixed); f(p.head_logits); f(p.head_key); f(p.head_val); f(p.xil);
     f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
-    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch);
+    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
@@ -237,6 +238,8 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.keep_dev, 16 * 4, "keep");
     dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
+    dev(&p.x_i8, (size_t) PF * (N / 32) * 36, "int8 activation image");
+    dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
@@ -698,6 +701,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             xsrc = p.xr;
         }
         sk::quantize_q8_1_rows(xsrc, (int) n, (int) N, p.xq_e, (void*) s);
+        // The int8 prompt experts (OWN-I8, i8_expert_rule.hpp): the shipped rule decides per layer, and the
+        // activation image is MMQ's form ({float d; int8 q[32]}), not the q8_1 half2 pair the grouped path reads.
+        const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
+        const bool use_i8 = pf_i8_ && sk::native_expert_i8_prompt(L, pf_avg * pf_wave_);
+        if (use_i8) sk::native_expert_i8_quantize(xsrc, (int) n, (int) N, p.x_i8, (void*) s);
+        if (pf_dbg_ && layer == 0) std::fprintf(stderr, "pf route layer 0: i8 %d avg_group_entries %lld\n", (int) use_i8, (long long) (pf_avg * pf_wave_));
 
         // Group the entries by expert (a counting sort over the expert count) and run them in waves: resident
         // groups read their tier slot's address, the rest are pulled into the ring's other half while this half
@@ -796,10 +805,15 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                              (size_t) (pf_rows_ * K * N * 4));
                 std::fflush(stderr);
             }
-            sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
-                                      p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
-                                      (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
-                                      p.parts, (void*) s, n_groups);   // grid_groups: the launch carries this wave's groups, not the cap
+            if (use_i8)
+                sk::native_expert_i8(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
+                                     p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
+                                     (int) pf_wave_, (int) pf_wave_entries_, p.x_i8, p.scratch_i8, p.parts, (void*) s);
+            else
+                sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
+                                          p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
+                                          (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
+                                          p.parts, (void*) s, n_groups);   // grid_groups: this wave's groups, not the cap
             // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
             if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
             if (pf_dbg_) { std::fprintf(stderr, "pf wave %lld launched\n", (long long) wave); std::fflush(stderr); }

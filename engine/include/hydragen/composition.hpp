@@ -328,6 +328,8 @@ private:
         void *xil = nullptr;                      ///< the interleaved q8_1 rows the head's IL arm reads
         float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
         void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
+        void* x_i8 = nullptr;                     ///< the MMQ-form int8 activation image native_expert_i8 reads
+        void* scratch_i8 = nullptr;               ///< native_expert_i8's scratch
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
         uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
         cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
@@ -355,6 +357,7 @@ private:
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
+    bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
     int64_t pf_wave_ = 32;                ///< experts per grouped launch
     int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
