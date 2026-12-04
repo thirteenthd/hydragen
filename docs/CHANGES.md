@@ -11483,10 +11483,21 @@ line (same `server.py`, same `--eos-ids 1000000`); cache adoption (probe138b ans
 probe139 collapses with adoption firing); the reasoning parser (`reasoning_chars 0` on every probe138b turn, no
 recovery note in probe139).
 
-What the cache does change at C1 is the answer text, not its length: opt133's `p` arm (`--no-prefix-cache`, C1, cut
-at 15:41 to free the lock, wave line never printed so its fill is unmeasured) answered its first four replies
-4 / 512 / 155 / 76 tokens where opt120 (cache on) answered 4 / 512 / 72 / 74.  That is the cold-vs-warm divergence
-probe112 already measured - first difference at token index 1 even between two cache-off runs - not a length
+The cache-OFF arm `p` did print its wave line, at 15:41:48, one second before the kill freed the lock, and the
+wrapper log carries only five `done:` lines against the wave's sixteen replies - so its `wall=1008.3s comp=743
+fill=0.48` is a cut-short aggregate and is not banked as a wave number.  What is banked is what the arm measures
+per reply, because those need no wave to be complete:
+
+    C1, item-4 binary                    turn-1 TTFT p50   turns 2-4 TTFT p50   itl p50/p95 ms   dec tok/s
+    p  --no-prefix-cache                     262,182 ms        298,982 / 326,283      30.4 / 54.7      32.1
+    reference (opt120 f1-fix, cache on)        2,293 ms          28,197 / 38,465      31.1 / 54.9      31.6
+
+Every turn of a cache-off conversation re-reads its whole prompt - 262 s for turn 1, 299-326 s for turns 2-4 -
+against 2.3 s and 28-38 s with the cache, and the per-token decode is untouched (30.4 against 31.1 ms at p50,
+32.1 against 31.6 tok/s).  The cache buys prompt re-read, not decode speed, which is exactly where the 73.5 tok/s
+window law lives.  What the cache also changes at C1 is the answer text, not its length: `p` answered its first
+four replies 4 / 512 / 155 / 76 tokens where opt120 answered 4 / 512 / 72 / 74 - the cold-vs-warm divergence
+probe112 already measured, first difference at token index 1 even between two cache-off runs, not a length
 collapse.
 
 Verdict: item 2 needs no separate engine fix.  `fill` at C2/C4 is the wrapper's slot-sharing law applied to legs
@@ -11499,9 +11510,14 @@ opt120's `f1-fix`:
 
     arm                              expert-cache hit      itl p50/p95 ms   dec tok/s   fill   wall s
     reference (opt120 f1-fix)        61.3%                 31.1 / 54.9      31.6        0.34   108.4
+    p  --no-prefix-cache             54.1 -> 48.5%         30.4 / 54.7      32.1        0.48   1,008.3*
     e  --residency-epoch 1
        --residency-swaps 400         46.4 -> 61.8%         51.1 / 63.0      20.0        0.49   140.2
     n  --expert-profile dropped      0.0% every print      44.8 / 48.1      22.3        0.83   201.1
+
+    \* `p`'s wave was cut short by the lock release at 15:41:49 (five of the wave's sixteen replies in the wrapper
+      log), so its wall and fill are lower bounds on the cost rather than a wave result; its hit, itl and decode are
+      per-reply measurements and stand.
 
 The boot-time profile fill is present in the v2 core and worth real time: dropping `--expert-profile` takes the tier
 to 0.0% hit on every print and costs 13.7 ms/token at p50 (31.1 -> 44.8) and 9.3 tok/s of decode-agg.  The line the
