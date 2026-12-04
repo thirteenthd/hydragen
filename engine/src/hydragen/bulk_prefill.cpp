@@ -139,10 +139,10 @@ void CompositionHook::bulk_close() {
     f(p.head_mixed); f(p.head_logits); f(p.head_key); f(p.head_val); f(p.xil);
     f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
-    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.ple_scratch);
+    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
-    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr);
+    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
     for (int i = 0; i < 2; ++i) {
         if (p.ev_copy[i]) cudaEventDestroy(p.ev_copy[i]);
         if (p.ev_calc[i]) cudaEventDestroy(p.ev_calc[i]);
@@ -231,6 +231,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.plan_dev, (size_t) plan_words * 4, "plan_dev");
     dev((void**) &p.ring, (size_t) pf_ring_slots_ * pf_slot_bytes_, "expert ring");
     dev((void**) &p.keep_dev, 16 * 4, "keep");
+    dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
@@ -241,6 +242,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_ids, (size_t) PF * K * 4, "h_ids");
     pin((void**) &p.h_w, (size_t) PF * K * 4, "h_w");
     pin((void**) &p.h_ple, (size_t) PF * sk::NG_N_EMBD * 4, "h_ple");
+    pin((void**) &p.h_nkeep, 4, "h_nkeep");
     pin((void**) &p.h_plan, (size_t) plan_words * 4, "h_plan");
     pin((void**) &p.h_ent_tok, (size_t) capE * 4, "h_ent_tok");
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
@@ -519,23 +521,31 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
             float* stx = c.gdn_state_f32 +
                          (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
+            // The conv history lives in the stream handle (composition.cpp:937); the recurrence state is `stx`.
+            const float* cx = (float*) c.handle.gdn_conv +
+                              (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
             for (int64_t base = 0; base < n; base += GB) {
                 const int nb = (int) std::min<int64_t>(GB, n - base);
                 if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                 if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
-                sk::gdn_conv_l2_multi(stx, p.qkv, (const float*) wc->data, p.h, (int) C, (int) (2 * HK), EPS, nb,
-                                           (void*) s, 0, true);
+                // The block's rows continue ONE stream, so this is the Verifier's long-window conv arm: every row
+                // reads the history plus the earlier rows of the block (commit false), and one commit advances the
+                // history by the block.  The window's per-row commit=true arm is the per-slot case, not this one.
+                sk::gdn_conv_l2_multi(cx, p.qkv, (const float*) wc->data, p.h, (int) C, (int) (2 * HK), EPS, nb,
+                                      (void*) s, 0, false);
+                *p.h_nkeep = nb;
+                if (cudaMemcpyAsync(p.nkeep_dev, p.h_nkeep, 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    err = "bulk: the conv commit failed"; return false;
+                }
+                sk::gdn_conv_commit((float*) cx, p.qkv, (int) C, (const int32_t*) p.nkeep_dev, (void*) s);
                 sk::gdn_ab_multi(p.mixed + (size_t) base * N, (const uint16_t*) wa->data,
                                       (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data,
                                       p.gate, p.beta, (int) N, (int) HV, nb, (void*) s);
                 if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
-                for (int64_t b2 = 0; b2 < nb; b2 += RB) {
-                    const int n2 = (int) std::min<int64_t>(RB, nb - b2);
-                    sk::gdn_step_norm_multi(stx, p.h + (size_t) b2 * C, (int) C, p.gate + (size_t) b2 * HV,
-                                                 p.beta + (size_t) b2 * HV, p.z + (size_t) b2 * ZV,
-                                                 (const float*) wnm->data, EPS, p.y + (size_t) b2 * ZV, (int) HK,
-                                                 (int) HV, n2, p.keep_dev, (void*) s, b2);
-                }
+                // n_keep null and t_out_begin 0: every row of the block is kept and emits its y, and the state
+                // walks the block in place, which is the recurrence the chunk needs.
+                sk::gdn_step_norm_multi(stx, p.h, (int) C, p.gate, p.beta, p.z, (const float*) wnm->data, EPS, p.y,
+                                        (int) HK, (int) HV, nb, nullptr, (void*) s, 0);
                 quant_in(p.y, (int) ZV, nb);
                 if (!mm(wout, p.bo + (size_t) base * N, (int) ZV, (int) N, nb)) return false;
             }

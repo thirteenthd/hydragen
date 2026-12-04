@@ -344,6 +344,8 @@ private:
         int32_t* h_grp_start = nullptr;           ///< pinned: group -> first entry
         unsigned long long* h_grp_ptr = nullptr;  ///< pinned: group -> device blob address
         int32_t* keep_dev = nullptr;              ///< the GDN keep-row constants (16 ones)
+        int32_t* nkeep_dev = nullptr;             ///< device int: the conv commit's row count
+        int32_t* h_nkeep = nullptr;               ///< pinned host staging for nkeep_dev
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
     };
