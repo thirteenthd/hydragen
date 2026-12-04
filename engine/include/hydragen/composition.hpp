@@ -328,6 +328,7 @@ private:
         void *xil = nullptr;                      ///< the interleaved q8_1 rows the head's IL arm reads
         float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
         void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
+        cudaEvent_t te0 = nullptr, te1 = nullptr;      ///< the debug stage timers
         void* x_i8 = nullptr;                     ///< the MMQ-form int8 activation image native_expert_i8 reads
         void* scratch_i8 = nullptr;               ///< native_expert_i8's scratch
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)

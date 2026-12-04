@@ -153,6 +153,8 @@ void CompositionHook::bulk_close() {
         if (p.ev_calc[i]) cudaEventDestroy(p.ev_calc[i]);
     }
     if (p.ev_expert_a) cudaEventDestroy(p.ev_expert_a);
+    if (p.te0) cudaEventDestroy(p.te0);
+    if (p.te1) cudaEventDestroy(p.te1);
     if (p.ev_expert_b) cudaEventDestroy(p.ev_expert_b);
     if (p.copy_stream) cudaStreamDestroy(p.copy_stream);
     delete pf_;
@@ -262,6 +264,8 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             if (cudaEventCreate(&p.ev_calc[i]) != cudaSuccess) ok = false;
         }
         if (cudaEventCreate(&p.ev_expert_a) != cudaSuccess) ok = false;
+        if (cudaEventCreate(&p.te0) != cudaSuccess) ok = false;
+        if (cudaEventCreate(&p.te1) != cudaSuccess) ok = false;
         if (cudaEventCreate(&p.ev_expert_b) != cudaSuccess) ok = false;
         if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
         const int32_t ones[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
@@ -334,6 +338,18 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
 
     const auto t_wall = std::chrono::steady_clock::now();
     cudaEventRecord(p.ev_expert_a, s);
+
+    // Stage timers (HYDRAGEN_V2_PF_DEBUG=1): ev_expert_a/b bracket the whole sweep, so the stage split needs
+    // its own pair.  Each tend syncs, which serialises the stages: a diagnostic arm, not the default path.
+    double t_pre = 0, t_qsa = 0, t_exp = 0, t_head = 0;
+    auto tend = [&](double* acc) {
+        if (!pf_dbg_) return;
+        cudaEventRecord(p.te1, s);
+        if (cudaEventSynchronize(p.te1) == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, p.te0, p.te1) == cudaSuccess) *acc += ms;
+        }
+    };
 
     std::string bp = "blk.";
     auto need = [&](int layer, const char* name) -> const sc::WeightRef* {
@@ -445,6 +461,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     const int RB = 2 * sk::kVerifyMaxT;   // gdn_step_norm_multi takes n_tok up to kVerifyLongT
 
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
+        if (pf_dbg_) cudaEventRecord(p.te0, s);
         const bool qsa = sc::is_qsa_layer(g, layer);
         int64_t qsa_i = -1, gdn_i = -1;
         {
@@ -574,6 +591,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
         } else {
+            if (pf_dbg_) { tend(&t_pre); cudaEventRecord(p.te0, s); }
             // ---- QSA (composition.cpp:959-1107) ---------------------------------------------------------
             sc::QsaState& sx = c.qsa[(size_t) qsa_i];
             const sc::WeightRef* wik = need((int) layer, "indexer.k_proj.weight");
@@ -650,6 +668,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
         }
 
+        if (pf_dbg_) { tend(&t_qsa); cudaEventRecord(p.te0, s); }
         // ---- the FFN-side read, the router, the grouped experts, the shared expert ----------------------
         bool q8_ffn = false;
         if (!gr_read((int) layer, 1, true, p.inj, p.inj2, &q8_ffn)) return false;
@@ -828,6 +847,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
     }
 
+    if (pf_dbg_) tend(&t_exp);
+    if (pf_dbg_) cudaEventRecord(p.te0, s);
+
     if (cudaEventRecord(p.ev_expert_b, s) != cudaSuccess || cudaEventSynchronize(p.ev_expert_b) != cudaSuccess) {
         err = "bulk: the pass did not finish"; return false;
     }
@@ -899,6 +921,11 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (cudaStreamSynchronize(s) != cudaSuccess) { err = "bulk: the head did not finish"; return false; }
         for (int t = 0; t < HT; ++t)
             if (on_logits) on_logits(cb_ctx, pos0 + rows[r0 + t], p.head_logits + (size_t) t * n_vocab_);
+    }
+    if (pf_dbg_) {
+        tend(&t_head);
+        std::fprintf(stderr, "pf stages: pre %.1f ms  qsa %.1f ms  expert %.1f ms  head %.1f ms\n",
+                     t_pre, t_qsa, t_exp, t_head);
     }
     return true;
 }
