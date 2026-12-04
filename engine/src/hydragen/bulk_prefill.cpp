@@ -96,6 +96,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
     if (pf_) return true;
     if (max_rows <= 0) {
         const char* v = std::getenv("HYDRAGEN_V2_PF_ROWS");
@@ -798,7 +799,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
                                       p.plan_dev, p.plan_dev + 4 + (capE + 1), p.plan_dev + 4 + (capE + 1) + capE,
                                       (int) pf_wave_entries_, (int) pf_wave_entries_, p.xq_e, p.expert_scratch,
-                                      p.parts, (void*) s, 0);
+                                      p.parts, (void*) s, n_groups);   // grid_groups: the launch carries this wave's groups, not the cap
             // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
             if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
             if (pf_dbg_) { std::fprintf(stderr, "pf wave %lld launched\n", (long long) wave); std::fflush(stderr); }
