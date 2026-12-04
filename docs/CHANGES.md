@@ -11596,3 +11596,90 @@ committed on `hydragen-v2` at `38392c68` (binary `c2d8702e8d0fa4e2883b49ec164efa
 `== unit: PASS (0 failures) ==`, rc=0).  Status file `~/g9/hydragen-v2/status-m1b.txt` carries addenda 322a (the
 prefill hard stop), 322b (item 2), 322c (item 3), 322d (item 4).  The frozen opt298 re-run is held until the prefill
 ruling arrives as a handoff.  counter 272.
+
+## 323 - the fused prompt-kernel pass inside the v2 core: it runs, and the speed gate says how far it is short (counter 273)
+
+Branch `thirteenthd/prefill-arm` off `hydragen-v2` at `38392c68`. Engine commits, all pushed to origin: `9f2f3082`
+the pass (`engine/src/hydragen/bulk_prefill.cpp`, the `bulk_open`/`bulk_prefill`/`bulk_close` methods and the `Pf`
+block on `CompositionHook`); `21e2d3d1` the harness arm `--bulk-prefill N` and the head block; `cc48b5dd` the
+projections blocked at the shipped column caps; `8e067715` the GDN conv as the long-window arm; `6cbfe73a` the ring
+event order; `bdd24b5` the plan-range census; the wave env overrides; `49db53f` the PLE block in 16-row planes;
+`c4079f9` the group count into the grouped launch and the deeper ring; `8724de6` the int8 prompt experts; `878349f`
+the FP16 tensor-core projections; `b362b0a` the QSA sub-stage timers.  ms01 build tree `/var/tmp/hydragen-pf`
+(worktree of `~/hydragen-sync180`, `-S engine -DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_WINDOW_MAX_T=16
+-DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON`, nvcc 13.1), arm directory `/var/tmp/opt323`, binary at the last
+commit `3f1dbe29a8b9b3abd6dbcaaaa619526b`.  Nothing was linked against `strata_engine`, `generate.cpp`,
+`verify.cpp` or `engine/src/prefill/`; the pass composes natively against the allowed `strata_kernels` closure and
+runs through `PagedKvPool`, `StreamStatePool`, `VramPool` and the `AdmissionGate`.
+
+1. **Four defects, all found on the GPU and all in the caller, none in a shipped kernel.**  (a) `native MMVQ requires
+   1 <= ncols <= MAX_NCOLS` (`native_mmvq.cu:896/2339`): the pass launched 512-column projections; `quant_in`/`mm`/
+   `bf16_gemv_fp32_mmvf_multi` now walk the chunk in groups of `kVerifyMaxT`, which is legal because the q8_1 columns
+   are independent and contiguous.  (b) `gdn_conv_l2_multi: invalid arguments`: `commit=true` is the Verifier's
+   per-slot arm (`verify_kernels.cu:1134`, legal only at `n_tok == 1 && t_begin == 0`); a prompt chunk is one stream
+   across its rows, so the conv now runs `commit=false` per 16-row block plus one `gdn_conv_commit`.  (c) the ring
+   join recorded `ev_copy` before issuing the copies and `ev_calc` before the launch it was meant to guard, so wave
+   0 raced its own H2D and a later wave could overwrite a half still computing.  (d) the one that looked like an
+   expert-kernel bug: `native_expert_grouped/gu: an illegal memory access was encountered` was collateral.  The
+   projected PLE arm writes `HC*N` floats per row into `xn_` and `N` per row into `z_`, planes the window sizes at
+   `kFusedGrWideT` (16) rows; the pass fed the whole 512-row chunk to them, a 32x out-of-plane write that trampled
+   the neighbouring device allocations and surfaced two launches later.  With the wave shrunk to 160 entries the
+   expert launch survived and named the true site (`bf16_gemv_fp32_mmvf_multi launch: an illegal memory access`).
+   No sanitizer exists on ms01 (`find /usr/local -maxdepth 3 -name "compute-sanitizer*"` empty), so the isolation was
+   done by shrinking the wave until the fault moved.
+
+2. **The pass runs end to end.**  First clean chunk (`smoke512l.log`, binary `e9ed6fcc8baa88bedf6a21a0507dcbea`):
+   `bulk chunk: stream 0 pos 0 rows 512  2542.62 ms  201.4 tok/s  nan 0`, `teardown: leaks 0 (kv 0 pool 0)`.  With
+   the ring at 128 slots, 32 groups per wave, the group count passed to the launch, the int8 prompt experts
+   (`STRATA_EXPERT_I8=1`, the shipped `native_expert_i8_prompt` rule takes the layer: `pf route layer 0: i8 1
+   avg_group_entries 320`) and the FP16 tensor-core projections (`wmma 48/48`): `256.7 tok/s` on the same 512 rows
+   (`geom512.log`).  Against the 73.5 tok/s window ceiling that is 3.5x.  Against the STEP 1 gate (>= 1,000 tok/s,
+   frozen arm 2,269) it is 3.9x short.
+
+3. **Where the time goes, measured (`HYDRAGEN_V2_PF_DEBUG=1`, cudaEvents per stage, `geom512.log`).**
+   `pf stages: pre 73.5 ms  qsa 908.8 ms  expert 17.6 ms  head 1.2 ms  wmma 48/48` and
+   `pf qsa: kv+proj 17.5  indexer 0.5  q+qidx 33.5  select 4.0  attn 903.0  tail -55.2`.  Read with the per-layer
+   FFN time (17.6 ms for the closing layer, x51 = ~898 ms), the 1,995 ms chunk is attention 903 ms (45%), FFN ~898 ms
+   (45%), GDN+PLE 73 ms, head 1 ms.  The selection geometry is `cap 2051 max_blocks 162 sel_batch 256 idx_block 4`.
+   The attention is the shipped `qsa_prompt_attn_batch` on its sm_80+ cp.async int8 path (the decode arm at 32-row
+   batches costs the same: 1,058 ms), and it costs 0.147 ms per row-layer - 86 GFLOP/s at 512 cells per row.  The
+   int8 expert path runs at 1.4 TFLOP/s.  The frozen prime implies ~6 TFLOP/s aggregate, which is what llama.cpp's
+   MMQ buys it; the v2 closure's dense projections are now on tensor cores (`gemm_iq_f16_grouped`, 48/48 of them) and
+   that bought only 70 ms, so the remaining gap is the attention kernel and the expert GEMM shape, not the
+   projections.  Named lever for the next dispatch: the census shows the expert tier's slots are contiguous at the
+   slot stride (layer 0's tier addresses step `0x238c00` = 2,329,600 B), so a layer's tier-resident experts form one
+   expert-major block - exactly the shape `gemm_iq_f16_grouped` wants (`W + e * expert_bytes`), which the current
+   scattered-pointer grouped plan cannot give it.
+
+4. **Gate board for STEP 1, verbatim.**  (a) 0 NaN, 0 leaks, 0 spin-wait nodes: **PASS** (`nan 0`,
+   `teardown: leaks 0 (kv 0 pool 0)`, `census: ... spin_wait_nodes 0`).  (c) max|dlogit| inside the frozen
+   prefill-vs-verify envelope (37.37 / 10.74% from 314): **PASS on the one comparable row** - `max|dlogit| 5.4160
+   mean|dlogit| 0.725452` at position 127, `n_vocab 248320`, from `--logits-out` on both arms
+   (`/var/tmp/opt323/logits-win.bin` 513 rows, `logits-bulk.bin` 1 row).  (b) greedy continuation agreement
+   >= 90%: **FAIL on that sample** - `pos 127 win 5513 bulk 14`, top-1 agree 0/1.  (d) PRIME rate >= 1,000 tok/s:
+   **FAIL**, 256.7 tok/s measured at 512 rows.  Per the staging law this is a hard stop: STEP 2 (serve wiring),
+   STEP 3 (unit re-gate) and STEP 4 (the frozen opt298 re-run) were not started.
+
+5. **Two open defects, both in the new code, both banked rather than tuned past.**  (i) The harness arm routes one
+   chunk and stops: `bulk: chunks 1 rows 128` on a 512-token prompt, and the stream then ends with
+   `stream 0 tokens 512:` and no generated token, so multi-chunk prompts have never been exercised by the pass.
+   (ii) A 4,096-token prompt (`c1.txt`, `--bulk-prefill 512`) aborts: `terminate called after throwing an instance
+   of 'std::runtime_error'  what():  native QSA launch: an illegal memory access was encountered`
+   (`/var/tmp/opt323/c1-512.log`).  The shape matches the sizing the census prints: `max_blocks` is derived for the
+   chunk (`162` at 512 rows with `idx_block 4`) while the rows at pos 3,584 carry a 3,584-cell history, so the
+   block-score and selection planes are indexed past their end - the same family as the recorded `slot_tab` granule
+   trap.  A 2,048-row chunk on the same prompt did not crash but did not finish inside 6 minutes at 92% GPU
+   utilisation, which is consistent with the same overrun rather than with the intended cost.
+
+6. **PCIe shape, for the record.**  A 512-row chunk pulls `ring 5472` slots and `h2d 9096.7 MiB` against
+   `tier_hits 1002` of 6,474 group lookups: 17.8 MB of expert weights per token over PCIe, because every expert
+   layer must hold its 60 blobs once per chunk regardless of chunk width.  The frozen arm amortises the same blobs
+   over 7,168-row passes (1.69 MB/token), which is why its ring is 512 slots and its prime reaches 2,269 tok/s.
+   `copy_ms 0.0` in the census is a measurement gap, not evidence of overlap.
+
+Artifacts: arm directory `/var/tmp/opt323` (`run.sh`, `smoke512{a..n}.log`, `stage512*.log`, `qsa512.log`,
+`geom512.log`, `wmma512.log`, `fid-win.log`, `fid-bulk.log`, `c1-512.log`, `cmplogits.py`, the two `logits-*.bin`
+dumps), build logs `/var/tmp/pf-build{10..15}.log`.  All GPU runs held `~/g9/bench.lock` (owner `opt323`) and the
+lock is released at the close of this entry.  The frozen `~/g9/opt298/` tree and the `build-303` oracle were read,
+never written.  Status file `~/g9/hydragen-v2/status-m1b.txt` carries addenda 323a (the pass, the four defects, the
+first passing chunk) and 323b (the stage split, the gate board, the two open defects).  counter 273.
