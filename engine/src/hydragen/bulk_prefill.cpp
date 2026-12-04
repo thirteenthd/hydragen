@@ -498,6 +498,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     std::vector<int32_t> cnt((size_t) NE), off((size_t) NE + 1), order((size_t) n * K), fill;
     const int64_t half_slots = pf_ring_slots_ / 2;
     const int RB = 2 * sk::kVerifyMaxT;   // gdn_step_norm_multi takes n_tok up to kVerifyLongT
+    // The ring's two halves outlive a layer: the wave counter restarts per layer, so a copy stream that only waits
+    // from wave 2 on would overwrite a blob the PREVIOUS layer's last wave is still reading.  Give both halves a
+    // snapshot here so every wave's wait has something to wait for.
+    if (cudaEventRecord(p.ev_calc[0], s) != cudaSuccess || cudaEventRecord(p.ev_calc[1], s) != cudaSuccess) {
+        err = "bulk: the ring open event failed"; return false;
+    }
 
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
         if (pf_dbg_) cudaEventRecord(p.te0, s);
@@ -810,7 +816,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                     addr = (unsigned long long) (p.ring + q * pf_slot_bytes_);
                     const uint8_t* blob = model_->expert_source().blob_stable((int) layer, (int) cur);
                     if (!blob) { err = "bulk: an expert blob is not stable in the source"; return false; }
-                    if (wave >= 2 && cudaStreamWaitEvent(p.copy_stream, p.ev_calc[wave & 1], 0) != cudaSuccess) {
+                    // Always wait: this half may still be computing in an earlier layer's last wave.
+                    if (cudaStreamWaitEvent(p.copy_stream, p.ev_calc[wave & 1], 0) != cudaSuccess) {
                         err = "bulk: the ring wait failed"; return false;
                     }
                     if (cudaMemcpyAsync(p.ring + q * pf_slot_bytes_, blob, lay.blob_bytes((size_t) layer),
