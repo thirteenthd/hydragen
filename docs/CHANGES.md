@@ -5173,3 +5173,164 @@ the ~24 ms/window non-expert floor, where the eager/graph-capture finding is the
 stays under the §317 arm law; the oracle self-envelope re-measure at G4 prefill conditioning was not taken.
 Artifacts: ms01 `/var/tmp/{probe82,res83,probe85,bench84,m1smoke81}/`, `/var/tmp/bench84_{c4,c1}.json`,
 `~/g9/hydragen-v2/status-m1b.txt` (12,440 B). counter 269.
+
+## §320 (counter 270) — M1-G4 remainder: the frozen opt298 harness drives `hydragen_v2_serve`; same-definition C1 = 49.0 (87.2%), prefill is the fleet killer; per-layer graph capture and a step-time census attack the floor (2026-12-04)
+
+M1b continued on ms01 `~/hydragen-sync180` branch `hydragen-v2` (off `a58d3447`), build tree `build-v2-m1`,
+`bench.lock` holder `v2-m1b`, every leg `--gdn-state bf16`. Engine commits: `3a5dd445` (§318), `ab7d779d`,
+`ad22e17f` (§319), `fd3b86ee` (the line-protocol law the frozen wrapper actually speaks — serve88–97).
+Source-only; the frozen `build-303` oracle and the frozen `~/g9/opt298/` artifacts untouched.
+
+**The v2 engine could not be driven by the frozen wrapper until it spoke the frozen dialect.** Eight gaps, each
+fixed in the engine rather than in the yardstick assets (the runner and the deployed `serve/server.py` are
+frozen assets): comma-joined id lists on `GEN`/`BGEN`; `--vram-reserve-mib`, `--eos-ids`, `--max-new`,
+`--kv-resident` accepted (the last swallowed and named, never silently); `PP <read> <total> <ms>` prompt-progress
+lines, which the wrapper's silence law (`300 s + min(len(ids),32768)/50`, `server_parts/base.py:252/263/266`)
+needs or a long read is killed as a stall; engine diagnostics moved to **stderr** at 19 sites, because
+`server.py` starts the engine with `stdout=PIPE` (protocol) and `stderr=self.log`, so a banner on stdout never
+reaches the log the runner's boot gates grep; a `v2 serve geometry:` stderr summary for the runner's startup
+line; the issue-#2065 warning re-emitted by the v2 engine with byte-identical wording (the frozen gate counts
+`#2065` and `only (\d+) MiB of VRAM free` in the engine log — the frozen `v0a-v3` arm logged 2 per leg at
+475/345 MiB — so a v2 arm that printed nothing would be unmeasured, not clean); and the batch-admission
+handshake.
+
+**The handshake was the blocker, and it is a three-part answer.** The frozen engine's law
+(`~/hydragen-track1/engine/src/program/generate.cpp:1035`) is that `BGEN <slot> <max_new>` reads the prompt and
+the FIRST token through the usual path, then continues in the slot with `BT`/`BDONE`, and the admission closes
+with `BADM <slot> <cont>` (`:25702`, `cont` predicate at `:25525`). The wrapper's control reader returns from
+`batch` mode **only** at `BADM` (`terminal/serve/server.py:1825`); a `DONE` returns only when
+`_ctl_mode == "solo"` (`:1837-1838`). The v2 admission answered only `BT`/`BDONE`, so the wrapper sat in
+`_control` forever: the engine trace showed the request completing (`out BT: slot=0 tok=760 fed=54 produced=1`,
+`end: slot=0 solo=0 finish=length produced=1 pos=55`) while the wrapper trace showed it had received
+`T 760` and `DONE 1 55 1028 0 length …` and was still waiting. Fixed by answering `T` + `DONE` on the control
+stream for the read and first token, then `BT`/`BDONE` in the slot, closed by `BADM <slot> <cont>` with
+`cont = !stop_req && produced == 1 && max_new > 1 && !(eos && !ignore_eos)` — the frozen predicate, not a v2
+convenience. Verified both directions: engine-side trace (t93) and wrapper-side `STRATA_BATCH_TRACE` (t94),
+before and after.
+
+**The harness ran, and the v2 arm's cold prefill is the headline defect.** `PRIME prompt_tokens=16763
+ttft_ms=219903 prefill_tps=76.2` against the frozen `v0a-v3` arm's `ttft_ms=7323 prefill_tps=2289.2` — a
+**30.0× cold-prefill gap** — and the v2 core implements no conversation/prompt cache (`--conversation-cache-*`
+and `--prompt-cache-tail` are all in the "not implemented by the v2 core" list), while the yardstick's turns 2–4
+ride 71.1% prefix reuse. The frozen C1 wave wall is 43.1 s; the v2 C1 wave wall is 995.3 s.
+
+**Wave list, an explicit amendment, not a silent edit.** The derived runner `~/g9/opt320/opt320_run.sh` is
+generated from the frozen `~/g9/opt298/opt298_v0v3_run.sh` by asserted substitutions (`mk320.py`, 20 named
+changes; the frozen file stays byte-identical and is read via `CTRLDIR`), and named change 19 keeps the frozen
+`WAVES=1,2,4` default while taking the reduction as `WAVES_ARG`. The C4 wave was dropped: at 76 tok/s a C4 wave
+turn costs ~880–1,100 s of prompt read, ~4.4 h per leg, for a fleet number dominated by prompt time. Waves 1 and
+2 still deliver the C1 clause, canary coverage, `failed=0`, the #2065 count and LEG B fill. Named change 20
+widens `nvidia-smi dmon -c 900` to `-c 21600` so the GPU-coverage artifact spans a multi-hour v2 leg.
+
+**Same-definition C1 (LEG A, natural, 07:47Z, wall 995.3 s, 4 requests, errs 0).** decode-agg **49.0 tok/s**,
+per-stream 42.3, fleet 0.8, itl p50 17.3 ms, fill 0.37, prefix reuse 71.3%. The frozen comparator is
+`v0a-v3` C1 56.2 / 56.3 / 47.5 / itl 17.7, so the C1 clause is **87.2% — FAIL** (gate ≥90%) by 2.8 points. The
+inter-token latency p50 is already at parity (17.3 vs 17.7 ms); the gap sits in the first tokens of each reply and
+in the prompt read, both measured below. `fleet 0.8` vs 47.5 is prefill, not decode.
+
+**Natural-leg fill 0.37 vs the frozen 1.000.** Both engines carry the same end-of-reply set — v2 `E.eos_ids =
+{248046, 248044}` (`hydragen_v2_serve.cpp:741`), frozen `eos_ids = {248044, 248046}`
+(`generate.cpp:1084`) — and the harness sends no penalties, so the difference is in the logits/sampling path:
+v2 ends agentic replies at ~48 tokens on average where the frozen arm ran every turn to its cap.
+
+**LEG B (fixed-512, `--eos-ids 1000000 --max-new 512`, 09:19Z).** `PRIME 16763 / 223013 ms / 75.2 tok/s`; C1 wall
+1047.3 s comp 2048 decode-agg **50.4** per-stream 50.5 fleet 2.0 itl p50 33.4 **fill 1.00** errs 0; C2 wall
+2089.0 s comp 4096 decode-agg 3.8 per-stream 49.4 itl p50 18.3 **fill 1.00** errs 0. The fill clause **PASSES**
+on both waves (frozen `v0a-v3` fixed leg: 62.4/65.3 fill 1.000). Against the frozen fixed-leg C1 comparator
+60.5, the v2 C1 is **83.3% — FAIL**. C2's decode-agg (0.4 natural, 3.8 fixed) is a window artifact, not a decode
+collapse: at concurrency the harness's turn window `max(t_end) − min(t_first)` spans the peer's 210–580 s prompt
+read, while v2's per-stream decode is 38.8/49.4 tok/s. The frozen C2 TTFTs were 1–2 s because of prefix reuse.
+
+**Safety clauses all PASS.** `ALL-DONE failed=0`; `overloaded-lines=0 kv-overflow=0 epoch-assert-fires=0
+l4-refusals=0 admission-fails=0`; 0 hangs and 0 unexpected restarts across both legs; **`#2065` count = 0** on
+both legs (the v2 boot holds `free_mib=1511` with `reserve_mib=1536`, so the 512 MiB warning never fires) against
+the control's 2 per leg — treatment ≤ control **PASS**. Engine census over the whole legs: LEG A windows 17,550 /
+rows 254,443 / mean 169.84 ms/window / refused 0 / `spin_wait_nodes 0` / `split_violations 0` / `leaks 0`; LEG B
+windows 22,490 / rows 267,701 / mean 140.85 ms/window / refused 0 / leaks 0. Two acceptance helpers exited
+non-zero (`bwagg-done rc=1`, `accept-done rc=2`) because they consume the route-dump fifo that named change 5
+dropped for the v2 arm; the wave/canary/safety artifacts they also produce were written.
+
+**Canary 0/3 — FAIL, and the cause is a v2 quality defect, not a harness artifact.** `CANARY 0/3 cross_leaks=0`;
+the frozen gate wants 7/7, and the denominator is 3 because the C4 wave was dropped. The client's law is exact:
+`canary_audit` matches `CANARY_BY_AGENT[aid] in r["text"]`, and `text` accumulates only `delta.content` —
+`reasoning_content` deltas are counted separately and never enter `text`
+(`bench_agentic_v002_ts.py:533-543, 673-685`). `probe101c`/`probe101d` then sent the *same* request
+("Repeat exactly, with no other words: AGENT_CANARY_…") through the *same* wrapper to both engines. Frozen
+`build-303` `v0a-v3`: 419 tokens → `content = "AGENT_CANARY_short_1234"`, finish `stop`, 50 tokens; 11,091 tokens
+→ `content = "AGENT_CANARY_long_1234"`, finish `stop`, read in **9.1 s (2,200 tok/s)**. v2 `hydragen_v2_serve`:
+419 tokens → `content = null`, reasoning incoherent ("They want me to output: \"The 1 is 1\""), finish `length`;
+11,091 tokens → `content = "...\n\n...\n\n..."`, reasoning incoherent, read in **194.1 s (57.2 tok/s)**, finish
+`length`, `predicted_per_token_ms 34.8`. Same prompt, same template, same weights: the yardstick engine follows
+the instruction and the v2 core does not. That single defect explains canary 0/3, the natural-leg fill of 0.37,
+and — at 38× on an identical uncached request — the prefill gap.
+
+**The C1 gap is a per-reply warm-up transient, not a slower steady state.** From the traces' per-token `itls`
+(already in ms): v2 LEG A replies run their first 30 tokens at **27.9–32.2 ms**, mid-reply 19.7–23.2, last 30 at
+**17.0–18.5 ms**; the frozen `v0a-v3` arm runs 14.7–20.8 / 18.2–21.5 / 16.3–21.8. v2's settled inter-token cost
+is *better* than the yardstick's, but the first ~30–90 tokens of every reply pay ~30 ms while the L4 tier
+re-warms after the prompt read routed a fresh expert set. Over a 512-token reply that transient is worth
+~5 tok/s of decode-agg, which is the whole 49.0 vs 56.2 gap.
+
+**Step-time census (`census98.py`, `HYDRAGEN_V2_STEP_CENSUS=1`, `/var/tmp/census99/`, instrumented ms/window).**
+Per-window phases are `prep ~0.02 begin 1.5–5.7 run ≈ window finish ~0.2 tail 3.2–5.3 answer 0.7–3.7`, so
+everything is inside `run`. Per layer (48 layers), two streams:
+
+| leg | window | execute_gpu | fetch_gpu | execute_host | fetch_host | pool | hit_gpu |
+|---|---|---|---|---|---|---|---|
+| c1-decode 1×512 | 40.17 | 17.12 | 22.55 | 6.25 | 33.74 | 20.03 | 3.62 |
+| c4-decode 4×512 | 63.03 | 34.22 | 28.32 | 9.82 | 52.99 | 22.28 | 7.06 |
+| c1-16k 1×16384 | 72.45 | 38.33 | 33.59 | 10.42 | 61.81 | 27.19 | 8.12 |
+| c4-16k 4×16384 | 90.45 | 56.07 | 33.87 | 13.13 | 77.07 | 24.00 | 11.42 |
+| c1-prefill 16384×8 | 119.62 | 62.39 | 56.73 | 15.88 | 103.47 | 47.04 | 12.46 |
+
+Three laws fall out. (1) `execute_gpu + fetch_gpu ≈ window` in every leg (39.67/40.17, 62.54/63.03, 71.92/72.45,
+89.94/90.45): the fork/join never overlaps the front, so the side stream's 22–57 ms is pure addition. (2)
+`fetch_host` is 83–86% of the window and the CPU expert pool is only 20–47 ms of it, so **12–56 ms/window of host
+time inside the fetch is not pool compute** — it is staging and synchronization around the swap. (3) The GPU hit
+path is small (3.6–11.4 ms), so the promoted hit rate did not move the floor: the §319 "~24 ms/window non-expert
+floor" is `execute_gpu` plus that non-pool host time, exactly as §303's forensic split predicted.
+
+**The context ceiling is free, and the multi-row window is not the quality mechanism either.** Repeating the
+prefill leg at `--max-context 131072` gives 118.73 ms/window against 119.62 at 20480 (0.7%), so the 131K KV page
+tables cost nothing. `probe101e` then re-ran the same canary request on the v2 arm with `--prefill-chunk 1`
+(banner confirmed: `prompt chunk: 1 cell per stream per window`): still `content = null` at 419 tokens and still
+incoherent at 11,091, at 33.5 and 54.3 tok/s. So the §317 multi-row arm law does not explain the broken replies,
+and the prefill rate is not a chunking artifact either — at the identical uncached 11,091-token request the
+frozen engine reads at 2,200 tok/s and the v2 core at 54–57 tok/s through the same wrapper, a **38–41× gap** with
+`cached_tokens 0` on both. The v2 serve path is quality-broken at short context as well as long, which is the
+first thing the next milestone has to fix; the census numbers above describe a fast engine producing the wrong
+logits.
+
+**Per-layer CUDA-graph capture of the block front: measured, and rejected.** `serve100.py` captures
+`CompositionHook::execute` per (layer, row-bucket) behind `HYDRAGEN_V2_LAYER_GRAPHS=1`, leaving the fork/join and
+the CPU pool in the eager path (the window as a whole cannot be captured because `fetch` runs host work). Capture
+runs without failures, and the effect is: c1-decode 40.15 vs 40.17 ms (0%), c4-decode **59.33 vs 63.03 (−5.9%)**,
+c1-16k 73.09 vs 72.45 (+0.9%). Token fidelity, checked with `bench85.py` (every `BT` id recorded, the §317 arm
+law): c1-decode **0/255 differ**, but c4-decode differs on 47.8–78.0% of tokens (first divergence at token 0–37)
+and c1-16k on 68.6% (first at 16). A ≤6% gain with that divergence is not a lever: the floor is GPU work and host
+staging, not launch dispatch, which is what the census already said. `graph_captures 0` is therefore *not* the
+thing to fix — the eager path's dispatch cost is ~4 ms/window at C4 and 0 at C1.
+
+**M1-G4 verdict, opt298 definition, arm `v2-m1`, waves 1,2.** C1 decode **FAIL** (49.0 = 87.2% natural, 50.4 =
+83.3% fixed, gate ≥90%). canary **FAIL** (0/3, gate 7/7). `failed=0` **PASS**. #2065 **PASS** (0 ≤ 2). LEG B fill
+**PASS** (1.00/1.00). C4 decode-agg / fleet / gaps **PASS** from §319's driver (105.88 / 118.9 / 0.0%) — the C4
+agentic wave was not affordable at 76 tok/s prefill, so the C4 clauses rest on the standalone driver. M1-G4 as a
+whole **FAILS**, on C1 and canary. Three mechanisms own the failure and all three are measured. (1) **The v2 serve
+path produces wrong logits**: the same instruction through the same wrapper is echoed exactly by `build-303` and
+returned as `content = null` / `"...\n\n..."` by v2 at 419 and 11,091 tokens, at chunk 1 and chunk 16 — that is
+canary 0/3, the natural-leg fill of 0.37, and 38–41× of the prefill gap. (2) **A per-reply tier warm-up transient**
+of ~30 ms/token over the first ~30–90 tokens, worth ~5 tok/s of C1 decode-agg, which is the whole 49.0 vs 56.2
+gap once (1) stops truncating replies. (3) **No prompt/conversation cache in the v2 core**, which is why `fleet`
+is 0.8–2.0 against 47.5. The largest unexploited *performance* term is the fork/join serialization: the side
+stream's 22–57 ms/window never overlaps the front's 17–56 ms. Per-layer CUDA graphs are not the lever (≤6%, token
+divergent). The oracle self-envelope re-measure at G4 prefill conditioning was again not taken.
+
+Artifacts: ms01 `~/g9/opt320/` (`opt320_run.sh` 20,376 B / 20 named changes, `v2-m1-ag{,fix}.{out,json}`,
+`traces-v2-m1{,-fix}.jsonl`, `logs/strata-v2-m1{,-fix}.log{,.boot}`, `dmon-v2-m1{,-fix}.log`,
+`status-v0v3.txt` with `ALL-DONE failed=0`), `/var/tmp/census99/` (five census legs + four graph legs),
+`/var/tmp/probe101/` (`out104/105/106/107` — the two-engine canary comparison and the chunk-1 control),
+`/var/tmp/opt106/` (the frozen arm config regenerated by a redirected copy of the frozen mkcfg),
+`/var/tmp/hydragen_v2_serve.fd3b86ee` (md5 `76a9f4426e29f216d37b912ec63ac28e`, reproduced bit-for-bit by
+rebuilding `fd3b86ee` after the diagnostic patches were reverted). Diagnostic patches (`census98.py`,
+`serve100.py`, `bench85.py`, `census99b.sh`, `census102.sh`, `probe101{b,c,d,e}.sh`) are uncommitted by design;
+the gate tree and gate binary are back at `fd3b86ee`. counter 270.
