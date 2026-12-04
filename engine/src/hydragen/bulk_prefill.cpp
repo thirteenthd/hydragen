@@ -764,7 +764,10 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
         const bool use_i8 = pf_i8_ && sk::native_expert_i8_prompt(L, pf_avg * pf_wave_);
         if (use_i8) sk::native_expert_i8_quantize(xsrc, (int) n, (int) N, p.x_i8, (void*) s);
-        if (pf_dbg_ && layer == 0) std::fprintf(stderr, "pf route layer 0: i8 %d avg_group_entries %lld\n", (int) use_i8, (long long) (pf_avg * pf_wave_));
+        if (pf_dbg_ && layer == 0)
+            std::fprintf(stderr, "pf route layer 0: i8 %d avg_group_entries %lld  geom cap %lld max_blocks %lld sel_batch %lld idx_block %d\n",
+                         (int) use_i8, (long long) (pf_avg * pf_wave_), (long long) cap_, (long long) max_blocks_,
+                         (long long) pf_sel_batch_, (int) sh_.idx_block);
 
         // Group the entries by expert (a counting sort over the expert count) and run them in waves: resident
         // groups read their tier slot's address, the rest are pulled into the ring's other half while this half
