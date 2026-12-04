@@ -49,6 +49,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <deque>
+#include <unordered_map>
 #include <mutex>
 #include <queue>
 #include <iostream>
@@ -89,6 +91,17 @@ struct Options {
     // the break.  A swap is one host->device blob copy queued on the window stream, so the floor is bounded by
     // PCIe, not by enthusiasm: 3,840 slots is ~7.5 GB, which is why the sweep, not the default, carries it.
     int64_t res_break_swaps = 0;
+    // §320 defect 3: the conversation cache.  The v2 core has the radix index and the sealed-page law, but the
+    // serve path never read the index across requests, so every turn of a conversation re-read its whole prompt
+    // (fleet 0.8-2.0 tok/s against the frozen arm's 47.5).  The cache is bounded in conversations AND in pinned
+    // KV tokens, because a pinned page is a page the KV window cannot use for the streams that are running.
+    bool prefix_cache = true;
+    int64_t prefix_cache_entries = 4, prefix_cache_tokens = 16384;
+    // How many page boundaries of ONE conversation stay cached.  The next turn's prompt is the conversation so
+    // far, and adoption may not adopt the prompt's last page (the answer token is that page's logits), so the
+    // boundary the next turn needs is the one BELOW the deepest.  One boundary and every turn after the first
+    // re-reads its whole prompt; three costs 3 state blocks per conversation (63 MiB each at bf16).
+    int64_t prefix_cache_depth = 3;
     int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
     std::vector<std::string> ignored;
 };
@@ -135,6 +148,16 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-break-swaps") {
             if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
+        }
+        else if (a == "--no-prefix-cache") o.prefix_cache = false;
+        else if (a == "--prefix-cache-entries") {
+            if (!take("--prefix-cache-entries")) return false; o.prefix_cache_entries = atoll(v.c_str()); i += 1;
+        }
+        else if (a == "--prefix-cache-tokens") {
+            if (!take("--prefix-cache-tokens")) return false; o.prefix_cache_tokens = atoll(v.c_str()); i += 1;
+        }
+        else if (a == "--prefix-cache-depth") {
+            if (!take("--prefix-cache-depth")) return false; o.prefix_cache_depth = atoll(v.c_str()); i += 1;
         }
         else if (a == "--reserve-vram-mib" || a == "--reserve" || a == "--vram-reserve-mib") {
             if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1;
@@ -242,6 +265,11 @@ struct Slot {
     std::vector<PageId> sealed, cur, held_new;
     std::vector<uint64_t> keys;
     bool tables_pushed = false;
+    // conversation cache: cells this slot ADOPTED at admission (the `reused` figure DONE reports), and the keys
+    // of the checkpoints this slot saved, oldest first, so the boundaries beyond `--prefix-cache-depth` are the
+    // ones that lose their pins.
+    int64_t adopted_cells = 0;
+    std::vector<uint64_t> ckpt_chain;
 };
 
 struct Engine {
@@ -262,6 +290,21 @@ struct Engine {
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
     double ms_window_sum = 0.0;
     int64_t hits_lookups = 0, hits_hits = 0;
+    // conversation cache (§320 defect 3): one entry per cached conversation, keyed by the key of its DEEPEST
+    // sealed page.  The key chain is prefix-chained, so that one key names the whole prefix.
+    struct CkEntry {
+        char* block = nullptr;             // pinned host: the stream state at `pos_next`
+        int64_t pos_next = 0;
+        std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
+        std::vector<uint64_t> keys;        // the key each page was sealed under (same interleaving)
+    };
+    std::unordered_map<uint64_t, CkEntry> ckpt;
+    std::deque<uint64_t> ckpt_lru;         // oldest first; the front is the first conversation to lose its pins
+    std::vector<char*> ckpt_free;          // recycled state blocks
+    std::unordered_map<PageId, int32_t> ck_refs;                  // the cache's own hold, per page
+    std::unordered_map<PageId, std::pair<int32_t, uint64_t>> ck_where;   // layer + key, for the release
+    int64_t ckpt_bytes = 0, ck_pages = 0;
+    int64_t prefix_hits = 0, prefix_cells = 0, prefix_saves = 0, prefix_evicts = 0, prefix_pressure = 0;
 };
 
 // ------------------------------------------------------------------ sampling
@@ -330,7 +373,11 @@ void seal_pages(Engine& E, Slot& r, int64_t logical) {
     r.keys.push_back(key);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
         bool deduped = false;
-        const PageId owner = E.radix.seal_page(E.kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+        // seal_page's third argument is the PARENT key: the index hashes (parent, tokens) itself.  Handing it the
+        // page's own key - which is what this line used to do - stores every page under a double hash, so the
+        // read half (lookup_prefix, which walks the real chain) never finds a single one of them: the conversation
+        // cache saved 43 boundaries and adopted none (probe112, hits 0).
+        const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, r.cur[(size_t) q], deduped);
         if (deduped) for (auto& p : r.held_new)
             if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
         r.sealed.push_back(owner);
@@ -342,6 +389,177 @@ bool push_tables(Engine& E, Slot& r) {
     std::vector<PageId> all = r.sealed;
     for (PageId p : r.cur) all.push_back(p);
     return E.hook.update_pages(r.id, all, E.err);
+}
+
+// ------------------------------------------------------------------ conversation cache
+// A cached conversation is TWO things at one page boundary: the sealed pages that carry the KV, and the stream's
+// running state AT that cell (the GDN recurrence, the conv history, the PLE window, the two PLE predecessors).
+// Either half alone is wrong - pages without the state restart the recurrence at zero, state without the pages
+// leaves the attention with nothing to gather - so an entry carries both, and adoption takes both or neither.
+//
+// The pages have to be PINNED to survive the request that made them: end_slot drops the slot's reference, the
+// radix entry holds none, and an unmapped page is only a stale key.  A pinned page is KV window the running
+// streams cannot use, so the cache is bounded in conversations AND in pinned tokens, and the least-recently-used
+// conversation hands its pins back when the budget says so.
+// The cache's own hold on a page.  The boundaries of one conversation pin overlapping prefixes, so the hold is
+// counted per page: the first entry claims, the last one lets go.  Counted, because evicting a conversation's
+// shallower boundary must not unmap pages its deeper boundary is still using.
+void ck_pin(Engine& E, PageId pg, int layer, uint64_t key) {
+    if (pg == kNoPage) return;
+    if (++E.ck_refs[pg] == 1) {
+        E.kv.claim(pg);
+        E.ck_where[pg] = {layer, key};
+        ++E.ck_pages;
+    }
+}
+
+void ck_unpin(Engine& E, PageId pg) {
+    if (pg == kNoPage) return;
+    auto it = E.ck_refs.find(pg);
+    if (it == E.ck_refs.end()) return;
+    if (--it->second == 0) {
+        E.ck_refs.erase(it);
+        auto w = E.ck_where.find(pg);
+        if (w != E.ck_where.end()) {
+            E.radix.release(E.kv, w->second.first, w->second.second, pg);
+            E.ck_where.erase(w);
+        }
+        --E.ck_pages;
+    }
+}
+
+void ck_release_pages(Engine& E, Engine::CkEntry& e) {
+    for (PageId pg : e.pages) ck_unpin(E, pg);
+    e.pages.clear();
+    e.keys.clear();
+}
+
+void ck_drop(Engine& E, uint64_t key) {
+    auto it = E.ckpt.find(key);
+    if (it == E.ckpt.end()) return;
+    ck_release_pages(E, it->second);
+    if (it->second.block) E.ckpt_free.push_back(it->second.block);
+    E.ckpt.erase(it);
+    for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
+        if (*q == key) { E.ckpt_lru.erase(q); break; }
+}
+
+void ck_trim(Engine& E) {
+    // ck_pages counts PER-LAYER pins: one logical page of KV is Q of them.  The budget is spoken in KV tokens, so
+    // the two meet at page_tokens * Q.
+    const int64_t page_budget =
+        E.o.prefix_cache_tokens / std::max<int64_t>(1, E.geo.page_tokens) * std::max<int64_t>(1, E.n_qsa);
+    // Never trim to zero: one conversation must be allowed to hold the budget on its own, or a long conversation
+    // would evict itself the moment it saved.
+    while (E.ckpt_lru.size() > 1 &&
+           ((int64_t) E.ckpt.size() > E.o.prefix_cache_entries * std::max<int64_t>(1, E.o.prefix_cache_depth) ||
+            E.ck_pages > page_budget)) {
+        const uint64_t k = E.ckpt_lru.front();
+        E.ckpt_lru.pop_front();
+        auto it = E.ckpt.find(k);
+        if (it == E.ckpt.end()) continue;
+        ck_release_pages(E, it->second);
+        if (it->second.block) E.ckpt_free.push_back(it->second.block);
+        E.ckpt.erase(it);
+        ++E.prefix_evicts;
+    }
+}
+
+// The page boundary this slot just sealed is a place a future request can start: save the state there and pin
+// the prefix that reaches it.  The state is complete at this instant - every cell below `p` was fed by an
+// earlier window, and this window has not begun - which is why the save sits with the seal and not with the
+// window end.
+void ck_save(Engine& E, Slot& r) {
+    if (!E.o.prefix_cache || r.keys.empty()) return;
+    const int64_t Q = E.n_qsa;
+    const int64_t logical = (int64_t) r.keys.size();
+    if (logical * E.geo.page_tokens > E.o.prefix_cache_tokens) return;   // one conversation may not eat the window
+    // A boundary deeper than the budget is still worth saving on its own: the guard above stops a conversation
+    // from growing past the window, and the trim below is what actually prices it.  What must not happen is a
+    // save that pins more than the whole budget and starves the running streams - the claim path flushes the
+    // cache before it refuses a page, so the price is paid in evictions, never in a refused request.
+    if (E.ckpt_bytes <= 0) E.ckpt_bytes = E.states.bytes().total + 3 * (int64_t) sizeof(int64_t);
+    char* blk = nullptr;
+    if (!E.ckpt_free.empty()) { blk = E.ckpt_free.back(); E.ckpt_free.pop_back(); }
+    else if (cudaHostAlloc((void**) &blk, (size_t) E.ckpt_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        blk = (char*) std::malloc((size_t) E.ckpt_bytes);   // unpinned still works; the copy is just slower
+    }
+    if (!blk) return;
+    int64_t pos = 0;
+    if (!E.hook.save_state(r.id, blk, &pos)) { E.ckpt_free.push_back(blk); return; }
+    const uint64_t key = r.keys.back();
+    Engine::CkEntry e;
+    e.block = blk;
+    e.pos_next = pos;
+    for (int64_t i = 0; i < logical; ++i)
+        for (int64_t q = 0; q < Q; ++q) {
+            const PageId pg = r.sealed[(size_t) (i * Q + q)];
+            if (pg == kNoPage) continue;
+            ck_pin(E, pg, (int) q, r.keys[(size_t) i]);   // the pin: without it end_slot's release unmaps the page
+            e.pages.push_back(pg);
+            e.keys.push_back(r.keys[(size_t) i]);
+        }
+    auto it = E.ckpt.find(key);
+    if (it != E.ckpt.end()) {
+        ck_release_pages(E, it->second);
+        if (it->second.block && it->second.block != blk) E.ckpt_free.push_back(it->second.block);
+        it->second = std::move(e);
+    } else {
+        E.ckpt[key] = std::move(e);
+        E.ckpt_lru.push_back(key);
+    }
+    r.ckpt_chain.push_back(key);
+    while ((int64_t) r.ckpt_chain.size() > std::max<int64_t>(1, E.o.prefix_cache_depth)) {
+        ck_drop(E, r.ckpt_chain.front());
+        r.ckpt_chain.erase(r.ckpt_chain.begin());
+    }
+    ++E.prefix_saves;
+    ck_trim(E);
+}
+
+// The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
+bool ck_adopt(Engine& E, Slot& r) {
+    if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
+    const int64_t Q = E.n_qsa;
+    std::vector<PageId> pages;
+    std::vector<uint64_t> keys;
+    const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys);
+    if (cells <= 0) return false;
+    // The pages run to the deepest boundary the conversation that grew this prefix reached; a saved state exists
+    // only at the boundaries this engine actually saved.  Walk back from the page hit to the deepest one with a
+    // state and adopt exactly that far - the cells between that boundary and the page hit are re-read.
+    int64_t take = 0;
+    uint64_t use_key = 0;
+    // Never adopt the whole prompt.  The answer token is the logits of the window that feeds the LAST prompt
+    // cell, so a slot that adopted every cell would have nothing to feed and would answer nothing: cap the
+    // adoption one page short of that, and the final page is re-read.
+    const int64_t cap = (r.prompt_tokens - 1) / E.geo.page_tokens;
+    for (int64_t k = std::min(cells / E.geo.page_tokens, cap); k >= 1; --k) {
+        const uint64_t key = keys[(size_t) (k - 1) * (size_t) Q];
+        auto it = E.ckpt.find(key);
+        if (it == E.ckpt.end() || !it->second.block) continue;
+        if (it->second.pos_next != k * E.geo.page_tokens) continue;
+        take = k;
+        use_key = key;
+        break;
+    }
+    auto give_back = [&](size_t from) {
+        for (size_t i = from; i < pages.size(); ++i)
+            E.radix.release(E.kv, (int) (i % (size_t) Q), keys[i], pages[i]);
+    };
+    if (take == 0) { give_back(0); return false; }
+    const Engine::CkEntry& e = E.ckpt[use_key];
+    if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
+    r.sealed.assign(pages.begin(), pages.begin() + (size_t) (take * Q));
+    for (int64_t i = 0; i < take; ++i) r.keys.push_back(keys[(size_t) i * (size_t) Q]);
+    r.held_new = r.sealed;            // end_slot releases every holder this request took, adopted ones included
+    r.pos = take * E.geo.page_tokens;
+    r.adopted_cells = r.pos;
+    r.ckpt_chain = {use_key};   // the adopted boundary is the oldest one this conversation now holds
+    give_back((size_t) (take * Q));
+    ++E.prefix_hits;
+    E.prefix_cells += r.pos;
+    return true;
 }
 
 // ------------------------------------------------------------------ slot end
@@ -387,9 +605,10 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     if (r.solo && announce) {
         // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
         //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
-        std::printf("DONE %lld %lld %lld %lld %s 0 0 0 %lld %lld %lld %lld 0 %lld\n",
+        std::printf("DONE %lld %lld %lld %lld %s 0 0 %lld %lld %lld %lld %lld 0 %lld\n",
                     (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
                     (long long) r.decode_ms, finish,
+                    (long long) r.adopted_cells,
                     hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
     } else if (announce) {
         std::printf("BDONE %d %lld %s %.1f\n", r.id, (long long) r.produced, finish,
@@ -527,6 +746,15 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // bind_stream's last step is update_pages(stream, {}): the tables exist and are empty.  From here every
     // page the slot claims has to ride a push_tables, which run_window does on the window that claims it.
     r.tables_pushed = true;
+    // §320 defect 3: read the radix BEFORE feeding.  A conversation's second turn arrives with its first turn's
+    // sealed pages still pinned and its state saved at a page boundary; adopt both and the prompt read starts at
+    // that cell instead of at zero.  Adoption is all-or-nothing (see ck_adopt): a half-adopted prefix is the
+    // wrong-logits defect wearing a different hat.
+    if (ck_adopt(E, r) && !push_tables(E, r)) {
+        std::printf("ERR tables: %s\n", E.err.c_str());
+        r = Slot{};
+        return true;
+    }
     ++E.requests;
     (void) rng;
     return true;
@@ -559,9 +787,29 @@ bool run_window(Engine& E) {
         bool claimed = false;
         for (int64_t k = 0; k < want; ++k) {
             const int64_t p = pos + k;
-            if (p > 0 && p % E.geo.page_tokens == 0) seal_pages(E, r, p / E.geo.page_tokens - 1);
+            if (p > 0 && p % E.geo.page_tokens == 0) {
+                const int64_t logical = p / E.geo.page_tokens - 1;
+                // A slot that ADOPTED its prefix arrives with r.keys already naming those pages: the boundary it
+                // starts on was sealed by the conversation that grew it, so there is nothing to seal here - and
+                // r.cur is empty, so sealing it would read past the vector.
+                if ((int64_t) r.keys.size() <= logical) {
+                    seal_pages(E, r, logical);
+                    ck_save(E, r);   // the state at this cell, plus the pins for the prefix that reaches it
+                }
+            }
             if (p % E.geo.page_tokens == 0) {
-                if (!claim_page(E, r)) {
+                bool got = claim_page(E, r);
+                if (!got && !E.ckpt.empty()) {
+                    // The cache's pins are the one KV hold this process can give back on the spot.  Hand them all
+                    // back and try once before declaring the pool full: a conversation cache that starves the
+                    // streams actually running is worse than no cache, and the alternative is the whole window
+                    // erroring out.
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    E.ckpt.clear();
+                    ++E.prefix_pressure;
+                    got = claim_page(E, r);
+                }
+                if (!got) {
                     trace_in("out ERR pool refused a KV page", "");
                     std::printf("ERR OVERLOADED the pool refused a KV page\n");
                     std::fflush(stdout);
@@ -785,6 +1033,11 @@ int main(int argc, char** argv) {
                 hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
+    std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "
+                        "cached turn starts at a sealed page boundary with the pages and the stream state "
+                        "adopted)\n",
+                o.prefix_cache ? "on" : "off", (long long) o.prefix_cache_entries,
+                (long long) o.prefix_cache_depth, (long long) o.prefix_cache_tokens);
     std::fprintf(stderr, "prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
                   "cells, so a prompt block rides one window and its routed experts co-read deduped per layer;\n"
                   "0/1 is the M1a one-token arm)\n",
@@ -855,14 +1108,32 @@ int main(int argc, char** argv) {
     }
 
     for (auto& r : E.slots) if (r.active) end_slot(E, r, "stop");
+    // The cache's pins are references the process holds ON PURPOSE; hand them back before the census so `leaks`
+    // counts only references nobody owns - that figure is a gate clause.  The census line still reports what the
+    // cache was holding at close, so snapshot it on the way out.
+    const int64_t ck_entries_at_close = (int64_t) E.ckpt.size();
+    const int64_t ck_pins_at_close = E.ck_pages;
+    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+    E.ckpt.clear();
     const auto& c = E.ex.census();
+    const auto kc = E.kv.census();
     std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
                 "spin_wait_nodes %lld split_violations %lld leaks %lld\n",
                 (long long) E.windows, (long long) E.rows_total,
                 E.windows ? E.ms_window_sum / (double) E.windows : 0.0,
                 (long long) E.requests, (long long) E.refused,
                 (long long) c.spin_wait_nodes, (long long) c.split_violations,
-                (long long) (E.kv.census().leaks + E.pool.leak_count()));
+                (long long) (kc.leaks + E.pool.leak_count()));
+    // The conversation cache's own line: a hit is prompt read NOT done, so `cells` over `rows` is the share of
+    // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
+    // the running streams, which is the price of those cells.
+    std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
+                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld\n",
+                E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
+                (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
+                (long long) E.prefix_pressure,
+                (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
+                (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped));
     std::fflush(stdout);
     // Staged, and only under HYDRAGEN_V2_SERVE_TRACE: a teardown that stalls should name the close it stalled
     // in on its own, rather than leaving the next reader to read /proc.

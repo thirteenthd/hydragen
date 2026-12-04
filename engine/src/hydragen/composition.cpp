@@ -1436,5 +1436,54 @@ void CompositionHook::residency_break(int64_t min_swaps) {
     res_svc_.break_epoch(min_swaps);
 }
 
+int64_t CompositionHook::state_bytes(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end() || !states_) return 0;
+    const StreamStateBytes& sb = states_->bytes();
+    return sb.gdn_bytes + sb.ple_bytes + 3 * (int64_t) sizeof(int64_t);   // + ple_prev[2] and pos_next
+}
+
+bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end() || !states_ || !host_dst) return false;
+    StreamCtx& c = it->second;
+    const StreamStateBytes& sb = states_->bytes();
+    char* p = (char*) host_dst;
+    // The durable block is what the next window reads: in BF16 mode gdn_state_in re-derives the FP32 scratch
+    // from it at every GDN layer, so the scratch is deliberately NOT part of the checkpoint.
+    if (cudaMemcpy(p, c.handle.gdn_state, (size_t) sb.gdn_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+    p += sb.gdn_bytes;
+    if (cudaMemcpy(p, c.handle.ple_hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+    p += sb.ple_bytes;
+    std::memcpy(p, c.ple_prev, sizeof c.ple_prev);
+    p += sizeof c.ple_prev;
+    std::memcpy(p, &c.pos_next, sizeof c.pos_next);
+    if (pos_out) *pos_out = c.pos_next;
+    return true;
+}
+
+bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_t pos_next) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end() || !states_ || !host_src) return false;
+    StreamCtx& c = it->second;
+    const StreamStateBytes& sb = states_->bytes();
+    const char* p = (const char*) host_src;
+    if (cudaMemcpy(c.handle.gdn_state, p, (size_t) sb.gdn_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    p += sb.gdn_bytes;
+    if (cudaMemcpy(c.handle.ple_hist, p, (size_t) sb.ple_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    p += sb.ple_bytes;
+    std::memcpy(c.ple_prev, p, sizeof c.ple_prev);
+    p += sizeof c.ple_prev;
+    int64_t saved_pos = 0;
+    std::memcpy(&saved_pos, p, sizeof saved_pos);
+    if (saved_pos != pos_next) return false;      // the block is not the state at the boundary we were offered
+    c.pos_next = pos_next;
+    return true;
+}
+
 }  // namespace hydragen
 

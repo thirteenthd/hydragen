@@ -113,6 +113,16 @@ public:
     /// ~30-90 decoded tokens cold.  `min_swaps` floors that epoch's swap budget for the whole network.
     void residency_break(int64_t min_swaps = 0);
 
+    /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
+    /// history, the two PLE predecessor ids, and the cell the stream has reached.  The sealed pages carry the
+    /// KV; this carries what the recurrence remembers.  A conversation cache needs BOTH at the same boundary:
+    /// adopt the pages, load this, and the next request starts feeding at that cell instead of re-reading it.
+    /// Host-backed rather than StreamStatePool's device checkpoints on purpose: 63 MiB per entry in VRAM prices
+    /// the cache in the same slots the expert tier is fighting for, and the copy costs ~3 ms either way.
+    int64_t state_bytes(int64_t stream_id) const;
+    bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out);
+    bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next);
+
     /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
     void execute(int layer, const StreamDeviceTable& table, cudaStream_t s) override;

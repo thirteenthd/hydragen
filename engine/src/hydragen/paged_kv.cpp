@@ -380,6 +380,44 @@ PrefixRadixIndex::AttachResult PrefixRadixIndex::attach_prefix(PagedKvPool& pool
     return r;
 }
 
+int64_t PrefixRadixIndex::lookup_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
+                                        std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys) {
+    const int64_t P = pool.geometry().page_tokens;
+    if (upto > (int64_t) tokens.size()) upto = (int64_t) tokens.size();
+    out_pages.clear();
+    out_keys.clear();
+    uint64_t parent = 0;
+    int64_t cells = 0;
+    for (int64_t off = 0; off + P <= upto; off += P) {
+        const uint64_t key = page_hash(parent, tokens.data() + off, P);
+        // A logical page is only reusable when EVERY QSA layer's page for it is here and mapped: a partial hit
+        // would hand the attention half a prefix, which is the wrong-logits failure mode in another costume.
+        PageId hit[16];
+        const int64_t Q = pool.geometry().n_qsa_layers;
+        if (Q > 16) return cells;                                   // the staging is a fixed array on purpose
+        bool ok = true;
+        for (int64_t l = 0; l < Q; ++l) {
+            Hash64PageKey k{key, (int32_t) l};
+            auto it = by_key_.find(k);
+            if (it == by_key_.end() || !pool.is_mapped(it->second)) {
+                if (it != by_key_.end()) by_key_.erase(it);          // its slot was evicted under us
+                ok = false;
+                break;
+            }
+            hit[l] = it->second;
+        }
+        if (!ok) break;
+        for (int64_t l = 0; l < Q; ++l) {
+            pool.claim(hit[l]);
+            out_pages.push_back(hit[l]);
+            out_keys.push_back(key);
+        }
+        cells += P;
+        parent = key;
+    }
+    return cells;
+}
+
 PageId PrefixRadixIndex::seal_page(PagedKvPool& pool, int layer, uint64_t parent, const int32_t* tokens, PageId mine,
                                    bool& deduped) {
     deduped = false;

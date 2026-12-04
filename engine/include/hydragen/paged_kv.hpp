@@ -164,6 +164,18 @@ public:
     /// `release` is what gives the page back.
     AttachResult attach_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
                                std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys);
+
+    /// The longest prefix this index already holds: walk the token pages from the start, stop at the first page
+    /// with no mapped page, and claim (refcount++) every page hit.  out_pages is interleaved per QSA layer
+    /// exactly as CompositionHook::update_pages wants it and out_keys carries the key each page was claimed
+    /// under; handing both back to release() is what gives them up again.  Returns the number of CELLS covered
+    /// (0 when the first page missed), so the caller knows where to start feeding.
+    ///
+    /// This is the read half of the conversation cache.  attach_prefix is the WRITE half - it allocates a fresh
+    /// page for every miss, which is right when the sequence is being grown and wrong when the question is
+    /// "how much of this prompt is already here?".
+    int64_t lookup_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
+                          std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys);
     /// Page seal: a stream finished a full page of tokens.  If an identical (parent, tokens) page exists, rebind
     /// to it and free the duplicate; otherwise claim this page under the key.  Returns the page now owning the
     /// content and sets `deduped` when the caller's page was returned to the pool.
