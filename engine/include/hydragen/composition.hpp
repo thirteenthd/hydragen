@@ -329,6 +329,8 @@ private:
         float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
         void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
         cudaEvent_t te0 = nullptr, te1 = nullptr;      ///< the debug stage timers
+        void* xh = nullptr;                       ///< the FP16 activation image gemm_iq_f16_grouped reads
+        int32_t* bounds_dev = nullptr;            ///< {0, rows} for the single-group tensor-core GEMM
         void* x_i8 = nullptr;                     ///< the MMQ-form int8 activation image native_expert_i8 reads
         void* scratch_i8 = nullptr;               ///< native_expert_i8's scratch
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
@@ -358,6 +360,9 @@ private:
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
+    int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
+    bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
+    int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
     int64_t pf_wave_ = 32;                ///< experts per grouped launch
     int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)

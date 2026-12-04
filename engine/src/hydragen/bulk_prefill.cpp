@@ -95,6 +95,9 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
     pf_i8_ = pf_env_on("HYDRAGEN_V2_PF_I8", false);
+    pf_wmma_ = pf_env_on("HYDRAGEN_V2_PF_WMMA", true);
+    pf_wmma_hits_ = pf_wmma_misses_ = 0;
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WMMA_MIN")) pf_wmma_min_ = std::atoll(v);
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
@@ -144,7 +147,7 @@ void CompositionHook::bulk_close() {
     f(p.head_mixed); f(p.head_logits); f(p.head_key); f(p.head_val); f(p.xil);
     f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
-    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
+    f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8); f(p.xh); f(p.bounds_dev);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
@@ -241,6 +244,8 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
     dev(&p.x_i8, (size_t) PF * (N / 32) * 36, "int8 activation image");
+    dev(&p.xh, (size_t) PF * N * 2, "fp16 activation image");
+    dev((void**) &p.bounds_dev, 2 * sizeof(int32_t), "gemm bounds");
     dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
@@ -391,9 +396,15 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
         return true;
     };
+    // Which activation the next projection reads: mm below takes no input pointer because the window's
+    // quantize/mm pair shares p.xq implicitly, so the tensor-core arm tracks the same handoff here.
+    const float* q_src = nullptr;
+    int q_nin = 0;
+    int64_t q_gen = 0, xh_gen = -1;
     auto quant_in = [&](const float* x, int n_in, int n_rows) {
         // Same column cap as the projection below: the q8_1 columns are independent and contiguous, so a chunk
         // quantizes in groups of kVerifyMaxT and each group's bytes sit where the group's mm launch reads them.
+        q_src = x; q_nin = n_in; ++q_gen;
         const size_t col_bytes = sk::native_q8_1_bytes(n_in, 1);
         for (int64_t b = 0; b < n_rows; b += sk::kVerifyMaxT) {
             const int ng = (int) std::min<int64_t>(sk::kVerifyMaxT, n_rows - b);
@@ -413,8 +424,31 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                             n_out, ng, (void*) s);
         }
     };
+    // The FP16 tensor-core IQ GEMM (iq_kernels.hpp:188) at chunk width, as one group whose bounds are the chunk's
+    // rows.  mmvq is a dp4a kernel: it measured 0.4 TFLOP/s on this model's projections, which is what holds the
+    // sweep near the window's rate.  gemm_iq_f16_grouped dequantizes each weight superblock once per 256-row tile
+    // into shared memory and runs m16n16k16 FP16 MMAs with FP32 sums - the same tensor-core choice the frozen
+    // prime makes with llama.cpp's MMQ (prefill.cpp), reached through the allowed kernel closure.  It validates its
+    // own shapes and returns false when a shape or type is not covered, so the dp4a path stays the fallback.
+    auto mm_tc = [&](const sc::WeightRef* w, float* out, int64_t n_in, int64_t n_out, int64_t n_rows) -> bool {
+        if (!pf_wmma_ || n_rows < pf_wmma_min_ || q_nin != n_in || !q_src) return false;
+        if (xh_gen != q_gen) {
+            sk::f32_to_f16_bulk(q_src, (uint16_t*) p.xh, (int64_t) n_rows * n_in, (void*) s);
+            xh_gen = q_gen;
+        }
+        const size_t rb = sk::iq_row_bytes(w->native_type, (int) n_in);
+        if (!rb) return false;
+        const int32_t hb[2] = {0, (int32_t) n_rows};
+        if (cudaMemcpyAsync(p.bounds_dev, hb, sizeof(hb), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+        const bool took = sk::gemm_iq_f16_grouped(w->native_type, w->native_data, rb * (size_t) n_out, (int) n_out,
+                                                  (int) n_in, p.xh, (int) n_in, p.bounds_dev, 1, (int) n_rows, out,
+                                                  (int) n_out, (void*) s);
+        if (took) ++pf_wmma_hits_; else ++pf_wmma_misses_;
+        return took;
+    };
     auto mm = [&](const sc::WeightRef* w, float* out, int n_in, int n_out, int n_rows) {
         if (!w || !w->native_data) { err = "bulk: a projection has no native image"; return false; }
+        if (mm_tc(w, out, n_in, n_out, n_rows)) return true;
         mm_raw(w->native_type, w->native_data, out, n_in, n_out, n_rows);
         return true;
     };
@@ -924,8 +958,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     }
     if (pf_dbg_) {
         tend(&t_head);
-        std::fprintf(stderr, "pf stages: pre %.1f ms  qsa %.1f ms  expert %.1f ms  head %.1f ms\n",
-                     t_pre, t_qsa, t_exp, t_head);
+        std::fprintf(stderr, "pf stages: pre %.1f ms  qsa %.1f ms  expert %.1f ms  head %.1f ms  wmma %d/%d\n",
+                     t_pre, t_qsa, t_exp, t_head, (int) pf_wmma_hits_, (int) (pf_wmma_hits_ + pf_wmma_misses_));
     }
     return true;
 }
