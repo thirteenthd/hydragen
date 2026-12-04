@@ -521,6 +521,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                              (long long) layer, what, nn, take);
     };
 
+    if (pf_nanscan_) {
+        // Poison the two buffers a missing write would otherwise hide: an unfilled ring slot reads as whatever
+        // cudaMalloc left there, and a stale parts row reads as the previous chunk's answer.
+        cudaMemsetAsync(p.ring, 0x7f, (size_t) pf_ring_slots_ * pf_slot_bytes_, s);
+        cudaMemsetAsync(p.parts, 0x7f, (size_t) n * K * N * 4, s);
+    }
+
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
         if (pf_dbg_) cudaEventRecord(p.te0, s);
         const bool qsa = sc::is_qsa_layer(g, layer);
