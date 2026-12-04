@@ -808,7 +808,7 @@ static int64_t tier_reserve_mib() {
 }
 
 int decode_mode(const std::string& spec, int64_t max_new, const std::string& logits_out, bool hits,
-                           int64_t prefill_chunk) {
+                           int64_t prefill_chunk, int64_t bulk_rows) {
     std::printf("== M1-G2/G3 decode: streams=[%s] max-new=%lld hits=%d ==\n", spec.c_str(), (long long) max_new,
                 (int) hits);
     std::string err;
@@ -945,6 +945,38 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         return hook.update_pages(s, all, err);
     };
 
+    // §323 M1b: the bulk prompt pass.  A stream with more than a mixed batch's worth of fresh prompt cells
+    // (v007 §4's N_fresh > 256 routing) reads its prompt in `bulk_rows`-row chunks through
+    // CompositionHook::bulk_prefill instead of one cell per window row.  The page law is the window loop's:
+    // claim at every page_tokens boundary, seal the finished page inline, push the table before the call.
+    struct BulkCb {
+        std::FILE* lf = nullptr; int32_t* lrec = nullptr; int64_t n_vocab = 0;
+        int32_t last_best = -1; int64_t n_nan = 0; int64_t rows = 0; bool failed = false;
+    };
+    auto bulk_cb = [](void* vctx, int64_t abs_pos, const float* dev_logits) {
+        BulkCb* b = static_cast<BulkCb*>(vctx);
+        std::vector<float> row((size_t) b->n_vocab);
+        if (cudaMemcpy(row.data(), dev_logits, (size_t) b->n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            b->failed = true; return;
+        }
+        ++b->rows;
+        int64_t best = 0; float bv = row[0];
+        for (int64_t v = 0; v < b->n_vocab; ++v) {
+            if (!(row[(size_t) v] == row[(size_t) v])) { ++b->n_nan; continue; }   // NaN
+            if (v && row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+        }
+        b->last_best = (int32_t) best;
+        if (b->lf) {
+            const int32_t hdr[4] = {0x53474F4C, 1, (int32_t) b->n_vocab, *b->lrec};
+            std::fwrite(hdr, sizeof hdr, 1, b->lf);
+            std::fwrite(&abs_pos, sizeof abs_pos, 1, b->lf);
+            std::fwrite(row.data(), sizeof(float), (size_t) b->n_vocab, b->lf);
+            ++*b->lrec;
+        }
+    };
+    int64_t bulk_chunks = 0, bulk_cells = 0, bulk_nan = 0;
+    double bulk_ms = 0.0;
+
     const int64_t total_steps = std::accumulate(prompts.begin(), prompts.end(), (int64_t) 0,
                                                 [](int64_t a, const std::vector<int32_t>& p) {
                                                     return std::max(a, (int64_t) p.size());
@@ -960,6 +992,39 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
             // per row, so consecutive rows of one stream are exactly consecutive cells.  The answer
             // stays one row per window - a row's input token has to exist before the window runs.
             const int64_t pos = r.pos;
+            if (bulk_rows > 0 && pos < r.prompt_len && r.prompt_len - pos > 256) {
+                // The bulk arm: the whole chunk in one layer-major sweep.  Pages are the caller's, exactly as in
+                // the window loop, so PagedKvPool's seal/dedup/refcount law stays in one place.
+                const int64_t take = std::min(bulk_rows, r.prompt_len - pos);
+                for (int64_t k = 0; k < take; ++k) {
+                    const int64_t p = pos + k;
+                    if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+                    if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
+                        std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
+                        return 3;
+                    }
+                }
+                if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                if (!hook.bulk_open(bulk_rows, err)) { std::printf("bulk_open fail: %s\n", err.c_str()); return 3; }
+                BulkCb cb;
+                cb.lf = lf; cb.lrec = &lrec; cb.n_vocab = n_vocab;
+                const auto t_bulk = std::chrono::steady_clock::now();
+                if (!hook.bulk_prefill(s, r.toks.data() + pos, take, pos, ex.stream(), err, 0, bulk_cb, &cb)) {
+                    std::printf("bulk_prefill fail at stream %lld pos %lld: %s\n", (long long) s, (long long) pos,
+                                err.c_str());
+                    return 2;
+                }
+                bulk_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bulk).count();
+                ++bulk_chunks; bulk_cells += take; bulk_nan += cb.n_nan;
+                if (cb.failed) { std::printf("bulk: the logits readback failed\n"); return 2; }
+                std::printf("bulk chunk: stream %lld pos %lld rows %lld  %.2f ms  %.1f tok/s  nan %lld\n",
+                            (long long) s, (long long) pos, (long long) take, bulk_ms,
+                            bulk_cells / (bulk_ms / 1000.0), (long long) cb.n_nan);
+                r.pos += take;
+                if (r.pos >= (int64_t) r.toks.size() && r.pos < total_steps && cb.last_best >= 0)
+                    r.toks.push_back(cb.last_best);
+                continue;
+            }
             bool claimed = false;
             int64_t want = 1;
             if (prefill_chunk > 1 && pos < r.prompt_len)
@@ -1027,6 +1092,16 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         }
     }
     if (lf) std::fclose(lf);
+    if (bulk_chunks) {
+        const auto& bs = hook.bulk_stats();
+        std::printf("bulk: chunks %lld rows %lld  wall %.1f ms  %.1f tok/s  nan %lld  expert_ms %.1f  copy_ms %.1f  "
+                    "entries %lld tier_hits %lld ring %lld  h2d %.1f MiB\n",
+                    (long long) bulk_chunks, (long long) bulk_cells, bulk_ms,
+                    bulk_ms > 0 ? (double) bulk_cells / (bulk_ms / 1000.0) : 0.0, (long long) bulk_nan,
+                    bs.ms_expert, bs.ms_copy, (long long) bs.entries, (long long) bs.tier_hits,
+                    (long long) bs.ring_slots, (double) bs.h2d_bytes / (1024.0 * 1024.0));
+    }
+    hook.bulk_close();
 
     const auto& c = ex.census();
     if (hook.failed()) std::printf("HOOK FAILED at first error: %s\n", hook.error().c_str());
@@ -1085,6 +1160,7 @@ int main(int argc, char** argv) {
     std::string decode_spec, logits_out;
     int64_t max_new = 8;
     int64_t prefill_chunk = 1;   // --prefill-chunk N: prompt cells per window row (M1b)
+    int64_t bulk_rows = 0;       // --bulk-prefill N: prompt cells per fused pass, N_fresh > 256 (M1b, §323)
     bool hits = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1109,6 +1185,9 @@ int main(int argc, char** argv) {
         } else if (a == "--prefill-chunk") {
             if (i + 1 >= argc) { std::printf("--prefill-chunk wants a row count\n"); return 2; }
             prefill_chunk = std::atoll(argv[++i]);
+        } else if (a == "--bulk-prefill") {
+            if (i + 1 >= argc) { std::printf("--bulk-prefill wants a row count\n"); return 2; }
+            bulk_rows = std::atoll(argv[++i]);   // §323 M1b: prompt cells per fused pass (0 = window path)
         } else if (a == "--decode") {
             if (i + 1 >= argc) { std::printf("--decode wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
@@ -1132,10 +1211,10 @@ int main(int argc, char** argv) {
     if (mode == "--gate2") return gate2();
     if (mode == "--gate4") return gate4();
     if (mode == "--model-gates") return gate_model();
-    if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk);
+    if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk, bulk_rows);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
-                "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N]\n");
+                "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N]\n");
     return 2;
 }
 

@@ -133,7 +133,8 @@ void CompositionHook::bulk_close() {
     f(p.R); f(p.xn); f(p.emb); f(p.mixed); f(p.bo); f(p.shared); f(p.ple); f(p.inj); f(p.inj2); f(p.rs); f(p.lo);
     f(p.tok); f(p.step); f(p.pos); f(p.qkv); f(p.h); f(p.gate); f(p.beta); f(p.z); f(p.y); f(p.idx_raw);
     f(p.qfull); f(p.qidx); f(p.qcur); f(p.attn); f(p.attn32); f(p.kcur); f(p.vcur); f(p.scores); f(p.sel);
-    f(p.head_mixed); f(p.head_logits); f(p.head_key); f(p.head_val); f(p.router_logits); f(p.ids); f(p.w);
+    f(p.head_mixed); f(p.head_logits); f(p.head_key); f(p.head_val); f(p.xil);
+    f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.ple_scratch);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
@@ -220,6 +221,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     // The head is the window's (kFusedGrWideT rows); the plan is the pool's layout at chunk width.
     dev((void**) &p.head_mixed, (size_t) sk::kFusedGrWideT * N * 4, "head_mixed");
     dev((void**) &p.head_logits, (size_t) sk::kFusedGrWideT * n_vocab_ * 4, "head_logits");
+    dev(&p.xil, (int64_t) sk::native_q8_1_il_bytes((int) N, (int) sk::kFusedGrMaxT), "xil");
     dev((void**) &p.plan_dev, (size_t) plan_words * 4, "plan_dev");
     dev((void**) &p.ring, (size_t) pf_ring_slots_ * pf_slot_bytes_, "expert ring");
     dev((void**) &p.keep_dev, 16 * 4, "keep");
@@ -733,42 +735,64 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     pf_stats_.rows += n;
     c.pos_next = pos0 + n;
 
-    // The head, for the sampled positions and always the last cell (the answer's first token).  The mix is the
-    // window's finish_window read (composition.cpp:1320-1380) for the chunk's sampled rows.
+    // The head, always including the chunk's last cell (the answer's first token).  This is finish_window's
+    // head block (composition.cpp:1338-1400) at chunk width: the output_hc_* mixer with apply=false, the q8 arm
+    // when the pack carries hc_q8 images, the native head's own type/weights, and the IL projection when the
+    // head supports it.  The shipped env gates (STRATA_HEAD_MIX_MULTI, STRATA_MMVQ_IL) default on; the pass
+    // takes the shipped defaults rather than re-reading the environment.
     std::vector<int64_t> rows;
     if (logits_stride > 0)
         for (int64_t t = 0; t < n; ++t)
             if ((pos0 + t) % logits_stride == 0) rows.push_back(t);
     if (rows.empty() || rows.back() != n - 1) rows.push_back(n - 1);
-    const sc::WeightRef* w_output = model_->weights().find("output.weight");
-    if (!w_output || !w_output->native_data) { err = "bulk: output.weight has no native image"; return false; }
-    const int last = (int) (g.n_layers - 1);
-    const sc::WeightRef* Hn = need(last, "hc_ffn_norm.weight");
-    const sc::WeightRef* Hd = need(last, "hc_ffn_down.weight");
-    const sc::WeightRef* Hu = need(last, "hc_ffn_up.weight");
-    const sc::WeightRef* Hi = need(last, "hc_ffn_inject.weight");
-    if (!Hn || !Hd || !Hu || !Hi) return false;
-    for (size_t r0 = 0; r0 < rows.size(); r0 += sk::kFusedGrWideT) {
-        const int HT = (int) std::min<size_t>(sk::kFusedGrWideT, rows.size() - r0);
-        sk::FusedGrArgs fa[sk::kFusedGrWideT]{};
-        for (int t = 0; t < HT; ++t) {
-            const int64_t r = rows[r0 + (size_t) t];
-            sk::FusedGrArgs& a = fa[t];
-            a.R = p.R + (size_t) r * HC * N; a.R_out = nullptr; a.apply = true;
-            a.bo_prev = p.bo + (size_t) r * N; a.inj_prev = p.inj2 + (size_t) r * HC;
-            a.w_norm = const_cast<float*>((const float*) Hn->data); a.w_down = (const uint16_t*) Hd->data;
-            a.w_up = (const uint16_t*) Hu->data; a.w_inject = (const uint16_t*) Hi->data;
-            a.q8_down = (const uint8_t*) Hd->hc_q8; a.q8_up = (const uint8_t*) Hu->hc_q8;
-            a.q8_inject = (const uint8_t*) Hi->hc_q8;
-            a.s_down = Hd->q8_scale; a.s_up = Hu->q8_scale;
-            a.eps = EPS; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
-            a.inject_out = nullptr; a.mixed = p.head_mixed + (size_t) t * N;
+    const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
+    const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
+    const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
+    if (!hn || !hd || !hu) { err = "bulk: an output_hc_* weight is missing"; return false; }
+    if (!model_->head().loaded()) { err = "bulk: the native head is not loaded"; return false; }
+    for (size_t r0 = 0; r0 < rows.size(); r0 += sk::kFusedGrMaxT) {
+        const int HT = (int) std::min<size_t>(sk::kFusedGrMaxT, rows.size() - r0);
+        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
+        bool q8_head = false;
+        if (mix_q8) {
+            sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
+            for (int t = 0; t < HT; ++t) {
+                const int64_t r = rows[r0 + (size_t) t];
+                sk::FusedGrArgs& a = fa[t];
+                a.R = p.R + (size_t) r * HC * N; a.R_out = p.R + (size_t) r * HC * N; a.apply = false;
+                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
+                a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                a.eps = EPS; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
+                a.mixed = p.head_mixed + (size_t) t * N;
+            }
+            q8_head = sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0);
+        } else {
+            if (hn->kind != sc::WeightKind::F32 || hd->kind != sc::WeightKind::Bf16InF32 ||
+                hu->kind != sc::WeightKind::Bf16InF32) {
+                err = "bulk: the output_hc_* weights have the wrong engine forms"; return false;
+            }
+            sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
+            for (int t = 0; t < HT; ++t) {
+                const int64_t r = rows[r0 + (size_t) t];
+                sk::FusedGrArgs& a = fa[t];
+                a.R = p.R + (size_t) r * HC * N; a.R_out = p.R + (size_t) r * HC * N; a.apply = false;
+                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
+                a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
+                a.mixed = p.head_mixed + (size_t) t * N;
+            }
+            q8_head = sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0);
         }
-        if (!sk::fused_gr_read_persist(fa, HT, (void*) s) &&
-            !sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0)) { err = "bulk: the head mix failed"; return false; }
-        sk::native_quantize_q8_1(p.head_mixed, p.xq, (int) N, HT, (void*) s);
-        sk::native_mmvq(w_output->native_type, w_output->native_data, p.xq, p.head_logits, (int) N,
-                             (int) n_vocab_, HT, (void*) s);
+        if (!q8_head) sk::native_quantize_q8_1(p.head_mixed, p.xq, (int) N, HT, (void*) s);
+        if (sk::native_mmvq_il_supported(model_->head().type(), HT, (int) g.n_vocab)) {
+            if (HT >= 2) sk::native_q8_1_interleave(p.xq, p.xil, (int) N, HT, (void*) s);
+            sk::native_mmvq_il(model_->head().type(), model_->head().weights(), p.xq, p.xil,
+                               p.head_logits, (int) N, (int) g.n_vocab, HT, (void*) s);
+        } else {
+            sk::native_mmvq(model_->head().type(), model_->head().weights(), p.xq,
+                            p.head_logits, (int) N, (int) g.n_vocab, HT, (void*) s);
+        }
         if (cudaStreamSynchronize(s) != cudaSuccess) { err = "bulk: the head did not finish"; return false; }
         for (int t = 0; t < HT; ++t)
             if (on_logits) on_logits(cb_ctx, pos0 + rows[r0 + t], p.head_logits + (size_t) t * n_vocab_);

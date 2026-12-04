@@ -325,6 +325,7 @@ private:
         float *parts = nullptr;                   ///< rows x K x n_embd: the routed experts' rows
         void *xq = nullptr;                       ///< rows x (n_embd/32) x 36: the q8_1 activations
         void *xq_e = nullptr;                     ///< the grouped experts' q8_1 activations (same shape)
+        void *xil = nullptr;                      ///< the interleaved q8_1 rows the head's IL arm reads
         float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
         void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
