@@ -629,21 +629,25 @@ int main(int argc, char** argv) {
     double last_beat = now_ms();
 
     while (!g_stop_run) {
+        // Is anything decoding?  This decides whether the loop may idle at all.
+        bool any = false;
+        for (auto& r : E.slots) if (r.active) { any = true; break; }
+
         std::vector<std::string> lines;
         {
             std::unique_lock<std::mutex> g(src.m);
-            if (src.q.empty() && !src.eof) {
-                // idle: no active request.  Wait for work rather than spin.
+            if (src.q.empty() && !src.eof && !any) {
+                // idle: no active request.  Wait for work rather than spin.  With slots in flight this wait is
+                // a per-window 200 ms tax (measured: 240-250 ms/token at C4 against 57-82 ms windows), so the
+                // loop only sleeps when nothing is decoding.
                 src.cv.wait_for(g, std::chrono::milliseconds(200));
             }
             while (!src.q.empty()) { lines.push_back(src.q.front()); src.q.pop(); }
-            if (src.eof && lines.empty()) break;
+            if (src.eof && lines.empty() && !any) break;
         }
         for (const auto& l : lines) if (!handle_line(E, l, rng)) break;
         if (g_stop_run) break;
 
-        bool any = false;
-        for (auto& r : E.slots) if (r.active) { any = true; break; }
         if (!any) {
             // The heartbeat only prints with nothing in flight: server.py's batch-slot reader treats
             // an unrecognised line as the engine answering out of step, so a BSTAT that landed between
