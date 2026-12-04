@@ -1429,5 +1429,12 @@ const float* CompositionHook::logits_row(size_t row) const {
     return head_logits_ + row * (size_t) model_->geometry().n_vocab;
 }
 
+void CompositionHook::residency_break(int64_t min_swaps) {
+    // The service decides at its own epoch boundary; this only says "the census you have been counting is the
+    // one that matters now".  A caller with hits off (res_ empty) gets nothing: epoch_window_end returns at
+    // once, which is the same answer the cadence would have given.
+    res_svc_.break_epoch(min_swaps);
+}
+
 }  // namespace hydragen
 

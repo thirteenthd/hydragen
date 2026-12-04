@@ -17,6 +17,8 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     windows_ = 0;
+    force_epoch_ = false;
+    force_swaps_ = 0;
     st_ = Stats{};
     if (cfg_.enabled) count_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
 }
@@ -26,13 +28,16 @@ void ResidencyService::close() { count_.clear(); n_layers_ = n_expert_ = 0; cfg_
 bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
                                         std::vector<int32_t>& res, void* stream, std::string& err) {
     if (!cfg_.enabled || res.empty()) return true;
-    if (++windows_ < cfg_.epoch_windows) return true;
+    if (++windows_ < cfg_.epoch_windows && !force_epoch_) return true;
     windows_ = 0;
+    force_epoch_ = false;
     ++st_.epochs;
     st_.last_epoch_swaps = 0;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t budget = cfg_.max_swaps_per_epoch;
+    if (force_swaps_ > budget) budget = force_swaps_;
+    force_swaps_ = 0;
 
     // Pass 1: decide.  Per layer, the counted non-resident pairs sorted hottest-first, and the resident pairs
     // sorted coolest-first.  A candidate takes a resident's slot only while the resident is strictly cooler,
@@ -41,7 +46,14 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     std::vector<Swap> plan;
     std::vector<std::pair<int64_t, int32_t>> want, held;
     std::vector<std::pair<int32_t, int32_t>> advise;
-    for (int64_t L = 0; L < n_layers_ && budget > 0; ++L) {
+    // The budget is the EPOCH's, but it has to be spent across the layers, not down them.  Read as a single
+    // running figure it belonged to whichever layers came first in the loop: at the serve default of 384 and
+    // 48 layers, layer 0 and its neighbours could seat the whole epoch and layers 20+ saw budget 0, so a
+    // retarget moved the hot set of a third of the network.  Each layer now gets its fair share of the epoch
+    // (and an unused share is not carried, which keeps one epoch's PCIe bounded).
+    const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        int64_t layer_budget = per_layer;
         const uint32_t* c = &count_[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         want.clear(); held.clear();
@@ -54,7 +66,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         std::sort(held.begin(), held.end());
         size_t vi = 0;
         for (const auto& w : want) {
-            if (budget <= 0) break;
+            if (layer_budget <= 0) break;
             while (vi < held.size() && held[vi].first >= w.first) ++vi;   // nothing cooler left to take
             if (vi >= held.size()) break;
             const int32_t victim = held[vi].second;
@@ -62,6 +74,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             plan.push_back({(int32_t) L, victim, w.second, slot});
             held[vi] = {w.first, w.second};      // the slot now holds the incoming pair
             ++vi;
+            --layer_budget;
             --budget;
         }
     }

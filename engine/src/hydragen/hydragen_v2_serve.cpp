@@ -84,6 +84,11 @@ struct Options {
     std::vector<int64_t> eos_ids;    // --eos-ids: the reply-end ids this tokenizer uses (empty: the family default)
     int64_t max_new_default = 0;     // --max-new: the budget a request line does not name
     int64_t res_epoch = 32, res_swaps = 384;
+    // §320 defect 2: the tier retarget the prompt read earns, at the prompt->decode transition.  The figure is
+    // that epoch's swap budget floor for the whole network (0 = the steady-state epoch budget); -1 disables
+    // the break.  A swap is one host->device blob copy queued on the window stream, so the floor is bounded by
+    // PCIe, not by enthusiasm: 3,840 slots is ~7.5 GB, which is why the sweep, not the default, carries it.
+    int64_t res_break_swaps = 0;
     int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
     std::vector<std::string> ignored;
 };
@@ -128,6 +133,9 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
+        else if (a == "--residency-break-swaps") {
+            if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
+        }
         else if (a == "--reserve-vram-mib" || a == "--reserve" || a == "--vram-reserve-mib") {
             if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1;
         }
@@ -648,6 +656,12 @@ bool run_window(Engine& E) {
         // inside its own prompt (first smoke: a 96-token prompt with max_new 40 stopped at 40).
         if (fed + 1 >= r.prompt_tokens) {
             ++r.produced;
+            // The prompt read just ended for this slot, and its routed census is the census the reply routes.
+            // Say so now: the epoch cadence is counted in windows, a decode window is one cell, so left alone
+            // the tier's next decision lands `epoch_windows` decoded tokens in - the warm-up transient §320
+            // measured at ~30 ms/token over the first ~30-90 tokens of every reply.
+            if (r.produced == 1 && E.o.res_break_swaps >= 0)
+                E.hook.residency_break(E.o.res_break_swaps);
             const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
             if (v2_trace()) {
                 std::fprintf(stderr, "trace out %s: slot=%d tok=%d fed=%lld produced=%lld\n",
@@ -769,6 +783,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
     std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
                 hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
+    std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
+                o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
                   "cells, so a prompt block rides one window and its routed experts co-read deduped per layer;\n"
                   "0/1 is the M1a one-token arm)\n",

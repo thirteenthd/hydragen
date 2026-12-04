@@ -51,6 +51,18 @@ public:
         for (int64_t i = 0; i < n; ++i) ++c[(size_t) ids[i]];
     }
 
+    /// Decide at the NEXT window end whatever the epoch counter says, and raise that epoch's swap budget to
+    /// `min_swaps` for the decision.  The serve path calls this the moment a slot's prompt read ends: the
+    /// prompt's routed census is the census the reply is about to route, and the cadence alone does not use it
+    /// in time - a decode window is one cell, so `epoch_windows` windows is `epoch_windows` decoded tokens,
+    /// and §320 measured the reply's first ~30-90 tokens paying ~30 ms/token while the tier catches up.
+    /// The budget floor is the other half: one prompt read can name a hot set far larger than the steady-state
+    /// per-epoch cap can seat in a single decision.
+    void break_epoch(int64_t min_swaps = 0) {
+        force_epoch_ = true;
+        if (min_swaps > force_swaps_) force_swaps_ = min_swaps;
+    }
+
     /// One window done.  At the epoch boundary, retarget the tier: for every layer, the resident pairs the
     /// counts no longer favour give their slot to the counted pairs that are not resident, hottest candidate
     /// first, never evicting a pair hotter than its candidate, up to the per-epoch cap.
@@ -67,6 +79,8 @@ private:
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
     int64_t windows_ = 0;
+    bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
+    int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this
     std::vector<uint32_t> count_;   ///< per (layer, expert): this epoch's routing mass
 };
 

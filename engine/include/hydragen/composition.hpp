@@ -107,6 +107,12 @@ public:
     /// against the one-token arm - reads them by row here.
     const float* logits_row(size_t row) const;
 
+    /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
+    /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
+    /// the census its reply is about to route, and waiting for the epoch cadence to notice spends the first
+    /// ~30-90 decoded tokens cold.  `min_swaps` floors that epoch's swap budget for the whole network.
+    void residency_break(int64_t min_swaps = 0);
+
     /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
     void execute(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
