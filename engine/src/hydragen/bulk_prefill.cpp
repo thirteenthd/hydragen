@@ -756,11 +756,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (cudaEventRecord(p.ev_copy[wave & 1], p.copy_stream) != cudaSuccess ||
                 cudaStreamWaitEvent(s, p.ev_copy[wave & 1], 0) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
             if (pf_dbg_) {
-                std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld cap %lld ptr0 %llx ring %llx xq_e %llx scratch %llx parts %llx tok0 %d dst0 %d\n",
+                std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld cap %lld gu %d d %d blob %zu slot %lld gu_row %zu up_off %zu down_off %zu bytes %zu tail %zu had %d\n",
                              (long long) wave, (int) layer, n_groups, (long long) n_entries, (long long) pf_wave_entries_,
-                             (unsigned long long) p.h_grp_ptr[0], (unsigned long long) p.ring, (unsigned long long) p.xq_e,
-                             (unsigned long long) p.expert_scratch, (unsigned long long) p.parts,
-                             n_entries ? p.h_ent_tok[0] : -1, n_entries ? p.h_ent_dst[0] : -1);
+                             L.gu_type, L.d_type, lay.blob_bytes((size_t) layer), (long long) pf_slot_bytes_,
+                             L.gu_row, L.up_off, L.down_off, L.bytes, L.tail_off, (int) L.had_block);
+                for (int gg = 0; gg < n_groups; ++gg)
+                    std::fprintf(stderr, "  g%d ptr %llx start %d\n", gg, (unsigned long long) p.h_grp_ptr[gg],
+                                 p.h_grp_start[gg]);
                 std::fflush(stderr);
             }
             sk::native_expert_grouped(L, (const unsigned long long*) (p.plan_dev + p.ptr_off), p.plan_dev + 4,
@@ -769,6 +771,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                       p.parts, (void*) s, 0);
             // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
             if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
+            if (pf_dbg_) { std::fprintf(stderr, "pf wave %lld launched\n", (long long) wave); std::fflush(stderr); }
             pf_stats_.entries += n_entries;
             ++wave;
         }
