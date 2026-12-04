@@ -757,14 +757,17 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                                   (int) n, (void*) s)) {
                 err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
             }
+            if (pf_dbg_) pf_ck("q5 attn");
             if (sx.kv_rot) sk::fwht256_inplace_cuda(p.attn, n * NH, (void*) s);
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
+            if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
             // The indexer rows the chunk sealed go back to the co-paged arena.
             for (int64_t pos = pos0; pos < pos0 + n; ++pos)
                 if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
+            if (pf_dbg_) pf_ck("q5 scatter");
         }
 
         if (pf_dbg_) { tend(&t_q5, "q5"); tend(&t_qsa, "qsa"); cudaEventRecord(p.te0, s); }
