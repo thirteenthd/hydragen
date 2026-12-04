@@ -262,6 +262,11 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_ple, (size_t) PF * sk::NG_N_EMBD * 4, "h_ple");
     pin((void**) &p.h_nkeep, 4, "h_nkeep");
     pin((void**) &p.h_plan, (size_t) plan_words * 4, "h_plan");
+    p.h_plan_slot[0] = p.h_plan;
+    for (int i = 1; i < pf_plan_depth_; ++i)
+        pin((void**) &p.h_plan_slot[i], (size_t) plan_words * 4, "h_plan_slot");
+    for (int i = 0; i < pf_plan_depth_; ++i)
+        if (cudaEventCreateWithFlags(&p.ev_plan[i], cudaEventDisableTiming) != cudaSuccess) return false;
     pin((void**) &p.h_ent_tok, (size_t) capE * 4, "h_ent_tok");
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
     pin((void**) &p.h_grp_start, (size_t) (capE + 1) * 4, "h_grp_start");
@@ -862,25 +867,35 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 ++n_groups;
             }
             e = cur;
+            // The plan block is pinned and its upload is async, so later waves must not rewrite a block an
+            // earlier upload is still reading: four blocks rotate and a block waits on its own upload event
+            // before it is reused.  plan_dev itself is safe - its upload and its launch share one stream.
+            const int ps = (int) (wave % pf_plan_depth_);
+            if (wave >= pf_plan_depth_ && cudaEventSynchronize(p.ev_plan[ps]) != cudaSuccess) {
+                err = "bulk: the plan block event failed"; return false;
+            }
+            int32_t* hp = p.h_plan_slot[ps];
+            unsigned long long* hp_ptr = reinterpret_cast<unsigned long long*>(hp + p.ptr_off);
+            int32_t* dst_h = hp + 4 + (capE + 1);
+            int32_t* tok_h = dst_h + capE;
             p.h_grp_start[n_groups] = (int32_t) n_entries;   // the sentinel the kernel's range read needs
             // The group addresses go where the upload reads them: the plan's own pointer array, not the grouping
             // scratch they were counted into.  Uploading the wrong array hands the kernel stale blob addresses.
-            std::memcpy(p.h_ptr, p.h_grp_ptr, (size_t) n_groups * 8);
+            std::memcpy(hp_ptr, p.h_grp_ptr, (size_t) n_groups * 8);
             // ...and so do the group's entry offsets: the plan's start array is words 4..4+n_groups, and the
             // counting sort keeps them in its own scratch.
-            std::memcpy(p.h_plan + 4, p.h_grp_start, (size_t) (n_groups + 1) * 4);
-            p.h_plan[0] = n_groups;
-            p.h_plan[1] = (int32_t) n_entries;
-            int32_t* dst_h = p.h_plan + 4 + (capE + 1);
-            int32_t* tok_h = dst_h + capE;
+            std::memcpy(hp + 4, p.h_grp_start, (size_t) (n_groups + 1) * 4);
+            hp[0] = n_groups;
+            hp[1] = (int32_t) n_entries;
             std::memcpy(dst_h, p.h_ent_dst, (size_t) n_entries * 4);
             std::memcpy(tok_h, p.h_ent_tok, (size_t) n_entries * 4);
-            if (cudaMemcpyAsync(p.plan_dev, p.h_plan, (size_t) (4 + n_groups + 1) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            if (cudaMemcpyAsync(p.plan_dev, hp, (size_t) (4 + n_groups + 1) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
                 cudaMemcpyAsync(p.plan_dev + 4 + (capE + 1), dst_h, (size_t) n_entries * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
                 cudaMemcpyAsync(p.plan_dev + 4 + (capE + 1) + capE, tok_h, (size_t) n_entries * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(p.plan_dev + p.ptr_off, p.h_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                cudaMemcpyAsync(p.plan_dev + p.ptr_off, hp_ptr, (size_t) n_groups * 8, cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 err = "bulk: the plan upload failed"; return false;
             }
+            if (cudaEventRecord(p.ev_plan[ps], s) != cudaSuccess) { err = "bulk: the plan block event failed"; return false; }
             // The ring's copies were issued on the copy stream: record the event AFTER them and let the compute
             // stream wait, so the launch cannot read a blob that is still in flight.
             if (cudaEventRecord(p.ev_copy[wave & 1], p.copy_stream) != cudaSuccess ||

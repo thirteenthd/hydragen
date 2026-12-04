@@ -345,7 +345,9 @@ private:
         // pinned host staging
         int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_ids = nullptr;
         float *h_ple = nullptr, *h_w = nullptr;
-        int32_t* h_plan = nullptr;                ///< the plan block, pinned
+        int32_t* h_plan = nullptr;                ///< the plan block, pinned (slot 0)
+        int32_t* h_plan_slot[4] = {nullptr, nullptr, nullptr, nullptr};   ///< rotating pinned plan blocks
+        cudaEvent_t ev_plan[4] = {nullptr, nullptr, nullptr, nullptr};    ///< one per block: its upload's end
         unsigned long long* h_ptr = nullptr;
         int32_t* h_ent_tok = nullptr;             ///< pinned: entry -> token (grouped order)
         int32_t* h_ent_dst = nullptr;             ///< pinned: entry -> parts row (token*K + j)
@@ -364,6 +366,7 @@ private:
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
+    static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
