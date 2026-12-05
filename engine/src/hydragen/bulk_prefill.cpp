@@ -629,21 +629,31 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // The QSA norm+RoPE pair, transcribed from composition.cpp:975-994 (the fused arm and its fallback).
     const bool fuse_nr = sk::native_qsa_enabled() && sk::native_rope_enabled() &&
                          sk::native_norm_rope_usable((int) HD, (int) sh_.n_rot);
+    // The fused norm+RoPE and the native RoPE both cap their row count at 65,535 (gridDim.y, and their own
+    // argument check throws above it).  A 7,168-row chunk carries n*NH = 172,032 q rows and n*IQ indexer rows,
+    // so the pass goes round them in blocks: rows are independent and `positions` is indexed per row, so a
+    // block boundary is exact.  The window path never sees this because MT_ is 16.
+    constexpr int kNrMaxRows = 65535;
     auto norm_rope = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos,
                          const float* cos_tab, const float* sin_tab) {
-        if (fuse_nr && sk::native_norm_rope_usable(cols, (int) sh_.n_rot)) {
-            sk::native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) sh_.n_rot,
-                                         EPS, rope_, pos, (void*) s);
-            return;
+        for (int r0 = 0; r0 < rows; r0 += kNrMaxRows) {
+            const int nb = rows - r0 < kNrMaxRows ? rows - r0 : kNrMaxRows;
+            const int32_t* pp = pos ? pos + r0 : nullptr;
+            float* d = data + (int64_t) r0 * cols;
+            if (fuse_nr && sk::native_norm_rope_usable(cols, (int) sh_.n_rot)) {
+                sk::native_qsa_rms_norm_rope(d, cols, (const float*) norm->data, d, nb, cols, (int) sh_.n_rot,
+                                             EPS, rope_, pp, (void*) s);
+                continue;
+            }
+            if (sk::native_qsa_enabled())
+                sk::native_qsa_rms_norm_weighted(d, (const float*) norm->data, d, cols, nb, EPS, (void*) s);
+            else
+                sk::rms_norm_weighted(d, (const float*) norm->data, nb, cols, EPS, (void*) s);
+            if (sk::native_rope_enabled())
+                sk::native_rope_apply(d, d, nb, cols, (int) sh_.n_rot, rope_, pp, (void*) s);
+            else
+                sk::rope_neox_apply(d, d, nb, cols, (int) sh_.n_rot, cos_tab, sin_tab, pp, (void*) s);
         }
-        if (sk::native_qsa_enabled())
-            sk::native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, (void*) s);
-        else
-            sk::rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, (void*) s);
-        if (sk::native_rope_enabled())
-            sk::native_rope_apply(data, data, rows, cols, (int) sh_.n_rot, rope_, pos, (void*) s);
-        else
-            sk::rope_neox_apply(data, data, rows, cols, (int) sh_.n_rot, cos_tab, sin_tab, pos, (void*) s);
     };
     auto attn_pools = [](const sc::QsaState& st) {
         sk::QsaAttnPools q{};
@@ -860,9 +870,14 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                                 sx.max_cells, rope_, (void*) s);
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
-            if (fuse_nr)
-                sk::native_qsa_rms_norm_rope(p.qfull, 2 * HD, (const float*) wqn->data, p.qcur, (int) (n * NH),
-                                             (int) HD, (int) sh_.n_rot, EPS, rope_, p.pos, (void*) s);
+            if (fuse_nr) {
+                for (int64_t r0 = 0; r0 < n * NH; r0 += kNrMaxRows) {
+                    const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
+                    sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, 2 * HD, (const float*) wqn->data,
+                                                 p.qcur + r0 * HD, nb, (int) HD, (int) sh_.n_rot, EPS, rope_,
+                                                 p.pos + r0, (void*) s);
+                }
+            }
             else {
                 sk::copy_rows_strided(p.qcur, p.qfull, n * NH, HD, 2 * HD, (void*) s);
                 norm_rope(p.qcur, wqn, (int) (n * NH), (int) HD, p.pos, sx.cos_tab, sx.sin_tab);
