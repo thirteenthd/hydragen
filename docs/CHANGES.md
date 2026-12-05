@@ -12160,4 +12160,20 @@ decoders - the LEG A `time_in_gaps 47.52%` term, not a co-active blocker; (iii) 
 stderr; grep shows line 1188 is the binary's only non-protocol stdout write.  The (ii) cohort-pause
 during prompt reads stays in this posture and is priced by the re-run, not fixed by it.
 
+**DEFECT #2 (327b, pinned from the first 327 re-run, binary `4f728ed2`):** with 327a in, the
+wrapper batch path engaged (boot line gone; LEG B C4 `COACTIVE 4 residency_hist={0:570, 1:300,
+2:1139, 3:2541, 4:2529} mean=2.87`) and a second v2-vs-wrapper protocol gap surfaced: the
+DONE/BDONE **finish vocabulary**.  v1 law (`generate.cpp:21066`; DONE format 10368
+`<stop|length|cancel|nonfinite>`): a wrapper STOP ends the slot with finish `cancel`, which the
+wrapper's kill set (`server.py:2443`, `finish in ("stop","length","hold") -> return`) spares, so
+the preempted solo request reaches the promotion path (`prompt = list(ids) + out` -> BGEN) - the
+§322 STOP->BGEN preempt.  v2 ended `stop_req` slots with finish `stop` - the same word as a
+natural stop - so every `others()`-preempted solo request died at its preempt token count:
+`traces-v2-c4-327-fix.jsonl` WAVE 2: 7 of 8 requests `comp=3` (span 0.1 s), WAVE 4: 1 of 16
+`comp=3`; fill C2 0.13, C4 0.94.  The same signature is in §326 LEG A (C2 `comp=23`, C4 fill
+0.22) - the gap predates 327a and was only reachable on the batch path.  Wrapper vocabulary at
+`server.py:5167` (`"stop","length","cancel",...`) and `:2637` (slot->solo hand-back needs BDONE
+`cancel`).  Fix `fcb0787`: `stop_req` -> `cancel`, natural EOS -> `stop` (v1 word; was `eos`).
+Run-1 artifacts kept at `/var/tmp/opt327/run1-killdefect/`.
+
 **Invariants:** `STRATA_WINDOW_MAX_T = 16`; graph bucket keys untouched; decode VRAM law (`<= 960 MiB` C4, `>= 3,200` live slots); zero `strata_engine` link; `--prefill-chunk` routing (`N_fresh > 256` -> `BulkPrefillPass`); ms01 builds `-DCMAKE_CUDA_ARCHITECTURES=86-real`; `~/g9/bench.lock` acquired per GPU run and released at end; frozen `build-303` oracle and `~/g9/opt298/` read-only; canonical serve stays DOWN. counter 277.
