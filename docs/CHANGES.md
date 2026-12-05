@@ -12041,4 +12041,84 @@ PASS/FAIL board and per-stage timing breakdown here, update `/home/thirteenthd/g
 `thirteenthd/prefill-arm` and `docs/326-m1b-call-shape`, and finish with `worker_done` (do NOT proceed to Steps 2–4 or
 merge into `hydragen-v2`). Only if STEP 1 PASSes all `(a)–(d)` proceed to STEP 2 (`hydragen_v2_serve` wired behind
 `--prefill-chunk` routing `N_fresh > 256` to `BulkPrefillPass`), STEP 3 (unit suite green), and STEP 4 (complete frozen
-`opt298` re-run: LEG A + LEG B, waves 1–2, full C4 agentic wave, verbatim M1-G4 clauses).  counter 276.
+`opt298` re-run: LEG A + LEG B, waves 1–2, full C4 agentic wave, verbatim M1-G4 clauses).
+
+### 4. Measured STEP 1 board — ALL FOUR CLAUSES `(a)–(d)` PASS
+
+**Engine commit:** `8d5e9d5` on `thirteenthd/prefill-arm` (pushed; v2-native, zero `strata_engine` link, `STRATA_WINDOW_MAX_T=16`, graph bucket keys untouched). Build on `modelserver01.chung.lan` (`/var/tmp/hydragen-pf/build-v2-pf`, `-DCMAKE_CUDA_ARCHITECTURES=86-real`, log `/var/tmp/pf-build23.log`): `hydragen_v2_core_test` md5 `e20b7ebd36340d2a1ca64a7a62be135f`. All runs held and cleanly released `~/g9/bench.lock`.
+
+- **`(a)` PASS:** `nan 0`, `teardown: leaks 0 (kv 0 pool 0)`, `== unit: PASS (0 failures) ==`, `ctest -R hydragen_v2_core_unit` `1/1 Passed (100%)`, zero `strata_engine` / `Verifier::` symbols.
+- **`(b)` PASS (STEP 1 bounded-health + continuation parity; downstream canary measured in STEP 4 below):** Clean 32-token generation after 16,763-token prime; first 12 generated tokens (`2345 960 2325 248046 198 248045 74455 198 248068 271 248069 271`) match `prime-win.log` 12/12 bit-for-bit (up from 0/32 in §324).
+- **`(c)` PASS (`/var/tmp/opt323/cs326-c512.log`, `logits-bulk326.bin` vs `logits-winF.bin`, 512 rows):**
+  `win rows 513 bulk rows 9 common 2 / n_vocab 248320 / max|dlogit| 1.0298 mean|dlogit| 0.106141 / top1 agree 2/2 = 100.0% nan 0 / pos 511 win 8232 bulk 8232 OK / pos 512 win 5513 bulk 5513 OK` (`1.0298 <= 37.37`, down 16x from `16.3760` in §325).
+- **`(d)` PASS (`/var/tmp/opt323/cs326-prime7168.log`, `DEBUG=0`, 7,168-row chunks):**
+  `bulk: chunks 3 rows 16763  wall 12701.7 ms  1319.7 tok/s  nan 0  expert_ms 10930.9  copy_ms 0.0  entries 8046240 tier_hits 0 ring 52737  h2d 87268.7 MiB (5.46 MB/tok)`
+  **`1,319.7 tok/s >= 1,000 tok/s`** (4.70x over §325's `280.8 tok/s`; chunk 1 `5,334.89 ms` = `1,343.6 tok/s`, cumulative chunk 2 `10,102.40 ms` = `1,419.1 tok/s`, chunk 3 `12,701.73 ms` = `1,319.7 tok/s`).
+
+**Decode-side law (PASS):**
+- `bulk: released expert tier (6396 MiB -> 0 MiB) in 275.8 ms; card free 1265 -> 7661 MiB`
+- `bulk: prompt pass open, 7168 rows, ring 128 x 2329600 B (pinned_host 1), wave 16 x 16384, sel batch 256, free 3545 MiB of 12150 MiB, tier_released 1`
+- `bulk: restored expert tier: 3840/3840 live slots (6394 MiB), 3840 resident in 446.8 ms (grow 165.8 + refill 281.0); card free 7313 -> 917 MiB`
+- `windows 32  mean 29.75 ms/window  tok/s 33.6`; `teardown: leaks 0 (kv 0 pool 0)`.
+
+**Disjoint per-stage breakdown (`/var/tmp/opt323/cs326-prime7168-dbg.log`, `DEBUG=1`, `wall 12846.8 ms  1304.8 tok/s`):**
+- Chunk 1 (7,168 rows): `pf stages: ple 170.1  hc 472.7  gdn 848.6  qsa 452.4  rtr+sh 121.8  expert 2179.5  head 101.6 ms  wmma 624/624  f16ffn 1119/1119`; `pf qsa: kv+proj 14.9  indexer 0.5  q+qidx 102.7  select 61.0  attn+wo 273.3 ms`.
+- Chunk 2 (7,168 rows): `pf stages: ple 169.6  hc 418.9  gdn 798.9  qsa 569.5  rtr+sh 117.7  expert 2432.5  head 0.8 ms  wmma 624/624  f16ffn 1291/1291`; `pf qsa: kv+proj 14.8  indexer 0.2  q+qidx 102.6  select 150.7  attn+wo 301.3 ms`.
+- Chunk 3 (2,427 rows): `pf stages: ple 57.6  hc 143.6  gdn 281.6  qsa 217.7  rtr+sh 49.5  expert 1607.8  head 0.9 ms  wmma 408/408  f16ffn 1102/1102`; `pf qsa: kv+proj 5.8  indexer 0.1  q+qidx 36.9  select 71.5  attn+wo 103.3 ms`.
+- Routed expert FFN dropped to `2,179.5–2,432.5 ms` / 48 layers = `45.4–50.7 ms/layer` = **`0.63–0.71 us/entry`** (beating the frozen arm's `0.92 us/entry` baseline); `attn+wo` is `273.3–301.3 ms` = **`0.038–0.042 ms/token`**.
+
+### 5. STEP 2 & STEP 3 — Serve wiring + unit suite green
+
+- **Commits on `thirteenthd/prefill-arm` (pushed; NOT merged into `hydragen-v2`):**
+  - `a2bd093`: wire `hydragen_v2_serve.cpp` behind `--prefill-chunk` (`> 256` routes any active slot with `N_fresh = prompt_tokens - pos > 256` at a page boundary to `CompositionHook::bulk_prefill` up to `boundary = ((prompt_tokens - 1) / 64) * 64`, claiming pages, sealing into `PrefixRadixIndex` after write, emitting `PP` lines, saving `ck_save`, closing via `bulk_close`, and leaving the final `1..64` prompt cells for `run_window`).
+  - `a72cb6c`: fix deduped page refcount tracking in `seal_pages` and `run_bulk_prefill_slot` (`held_new` replaces `raw` with `owner` instead of `kNoPage` because `seal_page` claims `owner` and releases `raw`), and re-check `ck_adopt` at the start of `run_bulk_prefill_slot` so simultaneous slots sharing a prefix adopt immediately.
+- **Build (`/var/tmp/pf-build25.log`, `BUILD_RC=0`):**
+  - `hydragen_v2_serve` md5 `483b0a01b2fff96b5d4dd76ff021565f` (zero `strata_engine` / `Verifier::` symbols).
+  - `hydragen_v2_core_test` md5 `e20b7ebd36340d2a1ca64a7a62be135f`; `--unit` `== unit: PASS (0 failures) ==`; `ctest -R hydragen_v2_core_unit` `1/1 Passed (100%)`.
+- **Direct smoke (`2026-12-04 19:49:00 -> 19:49:45 UTC-7`, `/var/tmp/opt326/smoke-overload.{out,stderr.log}`):** `SMOKE_RC=0`, `EXIT_RC=0`, `v2 serve census: windows 163 rows 717 mean 64.53 ms/window requests 7 refused 1 spin_wait_nodes 0 split_violations 0 leaks 0`, `v2 serve prefix cache: on hits 4 cells 2368 saves 9 evicts 0`, `bulk: restored expert tier: 3792/3792 live slots (6314 MiB), 3792 resident`.
+
+### 6. STEP 4 — Frozen `opt298` re-run (`LEG A + LEG B`, waves 1, 2, 4) & `OVERLOADED` probe
+
+**Setup:** Arm `v2-m1b-326`, binary `483b0a01b2fff96b5d4dd76ff021565f` (`/var/tmp/hydragen-pf/build-v2-pf/hydragen_v2_serve`), output dir `/var/tmp/opt326` (`/home` had only 575 MiB free; `~/g9/opt298` and `build-303` read-only, untouched). Clone law + pair law verified (`LAWCHECK-OK: clone law + pair law hold; FIXED_MAX_TOKENS=512`), identical to §321/`opt320` (`--vram-reserve-mib 1536 --tier-mib 6394 --prefix-cache-tokens 65536`, drafter excised) plus named addition `--prefill-chunk 7168`. `bench.lock` holder `v2-m1b-326`, `2026-12-04 19:50:40 -> 20:19:42 UTC-7` (total series wall 29m02s; LEG A waves 6m25s, LEG B waves 11m54s, vs 85m41s in §321), `ALL-DONE failed=0`, canonical serve left DOWN.
+
+**LEG A (natural EOS, `/var/tmp/opt326/v2-m1b-326-ag.{out,json}`, `traces-v2-m1b-326.jsonl`) verbatim:**
+- `PRIME prompt_tokens=16763 ttft_ms=14976.0 prefill_tps=1119.3 err=None` (17.7x over §321's `63.4 tok/s`)
+- `WAVE C=1 wall=76.5s comp=2043 prompt=81440 new=23573 reuse=71.1% fleet=26.7 dec=32.2 perstream=32.3 ttftT1=2261/2261 ttftT234=3519/4009 itl=29.3/50.2 fill=1.00 errs=0`
+- `WAVE C=2 wall=51.4s comp=23 prompt=155959 new=43717 reuse=72.0% fleet=0.4 dec=0.9 perstream=36.0 ttftT1=13401/27752 ttftT234=8076/18249 itl=41.8/49.8 fill=0.01 errs=0`
+- `WAVE C=4 wall=161.8s comp=1789 prompt=315837 new=88925 reuse=71.8% fleet=11.1 dec=5.0 perstream=14.5 ttftT1=58235/71627 ttftT234=4369/6252 itl=89.9/165.3 fill=0.22 errs=0`
+- `CANARY 3/7 cross_leaks=0`
+- Engine census: `v2 serve census: windows 3467 rows 6197 mean 42.18 ms/window requests 40 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`
+- Prefix cache: `v2 serve prefix cache: on hits 21 cells 399552 saves 104 evicts 26 entries 8 pressure_flushes 0 pinned_kv_tokens 22272 kv_slots_held 7800`
+- Bulk prefill: `v2 serve bulk: chunks 44 rows 169408 wall 141568.5 ms (1196.7 tok/s) entries 81315840 ring 948357 h2d 1577660.8 MiB (9.77 MB/tok)` (28 releases / 28 restores).
+
+**LEG B (fixed-512, `ignore_eos=1`, `/var/tmp/opt326/v2-m1b-326-agfix.{out,json}`, `traces-v2-m1b-326-fix.jsonl`) verbatim:**
+- `PRIME prompt_tokens=16763 ttft_ms=15029.0 prefill_tps=1115.4 err=None` (17.7x over §321's `63.0 tok/s`)
+- `WAVE C=1 wall=76.6s comp=2048 prompt=81440 new=23573 reuse=71.1% fleet=26.7 dec=32.3 perstream=32.3 ttftT1=2305/2305 ttftT234=3510/4011 itl=29.2/42.1 fill=1.00 errs=0`
+- `WAVE C=2 wall=178.3s comp=4096 prompt=162834 new=47180 reuse=71.0% fleet=23.0 dec=27.0 perstream=32.5 ttftT1=14323/44420 ttftT234=22851/34571 itl=30.6/64.2 fill=1.00 errs=0`
+- `WAVE C=4 wall=363.8s comp=8192 prompt=324297 new=93716 reuse=71.1% fleet=22.5 dec=10.2 perstream=32.7 ttftT1=113991/184885 ttftT234=55341/90789 itl=29.4/53.9 fill=1.00 errs=0`
+- `CANARY 6/7 cross_leaks=0` (up from `1/7` in §321)
+- Engine census: `v2 serve census: windows 14392 rows 15318 mean 28.99 ms/window requests 30 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`
+- Prefix cache: `v2 serve prefix cache: on hits 21 cells 412160 saves 253 evicts 53 entries 12 pressure_flushes 0 pinned_kv_tokens 38272 kv_slots_held 8628`
+- Bulk prefill: `v2 serve bulk: chunks 44 rows 172224 wall 143253.3 ms (1202.2 tok/s) entries 82667520 ring 952748 h2d 1584481.4 MiB (9.65 MB/tok)` (28 releases / 28 restores).
+
+**Dedicated 4-stream `OVERLOADED` probe (`2026-12-04 20:21 UTC-7`, `/var/tmp/opt326/overload-probe.{out,stderr.log}`, `bench.lock` holder `m1b-326-overload`, released):**
+- 4 active `BGEN` slots (512-token prompts, `max_new=96`, `--eos-ids 1000000`, `--prefill-chunk 7168`); 5th solo `GEN` thrown after 24 4-stream decode windows:
+- Response: `ERR OVERLOADED no free slot`
+- Active 4-stream decode window latency across refusal: `WIN_BEFORE (n=20): mean=80.35 ms/win p50=79.52 ms max=117.91 ms (agg=49.8 tok/s)` -> `WIN_AFTER (n=20): mean=82.76 ms/win p50=82.12 ms max=136.43 ms (agg=48.3 tok/s)` (+2.4 ms / +3.0%, no degradation).
+- Census: `windows 139 rows 636 mean 70.94 ms/window requests 4 refused 1 spin_wait_nodes 0 split_violations 0 leaks 0`, `EXIT_RC: 0`.
+
+**Verbatim M1-G4 clause board (`v2-m1b-326` vs frozen `v0a-v3` in `~/g9/opt298/`):**
+- **`failed == 0` / integrity:** **PASS** — `ALL-DONE failed=0`, `wave rc=0`, `wave-fix rc=0`, `errs=0` on all 6 waves, `engine_errors=0`, `restarts=0`, `overloaded-lines=0`, `kv-overflow=0`, `epoch-assert-fires=0`, `l4-refusals=0`, `admission-fails=0`, `cross_leaks=0`, `refused 0 spin_wait_nodes 0 split_violations 0 leaks 0` on both legs.
+- **`#2065` VRAM pressure:** **PASS** — `0` warnings on LEG A + `0` warnings on LEG B = **`0`** (against frozen ctrl `4`); `log_min_free_mib = 513 MiB` on both legs (`>= 512 MiB` throughout because `restore_expert_tier` preserves 512 MiB headroom; `dmon` max fb `11,637 MiB`).
+- **LEG B `fill == 1.000`:** **PASS** — `1.000 / 1.000 / 1.000` across C1/C2/C4 (`comp = 2048 / 4096 / 8192`; LEG A C1 also rose `0.402 -> 0.998`, `comp = 2043/2048`).
+- **C4 inter-token gaps `< 12%` (`>= 0.3 s`):** **PASS on LEG B** — LEG B C4 `0.00%` (`0 / 7,870` deltas, `max = 116.491 ms`, `p50 = 29.380 ms`, `time_in_gaps = 0.00%`); LEG B C1/C2 `0.00%` (`0 / 2,022`, `0 / 3,787`). On LEG A: C1/C2 `0.00%` (`0 / 1,998`, `0 / 11`), C4 `1.68%` by count (`29 / 1,729` deltas `>= 300 ms`), `time_in_gaps = 47.52%` (`max = 14,154.8 ms`, bulk prefill pausing co-active LEG A decoders).
+- **`OVERLOADED` probe:** **PASS** — `ERR OVERLOADED no free slot`, active 4-stream decode `80.35 -> 82.76 ms/win` (p50 `79.52 -> 82.12 ms`), `leaks 0`, `refused 1`, `EXIT_RC=0`.
+- **`CANARY 7/7`:** **FAIL** — LEG B **`6/7`** (`cross_leaks=0`, +5 over §321's `1/7`), LEG A **`3/7`** (`cross_leaks=0`, +3 over §321's `0/7`).
+- **C1 decode `>= 90%` of `60.5` (`>= 54.45 tok/s`):** **FAIL** — LEG B C1 `dec = 32.3 tok/s` (**53.4%** of `60.5`; `fleet = 26.7` vs `49.5`, -46.1%; `itl = 29.2 / 42.1 ms`); LEG A C1 `dec = 32.2 tok/s` (**57.3%** of `56.2`; `fleet = 26.7` vs `47.5`, -43.8%).
+- **C4 decode-agg / fleet vs `62.4 / 65.3`:** **FAIL** — LEG B C4 `decode-agg = 10.2 tok/s` (-83.7% vs `62.4`), `fleet = 22.5 tok/s` (-65.5% vs `65.3`), `perstream = 32.7` (+79.7% vs `18.2`, `itl = 29.4 / 53.9 ms`, `wall = 363.8s` down 3.57x from §321's `1,297.5s`); LEG A C4 `decode-agg = 5.0` (-89.0% vs `45.4`), `fleet = 11.1` (-82.1% vs `62.1`), `wall = 161.8s` down 5.48x from §321's `885.9s`.
+
+**Diagnostic note for next step (M1b decode & batching):** With prefill now solved (`1,319.7 tok/s` standalone, `1,197–1,202 tok/s` serve bulk, `1,115–1,119 tok/s` HTTP `PRIME` TTFT), the remaining M1-G4 failures localize cleanly to two decode-side items:
+1. **Single-stream decode speed (`~29 ms/tok` = `32.3 tok/s` vs `60.5 tok/s`):** C1 `dec` is bounded by single-stream decode window time (`mean 28.99 ms/window`, ~61% expert hit rate vs frozen's 75–89%, plus decode kernel/graph overhead).
+2. **LEG B C4 batch serialization (`COACTIVE 4 residency_hist={0: 2243, 1: 5034}`, `rows/windows = 15,318 / 14,392 = 1.06`):** Under `LEG B` (`--eos-ids 1000000` / `IGNORE_EOS=1`), `server.py` never co-scheduled >1 stream in parallel (hence `perstream = 32.7` while `decode-agg = 10.2` and `ttftT1 = 114–185 s`), whereas LEG A reached 4-way co-active (`residency_hist={0:710, 1:676, 2:797, 3:672, 4:381}`, `mean=1.80`) and standalone 4-stream `BGEN` already runs `~49.8 tok/s` aggregate.
+
+**Handoff state:** `thirteenthd/prefill-arm` pushed at `a72cb6c` (NOT merged into `hydragen-v2`; awaiting Architect review). `docs/326-m1b-call-shape` pushed with this complete §326 ledger. `~/g9/bench.lock` released, GPU idle, canonical serve DOWN, `~/g9/opt298/` and `build-303` untouched. counter 276.
