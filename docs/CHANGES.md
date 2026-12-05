@@ -12808,6 +12808,49 @@ per-expert `slot_of(...) < 0` test - then the kept 2,625 slots cost nothing to r
 ones cost ~90 ms of copy instead of 280 ms of full refill. Unconfirmed static analysis: the loop body and the
 read-back law look reusable as written; it has not been run.
 
+### Addendum 329h — the merged hydragen-v2 tip unit-tested as one binary (ms01 `/var/tmp/hydragen-330m`, 19:31-19:59Z)
+
+Tree `/var/tmp/hydragen-330m` (mine alone; 329a/329b/329v2 untouched): `git clone` of `~/hydragen-sync180`,
+`checkout df0e7fc13367ea8c25a14b2dcdb26b6b0cd08f79` (`hydragen-v2`, the merge of `thirteenthd/decode-bank`
+@ `345d2152` into the B3/B4 prefill lineage), `dirty=0`. Configure from `../engine` with
+`-DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_WINDOW_MAX_T=16 -DSTRATA_GEOMETRY=flash_next
+-DSTRATA_BUILD_TESTS=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON
+-DSTRATA_PORTABLE=OFF -DHYDRAGEN_V2_KERNELS=ON -DSTRATA_ENABLE_CUDA=ON` (nvcc 13.1, same compiler Track A
+used). `cmake rc=0`; `ninja hydragen_v2_core_test` rc=0 with the link line `[138/138] Linking CXX executable
+hydragen_v2_core_test`; full `ninja` rc=0, 564/564, 255 link lines.
+
+    hydragen_v2_core_test  562d961125c62b0941a02412640a70ff
+    hydragen_v2_serve      d40dae85006f2ac54a7d04ee26b6c974
+
+`bench.lock` holder `units-330m`, taken 19:37:39Z, released 19:59:18Z (21 min 39 s). The build ran outside the
+lock and only after the card was free, per Track A's launch law. Full suite, `ctest -j 1 --output-on-failure`,
+`Total Test time (real) = 1299.05 sec`:
+
+    99% tests passed, 2 tests failed out of 339
+    142 - ple_parity (Failed)
+    338 - cuda_spill_guard (Failed)
+    12 tests did not run (Skipped): 54 io_priority, 153 platform_memory, 155 pinned_alias, 227 quant_golden_regen,
+      236 prefill_fused_iq_sm75, 239 prefill_fused_iq_ws, 317 expert_multi, 319 native_hadamard, 320 tq_cpu_parity,
+      321 tq_cpu_parity_avx2, 324 expert_parity, 325 pool_test
+
+**Verdict: merged-v2 units PASS (control-identical).** 337/339 by the ledger's convention (total minus
+failures), 325 actually executed and passed, 12 skipped, 2 failed - and both failures are the two Track A's
+control at `329v2` (`fed3868`) already produced: `142 ple_parity` and `338 cuda_spill_guard`. No new failure
+appears in the merged combination, and the two that the bank branch carried at `329a` (`78
+expert_cache_segmented_test`, `103 gr_upmix_parity`) are gone - the merge fixed them.
+
+**Failure reasons, verbatim, and how they compare to the control.**
+- `142 ple_parity`: `required PLE table is missing or incompatible:
+  ../../Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf (cannot open ...)`. A fixture-path gap in the
+  test's own expectation, byte-identical to the control's line. Not a code fault.
+- `338 cuda_spill_guard`: `3084 kernels on sm_86 ..., 472 use stack / local memory, 4 of them known from the
+  baseline, 38 not allowed`. The 38 `VIOLATION` lines are **byte-identical** to the control's (sorted diff, 38
+  vs 38 lines, no difference), and the per-library counts match except one: `libstrata_kernels.a` reports 472
+  stack/local users here against 471 at both controls (`fed3868` at `329v2` and the bank tip at `329a`). So one
+  kernel in `kernels.a` crossed into stack use in the merged combination; it is inside the allowed set, the
+  not-allowed count is unchanged at 38, and the guard's verdict is the same. Flagged as an observation, not a
+  regression claim - the extra user was not identified.
+
 **§329A — the bank branch, built, unit-tested, and re-run on the card (Track A terminal, 2026-12-05 17:20-19:15Z).**
 
 *Bank shape.* The dispatch's alternative clause is what applies: **`ae255af` cannot be lifted onto `4cc8172` alone.** `start2`/`dst2` and the second grouped launch exist only because `f6f86ad` wired the PCIe CSR into the v2 sink; on `4cc8172` the pool never writes them (the `for (q = 0; q < fetches; ++q)` loop at `expert_source.cpp:5143` does not run when `fetches == 0`), so the aliasing bug is inert there and the fix has no host. The branch therefore carries the mechanism with the path **default-off**:
