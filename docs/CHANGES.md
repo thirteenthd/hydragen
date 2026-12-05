@@ -12710,3 +12710,52 @@ arm-to-arm drift, so the honest statement is "no measurable cost", not "zero".  
 **Priority 2 — pin the exact v2-vs-v0a-v3 decode deltas (§329B, Track A terminal):** (a) why v2's PCIe streaming cost +69 s upload where v0a-v3's PCIe 4.40/L is net-positive — check serialized upload on the window stream vs async overlap with CPU pool + GPU hits; (b) why v2's T=1 non-pool cost is 18.1 ms (pub_wait 12.29 + exec 5.84) against v0a-v3's ~16.5 ms TOTAL at C1 — eager 48-layer launch overhead vs graph-captured decode window, and whether the frozen arm's `--spec 4` n-gram drafting accounts for part of its C1/C4 tok/s.
 
 **Gates FROZEN verbatim from §328:** PRIME >= 1,900 tok/s; C4 time_in_gaps < 12%; C1 decode >= 54.45; C4 decode >= 72; C4 fleet >= 75. Invariants unchanged (canary 7/7 LEG B, fill 1.000, failed 0, cross_leaks 0, leaks 0, #2065 0, spin_wait_nodes 0, <= 960 MiB C4 VRAM / >= 3,200 live slots, OVERLOADED PASS, STRATA_WINDOW_MAX_T=16, zero strata_engine link, frozen build-303 + ~/g9/opt298/ read-only, bench.lock honored, canonical serve DOWN). Hard-stop law stands. PRIME stays >= 1,900 for now: if footprint + teardown cuts lift PRIME to ~1,850-1,900 while decode clears, both tracks close together; if PRIME plateaus below 1,900 after decode goes green, ONLY the PRIME re-anchor escalates to the owner with a green decode board in hand. No full opt298 integration run until decode clears. Trees: /var/tmp/hydragen-329a (Track A terminal), /var/tmp/hydragen-329b (Track B terminal); exclusive ownership per worker. counter 279.
+
+### Addendum 329e — the keep law fixed, measured (engine `4e8c0fd`+`f70d6bf`, ms01 `/var/tmp/hydragen-329b/bld/hydragen_v2_core_test` md5 `176d978d24f245a5d370675199147264`, holder `pf-329e`, 18:31-18:38Z)
+
+Same fixtures and env as 329d. `keep ask 6656` means "ask for everything"; the trim-to-fit law decides.
+`room` and `pass need` are printed on the release line now.
+
+| arm | chunk / knobs | tier kept | pass tok/s | transition (grow + refill) | decode tok/s | decode hits |
+|---|---|---|---|---|---|---|
+| `g-c4-4352-k0` | 4,352 | 0 | 1,215.5 | 452.8 ms (172.2 + 280.6) | 25.0 | 2,097 |
+| `g-c4-4352` | 4,352 | 4,086 MiB / 2,625 slots | 1,273.7 | 63.0 ms (63.0 + 0.0) | 24.4 | 920 |
+| `g-c4-4352-rep` | 4,352 | 4,086 MiB / 2,625 slots | 1,288.7 | 62.6 ms (62.6 + 0.0) | 23.7 | 920 |
+| `g-c4-4352-foot` | 4,352, ring 96, wave entries 12,288 | 4,086 MiB / 2,625 slots | 1,293.6 | 63.0 ms (63.0 + 0.0) | 23.6 | 920 |
+| `g-c4-7168` | 7,168 | 2,922 MiB / 1,968 slots | 1,275.7 | 94.9 ms (94.8 + 0.0) | 23.6 | 793 |
+| `g-prime-nokeep` | 8,382, ring 192, depth 8 | 0 | 1,566.6 | 446.5 ms (166.4 + 280.1) | 34.2 | 7,657 |
+| `g-prime-keep` | 8,382, ring 192, depth 8 | 2,390 MiB / 1,654 slots | 1,555.5 | 102.9 ms (102.8 + 0.0) | 26.1 | 3,299 |
+| `g-prime-keep-rep` | 8,382, ring 192, depth 8 | 2,390 MiB / 1,654 slots | 1,555.6 | 103.6 ms (103.6 + 0.0) | 26.0 | 3,299 |
+
+**The 7,168-row case that died in 329d now runs**: room 2,922 MiB, 1,968 slots kept, pass open with 625 MiB
+free, `rc = 0`, `teardown: leaks 0`. The C4 turn at its serve-shaped 4,352-row chunk keeps **2,625 slots** —
+inside the ruling's 2,400-2,800 band — and the pass gets `tier_hits 1484`, `h2d 23,944.5 MiB` against the
+control's 26,249.7 (-8.8 %) and 1,273.7-1,288.7 tok/s against 1,215.5 (+4.8 to +6.0 %).
+
+**End to end, summing the printed components (pass + transition + 32 decode windows; derived, not measured wall):**
+C4 keep 4,792.2 ms against control 5,314.6 ms, **-9.8 %**. Prime keep 12,108.7 ms against control
+12,082.2 ms, **+0.2 %** - the transition saving (446.5 -> 102.9 ms) is paid straight back by the decode
+penalty (34.2 -> 26.0 tok/s).
+
+**PRIME gate: FAIL, unchanged by the keep.** 1,555.5 / 1,555.6 tok/s with the keep, 1,566.6 without, against
+the frozen 1,900. The keep moves the transition, not the sweep; §328's best (1,564.9) stands.
+
+**Fault 3, found in these arms: the regrown range never refills.** Every keep arm prints `refill 0.0 ms` and
+loses decode hits (920 against 2,097 at C4, 3,299 against 7,657 at prime). Two causes, both in
+`invalidate_residency_at_or_above`: it dropped `residency_` entries without touching the `admitted_` counter
+that `resident()` reports - so the restore's `3840 resident` overstates a table holding 2,625 - and it parked
+every layer's admission cursor at the old live ceiling, which is correct while the slots are unmapped but
+wrong once `grow()` brings them back: `admit()` then returns `kNotResident` for the whole regrown range, so
+the refill copies nothing and decode streams those experts from RAM. Fixed in `d6f8925`
+(`rewind_admission_cursors(kept)` re-parks each layer at `clamp(kept, lo, hi)`, which is exactly where its
+empty slots start, since the kept slice is the leading slots globally and layer ranges are contiguous).
+
+**Parity held on every arm above.** The 32-token continuation tails are identical between keep and nokeep on
+both fixtures (`c4_0`: `59227 94960 51257 60975 35573 ...`; prime: `2345 960 2325 248046 198 ...`), the census
+line is identical (`split_violations 0 refused 0 eager_windows 32`), and `teardown: leaks 0 (kv 0 pool 0)`
+everywhere. The decode penalty is streamed bytes, never wrong bytes.
+
+**One arithmetic note on the constant.** `pf_need = rows x 433,868 + (1291 << 20)` applies the census's
+row-independent figure as MiB, not MB, so it over-reserves by ~60 MiB (printed `pass need 3091 MiB` at 4,352
+rows against 3,031 MiB from the census figures). Conservative direction, left as is.
+
