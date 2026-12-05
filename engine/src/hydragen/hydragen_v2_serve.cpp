@@ -1204,6 +1204,19 @@ int main(int argc, char** argv) {
     // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
     hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
     if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
+    // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
+    // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
+    // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
+    // the tree because the start2 plan-block fix (ae255af) only has meaning with the PCIe CSR present,
+    // but both levers are HELD OFF in the banked build: a flag that asks for one is reported and
+    // ignored unless the operator sets HYDRAGEN_V2_LEVERS=1, which is the door the §329B diagnosis
+    // arms walk through.  Default path unchanged.
+    if ((o.pcie_frac > 0.0 || o.tier_rebalance) && !std::getenv("HYDRAGEN_V2_LEVERS")) {
+        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac and --tier-rebalance are HELD OFF by the "
+                             "§329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_LEVERS=1 to arm\n");
+        o.pcie_frac = 0.0;
+        o.tier_rebalance = false;
+    }
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.
     hc.pcie_frac = o.pcie_frac;
