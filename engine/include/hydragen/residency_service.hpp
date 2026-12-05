@@ -42,6 +42,13 @@ public:
         /// is only taken when the candidate is hotter by `victim + (victim >> shift)`; shift=30 makes the band
         /// one count, which is the pre-A2b rule (strictly hotter).
         int swap_margin_shift = 1;
+        /// §331 integrity instrument (kept from §330c, where it caught the async staging race): read back K
+        /// published DEVICE slots per epoch and compare each against the arena source blob for the pair the
+        /// residency table names in that slot.  This is the check the §330 boards lacked - it asks whether the
+        /// bytes in VRAM are the bytes the table claims, not whether a copy ran.  0 = off (the default, and the
+        /// engine path stays byte-identical); the read-back is a blocking D2H, so it belongs on an integrity arm,
+        /// never on a timing arm.
+        int64_t verify_per_epoch = 0;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -63,6 +70,10 @@ public:
         int64_t stage_ns = 0;         // pass 3: blob_stable + host copy into the pinned staging buffer
         int64_t issue_ns = 0;         // pass 3: cudaMemcpyAsync + cudaEventRecord
         int64_t sync_ns = 0;          // pass 3: cudaEventSynchronize waits on the staging buffers
+        // §331 integrity: device-slot read-backs compared against the arena source blob they should equal.
+        int64_t verify_checked = 0;    // read-backs compared
+        int64_t verify_bad = 0;        // and the mismatches: a slot the table names resident holds other bytes
+        int64_t verify_skipped = 0;    // slots that changed hands before the re-checkpoint, so not comparable
     };
 
     ResidencyService() = default;
@@ -113,6 +124,11 @@ public:
 
 private:
     void free_staging();
+    /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
+    /// arena source blob for the pair the residency table still names in it.  A slot that changed hands in the
+    /// meantime is skipped, not failed.
+    void verify_recheckpoint(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+                             std::string& err);
     Config cfg_;
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
@@ -126,6 +142,16 @@ private:
     uint8_t* pin_buf_[2] = {nullptr, nullptr};
     size_t pin_bytes_ = 0;
     void* pin_ev_[2] = {nullptr, nullptr};
+
+    // §331 integrity sampling: the slots published at the last boundary, re-read at the next one.  `verify_stream_`
+    // is the stream those copies were enqueued on: ExpertCache::verify_slot reads back on the LEGACY stream, which
+    // is NOT ordered against a non-blocking stream's copies (expert_cache.hpp:239-244 says so explicitly), so the
+    // re-checkpoint syncs this stream first.  The pinned double-buffer's events are re-recorded by later epochs,
+    // so they are not an unambiguous proof for a particular copy; the stream sync is.
+    struct Verify { int32_t layer, incoming, slot; int64_t bytes; };
+    std::vector<Verify> verify_pending_;
+    int64_t verify_taken_ = 0;      ///< samples taken for the decision now publishing (reset at each boundary)
+    void* verify_stream_ = nullptr; ///< the stream the sampled copies were enqueued on
 };
 
 }  // namespace hydragen

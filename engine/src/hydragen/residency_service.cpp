@@ -39,6 +39,47 @@ void ResidencyService::free_staging() {
     pin_bytes_ = 0;
 }
 
+
+// §331 integrity: the re-checkpoint half of the device-slot checksum, ported from the §330c async harness onto the
+// synchronous publish path.  Every slot sampled at the previous boundary is read back from VRAM and compared
+// against the arena source blob for the pair the residency table STILL names in it.  This is the check the §330
+// boards did not have: a staging race that publishes the wrong expert's bytes raises the hit rate, lowers the pool
+// cost and keeps every leak counter at zero - which is exactly what the §330 async arm showed (hit 58.61 -> 87.56%,
+// C1 31.9 -> 54.6, canary 0/5 with cross_leaks 0).  "A copy ran" is not the claim; "the bytes in the slot are the
+// arena bytes of the expert the table names" is.
+void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+                                           std::string& err) {
+    if (verify_pending_.empty()) return;
+    // Ordering proof first.  The publish pass enqueued these copies on the caller's stream; verify_slot reads
+    // back on the legacy stream, which is not ordered against a non-blocking stream (expert_cache.hpp:239-244).
+    // One host-side sync of the publish stream puts every sampled copy in the past.
+    if (verify_stream_ != nullptr) cudaStreamSynchronize(static_cast<cudaStream_t>(verify_stream_));
+    for (const Verify& v : verify_pending_) {
+        // A slot that changed hands since the publish legitimately holds other bytes: skip, never fail.
+        const int32_t cur = cache.slot_of(v.layer, v.incoming);
+        if (cur != v.slot) { ++st_.verify_skipped; continue; }
+        const uint8_t* b = src.blob_stable(v.layer, v.incoming);
+        if (b == nullptr) { ++st_.verify_skipped; continue; }
+        std::string verr;
+        if (cache.verify_slot(v.slot, b, verr, v.bytes)) { ++st_.verify_checked; continue; }
+        ++st_.verify_checked;
+        // verify_slot reports a driver failure and a byte mismatch in the same shape; only the second is a
+        // checksum failure, so a read-back that could not run must not be counted as corrupt bytes.
+        if (verr.find("differs from the arena") == std::string::npos) {
+            if (err.empty()) err = "residency verify read-back: " + verr;
+            ++st_.verify_skipped;
+            continue;
+        }
+        ++st_.verify_bad;
+        if (st_.verify_bad <= 5) {   // enough detail to localise the slot class without flooding a board log
+            std::fprintf(stderr, "residency verify MISMATCH: layer %d expert %d slot %d (%lld B published): %s\n",
+                         (int) v.layer, (int) v.incoming, (int) v.slot, (long long) v.bytes, verr.c_str());
+            std::fflush(stderr);
+        }
+    }
+    verify_pending_.clear();
+}
+
 void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_expert) {
     free_staging();
     cfg_ = cfg;
@@ -48,6 +89,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     force_epoch_ = false;
     force_swaps_ = 0;
     st_ = Stats{};
+    verify_pending_.clear();
+    verify_taken_ = 0;
+    verify_stream_ = nullptr;
     if (cfg_.enabled)    count_w_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
     count_b_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
 }
@@ -67,6 +111,17 @@ void ResidencyService::close() {
                          (double) st_.epochs,
                      (long long) cfg_.epoch_windows);
     }
+    if (cfg_.verify_per_epoch > 0) {
+        // Samples still queued when the board ended never got their re-checkpoint window; count them, do not
+        // quietly drop them - the close line's skipped must explain the gap between budget x epochs and checked.
+        st_.verify_skipped += (int64_t) verify_pending_.size();
+        verify_pending_.clear();
+        std::fprintf(stderr,
+                     "residency verify: device read-backs checked %lld MISMATCH %lld skipped %lld "
+                     "(budget %lld per epoch)\n",
+                     (long long) st_.verify_checked, (long long) st_.verify_bad,
+                     (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch);
+    }
     free_staging();
     count_w_.clear();
     count_b_.clear();
@@ -85,6 +140,11 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     force_epoch_ = false;
     ++st_.epochs;
     st_.last_epoch_swaps = 0;
+
+    // §331 integrity: re-read the slots published at the PREVIOUS boundary before this one decides or queues
+    // anything, so every sampled slot has already been read by at least one window kernel.  Off by default.
+    if (cfg_.verify_per_epoch > 0) verify_recheckpoint(cache, src, err);
+    verify_taken_ = 0;   // the checksum sample budget is per decision, not per board
 
     // §328 A2: the tier answers WINDOW traffic - a bulk pass runs with the tier released (bulk_open clears
     // residency), so its routing mass describes a corpus the tier is never asked about.  Rank by the window
@@ -269,6 +329,13 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             cache.assign_slot(s.layer, s.incoming, s.slot);
         }
         r[s.incoming] = s.slot;
+        // §331 integrity: sample a few published slots per epoch and re-read them at the next boundary, so the
+        // claim tested is "the bytes in VRAM are the arena bytes of the expert the table names", not "a copy ran".
+        if (cfg_.verify_per_epoch > 0 && verify_taken_ < cfg_.verify_per_epoch) {
+            verify_pending_.push_back({s.layer, s.incoming, s.slot, nb});
+            verify_stream_ = stream;
+            ++verify_taken_;
+        }
         st_.issue_ns += ns_since(t_issue);
         ++st_.swaps;
         ++st_.last_epoch_swaps;

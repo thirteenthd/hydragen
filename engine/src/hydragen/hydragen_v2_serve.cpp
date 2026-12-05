@@ -1204,6 +1204,11 @@ int main(int argc, char** argv) {
     // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
     hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
     if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
+    // §331 integrity instrument (kept from §330c): read back K published device slots per epoch and compare each
+    // against the arena source blob the residency table claims it holds.  Off by default; the read-back is a
+    // blocking D2H, so it belongs on an integrity arm, never on a timing arm.
+    if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY"))
+        hc.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
     // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
     // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
     // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
