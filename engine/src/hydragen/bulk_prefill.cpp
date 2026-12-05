@@ -323,6 +323,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     // (hottest prompt-routed experts first, profile fallback for any remaining empty slots so fill == 1.000).
     // When the residency service is off (standalone --hits without HYDRAGEN_V2_RESIDENCY), refill from profile.
     const bool partial_keep = tier_kept_slots_ > 0 && tier_kept_slots_ < xc.slots();
+    if (partial_keep) xc.rewind_admission_cursors(tier_kept_slots_);   // the regrown range must be fillable
     if (!res_.empty()) {
         // A partial release left the kept slice's bytes and residency entries intact: wiping res_ here would
         // discard the warm entries and pay a full refill on every leg, which is the cost §329 is trying to remove.

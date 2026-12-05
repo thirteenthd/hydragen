@@ -192,14 +192,33 @@ public:
     /// stay valid.  Additive: no existing caller's behaviour changes.
     void invalidate_residency_at_or_above(int64_t slot) {
         if (slot < 0) slot = 0;
+        int64_t dropped = 0;
         for (auto& r : residency_)
-            if (r >= slot) r = kNotResident;
+            if (r >= slot) { r = kNotResident; ++dropped; }
+        // resident() reports the counter, not the table: a drop that leaves the counter alone prints a
+        // tier fuller than it is (measured: 2,625 of 3,840 entries live, `3840 resident` printed).
+        if (per_layer_) admitted_ -= dropped; else next_free_ -= dropped;
         for (int64_t l = 0; l < n_layers_; ++l) {
             int64_t lo = 0, hi = 0;
             layer_slot_range(l, lo, hi);
             if (hi > live_slots_) hi = live_slots_;
             if (hi < lo) hi = lo;
             if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) hi;
+        }
+    }
+
+    /// After grow() has brought the released slots back, the admission cursors parked by
+    /// invalidate_residency_at_or_above must come back with them or nothing can fill the regrown range:
+    /// admit() hands out layer_next_[l]++ and a cursor parked at the old live ceiling returns
+    /// kNotResident for every one of them, so the refill copies nothing (measured: `refill 0.0 ms`,
+    /// decode hits 920 against the control's 2,097).  The kept slice is the leading slots GLOBALLY and
+    /// layer ranges are contiguous, so each layer's empty slots start at clamp(kept_slots, lo, hi).
+    void rewind_admission_cursors(int64_t kept_slots) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            int64_t c = kept_slots < lo ? lo : (kept_slots > hi ? hi : kept_slots);
+            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) c;
         }
     }
 
