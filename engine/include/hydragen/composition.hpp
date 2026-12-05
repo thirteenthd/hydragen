@@ -360,15 +360,15 @@ private:
         uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
         uint8_t* h_ring = nullptr;                ///< pinned host staging ring (same shape; null: pageable fallback)
         cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
-        cudaEvent_t ev_copy[4] = {nullptr, nullptr, nullptr, nullptr};
-        cudaEvent_t ev_calc[4] = {nullptr, nullptr, nullptr, nullptr};
+        cudaEvent_t ev_copy[16] = {};   ///< one per ring group (see pf_ring_depth_)
+        cudaEvent_t ev_calc[16] = {};   ///< the compute stream's use of that ring group
         cudaEvent_t ev_expert_a = nullptr, ev_expert_b = nullptr;
         // pinned host staging
         int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_ids = nullptr;
         float *h_ple = nullptr, *h_w = nullptr;
         int32_t* h_plan = nullptr;                ///< the plan block, pinned (slot 0)
-        int32_t* h_plan_slot[4] = {nullptr, nullptr, nullptr, nullptr};   ///< rotating pinned plan blocks
-        cudaEvent_t ev_plan[4] = {nullptr, nullptr, nullptr, nullptr};    ///< one per block: its upload's end
+        int32_t* h_plan_slot[16] = {};  ///< rotating pinned plan blocks
+        cudaEvent_t ev_plan[16] = {};   ///< one per plan block: its upload's end
         unsigned long long* h_ptr = nullptr;
         int32_t* h_ent_tok = nullptr;             ///< pinned: entry -> token (grouped order)
         int32_t* h_ent_dst = nullptr;             ///< pinned: entry -> parts row (token*K + j)
@@ -420,8 +420,11 @@ private:
     int64_t pf_f16_hits_ = 0, pf_f16_misses_ = 0;    ///< expert waves the FP16 FFN took / had to hand back
     int64_t pf_xh_cols_ = 0;  ///< widest projection input the FP16 activation image holds (zmax)
     int64_t pf_xh_cap_ = 0;   ///< halves in p.xh: pf_rows_ * pf_xh_cols_
-    static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
-    static constexpr int pf_ring_depth_ = 4;   ///< rotating expert ring slots (copy overlaps compute across waves)
+    int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async); HYDRAGEN_V2_PF_PLAN_DEPTH
+    int pf_ring_depth_ = 4;   ///< rotating expert ring groups (copy overlaps compute across waves);
+                              ///< HYDRAGEN_V2_PF_RING_DEPTH.  The wave loop's plan gate (ev_plan) and the copy
+                              ///< stream's ring gate (ev_calc) both cap how far ahead of the expert FFN the host
+                              ///< may stage blobs, so they are the pass's copy-pipeline depth.
     int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass

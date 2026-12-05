@@ -125,6 +125,14 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         if (q > 0) { pf_wave_entries_ = q; env_wave_entries = true; }
     }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_PLAN_DEPTH")) {
+        const long long q = std::atoll(v);
+        if (q >= 1 && q <= 16) pf_plan_depth_ = (int) q;
+    }
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING_DEPTH")) {
+        const long long q = std::atoll(v);
+        if (q >= 1 && q <= 16) pf_ring_depth_ = (int) q;
+    }
     if (pf_ring_slots_ < pf_ring_depth_) pf_ring_slots_ = pf_ring_depth_;
     if (pf_wave_ > pf_ring_slots_ / pf_ring_depth_) pf_wave_ = pf_ring_slots_ / pf_ring_depth_;
     if (max_rows <= 0) {
@@ -194,11 +202,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     size_t f_open = 0;
     cudaMemGetInfo(&f_open, &t_total);
     std::fprintf(stderr,
-                 "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d), wave %lld x %lld, "
-                 "sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
+                 "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d, groups %d), wave %lld x %lld, "
+                 "plan blocks %d, sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
                  (long long) pf_rows_, (long long) pf_ring_slots_, (long long) pf_slot_bytes_,
-                 pf_->h_ring ? 1 : 0, (long long) pf_wave_, (long long) pf_wave_entries_,
-                 (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
+                 pf_->h_ring ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
+                 pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
     return true;
 }
 
