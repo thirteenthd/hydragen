@@ -251,14 +251,25 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
 bool ModelCore::fill_expert_tier(std::string& err) {
     if (!loaded_) { err = "ModelCore::fill_expert_tier: the model is not loaded"; return false; }
     if (!cache_.valid()) { err = "ModelCore::fill_expert_tier: the tier is not open"; return false; }
-    if (cache_.resident() > 0) return true;   // already filled
+    // "Already filled" is a question about the live ceiling, not about zero.  A §329 partial keep leaves the
+    // kept slice resident and the regrown range EMPTY (bulk_prefill.cpp:323), and this early return on
+    // resident() > 0 skipped the refill outright: the restore banner printed the full slot count while the
+    // regrown slots held nothing, so decode streamed them from RAM (measured 329e: refill 0.0 ms, C4 keep
+    // 24.4 tok/s against the control's 25.5, prime keep 26.3 against 34.2).  admit() only hands out free
+    // slots, so a tier already at its ceiling still takes the same no-op exit as before.
+    if (cache_.resident() >= cache_.slots()) return true;   // already filled
     const auto& lay = strata::kernels::cpu::expert_layout();
     // The arena is one mmap of the pack (open_expert_tier sized the tier to fit its RAM); touch the ranking in
     // blocks so the page cache has the blobs before each copy.  Without this the fill crawls at fault speed.
     std::vector<std::pair<int32_t, int32_t>> block;
+    std::pair<int32_t, int32_t> probe_pair{-1, -1};   // the first slot THIS call wrote
     int64_t filled = 0, bytes = 0;
     for (size_t i = 0; i < ranked_.size(); ++i) {
         const auto& pr = ranked_[i];
+        // A refill runs beside a warm kept slice, and admit() hands an already-resident pair back its existing
+        // slot: re-copying it would put the kept bytes on the wire again (2,625 slots = 4.4 GB on the measured
+        // c4 keep).  The kept slice needs nothing; only the empty range does.
+        if (cache_.slot_of(pr.first, pr.second) != strata::core::kNotResident) continue;
         const int32_t slot = cache_.admit(pr.first, pr.second);
         if (slot == strata::core::kNotResident) continue;   // this layer's quota is full; other layers still have slots
         if ((int64_t) block.size() >= 256) {
@@ -274,13 +285,17 @@ bool ModelCore::fill_expert_tier(std::string& err) {
         }
         bytes += (int64_t) lay.blob_bytes(pr.first);
         ++filled;
+        if (probe_pair.first < 0) probe_pair = pr;
     }
     if (!block.empty()) src_.advise_pairs(block.data(), (int64_t) block.size());
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "ModelCore::fill_expert_tier: the fills did not land"; return false; }
     // One slot read back and compared (the shipped law): a residency table right about indices and wrong about
     // bytes produces a plausible token, the most expensive failure mode this project keeps paying for.
     if (filled > 0) {
-        const auto& pr = ranked_[0];
+        // Read back a slot THIS call wrote, not ranked_[0]: on a refill the first ranked pair can belong to a
+        // layer whose quota was already full, so it was never written here and comparing it against its blob
+        // would fail the law by accident.  On a cold fill probe_pair IS ranked_[0], so the shipped check stands.
+        const auto& pr = probe_pair;
         const int32_t slot = cache_.slot_of(pr.first, pr.second);
         const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
         std::vector<uint8_t> back((size_t) nb);
