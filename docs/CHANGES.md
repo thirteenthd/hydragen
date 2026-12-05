@@ -12523,3 +12523,94 @@ runs 10,716.0 ms and with them off (`b6-best-r3-noenv`, `HYDRAGEN_V2_PF_PROBE=1`
 10,755.4 ms — the spans read 0.37 % *faster* than no spans, which is inside the 0.09 % spread plus
 arm-to-arm drift, so the honest statement is "no measurable cost", not "zero".  No Phase 3 arms were run; `thirteenthd/prefill-perf` @
 `fed3868` is the bankable tip and remains unmerged.
+## §329 (counter 279) — Track B: keep a warm expert tier resident across prefills (arm a)
+
+Architect ruling (counter 279), Track B scope: priority 1 is the warm resident expert tier. The frozen
+v0a-v3 baseline keeps its 2,344-slot tier resident across prefills and hits 76.1 % at C1 ~60.5 tok/s on this
+card; v2 wipes its 3,792-slot tier 28x/leg at 730 ms teardown each and loses 44.47 % of C4 wall to those gaps.
+Two arms: (a) cut the prompt pass's per-row device footprint so a ~2,400-2,800-slot warm tier survives medium
+Turn 2-4 prefills, (b) coalesce concurrent Turn 2-4 arrivals into one multi-segment sweep. Tree
+`/var/tmp/hydragen-329b` (new; 328b not reused), anatomy before fix code, gates frozen verbatim
+(PRIME >= 1,900 tok/s, C4 `time_in_gaps` < 12 %), hard-stop law, `bench.lock` per GPU run.
+
+Engine base: `hydragen-v2 @ fed3868` (the §328 B4 depth knobs, merged by the Architect). Track B works on
+`thirteenthd/prefill-329`, cut at that SHA so the merged tip stays where it was merged.
+
+### Addendum 329a — the pass's footprint, per buffer, measured (engine `2aa8081`)
+
+Anatomy before fix code, as the ruling requires. `HYDRAGEN_V2_PF_ALLOC=1` records every `cudaMalloc` and
+`cudaMallocHost` the pass makes with its byte count and prints them biggest-first with the tier's
+slot/segment/mapped arithmetic and the card's free bytes at open. Run at four row counts (7,168 / 3,584 /
+1,792 / 896) on the C4 fixture (4,352 tokens, `--max-new 32 --hits`,
+`HYDRAGEN_V2_TIER_RESERVE_MIB=1536 HYDRAGEN_V2_PF_I8=1 STRATA_EXPERT_I8=1`), ms01
+`/var/tmp/hydragen-329b/bld/hydragen_v2_core_test` md5 `0d025a249ea2b066b0708544701e9629`, holder `pf-329b`,
+all four arms `rc = 0`. A buffer whose bytes halve when the rows halve is per-row; one that does not is
+row-independent.
+
+| buffer | bytes at 7,168 rows | B/row | at 3,584 rows | class |
+|---|---|---|---|---|
+| `parts` | 734.0 MB | 102,400 | 367.0 MB | per-row |
+| `qfull` | 352.3 MB | 49,152 | 176.2 MB | per-row |
+| `expert ring` | 298.2 MB | 41,600 | 298.2 MB | fixed |
+| `ple_key` | 293.6 MB | 40,960 | 146.8 MB | per-row |
+| `R` | 293.6 MB | 40,960 | 146.8 MB | per-row |
+| `qcur` | 176.2 MB | 24,576 | 88.1 MB | per-row |
+| `attn32` | 176.2 MB | 24,576 | 88.1 MB | per-row |
+| `attn` | 176.2 MB | 24,576 | 88.1 MB | per-row |
+| `fp16 down product` | 167.8 MB | 23,406 | 146.8 MB | entry/wave |
+| `expert scratch` | 137.6 MB | 19,200 | 120.4 MB | entry/wave |
+| `fp16 activation image` | 88.1 MB | 12,288 | 44.0 MB | per-row |
+| `qkv` | 83.9 MB | 11,703 | 83.9 MB | fixed |
+| `hc_gated` | 83.9 MB | 11,703 | 83.9 MB | fixed |
+| `h` | 83.9 MB | 11,703 | 83.9 MB | fixed |
+| `fp16 gate/up product` | 83.9 MB | 11,703 | 73.4 MB | entry/wave |
+| `fp16 entry activations` | 83.9 MB | 11,703 | 73.4 MB | entry/wave |
+| `shared` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `ple_val` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `ple` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `mixed` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `h_ple*` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `emb` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `bo` | 73.4 MB | 10,240 | 36.7 MB | per-row |
+| `deq_w` | 67.1 MB | 9,362 | 67.1 MB | fixed |
+| `sel` | 58.8 MB | 8,204 | 29.4 MB | per-row |
+| `z` | 50.3 MB | 7,022 | 50.3 MB | fixed |
+| *24 smaller buffers* | 397.5 MB | 55,452 | 267.3 MB | mixed |
+
+Split at 7,168 rows: per-row 3,110 MB (433,868 B/row, of which 78.0 MB is pinned host), row-independent fixed 780 MB, entry/wave-scaled 511 MB.  Device total 4,123 MiB, pinned host 78 MiB, card free at open 3,547 MiB of 12,150 MiB with the tier already released.
+
+**What this corrects in the ruling's arithmetic.** 603,717 B/row is `device_bytes / rows` at 7,168 rows, which
+folds 1,291 MB of row-independent cost — the 298 MB copy ring, the 494 MB entry-space FFN images
+(`dm`, `expert scratch`, `gu_out`, `xf`, `hh`), the 252 MB GDN row-block buffers (`qkv`, `h`, `hc_gated`), the
+67 MB dequant scratch — into a per-row rate. The measured per-row price is 433,868 B/row and the
+row-independent floor is 1,291 MB. Two consequences for arm (a): a 4,352-row turn costs the pass ~3,030 MiB measured,
+against the ~2,500 MiB the flat rate predicts, and 17.6 % of the whole footprint sits in one buffer (`parts`,
+`rows x K x n_embd x 4`).
+
+### Addendum 329b — the tier-live budget, measured (same binary, arms `c-keep-7168`, `c-keep-1792`)
+
+With `HYDRAGEN_V2_PF_TIER_RELEASE=0` — the §328 B2 keep law — on the same fixture: at 7,168 rows the open
+ladder walks 7,168 -> 3,584 -> 1,792 -> 896 and opens at 896 rows with 247 MiB free, then
+`iq_embed_rows: out of memory` (`rc = 1`); at 1,792 rows the same walk and the same failure. The tier at
+3,840 slots leaves ~1,295 MiB free and the pass at 1,792 rows needs 1,632 MiB. This confirms §328 addendum
+328d from the other side: an unconditional keep starves both the pass and the KV page pool, so a keep has to
+be *budgeted against the pass*, not asked for absolutely.
+
+### Addendum 329c — the keep mechanism (engine `0b6ef13`, `6665825`)
+
+`HYDRAGEN_V2_PF_TIER_KEEP_MIB` asks for that much of the tier's **leading** segments to stay mapped through
+the pass. The request is trimmed to fit before anything is released:
+
+    room = free + tier_mapped - est_need - 512 MiB        (est_need = rows x 450000 + ring + 450 MiB)
+    keep = min(ask, room) rounded DOWN to a segment boundary
+
+so the release funds the keep and the pass plus 512 MiB of headroom is always paid for first — which is the
+difference between §329's budgeted keep and §328 B2's unconditional one. The kept slots keep their bytes *and*
+their residency entries: `ExpertCache::invalidate_residency_at_or_above(slot)` (additive; drops only entries
+pointing past the kept boundary and parks each layer's admission cursor at the end of its live range so
+`admit()` cannot hand out an unmapped slot) replaces `clear_residency()` on this path only. At the
+prompt->decode transition `restore_expert_tier` then skips the wholesale `res_` wipe and calls
+`break_epoch(released_slots)`, so `epoch_window_end` — which already fills only *empty* live slots — refills
+the released tail instead of all 3,840 slots. `keep = 0` (the default) takes the §325 branch unchanged:
+`shrink(0)`, `clear_residency()`, full refill.
+
