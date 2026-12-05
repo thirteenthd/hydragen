@@ -1103,15 +1103,18 @@ bool run_window(Engine& E) {
                     const bool cont = !r.stop_req && r.produced == 1 && r.max_new > 1 && !over;
                     std::printf("BADM %d %d\n", r.id, cont ? 1 : 0);
                     trace_in("out BADM (the batch admission's answer)", "");
-                    if (!cont) { end_slot(E, r, over ? "eos" : "length", false); continue; }
+                    if (!cont) { end_slot(E, r, over ? "stop" : "length", false); continue; }
                 }
             } else {
                 std::printf("BT %d %d\n", r.id, (int) best);
             }
             std::fflush(stdout);
-            if (eos && !r.ignore_eos) { end_slot(E, r, "eos"); continue; }
+            if (eos && !r.ignore_eos) { end_slot(E, r, "stop"); continue; }   // the wrapper's word for a natural stop (v1 law)
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
-            if (r.stop_req) { end_slot(E, r, "stop"); continue; }
+            // The wrapper's word for ITS stop (preempt STOP / BSTOP, and the slot->solo hand-back) is "cancel":
+            // "stop" reads as a natural finish and the wrapper ENDS the request there instead of promoting it
+            // to a slot - the §327 C2 fill 0.13 collapse (server.py:2443 kill set, v1 generate.cpp:21066).
+            if (r.stop_req) { end_slot(E, r, "cancel"); continue; }
             r.toks.push_back(best);
         }
     }
