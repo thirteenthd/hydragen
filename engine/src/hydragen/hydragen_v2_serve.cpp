@@ -1184,8 +1184,12 @@ int main(int argc, char** argv) {
     if (!o.eos_ids.empty()) {
         E.eos_ids.clear();
         for (int64_t e : o.eos_ids) E.eos_ids.push_back(e);
+        // stdout is the protocol pipe and it is fully buffered: a banner id printed there
+        // glues itself onto the front of the first INFO line (" 1000000INFO ..."), the
+        // server's INFO parse misses batch_slots, and every request falls to the solo GEN
+        // path - the §327 C4 serialization.  The whole banner belongs on stderr.
         std::fprintf(stderr, "eos ids:");
-        for (int64_t e : o.eos_ids) std::printf(" %lld", (long long) e);
+        for (int64_t e : o.eos_ids) std::fprintf(stderr, " %lld", (long long) e);
         std::fprintf(stderr, " (from --eos-ids; an id above the vocab means no EOS cut)\n");
     }
     // The wrapper sends sampling keys the v2 core has no answer for.  They are named here and counted in the

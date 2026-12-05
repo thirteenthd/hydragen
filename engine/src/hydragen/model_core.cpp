@@ -229,9 +229,11 @@ bool ModelCore::fill_expert_tier(std::string& err) {
             err = "ModelCore::fill_expert_tier: the read-back slot does not match its blob"; return false;
         }
     }
-    std::printf("expert tier fill: %lld slots claimed, %lld MiB of blobs, live %lld\n",
-                (long long) filled, (long long) (bytes >> 20), (long long) cache_.resident());
-    std::fflush(stdout);
+    // Same law as the serve banner: stdout is the protocol pipe.  This runs at boot AND on
+    // every tier restore inside bulk_close (bulk_prefill.cpp:271), so mid-run it would land
+    // between a BGEN and its BADM - non-protocol bytes on the protocol pipe.
+    std::fprintf(stderr, "expert tier fill: %lld slots claimed, %lld MiB of blobs, live %lld\n",
+                 (long long) filled, (long long) (bytes >> 20), (long long) cache_.resident());
     return true;
 }
 
