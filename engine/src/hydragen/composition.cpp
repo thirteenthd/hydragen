@@ -226,7 +226,12 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
         plan_i32_ = 4 + (cap + 1) + 2 * cap;
         ptr_off_ = (plan_i32_ + 1) & ~1ll;   // the u64 array starts on an even int32 index
-        s2_off_ = ptr_off_ + 2 * cap;
+        // ptr occupies [ptr_off_, ptr_off_ + 2*cap) as u64 pairs and ptr2 the next 2*cap int32 after it, so the
+        // start2 array has to begin at ptr_off_ + 4*cap.  Putting it at ptr_off_ + 2*cap aliases it onto ptr2:
+        // the pool writes ptr2[q] then start2[q] for the same group, the small CSR offsets win, and the grouped
+        // kernel dereferences an address like 3 - `copy_from_mapped launch: an illegal memory access` on the
+        // first window of the first request (measured, §328f arm `v2-328f`, 2026-12-05).
+        s2_off_ = ptr_off_ + 4 * cap;
         d2_off_ = (s2_off_ + (cap + 1) + 1) & ~1ll;
         h_plan_.assign((size_t) d2_off_ + 2 * 64, 0);
         h_ptr_ = (unsigned long long*) (h_plan_.data() + ptr_off_);
