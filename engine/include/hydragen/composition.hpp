@@ -61,6 +61,12 @@ public:
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
         bool gdn_bf16 = true;          ///< §308: bf16 state (Mode B); false = fp32 (Mode A, the oracle form)
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
+        /// §328f (PCIe expert streaming on the decode path): the share of each layer's MISSES the GPU computes
+        /// itself, reading the expert blob over PCIe from the pinned arena, instead of the CPU pool computing it.
+        /// 0 (default) = today's path: every miss goes to the CPU pool.  The pool's `pcie_num`/256 is the fixed
+        /// share; the arena must be registered (device-addressable) or the pool refuses the share and the layer
+        /// runs as before.
+        double pcie_frac = 0.0;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         ResidencyService::Config residency;
@@ -166,6 +172,10 @@ public:
     /// ~30-90 decoded tokens cold.  `min_swaps` floors that epoch's swap budget for the whole network.
     void residency_break(int64_t min_swaps = 0);
 
+    /// §328 A2: what the residency policy saw - the two routing histograms it ranks by, and which one the last
+    /// epoch read.  The census line prints it so a tier that is cold is attributable, not guessed.
+    const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
+
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the two PLE predecessor ids, and the cell the stream has reached.  The sealed pages carry the
     /// KV; this carries what the recurrence remembers.  A conversation cache needs BOTH at the same boundary:
@@ -192,6 +202,10 @@ public:
         int64_t routed_entries = 0;  ///< (token, expert) entries the pool computed
         int64_t gpu_errors = 0;
         int64_t hit_entries = 0;     ///< routed entries the GPU computed from resident slots
+        /// §328f: of those, the entries whose blob was NOT in the tier - the GPU read it over PCIe from the pinned
+        /// arena beside the CPU pool.  Counted apart so a hit-rate claim never quietly includes streamed experts.
+        int64_t pcie_entries = 0;
+        int64_t pcie_groups = 0;     ///< PCIe groups the pool planned
         int64_t miss_entries = 0;    ///< routed entries the CPU pool computed
         int64_t hit_layers = 0;      ///< layer-windows that had at least one GPU hit
         int64_t overlapped_layers = 0;
@@ -202,6 +216,46 @@ public:
         int64_t res_copy_bytes = 0;    ///< the bytes those swaps pulled over PCIe
     };
     const Stats& stats() const { return st_; }
+
+    // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
+    // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
+    // wall.  Which term is the wall - the CPU expert pool, the host's wait on the publish event, the parts
+    // upload, the combine issue, the launch time, or the GPU span itself - and how does it move with the
+    // window's row count and with the tier's live residency?  Every field below is a wall-clock accumulator or
+    // a counter: no arithmetic in the composition changes, and with the env off the only cost is one static
+    // bool per layer-window.  This is a probe, not a feature: it is gated so a gate arm can run without it.
+    static constexpr int kTeleMaxT = 17;           // window rows 0..kWindowMaxT
+    static constexpr int kTeleMaxLayers = 64;      // the widest layer count any supported family has
+    struct Tele {
+        bool on = false;
+        // host-side phase walls inside one layer-window (summed over the window's layers)
+        double ms_pub_wait = 0.0;   ///< fetch: blocked in cudaEventSynchronize(ev_pub_)
+        double ms_pool     = 0.0;   ///< fetch: inside expert_pool_dispatch_multi (mirrors Stats.ms_pool)
+        double ms_upload   = 0.0;   ///< fetch: the parts copy + moe_hit_add + the hit-event wait
+        double ms_combine  = 0.0;   ///< fetch: the combine / gr_write / indexer-scatter issue time
+        double ms_exec     = 0.0;   ///< execute: host time in the block front (prep + kernel launches)
+        // window-level
+        double ms_host = 0.0;       ///< begin_window entry -> finish_window exit (host wall)
+        double ms_gpu  = 0.0;       ///< event span on the window stream, same two points
+        int64_t windows = 0, rows = 0;
+        int64_t hist_n[kTeleMaxT] = {};      ///< windows per row count
+        double  hist_ms[kTeleMaxT] = {};     ///< host wall ms per row count
+        double  hist_gpu[kTeleMaxT] = {};    ///< GPU span ms per row count
+        double  hist_pool[kTeleMaxT] = {};   ///< CPU-pool ms per row count
+        int64_t layer_hit[kTeleMaxLayers] = {}, layer_miss[kTeleMaxLayers] = {};
+        int64_t resident_pairs = 0;          ///< pairs naming a live slot, sampled at window end
+        int64_t windows_since_restore = 0;   ///< decode windows since the tier was last rebuilt
+        double  ms_since_restore = 0.0;
+        int64_t hit_since_restore = 0, look_since_restore = 0;
+        // The tier rebuild itself: bulk_open's release plus restore_expert_tier's grow and refill.
+        int64_t tier_restores = 0;      ///< rebuilds reported (composition's own or the serve loop's)
+        double  ms_tier_restore = 0.0;  ///< their total wall
+    };
+    const Tele& tele() const { return tele_; }
+
+    /// §328 A1: a caller rebuilt the expert tier outside begin_window (the serve loop's bulk_close).  No-op
+    /// with the probe off; with it on, this closes the post-restore decode window and its hit rate.
+    void note_tier_restore(double ms);
 
     bool failed() const { return failed_; }
     const std::string& error() const { return err_; }
@@ -260,6 +314,18 @@ private:
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
 
+    // §328 A1 probe state (see Tele).  Off unless HYDRAGEN_V2_DECODE_TELE=1 at open().
+    Tele tele_{};
+    cudaEvent_t ev_win_a_ = nullptr, ev_win_b_ = nullptr;   ///< the window's GPU span
+    bool win_pair_ = false;              ///< ev_win_a_ was recorded and awaits its end event
+    int tele_prev_T_ = 0;                ///< the row count the pending span belongs to
+    double tele_t0_ = 0.0;               ///< begin_window entry (host wall, ms)
+    double tele_pool0_ = 0.0;            ///< Stats.ms_pool at begin_window entry
+    double tele_now_ms() const;
+    void tele_window_end(cudaStream_t s);
+    void tele_restore(double ms, std::string& err);
+    void tele_dump(int64_t windows) const;
+
     // ---- the window buffers (the Verifier's set, verify.cpp:1339-1420 + the sizing at 946-948), fixed
     // addresses for the whole hook lifetime: row t of the window owns index t of every buffer.
     bool alloc_window(std::string& err);
@@ -297,6 +363,7 @@ private:
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout
+    int64_t s2_off_ = 0, d2_off_ = 0;          ///< §328f: the PCIe group arrays inside the same block
     int32_t* plan_dev_ = nullptr;              ///< the same block on the device (fixed address)
     float* hit_out_ = nullptr;                 ///< device: the GPU experts' rows (MT x K x N)
     void* hit_scratch_ = nullptr;              ///< native_expert_grouped's scratch

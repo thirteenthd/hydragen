@@ -38,12 +38,14 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     force_epoch_ = false;
     force_swaps_ = 0;
     st_ = Stats{};
-    if (cfg_.enabled) count_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    if (cfg_.enabled)    count_w_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    count_b_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
 }
 
 void ResidencyService::close() {
     free_staging();
-    count_.clear();
+    count_w_.clear();
+    count_b_.clear();
     n_layers_ = n_expert_ = 0;
     cfg_ = Config{};
 }
@@ -59,6 +61,14 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     force_epoch_ = false;
     ++st_.epochs;
     st_.last_epoch_swaps = 0;
+
+    // §328 A2: the tier answers WINDOW traffic - a bulk pass runs with the tier released (bulk_open clears
+    // residency), so its routing mass describes a corpus the tier is never asked about.  Rank by the window
+    // histogram whenever it has mass; before the first window, or with window_ranking off (note() then puts
+    // every origin in count_b_), this reads the single combined histogram §308 read.
+    const bool use_window = cfg_.window_ranking && st_.mass_window > 0;
+    const std::vector<uint32_t>& cnt = use_window ? count_w_ : count_b_;
+    st_.ranking_is_window = use_window;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t budget = cfg_.max_swaps_per_epoch;
@@ -79,7 +89,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
     for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
-        const uint32_t* c = &count_[(size_t) L * (size_t) n_expert_];
+        const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         int64_t lo = 0, hi = 0;
         cache.layer_slot_range(L, lo, hi);
@@ -134,7 +144,13 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         for (; wi < want.size(); ++wi) {
             const auto& w = want[wi];
             if (layer_budget <= 0) break;
-            while (vi < held.size() && held[vi].first >= w.first) ++vi;   // nothing cooler left to take
+            // §328 A2b: take a slot only when the candidate is DECISIVELY hotter than the coolest holder.  The
+            // band scales with the holder's own count (a count-2 holder needs a count-3 candidate at shift=1,
+            // a count-20 holder needs 30), because the counts are a decayed sample of a few hundred routed
+            // entries per layer per epoch and adjacent counts are the same temperature.  shift=30 collapses
+            // the band to one count, which is the pre-A2b rule.
+            while (vi < held.size() &&
+                   held[vi].first + std::max<uint32_t>(1u, held[vi].first >> cfg_.swap_margin_shift) > w.first) ++vi;
             if (vi >= held.size()) break;
             const int32_t victim = held[vi].second;
             const int32_t slot = r[victim];
@@ -146,7 +162,10 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
     }
     if (plan.empty()) {
-        for (auto& v : count_) v >>= cfg_.decay_shift;
+        for (auto& v : count_w_) v >>= cfg_.decay_shift;
+        for (auto& v : count_b_) v >>= cfg_.decay_shift;
+        st_.mass_window >>= cfg_.decay_shift;
+        st_.mass_bulk >>= cfg_.decay_shift;
         return true;
     }
 
@@ -225,7 +244,10 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             cudaEventSynchronize(static_cast<cudaEvent_t>(pin_ev_[i]));
     }
 
-    for (auto& v : count_) v >>= cfg_.decay_shift;
+    for (auto& v : count_w_) v >>= cfg_.decay_shift;
+    for (auto& v : count_b_) v >>= cfg_.decay_shift;
+    st_.mass_window >>= cfg_.decay_shift;
+    st_.mass_bulk >>= cfg_.decay_shift;
     return true;
 }
 

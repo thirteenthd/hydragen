@@ -727,6 +727,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 #endif
     // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
     // "slots", so its seeds are not slot indices
+    if (!rebuild_layer_ranges(err)) { close(); return false; }   ///< §328f: an unequal split must cover this tier
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -764,17 +765,79 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    layer_lo_.clear();   ///< §328f: the prefix follows the tier; `layer_counts_` stays for the next open
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
 /// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+/// §328f: with `set_layer_slot_counts` in force, the ranges come from that table instead - same coverage law,
+/// unequal widths.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (!layer_lo_.empty()) {
+        lo = layer_lo_[(size_t) layer];
+        hi = layer_lo_[(size_t) layer + 1];
+        return;
+    }
     const int64_t q = slots_ / n_layers_;
     lo = layer * q;
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+}
+
+int64_t ExpertCache::layer_slot_count(int64_t layer) const {
+    int64_t lo = 0, hi = 0;
+    layer_slot_range(layer, lo, hi);
+    return hi - lo;
+}
+
+/// §328f.  Accept an unequal per-layer split.  Validated against the tier as it is open (or, before `open_sized`,
+/// kept for the open to validate): a split that does not cover `0..slots_` exactly is refused, never re-divided.
+bool ExpertCache::set_layer_slot_counts(std::vector<int32_t> counts, std::string& err) {
+    if (counts.empty()) { layer_counts_.clear(); layer_lo_.clear(); return true; }
+    if (n_layers_ > 0 && (int64_t) counts.size() != n_layers_) {
+        err = "ExpertCache::set_layer_slot_counts: " + std::to_string(counts.size()) +
+              " counts for " + std::to_string(n_layers_) + " layers";
+        return false;
+    }
+    int64_t sum = 0;
+    for (int32_t c : counts) {
+        if (c < 0) { err = "ExpertCache::set_layer_slot_counts: a negative slot count"; return false; }
+        sum += c;
+    }
+    if (slots_ > 0 && sum != slots_) {
+        err = "ExpertCache::set_layer_slot_counts: the counts sum to " + std::to_string(sum) +
+              ", the tier has " + std::to_string(slots_) + " slots";
+        return false;
+    }
+    layer_counts_ = std::move(counts);
+    if (slots_ > 0) rebuild_layer_ranges(err);
+    return err.empty();
+}
+
+/// §328f: build the prefix from `layer_counts_` (and clear the table when there is none).  Called by both opens,
+/// once `slots_`/`n_layers_` are known, and by `set_layer_slot_counts` on a live tier.
+bool ExpertCache::rebuild_layer_ranges(std::string& err) {
+    layer_lo_.clear();
+    if (layer_counts_.empty() || n_layers_ <= 0 || slots_ <= 0) return true;
+    if ((int64_t) layer_counts_.size() != n_layers_) {
+        err = "ExpertCache: the per-layer slot table is for " + std::to_string(layer_counts_.size()) +
+              " layers, the tier has " + std::to_string(n_layers_);
+        return false;
+    }
+    layer_lo_.assign((size_t) n_layers_ + 1, 0);
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        if (layer_counts_[(size_t) l] < 0) { err = "ExpertCache: a negative slot count"; layer_lo_.clear(); return false; }
+        layer_lo_[(size_t) l + 1] = layer_lo_[(size_t) l] + layer_counts_[(size_t) l];
+    }
+    if (layer_lo_[(size_t) n_layers_] != slots_) {
+        err = "ExpertCache: the per-layer slot table sums to " + std::to_string(layer_lo_[(size_t) n_layers_]) +
+              ", the tier has " + std::to_string(slots_) + " slots";
+        layer_lo_.clear();
+        return false;
+    }
+    return true;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {

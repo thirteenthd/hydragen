@@ -86,6 +86,11 @@ struct Options {
     std::vector<int64_t> eos_ids;    // --eos-ids: the reply-end ids this tokenizer uses (empty: the family default)
     int64_t max_new_default = 0;     // --max-new: the budget a request line does not name
     int64_t res_epoch = 32, res_swaps = 384;
+    /// §328f: the PCIe expert share of the decode path's misses (0: every miss goes to the CPU pool, as shipped)
+    /// and the tier's unequal per-layer split (off by default: the equal division is the shipped geometry).
+    double pcie_frac = 0.0;
+    bool tier_rebalance = false;
+    int tier_min_slots = 16;
     // §320 defect 2: the tier retarget the prompt read earns, at the prompt->decode transition.  The figure is
     // that epoch's swap budget floor for the whole network (0 = the steady-state epoch budget); -1 disables
     // the break.  A swap is one host->device blob copy queued on the window stream, so the floor is bounded by
@@ -151,6 +156,15 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
+        // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
+        // them absent the v2 core runs the geometry and the miss path it ran before.
+        else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac = atof(v.c_str()); i += 1; }
+        else if (a == "--tier-rebalance") {
+            if (!take("--tier-rebalance")) return false; o.tier_rebalance = atoi(v.c_str()) != 0; i += 1;
+        }
+        else if (a == "--tier-min-slots") {
+            if (!take("--tier-min-slots")) return false; o.tier_min_slots = atoi(v.c_str()); i += 1;
+        }
         else if (a == "--residency-break-swaps") {
             if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
         }
@@ -300,6 +314,10 @@ struct Engine {
     // telemetry
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
     double ms_window_sum = 0.0;
+    // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
+    // n_vocab-float DtoH per window row, into pageable host memory) and the bulk pass's open/close.
+    double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
+    int64_t logits_rows = 0, bulk_opens = 0, bulk_closes = 0;
     int64_t hits_lookups = 0, hits_hits = 0;
     // conversation cache (§320 defect 3): one entry per cached conversation, keyed by the key of its DEEPEST
     // sealed page.  The key chain is prefix-chained, so that one key names the whole prefix.
@@ -625,6 +643,7 @@ bool ck_adopt(Engine& E, Slot& r) {
 // HYDRAGEN_V2_SERVE_TRACE=1 mirrors the protocol to the log: what arrived, what was parsed, what was
 // answered.  Diagnostics only; a gate run never sets it, and it never changes what the engine sends.
 static bool v2_trace() { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_SERVE_TRACE") ? 1 : 0; return t == 1; }
+static bool v2_tele()  { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_DECODE_TELE") ? 1 : 0; return t == 1; }
 static void trace_in(const char* what, const std::string& s) {
     if (!v2_trace()) return;
     std::fprintf(stderr, "trace %s: %s\n", what, s.substr(0, 140).c_str());
@@ -840,7 +859,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     if (boundary <= r.pos) return true;
     const int64_t need = boundary - r.pos;
     const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need));
-    if (!E.hook.bulk_open(want_open, E.err)) {
+    const double tele_o0 = v2_tele() ? now_ms() : 0.0;
+    const bool opened = E.hook.bulk_open(want_open, E.err);
+    if (v2_tele()) {
+        const double ms = now_ms() - tele_o0;
+        E.ms_bulk_open_sum += ms; ++E.bulk_opens;
+        std::fprintf(stderr, "v2 tele bulk_open(%lld): %.1f ms (tier released inside: %d)\n",
+                     (long long) want_open, ms, E.hook.tier_released() ? 1 : 0);
+        std::fflush(stderr);
+    }
+    if (!opened) {
         std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); falling back to window path\n",
                      (long long) want_open, E.err.c_str());
         std::fflush(stderr);
@@ -1057,7 +1085,9 @@ bool run_window(Engine& E) {
         // way the standalone harness does.
         const float* lg = E.hook.logits_row(wi);
         if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        const double tele_l0 = v2_tele() ? now_ms() : 0.0;
         cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+        if (v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
         if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
             r.t_first = now_ms();
             r.prompt_ms = (int64_t) (r.t_first - r.t_start);
@@ -1170,10 +1200,30 @@ int main(int argc, char** argv) {
     hc.residency.enabled = o.hits && o.residency;
     hc.residency.epoch_windows = o.res_epoch;
     hc.residency.max_swaps_per_epoch = o.res_swaps;
+    // §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch
+    // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
+    hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
+    if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
+    // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
+    // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
+    // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
+    // the tree because the start2 plan-block fix (ae255af) only has meaning with the PCIe CSR present,
+    // but both levers are HELD OFF in the banked build: a flag that asks for one is reported and
+    // ignored unless the operator sets HYDRAGEN_V2_LEVERS=1, which is the door the §329B diagnosis
+    // arms walk through.  Default path unchanged.
+    if ((o.pcie_frac > 0.0 || o.tier_rebalance) && !std::getenv("HYDRAGEN_V2_LEVERS")) {
+        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac and --tier-rebalance are HELD OFF by the "
+                             "§329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_LEVERS=1 to arm\n");
+        o.pcie_frac = 0.0;
+        o.tier_rebalance = false;
+    }
+    // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
+    // not device-addressable, so asking costs nothing when the pin is missing.
+    hc.pcie_frac = o.pcie_frac;
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
-        if (!E.mc.open_expert_tier(budget, reserve, E.err))
+        if (!E.mc.open_expert_tier(budget, reserve, E.err, o.tier_rebalance, o.tier_min_slots))
             { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
         if (!E.mc.fill_expert_tier(E.err))
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
@@ -1288,7 +1338,18 @@ int main(int argc, char** argv) {
             }
             if (did_bulk) {
                 std::string cerr;
-                if (!E.hook.bulk_close(E.ex.stream(), cerr)) {
+                const bool tele_was_released = E.hook.tier_released();
+                const double tele_c0 = v2_tele() ? now_ms() : 0.0;
+                const bool okc = E.hook.bulk_close(E.ex.stream(), cerr);
+                if (v2_tele() && tele_was_released) {
+                    const double ms = now_ms() - tele_c0;
+                    E.ms_bulk_close_sum += ms; ++E.bulk_closes;
+                    if (okc) E.hook.note_tier_restore(ms);
+                    std::fprintf(stderr, "v2 tele bulk_close: %.1f ms (tier live again: %d)\n",
+                                 ms, E.hook.tier_released() ? 0 : 1);
+                    std::fflush(stderr);
+                }
+                if (!okc) {
                     std::fprintf(stderr, "v2 serve bulk: bulk_close failed: %s\n", cerr.c_str());
                     std::fflush(stderr);
                 }
@@ -1328,6 +1389,37 @@ int main(int argc, char** argv) {
                 (long long) E.prefix_pressure,
                 (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped));
+    // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
+    // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
+    // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
+    {
+        const auto& hs = E.hook.stats();
+        const long long look = (long long) (hs.hit_entries + hs.miss_entries);
+        std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
+                             "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
+                             "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "
+                             "| pcie entries %lld groups %lld\n",
+                     (long long) hs.hit_entries, look,
+                     look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0,
+                     (long long) hs.hit_layers, (long long) hs.hit_started_layers,
+                     (long long) hs.overlapped_layers, hs.ms_pool, (long long) hs.pool_calls,
+                     hs.pool_calls ? hs.ms_pool / (double) hs.pool_calls : 0.0, hs.ms_hit,
+                     (long long) hs.res_epochs, (long long) hs.res_swaps,
+                     (double) hs.res_copy_bytes / (1024.0 * 1024.0),
+                     (long long) E.hook.residency_stats().mass_window,
+                     (long long) E.hook.residency_stats().mass_bulk,
+                     E.hook.residency_stats().ranking_is_window ? "window" : "combined",
+                     (long long) hs.pcie_entries, (long long) hs.pcie_groups);
+        if (v2_tele())
+            std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
+                                 "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",
+                         E.ms_logits_sum, (long long) E.logits_rows,
+                         E.logits_rows ? E.ms_logits_sum / (double) E.logits_rows : 0.0,
+                         (long long) E.bulk_opens,
+                         E.bulk_opens ? E.ms_bulk_open_sum / (double) E.bulk_opens : 0.0,
+                         (long long) E.bulk_closes,
+                         E.bulk_closes ? E.ms_bulk_close_sum / (double) E.bulk_closes : 0.0);
+    }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
         std::fprintf(stderr, "v2 serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "

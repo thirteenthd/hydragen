@@ -86,6 +86,17 @@ static bool env_on(const char* name, bool def) {
     return e == nullptr ? def : std::atoi(e) != 0;
 }
 
+// §328 A1 probe: one host-wall sample that fires on EVERY return path, so an early `return` inside a phase
+// cannot hide a wait.  Inert when the probe is off (no clock read, no accumulation).
+static double tele_clock_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct TeleSpan {
+    bool on; double& acc; double t0;
+    TeleSpan(bool tele_on, double& a) : on(tele_on), acc(a), t0(tele_on ? tele_clock_ms() : 0.0) {}
+    ~TeleSpan() { if (on) acc += tele_clock_ms() - t0; }
+};
+
 // verify.cpp:415 device_is_sm75(), reimplemented (that TU is not linked): the STRATA_QIL default.
 static bool device_sm75() {
     static const bool ok = [] {
@@ -215,9 +226,14 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
         plan_i32_ = 4 + (cap + 1) + 2 * cap;
         ptr_off_ = (plan_i32_ + 1) & ~1ll;   // the u64 array starts on an even int32 index
-        const int64_t s2_off = ptr_off_ + 2 * cap;
-        const int64_t d2_off = (s2_off + (cap + 1) + 1) & ~1ll;
-        h_plan_.assign((size_t) d2_off + 2 * 64, 0);
+        // ptr occupies [ptr_off_, ptr_off_ + 2*cap) as u64 pairs and ptr2 the next 2*cap int32 after it, so the
+        // start2 array has to begin at ptr_off_ + 4*cap.  Putting it at ptr_off_ + 2*cap aliases it onto ptr2:
+        // the pool writes ptr2[q] then start2[q] for the same group, the small CSR offsets win, and the grouped
+        // kernel dereferences an address like 3 - `copy_from_mapped launch: an illegal memory access` on the
+        // first window of the first request (measured, §328f arm `v2-328f`, 2026-12-05).
+        s2_off_ = ptr_off_ + 4 * cap;
+        d2_off_ = (s2_off_ + (cap + 1) + 1) & ~1ll;
+        h_plan_.assign((size_t) d2_off_ + 2 * 64, 0);
         h_ptr_ = (unsigned long long*) (h_plan_.data() + ptr_off_);
         sink_.counts = h_plan_.data();
         sink_.start = h_plan_.data() + 4;
@@ -225,8 +241,8 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         sink_.tok = sink_.dst + cap;
         sink_.ptr = h_ptr_;
         sink_.ptr2 = h_ptr_ + cap;
-        sink_.start2 = h_plan_.data() + s2_off;
-        sink_.dst2 = (unsigned long long*) (h_plan_.data() + d2_off);
+        sink_.start2 = h_plan_.data() + s2_off_;
+        sink_.dst2 = (unsigned long long*) (h_plan_.data() + d2_off_);
         sink_.cap = cap;
         sink_.publish = &CompositionHook::publish_hit_plan;
         sink_.ctx = this;
@@ -235,6 +251,32 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         disp_.cache_slot_off = xc.slot_offsets();
         disp_.cache_blob = (int64_t) sk::cpu::expert_layout().max_blob;
         disp_.plan = &sink_;
+        /// §328f (PCIe expert streaming on the decode path).  The v2 window asked the pool for a plan and got one,
+        /// but never told it what SHARE of the misses may come over PCIe: `pcie_num` stayed 0, so
+        /// `pcie_ok` was false at expert_source.cpp:5058, `m` was 0, and 100% of the misses went to the CPU pool -
+        /// while the frozen v0a-v3 comparator splits its misses ~50/50 CPU/PCIe.  The sink already carried the
+        /// PCIe arrays (ptr2/start2/dst2 above); what was missing was the share, the mode, and the second grouped
+        /// launch that consumes the groups.  Mode 1 = the grouped kernel reads the arena's device alias directly
+        /// (no staging buffer, no host CUDA call inside the window - the failure mode issue #31 documents for the
+        /// DMA mode).  If the arena is not registered, `pcie_layer` is false and the pool takes m = 0: the layer
+        /// runs exactly as it did, which is why this is safe to ask for unconditionally.
+        if (cfg_.pcie_frac > 0.0) {
+            const int64_t fn = (int64_t) (cfg_.pcie_frac * 256.0);
+            disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, fn));
+            sink_.pcie_mode = 1;
+            // The pool gates each PCIe fetch on `fetches < P.staging_cap` (expert_source.cpp:5113) before it even
+            // looks at the mode, so a sink that leaves the cap at 0 plans no PCIe group at all.  Mode 1 never
+            // touches the staging buffer itself - ptr2 carries the arena's device alias and the copy-engine fetch
+            // is skipped (P.fetch is called with 0 blobs when pcie_mode != 0) - so the cap is asked for without a
+            // buffer, at the pool's own hard limit of 64 groups per layer.
+            sink_.staging_cap = 64;
+            int64_t pcie_layers = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (disp_.src->pcie_layer(l)) ++pcie_layers;
+            std::fprintf(stderr, "hydragen v2 composition: PCIe expert share on decode path - pcie_num %d/256 "
+                                 "(frac %.3f), mode 1 (direct from the arena), %lld/%lld layers device-addressable\n",
+                         disp_.pcie_num, cfg_.pcie_frac, (long long) pcie_layers, (long long) g.n_layers);
+        }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
             cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess ||
@@ -276,6 +318,15 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         if (sh_.n_rot == 64) sk::rope_table_set(rope_cos_, rope_sin_, (int) cfg.max_cells, rope_);
     }
     if (!alloc_window(err)) { close(); return false; }
+    // §328 A1 probe: the per-window wall split.  Off unless asked for, so a gate arm runs without it.
+    tele_ = Tele{};
+    tele_.on = env_on("HYDRAGEN_V2_DECODE_TELE", false);
+    if (tele_.on && (cudaEventCreate(&ev_win_a_) != cudaSuccess || cudaEventCreate(&ev_win_b_) != cudaSuccess)) {
+        err = "CompositionHook: the anatomy probe could not create its events"; close(); return false;
+    }
+    if (tele_.on)
+        std::fprintf(stderr, "v2 tele: anatomy probe ON (HYDRAGEN_V2_DECODE_TELE): per-window split bucketed by "
+                             "rows, per-layer hit counts, tier release/restore walls\n");
     open_ = true;
     return true;
 }
@@ -417,6 +468,21 @@ void CompositionHook::free_window() {
 }
 
 void CompositionHook::close() {
+    if (tele_.on && tele_.windows > 0) {
+        // The last window's GPU span has no following begin_window to close it; the stream is idle by here.
+        if (win_pair_ && cudaEventSynchronize(ev_win_b_) == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_) == cudaSuccess) {
+                tele_.ms_gpu += ms;
+                if (tele_prev_T_ >= 0 && tele_prev_T_ < kTeleMaxT) tele_.hist_gpu[tele_prev_T_] += ms;
+            }
+        }
+        win_pair_ = false;
+        tele_dump(tele_.windows);
+    }
+    if (ev_win_a_) { cudaEventDestroy(ev_win_a_); ev_win_a_ = nullptr; }
+    if (ev_win_b_) { cudaEventDestroy(ev_win_b_); ev_win_b_ = nullptr; }
+    win_pair_ = false;
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -619,8 +685,13 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
 }
 
 bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
+    const double tele_t0 = tele_.on ? tele_now_ms() : 0.0;   // §328 A1: the window's host wall starts here
     if (pf_ || tier_released_) {
+        const bool tele_was_released = tier_released_;
+        const double tele_r0 = tele_.on ? tele_now_ms() : 0.0;
         if (!bulk_close(s, err)) return false;
+        // §328 A1: the tier rebuild inside the window's front (only when a rebuild actually happened).
+        if (tele_.on && tele_was_released) tele_restore(tele_now_ms() - tele_r0, err);
     }
     rows_ = rows;
     row_ctx_.clear();
@@ -699,6 +770,22 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    if (tele_.on) {
+        // The window's span starts after its staging: ev_win_a_ brackets the per-layer kernels and the head,
+        // and the previous window's span (recorded in finish_window) is closed here, once the serve path has
+        // synchronized the stream - a CPU read of an event pair, never a GPU wait.
+        if (win_pair_) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_) == cudaSuccess) {
+                tele_.ms_gpu += ms;
+                if (tele_prev_T_ >= 0 && tele_prev_T_ < kTeleMaxT) tele_.hist_gpu[tele_prev_T_] += ms;
+            }
+            win_pair_ = false;
+        }
+        if (cudaEventRecord(ev_win_a_, s) == cudaSuccess) { win_pair_ = true; tele_prev_T_ = (int) rows_.size(); }
+        tele_t0_ = tele_t0;
+        tele_pool0_ = st_.ms_pool;
+    }
     return true;
 }
 
@@ -747,6 +834,7 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
 // off (sm_86 default), DF_BRANCH off under batch_rec_, QFUSE off (so q8_attn/q8_ffn are always false and every
 // projection quantizes in line, exactly like the oracle's decode windows).
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
+    TeleSpan tele_exec(tele_.on, tele_.ms_exec);   // §328 A1: the block front's host wall (prep + launches)
     (void) table;
     if (failed_) return;
     const int n = (int) rows_.size();
@@ -1207,6 +1295,18 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     if (cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return; }
     sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
                               h.hit_scratch_, h.hit_out_, (void*) s, 0);
+    /// §328f: the PCIe share, beside the CPU pool's jobs and on the same stream as the VRAM groups above (so the
+    /// two launches cannot race each other's scratch).  The pool put its PCIe groups after the VRAM entries in the
+    /// same dst/tok arrays, indexed by start2, with the blobs at the arena's device aliases in ptr2.  v1's
+    /// comparator does exactly this (verify.cpp:2421); v2 had the arrays and never the launch.  `kPcieGroupRows`
+    /// (verify.hpp:768) is the launch's group-row count: a few groups, not cap of them.
+    if (h.sink_.counts[2] > 0) {
+        static constexpr int64_t kPcieGroupRows = 4;   // verify.hpp:768, restated: v2 does not include verify.hpp
+        unsigned long long* gp2 = gp + h.sink_.cap;
+        int32_t* gs2 = h.plan_dev_ + h.s2_off_;
+        sk::native_expert_grouped(L, gp2, gs2, cnt + 2, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
+                                  h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
+    }
     if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
     (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
 }
@@ -1228,8 +1328,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (qsa) { int64_t qi = 0; for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi; qsa_i = qi; }
 
     // The publish event: a CPU wait, never a GPU one.
-    if (cudaEventSynchronize(ev_pub_) != cudaSuccess) {
-        failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the publish event failed"; return;
+    {
+        TeleSpan tele_pub(tele_.on, tele_.ms_pub_wait);   // §328 A1: how much of the window is THIS wait
+        if (cudaEventSynchronize(ev_pub_) != cudaSuccess) {
+            failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the publish event failed"; return;
+        }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -1266,7 +1369,24 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_.note(layer, h_ids_, (int64_t) n * K);
+    res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
+    /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
+    /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
+    /// plain `copy_from_mapped`.  The resident rows were zeroed before the dispatch; the streamed ones are zeroed
+    /// HERE, before the parts cross, or the combine adds a stale row on top of the GPU's answer.
+    int pcie_now = 0;
+    if (hits_on && disp_.pcie_num > 0 && sink_.counts[2] > 0) {
+        const int32_t e0 = sink_.start2[0], e1 = sink_.counts[1];
+        for (int32_t j = e0; j < e1; ++j) {
+            const int32_t i = sink_.dst[j];
+            if (i < 0 || i >= n * (int) K) continue;
+            std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+            ++pcie_now;
+        }
+        st_.pcie_entries += pcie_now;
+        st_.pcie_groups += sink_.counts[2];
+    }
     {   // HYDRAGEN_V2_TRACE=<path>: the routed pairs of every layer of every window, for the residency
         // study (which hot set a slot budget must hold).  Diagnostic tap: stripped before gate runs.
         static const char* trp = getenv("HYDRAGEN_V2_TRACE");
@@ -1281,8 +1401,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         }
     }
     if (hits_on) {
-        st_.hit_entries += pub_entries_;
+        // §328f: the census's hit rate stays the tier's hit rate.  A PCIe-streamed expert was NOT resident; it was
+        // computed by the GPU anyway.  Counting it as a hit would let the streaming share hide inside the number
+        // the residency work is measured by.
+        st_.hit_entries += pub_entries_ - pcie_now;
         st_.miss_entries += (int64_t) n * K - pub_entries_;
+        if (tele_.on && layer >= 0 && layer < kTeleMaxLayers) {
+            tele_.layer_hit[layer] += pub_entries_ - pcie_now;
+            tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_ + pcie_now;
+            tele_.hit_since_restore += pub_entries_ - pcie_now;
+            tele_.look_since_restore += (int64_t) n * K;
+        }
         if (pub_entries_ > 0) {
             ++st_.hit_layers;
             if (cudaEventQuery(ev_hit_b_) == cudaErrorNotReady) ++st_.overlapped_layers;   // GPU still busy
@@ -1296,23 +1425,27 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
-    // stream and joins the shared expert by event; the executor's own event rejoins this stream to the window.
-    float* y_dev = nullptr;
-    if (cudaHostGetDevicePointer((void**) &y_dev, h_ymiss_, 0) != cudaSuccess || !y_dev) {
-        failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
-    }
-    sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
-    if (hits_on && pub_entries_ > 0) {
-        // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
-        // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
-        sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
-                        sink_.cap, N, (void*) s);
-        if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
-            float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+    {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
+        TeleSpan tele_up(tele_.on, tele_.ms_upload);
+        // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
+        // stream and joins the shared expert by event; the executor's own event rejoins this stream to the window.
+        float* y_dev = nullptr;
+        if (cudaHostGetDevicePointer((void**) &y_dev, h_ymiss_, 0) != cudaSuccess || !y_dev) {
+            failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
+        }
+        sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+        if (hits_on && pub_entries_ > 0) {
+            // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
+            // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
+            sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
+                            sink_.cap, N, (void*) s);
+            if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
+                float ms = 0.f;
+                if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+            }
         }
     }
+    TeleSpan tele_cmb(tele_.on, tele_.ms_combine);   // §328 A1: the block tail's issue time (join + combine)
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
@@ -1421,7 +1554,90 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     st_.res_epochs = res_svc_.stats().epochs;
     st_.res_swaps = res_svc_.stats().swaps;
     st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+    if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
     return true;
+}
+
+// ---------------------------------------------------------------- §328 A1 anatomy probe
+double CompositionHook::tele_now_ms() const { return tele_clock_ms(); }
+
+void CompositionHook::tele_window_end(cudaStream_t s) {
+    const int T = (int) rows_.size();
+    if (win_pair_ && cudaEventRecord(ev_win_b_, s) != cudaSuccess) win_pair_ = false;
+    const double wall = tele_now_ms() - tele_t0_;
+    const double pool = st_.ms_pool - tele_pool0_;
+    ++tele_.windows;
+    tele_.rows += T;
+    tele_.ms_host += wall;
+    tele_.ms_pool += pool;
+    if (T >= 0 && T < kTeleMaxT) { ++tele_.hist_n[T]; tele_.hist_ms[T] += wall; tele_.hist_pool[T] += pool; }
+    ++tele_.windows_since_restore;
+    tele_.ms_since_restore += wall;
+    if (!res_.empty()) {
+        int64_t live = 0;
+        for (int32_t v : res_) if (v >= 0) ++live;
+        tele_.resident_pairs = live;
+    }
+    if (tele_.windows % 512 == 0) tele_dump(tele_.windows);
+}
+
+void CompositionHook::note_tier_restore(double ms) {
+    if (!tele_.on) return;
+    tele_restore(ms, err_);
+}
+
+void CompositionHook::tele_restore(double ms, std::string& err) {
+    (void) err;
+    // The windows between the previous rebuild and this one are the arm's post-restore decode: that is the
+    // hit rate §328 A1 asks for, measured before the epoch cadence has had a chance to retarget anything.
+    if (tele_.windows_since_restore > 0)
+        std::fprintf(stderr, "v2 tele decode-after-restore: windows %lld wall %.1f ms mean %.2f ms/window "
+                             "expert hit %lld/%lld (%.1f%%)\n",
+                     (long long) tele_.windows_since_restore, tele_.ms_since_restore,
+                     tele_.ms_since_restore / (double) tele_.windows_since_restore,
+                     (long long) tele_.hit_since_restore, (long long) tele_.look_since_restore,
+                     100.0 * (double) tele_.hit_since_restore / (double) std::max<int64_t>(1, tele_.look_since_restore));
+    ++tele_.tier_restores;
+    tele_.ms_tier_restore += ms;
+    tele_.windows_since_restore = tele_.ms_since_restore = 0;
+    tele_.hit_since_restore = tele_.look_since_restore = 0;
+    std::fflush(stderr);
+}
+
+void CompositionHook::tele_dump(int64_t windows) const {
+    const double w = (double) std::max<int64_t>(1, windows);
+    std::fprintf(stderr,
+                 "v2 tele win %lld rows %lld | ms/window: host %.2f gpu %.2f pool %.2f pub_wait %.2f "
+                 "upload %.2f combine %.2f exec %.2f | resident pairs %lld\n",
+                 (long long) tele_.windows, (long long) tele_.rows,
+                 tele_.ms_host / w, tele_.ms_gpu / w, tele_.ms_pool / w, tele_.ms_pub_wait / w,
+                 tele_.ms_upload / w, tele_.ms_combine / w, tele_.ms_exec / w,
+                 (long long) tele_.resident_pairs);
+    int64_t hit = 0, look = 0;
+    for (int l = 0; l < kTeleMaxLayers; ++l) { hit += tele_.layer_hit[l]; look += tele_.layer_hit[l] + tele_.layer_miss[l]; }
+    std::fprintf(stderr, "v2 tele expert: hit %lld look %lld rate %.2f%% | tier restores %lld wall %.1f ms\n",
+                 (long long) hit, (long long) look, 100.0 * (double) hit / (double) std::max<int64_t>(1, look),
+                 (long long) tele_.tier_restores, tele_.ms_tier_restore);
+    // §328 A1 item (1): the hit share of EVERY layer, not the network mean - a tier that seats the hot set
+    // unevenly shows up here long before the mean moves.
+    if (model_) {
+        const int64_t nl = std::min<int64_t>(model_->geometry().n_layers, kTeleMaxLayers);
+        std::fprintf(stderr, "v2 tele layers:");
+        for (int64_t l = 0; l < nl; ++l) {
+            const int64_t lk = tele_.layer_hit[l] + tele_.layer_miss[l];
+            std::fprintf(stderr, " %lld:%.1f", (long long) l,
+                         lk ? 100.0 * (double) tele_.layer_hit[l] / (double) lk : 0.0);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    for (int T = 1; T < kTeleMaxT; ++T) {
+        if (!tele_.hist_n[T]) continue;
+        const double n = (double) tele_.hist_n[T];
+        std::fprintf(stderr, "v2 tele T=%d n=%lld host %.2f gpu %.2f pool %.2f ms/window\n",
+                     T, (long long) tele_.hist_n[T], tele_.hist_ms[T] / n, tele_.hist_gpu[T] / n,
+                     tele_.hist_pool[T] / n);
+    }
+    std::fflush(stderr);
 }
 
 const float* CompositionHook::logits_dev(int64_t stream_id) const {
