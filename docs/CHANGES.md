@@ -13143,3 +13143,122 @@ mechanism question, and whether the C1 margin is real (a repeat pair is the chea
 Architect and Coordination, not to this worker. Branch `thirteenthd/refill-fix` at `47f0510`
 (`df0e7fc` + `fde7805` refill + `516004a` P0 counters + `a0fbe3d` async staging + `47f0510` banner fix);
 proof binary `dd10ca1f53837a26599f341814df4a90`, built at `a0fbe3d7`.
+
+
+### 330c — the async arm's canary 0/5 has a mechanism: a staging-ring race, now measured (Track A, dispatch ctx_ff56b4d87c02, 2026-12-05, counter 281)
+
+Three items were dispatched: capture the generated text behind the canary ratio, checksum published device
+slots against the arena, and statically audit the async staging ring under a plan deeper than the ring. The
+audit found a race; the checksum arm measured it; the fix is a staging-rate bound, which is the named fix
+("staging-rate bounding per window is the named fix and the shape stays", msg_c2b97ce7a43f).
+
+**Audit finding (static, then confirmed by measurement).** `worker_main` had exactly one guard against
+restaging a slot that was still live:
+
+```cpp
+const size_t r = i % (size_t) ring_n_;
+if (i >= (size_t) ring_n_ && ring_ev_[r])
+    cudaEventSynchronize(static_cast<cudaEvent_t>(ring_ev_[r]));
+const uint8_t* b = src.blob_stable(e.layer, e.incoming);
+if (b != nullptr) std::memcpy(ring_buf_[r], b, (size_t) e.bytes);
+```
+
+`ring_ev_[r]` is recorded only by `publish_staged`, after the device copy for that slot is enqueued. The worker
+was free to stage any entry below `plan_.size()`, so whenever the plan backlog exceeded the ring — the §330
+board measured `backlog_max 1777` against `ring 64 x 2329600 B` with only 203 publication chunks — the event
+for entry `i - ring_n_` had never been recorded, `cudaEventSynchronize` on a never-recorded event returns
+immediately, and the worker's `memcpy` overwrote entry `i - ring_n_`'s staged bytes **before they had ever been
+copied to the device**. Publication then enqueued `fill_slot(slot_i, ring_buf_[r])` with the wrong expert's
+bytes in the buffer, and `replace()`/`rr[e.incoming] = e.slot` named that slot resident for the wrong expert.
+The queued-pair exclusion (`inflight_`) and the deferred-epoch rule keep two *plans* off one *device slot*;
+neither bounds ring occupancy, which is the resource the race corrupts.
+
+The fingerprint matches the §330 async arm exactly: a race of this shape raises the tier hit rate and lowers
+window time while every leak counter stays at zero, because the residency table and the copy both complete —
+only the bytes are wrong. That arm reported hit 58.61% → 87.56%, pool 0.258 → 0.046 ms/call, window
+51.66 → 28.19 ms, C1 31.9 → 54.6, and canary 0/5 with `cross_leaks 0`, `leak_detail []`.
+
+**Integrity instrumentation (opt-in, default path byte-identical).** `Config::verify_per_epoch` (env
+`HYDRAGEN_V2_RES_VERIFY`, clamped 0..16, default 0). At each publication boundary up to K published entries are
+sampled as `{layer, incoming, slot, ring slot, bytes}`; at the **next** boundary — after the window that could
+first read the slot has run — each sample is read back with `ExpertCache::verify_slot` (blocking D2H + memcmp
+against the arena blob; the existing primitive, `engine/include/strata/core/expert_cache.hpp:257`) and compared
+with the arena bytes of the pair the residency table still names in that slot. A slot that changed hands is
+skipped, never failed; a driver read-back failure is separated from a byte mismatch by testing for
+`"differs from the arena"`, so a failed copy cannot masquerade as a checksum failure. Close prints
+`residency verify: device read-backs checked N MISMATCH N skipped N (budget K per epoch)` and the first mismatch
+as `residency verify MISMATCH: layer L expert E slot S (B B published): ...`. The read-back is a blocking D2H
+on the legacy stream, so the knob belongs on an integrity arm and never on a timing arm.
+
+**The measurement (one binary, one fixture, one env var).** `hydragen_v2_core_test` md5
+`e1ba8a2e139d70589daaba39fd25e238` (built at `4422283`), fixture `c4_0` 32 windows, bulk-prefill 4352, epoch 4,
+swaps 2048, `HYDRAGEN_V2_RES_RING=8`, `HYDRAGEN_V2_RES_VERIFY=6`. The pre-fix behaviour is reachable on the
+same binary through a test-only switch (`HYDRAGEN_V2_RES_RING_BOUND=0`, which warns loudly and is never used on
+a proof arm), so the defect is a measurement rather than an assertion:
+
+| arm | verify checked | MISMATCH | skipped | ring law | backlog_max | ring_bound | windows mean | tok/s |
+|---|---|---|---|---|---|---|---|---|
+| `i-race` (bound off) | 6 | **6** | 0 | OFF-TEST | 254 | 28 | 35.28 ms | 28.3 |
+| `i-law` (bound on) | 6 | **0** | 0 | on | 254 | 0 | 19.36 ms | 51.6 |
+
+First mismatch on the off arm: `layer 0 expert 507 slot 33 (1868800 B published): ExpertCache::verify_slot:
+slot 33 differs from the arena at byte 0 (of 2329600)` — differing at byte 0 means a different expert's blob
+entirely, not a partial copy. Both arms: `swaps 4064 copy_mb 6762`, `leaks 0`, `deferred 7`, `starved 0`. The
+bound costs nothing here: the same 4,064 swaps were published on both arms, and the bounded arm is the faster
+one on this fixture.
+
+**The fix (shape unchanged).** Staging is bounded by **publication**, not by an event: the worker parks while
+`staged_upto_ >= plan_pos_ + ring_n_`, `plan_pos_` advances under `mu_` only after a chunk's copies are enqueued
+(it is a local cursor until then, so a worker cannot wake on a half-published chunk), and every cursor advance
+— including the error path and the synchronous drop-plan branch — does `cv_.notify_all()`. Same worker, same
+64-slot pinned ring, same window-boundary `cudaMemcpyAsync` on the window stream with same-call publication,
+`spin_wait_nodes` untouched. The async close table gained `ring_bound N law on|OFF-TEST`; `ring_bound` counts
+publication boundaries at which the worker had already staged a full ring ahead of the publish cursor, i.e.
+boundaries where staging was **not** the limiter (28/28 with the bound off, 0/28 with it on at ring 8).
+
+**Instrumentation defects in this build, disclosed.** (i) The per-decision reset at plan install clears pending
+verify samples without counting them, so the checked count is smaller than budget × epochs (6 checked of a
+12-sample budget in the 9-epoch fixture). (ii) Only the first mismatch of a board is printed; the count is
+complete. Both are reporting-side; neither affects the default path or the fix.
+
+**Harness mutations (disclosed verbatim).** `/var/tmp/opt328/opt328_mkcfg.py` line 164: the conditional
+residency passthrough tuple gained `HYDRAGEN_V2_RES_VERIFY` — keys are copied only when present in the runner
+env, so every other arm's env stays byte-identical; backup `opt328_mkcfg.py.bak-330c`.
+`~/g9/bench_agentic_v002_ts.py` lines 606-615: the trace record is now built as `_rec` and gains `canary` and
+`text` **only when `TEXT_CAPTURE` is set in the environment**; backup `bench_agentic_v002_ts.py.bak-330c`,
+`py_compile` clean. This exists because `own_canary_t4` is a recall ratio and says nothing about text quality —
+the ratio alone cannot distinguish "the model forgot the token" from "the model is producing wrong text".
+
+
+**The clean repeat pair (same binary both arms, `hydragen_v2_serve` md5 `268a7106d5ba8adb615f04c7c9b8b7c3`, built at `4422283`).** Slugs `v2-330c-base` (holder `res-330cbase`, 22:40:40→22:58:41Z) and `v2-330c-async` (holder `res-330casync`, 22:58:41→23:17:11Z), LEG B waves 1+4 fixed-512, `MODULES=23 GAP=25`, epoch 32 x 2048, `TEXT_CAPTURE=1` on both arms, `HYDRAGEN_V2_RES_VERIFY=2` on the async arm only (the read-back is a blocking D2H and would perturb the control). Engagement: `control-async-lines 0` in the base log, `residency async:` present plus `law on` in the async log, and the async arm's boot banner now reads cleanly — `epoch cache: on (v2 residency: profile fill, then L4 epoch swap every 32 windows) [async staging worker, ring 64]` — which is the `47f0510` `.c_str()` fix working on a board for the first time.
+
+| clause | frozen gate | `v2-330c-base` | `v2-330c-async` | verdict |
+|---|---|---|---|---|
+| C1 decode | >= 54.45 tok/s | 33.7 | 31.6 | both FAIL; async 2.1 below control |
+| C4 decode | >= 72 tok/s | 19.7 | 21.0 | both FAIL |
+| C4 fleet | >= 75 tok/s | 23.6 | 23.0 | both FAIL |
+| C4 `time_in_gaps` per-request (binding) | < 12% | 40.62% | 43.17% | both FAIL |
+| C4 `time_in_gaps` wall (informational) | — | 0.00% | 0.00% | informational |
+| PRIME prefill | >= 1,900 tps | 1107.7 | 1114.0 | both FAIL |
+| fill | 1.000 | 1.00 | 1.00 | PASS |
+| canary | PASS | 5/5 | 5/5 | PASS (the §330 async arm's 0/5 is gone) |
+| failed / errs / refused / split_violations | 0 | 0 | 0 | PASS |
+| leaks / spin_wait_nodes | 0 | 0 | 0 | PASS |
+| live slots | >= 3,200 | 3792 | 3792 | PASS |
+| C4 VRAM | <= 960 MiB | tier 6394 MiB geometry, unchanged | unchanged | as §330 |
+| device-slot checksum | 0 mismatch | n/a (control has no async path) | **264 checked, 0 MISMATCH, 2 skipped** | PASS |
+
+Mechanism counters, control -> async: window mean **52.18 -> 52.37 ms**, hit rate **59.23% -> 58.98%**, pool **0.256 -> 0.262 ms/call**, T=1 host 28.76 -> 28.75 ms, T=4 host 76.87 -> 73.00 ms, swaps 152816 -> 147516, copy 251271.7 -> 241878.4 MiB, epoch pass host total 18162.5 -> 40935.4 ms (**per-epoch 113.52 -> 252.69 ms**), decode-thread publish 357.5 ms over 1347 chunks, `starved 0 deferred 2 backlog_max 1503 ring_bound 0 law on`.
+
+**Verdict on the §330 C1 54.6: it was not real.** The racy arm measured window 28.19 ms, hit 87.56%, C1 54.6 and canary 0/5. The fixed arm on the same fixture measures window 52.37 ms, hit 58.98%, C1 31.6 and canary 5/5 — i.e. indistinguishable from its own control (52.18 ms, 59.23%, 31.6 vs 33.7). The entire §330 async "win" was the race: slots the residency table named resident held another expert's bytes, so the tier recorded hits it had not earned and the model read wrong weights. Async epoch staging as built delivers **no C1 gain**, and it costs more: the epoch pass's host total roughly doubles (113.52 -> 252.69 ms/epoch) once staging is bounded by publication, because the worker's staging competes with the token path instead of running ahead of it.
+
+**Text capture (dispatch item a) — and a warning about the canary metric.** 20 captured records per arm (`{wave, agent, turn, canary, canary_in_text, chars, words, uniq_word_ratio, top_trigram_count, top_trigram, head}` plus the full turn-4 text), reader `/var/tmp/opt329a/texts330.py`, harvest in `/var/tmp/opt329a/harvest-330c.txt`. Both arms produce coherent, on-task text at turns 1-3 (`uniq_word_ratio` 0.6-0.7 at C1 turn 1). At turn 4 under `FIXED_MAX_TOKENS=512 ignore_eos=1` both arms run past EOS into repetition, and they do it on both arms equally:
+
+- base `c1_a0` turn 4: `uniq_word_ratio 0.161`, top trigram `<|im_start|>user<|im_end|> <|im_start|>assis` repeated **33** times — the tail is template tokens, not prose.
+- async `c4_a1` turn 4: `uniq_word_ratio 0.025`, top trigram `a trace marker` repeated **97** times ("marking a trace marker that marks a trace marker that marks a trace marker ...").
+
+Consequence for the gates: `own_canary_t4` is satisfied by repetition — a model that loops the canary sentence forever still "recalls" it — so **5/5 is not evidence of tier correctness**, and the canary ratio is only informative in the failure direction (the racy arm could not even reproduce the token). The load-bearing integrity test is the device-slot checksum, and it is now in the engine behind `HYDRAGEN_V2_RES_VERIFY`.
+
+**Extraction sources for this addendum** (per the coordinator's ruling that banner-derived files are inadmissible): the structured close tables (`v2 serve census:`, `v2 serve expert:`, `residency pass:`, `residency async:`, `residency verify:`) and `v2 tele` lines in `/var/tmp/opt328/logs/strata-v2-330c-{base,async}-fix.log`; the bench driver's own close lines in `/var/tmp/opt328/v2-330c-{base,async}-agfix.out`; the canary json `/var/tmp/opt328/v2-330c-{base,async}-agfix.json`; the trace jsonl `/var/tmp/opt328/traces-v2-330c-{base,async}-fix.jsonl` through `gaps330.py` and `texts330.py`; and the arm config jsons for the env actually applied. The `epoch cache:` banner is quoted only as the engagement check on the fixed binary, not as a measurement source.
+
+**Track A status after 330c.** The async residency change is **not merged** and the §330 hard stop stands: with the race removed the arm clears none of the five throughput gates and shows no C1 mechanism gain. What the branch contributes is the ring law (a correctness fix that must go in regardless — the racy shape publishes wrong weights into the tier), the checksum instrumentation, and the measurement that retires the C1 54.6 claim.
