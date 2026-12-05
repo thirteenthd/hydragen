@@ -12774,3 +12774,37 @@ ms01 `~/g9/hydragen-v2/status-m1b.txt` carries the §329 Track B verdict block w
 (PRIME FAIL at 1,566.6 tok/s; C4 `time_in_gaps` not measurable from the core_test harness; leaks 0 PASS;
 continuation parity PASS); backup at `status-m1b.txt.bak-329b`.
 
+### Addendum 329g — the cursor fix measured, and the gate it uncovered (engine `d6f8925`, ms01 binary md5 `bcc548012232b57ec962a32441f2d136`, holder `pf-329f`, 19:10-19:13Z)
+
+The runner queued behind Track A for 31 min and then ran. Unit suite `PASS (0 failures)` on this binary.
+
+| arm | tier kept | pass tok/s | transition (grow + refill) | decode tok/s | decode hits |
+|---|---|---|---|---|---|
+| `h-c4-4352-k0` | 0 | 1,224.0 | 454.1 ms (173.4 + 280.8) | 25.5 | 2,097 |
+| `h-c4-4352` | 4,086 MiB / 2,625 slots | 1,278.3 | 62.7 ms (62.7 + 0.0) | 24.4 | 920 |
+| `h-c4-4352-rep` | 4,086 MiB / 2,625 slots | 1,281.4 | 62.7 ms (62.7 + 0.0) | 24.4 | 920 |
+| `h-prime-nokeep` | 0 | 1,566.2 | 445.7 ms (165.7 + 280.0) | 34.2 | 7,657 |
+| `h-prime-keep` | 2,390 MiB / 1,654 slots | 1,564.4 | 104.9 ms (104.9 + 0.0) | 26.3 | 3,299 |
+
+End to end (pass + transition + 32 decode windows, derived): C4 keep 4,781.0 ms against control 5,258.8 ms,
+**-9.1 %**; prime keep 12,036.8 ms against 12,087.2 ms, **-0.4 %**. `leaks 0`, census identical, unit PASS.
+
+**What the fix did and did not do.** The counter half worked: the restore now prints `2625 resident` over a
+table holding 2,625 entries instead of `3840 resident` over the same table - 329e's fuller-than-real reading is
+gone. The refill half did not: `refill 0.0 ms` persists, and the decode hits are unchanged (920 / 3,299).
+The reason is upstream of the cursors, in `ModelCore::fill_expert_tier` (model_core.cpp:192):
+
+    if (cache_.resident() > 0) return true;   // already filled
+
+A partial keep leaves 2,625 entries resident, so the top-up returns before admitting the 1,215 regrown slots,
+and `rewind_admission_cursors` never gets exercised. The control path reaches the loop only because
+`clear_residency()` drops the count to zero. So the keep's remaining decode cost (C4 24.4 against 25.5 tok/s,
+prime 26.3 against 34.2) is not a capacity effect - it is 1,215 experts that stay un-admitted after every
+restore because the filler refuses to run on a partly full tier.
+
+**The change that would close it** (Track A's file, not attempted here): a top-up entry point that admits only
+experts with no residency entry - the same `ranked_` loop with the `resident() > 0` early return replaced by a
+per-expert `slot_of(...) < 0` test - then the kept 2,625 slots cost nothing to restore and the 1,215 regrown
+ones cost ~90 ms of copy instead of 280 ms of full refill. Unconfirmed static analysis: the loop body and the
+read-back law look reusable as written; it has not been run.
+
