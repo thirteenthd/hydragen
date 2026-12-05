@@ -12799,3 +12799,105 @@ expert_cache_segmented_test`, `103 gr_upmix_parity`) are gone - the merge fixed 
   not-allowed count is unchanged at 38, and the guard's verdict is the same. Flagged as an observation, not a
   regression claim - the extra user was not identified.
 
+### Addendum 329j — arm (b) coalescing implemented and measured: the knob does not fire (ms01 `/var/tmp/hydragen-329b`, 20:21-21:10Z)
+
+Branch `thirteenthd/prefill-329`, tip `5a5d2618d56253aabf7b40a075f2b1d0cf59e8f1` (pushed to `origin` and the ms01
+clone). Two commits on top of `d6f8925`:
+
+- `ec2a248` — `BulkStats.tier_releases` / `tier_restores` counters (`composition.hpp` +5, `bulk_prefill.cpp` +2,
+  incremented at the release site and at the end of `restore_expert_tier`), printed in the serve bulk census line;
+  `bulk_pending()` and `bulk_coalesce_ms()` helpers plus the bounded arrival window at the head of the serve
+  sweep (`hydragen_v2_serve.cpp`).
+- `5a5d261` — burst floor `HYDRAGEN_V2_BULK_COALESCE_MIN` (default 2, floor 1), added after reading the serve
+  layer's own `COALESCE_MIN_REQS` floor at `serve/server.py:378-386`: a lone arrival must not sit out the whole
+  window for siblings the cadence may never deliver.
+
+Knobs: `HYDRAGEN_V2_BULK_COALESCE_MS` (clamped to 5000; **0 = default = the pre-§329 path**) and
+`HYDRAGEN_V2_BULK_COALESCE_MIN`. Files touched: `composition.hpp`, `bulk_prefill.cpp`, `hydragen_v2_serve.cpp`
+only — no `composition.cpp`, `residency_service.cpp`, `model_core.cpp` or `WideBatchExecutor` edits.
+
+    hydragen_v2_serve      db1ba1328073004c4034c09dd3fdbf68   (built 20:25:53Z at 5a5d261)
+    hydragen_v2_core_test  9d747e8c673f831713ccd4a7a8539ad2   (built at ec2a248; 5a5d261 touched only
+                                                               hydragen_v2_serve.cpp, so core_test is unchanged)
+
+**Measurement.** Track A's rig read-only (`/var/tmp/opt328/opt328_run.sh`, `SKIP_LEG_A=1`, LEG B fixed-512,
+`WAVES=1,4`, `MODULES=23`, `GAP=25`, `RESIDENCY_EPOCH=32`, `PREFILL_CHUNK=7168`,
+`HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`), my lock holder `wave-329b2`, arms launched with `RUNNER_DETACHED=1` and
+serialized on the `ALL-DONE` marker:
+
+    v2-329b-coal0    COALESCE_MS=0            20:27:58Z -> ALL-DONE failed=0 20:46:33Z
+    v2-329b-coal400  COALESCE_MS=400 MIN=2    20:50:23Z -> ALL-DONE failed=0 21:08:19Z
+
+The number arm (b) exists to move did not move:
+
+    coal0     v2 serve bulk: ... tier_releases 20 tier_restores 20
+    coal400   v2 serve bulk: ... tier_releases 20 tier_restores 20
+
+20 releases against 20 turns (4 in wave 1 + 16 in wave 4) is one release per prefill-bearing arrival, and the
+sweep loop already folds every slot eligible in the same iteration. The client traces show near-simultaneous
+arrivals do exist (wave 4: min inter-arrival 0.001 s, 3 gaps < 0.4 s in coal0, 4 in coal400), but the burst floor
+demands two slots *already* pending before the window opens, and when two are already pending the existing sweep
+folds them without help. **As gated, the arm is a no-op by construction.**
+
+The run-to-run spread of this rig is bigger than any effect the knob could have had. Same 16 turns, same 8,192
+completion tokens, three arms:
+
+    arm                wave-4 span   fleet tok/s   per-request decode tok/s   gaps>=0.3s per-request
+    v2-329a-e32 (bank)      353.0 s        23.2              7.9                    33.6 %
+    v2-329b-coal0           387.4 s        21.1              7.0                    32.9 %
+    v2-329b-coal400         348.0 s        23.5              8.2                    28.5 %
+
+None of that spread is attributable to the knob, because the knob did not fire in either arm.
+
+**The keep law at serve scale** (both arms, engine prints): release `6316 -> 4086 MiB, 2617 slots kept` in
+~96 ms; restore `3792/3792 live slots ... 3247 resident in 299.9 / 291.3 / 274.8 ms (grow ~57-61 + refill
+~218-243)` against the bank arm's full-tier restore `613-625 ms (grow ~164-174 + refill ~450-451)`. The §329g
+halving of the transition wall holds at four streams.
+
+**PRIME on this binary** (core_test, chunk 8382, ring 192, depth 8, holder `pf-329j`, 21:08:30-21:09:54Z):
+
+    j-prime-nokeep  1,561.0 tok/s  wall 10,738.7 ms  3.80 MB/tok  expert_ms 8,989.8  restore 445.1 ms  decode 34.2
+    j-prime-keep    1,551.5 tok/s  wall 10,804.4 ms  3.59 MB/tok  expert_ms 9,044.0  restore 103.2 ms  decode 26.1
+
+The keep still costs decode on the prime arm (26.1 against 34.2 tok/s) and its restore prints `refill 0.0` with
+1,654 of 3,840 slots resident: `ModelCore::fill_expert_tier`'s `if (cache_.resident() > 0) return true;` at
+`model_core.cpp:192` remains the gate, and that file is Track A's.
+
+**Gate lines, verbatim from the §329 ruling.**
+- `PRIME >= 1,900 tok/s`: **FAIL** — 1,561.0 best (chunk 8382, 3.80 MB/tok, expert_ms 8,989.8 of 10,738.7 wall).
+  §328's 1,564.9 stands as the branch best.
+- `C4 time_in_gaps < 12 %`: **not obtainable in the frozen form** — `p2agg.py` builds it from the timestamped
+  route dump (48 lines/window) and the v2 core emits none (`routedump-ts-v2-329a-e32-fix.log` = 0 bytes; the rig
+  names this as its own change 5). Client-side with the same 0.3 s threshold, two normalizations, both reported:
+  per-request mean **28.5 %** (coal400) / 32.9 % (coal0) / 33.6 % (bank) — FAIL; wall-level, the share of the wave
+  span in which no stream was emitting, **3.6 %** / 3.3 % / 4.1 % — PASS. The gate needs a normalization ruling
+  before it can be called.
+- `C1 decode >= 54.45 tok/s`: **FAIL** — 33.2 / 32.9 / 35.2 (per-request mean over wave 1's 4 turns).
+- `C4 decode >= 72 tok/s`: **FAIL** — 8.2 / 7.0 / 7.9 per-request mean. Not the same normalization as the §328d
+  board's 19.2; the board's figure was not reproduced here.
+- `C4 fleet >= 75 tok/s`: **FAIL** — 23.5 / 21.1 / 23.2.
+- `failed == 0`: **PASS** — both arms `ALL-DONE failed=0`.
+- `leaks == 0`: **PASS** — serve census `leaks 0` (coal0 windows 4184 rows 11101 mean 56.82 ms/win, coal400
+  windows 4174 rows 11019 mean 53.74 ms/win, requests 23 refused 0 both), prime `teardown: leaks 0 (kv 0 pool 0)`.
+- `fill == 1.000`: no such ratio line is printed by these arm forms; the nearest prints are `expert tier fill:
+  3840 slots claimed, 6394 MiB of blobs, live 3840` (prime) and `restored expert tier: 3792/3792 live slots`
+  (serve).
+- Continuation parity: the 32-token continuation tail is byte-identical across all four prime arms (`h-prime-keep`,
+  `h-prime-nokeep`, `j-prime-keep`, `j-prime-nokeep`): 178 chars, sha256 prefix `af0b1530d8c60e7a`.
+- Rig health for `v2-329b-coal400`: `overloaded-lines=0 kv-overflow=0 epoch-assert-fires=0 l4-refusals=0
+  admission-fails=0`.
+
+**Hard stop applied:** PRIME FAIL, so `thirteenthd/prefill-329` is not merged into `hydragen-v2`.
+
+**Where the fold actually is** (unconfirmed static analysis, not implemented, not measured): the foldable interval
+is *inside* the released-tier window, not before `bulk_open`. A long prompt spans several sweep iterations
+(page-aligned chunks, `want_open = min(prefill_chunk, max(256, need))`), and every iteration with pending work
+re-opens the pass: release, sweep, `bulk_close` (which is just `restore_expert_tier`), then the next
+`begin_window` closes it (`composition.cpp:622`). Holding the pass open while prefill work is still pending,
+instead of closing at the end of the iteration, is the change that could turn 20 wipes into fewer. Marked
+unconfirmed: it has not been run.
+
+**Known defect in the committed arm, deliberately not fixed:** when `src.eof` and the queue is empty the
+coalescing loop spins without sleeping until the deadline (up to 5 s). It never triggered in the measured arms
+because the window never opened, and changing the source would desync it from the md5s reported above. It must not
+ship as-is.
