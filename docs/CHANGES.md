@@ -11832,3 +11832,97 @@ canary `7/7`, C1 decode `>= 90%` of `60.5` tok/s, C4 decode-agg / fleet vs `62.4
 inline dedup into `PagedKvPool` + `StreamStatePool` preserved; ms01 builds with `-DCMAKE_CUDA_ARCHITECTURES=86-real`;
 `~/g9/bench.lock` acquired per GPU run and released at end; canonical serve stays DOWN; frozen `build-303` oracle
 and `/home/thirteenthd/g9/opt298/` read-only.  counter 275.
+
+**Measured (2026-12-05, engine `thirteenthd/prefill-arm` @ `508ca446`, ms01). Clause definitions are the
+dispatch's: (b) is FROZEN as reported in 324, not re-anchored and not restated here.** Discrepancy
+flagged, not resolved: ruling 2 above records gate (b) re-anchored to bounded-health plus the downstream
+`opt298` canary, while the dispatch of record for this arm says "(b) is FROZEN as reported: do NOT
+re-anchor or restate it; the owner has the re-anchor question on their card". This entry follows the
+dispatch. Ruling 1 (tier release) is what was built and measured.
+
+**What landed.** The tier-release scaffolding arrived in the worktree uncommitted (six files, 333
+insertions / 40 deletions) from the architect's handoff attempt and was committed as `ddf086f`:
+`ExpertCache::clear_residency()` / `assign_slot()`, `CompositionHook::bulk_close(cudaStream_t, err)` /
+`restore_expert_tier()` / `bulk_free_buffers()` / `tier_released_` / `tier_target_bytes_`, a pinned host
+ring, `pf_wave_` 32 -> 64 and `pf_wave_entries_` 2048 -> 16,384, and the `begin_window` hook that runs
+`bulk_close` at the prompt->decode transition. Two follow-ups are new. `c259d4e`: `assign_slot` now
+advances `layer_next_` past every slot it publishes - `admit` hands out `layer_next_[layer]++` without
+consulting the residency table, so a refill that published slots and left the cursor behind would later
+give one occupied slot to a second expert; plus `HYDRAGEN_V2_PF_TIER_RELEASE=0` as the control gate, and
+the void `bulk_close()` prints instead of swallowing a failed restore. `508ca44`: the fused norm+RoPE
+blocking below.
+
+**The 65,535-row defect.** The first 7,168-row run died at layer 2 with
+`terminate called after throwing an instance of 'std::invalid_argument'` /
+`what():  native_qsa_rms_norm_rope: invalid arguments`. `native_rope.cu:223` (and `:191` for the
+fallback `native_rope_apply`) reject `rows > 65535` - `gridDim.y`, and their own argument check. The
+pass calls the fused form with `rows = n * NH`: at 7,168 rows that is 172,032 q rows, and the indexer
+form `n * IQ` is larger still. The window path never sees the cap because `MT_` is 16. The pass now
+goes round both call sites in blocks of 65,535 rows; rows are independent and `positions` is indexed
+per row (`pos_dev_ + t * NH` in the window path's per-token form), so a block boundary is exact.
+
+**Board, `prime16763.txt`, 16,763 tokens, `--max-new 32`, `HYDRAGEN_V2_TIER_RESERVE_MIB=1536`,
+`--gdn-state bf16`, binary md5 `4f0232c043ed05fe36176b69d2f8ed0b`.**
+
+(a) Numeric integrity and pool hygiene: `nan 0`, `teardown: leaks 0 (kv 0 pool 0)`, completes inside the
+pools; unit suite `== unit: PASS (0 failures) ==`, `ctest` `100% tests passed out of 1`. **PASS.**
+
+(b) Continuation parity: FROZEN as reported in 324. Not re-measured, not re-anchored.
+
+(c) Logit envelope, `mixp_0.txt` (512 prompt rows in one 7,168-row chunk) against the window arm's
+`logits-winF.bin`: `win rows 513 bulk rows 9 common 2`, `n_vocab 248320`,
+`max|dlogit| 16.3760  mean|dlogit| 1.422649  top1 agree 0/2 = 0.0%  nan 0`,
+`pos 511 win 8232 bulk 220 DIFF`, `pos 512 win 5513 bulk 16 DIFF`. Inside the frozen arm's own
+`max|dlogit| 37.37` envelope. **PASS.**
+
+(d) Speed gate at 7,168-row chunks: **FAIL.** `bulk: chunks 3 rows 16763  wall 59705.7 ms  280.8 tok/s
+nan 0  expert_ms 56726.5  copy_ms 0.0  entries 8046240 tier_hits 0 ring 48222  h2d 79742.0 MiB
+(4.99 MB/tok)`. 3.56x short of 1,000 tok/s; 3.82x above the 73.5 tok/s window ceiling.
+
+**Width ladder, same fixture and same law.**
+
+| chunk rows | tok/s | expert MB/token | link GB/s | expert_ms / wall | FFN ms/token |
+|---|---|---|---|---|---|
+| 1,024 (323/324) | 269.4 | 16.98 | 4.80 | 95.1% | 3.530 |
+| 4,096 | 258.8 | 7.18 | 1.86 | 95.4% | 3.684 |
+| 7,168 | 280.8 | 4.99 | 1.40 | 95.0% | 3.384 |
+
+4,096 rows verbatim: `bulk: chunks 5 rows 16763  wall 64760.2 ms  258.8 tok/s  nan 0  expert_ms 61758.0
+copy_ms 0.0  entries 8046240 tier_hits 0 ring 69603  h2d 114776.3 MiB (7.18 MB/tok)`.
+
+**Ruling 1's premise is measured false: expert traffic is not the wall.** The release did what was
+predicted for bytes - 16.98 -> 4.99 MB/token, a 70.6% cut - and the rate moved +4.2%. At 7,168 rows the
+pass pulls 1.40 GB/s, a third of the 4.80 GB/s it pulled at 1,024 rows and a third of the frozen arm's
+4.02 GB/s, and it still runs at 280.8 tok/s. The FFN stage is 95.0% of the wall at every width. Per
+routed entry (480.0 entries/token, `entries 8046240 / 16763`): 7.05 us at 7,168 rows against the frozen
+arm's <= 0.92 us (its whole per-token cost is 0.441 ms at 2,269 tok/s) - **>= 7.7x the frozen arm's
+per-entry FFN cost**. The stage timers put prompt attention at `pf qsa: ... attn 11043.7` ms for a
+7,168-row chunk = 1.541 ms/token, 44.2% of the chunk and 3.50x the frozen arm's entire per-token cost on
+its own. Width and capacity levers are exhausted; the gap is kernel execution efficiency in the pass's
+FFN and prompt-attention paths.
+
+**Tier restore census (the decode-side law).** `bulk: released expert tier (6396 MiB -> 0 MiB) in
+275.2 ms; card free 1265 -> 7661 MiB`, then `bulk: prompt pass open, 7168 rows, ring 128 x 2329600 B
+(pinned_host 1), wave 64 x 16384, sel batch 256, free 4011 MiB of 12150 MiB, tier_released 1`. At the
+transition: `expert tier fill: 3840 slots claimed, 6394 MiB of blobs, live 3840` and
+`bulk: restored expert tier: 3840/3840 live slots (6394 MiB), 3840 resident in 456.2 ms (grow 175.3 +
+refill 280.8); card free 7317 -> 921 MiB`. Slots before 3,840; released 3,840 (6,396 MiB); restored
+3,840/3,840 with 3,840 resident (the >= 3,200 floor holds); `teardown: leaks 0 (kv 0 pool 0)`;
+`hits: ... tier_live 3840`. Decode after refill: `windows 32  mean 37.52 ms/window  tok/s 26.7` - the
+319 reserve law and the 308 G1 window rate hold. Symmetry: `begin_window` runs `bulk_close(s, err)`
+whenever `pf_ || tier_released_`, `close()` runs `bulk_free_buffers()` and clears the flags, and the
+allocation-retry path calls `restore_expert_tier` before it gives up. Control
+`HYDRAGEN_V2_PF_TIER_RELEASE=0` at 512 rows (`tier_released 0`, `free 715 MiB` after open) decodes
+`stream 0 tokens 520: 220 16 15 15 15 15 15 15`, `windows 8 mean 36.62 ms`; the released arm at the same
+width gives the same tokens - the refill reproduces the boot tier's behaviour.
+
+**Staging law applied: (d) FAILs, so STEP 2-4 are not started and `prefill-arm` is not merged into
+`hydragen-v2`.** Branches pushed: `thirteenthd/prefill-arm` (`ddf086f`, `c259d4e`, `508ca44` = tip) and
+this docs branch. Artifacts: ms01 tree `/var/tmp/hydragen-pf` at `508ca446`, build dir `build-v2-pf`,
+binary md5 `4f0232c043ed05fe36176b69d2f8ed0b` (earlier in this entry `1a06cbd4789c1345a92896339552871a`
+at `c259d4eb`, `8ad39d489acbcbed911b4bcd12b75f4f` at `74fe7f52`); build logs `/var/tmp/pf-build{21,22}.log`;
+arm directory `/var/tmp/opt323/` with `tr-mixp4096.log`, `tr-mixp512-ctl.log`, `tr-mixp512-nrel.log`,
+`tr-prime7168.log` (the 65,535 throw), `tr-prime7168b.log`, `tr-prime4096.log`, `tr-c7168.log`,
+`logits-bulk7168.bin`. Every GPU run held `~/g9/bench.lock`; the lock is released at the close of this
+entry. The frozen `~/g9/opt298/` tree and the `build-303` oracle were read, never written. Status file
+`~/g9/hydragen-v2/status-m1b.txt` carries addendum 325a.  counter 275.
