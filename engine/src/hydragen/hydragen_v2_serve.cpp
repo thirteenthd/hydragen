@@ -1257,10 +1257,16 @@ int main(int argc, char** argv) {
     if (o.max_new_default > 0) std::fprintf(stderr, "max-new default: %lld cells\n", (long long) o.max_new_default);
 
     std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
+    // The async tag is a std::string and must reach %s as .c_str(): passing the std::string itself through
+    // varargs is undefined behaviour, and it printed garbage bytes on BOTH arms' epoch-cache banners (the
+    // empty-string arm of the same ternary corrupts too), which made the boot banner useless as engagement
+    // proof for the §330 async pair.  The close-time `residency async:` table is the authority.
+    const std::string async_tag = hc.residency.async_epoch
+        ? " [async staging worker, ring " + std::to_string((long long) hc.residency.stage_ring) + "]"
+        : std::string();
     std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)%s\n",
                 hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows,
-                hc.residency.async_epoch ? " [async staging worker, ring " + std::to_string(
-                    (long long) hc.residency.stage_ring) + "]" : "");
+                async_tag.c_str());
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "
