@@ -109,6 +109,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
     pf_probe_ = pf_env_on("HYDRAGEN_V2_PF_PROBE", false);
     pf_stage_ = pf_env_on("HYDRAGEN_V2_PF_STAGE", false);   // §328 B3: record-only stage spans
+    pf_alloc_census_ = pf_env_on("HYDRAGEN_V2_PF_ALLOC", false);   // §329: per-buffer footprint census
     pf_skip_h2d_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_H2D", false);
     pf_skip_ffn_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_FFN", false);
     pf_skip_wave_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_WAVE", false);
@@ -339,13 +340,16 @@ bool CompositionHook::bulk_alloc(std::string& err) {
 
     bool ok = true;
     pf_alloc_dev_ = pf_alloc_pin_ = 0;
+    pf_alloc_tab_.clear();
     auto dev = [&](void** dst, size_t bytes, const char* what) {
         pf_alloc_dev_ += (int64_t) bytes;
+        if (pf_alloc_census_) pf_alloc_tab_.emplace_back(what, (int64_t) bytes);
         if (cudaMalloc(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: ") + what + " failed"; ok = false; return false; }
         return true;
     };
     auto pin = [&](void** dst, size_t bytes, const char* what) {
         pf_alloc_pin_ += (int64_t) bytes;
+        if (pf_alloc_census_) pf_alloc_tab_.emplace_back(std::string(what) + "*", (int64_t) bytes);
         if (cudaMallocHost(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: pinned ") + what + " failed"; ok = false; return false; }
         return true;
     };
@@ -494,6 +498,26 @@ bool CompositionHook::bulk_alloc(std::string& err) {
                      (long long) (pf_alloc_pin_ >> 20),
                      (long long) g.n_embd, (long long) g.hc, (long long) K, (long long) NE, (long long) NFF,
                      (long long) g.n_layers, (long long) pf_ring_slots_, (long long) pf_slot_bytes_);
+    if (pf_alloc_census_) {
+        // §329 anatomy: every buffer the pass asks for, biggest first.  Run the census at two row counts and
+        // difference per buffer: the slope is that buffer's per-row price, the intercept is its fixed price.
+        auto tab = pf_alloc_tab_;
+        std::sort(tab.begin(), tab.end(), [](const std::pair<std::string, int64_t>& a,
+                                             const std::pair<std::string, int64_t>& b) { return a.second > b.second; });
+        sc::ExpertCache& xc = model_->experts();
+        size_t cf = 0, ct = 0;
+        cudaMemGetInfo(&cf, &ct);
+        std::fprintf(stderr, "pf alloc census: rows %lld device %lld MiB pinned %lld MiB free %zu MiB of %zu MiB  "
+                             "tier slots %lld/%lld stride %lld B segment %lld MiB mapped %lld MiB\n",
+                     (long long) pf_rows_, (long long) (pf_alloc_dev_ >> 20), (long long) (pf_alloc_pin_ >> 20),
+                     cf >> 20, ct >> 20,
+                     (long long) (xc.valid() ? xc.slots() : -1), (long long) (xc.valid() ? xc.full_slots() : -1),
+                     (long long) (xc.valid() ? xc.bytes_of(1) : -1), (long long) (xc.valid() ? xc.segment_bytes() >> 20 : -1),
+                     (long long) (xc.valid() ? xc.mapped_bytes() >> 20 : -1));
+        for (size_t i = 0; i < tab.size(); ++i)
+            std::fprintf(stderr, "pf alloc  %-24s %11lld B %9lld B/row\n", tab[i].first.c_str(),
+                         (long long) tab[i].second, (long long) (tab[i].second / (pf_rows_ > 0 ? pf_rows_ : 1)));
+    }
     return true;
 }
 

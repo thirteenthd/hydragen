@@ -440,6 +440,8 @@ private:
     bool pf_skip_ffn_ = false;            ///< launch no routed FFN (timing arm)
     bool pf_skip_wave_ = false;           ///< run no routed-expert wave loop at all (timing arm)
     int64_t pf_alloc_dev_ = 0, pf_alloc_pin_ = 0;   ///< bytes bulk_alloc() asked the card / pinned host for
+    bool pf_alloc_census_ = false;        ///< HYDRAGEN_V2_PF_ALLOC=1: per-buffer footprint table (the §329 anatomy step)
+    std::vector<std::pair<std::string, int64_t>> pf_alloc_tab_;   ///< (buffer, bytes) in allocation order, census arm only
     BulkStats pf_stats_{};
 };
 
