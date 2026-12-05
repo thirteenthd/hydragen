@@ -185,7 +185,9 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         tier_target_bytes_ = xc.mapped_bytes();
         int64_t keep_bytes = 0;
         if (keep_ask_mib > 0) {
-            const int64_t room = (int64_t) f_before - est_need - (512ll << 20);   // what the card can spare
+            // Releasing the tier's segments is what funds the keep: the card can spare everything the free
+            // bytes plus the tier's own bytes leave after the pass and the 512 MiB headroom are paid for.
+            const int64_t room = (int64_t) f_before + tier_target_bytes_ - est_need - (512ll << 20);
             keep_bytes = std::min(keep_ask_mib << 20, room);
             const int64_t seg = xc.segment_bytes();
             if (seg > 0) keep_bytes = (keep_bytes / seg) * seg;                   // whole segments only
