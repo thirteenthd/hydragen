@@ -203,6 +203,46 @@ public:
     };
     const Stats& stats() const { return st_; }
 
+    // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
+    // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
+    // wall.  Which term is the wall - the CPU expert pool, the host's wait on the publish event, the parts
+    // upload, the combine issue, the launch time, or the GPU span itself - and how does it move with the
+    // window's row count and with the tier's live residency?  Every field below is a wall-clock accumulator or
+    // a counter: no arithmetic in the composition changes, and with the env off the only cost is one static
+    // bool per layer-window.  This is a probe, not a feature: it is gated so a gate arm can run without it.
+    static constexpr int kTeleMaxT = 17;           // window rows 0..kWindowMaxT
+    static constexpr int kTeleMaxLayers = 64;      // the widest layer count any supported family has
+    struct Tele {
+        bool on = false;
+        // host-side phase walls inside one layer-window (summed over the window's layers)
+        double ms_pub_wait = 0.0;   ///< fetch: blocked in cudaEventSynchronize(ev_pub_)
+        double ms_pool     = 0.0;   ///< fetch: inside expert_pool_dispatch_multi (mirrors Stats.ms_pool)
+        double ms_upload   = 0.0;   ///< fetch: the parts copy + moe_hit_add + the hit-event wait
+        double ms_combine  = 0.0;   ///< fetch: the combine / gr_write / indexer-scatter issue time
+        double ms_exec     = 0.0;   ///< execute: host time in the block front (prep + kernel launches)
+        // window-level
+        double ms_host = 0.0;       ///< begin_window entry -> finish_window exit (host wall)
+        double ms_gpu  = 0.0;       ///< event span on the window stream, same two points
+        int64_t windows = 0, rows = 0;
+        int64_t hist_n[kTeleMaxT] = {};      ///< windows per row count
+        double  hist_ms[kTeleMaxT] = {};     ///< host wall ms per row count
+        double  hist_gpu[kTeleMaxT] = {};    ///< GPU span ms per row count
+        double  hist_pool[kTeleMaxT] = {};   ///< CPU-pool ms per row count
+        int64_t layer_hit[kTeleMaxLayers] = {}, layer_miss[kTeleMaxLayers] = {};
+        int64_t resident_pairs = 0;          ///< pairs naming a live slot, sampled at window end
+        int64_t windows_since_restore = 0;   ///< decode windows since the tier was last rebuilt
+        double  ms_since_restore = 0.0;
+        int64_t hit_since_restore = 0, look_since_restore = 0;
+        // The tier rebuild itself: bulk_open's release plus restore_expert_tier's grow and refill.
+        int64_t tier_restores = 0;      ///< rebuilds reported (composition's own or the serve loop's)
+        double  ms_tier_restore = 0.0;  ///< their total wall
+    };
+    const Tele& tele() const { return tele_; }
+
+    /// §328 A1: a caller rebuilt the expert tier outside begin_window (the serve loop's bulk_close).  No-op
+    /// with the probe off; with it on, this closes the post-restore decode window and its hit rate.
+    void note_tier_restore(double ms);
+
     bool failed() const { return failed_; }
     const std::string& error() const { return err_; }
 
@@ -259,6 +299,18 @@ private:
     int64_t n_qsa_ = 0, n_gdn_ = 0;
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
+
+    // §328 A1 probe state (see Tele).  Off unless HYDRAGEN_V2_DECODE_TELE=1 at open().
+    Tele tele_{};
+    cudaEvent_t ev_win_a_ = nullptr, ev_win_b_ = nullptr;   ///< the window's GPU span
+    bool win_pair_ = false;              ///< ev_win_a_ was recorded and awaits its end event
+    int tele_prev_T_ = 0;                ///< the row count the pending span belongs to
+    double tele_t0_ = 0.0;               ///< begin_window entry (host wall, ms)
+    double tele_pool0_ = 0.0;            ///< Stats.ms_pool at begin_window entry
+    double tele_now_ms() const;
+    void tele_window_end(cudaStream_t s);
+    void tele_restore(double ms, std::string& err);
+    void tele_dump(int64_t windows) const;
 
     // ---- the window buffers (the Verifier's set, verify.cpp:1339-1420 + the sizing at 946-948), fixed
     // addresses for the whole hook lifetime: row t of the window owns index t of every buffer.
