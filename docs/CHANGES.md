@@ -12290,3 +12290,39 @@ Frozen's own log lines verbatim: `prompt chunk auto: 5588 tokens`; `prefill 1676
 6. **Cross-chunk re-fetch is real (61.4% of blob transfers) and is bounded**: the 8,381-row VRAM ceiling puts the floor at ~3.8 MB/tok for a 16,763-token prime, above the 1.7–2.5 clause. Reaching that clause needs either a smaller per-row device footprint (603,717 B/row today) or D2D reuse from a resident set, and D2D reuse cannot pay while the tier is released.
 
 Measurement caveats, stated plainly: `nvidia-smi dmon -s t` reports `rxpci`/`txpci` = 0 on this driver (GeForce), so every MB/tok figure here is the engine's issued-copy counter, not a wire sample. The probe's `copy_span` brackets the first and last copy-stream event of a chunk, so it reads ≈ wall by construction and is **not** evidence of overlap — the ablations in B1-3 are the overlap evidence.
+
+**§328 B2 — the targeted fix attempted, and its measured failure (2026-12-05, ms01, bench.lock holder `pf-328b5`; binary `hydragen_v2_core_test` md5 `f0d4d1e278afbfc7ba96b9041e49dd09` at `cbc9c2a`).**
+
+`cbc9c2a` replaced `bulk_open`'s blanket `max_rows >= 2048` tier-release rule with a coexistence probe: try the pass buffers with the hot tier resident, halving the width, and keep the tier whenever the tier-kept width is within a factor of four of the requested chunk. The unit suite passed on that tip (`== unit: PASS (0 failures) ==`, `/var/tmp/opt328b/logs/b2-units.log`).
+
+Every keep-enabled arm then died, and the `HYDRAGEN_V2_PF_TIER_KEEP=0` arms on the same binary ran clean:
+
+| arm | chunk | rc | outcome |
+|---|---|---|---|
+| `b2-c4keep-7168` | 7,168 | 1 | `iq_embed_rows: out of memory` |
+| `b2-c4keep-2048` | 2,048 | 1 | `iq_embed_rows: out of memory` |
+| `b2-c4keep-1024` | 1,024 | 3 | keep fired (`keeping the expert tier (6396 MiB) beside the prompt pass: 1024 rows (asked 1024), card free 1295 MiB`); the 4,352-token prompt completed all 4 chunks, then `POOL REFUSED a page at stream 0 pos 4096` — keeping 6,396 MiB of tier starved the KV page pool |
+| `b2-c4nokeep-7168` | 7,168 | 0 | 1 chunk, 4,352 rows, 3,608.4 ms, 1,206.1 tok/s, `teardown: leaks 0` |
+| `b2-c4nokeep-2048` | 2,048 | 0 | 2 chunks, 4,165.9 ms, 983.2 tok/s, `teardown: leaks 0` |
+| `b2-c4nokeep-1024` | 1,024 | 0 | 4 chunks, 5,614.9 ms, 729.5 tok/s, `teardown: leaks 0` |
+
+Reverted in `6bca87e`; `thirteenthd/prefill-perf` now carries the B1 probe only (`0b3cf15` → `c22c293` → `0f1b728` → `6bca87e`).
+
+One positive signal survived the failed arm: with the tier kept, D2D reuse actually fires (`tier_hits 1476` in the chunk census, against `tier_hits 0` on every released-tier arm). At the same 1,024-row width the keep arm finished the 4,096-row prompt in **5,150.1 ms (795.3 tok/s)** against the nokeep arm's **5,614.9 ms (729.5 tok/s)** — **+9.0% on the pass itself, and +18.8% end to end (5,150.1 ms vs 5,614.9 + 730.3 = 6,345.2 ms) once the tier teardown the keep arm skipped is counted**. That is the mechanism the MB/tok clause was reaching for; it is simply unaffordable while the tier holds 6,396 MiB of a 12,150 MiB card, because the KV page pool then refuses a page.
+
+Coexistence is not reachable on this card at this footprint, independent of the probe's bug: with the tier kept the card free before the pass is 1,295 MiB, and `bulk_open`'s own estimate is `rows x 450000 B + ring 291 MiB + 450 MiB`, which leaves room for ~26 rows. Measured, the tier-kept fit was 896 rows at 1,172,810 B/row (1,002 MiB) and 1,024 rows at 1,115,758 B/row (1,089 MiB) — both below the factor-of-four floor for a 4,352-token C4 turn, so the rule would have rejected them anyway. The per-row footprint also rises sharply as the chunk narrows (603,717 B/row at 7,168 rows vs 1,172,810 B/row at 896 rows), which is why narrowing to fit the tier is a dead end.
+
+**C4 turn cost, measured on the shipped rule (4,352-token turn, one chunk at 7,168):** prompt pass 3,608.4 ms + tier release 275.5 ms + tier restore 455.0 ms = 4,338.9 ms, of which the tier teardown/refill is 730.5 ms = **16.8% of the turn's prompt cost**. That is the §328 `28 tier releases/restores` term, and it is the size of the prize for the C4 `time_in_gaps < 12%` clause. Closing it needs one of: a smaller resident tier (Track A's residency domain — 6,394 MiB of a 12,150 MiB card leaves no room for a 4.1 GB prompt pass), a smaller per-row pass footprint in `pf_ffn.*` (the per-entry activation images dominate: `rows x K x N` f16 gather plus the gate/up/down images), or a prompt pass that reuses the tier's own slots through D2D instead of a separate ring.
+
+**§328 clause status for Track B (targeted arms only; the full frozen `opt298` integration board is deferred to the integration dispatch, not run here):**
+
+| clause | target | measured on the Track B tip | verdict |
+|---|---|---|---|
+| PRIME | `>= 1,900 tok/s` | 1,315.3 at chunk 7,168; **1,455.7 at chunk 8,382** (the VRAM ceiling) | **FAIL** |
+| MB/tok | `~1.7–2.5` | 5.46 at 7,168; 3.80 at 8,382; floor ~3.8 at the 2-chunk ceiling | **FAIL**, and the clause's premise is refuted (B1 ruling 1) |
+| C4 `time_in_gaps` | `< 12%` | not measured (needs the serve wave; Track A holds the decode path) | **not run** |
+| `fill == 1.000`, `failed == 0`, `leaks == 0` | — | `teardown: leaks 0 (kv 0 pool 0)` on every clean arm; unit suite PASS 0 failures | held on the arms run |
+| tier release/restore symmetric | §325 law | release 275–277 ms, restore 452–455 ms, `3840/3840 live slots` on every arm | held |
+| `STRATA_WINDOW_MAX_T = 16`, `-DCMAKE_CUDA_ARCHITECTURES=86-real`, zero `strata_engine` link, frozen `build-303` + `~/g9/opt298/` read-only, canonical serve down | — | build cache verified; frozen tree only read (`--tokens-file` runs against `build-303` with park files redirected to `/var/tmp/opt328b/park-*`) | held |
+
+**What Track B should do next, ranked by the measured cost:** (1) the non-expert sweep — 6,760 ms of the 12,744 ms prime, 96% of the frozen arm's whole prime, with every wide compute arm already taken, so this is kernel-level work in GDN / hyper-connection / QSA and needs a profiler ms01 does not have (`nsys`, `ncu`, `nvprof` all absent); (2) the per-row pass footprint (603,717 B/row at 7,168 rows) — cutting it widens the chunk past the 8,381-row ceiling and makes tier coexistence possible, which is the only route to both the MB/tok and the C4 clauses; (3) the 730 ms per-turn tier teardown. Overlap work is exhausted: only ~1,146 ms is available and the wall already equals total GPU work.
