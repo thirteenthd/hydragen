@@ -385,7 +385,7 @@ private:
         int64_t probe_refetch = 0;              ///< blobs streamed again in a LATER chunk of the same pass
         int64_t probe_distinct = 0;             ///< distinct (layer,expert) blobs streamed in this pass
         int64_t probe_layer_distinct = 0;       ///< sum over (chunk,layer) of distinct experts routed
-        double h_pub = 0, h_sort = 0, h_issue = 0, h_plan = 0, h_ffn = 0, h_rest = 0;  ///< host wall split, ms
+        double h_pub = 0, h_sort = 0, h_issue = 0, h_planup = 0, h_ffn = 0, h_rest = 0;  ///< host wall split, ms
         double c_copy = 0;                      ///< the copy stream's span over this chunk, ms
         cudaEvent_t cs0 = nullptr, cs1 = nullptr;   ///< the copy stream's per-layer span markers
     };

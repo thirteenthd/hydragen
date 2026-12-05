@@ -542,7 +542,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // the counters below are per chunk.
     if (pf_probe_) {
         p.probe_refetch = p.probe_distinct = p.probe_layer_distinct = 0;
-        p.h_pub = p.h_sort = p.h_issue = p.h_plan = p.h_ffn = p.h_rest = 0.0;
+        p.h_pub = p.h_sort = p.h_issue = p.h_planup = p.h_ffn = p.h_rest = 0.0;
         p.c_copy = 0.0;
     }
     const int64_t ring0 = pf_stats_.ring_slots, h2d0 = pf_stats_.h2d_bytes, tier0 = pf_stats_.tier_hits;
@@ -1348,7 +1348,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (cudaEventRecord(p.ev_copy[rslot], p.copy_stream) != cudaSuccess ||
                 cudaStreamWaitEvent(s, p.ev_copy[rslot], 0) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
             if (pf_probe_) { w_plan = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t_plan0).count(); p.h_plan += w_plan; }
+                    std::chrono::steady_clock::now() - t_plan0).count(); p.h_planup += w_plan; }
             const auto t_ffn0 = std::chrono::steady_clock::now();    // §328 B1: the FFN launch block's host cost
             if (pf_dbg_verbose || (pf_dbg_ && layer == 0 && wave < 4)) {
                 std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld max_take %lld avg_take %.1f gu %d d %d pinned %d\n",
@@ -1448,7 +1448,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             std::chrono::steady_clock::now() - t_wall).count();
         const int64_t ring_c = pf_stats_.ring_slots - ring0, h2d_c = pf_stats_.h2d_bytes - h2d0;
         const int64_t tier_c = pf_stats_.tier_hits - tier0;
-        const double hsum = p.h_pub + p.h_sort + p.h_issue + p.h_plan + p.h_ffn + p.h_rest;
+        const double hsum = p.h_pub + p.h_sort + p.h_issue + p.h_planup + p.h_ffn + p.h_rest;
         std::fprintf(stderr,
                      "pf probe chunk rows %lld wall %.1f ms (%.1f tok/s)  expert_gpu %.1f  copy_span %.1f (%.1f%% of wall)\n",
                      (long long) n, wall, 1000.0 * n / wall, ms_span, p.c_copy, 100.0 * p.c_copy / wall);
@@ -1462,7 +1462,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         std::fprintf(stderr,
                      "pf probe host ms: pub %.1f sort %.1f issue %.1f plan %.1f ffn_launch %.1f rest %.1f"
                      "  sum %.1f (%.1f%% of wall)\n",
-                     p.h_pub, p.h_sort, p.h_issue, p.h_plan, p.h_ffn, p.h_rest, hsum, 100.0 * hsum / wall);
+                     p.h_pub, p.h_sort, p.h_issue, p.h_planup, p.h_ffn, p.h_rest, hsum, 100.0 * hsum / wall);
         std::fflush(stderr);
     }
 
