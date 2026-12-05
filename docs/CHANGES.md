@@ -11759,3 +11759,37 @@ window ceiling and 3.7x below the gate. The stage split the ruling asked for: th
 expert weights per token, 2.5 GB/s sustained, against the frozen arm's 1.69 MB/token amortised over 7,168-row
 passes - and `tier_hits 29281` of `entries 8585013` says the tier served 0.34 percent of the lookups, because a
 1,024-row chunk touches nearly all 7,680 expert-layer blobs while the law's tier holds 3,840.
+
+**The rest of the board, same binary, same law.** Clause (c), 512-token prime, both arms dumped through
+`--logits-out` (`logits-winF.bin` 513 rows, `logits-bulkF.bin` 2 rows, 2 common): `max|dlogit| 16.3760
+mean|dlogit| 1.422649  top1 agree 0/2 = 0.0%  nan 0` - inside the 37.37 envelope the 317 arm law carries, so (c)
+PASS, with the per-row top-1 disagreement left to the continuation clause as the ruling restated it. Clause (b),
+the 16,763-token prime, LM head on the final prompt row in both arms, first 32 generated tokens, both arms
+generating through the same window path: position-wise agreement `0/32 = 0.0%`, first divergence at the first
+generated token (bulk 1356, window 2345), order-preserving overlap 10 of 32 with one 9-token identical run
+(`248046 198 248045 74455 198 248068 271 248069 271`) sitting at bulk index 13 and window index 3. (b) FAIL
+against the 90 percent gate. The window reference took 16,795 windows at `mean 37.66 ms/window`, `tok/s 26.6`.
+
+**The stage splits say the FFN is not kernel-class bound.** At 1,024 rows the staged dp4a/int8 FFN measured
+`expert_ms 14265.8` and the FP16 tensor-core grouped GEMM measured `expert_ms 14134.2` - a 0.92 percent change
+for a change of kernel class. What does move it is how much expert weight each token drags in: 1,024-row chunks
+carry `h2d 62861.0 MiB` = 16.09 MB/token and cost 3.451 ms of expert stage per token; 2,048-row chunks carry
+`h2d 36540.2 MiB` = 9.35 MB/token and cost 3.153 ms/token, 8.6 percent cheaper for 42 percent less traffic. The
+prime at 1,024-row chunks moved 284,553.1 MiB in 62.214 s = 4.80 GB/s sustained at 16.98 MB/token; the frozen arm
+at 2,269 tok/s moves 1.69 MB/token = 3.83 GB/s. Both arms sit at about the same PCIe link rate, and the frozen
+arm is 8.4x faster because it moves ten times fewer expert bytes per token - its 7,168-row pass fetches the
+expert set once per 7,168 tokens, while a 1,024-row chunk touches nearly all 7,680 expert-layer blobs (17.9 GB)
+per 1,024 tokens. `tier_hits 29281` of `entries 8585013` is the same fact from the cache side: the 319 tier law's
+3,840 slots hold half the expert set, and a chunk that touches all of it thrashes it.
+
+**Disposition.** (a) PASS, (b) FAIL, (c) PASS, (d) FAIL at 269.4 tok/s against the 1,000 tok/s gate - 3.67x above
+the 73.5 tok/s window ceiling and 3.71x below the gate. The FFN lever the ruling named is in and measured; it did
+not project past the gate, because the 92 percent of the wall it addresses is expert-weight streaming, not GEMM
+class. Per the ruling the run stops here and the gate question goes to the owner with both splits. Artifacts: arm
+directory `/var/tmp/opt323` (`runb.sh`, `runb3.sh`, `runb4.sh`, `runw.sh`, `runf.sh`, `cmplogits.py`,
+`c1-1024-fix{A,B,D}.log`, `c1-2048-fixC.log`, `c1-2048-r1536.log`, `c1-4096-r1536.log`, `prime-bulk-1024.log`,
+`prime-lb.log`, `prime-bulk2.log`, `prime-win.log`, `c512-{bulkF,winF}.log`, `logits-{bulkF,winF}.bin`), build
+logs `/var/tmp/pf-build{16..20}.log`, rebuilt fixture `/var/tmp/prime_clean.txt`. All GPU runs held
+`~/g9/bench.lock` and the lock is released at the close of this entry. The frozen `~/g9/opt298/` tree and the
+`build-303` oracle were read, never written. Status file `~/g9/hydragen-v2/status-m1b.txt` carries addendum 324a
+(the FFN port, the image defect, the width ladder, the fixture defect, the board).  counter 274.
