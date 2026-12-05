@@ -12624,3 +12624,37 @@ attack are the non-expert sweep (4,532 ms, of which GDN 1,356 / QSA 1,234 / HC 1
 no single culprit) and the per-pass setup (~1.6 s, recoverable by caching the pass buffers and the
 cuBLAS workspace across passes, which runs into the §325 tier release/restore law and needs its own
 ruling).
+
+**§328 B6 — unit suite on the Track B tip, and the controls that separate ring size from ring depth**
+
+The unit suite was run on the branch tip on ms01 (`/var/tmp/hydragen-328b` @ `fed3868`,
+`hydragen_v2_core_test` md5 `d73985f7d4f4717bdc1caa57ca35f757`), holder `pf-328b10`,
+`/var/tmp/opt328b/logs/b6-units.log`: `== unit: PASS (0 failures) ==`, `rc=0`, four `ok` assertions
+(QSA page geometry, per-stream GDN+PLE state, the §308 dual-mode toggle, `OVERLOADED_SLA`
+admission), zero failures.  The log is structurally identical to the `cbc9c2a` run banked in B2
+(687 bytes both), so the B3 spans and the B4 depth knobs did not move the unit surface.
+
+The B4-2 table left one control open — whether the 8,382-row win came from the 192-slot ring or
+from the eight ring groups.  It came from having both, and neither alone:
+
+| arm (chunk 8,382 unless noted) | ring slots | ring groups | tok/s |
+|---|---|---|---|
+| `b6-d44r192-c7168` (chunk 7,168) | 192 | 4 | 1,318.6 |
+| `b4-d44` (chunk 7,168, banked above) | 128 | 4 | 1,317.0 |
+| `b6-d44r192-c8382` | 192 | 4 | 1,465.6 |
+| `b3-c8382` (banked above) | 128 | 4 | 1,465.7 |
+| `b5-d48-c8382` (banked above) | 128 | 8 | 1,370.0 |
+| `b5-d48-c8382-r192` / `b6-best-r1` / `b6-best-r2` | 192 | 8 | 1,564.9 / 1,564.3 / 1,563.5 |
+
+Widening the ring to 192 slots at the default depth is neutral at both chunk shapes (+0.1 % and
+−0.1 %, i.e. inside the spread), so the 7,168-row gain in B4-1 is the group depth alone.  At the
+8,382-row ceiling the depth needs the wider ring: eight groups on 128 slots loses 6.5 %, the same
+eight groups on 192 slots gains 6.7 %.  Run-to-run spread on the best recipe is 1.4 ms over three
+runs (10,711.9 / 10,716.0 / 10,721.8 ms — 0.09 %), so the +18.6 % over the §326 recorded 1,319.7
+is not noise.
+
+One refinement of B3's "the probe costs nothing": at chunk 8,382 the pass with the stage spans on
+runs 10,716.0 ms and with them off (`b6-best-r3-noenv`, `HYDRAGEN_V2_PF_PROBE=1` only) it runs
+10,755.4 ms — the spans read 0.37 % *faster* than no spans, which is inside the 0.09 % spread plus
+arm-to-arm drift, so the honest statement is "no measurable cost", not "zero".  No Phase 3 arms were run; `thirteenthd/prefill-perf` @
+`fed3868` is the bankable tip and remains unmerged.
