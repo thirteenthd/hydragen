@@ -91,6 +91,10 @@ inline bool pf_env_on(const char* n, bool d) {
     const char* v = std::getenv(n);
     return v ? (v[0] != '0') : d;
 }
+inline int64_t pf_env_i64(const char* n, int64_t d) {
+    const char* v = std::getenv(n);
+    return v ? std::atoll(v) : d;
+}
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
     if (cols <= 0) return false;
     if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 29)
@@ -165,21 +169,46 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20);
+    // §329 arm (a): HYDRAGEN_V2_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
+    // pass instead of releasing the whole thing.  The slice is trimmed to what actually fits beside the pass
+    // (kept + est_need + headroom <= free) and rounded DOWN to a segment boundary, so a keep request can never
+    // starve the KV page pool the way §328 B2's unconditional keep did.  The kept slots keep their bytes AND their
+    // residency entries, so they stay warm through the prefill (D2D reuse) and the transition refill covers only
+    // the slots the shrink released.  keep 0 = §325 exactly: shrink(0), clear_residency(), full refill.
+    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 0);
     if (!tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
         model_->experts().valid() && model_->experts().segmented() &&
         model_->experts().mapped_bytes() > 0 &&
         (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
         const auto t_rel = std::chrono::steady_clock::now();
-        tier_target_bytes_ = model_->experts().mapped_bytes();
-        if (!model_->experts().shrink(0, err)) return false;
-        model_->experts().clear_residency();
-        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        sc::ExpertCache& xc = model_->experts();
+        tier_target_bytes_ = xc.mapped_bytes();
+        int64_t keep_bytes = 0;
+        if (keep_ask_mib > 0) {
+            const int64_t room = (int64_t) f_before - est_need - (512ll << 20);   // what the card can spare
+            keep_bytes = std::min(keep_ask_mib << 20, room);
+            const int64_t seg = xc.segment_bytes();
+            if (seg > 0) keep_bytes = (keep_bytes / seg) * seg;                   // whole segments only
+            if (keep_bytes < 0) keep_bytes = 0;
+        }
+        if (!xc.shrink(keep_bytes, err)) return false;
+        tier_kept_slots_ = xc.slots();
+        if (keep_bytes > 0) {
+            xc.invalidate_residency_at_or_above(tier_kept_slots_);
+            for (auto& r : res_)
+                if (r >= tier_kept_slots_) r = sc::kNotResident;
+        } else {
+            xc.clear_residency();
+            std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        }
         tier_released_ = true;
         size_t f_after = 0;
         cudaMemGetInfo(&f_after, &t_total);
         const double rel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rel).count();
-        std::fprintf(stderr, "bulk: released expert tier (%lld MiB -> 0 MiB) in %.1f ms; card free %zu -> %zu MiB\n",
-                     (long long) (tier_target_bytes_ >> 20), rel_ms, f_before >> 20, f_after >> 20);
+        std::fprintf(stderr, "bulk: released expert tier (%lld MiB -> %lld MiB, %lld slots kept) in %.1f ms; "
+                             "card free %zu -> %zu MiB\n",
+                     (long long) (tier_target_bytes_ >> 20), (long long) (xc.mapped_bytes() >> 20),
+                     (long long) tier_kept_slots_, rel_ms, f_before >> 20, f_after >> 20);
     }
 
     // Take what is actually free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.
@@ -278,10 +307,13 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     // Refill the restored slots at the prompt->decode transition via the 07f76352 residency-break mechanism
     // (hottest prompt-routed experts first, profile fallback for any remaining empty slots so fill == 1.000).
     // When the residency service is off (standalone --hits without HYDRAGEN_V2_RESIDENCY), refill from profile.
+    const bool partial_keep = tier_kept_slots_ > 0 && tier_kept_slots_ < xc.slots();
     if (!res_.empty()) {
-        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        // A partial release left the kept slice's bytes and residency entries intact: wiping res_ here would
+        // discard the warm entries and pay a full refill on every leg, which is the cost §329 is trying to remove.
+        if (!partial_keep) std::fill(res_.begin(), res_.end(), sc::kNotResident);
         if (res_svc_.enabled()) {
-            res_svc_.break_epoch(xc.slots());
+            res_svc_.break_epoch(partial_keep ? xc.slots() - tier_kept_slots_ : xc.slots());
             if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
                                            &model_->expert_ranking())) {
                 return false;
@@ -298,6 +330,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
         }
     }
     const auto t2 = std::chrono::steady_clock::now();
+    tier_kept_slots_ = 0;   // the tier is whole again: the next release starts from the §325 baseline
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
     std::fprintf(stderr,

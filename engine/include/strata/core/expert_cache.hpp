@@ -179,6 +179,25 @@ public:
         }
     }
 
+    /// After a PARTIAL shrink() (keep_bytes > 0) the leading slots stay mapped and their bytes are untouched, so
+    /// their residency entries must survive: drop only the entries that point at slots at or above `slot`, and
+    /// park each layer's admission cursor at the end of that layer's LIVE range so admit() cannot hand out an
+    /// unmapped slot before grow() + refill publish it.  clear_residency() throws the whole table away, which is
+    /// what makes a full release cost a full refill; a warm tier that survives a prefill needs the kept slice to
+    /// stay valid.  Additive: no existing caller's behaviour changes.
+    void invalidate_residency_at_or_above(int64_t slot) {
+        if (slot < 0) slot = 0;
+        for (auto& r : residency_)
+            if (r >= slot) r = kNotResident;
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            if (hi > live_slots_) hi = live_slots_;
+            if (hi < lo) hi = lo;
+            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) hi;
+        }
+    }
+
     /// Publish a freshly filled empty live slot (after grow() restores backing).
     bool assign_slot(int64_t layer, int32_t expert, int32_t slot) {
         if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;

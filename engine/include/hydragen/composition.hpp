@@ -409,7 +409,8 @@ private:
     void bulk_free_buffers();
     bool restore_expert_tier(cudaStream_t s, std::string& err);
     Pf* pf_ = nullptr;
-    bool tier_released_ = false;          ///< bulk_open released the expert tier's physical segments (shrink(0))
+    bool tier_released_ = false;
+    int64_t tier_kept_slots_ = 0;   ///< slots a partial §329 release left mapped (0 = full §325 release)          ///< bulk_open released the expert tier's physical segments (shrink(0))
     int64_t tier_target_bytes_ = 0;       ///< mapped_bytes before release, restored at prompt->decode transition
     int64_t pf_rows_ = 0;                 ///< the pass's row capacity
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
