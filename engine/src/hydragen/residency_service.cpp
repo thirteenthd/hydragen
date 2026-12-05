@@ -6,6 +6,8 @@
 #include "strata/kernels/cpu/expert_layout.hpp"   // the pack's per-layer blob size: a swap copies the blob, not the slot
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <utility>
@@ -13,6 +15,14 @@
 namespace hydragen {
 
 namespace sc = strata::core;
+
+namespace {
+// §330 P0: host-phase clock for the epoch pass.  Cheap (two clock reads per phase) and only ever summed, so it
+// can sit inside the per-swap loop without moving the number it measures.
+inline int64_t ns_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
+}
+}  // namespace
 
 void ResidencyService::free_staging() {
     for (int i = 0; i < 2; ++i) {
@@ -43,6 +53,20 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
 }
 
 void ResidencyService::close() {
+    if (cfg_.enabled && st_.epochs > 0) {
+        // §330 P0: the epoch pass has never been span-instrumented; §329 P2 attributed ~11 ms of every T=1
+        // window to it by subtraction.  Print the split at teardown so the claim is a measurement.
+        const double ms = 1e6;
+        std::fprintf(stderr,
+                     "residency pass: epochs %lld swaps %lld copy_mb %lld | host ms decide %.1f warm %.1f "
+                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows)\n",
+                     (long long) st_.epochs, (long long) st_.swaps, (long long) (st_.copy_bytes >> 20),
+                     st_.decide_ns / ms, st_.warm_ns / ms, st_.stage_ns / ms, st_.issue_ns / ms, st_.sync_ns / ms,
+                     (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms,
+                     (double) (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms /
+                         (double) st_.epochs,
+                     (long long) cfg_.epoch_windows);
+    }
     free_staging();
     count_w_.clear();
     count_b_.clear();
@@ -87,6 +111,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     bool fb_built = false;
 
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    auto t_dec = std::chrono::steady_clock::now();
     for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
@@ -161,6 +186,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             --budget;
         }
     }
+    st_.decide_ns += ns_since(t_dec);
     if (plan.empty()) {
         for (auto& v : count_w_) v >>= cfg_.decay_shift;
         for (auto& v : count_b_) v >>= cfg_.decay_shift;
@@ -174,7 +200,9 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // token path's critical line.  advise_pairs is the same block-warm the startup fill uses.
     advise.reserve(plan.size());
     for (const auto& s : plan) advise.emplace_back(s.layer, s.incoming);
+    auto t_warm = std::chrono::steady_clock::now();
     src.advise_pairs(advise.data(), (int64_t) advise.size());
+    st_.warm_ns += ns_since(t_warm);
 
     // For large bulk refills (>= 64 blobs, e.g. prompt->decode tier restore after bulk prime), stage through a
     // tiny pinned double-buffer so PCIe runs at pinned DMA bandwidth instead of pageable bounce-buffer speed.
@@ -202,26 +230,34 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     cudaStream_t cu_s = static_cast<cudaStream_t>(stream);
     int64_t staged = 0;
     for (const auto& s : plan) {
+        auto t_stage = std::chrono::steady_clock::now();
         const uint8_t* b = src.blob_stable(s.layer, s.incoming);
-        if (b == nullptr) { ++st_.refused_no_source; continue; }
+        if (b == nullptr) { ++st_.refused_no_source; st_.stage_ns += ns_since(t_stage); continue; }
         const int64_t nb = (int64_t) lay.blob_bytes(s.layer);
         const uint8_t* copy_src = b;
+        const int h = use_pin ? (int) (staged & 1) : 0;
         if (use_pin) {
-            const int h = (int) (staged & 1);
             cudaEvent_t ev = static_cast<cudaEvent_t>(pin_ev_[h]);
-            if (staged >= 2 && cudaEventSynchronize(ev) != cudaSuccess) {
-                err = "residency epoch: pinned staging event failed";
-                return false;
+            if (staged >= 2) {
+                st_.stage_ns += ns_since(t_stage);
+                auto t_sync = std::chrono::steady_clock::now();
+                if (cudaEventSynchronize(ev) != cudaSuccess) {
+                    err = "residency epoch: pinned staging event failed";
+                    return false;
+                }
+                st_.sync_ns += ns_since(t_sync);
+                t_stage = std::chrono::steady_clock::now();
             }
             std::memcpy(pin_buf_[h], b, (size_t) nb);
             copy_src = pin_buf_[h];
         }
+        st_.stage_ns += ns_since(t_stage);
+        auto t_issue = std::chrono::steady_clock::now();
         if (!cache.fill_slot(s.slot, copy_src, stream, err, nb)) {
             err = "residency epoch: slot " + std::to_string(s.slot) + ": " + err;
             return false;
         }
         if (use_pin) {
-            const int h = (int) (staged & 1);
             cudaEventRecord(static_cast<cudaEvent_t>(pin_ev_[h]), cu_s);
             ++staged;
         }
@@ -233,6 +269,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             cache.assign_slot(s.layer, s.incoming, s.slot);
         }
         r[s.incoming] = s.slot;
+        st_.issue_ns += ns_since(t_issue);
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += nb;
@@ -240,8 +277,10 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (use_pin && staged > 0) {
         // Ensure the last two pinned buffers have finished DMA before returning (caller may call again immediately).
         const int wait_n = staged >= 2 ? 2 : 1;
+        auto t_sync = std::chrono::steady_clock::now();
         for (int i = 0; i < wait_n; ++i)
             cudaEventSynchronize(static_cast<cudaEvent_t>(pin_ev_[i]));
+        st_.sync_ns += ns_since(t_sync);
     }
 
     for (auto& v : count_w_) v >>= cfg_.decay_shift;

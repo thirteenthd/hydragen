@@ -55,6 +55,14 @@ public:
         int64_t mass_window = 0;   ///< the live window-side counts (decayed, like the ranking itself)
         int64_t mass_bulk = 0;     ///< and the bulk-prefill-side counts
         bool ranking_is_window = false;  ///< which of the two the last decision read
+        // §330 P0: the split of the epoch pass by host phase.  §329 P2 put ~11 ms of every T=1 window outside
+        // every instrumented span and credited it to this pass; these counters measure that claim per phase so
+        // the async move is judged against a number, not an attribution.
+        int64_t decide_ns = 0;        // pass 1: census scan, per-layer sort, swap plan
+        int64_t warm_ns = 0;          // pass 2: source page warming (advise_pairs)
+        int64_t stage_ns = 0;         // pass 3: blob_stable + host copy into the pinned staging buffer
+        int64_t issue_ns = 0;         // pass 3: cudaMemcpyAsync + cudaEventRecord
+        int64_t sync_ns = 0;          // pass 3: cudaEventSynchronize waits on the staging buffers
     };
 
     ResidencyService() = default;
