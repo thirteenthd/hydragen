@@ -12122,3 +12122,20 @@ merge into `hydragen-v2`). Only if STEP 1 PASSes all `(a)–(d)` proceed to STEP
 2. **LEG B C4 batch serialization (`COACTIVE 4 residency_hist={0: 2243, 1: 5034}`, `rows/windows = 15,318 / 14,392 = 1.06`):** Under `LEG B` (`--eos-ids 1000000` / `IGNORE_EOS=1`), `server.py` never co-scheduled >1 stream in parallel (hence `perstream = 32.7` while `decode-agg = 10.2` and `ttftT1 = 114–185 s`), whereas LEG A reached 4-way co-active (`residency_hist={0:710, 1:676, 2:797, 3:672, 4:381}`, `mean=1.80`) and standalone 4-stream `BGEN` already runs `~49.8 tok/s` aggregate.
 
 **Handoff state:** `thirteenthd/prefill-arm` pushed at `a72cb6c` (NOT merged into `hydragen-v2`; awaiting Architect review). `docs/326-m1b-call-shape` pushed with this complete §326 ledger. `~/g9/bench.lock` released, GPU idle, canonical serve DOWN, `~/g9/opt298/` and `build-303` untouched. counter 276.
+
+## §327 (counter 277) — M1b C4 co-active serialization: mechanism diagnosis, fix, frozen re-run (2026-12-04)
+
+**Pre-registration (2026-12-04, before any GPU arm; engine base `hydragen-v2` @ `a72cb6c`, merged from `thirteenthd/prefill-arm` per owner ruling 22:40 UTC-7: "Merge the prefill work and let's continue tackling the next biggest possible gain").**
+
+Architect priority #1: C4 serialization. §326 STEP 4 LEG B C4 `decode-agg = 10.2 / fleet = 22.5` vs yardstick `62.4 / 65.3` with `COACTIVE 4 residency_hist={0: 2243, 1: 5034}` — never co-scheduled >1 stream under `IGNORE_EOS=1` — while `perstream = 32.7` and standalone 4-stream `BGEN` runs ~`49.8 tok/s` aggregate. Unlocking co-active ~4 is a ~2.5-3.5x fleet multiplier, the largest lever left.
+
+**Phase 1 — mechanism diagnosis (no GPU arm; the mechanism must be banked in the ledger before any fix code):** pin why LEG B C4 serialized to co-active <= 1. Suspects to test against `engine/src/hydragen/hydragen_v2_serve.cpp`, `terminal/serve/server.py`, and the §326 LEG B C4 wave trace in `~/g9/hydragen-v2/status-m1b.txt`: (i) `server.py` admission loop under `IGNORE_EOS=1` never admits a second stream; (ii) synchronous `bulk_prefill` blocks concurrent admission/decode — LEG A C4 `time_in_gaps = 47.52%` with bulk prefill pausing co-active decoders, and the §325 tier release/restore (`grow 175.3 + refill 280.8 ms`) lands on every prompt boundary; (iii) `STOP->BGEN` slot-sharing preemption (§322); (iv) cross-turn adoption gap (`9/17` at C4).
+
+**Phase 2 — fix (branch off `hydragen-v2`, e.g. `thirteenthd/c4-coactive`) + complete frozen `opt298` re-run (`LEG A + LEG B`, waves 1, 2, 4) + `OVERLOADED` probe. Gate clauses (verbatim; no mid-run re-anchor):**
+- `(a)` C4 `decode-agg >= 72 tok/s` and `fleet >= 75 tok/s` (M1-G4 bars; frozen yardstick `62.4 / 65.3`); co-active census: LEG B C4 `residency_hist` shows co-active `>= 2` for `>= 60%` and `>= 3` for `>= 30%` of decode windows.
+- `(b)` C4 inter-token gaps `>= 0.3 s` under `< 12%` on BOTH legs (LEG A was `47.52% time_in_gaps` in §326 — bulk prefill must not pause co-active decoders).
+- `(c)` `fill == 1.000` all waves, `failed == 0`, `cross_leaks == 0`; tier release/restore symmetric (§325 law: `3,840/3,840` slots restored before every decode phase).
+- `(d)` No regression: canary `>= 6/7` LEG B and `>= 3/7` LEG A (the `7/7` clause stays open for the priority-#3 dispatch); C1 decode not worse than §326 (`32.3` LEG B) — the C1 `>= 54.45` gate stays open for priority #2.
+- Hard stop: any clause FAIL -> stop immediately, release `~/g9/bench.lock`, record verbatim here and in `status-m1b.txt`, push branch + docs, do NOT merge into `hydragen-v2`, escalate to Coordination.
+
+**Invariants:** `STRATA_WINDOW_MAX_T = 16`; graph bucket keys untouched; decode VRAM law (`<= 960 MiB` C4, `>= 3,200` live slots); zero `strata_engine` link; `--prefill-chunk` routing (`N_fresh > 256` -> `BulkPrefillPass`); ms01 builds `-DCMAKE_CUDA_ARCHITECTURES=86-real`; `~/g9/bench.lock` acquired per GPU run and released at end; frozen `build-303` oracle and `~/g9/opt298/` read-only; canonical serve stays DOWN. counter 277.
