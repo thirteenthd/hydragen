@@ -11683,3 +11683,79 @@ dumps), build logs `/var/tmp/pf-build{10..15}.log`.  All GPU runs held `~/g9/ben
 lock is released at the close of this entry.  The frozen `~/g9/opt298/` tree and the `build-303` oracle were read,
 never written.  Status file `~/g9/hydragen-v2/status-m1b.txt` carries addenda 323a (the pass, the four defects, the
 first passing chunk) and 323b (the stage split, the gate board, the two open defects).  counter 273.
+
+## 324 - the prompt pass's expert FFN on FP16 tensor cores, and the activation image that was sized by the wrong width (counter 274)
+
+Branch `thirteenthd/prefill-arm`, continuing 323. Engine commits, all pushed to origin: `659d4c5e` the FP16
+tensor-core expert FFN (`engine/include/hydragen/pf_ffn.hpp`, `engine/src/hydragen/pf_ffn.cu`, the `pf_ffn.cu`
+entry in `cmake/hydragen_v2.cmake`'s `_hg_extra` list, the `Pf` fields `xf`/`gu_out`/`hh`/`dm` and the
+`pf_f16_hits_`/`pf_f16_misses_` counters in `composition.hpp`, the FFN branch in `bulk_prefill.cpp`); `efdc81eb`
+a stage boundary that names the stage an async fault came from; `bff79c3a` stage names on the checkpoints;
+`4adbdaf8` checkpoints inside the attention tail; `382ca7c6` the FP16 activation image sized by `zmax`;
+`74fe7f52` the image-fit guard reading the pass's own row cap. ms01 build tree `/var/tmp/hydragen-pf`,
+build dir `build-v2-pf`; binary md5 `390618d53f7e2a7685751e2a11d7bb29` at `659d4c5e` and
+`8ad39d489acbcbed911b4bcd12b75f4f` at `74fe7f52`.
+
+**The FFN port.** `swiglu_split_f16` is declared at `engine/include/strata/prefill/kernels.hpp:99` and defined at
+`engine/src/prefill/kernels.cu:2311-2320` with its launcher at `:3279-3283` - inside `strata_prefill`, outside the
+allowed `strata_kernels` closure, so it was ported rather than linked. `engine/src/hydragen/pf_ffn.cu` carries
+`pf_hf_sat` (the saturation funnel of `prefill/kernels.cu:69-73`, re-expressed with `__float2half_rn` /
+`__half_as_ushort`), the port of `swiglu_split_f16_kernel` with the row and element mapping unchanged, and two
+pure-addressing kernels in the `v2_kernels.cu` law: the gather of the chunk's FP16 activations into entry order and
+the scatter of the down product back onto token-major `parts` rows. The sequence follows the frozen arm's WMMA
+expert FFN at `engine/src/prefill/prefill.cpp:6789-6800`, read as documentation; `prefill.cpp` is unmodified and
+`strata_engine` never reaches the link line. The wave is gather -> `gemm_iq_f16_grouped` gate/up -> `swiglu_split_f16`
+-> `hadamard_rows_f16` when the layer asks for it -> `gemm_iq_f16_grouped` down -> scatter. A wave the GEMM refuses
+is handed back to the staged dp4a/int8 route (`pf_f16_misses_`), and `HYDRAGEN_V2_PF_F16FFN=0` restores the staged
+route everywhere. `gemm_iq_f16_grouped` addresses experts as `W + e * expert_bytes`, so under this route every group
+of the wave is seated contiguously in the ring (`const bool seat = (slot < 0) || pf_f16ffn_`) instead of only the
+misses; tier-resident experts cross device-side rather than over PCIe.
+
+**The first measurement said the lever had failed.** At 1,024 rows, tier law 1,536 MiB, `c1.txt`:
+`pf f16 ffn: on 1  waves taken 19 handed back 0  max_take 132`, `bulk: chunks 4 rows 4096  wall 19298.3 ms
+212.2 tok/s  nan 0  expert_ms 18037.3  copy_ms 0.0  entries 2026587 tier_hits 15708 ring 98354  h2d 137453.9 MiB`.
+The staged route at the same commit measured `263.2 tok/s  expert_ms 14319.4  ring 38292  h2d 62727.2 MiB`, and the
+wave and route census lines are byte-identical between the two runs, so the GEMM was taking every wave and the pass
+was still 51 ms/chunk slower, moving 2.2x the expert bytes over PCIe.
+
+**The cause was a buffer sized by the wrong width, and it had been faulting all along.** `bulk_alloc` allocated the
+FP16 activation image as `PF * N * 2` - `n_embd`, 3,200 on this model - while `mm_tc` converts `n_rows * n_in`
+halves, and the widest projection input the pass quantizes is the attention output `n_head * head_dim` = 6,144. The
+`wo` projection therefore wrote 12.6 M halves where the buffer held 6.6 M: at 512 and 1,024 rows the overrun landed
+in the allocator's slack and only slowed the pass, at 2,048 rows it crossed into unmapped address space. The
+isolation chain: `HYDRAGEN_V2_PF_F16FFN=0` at 2,048 rows still died (`fused_gr_read_multi: an illegal memory access
+was encountered`), which moved the blame off the FFN; `CUDA_LAUNCH_BLOCKING=1` named `f32_to_f16_bulk launch`; the
+new stage checkpoints (`pf fault at q5`, then `pf fault at q5 wo`) put the fault between the prompt attention and
+the output projection, which is exactly where `mm_tc` converts 2,048 x 6,144 halves into a 2,048 x 3,200 buffer.
+`p.xh` is now `PF * zmax * 2` with `zmax = max(N, ZV, NH*HD)` - the same `zmax` that already sizes `p.xq` - and
+`mm_tc` falls back to dp4a for any shape that would not fit.
+
+**After the fix the FFN lever is a small win, not the projected one.** 1,024 rows, tier law 1,536: FP16 FFN
+`bulk: chunks 4 rows 4096  wall 15385.8 ms  266.2 tok/s  nan 0  expert_ms 14134.2  ring 45132  h2d 62861.0 MiB`;
+staged control (`HYDRAGEN_V2_PF_F16FFN=0`) `wall 15505.1 ms  264.2 tok/s  nan 0  expert_ms 14265.8`. The 212.2
+figure was the overrun, not the kernel class.
+
+**Width, not kernel class, is what moves the FFN.** 2,048-row chunks run for the first time after the fix:
+`bulk: chunks 2 rows 4096  wall 14152.3 ms  289.4 tok/s  nan 0  expert_ms 12916.3  copy_ms 0.0  entries 2009590
+tier_hits 3125 ring 25385  h2d 36540.2 MiB` at `HYDRAGEN_V2_PF_WAVE=64 HYDRAGEN_V2_PF_WAVE_ENTRIES=8192` and
+`HYDRAGEN_V2_TIER_RESERVE_MIB=2560`. The width costs tier capacity: at the 319 sizing law (reserve 1,536, 3,840
+slots, `vram: free 1553 MiB of 12150 MiB  tier_live 3840`) a 2,048-row chunk does not allocate -
+`bulk_open fail: bulk: xn failed`. The pass fits 1,024 rows inside the law and 2,048 rows only by taking 1,024 MiB
+back out of the tier.
+
+**The 16,763-token prime fixture was corrupt.** The 323 fixture was built by concatenating token files, and the
+join merged two ids into `6341939843` at token index 4,096 - above `n_vocab` 248,320. The pass faulted exactly
+there: `iq_embed_rows: an illegal memory access was encountered` under `CUDA_LAUNCH_BLOCKING=1`, after three
+clean chunks, with the unblocked run misattributing it to `gdn_conv_l2_multi`. Rebuilt with separators between
+files: 16,763 ids, min 52, max 99,997.
+
+**The prime board, at the 319 tier law and 1,024-row chunks.** `bulk: chunks 17 rows 16763  wall 62214.0 ms
+269.4 tok/s  nan 0  expert_ms 59180.5  copy_ms 0.0  entries 8585013 tier_hits 29281 ring 202440  h2d 284553.1 MiB`,
+`teardown: leaks 0 (kv 0 pool 0)`. Clause (a) - the pass completes a 16,763-token prime inside the pools with no
+NaN and no leak - PASS. Clause (d) - 269.4 tok/s against the 1,000 tok/s gate - FAIL, 3.66x above the 73.5 tok/s
+window ceiling and 3.7x below the gate. The stage split the ruling asked for: the expert stage is
+`59180.5 ms` of a `62214.0 ms` wall, 95.1 percent, at about 1.6 TFLOP/s effective against the frozen arm's implied
+10.7; the whole non-FFN sweep is 3.03 s. PCIe is not free either - 284,553.1 MiB over 16,763 tokens is 17.0 MB of
+expert weights per token, 2.5 GB/s sustained, against the frozen arm's 1.69 MB/token amortised over 7,168-row
+passes - and `tier_hits 29281` of `entries 8585013` says the tier served 0.34 percent of the lookups, because a
+1,024-row chunk touches nearly all 7,680 expert-layer blobs while the law's tier holds 3,840.
