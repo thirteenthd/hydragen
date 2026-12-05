@@ -819,6 +819,103 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     return true;
 }
 
+// ------------------------------------------------------------------ bulk prefill (M1b STEP 2, §326)
+// Routes any active slot with N_fresh = prompt_tokens - pos > 256 (when --prefill-chunk > 256) through
+// CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
+// pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
+// the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
+bool run_bulk_prefill_slot(Engine& E, Slot& r) {
+    const int64_t pt = E.geo.page_tokens;
+    const int64_t boundary = ((r.prompt_tokens - 1) / pt) * pt;
+    if (boundary <= r.pos) return true;
+    const int64_t need = boundary - r.pos;
+    const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need));
+    if (!E.hook.bulk_open(want_open, E.err)) {
+        std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); falling back to window path\n",
+                     (long long) want_open, E.err.c_str());
+        std::fflush(stderr);
+        return true;   // non-fatal: caller falls through to run_window
+    }
+    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+    if (max_chunk < pt) {
+        std::fprintf(stderr, "v2 serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
+                     (long long) max_chunk, (long long) pt);
+        std::fflush(stderr);
+        return true;
+    }
+    while (r.pos < boundary) {
+        const int64_t pos = r.pos;
+        const int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
+        const int64_t n_pages = take / pt;
+        r.cur.clear();
+        r.cur.reserve((size_t) (n_pages * E.n_qsa));
+        for (int64_t j = 0; j < n_pages; ++j) {
+            for (int64_t q = 0; q < E.n_qsa; ++q) {
+                PageId pg = E.kv.alloc_page((int) q);
+                if (pg == kNoPage && !E.ckpt.empty()) {
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    E.ckpt.clear();
+                    ++E.prefix_pressure;
+                    pg = E.kv.alloc_page((int) q);
+                }
+                if (pg == kNoPage) {
+                    r.cur.clear();
+                    trace_in("out ERR pool refused a KV page (bulk)", "");
+                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                    std::fflush(stdout);
+                    return false;
+                }
+                r.cur.push_back(pg);
+                r.held_new.push_back(pg);
+            }
+        }
+        if (!push_tables(E, r)) {
+            std::printf("ERR tables: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take, pos, E.ex.stream(), E.err)) {
+            std::printf("ERR bulk_prefill: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        // Pages now hold written K/V and indexer rows: seal each completed page into the radix index.
+        bool any_dedup = false;
+        for (int64_t j = 0; j < n_pages; ++j) {
+            const int64_t logical = pos / pt + j;
+            const int32_t* toks = r.toks.data() + logical * pt;
+            const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+            const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
+            r.keys.push_back(key);
+            for (int64_t q = 0; q < E.n_qsa; ++q) {
+                const PageId raw = r.cur[(size_t) (j * E.n_qsa + q)];
+                bool deduped = false;
+                const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, raw, deduped);
+                if (deduped) {
+                    any_dedup = true;
+                    for (auto& h : r.held_new) if (h == raw) { h = kNoPage; break; }
+                }
+                r.sealed.push_back(owner);
+            }
+        }
+        r.cur.clear();
+        if (any_dedup && !push_tables(E, r)) {
+            std::printf("ERR tables: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        r.pos += take;
+        // Reset server.py's #481 watchdog after every bulk chunk.
+        std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
+                    (double) (now_ms() - r.t_start));
+        std::fflush(stdout);
+    }
+    if (r.pos == boundary && !r.keys.empty()) {
+        ck_save(E, r);
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ the window
 bool run_window(Engine& E) {
     std::vector<CompositionHook::WindowRow> wrows;
@@ -1097,10 +1194,9 @@ int main(int argc, char** argv) {
                         "adopted)\n",
                 o.prefix_cache ? "on" : "off", (long long) o.prefix_cache_entries,
                 (long long) o.prefix_cache_depth, (long long) o.prefix_cache_tokens);
-    std::fprintf(stderr, "prompt chunk: %lld cell%s per stream per window (v2 BulkPrefillPass: a window's rows are\n"
-                  "cells, so a prompt block rides one window and its routed experts co-read deduped per layer;\n"
-                  "0/1 is the M1a one-token arm)\n",
-            (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s");
+    std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
+                         "to BulkPrefillPass up to %lld rows)\n",
+                 (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
@@ -1160,6 +1256,28 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        if (E.o.prefill_chunk > 256) {
+            bool did_bulk = false;
+            bool bulk_err = false;
+            for (auto& r : E.slots) {
+                if (!r.active || r.pos >= r.prompt_tokens) continue;
+                if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
+                    did_bulk = true;
+                    if (!run_bulk_prefill_slot(E, r)) {
+                        end_slot(E, r, "error");
+                        bulk_err = true;
+                    }
+                }
+            }
+            if (did_bulk) {
+                std::string cerr;
+                if (!E.hook.bulk_close(E.ex.stream(), cerr)) {
+                    std::fprintf(stderr, "v2 serve bulk: bulk_close failed: %s\n", cerr.c_str());
+                    std::fflush(stderr);
+                }
+            }
+            if (bulk_err) continue;
+        }
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
@@ -1193,6 +1311,16 @@ int main(int argc, char** argv) {
                 (long long) E.prefix_pressure,
                 (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped));
+    const auto& bs = E.hook.bulk_stats();
+    if (bs.chunks > 0) {
+        std::fprintf(stderr, "v2 serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "
+                             "h2d %.1f MiB (%.2f MB/tok)\n",
+                     (long long) bs.chunks, (long long) bs.rows, bs.ms,
+                     bs.ms > 0.0 ? (double) bs.rows / (bs.ms / 1000.0) : 0.0,
+                     (long long) bs.entries, (long long) bs.ring_slots,
+                     (double) bs.h2d_bytes / (1024.0 * 1024.0),
+                     bs.rows > 0 ? (double) bs.h2d_bytes / (1000.0 * 1000.0 * (double) bs.rows) : 0.0);
+    }
     std::fflush(stdout);
     // Staged, and only under HYDRAGEN_V2_SERVE_TRACE: a teardown that stalls should name the close it stalled
     // in on its own, rather than leaving the next reader to read /proc.
