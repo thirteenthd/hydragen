@@ -1225,6 +1225,18 @@ int main(int argc, char** argv) {
     if (const char* a = std::getenv("HYDRAGEN_V2_RES_ASYNC")) hc.residency.async_epoch = atoi(a) > 0;
     if (const char* rg = std::getenv("HYDRAGEN_V2_RES_RING"))
         hc.residency.stage_ring = std::min<int64_t>(64, std::max<int64_t>(1, atoll(rg)));
+    // §330c integrity: read back K published device slots per epoch and compare them against the arena source.
+    // Off by default; the read-back is a blocking D2H, so it belongs on an integrity arm, never on a timing arm.
+    if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY"))
+        hc.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
+    // §330c TEST-ONLY: HYDRAGEN_V2_RES_RING_BOUND=0 restores the pre-fix staging race so the defect can be
+    // measured on the same binary.  It corrupts the tier on purpose: warn, and never use it on a proof arm.
+    if (const char* rb = std::getenv("HYDRAGEN_V2_RES_RING_BOUND")) {
+        hc.residency.ring_bound = atoll(rb) != 0;
+        if (!hc.residency.ring_bound)
+            std::fprintf(stderr, "hydragen v2 serve: RING BOUND OFF (test only) - the §330c staging race is "
+                                 "rearmed and published slots can hold the wrong expert; never a proof arm\n");
+    }
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);

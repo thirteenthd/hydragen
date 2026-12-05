@@ -50,6 +50,15 @@ public:
         // source pages and fills the pinned staging ring ahead of the boundaries that will drain it.
         bool async_epoch = false;
         int64_t stage_ring = 64;            ///< pinned staging slots the worker runs ahead by
+        /// §330c integrity check: read back K published DEVICE slots per epoch and compare them against the arena
+        /// source blob for the pair the residency table names in that slot.  This is the checksum the §330 boards
+        /// lacked: it asks whether the bytes in VRAM are the bytes the table claims, not whether the copy ran.
+        /// 0 = off (the default; the engine path stays byte-identical).
+        int64_t verify_per_epoch = 0;
+        /// §330c TEST-ONLY: set false to reproduce the pre-fix staging race on the same binary, so the defect is a
+        /// measurement rather than an assertion.  Nothing on a proof arm should ever set it; the async close table
+        /// prints the law state and the serve path warns when it is off.
+        bool ring_bound = true;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -77,6 +86,11 @@ public:
         int64_t async_starved = 0;     // boundaries with a plan pending and nothing staged yet
         int64_t async_deferred = 0;    // epoch boundaries that skipped a decision: the last plan still draining
         int64_t async_backlog_max = 0; // deepest unpublished plan backlog, in swaps
+        int64_t async_ring_bound = 0;  // §330c: worker wakes that found staging already at the publication bound
+        // §330c integrity: device-slot read-backs compared against the arena source blob they should equal.
+        int64_t verify_checked = 0;    // read-backs compared
+        int64_t verify_bad = 0;        // and the mismatches: a slot the table names resident holds other bytes
+        int64_t verify_skipped = 0;    // slots that changed hands before the re-checkpoint, so not comparable
     };
 
     ResidencyService() = default;
@@ -147,6 +161,11 @@ private:
     // Publish the staged prefix of the pending plan on `stream` and name its slots in the tables.
     int64_t publish_staged(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                            void* stream, std::string& err);
+    /// §330c integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
+    /// arena source blob for the pair the residency table still names in it.  A slot that changed hands in the
+    /// meantime is skipped, not failed.
+    void verify_recheckpoint(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+                             std::vector<int32_t>& res, std::string& err);
 
     Config cfg_;
     Stats st_{};
@@ -165,16 +184,24 @@ private:
     // ---- §330 async staging -------------------------------------------------------------
     // A swap decided at a boundary is queued here; the worker fills pinned slot (i % ring) for plan entry i,
     // and the decode thread publishes entries in the same order.  Entry i's bytes are therefore in pinned slot
-    // i % ring before entry i is enqueued onto the window stream, and the worker may not restage slot i until
-    // the DMA of entry i - ring has been recorded (its event) and completed - a wait it pays, not the decode
-    // thread.
+    // i % ring before entry i is enqueued onto the window stream.
+    //
+    // §330c RING LAW, and the defect this replaces.  The slot for entry i is free only once the DMA of entry
+    // i - ring has been ENQUEUED by publication and completed.  Waiting on ring_ev_[r] alone does not enforce
+    // that: the event is recorded by publish_staged, so while the plan backlog exceeds the ring (measured
+    // backlog_max 1777 against ring 64 on the §330 async board) the event for entry i - ring has not been
+    // recorded at all, cudaEventSynchronize on a never-recorded or stale event returns immediately, and the
+    // worker memcpy's entry i over entry i - ring's staged bytes BEFORE they were ever copied to the device.
+    // Publication then sends the wrong expert's bytes into a slot and names that slot resident - fast, high
+    // "hit rate", wrong weights.  So the worker must be bounded by PUBLICATION, not by an event: it may stage
+    // entry i only while i < plan_pos_ + ring.  That is the staging-rate bound per window, and the shape stays.
     struct Entry { int32_t layer, victim, incoming, slot; int64_t bytes; };
     std::vector<Entry> plan_;       ///< decided, in publication order
     std::vector<uint8_t> plan_bad_; ///< per plan entry: the worker could not stage it (set under mu_)
     std::vector<uint8_t> inflight_; ///< per (layer, expert): already queued for a slot, not yet in the table
-    size_t plan_pos_ = 0;           ///< next entry the decode thread will publish
+    size_t plan_pos_ = 0;           ///< next entry the decode thread will publish (decode thread writes it under mu_)
     size_t staged_upto_ = 0;        ///< entries the worker has filled (worker writes, under mu_)
-    int64_t ring_n_ = 0;            ///< pinned ring slots in use (<= 64)
+    int64_t ring_n_ = 0;            ///< pinned staging slots in use (<= 64)
     uint8_t* ring_buf_[64] = {};
     void* ring_ev_[64] = {};
     size_t ring_bytes_ = 0;
@@ -183,6 +210,14 @@ private:
     std::thread worker_;
     bool worker_stop_ = false;
     bool worker_up_ = false;
+
+    // §330c integrity sampling: the slots published at the last boundary, re-read at the next one.  `ring` is the
+    // staging slot that fed the copy; its event, on the window stream, is the ordering proof that the copy landed
+    // before the read-back runs (a later event on the same stream is ordered after an earlier one, so a reused
+    // staging slot only ever makes the wait stronger).
+    struct Verify { int32_t layer, incoming, slot, ring; int64_t bytes; };
+    std::vector<Verify> verify_pending_;
+    int64_t verify_taken_ = 0;      ///< samples taken for the plan now draining (reset when a plan is installed)
 };
 
 }  // namespace hydragen

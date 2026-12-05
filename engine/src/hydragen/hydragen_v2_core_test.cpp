@@ -870,6 +870,14 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         const char* rr = getenv("HYDRAGEN_V2_RES_RING");
         if (rr != nullptr && atoi(rr) > 0)
             hcfg.residency.stage_ring = std::min<int64_t>(64, std::max<int64_t>(1, atoll(rr)));
+        // §330c integrity: device-slot read-backs against the arena source, K per epoch.  The smoke fixture is
+        // the cheapest place to see a mismatch, so the knob is here as well as in the serve path.
+        const char* vv = getenv("HYDRAGEN_V2_RES_VERIFY");
+        if (vv != nullptr && atoll(vv) > 0)
+            hcfg.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
+        // §330c TEST-ONLY: =0 rearms the pre-fix staging race so one binary can show it beside the fix.
+        const char* rb = getenv("HYDRAGEN_V2_RES_RING_BOUND");
+        if (rb != nullptr && atoll(rb) == 0) hcfg.residency.ring_bound = false;
     }
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;

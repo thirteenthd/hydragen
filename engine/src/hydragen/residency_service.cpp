@@ -97,10 +97,26 @@ void ResidencyService::free_ring() {
 void ResidencyService::worker_main(sc::ArenaExpertSource& src) {
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
-        cv_.wait(lk, [&] { return worker_stop_ || staged_upto_ < plan_.size(); });
+        // §330c RING LAW: staging is bounded by PUBLICATION, not by the ring event.  Pinned slot i % ring_n_ is
+        // free only once entry i - ring_n_ has been published, because publication is what enqueues that slot's
+        // DMA and records its event.  Waiting on the event alone does not enforce it: with a plan backlog deeper
+        // than the ring (measured backlog_max 1777 against ring 64 on the §330 async board) the event for entry
+        // i - ring_n_ has never been recorded, cudaEventSynchronize on a never-recorded or already-complete event
+        // returns at once, and the memcpy below lands on bytes that were never copied to the device - publishing
+        // the wrong expert into a slot the residency table then names resident.
+        cv_.wait(lk, [&] {
+            if (worker_stop_) return true;
+            const size_t lim = cfg_.ring_bound
+                                   ? std::min(plan_.size(), plan_pos_ + (size_t) ring_n_)
+                                   : plan_.size();
+            return staged_upto_ < lim;
+        });
         if (worker_stop_) break;
         const size_t i = staged_upto_;
-        if (i >= plan_.size()) continue;
+        const size_t stage_lim = cfg_.ring_bound
+                                     ? std::min(plan_.size(), plan_pos_ + (size_t) ring_n_)
+                                     : plan_.size();
+        if (i >= stage_lim) continue;                       // spurious wake
         const Entry e = plan_[i];
         lk.unlock();
 
@@ -144,14 +160,20 @@ int64_t ResidencyService::publish_staged(sc::ExpertCache& cache, std::vector<int
     const size_t lim = std::min(staged, plan_pos_ + (size_t) ring_n_);
     if (lim <= plan_pos_) { ++st_.async_starved; return 0; }
 
+    // §330c: the publish cursor is a LOCAL until the chunk is enqueued.  plan_pos_ is the worker's staging bound
+    // (see the ring law in worker_main), so it advances under mu_, once the copies of this chunk are queued - a
+    // worker that woke on a half-advanced cursor could restage a slot whose DMA had not been enqueued.
+    size_t p = plan_pos_;
     auto t0 = std::chrono::steady_clock::now();
     int64_t n = 0;
-    for (size_t k = 0; plan_pos_ < lim; ++k, ++plan_pos_) {
-        const Entry& e = plan_[plan_pos_];
+    for (size_t k = 0; p < lim; ++k, ++p) {
+        const Entry& e = plan_[p];
         if (bad[k]) { ++st_.refused_no_source; inflight_[(size_t) e.layer * (size_t) n_expert_ + e.incoming] = 0; continue; }
-        const size_t r = plan_pos_ % (size_t) ring_n_;
+        const size_t r = p % (size_t) ring_n_;
         if (!cache.fill_slot(e.slot, ring_buf_[r], stream, err, e.bytes)) {
             err = "residency async publish: slot " + std::to_string(e.slot) + ": " + err;
+            { std::lock_guard<std::mutex> g(mu_); plan_pos_ = p; }
+            cv_.notify_all();
             return -1;
         }
         cudaEventRecord(static_cast<cudaEvent_t>(ring_ev_[r]), static_cast<cudaStream_t>(stream));
@@ -164,6 +186,12 @@ int64_t ResidencyService::publish_staged(sc::ExpertCache& cache, std::vector<int
         }
         rr[e.incoming] = e.slot;
         inflight_[(size_t) e.layer * (size_t) n_expert_ + e.incoming] = 0;
+        // §330c integrity: sample a few published slots per epoch and re-read them at the next boundary, so the
+        // claim tested is "the bytes in VRAM are the arena bytes of the expert the table names", not "a copy ran".
+        if (cfg_.verify_per_epoch > 0 && verify_taken_ < cfg_.verify_per_epoch) {
+            verify_pending_.push_back({e.layer, e.incoming, e.slot, (int32_t) r, e.bytes});
+            ++verify_taken_;
+        }
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += e.bytes;
@@ -171,18 +199,63 @@ int64_t ResidencyService::publish_staged(sc::ExpertCache& cache, std::vector<int
     }
     st_.async_publish_ns += ns_since(t0);
     if (n > 0) ++st_.async_chunks;
-    const size_t backlog = plan_.size() - plan_pos_;
-    if ((int64_t) backlog > st_.async_backlog_max) st_.async_backlog_max = (int64_t) backlog;
-    if (plan_pos_ >= plan_.size()) {
-        // The worker has completed every entry (publication cannot outrun staging), so it is parked in its
-        // wait; reset the handoff state under the lock it parks on.
+    {
         std::lock_guard<std::mutex> g(mu_);
-        plan_.clear();
-        plan_bad_.clear();
-        plan_pos_ = 0;
-        staged_upto_ = 0;
+        plan_pos_ = p;
+        const size_t backlog = plan_.size() - p;
+        if ((int64_t) backlog > st_.async_backlog_max) st_.async_backlog_max = (int64_t) backlog;
+        // Was the ring bound the limiter at this boundary?  With the ring law this is the expected steady state
+        // for a deep plan, and it is what keeps staging off the token path's bandwidth.
+        if (p < plan_.size() && staged_upto_ >= p + (size_t) ring_n_) ++st_.async_ring_bound;
+        if (p >= plan_.size()) {
+            // The worker has completed every entry (publication cannot outrun staging), so it is parked in its
+            // wait; reset the handoff state under the lock it parks on.
+            plan_.clear();
+            plan_bad_.clear();
+            plan_pos_ = 0;
+            staged_upto_ = 0;
+        }
     }
+    cv_.notify_all();   // the worker parks at the publication bound; this is what releases it
     return n;
+}
+
+
+// §330c integrity: the re-checkpoint half of the slot checksum.  Every slot sampled at the previous boundary is
+// read back from VRAM and compared against the arena source blob for the pair the residency table still names in
+// it.  The copy that filled it is ordered on the window stream behind the event recorded for its staging slot, so
+// waiting on that slot's current event is sufficient even if the staging slot has since been reused (a later
+// event on the same stream is ordered after an earlier one).  This is the check the §330 boards did not have:
+// a ring race that publishes the wrong expert's bytes raises the hit rate and keeps every leak counter at zero.
+void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+                                           std::vector<int32_t>& res, std::string& err) {
+    if (verify_pending_.empty()) return;
+    for (const Verify& v : verify_pending_) {
+        // A slot that changed hands since the publish legitimately holds other bytes: skip, never fail.
+        const int32_t cur = cache.slot_of(v.layer, v.incoming);
+        if (cur != v.slot) { ++st_.verify_skipped; continue; }
+        if (v.ring >= 0 && v.ring < ring_n_ && ring_ev_[v.ring])
+            cudaEventSynchronize(static_cast<cudaEvent_t>(ring_ev_[v.ring]));
+        const uint8_t* b = src.blob_stable(v.layer, v.incoming);
+        if (b == nullptr) { ++st_.verify_skipped; continue; }
+        std::string verr;
+        if (cache.verify_slot(v.slot, b, verr, v.bytes)) { ++st_.verify_checked; continue; }
+        ++st_.verify_checked;
+        // verify_slot reports a driver failure and a byte mismatch in the same shape; only the second is a
+        // checksum failure.
+        if (verr.find("differs from the arena") == std::string::npos) {
+            if (err.empty()) err = "residency verify read-back: " + verr;
+            ++st_.verify_skipped;
+            continue;
+        }
+        ++st_.verify_bad;
+        if (st_.verify_bad == 1) {
+            std::fprintf(stderr, "residency verify MISMATCH: layer %d expert %d slot %d (%lld B published): %s\n",
+                         (int) v.layer, (int) v.incoming, (int) v.slot, (long long) v.bytes, verr.c_str());
+            std::fflush(stderr);
+        }
+    }
+    verify_pending_.clear();
 }
 
 
@@ -238,11 +311,24 @@ void ResidencyService::close() {
         if (cfg_.async_epoch) {
             std::fprintf(stderr,
                          "residency async: ring %lld x %zu B | decode-thread publish ms %.1f over %lld chunks "
-                         "| starved %lld deferred %lld backlog_max %lld | worker warm ms %.1f stage ms %.1f\n",
+                         "| starved %lld deferred %lld backlog_max %lld ring_bound %lld law %s | worker warm ms %.1f "
+                         "stage ms %.1f\n",
                          (long long) ring_n_, ring_bytes_, st_.async_publish_ns / ms,
                          (long long) st_.async_chunks, (long long) st_.async_starved,
                          (long long) st_.async_deferred, (long long) st_.async_backlog_max,
+                         (long long) st_.async_ring_bound, cfg_.ring_bound ? "on" : "OFF-TEST",
                          st_.warm_ns / ms, st_.stage_ns / ms);
+        }
+        if (cfg_.verify_per_epoch > 0) {
+            // Samples still queued when the board ended never got their re-checkpoint window; count them, do not
+            // quietly drop them.
+            st_.verify_skipped += (int64_t) verify_pending_.size();
+            verify_pending_.clear();
+            std::fprintf(stderr,
+                         "residency verify: device read-backs checked %lld MISMATCH %lld skipped %lld "
+                         "(budget %lld per epoch)\n",
+                         (long long) st_.verify_checked, (long long) st_.verify_bad,
+                         (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch);
         }
     }
     free_staging();
@@ -267,6 +353,9 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // window stream ahead of that window's kernels.
     const bool async = cfg_.async_epoch && !drain_now && ring_n_ > 0;
     if (async) {
+        // §330c: re-checkpoint the slots published at the PREVIOUS boundary before queueing anything new - they
+        // have now survived the window that could first read them, which is the "first read" half of the check.
+        if (cfg_.verify_per_epoch > 0) verify_recheckpoint(cache, src, res, err);
         if (publish_staged(cache, res, stream, err) < 0) return false;
     } else if (!plan_.empty()) {
         // A synchronous pass (the bulk-prefill tier restore) is about to rebuild what the tier holds.  Any
@@ -279,6 +368,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         plan_bad_.clear();
         plan_pos_ = 0;
         staged_upto_ = 0;
+        cv_.notify_all();
     }
 
     if (++windows_ < cfg_.epoch_windows && !force_epoch_) return true;
@@ -414,6 +504,8 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             err.clear();
         } else if (ring_bytes_ != 0) {
             for (const auto& e : plan) inflight_[(size_t) e.layer * (size_t) n_expert_ + e.incoming] = 1;
+            verify_taken_ = 0;            // §330c: the checksum sample budget is per decision, not per board
+            verify_pending_.clear();
             {
                 std::lock_guard<std::mutex> g(mu_);
                 plan_ = std::move(plan);
