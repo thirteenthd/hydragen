@@ -642,6 +642,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             !Hd->q8_scale && !Hu->q8_scale && !Hi->q8_scale &&
             Hd->kind == sc::WeightKind::Bf16InF32 && Hu->kind == sc::WeightKind::Bf16InF32 &&
             Hi->kind == sc::WeightKind::Bf16InF32) {
+            if (pf_probe_) ++p.a_hc_fast;
             for (int64_t base = 0; base < n; base += GRB) {
                 const int64_t nb = std::min<int64_t>(GRB, n - base);
                 v2ffn::hc_write_norm_bf16(p.R + (size_t) base * HC * N, p.bo + (size_t) base * N,
@@ -664,6 +665,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             return true;
         }
+        if (pf_probe_) ++p.a_hc_slow;
         for (int64_t base = 0; base < n; base += sk::kFusedGrWideT) {
             const int HT = (int) std::min<int64_t>(sk::kFusedGrWideT, n - base);
             sk::FusedGrArgs fa[sk::kFusedGrWideT]{};
@@ -938,6 +940,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                   wa->kind == sc::WeightKind::Bf16InF32 && wb->kind == sc::WeightKind::Bf16InF32 &&
                                   pf_dequant_f16_ok(wqkv->native_type, N) && pf_dequant_f16_ok(wg->native_type, N) &&
                                   pf_dequant_f16_ok(wout->native_type, ZV);
+            if (pf_probe_) { if (gdn_fast) ++p.a_gdn_fast; else ++p.a_gdn_slow; }
             if (gdn_fast) {
                 for (int64_t base = 0; base < n; base += GB) {
                     const int64_t nb = std::min<int64_t>(GB, n - base);
@@ -1101,6 +1104,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                              wgi->data && wgi->kind == sc::WeightKind::Bf16InF32 &&
                              pf_dequant_f16_ok(wsg->native_type, N) && pf_dequant_f16_ok(wsu->native_type, N) &&
                              pf_dequant_f16_ok(wsd->native_type, NFF);
+        if (pf_probe_) { if (sh_fast) ++p.a_sh_fast; else ++p.a_sh_slow; }
         if (sh_fast) {
             quant_in(p.mixed, (int) N, (int) n);
             if (!ensure_xh(N, n) ||
@@ -1158,6 +1162,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (use_i8) sk::native_expert_i8_quantize(xsrc, (int) n, (int) N, p.x_i8, (void*) s);
             fallback_q_ready = true;
         };
+        if (pf_probe_) { if (use_i8) ++p.a_i8; else ++p.a_i16; }
         if (!pf_f16ffn_) ensure_fallback_q();
         if (pf_dbg_ && layer == 0)
             std::fprintf(stderr, "pf route layer 0: i8 %d f16ffn %d wave %lld avg_group_entries %lld  geom cap %lld max_blocks %lld sel_batch %lld idx_block %d\n",
@@ -1463,6 +1468,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                      "pf probe host ms: pub %.1f sort %.1f issue %.1f plan %.1f ffn_launch %.1f rest %.1f"
                      "  sum %.1f (%.1f%% of wall)\n",
                      p.h_pub, p.h_sort, p.h_issue, p.h_planup, p.h_ffn, p.h_rest, hsum, 100.0 * hsum / wall);
+        std::fprintf(stderr,
+                     "pf probe arms (cumulative): gdn fast %lld slow %lld  hc fast %lld slow %lld  "
+                     "shared fast %lld slow %lld  routed i8 %lld f16 %lld\n",
+                     (long long) p.a_gdn_fast, (long long) p.a_gdn_slow, (long long) p.a_hc_fast,
+                     (long long) p.a_hc_slow, (long long) p.a_sh_fast, (long long) p.a_sh_slow,
+                     (long long) p.a_i8, (long long) p.a_i16);
         std::fflush(stderr);
     }
 

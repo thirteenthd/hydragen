@@ -388,6 +388,12 @@ private:
         double h_pub = 0, h_sort = 0, h_issue = 0, h_planup = 0, h_ffn = 0, h_rest = 0;  ///< host wall split, ms
         double c_copy = 0;                      ///< the copy stream's span over this chunk, ms
         cudaEvent_t cs0 = nullptr, cs1 = nullptr;   ///< the copy stream's per-layer span markers
+        // §328 B1: which compute arm each stage actually took this chunk (a fast path that is
+        // never taken is a call-shape defect, and the stage timers alone cannot show it).
+        int64_t a_gdn_fast = 0, a_gdn_slow = 0;     ///< GDN: wide pipe vs the kVerifyMaxT block loop
+        int64_t a_sh_fast = 0, a_sh_slow = 0;       ///< shared expert: cuBLAS f16 vs the native loop
+        int64_t a_i8 = 0, a_i16 = 0;                ///< routed FFN: int8 vs f16 gather
+        int64_t a_hc_fast = 0, a_hc_slow = 0;       ///< hyper-connection mixer: cuBLAS f16 vs the q8 arm
     };
     bool bulk_alloc(std::string& err);
     void bulk_free_buffers();
