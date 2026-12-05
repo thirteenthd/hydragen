@@ -108,6 +108,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
     pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
     pf_probe_ = pf_env_on("HYDRAGEN_V2_PF_PROBE", false);
+    pf_stage_ = pf_env_on("HYDRAGEN_V2_PF_STAGE", false);   // §328 B3: record-only stage spans
     pf_skip_h2d_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_H2D", false);
     pf_skip_ffn_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_FFN", false);
     pf_skip_wave_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_WAVE", false);
@@ -232,6 +233,12 @@ void CompositionHook::bulk_free_buffers() {
     if (p.ev_expert_b) cudaEventDestroy(p.ev_expert_b);
     if (p.cs0) cudaEventDestroy(p.cs0);
     if (p.cs1) cudaEventDestroy(p.cs1);
+    for (int k = 0; k < Pf::pf_n_stage_; ++k)
+        for (int i = 0; i < Pf::pf_stage_slots_; ++i) {
+            if (p.st_a[k][i]) cudaEventDestroy(p.st_a[k][i]);
+            if (p.st_b[k][i]) cudaEventDestroy(p.st_b[k][i]);
+            p.st_a[k][i] = p.st_b[k][i] = nullptr;
+        }
     if (p.copy_stream) cudaStreamDestroy(p.copy_stream);
     delete pf_;
     pf_ = nullptr;
@@ -460,6 +467,12 @@ bool CompositionHook::bulk_alloc(std::string& err) {
         if (cudaEventCreate(&p.ev_expert_b) != cudaSuccess) ok = false;
         if (cudaEventCreate(&p.cs0) != cudaSuccess) ok = false;      // §328 B1: the copy stream's span markers
         if (cudaEventCreate(&p.cs1) != cudaSuccess) ok = false;
+        for (int k = 0; k < Pf::pf_n_stage_ && ok; ++k)
+            for (int i = 0; i < Pf::pf_stage_slots_; ++i) {
+                // Timing events, created only for the probe arm: the shipped path never sees them.
+                if (pf_stage_ && (cudaEventCreate(&p.st_a[k][i]) != cudaSuccess ||
+                                  cudaEventCreate(&p.st_b[k][i]) != cudaSuccess)) { ok = false; break; }
+            }
         p.seen_blob.assign((size_t) g.n_layers * (size_t) NE, 0);
         if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
         const int32_t ones[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
@@ -545,6 +558,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         p.h_pub = p.h_sort = p.h_issue = p.h_planup = p.h_ffn = p.h_rest = 0.0;
         p.c_copy = 0.0;
     }
+    for (int k = 0; k < Pf::pf_n_stage_; ++k) { p.st_n[k] = 0; p.st_ms[k] = 0.0; }
     const int64_t ring0 = pf_stats_.ring_slots, h2d0 = pf_stats_.h2d_bytes, tier0 = pf_stats_.tier_hits;
     const auto t_wall = std::chrono::steady_clock::now();
     cudaEventRecord(p.ev_expert_a, s);
@@ -836,6 +850,21 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         cudaMemsetAsync(p.parts, 0x7f, (size_t) n * K * N * 4, s);
     }
 
+    // §328 B3: stage spans that only record.  cudaEventRecord on the pass's own stream costs the GPU nothing
+    // between kernels, so the pipeline stays exactly as shipped; the elapsed times are read after the chunk
+    // sync.  Spans within one bucket are disjoint and sequential on `s`, so their sum is that stage's GPU time.
+    const int ST_HC_A = 0, ST_HC_F = 1, ST_PLE = 2, ST_GDN = 3, ST_QSA = 4, ST_SH = 5, ST_WAVE = 6,
+              ST_COMB = 7, ST_HEAD = 8;
+    auto st_beg = [&](int k) {
+        if (!pf_stage_ || p.st_n[k] >= Pf::pf_stage_slots_) return;
+        cudaEventRecord(p.st_a[k][p.st_n[k]], s);
+    };
+    auto st_end = [&](int k) {
+        if (!pf_stage_ || p.st_n[k] >= Pf::pf_stage_slots_) return;
+        cudaEventRecord(p.st_b[k][p.st_n[k]], s);
+        ++p.st_n[k];
+    };
+
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
         if (pf_dbg_) cudaEventRecord(p.te0, s);
         const bool qsa = sc::is_qsa_layer(g, layer);
@@ -851,8 +880,14 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
 
         // The layer front: the indexer gather (one call for every block behind the chunk) or the GDN state lift.
         if (qsa) {
+            st_beg(ST_QSA);
             if (!gather_indexer(c, qsa_i, pos0, s)) { err = "bulk: gather_indexer failed"; return false; }
-        } else if (!gdn_state_in(c, gdn_i, s)) { err = "bulk: gdn_state_in failed"; return false; }
+            st_end(ST_QSA);
+        } else {
+            st_beg(ST_GDN);
+            if (!gdn_state_in(c, gdn_i, s)) { err = "bulk: gdn_state_in failed"; return false; }
+            st_end(ST_GDN);
+        }
 
         const bool pending = layer > 0 && !(layer == 1 && ple_open);
 
@@ -860,6 +895,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         // attention-side read (composition.cpp:910): the gr_write below flushes the previous layer's pending ffn
         // write before the PLE block reads R. ----------------------------------------------------------
         if (layer == 1 && ple_open) {
+            st_beg(ST_PLE);
             if (pf_dbg_) cudaEventRecord(p.te0, s);
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
             const sk::PleWeights& pw0 = c.ple.w;
@@ -910,16 +946,20 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 sk::ple_history_advance(hist, po.normalized, (void*) s);
             }
             }
+            st_end(ST_PLE);
             if (pf_dbg_) { tend(&t_ple, "ple"); cudaEventRecord(p.te0, s); }
         }
 
         // The attention-side hyper-connection read (composition.cpp:910), always run: `apply` is the layer
         // split's coverage flag, and v2 never splits a layer, so pending is (layer > 0) except at the PLE block.
         bool q8_attn = false;
+        st_beg(ST_HC_A);
         if (!gr_read((int) layer, 0, pending, p.inj2, p.inj, &q8_attn)) return false;
+        st_end(ST_HC_A);
         if (pf_dbg_) { tend(&t_hc, "hc_attn"); cudaEventRecord(p.te0, s); }
 
         if (!qsa) {
+            st_beg(ST_GDN);
             // ---- GDN (§326): full-chunk tensor-core projections + register-resident recurrence (GB=2048) ----
             const sc::WeightRef* wqkv = need((int) layer, "attn_qkv.weight");
             const sc::WeightRef* wg = need((int) layer, "attn_gate.weight");
@@ -987,8 +1027,10 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 }
             }
             if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+            st_end(ST_GDN);
             if (pf_dbg_) { tend(&t_gdn, "gdn"); cudaEventRecord(p.te0, s); }
         } else {
+            st_beg(ST_QSA);
             // ---- QSA (composition.cpp:959-1107) ---------------------------------------------------------
             sc::QsaState& sx = c.qsa[(size_t) qsa_i];
             const sc::WeightRef* wik = need((int) layer, "indexer.k_proj.weight");
@@ -1076,14 +1118,18 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
             for (int64_t pos = pos0; pos < pos0 + n; ++pos)
                 if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
+            st_end(ST_QSA);
             if (pf_dbg_) { tend(&t_q5, "q5"); cudaEventRecord(p.te0, s); }
         }
 
         // ---- the FFN-side read, the router, the shared expert, the grouped routed experts ---------------
         bool q8_ffn = false;
+        st_beg(ST_HC_F);
         if (!gr_read((int) layer, 1, true, p.inj, p.inj2, &q8_ffn)) return false;
+        st_end(ST_HC_F);
         (void) q8_ffn;
         if (pf_dbg_) { tend(&t_hc, "hc_ffn"); cudaEventRecord(p.te0, s); }
+        st_beg(ST_SH);
         const sc::WeightRef* w_router = need((int) layer, "ffn_gate_inp.weight");
         if (!w_router) return false;
         bfmm(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N, (int) NE, n);
@@ -1134,6 +1180,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) { err = "bulk: the shared join failed"; return false; }
         }
+        st_end(ST_SH);
         if (pf_dbg_) { tend(&t_rtr_sh, "rtr+sh"); cudaEventRecord(p.te0, s); }
 
         const auto t_pub0 = std::chrono::steady_clock::now();   // §328 B1: the router readback's host stall
@@ -1199,6 +1246,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         std::vector<int32_t> wave_exp, wave_slot;
         wave_exp.reserve((size_t) pf_wave_);
         wave_slot.reserve((size_t) pf_wave_);
+        st_beg(ST_WAVE);
         while (!pf_skip_wave_ && aidx < active_e.size()) {
             const int32_t cur_e0 = active_e[aidx];
             if (done_in_e >= cnt[(size_t) cur_e0]) { ++aidx; done_in_e = 0; continue; }
@@ -1410,7 +1458,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (pf_probe_ && cudaEventRecord(p.cs1, p.copy_stream) != cudaSuccess) {
             err = "bulk: the copy span event failed"; return false;
         }
+        st_end(ST_WAVE);
         if (pf_dbg_) pf_ck("waves");
+        st_beg(ST_COMB);
         if (!sh_fast && cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
             err = "bulk: the shared expert could not join"; return false;
         }
@@ -1422,6 +1472,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
             if (pf_dbg_) pf_ck("gr_write");
         }
+        st_end(ST_COMB);
         if (pf_dbg_) tend(&t_exp, "exp");
     }
 
@@ -1482,6 +1533,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // when the pack carries hc_q8 images, the native head's own type/weights, and the IL projection when the
     // head supports it.  The shipped env gates (STRATA_HEAD_MIX_MULTI, STRATA_MMVQ_IL) default on; the pass
     // takes the shipped defaults rather than re-reading the environment.
+    st_beg(ST_HEAD);
     std::vector<int64_t> rows;
     if (logits_stride > 0)
         for (int64_t t = 0; t < n; ++t)
@@ -1539,6 +1591,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         for (int t = 0; t < HT; ++t)
             if (on_logits) on_logits(cb_ctx, pos0 + rows[r0 + t], p.head_logits + (size_t) t * n_vocab_);
     }
+    st_end(ST_HEAD);
     if (pf_dbg_) {
         tend(&t_head, "head");
         t_qsa = t_q1 + t_q2 + t_q3 + t_q4 + t_q5;
@@ -1548,6 +1601,37 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                      (long long) pf_f16_hits_, (long long) (pf_f16_hits_ + pf_f16_misses_));
         std::fprintf(stderr, "pf qsa: kv+proj %.1f  indexer %.1f  q+qidx %.1f  select %.1f  attn+wo %.1f ms\n",
                      t_q1, t_q2, t_q3, t_q4, t_q5);
+    }
+
+    // §328 B3: the stage table.  Read after the chunk's own sync, so every span has completed; nothing in the
+    // pass was made to wait for these events, so the pipeline the numbers describe is the shipped one.
+    if (pf_stage_) {
+        static const char* kStageName[Pf::pf_n_stage_] = {
+            "hc_attn", "hc_ffn", "ple", "gdn", "qsa", "rtr+shared", "expert_wave", "combine+gr", "head" };
+        double sum = 0.0;
+        for (int k = 0; k < Pf::pf_n_stage_; ++k) {
+            for (int i = 0; i < p.st_n[k]; ++i) {
+                float ms = 0.f;
+                if (cudaEventElapsedTime(&ms, p.st_a[k][i], p.st_b[k][i]) == cudaSuccess) p.st_ms[k] += ms;
+            }
+            sum += p.st_ms[k];
+        }
+        const double wall = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_wall).count();
+        std::fprintf(stderr, "pf stage ms:");
+        for (int k = 0; k < Pf::pf_n_stage_; ++k)
+            std::fprintf(stderr, "  %s %.1f(%d)", kStageName[k], p.st_ms[k], p.st_n[k]);
+        std::fprintf(stderr, "  span_sum %.1f of wall %.1f ms (%.1f%%)\n", sum, wall, 100.0 * sum / wall);
+        const double hc = p.st_ms[ST_HC_A] + p.st_ms[ST_HC_F];
+        const double nonexp = hc + p.st_ms[ST_PLE] + p.st_ms[ST_GDN] + p.st_ms[ST_QSA] +
+                              p.st_ms[ST_SH] + p.st_ms[ST_COMB] + p.st_ms[ST_HEAD];
+        std::fprintf(stderr,
+                     "pf stage groups rows %lld: HC %.1f  GDN %.1f  QSA %.1f  shared_FFN %.1f  norm+head+PLE %.1f"
+                     "  NON-EXPERT %.1f  routed_expert %.1f  stream_idle %.1f ms\n",
+                     (long long) n, hc, p.st_ms[ST_GDN], p.st_ms[ST_QSA], p.st_ms[ST_SH],
+                     p.st_ms[ST_PLE] + p.st_ms[ST_COMB] + p.st_ms[ST_HEAD], nonexp, p.st_ms[ST_WAVE],
+                     wall - sum);
+        std::fflush(stderr);
     }
     return true;
 }

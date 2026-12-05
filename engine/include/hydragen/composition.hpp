@@ -394,6 +394,16 @@ private:
         int64_t a_sh_fast = 0, a_sh_slow = 0;       ///< shared expert: cuBLAS f16 vs the native loop
         int64_t a_i8 = 0, a_i16 = 0;                ///< routed FFN: int8 vs f16 gather
         int64_t a_hc_fast = 0, a_hc_slow = 0;       ///< hyper-connection mixer: cuBLAS f16 vs the q8 arm
+        // §328 B3 (HYDRAGEN_V2_PF_STAGE=1): record-only CUDA event spans over the pass's stages.  The
+        // HYDRAGEN_V2_PF_DEBUG timers call cudaEventSynchronize at every boundary, which drains the pipeline
+        // and so changes what they measure; these only record, and the elapsed times are read once after the
+        // chunk's own sync.  Buckets are named in bulk_prefill.cpp's stage table.
+        static constexpr int pf_n_stage_ = 9;        ///< span buckets
+        static constexpr int pf_stage_slots_ = 50;   ///< spans per bucket per chunk (48 layers + slack)
+        cudaEvent_t st_a[pf_n_stage_][pf_stage_slots_] = {};   ///< span starts
+        cudaEvent_t st_b[pf_n_stage_][pf_stage_slots_] = {};   ///< span ends
+        int st_n[pf_n_stage_] = {};                  ///< spans recorded in this chunk
+        double st_ms[pf_n_stage_] = {};              ///< summed GPU ms per bucket, this chunk
     };
     bool bulk_alloc(std::string& err);
     void bulk_free_buffers();
@@ -405,6 +415,7 @@ private:
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
     bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
+    bool pf_stage_ = false;               ///< HYDRAGEN_V2_PF_STAGE=1: the §328 B3 non-syncing stage spans
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
     int64_t pf_f16_hits_ = 0, pf_f16_misses_ = 0;    ///< expert waves the FP16 FFN took / had to hand back
     int64_t pf_xh_cols_ = 0;  ///< widest projection input the FP16 activation image holds (zmax)
