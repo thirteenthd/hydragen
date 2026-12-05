@@ -183,19 +183,26 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         const auto t_rel = std::chrono::steady_clock::now();
         sc::ExpertCache& xc = model_->experts();
         tier_target_bytes_ = xc.mapped_bytes();
-        int64_t keep_bytes = 0;
+        int64_t keep_bytes = 0, keep_segs = 0, pf_need = est_need, room = 0;
         if (keep_ask_mib > 0) {
             // Releasing the tier's segments is what funds the keep: the card can spare everything the free
             // bytes plus the tier's own bytes leave after the pass and the 512 MiB headroom are paid for.
-            const int64_t room = (int64_t) f_before + tier_target_bytes_ - est_need - (512ll << 20);
+            // The pass's price comes from the §329 footprint census, not from est_need: at 7,168 rows
+            // est_need (450,000 B/row + ring + 450 MiB) came in 149 MiB under the measured 4,123 MiB, the
+            // keep landed 968 MiB over its ask because shrink() rounds UP to a segment, and the sweep died
+            // in its first kernel launch with 179 MiB of card left.  This geometry measures 433,868 B/row of
+            // per-row buffers plus 1,291 MB that does not scale with rows (copy ring, entry-space FFN
+            // images, GDN row blocks, dequant scratch); at 4,352 rows the model says 3,031 MiB against
+            // 3,024 MiB measured.  Round the keep DOWN to whole segments so it can never exceed the room.
+            pf_need = max_rows * 433868ll + (1291ll << 20);
+            room = (int64_t) f_before + tier_target_bytes_ - pf_need - (512ll << 20);
             keep_bytes = std::min(keep_ask_mib << 20, room);
-            const int64_t seg = xc.segment_bytes();
-            if (seg > 0) keep_bytes = (keep_bytes / seg) * seg;                   // whole segments only
             if (keep_bytes < 0) keep_bytes = 0;
+            keep_segs = xc.segments_for(keep_bytes, false);
         }
-        if (!xc.shrink(keep_bytes, err)) return false;
+        if (!xc.shrink_segments(keep_segs, err)) return false;
         tier_kept_slots_ = xc.slots();
-        if (keep_bytes > 0) {
+        if (keep_segs > 0) {
             xc.invalidate_residency_at_or_above(tier_kept_slots_);
             for (auto& r : res_)
                 if (r >= tier_kept_slots_) r = sc::kNotResident;
@@ -208,9 +215,10 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         cudaMemGetInfo(&f_after, &t_total);
         const double rel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rel).count();
         std::fprintf(stderr, "bulk: released expert tier (%lld MiB -> %lld MiB, %lld slots kept) in %.1f ms; "
-                             "card free %zu -> %zu MiB\n",
+                             "card free %zu -> %zu MiB  (keep ask %lld MiB, pass need %lld MiB, room %lld MiB)\n",
                      (long long) (tier_target_bytes_ >> 20), (long long) (xc.mapped_bytes() >> 20),
-                     (long long) tier_kept_slots_, rel_ms, f_before >> 20, f_after >> 20);
+                     (long long) tier_kept_slots_, rel_ms, f_before >> 20, f_after >> 20,
+                     (long long) (keep_ask_mib), (long long) (pf_need >> 20), (long long) (room >> 20));
     }
 
     // Take what is actually free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.

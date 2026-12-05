@@ -142,6 +142,11 @@ public:
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
     bool shrink(int64_t keep_bytes, std::string& err);
+    // §329: the same release, addressed by segment instead of by bytes, plus the byte->segment law that
+    // picks the count.  A caller budgeting the card against other users needs the round-DOWN form: the
+    // bytes it keeps must never exceed the bytes it can spare.
+    int64_t segments_for(int64_t keep_bytes, bool round_up) const;
+    bool shrink_segments(int64_t keep_segs, std::string& err);
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.

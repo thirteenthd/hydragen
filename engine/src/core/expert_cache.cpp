@@ -500,18 +500,37 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
+int64_t ExpertCache::segments_for(int64_t keep_bytes, bool round_up) const {
+    // The leading segments [0, n) hold at least keep_bytes (round_up, the shrink law this class has
+    // always used) or at most keep_bytes (round_down, for a caller that is budgeting other users of
+    // the card against the bytes it keeps).  Segment sizes are not uniform: each holds whole blobs.
+    int64_t n = 0, at = 0;
+    if (round_up) {
+        while (n < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) n++];
+    } else {
+        while (n < (int64_t) segs_.size() && at + seg_size_[(size_t) n] <= keep_bytes) at += seg_size_[(size_t) n++];
+    }
+    return n;
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
+    return shrink_segments(segments_for(keep_bytes, true), err);
+}
+
+bool ExpertCache::shrink_segments(int64_t keep, std::string& err) {
+    if (segs_.empty()) {
+        err = "the expert cache is not segmented (the engine needs --vram-elastic)";
+        return false;
+    }
 #if defined(STRATA_EC_NO_VMM)
-    (void) keep_bytes;
+    (void) keep;
     return false;
 #else
     const Vmm& v = vmm();
-    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
