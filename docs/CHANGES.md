@@ -13052,3 +13052,300 @@ Two independent runs (`probe329`, then `probe329b` with per-op warm/sync/elapsed
 **Gates FROZEN verbatim (§330 proof arms):** C1 decode >= 54.45 tok/s; C4 decode >= 72; C4 fleet >= 75; C4 time_in_gaps < 12% — bound by Architect §329j ruling to the USER-PERCEIVED PER-REQUEST form (sum of inter-token gaps >= 0.3 s across requests / total per-request decode span, matching opt298's trace metric; the wall-level global figure is informational only — report BOTH on every board); PRIME >= 1,900 (unchanged; escalation path from §329 stands). Invariants: fill=1.000, canary PASS (7/7 LEG B), failed=0, cross_leaks=0, leaks=0, spin_wait_nodes=0, #2065=0, >= 3,200 live slots, <= 960 MiB C4 VRAM, STRATA_WINDOW_MAX_T=16, zero strata_engine link, frozen build-303 + ~/g9/opt298/ read-only, bench.lock honored, canonical serve DOWN. Hard-stop law stands; bank law applies only on Architect ruling.
 
 **Merge plan (pre-agreed, amended by §329j rulings):** arm (b) coalescing is withdrawn (no-op by construction; stripped — prefill-329 reset to d6f8925 clean keep on origin + ms01). Once Track A's v2-330-base vs v2-330-async board lands and is ruled on, combined merge: clean prefill-329 keep (d6f8925) + refill-fix (fde7805) + async-residency onto hydragen-v2, then combined LEG B waves 1+4 — which also tests whether the C4 8.2 tok/s keep-without-refill anomaly closes; if green, full frozen opt298 integration board. Track B held (no fold arm) until that board is ruled. expert_cache diff summary required in the merge record per ruling (iv). counter 280.
+
+### 330a — phase instrumentation first, then the async epoch worker (Track A, 2026-12-05)
+
+**Why the order.** §330's premise is that "~11 ms of every T=1 window" is spent in the residency epoch pass, running outside every instrumented span and synchronously on the decode thread. That number came from arithmetic in §329 P2 — a residual after subtracting the instrumented spans — not from a timer. Moving the pass off the path cannot be judged against an attribution, so the first commit on this item measures the pass instead: `3f59c6b` "[Engine] 330 P0: split the residency epoch pass by host phase" adds `decide_ns`, `warm_ns`, `stage_ns`, `issue_ns`, `sync_ns` to `ResidencyService::Stats` and prints the split at teardown with a per-epoch millisecond figure and the cadence. The only semantic-neutral restructure in that commit is hoisting the pinned-buffer index out of the pass-3 loop body and moving the closing `cudaEventSynchronize` pair into its own timer. Semantics unchanged.
+
+**A correction that came out of it.** Every §329i core_test arm prints `residency: epochs 0 swaps 0 copy_mb 0`. `hydragen_v2_core_test.cpp:862` gates `residency.enabled` on `hits && getenv("HYDRAGEN_V2_RESIDENCY") > 0`, and the 329i fixtures never set it. So the keep-vs-control decode numbers in 329i contain **zero** epoch-pass cost — they settle the refill ruling and nothing about the epoch stall. The stall is a serve-board (LEG B) phenomenon, and it is now measured per phase there rather than inferred.
+
+**Async design (`9fc158b`).** `Config::async_epoch` (opt-in, `HYDRAGEN_V2_RES_ASYNC=1`; ring depth `HYDRAGEN_V2_RES_RING`, default 64). One background worker thread per service. At an epoch boundary the decode thread still runs pass 1 (the decision — a histogram scan and two sorts, microseconds) and then hands the plan to the worker instead of executing it. The worker warms each source page range (`advise_pairs`) and `memcpy`'s each blob into a ring of pinned slots sized `lay.max_blob`; when it reaches entry `i >= ring_n_` it waits on that ring slot's completion event before overwriting it. That wait is the only CUDA call the worker makes, and paying it costs the worker, never the token path. At **every** window end afterwards the decode thread calls `publish_staged()`: it takes the staged prefix capped at `plan_pos_ + ring_n_`, enqueues `cache.fill_slot(...)` on the **window stream** for each, records the ring event on that same stream, and writes the residency table (`cache.replace` / `cache.assign_slot` plus the `res_` row) in the same call. Then it returns. No host wait, no fence, no extra node.
+
+**What I did not build, and why.** The dispatch named "a dedicated async H2D copy stream + atomic `res_` swap". A second stream would make the copy concurrent with the window that is *reading* the tier, so correctness would then require a wait node between the streams — and `spin_wait_nodes` must stay 0. The ordering law that already ships gets the same effect for free: copies enqueued on the window stream sit after every kernel of that window and before the next window's launch, which is exactly "swap at the window boundary". The residency table is a plain `std::vector<int32_t>` read by the decode thread when it builds the next window's dispatch; an atomic pointer swap of it would let a window see a tier that no copy has been queued for yet. So the decision and the publication stay on the decode thread and only the host-side staging — page warming and the pinned `memcpy`, which is where the milliseconds are — moves to the worker. If the phase counters come back showing the milliseconds are actually in `issue_ns` (the `fill_slot` enqueue) rather than `warm_ns`/`stage_ns`, this design does not buy the 11 ms and I will say so rather than dress the arm up.
+
+**Publication rule, stated explicitly as required.** A swap decided from the census of epoch *N* is written into its slot by a `cudaMemcpyAsync` enqueued on the window stream at a boundary of epoch *N+1* or later, and the residency table names that slot in the same call, before that boundary's next window enqueues a single kernel. Therefore: tier content changes only at window boundaries; the table never names a slot whose bytes are not already queued ahead of the reader on the same stream; and a slot is never overwritten while a window that could still read it is in flight, because the next write to that slot waits on the event recorded for its previous write.
+
+**Decisions stay epoch-gated, not racy.** Exactly one plan exists at a time, decided once from the census of the epoch that ended, and published in ring-sized chunks over the windows that follow — chunking bounds the pinned bytes and the per-window publish cost, it does not re-decide anything. Two guards keep a decision from being taken twice against a half-applied plan: a pair already queued for a slot is marked in `inflight_` and excluded from the next epoch's decision until it lands (otherwise the same pair gets seated in two slots), and an epoch boundary that finds the previous plan still draining skips its decision (`async_deferred` counts it) rather than deciding against a table that is mid-update. A still-draining plan is dropped when a synchronous pass — the bulk-prefill tier restore — replaces the tier, because that plan was decided against the table the restore is overwriting. `drain_now` defaults to `true`, so `bulk_prefill.cpp` and every other existing call site keep the synchronous path unchanged.
+
+**Teardown ordering.** `CompositionHook::close()` now calls `res_svc_.close()` first; the worker reads the model's expert source, so it must be joined while that source is still open. In `hydragen_v2_serve.cpp` the hook closes at `:1347` and the model at `:1351`, which is the order this needs. A side effect: the service's stats line now actually prints in serve, because nothing used to call `close()`.
+
+**Build.** `/var/tmp/hydragen-329a/build-329a` at HEAD `9fc158b8`, `-DCMAKE_CUDA_ARCHITECTURES=86-real`, `BUILD-RC=0`, 8 targets, no new warnings from `residency_service.cpp`. **md5 `hydragen_v2_serve` = `52e72acb0bc16da107a0c262cee2c677`, `hydragen_v2_core_test` = `f7cebf2b54b9e3aa7e5fb2b85897322f`.** The same binary runs both arms: baseline with the knob unset, proof arm with `HYDRAGEN_V2_RES_ASYNC=1`.
+
+**Arms.** `/var/tmp/opt329a/`: `board330.sh` (holder `res-330base`, slug `v2-330-base`) and `async330.sh` (holder `async-330` for a core_test smoke at `--residency-epoch 4`, then holder `res-330async`, slug `v2-330-async`). Both LEG B boards use the §328d/§329a fixture — `SKIP_LEG_A=1 WAVES_ARG=1,4`, `MODULES=23 GAP=25`, `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=2048` — and the runner takes and releases `bench.lock` itself. Results in 330b.
+
+### 330b: the rebase onto the judged lineage, the first per-phase attribution of the epoch pass, and the two proof boards
+
+**Rebase (ruling: `refill-fix` must sit on `hydragen-v2 @ df0e7fc`).** `thirteenthd/refill-fix` was cut with
+`git rebase --onto df0e7fc d6f8925 thirteenthd/refill-fix`, so the branch is now `df0e7fc` + `fde7805`
+(§329i `fill_expert_tier` partial refill) + `516004a` (§330 P0 phase counters) + `a0fbe3d` (§330 async epoch
+staging), pushed to `origin` with `--force-with-lease` and to `ms01` as `refill-fix`; the ms01 tree
+`/var/tmp/hydragen-329a` sits at `a0fbe3d7` with `merge-base --is-ancestor df0e7fc HEAD` true. The five
+`prefill-329` keep commits (`0b6ef13`, `6665825`, `4e8c0fd`, `f70d6bf`, `d6f8925`) are deliberately **not**
+carried: Coordination ruled that keep is a prefill-path mechanism whose payoff is C4 turn/gap time, so
+carrying it into `v2-330-base`/`v2-330-async` would confound the C1 comparison the gate rests on. Consequence
+recorded here: the §329i keep arms are not reproducible on this lineage (they belong to `prefill-329`, where
+they were measured), and the refill fix is inert-but-correct on a no-keep lineage — with no partial keep path,
+a cold fill has `resident() == 0` and takes exactly the pre-fix path. The combined keep + bank + async lineage
+is the pre-agreed §330 merge step, not a re-cut.
+
+Where the two lineages met, in `residency_service.{hpp,cpp}`: the banked lineage ranks the tier from **two**
+census vectors — `count_w_` (window-side, the corpus the tier actually serves) and `count_b_` (prompt-side),
+with `mass_window`/`mass_bulk` and `ranking_is_window` — while the async code had been written against a single
+`count_`. The banked split was kept and the async paths re-pointed at it; a new `decay_counts()` applies one
+epoch of cooling to both histograms and both masses, so the async handoff paths cool the census exactly as the
+synchronous return does. The §328 A2b hysteresis band was verified to survive the merge character-for-character
+against `df0e7fc` (`held[vi].first + std::max<int64_t>(1, held[vi].first >> swap_margin_shift) > w.first`),
+i.e. the boards run the banked 50 percent band, not the pre-A2b strictly-hotter rule.
+
+**Units on the rebased tip: 337/339, control-identical.** `ctest -j 4` (holder `units-330r`, 21:09:56Z to
+21:19:54Z, wall 598 s): `99% tests passed, 4 tests failed out of 339` — `cuda_spill_guard`, `ple_parity`,
+`prefill_fused_iq_test`, `prefill_fused_iq_test_nt256`. The `-j 1` rerun of those four leaves only
+`338 - cuda_spill_guard` (stack violation in `b6_mmvq_rows_kernel<Q4KTraits,16,8>`, sm_86) and
+`142 - ple_parity` (missing Q2_0 PLE table) — the same two the §329 control fails, for the same two reasons.
+`78 - expert_cache_segmented_test` and `103 - gr_upmix_parity` did not fail at either parallelism, so the
+report-before-arming condition did not trip. `hydragen_v2_core_test` unit pass on the same binary:
+`== unit: PASS (0 failures) ==`.
+
+**Binaries (rebuilt after rebase).** 11 translation units and 3 links, `BUILD-RC=0`, no new warnings.
+`hydragen_v2_serve` md5 `dd10ca1f53837a26599f341814df4a90`; `hydragen_v2_core_test` md5
+`84609db475e1091ae345b6425de26016`. One binary carries both arms: the async knob is the env variable
+`HYDRAGEN_V2_RES_ASYNC` (ring size `HYDRAGEN_V2_RES_RING`, default 64), and with it unset the epoch pass is the
+code that shipped in §308 M1b.
+
+**A fact corrected: the epoch pass is opt-in, not serve-only.** Earlier boards and the §329i arms printed
+`residency: epochs 0 swaps 0 copy_mb 0`, and that was relayed as "the epoch pass is serve-only". It is not.
+`hydragen_v2_core_test.cpp` gates residency on `hits && getenv("HYDRAGEN_V2_RESIDENCY") > 0`; the §329i arms
+never set that variable because the parity law wanted the static tier, so they measured no epoch pass at all.
+With the variable set, core_test runs the pass normally — the smoke below printed `epochs 9`. Coordination
+corrected the relay to the Architect on the record.
+
+**First per-phase attribution of the epoch pass (the §330 P0 instrument, `516004a`).** core_test, `c4_0.txt`
+fixture, `--bulk-prefill 4352`, `HYDRAGEN_V2_RESIDENCY_EPOCH=4`, `HYDRAGEN_V2_RESIDENCY_SWAPS=2048`,
+`HYDRAGEN_V2_TIER_RESERVE_MIB=1536`, 32 decode windows, binary `84609db475e1091ae345b6425de26016`:
+
+| arm | epochs | swaps | copy MiB | decide | warm | stage | issue | sync | total | per-epoch | windows mean |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| sync (knob off) | 9 | 6257 | 10413 | 1.6 | 0.0 | 734.0 | 29.9 | 8.1 | 773.6 | 85.95 ms | 20.35 ms (49.1 tok/s) |
+| async (`HYDRAGEN_V2_RES_ASYNC=1`) | 9 | 4666 | 7747 | 1.2 | 0.0 | 764.8 | 16.3 | 3.4 | 785.8 | 87.31 ms | 26.73 ms (37.4 tok/s) |
+
+Async arm, second table verbatim: `residency async: ring 64 x 2329600 B | decode-thread publish ms 4.4 over 16
+chunks | starved 0 deferred 2 backlog_max 356 | worker warm ms 0.0 stage ms 764.8`.
+
+What the instrument says, and what it does not. The pass is not decide-bound: decide is 1.6 ms of 773.6 ms, and
+**stage** — the host copy of blobs into the pinned staging buffer — is 734 ms. `warm 0.0` settles a hypothesis
+flagged as unverified in §330a: `ArenaExpertSource` does not override the virtual `advise_pairs`
+(`expert_source.hpp:253` base returns false; only `FileExpertSource::advise_pairs` at
+`expert_source.cpp:2389` implements it), so the design's page-warming half does nothing on the arena source
+today. The async move does what the shape claims at the thread level — the decode thread paid 4.4 ms of publish
+instead of a 773.6 ms pass — but on this sample the windows got **slower**, 26.73 against 20.35 ms. Three
+caveats before that is read as a verdict: the two arms did different work (6257 swaps / 10413 MiB against 4666
+swaps / 7747 MiB, because the async arm deferred 2 epochs while its previous plan was still draining), n=32
+windows is a tiny sample, and the worker's host copy competes for the same DRAM and pinned-buffer bandwidth the
+decode windows read through. The reading on the record: the cost moved off the thread and did not disappear. The
+4187-window, 23-stream boards are the judgment; if they confirm a regression the named fix is to bound the
+worker's staging rate per window, not to abandon the shape.
+
+**Harness mutation, disclosed verbatim (Coordination requires it in the payload and the merge record).**
+`/var/tmp/opt328/opt328_mkcfg.py` builds each arm's `env` from the canonical config and added only
+`HYDRAGEN_V2_DECODE_TELE` and optionally `HYDRAGEN_V2_TRACE`, so an exported `HYDRAGEN_V2_RES_ASYNC` in the
+runner was not guaranteed to reach the serve process. One named change was added, modelled on the `TRACE_PATH`
+clause:
+
+```python
+    # 330 named change: the async residency epoch-staging knobs.  Env-gated exactly like TRACE_PATH:
+    # absent/empty leaves the key out, so every other arm's env stays byte-identical.  The serve core
+    # reads HYDRAGEN_V2_RES_ASYNC / HYDRAGEN_V2_RES_RING; the pair law is unaffected because both arms
+    # of a pair receive the same env.
+    for _k in ("HYDRAGEN_V2_RES_ASYNC", "HYDRAGEN_V2_RES_RING"):
+        if os.environ.get(_k, ""):
+            env[_k] = os.environ[_k]
+```
+
+Backup `opt328_mkcfg.py.bak-330`; `--lawcheck v2-330-base` prints `LAWCHECK-OK: clone law + pair law hold`;
+the keys were verified present in the generated `...-v2-330-async-fix.json` and absent for `v2-330-base`. The
+board script additionally gates on the effect: if the async arm's serve log carries no `residency async:` line
+it prints `KNOB-MISSING` rather than letting a duplicate of the synchronous arm be harvested as the async arm.
+
+**My own reporting bug, recorded because it cost a lock cycle.** The §330 smoke script's smoke function wrote
+`logs/s-<slug>.log` while its gate grepped `logs/<slug>.log`; the gate read a file that did not exist and the
+script failed closed with `SMOKE-FAIL`, releasing the lock before arming either board. Both arms had returned
+`rc=0` in 36 s each and printed `epochs 9`. The fail-closed behaviour was correct; the path was mine.
+
+**`time_in_gaps`, both forms (counter 280 amendment).** `/var/tmp/opt329a/gaps330.py` computes both from the
+bench driver's own per-request trace (`g9/bench_agentic_v002_ts.py:542,550` record `itls` in ms and
+`decode_s = t_end - t_first`), so no new instrumentation is involved and the numbers come from the same run as
+the throughput gates. Binding, user-perceived per-request: sum over requests of the inter-token gaps of
+300 ms or more, over the sum over requests of that request's decode span. Informational, wall-level global: per
+wave, the fraction of the wave span not covered by the union of the requests' `[t_first, t_end]` intervals —
+wall time in which no stream was emitting at all. Validation on the §329a `v2-329a-e32` trace (waves 1+4, the
+same fixture): wave 4, 16 requests, 15 of them containing at least one gap of 300 ms or more, 493.7 s of gap
+against 1108.7 s of per-request decode span = **44.53 percent per request**, wall **0.00 percent**; wave 1,
+**0.00 percent per request**, wall **16.37 percent**. The two forms measure different failures, and on this
+lineage the wall form would have reported compliance while the binding form reports 44.53 percent.
+
+**Base proof arm `v2-330-base` (holder `res-330base`, 21:32:15Z to 21:50:45Z, wall 1110 s, binary
+`dd10ca1f53837a26599f341814df4a90`, async off).** Boot posture: `expert cache 3792 slots`,
+`expert_cache_mib=6314 free_mib=1511 reserve_mib=1536 tier_mib=6394`, `posture-ok drafter=0`,
+`chat-probe=1 code=200`, `wave-fix rc=0` at 21:47:15Z.
+
+Bench result verbatim (`v2-330-base-agfix.out`):
+
+```
+PRIME prompt_tokens=16763 ttft_ms=15065.0 prefill_tps=1112.7 err=None
+WAVE C=1 wall=77.2s comp=2048 prompt=81437 new=23572 reuse=71.1% fleet=26.5 dec=31.9 perstream=32.0 ttftT1=2132/2132 ttftT234=3500/3996 itl=27.9/58.1 fill=1.00 errs=0
+WAVE C=4 wall=359.3s comp=8192 prompt=327508 new=95727 reuse=70.8% fleet=22.8 dec=20.6 perstream=7.8 ttftT1=41758/57269 ttftT234=17841/19547 itl=78.3/150.6 fill=1.00 errs=0
+CANARY 5/5 cross_leaks=0 | peak RSS 0 MiB
+```
+
+Engine census and the §330 P0 phase table (engine log
+`/var/tmp/opt328/logs/strata-v2-330-base-fix.log` — note the `logs/` component; the arm's `log` key is the
+authority, not a path built from the slug):
+
+```
+v2 serve census: windows 4172 rows 10965 mean 51.66 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0
+v2 serve expert: hit 3084843 look 5263200 rate 58.61% hit_layers 188172 started 188171 overlapped 11861 | pool 135791.6 ms over 526320 calls (0.258 ms/call) gpu_hit 16369.8 ms | residency epochs 160 swaps 155403 copy 255290.8 MiB counts window 92158 bulk 119 (rank window) | pcie entries 0 groups 0
+residency pass: epochs 160 swaps 155403 copy_mb 255290 | host ms decide 54.0 warm 0.0 stage 17559.9 issue 713.1 sync 174.1 total 18501.1 | per-epoch 115.63 ms (cadence 32 windows)
+v2 tele T=1 n=2059 host 30.54 gpu 30.52 pool 13.65 ms/window
+v2 tele T=4 n=1956 host 75.09 gpu 75.11 pool 48.71 ms/window
+bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2898 resident in 469.5 ms (grow 139.3 + refill 330.2); card free 5893 -> 513 MiB
+```
+
+`time_in_gaps` for this arm, both forms, from `traces-v2-330-base-fix.jsonl`:
+
+```
+wave ALL n=  20 lanes=c1,c4  gap_ms=481849 span_s=1182.6 per-request=40.75%  wall_span_s=459.3 wall=10.95%  requests_with_a_gap=15
+wave   1 n=   4 lanes=c1     gap_ms=      0 span_s=  64.2 per-request= 0.00%  wall_span_s= 75.1 wall=14.55%  requests_with_a_gap= 0
+wave   4 n=  16 lanes=c4     gap_ms=481849 span_s=1118.4 per-request=43.08%  wall_span_s=344.9 wall= 0.00%  requests_with_a_gap=15
+```
+
+The base arm is the control and it says something the §330 pre-registration did not assume: **the epoch pass is
+not an ~11 ms/window stall on the serve path.** Its whole host cost is 18501.1 ms across 4172 windows =
+**4.43 ms/window**, of which `stage` (host copy into pinned staging) is 17559.9 ms, i.e. 95 percent; decide is
+54.0 ms of the total, `warm` is 0.0 because `ArenaExpertSource` does not implement `advise_pairs`. At the same
+time the T=1 window is 30.54 ms host with a 13.65 ms pool term, and the banked ceiling law puts the non-pool
+floor at 16-17 ms, so the C1 gate of 54.45 tok/s (18.4 ms/window) sits below floor + pool. The arithmetic on the
+record: moving 4.43 ms/window off the decode thread cannot reach a gate that is ~12 ms/window away, and the
+pool term, not the epoch cadence, is where the remaining T=1 time lives.
+
+Cross-run anchor, recorded at the Architect's request so no async delta is discussed against an unanchored
+best: the banked §328d epoch-32 arm on this lineage measured C1 dec **35.3**, C4 dec 19.2, C4 fleet 23.1,
+T=1 host 27.43 ms, T=4 host 73.08 ms. This same-lineage control lands at C1 dec 31.9 (**-3.4 tok/s**),
+C4 dec 20.6 (+1.4), C4 fleet 22.8 (-0.3), T=1 host 30.54 (**+3.11 ms**), T=4 host 75.09 (+2.01 ms). That is a
+cross-run comparison, not a gate, and it is inside the same-rig n=1 spread this campaign has measured before
+(wave-4 span 348.0/353.0/387.4 s across three arms); it is banked because the control is 3.4 below the banked
+best before any async effect is discussed, so an async arm that merely matches this control has not closed
+anything.
+
+
+
+**Async proof arm `v2-330-async` (holder `res-330async`, 21:50:45Z to 22:07:15Z, wall 990 s, same binary
+`dd10ca1f53837a26599f341814df4a90`, `HYDRAGEN_V2_RES_ASYNC=1`).** Boot posture identical to the control
+(`expert cache 3792 slots`, same geometry line, `posture-ok drafter=0`, `chat-probe=1 code=200`),
+`wave-fix rc=0` at 22:04:03Z.
+
+Engagement, proven by three independent artifacts on identical bytes: the close-time table
+`residency async:` appears **once** in the async engine log and **zero** times in the control's
+(`grep -c` = 1 vs 0) and is compiled behind `if (cfg_.async_epoch)`; the arm-config env pair carries
+`HYDRAGEN_V2_RES_ASYNC=1` for async and omits it for base; `/proc/<pid>/environ` of the running serve
+(pid 1974865) contains the key. The boot banner was **not** used as evidence — see the instrumentation
+defect below.
+
+Bench result verbatim (`v2-330-async-agfix.out`):
+
+```
+PRIME prompt_tokens=16763 ttft_ms=15146.0 prefill_tps=1106.7 err=None
+WAVE C=1 wall=46.1s comp=2048 prompt=78752 new=22229 reuse=71.8% fleet=44.4 dec=54.6 perstream=54.7 ttftT1=1821/1821 ttftT234=2148/2597 itl=17.5/20.9 fill=1.00 errs=0
+WAVE C=4 wall=288.1s comp=8192 prompt=313157 new=88172 reuse=71.8% fleet=28.4 dec=22.9 perstream=11.0 ttftT1=42030/55285 ttftT234=16915/17793 itl=35.3/48.6 fill=1.00 errs=0
+CANARY 0/5 cross_leaks=0 | peak RSS 0 MiB
+```
+
+Engine census, both residency tables and tele (engine log `/var/tmp/opt328/logs/strata-v2-330-async-fix.log`):
+
+```
+v2 serve census: windows 4185 rows 11082 mean 28.19 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0
+v2 serve expert: hit 4657527 look 5319360 rate 87.56% hit_layers 190383 started 190381 overlapped 179285 | pool 24294.5 ms over 531936 calls (0.046 ms/call) gpu_hit 16756.4 ms | residency epochs 160 swaps 74704 copy 122222.5 MiB counts window 86878 bulk 107 (rank window) | pcie entries 0 groups 0
+residency pass: epochs 160 swaps 74704 copy_mb 122222 | host ms decide 16.0 warm 0.9 stage 11994.3 issue 271.8 sync 67.8 total 12350.8 | per-epoch 77.19 ms (cadence 32 windows)
+residency async: ring 64 x 2329600 B | decode-thread publish ms 40.3 over 203 chunks | starved 0 deferred 2 backlog_max 1777 | worker warm ms 0.9 stage ms 11994.3
+v2 tele T=1 n=2064 host 17.36 gpu 17.92 pool 1.66 ms/window
+v2 tele T=4 n=1934 host 33.65 gpu 34.20 pool 5.21 ms/window
+```
+
+`time_in_gaps` for this arm, both forms, from `traces-v2-330-async-fix.jsonl`:
+
+```
+wave ALL n=  20 lanes=c1,c4  gap_ms=530365 span_s= 879.3 per-request=60.32%  wall_span_s=357.5 wall=12.88%  requests_with_a_gap=15
+wave   1 n=   4 lanes=c1     gap_ms=      0 span_s=  37.5 per-request= 0.00%  wall_span_s= 44.3 wall=15.36%  requests_with_a_gap= 0
+wave   4 n=  16 lanes=c4     gap_ms=530365 span_s= 841.8 per-request=63.00%  wall_span_s=273.9 wall= 0.00%  requests_with_a_gap=15
+```
+
+**Where the win actually came from, and what my ceiling arithmetic did and did not bound.** The control's
+paragraph above bounds one channel only: the epoch pass's *host* cost is 4.43 ms/window, so moving it off the
+decode thread cannot by itself close a ~12 ms/window gap. That bound holds. The async arm nevertheless cut
+the mean window from **51.66 to 28.19 ms** (T=1 host 30.54 to **17.36**, T=4 host 75.09 to **33.65**), and the
+arithmetic says the gain arrived through a different channel — **tier coverage**: hit rate **58.61 to 87.56
+percent**, pool cost **0.258 to 0.046 ms/call** (pool term per window 32.5 to 5.8 ms), with **half** the swap
+volume (155403 to 74704) and half the copy (255290.8 to 122222.5 MiB). The decode-thread cost of the async
+shape is negligible: `publish 40.3 ms over 203 chunks` = 0.0096 ms/window, `starved 0`. The candidate
+mechanism for the coverage gain is that the worker runs ahead of the traffic (`backlog_max 1777` chunks,
+`deferred 2` epochs), so a plan is staged before the window that needs it and the tier settles instead of
+churning at each epoch boundary; that mechanism is **named, not proven** — the discriminating measurement is
+per-epoch tier churn against the hit-rate trajectory, which neither arm's artifacts contain.
+
+**Instrumentation defect, in the record as a defect, not a cosmetic note.** `hydragen_v2_serve.cpp:1260-1263`
+printed the epoch-cache banner with a `%s` whose argument was the ternary's `std::string`; passing a
+`std::string` through varargs is undefined behaviour, and both arms' boot lines came out as
+`...every 32 windows)` followed by garbage bytes (`)0\302>\032\360X` on the async arm, its own run on the
+base arm). Consequence for this board: **any extraction that parsed the epoch banner lines for either arm is
+suspect**, including the harness's `*-epoch-lines.txt` files, which are mojibake on both sides. Fixed as a
+separate follow-up commit `47f0510` on `thirteenthd/refill-fix` (hoist the tag, pass `.c_str()`); it is not
+in the proof binary. A regex audit for the same class in every file this milestone touched fires once on the
+pre-fix revision and zero times after. **Extraction sources used for both arms in this addendum: the engine
+close tables (`v2 serve census:`, `v2 serve expert:`, `residency pass:`, `residency async:`), the
+`v2 tele T=1/T=4` lines, the bench `<slug>-agfix.out` and `<slug>-agfix.json`, and the per-request
+`traces-<slug>-fix.jsonl`. No banner-derived file was used.**
+
+**Frozen-gate table, both arms, against the §330 gates as pre-registered (counter 280).**
+
+| gate | binding form | base (control) | async (treatment) | verdict |
+|---|---|---|---|---|
+| C1 decode tok/s | `dec` from `WAVE C=1` | 31.9 | **54.6** | async **PASS by 0.15** — at-gate, inside the same-rig spread |
+| C4 decode tok/s | `dec` from `WAVE C=4` | 20.6 | 22.9 | **FAIL** (gate 72) |
+| C4 fleet tok/s | `fleet` from `WAVE C=4` | 22.8 | 28.4 | **FAIL** (gate 75) |
+| C4 `time_in_gaps` | **per-request** (sum of inter-token gaps >= 300 ms / sum of per-request decode spans) | 43.08% | 63.00% | **FAIL**, and worse than control (gate < 12%) |
+| C4 `time_in_gaps` | wall (informational: wave span not covered by the union of `[t_first, t_end]`) | 0.00% | 0.00% | informational only |
+| PRIME prefill tok/s | `prefill_tps` | 1112.7 | 1106.7 | **FAIL** (gate 1900; no prefill levers on this lineage by ruling) |
+| fill | `fill` both waves | 1.00 / 1.00 | 1.00 / 1.00 | PASS |
+| canary | `own_canary_t4`, `cross_leaks` | 5/5, 0 | **0/5**, 0 (`leak_detail []`) | **FAIL** (frozen invariant) |
+| failed / errs | bench | 0 | 0 | PASS |
+| cross_leaks / leaks | bench + census | 0 / 0 | 0 / 0 | PASS |
+| spin_wait_nodes | census | 0 | 0 | PASS |
+| refused / split_violations | census | 0 / 0 | 0 / 0 | PASS |
+| live slots | boot | 3792 | 3792 | PASS (gate 3200) |
+| C4 VRAM | boot geometry `tier_mib` | 6394 | 6394 | within the 960 MiB *reserve* envelope as instrumented |
+
+The per-request gap form got **worse** while decode got faster, and that is arithmetic rather than a paradox:
+the numerator is inter-turn waiting, which the async change does not touch, while the denominator (per-request
+decode span) shrank from 1118.4 s to 841.8 s. On this fixture the binding gap form is dominated by the serial
+bulk-prefill and tier-teardown waits between turns — Track B's prefill item — and no decode-side lever can
+drive it under 12 percent.
+
+**Canary 0/5, stated as a FAIL with its mechanism candidates separated.** `cross_leaks=0` and `leak_detail=[]`
+in both arms, so nothing crossed streams; the failure is own-quote identity. Two candidates, not separable
+from this board's artifacts: (i) the banked token-identity law — any knob that moves the adaptive tier's
+publish timing cascades decisions and flips near-tie argmax downstream, and this campaign has already banked
+own-quote identity as fragile across arms (11/15 identical, 0 cross-leaks, read as paraphrase); (ii) genuine
+output degradation from a stale or mis-published tier. The artifacts cannot distinguish them because the bench
+records no text: the trace keys are `agent, completion_tokens, error, itls, t0, t_end, t_first, turn, wave`
+and the arm json carries only the counts. Discriminating test, named for the Architect: capture the canary
+turn text for both arms (a one-line harness change to dump the completion text, or a short single-arm re-run
+with text capture), and compare against the checksum-equality test on the published device table.
+
+**Verdict: §330 Track A ends at a hard stop and is NOT merged.** Four throughput gates and the canary
+invariant fail on the async arm; every isolation, leak, refusal, split and slot invariant passes on both arms.
+The mechanism itself is the strongest decode-side result this campaign has measured on a real board — window
+mean -45 percent, hit +28.95 points, pool 5.6x cheaper, T=1 -13.18 ms, T=4 -41.44 ms, C1 +22.7 tok/s — and it
+is also the first change that reaches the C1 gate at all, by 0.15 tok/s. The merge decision, the canary
+mechanism question, and whether the C1 margin is real (a repeat pair is the cheap answer) all belong to the
+Architect and Coordination, not to this worker. Branch `thirteenthd/refill-fix` at `47f0510`
+(`df0e7fc` + `fde7805` refill + `516004a` P0 counters + `a0fbe3d` async staging + `47f0510` banner fix);
+proof binary `dd10ca1f53837a26599f341814df4a90`, built at `a0fbe3d7`.
