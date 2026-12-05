@@ -137,7 +137,8 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     return true;
 }
 
-bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err) {
+bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err,
+                                 bool rebalance, int min_slots_per_layer) {
     if (!loaded_) { err = "ModelCore::open_expert_tier: the model is not loaded"; return false; }
     if (cache_.valid()) { err = "ModelCore::open_expert_tier: the tier is already open"; return false; }
 
@@ -157,8 +158,11 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
     // count comes from the card: q = what fits / the cost of one slot in every layer, capped at n_expert so a
     // tier never claims more slots than the layer has experts.
     int64_t sum = 0;
-    for (int64_t l = 0; l < g_.n_layers; ++l)
-        sum += strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), 0);
+    std::vector<int64_t> stride((size_t) g_.n_layers);
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        stride[(size_t) l] = (int64_t) nib::slot_bytes(l);
+        sum += strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+    }
     const int64_t q = std::min<int64_t>(want / sum, g_.n_expert);
     if (q < 1) {
         err = "ModelCore::open_expert_tier: " + std::to_string(want >> 20) +
@@ -166,9 +170,68 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
         return false;
     }
     std::vector<int64_t> slots;
-    slots.reserve((size_t) q * (size_t) g_.n_layers);
-    for (int64_t l = 0; l < g_.n_layers; ++l)
-        for (int64_t s = 0; s < q; ++s) slots.push_back((int64_t) nib::slot_bytes(l));
+    /// §328f (HydraGen v2 tier rebalance): the equal split is the shape the A1 anatomy named - every layer gets
+    /// `q` slots whatever its traffic does, so a layer whose working set is wider than `q` sits near a 15% hit
+    /// while a layer that would use more cannot get it.  With `rebalance`, the profile's rank order decides the
+    /// split: the k-th hottest pair of a layer carries mass ~1/(global rank + 1), a slot costs that layer's
+    /// stride, and the next slot goes to the layer with the best mass per byte until the budget is gone.  Every
+    /// layer keeps a floor, so a cold layer still holds its top few.  This is the STATIC split; the residency
+    /// service's epoch is where a LIVE split would refine it.  Default off: the equal division above is shipped.
+    std::vector<int32_t> counts;
+    if (rebalance && !ranked_.empty()) {
+        const int64_t floor_slots = std::max<int64_t>(1, std::min<int64_t>((int64_t) min_slots_per_layer, g_.n_expert));
+        counts.assign((size_t) g_.n_layers, (int32_t) floor_slots);
+        int64_t used = 0;
+        for (int64_t l = 0; l < g_.n_layers; ++l) used += (int64_t) counts[(size_t) l] * stride[(size_t) l];
+        if (used > want) {
+            err = "ModelCore::open_expert_tier: the rebalance floor needs " + std::to_string(used >> 20) +
+                  " MiB, the tier budget is " + std::to_string(want >> 20) + " MiB";
+            return false;
+        }
+        std::vector<std::vector<int>> by_layer((size_t) g_.n_layers);
+        for (size_t i = 0; i < ranked_.size(); ++i) {
+            const int64_t l = ranked_[i].first;
+            if (l >= 0 && l < g_.n_layers) by_layer[(size_t) l].push_back((int) i);
+        }
+        auto weight = [&](int64_t l, int64_t k) -> double {
+            const std::vector<int>& v = by_layer[(size_t) l];
+            if (k >= (int64_t) v.size()) return 0.0;
+            return 1.0 / (double) (v[(size_t) k] + 1);
+        };
+        for (;;) {
+            int best = -1;
+            double bestw = 0.0;
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                if (counts[(size_t) l] >= g_.n_expert) continue;
+                if (used + stride[(size_t) l] > want) continue;
+                const double w = weight(l, counts[(size_t) l]) / (double) stride[(size_t) l];
+                if (w > bestw) { bestw = w; best = (int) l; }
+            }
+            if (best < 0) break;
+            counts[(size_t) best]++;
+            used += stride[(size_t) best];
+        }
+        slots.reserve((size_t) (used / (sum / g_.n_layers)));
+        for (int64_t l = 0; l < g_.n_layers; ++l)
+            for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
+        if (!cache_.set_layer_slot_counts(counts, err)) {
+            err = "ModelCore::open_expert_tier: " + err;
+            return false;
+        }
+        std::string shown;
+        for (int64_t l = 0; l < g_.n_layers; ++l) {
+            if (l) shown += " ";
+            shown += std::to_string(counts[(size_t) l]);
+        }
+        std::fprintf(stderr, "hydragen v2 tier: rebalanced by profile mass - %zu slots, per-layer counts %s "
+                             "(floor %lld, %lld of %lld MiB placed)\n",
+                     slots.size(), shown.c_str(), (long long) floor_slots,
+                     (long long) (used >> 20), (long long) (want >> 20));
+    } else {
+        slots.reserve((size_t) q * (size_t) g_.n_layers);
+        for (int64_t l = 0; l < g_.n_layers; ++l)
+            for (int64_t s = 0; s < q; ++s) slots.push_back((int64_t) nib::slot_bytes(l));
+    }
 
     // VMM-backed in 2 MiB segments - the same granularity as VramPool - so the residency service can hand the
     // tier's tail back to the pool without moving a single slot address.

@@ -61,6 +61,12 @@ public:
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
         bool gdn_bf16 = true;          ///< §308: bf16 state (Mode B); false = fp32 (Mode A, the oracle form)
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
+        /// §328f (PCIe expert streaming on the decode path): the share of each layer's MISSES the GPU computes
+        /// itself, reading the expert blob over PCIe from the pinned arena, instead of the CPU pool computing it.
+        /// 0 (default) = today's path: every miss goes to the CPU pool.  The pool's `pcie_num`/256 is the fixed
+        /// share; the arena must be registered (device-addressable) or the pool refuses the share and the layer
+        /// runs as before.
+        double pcie_frac = 0.0;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         ResidencyService::Config residency;
@@ -196,6 +202,10 @@ public:
         int64_t routed_entries = 0;  ///< (token, expert) entries the pool computed
         int64_t gpu_errors = 0;
         int64_t hit_entries = 0;     ///< routed entries the GPU computed from resident slots
+        /// §328f: of those, the entries whose blob was NOT in the tier - the GPU read it over PCIe from the pinned
+        /// arena beside the CPU pool.  Counted apart so a hit-rate claim never quietly includes streamed experts.
+        int64_t pcie_entries = 0;
+        int64_t pcie_groups = 0;     ///< PCIe groups the pool planned
         int64_t miss_entries = 0;    ///< routed entries the CPU pool computed
         int64_t hit_layers = 0;      ///< layer-windows that had at least one GPU hit
         int64_t overlapped_layers = 0;
@@ -353,6 +363,7 @@ private:
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout
+    int64_t s2_off_ = 0, d2_off_ = 0;          ///< §328f: the PCIe group arrays inside the same block
     int32_t* plan_dev_ = nullptr;              ///< the same block on the device (fixed address)
     float* hit_out_ = nullptr;                 ///< device: the GPU experts' rows (MT x K x N)
     void* hit_scratch_ = nullptr;              ///< native_expert_grouped's scratch

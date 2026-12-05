@@ -86,6 +86,11 @@ struct Options {
     std::vector<int64_t> eos_ids;    // --eos-ids: the reply-end ids this tokenizer uses (empty: the family default)
     int64_t max_new_default = 0;     // --max-new: the budget a request line does not name
     int64_t res_epoch = 32, res_swaps = 384;
+    /// §328f: the PCIe expert share of the decode path's misses (0: every miss goes to the CPU pool, as shipped)
+    /// and the tier's unequal per-layer split (off by default: the equal division is the shipped geometry).
+    double pcie_frac = 0.0;
+    bool tier_rebalance = false;
+    int tier_min_slots = 16;
     // §320 defect 2: the tier retarget the prompt read earns, at the prompt->decode transition.  The figure is
     // that epoch's swap budget floor for the whole network (0 = the steady-state epoch budget); -1 disables
     // the break.  A swap is one host->device blob copy queued on the window stream, so the floor is bounded by
@@ -151,6 +156,15 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
+        // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
+        // them absent the v2 core runs the geometry and the miss path it ran before.
+        else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac = atof(v.c_str()); i += 1; }
+        else if (a == "--tier-rebalance") {
+            if (!take("--tier-rebalance")) return false; o.tier_rebalance = atoi(v.c_str()) != 0; i += 1;
+        }
+        else if (a == "--tier-min-slots") {
+            if (!take("--tier-min-slots")) return false; o.tier_min_slots = atoi(v.c_str()); i += 1;
+        }
         else if (a == "--residency-break-swaps") {
             if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
         }
@@ -1190,10 +1204,13 @@ int main(int argc, char** argv) {
     // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
     hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
     if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
+    // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
+    // not device-addressable, so asking costs nothing when the pin is missing.
+    hc.pcie_frac = o.pcie_frac;
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
-        if (!E.mc.open_expert_tier(budget, reserve, E.err))
+        if (!E.mc.open_expert_tier(budget, reserve, E.err, o.tier_rebalance, o.tier_min_slots))
             { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
         if (!E.mc.fill_expert_tier(E.err))
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
@@ -1367,7 +1384,8 @@ int main(int argc, char** argv) {
         const long long look = (long long) (hs.hit_entries + hs.miss_entries);
         std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
-                             "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s)\n",
+                             "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "
+                             "| pcie entries %lld groups %lld\n",
                      (long long) hs.hit_entries, look,
                      look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0,
                      (long long) hs.hit_layers, (long long) hs.hit_started_layers,
@@ -1377,7 +1395,8 @@ int main(int argc, char** argv) {
                      (double) hs.res_copy_bytes / (1024.0 * 1024.0),
                      (long long) E.hook.residency_stats().mass_window,
                      (long long) E.hook.residency_stats().mass_bulk,
-                     E.hook.residency_stats().ranking_is_window ? "window" : "combined");
+                     E.hook.residency_stats().ranking_is_window ? "window" : "combined",
+                     (long long) hs.pcie_entries, (long long) hs.pcie_groups);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

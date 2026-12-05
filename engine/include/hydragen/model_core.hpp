@@ -68,7 +68,11 @@ public:
     /// candidate, sized per layer the way the pack's native blobs are sized.  Call this AFTER the conversation
     /// pool has taken its budget, or the census is a projection wearing a live number's clothes.
     /// `reserve_bytes` stays unallocated - the card's headroom the engine never spends.
-    bool open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err);
+    /// @param rebalance       §328f: split the tier UNEQUALLY across layers by the expert profile's mass
+    ///                        (best mass-per-byte first) instead of the equal `q` per layer.  Off by default.
+    /// @param min_slots_per_layer §328f: the floor `rebalance` leaves every layer, hot or cold.
+    bool open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err,
+                          bool rebalance = false, int min_slots_per_layer = 16);
 
     /// Fill the open tier from the profile ranking: admit + copy the hottest blobs into slots (the shipped
     /// drive's profile fill, generate.cpp:9100-9125, same law: one slot per ranked pair until the tier is
