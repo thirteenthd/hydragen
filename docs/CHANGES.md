@@ -12211,3 +12211,60 @@ Owner approved (2026-12-05) banking §327's cured protocol fixes (`thirteenthd/c
 - **Prefill:** PRIME `>= 1,900 tok/s`, C4 `time_in_gaps < 12%`.
 - **Decode & Fleet:** C1 decode `>= 54.45 tok/s` (`>= 90%` of `v0a-v3`), C4 decode `>= 72 tok/s`, C4 fleet `>= 75 tok/s`.
 - **Invariants held:** `canary 7/7` (LEG B), `fill = 1.000`, `failed = 0`, `cross_leaks = 0`, `leaks = 0`, `#2065 = 0`, `spin_wait_nodes = 0`, `<= 960 MiB` C4 VRAM / `>= 3,200` live slots, `OVERLOADED` probe PASS, `STRATA_WINDOW_MAX_T = 16`, zero `strata_engine` link, frozen `build-303` & `~/g9/opt298/` read-only. counter 278.
+
+**328a — Track A step A1: the decode-window anatomy probe, mechanism banked before fix code (2026-12-05, ms01, holder `v2-328a`):**
+probe `4467e51` on `thirteenthd/decode-cost` (off `hydragen-v2` @ `fcb0787`; pushed to origin and to ms01
+`~/hydragen-sync180`), env-gated `HYDRAGEN_V2_DECODE_TELE=1` — the default path is byte-identical, and the census
+gains one unconditional `v2 serve expert:` line (hit rate, pool ms/call, GPU-hit ms, residency counters). Tree
+`/var/tmp/hydragen-328` (the §327 flag set: `WINDOW_MAX_T=16`, `86-real`, `PORTABLE OFF`, `HYDRAGEN_V2_KERNELS ON`),
+binary md5 `cbc5b0ca6344624859d510fd48dec007` (the §327 arm's was `a1a632e6ac30b265cb202f3807939748`). Runner
+`/var/tmp/opt328/opt328_run.sh` (clone of `opt327_run.sh`; named changes: `OUT=/var/tmp/opt328`, slug `v2-328a`,
+mkcfg exe -> `build-328`, LEG A skippable, census/ident guards for an absent leg); config args byte-identical to the
+§327 fix arm (`LAWCHECK-OK`), env + the probe key. LEG B, waves 1,4, `MODULES=23 GAP=25 FIXED_MAX_TOKENS=512 IGNORE_EOS=1`.
+Probe overhead, same wave against the §327 arm: `C1 dec 31.5` (vs `32.3`), `C4 dec 18.6 fleet 21.6 perstream 7.2`
+(vs `17.9/21.3/7.1`), `fill 1.000/1.000`, `itl_p50 29.8/88.7 ms` (vs `29.8/90.5`), `errs 0` — the probe does not move
+the wall, so the split below is the engine's, not the instrument's.
+
+- **(2) Per-window split, bucketed by window rows T** (host = `begin_window` entry -> `finish_window` exit; gpu = the
+  event span on the window stream; pool = `expert_pool_dispatch_multi`):
+  `T=1 n=2069 host 30.69 gpu 30.71 pool 16.02` (C1 decode) · `T=2 n=14 40.29/40.84/22.54` · `T=3 n=24 75.33/74.90/41.08` ·
+  `T=4 n=1939 host 81.99 gpu 81.34 pool 55.02` (C4 decode, one cell per stream) · `T=5 n=6 106.01/106.90/76.54` ·
+  `T=6 n=3 133.04/134.06/99.89` · `T=7 n=105 160.22/159.55/119.91` · `T=16 n=21 265.07/261.68/175.38` (prompt-side).
+  Whole run (4,183 windows, 11,064 rows): `host 59.43 = pool 37.86 + pub_wait 12.16 + exec 6.02 + upload 0.43 +
+  combine 0.20` (+ ~2.8 outside the spans), `gpu 59.10`. `pub_wait` is the host wait on `cudaEventSynchronize(ev_pub_)`
+  — the publish DtoH of `x/ids/w` is queued on the window stream behind every kernel of the layer, so this term IS the
+  GPU mixer/router drain; `exec` is host time in `execute()` (prep + 48 layers of launches); `upload` is
+  `copy_from_mapped` + `moe_hit_add` + the `ev_hit_b_` wait; `combine` is the join + `native_moe_combine` issue.
+  `gpu ~= host` in every bucket: the host is blocked for the whole window, so v2 claims no host/GPU overlap at all.
+  Pool cost: `158,354.4 ms` over `531,072` (layer,row) calls = `0.298 ms` per (layer,row) = `0.0607 ms` per MISS entry
+  at `K=10`; the term is linear in rows (`16.0` at T=1, `55.0` at T=4, `175.4` at T=16) — the pool shares nothing
+  across rows. Serve side, outside the window: logits read-back `1,429.4 ms` over `11,064` rows = `0.13 ms/row`.
+- **(1) Live GPU expert hit rate** (entries the GPU computed from a resident slot): whole run `hit 2,700,899 /
+  look 5,310,720 = 50.86%`; `resident pairs 3,285` of `3,792` slots at teardown; residency `epochs 160 swaps 108,480
+  copy 178,462 MiB`; `hit_layers == started_layers == 187,052`, `overlapped_layers 7,555` (4.0% — the GPU grouped
+  launch was still running when the pool finished). Per-layer hit share, layers 0..47 (%):
+  `41.6 44.5 43.9 53.8 53.5 50.3 45.8 48.1 49.1 54.0 50.6 54.4 52.2 50.6 55.1 65.1 62.3 53.6 52.5 57.7 56.6 46.7 50.2
+  51.2 51.8 59.3 55.5 61.6 65.7 53.8 56.1 66.2 63.5 56.9 54.0 60.6 60.0 52.6 54.2 65.0 65.9 61.7 45.3 35.6 13.3 13.3
+  12.8 13.4` — the last four layers are cold (`~13%`) while the rest sit at `45–66%`: the tier's per-layer slot share
+  does not follow the routing mass at the tail of the stack.
+  Steady state vs post-restore (windows between two tier rebuilds): the first `2–15` windows after a rebuild run
+  `84–245 ms/window` at `21.3–37.0%` hit; after `~480–530` windows they run `30.3–37.4 ms/window` (C1 shape) and
+  `77.4–94.1 ms/window` (C4 shape) at `43.9–58.4%`. The tier never reaches the `>= 80%` the gate wants.
+  Tier rebuild: `20` rebuilds in the wave, `14,407 ms` total (`bulk_open` mean `420.7 ms` with the release inside,
+  `bulk_close` mean `720.4 ms` with the restore) = `3.8%` of the C4 wave wall directly; the cold-tier windows after
+  each rebuild are the larger cost (`2–3x` slower until re-warmed).
+- **Mechanism, in order:** (i) the CPU expert pool is `52%` of a C1 window (`16.0/30.7`) and `67%` of a C4 window
+  (`55.0/82.0`), driven by the miss count — at `50.9%` hit the pool evaluates `~943` of the `1,920` entries a T=4
+  window routes, and an `80%` hit rate would cut it to `~23 ms` at T=4 and `~8 ms` at T=1; (ii) no host/GPU overlap,
+  because the publish DtoH sits behind every queued kernel, so `fetch()` cannot start the pool until the GPU has
+  drained the layer (`pub_wait 12.16`, `exec 6.02` ms/window); (iii) the tier is released and restored once per bulk
+  pass (`1.14 s`) and the decode windows right after each rebuild run cold.
+- **Not a window term:** `183 s` of the `379.7 s` C4 wave wall is inside windows; the rest is bulk passes (`22.8 s`)
+  and non-window serve/wrapper time. The window-rate ceiling at T=4 is `4 x 1000/82 = 48.8 tok/s` against the measured
+  `dec 18.6`, so the decode-cost fix alone cannot reach `72` — the gap term stays on Track B's board.
+- **Verdict:** the split says the wall IS residency (pool misses) plus per-layer host/GPU serialization, so step A2
+  proceeds as pre-registered. No hard stop. Integrity on the probe arm: `refused 0 spin_wait_nodes 0 split_violations
+  0 leaks 0`, `OVERLOADED 0`, `OVERFLOW 0`, `batch admission failed 0`, `slot overwritten while planned 0`,
+  `no progress for 60 s 0`. ms01 `status-m1b.txt` carries the same table verbatim; artifacts under `/var/tmp/opt328/`.
+  `bench.lock` released `09:36:30Z` (verified absent), GPU idle, canonical serve DOWN, `~/g9/opt298/` and `build-303`
+  untouched.
