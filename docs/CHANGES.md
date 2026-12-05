@@ -12138,4 +12138,26 @@ Architect priority #1: C4 serialization. §326 STEP 4 LEG B C4 `decode-agg = 10.
 - `(d)` No regression: canary `>= 6/7` LEG B and `>= 3/7` LEG A (the `7/7` clause stays open for the priority-#3 dispatch); C1 decode not worse than §326 (`32.3` LEG B) — the C1 `>= 54.45` gate stays open for priority #2.
 - Hard stop: any clause FAIL -> stop immediately, release `~/g9/bench.lock`, record verbatim here and in `status-m1b.txt`, push branch + docs, do NOT merge into `hydragen-v2`, escalate to Coordination.
 
+**MECHANISM (327a, banked 2026-12-05 before any fix code; no GPU arm):** suspect (i) is the
+cause and it is a protocol-stream leak, not the `IGNORE_EOS=1` scheduling logic.
+`hydragen_v2_serve.cpp:1188` writes the `--eos-ids` banner's ids to **stdout - the protocol pipe**
+(fully buffered), not stderr, with no newline, before the `INFO` line (1213).  On a `-fix` boot the
+pipe's first line becomes `" 1000000INFO context=131072 kv=pages batch_slots=4 ..."`, so the
+wrapper's pre-READY INFO parse (`server.py:1306-1309`, `line.startswith("INFO ")`) sees no INFO
+line; `self.batch = int(self.info.get("batch_slots") or 0)` -> 0 (`server.py:1404`) and the boot
+prints `[strata] parallel requests: 4 asked, the engine runs one at a time (its log says why)`
+(`server.py:1405-1407`) - present in `logs/strata-v2-m1b-326-fix.log.boot`, absent from the LEG A
+boot; the only boot difference is `--eos-ids 1000000`.  With `batch=0` every request takes the solo
+GEN path under the control-line mutex, one at a time: WAVE 4 traces show 16 requests with spans
+14.4-16.6 s strictly non-overlapping (4-13 s apart), census `requests 30 refused 0` (zero BGEN/BADM
+traffic), rows/windows 15,318/14,392 = 1.06.  The engine had its 4 slots (`v2 serve geometry: ...
+batch_slots=4`) and co-steps 4 rows when driven directly (OVERLOADED probe 80.35 ms/4-stream
+window, 49.8 tok/s agg); LEG A's INFO arrives intact (no `--eos-ids`), its wrapper ran the BGEN
+path, and its census reached 4-way co-active - same binary, same args minus the sentinel, is the
+control.  (ii) synchronous bulk prefill (`bulk_open` -> `ExpertCache::shrink(0)`) PAUSES co-active
+decoders - the LEG A `time_in_gaps 47.52%` term, not a co-active blocker; (iii) no BADM churn
+(`refused 0`); (iv) adoption works (reuse 71.1% both legs).  Fix: one line, the eos-ids ids to
+stderr; grep shows line 1188 is the binary's only non-protocol stdout write.  The (ii) cohort-pause
+during prompt reads stays in this posture and is priced by the re-run, not fixed by it.
+
 **Invariants:** `STRATA_WINDOW_MAX_T = 16`; graph bucket keys untouched; decode VRAM law (`<= 960 MiB` C4, `>= 3,200` live slots); zero `strata_engine` link; `--prefill-chunk` routing (`N_fresh > 256` -> `BulkPrefillPass`); ms01 builds `-DCMAKE_CUDA_ARCHITECTURES=86-real`; `~/g9/bench.lock` acquired per GPU run and released at end; frozen `build-303` oracle and `~/g9/opt298/` read-only; canonical serve stays DOWN. counter 277.
