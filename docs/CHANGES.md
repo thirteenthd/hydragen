@@ -12192,3 +12192,22 @@ at `/var/tmp/opt327/run1-killdefect/`. Run 2 (binary `a1a632e6ac30b265cb202f3807
 - reading: both §327 protocol defects are cured - serialization (census 0/1-only -> mean 3.19) and the promotion kill (fill 0.13 -> 1.000, canary 6/7 -> 7/7, ttftT1 113991 -> 42222 ms). The remaining (a) wall is the 4-row window cost at wave context: C4 census ~140 ms/4-row window -> per-stream 7.1, cohort ceiling ~28 tok/s vs gate 72. That is the decode-kernel/tier-streaming problem (same story as C1 32.3 vs 54.45), not scheduling.
 
 **Invariants:** `STRATA_WINDOW_MAX_T = 16`; graph bucket keys untouched; decode VRAM law (`<= 960 MiB` C4, `>= 3,200` live slots); zero `strata_engine` link; `--prefill-chunk` routing (`N_fresh > 256` -> `BulkPrefillPass`); ms01 builds `-DCMAKE_CUDA_ARCHITECTURES=86-real`; `~/g9/bench.lock` acquired per GPU run and released at end; frozen `build-303` oracle and `~/g9/opt298/` read-only; canonical serve stays DOWN. counter 277.
+
+## §328 (counter 278) — owner-approved M1b performance plan: Decode Window Cost (Track A) + Prefill 2–2.5× Gap Troubleshoot (Track B) (2026-12-05)
+
+Owner approved (2026-12-05) banking §327's cured protocol fixes (`thirteenthd/c4-coactive`: `29d2072` + `fcb0787`) and attacking the two remaining M1b performance walls in parallel/sequence via HydraGen Coordination:
+
+- **Step 0 — Baseline merge:** Merge `thirteenthd/c4-coactive` (`29d2072` + `fcb0787`) into `hydragen-v2` so `canary 7/7`, `fill = 1.000`, and `mean = 3.19` co-active scheduling are banked as the clean baseline.
+- **Track A — Decode Window Cost (`31 ms → <= 18 ms` C1; `140 ms → <= 45 ms` C4):**
+  - *Observed gap:* `hydragen_v2` holds `3,340–3,792` live GPU expert slots (`+1,000–1,450` more than frozen `v0a-v3`'s `2,344`) yet runs `32.3` vs `60.5 tok/s` at C1 (`~31 ms/win`) and `17.9` (`7.1` per-stream, `~140 ms/4-row win`) vs `62.4 tok/s` (`46.3 ms/win`) at C4.
+  - *Step A1 (Anatomy probe, before patching):* Measure live GPU expert hit rate (`%`) post-restore and steady-state across all 48 layers, plus exact per-window split of `CPU pool ms` vs `GPU dense/QSA/GDN/hit ms` vs `per-layer host-sync / copy_from_mapped / side-stream wait ms` at C1 and C4.
+  - *Step A2 (Targeted fix):* Wire live hot-expert residency (`ResidencyService` L4 epoch promotion + restoring the **hot** expert set after `bulk_open` to drive `3,792` slots into the `>= 80%` hit-rate regime) and eliminate per-layer `cudaEventSynchronize` / `copy_from_mapped` / fork-join side-stream serialization inside `WideBatchExecutor`.
+- **Track B — Prefill 2–2.5× Gap Troubleshoot (`1,119–1,335 tok/s → >= 1,900–2,100 tok/s`):**
+  - *Observed gap:* v2's FFN kernel (`0.63–0.71 us/entry`) already beats frozen Strata (`0.92 us/entry`), yet prime prefill runs `1,115–1,320 tok/s` vs Strata's `2,269 tok/s` and transfers **`4.99–7.79 MB/tok` H2D** vs Strata's **`1.69 MB/tok` (`3–4.6×` higher PCIe traffic)**, with `28` tier releases/restores (`~447 ms` each) contributing to `44.47%` C4 `time_in_gaps`.
+  - *Step B1 (Prefill anatomy probe on 16,763-token prime + C4 Turn 2–4 wave):* Compare v2 vs frozen `build-303` side-by-side on (i) why `4.99–7.79 MB/tok` vs `1.69 MB/tok` (unique expert blobs fetched per chunk, ring slot reuse, un-coalesced Turn 2–4 sweeps) and (ii) per-phase wall split on prime: H2D/ring PCIe stall (double-buffered H2D∥compute overlap?) vs FFN vs QSA/GDN/PLE/norm/RoPE vs `bulk_open` release/restore.
+  - *Step B2 (Targeted fix):* Match Strata's async H2D∥compute ring overlap and eliminate redundant per-chunk expert reloads (drive H2D toward `~1.7–2.5 MB/tok`); coalesce concurrent Turn 2–4 arrivals into one multi-segment `BulkPrefillPass` sweep; avoid full `bulk_open` tier teardown/rebuild on medium turns whose chunk fits without evicting the hot decode tier.
+
+**Pre-registered §328 Gate Board (frozen `opt298` LEG A + LEG B `fill == 1.000`):**
+- **Prefill:** PRIME `>= 1,900 tok/s`, C4 `time_in_gaps < 12%`.
+- **Decode & Fleet:** C1 decode `>= 54.45 tok/s` (`>= 90%` of `v0a-v3`), C4 decode `>= 72 tok/s`, C4 fleet `>= 75 tok/s`.
+- **Invariants held:** `canary 7/7` (LEG B), `fill = 1.000`, `failed = 0`, `cross_leaks = 0`, `leaks = 0`, `#2065 = 0`, `spin_wait_nodes = 0`, `<= 960 MiB` C4 VRAM / `>= 3,200` live slots, `OVERLOADED` probe PASS, `STRATA_WINDOW_MAX_T = 16`, zero `strata_engine` link, frozen `build-303` & `~/g9/opt298/` read-only. counter 278.
