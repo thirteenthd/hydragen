@@ -12211,3 +12211,82 @@ Owner approved (2026-12-05) banking §327's cured protocol fixes (`thirteenthd/c
 - **Prefill:** PRIME `>= 1,900 tok/s`, C4 `time_in_gaps < 12%`.
 - **Decode & Fleet:** C1 decode `>= 54.45 tok/s` (`>= 90%` of `v0a-v3`), C4 decode `>= 72 tok/s`, C4 fleet `>= 75 tok/s`.
 - **Invariants held:** `canary 7/7` (LEG B), `fill = 1.000`, `failed = 0`, `cross_leaks = 0`, `leaks = 0`, `#2065 = 0`, `spin_wait_nodes = 0`, `<= 960 MiB` C4 VRAM / `>= 3,200` live slots, `OVERLOADED` probe PASS, `STRATA_WINDOW_MAX_T = 16`, zero `strata_engine` link, frozen `build-303` & `~/g9/opt298/` read-only. counter 278.
+
+**§328 B1 — prefill anatomy, measured before any fix code (2026-12-05, ms01 `modelserver01.chung.lan`, RTX 3080 Ti 12 GB, PCIe gen4 x16 confirmed, bench.lock holders `pf-328b` / `pf-328b2` / `pf-328b3` / `pf-328b4`; logs `/var/tmp/opt328b/logs/`, status `/var/tmp/opt328b/status-328b.txt`).**
+
+Probe: `HYDRAGEN_V2_PF_PROBE=1` on `thirteenthd/prefill-perf` @ `c22c293` (`0b3cf15` adds the blob census + host wall split + three stage ablations, `c22c293` fixes the probe's `h_plan` name collision with the pinned plan block, `0f1b728` adds the compute-arm census). Probe binary `hydragen_v2_core_test` md5 `dfe635f6384103ec4cbfee0a568cd832`; frozen oracle `~/hydragen-sync180/build-303/hydragen` md5 `453a0a7b8514989d37cedd47991bce24` (read-only, never rebuilt). Build tree `/var/tmp/hydragen-pfperf/bld`, `-DCMAKE_CUDA_ARCHITECTURES=86-real`, `-DHYDRAGEN_V2_KERNELS=ON`, `-DSTRATA_WINDOW_MAX_T=16`. Env on every v2 arm: `HYDRAGEN_V2_TIER_RESERVE_MIB=1536 HYDRAGEN_V2_PF_I8=1 STRATA_EXPERT_I8=1`. Fixture `~/g9/hydragen-v2/m1g2/tokens/prime16763.txt` (16,763 tokens), `--max-new 32 --hits`.
+
+Pass geometry banner (first measured statement of this pack's shape): `geom N 2560 HC 4 K 10 NE 512 NFF 640 layers 48`, `ring 128 x 2329600 B`, device ask `4126 MiB (603717 B/row)` at 7,168 rows, pinned `78 MiB`. So the expert set is 48 x 512 = 24,576 blobs, not the 7,680 §323 assumed.
+
+*Table B1-1 — chunk-width law, 16,763-token clean prime (`--bulk-prefill` = requested chunk):*
+
+| chunk | chunks | tok/s | MB/tok | ring slots |
+|---|---|---|---|---|
+| 1024 | 17 | 698.4 | 20.98 | 204,339 |
+| 2048 | 9 | 926.9 | 12.80 | 124,463 |
+| 4096 | 5 | 1126.4 | 7.62 | 74,003 |
+| 7168 | 3 | 1315.3 | 5.46 | 52,737 |
+| 8382 | 2 | 1455.7 | 3.80 | 36,661 |
+| 16763 | shrinks to 8,381 | — | — | — |
+
+VRAM caps the chunk at 8,381 rows at the current 603,717 B/row footprint (`bulk: prompt pass open, 8381 rows ... free 3001 MiB of 12150 MiB`), so a 16,763-token prime cannot be one chunk today.
+
+*Table B1-2 — blob census keyed on (layer, expert) across the whole pass, chunk 7168:*
+
+| chunk | rows | streamed | new distinct | refetched | refetch % | layer_distinct |
+|---|---|---|---|---|---|---|
+| 0 | 7,168 | 15,944 | 15,944 | 0 | 0.0 | 15,944 |
+| 1 | 7,168 | 19,524 | 4,196 | 15,328 | 78.5 | 19,524 |
+| 2 | 2,427 | 17,269 | 232 | 17,037 | 98.7 | 17,269 |
+| pass | 16,763 | 52,737 | 20,372 | 32,365 | **61.4** | — |
+
+`streamed == layer_distinct` in every chunk: no blob is fetched twice inside a chunk, so **all** redundancy is cross-chunk re-fetch. 20,372 distinct blobs = 424 of 512 experts per layer touched by this prime. `tier_hits 0` throughout (the tier was released).
+
+*Table B1-3 — stage ablation, whole-prime wall (each arm removes one stage; results invalid, timing is the measurement):*
+
+| arm | wall ms | tok/s | delta vs baseline |
+|---|---|---|---|
+| baseline | 12,744.2 | 1,315.3 | — |
+| `HYDRAGEN_V2_PF_SKIP_H2D=1` (no blob copies) | 11,492.7 | 1,458.6 | −1,251.5 |
+| `HYDRAGEN_V2_PF_SKIP_FFN=1` (no FFN launch) | 9,158.2 | 1,830.4 | −3,586.0 |
+| `HYDRAGEN_V2_PF_SKIP_WAVE=1` (no routed-expert stage at all) | 6,760.4 | 2,479.6 | −5,983.8 |
+
+Copies alone cost 2,398 ms, FFN alone 4,732 ms, both together 5,984 ms: only ~1,146 ms of the routed stage is hidden by overlap.
+
+*Table B1-4 — host wall split, ms per chunk (chunk 7168):*
+
+| chunk | `pub` (publish-event stall) | `sort` | `issue` | `plan` (plan-block sync+uploads) | `ffn_launch` | `rest` | sum | % of wall |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 1,360.7 | 3.9 | 27.1 | 1,830.0 | 13.6 | 5.6 | 3,240.7 | 77.2 |
+| 1 | 1,401.9 | 4.0 | 32.7 | 2,108.6 | 15.2 | 5.7 | 3,568.0 | 80.6 |
+| 2 | 867.9 | 1.9 | 29.0 | 1,313.7 | 12.9 | 2.3 | 2,227.6 | 96.0 |
+
+Host time is 70.9% of the prime wall, but it is stall, not work: the publish readback is only `n*K` int32 (287 KB per layer), so `pub` is where the host discovers the GPU has run ahead, and `plan` is the per-wave `ev_plan[ps]` gate. The pass is dependency-limited, not host-CPU-limited.
+
+*Table B1-5 — compute-arm census (cumulative over the pass):* `gdn fast 108 slow 0  hc fast 288 slow 0  shared fast 144 slow 0  routed i8 144 f16 0`. Every wide arm is taken: the full-chunk GDN pipe (`gdn_rec_cols_pipe`) not the `kVerifyMaxT` block loop, the cuBLAS f16 hyper-connection mixer not the fused q8 `gr_read`, the shared-expert cuBLAS arm, the routed int8 grouped FFN. No fast path is being missed.
+
+*Table B1-6 — ring depth is not the lever:* `HYDRAGEN_V2_PF_RING` 64 / 128 / 256 → 1,327.4 / 1,315.3 / 1,322.9 tok/s (±1%). A deeper ring buys nothing because the pass is dependency-limited.
+
+*Table B1-7 — tier teardown cost per bulk pass:* release `6396 MiB -> 0 MiB in 277.3 ms`; restore `3840/3840 live slots (6394 MiB) in 445.6 ms (grow 164.7 + refill 280.8)`. 723 ms per pass, paid once per turn.
+
+*Table B1-8 — frozen `build-303` side-by-side on the same fixture (generate mode, its §303 posture: `--spec 4 --mtp ~/.models_backup/Strata-data/mtp/rt --coupled-draft --spec-min-p 0.45 --kv int8 --vram-reserve-mib 640 --pcie-frac 0.5 --adapt-*`, env `STRATA_PF_FUSED=1 STRATA_PREFILL_EQUAL=1 STRATA_ROUTE_PRIOR=0.8 STRATA_ROUTE_TAIL_SKIP=0 STRATA_PREFILL_CPU_SHARE=auto`):*
+
+| arm | chunks | tok/s | expert blobs streamed | MB/tok | expert tier |
+|---|---|---|---|---|---|
+| frozen `--prefill auto:16384` | 3 (5,588 tok) | **2,368.7** | 72,666 (all by DMA, host 5,805.2 ms; resident 1,062; CPU 0) | ~7.2 | 2,303 slots, kept resident |
+| frozen `--prefill 7168` | 5 | 1,896.9 | 119,335 (host 7,782.3 ms; resident 3,545; CPU 0) | ~11.9 | 2,303 slots, kept resident |
+| v2 `--bulk-prefill 7168` | 3 | 1,315.3 | 52,737 | 5.46 | released (3,840 slots) |
+| v2 `--bulk-prefill 8382` | 2 | 1,455.7 | 36,661 | 3.80 | released (3,840 slots) |
+
+Frozen's own log lines verbatim: `prompt chunk auto: 5588 tokens`; `prefill 16762 tokens in 3 chunks, 7076.4 ms (2368.7 tok/s); experts streamed 72666 (72666 by DMA, host 5805.2 ms), resident 1062, on the CPU 0 (share 0.00); PLE 751.6 ms`; `prefill 16762 tokens in 5 chunks, 8836.7 ms (1896.9 tok/s); experts streamed 119335 ... PLE 387.5 ms`; `expert cache 2303 slots, 3.78 GiB of VRAM`; `pcie experts 0.87 distinct experts per layer read over PCIe`.
+
+**§328 B1 ruling — mechanism pinned, and one §328 premise refuted:**
+
+1. **The `1.69 MB/tok` frozen yardstick is a derivation, not a measurement, and it is wrong for this pack.** It came from §323 item 6 assuming a 7,680-blob expert set; this pack has 48 x 512 = 24,576 blobs. Measured, the frozen arm moves 7.2 MB/tok (auto chunk) or 11.9 MB/tok (chunk 7168) — **more** than v2's 5.46 — while running 1.8x faster. H2D volume is not the gap, and driving MB/tok to 1.7–2.5 cannot close it. The MB/tok clause is kept as a reporting metric, not as a causal lever.
+2. **v2's wall already equals its total GPU work.** Removing any stage removes that stage's full cost (B1-3), and every wide compute arm is already taken (B1-5). There is no idle GPU for better H2D∥compute overlap to fill; the ~1,146 ms that is already hidden is the available overlap.
+3. **The gap sits in the non-expert sweep.** With the routed-expert stage removed entirely the prime still costs 6,760 ms — 96% of the frozen arm's *whole* prime (7,076 ms, experts included). v2's PLE is faster than frozen's (≈399 ms vs 751.6 ms), so the cost is in GDN / hyper-connection / QSA / head, whose per-kernel split needs a profiler ms01 does not have (no `nsys`, no `ncu`, no `nvprof`).
+4. **Chunk count is a shared law, not a v2 defect.** Frozen: 3 chunks 2,368.7 / 5 chunks 1,896.9. v2: 2 chunks 1,455.7 / 3 chunks 1,315.3. Both lose ~1.25x from 3→5 chunks.
+5. **§324's `0.63–0.71 us/entry` vs frozen `0.92 us/entry` is unconfirmed at prime scale**: 0.92 us/entry x 8,046,240 entries = 7,402 ms, larger than the frozen arm's entire 7,076 ms prime. The kernel-class comparison must have been measured on a different shape; do not re-use it as a ceiling.
+6. **Cross-chunk re-fetch is real (61.4% of blob transfers) and is bounded**: the 8,381-row VRAM ceiling puts the floor at ~3.8 MB/tok for a 16,763-token prime, above the 1.7–2.5 clause. Reaching that clause needs either a smaller per-row device footprint (603,717 B/row today) or D2D reuse from a resident set, and D2D reuse cannot pay while the tier is released.
+
+Measurement caveats, stated plainly: `nvidia-smi dmon -s t` reports `rxpci`/`txpci` = 0 on this driver (GeForce), so every MB/tok figure here is the engine's issued-copy counter, not a wire sample. The probe's `copy_span` brackets the first and last copy-stream event of a chunk, so it reads ≈ wall by construction and is **not** evidence of overlap — the ablations in B1-3 are the overlap evidence.
