@@ -204,8 +204,9 @@ int64_t ResidencyService::publish_staged(sc::ExpertCache& cache, std::vector<int
         plan_pos_ = p;
         const size_t backlog = plan_.size() - p;
         if ((int64_t) backlog > st_.async_backlog_max) st_.async_backlog_max = (int64_t) backlog;
-        // Was the ring bound the limiter at this boundary?  With the ring law this is the expected steady state
-        // for a deep plan, and it is what keeps staging off the token path's bandwidth.
+        // Did the worker already have a full ring staged ahead of the publish cursor at this boundary?  When this
+        // is high, publication is NOT staging-limited; when it is low with a deep plan, the ring bound is the
+        // limiter and the swap rate is capped at ring_n_ per window.
         if (p < plan_.size() && staged_upto_ >= p + (size_t) ring_n_) ++st_.async_ring_bound;
         if (p >= plan_.size()) {
             // The worker has completed every entry (publication cannot outrun staging), so it is parked in its
@@ -249,7 +250,7 @@ void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpe
             continue;
         }
         ++st_.verify_bad;
-        if (st_.verify_bad == 1) {
+        if (st_.verify_bad <= 5) {   // enough detail to localise the slot class without flooding a board log
             std::fprintf(stderr, "residency verify MISMATCH: layer %d expert %d slot %d (%lld B published): %s\n",
                          (int) v.layer, (int) v.incoming, (int) v.slot, (long long) v.bytes, verr.c_str());
             std::fflush(stderr);
@@ -505,6 +506,10 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         } else if (ring_bytes_ != 0) {
             for (const auto& e : plan) inflight_[(size_t) e.layer * (size_t) n_expert_ + e.incoming] = 1;
             verify_taken_ = 0;            // §330c: the checksum sample budget is per decision, not per board
+            // Samples still queued from the plan being replaced will never get their re-checkpoint window.
+            // Count them, do not quietly drop them - the close line's skipped must explain the gap between
+            // budget x epochs and the checked count.
+            st_.verify_skipped += (int64_t) verify_pending_.size();
             verify_pending_.clear();
             {
                 std::lock_guard<std::mutex> g(mu_);
