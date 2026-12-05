@@ -12759,3 +12759,18 @@ everywhere. The decode penalty is streamed bytes, never wrong bytes.
 row-independent figure as MiB, not MB, so it over-reserves by ~60 MiB (printed `pass need 3091 MiB` at 4,352
 rows against 3,031 MiB from the census figures). Conservative direction, left as is.
 
+### Addendum 329f — status at the close of this dispatch (19:10Z)
+
+`d6f8925` (rewind the admission cursors so the regrown tier range refills) is committed, pushed and built on
+ms01 (`/var/tmp/hydragen-329b/bld/hydragen_v2_core_test` md5 `bcc548012232b57ec962a32441f2d136`), but its
+confirmation arms have NOT run: the runner (`/var/tmp/opt329b/keep329c.sh`, holder `pf-329f`, arms `h-units`,
+`h-c4-4352-k0`, `h-c4-4352`, `h-c4-4352-rep`, `h-prime-keep`, `h-prime-nokeep`) is still queued on
+`~/g9/bench.lock` behind Track A's STEP 1 bank-prep, which has held the lock since 18:39Z. Its results will
+land in `/var/tmp/opt329b/logs/h-*.log` and `/var/tmp/opt329b/status-329e.txt`. Until then the keep numbers in
+329e stand with the decode penalty they show (prime 26.0 tok/s against the control's 34.2), and the keep is a
+C4-turn win (+ -9.8 %) but a prime-shape wash (+0.2 %).
+
+ms01 `~/g9/hydragen-v2/status-m1b.txt` carries the §329 Track B verdict block with the gate lines
+(PRIME FAIL at 1,566.6 tok/s; C4 `time_in_gaps` not measurable from the core_test harness; leaks 0 PASS;
+continuation parity PASS); backup at `status-m1b.txt.bak-329b`.
+
