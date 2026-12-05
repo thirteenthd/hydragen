@@ -11793,3 +11793,42 @@ logs `/var/tmp/pf-build{16..20}.log`, rebuilt fixture `/var/tmp/prime_clean.txt`
 `~/g9/bench.lock` and the lock is released at the close of this entry. The frozen `~/g9/opt298/` tree and the
 `build-303` oracle were read, never written. Status file `~/g9/hydragen-v2/status-m1b.txt` carries addendum 324a
 (the FFN port, the image defect, the width ladder, the fixture defect, the board).  counter 274.
+
+
+## §325 (counter 275) — M1b tier release during bulk prime, 7,168-row chunks, and gate (b) re-anchor (2026-12-04)
+
+**Pre-registration (2026-12-04 18:30 UTC-7, before any GPU arm; engine base `thirteenthd/prefill-arm` @ `74fe7f52`).**
+Owner rulings on the §324 decision card (both **GO**):
+
+1. **Tier release during bulk prime — GO.** `CompositionHook::bulk_open` releases the ~6.4 GB VRAM expert tier
+   (VMM segment unmap via `ExpertCache::shrink(0)`) so 4–7K-row chunks (target **7,168 rows**, or the widest
+   fitting chunk `<= 7,168` if VRAM-bounded) stream experts from RAM without competing against the decode tier.
+   At the prompt→decode transition (`bulk_close` / window re-entry), the tier's physical segments are re-mapped
+   and refilled via the existing `07f76352` residency-break mechanism (`ResidencyService::break_epoch` /
+   `epoch_window_end`). The decode-side VRAM law is untouched (C4 conversation VRAM `<= 960 MiB`, keeping
+   `>= 3,200` live expert slots).
+2. **Gate (b) re-anchor — GO.** STEP 1 gate `(b)` is re-anchored from per-row top-1 / 32-token continuation
+   parity to **bounded-health + downstream `opt298` canary `7/7`** (per §314, the frozen yardstick's own
+   prime-vs-verify arithmetic disagrees at 10.74% and still passes canary `7/7`). Gate `(d)` stands unchanged
+   at **`>= 1,000` tok/s**.
+
+**Pre-registered STEP 1 board (`16,763`-token clean prime, `prime16763.txt`, 7,168-row chunks):**
+- `(a)` Numeric integrity & pool hygiene: `nan == 0`, `leaks == 0` (`kv 0 pool 0`), completes inside the pools.
+- `(b)` Bounded-health (re-anchored; full quality gate is downstream frozen `opt298` canary `7/7` in STEP 4).
+- `(c)` Per-row logit envelope (512-token prime, `--logits-out` vs window arm): `max|dlogit|` inside the `37.37`
+  envelope.
+- `(d)` Bulk prime throughput: **`>= 1,000` tok/s** (report exact chunk width, free VRAM, and MB/token).
+
+**Staging law (hard stop):** If any of `(a)–(d)` FAILs on STEP 1, stop immediately, release `~/g9/bench.lock`,
+record verbatim PASS/FAIL results here and in `/home/thirteenthd/g9/hydragen-v2/status-m1b.txt`, push
+`thirteenthd/prefill-arm` and `docs/325-m1b-tier-release`, and do not proceed to STEP 2–4 or merge into
+`hydragen-v2`. Only if STEP 1 PASSes all `(a)–(d)` proceed to STEP 2 (`hydragen_v2_serve` wired behind
+`--prefill-chunk` routing `N_fresh > 256` to `BulkPrefillPass`), STEP 3 (unit suite green), and STEP 4
+(complete frozen `opt298` re-run: LEG A + LEG B, waves 1–2, full C4 agentic wave, verbatim M1-G4 board:
+canary `7/7`, C1 decode `>= 90%` of `60.5` tok/s, C4 decode-agg / fleet vs `62.4 / 65.3`, gaps `< 12%`,
+`fill == 1.000`, `failed == 0`, `#2065`, `OVERLOADED` probe).
+
+**Standing invariants:** `STRATA_WINDOW_MAX_T` stays 16; graph bucket keys untouched; zero `strata_engine` link;
+inline dedup into `PagedKvPool` + `StreamStatePool` preserved; ms01 builds with `-DCMAKE_CUDA_ARCHITECTURES=86-real`;
+`~/g9/bench.lock` acquired per GPU run and released at end; canonical serve stays DOWN; frozen `build-303` oracle
+and `/home/thirteenthd/g9/opt298/` read-only.  counter 275.
