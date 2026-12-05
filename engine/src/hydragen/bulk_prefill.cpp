@@ -155,36 +155,9 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20);
-    const bool want_release = !tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) &&
-        cfg_.use_hits && model_->experts().valid() && model_->experts().segmented() &&
-        model_->experts().mapped_bytes() > 0;
-    // §328 B2 (C4 gap clause): a turn whose chunk fits beside the hot decode tier keeps the tier warm.  The
-    // teardown plus refill costs ~0.72 s (277 ms release + 446 ms restore measured in §328 B1), and a C4 wave
-    // pays it once per turn.  Probe the tier-kept chunk width first and keep the tier whenever coexistence
-    // costs less than a factor of four of the requested chunk: below that the narrower chunk re-streams more
-    // expert bytes than the teardown would have cost, and the old blanket `max_rows >= 2048` rule wins.
-    int64_t keep_rows = 0;
-    if (want_release && pf_env_on("HYDRAGEN_V2_PF_TIER_KEEP", true)) {
-        int64_t p2 = max_rows;
-        for (;;) {
-            pf_rows_ = p2;
-            if (!env_wave_entries)
-                pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, p2 * 4));
-            if (bulk_alloc(err)) { keep_rows = p2; break; }
-            bulk_free_buffers();
-            err.clear();
-            if (p2 < 256) break;
-            p2 /= 2;
-        }
-        if (!keep_rows) { bulk_free_buffers(); err.clear(); }
-        else if (keep_rows * 4 < max_rows) { bulk_free_buffers(); err.clear(); keep_rows = 0; }
-        else
-            std::fprintf(stderr, "bulk: keeping the expert tier (%lld MiB) beside the prompt pass: %lld rows "
-                                 "(asked %lld), card free %zu MiB\n",
-                         (long long) (model_->experts().mapped_bytes() >> 20), (long long) keep_rows,
-                         (long long) max_rows, f_before >> 20);
-    }
-    if (!keep_rows && want_release &&
+    if (!tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
+        model_->experts().valid() && model_->experts().segmented() &&
+        model_->experts().mapped_bytes() > 0 &&
         (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
         const auto t_rel = std::chrono::steady_clock::now();
         tier_target_bytes_ = model_->experts().mapped_bytes();
@@ -200,12 +173,12 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     }
 
     // Take what is actually free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.
-    int64_t tried = keep_rows ? keep_rows : max_rows;
+    int64_t tried = max_rows;
     for (;;) {
         pf_rows_ = tried;
         if (!env_wave_entries)
             pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, tried * 4));
-        if (keep_rows || bulk_alloc(err)) break;
+        if (bulk_alloc(err)) break;
         bulk_free_buffers();
         if (tried < 256) {
             std::string rerr;
