@@ -12326,3 +12326,86 @@ Coexistence is not reachable on this card at this footprint, independent of the 
 | `STRATA_WINDOW_MAX_T = 16`, `-DCMAKE_CUDA_ARCHITECTURES=86-real`, zero `strata_engine` link, frozen `build-303` + `~/g9/opt298/` read-only, canonical serve down | — | build cache verified; frozen tree only read (`--tokens-file` runs against `build-303` with park files redirected to `/var/tmp/opt328b/park-*`) | held |
 
 **What Track B should do next, ranked by the measured cost:** (1) the non-expert sweep — 6,760 ms of the 12,744 ms prime, 96% of the frozen arm's whole prime, with every wide compute arm already taken, so this is kernel-level work in GDN / hyper-connection / QSA and needs a profiler ms01 does not have (`nsys`, `ncu`, `nvprof` all absent); (2) the per-row pass footprint (603,717 B/row at 7,168 rows) — cutting it widens the chunk past the 8,381-row ceiling and makes tier coexistence possible, which is the only route to both the MB/tok and the C4 clauses; (3) the 730 ms per-turn tier teardown. Overlap work is exhausted: only ~1,146 ms is available and the wall already equals total GPU work.
+
+### §328 B3 — record-only stage spans: the non-expert sweep is intrinsic, the expert stage is serial
+
+Probe: `HYDRAGEN_V2_PF_STAGE=1` (engine `thirteenthd/prefill-perf` @ `6f4685c`, tree
+`/var/tmp/hydragen-328b`, binary `hydragen_v2_core_test` md5 `7d0659453eb035dd65ad13d86f5e9bf1`).
+Nine buckets of `cudaEventRecord` pairs on the pass's own stream — hc_attn, hc_ffn, ple, gdn, qsa,
+rtr+shared, expert_wave, combine+gr, head.  Nothing in the pass waits on these events; the elapsed
+times are read once after the chunk's own sync.  Spans inside a bucket are disjoint and sequential
+on that stream, so a bucket's sum is that stage's stream time and `wall - span_sum` is the stream's
+idle bubble.  This is not the `HYDRAGEN_V2_PF_DEBUG` timer set, which calls `cudaEventSynchronize`
+at every boundary and so drains the pipeline it claims to measure.
+
+Parity, first: the probe costs nothing.  Prime at chunk 7,168 with the stage spans reads
+`1316.1 tok/s` (spans on) and `1327.6 tok/s` (spans on, B1 counters off) against the §326 recorded
+`1319.7` and this branch's B1 `1315.3` — inside run-to-run noise.  Every arm below is `rc=0` with
+`teardown: leaks 0 (kv 0 pool 0)`.
+
+**B3-1  prime 16,763 tokens, chunk 7,168 (three chunks), per-chunk stage ms (span count)**
+
+| chunk rows | hc_attn | hc_ffn | ple | gdn | qsa | rtr+shared | expert_wave | combine+gr | head | span_sum | wall | idle |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7,168 | 293.9 (48) | 209.2 (48) | 172.7 (1) | 618.4 (50) | 450.6 (24) | 126.2 (48) | 2037.8 (48) | 50.9 (48) | 123.3 (1) | 4083.0 | 4333.0 | 250.0 |
+| 7,168 | 208.1 (48) | 209.9 (48) | 172.0 (1) | 555.3 (50) | 569.0 (24) | 118.5 (48) | 2304.3 (48) | 50.9 (48) | 0.8 (1) | 4188.8 | 4437.7 | 248.9 |
+| 2,427 | 71.3 (48) | 71.6 (48) | 58.4 (1) | 195.8 (50) | 217.4 (24) | 49.8 (48) | 1559.6 (48) | 17.3 (48) | 0.8 (1) | 2242.1 | 2330.1 | 88.1 |
+| **total** | **573.3** | **490.7** | **403.1** | **1369.5** | **1237.0** | **294.5** | **5901.7** | **119.1** | **124.9** | **10513.9** | **11100.8** | **587.0** |
+
+Grouped (the five stages the §328 ruling named): HC 1,063.9 · GDN 1,369.5 · QSA 1,237.0 ·
+shared_FFN 294.5 · norm+head+PLE 647.1 → **NON-EXPERT 4,612.2 ms**, routed_expert 5,901.7 ms,
+stream idle 587.0 ms.  The harness's own clock says `bulk: chunks 3 rows 16763 wall 12736.8 ms
+1316.1 tok/s`; the 1,635.9 ms between that and the span sum sits outside the pass's chunk body
+(1,041.9 ms of it in chunk 1 alone — cuBLAS handle/workspace, first dequant, first-touch of the
+pass buffers).
+
+**B3-2  prime at the VRAM ceiling, chunk 8,382 (two chunks)**
+
+| chunk rows | HC | GDN | QSA | shared_FFN | norm+head+PLE | NON-EXPERT | routed_expert | idle | wall |
+|---|---|---|---|---|---|---|---|---|---|
+| 8,382 | 538.3 | 702.8 | 538.9 | 150.8 | 363.4 | 2294.1 | 2253.3 | 288.4 | 4835.8 |
+| 8,381 | 484.7 | 653.0 | 691.9 | 147.6 | 260.5 | 2237.8 | 2440.6 | 292.6 | 4971.1 |
+| **total** | **1023.0** | **1355.8** | **1230.8** | **298.4** | **623.9** | **4531.9** | **4693.9** | **581.0** | **9806.9** |
+
+`bulk: chunks 2 rows 16763 wall 11436.8 ms 1465.7 tok/s`.
+
+**B3-3  a C4-shaped 4,352-token turn, one chunk**
+
+| rows | HC | GDN | QSA | shared_FFN | norm+head+PLE | NON-EXPERT | routed_expert | idle | wall | harness |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 4,352 | 307.5 | 391.8 | 254.2 | 90.3 | 238.8 | 1282.5 | 1689.3 | 151.3 | 3123.1 | 3523.0 (1235.3 tok/s) |
+
+**B3-4  the decisive arm: the same spans with the expert inputs removed** (chunk 7,168, three chunks;
+`NON-EXPERT` is the sum over chunks)
+
+| arm | HC | GDN | QSA | shared | n+h+PLE | NON-EXPERT | routed_expert | idle | harness tok/s |
+|---|---|---|---|---|---|---|---|---|---|
+| spans only (baseline) | 1063.9 | 1369.5 | 1237.0 | 294.5 | 647.1 | 4612.2 | 5901.7 | 587.0 | 1316.1 |
+| `SKIP_H2D=1` (no PCIe copies) | 1032.6 | 1356.6 | 1238.9 | 291.4 | 629.0 | 4548.7 | 3318.4 | 582.2 | 1661.0 |
+| `SKIP_FFN=1` (no expert FFN) | 1032.8 | 1355.9 | 1236.6 | 290.1 | 619.7 | 4535.1 | 2383.6 | 582.6 | 1835.0 |
+| `SKIP_WAVE=1` (no routed stage at all) | 1033.4 | 1357.3 | 1239.4 | 288.7 | 619.9 | 4538.9 | 0.3 | 582.5 | 2478.8 |
+
+The non-expert spans do not move: the worst change across all four arms is 3.6 % on the first
+chunk's HC bucket and nothing beyond 1 % elsewhere, and the third chunk is identical to 0.1 ms in
+every arm.  **The non-expert stages are not inflated by PCIe traffic or by expert-kernel
+contention — their cost is their own work.**
+
+**B3 ruling.**
+
+1. There is no single dominant non-expert stage.  Over the 16,763-token prime the five named stages
+   are GDN 1,369.5 · QSA 1,237.0 · HC 1,063.9 · norm+head+PLE 647.1 · shared_FFN 294.5 ms.  The
+   largest one is 30 % of the non-expert total, not the ~5,500 ms the §328 dispatch expected.  The
+   6,760.4 ms of Table B1-3 was the *wall* of the `SKIP_WAVE` arm, and 2,148 ms of it is not
+   non-expert stage work at all: 4,538.9 ms of stage spans plus 582.5 ms of stream idle plus
+   ~1,636 ms that the harness charges outside the chunk body.
+2. The routed-expert stage is where the arithmetic breaks, and it is serial, not slow.  With the
+   copies removed the wave span is 3,318.4 ms; with the FFN removed it is 2,383.6 ms; with both it
+   is 5,901.7 ms — the sum, not the max.  The copy stream and the expert FFN are not overlapping.
+   The prime moves 87,268.7 MiB (`ring 52737` slots, `tier_hits 0`) which is ~3.5 s of PCIe 4.0
+   x16 at wire speed, and the FFN needs ~3.3 s; overlapped the stage would cost ~3.5 s instead of
+   5.9 s.
+3. What 1,900 tok/s needs, from the 8,382-row shape (11,436.8 ms): 2,614 ms off.  Overlapping the
+   expert stage's copy and FFN phases recovers up to ~2,380 ms of the 4,693.9 ms wave span, which
+   alone lands at ~9,060 ms = 1,850 tok/s; the rest has to come from the non-expert sweep (GDN and
+   QSA are the two largest) or from the ~1.6 s the harness charges outside the chunk body.
+   Halving one non-expert stage cannot reach the clause — that finding is what B3 was for.
