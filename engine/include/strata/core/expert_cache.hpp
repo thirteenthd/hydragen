@@ -217,6 +217,16 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
+    /// §328f (HydraGen v2 tier rebalance): UNEQUAL per-layer slot counts, opt-in.  Set BEFORE `open_sized`: the
+    /// flat slot list must then carry exactly `counts[l]` slots for layer l, laid out in layer order (the sizes
+    /// stay per slot).  Unset (the default, every caller that predates this): the uniform division above, bit for
+    /// bit as before.  Counts that do not sum to the tier's slot count are REFUSED with `err` - a silently
+    /// re-divided tier is the shape of error this file keeps paying for.  The CALLER owns the byte invariant: a
+    /// slot may only serve a layer whose blob fits its stride (v2 checks its strides before asking for this).
+    bool set_layer_slot_counts(std::vector<int32_t> counts, std::string& err);
+    /// The slots layer `l` owns: the table above when set, the uniform q otherwise.
+    int64_t layer_slot_count(int64_t layer) const;
+
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
@@ -304,6 +314,12 @@ private:
     /// pre-existing path is untouched.
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
+    /// §328f: the unequal per-layer ranges.  `layer_counts_` is what the caller asked for (empty: the uniform
+    /// division); `layer_lo_` is its prefix (n_layers+1 entries), built once the slot count is known.
+    std::vector<int32_t> layer_counts_;
+    std::vector<int64_t> layer_lo_;
+    /// §328f: build `layer_lo_` from `layer_counts_`; false + `err` if the table does not cover the tier exactly.
+    bool rebuild_layer_ranges(std::string& err);
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)

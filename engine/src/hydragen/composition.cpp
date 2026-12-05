@@ -226,9 +226,9 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
         plan_i32_ = 4 + (cap + 1) + 2 * cap;
         ptr_off_ = (plan_i32_ + 1) & ~1ll;   // the u64 array starts on an even int32 index
-        const int64_t s2_off = ptr_off_ + 2 * cap;
-        const int64_t d2_off = (s2_off + (cap + 1) + 1) & ~1ll;
-        h_plan_.assign((size_t) d2_off + 2 * 64, 0);
+        s2_off_ = ptr_off_ + 2 * cap;
+        d2_off_ = (s2_off_ + (cap + 1) + 1) & ~1ll;
+        h_plan_.assign((size_t) d2_off_ + 2 * 64, 0);
         h_ptr_ = (unsigned long long*) (h_plan_.data() + ptr_off_);
         sink_.counts = h_plan_.data();
         sink_.start = h_plan_.data() + 4;
@@ -236,8 +236,8 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         sink_.tok = sink_.dst + cap;
         sink_.ptr = h_ptr_;
         sink_.ptr2 = h_ptr_ + cap;
-        sink_.start2 = h_plan_.data() + s2_off;
-        sink_.dst2 = (unsigned long long*) (h_plan_.data() + d2_off);
+        sink_.start2 = h_plan_.data() + s2_off_;
+        sink_.dst2 = (unsigned long long*) (h_plan_.data() + d2_off_);
         sink_.cap = cap;
         sink_.publish = &CompositionHook::publish_hit_plan;
         sink_.ctx = this;
@@ -246,6 +246,26 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         disp_.cache_slot_off = xc.slot_offsets();
         disp_.cache_blob = (int64_t) sk::cpu::expert_layout().max_blob;
         disp_.plan = &sink_;
+        /// §328f (PCIe expert streaming on the decode path).  The v2 window asked the pool for a plan and got one,
+        /// but never told it what SHARE of the misses may come over PCIe: `pcie_num` stayed 0, so
+        /// `pcie_ok` was false at expert_source.cpp:5058, `m` was 0, and 100% of the misses went to the CPU pool -
+        /// while the frozen v0a-v3 comparator splits its misses ~50/50 CPU/PCIe.  The sink already carried the
+        /// PCIe arrays (ptr2/start2/dst2 above); what was missing was the share, the mode, and the second grouped
+        /// launch that consumes the groups.  Mode 1 = the grouped kernel reads the arena's device alias directly
+        /// (no staging buffer, no host CUDA call inside the window - the failure mode issue #31 documents for the
+        /// DMA mode).  If the arena is not registered, `pcie_layer` is false and the pool takes m = 0: the layer
+        /// runs exactly as it did, which is why this is safe to ask for unconditionally.
+        if (cfg_.pcie_frac > 0.0) {
+            const int64_t fn = (int64_t) (cfg_.pcie_frac * 256.0);
+            disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, fn));
+            sink_.pcie_mode = 1;
+            int64_t pcie_layers = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (disp_.src->pcie_layer(l)) ++pcie_layers;
+            std::fprintf(stderr, "hydragen v2 composition: PCIe expert share on decode path - pcie_num %d/256 "
+                                 "(frac %.3f), mode 1 (direct from the arena), %lld/%lld layers device-addressable\n",
+                         disp_.pcie_num, cfg_.pcie_frac, (long long) pcie_layers, (long long) g.n_layers);
+        }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
             cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess ||
@@ -1264,6 +1284,18 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     if (cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return; }
     sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
                               h.hit_scratch_, h.hit_out_, (void*) s, 0);
+    /// §328f: the PCIe share, beside the CPU pool's jobs and on the same stream as the VRAM groups above (so the
+    /// two launches cannot race each other's scratch).  The pool put its PCIe groups after the VRAM entries in the
+    /// same dst/tok arrays, indexed by start2, with the blobs at the arena's device aliases in ptr2.  v1's
+    /// comparator does exactly this (verify.cpp:2421); v2 had the arrays and never the launch.  `kPcieGroupRows`
+    /// (verify.hpp:768) is the launch's group-row count: a few groups, not cap of them.
+    if (h.sink_.counts[2] > 0) {
+        static constexpr int64_t kPcieGroupRows = 4;   // verify.hpp:768, restated: v2 does not include verify.hpp
+        unsigned long long* gp2 = gp + h.sink_.cap;
+        int32_t* gs2 = h.plan_dev_ + h.s2_off_;
+        sk::native_expert_grouped(L, gp2, gs2, cnt + 2, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
+                                  h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
+    }
     if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
     (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
 }
@@ -1327,6 +1359,23 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
     res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
+    /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
+    /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
+    /// plain `copy_from_mapped`.  The resident rows were zeroed before the dispatch; the streamed ones are zeroed
+    /// HERE, before the parts cross, or the combine adds a stale row on top of the GPU's answer.
+    int pcie_now = 0;
+    if (hits_on && disp_.pcie_num > 0 && sink_.counts[2] > 0) {
+        const int32_t e0 = sink_.start2[0], e1 = sink_.counts[1];
+        for (int32_t j = e0; j < e1; ++j) {
+            const int32_t i = sink_.dst[j];
+            if (i < 0 || i >= n * (int) K) continue;
+            std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+            ++pcie_now;
+        }
+        st_.pcie_entries += pcie_now;
+        st_.pcie_groups += sink_.counts[2];
+    }
     {   // HYDRAGEN_V2_TRACE=<path>: the routed pairs of every layer of every window, for the residency
         // study (which hot set a slot budget must hold).  Diagnostic tap: stripped before gate runs.
         static const char* trp = getenv("HYDRAGEN_V2_TRACE");
@@ -1341,12 +1390,15 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         }
     }
     if (hits_on) {
-        st_.hit_entries += pub_entries_;
+        // §328f: the census's hit rate stays the tier's hit rate.  A PCIe-streamed expert was NOT resident; it was
+        // computed by the GPU anyway.  Counting it as a hit would let the streaming share hide inside the number
+        // the residency work is measured by.
+        st_.hit_entries += pub_entries_ - pcie_now;
         st_.miss_entries += (int64_t) n * K - pub_entries_;
         if (tele_.on && layer >= 0 && layer < kTeleMaxLayers) {
-            tele_.layer_hit[layer] += pub_entries_;
-            tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_;
-            tele_.hit_since_restore += pub_entries_;
+            tele_.layer_hit[layer] += pub_entries_ - pcie_now;
+            tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_ + pcie_now;
+            tele_.hit_since_restore += pub_entries_ - pcie_now;
             tele_.look_since_restore += (int64_t) n * K;
         }
         if (pub_entries_ > 0) {
