@@ -35,6 +35,13 @@ public:
         /// tokens the tier will never be asked about; mixing it into the same histogram ranks the tier by a
         /// corpus it does not serve.  Off keeps the single combined histogram (the §308 path, byte-identical).
         bool window_ranking = true;
+        /// §328 A2b: a hysteresis band on the swap.  The counts are a decayed sample of a few hundred routed
+        /// entries per layer per epoch, so a pair at count 2 and a pair at count 3 are the same temperature.
+        /// Taking that slot costs a PCIe blob copy inside the next window, and 328c measured what an unbanded
+        /// rule spends: 482,053 swaps / 794 GiB of copies in one wave, ~16 ms of DMA per C1 window.  A victim
+        /// is only taken when the candidate is hotter by `victim + (victim >> shift)`; shift=30 makes the band
+        /// one count, which is the pre-A2b rule (strictly hotter).
+        int swap_margin_shift = 1;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.

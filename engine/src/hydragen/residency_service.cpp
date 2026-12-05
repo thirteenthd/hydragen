@@ -144,7 +144,13 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         for (; wi < want.size(); ++wi) {
             const auto& w = want[wi];
             if (layer_budget <= 0) break;
-            while (vi < held.size() && held[vi].first >= w.first) ++vi;   // nothing cooler left to take
+            // §328 A2b: take a slot only when the candidate is DECISIVELY hotter than the coolest holder.  The
+            // band scales with the holder's own count (a count-2 holder needs a count-3 candidate at shift=1,
+            // a count-20 holder needs 30), because the counts are a decayed sample of a few hundred routed
+            // entries per layer per epoch and adjacent counts are the same temperature.  shift=30 collapses
+            // the band to one count, which is the pre-A2b rule.
+            while (vi < held.size() &&
+                   held[vi].first + std::max<uint32_t>(1u, held[vi].first >> cfg_.swap_margin_shift) > w.first) ++vi;
             if (vi >= held.size()) break;
             const int32_t victim = held[vi].second;
             const int32_t slot = r[victim];

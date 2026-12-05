@@ -1186,9 +1186,10 @@ int main(int argc, char** argv) {
     hc.residency.enabled = o.hits && o.residency;
     hc.residency.epoch_windows = o.res_epoch;
     hc.residency.max_swaps_per_epoch = o.res_swaps;
-// §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch ranks
-// by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single-histogram ranking.
-hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
+    // §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch
+    // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
+    hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
+    if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
