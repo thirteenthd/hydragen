@@ -379,6 +379,15 @@ private:
         int32_t* h_nkeep = nullptr;               ///< pinned host staging for nkeep_dev
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
+        // §328 B1 anatomy probe (HYDRAGEN_V2_PF_PROBE=1).  Counters and host clocks only: they never change
+        // what the pass computes, and they are read out at the chunk's end.
+        std::vector<uint8_t> seen_blob;         ///< (layer*n_expert + expert) streamed earlier in this pass
+        int64_t probe_refetch = 0;              ///< blobs streamed again in a LATER chunk of the same pass
+        int64_t probe_distinct = 0;             ///< distinct (layer,expert) blobs streamed in this pass
+        int64_t probe_layer_distinct = 0;       ///< sum over (chunk,layer) of distinct experts routed
+        double h_pub = 0, h_sort = 0, h_issue = 0, h_plan = 0, h_ffn = 0, h_rest = 0;  ///< host wall split, ms
+        double c_copy = 0;                      ///< the copy stream's span over this chunk, ms
+        cudaEvent_t cs0 = nullptr, cs1 = nullptr;   ///< the copy stream's per-layer span markers
     };
     bool bulk_alloc(std::string& err);
     void bulk_free_buffers();
@@ -404,6 +413,13 @@ private:
     int64_t pf_wave_ = 16;                ///< experts per grouped launch (matches frozen MMQ_GROUP=16; tight max_take)
     int64_t pf_wave_entries_ = 16384;     ///< entries per grouped launch (avoids splitting hot experts at 7,168 rows)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
+    // §328 B1 anatomy probe.  Diagnostic only: HYDRAGEN_V2_PF_PROBE=1 turns on the census, and the three
+    // SKIP knobs price a stage by removing it (results invalid, timing valid) — never ship them enabled.
+    bool pf_probe_ = false;               ///< HYDRAGEN_V2_PF_PROBE=1: blob census + host wall split per chunk
+    bool pf_skip_h2d_ = false;            ///< stream no expert blobs: the ring keeps stale bytes (timing arm)
+    bool pf_skip_ffn_ = false;            ///< launch no routed FFN (timing arm)
+    bool pf_skip_wave_ = false;           ///< run no routed-expert wave loop at all (timing arm)
+    int64_t pf_alloc_dev_ = 0, pf_alloc_pin_ = 0;   ///< bytes bulk_alloc() asked the card / pinned host for
     BulkStats pf_stats_{};
 };
 
