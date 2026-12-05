@@ -11926,3 +11926,119 @@ arm directory `/var/tmp/opt323/` with `tr-mixp4096.log`, `tr-mixp512-ctl.log`, `
 `logits-bulk7168.bin`. Every GPU run held `~/g9/bench.lock`; the lock is released at the close of this
 entry. The frozen `~/g9/opt298/` tree and the `build-303` oracle were read, never written. Status file
 `~/g9/hydragen-v2/status-m1b.txt` carries addendum 325a.  counter 275.
+
+
+
+## §326 (counter 276) — M1b bulk prefill call-shape diagnosis and v2-native tensor-core fix (2026-12-04)
+
+**Pre-registration (2026-12-04 19:22 UTC-7, before any GPU arm; engine base `thirteenthd/prefill-arm` @ `508ca44`).**
+
+### 1. Measured call-shape diff (`BulkPrefillPass` vs frozen `prefill.cpp` / `prefill/kernels.cu` at 7,168-row chunks)
+
+Diffing `engine/src/hydragen/bulk_prefill.cpp` + `pf_ffn.cu` against frozen `engine/src/prefill/prefill.cpp` +
+`prefill/kernels.cu` + `iq_kernels.cu` + `qsa_prompt_attn.cu` alongside the §325 `tr-prime7168b.log` stage logs
+reveals **two telemetry misattributions** and **seven concrete call-shape defects** that together explain the entire
+`59,705.7 ms` (`280.8 tok/s`, `3.56 ms/tok`) wall time vs the frozen arm's `~7,400 ms` (`2,269 tok/s`, `0.44 ms/tok`):
+
+**Telemetry misattribution in §325 (why the log said "95.0% FFN" and "1.541 ms/tok prompt attention"):**
+- `ev_expert_a` (`bulk_prefill.cpp:496`) -> `ev_expert_b` (`bulk_prefill.cpp:1227`) brackets the **entire 48-layer
+  GPU sweep** (PLE + 96 HC reads + 36 GDN layers + 12 QSA layers + 48 routers + 48 shared experts + 48 routed FFNs +
+  combines), not the routed expert stage. Thus `expert_ms 56726.5 / wall 59705.7 = 95.0%` was the whole GPU sweep,
+  with the remaining `2,979.2 ms` being host-side PLE table reads + staging + LM head.
+- In `pf_dbg_` (`bulk_prefill.cpp:705, 835, 925, 1224`):
+  - `t_pre` (`1,016.5 ms` on chunk 1 where `pos0 == 0` and `gather_indexer` is a no-op) only executes inside the
+    12 QSA layers, directly measuring **12 calls to `gr_read`** = **`84.7 ms` per `gr_read` call**.
+  - On the **36 GDN layers** (`!qsa`), `te0` is recorded at layer start (line 705), never updated inside the GDN
+    branch, and then line 925 (`tend(&t_q5); tend(&t_qsa)`) dumps **all 36 GDN layers** into both `t_q5` (printed as
+    `attn = 11,084.3 ms`) and `t_qsa` (`11,084.8 ms`, leaving `tail = -657.4 ms`). Prompt attention itself
+    (`qsa_prompt_attn_batch`) on `sm_86` already dispatches the same `launch_i8v3` INT8 tensor-core kernel as the
+    frozen arm and was **not** `1.541 ms/tok`.
+  - `tend(&t_exp, "exp")` sits **outside** the 48-layer loop (line 1224), so `expert 266.1 ms` / `281.5 ms` timed
+    only **layer 47's** FFN half (`gr_read(1)` + router + shared expert + routed FFN + combine). Cross-check:
+    `1,016 (12 QSA pre) + 658 (12 QSA q1..q4) + 11,084 (36 GDN + 12 QSA q5) + 48 * ~270 (48 FFN halves) ~= 25,718 ms`
+    per 7,168-row chunk; `x 2.34 chunks ~= 60,180 ms` vs measured `59,705.7 ms`.
+
+**The seven call-shape defects accounting for the 8.1x gap:**
+1. **96x `gr_read` (`~8,131 ms`/chunk, ~19.0 s / 32% of wall):** `bulk_prefill.cpp:539-558` loops `base += 16`
+   (`kFusedGrWideT = 16`), launching `fused_gr_read_multi` **448 times per half-layer** (43,008 decode-GEMV launches
+   per chunk, re-reading `w_down`/`w_up`/`w_inject` 448x per half-layer = `84.7 ms/call`). Frozen `prefill.cpp:5156-5170`
+   runs full-chunk BF16 tensor-core GEMMs (`bf16_proj` via cuBLAS) reading each weight matrix once.
+2. **36x GDN layers blocked at `GB = 16` (`~10,000 ms`/chunk, ~23.4 s / 39% of wall):** `bulk_prefill.cpp:295, 808-832`
+   sets `GB = kVerifyMaxT = 16` (448 loop iterations per layer):
+   - All **108 GDN dense projections** (`wqkv`, `wg`, `wout`) pass `nb = 16 < pf_wmma_min_ (64)`, so `mm_tc` returns
+     `false` on 100% of GDN projections (`wmma 48/48` in `tr-prime7168b.log` is exclusively the 12 QSA layers x 4
+     projections). Every GDN projection falls back to `native_mmvq` (dp4a, 0.4 TFLOP/s) in 448 launches per matrix
+     (48,384 MMVQ launches/chunk).
+   - `gdn_conv_l2_multi`, 4-byte `cudaMemcpyAsync(nkeep_dev)`, `gdn_conv_commit`, `gdn_ab_multi` (BF16 GEMV re-reading
+     `wa`/`wb` 448x), and `gdn_step_norm_multi` (reloading/storing the entire GDN state 448x) each run 448x per layer.
+   Frozen `prefill.cpp:5187-5218` runs `wqkv`/`wg`/`wa`/`wb`/`wout` once at chunk width on tensor cores and runs
+   `gdn_conv` + `gdn_rec_cols_pipe_kernel` + `gdn_out_norm_kernel` holding GDN state in registers across the whole chunk.
+3. **48x `shared_expert_multi` (`~2,500 ms`/chunk):** `bulk_prefill.cpp:953-958` launches `shared_expert_multi` (dp4a
+   MMVQ) **448 times per layer** (`nb = 16`) on `sh_stream_`, stalling `s` at `ev_sh_join_` (line 1203). Frozen
+   `prefill.cpp:5656-5663` runs full-chunk tensor-core GEMMs (`wsg`, `wsu` -> `swiglu_pair` -> `wsd` + scalar gate `wgi`).
+4. **48x `w_router` + 24x `wik`/`wiq` + PLE key/val via `bfmm` (`~1,800 ms`/chunk):** `bulk_prefill.cpp:621-628` loops
+   `bf16_gemv_fp32_mmvf_multi` in blocks of 16 (448 GEMV launches per matrix; `q+qidx = 434.2 ms` for 12 layers alone,
+   and `w_router` reads `2560 x 512` BF16 448x per layer = 70 GB/chunk). Frozen `prefill.cpp` uses cuBLAS BF16 GEMM.
+5. **Routed expert FFN (`gemm_iq_f16_grouped`) call-shape waste (`~100-120 ms`/layer -> ~4.8-5.8 s/chunk):**
+   - `bulk_prefill.cpp:1009-1183` packs **64 unsorted experts per wave** (`pf_wave_ = 64` vs frozen `MMQ_GROUP = 16`).
+     In `tr-prime7168b.log`, waves hit `max_take` up to **6,082** while the other 63 experts average ~140 rows, so
+     `gemm_iq_f16_grouped` launches `grid.y = 64 * ceil(6082 / 256) = 1,536` row-chunk groups (>90% empty CTAs).
+   - `bulk_prefill.cpp:976, 981` unconditionally runs `quantize_q8_1_rows` and `native_expert_i8_quantize` every layer
+     even when `pf_f16ffn_ == true` (100% of waves) and neither buffer is read.
+   - `bulk_prefill.cpp:1042, 1057` copies 64 blobs (~115 MB) per wave on one CPU thread into `h_ring` before the first
+     compute wave can start (79.7 GB total).
+6. **QSA block selection (`334 ms` across prime):** `bulk_prefill.cpp:893` calls warp `qsa_block_scores` over full
+   `max_blocks_` without `active` instead of frozen `prefill.cpp:5392`'s `qsa_block_scores_tc(..., active)` +
+   `qsa_block_topk(..., active)`.
+7. **Host PLE table reads (`~2,950 ms` across prime):** `bulk_prefill.cpp:472-482` calls `ple_table_.issue()` +
+   `ple_table_.collect()` serially one token at a time (16,763 queue-depth-1 reads) instead of the shipped
+   `ple_table_.gather_batch()` (`ngram.hpp:199`, full 256-deep SSD queue + page dedupe).
+
+### 2. Planned v2-native fix (on `thirteenthd/prefill-arm`, zero `strata_engine` link)
+
+All changes live inside `engine/cmake/hydragen_v2.cmake`, `engine/include/hydragen/{composition.hpp,pf_ffn.hpp}`,
+and `engine/src/hydragen/{pf_ffn.cu,bulk_prefill.cpp}` (`STRATA_WINDOW_MAX_T` stays 16, graph bucket keys untouched,
+zero `strata_engine` link):
+
+1. **Link `${_strata_gpu_blas_target}` (`CUDA::cublas`) into `hydragen_v2_core`** and add a cuBLAS handle + FP16/BF16
+   tensor-core GEMM helper in `BulkPrefillPass` (`dequant_f16` from `strata_kernels` + `cublasGemmEx` FP16->FP32 for
+   all native quantized dense projections `wqkv`/`wg`/`wout`/`wk`/`wv`/`wq`/`wo`/`wsg`/`wsu`/`wsd`; `cublasGemmEx`
+   BF16->FP32 for all BF16 projections `w_down`/`w_up`/`w_inject`/`wa`/`wb`/`wik`/`wiq`/`w_router`/`wgi`/`ple_key`/`ple_value`).
+2. **Full-chunk hyper-connection read (`gr_read`):** Port `gr_write_norm_rs` + `gr_silu` + `gr_mix_r` into `pf_ffn.cu`
+   and run `w_down`, `w_inject`, `w_up` as single chunk-blocked cuBLAS BF16 GEMMs (`GR_B = 2048`), eliminating 43,008
+   decode-GEMV launches per chunk.
+3. **Full-chunk GDN stage:** Lift `wqkv`, `wg`, `wa`, `wb`, `wout` out of the 16-row loop to `GB = 2048` tensor-core
+   GEMMs; port tiled `gdn_conv_l2` + `gdn_gates` + `gdn_rec_cols_pipe` + `gdn_out_norm` into `pf_ffn.cu` so GDN state
+   stays in registers across 2,048 tokens instead of reloading every 16 tokens.
+4. **Full-chunk shared expert + PLE batching + QSA `scores_tc`:**
+   - Replace 448x `shared_expert_multi` with full-chunk `dequant_f16` + cuBLAS (`wsg`, `wsu` -> `swiglu_pair_f16` ->
+     `wsd` * `sigmoid(wgi . x)`).
+   - Replace serial `ple_table_.issue()/collect()` with `ple_table_.gather_batch()`, and run `ple_key`/`ple_value`
+     via full-chunk cuBLAS BF16 / `dequant_f16` GEMM.
+   - Call `qsa_block_scores_tc(..., active)` (with `qsa_block_scores(..., active)` fallback) and pass `active` to
+     `qsa_block_topk`.
+5. **Routed FFN (`gemm_iq_f16_grouped`) call-shape fix + accurate stage timers:**
+   - Sort active experts by descending `cnt[e]` before wave packing so hot experts group together and `max_take / avg_take`
+     collapses from ~40x to ~1.1x; default `pf_wave_` to `16` (matching frozen `MMQ_GROUP = 16`, with ring double-buffering
+     so wave 0 starts after 16 blobs instead of 64 and H2D overlaps tightly with compute).
+   - Skip `quantize_q8_1_rows` and `native_expert_i8_quantize` unless a wave actually falls back from `pf_f16ffn_`.
+   - Use direct `cudaMemcpyAsync` when `model_->expert_source().pinned(layer, e)` is true, else pinned `h_ring`.
+   - Fix `pf_dbg_` stage timers (separate `t_pre`, `t_gdn`, `t_qsa` + `t_q1..t_q5`, `t_ffn_pre`, `t_ffn_exp`, `t_head`)
+     and `ev_expert_a/b` so per-stage timings are accurate and non-overlapping.
+
+### 3. Pre-registered STEP 1 board (unchanged)
+
+Fixture: `prime16763.txt` (16,763 clean tokens), `--gdn-state bf16`, `HYDRAGEN_V2_TIER_RESERVE_MIB=1536`, `--max-new 32`,
+7,168-row chunks, ms01 build `-DCMAKE_CUDA_ARCHITECTURES=86-real`:
+- `(a)` Numeric integrity & pool hygiene: `nan == 0`, `leaks == 0` (`kv 0 pool 0`), unit suite PASS.
+- `(b)` Bounded-health + downstream frozen `opt298` canary `7/7` (STEP 4).
+- `(c)` Per-row logit envelope (`mixp_0.txt`, 512 prompt rows vs window arm): `max|dlogit| <= 37.37`.
+- `(d)` Bulk prime throughput: **`>= 1,000` tok/s** (report exact chunk width, per-stage breakdown, MB/tok, decode-side
+  tier restore `3,840/3,840` live slots, leaks 0, 32-window mean).
+
+**Hard-stop staging law:** If any of `(a)–(d)` FAILs, stop immediately, release `~/g9/bench.lock`, append the verbatim
+PASS/FAIL board and per-stage timing breakdown here, update `/home/thirteenthd/g9/hydragen-v2/status-m1b.txt`, push both
+`thirteenthd/prefill-arm` and `docs/326-m1b-call-shape`, and finish with `worker_done` (do NOT proceed to Steps 2–4 or
+merge into `hydragen-v2`). Only if STEP 1 PASSes all `(a)–(d)` proceed to STEP 2 (`hydragen_v2_serve` wired behind
+`--prefill-chunk` routing `N_fresh > 256` to `BulkPrefillPass`), STEP 3 (unit suite green), and STEP 4 (complete frozen
+`opt298` re-run: LEG A + LEG B, waves 1–2, full C4 agentic wave, verbatim M1-G4 clauses).  counter 276.
