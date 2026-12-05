@@ -468,6 +468,9 @@ void CompositionHook::free_window() {
 }
 
 void CompositionHook::close() {
+    // §330: the staging worker reads the model's expert source, so it must be stopped while that source is
+    // still open - this runs before ModelCore::close() in every teardown path.
+    res_svc_.close();
     if (tele_.on && tele_.windows > 0) {
         // The last window's GPU span has no following begin_window to close it; the stream is idle by here.
         if (win_pair_ && cudaEventSynchronize(ev_win_b_) == cudaSuccess) {
@@ -1547,8 +1550,11 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // The epoch boundary sits here, after every kernel of the window has been queued on this stream:
     // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
     // after its last read and before the next window's grouped launch.  No wait node, no host sync.
+    // §330: with the async config the staging is already done by the service's worker, so this call only
+    // publishes (drain_now = false); the synchronous path keeps the pass exactly as it was.
     if (!res_.empty() && !res_svc_.epoch_window_end(model_->experts(), model_->expert_source(),
-                                                   res_, (void*) s, err, &model_->expert_ranking())) {
+                                                   res_, (void*) s, err, &model_->expert_ranking(),
+                                                   !res_svc_.config().async_epoch)) {
         failed_ = true; err_ = err; return false;
     }
     st_.res_epochs = res_svc_.stats().epochs;

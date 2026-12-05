@@ -1220,6 +1220,11 @@ int main(int argc, char** argv) {
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.
     hc.pcie_frac = o.pcie_frac;
+    // §330: the async epoch worker is opt-in; with the variable unset the epoch pass is exactly the code that
+    // shipped in §308 M1b.
+    if (const char* a = std::getenv("HYDRAGEN_V2_RES_ASYNC")) hc.residency.async_epoch = atoi(a) > 0;
+    if (const char* rg = std::getenv("HYDRAGEN_V2_RES_RING"))
+        hc.residency.stage_ring = std::min<int64_t>(64, std::max<int64_t>(1, atoll(rg)));
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
@@ -1252,8 +1257,10 @@ int main(int argc, char** argv) {
     if (o.max_new_default > 0) std::fprintf(stderr, "max-new default: %lld cells\n", (long long) o.max_new_default);
 
     std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
-    std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
-                hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
+    std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)%s\n",
+                hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows,
+                hc.residency.async_epoch ? " [async staging worker, ring " + std::to_string(
+                    (long long) hc.residency.stage_ring) + "]" : "");
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "

@@ -864,6 +864,12 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         if (p != nullptr && atoi(p) > 0) hcfg.residency.epoch_windows = atoi(p);
         const char* q = getenv("HYDRAGEN_V2_RESIDENCY_SWAPS");
         if (q != nullptr && atoi(q) > 0) hcfg.residency.max_swaps_per_epoch = atoi(q);
+        // §330: async epoch staging, opt-in, same variable the serve path reads.
+        const char* aa = getenv("HYDRAGEN_V2_RES_ASYNC");
+        if (aa != nullptr && atoi(aa) > 0) hcfg.residency.async_epoch = true;
+        const char* rr = getenv("HYDRAGEN_V2_RES_RING");
+        if (rr != nullptr && atoi(rr) > 0)
+            hcfg.residency.stage_ring = std::min<int64_t>(64, std::max<int64_t>(1, atoll(rr)));
     }
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;

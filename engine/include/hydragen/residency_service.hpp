@@ -14,8 +14,11 @@
 #ifndef HYDRAGEN_RESIDENCY_SERVICE_HPP
 #define HYDRAGEN_RESIDENCY_SERVICE_HPP
 
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,6 +45,11 @@ public:
         /// is only taken when the candidate is hotter by `victim + (victim >> shift)`; shift=30 makes the band
         /// one count, which is the pre-A2b rule (strictly hotter).
         int swap_margin_shift = 1;
+        // §330: run the epoch pass's byte-moving off the decode thread.  The decision and the publication stay
+        // on the decode thread (see the publication rule at `epoch_window_end`); a worker thread only warms
+        // source pages and fills the pinned staging ring ahead of the boundaries that will drain it.
+        bool async_epoch = false;
+        int64_t stage_ring = 64;            ///< pinned staging slots the worker runs ahead by
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -63,6 +71,12 @@ public:
         int64_t stage_ns = 0;         // pass 3: blob_stable + host copy into the pinned staging buffer
         int64_t issue_ns = 0;         // pass 3: cudaMemcpyAsync + cudaEventRecord
         int64_t sync_ns = 0;          // pass 3: cudaEventSynchronize waits on the staging buffers
+        // §330 async path: what the decode thread actually paid, and whether the worker kept up.
+        int64_t async_publish_ns = 0;  // decode-thread cost of publishing staged swaps
+        int64_t async_chunks = 0;      // boundaries at which at least one staged swap was published
+        int64_t async_starved = 0;     // boundaries with a plan pending and nothing staged yet
+        int64_t async_deferred = 0;    // epoch boundaries that skipped a decision: the last plan still draining
+        int64_t async_backlog_max = 0; // deepest unpublished plan backlog, in swaps
     };
 
     ResidencyService() = default;
@@ -107,12 +121,33 @@ public:
     /// them: no wait node, no host sync, and the swap overlaps the window that follows.  `res` is the hook's
     /// residency table (layer*n_expert -> slot, or kNotResident); it is updated in place and ExpertCache's own
     /// table follows through `replace`/`assign_slot`, so the pool and the hook keep agreeing on who is resident.
+    ///
+    /// §330 ASYNC (`Config::async_epoch`, and only when `drain_now` is false): the same law, one epoch late.
+    /// PUBLICATION RULE - a swap decided from the census of epoch N is written into its slot by a
+    /// cudaMemcpyAsync enqueued on the window stream at a boundary of epoch N+1 or later, and the residency
+    /// table names that slot in the same call, before that boundary's next window enqueues a single kernel.  So
+    /// (a) the tier's visible content changes only at window boundaries, never mid-window; (b) the table never
+    /// names a slot whose bytes have not already been queued ahead of the reader on the same stream; (c) a slot
+    /// is never overwritten while a window that could still read it is in flight, because the write is enqueued
+    /// after that window's kernels and before the next window's.  The background worker touches no table, no
+    /// cache and no VRAM: it only warms source pages and fills pinned host staging slots, so there is no
+    /// decode-visible race to lose.  `drain_now` = true (the default, and what the bulk-prefill tier restore
+    /// uses) runs the whole pass synchronously, as before.
     bool epoch_window_end(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
                           std::vector<int32_t>& res, void* stream, std::string& err,
-                          const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
+                          const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr,
+                          bool drain_now = true);
 
 private:
     void free_staging();
+    void decay_counts();              ///< one epoch's cooling, applied to both histograms and their masses
+    bool alloc_ring(std::string& err);      // §330 async: pinned staging ring + its completion events
+    void free_ring();
+    void worker_main(strata::core::ArenaExpertSource& src);   // §330 async: warm + stage, never publish
+    // Publish the staged prefix of the pending plan on `stream` and name its slots in the tables.
+    int64_t publish_staged(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
+                           void* stream, std::string& err);
+
     Config cfg_;
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
@@ -126,6 +161,28 @@ private:
     uint8_t* pin_buf_[2] = {nullptr, nullptr};
     size_t pin_bytes_ = 0;
     void* pin_ev_[2] = {nullptr, nullptr};
+
+    // ---- §330 async staging -------------------------------------------------------------
+    // A swap decided at a boundary is queued here; the worker fills pinned slot (i % ring) for plan entry i,
+    // and the decode thread publishes entries in the same order.  Entry i's bytes are therefore in pinned slot
+    // i % ring before entry i is enqueued onto the window stream, and the worker may not restage slot i until
+    // the DMA of entry i - ring has been recorded (its event) and completed - a wait it pays, not the decode
+    // thread.
+    struct Entry { int32_t layer, victim, incoming, slot; int64_t bytes; };
+    std::vector<Entry> plan_;       ///< decided, in publication order
+    std::vector<uint8_t> plan_bad_; ///< per plan entry: the worker could not stage it (set under mu_)
+    std::vector<uint8_t> inflight_; ///< per (layer, expert): already queued for a slot, not yet in the table
+    size_t plan_pos_ = 0;           ///< next entry the decode thread will publish
+    size_t staged_upto_ = 0;        ///< entries the worker has filled (worker writes, under mu_)
+    int64_t ring_n_ = 0;            ///< pinned ring slots in use (<= 64)
+    uint8_t* ring_buf_[64] = {};
+    void* ring_ev_[64] = {};
+    size_t ring_bytes_ = 0;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool worker_stop_ = false;
+    bool worker_up_ = false;
 };
 
 }  // namespace hydragen
