@@ -12409,3 +12409,83 @@ contention — their cost is their own work.**
    alone lands at ~9,060 ms = 1,850 tok/s; the rest has to come from the non-expert sweep (GDN and
    QSA are the two largest) or from the ~1.6 s the harness charges outside the chunk body.
    Halving one non-expert stage cannot reach the clause — that finding is what B3 was for.
+
+**§328 B4 — the copy-pipeline depth: the expert stage's overlap is capped by the ring's group count**
+
+B3 left the expert stage's span equal to its copy phase plus its FFN phase.  The wave loop has two
+gates that cap how far ahead of the expert FFN blobs can be staged: the host's plan gate
+(`ev_plan`, `pf_plan_depth_ = 4` rotating pinned plan blocks) and the copy stream's ring gate
+(`ev_calc`, `pf_ring_depth_ = 4` ring groups — with the 128-slot ring that is four groups of 32
+slots, so at most four waves of blobs may be in flight).  Engine `thirteenthd/prefill-perf` @
+`fed3868` turns both into runtime values (`HYDRAGEN_V2_PF_PLAN_DEPTH`, `HYDRAGEN_V2_PF_RING_DEPTH`,
+1..16; the existing clamp keeps `wave <= slots / depth`) and the open banner now prints both.
+Defaults stay 4/4.  Binary `hydragen_v2_core_test` md5 `d73985f7d4f4717bdc1caa57ca35f757`, tree
+`/var/tmp/hydragen-328b`, holder `pf-328b8`/`pf-328b9`, every arm `rc=0` with
+`teardown: leaks 0 (kv 0 pool 0)`.
+
+**B4-1  prime 16,763 tokens, chunk 7,168 (three chunks), one run per arm**
+
+| arm | plan blocks | ring groups | ring slots | wave | harness wall ms | tok/s | expert stage span ms | non-expert span ms | idle ms |
+|---|---|---|---|---|---|---|---|---|---|
+| `b4-d44` (defaults) | 4 | 4 | 128 | 16 | 12,728.5 | 1,317.0 | 5,899.8 | 4,600.7 | 587.0 |
+| `b4-d88` | 8 | 8 | 128 | 16 | 12,817.1 | 1,307.9 | 6,045.7 | 4,543.2 | 582.9 |
+| `b4-d84` | 8 | 4 | 128 | 16 | 12,613.2 | 1,329.0 | 5,851.6 | 4,539.1 | 582.2 |
+| `b4-d48` | 4 | **8** | 128 | 16 | **11,766.4** | **1,424.7** | 5,007.2 | 4,538.1 | 582.2 |
+| `b5-d46` | 4 | 6 | 128 | 16 | 11,754.8 | **1,426.1** | 5,005.5 | 4,535.6 | 582.8 |
+| `b5-d48r192` | 4 | 8 | 192 | 16 | 11,794.9 | 1,421.2 | 5,009.8 | 4,563.7 | 582.1 |
+| `b5-w32r256` | 4 | 8 | 256 | 32 | 11,952.5 | 1,402.5 | 5,161.4 | 4,568.1 | 582.3 |
+| `b4-d1616r256` | 16 | 16 | 256 | 16 | 13,468.0 | 1,244.7 | 6,708.0 | 4,538.5 | 582.6 |
+
+The plan gate is not the limiter: deepening it alone (`b4-d84`) moves the prime +0.9 %, inside the
+run-to-run spread, and its host `plan` stall only shifts from 1,847 ms to 1,697 ms per chunk.  The
+ring gate is: doubling the ring groups (`b4-d48`) takes 892.6 ms off the expert stage and lifts the
+prime **+8.2 %** (1,317.0 → 1,424.7 tok/s) at the same rows, the same wave and the same 291 MiB of
+ring memory.  Six groups does the same job (1,426.1).  Past that it stops paying: sixteen groups
+needs 256 ring slots (582 MiB) and costs 5.5 %, and a 32-expert wave with 256 slots costs 1.6 %.
+The non-expert spans do not move in any of these arms (4,535-4,601 ms), which is the B3 result
+again: the depth knob only touches the expert stage.
+
+**B4-2  the same knob at the 8,382-row VRAM ceiling, and on a C4 turn**
+
+| arm | chunk | rows | ring slots | ring groups | tok/s | expert span ms | non-expert span ms |
+|---|---|---|---|---|---|---|---|
+| `b3-c8382` (defaults, pre-knob build) | 8,382 | 8,382+8,381 | 128 | 4 | 1,465.7 | 4,693.9 | 4,531.9 |
+| `b4-d88-c8382` | 8,382 | 8,382+8,381 | 128 | 8 | 1,420.0 | 4,913.6 | 4,527.8 |
+| `b5-d48-c8382` | 8,382 | 8,382+8,381 | 128 | 8 | 1,370.0 | 3,967.9 | 4,552.6 |
+| `b5-d48-c8382-r192` | 8,382 | 8,382+8,381 | **192** | 8 | **1,564.9** | 3,969.2 | 4,532.1 |
+| `b3-c4-c7168` (defaults) | 7,168 | 4,352 | 128 | 4 | 1,235.3 | 1,689.3 | 1,282.5 |
+| `b5-c4-d48` | 7,168 | 4,352 | 128 | 8 | **1,316.5** | 1,439.3 | 1,301.0 |
+
+Two things the table does not let me collapse into one rule.  At 8,382 rows, eight groups with the
+128-slot ring is *worse* than the default (1,370.0 vs 1,465.7) even though its expert span is
+726 ms shorter — the wide chunk needs the 32-slot groups, not the deeper pipeline.  With 192 ring
+slots (437 MiB of ring instead of 291 MiB) the same eight groups give the best prime on the branch,
+**1,564.9 tok/s**, +6.8 % over the pre-knob ceiling and +18.6 % over the §326 recorded 1,319.7.
+On the C4 turn eight groups with the 128-slot ring is a clean +6.6 % (1,235.3 → 1,316.5 tok/s).
+So the depth is shape-dependent and the shipped default stays 4/4: the recipe worth carrying to the
+integration dispatch is `HYDRAGEN_V2_PF_RING_DEPTH=8` with `HYDRAGEN_V2_PF_RING=192` at wide chunks
+and `HYDRAGEN_V2_PF_RING_DEPTH=8` alone at one-chunk turns, each re-measured against the serve
+config's own free-VRAM budget rather than assumed.
+
+**§328 Track B clause status after B4 (targeted arms only; the frozen `opt298` board is not run here)**
+
+| clause | target | best measured on the Track B tip | verdict |
+|---|---|---|---|
+| PRIME | `>= 1,900 tok/s` | **1,564.9** (chunk 8,382, ring 192, groups 8); 1,426.1 at chunk 7,168 | **FAIL** |
+| C4 turn rate | (feeds `time_in_gaps < 12%`) | 1,316.5 tok/s at one 4,352-token chunk, +6.6 % from the depth knob | improved, clause not measured (serve wave is Track A's path) |
+| `leaks == 0` | 0 | `teardown: leaks 0 (kv 0 pool 0)` on every arm in B3/B4/B5 | held |
+| tier release/restore symmetric | §325 law | unchanged by these arms (no teardown path touched) | held |
+| MB/tok | informational | 5.46 at 7,168 rows, 3.80 at 8,382 rows (unchanged by depth) | informational |
+
+**What is left for the PRIME clause, by measured cost.**  At the best recipe the prime is
+10,711.9 ms: expert stage 3,969.2 ms, non-expert 4,532.1 ms, stream idle 581.0 ms, and ~1,630 ms
+the harness charges outside the chunk body (the pre-knob arms put ~1.0 s of that in chunk 1: cuBLAS
+handle and workspace, the first weight dequant, first-touch of the pass buffers).  1,900 tok/s needs
+8,823 ms, so 1,889 ms more must come from somewhere.  The expert stage still has headroom on paper —
+at 7,168 rows the deepened ring leaves it at 5,007 ms against an overlap floor of ~3,318 ms (its FFN
+phase alone, from B3's `SKIP_H2D` arm) — but the depth knob stopped paying past eight groups, so
+closing that gap is a wave-loop redesign, not a setting.  The two pools that a follow-up can actually
+attack are the non-expert sweep (4,532 ms, of which GDN 1,356 / QSA 1,234 / HC 1,026 — kernel work,
+no single culprit) and the per-pass setup (~1.6 s, recoverable by caching the pass buffers and the
+cuBLAS workspace across passes, which runs into the §325 tier release/restore law and needs its own
+ruling).
