@@ -139,7 +139,8 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20);
-    if (!tier_released_ && cfg_.use_hits && model_->experts().valid() && model_->experts().segmented() &&
+    if (!tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
+        model_->experts().valid() && model_->experts().segmented() &&
         model_->experts().mapped_bytes() > 0 &&
         (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
         const auto t_rel = std::chrono::steady_clock::now();
@@ -282,7 +283,8 @@ bool CompositionHook::bulk_close(cudaStream_t s, std::string& err) {
 
 void CompositionHook::bulk_close() {
     std::string dummy;
-    (void) bulk_close(nullptr, dummy);
+    if (!bulk_close(nullptr, dummy))
+        std::fprintf(stderr, "bulk: the expert tier restore FAILED: %s\n", dummy.c_str());
 }
 
 bool CompositionHook::bulk_alloc(std::string& err) {

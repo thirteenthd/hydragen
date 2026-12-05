@@ -186,6 +186,13 @@ public:
         const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         if (residency_[at] == kNotResident) ++admitted_;
         residency_[at] = slot;
+        // Keep the per-layer cursor ahead of every occupied slot.  `admit` hands out `layer_next_[layer]++`
+        // without consulting the table, so a refill that publishes slots and leaves the cursor behind would
+        // later hand one occupied slot to a second expert - two experts sharing a slot is the read-back
+        // mismatch class this project keeps paying for.
+        if (!layer_next_.empty() && (size_t) layer < layer_next_.size() &&
+            layer_next_[(size_t) layer] <= slot)
+            layer_next_[(size_t) layer] = slot + 1;
         return true;
     }
 
