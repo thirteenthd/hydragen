@@ -391,7 +391,7 @@ void seal_pages(Engine& E, Slot& r, int64_t logical) {
         // cache saved 43 boundaries and adopted none (probe112, hits 0).
         const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, r.cur[(size_t) q], deduped);
         if (deduped) for (auto& p : r.held_new)
-            if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            if (p == r.cur[(size_t) q]) { p = owner; break; }
         r.sealed.push_back(owner);
     }
     r.cur.clear();
@@ -825,6 +825,16 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
 // the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
 bool run_bulk_prefill_slot(Engine& E, Slot& r) {
+    // If another slot in the same batch just finished bulk-prefilling a shared prefix, adopt it before
+    // re-reading the same tokens from scratch.
+    if (r.pos == 0 && r.keys.empty() && r.cur.empty() && ck_adopt(E, r)) {
+        if (!push_tables(E, r)) {
+            std::printf("ERR tables: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        if (r.prompt_tokens - r.pos <= 256) return true;
+    }
     const int64_t pt = E.geo.page_tokens;
     const int64_t boundary = ((r.prompt_tokens - 1) / pt) * pt;
     if (boundary <= r.pos) return true;
@@ -893,7 +903,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                 const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, raw, deduped);
                 if (deduped) {
                     any_dedup = true;
-                    for (auto& h : r.held_new) if (h == raw) { h = kNoPage; break; }
+                    for (auto& h : r.held_new) if (h == raw) { h = owner; break; }
                 }
                 r.sealed.push_back(owner);
             }
