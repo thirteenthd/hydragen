@@ -12614,3 +12614,48 @@ prompt->decode transition `restore_expert_tier` then skips the wholesale `res_` 
 the released tail instead of all 3,840 slots. `keep = 0` (the default) takes the §325 branch unchanged:
 `shrink(0)`, `clear_residency()`, full refill.
 
+### Addendum 329d — the first keep arms, and the two arithmetic faults they exposed (engine `0b6ef13`+`6665825`, ms01 `/var/tmp/hydragen-329b/bld/hydragen_v2_core_test` md5 `cfc581dc9c9fd4bc599aef6ae96c7989`, holder `pf-329c`, 18:05-18:22Z)
+
+`HYDRAGEN_V2_PF_TIER_KEEP_MIB` asks for a slice of the tier to stay mapped; the first version trimmed that
+ask against `est_need` and let `shrink()` pick the segment count. Every arm ran the C4 fixture (4,352 tokens,
+`--max-new 32 --hits`) or the prime fixture (16,763 tokens) with
+`HYDRAGEN_V2_TIER_RESERVE_MIB=1536 HYDRAGEN_V2_PF_I8=1 STRATA_EXPERT_I8=1 HYDRAGEN_V2_PF_PROBE=1`.
+
+| arm | chunk | tier kept | pass tok/s | transition (grow + refill) | decode tok/s | outcome |
+|---|---|---|---|---|---|---|
+| `k0-c4-4352` | 4,352 | 0 | 1,208.7 | 471.0 ms (188.3 + 282.7) | 23.2 | rc 0 |
+| `k2400-c4-4352` | 4,352 | 4,044 MiB / 2,606 slots | **1,279.6** | **0.0 ms** | 22.0 | rc 0 |
+| `k3200-c4-4352` | 4,352 | 4,576 MiB / 2,865 slots | - | - | - | `POOL REFUSED a page at stream 0 pos 0` |
+| `k0-c4` | 7,168 | 0 | 1,186.9 | 481.9 ms (188.9 + 293.0) | 22.2 | rc 0 |
+| `k2400/2800/3200-c4` | 7,168 | 3,368 MiB / 2,270 slots | - | - | - | pass opened with 179 MiB free, `broadcast_streams: out of memory` |
+| `k0-prime` | 8,382 | 0 | 1,463.5 | 454.4 ms (169.0 + 285.4) | - | rc 0 |
+| `k2400-prime` | 8,382 | 2,816 MiB / 1,908 slots | - | - | - | `POOL REFUSED a page at stream 0 pos 8192` |
+
+**The mechanism works.** In `k2400-c4-4352` 2,606 of 3,840 slots stayed mapped and warm through a 4,352-row
+prefill: `tier_hits 1472` against the control's 0, `h2d 23,971.1 MiB` against 26,249.7 MiB (-8.7 %), pass
+1,279.6 tok/s against 1,208.7 (+5.9 %), and the prompt->decode transition cost 0.0 ms instead of 471.0 ms.
+`teardown: leaks 0 (kv 0 pool 0)` and the census is unchanged (`split_violations 0 refused 0 eager_windows 32`).
+Summing the printed components for that turn — pass + transition + 32 decode windows — gives 4,858.3 ms
+against the control's 5,452.6 ms, 10.9 % off the turn (derived arithmetic, not a measured wall).
+
+**Fault 1: `shrink()` rounds UP, and these segments are big.** A 2,400 MiB ask kept 4,044 MiB at 4,352 rows
+and 3,368 MiB at 7,168 rows; observed kept sizes are 2,816 / 3,368 / 4,044 / 4,576 MiB, so the keep is
+quantised in ~1,011 MiB steps (~680 slots). At 7,168 rows the overshoot plus `est_need` coming in 149 MiB under
+the pass's measured 4,123 MiB left 179 MiB of card at open and the sweep died in its first kernel launch.
+Fixed in `4e8c0fd`: `ExpertCache::segments_for(bytes, round_up)` + `shrink_segments(n)` (additive; `shrink()`
+delegates and keeps its round-up law), the keep branch rounds DOWN, and it prices the pass with the census
+model instead of `est_need`.
+
+**Fault 2: the restore's headroom bounded the wrong quantity.** `restore_expert_tier` capped `grow()` at
+`free - 512 MiB` as an absolute mapped target, so a tier already mapped to 4,043 MiB with 3,443 MiB free
+computed a target of 2,931 MiB and grew nothing: the arm above decoded on a 68 % tier, `hits: entries 914
+hit_layers 533` against the control's 2,097 / 931, decode 22.0 tok/s against 23.2. Fixed in `f70d6bf`: the
+512 MiB bounds the bytes *added*. With `keep = 0` nothing is mapped at restore time, so both fixes leave the
+§325 default path unchanged.
+
+**What the segment quantum implies for the ruling's target.** At the serve-shaped 4,352-row turn the room the
+fixed law computes is 1,295 free + 6,396 mapped - 3,031 need - 512 headroom = 4,148 MiB, which rounds down to exactly 4,044 MiB = 2,606 slots — inside the ruling's
+2,400-2,800-slot band with no footprint surgery at all. The ring and wave-entry levers (-74 MiB and -124 MiB)
+do not reach the next segment, which needs 909 MiB more room; reaching 3,286 slots would need the per-row
+footprint cut (arm a's `parts`/`qfull`/`ple_key` surgery), not these knobs.
+
