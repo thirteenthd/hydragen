@@ -1186,6 +1186,9 @@ int main(int argc, char** argv) {
     hc.residency.enabled = o.hits && o.residency;
     hc.residency.epoch_windows = o.res_epoch;
     hc.residency.max_swaps_per_epoch = o.res_swaps;
+// §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch ranks
+// by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single-histogram ranking.
+hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
@@ -1363,14 +1366,17 @@ int main(int argc, char** argv) {
         const long long look = (long long) (hs.hit_entries + hs.miss_entries);
         std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
-                             "residency epochs %lld swaps %lld copy %.1f MiB\n",
+                             "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s)\n",
                      (long long) hs.hit_entries, look,
                      look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0,
                      (long long) hs.hit_layers, (long long) hs.hit_started_layers,
                      (long long) hs.overlapped_layers, hs.ms_pool, (long long) hs.pool_calls,
                      hs.pool_calls ? hs.ms_pool / (double) hs.pool_calls : 0.0, hs.ms_hit,
                      (long long) hs.res_epochs, (long long) hs.res_swaps,
-                     (double) hs.res_copy_bytes / (1024.0 * 1024.0));
+                     (double) hs.res_copy_bytes / (1024.0 * 1024.0),
+                     (long long) E.hook.residency_stats().mass_window,
+                     (long long) E.hook.residency_stats().mass_bulk,
+                     E.hook.residency_stats().ranking_is_window ? "window" : "combined");
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

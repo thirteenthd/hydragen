@@ -30,13 +30,24 @@ public:
         int64_t epoch_windows = 32;         ///< windows per epoch: the swap cadence
         int64_t max_swaps_per_epoch = 384;  ///< bounds the PCIe bytes one epoch can add
         int decay_shift = 1;                ///< counts >>= 1 per epoch: an old hot set cools
+        /// §328 A2: rank the tier by the traffic the tier actually serves.  A `BulkPrefillPass` layer runs
+        /// with the tier RELEASED (bulk_open clears residency), so its routing mass is a census of prompt
+        /// tokens the tier will never be asked about; mixing it into the same histogram ranks the tier by a
+        /// corpus it does not serve.  Off keeps the single combined histogram (the §308 path, byte-identical).
+        bool window_ranking = true;
     };
+    /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
+    /// be the bulk pass; the window path names Window explicitly.
+    enum class Origin : uint8_t { Window = 0, Bulk = 1 };
     struct Stats {
         int64_t epochs = 0;
         int64_t swaps = 0;
         int64_t copy_bytes = 0;
         int64_t last_epoch_swaps = 0;
         int64_t refused_no_source = 0;
+        int64_t mass_window = 0;   ///< the live window-side counts (decayed, like the ranking itself)
+        int64_t mass_bulk = 0;     ///< and the bulk-prefill-side counts
+        bool ranking_is_window = false;  ///< which of the two the last decision read
     };
 
     ResidencyService() = default;
@@ -51,10 +62,12 @@ public:
     const Stats& stats() const { return st_; }
 
     /// One layer-window's routed ids (`n` rows x topk).  Cheap: a u32 histogram the swap decision reads.
-    void note(int layer, const int32_t* ids, int64_t n) {
+    void note(int layer, const int32_t* ids, int64_t n, Origin o = Origin::Bulk) {
         if (!cfg_.enabled || layer < 0) return;
-        uint32_t* c = &count_[(size_t) layer * (size_t) n_expert_];
+        const bool win = (o == Origin::Window) && cfg_.window_ranking;
+        uint32_t* c = &(win ? count_w_ : count_b_)[(size_t) layer * (size_t) n_expert_];
         for (int64_t i = 0; i < n; ++i) ++c[(size_t) ids[i]];
+        if (win) st_.mass_window += n; else st_.mass_bulk += n;
     }
 
     /// Decide at the NEXT window end whatever the epoch counter says, and raise that epoch's swap budget to
@@ -91,7 +104,8 @@ private:
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this
-    std::vector<uint32_t> count_;   ///< per (layer, expert): this epoch's routing mass
+    std::vector<uint32_t> count_w_;   ///< per (layer, expert): window-side routing mass (the tier's own corpus)
+    std::vector<uint32_t> count_b_;   ///< and bulk-prefill-side mass (combined into count_w_ when window_ranking is off)
     // Small pinned double-buffer for large tier refills (>= 64 blobs, e.g. prompt->decode restore after bulk
     // tier release) so H2D copies run at pinned PCIe bandwidth instead of pageable bounce-buffer speed.
     uint8_t* pin_buf_[2] = {nullptr, nullptr};

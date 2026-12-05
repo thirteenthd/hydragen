@@ -166,6 +166,10 @@ public:
     /// ~30-90 decoded tokens cold.  `min_swaps` floors that epoch's swap budget for the whole network.
     void residency_break(int64_t min_swaps = 0);
 
+    /// §328 A2: what the residency policy saw - the two routing histograms it ranks by, and which one the last
+    /// epoch read.  The census line prints it so a tier that is cold is attributable, not guessed.
+    const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
+
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the two PLE predecessor ids, and the cell the stream has reached.  The sealed pages carry the
     /// KV; this carries what the recurrence remembers.  A conversation cache needs BOTH at the same boundary:

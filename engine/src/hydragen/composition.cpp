@@ -1326,7 +1326,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_.note(layer, h_ids_, (int64_t) n * K);
+    res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
     {   // HYDRAGEN_V2_TRACE=<path>: the routed pairs of every layer of every window, for the residency
         // study (which hot set a slot budget must hold).  Diagnostic tap: stripped before gate runs.
         static const char* trp = getenv("HYDRAGEN_V2_TRACE");
