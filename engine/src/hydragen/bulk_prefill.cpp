@@ -301,11 +301,16 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     cudaMemGetInfo(&f_before, &t_total);
     const auto t0 = std::chrono::steady_clock::now();
     // Restore the tier's physical segments up to its pre-release mapped size, preserving at least 512 MiB of
-    // card headroom so the #2065 VRAM-pressure warning never fires during decode.
+    // card headroom so the #2065 VRAM-pressure warning never fires during decode.  The headroom bounds the
+    // bytes ADDED, not the absolute target: after a §329 partial keep the tier is already mapped to its kept
+    // slice, and comparing an absolute target against free - headroom left that slice above the cap and grew
+    // nothing (measured: 4,043 MiB kept, 3,443 MiB free, want 2,931 MiB, grow 0.0 ms, decode 22.0 tok/s
+    // against the control's 23.2 because decode then ran on a 68 % tier).  keep 0 maps nothing, so the
+    // default path is unchanged.
     int64_t want = tier_target_bytes_ > 0 ? tier_target_bytes_ : (xc.full_bytes() + xc.segment_bytes());
     const int64_t headroom = 512ll << 20;
-    if ((int64_t) f_before > headroom && (int64_t) f_before - headroom < want)
-        want = (int64_t) f_before - headroom;
+    const int64_t spare = (int64_t) f_before > headroom ? (int64_t) f_before - headroom : 0;
+    if (xc.mapped_bytes() + spare < want) want = xc.mapped_bytes() + spare;
     std::string gerr;
     if (!xc.grow(want, gerr) && xc.slots() <= 0) {
         err = "bulk_close: expert tier grow failed: " + gerr;
