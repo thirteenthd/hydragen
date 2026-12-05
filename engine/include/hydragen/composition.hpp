@@ -319,7 +319,7 @@ private:
         float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
         float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;
         int32_t *tok = nullptr, *step = nullptr, *pos = nullptr;
-        float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr;
+        float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr, *ab = nullptr;
         float *idx_raw = nullptr, *qfull = nullptr, *qidx = nullptr, *qcur = nullptr;
         float *attn = nullptr, *attn32 = nullptr, *kcur = nullptr, *vcur = nullptr;
         float *scores = nullptr;                  ///< sel_batch x max_blocks
@@ -330,6 +330,7 @@ private:
         int32_t *ids = nullptr;                   ///< rows x K
         float *w = nullptr;                       ///< rows x K
         float *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr;
+        uint16_t* sh_h16 = nullptr;               ///< rows x n_ff: FP16 shared-expert SwiGLU
         float *parts = nullptr;                   ///< rows x K x n_embd: the routed experts' rows
         void *xq = nullptr;                       ///< rows x (n_embd/32) x 36: the q8_1 activations
         void *xq_e = nullptr;                     ///< the grouped experts' q8_1 activations (same shape)
@@ -337,7 +338,14 @@ private:
         float *xr = nullptr;                      ///< the Hadamard-rotated rows (only when a layer folds)
         void* expert_scratch = nullptr;           ///< native_expert_grouped's scratch
         cudaEvent_t te0 = nullptr, te1 = nullptr;      ///< the debug stage timers
-        void* xh = nullptr;                       ///< the FP16 activation image gemm_iq_f16_grouped reads
+        void* cublas = nullptr;                   ///< cublasHandle_t for chunk-wide FP16/BF16 tensor-core GEMMs
+        uint16_t* deq_w = nullptr;                ///< FP16 dequant scratch for dense projections
+        int64_t deq_cap = 0;                      ///< capacity of deq_w in halves
+        void* xh = nullptr;                       ///< the FP16 activation image (PF * zmax halves)
+        uint16_t* xbf = nullptr;                  ///< the BF16 activation image (PF * n_embd halves)
+        uint16_t* hc_xn16 = nullptr;              ///< GR_B * hc * n_embd BF16 normalized residual stack
+        uint16_t* hc_lo16 = nullptr;              ///< GR_B * hc_lr BF16 low-rank HC state
+        float* hc_gated = nullptr;                ///< GR_B * hc * n_embd FP32 HC up projection output
         int32_t* bounds_dev = nullptr;            ///< {0, rows} for the single-group tensor-core GEMM
         void* x_i8 = nullptr;                     ///< the MMQ-form int8 activation image native_expert_i8 reads
         void* scratch_i8 = nullptr;               ///< native_expert_i8's scratch
@@ -352,8 +360,8 @@ private:
         uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
         uint8_t* h_ring = nullptr;                ///< pinned host staging ring (same shape; null: pageable fallback)
         cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
-        cudaEvent_t ev_copy[2] = {nullptr, nullptr};
-        cudaEvent_t ev_calc[2] = {nullptr, nullptr};
+        cudaEvent_t ev_copy[4] = {nullptr, nullptr, nullptr, nullptr};
+        cudaEvent_t ev_calc[4] = {nullptr, nullptr, nullptr, nullptr};
         cudaEvent_t ev_expert_a = nullptr, ev_expert_b = nullptr;
         // pinned host staging
         int32_t *h_tok = nullptr, *h_step = nullptr, *h_pos = nullptr, *h_ids = nullptr;
@@ -387,12 +395,13 @@ private:
     int64_t pf_xh_cols_ = 0;  ///< widest projection input the FP16 activation image holds (zmax)
     int64_t pf_xh_cap_ = 0;   ///< halves in p.xh: pf_rows_ * pf_xh_cols_
     static constexpr int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async)
+    static constexpr int pf_ring_depth_ = 4;   ///< rotating expert ring slots (copy overlaps compute across waves)
     int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
     bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
     bool pf_f16ffn_ = true;               ///< HYDRAGEN_V2_PF_F16FFN=0: keep the staged (dp4a/int8) expert FFN
-    int64_t pf_wave_ = 64;                ///< experts per grouped launch (matches half_slots = 64)
+    int64_t pf_wave_ = 16;                ///< experts per grouped launch (matches frozen MMQ_GROUP=16; tight max_take)
     int64_t pf_wave_entries_ = 16384;     ///< entries per grouped launch (avoids splitting hot experts at 7,168 rows)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
     BulkStats pf_stats_{};

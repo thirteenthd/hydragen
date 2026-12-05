@@ -41,7 +41,7 @@ foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.
   add_library(hydragen_v2_core STATIC ${HYDRAGEN_V2_SOURCES})
   target_include_directories(hydragen_v2_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_include_directories(hydragen_v2_core PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact strata_kernels_cpu ${_strata_gpu_runtime_target})
+  target_link_libraries(hydragen_v2_core PUBLIC strata_core strata_artifact strata_kernels_cpu ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
   # `strata_kernels` joins the link when the target calls a kernel - M1a-3's composition does (the paged QSA/
   # GDN/MoE sequence transcribed natively in engine/src/hydragen/composition.cpp, the gather/scatter in
   # v2_kernels.cu).  `strata_plan` stays for the staged-launch helpers; both measured against the d08ec81c
