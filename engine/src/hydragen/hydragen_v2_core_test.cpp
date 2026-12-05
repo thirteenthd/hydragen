@@ -1102,14 +1102,15 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     if (lf) std::fclose(lf);
     if (bulk_chunks) {
         const auto& bs = hook.bulk_stats();
+        const double mb_tok = bulk_cells > 0 ? ((double) bs.h2d_bytes / 1e6) / (double) bulk_cells : 0.0;
         std::printf("bulk: chunks %lld rows %lld  wall %.1f ms  %.1f tok/s  nan %lld  expert_ms %.1f  copy_ms %.1f  "
-                    "entries %lld tier_hits %lld ring %lld  h2d %.1f MiB\n",
+                    "entries %lld tier_hits %lld ring %lld  h2d %.1f MiB (%.2f MB/tok)\n",
                     (long long) bulk_chunks, (long long) bulk_cells, bulk_ms,
                     bulk_ms > 0 ? (double) bulk_cells / (bulk_ms / 1000.0) : 0.0, (long long) bulk_nan,
                     bs.ms_expert, bs.ms_copy, (long long) bs.entries, (long long) bs.tier_hits,
-                    (long long) bs.ring_slots, (double) bs.h2d_bytes / (1024.0 * 1024.0));
+                    (long long) bs.ring_slots, (double) bs.h2d_bytes / (1024.0 * 1024.0), mb_tok);
     }
-    hook.bulk_close();
+    if (!hook.bulk_close(ex.stream(), err)) { std::printf("bulk_close fail: %s\n", err.c_str()); return 2; }
 
     const auto& c = ex.census();
     if (hook.failed()) std::printf("HOOK FAILED at first error: %s\n", hook.error().c_str());

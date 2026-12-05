@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata { namespace core { class ArenaExpertSource; class ExpertCache; } }
@@ -37,6 +38,11 @@ public:
         int64_t last_epoch_swaps = 0;
         int64_t refused_no_source = 0;
     };
+
+    ResidencyService() = default;
+    ~ResidencyService() { close(); }
+    ResidencyService(const ResidencyService&) = delete;
+    ResidencyService& operator=(const ResidencyService&) = delete;
 
     void open(const Config& cfg, int64_t n_layers, int64_t n_expert);
     void close();
@@ -63,18 +69,22 @@ public:
         if (min_swaps > force_swaps_) force_swaps_ = min_swaps;
     }
 
-    /// One window done.  At the epoch boundary, retarget the tier: for every layer, the resident pairs the
-    /// counts no longer favour give their slot to the counted pairs that are not resident, hottest candidate
-    /// first, never evicting a pair hotter than its candidate, up to the per-epoch cap.
+    /// One window done.  At the epoch boundary, retarget the tier: for every layer, any empty live slots (e.g.
+    /// after a bulk-prime tier release + grow) are filled first from the counted routing mass (and optionally
+    /// `fallback_ranking` if a layer still has empty slots), then resident pairs the counts no longer favour give
+    /// their slot to counted non-resident pairs, hottest candidate first, never evicting a pair hotter than its
+    /// candidate, up to the per-epoch cap.
     ///
     /// The copies go on `stream` - the stream the NEXT window's expert kernels run on - so the driver orders
     /// them: no wait node, no host sync, and the swap overlaps the window that follows.  `res` is the hook's
     /// residency table (layer*n_expert -> slot, or kNotResident); it is updated in place and ExpertCache's own
-    /// table follows through `replace`, so the pool and the hook keep agreeing on who is resident.
+    /// table follows through `replace`/`assign_slot`, so the pool and the hook keep agreeing on who is resident.
     bool epoch_window_end(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
-                          std::vector<int32_t>& res, void* stream, std::string& err);
+                          std::vector<int32_t>& res, void* stream, std::string& err,
+                          const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
 
 private:
+    void free_staging();
     Config cfg_;
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
@@ -82,6 +92,11 @@ private:
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this
     std::vector<uint32_t> count_;   ///< per (layer, expert): this epoch's routing mass
+    // Small pinned double-buffer for large tier refills (>= 64 blobs, e.g. prompt->decode restore after bulk
+    // tier release) so H2D copies run at pinned PCIe bandwidth instead of pageable bounce-buffer speed.
+    uint8_t* pin_buf_[2] = {nullptr, nullptr};
+    size_t pin_bytes_ = 0;
+    void* pin_ev_[2] = {nullptr, nullptr};
 };
 
 }  // namespace hydragen

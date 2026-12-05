@@ -417,6 +417,9 @@ void CompositionHook::free_window() {
 }
 
 void CompositionHook::close() {
+    bulk_free_buffers();
+    tier_released_ = false;
+    tier_target_bytes_ = 0;
     for (auto& e : streams_) free_stream(e.second);
     streams_.clear();
     free_window();
@@ -616,6 +619,9 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
 }
 
 bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
+    if (pf_ || tier_released_) {
+        if (!bulk_close(s, err)) return false;
+    }
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
@@ -1409,7 +1415,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
     // after its last read and before the next window's grouped launch.  No wait node, no host sync.
     if (!res_.empty() && !res_svc_.epoch_window_end(model_->experts(), model_->expert_source(),
-                                                   res_, (void*) s, err)) {
+                                                   res_, (void*) s, err, &model_->expert_ranking())) {
         failed_ = true; err_ = err; return false;
     }
     st_.res_epochs = res_svc_.stats().epochs;

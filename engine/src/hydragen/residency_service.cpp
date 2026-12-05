@@ -6,13 +6,31 @@
 #include "strata/kernels/cpu/expert_layout.hpp"   // the pack's per-layer blob size: a swap copies the blob, not the slot
 
 #include <algorithm>
+#include <cstring>
+#include <cuda_runtime.h>
 #include <utility>
 
 namespace hydragen {
 
 namespace sc = strata::core;
 
+void ResidencyService::free_staging() {
+    for (int i = 0; i < 2; ++i) {
+        if (pin_ev_[i]) {
+            cudaEventSynchronize(static_cast<cudaEvent_t>(pin_ev_[i]));
+            cudaEventDestroy(static_cast<cudaEvent_t>(pin_ev_[i]));
+            pin_ev_[i] = nullptr;
+        }
+        if (pin_buf_[i]) {
+            cudaFreeHost(pin_buf_[i]);
+            pin_buf_[i] = nullptr;
+        }
+    }
+    pin_bytes_ = 0;
+}
+
 void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_expert) {
+    free_staging();
     cfg_ = cfg;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
@@ -23,11 +41,19 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     if (cfg_.enabled) count_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
 }
 
-void ResidencyService::close() { count_.clear(); n_layers_ = n_expert_ = 0; cfg_ = Config{}; }
+void ResidencyService::close() {
+    free_staging();
+    count_.clear();
+    n_layers_ = n_expert_ = 0;
+    cfg_ = Config{};
+}
 
 bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
-                                        std::vector<int32_t>& res, void* stream, std::string& err) {
+                                        std::vector<int32_t>& res, void* stream, std::string& err,
+                                        const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking) {
     if (!cfg_.enabled || res.empty()) return true;
+    const int64_t live_slots = cache.slots();
+    if (live_slots <= 0) return true;   // tier physically released (e.g. during bulk prime)
     if (++windows_ < cfg_.epoch_windows && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
@@ -39,33 +65,74 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (force_swaps_ > budget) budget = force_swaps_;
     force_swaps_ = 0;
 
-    // Pass 1: decide.  Per layer, the counted non-resident pairs sorted hottest-first, and the resident pairs
-    // sorted coolest-first.  A candidate takes a resident's slot only while the resident is strictly cooler,
-    // so a swap is always a move up in observed routing mass - never a coin flip.
+    // Pass 1: decide.  Per layer, fill any empty live slots first (e.g. after a bulk-prime tier release + grow)
+    // from the counted routing mass (and optionally fallback_ranking if a layer still has empty slots), then swap
+    // resident pairs the counts no longer favour for strictly hotter non-resident candidates, up to the per-layer
+    // budget share.
     struct Swap { int32_t layer, victim, incoming, slot; };
     std::vector<Swap> plan;
     std::vector<std::pair<int64_t, int32_t>> want, held;
     std::vector<std::pair<int32_t, int32_t>> advise;
-    // The budget is the EPOCH's, but it has to be spent across the layers, not down them.  Read as a single
-    // running figure it belonged to whichever layers came first in the loop: at the serve default of 384 and
-    // 48 layers, layer 0 and its neighbours could seat the whole epoch and layers 20+ saw budget 0, so a
-    // retarget moved the hot set of a third of the network.  Each layer now gets its fair share of the epoch
-    // (and an unused share is not carried, which keeps one epoch's PCIe bounded).
+    std::vector<std::vector<int32_t>> fb_per_layer;
+    bool fb_built = false;
+
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
     for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
         const uint32_t* c = &count_[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
+        int64_t lo = 0, hi = 0;
+        cache.layer_slot_range(L, lo, hi);
+        if (hi > live_slots) hi = live_slots;
+
+        std::vector<uint8_t> slot_used((size_t) std::max<int64_t>(0, hi - lo), 0);
+        std::vector<uint8_t> expert_taken((size_t) n_expert_, 0);
         want.clear(); held.clear();
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
-            if (r[e] != sc::kNotResident) held.emplace_back((int64_t) c[e], e);
-            else if (c[e] > 0) want.emplace_back((int64_t) c[e], e);
+            if (r[e] != sc::kNotResident) {
+                held.emplace_back((int64_t) c[e], e);
+                expert_taken[(size_t) e] = 1;
+                if (r[e] >= lo && r[e] < hi) slot_used[(size_t) (r[e] - lo)] = 1;
+            } else if (c[e] > 0) {
+                want.emplace_back((int64_t) c[e], e);
+            }
         }
-        if (want.empty() || held.empty()) continue;
+        std::vector<int32_t> empty_slots;
+        for (int64_t s = lo; s < hi; ++s)
+            if (!slot_used[(size_t) (s - lo)]) empty_slots.push_back((int32_t) s);
+
+        if (want.empty() && empty_slots.empty()) continue;
         std::sort(want.begin(), want.end(), std::greater<std::pair<int64_t, int32_t>>());
+        size_t wi = 0, ei = 0;
+        while (ei < empty_slots.size() && wi < want.size() && layer_budget > 0) {
+            const int32_t inc = want[wi++].second;
+            plan.push_back({(int32_t) L, -1, inc, empty_slots[ei++]});
+            expert_taken[(size_t) inc] = 1;
+            --layer_budget;
+            --budget;
+        }
+        if (ei < empty_slots.size() && layer_budget > 0 && fallback_ranking && !fallback_ranking->empty()) {
+            if (!fb_built) {
+                fb_per_layer.resize((size_t) n_layers_);
+                for (const auto& pr : *fallback_ranking)
+                    if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
+                        fb_per_layer[(size_t) pr.first].push_back(pr.second);
+                fb_built = true;
+            }
+            for (int32_t inc : fb_per_layer[(size_t) L]) {
+                if (ei >= empty_slots.size() || layer_budget <= 0) break;
+                if (expert_taken[(size_t) inc]) continue;
+                plan.push_back({(int32_t) L, -1, inc, empty_slots[ei++]});
+                expert_taken[(size_t) inc] = 1;
+                --layer_budget;
+                --budget;
+            }
+        }
+        if (wi >= want.size() || held.empty() || layer_budget <= 0) continue;
         std::sort(held.begin(), held.end());
         size_t vi = 0;
-        for (const auto& w : want) {
+        for (; wi < want.size(); ++wi) {
+            const auto& w = want[wi];
             if (layer_budget <= 0) break;
             while (vi < held.size() && held[vi].first >= w.first) ++vi;   // nothing cooler left to take
             if (vi >= held.size()) break;
@@ -90,24 +157,72 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     for (const auto& s : plan) advise.emplace_back(s.layer, s.incoming);
     src.advise_pairs(advise.data(), (int64_t) advise.size());
 
+    // For large bulk refills (>= 64 blobs, e.g. prompt->decode tier restore after bulk prime), stage through a
+    // tiny pinned double-buffer so PCIe runs at pinned DMA bandwidth instead of pageable bounce-buffer speed.
+    bool use_pin = plan.size() >= 64 && lay.max_blob > 0;
+    if (use_pin && (pin_buf_[0] == nullptr || pin_bytes_ < lay.max_blob)) {
+        free_staging();
+        bool pok = true;
+        for (int i = 0; i < 2; ++i) {
+            cudaEvent_t ev = nullptr;
+            if (cudaHostAlloc((void**) &pin_buf_[i], lay.max_blob, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                pok = false;
+                if (ev) cudaEventDestroy(ev);
+                break;
+            }
+            pin_ev_[i] = ev;
+        }
+        if (pok) pin_bytes_ = lay.max_blob;
+        else { free_staging(); (void) cudaGetLastError(); use_pin = false; }
+    }
+
     // Pass 3: copy on the window stream, then publish.  The order matters: the residency table must not name a
     // slot whose bytes have not been queued yet, and the driver orders the copy ahead of the next window's
     // grouped launch because both sit on this stream.
+    cudaStream_t cu_s = static_cast<cudaStream_t>(stream);
+    int64_t staged = 0;
     for (const auto& s : plan) {
         const uint8_t* b = src.blob_stable(s.layer, s.incoming);
         if (b == nullptr) { ++st_.refused_no_source; continue; }
         const int64_t nb = (int64_t) lay.blob_bytes(s.layer);
-        if (!cache.fill_slot(s.slot, b, stream, err, nb)) {
+        const uint8_t* copy_src = b;
+        if (use_pin) {
+            const int h = (int) (staged & 1);
+            cudaEvent_t ev = static_cast<cudaEvent_t>(pin_ev_[h]);
+            if (staged >= 2 && cudaEventSynchronize(ev) != cudaSuccess) {
+                err = "residency epoch: pinned staging event failed";
+                return false;
+            }
+            std::memcpy(pin_buf_[h], b, (size_t) nb);
+            copy_src = pin_buf_[h];
+        }
+        if (!cache.fill_slot(s.slot, copy_src, stream, err, nb)) {
             err = "residency epoch: slot " + std::to_string(s.slot) + ": " + err;
             return false;
         }
-        cache.replace(s.layer, s.victim, s.incoming);
+        if (use_pin) {
+            const int h = (int) (staged & 1);
+            cudaEventRecord(static_cast<cudaEvent_t>(pin_ev_[h]), cu_s);
+            ++staged;
+        }
         int32_t* r = &res[(size_t) s.layer * (size_t) n_expert_];
-        r[s.victim] = sc::kNotResident;
+        if (s.victim >= 0) {
+            cache.replace(s.layer, s.victim, s.incoming);
+            r[s.victim] = sc::kNotResident;
+        } else {
+            cache.assign_slot(s.layer, s.incoming, s.slot);
+        }
         r[s.incoming] = s.slot;
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += nb;
+    }
+    if (use_pin && staged > 0) {
+        // Ensure the last two pinned buffers have finished DMA before returning (caller may call again immediately).
+        const int wait_n = staged >= 2 ? 2 : 1;
+        for (int i = 0; i < wait_n; ++i)
+            cudaEventSynchronize(static_cast<cudaEvent_t>(pin_ev_[i]));
     }
 
     for (auto& v : count_) v >>= cfg_.decay_shift;

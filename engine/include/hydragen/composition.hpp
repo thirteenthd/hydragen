@@ -122,10 +122,15 @@ public:
     // caller that has more than a mixed-batch's worth of fresh cells (v007 §4's N_fresh > 256 routing).
 
     /// Allocate the pass's wide buffers for chunks of up to `max_rows` cells (0: the default).  Idempotent.
-    /// False with `err` when a layer's expert formats have no grouped kernel: the caller then keeps the window.
+    /// When the requested width needs the VRAM held by the decode expert tier, releases the tier's physical
+    /// segments (`ExpertCache::shrink(0)`) so 4-7K-row chunks stream experts from RAM; `bulk_close` (or the
+    /// next `begin_window` at the prompt->decode transition) restores and refills the tier via the 07f76352
+    /// residency-break mechanism.  False with `err` when a layer's expert formats have no grouped kernel.
     bool bulk_open(int64_t max_rows, std::string& err);
+    bool bulk_close(cudaStream_t s, std::string& err);
     void bulk_close();
     bool bulk_ready() const { return pf_ != nullptr; }
+    bool tier_released() const { return tier_released_; }
     int64_t bulk_max_rows() const { return pf_rows_; }
 
     /// Read `n` consecutive cells of one bound stream - absolute positions `pos0 .. pos0+n-1`, the stream's
@@ -345,6 +350,7 @@ private:
         float* dm = nullptr;                      ///< wave_entries x n_embd: the down product, entry order
         int32_t* plan_dev = nullptr;              ///< the grouped launch's plan block (pool layout)
         uint8_t* ring = nullptr;                  ///< the PCIe expert ring (ring_slots x slot_bytes)
+        uint8_t* h_ring = nullptr;                ///< pinned host staging ring (same shape; null: pageable fallback)
         cudaStream_t copy_stream = nullptr;       ///< the ring's H2D stream
         cudaEvent_t ev_copy[2] = {nullptr, nullptr};
         cudaEvent_t ev_calc[2] = {nullptr, nullptr};
@@ -367,7 +373,11 @@ private:
         int64_t plan_i32 = 0, ptr_off = 0;
     };
     bool bulk_alloc(std::string& err);
+    void bulk_free_buffers();
+    bool restore_expert_tier(cudaStream_t s, std::string& err);
     Pf* pf_ = nullptr;
+    bool tier_released_ = false;          ///< bulk_open released the expert tier's physical segments (shrink(0))
+    int64_t tier_target_bytes_ = 0;       ///< mapped_bytes before release, restored at prompt->decode transition
     int64_t pf_rows_ = 0;                 ///< the pass's row capacity
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
@@ -382,8 +392,8 @@ private:
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
     bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
     bool pf_f16ffn_ = true;               ///< HYDRAGEN_V2_PF_F16FFN=0: keep the staged (dp4a/int8) expert FFN
-    int64_t pf_wave_ = 32;                ///< experts per grouped launch
-    int64_t pf_wave_entries_ = 2048;      ///< entries per grouped launch (sizes the expert scratch)
+    int64_t pf_wave_ = 64;                ///< experts per grouped launch (matches half_slots = 64)
+    int64_t pf_wave_entries_ = 16384;     ///< entries per grouped launch (avoids splitting hot experts at 7,168 rows)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
     BulkStats pf_stats_{};
 };

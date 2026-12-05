@@ -166,6 +166,29 @@ public:
         old = kNotResident;
     }
 
+    /// Clear the residency table and admission cursors without freeing the address range (used after shrink(0)
+    /// releases physical backing during bulk prime, before grow() + refill at the prompt->decode transition).
+    void clear_residency() {
+        std::fill(residency_.begin(), residency_.end(), kNotResident);
+        next_free_ = 0;
+        admitted_ = 0;
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) lo;
+        }
+    }
+
+    /// Publish a freshly filled empty live slot (after grow() restores backing).
+    bool assign_slot(int64_t layer, int32_t expert, int32_t slot) {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+        if (slot < 0 || slot >= live_slots_) return false;
+        const size_t at = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        if (residency_[at] == kNotResident) ++admitted_;
+        residency_[at] = slot;
+        return true;
+    }
+
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
     /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer

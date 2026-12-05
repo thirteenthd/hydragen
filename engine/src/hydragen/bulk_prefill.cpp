@@ -101,13 +101,22 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     pf_f16ffn_ = pf_env_on("HYDRAGEN_V2_PF_F16FFN", true);
     pf_f16_hits_ = pf_f16_misses_ = 0;
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WMMA_MIN")) pf_wmma_min_ = std::atoll(v);
+    bool env_wave_entries = false;
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) { const long long q = std::atoll(v); if (q > 0) pf_wave_entries_ = q; }
+    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) {
+        const long long q = std::atoll(v);
+        if (q > 0) { pf_wave_entries_ = q; env_wave_entries = true; }
+    }
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
-    if (pf_) return true;
+    if (pf_ring_slots_ < 2) pf_ring_slots_ = 2;
+    if (pf_wave_ > pf_ring_slots_ / 2) pf_wave_ = pf_ring_slots_ / 2;
     if (max_rows <= 0) {
         const char* v = std::getenv("HYDRAGEN_V2_PF_ROWS");
-        max_rows = v ? std::atoll(v) : 2048;
+        max_rows = v ? std::atoll(v) : 7168;
+    }
+    if (pf_) {
+        if (pf_rows_ >= max_rows) return true;
+        bulk_free_buffers();
     }
     // The grouped expert kernel is the pass's FFN and its format law is per layer: a pass that would run a layer
     // the kernel cannot serve is refused here rather than mid-chunk.
@@ -122,27 +131,63 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             return false;
         }
     pf_slot_bytes_ = (lay.max_blob + 255) & ~(size_t) 255;
-    // A 12 GB card has already sold its VRAM to the dense weights and the expert tier.  Take what is actually
-    // free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.
+
+    // §325 ruling (tier release during bulk prime): release the ~6.4 GB VRAM expert tier's physical segments so
+    // 4-7K-row chunks stream experts from RAM without competing against the decode tier.  The VMM virtual range
+    // stays reserved, and `bulk_close` (or `begin_window` at the prompt->decode transition) restores and refills
+    // it via the 07f76352 residency-break mechanism.  Small chunks that already fit beside the tier keep it warm.
+    size_t f_before = 0, t_total = 0;
+    cudaMemGetInfo(&f_before, &t_total);
+    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20);
+    if (!tier_released_ && cfg_.use_hits && model_->experts().valid() && model_->experts().segmented() &&
+        model_->experts().mapped_bytes() > 0 &&
+        (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
+        const auto t_rel = std::chrono::steady_clock::now();
+        tier_target_bytes_ = model_->experts().mapped_bytes();
+        if (!model_->experts().shrink(0, err)) return false;
+        model_->experts().clear_residency();
+        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        tier_released_ = true;
+        size_t f_after = 0;
+        cudaMemGetInfo(&f_after, &t_total);
+        const double rel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rel).count();
+        std::fprintf(stderr, "bulk: released expert tier (%lld MiB -> 0 MiB) in %.1f ms; card free %zu -> %zu MiB\n",
+                     (long long) (tier_target_bytes_ >> 20), rel_ms, f_before >> 20, f_after >> 20);
+    }
+
+    // Take what is actually free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.
     int64_t tried = max_rows;
     for (;;) {
         pf_rows_ = tried;
+        if (!env_wave_entries)
+            pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, tried * 4));
         if (bulk_alloc(err)) break;
-        if (tried < 256) { bulk_close(); return false; }
+        bulk_free_buffers();
+        if (tried < 256) {
+            std::string rerr;
+            (void) restore_expert_tier(nullptr, rerr);
+            return false;
+        }
         err.clear();
         tried /= 2;
-        std::fprintf(stderr, "bulk: %lld rows did not fit; retrying at %lld\n", (long long) pf_rows_,
+        std::fprintf(stderr, "bulk: %lld rows did not fit; retrying at %lld\n", (long long) (tried * 2),
                      (long long) tried);
     }
-    std::fprintf(stderr, "bulk: prompt pass open, %lld rows, ring %lld x %lld B, sel batch %lld\n",
+    size_t f_open = 0;
+    cudaMemGetInfo(&f_open, &t_total);
+    std::fprintf(stderr,
+                 "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d), wave %lld x %lld, "
+                 "sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
                  (long long) pf_rows_, (long long) pf_ring_slots_, (long long) pf_slot_bytes_,
-                 (long long) pf_sel_batch_);
+                 pf_->h_ring ? 1 : 0, (long long) pf_wave_, (long long) pf_wave_entries_,
+                 (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
     return true;
 }
 
-void CompositionHook::bulk_close() {
+void CompositionHook::bulk_free_buffers() {
     if (!pf_) return;
     Pf& p = *pf_;
+    if (p.copy_stream) cudaStreamSynchronize(p.copy_stream);
     auto f = [](void* x) { if (x) cudaFree(x); };
     f(p.R); f(p.xn); f(p.emb); f(p.mixed); f(p.bo); f(p.shared); f(p.ple); f(p.inj); f(p.inj2); f(p.rs); f(p.lo);
     f(p.tok); f(p.step); f(p.pos); f(p.qkv); f(p.h); f(p.gate); f(p.beta); f(p.z); f(p.y); f(p.idx_raw);
@@ -154,7 +199,10 @@ void CompositionHook::bulk_close() {
     f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
-    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
+    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep); g(p.h_ring);
+    for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
+    for (int i = 0; i < pf_plan_depth_; ++i)
+        if (p.ev_plan[i]) cudaEventDestroy(p.ev_plan[i]);
     for (int i = 0; i < 2; ++i) {
         if (p.ev_copy[i]) cudaEventDestroy(p.ev_copy[i]);
         if (p.ev_calc[i]) cudaEventDestroy(p.ev_calc[i]);
@@ -167,6 +215,74 @@ void CompositionHook::bulk_close() {
     delete pf_;
     pf_ = nullptr;
     pf_rows_ = 0;
+}
+
+bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
+    if (!tier_released_) return true;
+    sc::ExpertCache& xc = model_->experts();
+    if (!xc.valid() || !xc.segmented()) { tier_released_ = false; return true; }
+    size_t f_before = 0, t_total = 0;
+    cudaMemGetInfo(&f_before, &t_total);
+    const auto t0 = std::chrono::steady_clock::now();
+    // Restore the tier's physical segments up to its pre-release mapped size, preserving at least 512 MiB of
+    // card headroom so the #2065 VRAM-pressure warning never fires during decode.
+    int64_t want = tier_target_bytes_ > 0 ? tier_target_bytes_ : (xc.full_bytes() + xc.segment_bytes());
+    const int64_t headroom = 512ll << 20;
+    if ((int64_t) f_before > headroom && (int64_t) f_before - headroom < want)
+        want = (int64_t) f_before - headroom;
+    std::string gerr;
+    if (!xc.grow(want, gerr) && xc.slots() <= 0) {
+        err = "bulk_close: expert tier grow failed: " + gerr;
+        return false;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    tier_released_ = false;
+
+    // Refill the restored slots at the prompt->decode transition via the 07f76352 residency-break mechanism
+    // (hottest prompt-routed experts first, profile fallback for any remaining empty slots so fill == 1.000).
+    // When the residency service is off (standalone --hits without HYDRAGEN_V2_RESIDENCY), refill from profile.
+    if (!res_.empty()) {
+        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        if (res_svc_.enabled()) {
+            res_svc_.break_epoch(xc.slots());
+            if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
+                                           &model_->expert_ranking())) {
+                return false;
+            }
+            st_.res_epochs = res_svc_.stats().epochs;
+            st_.res_swaps = res_svc_.stats().swaps;
+            st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+        } else {
+            if (!model_->fill_expert_tier(err)) return false;
+            const sc::ModelGeometry& g = model_->geometry();
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+        }
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    size_t f_after = 0;
+    cudaMemGetInfo(&f_after, &t_total);
+    std::fprintf(stderr,
+                 "bulk: restored expert tier: %lld/%lld live slots (%lld MiB), %lld resident in %.1f ms "
+                 "(grow %.1f + refill %.1f); card free %zu -> %zu MiB\n",
+                 (long long) xc.slots(), (long long) xc.full_slots(), (long long) (xc.bytes() >> 20),
+                 (long long) xc.resident(),
+                 std::chrono::duration<double, std::milli>(t2 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                 std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                 f_before >> 20, f_after >> 20);
+    return true;
+}
+
+bool CompositionHook::bulk_close(cudaStream_t s, std::string& err) {
+    bulk_free_buffers();
+    return restore_expert_tier(s, err);
+}
+
+void CompositionHook::bulk_close() {
+    std::string dummy;
+    (void) bulk_close(nullptr, dummy);
 }
 
 bool CompositionHook::bulk_alloc(std::string& err) {
@@ -251,14 +367,14 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.keep_dev, 16 * 4, "keep");
     dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
-    dev(&p.x_i8, (size_t) PF * (N / 32) * 36, "int8 activation image");
+    if (pf_i8_) dev(&p.x_i8, (size_t) PF * (N / 32) * 36, "int8 activation image");
     // Sized by zmax, not N: the widest projection input the tensor-core arm converts is the attention output
     // (n_head * head_dim = 6144 here), which is wider than n_embd.  Sizing it by N wrote past the end of the
     // buffer on every wo projection - invisible in the allocator's slack at 512 rows, an illegal access at 2048.
     dev(&p.xh, (size_t) PF * zmax * 2, "fp16 activation image");
     pf_xh_cols_ = zmax; pf_xh_cap_ = (int64_t) PF * zmax;
     dev((void**) &p.bounds_dev, 2 * sizeof(int32_t), "gemm bounds");
-    dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
+    if (pf_i8_) dev(&p.scratch_i8, sk::native_expert_i8_scratch_bytes(pf_wave_entries_, pf_wave_, g.n_ff), "int8 expert scratch");
     // The FP16 tensor-core FFN works in the plan's sorted ENTRY space, so these are sized by the wave's entry
     // cap rather than by the chunk's rows: the gathered activations, the gate/up product, its FP16 SwiGLU, and
     // the down product before the scatter back into token-major parts rows.
@@ -281,11 +397,19 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     for (int i = 1; i < pf_plan_depth_; ++i)
         pin((void**) &p.h_plan_slot[i], (size_t) plan_words * 4, "h_plan_slot");
     for (int i = 0; i < pf_plan_depth_; ++i)
-        if (cudaEventCreateWithFlags(&p.ev_plan[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaEventCreateWithFlags(&p.ev_plan[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     pin((void**) &p.h_ent_tok, (size_t) capE * 4, "h_ent_tok");
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
     pin((void**) &p.h_grp_start, (size_t) (capE + 1) * 4, "h_grp_start");
     pin((void**) &p.h_grp_ptr, (size_t) capE * 8, "h_grp_ptr");
+    if (ok) {
+        // Pinned host staging ring for async PCIe Gen4 DMA of expert blobs (falls back to pageable if OOM).
+        if (cudaHostAlloc((void**) &p.h_ring, (size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_,
+                          cudaHostAllocDefault) != cudaSuccess) {
+            p.h_ring = nullptr;
+            (void) cudaGetLastError();
+        }
+    }
     if (p.h_plan) std::memset(p.h_plan, 0, (size_t) plan_words * 4);   // a plan slot that is never written reads as 0
     p.h_ptr = reinterpret_cast<unsigned long long*>(p.h_plan + p.ptr_off);
     if (ok) {
@@ -535,9 +659,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // The ring's two halves outlive a layer: the wave counter restarts per layer, so a copy stream that only waits
     // from wave 2 on would overwrite a blob the PREVIOUS layer's last wave is still reading.  Give both halves a
     // snapshot here so every wave's wait has something to wait for.
-    if (cudaEventRecord(p.ev_calc[0], s) != cudaSuccess || cudaEventRecord(p.ev_calc[1], s) != cudaSuccess) {
+    if (cudaEventRecord(p.ev_calc[0], s) != cudaSuccess || cudaEventRecord(p.ev_calc[1], s) != cudaSuccess ||
+        cudaEventRecord(p.ev_copy[0], p.copy_stream) != cudaSuccess ||
+        cudaEventRecord(p.ev_copy[1], p.copy_stream) != cudaSuccess) {
         err = "bulk: the ring open event failed"; return false;
     }
+    for (int i = 0; i < pf_plan_depth_; ++i)
+        if (cudaEventRecord(p.ev_plan[i], s) != cudaSuccess) { err = "bulk: the plan open event failed"; return false; }
 
     // A NaN census: where in the layer the first NaN appears.  Off unless HYDRAGEN_V2_PF_NANSCAN=1; it syncs, so
     // it is a diagnostic, never a measurement.
@@ -851,68 +979,112 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         fill = off;
         for (int64_t e = 0; e < n * K; ++e) order[(size_t) fill[(size_t) p.h_ids[e]]++] = (int32_t) e;
 
-        int64_t wave = 0, ring_next[2] = {0, 0};
+        // Pack each layer's blobs at its own 256-byte-aligned stride inside the ring so H2D never transfers
+        // dead padding for layers whose blobs are smaller than max_blob.
+        const int64_t blob_bytes = (int64_t) lay.blob_bytes((size_t) layer);
+        const int64_t layer_stride = (blob_bytes + 255) & ~(int64_t) 255;
+
+        int64_t wave = 0;
+        int64_t done_in_e = 0;
+        std::vector<int32_t> wave_exp, wave_slot;
+        wave_exp.reserve((size_t) pf_wave_);
+        wave_slot.reserve((size_t) pf_wave_);
         for (int64_t e = 0; e < NE;) {
-            while (e < NE && cnt[(size_t) e] == 0) ++e;
+            while (e < NE && (cnt[(size_t) e] == 0 || done_in_e >= cnt[(size_t) e])) { ++e; done_in_e = 0; }
             if (e >= NE) break;
+            const int half = (int) (wave & 1);
             int n_groups = 0;
             int64_t n_entries = 0;
             int64_t max_take = 0;              // the widest group in this wave: gemm_iq_f16_grouped max_rows
-            ring_next[wave & 1] = 0;
-            int64_t cur = e;
-            int64_t done_in_cur = 0;
-            while (cur < NE && n_groups < (int) pf_wave_ && n_entries < pf_wave_entries_) {
-                if (done_in_cur >= cnt[(size_t) cur]) { ++cur; done_in_cur = 0; continue; }
-                const int64_t take = std::min(cnt[(size_t) cur] - done_in_cur, pf_wave_entries_ - n_entries);
+            wave_exp.clear();
+            wave_slot.clear();
+            bool all_h2d = true;
+            while (e < NE && n_groups < (int) pf_wave_ && n_entries < pf_wave_entries_) {
+                if (done_in_e >= cnt[(size_t) e]) { ++e; done_in_e = 0; continue; }
+                const int64_t take = std::min(cnt[(size_t) e] - done_in_e, pf_wave_entries_ - n_entries);
                 if (take > max_take) max_take = take;
                 p.h_grp_start[n_groups] = (int32_t) n_entries;
-                unsigned long long addr = 0;
-                const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) cur];
-                if (slot >= 0) ++pf_stats_.tier_hits;
-                // gemm_iq_f16_grouped walks a group's experts at ONE stride, so with the FP16 FFN every group
-                // has to sit in one contiguous run: the ring is that run, and a tier-resident expert crosses
-                // into it device-side instead of over PCIe.  The staged routes take any address, so they keep
-                // reading a tier slot in place.
-                const bool seat = (slot < 0) || pf_f16ffn_;
-                if (!seat) {
-                    addr = (unsigned long long) model_->experts().device_slot((size_t) slot);
-                } else {
-                    const int half = (int) (wave & 1);
-                    if (ring_next[half] >= half_slots) { err = "bulk: the expert ring overflowed"; return false; }
-                    const int64_t q = half_slots * half + ring_next[half]++;
-                    addr = (unsigned long long) (p.ring + q * pf_slot_bytes_);
-                    const void* src = nullptr;
-                    cudaMemcpyKind kind = cudaMemcpyHostToDevice;
-                    if (slot >= 0) { src = model_->experts().device_slot((size_t) slot); kind = cudaMemcpyDeviceToDevice; }
-                    else src = model_->expert_source().blob_stable((int) layer, (int) cur);
-                    if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
-                    // Always wait: this half may still be computing in an earlier layer's last wave.
-                    if (cudaStreamWaitEvent(p.copy_stream, p.ev_calc[wave & 1], 0) != cudaSuccess) {
-                        err = "bulk: the ring wait failed"; return false;
-                    }
-                    if (cudaMemcpyAsync(p.ring + q * pf_slot_bytes_, src, lay.blob_bytes((size_t) layer),
-                                        kind, p.copy_stream) != cudaSuccess) {
-                        err = "bulk: the expert pull failed"; return false;
-                    }
-                    ++pf_stats_.ring_slots;
-                    if (kind == cudaMemcpyHostToDevice) pf_stats_.h2d_bytes += (int64_t) lay.blob_bytes((size_t) layer);
-                }
-                p.h_grp_ptr[n_groups] = addr;
+                const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
+                if (slot >= 0) { ++pf_stats_.tier_hits; all_h2d = false; }
+                wave_exp.push_back((int32_t) e);
+                wave_slot.push_back(slot);
                 for (int64_t r = 0; r < take; ++r) {
-                    const int64_t oe = order[off[(size_t) cur] + (size_t) (done_in_cur + r)];
+                    const int64_t oe = order[off[(size_t) e] + (size_t) (done_in_e + r)];
                     p.h_ent_tok[n_entries + r] = (int32_t) (oe / K);
                     p.h_ent_dst[n_entries + r] = (int32_t) oe;   // the entry's own row of parts
                 }
                 n_entries += take;
-                done_in_cur += take;
+                done_in_e += take;
                 ++n_groups;
+                if (done_in_e >= cnt[(size_t) e]) { ++e; done_in_e = 0; }
             }
-            e = cur;
+            if (n_groups > half_slots) { err = "bulk: the expert ring overflowed"; return false; }
+
+            // Wait for the previous DMA out of this pinned host half before refilling it, and order the device
+            // ring half behind the compute wave that last read it.
+            if (p.h_ring != nullptr && cudaEventSynchronize(p.ev_copy[half]) != cudaSuccess) {
+                err = "bulk: the ring host event failed"; return false;
+            }
+            if (cudaStreamWaitEvent(p.copy_stream, p.ev_calc[half], 0) != cudaSuccess) {
+                err = "bulk: the ring wait failed"; return false;
+            }
+            uint8_t* d_run = p.ring + (size_t) half * (size_t) half_slots * (size_t) pf_slot_bytes_;
+            uint8_t* h_run = p.h_ring ? (p.h_ring + (size_t) half * (size_t) half_slots * (size_t) pf_slot_bytes_) : nullptr;
+
+            if (all_h2d && h_run != nullptr && n_groups > 0) {
+                // Fast path (100% of waves when the tier is released): pack all wave blobs into the pinned host
+                // half at `layer_stride`, then issue ONE contiguous PCIe Gen4 H2D transfer on `copy_stream`.
+                for (int gg = 0; gg < n_groups; ++gg) {
+                    const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                    if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                    std::memcpy(h_run + (size_t) gg * (size_t) layer_stride, src, (size_t) blob_bytes);
+                    p.h_grp_ptr[gg] = (unsigned long long) (d_run + (size_t) gg * (size_t) layer_stride);
+                }
+                const size_t xfer_bytes = (size_t) (n_groups - 1) * (size_t) layer_stride + (size_t) blob_bytes;
+                if (cudaMemcpyAsync(d_run, h_run, xfer_bytes, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+                    err = "bulk: the expert pull failed"; return false;
+                }
+                pf_stats_.ring_slots += n_groups;
+                pf_stats_.h2d_bytes += (int64_t) xfer_bytes;
+            } else {
+                int64_t rpos = 0;
+                for (int gg = 0; gg < n_groups; ++gg) {
+                    const int32_t slot = wave_slot[(size_t) gg];
+                    const bool seat = (slot < 0) || pf_f16ffn_;
+                    if (!seat) {
+                        p.h_grp_ptr[gg] = (unsigned long long) model_->experts().device_slot((size_t) slot);
+                        continue;
+                    }
+                    uint8_t* d_dst = d_run + (size_t) rpos * (size_t) layer_stride;
+                    p.h_grp_ptr[gg] = (unsigned long long) d_dst;
+                    if (slot >= 0) {
+                        const void* src = model_->experts().device_slot((size_t) slot);
+                        if (cudaMemcpyAsync(d_dst, src, (size_t) blob_bytes, cudaMemcpyDeviceToDevice, p.copy_stream) != cudaSuccess) {
+                            err = "bulk: the expert D2D copy failed"; return false;
+                        }
+                    } else {
+                        const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                        if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                        const void* copy_src = src;
+                        if (h_run != nullptr) {
+                            uint8_t* h_dst = h_run + (size_t) rpos * (size_t) layer_stride;
+                            std::memcpy(h_dst, src, (size_t) blob_bytes);
+                            copy_src = h_dst;
+                        }
+                        if (cudaMemcpyAsync(d_dst, copy_src, (size_t) blob_bytes, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+                            err = "bulk: the expert pull failed"; return false;
+                        }
+                        pf_stats_.h2d_bytes += blob_bytes;
+                    }
+                    ++rpos;
+                    ++pf_stats_.ring_slots;
+                }
+            }
             // The plan block is pinned and its upload is async, so later waves must not rewrite a block an
             // earlier upload is still reading: four blocks rotate and a block waits on its own upload event
             // before it is reused.  plan_dev itself is safe - its upload and its launch share one stream.
             const int ps = (int) (wave % pf_plan_depth_);
-            if (wave >= pf_plan_depth_ && cudaEventSynchronize(p.ev_plan[ps]) != cudaSuccess) {
+            if (cudaEventSynchronize(p.ev_plan[ps]) != cudaSuccess) {
                 err = "bulk: the plan block event failed"; return false;
             }
             int32_t* hp = p.h_plan_slot[ps];
@@ -939,17 +1111,17 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (cudaEventRecord(p.ev_plan[ps], s) != cudaSuccess) { err = "bulk: the plan block event failed"; return false; }
             // The ring's copies were issued on the copy stream: record the event AFTER them and let the compute
             // stream wait, so the launch cannot read a blob that is still in flight.
-            if (cudaEventRecord(p.ev_copy[wave & 1], p.copy_stream) != cudaSuccess ||
-                cudaStreamWaitEvent(s, p.ev_copy[wave & 1], 0) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
+            if (cudaEventRecord(p.ev_copy[half], p.copy_stream) != cudaSuccess ||
+                cudaStreamWaitEvent(s, p.ev_copy[half], 0) != cudaSuccess) { err = "bulk: the ring join failed"; return false; }
             if (pf_dbg_) {
-                std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld cap %lld gu %d d %d blob %zu slot %lld gu_row %zu up_off %zu down_off %zu bytes %zu tail %zu had %d\n",
+                std::fprintf(stderr, "pf wave %lld layer %d: groups %d entries %lld cap %lld gu %d d %d blob %zu stride %lld gu_row %zu up_off %zu down_off %zu bytes %zu tail %zu had %d\n",
                              (long long) wave, (int) layer, n_groups, (long long) n_entries, (long long) pf_wave_entries_,
-                             L.gu_type, L.d_type, lay.blob_bytes((size_t) layer), (long long) pf_slot_bytes_,
+                             L.gu_type, L.d_type, lay.blob_bytes((size_t) layer), (long long) layer_stride,
                              L.gu_row, L.up_off, L.down_off, L.bytes, L.tail_off, (int) L.had_block);
                 int32_t tmin = INT32_MAX, tmax = INT32_MIN, dmin = INT32_MAX, dmax = INT32_MIN;
-                for (int64_t e = 0; e < n_entries; ++e) {
-                    tmin = std::min(tmin, p.h_ent_tok[e]); tmax = std::max(tmax, p.h_ent_tok[e]);
-                    dmin = std::min(dmin, p.h_ent_dst[e]); dmax = std::max(dmax, p.h_ent_dst[e]);
+                for (int64_t ee = 0; ee < n_entries; ++ee) {
+                    tmin = std::min(tmin, p.h_ent_tok[ee]); tmax = std::max(tmax, p.h_ent_tok[ee]);
+                    dmin = std::min(dmin, p.h_ent_dst[ee]); dmax = std::max(dmax, p.h_ent_dst[ee]);
                 }
                 int in_ring = 0, out_ring = 0;
                 const unsigned long long ring_lo = (unsigned long long) p.ring, ring_hi = ring_lo + (unsigned long long) pf_ring_slots_ * pf_slot_bytes_;
@@ -973,15 +1145,15 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             // the shipped combine reads.  A wave the GEMM will not take falls back to the staged route below.
             bool ffn_f16 = false;
             if (pf_f16ffn_ && n_groups > 0) {
-                const uint8_t* run = p.ring + (int64_t) (wave & 1) * half_slots * pf_slot_bytes_;
+                const uint8_t* run = d_run;
                 v2ffn::gather_f16_rows(xsrc, p.plan_dev + 4 + (capE + 1) + capE, p.xf, n_entries, (int) N, s);
-                bool ok = sk::gemm_iq_f16_grouped(L.gu_type, run, (size_t) pf_slot_bytes_, (int) (2 * g.n_ff),
+                bool ok = sk::gemm_iq_f16_grouped(L.gu_type, run, (size_t) layer_stride, (int) (2 * g.n_ff),
                                                   (int) N, p.xf, (int) N, p.plan_dev + 4, n_groups, (int) max_take,
                                                   p.gu_out, (int) (2 * g.n_ff), (void*) s);
                 if (ok) {
                     v2ffn::swiglu_split_f16(p.gu_out, p.hh, n_entries, (int) g.n_ff, false, s);
                     if (f.had_d) sk::hadamard_rows_f16(p.hh, n_entries, (int) g.n_ff, L.had_block, had_sh_, (void*) s);
-                    ok = sk::gemm_iq_f16_grouped(L.d_type, run + L.down_off, (size_t) pf_slot_bytes_, (int) N,
+                    ok = sk::gemm_iq_f16_grouped(L.d_type, run + L.down_off, (size_t) layer_stride, (int) N,
                                                  (int) g.n_ff, p.hh, (int) g.n_ff, p.plan_dev + 4, n_groups,
                                                  (int) max_take, p.dm, (int) N, (void*) s);
                     if (ok) {
@@ -1004,7 +1176,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                                               p.parts, (void*) s, n_groups);   // grid_groups: this wave's groups, not the cap
             }
             // Recorded after the launch: the next wave that reuses this half waits for this launch to finish.
-            if (cudaEventRecord(p.ev_calc[wave & 1], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
+            if (cudaEventRecord(p.ev_calc[half], s) != cudaSuccess) { err = "bulk: the wave event failed"; return false; }
             if (pf_dbg_) { std::fprintf(stderr, "pf wave %lld launched\n", (long long) wave); std::fflush(stderr); }
             pf_stats_.entries += n_entries;
             ++wave;
@@ -1022,13 +1194,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
     }
 
-    // The tier retargets on the pass's own routing census, exactly where finish_window does it: the swap's
-    // copies queue on this stream behind this chunk's last read and before the next chunk's launch, and the
-    // hook's residency table is updated in place.  A prompt pass that never reaches this line keeps the boot
-    // snapshot's residency and pays most of its blobs on PCIe.
-    if (!res_.empty() && res_svc_.enabled()) {
+    // The tier retargets on the pass's own routing census when the tier is still resident; when bulk_open released
+    // the tier for wide streaming, the prompt's counts keep accumulating in res_svc_ and bulk_close (at the
+    // prompt->decode transition) restores and refills the tier in one pass via 07f76352.
+    if (!tier_released_ && !res_.empty() && res_svc_.enabled()) {
         res_svc_.break_epoch(pf_res_swaps_);
-        if (!res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err))
+        if (!res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
+                                       &model_->expert_ranking()))
             return false;
     }
 
