@@ -12268,3 +12268,81 @@ the wall, so the split below is the engine's, not the instrument's.
   `no progress for 60 s 0`. ms01 `status-m1b.txt` carries the same table verbatim; artifacts under `/var/tmp/opt328/`.
   `bench.lock` released `09:36:30Z` (verified absent), GPU idle, canonical serve DOWN, `~/g9/opt298/` and `build-303`
   untouched.
+
+
+**328c — Track A step A2: the residency fix, two cadence arms, clause (a) FAIL, hard stop (2026-12-05, ms01, holders `v2-328c` / `v2-328d`):**
+A2 code on `thirteenthd/decode-cost` (off `hydragen-v2` @ `fcb0787`): `683f000` ranks the tier by the traffic it
+actually serves, `4cc8172` puts a hysteresis band on the swap.  Files touched across A1+A2: `composition.hpp`,
+`composition.cpp`, `hydragen_v2_serve.cpp`, `residency_service.hpp`, `residency_service.cpp` — `bulk_prefill.cpp`
+untouched, `STRATA_WINDOW_MAX_T=16` held, graph bucket keys untouched, zero `strata_engine` link.
+The ranking defect: `BulkPrefillPass` calls `res_svc_.note()` (bulk_prefill.cpp:1107) into the SAME histogram as the
+window path, but a bulk layer runs with the tier RELEASED (`bulk_open` clears residency) — prompt traffic was voting
+for slots the tier is never asked about.  `ResidencyService` now keeps `count_w_` / `count_b_` and the epoch ranks by
+the window histogram whenever it has mass; `note()`'s default `Origin` is Bulk so bulk_prefill.cpp is unchanged, and
+`HYDRAGEN_V2_RES_COMBINED_RANK=1` restores the §308 single histogram.  The band: a victim slot is taken only when the
+candidate is hotter by `victim + (victim >> swap_margin_shift)` (default shift=1, a 50% band);
+`HYDRAGEN_V2_RES_MARGIN_SHIFT=30` collapses it to one count, the pre-A2b rule.
+
+Arm ladder (LEG B fixed-512, waves 1,4, `MODULES=23 GAP=25 IGNORE_EOS=1`, tier 3,792 slots,
+`expert_cache_mib=6314 free_mib=1511 reserve_mib=1536`, prompt chunk 7168):
+
+| arm | binary md5 | residency policy | C1 dec | C4 dec | C4 fleet | C4 per-str | hit | T=1 win | T=4 win | swaps / copy MiB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| §327 base | `a1a632e6…` | combined, epoch 32 × 384 | 32.3 | 17.9 | 21.3 | 7.1 | — | — | — | 108,480 / 178,462 |
+| 328a probe | `cbc5b0ca…` | combined, epoch 32 × 384 | 31.5 | 18.6 | 21.6 | 7.2 | 50.86% | 30.69 | 81.99 | 108,480 / 178,462 |
+| 328c | `22ef1d61…` | window, epoch 8 × 2,048, no band | 24.1 | 20.3 | 22.7 | 7.4 | 60.47% | 40.66 | 82.08 | 482,053 / 794,236 |
+| 328d | `5806469e…` | window, epoch 32 × 2,048, band 50% | **35.3** | **19.2** | **23.1** | **7.9** | **62.41%** | **27.43** | **73.08** | 146,022 / 240,341 |
+| 328e (not a control) | `58e4b970…` | combined, epoch 32 × 384, built at `a72cb6c` + probe | 32.2 | 15.7 | 20.9 | 32.9 | — | — | — | — |
+
+The control for A2 is the **328a arm**: same tree base (`fcb0787` + probe), same wave set, same config args,
+pre-A2 residency defaults.  Control -> best A2 (328d): C1 dec `31.5 -> 35.3`, C4 dec `18.6 -> 19.2`, C4 fleet
+`21.6 -> 23.1`, C4 per-stream `7.2 -> 7.9`, hit `50.86% -> 62.41%`, T=1 window `30.69 -> 27.43 ms`, T=4 window
+`81.99 -> 73.08 ms`, pool `0.298 -> 0.238 ms/call`.
+The 328e row is recorded as a mistake worth keeping: it was built at `a72cb6c`, two commits behind the §328
+baseline `fcb0787` (it predates §327a's stdout-is-the-pipe fix and §327b's DONE/BDONE finish vocabulary), and on
+the identical wave that engine produced `windows 10286 rows 11033 mean 28.99 ms/window` — mean T ~1.07, the cohort
+never co-acting into 4-row windows — with canary `3/5`.  That is a measurement of how load-bearing the §327a/b
+protocol fixes are, not a decode-cost control.
+
+328d verbatim (`/var/tmp/opt328/logs/strata-v2-328d-fix.log`):
+`v2 serve census: windows 4176 rows 10956 mean 49.26 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`
+· `v2 serve expert: hit 3281975 look 5258880 rate 62.41% hit_layers 188360 started 188359 overlapped 31178 | pool 125042.4 ms over 525888 calls (0.238 ms/call) gpu_hit 16834.4 ms | residency epochs 159 swaps 146022 copy 240341.3 MiB counts window 80878 bulk 117 (rank window)`
+· `v2 tele win 4176 rows 10956 | ms/window: host 52.24 gpu 52.29 pool 29.94 pub_wait 12.29 upload 0.71 combine 0.20 exec 5.84 | resident pairs 3314`
+· `T=1 n=2068 host 27.43 gpu 27.56 pool 10.81` · `T=4 n=1936 host 73.08 gpu 73.07 pool 46.39` · `T=7 n=108 122.04/122.12/82.32` · `T=16 n=14 263.66/258.57/169.89` ms/window
+· per-layer hit %: `52.2 57.3 55.9 66.6 64.1 62.8 60.1 61.9 66.2 69.9 65.5 69.4 66.1 66.9 70.2 76.1 73.6 67.3 67.6 71.5 70.9 64.1 63.6 63.3 66.0 70.6 67.5 72.8 76.4 66.6 67.9 76.1 74.3 68.3 67.8 70.6 71.0 66.6 65.4 73.3 74.3 70.8 53.6 40.0 15.6 15.7 15.4 15.6`
+· wave lines: `C1 wall 71.46 req 4 err 0 comp 2048 dec_agg 35.3 fleet 28.7 perstream 36.1 fill 1.000 itl_p50 28.0 itl_p95 54.7` · `C4 wall 355.20 req 16 err 0 comp 8192 dec_agg 19.2 fleet 23.1 perstream 7.9 fill 1.000 itl_p50 77.7 itl_p95 144.7` · canary `5/5`, `cross_leaks 0`, `admission-fails 0`, `ALL-DONE failed=0`.
+
+Clause board, best arm (328d), against the §328 frozen gate:
+(a) C1 decode `35.3` vs `>= 54.45` **FAIL** · C4 decode-agg `19.2` vs `>= 72` **FAIL** · C4 fleet `23.1` vs `>= 75` **FAIL**.
+(b) fill `1.000` PASS · `failed 0` PASS · `cross_leaks 0` PASS · canary `5/5` LEG B PASS · census `refused 0 spin_wait_nodes 0 split_violations 0 leaks 0` PASS.
+(c) tier 3,792 slots, `resident pairs 3,314` at close (`>= 3,200 live slots`) PASS.
+(d) `STRATA_WINDOW_MAX_T=16` held · graph bucket keys untouched · zero `strata_engine` link · frozen `build-303` and
+`~/g9/opt298/` untouched · canonical serve left DOWN — PASS.
+`OVERLOADED`: the opt328 runner emits no OVERLOADED probe line and the engine log has 0 occurrences; `time_in_gaps`:
+the opt328 runner has no gaps block (the §327c LEG B C4 reading was 0.76%).  Both are unmeasured on this arm, not passed.
+
+**HARD STOP per the §327 law: clause (a) FAILs on all three lines, so `thirteenthd/decode-cost` is NOT merged into
+`hydragen-v2`.**
+
+What the two arms settled, for the gate re-write:
+1. The ranking fix is real and stays: hit `50.86% -> 62.41%`, per-layer share up across layers 0-42 (`45-66% -> 49-76%`),
+   pool `0.298 -> 0.238 ms/call`, C1 window `30.69 -> 27.43 ms`, C4 T=4 window `81.99 -> 73.08 ms`, C1 dec `32.3 -> 35.3`,
+   C4 per-stream `7.1 -> 7.9`.
+2. Cadence is a trap: epoch 8 × 2,048 without a band thrashes — 482,053 swaps / 794 GiB of blob DMA queued on the
+   window stream — and the C1 window went UP to 40.66 ms while its pool term fell.  epoch 32 × 2,048 with a 50% band
+   spends 146,022 swaps / 240 GiB and is the promoted shape.
+3. The C1 bar is out of reach for residency work at this tier size.  At T=1 the window is `27.43 = pool 10.81 + a
+   non-pool floor of ~16.6 ms` (`pub_wait 12.3 + exec 5.8 + upload/combine 0.9`).  The frozen `v0a-v3` comparator's
+   ENTIRE C1 window was 16.5 ms: v2 already pays the frozen window cost as its floor and the CPU expert pool is
+   overhead on top.  `54.45` needs `<= 18.4 ms/window`, i.e. the pool at `<= ~2 ms`, i.e. ~95% hit — while §308's trace
+   scores a PERFECT per-layer LRU at 92% on 3,936 slots and the epoch policy reaches 62.4% on 3,792.  The remaining
+   lever is the miss path itself (~60 µs of CPU expert FFN per miss entry), not the slot ranking.
+4. The C4 bar is not a decode-window question: 8,192 completion tokens at `itl_p50 77.7 ms` over 4 streams is ~159 s of
+   the 355.2 s wall inside decode windows; the other ~196 s is prompt/bulk and non-window serve time.  Even a zero-pool
+   window leaves the wave far above `72 tok/s`, so C4 needs Track B's prefill/gap fix as well.
+5. Layers 44-47 stay cold (`15.4-15.7%`) under every policy tried: 79 slots per layer cannot cover their routed mass.
+   Per-layer slot ranges are `ExpertCache` geometry, outside Track A's file scope.
+
+State: `bench.lock` released `2026-12-05T10:37:55Z` (verified absent), GPU idle, canonical serve DOWN, `~/g9/opt298/`
+and `build-303` untouched.  Artifacts `/var/tmp/opt328/` (`status-328.txt`, `v2-328{a,c,d}-agfix.json`,
+`logs/strata-v2-328{a,c,d}-fix.log`); tree `/var/tmp/hydragen-328`.
