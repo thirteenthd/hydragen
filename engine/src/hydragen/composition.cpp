@@ -259,6 +259,12 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             const int64_t fn = (int64_t) (cfg_.pcie_frac * 256.0);
             disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, fn));
             sink_.pcie_mode = 1;
+            // The pool gates each PCIe fetch on `fetches < P.staging_cap` (expert_source.cpp:5113) before it even
+            // looks at the mode, so a sink that leaves the cap at 0 plans no PCIe group at all.  Mode 1 never
+            // touches the staging buffer itself - ptr2 carries the arena's device alias and the copy-engine fetch
+            // is skipped (P.fetch is called with 0 blobs when pcie_mode != 0) - so the cap is asked for without a
+            // buffer, at the pool's own hard limit of 64 groups per layer.
+            sink_.staging_cap = 64;
             int64_t pcie_layers = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (disp_.src->pcie_layer(l)) ++pcie_layers;
