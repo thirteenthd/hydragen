@@ -1449,8 +1449,14 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         // the Hadamard fields set on the copy - expert_layout() hands back a const reference.
         sk::NativeExpertLayout L = sk::native_expert_layout(bf.gu_type, bf.d_type, N, NFF);
         if (bf.had_d) { L.had_block = bf.had_block; L.d_signs = had_sh_; }
+        // §333: the probe's expert-hit span (slots 13/14) belongs to THIS launch under the bypass - the pool's
+        // publish never launches a VRAM group here, and on a zero-miss layer its dispatch is skipped entirely, so
+        // gating the pair on the bypass and recording it on hit_stream_ keeps the span real for every layer-window
+        // instead of leaving a pair of events unrecorded for the probe to read.
+        t1_rec(layer, 13, hit_stream_);
         sk::native_expert_grouped(L, hp.ptr, hp.start, hp.counts, hp.dst, hp.tok, (int64_t) sink_.cap,
                                   (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, bp_out_, (void*) hit_stream_, 0);
+        t1_rec(layer, 14, hit_stream_);
         if (cudaGetLastError() != cudaSuccess) {
             failed_ = true;
             err_ = "execute layer " + std::to_string(layer) + ": native_expert_grouped (device plan) failed";
@@ -1535,7 +1541,10 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     int32_t* dst = h.plan_dev_ + 4 + (h.sink_.cap + 1);
     int32_t* tok = dst + h.sink_.cap;
     unsigned long long* gp = (unsigned long long*) (h.plan_dev_ + h.ptr_off_);
-    h.t1_rec(h.disp_.layers, 13, s);   // §332: the GPU expert-hit span (the grouped launch) bracketed here
+    // §332: the GPU expert-hit span (the grouped launch) bracketed here.  §333: under the bypass the pair belongs
+    // to the device-resolved launch on hit_stream_ (execute records it there), and these two events are the SAME
+    // handles - recording them here would overwrite that span with an empty one.
+    if (!h.bypass_) h.t1_rec(h.disp_.layers, 13, s);
     // §333: under the bypass the pair already brackets the DEVICE-resolved launch on hit_stream_.  Recording it
     // again here would re-point ev_hit_b_ at this stream's PCIe launch, and the hit add's wait on ev_hit_b_
     // would then read hit_out_ rows the device launch had not finished writing.  The PCIe launch needs no event
@@ -1565,8 +1574,9 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     if (!h.bypass_ && cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) {
         h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return;
     }
-    h.t1_rec(h.disp_.layers, 14, s);
+    if (!h.bypass_) h.t1_rec(h.disp_.layers, 14, s);   // §333: the bypass records this pair on hit_stream_
     (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
+    (void) cudaGetLastError();            // ...and its status is not a launch failure for the next wrapper
 }
 
 // ------------------------------------------------------------------ fetch: the pool and the combine (post)
@@ -1689,6 +1699,10 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
         }
+        // Informational queries must not leave their status in the last-error slot: every launch wrapper here
+        // decides its own success with cudaGetLastError(), and a NotReady or a failed elapsed read would be
+        // reported as the next layer's kernel launch failing.
+        (void) cudaGetLastError();
     } else {
         if (bypass_) {
             // §333: this layer owes CPU work, so the activations cross now - execute() skipped the copy because
@@ -1783,6 +1797,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             ++st_.hit_layers;
             if (cudaEventQuery(ev_hit_b_) == cudaErrorNotReady) ++st_.overlapped_layers;   // GPU still busy
             if (cudaEventQuery(ev_hit_a_) == cudaSuccess) ++st_.hit_started_layers;   // GPU ran beside the pool
+            // A NotReady from a census query is a counter, not a launch failure: clear it, or the next launch
+            // wrapper's cudaGetLastError() reports it as its own and latches a window that never faulted.
+            (void) cudaGetLastError();
         }
     }
     // §332: the per-token residency anatomy the census cannot answer.  A T=1 layer-window is ALL-GPU when
@@ -1835,6 +1852,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 float ms = 0.f;
                 if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
             }
+            (void) cudaGetLastError();   // the census read's status is not the next launch's failure
         }
     }
     t1_rec(layer, 9, s);   // §332: the parts upload ends here
@@ -2141,7 +2159,15 @@ void CompositionHook::t1_read_prev() {
     const int nl = (int) model_->geometry().n_layers;
     float ms = 0.f;
     auto span = [&](int i, int j) -> double {
-        if (cudaEventElapsedTime(&ms, t1_ev_[i], t1_ev_[j]) != cudaSuccess) { ++t1_.span_stalls; return 0.0; }
+        if (cudaEventElapsedTime(&ms, t1_ev_[i], t1_ev_[j]) != cudaSuccess) {
+            ++t1_.span_stalls;
+            // Clear it.  Every launch wrapper in this core decides its own success with cudaGetLastError(), so a
+            // probe span whose events were never recorded would otherwise be reported as the NEXT layer's kernel
+            // launch failing - observed as `gdn_state_in failed: invalid resource handle` on a zero-miss layer,
+            // where the §333 bypass skips the pool dispatch and with it publish_hit_plan's 13/14 records.
+            (void) cudaGetLastError();
+            return 0.0;
+        }
         ++t1_.span_reads;
         return (double) ms;
     };
