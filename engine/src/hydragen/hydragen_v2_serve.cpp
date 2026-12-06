@@ -625,6 +625,10 @@ bool prefix_no_reown() {
     static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_NO_REOWN") != nullptr;
     return on;
 }
+bool prefix_touch_owner() {
+    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TOUCH_OWNER") != nullptr;
+    return on;
+}
 
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 bool ck_adopt(Engine& E, Slot& r) {
@@ -681,9 +685,23 @@ bool ck_adopt(Engine& E, Slot& r) {
         // The shared prime is the most-adopted boundary in the process and, being saved first, the first entry
         // in the LRU: the shipped order evicts it while conversations nobody will ask again stay pinned.  Moving
         // the adopted key to the back makes the LRU mean what its name says.
-        for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
-            if (*q == use_key) { E.ckpt_lru.erase(q); break; }
-        E.ckpt_lru.push_back(use_key);
+        // HYDRAGEN_V2_PREFIX_TOUCH_OWNER widens the touch to the whole owning conversation.  ck_trim evicts by
+        // OWNER (ck_drop_owner), so a single-key touch leaves the rest of that group at the front and the first
+        // trim that lands on the group takes the adopted boundary down with it: the 332b tc2t board printed
+        // `evicts 1` and then four C4 Turn-1 requests walked 261 radix pages with `present 0` - the prime's pages
+        // mapped, its state gone.  If the eviction unit is the owner, the LRU has to rank owners.
+        const int64_t ow = E.ckpt.count(use_key) ? E.ckpt[use_key].owner : -1;
+        const bool group = prefix_touch_owner() && ow >= 0;
+        std::vector<uint64_t> moved;
+        for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end();) {
+            bool take = *q == use_key;
+            if (!take && group) {
+                auto it = E.ckpt.find(*q);
+                take = (it != E.ckpt.end() && it->second.owner == ow);
+            }
+            if (take) { moved.push_back(*q); q = E.ckpt_lru.erase(q); } else { ++q; }
+        }
+        for (uint64_t k : moved) E.ckpt_lru.push_back(k);
     }
     // Adoption moves ownership to the adopting conversation, so a boundary shared by four conversations ends up
     // owned by whichever one asked last - and ck_drop_owner then takes the shared prime down with that one
@@ -1552,13 +1570,15 @@ int main(int argc, char** argv) {
     // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
-                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d\n",
+                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
+                "touch_owner %d\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
                 (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
-                (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown());
+                (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
+                (int) prefix_touch_owner());
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
