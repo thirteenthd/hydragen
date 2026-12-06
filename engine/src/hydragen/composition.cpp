@@ -230,6 +230,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // calls the kernel and the v2 path stays byte-identical (owner rule).  The frozen v0a-v3 arms pass 0.8.
         static const char* const rp_env = std::getenv("STRATA_ROUTE_PRIOR");
         route_prior_ = strata::route_prior_resolve(rp_env, false, false, 0.0);
+        // §333: the device-resolved hit plan.  Resolved HERE, before alloc_window(), because the residency
+        // mirror it reads is sized by the same test.  Default OFF: no block, no stream, no event, and every
+        // branch below tests bypass_ before it changes anything (#4402 - the unset arm is byte-identical).
+        bypass_ = env_on("HYDRAGEN_V2_HIT_BYPASS", false) && cfg_.use_hits && !res_.empty() &&
+                  sk::cpu::expert_layout().native;
         res_dirty_ = true;
         const int64_t cap = (int64_t) sk::kWindowMaxT * topk_;
         // The pool writes every plan array unconditionally - start2[fetches] included, even with no PCIe share -
@@ -261,6 +266,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         disp_.cache_base = xc.device_slot(0);
         disp_.cache_slot_off = xc.slot_offsets();
         disp_.cache_blob = (int64_t) sk::cpu::expert_layout().max_blob;
+        bp_nslots_ = (int32_t) xc.full_slots();   // §333: the device writer bounds a slot before it trusts it
         disp_.plan = &sink_;
         /// §328f (PCIe expert streaming on the decode path).  The v2 window asked the pool for a plan and got one,
         /// but never told it what SHARE of the misses may come over PCIe: `pcie_num` stayed 0, so
@@ -347,6 +353,14 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         std::fprintf(stderr, "v2 t1 probe: ON (HYDRAGEN_V2_T1_PROBE): per-stage GPU spans and host walls for T=1 "
                              "decode windows only; %d cudaEventRecord entries per layer-window are counted and "
                              "reported, because they perturb the wall they measure\n", kT1PerLayer);
+    if (bypass_ && !bypass_open(err)) { close(); return false; }
+    if (bypass_)
+        std::fprintf(stderr, "v2 hit bypass: ON (HYDRAGEN_V2_HIT_BYPASS): native_expert_grouped for the resident "
+                             "share is planned ON DEVICE from ids_dev_ + the residency mirror and issued beside "
+                             "the publish, so it never waits for the host plan; the miss list the same kernel "
+                             "emits lets the host SKIP the pool dispatch, the streamed-row zeroing, the parts "
+                             "upload and the hit add when a layer-window has no misses.  Skip and pipeline only "
+                             "- no device-side wait on host state exists in this path\n");
     open_ = true;
     return true;
 }
@@ -426,7 +440,7 @@ bool CompositionHook::alloc_window(std::string& err) {
     // §331f: the route prior's device residency mirror.  Allocated ONLY when the prior is on, so an arm with
     // STRATA_ROUTE_PRIOR unset moves neither the VRAM budget nor the launch sequence by a byte.  48 x 512 int32
     // = 96 KiB, plus the same pinned on the host for a non-stalling upload.
-    if (route_prior_ > 0.0f && !res_.empty()) {
+    if ((route_prior_ > 0.0f || bypass_) && !res_.empty()) {
         if (!alloc((void**) &res_dev_, (size_t) g.n_layers * (size_t) g.n_expert, 4, "res_dev")) return false;
         if (!host_pin((void**) &h_res_dev_, res_.size() * sizeof(int32_t), "h_res_dev", err)) return false;
         res_dirty_ = true;
@@ -489,6 +503,19 @@ void CompositionHook::free_window() {
     nat_xr_win_ = nullptr;
     if (ev_hit_a_) { cudaEventDestroy(ev_hit_a_); ev_hit_a_ = nullptr; }
     if (ev_hit_b_) { cudaEventDestroy(ev_hit_b_); ev_hit_b_ = nullptr; }
+    // §333: the bypass's own block, stream and events (all null unless the gate was on).
+    if (dplan_dev_) cudaFree(dplan_dev_);
+    if (miss_dev_) cudaFree(miss_dev_);
+    if (slot_off_dev_) cudaFree(slot_off_dev_);
+    if (dhit_scratch_) cudaFree(dhit_scratch_);
+    if (h_miss_) cudaFreeHost(h_miss_);
+    dplan_dev_ = miss_dev_ = nullptr; slot_off_dev_ = nullptr; dhit_scratch_ = nullptr; h_miss_ = nullptr;
+    if (ev_xq_) { cudaEventDestroy(ev_xq_); ev_xq_ = nullptr; }
+    if (ev_pub_x_) { cudaEventDestroy(ev_pub_x_); ev_pub_x_ = nullptr; }
+    if (ev_miss_) { cudaEventDestroy(ev_miss_); ev_miss_ = nullptr; }
+    if (hit_stream_) { cudaStreamDestroy(hit_stream_); hit_stream_ = nullptr; }
+    bp_nslots_ = 0; bypass_ = false;
+    bp_layers_ = bp_skip_ = bp_mismatch_ = bp_entries_ = 0;
     res_.clear(); h_plan_.clear(); h_ptr_ = nullptr; sink_ = strata::core::GpuPlanSink{};
     res_dirty_ = false; route_prior_ = 0.0f;
     if (ev_sh_fork_) { cudaEventDestroy(ev_sh_fork_); ev_sh_fork_ = nullptr; }
@@ -537,6 +564,15 @@ void CompositionHook::close() {
         t1_pending_ = false;
         t1_dump();
     }
+    // §333: what the bypass actually skipped.  Reported on its own line so a board arm reads it without the
+    // anatomy probe; a mismatch count above 0 is a hard stop, not a rounding error.
+    if (bypass_ && bp_layers_ > 0)
+        std::fprintf(stderr,
+                     "v2 hit bypass layer-windows %lld | host path SKIPPED (zero misses) %lld (%.2f%%) | expert "
+                     "rows computed from the device plan %lld | device/host plan mismatches %lld\n",
+                     (long long) bp_layers_, (long long) bp_skip_,
+                     100.0 * (double) bp_skip_ / (double) bp_layers_, (long long) bp_entries_,
+                     (long long) bp_mismatch_);
     for (cudaEvent_t& e : t1_ev_) if (e) cudaEventDestroy(e);
     t1_ev_.clear();
     if (ev_win_a_) { cudaEventDestroy(ev_win_a_); ev_win_a_ = nullptr; }
@@ -1328,12 +1364,88 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     }
     t1_rec(layer, 4, s);   // §332: the router and (opt-in) the residency prior end here
 
+    // §333: the device-resolved hit plan.  ids_dev_ and res_dev_ are already on this stream, so the resident
+    // share of this window's routed experts is planned and launched HERE instead of after the ids cross to the
+    // host and the pool's plan crosses back - the §332 anatomy priced that round-trip at 7.82 ms of host wait
+    // per T=1 token against 0.51 ms of actual transfer.  The q8_1 quantize moves with the launch, because the
+    // grouped kernel reads nat_xq_win_ and must not read it before it is written.
+    //
+    // hit_stream_ forks at ev_xq_, a stream-event edge and the only edge this path needs: the plan kernel reads
+    // ids_dev_ and res_dev_ (both written earlier on cap_) and the grouped launch reads nat_xq_win_ (written
+    // just now).  Nothing on hit_stream_ looks at host state, so there is nothing there for it to wait for -
+    // which is what keeps spin_wait_nodes at 0 by construction, not by inspection.  The launch gets its own
+    // scratch: the host plan's PCIe launch runs on the fetch stream beside it and the two must not share one.
+    //
+    // The residency tier cannot move under this launch: swaps happen at the residency epoch boundary in
+    // begin_window, never mid-window, and the PCIe share streams from the pool's own arena (mode 1 reads the
+    // arena's device alias; the copy-engine fetch is skipped), not from the tier's slots.
+    if (bypass_) {
+        // The plan kernel reads this layer's residency row from res_dev_, so the mirror must be current: the
+        // route-prior block above uploads it only when the prior is on.  A memcpy on this stream, never a wait.
+        if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
+        const auto& blay = sk::cpu::expert_layout();
+        const auto& bf = blay.fmt[(size_t) layer];
+        const float* bxsrc = mixed_;
+        if (bf.had_gu && had_gu_any_) {
+            sk::hadamard_rows(mixed_, nat_xr_win_, n, N, bf.had_block, had_sx_, (void*) s);
+            bxsrc = nat_xr_win_;
+        }
+        sk::quantize_q8_1_rows(bxsrc, n, N, nat_xq_win_, (void*) s);
+        if (cudaEventRecord(ev_xq_, s) != cudaSuccess ||
+            cudaStreamWaitEvent(hit_stream_, ev_xq_, 0) != cudaSuccess) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass fork failed"; return;
+        }
+        v2k::HitPlan hp;
+        hp.ids = ids_dev_;
+        hp.res_row = res_dev_ + (size_t) layer * (size_t) NE;
+        hp.n_expert = (int) NE;
+        hp.n_slots = bp_nslots_;
+        hp.n_entries = n * (int) K;
+        hp.K = (int) K;
+        hp.cache_base = (unsigned long long) (uintptr_t) disp_.cache_base;
+        hp.blob_bytes = (unsigned long long) disp_.cache_blob;
+        hp.slot_off = (const unsigned long long*) disp_.cache_slot_off;
+        hp.counts = dplan_dev_;
+        hp.start = dplan_dev_ + 4;
+        hp.dst = dplan_dev_ + 4 + (int) (sink_.cap + 1);
+        hp.tok = hp.dst + (int) sink_.cap;
+        hp.ptr = (unsigned long long*) (dplan_dev_ + ptr_off_);
+        hp.miss = miss_dev_;
+        hp.cap = (int) sink_.cap;
+        if (!v2k::resolve_hit_plan(hp, hit_stream_)) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": resolve_hit_plan failed"; return;
+        }
+        if (cudaMemcpyAsync(h_miss_, miss_dev_, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
+                            hit_stream_) != cudaSuccess ||
+            cudaEventRecord(ev_miss_, hit_stream_) != cudaSuccess ||
+            cudaEventRecord(ev_hit_a_, hit_stream_) != cudaSuccess) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass miss copy failed";
+            return;
+        }
+        const sk::NativeExpertLayout L = sk::native_expert_layout(bf.gu_type, bf.d_type, N, NFF);
+        if (bf.had_d) { L.had_block = bf.had_block; L.d_signs = had_sh_; }
+        sk::native_expert_grouped(L, hp.ptr, hp.start, hp.counts, hp.dst, hp.tok, (int64_t) sink_.cap,
+                                  (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, hit_out_, (void*) hit_stream_, 0);
+        if (cudaGetLastError() != cudaSuccess) {
+            failed_ = true;
+            err_ = "execute layer " + std::to_string(layer) + ": native_expert_grouped (device plan) failed";
+            return;
+        }
+        if (cudaEventRecord(ev_hit_b_, hit_stream_) != cudaSuccess) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass event b failed"; return;
+        }
+        ++bp_layers_;
+    }
+
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
     t1_rec(layer, 5, s);   // §332: 5 -> 6 below IS the publish DtoH transfer span on this stream
-    if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+    // §333: under the bypass the activations do not cross until the host knows whether it needs them - about
+    // half the T=1 layer-windows never do.  The test is first in the || chain, so an unset arm issues exactly
+    // the same three copies in exactly the same order as before.
+    if ((!bypass_ && cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) ||
         cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaEventRecord(ev_pub_, s) != cudaSuccess) {
@@ -1399,9 +1511,20 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     int32_t* tok = dst + h.sink_.cap;
     unsigned long long* gp = (unsigned long long*) (h.plan_dev_ + h.ptr_off_);
     h.t1_rec(h.disp_.layers, 13, s);   // §332: the GPU expert-hit span (the grouped launch) bracketed here
-    if (cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return; }
-    sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
-                              h.hit_scratch_, h.hit_out_, (void*) s, 0);
+    // §333: under the bypass the pair already brackets the DEVICE-resolved launch on hit_stream_.  Recording it
+    // again here would re-point ev_hit_b_ at this stream's PCIe launch, and the hit add's wait on ev_hit_b_
+    // would then read hit_out_ rows the device launch had not finished writing.  The PCIe launch needs no event
+    // of its own: it is issued on the fetch stream, the same stream the add runs on.
+    if (!h.bypass_ && cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) {
+        h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return;
+    }
+    // §333: with the bypass on, the resident share was already planned and launched from the DEVICE plan on
+    // hit_stream_ beside the router.  The pool's plan is still built (it decides the PCIe share and the census
+    // counts the same entries), but launching its VRAM groups again would compute the same rows twice into the
+    // same output and race one scratch across two streams.
+    if (!h.bypass_)
+        sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
+                                  h.hit_scratch_, h.hit_out_, (void*) s, 0);
     /// §328f: the PCIe share, beside the CPU pool's jobs and on the same stream as the VRAM groups above (so the
     /// two launches cannot race each other's scratch).  The pool put its PCIe groups after the VRAM entries in the
     /// same dst/tok arrays, indexed by start2, with the blobs at the arena's device aliases in ptr2.  v1's
@@ -1414,7 +1537,9 @@ void CompositionHook::publish_hit_plan(void* ctx) {
         sk::native_expert_grouped(L, gp2, gs2, cnt + 2, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
                                   h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
     }
-    if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
+    if (!h.bypass_ && cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) {
+        h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return;
+    }
     h.t1_rec(h.disp_.layers, 14, s);
     (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
 }
@@ -1439,6 +1564,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     {
         TeleSpan tele_pub(tele_.on, tele_.ms_pub_wait);   // §328 A1: how much of the window is THIS wait
         TeleSpan t1_pubwait(t1_.on && n == 1, t1_.h_pub_wait);   // §332: the same wait, T=1 only
+        TeleSpan t1_pubwait4(t1_.on && n == 4, t1_.h_pub_wait4);   // §333: the same wait, T=4 (the bypass pays here too)
         if (cudaEventSynchronize(ev_pub_) != cudaSuccess) {
             failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the publish event failed"; return;
         }
@@ -1452,33 +1578,109 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // THIS stream before the pool's own jobs start.  The residency table is static, so the decision is exact.
     const bool hits_on = cfg_.use_hits && !res_.empty();
     int n_hit_rows = 0;
+    bool bp_zero = false;   // §333: this layer-window has no CPU miss at all (the device plan and the host agree)
     if (hits_on) {
-        const auto& lay = sk::cpu::expert_layout();
-        const auto& f = lay.fmt[(size_t) layer];
-        const float* xsrc = mixed_;
-        if (f.had_gu && had_gu_any_) {
-            sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
-            xsrc = nat_xr_win_;
-        }
-        sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
-        t1_rec(layer, 7, s);   // §332: the q8_1 activation quant ends here
-        for (int i = 0; i < n * (int) K; ++i)
-            if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
-                std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
-                ++n_hit_rows;
+        if (!bypass_) {   // §333: under the bypass execute() already quantized on the window stream, beside the
+                          // launch that reads it; repeating it here would quantize the same rows twice.
+            const auto& lay = sk::cpu::expert_layout();
+            const auto& f = lay.fmt[(size_t) layer];
+            const float* xsrc = mixed_;
+            if (f.had_gu && had_gu_any_) {
+                sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
+                xsrc = nat_xr_win_;
             }
+            sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+        }
+        t1_rec(layer, 7, s);   // §332: the q8_1 activation quant ends here
+        if (bypass_) {
+            // §333: the host's own read of the same two tables the device plan read.  The miss list the device
+            // emitted lands on hit_stream_, forked at ev_xq_ BEFORE the publish was even enqueued, so by the
+            // time the publish wait above returned this copy has usually landed: the wait below is a driver
+            // entry, not a stall.  The two views must agree ENTRY FOR ENTRY - the GPU has already computed the
+            // rows the device plan named, so a set that differs from the host's would either compute a row
+            // twice or leave one out of the combine.  A disagreement latches the window: same class of defect
+            // as plan_rejects != 0, and stale parts must never ride into a combine.
+            if (cudaEventSynchronize(ev_miss_) != cudaSuccess) {
+                failed_ = true;
+                err_ = "fetch layer " + std::to_string(layer) + ": the device miss list never landed";
+                return;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            int hmi[512];
+            int host_miss = 0;
+            for (int i = 0; i < n * (int) K; ++i) {
+                const int32_t e = h_ids_[i];
+                const int32_t sl = (e >= 0 && e < (int32_t) g.n_expert)
+                                       ? res_[(size_t) layer * (size_t) g.n_expert + (size_t) e] : sc::kNotResident;
+                if (sl >= 0 && sl < bp_nslots_) continue;   // resident: the GPU already has this row
+                if (host_miss < 512) hmi[host_miss] = i;
+                ++host_miss;
+            }
+            const int dev_miss = (int) h_miss_[0];
+            if (dev_miss != host_miss || host_miss > (int) sink_.cap) {
+                ++bp_mismatch_; failed_ = true;
+                err_ = "fetch layer " + std::to_string(layer) + ": the device hit plan sees " +
+                       std::to_string(dev_miss) + " misses, the host sees " + std::to_string(host_miss);
+                return;
+            }
+            for (int m = 0; m < host_miss; ++m)
+                if ((int32_t) h_miss_[1 + m] != hmi[m]) {
+                    ++bp_mismatch_; failed_ = true;
+                    err_ = "fetch layer " + std::to_string(layer) + ": the device hit plan and the host disagree on miss " +
+                           std::to_string(m);
+                    return;
+                }
+            bp_zero = (host_miss == 0);
+            if (bp_zero) ++bp_skip_;
+        }
+        if (!bp_zero)
+            for (int i = 0; i < n * (int) K; ++i)
+                if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
+                    std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+                    ++n_hit_rows;
+                }
         pub_stream_ = s;
-        pub_entries_ = 0;
+        // §333: with no misses the pool never runs, so publish_hit_plan never sets pub_entries_; the device
+        // plan launched every routed entry, and that is what the census below must count.
+        pub_entries_ = bp_zero ? n * (int) K : 0;
     }
     // The verify-window pool path (expert_source.cpp:4933) - the arm the shipped engine runs for a native pack.
     // The single-token `expert_pool_dispatch` REFUSES native packs (plan v0.3 P6); calling it left every layer's
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
     disp_.layers = layer;
-    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
+    if (bp_zero) {
+        // §333: nothing to dispatch.  Every routed row was computed on the GPU beside the router, so the pool
+        // call, the streamed-row zeroing above and the parts upload below are all skipped, and the combine
+        // reads the GPU's rows where parts_dev_ would have been.  The shipped engine has the same shape for
+        // the same case (native_moe_combine_multi_hits, "0.0f + hit[i], without the zero fill and the add
+        // launch"), which is why this is a skip and not a different arithmetic.
+        bp_entries_ += (int64_t) n * K;
+        // The census's gpu_hit comes from this pair; a skipped layer never reaches the add block where the
+        // elapsed time is read, so read it here - a query, never a wait.  A layer whose launch is still running
+        // simply does not add to gpu_hit this window, which makes the bypass arm's gpu_hit a lower bound.
+        if (cudaEventQuery(ev_hit_b_) == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+        }
+    } else {
+        if (bypass_) {
+            // §333: this layer owes CPU work, so the activations cross now - execute() skipped the copy because
+            // about half the T=1 layer-windows never need it.  The fetch stream already waits on the executor's
+            // join event from execute(), so this copy cannot pass the mixer's write to mixed_, and the next
+            // layer's write is queued behind this stream's own end event.
+            if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaEventRecord(ev_pub_x_, s) != cudaSuccess || cudaEventSynchronize(ev_pub_x_) != cudaSuccess) {
+                failed_ = true;
+                err_ = "fetch layer " + std::to_string(layer) + ": the late activation publish failed";
+                return;
+            }
+        }
+        sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
+        st_.pool_calls += n;
+    }
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     t1_rec(layer, 8, s);   // §332: the pool dispatch ends (its grouped launch was enqueued inside it)
-    st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
     res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
@@ -1487,7 +1689,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     /// plain `copy_from_mapped`.  The resident rows were zeroed before the dispatch; the streamed ones are zeroed
     /// HERE, before the parts cross, or the combine adds a stale row on top of the GPU's answer.
     int pcie_now = 0;
-    if (hits_on && disp_.pcie_num > 0 && sink_.counts[2] > 0) {
+    // §333: on a skipped layer the pool never ran, so sink_.counts[2] is the PREVIOUS layer's PCIe plan - reading
+    // it here would zero rows this layer does not own and inflate the streaming counters.
+    if (!bp_zero && hits_on && disp_.pcie_num > 0 && sink_.counts[2] > 0) {
         const int32_t e0 = sink_.start2[0], e1 = sink_.counts[1];
         for (int32_t j = e0; j < e1; ++j) {
             const int32_t i = sink_.dst[j];
@@ -1524,11 +1728,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // each row belongs to (begin_window fills it for this window).
         if ((int) row_ctx_.size() == n) {
             row_hit_win_.assign((size_t) n, 0);
+            if (bp_zero) {
+                // §333: the pool's plan list is the usual basis, and it did not run this layer.  Every entry
+                // was resident and GPU-computed, so each row owes K hits - the same number the plan would show.
+                for (int row = 0; row < n; ++row) row_hit_win_[(size_t) row] = (int) K;
+            } else {
             const int32_t vend = sink_.counts[2] > 0 ? sink_.start2[0] : sink_.counts[1];
             for (int32_t j = 0; j < vend; ++j) {
                 const int32_t i = sink_.dst[j];
                 if (i < 0 || i >= n * (int) K) continue;
                 ++row_hit_win_[(size_t) i / (size_t) K];
+            }
             }
             for (int row = 0; row < n; ++row) {
                 auto it = streams_.find(row_ctx_[(size_t) row]);
@@ -1561,6 +1771,15 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             if ((int64_t) n * K - (pub_entries_ - pcie_now) <= 0) ++t1_.all_vram_layers;
         }
     }
+    // §333: the same anatomy on the T=4 path, where the bypass's saving has to show too.  Host counters only:
+    // the event chain stays T=1-only, so a T=4 window pays no extra cudaEventRecord.
+    if (t1_.on && n == 4) {
+        ++t1_.layers4;
+        if (hits_on) {
+            if ((int64_t) n * K - pub_entries_ <= 0) ++t1_.zero4;
+            if ((int64_t) n * K - (pub_entries_ - pcie_now) <= 0) ++t1_.all_vram4;
+        }
+    }
     if (disp_.fail != nullptr) {   // a latched pool failure is fatal: never let stale parts ride on
         failed_ = true;
         err_ = "fetch layer " + std::to_string(layer) + ": expert pool: " + disp_.fail;
@@ -1571,14 +1790,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
         TeleSpan tele_up(tele_.on, tele_.ms_upload);
         TeleSpan t1_up(t1_.on && n == 1, t1_.h_upload);   // §332: the same span, T=1 only
+        TeleSpan t1_up4(t1_.on && n == 4, t1_.h_upload4);   // §333: the same span, T=4
         // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
         // stream and joins the shared expert by event; the executor's own event rejoins this stream to the window.
         float* y_dev = nullptr;
         if (cudaHostGetDevicePointer((void**) &y_dev, h_ymiss_, 0) != cudaSuccess || !y_dev) {
             failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
         }
-        sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
-        if (hits_on && pub_entries_ > 0) {
+        // §333: with no misses there are no parts to upload and nothing to add - the GPU's rows are already in
+        // hit_out_ and the combine reads them there.
+        if (!bp_zero) sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+        if (!bp_zero && hits_on && pub_entries_ > 0) {
             // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
             // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
             sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
@@ -1595,12 +1817,20 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
+    // §333: a zero-miss layer's routed rows never left the GPU.  hit_out_ carries them in exactly the parts
+    // layout (row token*K + k), because the device plan wrote ent_dst = the entry index; a zeroed parts row
+    // plus moe_hit_add is the same value, so the combine's arithmetic is unchanged.  The rows are ordered
+    // behind the launch by a stream-event edge - the join, never a wait node.
+    if (bp_zero && cudaStreamWaitEvent(s, ev_hit_b_, 0) != cudaSuccess) {
+        failed_ = true; err_ = "fetch: the device expert launch could not join the combine"; return;
+    }
+    float* cbase = bp_zero ? hit_out_ : parts_dev_;
     static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
     if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
-        sk::native_moe_combine_multi(parts_dev_, w_dev_, shared_, bo_, N, K, n, (void*) s);
+        sk::native_moe_combine_multi(cbase, w_dev_, shared_, bo_, N, K, n, (void*) s);
     else
         for (int t = 0; t < n; ++t)
-            sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
+            sk::native_moe_combine(cbase + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
@@ -1798,6 +2028,39 @@ void CompositionHook::tele_dump(int64_t windows) const {
 // env unset the ring stays empty and t1_rec() never reaches a CUDA call, which is the byte-identical half
 // of the #4402 proof (the other half is the A/B: the token stream is identical with the probe ON too,
 // because an event record observes a stream, it never orders one).
+// §333: the device-resolved hit plan's own state, allocated only when the gate is on, so an unset arm moves
+// neither the VRAM budget nor the launch sequence by a byte.  The plan block is the shipped layout at its OWN
+// address: the §328f law says two writers need two blocks - one bad offset there aliased start2 onto ptr2 and
+// produced `copy_from_mapped launch: an illegal memory access` on the first window of the first request.
+bool CompositionHook::bypass_open(std::string& err) {
+    const sc::ModelGeometry& g = model_->geometry();
+    if (sink_.cap <= 0 || sink_.cap > 512) {
+        err = "CompositionHook: the bypass needs a plan cap within 512"; return false;
+    }
+    if (bp_nslots_ <= 0) { err = "CompositionHook: the bypass needs the tier's slot count"; return false; }
+    if (cudaMalloc((void**) &dplan_dev_, (size_t) h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &miss_dev_, (size_t) (sink_.cap + 1) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&dhit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess) {
+        err = "CompositionHook: the bypass plan block failed"; return false;
+    }
+    if (!host_pin((void**) &h_miss_, (size_t) (sink_.cap + 1) * sizeof(int32_t), "h_miss", err)) return false;
+    if (disp_.cache_slot_off) {   // a variable-stride arena: mirror the offsets the shipped writer reads
+        if (cudaMalloc((void**) &slot_off_dev_, (size_t) bp_nslots_ * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemcpy(slot_off_dev_, disp_.cache_slot_off, (size_t) bp_nslots_ * sizeof(unsigned long long),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "CompositionHook: the slot-offset mirror failed"; return false;
+        }
+    }
+    if (cudaEventCreate(&ev_xq_) != cudaSuccess || cudaEventCreate(&ev_pub_x_) != cudaSuccess ||
+        cudaEventCreate(&ev_miss_) != cudaSuccess) {
+        err = "CompositionHook: the bypass events failed"; return false;
+    }
+    if (cudaStreamCreateWithFlags(&hit_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "CompositionHook: the bypass stream failed"; return false;
+    }
+    return true;
+}
+
 bool CompositionHook::t1_open(std::string& err) {
     const int64_t nl = model_->geometry().n_layers;
     if (nl <= 0 || nl > kTeleMaxLayers) {
@@ -1819,6 +2082,9 @@ void CompositionHook::t1_begin_window() {
 }
 
 void CompositionHook::t1_end_window() {
+    // §333: the T=4 anatomy is host walls and counters, so it closes on every T=4 window; the event chain
+    // below stays T=1-only because its records perturb the wall they measure.
+    if (t1_.on && rows_.size() == 4) { ++t1_.windows4; t1_.h_pool4 += st_.ms_pool - t1_pool0_; }
     if (!t1_live_ || failed_) return;   // a window that latched a failure has an incomplete chain: drop it
     ++t1_.windows;
     t1_.h_pool += st_.ms_pool - t1_pool0_;
@@ -1887,6 +2153,20 @@ void CompositionHook::t1_dump() const {
                  100.0 * (double) t1_.all_vram_layers / (double) std::max<int64_t>(1, t1_.layers),
                  (long long) t1_.records, (double) t1_.records / w, (long long) t1_.span_reads,
                  (long long) t1_.span_stalls);
+    // §333: the same three host walls and the same zero-miss fraction on the T=4 path, per token.  The bypass
+    // is aimed at both, and the Architect's gate is T=4 host 40.43 -> <= 33 ms, so the saving has to be
+    // readable here rather than inferred from the tele's all-rows line.
+    if (t1_.layers4 > 0) {
+        const double w4 = (double) std::max<int64_t>(1, t1_.windows4);
+        std::fprintf(stderr,
+                     "v2 t1 probe T=4 windows %lld layer-windows %lld | host ms/window: pub_wait %.2f upload %.2f "
+                     "pool %.2f | layers with ZERO CPU-miss rows %lld/%lld (%.2f%%) | all VRAM-resident %.2f%%
+",
+                     (long long) t1_.windows4, (long long) t1_.layers4, t1_.h_pub_wait4 / w4, t1_.h_upload4 / w4,
+                     t1_.h_pool4 / w4, (long long) t1_.zero4, (long long) t1_.layers4,
+                     100.0 * (double) t1_.zero4 / (double) t1_.layers4,
+                     100.0 * (double) t1_.all_vram4 / (double) t1_.layers4);
+    }
     std::fflush(stderr);
 }
 
