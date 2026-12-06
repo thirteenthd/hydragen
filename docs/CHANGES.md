@@ -743,3 +743,122 @@ regression. Its cost is headroom: at 7,168 rows the open line reports `free 625 
 against `free 481 MiB` at 192/8, i.e. 144 MiB thinner and under the 512 MiB #2065 floor at that instant, even
 though no #2065 warning fired in any non-yield board. The two knobs in `a4d55468` should not merge: the fold
 is dead weight (measured 0) and the yield is unsafe.
+
+
+### §331h-b — the corrected arm pair: the per-layer floor recovers the mid-band, `cover_live` is what kills the tail, and the tail collapse is not a host-tier effect (build `build-331h2` @ `74a96446`, arms `v2-331h-c1` / `v2-331h-c0`)
+
+Two things moved between the 331m baseline and the 331h arm, and the phase-3 write-up treated them as one.
+The 331m `keep4086` baseline ran the serve default prefill ring (`prompt pass open, 7168 rows, ring 128 x
+2329600 B (pinned_host 1, groups 4)`); the 331h arm exported `HYDRAGEN_V2_PF_RING=192
+HYDRAGEN_V2_PF_RING_DEPTH=8` and its log prints `ring 192 ... groups 8`. The ring pair is Track B's variable and
+is armed only in Track B's arms now, so both arms below leave those two variables explicitly unset and measure
+at 128/4 — verified in-log on every `prompt pass open` line of both runs. Everything else is as phase 3 armed:
+`keep 4086`, `RESIDENCY_EPOCH 32`, `RESIDENCY_SWAPS 400` (disclosed against the 331m 2048), `RES_VERIFY 2`,
+`TEXT_CAPTURE 1`, `TIER_RESERVE_MIB` unset.
+
+**The per-layer instrument already existed; no new code was needed.** `composition.cpp:1623-1631` prints
+`v2 tele layers: 0:xx 1:xx ... 47:xx` whenever `HYDRAGEN_V2_DECODE_TELE=1`, which the runner sets on every arm,
+so the table is in every banked log. Its unweighted 48-layer mean reproduces the close census to ±0.01 on all
+five runs (22.17/22.18, 56.40/56.41, 59.52/59.52, 41.50/41.50, 60.85/60.86), which is what licenses reading it
+as the same counter the gate quotes, with lookups near-uniform per layer.
+
+**Units on the corrected bytes** (`ctest331hc.sh`, holder `units-331hc`, serve md5
+`17af89ddc91f11e3ba21befd4f411411`, core_test `4d6ebb1d708030513af2c9c824a3e885`): 339 tests, -j 4 leaves
+`cuda_spill_guard` + `gr_upmix_parity` + `ple_parity`; the -j 1 rerun leaves `cuda_spill_guard` + `ple_parity` —
+337/339 control-identical, the lineage control pair.
+
+**Gate table (binding form; baseline = 331m `keep4086`; `c1` = cover_live ON + floor, `c0` = cover_live OFF,
+floor alone).**
+
+| clause | gate | 331m keep4086 | 331h-hit | **c1 (cover ON)** | **c0 (cover OFF)** | verdict |
+|---|---|---|---|---|---|---|
+| C1 hit rate | ≥ 85% | 56.41% | 22.18% | 41.50% | **60.86%** | FAIL both; c0 is the best hit this line has produced (+4.45 over baseline) |
+| churn | ≤ 127,645 MiB | 209,237.4 | 77,540.6 | **105,815.8** | 147,425.3 | c1 **PASS**, c0 FAIL (−29.5% vs baseline) |
+| C1 decode | ≥ 54.45 | 31.6 | 26.3 | 28.2 | **34.9** | FAIL both; c0 best |
+| C4 T=4 window mean | ≤ 45 ms | 78.25 | 111.44 | 94.28 | **72.85** | FAIL both; c0 best |
+| C4 decode / fleet | ≥ 72 / ≥ 75 | 21.7 / 25.1 | 18.6 / 20.4 | 17.8 / 21.1 | **24.2 / 25.8** | FAIL both; c0 best |
+| per-request `time_in_gaps` (binding) | < 12% | 35.45% | 28.13% | 35.47% (w4 37.50%) | 35.86% (w4 37.97%) | FAIL both |
+| PRIME | ≥ 1,900 | 1177.4 | 1237.6 | 1180.9 | 1172.0 | FAIL both |
+
+Wall gap form (informational): c1 `wall_span 496.4 s`, `time_in_gaps_wall 9.57%`, 15 requests with a gap; c0
+`wall_span 411.7 s`, `time_in_gaps_wall 11.67%`, 15 requests with a gap.
+
+**Invariants — both arms hold.** c1: canary 4/5 `cross_leaks 0`, `residency verify: device read-backs checked
+294 MISMATCH 0 skipped 24`, `fill=1.00 errs=0` on both waves, census `spin_wait_nodes 0 split_violations 0 leaks
+0`, `overloaded-lines=0 kv-overflow=0 admission-fails=0 epoch-assert-fires=0`, live slots 3,314 with 3,314
+resident, `ALL-DONE failed=0`, dmon 520 samples max-fb 11,723 MiB. c0: canary **5/5** `cross_leaks 0`,
+`residency verify: device read-backs checked 320 MISMATCH 0 skipped 2`, `fill=1.00 errs=0`, the same four
+zero-counters, live slots 3,340 with 3,340 resident (and 3,314/3,314 on the steady restores), `ALL-DONE
+failed=0`, dmon 438 samples max-fb 11,723 MiB (331m band 11,637/11,723). Canonical serve left DOWN, `bench.lock`
+taken and released by both holders.
+
+**Text band (20 captured records per run, `texts330.py`).** `uniq_word_ratio` min/med/max: 331m keep4086
+0.085/0.292/0.711, 331h-hit 0.104/0.234/0.698, c1 0.099/0.275/0.652, c0 0.058/0.197/0.704; max repeated-trigram
+count 81 / 96 / 79 / 77. c1 sits inside the baseline range, c0 breaches it at the low end (0.058 vs 0.085) and
+at the median (0.197 vs 0.292) despite its 5/5 canary. The metric that moves most is the ChatML-echo signature —
+records whose top trigram is template leakage (`<|im_start|>...`): 3 of 20 on the baseline, 5 on 331h-hit, 7 on
+c1, 6 on c0. Both new arms are more repetitive than the 331m keep4086 band on that count; the canary pass rate
+does not track it.
+
+**Per-layer hit bands (percent, unweighted over the layers in the band).**
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331m keep0 (tier released) | 58.77 | 65.50 | 67.45 | 24.93 | 59.52 |
+| 331m keep4086 (shipped rule) | 53.94 | 61.79 | 65.09 | 23.93 | 56.40 |
+| 331h-hit (no floor, cover ON) | 76.87 | 12.50 | 0.16 | 0.23 | 22.17 |
+| **c1 (floor, cover ON)** | 79.58 | 61.32 | 19.0* | 0.23 | 41.50 |
+| **c0 (floor, cover OFF)** | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+
+\* c1's 23-41 band straddles its cliff: 23-31 = 39.54, layer 32 = 3.80, 33-41 = 0.14.
+
+Four facts come out of that table.
+
+1. The phase-3 diagnosis is confirmed by measurement, not inference. With `refill_full` + `cover_live` armed
+   against the global slot pool and no floor, layers 0-11 rise to 76.87 while layers 23-41 fall to 0.16: the
+   early layers seat the transition refill and the later layers get nothing.
+2. The per-layer floor at `74a96446` does its designed job on the mid-band — 12-22 goes 12.50 → 61.32 with
+   `cover_live` still ON — and moves the cliff from layer 23 to layer 32, but it cannot restore the tail: 33-47
+   at 0.18 is deader than the shipped rule's 42-47 at 23.93. That follows from the code: the floor caps a
+   layer's refill at that layer's own range width, so it cannot seat a layer whose range is empty.
+3. **`cover_live` is the tail killer, and the floor alone does not damage the tail.** With `cover_live` OFF the
+   tail is back at 42-47 = 24.38 mean with a floor of 15.0, indistinguishable from the shipped rule's 23.93/13.9
+   and from keep-OFF's 24.93/14.6, while every other clause improves (hit 60.86, C1 decode 34.9, C4 decode
+   24.2, C4 T=4 72.85). Global borrowing is not salvageable in its current form; the floor is.
+4. The trailing-layer collapse is not a host-tier capacity effect at all. Three different tier shapes — tier
+   released entirely (keep0), tier kept at 4,086 MiB (331m), tier kept at 4,086 MiB with the floor (c0) — give
+   the same tail (24.93 / 23.93 / 24.38) and the same cliff position (42). The GPU expert cache is a fixed
+   per-layer partition: `expert cache 3792 slots` over 48 layers is exactly 79 slots per layer
+   (`expert_cache_mib 6314`, ~1.666 MiB/slot), i.e. 79 of 128 experts per layer can be resident, and 61.7% is
+   the ceiling a uniform policy approaches. The mid-band already sits at 67-69, above that naive bound because
+   traffic is skewed to hot experts; the tail sits at 24 because the last layers of a 48-layer walk lose the
+   eviction race, not because the tier ran out of bytes.
+
+**Next-lever flag (the Architect's (a) epoch cadence vs (b) refill prior).** The tables favour (b), and name a
+third lever that both (a) and (b) miss. (a) is the weaker one: c0's epoch pass already costs 66.91 ms at cadence
+32 windows and moved 147,425 MiB against a 127,645 gate, so cadence 4-8 multiplies both the host pass and the
+churn by roughly the same factor, and the deficit the tables show is not staleness-shaped — the mid-band is at
+its per-layer capacity and the tail is structurally empty. (b) is aimed at the measured defect: the tail layers
+are the ones whose tier ranges are empty at the moment of seating (the tier drops to 756-967 slots during a bulk
+release and restores to 3,314-3,340 of 3,792, and sequential 79-slot ranges end inside layer 42 at 42×79 =
+3,318), so a prior that says which experts each layer wants *before* the first window of a wave seats the tail at
+restore time instead of waiting for traffic to re-earn it, and costs no extra churn because it changes which
+slots are chosen, not how often. The third lever follows from fact 4: since the tail survives every tier shape,
+the binding constraint is on the GPU side, and the fix is per-layer fairness in the tier→GPU fill and the GPU
+eviction (a floor of GPU slots per layer that the walk cannot evict), which neither cadence nor a tier prior
+touches.
+
+**Extraction sources.** Structured close tables and tele lines only:
+`/var/tmp/opt328/v2-331h-{c1,c0}-agfix.out` (PRIME/WAVE/CANARY),
+`/var/tmp/opt328/v2-331h-{c1,c0}-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331h-{c1,c0}-fix.log` (census / expert / residency pass / residency verify / bulk
+restore / keep ask / prompt pass open / tele expert / tele layers / tele T=1,T=4),
+`/var/tmp/opt328/traces-v2-331h-{c1,c0}-fix.jsonl` via `/var/tmp/opt329a/gaps330.py` (both gap forms) and
+`/var/tmp/opt329a/texts330.py`, `/var/tmp/opt328/dmon-v2-331h-{c1,c0}-fix.log` via
+`/var/tmp/opt331/dmonfb.py` (the fb column located from the dmon header — the positional regex used through 331h
+matched nothing on this layout, so the earlier dmon figures for these two arms are superseded),
+`/var/tmp/opt331/status-331hc-{units,boards}.txt`, `/var/tmp/opt331/ctest-331hc{,-rerun}.log`,
+`/var/tmp/opt331/harvest-331hc.txt`, `/var/tmp/opt331/layers-331h.txt`. Runner scripts:
+`/var/tmp/opt331/{ctest331hc.sh,boards331hc-run.sh,harvest331hc.sh,dmonfb.py}`. No banner-derived file was used
+for any number. Timings: units 04:14:44Z→04:25:26Z, c1 04:31:27Z→04:44:07Z, c0 05:08:28Z→05:19:44Z, both arms
+queued behind Track B's `srv331b-rf` / `srv331b-r2` lock holders before starting.
