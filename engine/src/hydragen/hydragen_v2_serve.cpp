@@ -318,6 +318,10 @@ struct Engine {
     // n_vocab-float DtoH per window row, into pageable host memory) and the bulk pass's open/close.
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
     int64_t logits_rows = 0, bulk_opens = 0, bulk_closes = 0;
+    // §331b: how often the serve loop gave a decode window between the chunks of one prompt
+    // (HYDRAGEN_V2_PF_YIELD_CHUNKS), and how many extra sweep passes ran with the bulk pass still open
+    // (HYDRAGEN_V2_PF_FOLD).  Both are printed in the census so a null arm is visible as a null arm.
+    int64_t bulk_yields = 0, bulk_fold_passes = 0;
     int64_t hits_lookups = 0, hits_hits = 0;
     // conversation cache (§320 defect 3): one entry per cached conversation, keyed by the key of its DEEPEST
     // sealed page.  The key chain is prefix-chained, so that one key names the whole prefix.
@@ -843,6 +847,31 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
 // CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
 // the final 1..64 prompt tokens for run_window (so T/DONE/BADM/sampling stay in one code path).
+// §331b arm 3 (HYDRAGEN_V2_PF_YIELD_CHUNKS, default 0 = off): how many bulk chunks one slot may take
+// before the serve loop is allowed back in, so a decode window runs between the chunks of a long prompt.
+// A 16,763-token prime at chunk 7,168 currently holds the card for three chunks (~14 s) before any
+// window runs, which is where a decoding sibling's >= 0.3 s inter-token gap comes from.
+static int pf_yield_chunks() {
+    static const int v = [] {
+        const char* s = std::getenv("HYDRAGEN_V2_PF_YIELD_CHUNKS");
+        const long long q = s ? std::atoll(s) : 0;
+        return q > 0 ? (int) std::min<long long>(q, 64) : 0;
+    }();
+    return v;
+}
+
+// §331b arm 2 (HYDRAGEN_V2_PF_FOLD=1, default off): keep the bulk pass open across sweep iterations
+// while prefill work is still pending, instead of closing it after the first pass.  The pass's reuse law
+// (bulk_prefill.cpp:147) makes a re-open free while it is still open, so each folded pass skips one
+// tier restore + release.  Off = exactly one pass, as before.
+static bool pf_fold_on() {
+    static const bool v = [] {
+        const char* s = std::getenv("HYDRAGEN_V2_PF_FOLD");
+        return s && s[0] == '1';
+    }();
+    return v;
+}
+
 bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // If another slot in the same batch just finished bulk-prefilling a shared prefix, adopt it before
     // re-reading the same tokens from scratch.
@@ -881,6 +910,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fflush(stderr);
         return true;
     }
+    int chunks_this_call = 0;
     while (r.pos < boundary) {
         const int64_t pos = r.pos;
         const int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
@@ -947,6 +977,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
                     (double) (now_ms() - r.t_start));
         std::fflush(stdout);
+        // §331b arm 3: hand the card back after this chunk so the serve loop can run a decode window for
+        // the streams waiting behind this prompt.  The slot stays sweep-eligible: take is a multiple of
+        // page_tokens, so r.pos is still page-aligned and r.cur is empty.
+        ++chunks_this_call;
+        if (const int yc = pf_yield_chunks(); yc > 0 && chunks_this_call >= yc && r.pos < boundary) {
+            ++E.bulk_yields;
+            return true;
+        }
     }
     if (r.pos == boundary && !r.keys.empty()) {
         ck_save(E, r);
@@ -1331,16 +1369,30 @@ int main(int argc, char** argv) {
         if (E.o.prefill_chunk > 256) {
             bool did_bulk = false;
             bool bulk_err = false;
-            for (auto& r : E.slots) {
-                if (!r.active || r.pos >= r.prompt_tokens) continue;
-                if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
-                    did_bulk = true;
-                    if (!run_bulk_prefill_slot(E, r)) {
-                        end_slot(E, r, "error");
-                        bulk_err = true;
+            // §331b arm 2: with HYDRAGEN_V2_PF_FOLD=1 the sweep keeps re-passing while prefill work is
+            // still pending, so the bulk pass stays open across iterations and each extra pass skips one
+            // tier restore + release.  Off (default) = one pass, exactly as before.
+            int fold_passes = 0;
+            for (;;) {
+                for (auto& r : E.slots) {
+                    if (!r.active || r.pos >= r.prompt_tokens) continue;
+                    if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
+                        did_bulk = true;
+                        if (!run_bulk_prefill_slot(E, r)) {
+                            end_slot(E, r, "error");
+                            bulk_err = true;
+                        }
                     }
                 }
+                if (bulk_err || !pf_fold_on()) break;
+                bool pending = false;
+                for (auto& r : E.slots)
+                    if (r.active && r.pos < r.prompt_tokens && r.prompt_tokens - r.pos > 256
+                        && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) { pending = true; break; }
+                if (!pending || fold_passes >= 8) break;
+                ++fold_passes;
             }
+            E.bulk_fold_passes += fold_passes;
             if (did_bulk) {
                 std::string cerr;
                 const bool tele_was_released = E.hook.tier_released();
@@ -1428,12 +1480,14 @@ int main(int argc, char** argv) {
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
         std::fprintf(stderr, "v2 serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "
-                             "h2d %.1f MiB (%.2f MB/tok)\n",
+                             "h2d %.1f MiB (%.2f MB/tok) yields %lld fold_passes %lld opens %lld closes %lld\n",
                      (long long) bs.chunks, (long long) bs.rows, bs.ms,
                      bs.ms > 0.0 ? (double) bs.rows / (bs.ms / 1000.0) : 0.0,
                      (long long) bs.entries, (long long) bs.ring_slots,
                      (double) bs.h2d_bytes / (1024.0 * 1024.0),
-                     bs.rows > 0 ? (double) bs.h2d_bytes / (1000.0 * 1000.0 * (double) bs.rows) : 0.0);
+                     bs.rows > 0 ? (double) bs.h2d_bytes / (1000.0 * 1000.0 * (double) bs.rows) : 0.0,
+                     (long long) E.bulk_yields, (long long) E.bulk_fold_passes,
+                     (long long) E.bulk_opens, (long long) E.bulk_closes);
     }
     std::fflush(stdout);
     // Staged, and only under HYDRAGEN_V2_SERVE_TRACE: a teardown that stalls should name the close it stalled
