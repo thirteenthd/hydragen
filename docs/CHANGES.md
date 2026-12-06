@@ -14000,3 +14000,148 @@ law counters / residency verify / tele tables / release+restore lines),
 `/var/tmp/opt329a/texts330.py`), `/var/tmp/opt328/dmon-v2-331d-fix.log` (fb column 13 via
 `/var/tmp/opt331/dmonfb.py`), per-layer bands via `/var/tmp/opt331/band331.py`, ground truth re-verified
 independently by `/var/tmp/opt331/verify331d.py`.
+
+### §331e — seating and ranking are separate acts: with `plan_global`'s free-slot seating restored and the cadence-1 adapt law kept for eviction ranking only, the tier is full on every restore and hit reaches 65.30% (best in the line), but the law on a FULL tier churns 273,047 MiB — 2.14× the gate — and §331d's churn "win" is exposed as a starvation artifact (build `build-331c` @ `e2f530d7`, arm `v2-331e`)
+
+**What §331e implements** (branch `thirteenthd/hit-rate-331`, `e2f530d7`, stacked on `c5c281e1`). Three changes, one
+per ruling in the dispatch, and the Architect's timing catch pulled from §331d's own numbers.
+
+1. **Seating restored.** `plan_global` gains a `seat_only` mode: steps 1-3b (slot census, global candidate
+   ranking, free-slot seating biggest-blob-first with `take_slot` best-fit, then the 3b profile fallback) run and
+   return before the eviction pass. The law path in `epoch_window_end` now calls `plan_global(..., seat_only=true)`
+   first and hands `plan_adapt_law` only the budget the seating left. The eviction half of `plan_global` is
+   untouched, so the §331c `g2` path stays byte-identical.
+2. **The law ranks only.** Same rule as §331d — cadence 1 forced inside the service, `usage_` float EWMA decayed
+   0.97 every window, candidate floor 2.0, absolute min-gain 1.5, pairs sorted globally by gain, 400 cap, strictly
+   same-layer. It no longer owns seating, and `law empty_slots` went 2,529 → **0**.
+3. **Verify stride.** `HYDRAGEN_V2_RES_VERIFY_STRIDE=32`: the checksum sampler takes its 2 read-backs every 32nd
+   decision instead of every decision. At cadence 1 the unstrided instrument is 2 synchronous D2H stalls inside
+   every timed window — §331d paid **7,868** of them; this arm paid **259**, at the same 0 mismatches.
+
+**Board** (`build-331c` @ `e2f530d7529f85ac0f15fd28d7b96b8a12bb4c62`, serve md5 `5882786c1b178135c782e78496ff1d70`,
+core_test md5 `9cb846b7d376bad41450302d492fa744`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with
+ring 128 / groups 4 — prefill ring pair unset, serve default — and `HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/
+_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB` all unset, so seating-plus-ranking is the only variable
+against §331c g2; `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2`,
+`HYDRAGEN_V2_RES_VERIFY_STRIDE=32`, `TEXT_CAPTURE=1`). Banner: `residency policy 331: global_slots 1 profile_prior
+0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch 400 | adapt_law 1 decay 0.970 floor 2.00 gain 1.50
+(cadence 1) | verify budget 2 per decision stride 32`. Units 08:31:32Z→08:42:47Z, board 08:42:47Z→09:00:17Z,
+`bench.lock` held throughout, canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331e against the `c0`, §331c `g2` and §331d columns.**
+
+| clause | gate | c0 (best shipped-shape arm) | g2 (global pool) | 331d (law only) | **331e (seating + law)** | verdict |
+|---|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census / 29.97 C1-wave | **65.30 census / 64.82 C1-wave / 65.67 C4** | FAIL (best in line) |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | 71,750 | **273,047** (eviction 210,986 + seating 62,060) | **FAIL (2.14×)** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 dec / 22.3 fleet | **35.2 dec / 29.0 fleet** | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool | 119.35 host / 92.16 pool | **69.85 host / 44.04 pool** ms-per-window; wave itl T4 139.7 | FAIL (pool under 45 first time) |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | **21.5 / 25.0** | FAIL (best in line) |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request | 30.68 per-request | **38.75 per-request** (11.34 wall, w4 40.95, w1 0.00) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | **1,172.8** | FAIL |
+| canary | clean | 5/5 | 5/5 | 4/5 | **5/5** (`own_canary_t4 5/5`, `cross_leaks 0`, `leak_detail []`) | **PASS** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | 7,868 / 0 | **259 / 0** (skipped 0; budget 2/decision, stride 32, 131 of 4,201 decisions sampled) | **PASS** |
+| units | 337/339 control-identical | yes | yes | yes | yes (`-j 4`: `cuda_spill_guard ple_parity prefill_fused_iq_test_nt256` (the last `cudaMalloc: out of memory`); `-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0, epoch-assert 0, l4-refusals 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | live 3,285-3,792 / resident 756-1,791 | live **3,314-3,792**, resident equal on every restore | PASS |
+| `resident == live_slots` | required | yes | yes | 20 of 20 mismatch | **20 of 20 restores equal** (`restores 20 restore-mismatches 0`) | **PASS** |
+| `plan_rejects == 0` | required | 0 | 0 | 0 | 0 | PASS |
+| bench.lock | held | yes | yes | yes | yes (units 08:31:32Z→08:42:47Z, board 08:42:47Z→09:00:17Z) | PASS |
+
+**The composition does what the ruling predicted, and it beats `g2` on every throughput axis it touches.**
+
+| quantity | g2 (cadence 32, §331c ranking) | 331d (law, no seating) | **331e (seating + law)** |
+|---|---|---|---|
+| census hit | 63.55 | 19.03 | **65.30** (+1.75 over g2) |
+| census mean ms/window | 49.41 | 78.27 | **48.77** |
+| T=1 host / pool ms-per-window | 27.06 / — | 37.79 / 23.08 | **26.25 / 11.98** |
+| T=4 host / pool ms-per-window | 71.64 / 45.41 | 119.35 / 92.16 | **69.85 / 44.04** |
+| C=1 wall / dec | 69.3 s / 35.8 | 91.9 s / 25.7 | **70.6 s / 35.2** |
+| C=4 wall / dec / fleet | 342.7 s / 19.8 / 23.9 | 436.6 s / 16.3 / 18.8 | **327.8 s / 21.5 / 25.0** |
+| tier restores × resident | 20 × 3,314 | 20 × 756-1,791 | **20 × 3,314-3,792, equal every time** |
+| refill ms | 126.7-303.0 | 0.8-1.1 | **117.2-310.7** |
+| per-layer bands 0-11 / 12-22 / 23-41 / 42-47 | 64.62 / 64.65 / 62.31 / 63.42 | 61.67 / 15.22 / 0.23 / 0.28 | **71.71 / 66.83 / 60.44 / 65.07** |
+
+**Per-wave hit, against the v0a-v3 yardsticks (85.6% C1 Turns 2-4, 76.1% C4).** The instrument sums exactly to the
+census (`sum 3465771/5307840 rate 65.30% vs census 3465771/5307840 rate 65.30%`), so the split is accounting-clean.
+
+| class | requests | hit / look | rate | per-request min / med / max | vs yardstick |
+|---|---|---|---|---|---|
+| C1 wave (`conc_max 1`, produced ≥ 500) | 4 | 695,715 / 1,073,280 | **64.82%** | 58.41 / 62.58 / 76.85 | −20.78 pts vs 85.6 |
+| solo any (`conc_max 1`) | 7 | 724,212 / 1,133,280 | 63.90% | 45.28 / 61.11 / 76.85 | — |
+| short (produced < 500: probe / PRIME / cancel) | 3 | 28,497 / 60,000 | 47.49% | 45.28 / 48.00 / 66.46 | — |
+| C4 wave (`conc_max > 1`) | 16 | 2,741,559 / 4,174,560 | **65.67%** | 52.84 / 67.04 / 74.64 | −10.43 pts vs 76.1 |
+| all | 23 | 3,465,771 / 5,307,840 | 65.30% | 45.28 / 66.35 / 76.85 | −19.70 vs the 85 clause |
+
+**Law economics, with the seating/eviction split §331e adds at the publish site (`victim < 0` is the distinction).**
+
+| quantity | g2 | 331d | **331e** |
+|---|---|---|---|
+| epochs (decisions) | 160 | 4,196 | **4,201** |
+| swaps | 81,934 | 48,853 | **164,378** = seated 36,268 + evicted 128,110 |
+| churn MiB | 139,526 | 71,750 | **273,047** = seating 62,060 + eviction 210,986 |
+| churn MiB per 1k lookups | 26.4 | 13.6 | **51.4** |
+| swaps per window | 19.61 | 11.70 | **39.13** |
+| residency host ms, total | 10,810.2 | 1,240.4 | **10,238.2** |
+| residency host ms per window | 2.587 | 0.297 | **2.437** |
+| decide / warm / stage / issue / sync ms | 530.3 / — / 9,463.2 / 420.2 / 396.4 | 382.0 / 0.2 / 528.9 / 288.6 / 40.7 | **1,498.6 / 0.4 / 7,234.1 / 874.9 / 630.2** |
+| law pairs proposed / capped / empty slots | — | 50,403 / 1,550 / 2,529 | **144,258 / 16,148 / 0** |
+| verify read-backs / mismatches | 289 / 0 | 7,868 / 0 | **259 / 0** |
+
+**Finding 1 — §331d's churn PASS was a starvation artifact, and the cadence is the churn driver.** With the tier
+starved to 756 residents the law had almost no victims to displace, so it "cost" 71,750 MiB. Seat the tier and the
+same rule at the same cadence proposes 144,258 pairs and takes 128,110 evictions: **210,986 MiB of eviction churn
+alone is 1.65× the gate before seating is even counted**. Seating adds 62,060 MiB (22.7% of the total, ≈1,813
+seatings per restore — the price of v2's 20 release/restore cycles, which the comparator never pays). The 400 cap is
+not the constraint: it bit on only 11.2% of proposed pairs. What changed against `g2` is the decision rate — 4,201
+decisions instead of 160.
+
+**Finding 2 — the timing catch is confirmed and the instrument is now cheap enough to keep on timing arms.** 259
+read-backs instead of 7,868 (30.4× less), `skipped 0`, still 0 mismatches, and residency host cost per window came
+back to 2.437 ms against g2's 2.587 — i.e. §331d's 0.297 ms/window was not a free lunch to compare against g2's
+timing, it was a starved plan.
+
+**Finding 3 — the remaining hit deficit is a ceiling, not a starvation shape.** Bands are flat: 0-11 71.71, 12-22
+66.83, 23-41 60.44, 42-47 65.07; per-layer min 53.2 (layer 29), max 80.0 (layer 9); no cliff, no frozen layer, no
+layer near the 0.2% floor of §331d or the 24% plateau of §331h-b's range arithmetic. Per-request the spread is
+narrow too (C1 58.41-76.85, C4 52.84-74.64) — no request is starved, every request is ~20 points short. At 3,314
+live slots over 48 layers the tier holds 69 of 128 experts per layer (53.9%), and the §331c arithmetic puts the 85%
+clause near 5,230 slots. The law's ranking is worth +1.75 points over §331c's ranking at this capacity; the rest of
+the gap is not in the ranking.
+
+**Measurement-basis caveat on the 85.6 yardstick, stated rather than smoothed.** The v0a-v3 figure is C1 **Turns
+2-4**, measured per turn on a tier that is never released; the per-wave figure here is per **request**, from
+admission to completion, and each request carries the cold first turn plus one of the 20 tier release/restore
+cycles. The instrument cannot separate them yet: `StreamCtx::exp_hit/exp_look` is not reset at turn boundaries.
+Closing that is an instrument change, not another arm.
+
+**Accept-rate artifacts were not produced for this arm either**: `[v0v3] accept-skipped v2-331e (ag/agfix artifacts
+missing; dry run?)`, `VS-YARDSTICK LEG-A natural: v2-331e missing`, `LEG-B fixed-512: v2-331e missing`. No
+accept-rate number exists for 331e; recorded as a gap, not filled.
+
+**Text band**: `records 20 uniq 0.110/0.242/0.661 echo 15 echo-before-90pct 15` (g2 0.049/0.274/0.664 with 15/20
+echo; 331d 0.098/0.185/0.622 with 13/20). LEG B runs `fixed_max_tokens=512 ignore_eos=1`, so the pre-EOS question
+still cannot be answered from this leg. dmon: `samples 448 fb-col-index 13 max-fb-MiB 11723` — posture unchanged.
+
+**Hard stop.** The frozen counter is not met: churn 273,047 vs 127,645 is the largest miss (2.14×), hit 65.30 vs
+85.00, C1 decode 35.2 vs 54.45, C4 21.5/25.0 vs 72/75, T=4 host 69.85 vs 45, gaps 38.75 vs 12, PRIME 1,172.8 vs
+1,900. §331e does not bank as a win and does not merge. It does establish the shape the next arm needs: **seating
+and ranking are separable and both are required**, and the Architect's expectation that C1 decode would become the
+single binding clause is not met — churn re-established itself as the binding economic clause the moment the tier
+was full again.
+
+**Where the next lever is, from these numbers.** The cap is not binding (11.2% of pairs capped) and the floor is
+nearly free: with decay 0.97 a continuously-routed entry's steady-state `usage_` is 1/(1−0.97) ≈ 33, so a floor of
+2.0 admits almost every resident and the only real filter is the 1.5 absolute gain. The untested middle is
+**cadence**: keep the law's ranking and decide every N windows instead of every window — `g2` paid 139,526 MiB for
+160 decisions, this arm paid 273,047 MiB for 4,201, and the hit difference between them is 1.75 points. A cadence
+sweep of the law (e.g. 8/16/32 windows) prices the ranking's value per MiB moved, which is exactly the axis the
+churn clause is asking about.
+
+**Artifacts.** Engine `e2f530d7529f85ac0f15fd28d7b96b8a12bb4c62` on `thirteenthd/hit-rate-331`
+(`engine/include/hydragen/residency_service.hpp` +24, `engine/src/hydragen/residency_service.cpp` +51/−14,
+`engine/src/hydragen/hydragen_v2_serve.cpp` +12/−2; `expert_cache.cpp` untouched). Scripts `/var/tmp/opt331/
+chain331e.sh`, `boards331e.sh`, `harvest331e.sh`, `verify331e.py`; logs `/var/tmp/opt331/chain-331e.log`,
+`status-331e.txt`, `status-331e-boards.txt`, `status-331c-units.txt`, `ninja-331e.log`, `ctest-331c.log`,
+`ctest-331c-rerun.log`, `harvest-331e.txt`; arm `/var/tmp/opt328/logs/strata-v2-331e-fix.log`,
+`v2-331e-agfix.out|.json`, `traces-v2-331e-fix.jsonl`, `dmon-v2-331e-fix.log`.
