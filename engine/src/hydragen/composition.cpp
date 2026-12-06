@@ -301,6 +301,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             cudaEventCreate(&ev_hit_a_) != cudaSuccess || cudaEventCreate(&ev_hit_b_) != cudaSuccess) {
             err = "CompositionHook: the hit path could not allocate"; close(); return false;
         }
+        bp_out_ = hit_out_;   // §333: the shipped path (and a bypass arm before its first layer) uses parity 0
         const auto& lay = sk::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any_ = had_gu_any_ || lay.fmt[l].had_gu;
         if (had_gu_any_) {
@@ -504,12 +505,16 @@ void CompositionHook::free_window() {
     if (ev_hit_a_) { cudaEventDestroy(ev_hit_a_); ev_hit_a_ = nullptr; }
     if (ev_hit_b_) { cudaEventDestroy(ev_hit_b_); ev_hit_b_ = nullptr; }
     // §333: the bypass's own block, stream and events (all null unless the gate was on).
+    if (hit_out_b_) cudaFree(hit_out_b_);
     if (dplan_dev_) cudaFree(dplan_dev_);
     if (miss_dev_) cudaFree(miss_dev_);
+    if (miss_dev_b_) cudaFree(miss_dev_b_);
     if (slot_off_dev_) cudaFree(slot_off_dev_);
     if (dhit_scratch_) cudaFree(dhit_scratch_);
     if (h_miss_) cudaFreeHost(h_miss_);
-    dplan_dev_ = miss_dev_ = nullptr; slot_off_dev_ = nullptr; dhit_scratch_ = nullptr; h_miss_ = nullptr;
+    if (h_miss_b_) cudaFreeHost(h_miss_b_);
+    dplan_dev_ = miss_dev_ = miss_dev_b_ = nullptr; slot_off_dev_ = nullptr; dhit_scratch_ = nullptr;
+    hit_out_b_ = bp_out_ = nullptr; h_miss_ = h_miss_b_ = nullptr; bp_par_ = 0;
     if (ev_xq_) { cudaEventDestroy(ev_xq_); ev_xq_ = nullptr; }
     if (ev_pub_x_) { cudaEventDestroy(ev_pub_x_); ev_pub_x_ = nullptr; }
     if (ev_miss_) { cudaEventDestroy(ev_miss_); ev_miss_ = nullptr; }
@@ -1380,6 +1385,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // begin_window, never mid-window, and the PCIe share streams from the pool's own arena (mode 1 reads the
     // arena's device alias; the copy-engine fetch is skipped), not from the tier's slots.
     if (bypass_) {
+        // §333: this layer-window's parity.  Everything the bypass writes lands in the parity-1 pair on odd
+        // layers, so the fetch stream's combine of the PREVIOUS layer reads the other one.
+        bp_par_ ^= 1;
+        bp_out_ = bp_par_ ? hit_out_b_ : hit_out_;
+        int32_t* const mdev = bp_par_ ? miss_dev_b_ : miss_dev_;
+        int32_t* const mhost = bp_par_ ? h_miss_b_ : h_miss_;
         // The plan kernel reads this layer's residency row from res_dev_, so the mirror must be current: the
         // route-prior block above uploads it only when the prior is on.  A memcpy on this stream, never a wait.
         if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
@@ -1410,12 +1421,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         hp.dst = dplan_dev_ + 4 + (int) (sink_.cap + 1);
         hp.tok = hp.dst + (int) sink_.cap;
         hp.ptr = (unsigned long long*) (dplan_dev_ + ptr_off_);
-        hp.miss = miss_dev_;
+        hp.miss = mdev;
         hp.cap = (int) sink_.cap;
         if (!v2k::resolve_hit_plan(hp, hit_stream_)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": resolve_hit_plan failed"; return;
         }
-        if (cudaMemcpyAsync(h_miss_, miss_dev_, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
+        if (cudaMemcpyAsync(mhost, mdev, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
                             hit_stream_) != cudaSuccess ||
             cudaEventRecord(ev_miss_, hit_stream_) != cudaSuccess ||
             cudaEventRecord(ev_hit_a_, hit_stream_) != cudaSuccess) {
@@ -1427,7 +1438,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         sk::NativeExpertLayout L = sk::native_expert_layout(bf.gu_type, bf.d_type, N, NFF);
         if (bf.had_d) { L.had_block = bf.had_block; L.d_signs = had_sh_; }
         sk::native_expert_grouped(L, hp.ptr, hp.start, hp.counts, hp.dst, hp.tok, (int64_t) sink_.cap,
-                                  (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, hit_out_, (void*) hit_stream_, 0);
+                                  (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, bp_out_, (void*) hit_stream_, 0);
         if (cudaGetLastError() != cudaSuccess) {
             failed_ = true;
             err_ = "execute layer " + std::to_string(layer) + ": native_expert_grouped (device plan) failed";
@@ -1537,7 +1548,7 @@ void CompositionHook::publish_hit_plan(void* ctx) {
         unsigned long long* gp2 = gp + h.sink_.cap;
         int32_t* gs2 = h.plan_dev_ + h.s2_off_;
         sk::native_expert_grouped(L, gp2, gs2, cnt + 2, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
-                                  h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
+                                  h.hit_scratch_, h.bp_out_, (void*) s, kPcieGroupRows);
     }
     if (!h.bypass_ && cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) {
         h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return;
@@ -1618,7 +1629,8 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 if (host_miss < 512) hmi[host_miss] = i;
                 ++host_miss;
             }
-            const int dev_miss = (int) h_miss_[0];
+            const int32_t* const mh = bp_par_ ? h_miss_b_ : h_miss_;
+            const int dev_miss = (int) mh[0];
             if (dev_miss != host_miss || host_miss > (int) sink_.cap) {
                 ++bp_mismatch_; failed_ = true;
                 err_ = "fetch layer " + std::to_string(layer) + ": the device hit plan sees " +
@@ -1626,7 +1638,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 return;
             }
             for (int m = 0; m < host_miss; ++m)
-                if ((int32_t) h_miss_[1 + m] != hmi[m]) {
+                if ((int32_t) mh[1 + m] != hmi[m]) {
                     ++bp_mismatch_; failed_ = true;
                     err_ = "fetch layer " + std::to_string(layer) + ": the device hit plan and the host disagree on miss " +
                            std::to_string(m);
@@ -1805,7 +1817,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         if (!bp_zero && hits_on && pub_entries_ > 0) {
             // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
             // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
-            sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
+            sk::moe_hit_add(parts_dev_, bp_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
                             sink_.cap, N, (void*) s);
             if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
                 float ms = 0.f;
@@ -1826,7 +1838,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (bp_zero && cudaStreamWaitEvent(s, ev_hit_b_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the device expert launch could not join the combine"; return;
     }
-    float* cbase = bp_zero ? hit_out_ : parts_dev_;
+    float* cbase = bp_zero ? bp_out_ : parts_dev_;
     static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
     if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
         sk::native_moe_combine_multi(cbase, w_dev_, shared_, bo_, N, K, n, (void*) s);
@@ -2040,12 +2052,15 @@ bool CompositionHook::bypass_open(std::string& err) {
         err = "CompositionHook: the bypass needs a plan cap within 512"; return false;
     }
     if (bp_nslots_ <= 0) { err = "CompositionHook: the bypass needs the tier's slot count"; return false; }
-    if (cudaMalloc((void**) &dplan_dev_, (size_t) h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
+    if (cudaMalloc((void**) &hit_out_b_, (size_t) sk::kWindowMaxT * topk_ * model_->geometry().n_embd * 4) != cudaSuccess ||
+        cudaMalloc((void**) &dplan_dev_, (size_t) h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc((void**) &miss_dev_, (size_t) (sink_.cap + 1) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &miss_dev_b_, (size_t) (sink_.cap + 1) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&dhit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess) {
         err = "CompositionHook: the bypass plan block failed"; return false;
     }
-    if (!host_pin((void**) &h_miss_, (size_t) (sink_.cap + 1) * sizeof(int32_t), "h_miss", err)) return false;
+    if (!host_pin((void**) &h_miss_, (size_t) (sink_.cap + 1) * sizeof(int32_t), "h_miss", err) ||
+        !host_pin((void**) &h_miss_b_, (size_t) (sink_.cap + 1) * sizeof(int32_t), "h_miss_b", err)) return false;
     if (disp_.cache_slot_off) {   // a variable-stride arena: mirror the offsets the shipped writer reads
         if (cudaMalloc((void**) &slot_off_dev_, (size_t) bp_nslots_ * sizeof(unsigned long long)) != cudaSuccess ||
             cudaMemcpy(slot_off_dev_, disp_.cache_slot_off, (size_t) bp_nslots_ * sizeof(unsigned long long),
