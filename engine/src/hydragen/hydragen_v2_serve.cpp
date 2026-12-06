@@ -351,6 +351,9 @@ struct Engine {
     // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
     // another stream still does) from the real release (drop: nobody holds it), so the path is never blind again.
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
+    // §333-B2: how many retirements the entry-granular trim unit made, so an arm that changed the eviction unit is
+    // readable from its own census line rather than inferred from `evicts`.
+    int64_t prefix_entry_evicts = 0;
 };
 
 // ------------------------------------------------------------------ sampling
@@ -520,7 +523,24 @@ void ck_drop_owner(Engine& E, int64_t owner) {
     }
 }
 
+// §333-B2: the eviction UNIT is a lever, not a constant.  The shipped unit is the conversation: ck_drop_owner
+// gives back every boundary one conversation holds, which at the C4 entry cap (HYDRAGEN_V2_PREFIX_ENTRIES=12 x
+// ckpt_depth 3 = 36) reads as `entries 36` at one C4 Turn-1 and `entries 2` at the next (the 333-B fx2 walk) -
+// the shared prime boundary goes with the group.  HYDRAGEN_V2_PREFIX_TRIM_UNIT=entry retires the coldest boundary
+// that no live slot is holding, one at a time, so pressure is paid by the coldest unheld boundary instead of by
+// whoever happens to own the most entries.  Shipped path unchanged (unit = owner).  ck_held_by_other lives with
+// the save path below; declared here so the trim can ask it the same question.
+bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key);
+bool prefix_trim_entry() {
+    static const bool on = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_PREFIX_TRIM_UNIT");
+        return v && !std::strcmp(v, "entry");
+    }();
+    return on;
+}
+
 void ck_trim(Engine& E) {
+    const bool entry_unit = prefix_trim_entry();
     // ck_pages counts PER-LAYER pins: one logical page of KV is Q of them.  The budget is spoken in KV tokens, so
     // the two meet at page_tokens * Q.
     const int64_t page_budget =
@@ -533,6 +553,20 @@ void ck_trim(Engine& E) {
         const uint64_t k = E.ckpt_lru.front();
         auto it = E.ckpt.find(k);
         if (it == E.ckpt.end()) { E.ckpt_lru.pop_front(); continue; }
+        if (entry_unit) {
+            // One boundary at a time, starting from the coldest.  A boundary a live slot's chain or protected key
+            // still names is skipped: that slot is mid-request on it, and the conversations that will want the
+            // shared prime next are exactly the ones whose chains are live now.  If every boundary is held the
+            // coldest still goes - the cap is a hard price, and a save that could not pay it would grow the cache
+            // without bound.  ck_drop prunes the chains either way, so nothing dangles.
+            uint64_t victim = E.ckpt_lru.front();
+            for (uint64_t c : E.ckpt_lru)
+                if (!ck_held_by_other(E, -1, c)) { victim = c; break; }
+            ck_drop(E, victim);
+            ++E.prefix_evicts;
+            ++E.prefix_entry_evicts;
+            continue;
+        }
         const int64_t owner = it->second.owner;
         // One conversation owns everything: there is nobody else to evict, so price it entry by entry instead
         // of emptying the cache (the guard above is what keeps a long conversation from evicting itself).
@@ -1608,7 +1642,8 @@ int main(int argc, char** argv) {
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
-                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld\n",
+                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld trim_unit %d "
+                "entry_evicts %lld\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
@@ -1616,7 +1651,8 @@ int main(int argc, char** argv) {
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
                 (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
-                (long long) E.prefix_trim_drops);
+                (long long) E.prefix_trim_drops, (int) prefix_trim_entry(),
+                (long long) E.prefix_entry_evicts);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
