@@ -1675,3 +1675,127 @@ Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608
 `traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
 `v2-331f-accept.txt`, `dmon-v2-331f*.log`.
 
+
+### §333-A — the device-side hit-plan bypass is built, faithful and cheap in the counters, and it is SLOWER: skipping the CPU pool on 27.68% of layer-windows moves T=1 host 19.82 → 21.40 ms and T=4 40.19 → 43.98 ms, so the §333 target is missed in the wrong direction and the line stops here (branch `thirteenthd/pubwait-333` @ `17b6164c`, rebased on the merged `hydragen-v2 @ 8048c4cd`, arms `v2-333a-ctl` / `v2-333a-bp`)
+
+**What §333-A pre-registered for** (dev @ `198d2250`, counter 284): `T=1 host 18.66 -> <= 15 ms (C1 >= 54.45, aim
+60+ tok/s); T=4 40.43 -> <= 33 ms`, with the §332-P2 anatomy as the reason — `pub_wait 7.82 ms = 36% of host wall`
+and `47.44% of T=1 layer-windows have zero CPU-miss rows`.
+
+**The design, as funded.** The residency mirror `res_dev_` is already on the GPU from the §331f route-prior wiring, so
+the hit plan can be resolved where the routed ids are. `resolve_hit_plan_kernel` (`v2_kernels.cu:95`) reads `ids_dev_`
+(a parity copy, see below) and `res_dev_`, groups the resident entries by expert with a counting sort, and writes a
+CSR plan plus a compact miss list into pinned host memory. `native_expert_grouped` is then launched on the bypass's
+own `hit_stream_` immediately after the router, with `ent_dst[e] = entry index` so the rows land exactly where the
+combine reads them. In `fetch()`, when the miss count is zero the host SKIPS the pool dispatch, the streamed-row
+zeroing, `copy_from_mapped` and `moe_hit_add`, and the combine reads the GPU's rows where `parts_dev_` would have
+been — the shipped engine already has that shape (`native_moe_combine_multi_hits`, "0.0f + hit[i], without the zero
+fill and the add launch"), which is why this is a skip and not a second arithmetic. `HYDRAGEN_V2_HIT_BYPASS` gates
+all of it and defaults off; `HYDRAGEN_V2_HIT_BYPASS_SERIAL` is a diagnostic that folds the plan and the launch onto
+the window stream to separate arithmetic from overlap.
+
+**Invariant held: `spin_wait_nodes == 0` on every arm.** Nothing on the device waits on host state. The bypass adds
+three stream-event edges and no waits: `s` waits on `ev_hit_b_` at the head of a layer-window (the previous layer's
+grouped launch is still reading `nat_xq_win_`), `s` waits on `ev_hit_b_` before the residency epoch pass rewrites
+arena slots (`finish_window`), and `fetch()` waits on `ev_miss_` before reading the pinned miss list. Cross-layer
+reuse of the hit output, the miss list and the routed ids is handled with parity buffers, not with waits.
+
+**Five defects found on the way, all real, all fixed.** (1) The host's `disp_.cache_slot_off` was handed to a device
+kernel — the device needs its own `slot_off_dev_`. (2) `res_dirty_` was only re-set when the route prior was on, so
+the residency mirror went stale at the epoch boundary for a bypass-only run. (3) A zero-miss layer-window never
+reaches `publish_hit_plan`, so probe slots 13/14 were left unrecorded; `cudaEventElapsedTime` on an unrecorded event
+returns `invalid resource handle` and LEAVES IT IN THE LAST-ERROR SLOT, and every launch wrapper in this core
+decides its own success with `cudaGetLastError()` — so the next innocent kernel was reported as the failure
+(`gdn_state_in failed`). Informational queries now clear what they consume, and the bypass records the 13/14 pair
+itself. (4) The late activation publish in `fetch()` was written `cudaMemcpyHostToDevice` instead of
+`cudaMemcpyDeviceToHost`. (5) The plan kernel read `ids_dev_` on `hit_stream_` while the NEXT layer's router
+rewrote it on the window stream (`composition.cpp:1341`); the shipped path has no device reader of `ids_dev_` at
+all, so nothing ordered the two. The plan now reads a parity copy of the routed ids, copied on the stream that
+produced them.
+
+**The arithmetic is faithful — proven, not asserted.** With the residency swap cap pinned at zero (`--residency-swaps
+0`, so no expert ever moves and both arms see the identical placement), bypass off and bypass on produce the SAME
+token stream, five arms across two runs (`04c26ef9e68f4673f2b6533af372dfe9` in the smoke, `55be372797ff1e50f9d11c9a4877ce5a`
+in the isolation set), and the serial diagnostic arm is bit-identical to the shipped arm twice over with the same
+2,083 swaps and the same 86.14% hit. With residency running normally the bypass arm is NOT bit-identical to the
+shipped arm and is not bit-reproducible with itself: the bypass hides ~28% of layer-windows from the CPU pool, and
+the pool is what touches the arena source's recency that eviction consults, so the placement trajectory moves
+(2,083 → 2,114-2,534 swaps) and, because a placement difference moves which implementation computes a row, the
+tokens move with it. That is a consequence of the skip, not a corruption: `device/host plan mismatches 0` in every
+run, entry for entry.
+
+**The measurement, same binary, one env var apart, on the merged base.**
+
+| gate (284) | 331f cadence 1 | v2-333a-ctl | v2-333a-bp |
+|---|---|---|---|
+| C1 decode tok/s >= 54.45 | 50.9 | 47.5 FAIL | 44.1 FAIL |
+| C1 wall s (info) | 51.8 | 53.7 | 57.7 |
+| C4 decode tok/s (info) | 23.7 | 41.4 | 32.1 |
+| C4 fleet tok/s (info) | 29.4 | 44.0 | 37.5 |
+| T=1 host ms/window (284: <= 15) | 18.66 | 19.82 FAIL | 21.40 FAIL |
+| T=4 host ms/window (284: <= 33) | 40.43 | 40.19 FAIL | 43.98 FAIL |
+| T=4 pool ms/window (info) | 13.38 | 12.68 | 16.04 |
+| churn MiB (331f band 125,664-141,520) | 125664 | 116029 | 125243 |
+| census hit % (info) | 90.29 | 90.06 | 88.56 |
+| C1-wave hit % (info) | 91.04 | 87.18 | 86.38 |
+| C4-wave hit % (info) | 90.08 | 90.84 | 89.16 |
+| residency ms/window (from 1.914) | 1.914 | 1.649 | 1.792 |
+| swaps/window (from 17.78) | 17.78 | 16.25 | 17.64 |
+| live slots >= 3,200 | 3792 | 3253 PASS | 3251 PASS |
+| fill C1/C4 (== 1.00) | 1.00/1.00 | 1.00/1.00 | 1.00/1.00 |
+| canary | 5/5 | 5/5 | 5/5 |
+| PRIME prefill_tps | 1207.0 | 1208.0 | 1204.2 |
+| spin_wait_nodes == 0 | 0 | 0 PASS | 0 PASS |
+| census leaks == 0 | 0 | 0 PASS | 0 PASS |
+| plan_rejects == 0 | 0 | 0 PASS | 0 PASS |
+| RES_VERIFY mismatches == 0 | 0 | 0 PASS | 0 PASS |
+| bypass: skipped layer-windows | n/a (no bypass code) | no bypass line (env off) | 200784 layers, skipped 55587 (27.68%), mismatches 0 |
+
+`v2-333a-ctl: windows 4201 decisions 4201; cross_leaks None; churn 116,029 MiB`.
+`v2-333a-bp: windows 4203 decisions 4203; cross_leaks None; churn 125,243 MiB`.
+Both arms: `ALL-DONE failed=0`, `#2065` hits 0, census `spin_wait_nodes 0 split_violations 0 leaks 0`,
+`residency pass ... plan_rejects 0`, `residency verify ... MISMATCH 0` at stride 32.
+Units on the branch binary: `99% tests passed, 2 tests failed out of 339`, failing exactly `142 ple_parity` and
+`338 cuda_spill_guard` — control-identical. Default-OFF byte identity holds against a base binary built at
+`8048c4cd` in the same tree: both arms `4362b631beca420af33db86d22e38821` (#4402).
+
+**Why the work that disappeared did not buy the wall.** The bypass does delete the work it was aimed at: pool calls
+528,000 → 443,554 (−16%), pool host ms 39,504 → 48,356 at a higher per-call cost but fewer calls, and `gpu_hit`
+20,452 → 15,337 ms (−25%). It still loses 1.58 ms/window at T=1 and 3.79 ms/window at T=4, for three reasons the
+counters make visible. First, the round-trip it was supposed to remove is not the one it removed: the host still
+publishes `ids`/`weights` late, on the window stream, behind the layer's own kernels, so `pub_wait` is unchanged —
+the T=1 probe under the bypass still reads `pub_wait 7.28 ms/token`. The miss list is early, but `fetch()` needs the
+routed ids on the host for `res_svc_.note()` and for the entry-for-entry plan check, so the early miss count buys
+nothing while those reads still wait for the late publish. Second, the device plan and the grouped launch are paid on
+EVERY layer-window (200,784) while the skip fires on 27.68% of them; at T=4 the skip rate is only 9.79% (40 routed
+entries per layer-window make an all-resident window rare) and the T=4 arm pays +3.79 ms/window for a plan it almost
+never gets to use. Third, `hit_stream_` is a second stream competing with the window stream, and the three
+stream-event edges needed to make it legal are driver work per layer-window that the shipped path does not pay.
+
+**The control arm also moved, and that is not this branch's doing.** On the merged base the control arm reads
+C1 47.5 tok/s against the 331f row's 50.9, live slots 3,253 against 3,792, churn 116,029 against 125,664, census
+hit 90.06 against 90.29. The prefix cache the §332-P0/§333-B merge turned on holds 59,840 pinned KV tokens and
+11,256 KV slots on this card, and the expert tier is the thing that gives: 539 fewer live slots. Both 284 decode
+gates therefore FAIL on the control too, before the bypass is switched on. The comparator law applies: a single
+board does not settle anything smaller than its own band, and the control-vs-bypass pair here is the same binary and
+the same config, so the +1.58/+3.79 ms is the bypass's own term.
+
+**Verdict: gate FAIL, no merge.** The branch is pushed at `17b6164c` with the bypass default-off and default-OFF
+byte-identical; nothing from it is in `hydragen-v2`. Routed to the Architect. What the line can offer next, in order
+of the evidence: (a) make the host's decision inputs early — publish `ids`/`weights` on the hit stream right after
+the router into parity-pinned buffers, so a zero-miss layer-window never waits on the late publish at all, which is
+the 7.28 ms the §332-P2 anatomy priced and this arm did not touch; (b) gate the bypass by window width, since the
+zero-miss share is 37.89% at T=1 and 9.79% at T=4 — a T=1-only bypass is the only shape this data supports;
+(c) feed the residency service the recency the skipped pool used to touch, which is what makes the placement
+trajectory move under the bypass.
+
+**Artifacts.** Branch `thirteenthd/pubwait-333` @ `17b6164c` (16 commits, rebased onto `8048c4cd`;
+`hydragen_v2_serve.cpp` byte-identical to the base blob `053c84318ffb546f50ee178d4d7eca67`). Files touched:
+`engine/src/hydragen/composition.cpp`, `engine/include/hydragen/composition.hpp`,
+`engine/src/hydragen/v2_kernels.cu`, `engine/include/hydragen/v2_kernels.hpp`.
+Binaries: branch `d3df8fb3f2bd3963945138b101f28910`, base-at-`8048c4cd` `1c584ee7771dde114d99c6aca8632343`
+(`/var/tmp/opt333/serve-333a-base2`). Scripts `/var/tmp/opt333/rebuild2_333a.sh`, `chain5_333a.sh`,
+`smoke2_333a.py`, `boards333a.sh`, `table333.py`, `iso333e.py`, `probe4_333a.py`, `run_probe4.sh`;
+statuses `status-333a-{build,chain5,boards,smoke2,probe4,iso5..iso10}.txt`; logs
+`logs/{rebuild-base5,rebuild13,chain5,iso*,probe4}.log`, `ctest-333a3-j1.log`;
+arms `/var/tmp/opt328/logs/strata-v2-333a-{ctl,bp}-fix.log`.
