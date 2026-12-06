@@ -463,6 +463,17 @@ private:
     // Skip and pipeline only: nothing on the device ever waits on host state, so no spin-wait node exists here
     // and none can be created by this path.
     bool bypass_ = false;                        ///< HYDRAGEN_V2_HIT_BYPASS, resolved once at open()
+    // §333: hit_out_ and the miss staging get a second buffer each.  The bypass writes hit_out_ on hit_stream_,
+    // which the executor never serializes against the PREVIOUS layer's combine on the fetch stream, and the miss
+    // list's D2H copy for layer L+1 can land while fetch(L) is still comparing the pinned copy.  Alternating by
+    // layer-window parity removes both: the CPU calls execute(L) -> fetch(L) -> execute(L+1) are strictly
+    // ordered, so a buffer chosen in execute and read in fetch cannot be re-chosen under fetch's feet, and
+    // L+2's launch already sits behind fetch(L+1) on the executor's ev_fetch_ -> cap_ edge.
+    float* hit_out_b_ = nullptr;      ///< hit_out_'s second buffer (parity 1)
+    float* bp_out_ = nullptr;         ///< the hit rows this layer-window owns: hit_out_ (parity 0) or hit_out_b_
+    int32_t* miss_dev_b_ = nullptr;   ///< the miss list's second device buffer
+    int32_t* h_miss_b_ = nullptr;     ///< ...and its pinned host twin
+    int bp_par_ = 0;                  ///< the parity of the layer-window in flight
     int32_t* dplan_dev_ = nullptr;               ///< the device-resolved plan block (shipped layout, own address)
     int32_t* miss_dev_ = nullptr;                ///< device: [0] miss count, [1..cap] miss entry indices
     int32_t* h_miss_ = nullptr;                  ///< pinned: the miss list, copied down on the bypass stream
