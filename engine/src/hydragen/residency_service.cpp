@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <map>
 #include <utility>
 
 namespace hydragen {
@@ -94,6 +95,22 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     verify_stream_ = nullptr;
     if (cfg_.enabled)    count_w_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
     count_b_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    // §331: the adaptive ranking state exists only when a lever asks for it.
+    adaptive_ = cfg_.enabled && (cfg_.ewma_permille > 0 || cfg_.lru_victim > 0);
+    window_stamp_ = 0;
+    if (adaptive_) {
+        score_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+        last_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    }
+    // §331c: the prior is seeded from the profile ranking at the first decision that sees one (open() does not
+    // get the ranking), and it is empty until then.  A fresh open starts with no prior: the profile belongs to
+    // the model, and a service re-opened over a different model must not inherit the old one's claims.
+    prior_.clear();
+    // §331d: the exact law's float usage, allocated only when the law is armed - the shipped path and the §331c
+    // planners allocate nothing extra.  48 x 512 floats = 96 KiB.
+    usage_.clear();
+    if (cfg_.enabled && cfg_.adapt_law > 0)
+        usage_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0f);
 }
 
 void ResidencyService::close() {
@@ -101,15 +118,26 @@ void ResidencyService::close() {
         // §330 P0: the epoch pass has never been span-instrumented; §329 P2 attributed ~11 ms of every T=1
         // window to it by subtraction.  Print the split at teardown so the claim is a measurement.
         const double ms = 1e6;
+        const int64_t cadence = cfg_.adapt_law > 0 ? 1 : cfg_.epoch_windows;
+        const double total_ms = (double) (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms;
         std::fprintf(stderr,
                      "residency pass: epochs %lld swaps %lld copy_mb %lld | host ms decide %.1f warm %.1f "
-                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows)\n",
+                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows) "
+                     "| plan_rejects %lld | windows %lld swaps/window %.2f total ms/window %.3f "
+                     "| law pairs %lld capped %lld empty_slots %lld "
+                     "| seated %lld (%lld MiB) evicted %lld (%lld MiB)\n",
                      (long long) st_.epochs, (long long) st_.swaps, (long long) (st_.copy_bytes >> 20),
                      st_.decide_ns / ms, st_.warm_ns / ms, st_.stage_ns / ms, st_.issue_ns / ms, st_.sync_ns / ms,
-                     (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms,
-                     (double) (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms /
-                         (double) st_.epochs,
-                     (long long) cfg_.epoch_windows);
+                     total_ms,
+                     total_ms / (double) st_.epochs,
+                     (long long) cadence,
+                     (long long) st_.plan_rejects,
+                     (long long) st_.windows_seen,
+                     st_.windows_seen > 0 ? (double) st_.swaps / (double) st_.windows_seen : 0.0,
+                     st_.windows_seen > 0 ? total_ms / (double) st_.windows_seen : 0.0,
+                     (long long) st_.law_pairs, (long long) st_.law_capped, (long long) st_.law_empty_slots,
+                     (long long) st_.seat_swaps, (long long) (st_.seat_bytes >> 20),
+                     (long long) st_.evict_swaps, (long long) (st_.evict_bytes >> 20));
     }
     if (cfg_.verify_per_epoch > 0) {
         // Samples still queued when the board ended never got their re-checkpoint window; count them, do not
@@ -118,13 +146,19 @@ void ResidencyService::close() {
         verify_pending_.clear();
         std::fprintf(stderr,
                      "residency verify: device read-backs checked %lld MISMATCH %lld skipped %lld "
-                     "(budget %lld per epoch)\n",
+                     "(budget %lld per decision, stride %lld, decisions sampled %lld of %lld)\n",
                      (long long) st_.verify_checked, (long long) st_.verify_bad,
-                     (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch);
+                     (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch,
+                     (long long) cfg_.verify_stride, (long long) st_.verify_epochs, (long long) st_.epochs);
     }
     free_staging();
     count_w_.clear();
     count_b_.clear();
+    score_.clear();
+    last_.clear();
+    prior_.clear();
+    usage_.clear();
+    adaptive_ = false;
     n_layers_ = n_expert_ = 0;
     cfg_ = Config{};
 }
@@ -135,7 +169,34 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (!cfg_.enabled || res.empty()) return true;
     const int64_t live_slots = cache.slots();
     if (live_slots <= 0) return true;   // tier physically released (e.g. during bulk prime)
-    if (++windows_ < cfg_.epoch_windows && !force_epoch_) return true;
+    // §331 ewma: the score decays once per WINDOW, which is the cadence the frozen comparator runs its
+    // adaptation at (`--adapt-every 1 --adapt-decay 0.97`, and the v2 serve command line carries those flags
+    // even though the v2 core has no consumer for them).  The shipped epoch histogram decays once per
+    // `epoch_windows` by an integer shift, which turns every count of 1 into 0 and makes the tail of the
+    // ranking pure noise.
+    ++window_stamp_;
+    ++st_.windows_seen;   // §331d: swaps/window and ms/window are per WINDOW numbers; the epoch count is not enough
+    if (cfg_.ewma_permille > 0) {
+        const uint64_t d = (uint64_t) cfg_.ewma_permille;
+        for (auto& v : score_) v = (uint32_t) (((uint64_t) v * d) / 1000ull);
+    }
+    // §331d: the exact law's statistic, decayed at the same per-window cadence.  Worth stating plainly because it
+    // narrows what this arm actually changes: the §331c ewma arm ALREADY decayed its score every window
+    // (permille/1000 at each window end, above), so its time constant was ~22.7 windows too.  What §331c ran at
+    // cadence 32 was the DECISION, and its pairing rule was `cand >= victim << swap_margin_shift` - a factor of
+    // two - in a fixed point where one routed entry is 1024.  The comparator decides every window and admits on
+    // an ABSOLUTE difference: a candidate needs usage >= 2.0 and must beat its victim by 1.5.  Those three -
+    // cadence, the absolute floor, and the absolute gain - are the variables here, plus the global gain sort.
+    if (cfg_.adapt_law > 0) {
+        const float d = cfg_.adapt_decay;
+        for (auto& v : usage_) v *= d;
+    }
+    const bool transition_refill = force_epoch_;   // §331 refill: set by break_epoch(), i.e. prompt->decode
+    // A cadence of 1 decides at every window end, which is what a transition refill wants.  §331d: the exact law
+    // FORCES cadence 1 rather than trusting the caller's epoch_windows - a law armed at cadence 32 would silently
+    // re-measure the §331c arm and the ledger would not say so.
+    const int64_t cadence = cfg_.adapt_law > 0 ? 1 : cfg_.epoch_windows;
+    if (++windows_ < cadence && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
     ++st_.epochs;
@@ -145,14 +206,24 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // anything, so every sampled slot has already been read by at least one window kernel.  Off by default.
     if (cfg_.verify_per_epoch > 0) verify_recheckpoint(cache, src, err);
     verify_taken_ = 0;   // the checksum sample budget is per decision, not per board
+    // §331e: the read-back is a SYNCHRONOUS D2H, so a per-decision budget at cadence 1 is a stall every window -
+    // §331d paid 7,868 of them on one board where the cadence-32 arm paid 289.  Sample every `verify_stride`-th
+    // decision instead, and count the decisions that sampled, so the instrument's coverage stays a number on the
+    // close line rather than a claim about it.  0-mismatch stays co-mandatory either way.
+    verify_sample_ = cfg_.verify_per_epoch > 0 &&
+                     (cfg_.verify_stride <= 1 || (st_.epochs % cfg_.verify_stride) == 0);
+    if (verify_sample_) ++st_.verify_epochs;
 
     // §328 A2: the tier answers WINDOW traffic - a bulk pass runs with the tier released (bulk_open clears
     // residency), so its routing mass describes a corpus the tier is never asked about.  Rank by the window
     // histogram whenever it has mass; before the first window, or with window_ranking off (note() then puts
     // every origin in count_b_), this reads the single combined histogram §308 read.
     const bool use_window = cfg_.window_ranking && st_.mass_window > 0;
-    const std::vector<uint32_t>& cnt = use_window ? count_w_ : count_b_;
-    st_.ranking_is_window = use_window;
+    // §331 ewma: the ranking statistic becomes the per-window decayed score.  It is window traffic by
+    // construction (note() only feeds it Window origins), so the census reads it as a window rank.
+    const bool use_ewma = cfg_.ewma_permille > 0;
+    const std::vector<uint32_t>& cnt = use_ewma ? score_ : (use_window ? count_w_ : count_b_);
+    st_.ranking_is_window = use_window || use_ewma;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t budget = cfg_.max_swaps_per_epoch;
@@ -163,22 +234,63 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // from the counted routing mass (and optionally fallback_ranking if a layer still has empty slots), then swap
     // resident pairs the counts no longer favour for strictly hotter non-resident candidates, up to the per-layer
     // budget share.
-    struct Swap { int32_t layer, victim, incoming, slot; };
-    std::vector<Swap> plan;
+    std::vector<Swap> plan;      // §331c: Swap is a service type now - both planners emit the same plan
     std::vector<std::pair<int64_t, int32_t>> want, held;
     std::vector<std::pair<int32_t, int32_t>> advise;
-    std::vector<std::vector<int32_t>> fb_per_layer;
-    bool fb_built = false;
 
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    // §331 refill: a transition refill (break_epoch from the prompt->decode tier restore) is bounded by the
+    // tier's real slots and the global budget, not by budget/n_layers.  Measured on the 331m keep-OFF arm: live
+    // 3,314 gave a per-layer cap of 3314/48 = 69 against 79-slot ranges, and the resident count was exactly
+    // 42 covered layers x 69 + the partial layer = 2,898 of 3,314 mapped slots.
+    // The profile fallback, built once: it is also the demand estimate that sizes a layer's borrow.
+    std::vector<std::vector<int32_t>> fb_per_layer;
+    if (fallback_ranking && !fallback_ranking->empty()) {
+        fb_per_layer.resize((size_t) n_layers_);
+        for (const auto& pr : *fallback_ranking)
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
+                fb_per_layer[(size_t) pr.first].push_back(pr.second);
+    }
     auto t_dec = std::chrono::steady_clock::now();
-    for (int64_t L = 0; L < n_layers_; ++L) {
+    if (cfg_.adapt_law > 0) {
+        // §331d/§331e: the exact comparator law (generate.cpp:14366-14392) for the EVICTION RANKING only - the
+        // tier is still the one size-classed global pool, which is what makes a same-layer swap safe at these blob
+        // sizes - and it takes no profile prior, no per-layer floor and no cursors: the traffic decides every
+        // window, on an absolute floor and an absolute gain.  §331e adds the half §331d showed was missing: seat
+        // the holes first, from the same census and the profile fallback that §331c used, then let the law spend
+        // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
+        // compete for the same budget as a hole filled by the profile's hottest pair.
+        plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+        const int64_t left = budget - (int64_t) plan.size();
+        if (left > 0) plan_adapt_law(cache, res, left, plan);
+    }
+    else if (cfg_.global_slots) {
+        // §331c: ONE pool, one decision.  The per-layer loop below is the shipped rule and stays byte-identical;
+        // the global pass seats every candidate from one size-class index instead of 48 fixed ranges, which is
+        // what the 331h-b tables say the gate needs (layers 42-47 hold 24.38% under the shipped ranges and 0.23%
+        // under cross-layer cover, while the reference's global pool reaches 82.4-94.3% at C1).
+        plan_global(cache, res, cnt, fallback_ranking, budget, plan);
+    }
+    else for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         int64_t lo = 0, hi = 0;
         cache.layer_slot_range(L, lo, hi);
         if (hi > live_slots) hi = live_slots;
+        if (cfg_.refill_full && transition_refill) {
+            // 331h measured why the obvious version of this is wrong. Raising the cap to the GLOBAL
+            // budget (3,314 at a serve-shape refill) lets the early layers seat their whole want
+            // list - under the ewma rule that list is every expert seen in the last ~100 windows,
+            // hundreds per layer - and the pool is exhausted before layer 8. The arm that tried it
+            // (v2-331h-hit) seated resident == live yet hit 22.18%, with hit_layers down 61%
+            // (72,415 vs 187,961) and pool latency up to 0.441 ms/call. What a transition refill
+            // actually needs is a per-layer FLOOR at the layer's own range width: 3,314 live slots
+            // / 48 = 69 while layer_slot_range hands out 79, and a layer whose range fell past the
+            // live prefix (hi == lo) still gets its floor so a covered tier can seat it. The global
+            // budget still caps the total.
+            layer_budget = std::max(per_layer, hi - lo);
+        }
 
         std::vector<uint8_t> slot_used((size_t) std::max<int64_t>(0, hi - lo), 0);
         std::vector<uint8_t> expert_taken((size_t) n_expert_, 0);
@@ -194,10 +306,20 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
         std::vector<int32_t> empty_slots;
         for (int64_t s = lo; s < hi; ++s)
-            if (!slot_used[(size_t) (s - lo)]) empty_slots.push_back((int32_t) s);
+            if (!slot_used[(size_t) (s - lo)])
+                empty_slots.push_back((int32_t) s);
 
-        if (want.empty() && empty_slots.empty()) continue;
-        std::sort(want.begin(), want.end(), std::greater<std::pair<int64_t, int32_t>>());
+        const bool has_fb = !fb_per_layer.empty() && !fb_per_layer[(size_t) L].empty();
+        if (want.empty() && empty_slots.empty() && !has_fb) continue;
+        const size_t lbase = (size_t) L * (size_t) n_expert_;
+        if (cfg_.lru_victim)
+            std::sort(want.begin(), want.end(), [&](const std::pair<int64_t, int32_t>& a,
+                                                    const std::pair<int64_t, int32_t>& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return last_[lbase + (size_t) a.second] > last_[lbase + (size_t) b.second];
+            });
+        else
+            std::sort(want.begin(), want.end(), std::greater<std::pair<int64_t, int32_t>>());
         size_t wi = 0, ei = 0;
         while (ei < empty_slots.size() && wi < want.size() && layer_budget > 0) {
             const int32_t inc = want[wi++].second;
@@ -206,14 +328,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             --layer_budget;
             --budget;
         }
-        if (ei < empty_slots.size() && layer_budget > 0 && fallback_ranking && !fallback_ranking->empty()) {
-            if (!fb_built) {
-                fb_per_layer.resize((size_t) n_layers_);
-                for (const auto& pr : *fallback_ranking)
-                    if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
-                        fb_per_layer[(size_t) pr.first].push_back(pr.second);
-                fb_built = true;
-            }
+        if (ei < empty_slots.size() && layer_budget > 0 && !fb_per_layer.empty()) {
             for (int32_t inc : fb_per_layer[(size_t) L]) {
                 if (ei >= empty_slots.size() || layer_budget <= 0) break;
                 if (expert_taken[(size_t) inc]) continue;
@@ -224,7 +339,19 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             }
         }
         if (wi >= want.size() || held.empty() || layer_budget <= 0) continue;
-        std::sort(held.begin(), held.end());
+        if (cfg_.lru_victim)
+            // Oldest sighting first: the header's own trace prices a perfect per-layer LRU at 84.6% on 1,824
+            // slots and 93.0% on 3,936, which is the ranking this policy sits 25 points under.  The count stays
+            // the tiebreak, so a holder that is stale but still hot is taken only after one that is stale and
+            // cold, and the §328 A2b band below still refuses a swap the traffic does not decisively favour.
+            std::sort(held.begin(), held.end(), [&](const std::pair<int64_t, int32_t>& a,
+                                                    const std::pair<int64_t, int32_t>& b) {
+                if (last_[lbase + (size_t) a.second] != last_[lbase + (size_t) b.second])
+                    return last_[lbase + (size_t) a.second] < last_[lbase + (size_t) b.second];
+                return a.first < b.first;
+            });
+        else
+            std::sort(held.begin(), held.end());
         size_t vi = 0;
         for (; wi < want.size(); ++wi) {
             const auto& w = want[wi];
@@ -247,6 +374,22 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
     }
     st_.decide_ns += ns_since(t_dec);
+    // §331c: the plan must be internally consistent before a single byte moves.  A Swap that names a victim the
+    // cache does not believe owns that slot would take the slot out from under a third expert, so the residency
+    // table ends up naming more experts than there are slots and the tier's fill is fiction.  The shipped
+    // per-layer plan cannot produce one (its victim and slot come from the same per-layer held table); the global
+    // planner is filtered here so the class is impossible rather than merely unlikely.  A dropped swap is
+    // counted on the pass line, never hidden.
+    if (!plan.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const Swap& sw = plan[i];
+            if (sw.victim >= 0 && cache.slot_of(sw.layer, sw.victim) != sw.slot) { ++st_.plan_rejects; continue; }
+            if (keep != i) plan[keep] = sw;
+            ++keep;
+        }
+        plan.resize(keep);
+    }
     if (plan.empty()) {
         for (auto& v : count_w_) v >>= cfg_.decay_shift;
         for (auto& v : count_b_) v >>= cfg_.decay_shift;
@@ -331,12 +474,17 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         r[s.incoming] = s.slot;
         // §331 integrity: sample a few published slots per epoch and re-read them at the next boundary, so the
         // claim tested is "the bytes in VRAM are the arena bytes of the expert the table names", not "a copy ran".
-        if (cfg_.verify_per_epoch > 0 && verify_taken_ < cfg_.verify_per_epoch) {
+        if (cfg_.verify_per_epoch > 0 && verify_sample_ && verify_taken_ < cfg_.verify_per_epoch) {
             verify_pending_.push_back({s.layer, s.incoming, s.slot, nb});
             verify_stream_ = stream;
             ++verify_taken_;
         }
         st_.issue_ns += ns_since(t_issue);
+        // §331e: seating (victim < 0, a hole filled) and eviction (a resident displaced) are different acts with
+        // different costs; one churn number cannot say which half a policy spent.  Split at the publish site, where
+        // the distinction is already in the Swap.
+        if (s.victim < 0) { ++st_.seat_swaps; st_.seat_bytes += nb; }
+        else { ++st_.evict_swaps; st_.evict_bytes += nb; }
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += nb;
@@ -355,6 +503,336 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     st_.mass_window >>= cfg_.decay_shift;
     st_.mass_bulk >>= cfg_.decay_shift;
     return true;
+}
+
+// ---------------------------------------------------------------- §331c: the GLOBAL tier
+//
+// ONE POOL, PLACED BY SIZE CLASS.  §316 turned per-layer admission on because a global cursor handed a
+// layer-28 pair a slot sized for layer 0 and the copy spilled into the neighbour (model_core.cpp:239-242) -
+// the pack's blobs run 1,305,600 to 2,329,600 bytes, so a slot is only safe for a blob it physically fits.
+// The 331h-b pair measured the price of that workaround: a fixed 79-slot range starves layers 42-47 to
+// 24.38% (floor 15.0), and the arm that borrowed slots across layers without a size-class rule drove them to
+// 0.23%.  The frozen reference reaches 82.4-94.3% at C1 on 2,344 slots with 15,151 swaps because its pool is
+// global: demand decides how many slots a layer holds.  So keep the pool global and put the SIZE check where
+// the range used to be - `slot_room(slot) >= blob_bytes(layer)`, enforced at every placement in this function.
+//
+// Two rules keep the failure modes of §331h out of the global form:
+//   * BEST FIT, not first fit.  A candidate takes the SMALLEST free slot that fits it, so the big classes stay
+//     free for the layers that need them.  A `std::map` keyed by arena room gives that with lower_bound, and
+//     the same lower_bound IS the size check: no entry at or above the blob means no slot can hold it.
+//   * A per-layer cap at the layer's own size-class count (never below budget/n_layers).  331h-hit raised the
+//     transition cap to the whole pool and layer 0 seated its entire want list before layer 8, ending at
+//     resident == live with a 22.18% hit; the floor law from 331h-b is what stops that, and in the global form
+//     the floor is the layer's class census rather than a range width.
+bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>& res,
+                                   const std::vector<uint32_t>& cnt,
+                                   const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
+                                   int64_t budget, std::vector<Swap>& plan, bool seat_only) {
+    const int64_t live = cache.slots();
+    if (live <= 0 || budget <= 0) return true;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    // §331c: the profile prior is seeded once, from the ranking the caller already carries, and then lives for
+    // the rest of the run - including across every tier restore, which is the point.
+    if (cfg_.profile_prior > 0 && prior_.empty() && fallback_ranking && !fallback_ranking->empty())
+        seed_prior(*fallback_ranking);
+
+    // 1. Slot census.  A slot is free when NO residency entry names it anywhere: in the global form there is no
+    //    "another layer's range" to ask about, so this bitmap is the whole truth about slot use (after the boot
+    //    fill the epoch pass is the only writer).  Index the free ones by arena room, ascending.
+    std::vector<uint8_t> used((size_t) live, 0);
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const int32_t* r = &res[(size_t) L * (size_t) n_expert_];
+        for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
+            if (r[e] != sc::kNotResident && r[e] >= 0 && r[e] < live) used[(size_t) r[e]] = 1;
+    }
+    std::map<int64_t, std::vector<int32_t>> free_by_room;   // arena room -> the free slots of that class
+    std::map<int64_t, int64_t> total_by_room;               // arena room -> how many slots the tier has
+    for (int32_t s = 0; s < (int32_t) live; ++s) {
+        const int64_t room = (int64_t) cache.slot_room(s);
+        ++total_by_room[room];
+        if (!used[(size_t) s]) free_by_room[room].push_back(s);
+    }
+    // A layer's own claim on the pool: how many slots in the WHOLE tier are sized for it (the smallest class
+    // that fits its blob).  This replaces `hi - lo` from the per-layer pass, and it is the cap that keeps the
+    // global form from repeating 331h-hit's starvation: a 1,305,600-byte layer could physically use every slot
+    // in the tier, but it may never hold more than its own class has, which leaves the big classes to the layers
+    // that need them.  This pack's classes: 1,305,600 x632, 1,408,000 x474, 1,510,400 x474, 1,715,200 x237,
+    // 1,766,400 x79, 1,868,800 x869, 1,971,200 x316, 2,176,000 x237, 2,329,600 x474 (3,792 slots, 6,314 MiB).
+    std::vector<int64_t> own_class((size_t) n_layers_, 0);
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const auto it = total_by_room.lower_bound((int64_t) lay.blob_bytes(L));
+        own_class[(size_t) L] = it == total_by_room.end() ? 0 : it->second;
+    }
+    // Best fit: the SMALLEST class that can hold the blob, and if that class is drained, the next one up.  A
+    // small blob landing in a big class is legal (the size test passed) but it is the last resort, because the
+    // bytes it wastes are bytes a big-blob layer can never use again.
+    auto take_slot = [&](int64_t need) -> int32_t {
+        for (auto it = free_by_room.lower_bound(need); it != free_by_room.end(); ++it) {
+            std::vector<int32_t>& v = it->second;
+            while (!v.empty()) {
+                const int32_t s = v.back();
+                v.pop_back();
+                if (!used[(size_t) s]) { used[(size_t) s] = 1; return s; }   // skip one claimed this pass
+            }
+        }
+        return -1;
+    };
+
+    // 2. Candidates, ranked globally: every non-resident pair with a score.  With the prior armed the score is
+    //    observed + standing claim, so a restore seats the hot global distribution instead of re-learning it
+    //    from the thin census that survives a tier release.
+    struct Cand { uint64_t score; uint32_t observed; int32_t layer, expert; uint32_t stamp; };
+    std::vector<Cand> cands;
+    // The prior lives in score_'s 1024-per-sighting fixed point, so it is only comparable when the EWMA ranking
+    // is armed.  Against the raw epoch histogram (counts of 1..N) a 49,152 claim would be a units error, and the
+    // shipped path must stay byte-identical anyway.
+    const bool use_prior = cfg_.profile_prior > 0 && cfg_.ewma_permille > 0 && !prior_.empty();
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
+        const int32_t* r = &res[(size_t) L * (size_t) n_expert_];
+        const uint32_t* p = use_prior ? &prior_[(size_t) L * (size_t) n_expert_] : nullptr;
+        for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+            if (r[e] != sc::kNotResident) continue;
+            const uint64_t scv = (uint64_t) c[e] + (p ? (uint64_t) p[e] : 0ull);
+            if (scv == 0) continue;
+            const uint32_t stamp = adaptive_ ? last_[(size_t) L * (size_t) n_expert_ + (size_t) e] : 0u;
+            cands.push_back({scv, c[e], (int32_t) L, e, stamp});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.stamp != b.stamp) return a.stamp > b.stamp;      // recency breaks a tie, as the LRU lever does
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+
+    // 3. Seat into free slots, best-fit and size-checked, under one global budget with a per-layer cap.
+    //    Seating order is BIGGEST BLOB FIRST, then score: a layer-0 pair that takes a class-47 slot costs layer
+    //    47 a slot it physically cannot replace, so the pairs with the fewest legal slots choose first.  331h's
+    //    cover arm failed in exactly this way - it offered slots in pool order, small blobs ate the big classes,
+    //    and layers 33-41 finished at 0.14% hit.
+    const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    std::vector<int64_t> taken((size_t) n_layers_, 0);
+    std::vector<uint8_t> planned((size_t) n_layers_ * (size_t) n_expert_, 0);
+    std::vector<size_t> seat_order(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) seat_order[i] = i;
+    std::sort(seat_order.begin(), seat_order.end(), [&](size_t a, size_t b) {
+        const int64_t ba = (int64_t) lay.blob_bytes(cands[a].layer);
+        const int64_t bb = (int64_t) lay.blob_bytes(cands[b].layer);
+        if (ba != bb) return ba > bb;
+        if (cands[a].score != cands[b].score) return cands[a].score > cands[b].score;
+        return cands[a].stamp > cands[b].stamp;
+    });
+    for (size_t k = 0; k < seat_order.size() && budget > 0; ++k) {
+        const Cand& cd = cands[seat_order[k]];
+        const int64_t cap = std::max(per_layer, own_class[(size_t) cd.layer]);
+        if (taken[(size_t) cd.layer] >= cap) continue;
+        const int64_t need = (int64_t) lay.blob_bytes(cd.layer);
+        const int32_t slot = take_slot(need);                  // best-fit, and the size check itself
+        if (slot < 0) continue;                                // no class in this tier can hold that blob
+        plan.push_back({cd.layer, -1, cd.expert, slot});
+        planned[(size_t) cd.layer * (size_t) n_expert_ + (size_t) cd.expert] = 1;
+        ++taken[(size_t) cd.layer];
+        --budget;
+    }
+    // 3b. The profile's own order for whatever is still empty (the shipped leftover law, now global): with the
+    //     prior armed every profile pair is already a candidate, so this only runs when the prior is off.
+    if (budget > 0 && fallback_ranking) {
+        for (const auto& pr : *fallback_ranking) {
+            if (budget <= 0) break;
+            if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+            const size_t at = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+            if (res[at] != sc::kNotResident || planned[at]) continue;
+            const int64_t cap = std::max(per_layer, own_class[(size_t) pr.first]);
+            if (taken[(size_t) pr.first] >= cap) continue;
+            const int64_t need = (int64_t) lay.blob_bytes(pr.first);
+            const int32_t slot = take_slot(need);
+            if (slot < 0) continue;
+            plan.push_back({pr.first, -1, pr.second, slot});
+            planned[at] = 1;
+            ++taken[(size_t) pr.first];
+            --budget;
+        }
+    }
+
+    // §331e: seating, and nothing else.  This is the ONLY code on the v2 path that puts a pair into an empty live
+    // slot: the tier is released and restored 20 times a board, and the restore's refill re-seats only the experts
+    // the residency table already names.  §331d armed the law INSTEAD of this planner and so deleted the seating
+    // half - residents then decayed 1,791 -> 756 across the restores, census hit fell 63.55 -> 19.03, and every
+    // layer that reached zero residents froze for good, because a same-layer swap law with no victim can never
+    // seat there.  The law keeps the eviction ranking; the holes are filled here.
+    if (seat_only) return true;
+
+    // 4. Eviction: a non-resident candidate takes the slot of the COLDEST SIZE-COMPATIBLE resident it beats by
+    //    the §328 A2b band.  "Size-compatible" is the whole point of the global form - its slot's arena room must
+    //    fit the incoming blob, which is the check §316's partition was standing in for.  The prior is NOT in
+    //    this comparison: it claims free capacity, it does not protect a slot against traffic, so an idle holder
+    //    with a big profile rank is still evictable, and a hot candidate cannot outvote a resident that is
+    //    actually being routed.
+    //
+    //    THE VICTIM MUST BELONG TO THE CANDIDATE'S OWN LAYER, and this is a surface limit, not a policy choice.
+    //    The publish path below (pass 3) carries ONE layer per Swap: `cache.replace(s.layer, s.victim,
+    //    s.incoming)` transfers the slot inside that layer.  A cross-layer entry therefore seats (victim_layer,
+    //    incoming_expert) - a pair nobody asked for - and orphans the entry that used to own the victim's old
+    //    slot, so the residency table ends up naming more experts than there are slots.  The first §331c board
+    //    measured exactly that: `3340/3792 live slots, 9959 resident`, census flat at 56.42% and churn up.
+    //    A cross-layer move needs an ExpertCache unseat primitive (clear one residency entry and decrement the
+    //    admission counter), which lives in engine/src/core/ - outside §331c's declared surface.  So the global
+    //    form here is global for CAPACITY (free slots are placed anywhere in the tier, by size class, under the
+    //    class census cap, ranked by demand + prior) and same-layer for STEALING.
+    struct Held { uint32_t score; uint32_t stamp; int32_t at; };   // at = layer * n_expert + expert
+    std::map<int32_t, std::map<int64_t, std::vector<Held>>> held;  // layer -> size class -> its residents
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
+        const int32_t* r = &res[(size_t) L * (size_t) n_expert_];
+        std::map<int64_t, std::vector<Held>>& by_room = held[(int32_t) L];
+        for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+            const int32_t slot = r[e];
+            if (slot < 0 || slot >= live) continue;
+            const size_t at = (size_t) L * (size_t) n_expert_ + (size_t) e;
+            by_room[(int64_t) cache.slot_room(slot)].push_back(
+                {c[e], adaptive_ ? last_[at] : 0u, (int32_t) at});
+        }
+    }
+    const bool by_lru = cfg_.lru_victim && adaptive_;
+    for (auto& layer_kv : held)
+        for (auto& kv : layer_kv.second)
+            std::sort(kv.second.begin(), kv.second.end(), [&](const Held& a, const Held& b) {
+                if (by_lru && a.stamp != b.stamp) return a.stamp < b.stamp;   // oldest sighting first
+                if (a.score != b.score) return a.score < b.score;             // coldest first
+                return a.stamp < b.stamp;
+            });
+    std::map<int32_t, std::map<int64_t, size_t>> cursor;   // layer -> class -> next candidate victim
+    std::vector<uint8_t> evicted((size_t) n_layers_ * (size_t) n_expert_, 0);
+    auto next_victim = [&](int32_t layer, int64_t room) -> Held* {
+        const auto lit = held.find(layer);
+        if (lit == held.end()) return nullptr;
+        const auto kv = lit->second.find(room);
+        if (kv == lit->second.end()) return nullptr;
+        std::vector<Held>& v = kv->second;
+        size_t& i = cursor[layer][room];
+        while (i < v.size() && evicted[(size_t) v[i].at]) ++i;
+        return i < v.size() ? &v[i] : nullptr;
+    };
+    for (const Cand& cd : cands) {
+        if (budget <= 0) break;
+        const size_t at = (size_t) cd.layer * (size_t) n_expert_ + (size_t) cd.expert;
+        if (planned[at]) continue;                                       // already seated this pass
+        const int64_t cap = std::max(per_layer, own_class[(size_t) cd.layer]);
+        if (taken[(size_t) cd.layer] >= cap) continue;
+        const int64_t need = (int64_t) lay.blob_bytes(cd.layer);
+        // The coldest same-layer resident across every class that can physically hold this blob.  Classes are
+        // keyed by arena room, so `lower_bound(need)` starts exactly where the compatible ones begin.
+        int64_t best_room = -1;
+        Held* best = nullptr;
+        const auto lit = held.find(cd.layer);
+        if (lit == held.end()) continue;                                 // this layer holds nothing
+        for (auto it = lit->second.lower_bound(need); it != lit->second.end(); ++it) {
+            Held* h = next_victim(cd.layer, it->first);
+            if (h && (!best || (by_lru ? h->stamp < best->stamp : h->score < best->score))) {
+                best = h;
+                best_room = it->first;
+            }
+        }
+        if (!best) continue;                                             // no compatible resident left
+        if (best->score + std::max<uint32_t>(1u, best->score >> cfg_.swap_margin_shift) > cd.observed)
+            continue;                                                    // its coldest holder still wins
+        const int32_t victim_layer = (int32_t) (best->at / (uint32_t) n_expert_);
+        const int32_t victim = (int32_t) (best->at % (uint32_t) n_expert_);
+        const int32_t slot = res[(size_t) best->at];
+        if (victim_layer != cd.layer) {          // the publish path is single-layer; never emit a cross-layer Swap
+            evicted[(size_t) best->at] = 1;
+            continue;
+        }
+        if (slot < 0 || slot >= live || (int64_t) cache.slot_room(slot) < need) {
+            evicted[(size_t) best->at] = 1;   // defensive: never re-offer a slot that failed its size test
+            continue;
+        }
+        plan.push_back({victim_layer, victim, cd.expert, slot});
+        evicted[(size_t) best->at] = 1;
+        ++cursor[cd.layer][best_room];
+        planned[at] = 1;
+        ++taken[(size_t) cd.layer];
+        --budget;
+    }
+    return true;
+}
+
+/// §331d: the frozen comparator's adaptive-tier rule, transcribed from `generate.cpp:14366-14392` rather than
+/// re-derived, because the Architect measured that exact rule on this model and this workload (85.6 / 83.7 / 76.2
+/// percent of ALL routed entries at C1 Turns 2-4, 76.1 at C4) on 2,344 slots and 15,151 swaps, while §331c's
+/// planner sat at 63.55 percent with 1,448 MORE slots.  The shape is: per layer, the candidates are the
+/// non-resident pairs whose decayed usage reached `adapt_floor` (a single sighting never moves a 1.9 MB blob),
+/// the victims are that layer's residents sorted coldest first, the i-th hottest candidate is paired with the
+/// i-th coldest victim while `cand >= victim + adapt_gain`, and every layer's pairs are then sorted GLOBALLY by
+/// gain and cut to the round cap.  Pairings stay inside their layer - which is also what the single-layer publish
+/// path at the top of pass 3 requires, and what the §331c g1 VOID arm learned the hard way.  The slot is the
+/// victim's own, so the swap is size-safe by the §316 spill law without a size-class lookup.
+bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_t>& res,
+                                      int64_t budget, std::vector<Swap>& plan) {
+    if (budget <= 0 || usage_.empty()) return true;
+    // The comparator's tier is always full, so its rule has no empty-slot case.  A v2 tier can come up short after
+    // a bulk release + restore, and this pass deliberately does NOT seat into a hole: seating is the transition
+    // refill's job, and a hole filled by a floor-2.0 candidate would spend churn with no gain to price.  Count the
+    // worst case instead, so an underfill shows up on the pass line instead of being inferred from the census.
+    const int64_t empties = cache.slots() - cache.resident();
+    if (empties > st_.law_empty_slots) st_.law_empty_slots = empties;
+
+    struct Pair { float gain; int32_t layer, victim, incoming, slot; };
+    std::vector<Pair> pairs;
+    std::vector<std::pair<float, int32_t>> cand, vict;
+    for (int64_t L = 0; L < n_layers_; ++L) {
+        const float* u = usage_.data() + (size_t) L * (size_t) n_expert_;
+        const int32_t* r = res.data() + (size_t) L * (size_t) n_expert_;
+        cand.clear();
+        vict.clear();
+        for (int32_t e = 0; e < n_expert_; ++e) {
+            if (r[e] == sc::kNotResident) { if (u[e] >= cfg_.adapt_floor) cand.emplace_back(u[e], e); }
+            else vict.emplace_back(u[e], e);
+        }
+        if (cand.empty() || vict.empty()) continue;
+        std::sort(cand.begin(), cand.end(),
+                  [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first > b.first; });
+        const size_t nc = std::min(cand.size(), vict.size());
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                          [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first < b.first; });
+        for (size_t i = 0; i < nc; ++i) {
+            // generate.cpp:14387 - the round stops at the first pair that does not clear the margin.  The lists are
+            // sorted, so every later pair is worse on both sides; `break`, not `continue`.
+            if (cand[i].first < vict[i].first + cfg_.adapt_gain) break;
+            pairs.push_back({cand[i].first - vict[i].first, (int32_t) L, vict[i].second, cand[i].second,
+                             r[vict[i].second]});
+        }
+    }
+    st_.law_pairs += (int64_t) pairs.size();
+    // generate.cpp:14391-14392 - one global gain ranking, then the cap.  Layers with real traffic win capacity from
+    // layers with none; the cap drops the coldest pairs of the whole board, not a per-layer share.
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.gain > b.gain; });
+    const size_t take = std::min<size_t>(pairs.size(), (size_t) budget);
+    st_.law_capped += (int64_t) (pairs.size() - take);
+    for (size_t i = 0; i < take; ++i)
+        plan.push_back({pairs[i].layer, pairs[i].victim, pairs[i].incoming, pairs[i].slot});
+    return true;
+}
+
+/// §331c: the profile's standing claim on capacity, in the same 1024-per-sighting fixed point as `score_`.
+/// The weight is a Zipf on the pair's rank WITHIN its own layer: the layer's hottest pair carries 48 sightings
+/// of claim, the k-th carries 48/(k+1), so the 48th carries 1.  48 is not a free parameter - it is the shipped
+/// tier's slots-per-layer order of magnitude (79 at 3,792 slots), and the sum over a layer's first 79 pairs is
+/// ~235 sightings, which is what a genuinely hot expert accumulates in one 32-window epoch at decay 0.97.  A
+/// prior that outranked real traffic would freeze the tier at a corpus it did not serve, which is the §308
+/// finding this file opens with; a prior this size only wins where the traffic is silent.
+void ResidencyService::seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking) {
+    if (cfg_.profile_prior <= 0 || n_layers_ <= 0 || n_expert_ <= 0) return;
+    prior_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    std::vector<int64_t> rank_in_layer((size_t) n_layers_, 0);
+    for (const auto& pr : ranking) {
+        if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+        const int64_t k = rank_in_layer[(size_t) pr.first]++;
+        if (k >= n_expert_) continue;                       // a layer has no more experts to rank
+        const double w = 48.0 / (double) (k + 1);
+        prior_[(size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second] = (uint32_t) (w * 1024.0);
+    }
 }
 
 }  // namespace hydragen

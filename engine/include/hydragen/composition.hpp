@@ -217,6 +217,13 @@ public:
     };
     const Stats& stats() const { return st_; }
 
+    /// §331d: this stream's own expert-tier counters - resident entries it hit, and the entries it asked the tier
+    /// about.  False if the stream is not bound (read it BEFORE unbind_stream).  The sums over the live streams
+    /// equal the census line's hit/look exactly: the attribution walks the pool's own plan list, the same list
+    /// `pub_entries_` counts, and every row of a window contributes K lookups.  That is what makes the C1-only and
+    /// C4-only hit clauses measurable - the engine-wide census has always been a blend of both waves.
+    bool stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const;
+
     // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
     // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
     // wall.  Which term is the wall - the CPU expert pool, the host's wait on the publish event, the parts
@@ -282,6 +289,13 @@ private:
         int64_t ple_token = -1;
         int64_t pos_next = 0;                   ///< the next cell this stream will write
         float* logits = nullptr;                ///< device: (n_vocab,)
+        // §331d: this stream's own expert-tier counters.  The serve's DONE line reports the DELTA of the CUMULATIVE
+        // engine counters between a request's admission and its completion, which is exact only while one stream is
+        // in flight; with four streams feeding the same window those deltas overlap each other, and the C1-only
+        // clause ("hit >= 85% at C1") cannot be evaluated at all.  These are attributed per ROW at the fetch layer
+        // from the pool's own plan list, so a wave's rate is a measurement rather than an inference.
+        int64_t exp_hit = 0;
+        int64_t exp_look = 0;
     };
 
     void free_stream(StreamCtx& c);
@@ -301,6 +315,7 @@ private:
     std::unordered_map<int64_t, StreamCtx> streams_;
     std::vector<WindowRow> rows_;                 ///< the window in flight
     std::vector<int64_t> row_ctx_;                ///< window row -> &streams_ entry (stable pointer order)
+    std::vector<int32_t> row_hit_win_;            ///< §331d: window row -> resident entries this layer (per-window scratch)
 
     float* rope_cos_ = nullptr;                   ///< one float64-built RoPE table, shared by all states
     float* rope_sin_ = nullptr;
@@ -358,6 +373,19 @@ private:
     // callback copies the plan to the device and launches native_expert_grouped on the fetch stream, so the GPU
     // works while the pool runs.  No wait node anywhere: the plan copy is a memcpy, the join is the stream.
     std::vector<int32_t> res_;                 ///< residency: layer*n_expert -> slot, or kNotResident (static)
+    // §331f: STRATA_ROUTE_PRIOR (opt-in; unset = 0 = the shipped path, byte-identical).  route_prior_top10 reads
+    // the layer's residency table ON DEVICE, so res_ needs a device mirror that tracks every residency publish
+    // and every tier release/restore.  Allocated only when the prior is on: an off arm's VRAM footprint, and so
+    // the 12 GB tier arithmetic, does not move by a byte.
+    int32_t* res_dev_ = nullptr;      ///< device mirror of res_ (n_layers * n_expert int32)
+    int32_t* h_res_dev_ = nullptr;    ///< pinned staging for the mirror's upload
+    bool res_dirty_ = false;          ///< res_ changed since res_dev_ was last uploaded
+    float route_prior_ = 0.0f;        ///< strata::route_prior_resolve(STRATA_ROUTE_PRIOR); 0 = off
+    bool sync_res_dev(cudaStream_t s, std::string& err);   ///< upload the mirror when it is dirty
+public:
+    /// §331f: the resolved STRATA_ROUTE_PRIOR lambda this hook runs with (0 = off = the shipped routing).
+    float route_prior() const { return route_prior_; }
+private:
     strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
     ResidencyService res_svc_;   // §308 M1b: counts the routing, retargets the tier
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
