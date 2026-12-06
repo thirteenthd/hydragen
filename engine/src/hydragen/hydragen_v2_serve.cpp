@@ -603,6 +603,29 @@ void ck_save(Engine& E, Slot& r) {
     ck_trim(E);
 }
 
+// §332-P0: the prefix-cache levers, all opt-in.  With these keys unset the path below is the shipped path
+// byte for byte (rule #4402).  The 331f evidence line - `hits 8` of 20 requests, `saves 182 evicts 14 entries
+// 11`, reuse 70.2%, 301,504 bulk rows and ttftT1 40-53 s at C4 - says the pages are in the radix but the state
+// the next turn needs is not at the boundary it reaches.  Three prices can cause that: the LRU order, the
+// per-conversation entry cap, and the pinned-token budget.  One board per lever says which binds.
+int64_t env_i64(const char* k, int64_t dflt) {
+    const char* v = std::getenv(k);
+    return v && *v ? (int64_t) atoll(v) : dflt;
+}
+bool prefix_trace() { static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TRACE") != nullptr; return on; }
+bool prefix_touch_on_adopt() {
+    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TOUCH") != nullptr;
+    return on;
+}
+bool prefix_chunk_save() {
+    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_CHUNK_SAVE") != nullptr;
+    return on;
+}
+bool prefix_no_reown() {
+    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_NO_REOWN") != nullptr;
+    return on;
+}
+
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 bool ck_adopt(Engine& E, Slot& r) {
     if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
@@ -620,11 +643,14 @@ bool ck_adopt(Engine& E, Slot& r) {
     // cell, so a slot that adopted every cell would have nothing to feed and would answer nothing: cap the
     // adoption one page short of that, and the final page is re-read.
     const int64_t cap = (r.prompt_tokens - 1) / E.geo.page_tokens;
+    int64_t walked = 0, present = 0, pos_mismatch = 0;
     for (int64_t k = std::min(cells / E.geo.page_tokens, cap); k >= 1; --k) {
         const uint64_t key = keys[(size_t) (k - 1) * (size_t) Q];
+        ++walked;
         auto it = E.ckpt.find(key);
         if (it == E.ckpt.end() || !it->second.block) continue;
-        if (it->second.pos_next != k * E.geo.page_tokens) continue;
+        ++present;
+        if (it->second.pos_next != k * E.geo.page_tokens) { ++pos_mismatch; continue; }
         take = k;
         use_key = key;
         break;
@@ -633,8 +659,36 @@ bool ck_adopt(Engine& E, Slot& r) {
         for (size_t i = from; i < pages.size(); ++i)
             E.radix.release(E.kv, (int) (i % (size_t) Q), keys[i], pages[i]);
     };
-    if (take == 0) { give_back(0); return false; }
-    E.ckpt[use_key].owner = r.id;    // the conversation continuing here owns this boundary from now on
+    if (take == 0) {
+        // `radix_pages` high with `present 0` is the eviction story: the pages are still mapped and the walk
+        // finds no state at any of them.  `present > 0` with `pos_mismatch` is a keying story.
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix miss: slot %lld prompt %lld radix_pages %lld walk_cap %lld walked %lld "
+                         "present %lld pos_mismatch %lld entries %lld pinned_pages %lld\n",
+                         (long long) r.id, (long long) r.prompt_tokens,
+                         (long long) (cells / E.geo.page_tokens), (long long) cap, (long long) walked,
+                         (long long) present, (long long) pos_mismatch,
+                         (long long) E.ckpt.size(), (long long) E.ck_pages);
+        give_back(0); return false;
+    }
+    if (prefix_trace())
+        std::fprintf(stderr, "prefix hit: slot %lld prompt %lld radix_pages %lld adopted_pages %lld adopted_cells "
+                     "%lld entries %lld pinned_pages %lld\n",
+                     (long long) r.id, (long long) r.prompt_tokens, (long long) (cells / E.geo.page_tokens),
+                     (long long) take, (long long) (take * E.geo.page_tokens),
+                     (long long) E.ckpt.size(), (long long) E.ck_pages);
+    if (prefix_touch_on_adopt()) {
+        // The shared prime is the most-adopted boundary in the process and, being saved first, the first entry
+        // in the LRU: the shipped order evicts it while conversations nobody will ask again stay pinned.  Moving
+        // the adopted key to the back makes the LRU mean what its name says.
+        for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
+            if (*q == use_key) { E.ckpt_lru.erase(q); break; }
+        E.ckpt_lru.push_back(use_key);
+    }
+    // Adoption moves ownership to the adopting conversation, so a boundary shared by four conversations ends up
+    // owned by whichever one asked last - and ck_drop_owner then takes the shared prime down with that one
+    // conversation.  Leaving the original owner holds the shared boundary until it is genuinely the LRU front.
+    if (!prefix_no_reown()) E.ckpt[use_key].owner = r.id;   // this conversation owns this boundary
     const Engine::CkEntry& e = E.ckpt[use_key];
     if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
     r.sealed.assign(pages.begin(), pages.begin() + (size_t) (take * Q));
@@ -980,6 +1034,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             return false;
         }
         r.pos += take;
+        // §332: a slot mid-prompt has already sealed whole pages of a shared prefix, but the shipped path saves
+        // only at the prompt end - so a stream that arrives later in the same wave finds the pages and no state,
+        // and re-reads the whole chunk.  Saving at each sealed boundary inside the pass lets the second stream
+        // adopt the work in flight.  Opt-in: it costs one host state copy per chunk.
+        if (prefix_chunk_save() && r.pos % E.geo.page_tokens == 0 && r.pos < boundary) ck_save(E, r);
         // Reset server.py's #481 watchdog after every bulk chunk.
         std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
                     (double) (now_ms() - r.t_start));
@@ -1202,6 +1261,13 @@ int main(int argc, char** argv) {
     Options o;
     std::string err;
     if (!parse_args(argc, argv, o, err)) { std::fprintf(stderr, "ERR %s\n", err.c_str()); return 2; }
+    // §332: the prefix-cache budget is a serve-config surface.  The rig's serve line passes only
+    // --prefix-cache-tokens, so the entry cap (4 conversations x 3 boundaries) and the pinned-token budget both
+    // ride their defaults.  These keys price a change without moving a shipped default (rule #4402); the config
+    // echo below prints the effective values, so a board cannot be misread as a default board.
+    o.prefix_cache_entries = env_i64("HYDRAGEN_V2_PREFIX_ENTRIES", o.prefix_cache_entries);
+    o.prefix_cache_depth = env_i64("HYDRAGEN_V2_PREFIX_DEPTH", o.prefix_cache_depth);
+    o.prefix_cache_tokens = env_i64("HYDRAGEN_V2_PREFIX_TOKENS", o.prefix_cache_tokens);
     Engine E;
     E.o = o;
     E.slots.resize((size_t) o.batch);
@@ -1486,12 +1552,13 @@ int main(int argc, char** argv) {
     // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
-                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld\n",
+                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
                 (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
-                (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped));
+                (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
+                (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown());
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
