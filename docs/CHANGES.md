@@ -1675,3 +1675,36 @@ Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608
 `traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
 `v2-331f-accept.txt`, `dmon-v2-331f*.log`.
 
+## §334-B1 — dynamic pressure-driven prefix KV reclaim measured: it fires and pays in churn, but the expert-tier slot floor does not move because the freed 2 MiB chunks are parked, not returned (engine `bf0adf1d`, `feat/kvreclaim-334`)
+
+Owner Item #1 Option 1 funded §334 Track B: a single-writer reclaim callback registered from `Engine` and invoked by `restore_expert_tier()` before `xc.grow(want)`, env-gated default-OFF per #4402 (`HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS=3600`), evicting ZERO prefix entries when free VRAM already covers `min(tier_target_bytes_, floor_bytes) + 512 MiB` and otherwise evicting the oldest non-active LRU prefix entries, honoring `ck_held_by_other`, until the protected floor (>= 3,600 live slots) is satisfied or one checkpoint remains. Implemented in the two Track B files only (`engine/src/hydragen/bulk_prefill.cpp` +32/-1, `engine/src/hydragen/hydragen_v2_serve.cpp` +82/-2): the callback is a `hydragen`-namespace `std::function<int64_t(int64_t)>` global defined in `bulk_prefill.cpp` (the TU that owns the call site) and declared locally in `hydragen_v2_serve.cpp`, so `composition.hpp` was never touched and Track A's file set stays disjoint. Instrumentation shipped with the feature: a `bulk: prefix reclaim:` line at the ask, `reclaim_floor/reclaim_calls/reclaim_evicts/reclaim_pages` on the prefix-cache census line, and a new `v2 serve vram pool:` chunk ledger - that ledger did not exist in any earlier log, which is why the 3,253-slot cost could not be read off a run before.
+
+Board: one binary (`/var/tmp/hydragen-334b/build-334b`, md5 `bc6b685c6c44b388e1b424a739d75efe`), the tcocs lever set in both arms (`PREFIX_TRACE=1 PREFIX_TOUCH=1 PREFIX_NO_REOWN=1 PREFIX_ENTRIES=12 PREFIX_TOUCH_OWNER=1 PREFIX_CHUNK_SAVE=1`), opt298 LEG B fixed-512 with `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400 WAVES_ARG=1,4 HYDRAGEN_V2_RES_VERIFY=2 HYDRAGEN_V2_RES_VERIFY_STRIDE=32 STRATA_ROUTE_PRIOR=0.8 HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_ADAPT_LAW=1 HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`. Arms `v2-334-off` (floor unset) and `v2-334-on` (floor 3600).
+
+| quantity | OFF | ON | gate |
+|---|---|---|---|
+| live-slot minimum over the 20 restores | 3,283 | 3,314 | >= 3,600 FAIL |
+| restores below the floor | - | 13 of 20 | FAIL |
+| conversation prefix hits | 20/20 | 19/20 | 20/20 FAIL |
+| canary (fixed-512) | 5/5 | 4/5 | 5/5 FAIL |
+| bulk rows | 79,680 | 75,776 | <= 87,040 PASS |
+| bulk wall / throughput | 69,352.8 ms / 1,148.9 tok/s | 66,686.9 ms / 1,136.3 tok/s | - |
+| churn MiB | 117,165 | 110,641 | <= 127,645 PASS |
+| gaps per request (wave 4) | 31.25 % | 27.62 % | - |
+| C4 decode | 45.4 tok/s | 49.9 tok/s | - |
+| C1 decode | 46.6 tok/s | 46.2 tok/s | >= 50.0 FAIL on both arms |
+| census hit rate | 87.94 % | 89.34 % | >= 90.0 FAIL on both arms |
+| fill C1 / C4 | 1.00 / 1.00 | 1.00 / 1.00 | PASS |
+| leaks / spin_wait_nodes / RES_VERIFY / plan_rejects / #2065 | 0 / 0 / 0 of 241 / 0 / 0 | 0 / 0 / 0 of 222 / 0 / 0 | PASS |
+| units | 337/339 control-identical, 1,293.34 s, 38 VIOLATION lines diff-empty vs `/var/tmp/opt330m/v-ctl.txt` | same binary | PASS |
+| reclaim counters | floor 0, calls 0, evicts 0, pages 0, zero prints | floor 3,600, calls 17, evicts 36, pages 1,248 | default-OFF inert PASS |
+
+Default-OFF is inert: with the env unset the hook is never registered, the call site short-circuits on the `std::function` test, no reclaim line appears, and the OFF arm reads inside the `8048c4cd` tcocs band (hits 20/20, rows 79,680, churn 117,165). The only unconditional additions on the branch are log text (the census suffix and the pool line).
+
+Mechanism finding 1 - the freed bytes never reach the expert tier. At the first four restore asks the ON arm's card free is identical to OFF (4,569 / 3,097 / 3,049 / 3,047 MiB) even though ON evicted 4 and 2 entries at those asks. `PagedKvPool::evict_cached` hands the 2 MiB chunks to `VramPool::unmap`, which parks them in `free_` (`engine/src/hydragen/vram_pool.cpp:86-98`); only `VramPool::close()` calls `vmm_chunk_free`, and `ExpertCache::grow` mints its segments straight from the driver (`engine/src/core/expert_cache.cpp:563`). Pool census: OFF minted 536 / kv 408 / free 128 chunks; ON minted 512 / kv 384 / free 128. So 1,248 pages of unmap requests bought 48 MiB net across the whole run, because the same run's later KV claims re-take the parked chunks. A pressure-driven reclaim converts prefix KV into expert slots only if the reclaimed chunks go back to the driver (`vmm_chunk_free` on parked chunks) or the tier's grow consumes pool chunks - both live in `vram_pool.cpp` / `expert_cache.cpp`, outside Track B's file ownership.
+
+Mechanism finding 2 - the reclaim is victim-limited, and the victim it takes is the shared prime. Evict histogram over the 20 asks: 3 evicted 0, 14 evicted exactly 2, one evicted 3, one evicted 4 - 36 entries for the whole run against a byte deficit of 1-2 GB at the ask. The loop is not ended by its byte condition; `ck_held_by_other` blocks the rest. Across a wave boundary the tier release leaves the shared prime's pages unheld, so the holder test - correct inside a wave - marks the most valuable entry evictable and LRU takes it first. That single effect is the ON arm's `prefix miss: slot 0 prompt 16832 radix_pages 261 present 0 entries 3` and the canary 4/5. A reclaim-immune pin on the prime boundary has to exist before pressure can be applied at all.
+
+Capacity arithmetic for the ruling: 3,600 slots = 5,946 MiB; the release keeps `HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`, so a restore needs about 1,860 MiB of growth and free at the ask was 2,439-3,345 MiB. Restores end at `card free -> 513 MiB`, i.e. the tier races the KV pool (408 chunks = 816 MiB) and the rest of the working set for the same bytes; the shortfall is a race, not a raw capacity hole. Lowering the keep ask would fit the growth, but that is the static partition the owner did not choose.
+
+Status: hard stop, nothing merged, §334-B2 not started (it was specified on the >= 3,600-slot base, which this does not produce). Fix funding - the `VramPool` `vmm_chunk_free` path, grow consuming pool chunks, and the prime pin - is the Architect's call. Artifacts: `/var/tmp/opt334b/{rows-334-off.json,rows-334-on.json,table334.py,boards334.sh,units334.sh,violations-334.txt,logs/}`, arms `/var/tmp/opt328/logs/strata-v2-334-{off,on}-fix.log`, tree `/var/tmp/hydragen-334b`.
