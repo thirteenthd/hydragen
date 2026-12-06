@@ -77,10 +77,16 @@ bool cvt_f32_to_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t s) {
 }
 
 // §333: the device-side hit-plan resolver.  See the HitPlan contract in the header.  One block, one pass: the
-// resident flags go to shared memory, thread 0 does the (at most cap-wide) prefix sum, then every thread writes
-// its own group's arrays.  No atomics, so the plan is a deterministic function of ids + residency - the host
-// re-derives the same miss list from its own copy of the same two tables and the two must agree entry for entry.
+// The plan is built by grouping entries by EXPERT, the way the host pool does it: the expert ids are small
+// (512 today), so a counting sort in shared memory is a few hundred shared ops and gives the grouped kernel
+// one group per DISTINCT resident expert with that expert's entries contiguous.  Grouping one-entry-per-
+// routed-entry instead would be simpler and correct, but two tokens routed to the same expert would decode
+// that expert's weights twice - a real cost at T=4 and above, where the sharing exists.
+// The whole CSR build runs in thread 0: at cap 160 entries it is a microsecond of issue, it needs no atomics,
+// and the plan is then a deterministic function of ids + residency, entry for entry.  The host re-derives the
+// same miss list from its own copy of the same two tables and the two must agree.
 constexpr int kHitPlanMax = 512;   // cap = kWindowMaxT * top-k (16 * 10 = 160 today), with headroom
+constexpr int kHitPlanExperts = 1024;   // the counting sort's expert domain (Qwen3.6: 512)
 
 __global__ void resolve_hit_plan_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row,
                                         const int n_expert, const int n_slots, const int n_entries, const int K,
@@ -89,48 +95,58 @@ __global__ void resolve_hit_plan_kernel(const int32_t* __restrict__ ids, const i
                                         int32_t* __restrict__ counts, int32_t* __restrict__ start,
                                         int32_t* __restrict__ dst, int32_t* __restrict__ tok,
                                         unsigned long long* __restrict__ ptr, int32_t* __restrict__ miss) {
-    __shared__ int s_res[kHitPlanMax];
-    __shared__ int s_pref[kHitPlanMax + 1];
+    __shared__ int s_exp[kHitPlanMax];        // this entry's expert id, or -1 when out of range
+    __shared__ int s_slot[kHitPlanMax];       // its resident slot, or -1 when the row is not in VRAM
+    __shared__ int s_cnt[kHitPlanExperts];    // entries per expert, then the write cursor
+    __shared__ int s_off[kHitPlanExperts];    // where each expert's entries start in the entry arrays
+    __shared__ int s_grp[kHitPlanExperts];    // expert -> group index, or -1 when it has no entries
     const int t = (int) threadIdx.x;
-    int slot = -1;
     if (t < n_entries) {
-        const int e = ids[t];
+        int e = ids[t], sl = -1;
         if (e >= 0 && e < n_expert) {
-            const int sl = res_row[e];
-            if (sl >= 0 && sl < n_slots) slot = sl;
+            const int r = res_row[e];
+            if (r >= 0 && r < n_slots) sl = r;
         }
-        s_res[t] = (slot >= 0) ? 1 : 0;
+        s_exp[t] = e;
+        s_slot[t] = sl;
     }
     __syncthreads();
-    if (t == 0) {
-        int pref = 0;
-        for (int i = 0; i < n_entries; ++i) { s_pref[i] = pref; if (s_res[i]) ++pref; }
-        s_pref[n_entries] = pref;
-        counts[0] = n_entries;   // one group per routed entry; a miss's group is empty and the kernel skips it
-        counts[1] = pref;        // the entries those groups actually cover
-        counts[2] = 0;           // the device plan never streams over PCIe: a miss stays on the host path
-        counts[3] = 0;
-        miss[0] = n_entries - pref;
+    if (t != 0) return;
+    // The block is cap+1 threads wide and the expert domain is wider than that, so the histogram's counters are
+    // zeroed here, in the one thread that reads them - a parallel zero would leave s_cnt[n_expert > blockDim]
+    // uninitialised and hand the grouped kernel a plan built from garbage counts.
+    for (int x = 0; x < n_expert; ++x) s_cnt[x] = 0;
+    for (int i = 0; i < n_entries; ++i)
+        if (s_slot[i] >= 0) ++s_cnt[s_exp[i]];
+    int groups = 0, entries = 0;
+    for (int x = 0; x < n_expert; ++x) {
+        s_grp[x] = (s_cnt[x] > 0) ? groups++ : -1;
+        s_off[x] = entries;
+        entries += s_cnt[x];
     }
-    __syncthreads();
-    if (t < n_entries) {
-        start[t] = s_pref[t];    // an empty group's start equals the next group's, which is what makes it empty
-        if (s_res[t]) {
-            const int sl = res_row[ids[t]];
-            dst[s_pref[t]] = t;
-            tok[s_pref[t]] = t / K;
-            ptr[t] = cache_base + (slot_off ? slot_off[sl] : (unsigned long long) sl * blob_bytes);
-        } else {
-            miss[1 + (t - s_pref[t])] = t;   // the miss entries, in entry order
-        }
-    } else if (t == n_entries) {
-        start[t] = s_pref[n_entries];        // the CSR terminator
+    counts[0] = groups;   // one group per DISTINCT resident expert, exactly as the host pool plans it
+    counts[1] = entries;  // the entries those groups cover
+    counts[2] = 0;        // the device plan never streams over PCIe: a miss stays on the host path
+    counts[3] = 0;
+    for (int x = 0, g = 0; x < n_expert; ++x)
+        if (s_grp[x] >= 0) start[g++] = s_off[x];
+    start[groups] = entries;   // the CSR terminator the grouped kernel reads as group `groups`' start
+    for (int x = 0; x < n_expert; ++x) s_cnt[x] = s_off[x];   // reuse the counts as fill cursors
+    int nmiss = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        if (s_slot[i] < 0) { miss[1 + nmiss++] = i; continue; }   // the miss entries, in entry order
+        const int ex = s_exp[i], q = s_cnt[ex]++;
+        dst[q] = i;
+        tok[q] = i / K;
+        ptr[s_grp[ex]] = cache_base + (slot_off ? (unsigned long long) slot_off[s_slot[i]]
+                                                : (unsigned long long) s_slot[i] * blob_bytes);
     }
+    miss[0] = nmiss;
 }
 
 bool resolve_hit_plan(const HitPlan& p, cudaStream_t s) {
     if (!p.ids || !p.res_row || !p.counts || !p.start || !p.dst || !p.tok || !p.ptr || !p.miss) return false;
-    if (p.K <= 0 || p.n_expert <= 0 || p.n_slots <= 0) return false;
+    if (p.K <= 0 || p.n_expert <= 0 || p.n_expert > kHitPlanExperts || p.n_slots <= 0) return false;
     if (p.cap <= 0 || p.cap > kHitPlanMax || p.n_entries < 0 || p.n_entries > p.cap) return false;
     if (p.n_entries == 0) {   // an empty window is legal: an empty plan, and no expert work at all
         p.counts[0] = p.counts[1] = p.counts[2] = p.counts[3] = 0;
