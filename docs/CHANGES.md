@@ -13360,3 +13360,139 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 **§331 precondition statement.** Measured by this pair: all seven §331 throughput/churn gate clauses on merged bytes in both keep shapes, plus every listed invariant, plus the keep law's serve-shape behavior and the 8.2 anomaly verdict. **Not** measured here, and still open before any §331 arm can be judged: the pinned residency diff itself — `--expert-profile` warm start at serve shape (the boards load the learned profile but the §331 method's claim is about the frozen v0a-v3 warm-start + `--adapt-every 1 --adapt-decay 0.97` incremental-swap regime, which v2 does not implement), exponential decay vs raw histogram ranking, the swap budget / churn control lever, and global vs per-layer slot policy. Track B's arm (b) coalescing is stripped and unmeasured. Nothing in this addendum is an arm result; it is the baseline the arms will be scored against, and on this baseline every §331 throughput clause FAILs.
 
 **Extraction sources.** The structured close tables (`v2 serve census:`, `v2 serve expert:`, `residency pass:`, `residency verify:`) and `v2 tele` lines in `/var/tmp/opt328/logs/strata-v2-331m-{keep0,keep4086}-fix.log`; the bench driver's own close lines in `/var/tmp/opt328/v2-331m-{keep0,keep4086}-agfix.out`; the canary json `/var/tmp/opt328/v2-331m-{keep0,keep4086}-agfix.json`; the trace jsonl through `/var/tmp/opt329a/gaps330.py` (both `time_in_gaps` forms) and `/var/tmp/opt329a/texts330.py`; the arm config jsons for the env actually applied; `dmon-*.log` for the `fb` column. Harvest: `/var/tmp/opt331/harvest-331m.txt`, runner status `/var/tmp/opt331/status-331m-boards.txt`, units `/var/tmp/opt331/status-331m-units.txt`. The `epoch cache:` banner was read only as the engagement check, never as a measurement source.
+
+
+## §331h — the hit-rate/churn gap: the residency-policy diff, the underfill mechanism, four opt-in levers, and the first arm's hard stop (branch `thirteenthd/hit-rate-331` @ `a910e663`, tree `/var/tmp/hydragen-331h`)
+
+### Phase 1 — why v2 passes `--expert-profile` and still hits 59.52%
+
+Static reading of the merged bytes
+(`eeb8349`) plus the 331m arm logs already banked above; the GPU figures quoted here are the 331m ones, the
+rest is marked static analysis.
+
+1. *The profile is not missing, it is discarded.* The 331m keep-OFF command line carries
+   `--expert-profile /home/thirteenthd/hydragen-experimental/expert-profile-learned-7292092bd2.bin` and the
+   banner prints `epoch cache: on (v2 residency: profile fill, then L4 epoch swap every 32 windows)`. The
+   profile only seeds the boot fill; the first epoch swap re-ranks from the epoch histogram and the profile's
+   order is gone. `--expert-profile-save` prints "not implemented by the v2 core" (log line 13), which is why
+   `profile-v2-331m-keep0.bin` never appears.
+2. *The v0a-v3 adaptation is not in the v2 core.* `--adapt-every/--adapt-decay/--adapt-swaps/--adapt-async`
+   appear at `hydragen_v2_serve.cpp:132` inside `takes_value` and nowhere else; `adapt_every|adapt_decay` have
+   zero hits under `engine/src/hydragen/`. Their consumers are `engine/src/program/generate.cpp`,
+   `engine/include/strata/program/batch_groups.hpp`, `engine/sycl/src/program/generate.cpp` — the v0a-v3 path.
+   The pinned 0.97 decay therefore had to be **implemented**, not enabled.
+3. *v2 decays, but at the wrong cadence and with the wrong operator.* `residency_service.cpp` shifts
+   `count_w_`, `count_b_`, `mass_window`, `mass_bulk` by `cfg_.decay_shift` (1) **once per epoch** (cadence 32
+   windows, 162 epochs on this board); v0a-v3 multiplies by 0.97 **once per adapt step** (`--adapt-every 1`).
+   An integer halving per epoch zeroes every count of 1, so the tail of the routing distribution is erased at
+   each epoch boundary and the tier re-ranks from near-nothing. That is the churn driver: 159,415 swaps /
+   261,851 MiB bought a 59.52% hit.
+4. *The `restore_expert_tier` underfill is a coverage bug, not cursor parking and not a profile gap.* Measured
+   on my own keep-OFF arm the restore line walks `3792/3792 … 3792 resident` ×5 → `3751 … 3704` → `3594 …
+   3369` → `3446 … 3102` ×6 → `3366 … 2988` → `3340 … 2920` → `3314/3792 live slots (5378 MiB), 2898 resident`.
+   Two mechanisms, both arithmetic-consistent with the source: (a) the live tier shrinks as a **prefix** while
+   `ExpertCache::layer_slot_range` (`expert_cache.cpp:794-806`) still divides the **full** 3,792 into 79-slot
+   ranges, so the trailing ~6 layers' ranges lie past the live prefix and those layers own **no slot at all**;
+   (b) the transition refill's per-layer cap comes from `break_epoch(xc.slots())` → `3314/48 = 69`, smaller
+   than the 79-slot range, so even a full-attention epoch cannot seat the covered layers. `resident()` is the
+   admission counter (`per_layer_ ? admitted_ : next_free_`), and 3,314 − 2,898 = **416 mapped slots never
+   claimed**. Cursor parking is real but secondary: `invalidate_residency_at_or_above` parks every layer
+   cursor at its range ceiling, and `rewind_admission_cursors` runs only when `partial_keep` is true, so the
+   keep-OFF arm never calls it. The profile covers all 48 layers, so it is not a profile gap.
+5. *Ring 128/4 vs 192/8.* The knobs are `HYDRAGEN_V2_PF_RING` and `HYDRAGEN_V2_PF_RING_DEPTH`; Track B armed
+   192/8 in its own runners (`/var/tmp/opt329a/arms329i.sh:59`, `/var/tmp/opt329b/foot329.sh:38-39`,
+   `keep329b.sh:40-44`, `keep329c.sh:37`). They are **not** the census's `pcie entries/groups` pair: that one
+   is the §329 PCIe expert share, and the `HYDRAGEN_V2_LEVERS` latch at `hydragen_v2_serve.cpp:1222-1228`
+   forces `pcie_frac`/`tier_rebalance` to zero unless `HYDRAGEN_V2_LEVERS=1` — which is why the 331m census
+   printed `pcie entries 0 groups 0` while the command line carried `--pcie-frac 0.5`.
+
+### Phase 2 — the implementation (`a910e663`, four `ResidencyService::Config` knobs, all default 0 = the shipped decision byte-identical)
+
+| knob | serve env | decision it changes |
+|---|---|---|
+| `cover_live` | `HYDRAGEN_V2_RES_COVER_LIVE` | a slot is free when **no residency entry names it anywhere in the live tier**, and any layer may take one whose arena room fits its blob (this pack's per-layer blobs run 1,305,600–2,329,600 B, so a borrow is size-checked, never assumed). The used-slot bitmap is **global** on purpose: once a slot inside layer A's range holds layer B's expert, a per-layer scan would hand one slot to two experts — the read-back mismatch class this project keeps paying for. Unused borrows go back to the pool for later layers, and a borrow is capped by the layer's own demand so a cold early layer cannot starve a hot later one. |
+| `refill_full` | `HYDRAGEN_V2_RES_REFILL_FULL` | a `break_epoch` refill (the prompt→decode tier restore) is bounded by the **global** budget and the tier's real slots, not by `budget/n_layers`. |
+| `ewma_permille` | `HYDRAGEN_V2_RES_EWMA` | per-**window** decayed score in fixed point 1024 (one routed entry), `970` = the frozen `--adapt-decay 0.97`; the ranking statistic becomes this score instead of the epoch histogram. Decay math is uint64, so no saturation at any reachable count. |
+| `lru_victim` | `HYDRAGEN_V2_RES_LRU` | victims by **oldest sighting**, count as tiebreak. The header's own trace prices a perfect per-layer LRU at 84.6% on 1,824 slots and 93.0% on 3,936 — the ranking this policy sits 25 points under. |
+
+`note()` stamps `score_`/`last_` only when a lever arms them (`adaptive_`), so the default path allocates and
+touches nothing new; `open()`/`close()` own the state. serve prints the armed policy on **stderr** (stdout is
+the protocol pipe — §327) so a board that does not name its levers cannot be compared against the baseline it
+is supposed to beat.
+
+### Phase 3 — the 331h arm `v2-331h-hit` (holder `res-331h`, binary md5 `4154855b6397376bb09f5d11d17dd28c`, core_test `ff274a3790ea51a9cb6f0c336da37a1f`, tree `/var/tmp/hydragen-331h`, LEG B waves 1+4, 2026-12-06T03:06:30Z→03:25:35Z)
+
+Armed: `HYDRAGEN_V2_RES_COVER_LIVE=1 HYDRAGEN_V2_RES_REFILL_FULL=1 HYDRAGEN_V2_RES_EWMA=970 HYDRAGEN_V2_RES_LRU=1`,
+`HYDRAGEN_V2_PF_RING=192 HYDRAGEN_V2_PF_RING_DEPTH=8`, `HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`,
+`RESIDENCY_EPOCH=32`, `HYDRAGEN_V2_RES_VERIFY=2`, `TEXT_CAPTURE=1`. **Disclosed config change against the 331m
+keep4086 baseline: `RESIDENCY_SWAPS` 2048 → 400** (the frozen v0a-v3 `--adapt-swaps 400` mapped onto the
+32-window epoch; at 2048 the churn gate is unreachable at any hit rate). Engagement is proven in the arm log,
+not in the arm env json (the json records only the harness's own env block, as it did for the 331m keep
+export): `residency policy 331: cover_live 1 refill_full 1 ewma_permille 970 lru 1 (0 = the shipped epoch
+rule) | swaps_per_epoch 400`, `prompt pass open, 7168 rows, ring 192 x 2329600 B (pinned_host 1, groups 8)`,
+20 `keep ask` lines. Geometry unchanged: `expert_slots=3792 expert_cache_mib=6314 reserve_mib=1536 tier_mib=6394`.
+
+**Gate table (binding form; baseline = my 331m keep4086 arm `v2-331m-keep4086`).**
+
+| clause | gate | 331m keep4086 | **331h-hit** | verdict |
+|---|---|---|---|---|
+| C1 hit rate | ≥ 85% | 56.41% | **22.18%** | FAIL (regressed 34 points) |
+| churn | ≤ 127,645 MiB | 209,237.4 | **77,540.6** | **PASS** (−63%) |
+| C1 decode | ≥ 54.45 | 31.6 | 26.3 | FAIL |
+| C4 T=4 window mean | ≤ 45 ms | 78.25 | 111.44 | FAIL |
+| C4 decode / fleet | ≥ 72 / ≥ 75 | 21.7 / 25.1 | 18.6 / 20.4 | FAIL |
+| per-request `time_in_gaps` (binding) | < 12% | 35.45% | 28.13% (w4 29.78%) | FAIL (improved 7.3 points) |
+| PRIME | ≥ 1,900 | 1177.4 | 1237.6 | FAIL (improved) |
+
+Wall-level gap form (informational): `wall_span 514.8 s`, `time_in_gaps_wall 9.23%`, `requests_with_a_gap 15`.
+
+**Invariants — all hold:** canary **5/5**, `cross_leaks 0`, `residency verify: device read-backs checked 293
+MISMATCH 0 skipped 27`, `fill=1.00`, `errs=0`, census `spin_wait_nodes 0 split_violations 0 leaks 0`,
+`overloaded-lines=0 kv-overflow=0 admission-fails=0 epoch-assert-fires=0`, live slots **3,314 ≥ 3,200**,
+`ALL-DONE failed=0`, `bench.lock` taken and released, canonical serve left **DOWN**, dmon 537 samples max-fb
+**11,867 MiB** (331m band 11,637/11,723).
+
+**Residency internals (the part that worked).** `residency pass: epochs 160 swaps 51135 copy_mb 77540 | host
+ms decide 63.2 warm 0.0 stage 4957.9 issue 237.2 sync 55.2 total 5313.5 | per-epoch 33.21 ms` — swaps −59%
+and the per-epoch pass 3.5× cheaper than the 331m keep-OFF arm's 117.38 ms. **The underfill is gone**: every
+restore line now reads resident == live (`3792/3792 … 3792 resident`, `3340/3340 … 3340 resident`,
+`3314/3792 live slots (5378 MiB), 3314 resident`) against 331m's `3314 … 2898 resident`.
+
+**Why the hit rate collapsed (static reading of my own new code; no further arm run).** `refill_full` sets the
+per-layer cap to the **global** budget, and `cover_live` lets a layer borrow slots from anywhere in the live
+tier up to `room = min(layer_budget, budget, demand)`. With `ewma_permille=970` the `want` set is every expert
+seen in the last ~100 windows — hundreds per layer — so `demand` is large and the **early layers drain the
+global pool before the later layers are seated**: 48 layers each entitled to ~500 borrows against a 3,314-slot
+tier exhausts the budget by roughly layer 7-8. The census signature matches exactly that failure and not a
+sizing failure: `hit 1183656 look 5337120 rate 22.18% | hit_layers 72415 (331m: 187961) | pool 235570.2 ms
+over 533712 calls (0.441 ms/call, 331m: 0.255) | gpu_hit 6268.2 ms (331m: 16419.8) | overlapped 27044 (331m:
+13619) | counts window 93118 bulk 32 (rank window)`, with the window mean up to 75.86 ms. The tier is fully
+seated (resident == live) but seated in the wrong proportions. **The one-line correction is a per-layer floor,
+not a smaller budget**: under `refill_full` use `layer_budget = max(per_layer, hi - lo)` (the layer's own range
+width) so a refill seats every layer up to its range while the global budget still caps the total; and cap a
+`cover_live` borrow by the layer's *unseated* demand rather than its total demand.
+
+**Text-quality observation (unconfirmed mechanism, flagged because the instruments did not catch it).** C4
+outputs degenerated further than the 331m band: `c4_a2` turn 4 repeats `state-dependent` ~200 times and then
+leaks chat-template tokens (`<|im_start|>user<|im_end|>` ×14); `c4_a0` turn 2 has `uniq_word_ratio 0.193` with
+`top_trigram_count 55`. Canary 5/5 and 0 checksum mismatches coexisted with it, so neither instrument is a
+content-quality gate — consistent with §331 ruling 3's framing of the checksum as an integrity instrument, not
+a quality one.
+
+**Disposition.** Hard stop per the §327 law: multiple frozen §331 clauses FAIL, so **no merge into
+`hydragen-v2`**, branch `thirteenthd/hit-rate-331` @ `a910e663` pushed as the implementation record, and the
+corrected arm (per-layer floor + unseated-demand borrow cap, then a `cover_live`-off variant to attribute the
+ranking levers separately) is the next decision for the Architect. One clause moved from FAIL to PASS on the
+first try — churn, 209,237 → 77,540 MiB, 40% under the gate — and the underfill the phase-1 diagnosis named is
+measurably fixed; the ranking/coverage policy as armed is not yet a hit-rate win.
+
+**Extraction sources.** Structured close tables and tele lines only: `/var/tmp/opt328/v2-331h-hit-agfix.out`
+(PRIME/WAVE/CANARY), `/var/tmp/opt328/v2-331h-hit-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331h-hit-fix.log` (census / expert / residency pass / residency verify / bulk
+restore / keep ask / prompt pass open / tele), `/var/tmp/opt328/traces-v2-331h-hit-fix.jsonl` via
+`/var/tmp/opt329a/gaps330.py` (both gap forms) and `/var/tmp/opt329a/texts330.py`,
+`/var/tmp/opt328/dmon-v2-331h-hit-fix.log` (VRAM), `/var/tmp/opt331/status-331h-{build,units,boards}.txt` and
+`/var/tmp/opt331/harvest-331h.txt`. No banner-derived file was used for any number. Units on these bytes:
+337/339 control-identical (`ctest-331h.log` -j 4 → 3 failures; `-j 1` rerun of the three leaves `142
+ple_parity` + `338 cuda_spill_guard`, the control pair; `103 gr_upmix_parity` is the -j 4 `cudaMalloc: out of
+memory` contention flake).
