@@ -229,12 +229,24 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     auto t_dec = std::chrono::steady_clock::now();
     for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
-        if (cfg_.refill_full && transition_refill) layer_budget = budget;   // the global cap governs a refill
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         int64_t lo = 0, hi = 0;
         cache.layer_slot_range(L, lo, hi);
         if (hi > live_slots) hi = live_slots;
+        if (cfg_.refill_full && transition_refill) {
+            // 331h measured why the obvious version of this is wrong. Raising the cap to the GLOBAL
+            // budget (3,314 at a serve-shape refill) lets the early layers seat their whole want
+            // list - under the ewma rule that list is every expert seen in the last ~100 windows,
+            // hundreds per layer - and the pool is exhausted before layer 8. The arm that tried it
+            // (v2-331h-hit) seated resident == live yet hit 22.18%, with hit_layers down 61%
+            // (72,415 vs 187,961) and pool latency up to 0.441 ms/call. What a transition refill
+            // actually needs is a per-layer FLOOR at the layer's own range width: 3,314 live slots
+            // / 48 = 69 while layer_slot_range hands out 79, and a layer whose range fell past the
+            // live prefix (hi == lo) still gets its floor so cover_live can seat it. The global
+            // budget still caps the total.
+            layer_budget = std::max(per_layer, hi - lo);
+        }
 
         std::vector<uint8_t> slot_used((size_t) std::max<int64_t>(0, hi - lo), 0);
         std::vector<uint8_t> expert_taken((size_t) n_expert_, 0);
