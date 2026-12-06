@@ -1709,7 +1709,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             // about half the T=1 layer-windows never need it.  The fetch stream already waits on the executor's
             // join event from execute(), so this copy cannot pass the mixer's write to mixed_, and the next
             // layer's write is queued behind this stream's own end event.
-            if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
                 cudaEventRecord(ev_pub_x_, s) != cudaSuccess || cudaEventSynchronize(ev_pub_x_) != cudaSuccess) {
                 failed_ = true;
                 err_ = "fetch layer " + std::to_string(layer) + ": the late activation publish failed";
