@@ -1415,7 +1415,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         hp.K = (int) K;
         hp.cache_base = (unsigned long long) (uintptr_t) disp_.cache_base;
         hp.blob_bytes = (unsigned long long) disp_.cache_blob;
-        hp.slot_off = (const unsigned long long*) disp_.cache_slot_off;
+        hp.slot_off = (const unsigned long long*) slot_off_dev_;   // the DEVICE mirror of the arena's slot offsets
         hp.counts = dplan_dev_;
         hp.start = dplan_dev_ + 4;
         hp.dst = dplan_dev_ + 4 + (int) (sink_.cap + 1);
