@@ -50,6 +50,7 @@
 #include <cstring>
 #include <csignal>
 #include <deque>
+#include <functional>
 #include <unordered_map>
 #include <mutex>
 #include <queue>
@@ -59,6 +60,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// §334-B1: the reclaim hook `bulk_prefill.cpp` defines and `restore_expert_tier` calls; the Engine below
+// registers the answer.  Declared here rather than in `composition.hpp` so the parallel CUDA-graph track's
+// header stays untouched (one TU defining it, one declaring it, no shared header in the merge path).
+namespace hydragen { extern std::function<int64_t(int64_t)> g_prefix_kv_reclaim; }
 
 namespace {
 
@@ -351,6 +357,10 @@ struct Engine {
     // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
     // another stream still does) from the real release (drop: nobody holds it), so the path is never blind again.
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
+    // §334-B1: the pressure-driven reclaim's counters.  `calls` is the restores that asked, `evicts` the
+    // conversations retired for the tier's floor (kept separate from `prefix_evicts`, which is every retirement
+    // for any reason), `pages` the KV slots whose 2 MiB chunks were unmapped back to the pool.
+    int64_t prefix_reclaim_calls = 0, prefix_reclaim_evicts = 0, prefix_reclaim_pages = 0;
 };
 
 // ------------------------------------------------------------------ sampling
@@ -561,6 +571,53 @@ bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
         for (uint64_t k : s.ckpt_chain) if (k == key) return true;
     }
     return false;
+}
+
+// §334-B1: the floor the tier is protected to.  0 (unset) = the reclaim never runs: the shipped path.
+int64_t prefix_reclaim_floor_slots() {
+    const char* v = std::getenv("HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS");
+    return v ? std::atoll(v) : 0;
+}
+
+// §334-B1: the answer to the tier's question "how many live slots must I reach".  The owner's refinement, not a
+// static partition: the cache is never given a fixed share of the card, it is asked only when the tier is short,
+// and it gives up the OLDEST conversation's boundary first, because that is the one whose next turn is furthest
+// away.  Two holds are absolute: a boundary a running stream has adopted (`ck_held_by_other`) is never broken -
+// that stream is paying for the prefix right now - and the last entry is never stripped.
+//
+// What "give up" costs the card is the part worth reading: dropping the entry unpins its pages, and
+// `evict_cached` unmaps the 2 MiB chunks of every group that went fully idle, which hands them to the VRAM pool.
+// The pool PARKS what it gets back (only `close` returns chunks to the driver), while the tier's own segments are
+// minted straight from the driver - so the reclaim does not make this restore bigger.  It makes the NEXT ones
+// bigger: the windows that follow take parked chunks instead of minting new ones, `minted` stops climbing, and
+// the card free at the next restore is higher by what was parked.  The stop condition is stated in those terms:
+// park at least the tier's byte deficit, then stop.  Returns the entries retired; 0 = nothing may be given up.
+int64_t reclaim_prefix_kv(Engine& E, int64_t want_live_slots) {
+    if (want_live_slots <= 0 || !E.o.prefix_cache) return 0;
+    strata::core::ExpertCache& xc = E.mc.experts();
+    if (!xc.valid() || xc.slots() >= want_live_slots) return 0;
+    const int64_t chunk = E.pool.chunk_bytes();
+    if (chunk <= 0) return 0;
+    const int64_t floor_bytes = xc.bytes_of(want_live_slots);
+    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
+    int64_t evicted = 0, pages = 0;
+    for (;;) {
+        const int64_t parked = E.pool.stats().free_chunks * chunk;
+        if (xc.mapped_bytes() + parked >= floor_bytes) break;      // the pool can already pay for the floor
+        if (E.ckpt.size() <= 1) break;                             // never strip the last conversation
+        uint64_t victim = 0;
+        bool found = false;
+        for (uint64_t c : E.ckpt_lru)
+            if (!ck_held_by_other(E, -1, c)) { victim = c; found = true; break; }
+        if (!found) break;                                         // every boundary is an active stream's
+        ck_drop(E, victim);
+        ++E.prefix_evicts;                                         // it is an eviction; the census says so
+        ++evicted;
+        const int64_t still = floor_bytes - (xc.mapped_bytes() + parked);
+        pages += E.kv.evict_cached(std::max<int64_t>(1, (still + page_bytes - 1) / page_bytes));
+    }
+    if (evicted) { ++E.prefix_reclaim_calls; E.prefix_reclaim_evicts += evicted; E.prefix_reclaim_pages += pages; }
+    return evicted;
 }
 
 // The page boundary this slot just sealed is a place a future request can start: save the state there and pin
@@ -1349,6 +1406,13 @@ int main(int argc, char** argv) {
     if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
     if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
         { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
+    // §334-B1: hand the tier its reclaim, and only when the floor is armed: with the env unset the hook stays
+    // empty, the call site in `restore_expert_tier` answers false on the pointer test, and the shipped path never
+    // reaches the cache.  `E` is main's Engine and outlives every bulk pass, which is what the capture assumes.
+    if (prefix_reclaim_floor_slots() > 0)
+        hydragen::g_prefix_kv_reclaim = [E_ptr = &E](int64_t want_live_slots) {
+            return reclaim_prefix_kv(*E_ptr, want_live_slots);
+        };
 
     CompositionHook::Config hc;
     hc.max_cells = (o.max_context + 63) / 64 * 64;
@@ -1608,7 +1672,8 @@ int main(int argc, char** argv) {
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
-                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld\n",
+                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld reclaim_floor %lld reclaim_calls %lld "
+                "reclaim_evicts %lld reclaim_pages %lld\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
@@ -1616,7 +1681,22 @@ int main(int argc, char** argv) {
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
                 (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
-                (long long) E.prefix_trim_drops);
+                (long long) E.prefix_trim_drops,
+                (long long) prefix_reclaim_floor_slots(), (long long) E.prefix_reclaim_calls,
+                (long long) E.prefix_reclaim_evicts, (long long) E.prefix_reclaim_pages);
+    // §334-B1: the physical-chunk ledger, which is the only place the reclaim's price can be read.  The KV pool
+    // and the expert tier both mint from the driver, but the pool PARKS what consumers hand back (`close` is the
+    // only path that returns a chunk), so `free` is what the windows may reuse without minting and what the tier
+    // may not touch: a reclaim that works shows up as `minted` held down and the restore's card free higher.
+    {
+        const auto ps = E.pool.stats();
+        std::fprintf(stderr, "v2 serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
+                             "state %lld cache %lld refused_floor %lld refused_budget %lld\n",
+                     ps.chunk_bytes / (1024.0 * 1024.0), (long long) ps.budget_chunks,
+                     (long long) ps.minted_chunks, (long long) ps.free_chunks, (long long) ps.kv_chunks,
+                     (long long) ps.state_chunks, (long long) ps.cache_chunks,
+                     (long long) ps.refused_floor, (long long) ps.refused_budget);
+    }
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.

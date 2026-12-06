@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -79,6 +80,15 @@ namespace hydragen {
 
 namespace sk = strata::kernels;
 namespace sc = strata::core;
+
+// §334-B1: the prefix-KV reclaim hook, in one sentence - the expert tier says how many live slots it has to
+// reach, the conversation cache decides which of its pinned KV pages may pay for them.  The serve Engine
+// registers the answer; `restore_expert_tier` below is the only caller, and it calls from the bulk pass's close,
+// which is single-writer (the sweep folds eligible streams into one pass and holds the composition lock), so no
+// second thread can be inside the cache while pages are handed back.  It lives in this translation unit rather
+// than in `composition.hpp` on purpose: that header is the parallel CUDA-graph track's file and a hook this
+// small must not cost it a merge conflict.  Empty hook, or the floor env unset = the shipped path, unchanged.
+std::function<int64_t(int64_t want_live_slots)> g_prefix_kv_reclaim;
 
 namespace {
 constexpr float EPS = 1e-6f;   // composition.cpp:752 (verify.cpp:111)
@@ -309,7 +319,20 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     // against the control's 23.2 because decode then ran on a 68 % tier).  keep 0 maps nothing, so the
     // default path is unchanged.
     int64_t want = tier_target_bytes_ > 0 ? tier_target_bytes_ : (xc.full_bytes() + xc.segment_bytes());
-    const int64_t headroom = 512ll << 20;
+    const int64_t headroom = 512ll << 20;   // the #2065 line: never take the card below this
+    // §334-B1: the tier's live-slot floor, env-gated and default OFF (`HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS`).
+    // The conversation cache's pinned KV pages are minted from the same card the tier regrows into, and on 12 GB
+    // that is what leaves the tier short at this line: measured 3,253 of 3,792 live slots on the merged base,
+    // with card free driven to exactly the 513 MiB this headroom protects.  The owner's refinement, not a static
+    // partition: ask only when the card cannot already cover the smaller of the pre-release tier and the floor
+    // plus this headroom - so on a 24 GB card nothing is evicted at all - and stop as soon as the pool can pay.
+    const int64_t reclaim_floor = pf_env_i64("HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS", 0);
+    int64_t reclaim_evicts = 0;
+    if (reclaim_floor > 0 && g_prefix_kv_reclaim && xc.slots() < reclaim_floor) {
+        const int64_t floor_bytes = xc.bytes_of(reclaim_floor);
+        if ((int64_t) f_before < std::min(tier_target_bytes_, floor_bytes) + headroom)
+            reclaim_evicts = g_prefix_kv_reclaim(reclaim_floor);
+    }
     const int64_t spare = (int64_t) f_before > headroom ? (int64_t) f_before - headroom : 0;
     if (xc.mapped_bytes() + spare < want) want = xc.mapped_bytes() + spare;
     std::string gerr;
@@ -361,6 +384,14 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                  std::chrono::duration<double, std::milli>(t1 - t0).count(),
                  std::chrono::duration<double, std::milli>(t2 - t1).count(),
                  f_before >> 20, f_after >> 20);
+    // The reclaim's own line, printed only when the knob is on, so the shipped path's log stays byte-identical.
+    // It says what the tier asked for and what the cache gave up; the pool's line in the serve census says
+    // whether the card actually got roomier for the next restore.
+    if (reclaim_floor > 0)
+        std::fprintf(stderr, "bulk: prefix reclaim: floor %lld live slots (%lld MiB), entries evicted %lld, "
+                             "card free at the ask %zu MiB\n",
+                     (long long) reclaim_floor, (long long) (xc.bytes_of(reclaim_floor) >> 20),
+                     (long long) reclaim_evicts, f_before >> 20);
     return true;
 }
 
