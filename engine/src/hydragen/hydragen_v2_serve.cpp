@@ -714,11 +714,18 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             ++w.requests; w.hit += sh; w.look += sl;
             ++E.wave_all.requests; E.wave_all.hit += sh; E.wave_all.look += sl;
             if (v2_tele()) {
+                // §331f: `t_end` (host epoch ms at the moment the request closed) is what lets the harvest join
+                // this line to the bench trace's (wave, agent, turn) record by time, so the hit rate can be read
+                // PER TURN and not only per wave.  The frozen bench's client is a yardstick and is never edited;
+                // the join happens in the harvest.  Named fields only, appended at the end, so every existing
+                // grep of this line is unaffected.
                 std::fprintf(stderr, "v2 tele wave: slot %d conc_max %lld hit %lld look %lld rate %.2f%% "
-                                     "prompt %lld produced %lld finish %s\n",
+                                     "prompt %lld produced %lld finish %s t_end %.0f\n",
                              r.id, (long long) r.conc_max, (long long) sh, (long long) sl,
                              sl > 0 ? 100.0 * (double) sh / (double) sl : 0.0,
-                             (long long) r.prompt_tokens, (long long) r.produced, finish);
+                             (long long) r.prompt_tokens, (long long) r.produced, finish,
+                             (double) std::chrono::duration<double, std::milli>(
+                                 std::chrono::system_clock::now().time_since_epoch()).count());
                 std::fflush(stderr);
             }
         }
@@ -1344,6 +1351,12 @@ int main(int argc, char** argv) {
                      (double) hc.residency.adapt_floor, (double) hc.residency.adapt_gain,
                      hc.residency.adapt_law > 0 ? 1LL : (long long) hc.residency.epoch_windows,
                      (long long) hc.residency.verify_per_epoch, (long long) hc.residency.verify_stride);
+    // §331f: name the routing prior on stderr.  STRATA_ROUTE_PRIOR unset resolves to 0.000 = the shipped routing
+    // (route_prior_default has been 0 on every card since the owner decision of 2026-10-29, #4402); the frozen
+    // v0a-v3 arms pass 0.8.  A board that does not print its lambda cannot be compared against them.
+    std::fprintf(stderr, "route prior 331f: STRATA_ROUTE_PRIOR lambda %.3f (%s)\n", (double) E.hook.route_prior(),
+                 E.hook.route_prior() > 0.0f ? "cache-conditioned top-10 on the decode windows"
+                                             : "off - the shipped routing");
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "

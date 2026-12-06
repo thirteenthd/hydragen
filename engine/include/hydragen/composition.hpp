@@ -373,6 +373,19 @@ private:
     // callback copies the plan to the device and launches native_expert_grouped on the fetch stream, so the GPU
     // works while the pool runs.  No wait node anywhere: the plan copy is a memcpy, the join is the stream.
     std::vector<int32_t> res_;                 ///< residency: layer*n_expert -> slot, or kNotResident (static)
+    // §331f: STRATA_ROUTE_PRIOR (opt-in; unset = 0 = the shipped path, byte-identical).  route_prior_top10 reads
+    // the layer's residency table ON DEVICE, so res_ needs a device mirror that tracks every residency publish
+    // and every tier release/restore.  Allocated only when the prior is on: an off arm's VRAM footprint, and so
+    // the 12 GB tier arithmetic, does not move by a byte.
+    int32_t* res_dev_ = nullptr;      ///< device mirror of res_ (n_layers * n_expert int32)
+    int32_t* h_res_dev_ = nullptr;    ///< pinned staging for the mirror's upload
+    bool res_dirty_ = false;          ///< res_ changed since res_dev_ was last uploaded
+    float route_prior_ = 0.0f;        ///< strata::route_prior_resolve(STRATA_ROUTE_PRIOR); 0 = off
+    bool sync_res_dev(cudaStream_t s, std::string& err);   ///< upload the mirror when it is dirty
+public:
+    /// §331f: the resolved STRATA_ROUTE_PRIOR lambda this hook runs with (0 = off = the shipped routing).
+    float route_prior() const { return route_prior_; }
+private:
     strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
     ResidencyService res_svc_;   // §308 M1b: counts the routing, retargets the tier
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array

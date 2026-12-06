@@ -21,6 +21,7 @@
 #include "hydragen/composition.hpp"
 
 #include "strata/core/layout.hpp"
+#include "strata/core/sm120_series.hpp"   // §331f: strata::route_prior_resolve (STRATA_ROUTE_PRIOR)
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -50,6 +51,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "hydragen/v2_kernels.hpp"
@@ -220,6 +222,15 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+        // §331f: STRATA_ROUTE_PRIOR=lambda (opt-in, changes the output) - cache-conditioned routing, the shipped
+        // engine's residency-biased top-10 (src/kernels/cuda/route_prior.cu, called for a verify window at
+        // verify.cpp:2235).  Read exactly the way the shipped engine reads it (verify.cpp:287-290): the value is
+        // read once, any set value is the user's own, unset resolves through route_prior_default, which has been
+        // 0 on every card since the owner decision of 2026-10-29 (#4402).  Unset therefore means this hook never
+        // calls the kernel and the v2 path stays byte-identical (owner rule).  The frozen v0a-v3 arms pass 0.8.
+        static const char* const rp_env = std::getenv("STRATA_ROUTE_PRIOR");
+        route_prior_ = strata::route_prior_resolve(rp_env, false, false, 0.0);
+        res_dirty_ = true;
         const int64_t cap = (int64_t) sk::kWindowMaxT * topk_;
         // The pool writes every plan array unconditionally - start2[fetches] included, even with no PCIe share -
         // so the block carries all of them: counts(4), start(cap+1), dst(cap), tok(cap), ptr(cap)+ptr2(cap) as
@@ -403,6 +414,14 @@ bool CompositionHook::alloc_window(std::string& err) {
     }
     const int32_t one = 1;
     cudaMemcpy(one_dev_, &one, 4, cudaMemcpyHostToDevice);
+    // §331f: the route prior's device residency mirror.  Allocated ONLY when the prior is on, so an arm with
+    // STRATA_ROUTE_PRIOR unset moves neither the VRAM budget nor the launch sequence by a byte.  48 x 512 int32
+    // = 96 KiB, plus the same pinned on the host for a non-stalling upload.
+    if (route_prior_ > 0.0f && !res_.empty()) {
+        if (!alloc((void**) &res_dev_, (size_t) g.n_layers * (size_t) g.n_expert, 4, "res_dev")) return false;
+        if (!host_pin((void**) &h_res_dev_, res_.size() * sizeof(int32_t), "h_res_dev", err)) return false;
+        res_dirty_ = true;
+    }
     if (!host_pin((void**) &h_tok_, (size_t) MT_ * 4, "h_tok", err) ||
         !host_pin((void**) &h_step_, (size_t) MT_ * sk::kStepCount * 4, "h_step", err) ||
         !host_pin((void**) &h_pos_, (size_t) MT_ * (NH + NKV + IQ) * 4, "h_pos", err) ||
@@ -430,7 +449,7 @@ void CompositionHook::free_window() {
                    (void*) kcur_, (void*) vcur_, (void*) scores_, (void*) sel_, (void*) attn_scratch_,
                    (void*) head_logits_, (void*) router_logits_, (void*) ids_dev_, (void*) w_dev_,
                    (void*) sh_gate_, (void*) sh_up_, (void*) sh_g_, (void*) parts_dev_, (void*) ple_scratch_win_,
-                   (void*) xq_, (void*) xil_, (void*) one_dev_ };
+                   (void*) xq_, (void*) xil_, (void*) one_dev_, (void*) res_dev_ };
     for (void* p : ps) if (p) cudaFree(p);
     R_ = xn_ = emb_ = mixed_ = head_mixed_ = bo_ = shared_ = ple_win_ = ple_val_win_ = ple_key_win_ = nullptr;
     inj_ = inj2_ = rs_ = lo_ = nullptr;
@@ -443,10 +462,11 @@ void CompositionHook::free_window() {
     ple_scratch_win_ = nullptr;
     xq_ = xil_ = nullptr; one_dev_ = nullptr;
     void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
-                   (void*) h_ymiss_ };
+                   (void*) h_ymiss_, (void*) h_res_dev_ };
     for (void* p : hs) if (p) cudaFreeHost(p);
     h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
     h_x_ = h_w_ = h_ymiss_ = nullptr;
+    h_res_dev_ = nullptr; res_dev_ = nullptr;
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
     if (plan_dev_) cudaFree(plan_dev_);
     if (hit_out_) cudaFree(hit_out_);
@@ -461,10 +481,30 @@ void CompositionHook::free_window() {
     if (ev_hit_a_) { cudaEventDestroy(ev_hit_a_); ev_hit_a_ = nullptr; }
     if (ev_hit_b_) { cudaEventDestroy(ev_hit_b_); ev_hit_b_ = nullptr; }
     res_.clear(); h_plan_.clear(); h_ptr_ = nullptr; sink_ = strata::core::GpuPlanSink{};
+    res_dirty_ = false; route_prior_ = 0.0f;
     if (ev_sh_fork_) { cudaEventDestroy(ev_sh_fork_); ev_sh_fork_ = nullptr; }
     if (ev_sh_join_) { cudaEventDestroy(ev_sh_join_); ev_sh_join_ = nullptr; }
     if (sh_stream_) { cudaStreamDestroy(sh_stream_); sh_stream_ = nullptr; }
     MT_ = 0;
+}
+
+// §331f: keep the device mirror of res_ current for route_prior_top10.  One memcpy of the whole table (48 x 512
+// int32 = 96 KiB) through pinned staging, queued on the window's OWN stream: the residency publish queued its
+// slot copies on that same stream at the end of the previous window, so the driver orders the mirror after them
+// without a host sync and without a wait node anywhere.  Lazy by design - the upload runs at the first router of
+// a window that changed residency, so a window that changed nothing pays nothing, and an arm with the prior off
+// never calls this at all.
+bool CompositionHook::sync_res_dev(cudaStream_t s, std::string& err) {
+    if (res_dev_ == nullptr || res_.empty()) return true;
+    if (h_res_dev_ == nullptr) { err = "composition: the residency mirror has no pinned staging"; return false; }
+    std::memcpy(h_res_dev_, res_.data(), res_.size() * sizeof(int32_t));
+    if (cudaMemcpyAsync(res_dev_, h_res_dev_, res_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s) !=
+        cudaSuccess) {
+        err = "composition: the residency mirror upload failed";
+        return false;
+    }
+    res_dirty_ = false;
+    return true;
 }
 
 void CompositionHook::close() {
@@ -1236,6 +1276,24 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         failed_ = true; err_ = "execute router layer " + std::to_string(layer) + ": " + e.what(); return;
     }
 
+    // §331f: STRATA_ROUTE_PRIOR=lambda (opt-in, changes the output) - the shipped engine's cache-conditioned
+    // routing, the same kernel entry it calls for a verify window at verify.cpp:2235 (route_prior.cu, arXiv
+    // 2412.00099 untrained): the top-10 is picked AGAIN from this layer's logits with `lambda` added to the logit
+    // of every expert the tier already holds.  The SELECTION is biased; the WEIGHTS stay the router's own
+    // (softmax over the unbiased 512, renormalised over the 10 picked), so the prior moves which experts run,
+    // not how much they count.  WHY HERE: after the router and before the publish below, so ids_/w_ carry the
+    // prior's choice into the pool plan, the tier hit counters and res_svc_.note() - what is measured is what
+    // actually ran, and the residency law then learns from the routing the prior produced.  Unset env resolves
+    // to lambda 0 (route_prior_default has been 0 on every card since 2026-10-29, #4402) and this block never
+    // executes: the unset path is byte-identical, which is the owner rule and the units control gate.
+    // The kernel reads this layer's residency row from res_dev_, the device mirror of res_ (see sync_res_dev):
+    // a memcpy on this same stream, never a wait node.
+    if (route_prior_ > 0.0f && NE == 512 && K == 10 && res_dev_ != nullptr) {
+        if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
+        sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
+                              ids_dev_, w_dev_, n, (void*) s);
+    }
+
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
@@ -1581,6 +1639,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                                                    res_, (void*) s, err, &model_->expert_ranking())) {
         failed_ = true; err_ = err; return false;
     }
+    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
     st_.res_epochs = res_svc_.stats().epochs;
     st_.res_swaps = res_svc_.stats().swaps;
     st_.res_copy_bytes = res_svc_.stats().copy_bytes;

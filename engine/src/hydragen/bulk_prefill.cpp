@@ -210,6 +210,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             xc.clear_residency();
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
         }
+        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
         tier_released_ = true;
         size_t f_after = 0;
         cudaMemGetInfo(&f_after, &t_total);
@@ -345,6 +346,8 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                     res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
         }
     }
+    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a restore re-seats slots; the next window's router must
+                                                  // read the restored table, not the released one
     const auto t2 = std::chrono::steady_clock::now();
     tier_kept_slots_ = 0;   // the tier is whole again: the next release starts from the §325 baseline
     size_t f_after = 0;
