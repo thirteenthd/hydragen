@@ -142,6 +142,11 @@ public:
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
     bool shrink(int64_t keep_bytes, std::string& err);
+    // §329: the same release, addressed by segment instead of by bytes, plus the byte->segment law that
+    // picks the count.  A caller budgeting the card against other users needs the round-DOWN form: the
+    // bytes it keeps must never exceed the bytes it can spare.
+    int64_t segments_for(int64_t keep_bytes, bool round_up) const;
+    bool shrink_segments(int64_t keep_segs, std::string& err);
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
@@ -176,6 +181,44 @@ public:
             int64_t lo = 0, hi = 0;
             layer_slot_range(l, lo, hi);
             if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) lo;
+        }
+    }
+
+    /// After a PARTIAL shrink() (keep_bytes > 0) the leading slots stay mapped and their bytes are untouched, so
+    /// their residency entries must survive: drop only the entries that point at slots at or above `slot`, and
+    /// park each layer's admission cursor at the end of that layer's LIVE range so admit() cannot hand out an
+    /// unmapped slot before grow() + refill publish it.  clear_residency() throws the whole table away, which is
+    /// what makes a full release cost a full refill; a warm tier that survives a prefill needs the kept slice to
+    /// stay valid.  Additive: no existing caller's behaviour changes.
+    void invalidate_residency_at_or_above(int64_t slot) {
+        if (slot < 0) slot = 0;
+        int64_t dropped = 0;
+        for (auto& r : residency_)
+            if (r >= slot) { r = kNotResident; ++dropped; }
+        // resident() reports the counter, not the table: a drop that leaves the counter alone prints a
+        // tier fuller than it is (measured: 2,625 of 3,840 entries live, `3840 resident` printed).
+        if (per_layer_) admitted_ -= dropped; else next_free_ -= dropped;
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            if (hi > live_slots_) hi = live_slots_;
+            if (hi < lo) hi = lo;
+            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) hi;
+        }
+    }
+
+    /// After grow() has brought the released slots back, the admission cursors parked by
+    /// invalidate_residency_at_or_above must come back with them or nothing can fill the regrown range:
+    /// admit() hands out layer_next_[l]++ and a cursor parked at the old live ceiling returns
+    /// kNotResident for every one of them, so the refill copies nothing (measured: `refill 0.0 ms`,
+    /// decode hits 920 against the control's 2,097).  The kept slice is the leading slots GLOBALLY and
+    /// layer ranges are contiguous, so each layer's empty slots start at clamp(kept_slots, lo, hi).
+    void rewind_admission_cursors(int64_t kept_slots) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t lo = 0, hi = 0;
+            layer_slot_range(l, lo, hi);
+            int64_t c = kept_slots < lo ? lo : (kept_slots > hi ? hi : kept_slots);
+            if ((size_t) l < layer_next_.size()) layer_next_[(size_t) l] = (int32_t) c;
         }
     }
 
