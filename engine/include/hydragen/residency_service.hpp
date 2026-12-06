@@ -49,6 +49,11 @@ public:
         /// engine path stays byte-identical); the read-back is a blocking D2H, so it belongs on an integrity arm,
         /// never on a timing arm.
         int64_t verify_per_epoch = 0;
+        /// §331e TIMING CATCH: the read-back is a SYNCHRONOUS D2H inside the timed board, so a per-epoch budget
+        /// is a per-epoch stall.  §331d measured the cost of not striding: cadence 1 x budget 2 = 7,868 read-backs
+        /// on one board, against 289 on the cadence-32 arm.  Sample only every `verify_stride`-th decision, so the
+        /// instrument's cost scales with the DECISION rate and not with it times 2.  1 = the §331c behaviour.
+        int64_t verify_stride = 1;
         // ---- §331 hit-rate levers.  Every one defaults to 0, which leaves the shipped decision exactly as
         // §328/§330 left it; the 331m board measured that default path at 59.52% hit / 261,851 MiB churn and
         // every §331 throughput clause failing, so these are the levers the gap-closure arm turns on. ----
@@ -104,6 +109,11 @@ public:
         /// single-hit noise: the reference carries +15-25 points of hit at 5.5x lower churn on the same model
         /// and workload.  Arming it replaces the §331c global planner's eviction ranking only - the size-classed
         /// global POOL stays, because that is what makes a same-layer swap safe at these blob sizes (§316).
+        /// §331e MEASURED COROLLARY: the law must not own seating.  §331d armed it INSTEAD of `plan_global` and so
+        /// removed the tier's only free-slot seating; the restore refill re-seats only what the residency table
+        /// already names, so residents decayed 1,791 -> 756 across 20 restores, census hit fell 63.55 -> 19.03, and
+        /// every layer with zero residents froze (no victim, therefore no legal Swap).  Under §331e the seating
+        /// half of `plan_global` runs first and the law gets the budget it leaves.
         int64_t adapt_law = 0;
         float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
         float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all
@@ -127,6 +137,14 @@ public:
         int64_t law_pairs = 0;       ///< pairs the exact law proposed, before the round cap
         int64_t law_capped = 0;      ///< and the pairs the cap dropped (gain-ranked, so the coldest)
         int64_t law_empty_slots = 0; ///< max live slots found with no resident at a decision (the law never seats into one)
+        // §331e: seating and eviction are different acts with different costs, and one churn number cannot tell
+        // whether a policy moved bytes to fill holes or to chase traffic.  Split them at the publish site, where a
+        // Swap's `victim < 0` IS the distinction, so the ledger can price each half.
+        int64_t seat_swaps = 0;      ///< Swaps into a free slot (victim < 0)
+        int64_t evict_swaps = 0;     ///< and Swaps that took a resident's slot
+        int64_t seat_bytes = 0;      ///< churn attributable to seating
+        int64_t evict_bytes = 0;     ///< and to eviction
+        int64_t verify_epochs = 0;   ///< decisions the checksum sampler actually ran on (stride x budget)
         int64_t mass_window = 0;   ///< the live window-side counts (decayed, like the ranking itself)
         int64_t mass_bulk = 0;     ///< and the bulk-prefill-side counts
         bool ranking_is_window = false;  ///< which of the two the last decision read
@@ -212,10 +230,13 @@ private:
     /// of (layer, victim, incoming, slot) - but the slots come from one size-class index instead of 48 ranges,
     /// and a pair only ever enters a slot whose arena room fits its blob.
     struct Swap { int32_t layer, victim, incoming, slot; };
+    /// `seat_only` runs steps 1-3b (slot census, candidate ranking, free-slot seating, profile fallback) and
+    /// returns before the eviction pass.  §331e needs exactly that half: the adapt law is a swap law, and on v2
+    /// nothing else seats, so seating comes from here and the ranking comes from the law.
     bool plan_global(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                      const std::vector<uint32_t>& cnt,
                      const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
-                     int64_t budget, std::vector<Swap>& plan);
+                     int64_t budget, std::vector<Swap>& plan, bool seat_only = false);
     /// §331d: the exact comparator law as a decision pass.  Same output as the other two planners - a plan of
     /// (layer, victim, incoming, slot) - but the pairing is generate.cpp:14366-14392 verbatim: per layer,
     /// candidates are the non-resident pairs with usage >= adapt_floor sorted hottest first, victims are the
@@ -267,6 +288,7 @@ private:
     // so they are not an unambiguous proof for a particular copy; the stream sync is.
     struct Verify { int32_t layer, incoming, slot; int64_t bytes; };
     std::vector<Verify> verify_pending_;
+    bool verify_sample_ = false;    ///< §331e: does THIS decision take checksum samples (verify_stride gate)
     int64_t verify_taken_ = 0;      ///< samples taken for the decision now publishing (reset at each boundary)
     void* verify_stream_ = nullptr; ///< the stream the sampled copies were enqueued on
 };

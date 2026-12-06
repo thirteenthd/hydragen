@@ -1244,6 +1244,12 @@ int main(int argc, char** argv) {
     // blocking D2H, so it belongs on an integrity arm, never on a timing arm.
     if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY"))
         hc.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
+    // §331e: that warning is exactly what §331d learned the hard way.  The cadence-1 arm ran the instrument at
+    // budget 2 per DECISION, which at cadence 1 is 2 blocking D2H read-backs inside every timed window: 7,868 of
+    // them on one board, against 289 on the cadence-32 arm.  Stride the sampler so its cost tracks the decision
+    // rate, not the window rate: budget 2 every 32nd decision reproduces g2's coverage (~260) at cadence 1.
+    if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY_STRIDE"))
+        hc.residency.verify_stride = std::max<int64_t>(1, atoll(vv));
     // §331 hit-rate levers, all default 0 (the shipped decision, byte-identical): let a transition refill seat
     // the tier it actually has, rank by a per-window decayed score, and order victims by oldest sighting.  The
     // 331m board measured the default path at 59.52% hit / 261,851 MiB churn with 2,898 of 3,314 mapped slots
@@ -1328,14 +1334,16 @@ int main(int argc, char** argv) {
     if (hc.residency.enabled)
         std::fprintf(stderr, "residency policy 331: global_slots %lld profile_prior %lld refill_full %lld "
                              "ewma_permille %lld lru %lld (0 = the shipped epoch rule) | swaps_per_epoch %lld | "
-                             "adapt_law %lld decay %.3f floor %.2f gain %.2f (cadence %lld)\n",
+                             "adapt_law %lld decay %.3f floor %.2f gain %.2f (cadence %lld) | "
+                             "verify budget %lld per decision stride %lld\n",
                      (long long) hc.residency.global_slots, (long long) hc.residency.profile_prior,
                      (long long) hc.residency.refill_full,
                      (long long) hc.residency.ewma_permille, (long long) hc.residency.lru_victim,
                      (long long) hc.residency.max_swaps_per_epoch,
                      (long long) hc.residency.adapt_law, (double) hc.residency.adapt_decay,
                      (double) hc.residency.adapt_floor, (double) hc.residency.adapt_gain,
-                     hc.residency.adapt_law > 0 ? 1LL : (long long) hc.residency.epoch_windows);
+                     hc.residency.adapt_law > 0 ? 1LL : (long long) hc.residency.epoch_windows,
+                     (long long) hc.residency.verify_per_epoch, (long long) hc.residency.verify_stride);
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "

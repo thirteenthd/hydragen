@@ -124,7 +124,8 @@ void ResidencyService::close() {
                      "residency pass: epochs %lld swaps %lld copy_mb %lld | host ms decide %.1f warm %.1f "
                      "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows) "
                      "| plan_rejects %lld | windows %lld swaps/window %.2f total ms/window %.3f "
-                     "| law pairs %lld capped %lld empty_slots %lld\n",
+                     "| law pairs %lld capped %lld empty_slots %lld "
+                     "| seated %lld (%lld MiB) evicted %lld (%lld MiB)\n",
                      (long long) st_.epochs, (long long) st_.swaps, (long long) (st_.copy_bytes >> 20),
                      st_.decide_ns / ms, st_.warm_ns / ms, st_.stage_ns / ms, st_.issue_ns / ms, st_.sync_ns / ms,
                      total_ms,
@@ -134,7 +135,9 @@ void ResidencyService::close() {
                      (long long) st_.windows_seen,
                      st_.windows_seen > 0 ? (double) st_.swaps / (double) st_.windows_seen : 0.0,
                      st_.windows_seen > 0 ? total_ms / (double) st_.windows_seen : 0.0,
-                     (long long) st_.law_pairs, (long long) st_.law_capped, (long long) st_.law_empty_slots);
+                     (long long) st_.law_pairs, (long long) st_.law_capped, (long long) st_.law_empty_slots,
+                     (long long) st_.seat_swaps, (long long) (st_.seat_bytes >> 20),
+                     (long long) st_.evict_swaps, (long long) (st_.evict_bytes >> 20));
     }
     if (cfg_.verify_per_epoch > 0) {
         // Samples still queued when the board ended never got their re-checkpoint window; count them, do not
@@ -143,9 +146,10 @@ void ResidencyService::close() {
         verify_pending_.clear();
         std::fprintf(stderr,
                      "residency verify: device read-backs checked %lld MISMATCH %lld skipped %lld "
-                     "(budget %lld per epoch)\n",
+                     "(budget %lld per decision, stride %lld, decisions sampled %lld of %lld)\n",
                      (long long) st_.verify_checked, (long long) st_.verify_bad,
-                     (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch);
+                     (long long) st_.verify_skipped, (long long) cfg_.verify_per_epoch,
+                     (long long) cfg_.verify_stride, (long long) st_.verify_epochs, (long long) st_.epochs);
     }
     free_staging();
     count_w_.clear();
@@ -202,6 +206,13 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // anything, so every sampled slot has already been read by at least one window kernel.  Off by default.
     if (cfg_.verify_per_epoch > 0) verify_recheckpoint(cache, src, err);
     verify_taken_ = 0;   // the checksum sample budget is per decision, not per board
+    // §331e: the read-back is a SYNCHRONOUS D2H, so a per-decision budget at cadence 1 is a stall every window -
+    // §331d paid 7,868 of them on one board where the cadence-32 arm paid 289.  Sample every `verify_stride`-th
+    // decision instead, and count the decisions that sampled, so the instrument's coverage stays a number on the
+    // close line rather than a claim about it.  0-mismatch stays co-mandatory either way.
+    verify_sample_ = cfg_.verify_per_epoch > 0 &&
+                     (cfg_.verify_stride <= 1 || (st_.epochs % cfg_.verify_stride) == 0);
+    if (verify_sample_) ++st_.verify_epochs;
 
     // §328 A2: the tier answers WINDOW traffic - a bulk pass runs with the tier released (bulk_open clears
     // residency), so its routing mass describes a corpus the tier is never asked about.  Rank by the window
@@ -242,11 +253,16 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     }
     auto t_dec = std::chrono::steady_clock::now();
     if (cfg_.adapt_law > 0) {
-        // §331d: the exact comparator law (generate.cpp:14366-14392).  It replaces the §331c global planner's
-        // EVICTION RANKING only - the tier is still the one size-classed global pool, which is what makes a
-        // same-layer swap safe at these blob sizes - and it takes no profile prior, no per-layer floor and no
-        // cursors: the traffic decides every window, on an absolute floor and an absolute gain.
-        plan_adapt_law(cache, res, budget, plan);
+        // §331d/§331e: the exact comparator law (generate.cpp:14366-14392) for the EVICTION RANKING only - the
+        // tier is still the one size-classed global pool, which is what makes a same-layer swap safe at these blob
+        // sizes - and it takes no profile prior, no per-layer floor and no cursors: the traffic decides every
+        // window, on an absolute floor and an absolute gain.  §331e adds the half §331d showed was missing: seat
+        // the holes first, from the same census and the profile fallback that §331c used, then let the law spend
+        // what the round budget leaves.  Order matters - a hole filled by the law's floor-2.0 candidate would
+        // compete for the same budget as a hole filled by the profile's hottest pair.
+        plan_global(cache, res, cnt, fallback_ranking, budget, plan, /*seat_only=*/true);
+        const int64_t left = budget - (int64_t) plan.size();
+        if (left > 0) plan_adapt_law(cache, res, left, plan);
     }
     else if (cfg_.global_slots) {
         // §331c: ONE pool, one decision.  The per-layer loop below is the shipped rule and stays byte-identical;
@@ -458,12 +474,17 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         r[s.incoming] = s.slot;
         // §331 integrity: sample a few published slots per epoch and re-read them at the next boundary, so the
         // claim tested is "the bytes in VRAM are the arena bytes of the expert the table names", not "a copy ran".
-        if (cfg_.verify_per_epoch > 0 && verify_taken_ < cfg_.verify_per_epoch) {
+        if (cfg_.verify_per_epoch > 0 && verify_sample_ && verify_taken_ < cfg_.verify_per_epoch) {
             verify_pending_.push_back({s.layer, s.incoming, s.slot, nb});
             verify_stream_ = stream;
             ++verify_taken_;
         }
         st_.issue_ns += ns_since(t_issue);
+        // §331e: seating (victim < 0, a hole filled) and eviction (a resident displaced) are different acts with
+        // different costs; one churn number cannot say which half a policy spent.  Split at the publish site, where
+        // the distinction is already in the Swap.
+        if (s.victim < 0) { ++st_.seat_swaps; st_.seat_bytes += nb; }
+        else { ++st_.evict_swaps; st_.evict_bytes += nb; }
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += nb;
@@ -506,7 +527,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
 bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>& res,
                                    const std::vector<uint32_t>& cnt,
                                    const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
-                                   int64_t budget, std::vector<Swap>& plan) {
+                                   int64_t budget, std::vector<Swap>& plan, bool seat_only) {
     const int64_t live = cache.slots();
     if (live <= 0 || budget <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -633,6 +654,14 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
             --budget;
         }
     }
+
+    // §331e: seating, and nothing else.  This is the ONLY code on the v2 path that puts a pair into an empty live
+    // slot: the tier is released and restored 20 times a board, and the restore's refill re-seats only the experts
+    // the residency table already names.  §331d armed the law INSTEAD of this planner and so deleted the seating
+    // half - residents then decayed 1,791 -> 756 across the restores, census hit fell 63.55 -> 19.03, and every
+    // layer that reached zero residents froze for good, because a same-layer swap law with no victim can never
+    // seat there.  The law keeps the eviction ranking; the holes are filled here.
+    if (seat_only) return true;
 
     // 4. Eviction: a non-resident candidate takes the slot of the COLDEST SIZE-COMPATIBLE resident it beats by
     //    the §328 A2b band.  "Size-compatible" is the whole point of the global form - its slot's arena room must
