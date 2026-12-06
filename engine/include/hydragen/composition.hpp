@@ -382,6 +382,56 @@ private:
     bool res_dirty_ = false;          ///< res_ changed since res_dev_ was last uploaded
     float route_prior_ = 0.0f;        ///< strata::route_prior_resolve(STRATA_ROUTE_PRIOR); 0 = off
     bool sync_res_dev(cudaStream_t s, std::string& err);   ///< upload the mirror when it is dirty
+
+    // ---- §334-A: CUDA graph capture of the per-layer non-expert GPU chain at T=1 (HYDRAGEN_V2_CUDA_GRAPH,
+    // default OFF, #4402).  WHY: at T=1 a layer's chain is ~20 host launches whose arguments are almost all
+    // FIXED window addresses (x_win_/mixed_, R_, inj_, ids_dev_, w_dev_, pos_dev_, step_dev_, res_dev_), so the
+    // per-token host wall is launch work, not decision work.  The exceptions are the per-stream state pointers,
+    // which change when a stream binds.  A graph is therefore captured ONCE per (T, layer) - never per stream,
+    // never per slot permutation - and the per-stream pointers are rewritten before each replay with
+    // cuGraphExecKernelNodeSetParams.  The rewrite needs no kernel signature: the edit table is built by
+    // matching the captured pointer VALUE inside each kernel node's parameter storage (parameter sizes from
+    // cuFuncGetParamInfo), so the kernels themselves are untouched.  fetch() stays outside every graph: the
+    // CPU-miss union, the pool plan and the residency note are dynamic host work.
+    struct DynPtrs {                        ///< the per-stream device pointers one layer's chain reads
+        float *gdn_conv = nullptr;          ///< this layer's slice of the state pool's conv history
+        float *gdn_state = nullptr;         ///< this layer's fp32 GDN state slice (Mode B scratch)
+        float *gdn_state_bf16 = nullptr;    ///< this layer's bf16 GDN state slice (the saved form)
+        int32_t *qsa_page_table = nullptr;  ///< this stream's granule-granular KV page table
+        float *qsa_idx_tail = nullptr, *qsa_idx_dead = nullptr, *qsa_idx_block_pos = nullptr;
+        uint16_t *qsa_idx_pooled = nullptr;
+        void *qsa_host = nullptr;           ///< the host state block kv_append_q8_step is handed
+    };
+    struct CGraphNode {                     ///< one kernel node whose parameters get rewritten
+        cudaGraphNode_t node = nullptr;
+        void* func = nullptr;               ///< the CUfunction the node launches (driver handle)
+        unsigned gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, shm = 0;
+        std::vector<std::vector<char>> arg;             ///< per-parameter storage, copied at capture
+        std::vector<void*> argp;                        ///< kernelParams[] into arg
+        struct Edit { int param = 0; size_t off = 0; int slot = 0; };
+        std::vector<Edit> edit;                         ///< where a dynamic pointer sits in the parameters
+    };
+    struct CGraph {
+        cudaGraph_t graph = nullptr;        ///< kept alive: the edit table holds its node handles
+        cudaGraphExec_t exec = nullptr;
+        std::vector<CGraphNode> nodes;      ///< only the nodes that carry edits
+        std::vector<void*> old_dyn;         ///< the pointer values the capture baked in, by slot
+        int shape = 0;                      ///< the per-stream flags the captured chain's branches depend on
+        bool bad = false;                   ///< capture/instantiation failed: this layer runs eager
+    };
+    DynPtrs cg_dyn_for(int layer, const StreamCtx& c) const;   ///< the current values, one source of truth
+    void cg_dyn_slots(const DynPtrs& d, void** out) const;     ///< them in slot order (the edit table's numbering)
+    int cg_shape(int layer) const;          ///< the flags that decide which branches launch
+    bool cg_capture(int layer, cudaStream_t s);                ///< capture + instantiate + build the edits
+    bool cg_launch(int layer, cudaStream_t s);                 ///< rewrite the pointers and replay
+    void execute_chain_(int layer, cudaStream_t s);            ///< the capturable half of the block front
+    void cg_dump() const;                                       ///< the census line
+    bool cgraph_ = false;                   ///< HYDRAGEN_V2_CUDA_GRAPH=1
+    bool cg_capturing_ = false;             ///< a chain is being recorded right now
+    std::vector<CGraph> cg_;                ///< one slot per layer (the key is (T, layer); T is 1)
+    int64_t cg_replays_ = 0, cg_eager_ = 0, cg_capture_fail_ = 0, cg_repatches_ = 0;
+    int64_t cg_nodes_ = 0, cg_kernel_nodes_ = 0, cg_wait_nodes_ = 0, cg_event_nodes_ = 0,
+            cg_memcpy_nodes_ = 0, cg_memset_nodes_ = 0, cg_edits_ = 0, cg_captured_layers_ = 0;
 public:
     /// §331f: the resolved STRATA_ROUTE_PRIOR lambda this hook runs with (0 = off = the shipped routing).
     float route_prior() const { return route_prior_; }
