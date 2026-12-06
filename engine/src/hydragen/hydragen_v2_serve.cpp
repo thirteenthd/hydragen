@@ -280,6 +280,11 @@ struct Slot {
     uint64_t seed = 0;
     std::mt19937_64 rng;                       // seeded at request start: a `seed=` request is reproducible
     CompositionHook::Stats start_stats{};      // the hook counters at request start, for the DONE deltas
+    // §331d: the widest window this request rode.  The bench runs its waves at a fixed concurrency, but a request
+    // that straddles a wave boundary rides both, and the frozen gate's "hit >= 85% at C1" clause is a per-wave
+    // number: it must be scored on requests that were genuinely alone, not on a blend.  conc_max == 1 means this
+    // request never shared a decode window with another stream.
+    int64_t conc_max = 0;
     // pages
     std::vector<PageId> sealed, cur, held_new;
     std::vector<uint64_t> keys;
@@ -319,6 +324,12 @@ struct Engine {
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
     int64_t logits_rows = 0, bulk_opens = 0, bulk_closes = 0;
     int64_t hits_lookups = 0, hits_hits = 0;
+    // §331d: the expert tier's hit rate per WAVE, from the hook's per-stream counters (CompositionHook::
+    // stream_expert_stats), bucketed by the widest window each request rode.  The engine-wide census line has
+    // always been one blended number over both waves, which is why the frozen gate's "hit >= 85% at C1" clause and
+    // the reference's 76.1% at C4 could not be scored against it.  `solo` = conc_max 1, `multi` = conc_max >= 2.
+    struct WaveAgg { int64_t requests = 0, hit = 0, look = 0; };
+    WaveAgg wave_solo, wave_multi, wave_all;
     // conversation cache (§320 defect 3): one entry per cached conversation, keyed by the key of its DEEPEST
     // sealed page.  The key chain is prefix-chained, so that one key names the whole prefix.
     struct CkEntry {
@@ -693,6 +704,25 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
                     (double) (now_ms() - (r.t_admission ? r.t_admission : r.t_start)));
     }
     std::fflush(stdout);
+    // §331d: attribute this request's tier counters to its wave bucket BEFORE the stream is unbound - the counters
+    // live in the hook's StreamCtx and die with it.  These are the hook's own per-row numbers, so the sums over the
+    // buckets reproduce the census line's hit/look instead of being a second opinion on it.
+    {
+        int64_t sh = 0, sl = 0;
+        if (E.hook.stream_expert_stats((int64_t) r.id, sh, sl)) {
+            Engine::WaveAgg& w = (r.conc_max <= 1) ? E.wave_solo : E.wave_multi;
+            ++w.requests; w.hit += sh; w.look += sl;
+            ++E.wave_all.requests; E.wave_all.hit += sh; E.wave_all.look += sl;
+            if (v2_tele()) {
+                std::fprintf(stderr, "v2 tele wave: slot %d conc_max %lld hit %lld look %lld rate %.2f%% "
+                                     "prompt %lld produced %lld finish %s\n",
+                             r.id, (long long) r.conc_max, (long long) sh, (long long) sl,
+                             sl > 0 ? 100.0 * (double) sh / (double) sl : 0.0,
+                             (long long) r.prompt_tokens, (long long) r.produced, finish);
+                std::fflush(stderr);
+            }
+        }
+    }
     E.hook.unbind_stream(r.id);
     for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
     r = Slot{};
@@ -960,6 +990,11 @@ bool run_window(Engine& E) {
     std::vector<StepRow> srows;
     int n_feeding = 0;
     for (const auto& r : E.slots) if (r.active && r.pos < (int64_t) r.toks.size()) ++n_feeding;
+    // §331d: record the width of the window on every stream riding it, so a request's wave bucket is a fact about
+    // the windows it actually shared rather than an assumption about which bench wave sent it.
+    for (auto& r : E.slots)
+        if (r.active && r.pos < (int64_t) r.toks.size() && r.conc_max < (int64_t) n_feeding)
+            r.conc_max = (int64_t) n_feeding;
     // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
     // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
     // stream still takes sixteen.  Without this a chunked prefill starves every other slot.
@@ -1224,6 +1259,20 @@ int main(int argc, char** argv) {
     // claim on capacity across restores.  Both default 0 = the shipped per-layer rule, byte-identical.
     if (const char* e = std::getenv("HYDRAGEN_V2_RES_GLOBAL")) hc.residency.global_slots = atoll(e);
     if (const char* e = std::getenv("HYDRAGEN_V2_RES_PRIOR")) hc.residency.profile_prior = atoll(e);
+    // §331d: the frozen comparator's exact adaptive law (generate.cpp:14366-14392) - float usage, +1.0f per routed
+    // entry, decayed after EVERY window, a candidate floor of 2.0, an absolute gain of 1.5 over the victim, pairs
+    // sorted globally by gain, capped at max_swaps_per_epoch.  The Architect measured that rule on this model and
+    // this workload at 85.6/83.7/76.2 percent (C1 Turns 2-4) and 76.1 at C4 on 2,344 slots, against §331c's 63.55
+    // on 3,792, and ruled it the law to adopt.  Arming it forces the decision cadence to 1 inside the service, and
+    // it takes no profile prior: the traffic decides.  Default 0 = the shipped rule, byte-identical.
+    if (const char* e = std::getenv("HYDRAGEN_V2_RES_ADAPT_LAW")) {
+        hc.residency.adapt_law = atoll(e);
+        if (hc.residency.adapt_law > 0) {
+            if (const char* d = std::getenv("HYDRAGEN_V2_RES_ADAPT_DECAY")) hc.residency.adapt_decay = (float) atof(d);
+            if (const char* f = std::getenv("HYDRAGEN_V2_RES_ADAPT_FLOOR")) hc.residency.adapt_floor = (float) atof(f);
+            if (const char* g = std::getenv("HYDRAGEN_V2_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
+        }
+    }
     // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
     // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
     // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
@@ -1278,11 +1327,15 @@ int main(int argc, char** argv) {
     // which levers it ran cannot be compared against the 331m baseline it is supposed to beat.
     if (hc.residency.enabled)
         std::fprintf(stderr, "residency policy 331: global_slots %lld profile_prior %lld refill_full %lld "
-                             "ewma_permille %lld lru %lld (0 = the shipped epoch rule) | swaps_per_epoch %lld\n",
+                             "ewma_permille %lld lru %lld (0 = the shipped epoch rule) | swaps_per_epoch %lld | "
+                             "adapt_law %lld decay %.3f floor %.2f gain %.2f (cadence %lld)\n",
                      (long long) hc.residency.global_slots, (long long) hc.residency.profile_prior,
                      (long long) hc.residency.refill_full,
                      (long long) hc.residency.ewma_permille, (long long) hc.residency.lru_victim,
-                     (long long) hc.residency.max_swaps_per_epoch);
+                     (long long) hc.residency.max_swaps_per_epoch,
+                     (long long) hc.residency.adapt_law, (double) hc.residency.adapt_decay,
+                     (double) hc.residency.adapt_floor, (double) hc.residency.adapt_gain,
+                     hc.residency.adapt_law > 0 ? 1LL : (long long) hc.residency.epoch_windows);
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
                 o.res_break_swaps >= 0 ? "on" : "off", (long long) o.res_break_swaps);
     std::fprintf(stderr, "prefix cache: %s (%lld conversations, %lld boundaries each, %lld pinned KV tokens; a "
@@ -1439,6 +1492,21 @@ int main(int argc, char** argv) {
                      (long long) E.hook.residency_stats().mass_bulk,
                      E.hook.residency_stats().ranking_is_window ? "window" : "combined",
                      (long long) hs.pcie_entries, (long long) hs.pcie_groups);
+        // §331d: the per-wave hit rate the frozen gate's C1 clause and the reference's C4 figure are actually
+        // talking about.  `solo` counts only requests that never shared a decode window with another stream;
+        // `concurrent` counts those that rode a window of two or more.  The `sum` tail is the self-check: the
+        // per-stream attribution walks the pool's own plan list, so it must reproduce the census hit/look.
+        std::fprintf(stderr, "v2 serve wave hit: solo requests %lld hit %lld look %lld rate %.2f%% | "
+                             "concurrent requests %lld hit %lld look %lld rate %.2f%% | "
+                             "sum %lld/%lld rate %.2f%% vs census %lld/%lld rate %.2f%%\n",
+                     (long long) E.wave_solo.requests, (long long) E.wave_solo.hit, (long long) E.wave_solo.look,
+                     E.wave_solo.look ? 100.0 * (double) E.wave_solo.hit / (double) E.wave_solo.look : 0.0,
+                     (long long) E.wave_multi.requests, (long long) E.wave_multi.hit, (long long) E.wave_multi.look,
+                     E.wave_multi.look ? 100.0 * (double) E.wave_multi.hit / (double) E.wave_multi.look : 0.0,
+                     (long long) E.wave_all.hit, (long long) E.wave_all.look,
+                     E.wave_all.look ? 100.0 * (double) E.wave_all.hit / (double) E.wave_all.look : 0.0,
+                     (long long) hs.hit_entries, look,
+                     look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

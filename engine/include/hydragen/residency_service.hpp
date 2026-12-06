@@ -90,6 +90,24 @@ public:
         /// own trace says a perfect per-layer LRU is worth 84.6% on 1,824 slots and 93.0% on 3,936, which is
         /// the ranking this policy is 25 points under.
         int64_t lru_victim = 0;
+        /// §331d THE EXACT LAW, copied rather than approximated from the frozen comparator
+        /// (`engine/src/program/generate.cpp:14362-14392`, the arm that runs `--adapt-every 1
+        /// --adapt-decay 0.97 --adapt-min-gain 1.5`).  §331c's ewma kept the shipped cadence - one decision
+        /// every `epoch_windows` (32) windows - and the frozen log prices that: a 0.97 decay applied every 32
+        /// windows has an effective half-life of ~726 windows, a flat static average across a whole turn, while
+        /// the comparator decays EVERY window (half-life ~22.7 windows) and admits only what the traffic
+        /// decides.  Under this law the ranking statistic is a float `usage_` (+1.0f per routed entry,
+        /// `*= adapt_decay` after EVERY window), the decision runs every window (cadence 1 is enforced HERE, not
+        /// merely requested), a candidate must reach `adapt_floor` so a single sighting never moves a blob, a
+        /// swap needs `cand >= victim + adapt_gain`, the same-layer pairs are sorted GLOBALLY by gain, and the
+        /// round is capped at `max_swaps_per_epoch`.  That tracks the ~23-token local working set and filters
+        /// single-hit noise: the reference carries +15-25 points of hit at 5.5x lower churn on the same model
+        /// and workload.  Arming it replaces the §331c global planner's eviction ranking only - the size-classed
+        /// global POOL stays, because that is what makes a same-layer swap safe at these blob sizes (§316).
+        int64_t adapt_law = 0;
+        float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
+        float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all
+        float adapt_gain = 1.5f;     ///< and must beat its victim by at least this (--adapt-min-gain)
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -104,6 +122,11 @@ public:
         // Publishing one would move a slot out from under a third expert and leave the residency table naming
         // more experts than there are slots (the first §331c board measured 9,959 entries on 3,340 live slots).
         int64_t plan_rejects = 0;
+        // §331d: the law's own accounting, so a per-window cadence is judged on numbers and not on the banner.
+        int64_t windows_seen = 0;    ///< window ends the pass ran over (swaps/window, decide ms/window)
+        int64_t law_pairs = 0;       ///< pairs the exact law proposed, before the round cap
+        int64_t law_capped = 0;      ///< and the pairs the cap dropped (gain-ranked, so the coldest)
+        int64_t law_empty_slots = 0; ///< max live slots found with no resident at a decision (the law never seats into one)
         int64_t mass_window = 0;   ///< the live window-side counts (decayed, like the ranking itself)
         int64_t mass_bulk = 0;     ///< and the bulk-prefill-side counts
         bool ranking_is_window = false;  ///< which of the two the last decision read
@@ -148,6 +171,13 @@ public:
                 last_[base + (size_t) ids[i]] = window_stamp_;
             }
         }
+        // §331d: the exact law's statistic.  Float usage, +1.0f per routed entry, exactly as the comparator's
+        // `drive.d.usage` (generate.cpp:14375-14379 reads the same shape).  Window traffic only, for the §328 A2
+        // reason: a bulk pass runs with the tier released, so its mass is a corpus the tier is never asked about.
+        if (win && cfg_.adapt_law > 0) {
+            const size_t ubase = (size_t) layer * (size_t) n_expert_;
+            for (int64_t i = 0; i < n; ++i) usage_[ubase + (size_t) ids[i]] += 1.0f;
+        }
     }
 
     /// Decide at the NEXT window end whatever the epoch counter says, and raise that epoch's swap budget to
@@ -186,6 +216,15 @@ private:
                      const std::vector<uint32_t>& cnt,
                      const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
                      int64_t budget, std::vector<Swap>& plan);
+    /// §331d: the exact comparator law as a decision pass.  Same output as the other two planners - a plan of
+    /// (layer, victim, incoming, slot) - but the pairing is generate.cpp:14366-14392 verbatim: per layer,
+    /// candidates are the non-resident pairs with usage >= adapt_floor sorted hottest first, victims are the
+    /// layer's residents sorted coldest first, the i-th candidate is paired with the i-th victim while
+    /// `cand >= victim + adapt_gain`, and every layer's pairs are then sorted GLOBALLY by gain and cut to the
+    /// round cap.  The slot is the victim's own, which is size-safe because the victim is a resident of the same
+    /// layer (the §316 spill law), so this pass needs no size-class index.
+    bool plan_adapt_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
+                        int64_t budget, std::vector<Swap>& plan);
     /// §331c: seed `prior_` once from the profile ranking (rank WITHIN each layer), never again.
     void seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking);
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
@@ -205,6 +244,11 @@ private:
     // §331c: the profile's standing claim on capacity, in the same fixed point as score_.  Seeded once from the
     // ranking, never decayed, never cleared at a restore, and read only on the candidate side of a decision.
     std::vector<uint32_t> prior_;
+    // §331d: the exact law's ranking statistic - one float per (layer, expert), +1.0f per routed entry, decayed
+    // by adapt_decay after EVERY window.  Allocated only when the law is armed, so the shipped path allocates
+    // nothing.  This is the comparator's `drive.d.usage`, and it is the whole difference: at cadence 32 the
+    // §331c fixed-point score averages a turn, at cadence 1 this one tracks a token window.
+    std::vector<float> usage_;
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this

@@ -658,6 +658,16 @@ void CompositionHook::unbind_stream(int64_t stream_id) {
     streams_.erase(it);
 }
 
+/// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
+/// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
+bool CompositionHook::stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return false;
+    hit = it->second.exp_hit;
+    look = it->second.exp_look;
+    return true;
+}
+
 bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) { err = "update_pages: unknown stream"; return false; }
@@ -1406,6 +1416,26 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // the residency work is measured by.
         st_.hit_entries += pub_entries_ - pcie_now;
         st_.miss_entries += (int64_t) n * K - pub_entries_;
+        // §331d: per-stream attribution of the SAME numbers the census line reports above.  The pool's plan list is
+        // the census's own basis: dst[0 .. start2[0]) are the VRAM-resident entries and dst[start2[0] .. counts[1])
+        // the PCIe-streamed ones, and dst[j] is the entry's row of parts, `token * K + j`.  So the per-row counts
+        // below sum to exactly `pub_entries_ - pcie_now`, and each row owes K lookups.  row_ctx_ names the stream
+        // each row belongs to (begin_window fills it for this window).
+        if ((int) row_ctx_.size() == n) {
+            row_hit_win_.assign((size_t) n, 0);
+            const int32_t vend = sink_.counts[2] > 0 ? sink_.start2[0] : sink_.counts[1];
+            for (int32_t j = 0; j < vend; ++j) {
+                const int32_t i = sink_.dst[j];
+                if (i < 0 || i >= n * (int) K) continue;
+                ++row_hit_win_[(size_t) i / (size_t) K];
+            }
+            for (int row = 0; row < n; ++row) {
+                auto it = streams_.find(row_ctx_[(size_t) row]);
+                if (it == streams_.end()) continue;
+                it->second.exp_hit += row_hit_win_[(size_t) row];
+                it->second.exp_look += (int64_t) K;
+            }
+        }
         if (tele_.on && layer >= 0 && layer < kTeleMaxLayers) {
             tele_.layer_hit[layer] += pub_entries_ - pcie_now;
             tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_ + pcie_now;
