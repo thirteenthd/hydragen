@@ -2,6 +2,8 @@
 // in the shipped kernels.
 #include "hydragen/v2_kernels.hpp"
 
+#include <cstdio>   // the launch wrappers below name the CUDA error they are swallowing
+
 namespace hydragen {
 namespace v2k {
 
@@ -68,7 +70,9 @@ bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page
 
 bool cvt_bf16_to_f32(const uint16_t* in, float* out, size_t n, cudaStream_t s) {
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(in, out, n);
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) fprintf(stderr, "v2 cvt_bf16_to_f32 launch: %s\n", cudaGetErrorString(e));
+    return e == cudaSuccess;
 }
 
 bool cvt_f32_to_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t s) {
