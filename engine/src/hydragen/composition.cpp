@@ -1950,6 +1950,15 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // The epoch boundary sits here, after every kernel of the window has been queued on this stream:
     // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
     // after its last read and before the next window's grouped launch.  No wait node, no host sync.
+    // §333: the epoch pass rewrites (and re-purposes) arena slots on THIS stream.  Shipped, the window's last
+    // grouped launch runs on a stream the executor has already rejoined here, so a slot's rewrite can never pass
+    // its last read.  Under the bypass that launch runs on hit_stream_, which nothing else knows about: state the
+    // edge, or an eviction that lands while the window's device-plan launch is still reading the arena is an
+    // illegal access - reported at whatever innocent kernel checks the flag next, and silent as wrong data
+    // otherwise.  A stream-event edge on the window stream: no host wait, no device-side wait on host state.
+    if (bypass_ && bp_layers_ > 0 && cudaStreamWaitEvent(s, ev_hit_b_, 0) != cudaSuccess) {
+        failed_ = true; err_ = "finish_window: the hit stream could not join the epoch pass"; return false;
+    }
     if (!res_.empty() && !res_svc_.epoch_window_end(model_->experts(), model_->expert_source(),
                                                    res_, (void*) s, err, &model_->expert_ranking())) {
         failed_ = true; err_ = err; return false;
