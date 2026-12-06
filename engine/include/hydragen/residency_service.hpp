@@ -52,13 +52,28 @@ public:
         // ---- §331 hit-rate levers.  Every one defaults to 0, which leaves the shipped decision exactly as
         // §328/§330 left it; the 331m board measured that default path at 59.52% hit / 261,851 MiB churn and
         // every §331 throughput clause failing, so these are the levers the gap-closure arm turns on. ----
-        /// §331 cover: a shrunk tier keeps its per-layer ranges over the FULL slot count, so when a bulk pass
-        /// gives VRAM back (measured: 3,792 allocated, 3,314 live) the trailing layers' ranges fall outside the
-        /// live prefix and those layers get NO slot at all - six of 48 layers, 12.5% of routed entries, miss
-        /// for the rest of the run.  With this on, a layer may also take a slot that no residency entry names
-        /// anywhere in the live tier, provided the slot's arena room fits that layer's blob (the pack's per-layer
-        /// blobs differ: 1,305,600 to 2,329,600 bytes, so a borrow is size-checked, never assumed).
-        int64_t cover_live = 0;
+        /// §331c GLOBAL TIER: the 331h-b pair measured why the per-layer partition cannot reach the gate.  The
+        /// shipped rule starves layers 42-47 (24.38% hit, floor 15.0) and the cover arm that borrowed slots
+        /// across layers killed them outright (33-41 at 0.14%), while the frozen reference (v0a-v3,
+        /// `expert_cache_per_layer=false`) reaches 82.4-94.3% at C1 on 2,344 slots with 15,151 swaps because
+        /// its slot pool is GLOBAL: demand, not a fixed per-layer range, decides how many slots a layer holds.
+        /// The boot fill keeps per-layer admission (that is where ExpertCache::admit runs, and its range is the
+        /// boot path's size safety); the epoch pass never calls admit(), so every placement decision below picks
+        /// a slot by SIZE CLASS: a pair may only enter a slot whose arena
+        /// room is at least its own layer's blob (the pack's blobs run 1,305,600 to 2,329,600 bytes, which is
+        /// exactly why §316 turned per-layer admission on - a global cursor handed a layer-28 pair a slot sized
+        /// for layer 0 and the copy spilled into the next slot).  The size check is what makes the global form
+        /// safe; the per-layer range was the workaround.  §331h's cover_live lever is retired by this mode:
+        /// there are no ranges left to cover.
+        int64_t global_slots = 0;
+        /// §331c profile-as-prior: the `--expert-profile` ranking stays in the candidate score after boot, so a
+        /// tier restore seats the hot global distribution instead of re-learning it from a thin census.  The
+        /// prior is a per-layer Zipf weight on the profile's rank WITHIN the layer (48 sightings for the
+        /// layer's hottest pair, 48/(k+1) after that, in the same 1024-per-sighting fixed point as `score_`),
+        /// it is NEVER decayed and never cleared at a restore, and it enters only the CANDIDATE side: a resident
+        /// pair with prior mass and no traffic is still evictable, because the prior claims capacity, it does
+        /// not protect idleness.  0 = the shipped rule (profile used only as the leftover fallback).
+        int64_t profile_prior = 0;
         /// §331 refill: the transition refill's per-layer cap is `budget / n_layers`, which is SMALLER than the
         /// slots a covered layer actually has (measured: 3,314 live / 48 = 69 per layer against 79-slot ranges),
         /// so a full refill leaves 416 mapped slots empty - the arithmetic behind `2898 resident of 3314`.  With
@@ -159,6 +174,16 @@ public:
 
 private:
     void free_staging();
+    /// §331c: the one decision pass when the tier is a GLOBAL pool.  Same output as the per-layer pass - a plan
+    /// of (layer, victim, incoming, slot) - but the slots come from one size-class index instead of 48 ranges,
+    /// and a pair only ever enters a slot whose arena room fits its blob.
+    struct Swap { int32_t layer, victim, incoming, slot; };
+    bool plan_global(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
+                     const std::vector<uint32_t>& cnt,
+                     const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking,
+                     int64_t budget, std::vector<Swap>& plan);
+    /// §331c: seed `prior_` once from the profile ranking (rank WITHIN each layer), never again.
+    void seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking);
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
     /// arena source blob for the pair the residency table still names in it.  A slot that changed hands in the
     /// meantime is skipped, not failed.
@@ -173,6 +198,9 @@ private:
     uint32_t window_stamp_ = 0;             ///< one per window, the recency clock `last_` stamps
     std::vector<uint32_t> score_;           ///< [layer*n_expert] decayed score, 1024 == one routed entry
     std::vector<uint32_t> last_;            ///< [layer*n_expert] window_stamp_ of the last sighting
+    // §331c: the profile's standing claim on capacity, in the same fixed point as score_.  Seeded once from the
+    // ranking, never decayed, never cleared at a restore, and read only on the candidate side of a decision.
+    std::vector<uint32_t> prior_;
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this

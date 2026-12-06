@@ -1209,14 +1209,21 @@ int main(int argc, char** argv) {
     // blocking D2H, so it belongs on an integrity arm, never on a timing arm.
     if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY"))
         hc.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
-    // §331 hit-rate levers, all default 0 (the shipped decision, byte-identical): cover a shrunk tier across
-    // layers, let a transition refill seat the tier it actually has, rank by a per-window decayed score, and
-    // order victims by oldest sighting.  The 331m board measured the default path at 59.52% hit / 261,851 MiB
-    // churn with 2,898 of 3,314 mapped slots resident; these are the four levers that arithmetic names.
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_COVER_LIVE")) hc.residency.cover_live = atoll(e);
+    // §331 hit-rate levers, all default 0 (the shipped decision, byte-identical): let a transition refill seat
+    // the tier it actually has, rank by a per-window decayed score, and order victims by oldest sighting.  The
+    // 331m board measured the default path at 59.52% hit / 261,851 MiB churn with 2,898 of 3,314 mapped slots
+    // resident; these are the levers that arithmetic names.
+    // §331c: `cover_live` is DELETED, not defaulted off.  The 331h-b pair measured it: with the lever on, the
+    // layers whose range fell outside the live prefix were seated into other layers' slots with no size class,
+    // and layers 33-47 went to 0.14% hit against 68.72% on the same bytes with the lever off.  What replaces it
+    // is the global tier below, which places by size class instead of borrowing across ranges.
     if (const char* e = std::getenv("HYDRAGEN_V2_RES_REFILL_FULL")) hc.residency.refill_full = atoll(e);
     if (const char* e = std::getenv("HYDRAGEN_V2_RES_EWMA")) hc.residency.ewma_permille = atoll(e);
     if (const char* e = std::getenv("HYDRAGEN_V2_RES_LRU")) hc.residency.lru_victim = atoll(e);
+    // §331c Track A: one global slot pool placed by size class, and the learned profile kept as a standing
+    // claim on capacity across restores.  Both default 0 = the shipped per-layer rule, byte-identical.
+    if (const char* e = std::getenv("HYDRAGEN_V2_RES_GLOBAL")) hc.residency.global_slots = atoll(e);
+    if (const char* e = std::getenv("HYDRAGEN_V2_RES_PRIOR")) hc.residency.profile_prior = atoll(e);
     // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
     // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
     // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
@@ -1270,9 +1277,10 @@ int main(int argc, char** argv) {
     // §331: name the armed policy on stderr (stdout is the protocol pipe - §327).  A board that does not print
     // which levers it ran cannot be compared against the 331m baseline it is supposed to beat.
     if (hc.residency.enabled)
-        std::fprintf(stderr, "residency policy 331: cover_live %lld refill_full %lld ewma_permille %lld lru %lld "
-                             "(0 = the shipped epoch rule) | swaps_per_epoch %lld\n",
-                     (long long) hc.residency.cover_live, (long long) hc.residency.refill_full,
+        std::fprintf(stderr, "residency policy 331: global_slots %lld profile_prior %lld refill_full %lld "
+                             "ewma_permille %lld lru %lld (0 = the shipped epoch rule) | swaps_per_epoch %lld\n",
+                     (long long) hc.residency.global_slots, (long long) hc.residency.profile_prior,
+                     (long long) hc.residency.refill_full,
                      (long long) hc.residency.ewma_permille, (long long) hc.residency.lru_victim,
                      (long long) hc.residency.max_swaps_per_epoch);
     std::fprintf(stderr, "residency break: %s at the prompt->decode transition (epoch swap budget floor %lld)\n",
