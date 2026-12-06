@@ -346,10 +346,11 @@ struct Engine {
     std::unordered_map<PageId, std::pair<int32_t, uint64_t>> ck_where;   // layer + key, for the release
     int64_t ckpt_bytes = 0, ck_pages = 0;
     int64_t prefix_hits = 0, prefix_cells = 0, prefix_saves = 0, prefix_evicts = 0, prefix_pressure = 0;
-    // §333-B: the per-slot depth trim used to ck_drop whatever it retired, so a boundary the running streams
-    // share - the 16,763-token prime at C4 - vanished for all of them as soon as one saved deeper than
-    // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
-    // another stream still does) from the real release (drop: nobody holds it), so the path is never blind again.
+    // §333-B: the per-slot depth trim used to ck_drop whatever it retired, so a boundary a later turn still needs
+    // - the 16,763-token prime, adopted by the C1 wave and wanted by the four C4 Turn-1s - vanished as soon as one
+    // conversation saved deeper than --prefix-cache-depth, and the census `evicts` counter never saw it.  These two
+    // counters keep the path visible: unlinks = a reference retired with the entry still live (ck_trim decides
+    // when the entry itself goes), drops = a reference retired where the entry was already gone.
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
 };
 
@@ -549,20 +550,6 @@ void ck_trim(Engine& E) {
     }
 }
 
-// §333-B: does a conversation OTHER than `self` still hold this boundary?  Adoption puts the adopted key in the
-// adopting slot's chain and marks it that slot's protected boundary (ck_adopt sets ckpt_chain = {use_key} and
-// ckpt_keep = use_key), so the live slots are the complete list of holders at the instant a save runs.  A slot
-// whose request has ended holds no chain (end_slot resets the Slot), which is right: its next turn re-adopts by
-// walking the radix and finds the entry by key, not by chain.
-bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
-    for (const auto& s : E.slots) {
-        if (s.id == self) continue;
-        if (s.ckpt_keep == key) return true;
-        for (uint64_t k : s.ckpt_chain) if (k == key) return true;
-    }
-    return false;
-}
-
 // The page boundary this slot just sealed is a place a future request can start: save the state there and pin
 // the prefix that reaches it.  The state is complete at this instant - every cell below `p` was fed by an
 // earlier window, and this window has not begun - which is why the save sits with the seal and not with the
@@ -625,12 +612,16 @@ void ck_save(Engine& E, Slot& r) {
             if (r.ckpt_chain[i] == r.ckpt_keep) continue;
             const uint64_t k = r.ckpt_chain[i];
             r.ckpt_chain.erase(r.ckpt_chain.begin() + (long long) i);
-            if (ck_held_by_other(E, r.id, k)) {
-                ++E.prefix_trim_unlinks;        // another stream still needs it: keep it pinned and adoptable
-            } else {
-                ck_drop(E, k);
-                ++E.prefix_trim_drops;
-            }
+            // The 333 boards priced the holder test and falsified it: `depth_trim_unlinks 0 depth_trim_drops 132`
+            // with hits 15/20.  A chain reference dies with its request (end_slot resets the Slot), so at the
+            // instant a save trims, the trimming slot is almost always the only holder - the streams that will
+            // want this boundary next have no chain yet.  The C1 wave therefore destroyed the shared prime
+            // boundary during its own first turn, and the four C4 Turn-1 requests walked 261 mapped pages with
+            // `present 0` afterwards.  The trim retires the reference and never releases the entry: ck_trim,
+            // which prices the cache by entry cap and pinned pages, is the only path that frees a boundary, and
+            // a persistent 0 in depth_trim_drops is this fix working.
+            if (E.ckpt.count(k)) ++E.prefix_trim_unlinks;
+            else ++E.prefix_trim_drops;         // the entry was already gone: a stale reference, nothing to free
             retired = true;
             break;
         }
