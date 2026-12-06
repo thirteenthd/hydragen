@@ -1441,10 +1441,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         if (!v2k::resolve_hit_plan(hp, hs)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": resolve_hit_plan failed"; return;
         }
-        cudaMemcpyAsync(mhost, mdev, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
-                        hs) != cudaSuccess ||
-        cudaEventRecord(ev_miss_, hs) != cudaSuccess ||
-        cudaEventRecord(ev_hit_a_, hs) != cudaSuccess) {
+        if (cudaMemcpyAsync(mhost, mdev, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
+                            hs) != cudaSuccess ||
+            cudaEventRecord(ev_miss_, hs) != cudaSuccess ||
+            cudaEventRecord(ev_hit_a_, hs) != cudaSuccess) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass miss copy failed";
             return;
         }
