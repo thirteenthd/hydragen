@@ -864,6 +864,11 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
         if (p != nullptr && atoi(p) > 0) hcfg.residency.epoch_windows = atoi(p);
         const char* q = getenv("HYDRAGEN_V2_RESIDENCY_SWAPS");
         if (q != nullptr && atoi(q) > 0) hcfg.residency.max_swaps_per_epoch = atoi(q);
+        // §331 integrity: device-slot read-backs against the arena source, K per epoch.  The smoke fixture is the
+        // cheapest place to see a mismatch, so the knob lives here as well as in the serve path.
+        const char* vv = getenv("HYDRAGEN_V2_RES_VERIFY");
+        if (vv != nullptr && atoll(vv) > 0)
+            hcfg.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
     }
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;
