@@ -303,6 +303,11 @@ public:
         int64_t all_vram_layers = 0;      ///< ...whose routed experts were ALL VRAM-resident (the census's hit)
         int64_t records = 0;              ///< cudaEventRecord entries the probe added (its own overhead)
         int64_t span_reads = 0, span_stalls = 0;   ///< elapsed reads taken, and those not ready (want ~0)
+        // §333: the same anatomy on the T=4 path, because that is where the bypass's saving must also show.  The
+        // event CHAIN stays T=1-only (its 15 records per layer-window perturb the wall they measure); these are
+        // host walls and counters only, so a T=4 window costs no extra cudaEventRecord.
+        int64_t windows4 = 0, layers4 = 0, zero4 = 0, all_vram4 = 0;
+        double h_pub_wait4 = 0.0, h_upload4 = 0.0, h_pool4 = 0.0;
     };
     const T1Probe& t1() const { return t1_; }
 
@@ -447,6 +452,32 @@ private:
     bool res_dirty_ = false;          ///< res_ changed since res_dev_ was last uploaded
     float route_prior_ = 0.0f;        ///< strata::route_prior_resolve(STRATA_ROUTE_PRIOR); 0 = off
     bool sync_res_dev(cudaStream_t s, std::string& err);   ///< upload the mirror when it is dirty
+
+    // ---- §333: the device-resolved hit plan (HYDRAGEN_V2_HIT_BYPASS, opt-in; unset = byte-identical, #4402).
+    // The router's ids and the residency mirror are already on the device, so the GPU's expert launch for the
+    // RESIDENT share no longer waits for the ids to cross to the host and the pool's plan to come back:
+    // v2k::resolve_hit_plan writes native_expert_grouped's plan arrays where the inputs live and the launch is
+    // issued on its own stream beside the publish.  The same kernel emits a miss list; when the host finds it
+    // empty - about half the T=1 layer-windows per the §332 anatomy - the CPU pool dispatch, the streamed-row
+    // zeroing, the parts upload and the hit add are all SKIPPED and the combine reads the GPU's rows directly.
+    // Skip and pipeline only: nothing on the device ever waits on host state, so no spin-wait node exists here
+    // and none can be created by this path.
+    bool bypass_ = false;                        ///< HYDRAGEN_V2_HIT_BYPASS, resolved once at open()
+    int32_t* dplan_dev_ = nullptr;               ///< the device-resolved plan block (shipped layout, own address)
+    int32_t* miss_dev_ = nullptr;                ///< device: [0] miss count, [1..cap] miss entry indices
+    int32_t* h_miss_ = nullptr;                  ///< pinned: the miss list, copied down on the bypass stream
+    unsigned long long* slot_off_dev_ = nullptr; ///< device mirror of the tier's per-slot offsets (null: fixed)
+    void* dhit_scratch_ = nullptr;               ///< the device launch's scratch (never shares hit_scratch_)
+    int32_t bp_nslots_ = 0;                      ///< the arena's slot count: a slot at or above it is a miss
+    cudaStream_t hit_stream_ = nullptr;          ///< the device plan + grouped launch's stream
+    cudaEvent_t ev_xq_ = nullptr;                ///< q8_1 activations ready on cap_ -> hit_stream_'s fork
+    cudaEvent_t ev_pub_x_ = nullptr;             ///< the x publish, enqueued late only when the layer has misses
+    cudaEvent_t ev_miss_ = nullptr;              ///< the miss list has landed in h_miss_
+    int64_t bp_layers_ = 0;                      ///< layer-windows the device plan ran on
+    int64_t bp_skip_ = 0;                        ///< ...where the host path was skipped (zero misses)
+    int64_t bp_mismatch_ = 0;                    ///< device/host plan disagreements, entry for entry (must be 0)
+    int64_t bp_entries_ = 0;                     ///< expert rows the GPU computed under the bypass
+    bool bypass_open(std::string& err);          ///< allocate the block/stream/events (open(), env on only)
 public:
     /// §331f: the resolved STRATA_ROUTE_PRIOR lambda this hook runs with (0 = off = the shipped routing).
     float route_prior() const { return route_prior_; }
