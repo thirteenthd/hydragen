@@ -1946,7 +1946,11 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                                                    res_, (void*) s, err, &model_->expert_ranking())) {
         failed_ = true; err_ = err; return false;
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
+    // §333: the epoch pass above rewrote res_, so the device mirror is stale for the next window's plan kernel.
+    // The route prior already needed the same refresh for the router; the bypass needs it whether the prior is
+    // on or not, or a layer would plan against the residency of an earlier epoch and the host's entry-for-entry
+    // check would latch the window.
+    if (route_prior_ > 0.0f || bypass_) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
     st_.res_epochs = res_svc_.stats().epochs;
     st_.res_swaps = res_svc_.stats().swaps;
     st_.res_copy_bytes = res_svc_.stats().copy_bytes;
