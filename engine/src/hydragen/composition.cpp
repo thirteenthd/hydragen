@@ -338,6 +338,15 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     if (tele_.on)
         std::fprintf(stderr, "v2 tele: anatomy probe ON (HYDRAGEN_V2_DECODE_TELE): per-window split bucketed by "
                              "rows, per-layer hit counts, tier release/restore walls\n");
+    // §332: the T=1 anatomy probe (HYDRAGEN_V2_T1_PROBE=1).  Default OFF = byte-identical (#4402): the event ring
+    // is not created, t1_rec() returns on its first bool test, and no counter is touched.
+    t1_ = T1Probe{};
+    t1_.on = env_on("HYDRAGEN_V2_T1_PROBE", false);
+    if (t1_.on && !t1_open(err)) { close(); return false; }
+    if (t1_.on)
+        std::fprintf(stderr, "v2 t1 probe: ON (HYDRAGEN_V2_T1_PROBE): per-stage GPU spans and host walls for T=1 "
+                             "decode windows only; %d cudaEventRecord entries per layer-window are counted and "
+                             "reported, because they perturb the wall they measure\n", kT1PerLayer);
     open_ = true;
     return true;
 }
@@ -520,6 +529,16 @@ void CompositionHook::close() {
         win_pair_ = false;
         tele_dump(tele_.windows);
     }
+    // §332: like the tele's window span, the last window's stage chain has no following begin_window to
+    // read it; the stream is idle by here, so read it and print the anatomy.  With the probe off this is a
+    // bool test over an empty vector.
+    if (t1_.on) {
+        if (t1_pending_) t1_read_prev();
+        t1_pending_ = false;
+        t1_dump();
+    }
+    for (cudaEvent_t& e : t1_ev_) if (e) cudaEventDestroy(e);
+    t1_ev_.clear();
     if (ev_win_a_) { cudaEventDestroy(ev_win_a_); ev_win_a_ = nullptr; }
     if (ev_win_b_) { cudaEventDestroy(ev_win_b_); ev_win_b_ = nullptr; }
     win_pair_ = false;
@@ -836,6 +855,13 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         tele_t0_ = tele_t0;
         tele_pool0_ = st_.ms_pool;
     }
+    // §332: read the PREVIOUS window's stage chain here.  The serve path has synchronized this stream
+    // between windows, which is exactly where the tele reads its window span, so the elapsed reads below
+    // never wait; then arm the chain for this window (T=1 only).
+    if (t1_.on) {
+        if (t1_pending_) t1_read_prev();
+        t1_begin_window();
+    }
     return true;
 }
 
@@ -889,6 +915,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     if (failed_) return;
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
+    // §332 T=1 probe: the chain's first record and this window's host exec wall.  Both are inert unless the
+    // probe is on AND this window is one row - the T=1 anatomy the Architect asked for.
+    TeleSpan t1_exec_span(t1_.on && n == 1, t1_.h_exec);
+    t1_rec(layer, 0, s);
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
                   HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv,
@@ -1052,6 +1082,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // read must not fold it a second time (pending = l > 0 && !cvec().covers(l-1), and the flush covers it).
     const bool pending = layer > 0 && !(layer == 1 && ple_table_.is_open());
     const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // always false here (qcnt_ off)
+    t1_rec(layer, 1, s);   // §332: the HC attention read ends (the layer-1 PLE block sits inside it)
 
     if (!qsa) {
         // ======================= GDN (verify.cpp:1660-1812, the batch_rec_ arms) =======================
@@ -1249,11 +1280,13 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
     }
+    t1_rec(layer, 2, s);   // §332: the GDN or the QSA block ends here
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
     // expert's gate row does NOT ride in the router launch (sg_ready stays false, the flag word is 0).
     const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);
     (void) q8_ffn;
+    t1_rec(layer, 3, s);   // §332: the FFN-side HC read ends here
     const sc::WeightRef* w_router = model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
     static const bool dec_batch_r = env_on("STRATA_DEC_BATCH", true);
     try {
@@ -1293,17 +1326,20 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
     }
+    t1_rec(layer, 4, s);   // §332: the router and (opt-in) the residency prior end here
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
+    t1_rec(layer, 5, s);   // §332: 5 -> 6 below IS the publish DtoH transfer span on this stream
     if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaEventRecord(ev_pub_, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
+    t1_rec(layer, 6, s);
 
     // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
     // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
@@ -1323,6 +1359,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) {
         failed_ = true; err_ = "execute: the shared-expert fork could not join"; return;
     }
+    t1_rec(layer, 11, sh_stream_);   // §332: the shared expert's own span starts on its stream
     try {
         // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
         // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
@@ -1334,6 +1371,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
         failed_ = true; err_ = "execute: the shared-expert join could not be recorded"; return;
     }
+    t1_rec(layer, 12, sh_stream_);   // §332: ...and ends at its join event
 }
 
 // The plan the pool published becomes a grouped launch on the fetch stream: one H2D copy of the plan block,
@@ -1360,6 +1398,7 @@ void CompositionHook::publish_hit_plan(void* ctx) {
     int32_t* dst = h.plan_dev_ + 4 + (h.sink_.cap + 1);
     int32_t* tok = dst + h.sink_.cap;
     unsigned long long* gp = (unsigned long long*) (h.plan_dev_ + h.ptr_off_);
+    h.t1_rec(h.disp_.layers, 13, s);   // §332: the GPU expert-hit span (the grouped launch) bracketed here
     if (cudaEventRecord(h.ev_hit_a_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event a"; return; }
     sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
                               h.hit_scratch_, h.hit_out_, (void*) s, 0);
@@ -1376,6 +1415,7 @@ void CompositionHook::publish_hit_plan(void* ctx) {
                                   h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
     }
     if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
+    h.t1_rec(h.disp_.layers, 14, s);
     (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
 }
 
@@ -1398,6 +1438,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // The publish event: a CPU wait, never a GPU one.
     {
         TeleSpan tele_pub(tele_.on, tele_.ms_pub_wait);   // §328 A1: how much of the window is THIS wait
+        TeleSpan t1_pubwait(t1_.on && n == 1, t1_.h_pub_wait);   // §332: the same wait, T=1 only
         if (cudaEventSynchronize(ev_pub_) != cudaSuccess) {
             failed_ = true; err_ = "fetch layer " + std::to_string(layer) + ": the publish event failed"; return;
         }
@@ -1420,6 +1461,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             xsrc = nat_xr_win_;
         }
         sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+        t1_rec(layer, 7, s);   // §332: the q8_1 activation quant ends here
         for (int i = 0; i < n * (int) K; ++i)
             if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
                 std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
@@ -1435,6 +1477,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     disp_.layers = layer;
     sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    t1_rec(layer, 8, s);   // §332: the pool dispatch ends (its grouped launch was enqueued inside it)
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
     res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
@@ -1506,6 +1549,18 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             if (cudaEventQuery(ev_hit_a_) == cudaSuccess) ++st_.hit_started_layers;   // GPU ran beside the pool
         }
     }
+    // §332: the per-token residency anatomy the census cannot answer.  A T=1 layer-window is ALL-GPU when
+    // every routed entry was computed on the GPU: either VRAM-resident or PCIe-streamed (zero_cpu_layers -
+    // zero CPU work at all), or strictly VRAM-resident, the census's own hit definition (all_vram_layers).
+    // The two differ exactly by the streaming share.  The Architect asked for this fraction because a layer
+    // with no CPU miss still pays the publish round-trip, the zeroing pass and the copy_from_mapped.
+    if (t1_.on && n == 1) {
+        ++t1_.layers;
+        if (hits_on) {
+            if ((int64_t) n * K - pub_entries_ <= 0) ++t1_.zero_cpu_layers;
+            if ((int64_t) n * K - (pub_entries_ - pcie_now) <= 0) ++t1_.all_vram_layers;
+        }
+    }
     if (disp_.fail != nullptr) {   // a latched pool failure is fatal: never let stale parts ride on
         failed_ = true;
         err_ = "fetch layer " + std::to_string(layer) + ": expert pool: " + disp_.fail;
@@ -1515,6 +1570,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
 
     {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
         TeleSpan tele_up(tele_.on, tele_.ms_upload);
+        TeleSpan t1_up(t1_.on && n == 1, t1_.h_upload);   // §332: the same span, T=1 only
         // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
         // stream and joins the shared expert by event; the executor's own event rejoins this stream to the window.
         float* y_dev = nullptr;
@@ -1533,7 +1589,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             }
         }
     }
+    t1_rec(layer, 9, s);   // §332: the parts upload ends here
     TeleSpan tele_cmb(tele_.on, tele_.ms_combine);   // §328 A1: the block tail's issue time (join + combine)
+    TeleSpan t1_cmb(t1_.on && n == 1, t1_.h_combine);   // §332: the same span, T=1 only
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
@@ -1561,6 +1619,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
         }
     }
+    t1_rec(layer, 10, s);   // §332: the fetch ends (combine, gr_write and the indexer scatter all issued)
 }
 
 // ------------------------------------------------------------------ the head (verify.cpp:2530-2645)
@@ -1571,6 +1630,9 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, HC = g.hc;
     constexpr float EPS = 1e-6f;
+    // §332: the norm+head block.  Its pair sits in the two slots past the per-layer block, so the head is a
+    // per-window span while every other stage is per-layer.
+    t1_rec((int) g.n_layers, kT1HeadA, s);
     const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
     const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
     const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
@@ -1632,6 +1694,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
             err = "finish_window: the logits copy-out failed"; return false;
         }
     }
+    t1_rec((int) g.n_layers, kT1HeadB, s);   // §332: the head ends with the logits copy-out
     // The epoch boundary sits here, after every kernel of the window has been queued on this stream:
     // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
     // after its last read and before the next window's grouped launch.  No wait node, no host sync.
@@ -1644,6 +1707,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     st_.res_swaps = res_svc_.stats().swaps;
     st_.res_copy_bytes = res_svc_.stats().copy_bytes;
     if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
+    if (t1_.on) t1_end_window();        // §332: close the T=1 stage chain
     return true;
 }
 
@@ -1726,6 +1790,103 @@ void CompositionHook::tele_dump(int64_t windows) const {
                      T, (long long) tele_.hist_n[T], tele_.hist_ms[T] / n, tele_.hist_gpu[T] / n,
                      tele_.hist_pool[T] / n);
     }
+    std::fflush(stderr);
+}
+
+// --------------------------------------------------------------- §332 T=1 anatomy probe
+// The event ring: kT1PerLayer slots per layer plus the head pair.  Created only when the env asks; with the
+// env unset the ring stays empty and t1_rec() never reaches a CUDA call, which is the byte-identical half
+// of the #4402 proof (the other half is the A/B: the token stream is identical with the probe ON too,
+// because an event record observes a stream, it never orders one).
+bool CompositionHook::t1_open(std::string& err) {
+    const int64_t nl = model_->geometry().n_layers;
+    if (nl <= 0 || nl > kTeleMaxLayers) {
+        err = "CompositionHook: the T1 probe needs a layer count within kTeleMaxLayers";
+        return false;
+    }
+    t1_ev_.assign((size_t) nl * (size_t) kT1PerLayer + 2, nullptr);
+    for (cudaEvent_t& e : t1_ev_)
+        if (cudaEventCreate(&e) != cudaSuccess) {
+            err = "CompositionHook: the T1 probe could not create its event ring";
+            return false;
+        }
+    return true;
+}
+
+void CompositionHook::t1_begin_window() {
+    t1_live_ = (rows_.size() == 1);
+    t1_pool0_ = st_.ms_pool;
+}
+
+void CompositionHook::t1_end_window() {
+    if (!t1_live_ || failed_) return;   // a window that latched a failure has an incomplete chain: drop it
+    ++t1_.windows;
+    t1_.h_pool += st_.ms_pool - t1_pool0_;
+    t1_prev_T_ = 1;
+    t1_pending_ = true;
+    t1_live_ = false;
+}
+
+void CompositionHook::t1_read_prev() {
+    if (!t1_.on || !t1_pending_) return;
+    t1_pending_ = false;
+    const int nl = (int) model_->geometry().n_layers;
+    float ms = 0.f;
+    auto span = [&](int i, int j) -> double {
+        if (cudaEventElapsedTime(&ms, t1_ev_[i], t1_ev_[j]) != cudaSuccess) { ++t1_.span_stalls; return 0.0; }
+        ++t1_.span_reads;
+        return (double) ms;
+    };
+    for (int l = 0; l < nl; ++l) {
+        const int b = l * kT1PerLayer;
+        t1_.g_hc_attn += span(b + 0, b + 1);
+        const double attn = span(b + 1, b + 2);
+        if (sc::is_qsa_layer(model_->geometry(), l)) t1_.g_qsa += attn; else t1_.g_gdn += attn;
+        t1_.g_hc_ffn += span(b + 2, b + 3);
+        t1_.g_router += span(b + 3, b + 4);
+        t1_.g_pre_pub += span(b + 4, b + 5);
+        t1_.g_pub_dtoh += span(b + 5, b + 6);
+        t1_.g_post_pub += span(b + 6, b + 7);
+        t1_.g_quant_pool += span(b + 7, b + 8);
+        t1_.g_upload += span(b + 8, b + 9);
+        t1_.g_combine += span(b + 9, b + 10);
+        t1_.g_shared += span(b + 11, b + 12);
+        t1_.g_hit += span(b + 13, b + 14);
+        if (l + 1 < nl) t1_.g_inter += span(b + 10, b + kT1PerLayer + 0);   // the host round-trip between layers
+    }
+    t1_.g_head += span(nl * kT1PerLayer + kT1HeadA, nl * kT1PerLayer + kT1HeadB);
+}
+
+void CompositionHook::t1_dump() const {
+    if (!t1_.on || t1_.windows <= 0) return;
+    const double w = (double) t1_.windows;
+    const double chain = t1_.g_hc_attn + t1_.g_gdn + t1_.g_qsa + t1_.g_hc_ffn + t1_.g_router + t1_.g_pre_pub +
+                         t1_.g_pub_dtoh + t1_.g_post_pub + t1_.g_quant_pool + t1_.g_upload + t1_.g_combine +
+                         t1_.g_inter + t1_.g_head;
+    std::fprintf(stderr,
+                 "v2 t1 probe windows %lld layer-windows %lld | GPU ms/token: hc_attn %.2f gdn %.2f qsa %.2f "
+                 "hc_ffn %.2f router %.2f pre_pub %.2f publish_dtoH %.2f post_pub %.2f quant_pool %.2f "
+                 "upload %.2f combine %.2f inter_layer %.2f head %.2f | chain sum %.2f\n",
+                 (long long) t1_.windows, (long long) t1_.layers,
+                 t1_.g_hc_attn / w, t1_.g_gdn / w, t1_.g_qsa / w, t1_.g_hc_ffn / w, t1_.g_router / w,
+                 t1_.g_pre_pub / w, t1_.g_pub_dtoh / w, t1_.g_post_pub / w, t1_.g_quant_pool / w,
+                 t1_.g_upload / w, t1_.g_combine / w, t1_.g_inter / w, t1_.g_head / w, chain / w);
+    std::fprintf(stderr,
+                 "v2 t1 probe nested GPU ms/token: shared_expert %.2f expert_hit %.2f (inside the chain spans "
+                 "above, never added to the sum) | host ms/token: exec %.2f pub_wait %.2f upload %.2f "
+                 "combine %.2f pool %.2f\n",
+                 t1_.g_shared / w, t1_.g_hit / w, t1_.h_exec / w, t1_.h_pub_wait / w, t1_.h_upload / w,
+                 t1_.h_combine / w, t1_.h_pool / w);
+    std::fprintf(stderr,
+                 "v2 t1 probe residency: layers with ZERO CPU-miss rows %lld/%lld (%.2f%%) | all VRAM-resident "
+                 "(census hit) %lld/%lld (%.2f%%) | probe overhead: event records %lld (%.1f per token), "
+                 "span reads %lld, not-ready %lld\n",
+                 (long long) t1_.zero_cpu_layers, (long long) t1_.layers,
+                 100.0 * (double) t1_.zero_cpu_layers / (double) std::max<int64_t>(1, t1_.layers),
+                 (long long) t1_.all_vram_layers, (long long) t1_.layers,
+                 100.0 * (double) t1_.all_vram_layers / (double) std::max<int64_t>(1, t1_.layers),
+                 (long long) t1_.records, (double) t1_.records / w, (long long) t1_.span_reads,
+                 (long long) t1_.span_stalls);
     std::fflush(stderr);
 }
 

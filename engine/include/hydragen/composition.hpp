@@ -260,6 +260,52 @@ public:
     };
     const Tele& tele() const { return tele_; }
 
+    // ---- §332 T=1 anatomy probe (HYDRAGEN_V2_T1_PROBE=1) -------------------------------------------
+    // The §328 tele says a T=1 decode window costs ~19 ms of host wall and ~19 ms of GPU span, and that the CPU
+    // expert pool is only ~3 ms of it.  It does not say what the REST is, which is the §332 question: where is
+    // the C1 decode headroom after the prefix-cache fix lands?  This probe answers it per STAGE.
+    //
+    // HOW: a chain of cudaEvent records on the window's own stream (plus one pair on the shared-expert stream and
+    // one on the publish stream), read at the NEXT window's front - the same "read the pair where the serve path
+    // has already synchronized the stream" law the tele's window span uses (composition.cpp, begin_window).  No
+    // new GPU wait node, no new host sync, no arithmetic in the composition changes: the spans are differences of
+    // event timestamps taken after the fact, and the only live cost is cudaEventRecord entries (counted below, so
+    // the probe reports its own perturbation).
+    //
+    // DEFAULT OFF = BYTE-IDENTICAL (rule #4402): with the env unset no event is created, t1_rec() returns on the
+    // first bool test, and no counter is touched.  Even with the probe ON the token stream is unchanged - events
+    // observe, they do not order - which is the stronger half of the A/B proof.
+    static constexpr int kT1PerLayer = 15;   // event slots per layer-window:
+    //   0  execute entry (after the window-shape check)
+    //   1  after the HC attention read (the layer-1 PLE block sits inside this span)
+    //   2  after the GDN or QSA block
+    //   3  after the HC FFN read
+    //   4  after the router and (opt-in) the residency prior
+    //   5  before the three publish DtoH copies      6  after them (so 5->6 IS the publish transfer span)
+    //   7  after the q8_1 activation quant in fetch  8  after the CPU pool dispatch (its grouped launch is
+    //      enqueued inside the dispatch, so 7->8 covers the quant plus the pool wall with the GPU overlapped)
+    //   9  after the parts upload (copy_from_mapped + moe_hit_add)   10 at the fetch exit (combine, gr_write,
+    //      indexer scatter all issued)
+    //   11,12 the shared expert's own span on sh_stream_   13,14 the GPU expert-hit span on the publish stream
+    struct T1Probe {
+        bool on = false;
+        // GPU spans, ms, summed over the T=1 windows measured.  The chain spans (a->b above) tile the window's
+        // GPU stream; the nested pair (shared, hit) overlaps them and is reported apart, never added to the sum.
+        double g_hc_attn = 0.0, g_gdn = 0.0, g_qsa = 0.0, g_hc_ffn = 0.0, g_router = 0.0;
+        double g_pre_pub = 0.0, g_pub_dtoh = 0.0, g_post_pub = 0.0, g_quant_pool = 0.0;
+        double g_upload = 0.0, g_combine = 0.0, g_inter = 0.0, g_head = 0.0;
+        double g_shared = 0.0, g_hit = 0.0;
+        // host walls, ms, summed over the T=1 windows measured (the same spans the tele reports, T=1 only)
+        double h_exec = 0.0, h_pub_wait = 0.0, h_upload = 0.0, h_combine = 0.0, h_pool = 0.0;
+        int64_t windows = 0;              ///< T=1 windows measured
+        int64_t layers = 0;               ///< T=1 layer-windows measured (the denominators below)
+        int64_t zero_cpu_layers = 0;      ///< ...whose routed experts were ALL computed on the GPU
+        int64_t all_vram_layers = 0;      ///< ...whose routed experts were ALL VRAM-resident (the census's hit)
+        int64_t records = 0;              ///< cudaEventRecord entries the probe added (its own overhead)
+        int64_t span_reads = 0, span_stalls = 0;   ///< elapsed reads taken, and those not ready (want ~0)
+    };
+    const T1Probe& t1() const { return t1_; }
+
     /// §328 A1: a caller rebuilt the expert tier outside begin_window (the serve loop's bulk_close).  No-op
     /// with the probe off; with it on, this closes the post-restore decode window and its hit rate.
     void note_tier_restore(double ms);
@@ -340,6 +386,25 @@ private:
     void tele_window_end(cudaStream_t s);
     void tele_restore(double ms, std::string& err);
     void tele_dump(int64_t windows) const;
+
+    // ---- §332 T=1 probe state (see T1Probe).  Off unless HYDRAGEN_V2_T1_PROBE=1 at open().
+    T1Probe t1_{};
+    std::vector<cudaEvent_t> t1_ev_;     ///< n_layers * kT1PerLayer, then the head pair
+    bool t1_pending_ = false;            ///< the pending window's chain is complete and awaits its read
+    int t1_prev_T_ = 0;                  ///< the row count the pending chain belongs to
+    bool t1_live_ = false;               ///< the window executing right now is a measured (T=1) window
+    double t1_pool0_ = 0.0;              ///< Stats.ms_pool at begin_window entry
+    static constexpr int kT1HeadA = 0, kT1HeadB = 1;   ///< the head pair's slots, past the per-layer block
+    bool t1_open(std::string& err);      ///< create the event ring (open(), env on only)
+    void t1_begin_window();
+    void t1_end_window();
+    void t1_read_prev();                 ///< read the pending window's spans, at the tele's own idle point
+    inline void t1_rec(int layer, int slot, cudaStream_t s) {
+        if (!t1_.on || !t1_live_) return;
+        const size_t i = (size_t) layer * (size_t) kT1PerLayer + (size_t) slot;
+        if (i < t1_ev_.size() && cudaEventRecord(t1_ev_[i], s) == cudaSuccess) ++t1_.records;
+    }
+    void t1_dump() const;
 
     // ---- the window buffers (the Verifier's set, verify.cpp:1339-1420 + the sizing at 946-948), fixed
     // addresses for the whole hook lifetime: row t of the window owns index t of every buffer.
