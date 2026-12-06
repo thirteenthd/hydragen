@@ -464,6 +464,7 @@ private:
     // and none can be created by this path.
     bool bypass_ = false;                        ///< HYDRAGEN_V2_HIT_BYPASS, resolved once at open()
     bool bp_serial_ = false;                     ///< §333-A diagnostic: the device plan/launch on the window stream
+    int32_t* ids_bp_dev_[2] = {nullptr, nullptr}; ///< §333: parity copies of the routed ids for the device plan
     // §333: hit_out_ and the miss staging get a second buffer each.  The bypass writes hit_out_ on hit_stream_,
     // which the executor never serializes against the PREVIOUS layer's combine on the fetch stream, and the miss
     // list's D2H copy for layer L+1 can land while fetch(L) is still comparing the pinned copy.  Alternating by

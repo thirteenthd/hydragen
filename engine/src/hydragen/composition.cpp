@@ -510,6 +510,8 @@ void CompositionHook::free_window() {
     if (miss_dev_) cudaFree(miss_dev_);
     if (miss_dev_b_) cudaFree(miss_dev_b_);
     if (slot_off_dev_) cudaFree(slot_off_dev_);
+    cudaFree(ids_bp_dev_[0]); cudaFree(ids_bp_dev_[1]);
+    ids_bp_dev_[0] = ids_bp_dev_[1] = nullptr;
     if (dhit_scratch_) cudaFree(dhit_scratch_);
     if (h_miss_) cudaFreeHost(h_miss_);
     if (h_miss_b_) cudaFreeHost(h_miss_b_);
@@ -1417,12 +1419,22 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             bxsrc = nat_xr_win_;
         }
         sk::quantize_q8_1_rows(bxsrc, n, N, nat_xq_win_, (void*) s);
+        // The plan kernel reads the routed ids on hit_stream_, and the NEXT layer's router writes ids_dev_ on the
+        // window stream (native_router_top10 at the head of execute).  Nothing orders the two: the shipped path
+        // never has a device reader of ids_dev_, because its plan is resolved on the host and the grouped launch
+        // reads the plan, not the ids.  Copy the ids into this layer's parity buffer on the stream that produced
+        // them - 40 bytes at T=1 - and the launch reads a buffer no router is writing.  Layer L+2's copy is
+        // ordered behind layer L's launch by the hit-stream join above, which is what makes two buffers enough.
+        if (cudaMemcpyAsync(ids_bp_dev_[bp_par_], ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToDevice,
+                            s) != cudaSuccess) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the ids parity copy failed"; return;
+        }
         if (cudaEventRecord(ev_xq_, s) != cudaSuccess ||
             (!bp_serial_ && cudaStreamWaitEvent(hit_stream_, ev_xq_, 0) != cudaSuccess)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass fork failed"; return;
         }
         v2k::HitPlan hp;
-        hp.ids = ids_dev_;
+        hp.ids = ids_bp_dev_[bp_par_];
         hp.res_row = res_dev_ + (size_t) layer * (size_t) NE;
         hp.n_expert = (int) NE;
         hp.n_slots = bp_nslots_;
@@ -2099,6 +2111,8 @@ bool CompositionHook::bypass_open(std::string& err) {
     }
     if (bp_nslots_ <= 0) { err = "CompositionHook: the bypass needs the tier's slot count"; return false; }
     if (cudaMalloc((void**) &hit_out_b_, (size_t) sk::kWindowMaxT * topk_ * model_->geometry().n_embd * 4) != cudaSuccess ||
+        cudaMalloc((void**) &ids_bp_dev_[0], (size_t) MT_ * topk_ * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &ids_bp_dev_[1], (size_t) MT_ * topk_ * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc((void**) &dplan_dev_, (size_t) h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc((void**) &miss_dev_, (size_t) (sink_.cap + 1) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc((void**) &miss_dev_b_, (size_t) (sink_.cap + 1) * sizeof(int32_t)) != cudaSuccess ||
