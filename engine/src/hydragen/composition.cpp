@@ -1391,6 +1391,14 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         bp_out_ = bp_par_ ? hit_out_b_ : hit_out_;
         int32_t* const mdev = bp_par_ ? miss_dev_b_ : miss_dev_;
         int32_t* const mhost = bp_par_ ? h_miss_b_ : h_miss_;
+        // §333: this layer's quantize writes nat_xq_win_, and the PREVIOUS layer's grouped launch on hit_stream_
+        // is still reading it.  The shipped path has that ordering for free - its grouped launch runs on the
+        // fetch stream, and the executor rejoins the fetch stream to the window stream by event before the next
+        // layer runs.  hit_stream_ is the bypass's own stream, so the edge has to be stated: a stream-event
+        // dependency on the window stream, never a host wait and never a device-side wait on host state.
+        if (bp_layers_ > 0 && cudaStreamWaitEvent(s, ev_hit_b_, 0) != cudaSuccess) {
+            failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the hit-stream join failed"; return;
+        }
         // The plan kernel reads this layer's residency row from res_dev_, so the mirror must be current: the
         // route-prior block above uploads it only when the prior is on.  A memcpy on this stream, never a wait.
         if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
