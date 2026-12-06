@@ -61,10 +61,14 @@
 #include <thread>
 #include <vector>
 
-// §334-B1: the reclaim hook `bulk_prefill.cpp` defines and `restore_expert_tier` calls; the Engine below
+// §334-B1b: the reclaim hook `bulk_prefill.cpp` defines and `restore_expert_tier` calls; the Engine below
 // registers the answer.  Declared here rather than in `composition.hpp` so the parallel CUDA-graph track's
-// header stays untouched (one TU defining it, one declaring it, no shared header in the merge path).
-namespace hydragen { extern std::function<int64_t(int64_t)> g_prefix_kv_reclaim; }
+// header stays untouched (one TU defining it, one declaring it, no shared header in the merge path).  The
+// arguments are the slots the tier wants live, the bytes it had mapped before the release, and the headroom the
+// #2065 line is made of: the deficit is priced in DRIVER bytes, because the tier mints its segments from the
+// driver and nothing else (see `reclaim_prefix_kv`).
+namespace hydragen { extern std::function<int64_t(int64_t want_live_slots, int64_t target_bytes,
+                                                   int64_t headroom)> g_prefix_kv_reclaim; }
 
 namespace {
 
@@ -342,6 +346,7 @@ struct Engine {
         char* block = nullptr;             // pinned host: the stream state at `pos_next`
         int64_t pos_next = 0;
         int64_t owner = -1;                // the slot id whose conversation this boundary belongs to
+        int64_t adopt_count = 0;           // §334-B1b: requests that have started here; 0 = a never-reused tail
         std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
         std::vector<uint64_t> keys;        // the key each page was sealed under (same interleaving)
     };
@@ -361,6 +366,8 @@ struct Engine {
     // conversations retired for the tier's floor (kept separate from `prefix_evicts`, which is every retirement
     // for any reason), `pages` the KV slots whose 2 MiB chunks were unmapped back to the pool.
     int64_t prefix_reclaim_calls = 0, prefix_reclaim_evicts = 0, prefix_reclaim_pages = 0;
+    int64_t prefix_reclaim_released = 0;   // §334-B1b: bytes handed to the DRIVER by VramPool::release_free
+    int64_t prefix_reclaim_pass2 = 0;      // §334-B1b: victims taken from the reused set (prime-protect pass 1 empty)
 };
 
 // ------------------------------------------------------------------ sampling
@@ -579,20 +586,26 @@ int64_t prefix_reclaim_floor_slots() {
     return v ? std::atoll(v) : 0;
 }
 
-// §334-B1: the answer to the tier's question "how many live slots must I reach".  The owner's refinement, not a
-// static partition: the cache is never given a fixed share of the card, it is asked only when the tier is short,
-// and it gives up the OLDEST conversation's boundary first, because that is the one whose next turn is furthest
-// away.  Two holds are absolute: a boundary a running stream has adopted (`ck_held_by_other`) is never broken -
-// that stream is paying for the prefix right now - and the last entry is never stripped.
-//
-// What "give up" costs the card is the part worth reading: dropping the entry unpins its pages, and
-// `evict_cached` unmaps the 2 MiB chunks of every group that went fully idle, which hands them to the VRAM pool.
-// The pool PARKS what it gets back (only `close` returns chunks to the driver), while the tier's own segments are
-// minted straight from the driver - so the reclaim does not make this restore bigger.  It makes the NEXT ones
-// bigger: the windows that follow take parked chunks instead of minting new ones, `minted` stops climbing, and
-// the card free at the next restore is higher by what was parked.  The stop condition is stated in those terms:
-// park at least the tier's byte deficit, then stop.  Returns the entries retired; 0 = nothing may be given up.
-int64_t reclaim_prefix_kv(Engine& E, int64_t want_live_slots) {
+// §334-B1b: the answer to the tier's question "how many live slots must I reach", priced in DRIVER bytes.  The
+// owner's refinement, not a static partition: the cache is never given a fixed share of the card, it is asked only
+// when the tier is short, and it gives up its cheapest bytes first.  Three laws, each one bought by a measured
+// failure of the first cut (feat/kvreclaim-334 @ bf0adf1d, arms v2-334-off / v2-334-on):
+//   1. Parked is not free.  `VramPool::give` parks a returned chunk on its own list and only `close` ever gave it
+//      back to the driver, while `ExpertCache::grow` mints its segments straight from the driver - so 1,248
+//      reclaimed pages bought 48 MiB net and the tier stayed short at the very next restore.  `release_free` is
+//      what closes that gap, and it runs FIRST: chunks already sitting idle cost no conversation anything.
+//   2. The stop condition is the driver's own number, not the pool's ledger.  deficit = (the smaller of the
+//      tier's pre-release target and the floor, plus the 512 MiB headroom) - (what the tier has mapped + what
+//      cudaMemGetInfo calls free).  Re-querying after every step is what lets the loop stop the moment the bytes
+//      have actually arrived, and what lets the restore's `grow` claim them on THIS pass.
+//   3. Never eat a boundary a conversation has already started from.  Pass 1 takes only never-reused tails
+//      (`adopt_count == 0`); pass 2 runs only when no such victim is left and the deficit is still open, and even
+//      then it takes the oldest reused entry and never the last one.  The first cut's LRU took the shared prime -
+//      the most-adopted boundary in the process and the first entry saved - and that one eviction is what cost the
+//      conversation hit and the canary.
+// Two holds stay absolute: a boundary a running stream has adopted (`ck_held_by_other`) is never broken, and the
+// last entry is never stripped.  Returns the entries retired; 0 = nothing was given up.
+int64_t reclaim_prefix_kv(Engine& E, int64_t want_live_slots, int64_t target_bytes, int64_t headroom) {
     if (want_live_slots <= 0 || !E.o.prefix_cache) return 0;
     strata::core::ExpertCache& xc = E.mc.experts();
     if (!xc.valid() || xc.slots() >= want_live_slots) return 0;
@@ -600,23 +613,50 @@ int64_t reclaim_prefix_kv(Engine& E, int64_t want_live_slots) {
     if (chunk <= 0) return 0;
     const int64_t floor_bytes = xc.bytes_of(want_live_slots);
     const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
-    int64_t evicted = 0, pages = 0;
-    for (;;) {
-        const int64_t parked = E.pool.stats().free_chunks * chunk;
-        if (xc.mapped_bytes() + parked >= floor_bytes) break;      // the pool can already pay for the floor
+    // What the restore is about to ask the card for: the smaller of its pre-release size and the protected floor,
+    // plus the 512 MiB headroom the #2065 line is made of.  Anything below that total is the deficit.
+    const int64_t ask_bytes = std::min(target_bytes > 0 ? target_bytes : floor_bytes, floor_bytes) + headroom;
+    auto driver_free = []() { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) f; };
+    auto deficit_of = [&]() { return ask_bytes - (xc.mapped_bytes() + driver_free()); };
+    int64_t evicted = 0, pages = 0, released = 0, pass2 = 0;
+    int64_t deficit = deficit_of();
+    if (deficit > 0) {                                   // the chunks already sitting idle go first, for free
+        released += E.pool.release_free(deficit);
+        deficit = deficit_of();
+    }
+    while (deficit > 0) {
         if (E.ckpt.size() <= 1) break;                             // never strip the last conversation
         uint64_t victim = 0;
-        bool found = false;
-        for (uint64_t c : E.ckpt_lru)
-            if (!ck_held_by_other(E, -1, c)) { victim = c; found = true; break; }
+        bool found = false, second = false;
+        for (int pass = 1; pass <= 2 && !found; ++pass) {
+            for (uint64_t c : E.ckpt_lru) {
+                auto it = E.ckpt.find(c);
+                if (it == E.ckpt.end() || !it->second.block) continue;   // an LRU ghost: nothing here to give up
+                if (ck_held_by_other(E, -1, c)) continue;                // a running stream is paying for this one
+                if (pass == 1 && it->second.adopt_count > 0) continue;   // reused: a last resort, never a first
+                victim = c; found = true; second = (pass == 2); break;
+            }
+        }
         if (!found) break;                                         // every boundary is an active stream's
         ck_drop(E, victim);
         ++E.prefix_evicts;                                         // it is an eviction; the census says so
         ++evicted;
-        const int64_t still = floor_bytes - (xc.mapped_bytes() + parked);
-        pages += E.kv.evict_cached(std::max<int64_t>(1, (still + page_bytes - 1) / page_bytes));
+        if (second) ++pass2;
+        const int64_t got_pages =
+            E.kv.evict_cached(std::max<int64_t>(1, (deficit + page_bytes - 1) / page_bytes));
+        const int64_t got_bytes = E.pool.release_free(deficit);    // this eviction goes to the driver at once
+        pages += got_pages;
+        released += got_bytes;
+        if (!got_pages && !got_bytes) break;   // the entry's pages were spoken for elsewhere: no progress to make
+        deficit = deficit_of();
     }
-    if (evicted) { ++E.prefix_reclaim_calls; E.prefix_reclaim_evicts += evicted; E.prefix_reclaim_pages += pages; }
+    if (evicted || released) {
+        ++E.prefix_reclaim_calls;
+        E.prefix_reclaim_evicts += evicted;
+        E.prefix_reclaim_pages += pages;
+        E.prefix_reclaim_released += released;
+        E.prefix_reclaim_pass2 += pass2;
+    }
     return evicted;
 }
 
@@ -810,6 +850,17 @@ bool ck_adopt(Engine& E, Slot& r) {
     r.adopted_cells = r.pos;
     r.ckpt_chain = {use_key};   // the adopted boundary is the oldest one this conversation now holds
     r.ckpt_keep = use_key;      // and it is the one the next turn will want, so it stays protected
+    // §334-B1b: the prime-protection rule, general and benchmark-free.  A boundary that some request has already
+    // started from is a boundary a conversation will ask for again, so the reclaim's first pass may never touch
+    // it.  The count itself is inert - it changes nothing on the shipped path.  The LRU refresh that goes with it
+    // is armed by the reclaim knob (HYDRAGEN_V2_PREFIX_TOUCH already does the same thing on its own terms), so an
+    // unset knob leaves the eviction order exactly as the last release had it.
+    ++E.ckpt[use_key].adopt_count;
+    if (prefix_reclaim_floor_slots() > 0 && !prefix_touch_on_adopt()) {
+        for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
+            if (*q == use_key) { E.ckpt_lru.erase(q); break; }
+        E.ckpt_lru.push_back(use_key);
+    }
     give_back((size_t) (take * Q));
     ++E.prefix_hits;
     E.prefix_cells += r.pos;
@@ -1406,12 +1457,13 @@ int main(int argc, char** argv) {
     if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
     if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
         { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
-    // §334-B1: hand the tier its reclaim, and only when the floor is armed: with the env unset the hook stays
+    // §334-B1b: hand the tier its reclaim, and only when the floor is armed: with the env unset the hook stays
     // empty, the call site in `restore_expert_tier` answers false on the pointer test, and the shipped path never
     // reaches the cache.  `E` is main's Engine and outlives every bulk pass, which is what the capture assumes.
     if (prefix_reclaim_floor_slots() > 0)
-        hydragen::g_prefix_kv_reclaim = [E_ptr = &E](int64_t want_live_slots) {
-            return reclaim_prefix_kv(*E_ptr, want_live_slots);
+        hydragen::g_prefix_kv_reclaim = [E_ptr = &E](int64_t want_live_slots, int64_t target_bytes,
+                                                     int64_t headroom) {
+            return reclaim_prefix_kv(*E_ptr, want_live_slots, target_bytes, headroom);
         };
 
     CompositionHook::Config hc;
@@ -1673,7 +1725,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
                 "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld reclaim_floor %lld reclaim_calls %lld "
-                "reclaim_evicts %lld reclaim_pages %lld\n",
+                "reclaim_evicts %lld reclaim_pages %lld reclaim_pass2 %lld reclaim_released %lld\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
@@ -1683,19 +1735,20 @@ int main(int argc, char** argv) {
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
                 (long long) E.prefix_trim_drops,
                 (long long) prefix_reclaim_floor_slots(), (long long) E.prefix_reclaim_calls,
-                (long long) E.prefix_reclaim_evicts, (long long) E.prefix_reclaim_pages);
-    // §334-B1: the physical-chunk ledger, which is the only place the reclaim's price can be read.  The KV pool
-    // and the expert tier both mint from the driver, but the pool PARKS what consumers hand back (`close` is the
-    // only path that returns a chunk), so `free` is what the windows may reuse without minting and what the tier
-    // may not touch: a reclaim that works shows up as `minted` held down and the restore's card free higher.
+                (long long) E.prefix_reclaim_evicts, (long long) E.prefix_reclaim_pages,
+                (long long) E.prefix_reclaim_pass2, (long long) (E.prefix_reclaim_released >> 20));
+    // §334-B1b: the physical-chunk ledger, which is the only place the reclaim's price can be read.  The KV pool
+    // and the expert tier both mint from the driver, but the pool PARKS what consumers hand back, and `releases`
+    // is the count of parked chunks that were handed on to the driver - the only transfer the tier can spend.  A
+    // reclaim that works shows up as `releases` above zero, `minted` held down, and the restore's card free higher.
     {
         const auto ps = E.pool.stats();
         std::fprintf(stderr, "v2 serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
-                             "state %lld cache %lld refused_floor %lld refused_budget %lld\n",
+                             "state %lld cache %lld refused_floor %lld refused_budget %lld releases %lld\n",
                      ps.chunk_bytes / (1024.0 * 1024.0), (long long) ps.budget_chunks,
                      (long long) ps.minted_chunks, (long long) ps.free_chunks, (long long) ps.kv_chunks,
                      (long long) ps.state_chunks, (long long) ps.cache_chunks,
-                     (long long) ps.refused_floor, (long long) ps.refused_budget);
+                     (long long) ps.refused_floor, (long long) ps.refused_budget, (long long) ps.releases);
     }
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
