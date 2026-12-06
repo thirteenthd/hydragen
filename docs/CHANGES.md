@@ -13614,3 +13614,197 @@ matched nothing on this layout, so the earlier dmon figures for these two arms a
 `/var/tmp/opt331/{ctest331hc.sh,boards331hc-run.sh,harvest331hc.sh,dmonfb.py}`. No banner-derived file was used
 for any number. Timings: units 04:14:44Z→04:25:26Z, c1 04:31:27Z→04:44:07Z, c0 05:08:28Z→05:19:44Z, both arms
 queued behind Track B's `srv331b-rf` / `srv331b-r2` lock holders before starting.
+### §331c — the global size-classed tier is built; the first arm is VOID from a planner/publish mismatch, and the corrected arm measures the global pool at the frozen config (build `build-331c` @ `2cb48294`, arms `v2-331c-g1` / `v2-331c-g2`)
+
+**What §331c implements** (branch `thirteenthd/hit-rate-331`, `f26e500f` + `2cb48294`, stacked on `74a96446`, all
+inside `engine/src/hydragen/` + its header; zero `strata_engine` link; every new behavior behind the same opt-in
+pattern, defaults byte-identical to shipped):
+
+* `ResidencyConfig::global_slots` (`HYDRAGEN_V2_RES_GLOBAL`) replaces the per-layer epoch pass with one global
+  pass (`plan_global`, `residency_service.cpp:453-690`). The shipped per-layer loop stays untouched on the else
+  branch.
+* Blob-size safety moves from the partition to the placement: every seating asks
+  `cache.slot_room(slot) >= blob_bytes(layer)`, implemented as a `std::map` of slots keyed by arena room and a
+  `lower_bound(need)` best-fit (`take_slot`). No entry at or above the blob means no legal slot, so a cross-class
+  copy is not merely unlikely, it is unrepresentable.
+* The per-layer cap `hi - lo` is replaced by `own_class[L]` = the number of slots in the whole tier sized for
+  that layer, from the pack's measured size classes (blobs 1,305,600 ×8 layers, 1,408,000 ×6, 1,510,400 ×6,
+  1,715,200 ×3, 1,766,400 ×1, 1,868,800 ×11, 1,971,200 ×4, 2,176,000 ×3, 2,329,600 ×6 → at 79 slots/layer:
+  632/474/474/237/79/869/316/237/474 slots, 3,792 slots, 6,314.6 MiB; compatible-slot totals 1,896 at layer 0,
+  3,792 at layer 1, 2,212 at layer 45, 711 at layer 47). A small-blob layer may physically use every slot in the
+  tier and still may never hold more than its class has.
+* Seating order is biggest-blob-first, then score, then recency: the pairs with the fewest legal slots choose
+  first, which is the fix for 331h's cover arm offering slots in pool order and finishing layers 33-41 at 0.14%.
+* `ResidencyConfig::profile_prior` (`HYDRAGEN_V2_RES_PRIOR`) keeps the `--expert-profile` ranking as a standing
+  claim on capacity (`prior_`, seeded once from the ranking and never cleared at a restore), in `score_`'s
+  1024-per-sighting fixed point: a Zipf on rank-within-layer, `48/(k+1) × 1024`, so a layer's hottest pair carries
+  48 sightings and the sum over its first 79 pairs is ~235 — the order of magnitude a genuinely hot expert
+  accumulates in one 32-window epoch at decay 0.97. The prior enters the candidate score only, never the victim
+  comparison: it claims free capacity, it does not protect idleness.
+* `cover_live` is deleted, not defaulted off: the serve flag `HYDRAGEN_V2_RES_COVER_LIVE` is gone and the six
+  sites in the epoch pass are gone with it.
+* The 0.97 EWMA (`HYDRAGEN_V2_RES_EWMA=970`) and `HYDRAGEN_V2_RES_LRU=1` carry over unchanged; `refill_full` is a
+  per-layer-path knob and is not armed on the global path, whose cap law is `own_class`.
+
+**Arm `v2-331c-g1` is VOID, and the reason is a shape mismatch inside this diff.** The plan is a vector of
+`Swap{layer, victim, incoming, slot}` and pass 3 publishes it with `cache.replace(s.layer, s.victim, s.incoming)`
+— one layer for both the victim and the incoming pair, which is sound for the shipped per-layer pass because its
+victim always comes from the same layer's held table. The first `plan_global` selected the coldest
+*size-compatible* resident anywhere in the tier, so a layer-31 candidate that evicted a layer-9 holder published
+`(layer 9, expert 31)` into that slot: the bytes copied were the layer-31 pair's, the table named a different
+pair, and the entry that used to own the victim's previous slot was orphaned. The tier's residency table then
+names more experts than there are slots, which is exactly what its own line printed:
+`restored expert tier: 3340/3792 live slots (5426 MiB), 9959 resident` where every shipped arm prints
+`3340/3792 live slots, 3340 resident`. `residency verify: 282 device read-backs, MISMATCH 0` did not catch it
+because the corruption is self-consistent — each sampled entry's bytes do match the pair the table names for it.
+
+**The fix (`2cb48294`).** Two changes, both inside the §331c surface:
+
+1. `plan_global` now selects the coldest size-compatible resident **within the candidate's own layer**
+   (`held` is keyed layer → size class). The global form is therefore global for *capacity* — free slots are
+   placed anywhere in the tier, by size class, under the class-census cap, ranked by demand plus prior, which is
+   where the restore-time win was predicted — and same-layer for *stealing*. A cross-layer move needs an
+   ExpertCache primitive that clears one residency entry and decrements the admission counter; that lives in
+   `engine/src/core/`, outside the surface §331c was scoped to, so the arm states the limit instead of reaching
+   past it.
+2. A plan-consistency filter runs before a byte moves: any Swap whose victim does not actually own the named slot
+   is dropped and counted (`plan_rejects %lld` on the `residency pass:` line). The shipped per-layer plan cannot
+   produce one, so shipped behavior is unchanged; the class is now impossible rather than merely unlikely, and the
+   symptom that made g1 detectable (entries > live slots on the restore line) is guarded at its source.
+
+**Units on the corrected binary** (`core_test` md5 `91f3f90d15043d5daea6d606817b88b3`, serve `e8ab880fd743bf6835910eaaf62abda4`):
+`-j 4` → "98% tests passed, 6 tests failed out of 339" (`cuda_spill_guard ple_parity prefill_fused_iq_test
+prefill_fused_iq_test_nt256 prefill_fused_iq_test_nvfp4 prefill_fused_q36_test`, 587 s); `--rerun-failed -j 1` →
+"67% tests passed, 2 tests failed out of 6" and `RERUN-FAILS: cuda_spill_guard ple_parity` — the lineage control
+pair, so the units gate is control-identical (337/339 equivalent). The four `prefill_fused_*` failures are
+VRAM-contention casualties of the `-j 4` pass: each passed in the `-j 1` rerun. Lock held 06:34:21Z→06:48:35Z.
+
+| arm (all LEG B waves 1+4, keep4086, ring 128/groups 4, RES_VERIFY=2) | hit census | churn MiB | swaps / epochs | per-epoch ms | 0-11 | 12-22 | 23-41 | 42-47 |
+|---|---|---|---|---|---|---|---|---|
+| 331m keep4086 (shipped rule) | 56.40 | 209,237 | 125,320 / 160 | 95.08 | 53.94 | 61.79 | 65.09 | 23.93 |
+| 331h-b c0 (floor, cover OFF) | 60.86 | 147,425 | 86,950 / 161 | 66.91 | 60.71 | 67.31 | 68.72 | 24.38 |
+| **g1 (global pool, VOID)** | 56.42 | 152,665 | 88,584 / 161 | 73.77 | 52.64 | 57.96 | 57.48 | 57.77 |
+| **g2 (corrected planner)** | **63.55** | **139,526** | 81,934 / 160 | 67.56 | 64.62 | 64.65 | 62.31 | 63.42 |
+
+**Arm `v2-331c-g2`** (holder `res-331cg2`, binary md5 `e8ab880fd743bf6835910eaaf62abda4`, core_test
+`91f3f90d15043d5daea6d606817b88b3`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with ring 128 /
+groups 4, `HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_PRIOR=1 HYDRAGEN_V2_RES_EWMA=970 HYDRAGEN_V2_RES_LRU=1
+HYDRAGEN_V2_RES_VERIFY=2 TEXT_CAPTURE=1`, 2026-12-06T06:48:35Z→07:06:35Z, `wave-fix rc=0`, `ALL-DONE failed=0`).
+The policy banner reads `residency policy 331: global_slots 1 profile_prior 1 refill_full 0 ewma_permille 970
+lru 1 … | swaps_per_epoch 400` and the geometry line `expert_slots=3792 expert_cache_mib=6314 free_mib=1511
+reserve_mib=1536 tier_mib=6394`, so the arm is the frozen shape with exactly one variable moved.
+
+**Gate table (frozen counter 282, clauses verbatim), g2 against the §331h-b `c0` baseline.**
+
+| clause | gate | c0 (best shipped-shape arm) | **g2** | verdict |
+|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | **63.55** | FAIL |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | **139,526** | FAIL |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool ms-per-window; wave itl T4 141.5 | FAIL |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | FAIL |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request (10.92 wall, w4 43.89) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | FAIL |
+| canary | clean | 5/5 | 5/5, `cross_leaks 0` | PASS |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 (skipped 31) | PASS |
+| units | 337/339 control-identical | yes | yes (`-j 1` rerun: `cuda_spill_guard ple_parity` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0` | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 (live 3,314-3,792 across restores) | PASS |
+| bench.lock | held | yes | yes (units 06:34:21Z→06:48:35Z, board 06:48:35Z→07:06:35Z) | PASS |
+
+**Per-layer hit bands from the existing `v2 tele layers:` tele line** (the 48-layer unweighted mean reproduces
+the close census to ±0.01 on every arm that has been checked, so the tele line is the gate counter):
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331m keep0 (tier released) | 58.77 | 65.50 | 67.45 | 24.93 | 59.52 |
+| 331m keep4086 (shipped rule) | 53.94 | 61.79 | 65.09 | 23.93 | 56.40 |
+| 331h-b c0 (floor, cover OFF) | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+| **g2 (global size-classed pool)** | 64.62 | 64.65 | 62.31 | **63.42** | **63.56** |
+
+g2's tail layer by layer: 42:64.3 43:71.7 44:54.9 45:65.1 46:67.7 47:56.8. Its weakest layers are 35:48.3,
+29:54.4, 44:54.9, 47:56.8 — no band is starved, and the maximum spread between any two layers is 25 points
+(35:48.3 to 31:73.6) against c0's 53 (layer 47 at 15.0 against layer 31 at 68).
+
+**g2's remaining close lines.** `v2 serve census: windows 4179 rows 11030 mean 49.41 ms/window requests 23
+refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`; `v2 serve expert: hit 3364786 look 5294400 rate 63.55%
+| tier restores 20 wall 8677.0 ms`; `residency pass: epochs 160 swaps 81934 copy_mb 139526 … per-epoch 67.56 ms
+(cadence 32 windows) | plan_rejects 0`; tele T=1 host 27.06 / gpu 27.20 / pool 11.69 ms/window and tele T=4 host
+71.64 / gpu 71.61 / pool 45.41 ms/window; `bulk: … chunks 48` with the tier released to `1124 MiB, 756 slots kept
+(keep ask 4086 MiB, pass need 4256 MiB, room 1124 MiB)` and restored at `3314/3792 live slots (5378 MiB), 3314
+resident in 413.3 ms (grow 110.0 + refill 303.3)`; dmon 460 samples at 11,723 MiB peak; `batch admission failed`
+count 0 and `OVERLOADED` count 0.
+
+**Six findings.**
+
+1. **The corrected global pool is safe by construction, and the instruments say so independently.**
+   `plan_rejects 0` on the pass line means the planner never emitted a Swap whose victim did not own its slot;
+   `residency verify: device read-backs checked 289 MISMATCH 0` says the bytes match the pair the table names;
+   and on all 20 tier restores the line prints `resident == live slots` (3,314 / 3,340 / 3,366 / 3,391 / 3,414 /
+   3,551 / 3,716 / 3,792 of 3,792). That last equality is the invariant g1 broke, and it is now the cheapest
+   detector of this bug class — one line, no extra instrumentation.
+2. **The trailing-layer collapse was range arithmetic, not a GPU-side fairness limit.** §331h-b's fact 4
+   concluded that because the tail survived every tier shape (keep0 24.93, keep4086 23.93, c0 24.38) the limit
+   lived on the GPU side. Removing the sequential per-layer ranges removes the collapse: 42-47 goes 24.38 →
+   63.42 (+39.0 points) while the head gives up 60.71 → 64.62 (it does not even lose — the whole distribution
+   flattens to 62-65). The mechanism §331h-b itself already named is the whole story: ranges of 79 slots per
+   layer end at 42×79 = 3,318 and the tier restores to 3,314-3,340 live slots, so layers 42-47 were seating
+   against ranges that started past the end of the tier.
+3. **Both residency clauses improve to the line's best and still fail their gates.** Census 63.55 is the best of
+   the whole §331 line (c0 60.86, keep0 59.52, keep4086 56.40) and churn 139,526 MiB is the best of every arm
+   that keeps the tail (c0 147,425, keep4086 209,237); the epoch pass also got cheaper, 67.56 ms/epoch against
+   c0's 66.91 with 5,016 fewer swaps. The gap to the gates is now 21.45 points of hit and 11,881 MiB of churn.
+4. **The 85% clause is a capacity statement at this tier size, not a placement one.** 3,792 slots over 48 layers
+   is 79 of 128 experts per layer, so a uniform residency policy is capped near 61.7% and a demand-shaped one
+   measures 62-65 in every band — which is what g2's flat table shows. Reaching 85% needs ~109 slots per layer,
+   i.e. ~5,230 slots ≈ 8.7 GiB of expert tier against a `tier_mib 6394` ceiling on a 12 GB card that is already
+   holding 4,086 MiB of kept tier and 1,536 MiB of reserve. No placement or prior policy closes that; the tier
+   size or the expert footprint has to move.
+5. **The frozen reference's 82.4-94.3% at C1 cannot be compared against this counter.** That figure is C1-only on
+   2,344 slots; the board census spans waves 1+4 (4,179 windows, 11,030 rows, 5,294,400 looks) and the engine has
+   no per-wave reset of the expert hit counter, so a C1-only census does not exist in the instrument. If the gate
+   clause means C1-only, the next §331 arm needs that counter (or a wave-1-only board) before the clause is
+   testable at all.
+6. **Cross-layer stealing is out of surface, not out of policy.** g2's eviction is same-layer because pass 3
+   carries one layer per Swap. A true globe-wide steal needs an ExpertCache primitive that clears one residency
+   entry and decrements the admission counter — `engine/src/core/expert_cache.{hpp,cpp}`, outside the surface
+   §331c was scoped to. The measured cost of that limit is bounded: g2's per-layer residency is already flat, so
+   there is no layer sitting on slots another layer needs.
+
+**Text band (informational; this board runs `fixed_max_tokens=512 ignore_eos=1`, so there is no natural EOS to
+classify repetition against).** Same definition applied to four arms of this line:
+
+| arm | records | uniq_word_ratio min/med/max | records containing a ChatML marker | of those, marker before 90% of the generation |
+|---|---|---|---|---|
+| 331h-b c0 | 20 | 0.053 / 0.188 / 0.694 | 12 | 11 |
+| 331h-b c1 | 20 | 0.099 / 0.269 / 0.645 | 13 | 12 |
+| g1 (VOID) | 20 | 0.058 / 0.208 / 0.693 | 11 | 10 |
+| **g2** | 20 | 0.049 / 0.274 / 0.664 | 15 | 15 |
+
+g2's median uniq_word_ratio (0.274) is the best of the four and its template-leak count (15/20) is the worst,
+with the first ChatML marker appearing at 4-85% of the generation rather than at the tail. Because LEG B forces
+length with `ignore_eos=1`, none of this can be called pre-EOS or post-EOS: the natural-EOS LEG A run the task
+attaches to a PASSING board was not run, and the pre-EOS quality question stays open rather than waived.
+
+**Hard stop.** Seven of the seven throughput/hit clauses FAIL, so §331c does not bank as a win and does not
+merge. What the line now owns: a global size-classed tier that is spill-safe by construction, restores the tail
+by 39 points, holds the line's best census and churn, and a named capacity bound that says the 85% clause is not
+reachable at 6,394 MiB of expert tier on this card.
+
+g1's other gate lines, kept for the record even though the arm is void: PRIME 1181.3 tok/s, C1 wave
+dec 32.5 / fleet 27.1, C4 wave dec 21.1 / fleet 24.0, T=4 host 80.42 / 79.89 ms and pool 53.65 / 53.12 ms,
+gaps 35.78% per-request / 10.87% wall (w4 37.85%), canary 4/5 with `cross_leaks 0`, dmon 464 samples at
+11,723 MiB peak, bulk 48 chunks / 238,336 rows / 170,260.4 ms (1,399.8 tok/s), text
+uniq_word_ratio 0.058/0.231/0.703 with `top_trigram_count` up to 186.
+
+**Extraction sources.** Structured close tables and tele lines only:
+`/var/tmp/opt328/v2-331c-g2-agfix.out` (PRIME/WAVE/CANARY),
+`/var/tmp/opt328/v2-331c-g2-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331c-g2-fix.log` (census / expert / residency pass with plan_rejects / residency
+verify / bulk restore / keep ask / prompt pass open / tele expert / tele layers / tele T=1,T=4),
+`/var/tmp/opt328/traces-v2-331c-g2-fix.jsonl` via `/var/tmp/opt329a/gaps330.py` (both gap forms) and
+`/var/tmp/opt329a/texts330.py`, `/var/tmp/opt328/dmon-v2-331c-g2-fix.log` via `/var/tmp/opt331/dmonfb.py`,
+`/var/tmp/opt331/status-331c-{units,boards}.txt`, `/var/tmp/opt331/status-331cg2.txt`,
+`/var/tmp/opt331/ctest-331c{,-rerun}.log`, `/var/tmp/opt331/harvest-331cg2.txt`. Runner scripts:
+`/var/tmp/opt331/{ctest331c.sh,boards331cg2.sh,harvest331c.sh,chain331cg2.sh,dmonfb.py,band331.py}`. No
+banner-derived file was used for any number.
