@@ -643,3 +643,103 @@ restore / keep ask / prompt pass open / tele), `/var/tmp/opt328/traces-v2-331h-h
 337/339 control-identical (`ctest-331h.log` -j 4 → 3 failures; `-j 1` rerun of the three leaves `142
 ple_parity` + `338 cuda_spill_guard`, the control pair; `103 gr_upmix_parity` is the -j 4 `cudaMalloc: out of
 memory` contention flake).
+
+
+### 331b (Track B, serve-bulk arm): the ring geometry reaches serve (+8 % on the bulk pass, +6 % on PRIME, reproducible), the fold is a measured null, the yield is unsafe
+
+Branch `thirteenthd/serve-bulk-331` @ `a4d55468` = `hydragen-v2 @ eeb8349` + one file
+(`engine/src/hydragen/hydragen_v2_serve.cpp`, +63/-9): two env-gated serve knobs, both default-off, plus a
+census suffix that prints them (`v2 serve bulk: ... yields N fold_passes N opens N closes N`) so a null arm
+reads as a null arm. `HYDRAGEN_V2_PF_YIELD_CHUNKS` (0 = off) caps how many bulk chunks one slot may take
+before the serve loop is allowed to run a decode window; `HYDRAGEN_V2_PF_FOLD=1` keeps the sweep re-passing
+while prefill work is pending so the bulk pass stays open across iterations. With both off the sweep is one
+pass and the chunk loop is untouched, so the default path is byte-identical; the ctl board below is the
+empirical check. ms01 tree `/var/tmp/hydragen-331b`, `build-331b`, serve md5 `a01f9a14359cac7035842fb55a6c38a2`,
+`-DCMAKE_CUDA_ARCHITECTURES=86-real`, `CMAKE-RC=0`, `BUILD-RC=0`, link line `[138/138] Linking CXX executable
+hydragen_v2_serve`. Boards ran on Track A's rig read-only (`opt328_run.sh`, LEG B fixed-512, waves 1+4,
+`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=2048`, `HYDRAGEN_V2_RES_VERIFY=2`, keep 4,086 MiB, `TIER_RESERVE_MIB`
+unset so the tier stays the 3,792-slot serve shape), one holder per board, `bench.lock` polled and never
+preempted; Track A held the lock between three of my boards and queued ahead of me each time.
+
+**Arm 1 anatomy - what sets serve ring 128 / groups 4 (static reading, then confirmed by A/B).** They are the
+engine defaults, not a serve setting: `composition.hpp:484` `pf_ring_slots_ = 128` and `composition.hpp:492`
+`pf_ring_depth_ = 4`. `bulk_open` re-reads them from `HYDRAGEN_V2_PF_RING` (`bulk_prefill.cpp:132`) and
+`HYDRAGEN_V2_PF_RING_DEPTH` (`:137`, clamped 1..16), then clamps `pf_wave_ <= pf_ring_slots_/pf_ring_depth_`
+(`:142`), so both 128/4 (cap 32) and 192/8 (cap 24) leave the wave at 16 - the knob is ring slots and ring
+depth, not the wave. The serve layer never sets those two keys: `opt328_mkcfg.py` passes only `--prefill-chunk`
+(`:135`) out of the bulk-config family. That is the whole reason fed3868's 192/8 - the +19 % offline PRIME win
+(`1,317.0 -> 1,424.7` at groups 4->8, branch best `1,564.9` at `b5-d48-c8382-r192`) - never reached a serve
+board. The A/B proof is the open line itself: ctl prints `prompt pass open, 7168 rows, ring 128 x 2329600 B
+(pinned_host 1, groups 4)`, the ring arms print `ring 192 x 2329600 B ... groups 8` with nothing but the two
+env keys changed.
+
+**Arm 1 measurement - the geometry transfers, at about half the offline gain, and it is reproducible.**
+Three boards at 192/8 (`v2-331b-ring`, `v2-331b-ringfold`, `v2-331b-ring2`), one control at the default 128/4
+(`v2-331b-ctl`, my bytes, knobs off), and the 331m keep4086 baseline (eeb8349 bytes, 128/4):
+
+| arm | ring/groups | PRIME tok/s | bulk pass tok/s | C1 dec/fleet | C4 wall s | C4 dec/fleet | C4 perstream | wave-4 gaps per-request | churn MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 331m keep4086 | 128/4 | 1,177.4 | - | 31.6 / 26.8 | 326.6 | 21.7 / 25.1 | 8.5 | 35.45 % | 209,237 |
+| 331b ctl | 128/4 | 1,146.7 | 1,398.1 | 31.6 / 27.0 | 359.9 | 19.3 / 22.8 | 7.8 | 46.13 % | 207,522 |
+| 331b ring | 192/8 | 1,236.8 | 1,514.5 | 32.0 / 27.2 | 335.0 | 20.6 / 24.5 | 8.1 | 41.34 % | 210,137 |
+| 331b ringfold | 192/8 | 1,233.8 | 1,502.2 | 34.5 / 28.4 | 324.3 | 21.8 / 25.3 | 8.3 | 38.83 % | 194,934 |
+| 331b ring2 | 192/8 | 1,236.6 | 1,540.2 | 33.1 / 27.7 | 366.2 | 18.8 / 22.4 | 7.3 | 43.36 % | 205,520 |
+
+PRIME is the stable signal: 1,236.8 / 1,233.8 / 1,236.6 at 192/8 (spread 0.25 %) against 1,177.4 / 1,146.7 at
+128/4 - **+6.4 %**, three boards, no overlap. The engine's own bulk-pass wall agrees: 1,514.5 / 1,502.2 /
+1,540.2 tok/s at 192/8 against 1,398.1 at 128/4, **+8.3 % mean**. The C4 rates are not stable enough to carry
+a claim: three identical-geometry boards give dec 20.6 / 21.8 / 18.8 and fleet 24.5 / 25.3 / 22.4, straddling
+the 331m baseline's 21.7 / 25.1 and the control's 19.3 / 22.8. The wave-4 gaps metric is similarly noisy
+(35.45 % baseline, 46.13 % control, 38.83-43.36 % at 192/8).
+
+**Arm 2 - the bulk_open fold is a measured null.** With `HYDRAGEN_V2_PF_FOLD=1` the census prints
+`fold_passes 0` (`v2-331b-ringfold`: `chunks 48 rows 241088 wall 160494.5 ms (1502.2 tok/s) ... yields 0
+fold_passes 0 opens 20 closes 20`). There is nothing for the fold to fold at serve shape: the sweep already
+runs a prompt's whole chunk sequence inside one `bulk_open` (`run_bulk_prefill_slot`'s
+`while (r.pos < boundary)` loop, `hydragen_v2_serve.cpp:884`), so a turn pays exactly one release and one
+restore - 20 opens / 20 closes for the 20 prefill-bearing turns in every board, with 48-56 chunks spread over
+them - and `CompositionHook::begin_window` (`composition.cpp:621-624`) closes the pass at the next window
+regardless. PRIME is unchanged within noise (1,233.8 with the fold, 1,236.8 and 1,236.6 without). The 329j
+static-analysis claim - that the foldable interval sits inside the released-tier window across a long prompt's
+sweep iterations - is wrong as stated: those iterations are already inside one open.
+
+**Arm 3 - decode-window interleaving is negative and breaks the zero-restart invariant.** Two boards, both
+isolated by the rig: `v2-331b-yield1` (`YIELD_CHUNKS=1`, chunk 7,168) PRIME **108.9 tok/s** (ttft 153,988 ms)
+and `v2-331b-yield1c` (`YIELD_CHUNKS=1`, chunk 1,792) PRIME **69.9 tok/s** (ttft 239,878 ms), against 1,146.7
+for the control. Both ended `RESTART-FAIL ... engine-started=2 mid-leg (Gate 3: strict zero unexpected
+restarts)`, `wave-fix rc=143`, `CENSUS-MISSING`, `ALL-DONE failed=1`, with the engine's own lines before the
+restart: `WARNING: only 475 MiB of VRAM free at the start of this request (below 512 MiB) ... (#2065)`,
+`WARNING: only 183 MiB ... (#2065)`, `iq_embed_rows: out of memory`. The mechanism is in the sweep's own
+eligibility test: bulk requires `r.pos % page_tokens == 0` (`hydragen_v2_serve.cpp:1336`), and `run_window`
+advances a feeding stream by `share = kWindowMaxT / n_feeding` = 4 cells per window at C4 (`:1005`), so the
+first yield moves the slot off a page boundary and it is never bulk-eligible again - the rest of the prompt
+rides the window path at four tokens a window, which is exactly the 154 s and 240 s ttfts. The repeated
+open/close cycles then push the card under the reserve. Interleaving a decode window *inside* a prompt needs
+the bulk pass to survive `begin_window`, i.e. a change in `composition.cpp`, which is Track A's file this
+round. The knob must not ship; it stays env-gated and default-off, and the arm is reported, not merged.
+
+**Noise band, measured rather than assumed.** ctl and the 331m keep4086 board are the same default path
+(my knobs off) on the same rig and fixture 73 min apart: PRIME 1,146.7 vs 1,177.4 (-2.6 %), C4 dec 19.3 vs
+21.7 (-11 %), C4 fleet 22.8 vs 25.1 (-9 %), wave-4 per-request gaps 46.13 % vs 35.45 %. Single boards on this
+rig therefore carry roughly +-10 % on C4 rates and +-10 points on the gaps metric; the ring result is quoted
+from three boards plus the engine's own bulk-pass wall, and PRIME's 0.25 % spread is what makes it the one
+number worth acting on.
+
+**Gate verdicts (verbatim against the ruling).** PRIME >= 1,900 tok/s: **FAIL**, best 1,236.6-1,236.8. The
+serve prime is bulk-bound: at the board's own 1,514.5 tok/s bulk rate the same 16,763 tokens would take
+11.1 s against a 13.55 s ttft, and the offline branch best is 1,564.9, so this clause needs the prefill
+kernel/bytes lever, not serve geometry. C4 per-request `time_in_gaps` < 12 %: **FAIL**, best 38.83 % (wall
+form 0.00 %, informational as ruled). No regression vs 331m keep4086 on C1/C4 dec/fleet: **PASS on C1** (ring
+arms 32.0/27.2, 34.5/28.4, 33.1/27.7 vs 31.6/26.8) and **within the noise band on C4** (20.6/24.5, 21.8/25.3,
+18.8/22.4 vs 21.7/25.1) - no demonstrated parity, no demonstrated regression. Invariants on the four non-yield
+boards: canary 5/5 with 0 cross_leaks (the 331m 4/5 echo-miss caveat did not recur), `residency verify:
+device read-backs checked 318-320 MISMATCH 0`, fill 1.00, failed 0, leaks 0, refused 0, spin_wait_nodes 0,
+#2065 lines 0, out-of-memory lines 0, expert cache 3,792 live slots (>= 3,200). The two yield boards FAIL the
+invariant set (failed=1, #2065 2 and 1, one `out of memory` each) and are isolated by the rig.
+
+**What is worth keeping.** The ring geometry is a config change, not a code change: `HYDRAGEN_V2_PF_RING=192
+HYDRAGEN_V2_PF_RING_DEPTH=8` in the serve config buys +8.3 % on the bulk pass and +6.4 % on PRIME with no C1
+regression. Its cost is headroom: at 7,168 rows the open line reports `free 625 MiB of 12150 MiB` at 128/4
+against `free 481 MiB` at 192/8, i.e. 144 MiB thinner and under the 512 MiB #2065 floor at that instant, even
+though no #2065 warning fired in any non-yield board. The two knobs in `a4d55468` should not merge: the fold
+is dead weight (measured 0) and the yield is unsafe.
