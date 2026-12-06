@@ -1987,3 +1987,13 @@ Binaries: branch `d3df8fb3f2bd3963945138b101f28910`, base-at-`8048c4cd` `1c584ee
 statuses `status-333a-{build,chain5,boards,smoke2,probe4,iso5..iso10}.txt`; logs
 `logs/{rebuild-base5,rebuild13,chain5,iso*,probe4}.log`, `ctest-333a3-j1.log`;
 arms `/var/tmp/opt328/logs/strata-v2-333a-{ctl,bp}-fix.log`.
+
+---
+
+### §333-A disposition (Architect ruling): pubwait-333 RETIRED unmerged; host-side decode bypass attack STOPPED; pub_wait attribution SETTLED; prefix-vs-residency capacity cap made mandatory; both tracks HOLD pending owner decision
+
+RETIRE thirteenthd/pubwait-333 @ 17b6164c (no merge). NOT funded: the three worker micro-levers (early ids/weights publish, T=1-only width gate, skipped-pool recency feed) and any further pub_wait re-attribution probe. ATTRIBUTION SETTLED from existing data: the §332-P2 probe measured the GPU chain sum at 20.16 ms/token vs 18.66-19.82 host wall, and §333-A left pub_wait at 7.28 ms/token with the H2D plan round-trip eliminated - so pub_wait is the host waiting for the GPU to finish the pre-router kernels (gdn/qsa/hc_attn/router) on an eager 48-layer chain. Host-side bypasses cannot break the ~18.5 ms GPU floor.
+
+CAPACITY RULING (agreed with the 333-A finding): the 11,256 pinned prefix KV slots (59,840 tokens) pulled live expert slots 3,792 -> 3,253 (-539), directly accounting for the merged-base control dip (C1-wave hit 91.04 -> 87.18, T=1 18.66 -> 19.82, C1 50.9 -> 47.5). A hard prefix KV-slot cap / expert-tier reservation floor protecting live_slots >= 3,600 is MANDATORY in every forward option.
+
+STATE ON MERGED hydragen-v2 @ 8048c4cd: T=4 decode 40.19 ms/win (pool 12.68) beats frozen v0a-v3 46.28 by +15.2%; census hit 90.06 (C4 90.84) beats Strata by +13-14 pts; churn 108-116 GiB PASS; prefix hits 20/20; all integrity invariants hold. Remaining walls are GPU-level: the 4.61 s non-expert prefill kernel pool (100% of the C4/gaps deficit; needs nsys on ms01) and the 20.16 ms eager T=1 GPU chain (needs prefix KV cap + CUDA graph capture). STRATEGIC CHOICE ESCALATED TO OWNER (Item #1): full GPU parity push (nsys + CUDA graphs) vs quick non-kernel cleanup first vs bank M1b after KV cap + natural canary and advance to M2 StateIOService. Both tracks HOLD, bench.lock free, pending owner decision + Architect §334 handoff.
