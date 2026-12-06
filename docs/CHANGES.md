@@ -1771,3 +1771,80 @@ FROZEN GATES (verbatim, scored per arm):
 - STANDING INVARIANTS both arms: spin_wait_nodes == 0, RES_VERIFY 0 mismatches (stride 32), resident == live_slots on every restore, plan_rejects == 0, canary reported, units 337/339 control-identical, default/parity byte-identical when unset (rule #4402), fill=1.000, failed/leaks/cross_leaks/#2065 == 0, >= 3,200 live slots, STRATA_WINDOW_MAX_T=16, zero strata_engine link, bench.lock serialized (WAIT, do not fight), canonical serve DOWN.
 - COMPARATOR LAW (new, from 332-P0 same-rig spread): identical-default prefix hits ranged 8-15 and rows 145K-301K across four runs; no claim smaller than ~7 hits or ~120K rows from a single board; churn read as band 125,664-141,520 for 331f bytes.
 - Hard stop on any gate FAIL: release lock, push branches, report verbatim, no merge (except the 333-B pre-authorization above).
+
+
+### §333-B addendum (333b): the depth trim's release path, priced by its own counter
+
+The §333 ruling funded one root-cause commit on the prefix-cache surface: make `ck_save`'s
+per-slot depth trim retire the slot's chain reference without releasing a boundary another
+conversation still needs, and print depth-trim unlinks against drops on the close line so the
+path stops being blind. Three commits came out of it, and the middle one is reverted. The
+counter is the durable part; the release question answered differently than the static read
+predicted.
+
+| arm | binary | levers | hits/20 | trim unlinks / drops | prefix evicts | entries | bulk rows | bulk wall ms | C4 dec / fleet | gaps % | churn MiB | census hit % |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `v2-333-ctl` | 484e21ca `4919a5ad` | none | 10 | 0 / 99 | 15 | 12 | 261,312 | 187,393.6 | 25.1 / 29.8 | 57.49 | 123,491 | 90.76 |
+| `v2-333-fx` | 484e21ca `4919a5ad` | TOUCH NO_REOWN TOUCH_OWNER ENTRIES=12 | 15 | 0 / 132 | 2 | 27 | 163,584 | 123,346.6 | 36.3 / 38.1 | 43.52 | 129,824 | 88.37 |
+| `v2-333-fxcs` | 484e21ca `4919a5ad` | + CHUNK_SAVE | **20** | 1 / 138 | 2 | 25 | **87,040** | 73,871.7 | 44.0 / 50.1 | 33.62 | **110,988** | 89.15 |
+| `v2-333-ctl2` | b4152843 `2853977d` | none | 9 | 70 / 0 | 55 | 12 | 280,512 | 198,900.5 | 24.4 / 28.5 | 59.59 | 138,153 | 89.58 |
+| `v2-333-fx2` | b4152843 `2853977d` | TOUCH NO_REOWN TOUCH_OWNER ENTRIES=12 | 11 | 114 / 0 | 14 | 31 | 240,960 | 172,939.2 | 28.0 / 31.1 | 53.73 | 125,073 | 89.95 |
+| `v2-333-fxcs2` | b4152843 `2853977d` | + CHUNK_SAVE | 16 | 118 / 0 | 18 | 36 | 144,192 | 111,262.8 | 35.1 / 41.0 | 41.21 | 118,623 | 88.92 |
+
+Hits are the per-request count from the engine's own `prefix hit:` / `prefix miss:` lines
+(`hits332.py`, doubled-MISS line deduped, prime excluded); the census `hits` field agrees
+within one adoption on every arm.
+
+**What the counter settled first: the holder test cannot fire.** The first cut asked whether
+another live slot still holds the boundary before releasing it, and the answer came back no on
+every retirement - `depth_trim_unlinks 0`, `depth_trim_drops 132` on the fx arm. The reason is
+in `end_slot`: the `Slot` is reset when its request ends, so a chain reference dies with its
+request and at the instant a save trims, the trimming slot is by construction the only holder.
+The conversations that will want that boundary next have no chain yet. The predicate is not
+what protects a shared boundary.
+
+**What the second cut then measured: the trim's release was doing admission work.** Taking the
+release out of the trim (`b4152843`: unlink, never release, `ck_trim` as the only free path)
+moved every lever arm the wrong way - 11 hits / 240,960 rows against 15 / 163,584 without
+`CHUNK_SAVE`, and 16 / 144,192 against 20 / 87,040 with it. The trace names the mechanism:
+with the trim no longer releasing, entries climb to the cap (`HYDRAGEN_V2_PREFIX_ENTRIES=12`
+times `ckpt_depth 3` = 36) and `ck_trim` retires a whole owner group at once - the fx2 walk
+goes `entries 36` at one C4 Turn-1 to `entries 2` at the next - taking the shared prime
+boundary with it. `ck_trim`'s eviction unit is the owner (`ck_drop_owner`), which is far
+coarser than the per-reference release it replaced. The cliff is in the eviction unit, not in
+the trim, and the release went back (`8fb0c39d`).
+
+**What survives both cuts:** the `depth_trim_unlinks` / `depth_trim_drops` pair on the close
+line - it is what made this visible, and it is the only prefix-cache release path that was
+previously invisible to `evicts` (the §332 census read `evicts 1` next to four misses) - and
+`ck_drop`'s prune of every slot's `ckpt_chain` plus its stale `ckpt_keep`, which is a
+correctness fix independent of the release question. `ck_trim`'s single-entry fallback now
+routes through `ck_drop` so there is one release path and slot chains are pruned on all of
+them.
+
+**Gate scorecard against the §333-B checks** (best arm = `v2-333-fxcs`, the §332 tcocs lever
+set on the kept code): conversation hits 20/20 PASS; bulk rows 87,040 against the 60,000 gate
+FAIL - the §332 best was 76,608 and no arm in either round reached the gate; churn 110,988
+MiB PASS (below the 331f band 125,664-141,520, which is a residency-side quantity Track A
+moves independently); `residency verify` 233 device read-backs MISMATCH 0 PASS; units
+**337/339 control-identical** - `99% tests passed, 2 tests failed out of 339` in 1,293.14 s,
+the two permanent fixtures (`142 ple_parity`, `338 cuda_spill_guard`), and the 38 sorted
+`VIOLATION` lines diffing empty against the `/var/tmp/opt330m/v-ctl.txt` control. The suite
+ran at `b4152843`; the changed file is consumed by exactly one target (`ninja -t query` on
+`hydragen_v2_serve.cpp.o` returns the serve executable alone), and checking the tree out at
+the final tip `8fb0c39d` relinked only `hydragen_v2_serve` (`[2/2]`, md5 `4919a5ad4bb8268b…`
+- byte-identical to the `484e21ca` build the passing arms ran), so no test binary moved. The pre-authorized merge therefore does not trigger.
+
+**Default-path proof for the unconditional fix** (the ruling asked for it explicitly since the
+trim fix ships unconditional): the shipped path with no prefix levers set reads hits 10 / rows
+261,312 / churn 123,491 at 484e21ca against the §332 default arms' 10-11 hits / 240,128-262,464
+rows / 173,569-187,844 ms - inside the comparator band this ledger now carries, so the kept
+code changes the default path's *visibility* (99 releases now counted as `depth_trim_drops`,
+`evicts 15` unchanged in kind) and not its behaviour.
+
+Standing invariants on all six arms: `plan_rejects 0`, leaks / cross_leaks / refused /
+spin_wait_nodes / #2065 / OOM all 0, fill 1.00, 3,792 live slots, `STRATA_WINDOW_MAX_T=16` in
+the cache, zero `strata::engine` symbols in the serve binary. Comparator law applied: the
+ctl/fx pair differs from the §332 ctl/tc2t arms by 1-5 hits and under 120,000 rows, so no
+throughput claim is made from those arms; the counter lines and the owner-group trace are the
+evidence.
