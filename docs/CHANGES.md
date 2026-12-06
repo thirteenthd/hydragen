@@ -1057,3 +1057,196 @@ verify / bulk restore / keep ask / prompt pass open / tele expert / tele layers 
 `/var/tmp/opt331/ctest-331c{,-rerun}.log`, `/var/tmp/opt331/harvest-331cg2.txt`. Runner scripts:
 `/var/tmp/opt331/{ctest331c.sh,boards331cg2.sh,harvest331c.sh,chain331cg2.sh,dmonfb.py,band331.py}`. No
 banner-derived file was used for any number.
+
+
+### §331d — the v0a-v3 swap law runs on v2 at cadence 1 and is cheap, low-churn and exactly as quiet as predicted, but it is a SWAP law and not a SEATING law: with no seating pass the tier starves to 756 residents and hit falls to 19.03% (build `build-331c` @ `c5c281e1`, arm `v2-331d`)
+
+**What §331d implements** (branch `thirteenthd/hit-rate-331`, `c5c281e1`, stacked on `2cb48294`). Two pieces, one
+surface each.
+
+**(a) The law, in the residency service.** `ResidencyService::plan_adapt_law()`
+(`engine/src/hydragen/residency_service.cpp:732`) transcribes the frozen comparator's `adapt()`
+(`engine/src/program/generate.cpp:14366-14392`) rather than re-deriving it: a `float usage_[48*512]` fed `+1.0f`
+per routed entry at `note()` (window origin only, for the §328 A2 reason), decayed `*= 0.97f` **after every
+window**, per-layer candidates = non-resident pairs with `usage >= 2.0` sorted hottest first, victims = that
+layer's residents sorted coldest first, the i-th pair accepted while `cand >= victim + 1.5` (a `break`, not a
+`continue` — both lists are sorted), then every layer's pairs sorted **globally by gain** and cut to the round
+cap. The slot is the victim's own, so the swap is size-safe by the §316 spill law with no size-class lookup, and
+no Swap can be cross-layer. Arming the law **forces cadence 1 inside the service** — `epoch_windows` is ignored —
+because a law armed at cadence 32 would silently re-measure §331c and the ledger would not say so. The size-classed
+global POOL from §331c stays; the law replaces only the eviction ranking.
+`HYDRAGEN_V2_RES_ADAPT_LAW=1` arms it, `_ADAPT_DECAY/_ADAPT_FLOOR/_ADAPT_GAIN` override the three constants.
+
+One correction to the ruling's premise, found while implementing: **§331c's ewma arm already decayed its score
+every window** (`residency_service.cpp:174-177`, `score_ = score_ * ewma_permille / 1000` at each window end), so
+its time constant was already ~22.7 windows. What ran at cadence 32 was the *decision*, and its pairing margin was
+`cand >= victim << swap_margin_shift` — a factor of two in a 1024-per-sighting fixed point, not `+1.5`. So the
+variables this arm actually moved are the decision cadence, an absolute candidate floor, an absolute gain, and the
+global gain sort — not the decay factor.
+
+**(b) Per-wave hit, measured.** The engine-wide census has always blended the C=1 and C=4 waves, which is why the
+`hit >= 85% C1` clause was never scoreable. `CompositionHook` now attributes each window row's resident entries to
+its stream by walking the pool's own plan list (`sink_.dst[0 .. start2[0])` are the VRAM-resident entries,
+`dst[j] = token*K+j`), the serve buckets requests by the widest window they rode (`Slot::conc_max`), and the close
+prints `v2 serve wave hit: solo … | concurrent … | sum … vs census …`. The self-check is exact on this board:
+`sum 1006973/5291040 rate 19.03% vs census 1006973/5291040 rate 19.03%`.
+
+**Arm `v2-331d`** (holder `res-331d`, binary md5 `15f0b966d773f43ad6e7143581022484`, core_test
+`9ac7c9d43eace168024ae572553f8f25`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with ring 128 /
+groups 4 — the prefill ring pair unset, serve default — and `HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/
+_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB` all unset so the law is the only variable against §331c g2;
+`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2`, `TEXT_CAPTURE=1`). Banner confirms the
+shape: `residency policy 331: global_slots 1 profile_prior 0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch
+400 | adapt_law 1 decay 0.970 floor 2.00 gain 1.50 (cadence 1)`. Units 07:36:52Z→07:48:39Z, board
+07:48:39Z→08:08:40Z, `bench.lock` held throughout, canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331d against the §331h-b `c0` and §331c `g2` columns.**
+
+| clause | gate | c0 (best shipped-shape arm) | g2 (global pool) | **331d (law)** | verdict |
+|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census / **29.97 C1-wave** / 15.97 C4 | FAIL |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | **71,750** | **PASS** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 dec / 22.3 fleet | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool | 119.35 host / 92.16 pool ms-per-window; wave itl T4 236.5 | FAIL |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | FAIL |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request | 30.68 per-request (8.68 wall, w4 32.35) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | FAIL |
+| canary | clean | 5/5 | 5/5 | **4/5** (`own_canary_t4 4/5`, `cross_leaks 0`) | **FAIL** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | **7,868 / 0** (skipped 3, budget 2/epoch × 4,196 epochs) | PASS |
+| units | 337/339 control-identical | yes | yes | yes (`-j 4`: `cuda_spill_guard ple_parity prefill_fused_iq_test`; `-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | live 3,285-3,792 — but **resident 756-1,791** | live PASS / resident FAIL |
+| `resident == live_slots` | required | yes | yes | **20 of 20 restores mismatch** | **FAIL** |
+| `plan_rejects == 0` | required | 0 | 0 | 0 | PASS |
+| bench.lock | held | yes | yes | yes (units 07:36:52Z→07:48:39Z, board 07:48:39Z→08:08:40Z) | PASS |
+
+**The law's own economics are exactly as predicted — this is the one clause family it wins.**
+
+| quantity | g2 (cadence 32) | **331d (cadence 1)** |
+|---|---|---|
+| epochs | 160 | **4,196** |
+| swaps | 81,934 | **48,853** |
+| swaps per window | 19.61 | **11.70** (11.64 per epoch — inside the predicted 7-15 band) |
+| residency host ms, total | 10,810.2 | **1,240.4** |
+| residency host ms per window | 2.587 | **0.297** (8.7× cheaper) |
+| churn MiB | 139,526 | **71,750** (13.6 MiB per 1k lookups vs g2's 26.4) |
+| pairs proposed / capped / taken | — | 50,403 / 1,550 / 48,853 |
+| decide / stage / issue / sync ms | 530.3 / 9,463.2 / 420.2 / 396.4 | 382.0 / 528.9 / 288.6 / 40.7 |
+
+The `stage` term — the copy issue that dominated §331c — collapses from 9,463.2 ms to 528.9 ms. The floor of 2.0
+sightings plus the 1.5 absolute gain is doing the filtering the ruling predicted: half the swaps, a third of the
+bytes, an order of magnitude less host time.
+
+**Why the hit collapsed: the law never seats, and on v2 nothing else does either.** `plan_adapt_law` deliberately
+does not seat into an empty slot — the comparator's tier is always full, so its rule has no empty-slot case, and a
+hole filled by a floor-2.0 candidate spends churn with no gain to price. It records the worst case instead:
+`law empty_slots 2529`. On v2 that is not a corner case, it is the whole run. v2 releases the expert tier for every
+bulk prompt pass (20 release/restore pairs on this board), and the ExpertCache refill re-seats **only the experts
+the residency table already names**. §331c's `plan_global` step 3 ("seat into free slots, best-fit and
+size-checked", `residency_service.cpp:590-625`) plus its 3b profile fallback were what named them. The law replaced
+that planner wholesale, so after the first release nothing re-named the holes:
+
+| restore | g2 | **331d** |
+|---|---|---|
+| released | `5380 MiB -> 1124 MiB, 756 slots kept` | `5380 MiB -> 1124 MiB, 756 slots kept` (identical) |
+| restored | `3314/3792 live slots (5378 MiB), 3314 resident in 413.3 ms (grow 110.0 + refill 303.3)` | `3285/3792 live slots (5330 MiB), 756 resident in … (grow … + refill 1.0)` |
+
+The release behaves the same on both arms; only the refill diverges — 303.3 ms of re-seating against 1.0 ms of
+nothing. The residency count then decays monotonically across the board: 1,791 → 1,635 → 1,391 → 1,177 → 958 →
+902 → 863 → 828 → 792 → 756, tracking the release's kept-slot count exactly. `resident == live_slots` fails on all
+20 restores for that reason, and it is a real under-fill, not a bookkeeping mismatch: RES_VERIFY read back 7,868
+device slots and found 0 mismatches, and `plan_rejects` is 0.
+
+**The starvation is self-reinforcing, and the per-layer table shows the lock.** The law needs a same-layer resident
+to steal from; a layer with zero residents can never gain one. Layers 23-47 end at 0.2-0.3% and stay there:
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331h-b c0 (floor, cover OFF) | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+| g2 (global size-classed pool) | 64.62 | 64.65 | 62.31 | 63.42 | 63.56 |
+| **331d (law, no seating)** | **61.67** | **15.22** | **0.23** | **0.28** | **19.03** |
+
+331d's head layers are within 3 points of g2 — where the tier still holds residents, the law ranks well. The cliff
+at layer 12 and the flat 0.2% floor from layer 23 are a **seating** cliff, not the §331h-b range-arithmetic cliff:
+g2 proved those layers reach 63.42% when slots are named for them.
+
+**Per-wave hit (new counter, first measurement).**
+
+| bucket | requests | hit | look | rate |
+|---|---|---|---|---|
+| C1 wave (rode alone, produced ≥500) | 4 | 323,408 | 1,079,040 | **29.97%** (per-request 26.00 / 29.07 / 37.20) |
+| all `conc_max == 1` (adds probe + PRIME + 2 cancels) | 7 | 348,663 | 1,167,840 | 29.86% |
+| C4 wave | 16 | 658,310 | 4,123,200 | **15.97%** (per-request 11.33 / 16.15 / 21.32) |
+| sum vs census | 23 | 1,006,973 | 5,291,040 | 19.03% = 19.03% ✓ |
+
+Against the v0a-v3 yardsticks (85.6% C1 Turns 2-4, 76.1% C4) both buckets are far short — but the comparison is
+not yet a verdict on the law, because v0a-v3 ran with a **full** tier (2,344 slots, all resident) and this arm ran
+with 756-863 of 3,314. The counter itself is validated: the per-stream sum reproduces the census to the entry.
+
+**Close lines (verbatim).** `v2 serve census: windows 4176 rows 11023 mean 78.27 ms/window requests 23 refused 0
+spin_wait_nodes 0 split_violations 0 leaks 0` · `v2 serve expert: hit 1006973 look 5291040 rate 19.03% hit_layers
+71882 started 71881 overlapped 13489 | pool 247554.1 ms over 529104 calls (0.468 ms/call) gpu_hit 5747.3 ms |
+residency epochs 4196 swaps 48853 copy 71750.6 MiB counts window 480 bulk 0 (rank window) | pcie entries 0 groups
+0` · `residency pass: epochs 4196 swaps 48853 copy_mb 71750 | host ms decide 382.0 warm 0.2 stage 528.9 issue 288.6
+sync 40.7 total 1240.4 | per-epoch 0.30 ms (cadence 1 windows) | plan_rejects 0 | windows 4196 swaps/window 11.64
+total ms/window 0.296 | law pairs 50403 capped 1550 empty_slots 2529` · `v2 tele T=1 n=2067 host 37.79 gpu 37.99
+pool 23.08 ms/window` / `v2 tele T=4 n=1962 host 119.35 gpu 118.36 pool 92.16 ms/window` · `PRIME
+prompt_tokens=16763 ttft_ms=14196.0 prefill_tps=1180.8 err=None` · `WAVE C=1 wall=91.9s comp=2048 prompt=81484
+new=23595 reuse=71.0% fleet=22.3 dec=25.7 perstream=25.7 ttftT1=2710/2710 ttftT234=3144/3586 itl=39.7/67.8
+fill=1.00 errs=0` · `WAVE C=4 wall=436.6s comp=8192 prompt=328670 new=96773 reuse=70.6% fleet=18.8 dec=16.3
+perstream=5.8 ttftT1=40125/52757 ttftT234=17366/18623 itl=123.3/236.5 fill=1.00 errs=0` · `CANARY 4/5 cross_leaks=0
+| peak RSS 0 MiB` · dmon 572 samples, max fb 11,723 MiB (fb column 13). The pool's per-call cost rose 0.237 →
+0.468 ms and `gpu_hit` fell 17,433.7 → 5,747.3 ms: with the tier under-filled the miss path, not the hit path,
+dominates the decode window, which is what turns a residency regression into the T=4 119.35 ms and C4 16.3 dec
+numbers.
+
+**Text band (LEG B fixed-512 leg, `ignore_eos=1`).**
+
+| run | records | uniq_word_ratio min/median/max | ChatML echo | echo before 90% |
+|---|---|---|---|---|
+| 331h-b c0 | 20 | 0.053 / 0.188 / 0.694 | 12 | 11 |
+| 331h-b c1 | 20 | 0.099 / 0.269 / 0.645 | 13 | 12 |
+| g2 | 20 | 0.049 / 0.274 / 0.664 | 15 | 15 |
+| **331d** | 20 | **0.098 / 0.185 / 0.622** | **13** | **10** |
+
+**Findings.**
+
+1. **The law is cheap and quiet exactly as the ruling predicted, and it is the first arm in the §331 line to pass
+   the churn clause**: 71,750 MiB against a 127,645 gate, 11.70 swaps/window inside the predicted 7-15 band, and
+   0.297 ms of residency host time per window against §331c's 2.587. The `stage` term falls 18×. As a swap
+   policy, it is better than everything measured so far.
+2. **A swap law is not a seating law.** v2's tier is released and restored 20 times per board, and the refill
+   re-seats only what the residency table names. Removing `plan_global`'s free-slot seating starved the tier from
+   3,314 residents to 756-863, and hit fell 63.55 → 19.03. The correct composition is **seating + law**: keep
+   `plan_global` step 3/3b (free-slot fill, biggest-blob-first, size-checked) and let `plan_adapt_law` own only the
+   eviction ranking. That is a small change inside the existing surface, not a new subsystem.
+3. **The same-layer rule and the no-victim case interact badly.** A layer with zero residents is permanently
+   frozen: the law has nothing to steal from, so it can never seat there. That is why 331d's per-layer curve is a
+   cliff at 12 and a flat 0.2% from 23, not the smooth tail §331h-b and g2 showed. Any law-only policy needs a
+   seating path that is itself layer-aware.
+4. **The per-wave counter works and is now the gate instrument for the `hit ≥ 85% C1` clause.** The per-stream sum
+   reproduces the census exactly (1,006,973/5,291,040 both ways), the C1/C4 split is clean (4 requests rode alone
+   for the full wave; 16 rode C=4), and it gives 29.97% C1 / 15.97% C4 where the blended census said 19.03%. Every
+   future arm should report it; §331c's g2 has no counterpart because the counter is new, so cross-arm comparisons
+   must still use the census line.
+5. **Two invariants broke, and they are the same fact seen twice.** `resident == live_slots` fails on 20/20
+   restores (a genuine under-fill: RES_VERIFY 7,868 read-backs, 0 mismatches, `plan_rejects 0`), and the canary
+   drops to 4/5 with `cross_leaks 0`. The §331c g1 VOID arm also showed 4/5 alongside a resident/live disagreement,
+   so the pattern holds: the canary trips when the residency table and the mapped slots disagree.
+6. **This arm does not falsify the law.** It falsifies "law *instead of* seating". The head layers (0-11) land
+   within 3 points of g2 where the tier is still populated, and the law's cost/churn profile is strictly better.
+   The separating experiment is one more arm: law + seating, same frozen config.
+
+**Hard stop.** Six of the seven throughput/hit clauses FAIL, the canary is 4/5, and `resident == live_slots` fails
+on every restore, so §331d does not bank as a win and does not merge. The engine branch carries the code because
+both halves are needed for the next arm; the ledger records the arm, not an acceptance.
+
+**Sources.** `/var/tmp/opt331/harvest-331d.txt` (the arm's structured harvest),
+`/var/tmp/opt331/status-331d.txt` + `status-331c-units.txt` + `status-331d-boards.txt` (lock windows, md5s, ctest
+lines), `/var/tmp/opt328/v2-331d-agfix.out` (PRIME/WAVE/CANARY), `/var/tmp/opt328/v2-331d-agfix.json`
+(canary/leaks), `/var/tmp/opt328/logs/strata-v2-331d-fix.log` (census / expert / wave hit / residency pass with the
+law counters / residency verify / tele tables / release+restore lines),
+`/var/tmp/opt328/traces-v2-331d-fix.jsonl` (gaps both forms via `/var/tmp/opt329a/gaps330.py`, text band via
+`/var/tmp/opt329a/texts330.py`), `/var/tmp/opt328/dmon-v2-331d-fix.log` (fb column 13 via
+`/var/tmp/opt331/dmonfb.py`), per-layer bands via `/var/tmp/opt331/band331.py`, ground truth re-verified
+independently by `/var/tmp/opt331/verify331d.py`.
