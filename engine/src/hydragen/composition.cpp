@@ -1422,7 +1422,9 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass miss copy failed";
             return;
         }
-        const sk::NativeExpertLayout L = sk::native_expert_layout(bf.gu_type, bf.d_type, N, NFF);
+        // The shipped hit path's shape (publish_hit_plan): a VALUE layout built from the const fmt entry, with
+        // the Hadamard fields set on the copy - expert_layout() hands back a const reference.
+        sk::NativeExpertLayout L = sk::native_expert_layout(bf.gu_type, bf.d_type, N, NFF);
         if (bf.had_d) { L.had_block = bf.had_block; L.d_signs = had_sh_; }
         sk::native_expert_grouped(L, hp.ptr, hp.start, hp.counts, hp.dst, hp.tok, (int64_t) sink_.cap,
                                   (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, hit_out_, (void*) hit_stream_, 0);
@@ -2160,8 +2162,7 @@ void CompositionHook::t1_dump() const {
         const double w4 = (double) std::max<int64_t>(1, t1_.windows4);
         std::fprintf(stderr,
                      "v2 t1 probe T=4 windows %lld layer-windows %lld | host ms/window: pub_wait %.2f upload %.2f "
-                     "pool %.2f | layers with ZERO CPU-miss rows %lld/%lld (%.2f%%) | all VRAM-resident %.2f%%
-",
+                     "pool %.2f | layers with ZERO CPU-miss rows %lld/%lld (%.2f%%) | all VRAM-resident %.2f%%\n",
                      (long long) t1_.windows4, (long long) t1_.layers4, t1_.h_pub_wait4 / w4, t1_.h_upload4 / w4,
                      t1_.h_pool4 / w4, (long long) t1_.zero4, (long long) t1_.layers4,
                      100.0 * (double) t1_.zero4 / (double) t1_.layers4,
