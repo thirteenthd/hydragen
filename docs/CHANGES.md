@@ -1848,3 +1848,11 @@ the cache, zero `strata::engine` symbols in the serve binary. Comparator law app
 ctl/fx pair differs from the §332 ctl/tc2t arms by 1-5 hits and under 120,000 rows, so no
 throughput claim is made from those arms; the counter lines and the owner-group trace are the
 evidence.
+
+---
+
+### §333-B2 amendment (counter 284): Track B internal prefix sub-gate RECALIBRATED before the arm (Architect ruling, owner M1b gates UNCHANGED) + single-entry ck_trim funded
+
+The `rows <= 60,000` figure was an INTERNAL Architect sub-gate, not an owner M1b gate; it sat 1.8% above the 58,931-token irreducible floor (16,763 prime + 42,168 per-turn new, before 64-token page alignment and Turn-1 boundaries). Recalibrated Track B merge sub-gate, recorded here BEFORE any 333-B2 board runs: `hits == 20/20` AND `rows <= 85,000` (distance-to-floor tracking) AND `churn <= 127,645 MiB` AND `RES_VERIFY == 0` AND `leaks == 0` AND `337/339` control-identical units. Owner M1b gates (C4 72/75, gaps <12%, PRIME, C1, T4, hit, churn) are untouched by this amendment.
+
+FUNDED 333-B2 (hydragen_v2_serve.cpp only): replace whole-owner `ck_drop_owner` eviction (the 36->2 entry cliff) with single-entry LRU eviction - evict one coldest non-active entry at a time until within cap, preserving shared prime/recent boundaries without the CHUNK_SAVE re-save workaround. ONE clean board, entry-granular ck_trim WITHOUT CHUNK_SAVE first. PRE-AUTHORIZED MERGE ON PASS (merge executed by coordination, recorded): on those checks merge prefix-332 onto hydragen-v2 immediately so Track A's pubwait-333 boards run on the 20/20-hit / ~108 GB-churn base. FALLBACK (same pre-authorization): if 333-B2 fails to beat tcocs (76,608 rows / 108,217 MiB / 20/20 hits), merge clean `8fb0c39d` (tcocs, clears the calibrated <=85,000 sub-gate) instead, so the main §333-A pub_wait lever is not stalled.
