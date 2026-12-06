@@ -396,10 +396,9 @@ private:
     struct DynPtrs {                        ///< the per-stream device pointers one layer's chain reads
         float *gdn_conv = nullptr;          ///< this layer's slice of the state pool's conv history
         float *gdn_state = nullptr;         ///< this layer's fp32 GDN state slice (Mode B scratch)
-        float *gdn_state_bf16 = nullptr;    ///< this layer's bf16 GDN state slice (the saved form)
-        int32_t *qsa_page_table = nullptr;  ///< this stream's granule-granular KV page table
-        float *qsa_idx_tail = nullptr, *qsa_idx_dead = nullptr, *qsa_idx_block_pos = nullptr;
-        uint16_t *qsa_idx_pooled = nullptr;
+        uint16_t *gdn_state_bf16 = nullptr; ///< this layer's bf16 GDN state slice (the saved form)
+        int32_t *qsa_page_table = nullptr, *qsa_idx_block_pos = nullptr;
+        float *qsa_idx_tail = nullptr, *qsa_idx_dead = nullptr, *qsa_idx_pooled = nullptr;
         void *qsa_host = nullptr;           ///< the host state block kv_append_q8_step is handed
     };
     struct CGraphNode {                     ///< one kernel node whose parameters get rewritten
@@ -428,6 +427,7 @@ private:
     void cg_dump() const;                                       ///< the census line
     bool cgraph_ = false;                   ///< HYDRAGEN_V2_CUDA_GRAPH=1
     bool cg_capturing_ = false;             ///< a chain is being recorded right now
+    bool cg_joined_ = false;                ///< the last execute() replayed a graph, which carries the join edge
     std::vector<CGraph> cg_;                ///< one slot per layer (the key is (T, layer); T is 1)
     int64_t cg_replays_ = 0, cg_eager_ = 0, cg_capture_fail_ = 0, cg_repatches_ = 0;
     int64_t cg_nodes_ = 0, cg_kernel_nodes_ = 0, cg_wait_nodes_ = 0, cg_event_nodes_ = 0,

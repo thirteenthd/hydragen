@@ -1058,7 +1058,7 @@ bool CompositionHook::cg_capture(int layer, cudaStream_t s) {
         }
         if (cn.edit.empty()) continue;                       // fixed-argument node: nothing to rewrite
         for (auto& b : cn.arg) cn.argp.push_back(b.data());
-        cg.edits_ += (int64_t) cn.edit.size();
+        cg_edits_ += (int64_t) cn.edit.size();
         cg.nodes.push_back(std::move(cn));
     }
     if (cudaGraphInstantiate(&cg.exec, g, 0ULL) != cudaSuccess) {
@@ -1198,11 +1198,22 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                 }
             } else if (cg.exec && cg_launch(layer, s)) {
                 ++cg_replays_;
+                // Two things the graph cannot own, taken on the same stream in the same order the eager chain
+                // takes them: the publish event (an event recorded inside a capture is capture-scoped, and
+                // fetch()'s cudaEventSynchronize on it fails) and the shared-expert join edge (it is inside the
+                // graph, so fetch() must not re-wait a capture-scoped event either).
+                if (cudaEventRecord(ev_pub_, s) != cudaSuccess) {
+                    failed_ = true;
+                    err_ = "execute layer " + std::to_string(layer) + ": the replayed chain's publish event failed";
+                    return;
+                }
+                cg_joined_ = true;
                 return;
             }
         }
         ++cg_eager_;
     }
+    cg_joined_ = false;
     execute_chain_(layer, s);
 }
 
@@ -1618,10 +1629,14 @@ void CompositionHook::execute_chain_(int layer, cudaStream_t s) {
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
+    // The three publish spans go in the graph; the EVENT does not.  An event recorded inside a capture becomes
+    // capture-scoped - it is not an external event record node, and the host's cudaEventSynchronize on it fails
+    // (measured: fetch layer 0 died exactly there).  execute() records it on the same stream right after the
+    // replay, which is the same position in the stream order and so the same wait.
     if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaEventRecord(ev_pub_, s) != cudaSuccess) {
+        (!cg_capturing_ && cudaEventRecord(ev_pub_, s) != cudaSuccess)) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
 
@@ -1860,7 +1875,10 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         }
     }
     TeleSpan tele_cmb(tele_.on, tele_.ms_combine);   // §328 A1: the block tail's issue time (join + combine)
-    if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
+    // §334-A: a replayed graph already carries the shared-expert join edge (a capture may not end with a fork
+    // unjoined), and ev_sh_join_ is capture-scoped, so waiting it again here would fail.  The eager chain joins
+    // right here, exactly as before.
+    if (!cg_joined_ && cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
     static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
