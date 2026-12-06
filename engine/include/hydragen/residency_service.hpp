@@ -118,6 +118,16 @@ public:
         float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
         float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all
         float adapt_gain = 1.5f;     ///< and must beat its victim by at least this (--adapt-min-gain)
+        /// §332-P1: the SWAP-PASS cadence in windows, deliberately separate from the DECAY cadence.  The law's
+        /// statistic `usage_` is decayed at EVERY window end (half-life ~22.7 windows at 0.97), which is what the
+        /// frozen comparator's `--adapt-every 1 --adapt-decay 0.97` arm does; this field only gates how often the
+        /// decide/copy pass runs over that statistic.  1 = the merged §331e behaviour (decide every window), so an
+        /// unset arm stays byte-identical.  §331d's failure was a decay applied at a 32-window cadence - a flat
+        /// turn average - NOT a pass that ran less often; keeping the two cadences apart is what makes the §332
+        /// arms a timing change and not a second policy change.
+        /// Read from HYDRAGEN_V2_RES_ADAPT_EVERY in open() rather than through the serve config: the serve-config
+        /// surface is Track B's §332 file boundary, and Track A owns only these two files.
+        int64_t adapt_every = 1;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -134,6 +144,11 @@ public:
         int64_t plan_rejects = 0;
         // §331d: the law's own accounting, so a per-window cadence is judged on numbers and not on the banner.
         int64_t windows_seen = 0;    ///< window ends the pass ran over (swaps/window, decide ms/window)
+        /// §332-P1: the decay cadence, counted where the decay happens, so a board can be held to the claim that
+        /// the statistic decays EVERY window while the swap PASS runs every `adapt_every` windows.  If these two
+        /// numbers ever move together, the arm is §331d again (a 32-window decay = a flat turn average, hit 19.03)
+        /// and not a cheaper pass.
+        int64_t law_decays = 0;      ///< times the law's `usage_ *= adapt_decay` ran (once per window end)
         int64_t law_pairs = 0;       ///< pairs the exact law proposed, before the round cap
         int64_t law_capped = 0;      ///< and the pairs the cap dropped (gain-ranked, so the coldest)
         int64_t law_empty_slots = 0; ///< max live slots found with no resident at a decision (the law never seats into one)

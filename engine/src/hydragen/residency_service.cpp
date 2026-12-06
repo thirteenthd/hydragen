@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
@@ -84,6 +86,16 @@ void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpe
 void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_expert) {
     free_staging();
     cfg_ = cfg;
+    // §332-P1: the swap-pass cadence, read here rather than in the serve config because the serve-config surface
+    // is Track B's §332 file boundary.  Unset leaves the merged §331e value (1 = decide at every window end), so
+    // the default path is byte-identical; only the decide/copy PASS is gated, never the decay, which stays at the
+    // top of epoch_window_end() and runs on every window regardless of this value.
+    if (cfg_.enabled && cfg_.adapt_law > 0) {
+        if (const char* p = std::getenv("HYDRAGEN_V2_RES_ADAPT_EVERY")) {
+            const long long v = std::atoll(p);
+            cfg_.adapt_every = v > 0 ? (int64_t) v : 1;
+        }
+    }
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     windows_ = 0;
@@ -111,6 +123,19 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     usage_.clear();
     if (cfg_.enabled && cfg_.adapt_law > 0)
         usage_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0f);
+    // §332-P1: state the two cadences apart, from the file that owns them.  The serve banner's "(cadence N)" field
+    // sits in hydragen_v2_serve.cpp, which is Track B's §332 surface, so the pass cadence is declared here rather
+    // than by editing that line: a board that reads HYDRAGEN_V2_RES_ADAPT_EVERY=4 must not be able to report the
+    // merged cadence off a banner that never saw the knob.
+    if (cfg_.enabled && cfg_.adapt_law > 0)
+        std::fprintf(stderr,
+                     "residency cadence 332: swap pass every %lld window(s) | usage decay %.3f applied at EVERY "
+                     "window end (the statistic and its ~%.1f-window half-life are unchanged by the pass cadence) "
+                     "| verify stride %lld decisions\n",
+                     (long long) cfg_.adapt_every, (double) cfg_.adapt_decay,
+                     cfg_.adapt_decay > 0.0f && cfg_.adapt_decay < 1.0f
+                         ? (float) (0.6931471805599453 / -std::log((double) cfg_.adapt_decay)) : 0.0f,
+                     (long long) cfg_.verify_stride);
 }
 
 void ResidencyService::close() {
@@ -118,13 +143,15 @@ void ResidencyService::close() {
         // §330 P0: the epoch pass has never been span-instrumented; §329 P2 attributed ~11 ms of every T=1
         // window to it by subtraction.  Print the split at teardown so the claim is a measurement.
         const double ms = 1e6;
-        const int64_t cadence = cfg_.adapt_law > 0 ? 1 : cfg_.epoch_windows;
+        const int64_t cadence = cfg_.adapt_law > 0 ? std::max<int64_t>(1, cfg_.adapt_every) : cfg_.epoch_windows;
         const double total_ms = (double) (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms;
         std::fprintf(stderr,
                      "residency pass: epochs %lld swaps %lld copy_mb %lld | host ms decide %.1f warm %.1f "
-                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows) "
+                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (pass cadence %lld windows, "
+                     "usage decay every window) "
                      "| plan_rejects %lld | windows %lld swaps/window %.2f total ms/window %.3f "
                      "| law pairs %lld capped %lld empty_slots %lld "
+                     "| law decays %lld vs decisions %lld (decay cadence 1 window) "
                      "| seated %lld (%lld MiB) evicted %lld (%lld MiB)\n",
                      (long long) st_.epochs, (long long) st_.swaps, (long long) (st_.copy_bytes >> 20),
                      st_.decide_ns / ms, st_.warm_ns / ms, st_.stage_ns / ms, st_.issue_ns / ms, st_.sync_ns / ms,
@@ -136,6 +163,7 @@ void ResidencyService::close() {
                      st_.windows_seen > 0 ? (double) st_.swaps / (double) st_.windows_seen : 0.0,
                      st_.windows_seen > 0 ? total_ms / (double) st_.windows_seen : 0.0,
                      (long long) st_.law_pairs, (long long) st_.law_capped, (long long) st_.law_empty_slots,
+                     (long long) st_.law_decays, (long long) st_.epochs,
                      (long long) st_.seat_swaps, (long long) (st_.seat_bytes >> 20),
                      (long long) st_.evict_swaps, (long long) (st_.evict_bytes >> 20));
     }
@@ -190,12 +218,16 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (cfg_.adapt_law > 0) {
         const float d = cfg_.adapt_decay;
         for (auto& v : usage_) v *= d;
+        ++st_.law_decays;   // §332-P1: this site is ABOVE the pass-cadence gate below; it runs once per window end
     }
     const bool transition_refill = force_epoch_;   // §331 refill: set by break_epoch(), i.e. prompt->decode
     // A cadence of 1 decides at every window end, which is what a transition refill wants.  §331d: the exact law
-    // FORCES cadence 1 rather than trusting the caller's epoch_windows - a law armed at cadence 32 would silently
-    // re-measure the §331c arm and the ledger would not say so.
-    const int64_t cadence = cfg_.adapt_law > 0 ? 1 : cfg_.epoch_windows;
+    // FORCES its own cadence rather than trusting the caller's epoch_windows - a law armed at the shipped 32 would
+    // silently re-measure the §331c arm and the ledger would not say so.  §332-P1: the law's cadence is now a knob
+    // (adapt_every, default 1), and it gates ONLY this decide/copy pass - the usage decay above runs on every window
+    // whatever this says, which is the difference between a cheaper pass and §331d's flat turn average.  A forced
+    // epoch (tier restore, break_epoch) still bypasses the gate, so seating at a restore never waits for the pass.
+    const int64_t cadence = cfg_.adapt_law > 0 ? std::max<int64_t>(1, cfg_.adapt_every) : cfg_.epoch_windows;
     if (++windows_ < cadence && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
