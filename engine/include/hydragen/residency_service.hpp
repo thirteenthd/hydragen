@@ -100,6 +100,10 @@ public:
         int64_t copy_bytes = 0;
         int64_t last_epoch_swaps = 0;
         int64_t refused_no_source = 0;
+        // §331c: a planned Swap whose victim does not actually own the named slot is dropped before any copy.
+        // Publishing one would move a slot out from under a third expert and leave the residency table naming
+        // more experts than there are slots (the first §331c board measured 9,959 entries on 3,340 live slots).
+        int64_t plan_rejects = 0;
         int64_t mass_window = 0;   ///< the live window-side counts (decayed, like the ranking itself)
         int64_t mass_bulk = 0;     ///< and the bulk-prefill-side counts
         bool ranking_is_window = false;  ///< which of the two the last decision read

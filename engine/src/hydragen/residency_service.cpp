@@ -115,13 +115,15 @@ void ResidencyService::close() {
         const double ms = 1e6;
         std::fprintf(stderr,
                      "residency pass: epochs %lld swaps %lld copy_mb %lld | host ms decide %.1f warm %.1f "
-                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows)\n",
+                     "stage %.1f issue %.1f sync %.1f total %.1f | per-epoch %.2f ms (cadence %lld windows) "
+                     "| plan_rejects %lld\n",
                      (long long) st_.epochs, (long long) st_.swaps, (long long) (st_.copy_bytes >> 20),
                      st_.decide_ns / ms, st_.warm_ns / ms, st_.stage_ns / ms, st_.issue_ns / ms, st_.sync_ns / ms,
                      (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms,
                      (double) (st_.decide_ns + st_.warm_ns + st_.stage_ns + st_.issue_ns + st_.sync_ns) / ms /
                          (double) st_.epochs,
-                     (long long) cfg_.epoch_windows);
+                     (long long) cfg_.epoch_windows,
+                     (long long) st_.plan_rejects);
     }
     if (cfg_.verify_per_epoch > 0) {
         // Samples still queued when the board ended never got their re-checkpoint window; count them, do not
@@ -321,6 +323,22 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
     }
     st_.decide_ns += ns_since(t_dec);
+    // §331c: the plan must be internally consistent before a single byte moves.  A Swap that names a victim the
+    // cache does not believe owns that slot would take the slot out from under a third expert, so the residency
+    // table ends up naming more experts than there are slots and the tier's fill is fiction.  The shipped
+    // per-layer plan cannot produce one (its victim and slot come from the same per-layer held table); the global
+    // planner is filtered here so the class is impossible rather than merely unlikely.  A dropped swap is
+    // counted on the pass line, never hidden.
+    if (!plan.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const Swap& sw = plan[i];
+            if (sw.victim >= 0 && cache.slot_of(sw.layer, sw.victim) != sw.slot) { ++st_.plan_rejects; continue; }
+            if (keep != i) plan[keep] = sw;
+            ++keep;
+        }
+        plan.resize(keep);
+    }
     if (plan.empty()) {
         for (auto& v : count_w_) v >>= cfg_.decay_shift;
         for (auto& v : count_b_) v >>= cfg_.decay_shift;
@@ -581,39 +599,54 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         }
     }
 
-    // 4. Eviction, GLOBE-WIDE: a non-resident candidate takes the slot of the COLDEST SIZE-COMPATIBLE resident
-    //    it beats by the §328 A2b band.  "Size-compatible" is the whole point of the global form - the victim may
-    //    belong to any layer, but its slot's arena room must fit the incoming blob, which is the check §316's
-    //    partition was standing in for.  The prior is NOT in this comparison: it claims free capacity, it does
-    //    not protect a slot against traffic, so an idle holder with a big profile rank is still evictable, and a
-    //    hot candidate cannot outvote a resident that is actually being routed.
+    // 4. Eviction: a non-resident candidate takes the slot of the COLDEST SIZE-COMPATIBLE resident it beats by
+    //    the §328 A2b band.  "Size-compatible" is the whole point of the global form - its slot's arena room must
+    //    fit the incoming blob, which is the check §316's partition was standing in for.  The prior is NOT in
+    //    this comparison: it claims free capacity, it does not protect a slot against traffic, so an idle holder
+    //    with a big profile rank is still evictable, and a hot candidate cannot outvote a resident that is
+    //    actually being routed.
+    //
+    //    THE VICTIM MUST BELONG TO THE CANDIDATE'S OWN LAYER, and this is a surface limit, not a policy choice.
+    //    The publish path below (pass 3) carries ONE layer per Swap: `cache.replace(s.layer, s.victim,
+    //    s.incoming)` transfers the slot inside that layer.  A cross-layer entry therefore seats (victim_layer,
+    //    incoming_expert) - a pair nobody asked for - and orphans the entry that used to own the victim's old
+    //    slot, so the residency table ends up naming more experts than there are slots.  The first §331c board
+    //    measured exactly that: `3340/3792 live slots, 9959 resident`, census flat at 56.42% and churn up.
+    //    A cross-layer move needs an ExpertCache unseat primitive (clear one residency entry and decrement the
+    //    admission counter), which lives in engine/src/core/ - outside §331c's declared surface.  So the global
+    //    form here is global for CAPACITY (free slots are placed anywhere in the tier, by size class, under the
+    //    class census cap, ranked by demand + prior) and same-layer for STEALING.
     struct Held { uint32_t score; uint32_t stamp; int32_t at; };   // at = layer * n_expert + expert
-    std::map<int64_t, std::vector<Held>> held_by_room;             // size class -> its residents
+    std::map<int32_t, std::map<int64_t, std::vector<Held>>> held;  // layer -> size class -> its residents
     for (int64_t L = 0; L < n_layers_; ++L) {
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         const int32_t* r = &res[(size_t) L * (size_t) n_expert_];
+        std::map<int64_t, std::vector<Held>>& by_room = held[(int32_t) L];
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
             const int32_t slot = r[e];
             if (slot < 0 || slot >= live) continue;
             const size_t at = (size_t) L * (size_t) n_expert_ + (size_t) e;
-            held_by_room[(int64_t) cache.slot_room(slot)].push_back(
+            by_room[(int64_t) cache.slot_room(slot)].push_back(
                 {c[e], adaptive_ ? last_[at] : 0u, (int32_t) at});
         }
     }
     const bool by_lru = cfg_.lru_victim && adaptive_;
-    for (auto& kv : held_by_room)
-        std::sort(kv.second.begin(), kv.second.end(), [&](const Held& a, const Held& b) {
-            if (by_lru && a.stamp != b.stamp) return a.stamp < b.stamp;   // oldest sighting first
-            if (a.score != b.score) return a.score < b.score;             // coldest first
-            return a.stamp < b.stamp;
-        });
-    std::map<int64_t, size_t> cursor;                                    // per class: next candidate victim
+    for (auto& layer_kv : held)
+        for (auto& kv : layer_kv.second)
+            std::sort(kv.second.begin(), kv.second.end(), [&](const Held& a, const Held& b) {
+                if (by_lru && a.stamp != b.stamp) return a.stamp < b.stamp;   // oldest sighting first
+                if (a.score != b.score) return a.score < b.score;             // coldest first
+                return a.stamp < b.stamp;
+            });
+    std::map<int32_t, std::map<int64_t, size_t>> cursor;   // layer -> class -> next candidate victim
     std::vector<uint8_t> evicted((size_t) n_layers_ * (size_t) n_expert_, 0);
-    auto next_victim = [&](int64_t room) -> Held* {
-        const auto kv = held_by_room.find(room);
-        if (kv == held_by_room.end()) return nullptr;
+    auto next_victim = [&](int32_t layer, int64_t room) -> Held* {
+        const auto lit = held.find(layer);
+        if (lit == held.end()) return nullptr;
+        const auto kv = lit->second.find(room);
+        if (kv == lit->second.end()) return nullptr;
         std::vector<Held>& v = kv->second;
-        size_t& i = cursor[room];
+        size_t& i = cursor[layer][room];
         while (i < v.size() && evicted[(size_t) v[i].at]) ++i;
         return i < v.size() ? &v[i] : nullptr;
     };
@@ -624,12 +657,14 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         const int64_t cap = std::max(per_layer, own_class[(size_t) cd.layer]);
         if (taken[(size_t) cd.layer] >= cap) continue;
         const int64_t need = (int64_t) lay.blob_bytes(cd.layer);
-        // The coldest resident across every class that can physically hold this blob.  Classes are keyed by
-        // arena room, so `lower_bound(need)` starts exactly where the compatible ones begin.
+        // The coldest same-layer resident across every class that can physically hold this blob.  Classes are
+        // keyed by arena room, so `lower_bound(need)` starts exactly where the compatible ones begin.
         int64_t best_room = -1;
         Held* best = nullptr;
-        for (auto it = held_by_room.lower_bound(need); it != held_by_room.end(); ++it) {
-            Held* h = next_victim(it->first);
+        const auto lit = held.find(cd.layer);
+        if (lit == held.end()) continue;                                 // this layer holds nothing
+        for (auto it = lit->second.lower_bound(need); it != lit->second.end(); ++it) {
+            Held* h = next_victim(cd.layer, it->first);
             if (h && (!best || (by_lru ? h->stamp < best->stamp : h->score < best->score))) {
                 best = h;
                 best_room = it->first;
@@ -641,13 +676,17 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         const int32_t victim_layer = (int32_t) (best->at / (uint32_t) n_expert_);
         const int32_t victim = (int32_t) (best->at % (uint32_t) n_expert_);
         const int32_t slot = res[(size_t) best->at];
+        if (victim_layer != cd.layer) {          // the publish path is single-layer; never emit a cross-layer Swap
+            evicted[(size_t) best->at] = 1;
+            continue;
+        }
         if (slot < 0 || slot >= live || (int64_t) cache.slot_room(slot) < need) {
             evicted[(size_t) best->at] = 1;   // defensive: never re-offer a slot that failed its size test
             continue;
         }
         plan.push_back({victim_layer, victim, cd.expert, slot});
         evicted[(size_t) best->at] = 1;
-        ++cursor[best_room];
+        ++cursor[cd.layer][best_room];
         planned[at] = 1;
         ++taken[(size_t) cd.layer];
         --budget;
