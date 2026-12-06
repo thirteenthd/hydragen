@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <map>
 #include <utility>
 
 namespace hydragen {
@@ -94,6 +95,13 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     verify_stream_ = nullptr;
     if (cfg_.enabled)    count_w_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
     count_b_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    // §331: the adaptive ranking state exists only when a lever asks for it.
+    adaptive_ = cfg_.enabled && (cfg_.ewma_permille > 0 || cfg_.lru_victim > 0);
+    window_stamp_ = 0;
+    if (adaptive_) {
+        score_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+        last_.assign((size_t) n_layers_ * (size_t) n_expert_, 0u);
+    }
 }
 
 void ResidencyService::close() {
@@ -125,6 +133,9 @@ void ResidencyService::close() {
     free_staging();
     count_w_.clear();
     count_b_.clear();
+    score_.clear();
+    last_.clear();
+    adaptive_ = false;
     n_layers_ = n_expert_ = 0;
     cfg_ = Config{};
 }
@@ -135,6 +146,17 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (!cfg_.enabled || res.empty()) return true;
     const int64_t live_slots = cache.slots();
     if (live_slots <= 0) return true;   // tier physically released (e.g. during bulk prime)
+    // §331 ewma: the score decays once per WINDOW, which is the cadence the frozen comparator runs its
+    // adaptation at (`--adapt-every 1 --adapt-decay 0.97`, and the v2 serve command line carries those flags
+    // even though the v2 core has no consumer for them).  The shipped epoch histogram decays once per
+    // `epoch_windows` by an integer shift, which turns every count of 1 into 0 and makes the tail of the
+    // ranking pure noise.
+    ++window_stamp_;
+    if (cfg_.ewma_permille > 0) {
+        const uint64_t d = (uint64_t) cfg_.ewma_permille;
+        for (auto& v : score_) v = (uint32_t) (((uint64_t) v * d) / 1000ull);
+    }
+    const bool transition_refill = force_epoch_;   // §331 refill: set by break_epoch(), i.e. prompt->decode
     if (++windows_ < cfg_.epoch_windows && !force_epoch_) return true;
     windows_ = 0;
     force_epoch_ = false;
@@ -151,8 +173,11 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // histogram whenever it has mass; before the first window, or with window_ranking off (note() then puts
     // every origin in count_b_), this reads the single combined histogram §308 read.
     const bool use_window = cfg_.window_ranking && st_.mass_window > 0;
-    const std::vector<uint32_t>& cnt = use_window ? count_w_ : count_b_;
-    st_.ranking_is_window = use_window;
+    // §331 ewma: the ranking statistic becomes the per-window decayed score.  It is window traffic by
+    // construction (note() only feeds it Window origins), so the census reads it as a window rank.
+    const bool use_ewma = cfg_.ewma_permille > 0;
+    const std::vector<uint32_t>& cnt = use_ewma ? score_ : (use_window ? count_w_ : count_b_);
+    st_.ranking_is_window = use_window || use_ewma;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t budget = cfg_.max_swaps_per_epoch;
@@ -167,13 +192,44 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     std::vector<Swap> plan;
     std::vector<std::pair<int64_t, int32_t>> want, held;
     std::vector<std::pair<int32_t, int32_t>> advise;
-    std::vector<std::vector<int32_t>> fb_per_layer;
-    bool fb_built = false;
 
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    // §331 refill: a transition refill (break_epoch from the prompt->decode tier restore) is bounded by the
+    // tier's real slots and the global budget, not by budget/n_layers.  Measured on the 331m keep-OFF arm: live
+    // 3,314 gave a per-layer cap of 3314/48 = 69 against 79-slot ranges, and the resident count was exactly
+    // 42 covered layers x 69 + the partial layer = 2,898 of 3,314 mapped slots.
+    // §331 cover: with cover_live a slot is free when NO residency entry names it anywhere in the live tier,
+    // and any layer may take one whose arena room fits its blob (this pack's blobs run 1,305,600 to 2,329,600
+    // bytes across the 48 layers, so a borrow is size-checked, never assumed).  The bitmap is global on purpose:
+    // once a slot inside layer A's range holds layer B's expert, a scan that only asked "does layer A name this
+    // slot" would hand one slot to two experts - the read-back mismatch class this project keeps paying for.
+    // After the boot fill the epoch pass is the only writer (ExpertCache::admit runs once, in fill_expert_tier),
+    // so this bitmap is the whole truth about slot use.
+    std::vector<uint8_t> used_global;
+    std::map<int64_t, std::vector<int32_t>> free_by_room;   // arena room -> free slot indices
+    if (cfg_.cover_live) {
+        used_global.assign((size_t) live_slots, 0);
+        for (int64_t L2 = 0; L2 < n_layers_; ++L2) {
+            const int32_t* r2 = &res[(size_t) L2 * (size_t) n_expert_];
+            for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
+                if (r2[e] != sc::kNotResident && r2[e] >= 0 && r2[e] < live_slots)
+                    used_global[(size_t) r2[e]] = 1;
+        }
+        for (int32_t s = 0; s < (int32_t) live_slots; ++s)
+            if (!used_global[(size_t) s]) free_by_room[(int64_t) cache.slot_room(s)].push_back(s);
+    }
+    // The profile fallback, built once: it is also the demand estimate that sizes a layer's borrow.
+    std::vector<std::vector<int32_t>> fb_per_layer;
+    if (fallback_ranking && !fallback_ranking->empty()) {
+        fb_per_layer.resize((size_t) n_layers_);
+        for (const auto& pr : *fallback_ranking)
+            if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
+                fb_per_layer[(size_t) pr.first].push_back(pr.second);
+    }
     auto t_dec = std::chrono::steady_clock::now();
     for (int64_t L = 0; L < n_layers_; ++L) {
         int64_t layer_budget = per_layer;
+        if (cfg_.refill_full && transition_refill) layer_budget = budget;   // the global cap governs a refill
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         int64_t lo = 0, hi = 0;
@@ -194,10 +250,43 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
         std::vector<int32_t> empty_slots;
         for (int64_t s = lo; s < hi; ++s)
-            if (!slot_used[(size_t) (s - lo)]) empty_slots.push_back((int32_t) s);
+            if (!slot_used[(size_t) (s - lo)] && (!cfg_.cover_live || !used_global[(size_t) s]))
+                empty_slots.push_back((int32_t) s);
+        for (const int32_t s : empty_slots)
+            if (cfg_.cover_live) used_global[(size_t) s] = 1;   // claim them: the pool must not re-offer them
 
-        if (want.empty() && empty_slots.empty()) continue;
-        std::sort(want.begin(), want.end(), std::greater<std::pair<int64_t, int32_t>>());
+        const bool has_fb = !fb_per_layer.empty() && !fb_per_layer[(size_t) L].empty();
+        if (want.empty() && empty_slots.empty() && !has_fb) continue;
+        const size_t lbase = (size_t) L * (size_t) n_expert_;
+        if (cfg_.lru_victim)
+            std::sort(want.begin(), want.end(), [&](const std::pair<int64_t, int32_t>& a,
+                                                    const std::pair<int64_t, int32_t>& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return last_[lbase + (size_t) a.second] > last_[lbase + (size_t) b.second];
+            });
+        else
+            std::sort(want.begin(), want.end(), std::greater<std::pair<int64_t, int32_t>>());
+        // §331 cover: this layer's own range may sit entirely outside the live prefix (a shrunk tier leaves the
+        // trailing layers with no slot at all) or simply be smaller than its demand.  Borrow the best-fitting
+        // free slots from anywhere in the live tier - sized for this layer's blob, and only as many as this
+        // layer can actually use, so a cold early layer cannot starve a hot one that comes after it.
+        if (cfg_.cover_live && layer_budget > 0 && budget > 0 && (!want.empty() || has_fb)) {
+            const int64_t need = (int64_t) lay.blob_bytes(L);
+            int64_t demand = (int64_t) want.size();
+            if (!fb_per_layer.empty()) demand += (int64_t) fb_per_layer[(size_t) L].size();
+            const int64_t room = std::min(std::min(layer_budget, budget), demand);
+            for (auto it = free_by_room.lower_bound(need);
+                 it != free_by_room.end() && (int64_t) empty_slots.size() < room; ++it) {
+                std::vector<int32_t>& v = it->second;
+                while (!v.empty() && (int64_t) empty_slots.size() < room) {
+                    const int32_t s = v.back();
+                    v.pop_back();
+                    if (used_global[(size_t) s]) continue;   // claimed earlier in this pass
+                    used_global[(size_t) s] = 1;
+                    empty_slots.push_back(s);
+                }
+            }
+        }
         size_t wi = 0, ei = 0;
         while (ei < empty_slots.size() && wi < want.size() && layer_budget > 0) {
             const int32_t inc = want[wi++].second;
@@ -206,14 +295,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             --layer_budget;
             --budget;
         }
-        if (ei < empty_slots.size() && layer_budget > 0 && fallback_ranking && !fallback_ranking->empty()) {
-            if (!fb_built) {
-                fb_per_layer.resize((size_t) n_layers_);
-                for (const auto& pr : *fallback_ranking)
-                    if (pr.first >= 0 && pr.first < n_layers_ && pr.second >= 0 && pr.second < n_expert_)
-                        fb_per_layer[(size_t) pr.first].push_back(pr.second);
-                fb_built = true;
-            }
+        if (ei < empty_slots.size() && layer_budget > 0 && !fb_per_layer.empty()) {
             for (int32_t inc : fb_per_layer[(size_t) L]) {
                 if (ei >= empty_slots.size() || layer_budget <= 0) break;
                 if (expert_taken[(size_t) inc]) continue;
@@ -223,8 +305,28 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
                 --budget;
             }
         }
+        // §331 cover: a slot this layer did not need goes back to the pool for the layers after it - including
+        // one of this layer's own range, which under cover_live is any other layer's size to take.
+        if (cfg_.cover_live)
+            for (size_t i = 0; i < empty_slots.size(); ++i)
+                if (i >= ei) {
+                    used_global[(size_t) empty_slots[i]] = 0;
+                    free_by_room[(int64_t) cache.slot_room(empty_slots[i])].push_back(empty_slots[i]);
+                }
         if (wi >= want.size() || held.empty() || layer_budget <= 0) continue;
-        std::sort(held.begin(), held.end());
+        if (cfg_.lru_victim)
+            // Oldest sighting first: the header's own trace prices a perfect per-layer LRU at 84.6% on 1,824
+            // slots and 93.0% on 3,936, which is the ranking this policy sits 25 points under.  The count stays
+            // the tiebreak, so a holder that is stale but still hot is taken only after one that is stale and
+            // cold, and the §328 A2b band below still refuses a swap the traffic does not decisively favour.
+            std::sort(held.begin(), held.end(), [&](const std::pair<int64_t, int32_t>& a,
+                                                    const std::pair<int64_t, int32_t>& b) {
+                if (last_[lbase + (size_t) a.second] != last_[lbase + (size_t) b.second])
+                    return last_[lbase + (size_t) a.second] < last_[lbase + (size_t) b.second];
+                return a.first < b.first;
+            });
+        else
+            std::sort(held.begin(), held.end());
         size_t vi = 0;
         for (; wi < want.size(); ++wi) {
             const auto& w = want[wi];

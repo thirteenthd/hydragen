@@ -49,6 +49,32 @@ public:
         /// engine path stays byte-identical); the read-back is a blocking D2H, so it belongs on an integrity arm,
         /// never on a timing arm.
         int64_t verify_per_epoch = 0;
+        // ---- §331 hit-rate levers.  Every one defaults to 0, which leaves the shipped decision exactly as
+        // §328/§330 left it; the 331m board measured that default path at 59.52% hit / 261,851 MiB churn and
+        // every §331 throughput clause failing, so these are the levers the gap-closure arm turns on. ----
+        /// §331 cover: a shrunk tier keeps its per-layer ranges over the FULL slot count, so when a bulk pass
+        /// gives VRAM back (measured: 3,792 allocated, 3,314 live) the trailing layers' ranges fall outside the
+        /// live prefix and those layers get NO slot at all - six of 48 layers, 12.5% of routed entries, miss
+        /// for the rest of the run.  With this on, a layer may also take a slot that no residency entry names
+        /// anywhere in the live tier, provided the slot's arena room fits that layer's blob (the pack's per-layer
+        /// blobs differ: 1,305,600 to 2,329,600 bytes, so a borrow is size-checked, never assumed).
+        int64_t cover_live = 0;
+        /// §331 refill: the transition refill's per-layer cap is `budget / n_layers`, which is SMALLER than the
+        /// slots a covered layer actually has (measured: 3,314 live / 48 = 69 per layer against 79-slot ranges),
+        /// so a full refill leaves 416 mapped slots empty - the arithmetic behind `2898 resident of 3314`.  With
+        /// this on, a transition refill is bounded by the global budget and the tier's real slots, not by a
+        /// per-layer share.
+        int64_t refill_full = 0;
+        /// §331 ewma: rank by a per-WINDOW exponentially decayed score (fixed point, 1024 = one routed entry)
+        /// instead of the per-epoch histogram that `decay_shift` halves.  970 = the frozen comparator's
+        /// `--adapt-decay 0.97`; 0 keeps the raw epoch histogram (the shipped rule).  The epoch histogram is a
+        /// 32-window sample of ~320 routed entries per layer spread over 512 experts, and an integer halving
+        /// zeroes every count of 1, so the shipped ranking is noise at the temperature that matters.
+        int64_t ewma_permille = 0;
+        /// §331 lru: order victims by oldest sighting (count as tiebreak) instead of lowest count.  The header's
+        /// own trace says a perfect per-layer LRU is worth 84.6% on 1,824 slots and 93.0% on 3,936, which is
+        /// the ranking this policy is 25 points under.
+        int64_t lru_victim = 0;
     };
     /// Who routed the ids a `note` reports.  The default is Bulk so a caller that says nothing is assumed to
     /// be the bulk pass; the window path names Window explicitly.
@@ -94,6 +120,15 @@ public:
         uint32_t* c = &(win ? count_w_ : count_b_)[(size_t) layer * (size_t) n_expert_];
         for (int64_t i = 0; i < n; ++i) ++c[(size_t) ids[i]];
         if (win) st_.mass_window += n; else st_.mass_bulk += n;
+        // §331: the same sightings, kept as a per-window decayed score and a recency stamp.  Window traffic
+        // only, because that is the traffic the tier is asked about (a bulk pass runs with the tier released).
+        if (win && adaptive_) {
+            const size_t base = (size_t) layer * (size_t) n_expert_;
+            for (int64_t i = 0; i < n; ++i) {
+                score_[base + (size_t) ids[i]] += 1024u;      // fixed point: 1024 == one routed entry
+                last_[base + (size_t) ids[i]] = window_stamp_;
+            }
+        }
     }
 
     /// Decide at the NEXT window end whatever the epoch counter says, and raise that epoch's swap budget to
@@ -132,6 +167,12 @@ private:
     Config cfg_;
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
+    // §331 adaptive ranking state: only allocated when ewma_permille or lru_victim is armed, so the shipped
+    // path allocates nothing and note() does nothing it did not do before.
+    bool adaptive_ = false;
+    uint32_t window_stamp_ = 0;             ///< one per window, the recency clock `last_` stamps
+    std::vector<uint32_t> score_;           ///< [layer*n_expert] decayed score, 1024 == one routed entry
+    std::vector<uint32_t> last_;            ///< [layer*n_expert] window_stamp_ of the last sighting
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this
