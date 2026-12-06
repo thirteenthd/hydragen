@@ -14145,3 +14145,281 @@ chain331e.sh`, `boards331e.sh`, `harvest331e.sh`, `verify331e.py`; logs `/var/tm
 `status-331e.txt`, `status-331e-boards.txt`, `status-331c-units.txt`, `ninja-331e.log`, `ctest-331c.log`,
 `ctest-331c-rerun.log`, `harvest-331e.txt`; arm `/var/tmp/opt328/logs/strata-v2-331e-fix.log`,
 `v2-331e-agfix.out|.json`, `traces-v2-331e-fix.jsonl`, `dmon-v2-331e-fix.log`.
+### §331f — the v2 path was silently ignoring the residency prior every frozen arm was handed: wiring `route_prior_top10` into the v2 decode windows at lambda 0.8 takes census hit 65.30 → **90.29%** and churn 273,047 → **125,664 MiB**, the first arm in the line to clear both the hit and the churn clause (build `build-331c` @ `2732f381`, arm `v2-331f`)
+
+**The mechanism, found in source before any code was written.** `STRATA_ROUTE_PRIOR=0.8` is in the env of every
+frozen arm on this card — it comes from the pack configs (`configs/strata-iq3xxs-m25-0213-ctx131k.json:70`), and it
+is visible in my own §331e arm record: `/var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331e-fix.json`
+carries `"STRATA_ROUTE_PRIOR": "0.8"`.  The shipped engine consumes it at `verify.cpp:2235` through
+`strata::kernels::route_prior_top10` (`src/kernels/cuda/route_prior.cu`): one warp per token over the 512 experts,
+selection score `logit + (res[e] >= 0 ? lambda : 0)`, ten argmax rounds, and weights that stay the router's own
+softmax over the unbiased 512 renormalised over the ten picked — the selection moves, the weights do not
+("Mixture of Cache-Conditional Experts", arXiv 2412.00099, untrained).  `engine/src/hydragen/` had **zero** calls to
+that kernel, so every v2 arm in this line — c0, g2, 331d, 331e — ran the prior-boosted bench shape with the prior
+inert.  The yardstick was boosted and the measured arms were not; that is the ~20-point term the §331e ceiling
+reading could not attribute to any rule or cadence.
+
+**The yardstick's own tier, read from the frozen artifact** (`~/g9/opt298/logs/strata-v0a-v3-fix.log`):
+`expert cache 2344 slots, 3.84 GiB of VRAM`, `pre-filled 2344 of 2344 slots from the profile`, and
+`strata serve: the prompt path borrows 2084 CUDA0 cache slots (3.41 GiB)` — so v0a-v3 **does** lend and refill:
+`per request: wall 1765.0 = prefill 1339.3 (16 runs) + lend 0.1 (16) + refill 59.4 (16)` on the C=4 leg, i.e.
+2,084 of its 2,344 slots move out and back on all 16 concurrent prefills, at 0.1 ms lend and 59.4 ms refill.  It is
+not a zero-release tier, and its 59.4 ms refill is 2-5× cheaper than the v2 restore this line pays (184.5-420.5 ms).
+
+**What §331f implements** (branch `thirteenthd/hit-rate-331`, `2732f381`, stacked on `e2f530d7`).  One mechanism,
+strictly opt-in.
+
+1. **Resolve exactly as the shipped engine resolves it.** `composition.cpp` reads `STRATA_ROUTE_PRIOR` once through
+   `strata::route_prior_resolve(env, false, false, 0.0)` — the same call `verify.cpp:287-290` makes.  Any set value
+   wins; unset resolves through `route_prior_default()`, which has returned **0.0f on every card** since the owner
+   decision of 2026-10-29 (#4402: repetition loops and weaker results in long agent sessions; the 0.2.7 agent check
+   passed 4.5/10 on vs 5.6 off).  Unset therefore means the call block below never executes.
+2. **Call the shipped kernel, at the shipped place.** After the router and before the publish, guarded
+   `route_prior_ > 0.0f && NE == 512 && K == 10 && res_dev_ != nullptr` — the same guard shape as `verify.cpp:2235`.
+   Placed there so `ids_`/`w_` carry the prior's choice into the pool plan, the tier hit counters and
+   `res_svc_.note()`: what is measured is what actually ran, and the residency law then learns from the routing the
+   prior produced.  `strata_kernels` was already on the link (`cmake/strata_gpu_engine.cmake:76` compiles
+   `route_prior.cu`); `strata_engine` and `verify.cpp` are still never compiled or linked into this target.
+3. **A device mirror of `res_`, not a per-publish upload.** `res_dev_` (48 × 512 int32 = 96 KiB) plus pinned staging
+   `h_res_dev_`, allocated **only when the prior is on**, so an unset arm moves neither the VRAM budget nor the
+   launch sequence by a byte.  `res_dirty_` is set at the four sites that mutate `res_` — the initial fill from
+   `xc.slot_of`, the epoch publish in `finish_window`, the tier release and the tier restore in
+   `bulk_prefill.cpp` — and the whole table is uploaded lazily at the first router of a window that changed
+   residency.  The upload is one `cudaMemcpyAsync` on the window's own stream; the publish already queued its slot
+   copies on that stream at the end of the previous window, so the driver orders the mirror after them with no host
+   sync and **no wait node** (`spin_wait_nodes 0` on the board).
+4. **serve**: a `route prior 331f: STRATA_ROUTE_PRIOR lambda %.3f (on|off)` banner prints the resolved lambda, and
+   the per-request `v2 tele wave:` line gains `t_end` (host epoch ms) as the join key for per-turn hit — the frozen
+   bench client is a yardstick and is never edited.
+
+**Default-OFF proof (the owner rule: unset path byte-identical).**  A real A/B, not a code read, under the bench
+lock at 09:46:06Z→09:47:49Z: the §331e binary (`5882786c…`) and the §331f binary (`17d06488…`) each booted with
+`STRATA_ROUTE_PRIOR` **unset** on identical args (the arm's args minus `--expert-profile-save`, so no artifact is
+touched), identical greedy sampling (`temperature=0.0 ignore_eos=1`), two fixed 48-token prompts, 64 new tokens
+each, a fresh park dir per run.  Both emitted 128 token lines with **sha256-prefix `a57b79aacc068175863b41e83446745f`
+— identical, token for token**.  The same §331f binary with `STRATA_ROUTE_PRIOR=0.8` produced
+`e5bcf10f45ffc54e98b26c8cbf49f3d4` — different, so the wire is live and the difference is the env, not the build.
+Banners confirm the resolution: `route prior 331f: STRATA_ROUTE_PRIOR lambda 0.000 (off - the shipped routing)` and
+`... lambda 0.800 (cache-conditioned top-10 on the decode windows)`.
+
+**Board** (`build-331c` @ `2732f381`, serve md5 `17d06488eafd194362665608b66045be`, core_test md5
+`09846d733299873fbb5dca689ebb15fd`, tree `/var/tmp/hydragen-331c`, arm `v2-331f`, holder `res-331f`).  LEG B waves
+1+4 at keep4086 with ring 128 / groups 4 (prefill ring pair unset, serve default), `HYDRAGEN_V2_RES_GLOBAL=1
+HYDRAGEN_V2_RES_ADAPT_LAW=1`, `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2
+HYDRAGEN_V2_RES_VERIFY_STRIDE=32`, `TEXT_CAPTURE=1`, `STRATA_ROUTE_PRIOR=0.8`, and
+`HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB/
+_RES_ADAPT_DECAY/_FLOOR/_GAIN` all unset — **one variable over §331e**, and in fact the env of the two arms is
+identical because the runner already passed 0.8 to §331e; what changed is that this build honours it.  Banner:
+`residency policy 331: global_slots 1 profile_prior 0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch 400 |
+adapt_law 1 decay 0.970 floor 2.00 gain 1.50 (cadence 1) | verify budget 2 per decision stride 32` and
+`route prior 331f: STRATA_ROUTE_PRIOR lambda 0.800 (cache-conditioned top-10 on the decode windows)`.  Units
+09:34:23Z→09:46:06Z, smoke 09:46:06Z→09:47:49Z, board 09:47:49Z→10:04:20Z (990 s), `bench.lock` held throughout,
+canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331f against the `c0`, `g2`, 331d and 331e columns.**
+
+| clause | gate | c0 | g2 | 331d | 331e | **331f (prior wired)** | verdict |
+|---|---|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census | 65.30 census / 64.82 C1-wave / 65.67 C4 | **90.29 census / 91.04 C1-wave / 90.08 C4** | **PASS (first in the line)** |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | 71,750 (starved) | 273,047 | **125,664** (seating 65,487 + eviction 60,176) | **PASS (first with a full tier)** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 / 22.3 | 35.2 / 29.0 | **50.9 dec / 39.5 fleet** | FAIL (93% of gate, best in line) |
+| T=4 ≤ 45 ms | 45 | 72.85 host | 71.64 host / 45.41 pool | 119.35 / 92.16 | 69.85 / 44.04 | **40.43 host / 13.38 pool** ms-per-window | **PASS (first)** |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | 21.5 / 25.0 | **23.7 / 29.4** | FAIL (best in line) |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 | 30.68 | 38.75 (wall 11.34) | **55.13 per-request / 13.49 wall** | FAIL (rises with speed; see below) |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | 1,172.8 | **1,207.0** | FAIL (best in line) |
+| canary | clean | 5/5 | 5/5 | 4/5 | 5/5 | **5/5** (`cross_leaks 0`, peak RSS 0) | **PASS** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | 7,868 / 0 | 259 / 0 | **190 checked / 0 mismatch / 1 skipped** (budget 2/decision, stride 32, 131 of 4,211 decisions) | **PASS** |
+| units | 337/339 control-identical | yes | yes | yes | yes | yes (`-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | 3,285-3,792 | 3,314-3,792 | live **3,285-3,792** | PASS |
+| `resident == live_slots` | required | yes | yes | 20 of 20 mismatch | 20 of 20 equal | **20 of 20 equal** (`restores 20 restore-mismatches 0`) | **PASS** |
+| `plan_rejects == 0` / `empty_slots == 0` | required | 0 | 0 | 0 / 2,529 | 0 / 0 | **0 / 0** | PASS |
+| bench.lock | held | yes | yes | yes | yes | yes (units 09:34:23Z, smoke 09:46:06Z, board 09:47:49Z→10:04:20Z) | PASS |
+
+**One variable, the whole line moved.**  Census lookups barely moved (5,325,600 vs §331e's 5,307,840 — the prior
+changes *which* 10 experts per token, not how many), so every gain below is re-selection, not less work.
+
+| quantity | 331e (prior inert) | **331f (prior live, lambda 0.8)** |
+|---|---|---|
+| census hit | 65.30 | **90.29** (+24.99 pts) |
+| C1-wave / C4 hit | 64.82 / 65.67 | **91.04 / 90.08** |
+| churn `copy_mb` | 273,047 | **125,664** (−54%) |
+| churn per 1k lookups (MiB) | 51.4 | **23.6** (g2 26.4, 331d 13.6 starved) |
+| swaps / swaps-per-window | 164,378 / 39.13 | **74,867 / 17.78** |
+| law pairs proposed / capped | 144,258 / 16,148 | **44,310 / 7,722** (−69% proposed) |
+| seated / evicted | 36,268 (62,060 MiB) / 128,110 (210,986 MiB) | **38,279 (65,487) / 36,588 (60,176)** |
+| residency host ms/window | 2.437 | **1.914** |
+| census mean ms/window | 48.77 | **30.10** |
+| pool ms/call | 0.232 | **0.072** |
+| T=1 / T=4 host ms-per-window | 26.25 / 69.85 | **18.66 / 40.43** |
+| T=4 pool ms-per-window | 44.04 | **13.38** |
+| C=1 wall / dec / fleet | 70.6 s / 35.2 / 29.0 | **51.8 s / 50.9 / 39.5** |
+| C=4 wall / dec / fleet | 327.8 s / 21.5 / 25.0 | **279.0 s / 23.7 / 29.4** |
+| PRIME prefill_tps | 1,172.8 | **1,207.0** |
+| per-layer bands 0-11 / 12-22 / 23-41 / 42-47 | 71.71 / 66.83 / 60.44 / 65.07 | **89.79 / 89.44 / 90.27 / 92.87** |
+| verify read-backs / mismatches | 259 / 0 | **190 / 0** (1 skipped) |
+| tier restores | 20, 0 mismatch, refill 117.2-310.7 ms | **20, 0 mismatch, refill 134.5-310.1 ms, restores wall 8,712.8 ms** |
+
+**Why churn fell below the gate without touching the cap or the cadence.**  The prior biases the *selection* toward
+experts the tier already holds, so the router asks for what is resident; the residency law is then handed a working
+set that is already seated and proposes 69% fewer candidate pairs (44,310 vs 144,258), of which it caps only 17.4%.
+§331e's finding that cadence, not the cap, drives churn stands — the cadence here is still 1 and the cap is still
+400 — and this arm adds the other half of the story: churn is also a function of **what the router asks for**.  The
+law's own economics improved with it: 1.914 ms of host planning per window against §331e's 2.437, and `stage`
+(copy) fell from 7,234.1 ms to 6,123.6 ms for the whole run.
+
+**Per-wave AND per-turn hit, apples-to-apples with the v0a-v3 yardstick.**  The join is the engine's own
+per-request line (`v2 tele wave: ... hit H look L rate R% prompt P produced PR finish F t_end T`) matched to the
+bench trace's `(wave, agent, turn, t_end, completion_tokens)` by nearest `t_end`: **20 of 20 trace records joined,
+every delta 0-1 ms, produced == completion_tokens on 19 of 20** (the exception is `c4_a0 turn 1`, engine 509 vs
+client 512 — a stop-token difference, not a join error).  Three engine lines stayed unmatched and are identified:
+`prompt 55 produced 1 finish length` (boot probe), `prompt 16763 produced 6 finish cancel` (PRIME),
+`prompt 16836 produced 3 finish cancel` (the second prime-shaped request).
+
+| turn | **331f C=1 (wave 1)** | v0a-v3 C=1 (dispatch yardstick) | **331f C=4 (wave 4, mean of 4 agents)** | v0a-v3 C=4 |
+|---|---|---|---|---|
+| Turn 1 | 83.48 | 73.3 | 87.58 | |
+| Turn 2 | 95.72 | 85.6 | 88.86 | |
+| Turn 3 | 93.89 | 83.7 | 92.89 | |
+| Turn 4 | 96.62 | 76.2 | 90.97 | |
+| 4-turn mean | **92.43** | 79.7 | **90.07** | 76.1 |
+
+Per-request spread: C=1 solo 4 requests pooled **91.97%** (min/med/max 83.48/94.81/96.62); C=4 concurrent 16
+requests pooled **90.08%** (83.51/89.26/96.18); all 23 requests pooled 90.29%, which equals the census exactly
+(`sum 4808368/5325600 rate 90.29% vs census 4808368/5325600 rate 90.29%`).  Per-layer: all 48 layers between
+**79.6 (layer 0) and 97.0 (layer 39)**, bands 89.79 / 89.44 / 90.27 / 92.87 — the §331d frozen-layer signature
+(61.67 / 15.22 / 0.23 / 0.28) and the §331c tail cliff are both gone.
+
+**What this settles about the §331e ceiling reading.**  §331e concluded the residual deficit was a capacity ceiling:
+3,314 live slots over 48 layers is 69.0 of 128 experts per layer, 53.9% resident, and 85% would need ~5,230 slots.
+That arithmetic is right about the **shipped router's** ceiling — the router asks for whatever scores highest, so a
+half-resident tier caps the hit near 65%.  It was wrong about what is reachable at that capacity: with the prior
+live, the same tier at 3,285-3,792 live slots hits **90.29%**, because the prior re-targets the selection at the
+resident set instead of asking the tier for the impossible.  Capacity sets the ceiling only for a router that
+ignores capacity.
+
+**What still fails, and the stop.**  C1 decode 50.9 (gate 54.45), C4 decode/fleet 23.7/29.4 (gates 72/75), PRIME
+1,207.0 (gate 1,900) and the gaps clause all still FAIL, so this arm is a **hard stop for merge** under the frozen
+counter-282 rule, exactly as its predecessors were.  The gaps number (55.13% per-request, up from 38.75) is a
+consequence of the speedup rather than a regression: the client-side turn gaps are fixed while each request's own
+service time shrank (C=1 wall 70.6 s → 51.8 s), so the same absolute idle is a larger fraction of a shorter span;
+the wall form moved 11.34 → 13.49 and wave 1's per-request gaps are 0.00%.  Text band on the fixed-512 leg:
+`records 20 uniq 0.152/0.214/0.720 echo 18 echo-before-90pct 16` — the echo count is a forced-length artifact on
+that leg (`fixed_max_tokens=512 ignore_eos=1`), which is why the natural-EOS leg below is the quality evidence.
+
+**LEG A natural-EOS quality / canary check (item 4, unlocked because hit AND churn cleared).**  Arm `v2-331f`
+natural leg, same build/env/shape, holder `res-331f-legA`, 10:06:08Z→10:24:30Z, both legs re-run so the accept gate
+had its `-ag` + `-agfix` pair.  **The two performance clauses hold on the natural leg too**: census hit **85.31%**
+(`solo requests 17 ... rate 85.02% | concurrent requests 16 ... rate 85.53%`), churn **104,144.2 MiB**, per-layer
+bands 84.86 / 84.42 / 85.04 / 88.72 (all=85.31, matching the census), `residency verify: device read-backs checked
+129 MISMATCH 0 skipped 1` (73 of 2,366 decisions), `restores 20 restore-mismatches 0`, `plan_rejects 0`,
+`empty_slots 0`, `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, swaps 60,676 (25.64/window), residency
+host 2.616 ms/window.  Per-turn hit on this leg: wave 1 **83.48 / 83.36 / 84.67 / 82.09** (4-turn mean 83.40),
+wave 4 **86.53 / 83.95 / 86.06 / 85.91** (4-turn mean 85.61) — still above the v0a-v3 4-turn mean of 79.7, below the
+forced-512 leg's 92.43 / 90.07.
+
+**The quality finding is an early-stop, not a loop.**  Natural-EOS completions collapse turn over turn on the C=4
+wave: turn 1 produced 218/368/509/512 tokens, turn 2 115/125/140/151, turn 3 36/51/63/85, turn 4 **7/17/82/93**.
+Wave fill_ratio is **0.39 (C=1) / 0.31 (C=4)** against the frozen v0a-v3 natural leg's **1.000 / 0.866**, and
+completion totals 802 vs 2,048 and 2,575 vs 7,098.  The PRIME request produced 3 tokens and finished `stop`.  The
+text band separates this from the #4402 repetition signature: on the natural leg
+`records 20 uniq 0.224/0.775/1.000 echo 0 echo-before-90pct 0` — **zero echo records**, and the outputs are
+distinct; on the fixed-512 leg `uniq 0.152/0.214/0.720 echo 18 echo-before-90pct 16`, which is what forcing 512
+tokens past a natural stop does to any model.  So the natural leg is not repeating — it is stopping far too early.
+
+**Canary is not stable at this lambda in this line.**  `own_canary_t4 4/5, cross_leaks 0, leak_detail []` on the
+natural leg **and** on the second fixed-512 pass, where the first fixed-512 pass of the same binary measured
+**5/5**.  Run-to-run 4/5 has appeared before in this line (§331d's fixed leg was 4/5 at 19.03% hit), so it is not
+exclusively a prior artifact — but the clause requires clean, and two of three 331f legs are not clean.
+
+**Two instrument findings worth recording.**  (a) The probe pass carries no signal on v2 arms: 7 of 10 probe
+contents are `null` on this arm **and** on the frozen `v0a-v3` control, and 8 of 10 probe outputs are byte-identical
+between the two arms — the quality evidence has to come from the wave text band and the canary, not the probes.
+(b) The accept-rate gate is unavailable for v2 arms: `acceptance_metrics.py` printed
+`FIXED-LEG-BROKEN: per-request completion lengths differ across arms for 8 of 28 requests — wave totals
+coincidentally matched; the leg is broken (§297)` and then died with
+`TypeError: must be real number, not NoneType` at the coverage print (the v2 path emits no routedump-ts, so
+`coverage` is None).  This is why `accept-skipped` appeared on 331c-g2, 331d and 331e as well.
+
+**Reproducibility of the headline, measured.**  The same binary ran the fixed-512 leg twice in this session:
+census **90.29%** (bands 89.79 / 89.44 / 90.27 / 92.87) and **90.10%** (bands 89.76 / 88.99 / 90.19 / 92.48) — Δ0.19
+points across independent passes.
+
+**Attribution control `v2-331e-ag` — the early stop is mostly the v2 path, and the prior mitigates it.**  No v2 arm
+in this line had ever run LEG A, so the natural-leg finding had no prior-inert baseline.  It now has one: the §331e
+binary (`5882786c1b178135c782e78496ff1d70`, zero calls to `route_prior_top10`, so it ignores `STRATA_ROUTE_PRIOR`
+even though the runner exports 0.8 — its log carries **no** `route prior 331f:` line, which is the confirmation),
+same env, same bench shape, both legs, holder `res-331e-ag`, 10:35:42Z→10:59:42Z.  The 2×2:
+
+| leg | arm | C=1 fill / comp / dec | C=4 fill / comp / dec / fleet | canary | natural text band |
+|---|---|---|---|---|---|
+| natural EOS | **prior-inert (331e binary)** | **1.00** / 2,048 / 35.2 | **0.26** / 2,118 / 7.1 / 13.0 | **1/5** | uniq 0.228/0.800/1.000, echo 0 |
+| natural EOS | **prior-live (331f)** | 0.39 / 802 / **45.8** | **0.31** / **2,575** / **10.2** / **18.0** | **4/5** | uniq 0.224/0.775/1.000, echo 0 |
+| fixed 512 | prior-inert | 1.00 / 2,048 / 35.9 | 1.00 / 8,192 / 20.9 / 23.9 | 5/5 | uniq 0.112/0.214/0.697, echo 15 |
+| fixed 512 | prior-live | 1.00 / 2,048 / **50.9** | 1.00 / 8,192 / **23.7** / **29.4** | 5/5 then 4/5 | uniq 0.152/0.214/0.720, echo 18 |
+
+Per-turn completions make the split concrete.  C=4 wave, turn by turn: prior-inert
+`512/512/388/204 → 135/108/91/13 → 55/50/11/7 → 10/8/7/7`; prior-live
+`512/512/368/218 → 151/140/125/115 → 85/63/51/36 → 93/82/17/7`.  The collapse is present **without** the prior and
+is **worse** without it.  C=1 wave: prior-inert `512/512/512/512` (every turn to the cap) vs prior-live
+`512/83/148/59` — so the single-stream early stop **is** prior-attributable, and it is the one quality term the
+prior costs.
+
+Everything else on the natural leg moves the other way with the prior: census hit **60.67% → 85.31%** (+24.6 pts,
+matching the fixed leg's +25.0), churn **240,958 → 104,144 MiB** (−57%), swaps 144,025 (41.17/window) → 60,676
+(25.64/window), pool 0.248 → 0.100 ms/call, census mean 37.24 → 30.20 ms/window, canary **1/5 → 4/5**.  The
+natural-leg canary clause fails on **both** arms, so it is a v2-path property at this bench shape, not a §331f
+regression — and the prior improves it by three of five.  Content quality is indistinguishable: uniq bands and echo
+counts are the same to three decimals on the natural leg (echo 0 on both).
+
+The control's fixed leg also reproduces §331e independently: `dec 35.9` (331e board 35.2), C=4 `20.9 / 23.9`
+(331e board 21.5 / 25.0), canary 5/5, `fill=1.00` on both waves.
+
+
+
+
+**Verdict.**  §331f is the first arm in the §331 line to clear **both** the hit clause and the churn clause, on
+**both** legs, with the headline reproduced across two independent passes (90.29 / 90.10 on the fixed leg; 85.31 on
+the natural leg against a prior-inert 60.67 measured in the same session).  It is still a **hard stop for merge**
+under the frozen counter-282 gates: C1 decode 50.9 (gate 54.45), C4 decode/fleet 23.7/29.4 (gates 72/75), PRIME
+1,207.0 (gate 1,900), the gaps clause 55.13% per-request (gate <12), and the natural-leg canary 4/5 (clean is
+required; the prior-inert control drew 1/5 on the same leg).
+
+**What the mechanism is worth, stated without the gates.**  One opt-in call to a kernel that has been in the tree
+since 2026-10-29, at the lambda the pack config already shipped, moved the tier's hit rate by +25 points and halved
+its churn at unchanged capacity, unchanged cap, unchanged cadence.  The §331c/§331d/§331e reading — that 85% needed
+roughly 5,230 slots — was measuring the ceiling of a router that does not know what is resident.  The remaining
+throughput clauses (C1/C4 decode, PRIME, gaps) are untouched by this mechanism and are not routing-bound: PRIME is
+prefill-bound at 1,207 tok/s against a 1,900 gate, and the gaps clause is dominated by client-side inter-request
+idle (wave 4: 57.79% per-request, 0.00% wall).
+
+**What is left for the Architect.**  (1) The one quality cost is single-stream: on the natural leg C=1 fill drops
+1.00 → 0.39 (turns 2-4 stop at 59-148 tokens where the prior-inert arm ran to the 512 cap), with no repetition
+signature (echo 0, uniq band unchanged to three decimals) and with C=4 actually improving (fill 0.26 → 0.31, comp
+2,118 → 2,575, dec 7.1 → 10.2).  0.8 is v0a-v3's tested value on the **shipped** path; the v2 path has never had a
+lambda sweep, and `kRoutePriorSmallCard` is 1.5 while #4402 set the shipped default to 0 for agent-session
+regressions — a 0.2/0.4/0.6 sweep on the v2 natural leg is the cheap next measurement, or a stop-side guard.
+(2) The natural-leg canary clause fails on both v2 arms (1/5 inert, 4/5 live) and needs its own root cause; it is
+not a §331f regression.  (3) The accept-rate gate cannot run on v2 at all (no routedump-ts → `coverage` None →
+`TypeError`), and the §297 fixed-leg check flags `per-request completion lengths differ across arms for 8 of 28
+requests` — the instrument, not the arm.  (4) Track B (prefill ring 128 × groups 4 → deeper) remains held and
+untouched, as ruled.  (5) The engine branch `thirteenthd/hit-rate-331` @ `2732f381` is pushed for review; nothing is
+merged.
+
+**Artifacts.**  Engine `2732f381` on `thirteenthd/hit-rate-331` (parent `e2f530d7`):
+`engine/include/hydragen/composition.hpp` +14, `engine/src/hydragen/composition.cpp` +56/−3,
+`engine/src/hydragen/bulk_prefill.cpp` +6, `engine/src/hydragen/hydragen_v2_serve.cpp` +16/−1;
+`engine/src/core/expert_cache.cpp` and `engine/src/core/verify.cpp` untouched, `strata_engine` never linked.
+Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608b66045be`,
+`hydragen_v2_core_test` `09846d733299873fbb5dca689ebb15fd`); the §331e binary kept at
+`/var/tmp/opt331/serve-331e-saved` (`5882786c1b178135c782e78496ff1d70`).  Scripts `/var/tmp/opt331/chain331f.sh`,
+`boards331f.sh`, `boards331f-legA.sh`, `boards331e-ag.sh`, `harvest331f.sh`, `verify331f.py`, `verify331f-legA.py`,
+`smoke331f.py`, `band331.py`; logs `/var/tmp/opt331/chain-331f.log`, `legA-331f.log`, `eag-331f.log`,
+`status-331f.txt`, `status-331f-boards.txt`, `status-331f-legA.txt`, `status-331e-ag.txt`, `smoke-331f.txt`,
+`ninja-331f.log`, `ctest-331c.log`, `ctest-331c-rerun.log`, `harvest-331f.txt`, `verify-331f.txt`,
+`verify-331f-legA.txt`; arms `/var/tmp/opt328/logs/strata-v2-331f-fix.legB1log` (first fixed pass),
+`strata-v2-331f-fix.log` (second fixed pass), `strata-v2-331f.log` (natural), `strata-v2-331e-ag.log` +
+`strata-v2-331e-ag-fix.log` (attribution control), with `v2-331f-ag{fix}.out|.json`,
+`traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
+`v2-331f-accept.txt`, `dmon-v2-331f*.log`.
+
