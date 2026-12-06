@@ -1395,6 +1395,9 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         bp_out_ = bp_par_ ? hit_out_b_ : hit_out_;
         int32_t* const mdev = bp_par_ ? miss_dev_b_ : miss_dev_;
         int32_t* const mhost = bp_par_ ? h_miss_b_ : h_miss_;
+        // The plan kernel and the grouped launch share one stream so the launch is ordered behind its plan for
+        // free.  The SERIAL diagnostic folds them onto the window stream: same plan, same rows, no overlap.
+        const cudaStream_t hs = bp_serial_ ? s : hit_stream_;
         // §333: this layer's quantize writes nat_xq_win_, and the PREVIOUS layer's grouped launch on hit_stream_
         // is still reading it.  The shipped path has that ordering for free - its grouped launch runs on the
         // fetch stream, and the executor rejoins the fetch stream to the window stream by event before the next
@@ -1415,7 +1418,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         }
         sk::quantize_q8_1_rows(bxsrc, n, N, nat_xq_win_, (void*) s);
         if (cudaEventRecord(ev_xq_, s) != cudaSuccess ||
-            cudaStreamWaitEvent(hit_stream_, ev_xq_, 0) != cudaSuccess) {
+            (!bp_serial_ && cudaStreamWaitEvent(hit_stream_, ev_xq_, 0) != cudaSuccess)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass fork failed"; return;
         }
         v2k::HitPlan hp;
@@ -1435,13 +1438,13 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         hp.ptr = (unsigned long long*) (dplan_dev_ + ptr_off_);
         hp.miss = mdev;
         hp.cap = (int) sink_.cap;
-        if (!v2k::resolve_hit_plan(hp, hit_stream_)) {
+        if (!v2k::resolve_hit_plan(hp, hs)) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": resolve_hit_plan failed"; return;
         }
-        if (cudaMemcpyAsync(mhost, mdev, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
-                            hit_stream_) != cudaSuccess ||
-            cudaEventRecord(ev_miss_, hit_stream_) != cudaSuccess ||
-            cudaEventRecord(ev_hit_a_, hit_stream_) != cudaSuccess) {
+        cudaMemcpyAsync(mhost, mdev, (size_t) (sink_.cap + 1) * 4, cudaMemcpyDeviceToHost,
+                        hs) != cudaSuccess ||
+        cudaEventRecord(ev_miss_, hs) != cudaSuccess ||
+        cudaEventRecord(ev_hit_a_, hs) != cudaSuccess) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass miss copy failed";
             return;
         }
@@ -1453,16 +1456,16 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         // publish never launches a VRAM group here, and on a zero-miss layer its dispatch is skipped entirely, so
         // gating the pair on the bypass and recording it on hit_stream_ keeps the span real for every layer-window
         // instead of leaving a pair of events unrecorded for the probe to read.
-        t1_rec(layer, 13, hit_stream_);
+        t1_rec(layer, 13, hs);
         sk::native_expert_grouped(L, hp.ptr, hp.start, hp.counts, hp.dst, hp.tok, (int64_t) sink_.cap,
-                                  (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, bp_out_, (void*) hit_stream_, 0);
-        t1_rec(layer, 14, hit_stream_);
+                                  (int64_t) sink_.cap, nat_xq_win_, dhit_scratch_, bp_out_, (void*) hs, 0);
+        t1_rec(layer, 14, hs);
         if (cudaGetLastError() != cudaSuccess) {
             failed_ = true;
             err_ = "execute layer " + std::to_string(layer) + ": native_expert_grouped (device plan) failed";
             return;
         }
-        if (cudaEventRecord(ev_hit_b_, hit_stream_) != cudaSuccess) {
+        if (cudaEventRecord(ev_hit_b_, hs) != cudaSuccess) {
             failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": the bypass event b failed"; return;
         }
         ++bp_layers_;
@@ -2118,6 +2121,15 @@ bool CompositionHook::bypass_open(std::string& err) {
     if (cudaStreamCreateWithFlags(&hit_stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "CompositionHook: the bypass stream failed"; return false;
     }
+    // §333-A DIAGNOSTIC (not a shipping lever): HYDRAGEN_V2_HIT_BYPASS_SERIAL=1 runs the plan kernel and the
+    // grouped launch on the WINDOW stream instead of hit_stream_.  Nothing about the plan, the rows or the
+    // combine changes - only whether the launch overlaps the publish, the CPU pool and the PCIe share.  It is how
+    // the bypass's run-to-run nondeterminism is bisected: serial-and-identical means an ordering gap, serial-and-
+    // different means the device plan itself.
+    bp_serial_ = env_on("HYDRAGEN_V2_HIT_BYPASS_SERIAL", false);
+    if (bp_serial_)
+        std::fprintf(stderr, "v2 hit bypass: SERIAL diagnostic - the device plan and launch run on the window "
+                             "stream (no overlap; wall time will be worse than the shipped path)\n");
     return true;
 }
 
