@@ -997,7 +997,11 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
         if (qsa) {
             if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
-            failed_ = true; err_ = "gdn_state_in failed"; return;
+            failed_ = true;
+            // The CUDA error the launch actually carried: a bare "gdn_state_in failed" makes a deferred device
+            // fault look like a bug in this kernel, when the string says which one it really was.
+            err_ = std::string("gdn_state_in failed: ") + cudaGetErrorString(cudaGetLastError());
+            return;
         }
     }
 
