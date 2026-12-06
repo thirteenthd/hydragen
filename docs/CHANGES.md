@@ -2018,3 +2018,55 @@ STATE ON MERGED hydragen-v2 @ 8048c4cd: T=4 decode 40.19 ms/win (pool 12.68) bea
    - **Gates (`334-A`, hard stop for Architect review before merge; rebase onto merged `334-B1` if `334-B1` merges first):** same-binary `T=1` host delta `>= -1.5 ms/win` (targeting `T=1 <= 17.5 ms`, aim `<= 16.5 ms`; `C1 >= 54.45 tok/s` on the `>= 3,600`-slot base, aim `57+ tok/s`), `T=4 <= 40.5 ms`, `RES_VERIFY 0`, `leaks 0`, `plan_rejects 0`, `#2065 == 0`, `canary 5/5`, `337/339` control-identical units.
 
 **Stage 2 (`334-C` — Prefill GPU Kernel Parity `1,208 -> 2,200+ tok/s`):** Queued behind `nsight-systems-2025.5.2` install on `ms01` (sudo password required; requested on Item #1) or CUDA-event micro-profiling fallback. Target: close the `4,612 ms` non-expert sweep (`GDN 1,370 + QSA 1,237 + HC 1,064 + norm+head+PLE 647 + shared 295`) to `>= 2,000 tok/s` (aim `2,200+`), unlocking M1b C4 gates (`>= 72 / >= 75 tok/s`, gaps `< 12%`).
+
+**§333-A run 2 addendum (applied from thirteenthd/pubwait-333 b7a9cda0 by tail-append, 2026-12-06):** the bypass pair re-run on the tcocs-on base (full v2-332b-tcocs lever set incl. CHUNK_SAVE, churn 107,797 MiB, hits 21): regression LARGER there - T=1 19.45->21.37 ms (+1.92), T=4 40.16->44.85 (+4.69), C1 48.5->44.2, hit 90.33->87.82, skip 27.09%, 0 plan mismatches; verdict independent of prefix configuration; disposition unchanged (RETIRED unmerged).
+
+**Run 2, on the tcocs-on base (coordinator `msg_950b6c49f024`: the 284 gates were written against the 20/20-hit /
+~108 GB-churn base, so the primary configuration is Track B's full lever set INCLUDING
+`HYDRAGEN_V2_PREFIX_CHUNK_SAVE=1`, the `v2-332b-tcocs` set).** Same branch binary `d3df8fb3f2bd3963945138b101f28910`,
+same pinned rig env, one lever added, one env var between arms. Arms `v2-333a-tcocs-ctl` / `v2-333a-tcocs-bp`,
+`/var/tmp/opt333/status-333a-tcocs.txt`.
+
+| gate (284) | 331f cadence 1 | tcocs-ctl | tcocs-bp |
+|---|---|---|---|
+| C1 decode tok/s >= 54.45 | 50.9 | 48.5 FAIL | 44.2 FAIL |
+| C1 wall s (info) | 51.8 | 53.4 | 57.2 |
+| C4 decode tok/s (info) | 23.7 | 48.6 | 44.9 |
+| C4 fleet tok/s (info) | 29.4 | 55.0 | 51.0 |
+| T=1 host ms/window (284: <= 15) | 18.66 | 19.45 FAIL | 21.37 FAIL |
+| T=4 host ms/window (284: <= 33) | 40.43 | 40.16 FAIL | 44.85 FAIL |
+| T=4 pool ms/window (info) | 13.38 | 12.46 | 17.02 |
+| churn MiB (331f band 125,664-141,520) | 125664 | 107797 | 112409 |
+| census hit % (info) | 90.29 | 90.33 | 87.82 |
+| C1-wave hit % (info) | 91.04 | 87.63 | 85.73 |
+| C4-wave hit % (info) | 90.08 | 91.08 | 88.40 |
+| residency ms/window (from 1.914) | 1.914 | 1.493 | 1.544 |
+| swaps/window (from 17.78) | 17.78 | 15.13 | 15.82 |
+| live slots >= 3,200 | 3792 | 3253 PASS | 3280 PASS |
+| fill C1/C4 (== 1.00) | 1.00/1.00 | 1.00/1.00 | 1.00/1.00 |
+| canary | 5/5 | 4/5 | 4/5 |
+| PRIME prefill_tps | 1207.0 | 1176.1 | 1197.0 |
+| spin_wait_nodes == 0 | 0 | 0 PASS | 0 PASS |
+| census leaks == 0 | 0 | 0 PASS | 0 PASS |
+| plan_rejects == 0 | 0 | 0 PASS | 0 PASS |
+| RES_VERIFY mismatches == 0 | 0 | 0 PASS | 0 PASS |
+| bypass: skipped layer-windows | n/a | no bypass line (env off) | 201168 layers, skipped 54501 (27.09%), mismatches 0 |
+
+`v2-333a-tcocs-ctl: windows 4197 decisions 4197; cross_leaks None; churn 107,797 MiB`;
+`v2-333a-tcocs-bp: windows 4211 decisions 4211; cross_leaks None; churn 112,409 MiB`.
+The tcocs lever set reproduces the base the gates were written against: churn 107,797 MiB against the merge record's
+~108,217, bulk rows 70,848 (under the recalibrated 85K gate), `v2 serve prefix cache: on hits 21 ... touch 1
+chunk_save 1 no_reown 1 touch_owner 1`, census hit 90.33%.
+
+**The bypass's cost is larger on the tcocs base, not smaller.** Plain-default prefix base: T=1 +1.58 ms (19.82 →
+21.40), T=4 +3.79 ms (40.19 → 43.98), churn +9,214 MiB, hit −1.50 points. tcocs base: T=1 +1.92 ms (19.45 → 21.37),
+T=4 +4.69 ms (40.16 → 44.85), churn +4,612 MiB, hit −2.51 points. The skip fires at the same rate on both bases
+(27.68% and 27.09% of layer-windows) and the device/host plan agreement stays exact (0 mismatches, 889,910 rows
+computed from the device plan on the tcocs arm), so the verdict does not depend on which prefix configuration is
+used: the bypass is a decode-wall regression on both, and it is worse at T=4 where the zero-miss share is ~10%.
+
+**Base-side movement, recorded so the two are not conflated.** On the tcocs base the CONTROL arm reads C1 48.5
+against the 331f row's 50.9, live slots 3,253 against 3,792, churn 107,797 against 125,664, canary 4/5 against 5/5,
+PRIME 1,176.1 against 1,207.0. Both 284 decode gates fail on the control before the bypass is switched on, on either
+prefix configuration. The canary 4/5 is present in both tcocs arms and in no `401b2087`-base arm, so it travels with
+the merged prefix line, not with this branch.
