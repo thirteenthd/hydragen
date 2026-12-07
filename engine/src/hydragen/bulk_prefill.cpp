@@ -138,13 +138,15 @@ int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2
 void* pf_fused_slot = nullptr;      // [pf_rows_ * K] int32: fused::group's pair -> dm row map
 void* pf_fused_src = nullptr;       // [pf_rows_ * K] int32: fused::group's dm row -> token map
 void* pf_fring = nullptr;           // pf_fring_slots_ x pf_slot_bytes_: the cross-layer blob ring
+uint8_t* pf_hring = nullptr;        // 2 x pf_fring_slots_ blobs of PINNED host staging (unregistered source ranges)
 cudaEvent_t* pf_f_ev_copy = nullptr;  // [pf_fring_slots_]: a slot's H2D has landed
 cudaEvent_t* pf_f_ev_calc = nullptr;  // [pf_fring_slots_]: a slot's batch has been consumed
 int32_t* pf_h_ids[4] = {};          // pinned router readbacks, one layer of slack each
 cudaEvent_t pf_ev_pub[4] = {};      // ... and their events
 std::vector<int32_t> pf_f_seq;          // the pass's streamed (layer * NE + expert), layer-major then expert order
 std::vector<int32_t> pf_f_seq_start;    // [n_layers + 1]: seq index where each layer's blobs start
-int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0;   // probe counters
+int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0, pf_f_staged_ = 0;   // probe counters
+// (staged = the blob's source range is not registered, so it was memcpy'd into the pinned host ring first)
 // The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
 // how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
 inline bool pf_fused_covered_all() {
@@ -364,6 +366,8 @@ void CompositionHook::bulk_free_buffers() {
     // §334-C1 Step 3: the zero-host-sync arm's maps, cross-layer ring, its events and its router readbacks.
     f(pf_fused_slot); f(pf_fused_src); f(pf_fring);
     pf_fused_slot = pf_fused_src = pf_fring = nullptr;
+    if (pf_hring) cudaFreeHost(pf_hring);
+    pf_hring = nullptr;
     for (int i = 0; pf_f_ev_copy && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_copy[i]);
     for (int i = 0; pf_f_ev_calc && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_calc[i]);
     delete[] pf_f_ev_copy; delete[] pf_f_ev_calc;
@@ -634,6 +638,15 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             dev(&pf_fused_slot, (size_t) capE * 4, "fused pair -> dm row map");
             dev(&pf_fused_src, (size_t) capE * 4, "fused dm row -> token map");
             dev(&pf_fring, (size_t) pf_fring_slots_ * pf_slot_bytes_, "fused cross-layer blob ring");
+            // Pinned host staging for source ranges the arena did not register: a pageable DMA runs at a fraction of
+            // the link, so those blobs are memcpy'd here and the DMA reads pinned memory.  Host RAM, not card RAM;
+            // 2 x the device ring so a staging slot is free by the issue bound (see pf_issue).
+            if (!pf_hring) {
+                if (cudaMallocHost((void**) &pf_hring, (size_t) (2 * pf_fring_slots_) * pf_slot_bytes_) != cudaSuccess) {
+                    err = "bulk: the fused pinned staging ring failed";
+                    return false;
+                }
+            }
             pf_f_ev_copy = new cudaEvent_t[pf_fring_slots_];
             pf_f_ev_calc = new cudaEvent_t[pf_fring_slots_];
             for (int i = 0; i < pf_fring_slots_; ++i) {
@@ -1157,7 +1170,20 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
             uint8_t* dst = (uint8_t*) pf_fring + slot * pf_slot_bytes_;
             const int64_t nb = (int64_t) sk::cpu::expert_layout().blob_bytes((size_t) l);
-            if (cudaMemcpyAsync(dst, src, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+            // Per entry, exactly as the frozen engine's walk decides (prefill.cpp:4406): a blob whose source range the
+            // arena registered goes straight over the link; the rest sit on pageable file pages, and a pageable DMA
+            // runs at a fraction of the link's rate, so those are copied into the pinned staging ring on the host
+            // first.  The staging ring is twice as deep as the device ring: at issue time k <= consumed + ring, so the
+            // slot's previous occupant is index k - 2*ring <= consumed - ring, whose copy the compute stream has
+            // already waited on and therefore completed - so reusing it needs no host sync.
+            const uint8_t* hsrc = src;
+            if (!model_->expert_source().pinned((int) l, (int) e)) {
+                uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
+                std::memcpy(hs, src, (size_t) nb);
+                hsrc = hs;
+                ++pf_f_staged_;
+            }
+            if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
                 err = "bulk: the fused expert pull failed"; return false;
             }
             if (cudaEventRecord(pf_f_ev_copy[slot], p.copy_stream) != cudaSuccess) {
@@ -1895,11 +1921,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
 
         if (use_fused && f.had_d) strata::prefill::fused::set_down_rotation(false, nullptr);
         if (pf_fused_on()) {
-            std::fprintf(stderr, "pf fused waves: layers %lld waves %lld staged_fallbacks %d ring %d streamed %lld launches %lld resident %lld\n",
+            std::fprintf(stderr, "pf fused waves: layers %lld waves %lld staged_fallbacks %d ring %d streamed %lld "
+                                 "launches %lld resident %lld host_staged %lld\n",
                          (long long) pf_fused_layers_, (long long) pf_fused_waves_,
                          strata::prefill::fused::staged_blob_fallbacks(),
                          pf_fring_slots_, (long long) pf_f_streamed_, (long long) pf_f_launches_,
-                         (long long) pf_f_resident_);
+                         (long long) pf_f_resident_, (long long) pf_f_staged_);
             std::fflush(stderr);
         }
         if (pf_probe_ && cudaEventRecord(p.cs1, p.copy_stream) != cudaSuccess) {
