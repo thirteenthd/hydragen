@@ -335,6 +335,7 @@ struct Engine {
     struct CkEntry {
         char* block = nullptr;             // pinned host: the stream state at `pos_next`
         int64_t block_bytes = 0;           // §334-B3: what that block was cut at (the indexer section grows with depth)
+        bool block_pinned = false;         // §334-B3: cudaHostAlloc or ::free - the two frees are not interchangeable
         int64_t pos_next = 0;
         int64_t owner = -1;                // the slot id whose conversation this boundary belongs to
         std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
@@ -342,10 +343,16 @@ struct Engine {
     };
     std::unordered_map<uint64_t, CkEntry> ckpt;
     std::deque<uint64_t> ckpt_lru;         // oldest first; the front is the first conversation to lose its pins
-    std::vector<std::pair<char*, int64_t>> ckpt_free;   // recycled state blocks (ptr, capacity)
+    // §334-B3: one state block is ~85 MB at 22K-token depth, and a deepening conversation always needs a bigger
+    // one than the boundary it replaces, so the recycle list would otherwise keep every superseded block for the
+    // life of the process (124 saves on a 23-module bench).  Blocks carry how they were allocated, because
+    // cudaFreeHost and ::free are not interchangeable.
+    struct CkBlock { char* p; int64_t bytes; bool pinned; };
+    std::vector<CkBlock> ckpt_free;         // recycled state blocks (ptr, capacity, pinned)
     std::unordered_map<PageId, int32_t> ck_refs;                  // the cache's own hold, per page
     std::unordered_map<PageId, std::pair<int32_t, uint64_t>> ck_where;   // layer + key, for the release
     int64_t ckpt_bytes = 0, ck_pages = 0;
+    int64_t ckpt_free_bytes = 0, ck_blocks_freed = 0;   // the free list's footprint, and what the bound released
     int64_t prefix_hits = 0, prefix_cells = 0, prefix_saves = 0, prefix_evicts = 0, prefix_pressure = 0;
     // §333-B: the per-slot depth trim used to ck_drop whatever it retired, so a boundary the running streams
     // share - the 16,763-token prime at C4 - vanished for all of them as soon as one saved deeper than
@@ -481,11 +488,38 @@ void ck_release_pages(Engine& E, Engine::CkEntry& e) {
     e.keys.clear();
 }
 
+// Hand a superseded state block to the recycle list, keeping that list under a byte budget.  The budget exists
+// because the indexer section made blocks two orders of magnitude bigger than the GDN/PLE state they used to be:
+// a deepening conversation replaces its own boundary at every save, and the old block can never serve that
+// conversation again.  When the list overflows, the SMALLEST blocks go first - they are the ones a deep save
+// can never reuse, so they are the cheapest capacity to give back.  0 disables recycling entirely.
+void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
+    if (!blk) return;
+    E.ckpt_free.push_back({blk, bytes, pinned});
+    E.ckpt_free_bytes += bytes;
+    static const int64_t budget = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_PREFIX_STATE_FREE_MIB");
+        const int64_t mib = v ? std::atoll(v) : 512;
+        return (mib > 0 ? mib : 0) * 1024 * 1024;
+    }();
+    while (E.ckpt_free_bytes > budget && !E.ckpt_free.empty()) {
+        size_t best = 0;
+        for (size_t i = 1; i < E.ckpt_free.size(); ++i)
+            if (E.ckpt_free[i].bytes < E.ckpt_free[best].bytes) best = i;
+        const Engine::CkBlock dead = E.ckpt_free[best];
+        E.ckpt_free.erase(E.ckpt_free.begin() + (long long) best);
+        E.ckpt_free_bytes -= dead.bytes;
+        ++E.ckpt_blocks_freed;
+        if (dead.pinned) cudaFreeHost(dead.p); else std::free(dead.p);
+    }
+}
+
 void ck_drop(Engine& E, uint64_t key) {
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
     ck_release_pages(E, it->second);
-    if (it->second.block) E.ckpt_free.push_back({it->second.block, it->second.block_bytes});
+    if (it->second.block)
+        ck_retire_block(E, it->second.block, it->second.block_bytes, it->second.block_pinned);
     E.ckpt.erase(it);
     for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
         if (*q == key) { E.ckpt_lru.erase(q); break; }
@@ -568,7 +602,7 @@ bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
 // the prefix that reaches it.  The state is complete at this instant - every cell below `p` was fed by an
 // earlier window, and this window has not begun - which is why the save sits with the seal and not with the
 // window end.
-void ck_save(Engine& E, Slot& r) {
+void ck_save(Engine& E, Slot& r, const char* site) {
     if (!E.o.prefix_cache || r.keys.empty()) return;
     const int64_t Q = E.n_qsa;
     const int64_t logical = (int64_t) r.keys.size();
@@ -585,9 +619,11 @@ void ck_save(Engine& E, Slot& r) {
     if (need > E.ckpt_bytes) E.ckpt_bytes = need;      // the high-water mark, for the census
     char* blk = nullptr;
     int64_t blk_bytes = 0;
+    bool blk_pinned = false;
     for (size_t i = E.ckpt_free.size(); i-- > 0;) {
-        if (E.ckpt_free[i].second >= need) {
-            blk = E.ckpt_free[i].first; blk_bytes = E.ckpt_free[i].second;
+        if (E.ckpt_free[i].bytes >= need) {
+            blk = E.ckpt_free[i].p; blk_bytes = E.ckpt_free[i].bytes; blk_pinned = E.ckpt_free[i].pinned;
+            E.ckpt_free_bytes -= blk_bytes;
             E.ckpt_free.erase(E.ckpt_free.begin() + (long long) i);
             break;
         }
@@ -595,19 +631,36 @@ void ck_save(Engine& E, Slot& r) {
     if (!blk) {
         char* pinned = nullptr;
         if (cudaHostAlloc((void**) &pinned, (size_t) need, cudaHostAllocDefault) == cudaSuccess && pinned) {
-            blk = pinned; blk_bytes = need;
+            blk = pinned; blk_bytes = need; blk_pinned = true;
         } else {
             blk = (char*) std::malloc((size_t) need);   // unpinned still works; the copy is just slower
-            blk_bytes = need;
+            blk_bytes = need; blk_pinned = false;
         }
     }
     if (!blk) return;
     int64_t pos = 0;
-    if (!E.hook.save_state(r.id, blk, &pos)) { E.ckpt_free.push_back({blk, blk_bytes}); return; }
+    if (!E.hook.save_state(r.id, blk, &pos)) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
+    // §334-B3 discriminator: the same page boundary can be filed from the bulk-prefill pass or from the prompt
+    // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
+    // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
+    // whether the two paths agree on the bytes; 0 hashes every boundary.
+    static const int64_t dump_at = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP");
+        return v ? std::atoll(v) : -1;
+    }();
+    if (dump_at >= 0 && (dump_at == 0 || pos == dump_at)) {
+        uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
+        for (int64_t i = 0; i < need; ++i) { h ^= (unsigned char) blk[i]; h *= 1099511628211ULL; }
+        std::printf("state dump: site=%s boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
+                    site, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
+                    (long long) need, (unsigned long long) h);
+        std::fflush(stdout);
+    }
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
     e.block = blk;
     e.block_bytes = blk_bytes;
+    e.block_pinned = blk_pinned;
     e.pos_next = pos;
     e.owner = r.id;               // the budget is priced per conversation (see ck_trim / ck_drop_owner)
     for (int64_t i = 0; i < logical; ++i)
@@ -622,7 +675,7 @@ void ck_save(Engine& E, Slot& r) {
     if (it != E.ckpt.end()) {
         ck_release_pages(E, it->second);
         if (it->second.block && it->second.block != blk)
-            E.ckpt_free.push_back({it->second.block, it->second.block_bytes});
+            ck_retire_block(E, it->second.block, it->second.block_bytes, it->second.block_pinned);
         it->second = std::move(e);
     } else {
         E.ckpt[key] = std::move(e);
@@ -1178,14 +1231,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // only at the prompt end - so a stream that arrives later in the same wave finds the pages and no state,
         // and re-reads the whole chunk.  Saving at each sealed boundary inside the pass lets the second stream
         // adopt the work in flight.  Opt-in: it costs one host state copy per chunk.
-        if (prefix_chunk_save() && r.pos % E.geo.page_tokens == 0 && r.pos < boundary) ck_save(E, r);
+        if (prefix_chunk_save() && r.pos % E.geo.page_tokens == 0 && r.pos < boundary) ck_save(E, r, "bulk");
         // Reset server.py's #481 watchdog after every bulk chunk.
         std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
                     (double) (now_ms() - r.t_start));
         std::fflush(stdout);
     }
     if (r.pos == boundary && !r.keys.empty()) {
-        ck_save(E, r);
+        ck_save(E, r, "bulk-end");
     }
     return true;
 }
@@ -1241,7 +1294,7 @@ bool run_window(Engine& E) {
                 if ((int64_t) r.keys.size() <= logical) {
                     seal_pages(E, r, logical);
                     if (!no_window_save())
-                        ck_save(E, r);   // the state at this cell, plus the pins for the prefix that reaches it
+                        ck_save(E, r, "window");   // the state at this cell, plus the pins for the prefix that reaches it
                 }
             }
             if (p % E.geo.page_tokens == 0) {
@@ -1710,7 +1763,8 @@ int main(int argc, char** argv) {
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
-                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld\n",
+                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld "
+                "state_free_blocks %zu state_free_bytes %lld state_blocks_freed %lld\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
@@ -1718,7 +1772,8 @@ int main(int argc, char** argv) {
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
                 (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
-                (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes);
+                (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
+                (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ckpt_blocks_freed);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
