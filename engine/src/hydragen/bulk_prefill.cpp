@@ -71,6 +71,9 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/prefill/moe_fused.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/prefill/pf_fused_override.hpp"
 
 #include "hydragen/v2_kernels.hpp"
 #include "hydragen/pf_ffn.hpp"
@@ -95,6 +98,80 @@ inline int64_t pf_env_i64(const char* n, int64_t d) {
     const char* v = std::getenv(n);
     return v ? std::atoll(v) : d;
 }
+// §334-C1: Strata's own fused prompt expert kernels (strata_pf_own: src/prefill/moe_fused_iq.cu, #136).  Default ON
+// since the Step 3b merge ruling (Architect, ledger da2d58bd): HYDRAGEN_V2_PF_FUSED=0 is the clean revert and sets no
+// override, so every fused reader falls back to the environment and the shipped path is the f16 grouped GEMM again -
+// proven byte-identical to the pre-fused tree (md5 ed2b909505fa25799c8ed143885a8160 on the deterministic temp=0
+// harness).  With the override set, an unset STRATA_PF_FUSED reads as kPfFusedKernelsOnly and all 48 layers take the
+// fused int8 path without a second variable.
+inline bool pf_fused_on() {
+    static const bool on = [] {
+        if (!pf_env_on("HYDRAGEN_V2_PF_FUSED", true)) return false;
+        strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
+        return true;
+    }();
+    return on;
+}
+// §334-C1 Step 2: the frozen engine's own rule for which layers may run on the fused native kernels
+// (prefill.cpp:5365-5370): a Hadamard-folded layer only qualifies at block 128 on the trellis type pairs, whose
+// types native_supported() answers for only with STRATA_PF_FUSED_TQ=1.  Every other folded layer keeps the staged
+// path, so the fused arm must not take it either.
+inline bool pf_fused_layer_ok(const sk::cpu::NativeFmt& f) {
+    if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type)) return false;
+    if (!f.had_gu && !f.had_d) return true;
+    return f.had_block == 128 &&
+           ((f.gu_type == 145 && f.d_type == 146) || (f.gu_type == 144 && f.d_type == 144));
+}
+// The fused arm's buffers.  File-scope rather than Pf members because this line's file ownership is
+// bulk_prefill.cpp plus the CMake wiring - composition.hpp is not in it.  bulk_free_buffers() releases them.
+void* pf_fused_xa = nullptr;        // act_bytes(pf_rows_, n_embd): the layer input as int8, natural order
+void* pf_fused_ha = nullptr;        // act_bytes(pf_wave_entries_, n_ff): the SwiGLU image as int8
+void* pf_fused_scratch = nullptr;   // group_bytes(pf_wave_entries_, pf_wave_): the fused group tables
+bool pf_fused_all_ = false;         // every layer fused-covered: the FP16 FFN trio is not allocated
+int64_t pf_fused_waves_ = 0;        // waves that ran experts_native (probe counter)
+int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe counter)
+// §334-C1 Step 3: the zero-host-sync fused arm (prefill.cpp:5429-5499 ported).  The wave loop's per-layer plan is
+// replaced by a cross-layer blob stream on p.copy_stream plus fused::group() on the GPU, so the router readback,
+// the host counting sort and the plan upload leave the 48-layer loop entirely.  HYDRAGEN_V2_PF_FUSED_WAVE=1 keeps
+// the Step 2 arm (fused launches inside the wave loop) for A/B against it.
+bool pf_fused_ring_ = false;        // this pass takes the Step 3 arm
+int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 256)
+// §334-C1 Step 3b lever (c) (Architect ruling, ledger 8e5830b6): the ring streams the whole 48 x 512 blob set per
+// chunk whatever the row count, so its H2D per token is (48 x 512 x blob) / rows - 8 MB/tok at 7,168 rows but 38
+// MB/tok at 1,024, and a short prompt measured SLOWER than the OFF path (33.5 s vs 30.6 s on the temp=0 harness).
+// Below this row count a pass dispatches to the Step 2 routed-only fused wave arm instead, which streams only the
+// experts a wave actually routes.  The threshold is the crossover the Step 3b sweep measures; 0 keeps the ring on
+// every pass so the sweep can price it.
+int64_t pf_fused_min_rows_ = 0;     // HYDRAGEN_V2_PF_FUSED_MIN_ROWS
+void* pf_fused_slot = nullptr;      // [pf_rows_ * K] int32: fused::group's pair -> dm row map
+void* pf_fused_src = nullptr;       // [pf_rows_ * K] int32: fused::group's dm row -> token map
+void* pf_fring = nullptr;           // pf_fring_slots_ x pf_slot_bytes_: the cross-layer blob ring
+uint8_t* pf_hring = nullptr;        // 2 x pf_fring_slots_ blobs of PINNED host staging (unregistered source ranges)
+bool pf_f_free_copy_ = false;       // PROBE-only diagnostic: issue the ring's copies with no give-back wait
+cudaEvent_t* pf_f_ev_copy = nullptr;  // [pf_fring_slots_]: a slot's H2D has landed
+cudaEvent_t* pf_f_ev_calc = nullptr;  // [pf_fring_slots_]: a slot's batch has been consumed
+int32_t* pf_h_ids[4] = {};          // pinned router readbacks, one layer of slack each
+cudaEvent_t pf_ev_pub[4] = {};      // ... and their events
+std::vector<int32_t> pf_f_seq;          // the pass's streamed (layer * NE + expert), layer-major then expert order
+std::vector<int32_t> pf_f_seq_start;    // [n_layers + 1]: seq index where each layer's blobs start
+int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0, pf_f_staged_ = 0;   // probe counters
+// (staged = the blob's source range is not registered, so it was memcpy'd into the pinned host ring first)
+// The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
+// how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
+inline bool pf_fused_covered_all() {
+    if (!pf_fused_on()) return false;
+    const sk::cpu::ExpertLayout& xl = sk::cpu::expert_layout();
+    if (!xl.native || xl.n_layers <= 0 || (int64_t) xl.fmt.size() < xl.n_layers) return false;
+    for (int64_t l = 0; l < xl.n_layers; ++l)
+        if (!pf_fused_layer_ok(xl.fmt[(size_t) l])) return false;
+    return true;
+}
+// gather_f32_rows lives in pf_ffn.cu; declared here rather than in pf_ffn.hpp, which is outside this line's files.
+}  // namespace
+namespace v2ffn {
+void gather_f32_rows(const float* src, const int32_t* src_row, float* dst, int64_t rows, int width, cudaStream_t s);
+}
+namespace {
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
     if (cols <= 0) return false;
     if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 29)
@@ -162,13 +239,49 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         }
     pf_slot_bytes_ = (lay.max_blob + 255) & ~(size_t) 255;
 
+    // §334-C1 Step 3: price the zero-host-sync fused arm's buffers BEFORE the tier release below decides how much
+    // of the tier to keep, because they are large and the release is what funds them.  fused::group() groups the
+    // whole layer on the GPU, so experts_native's products are in the layer's entry space rather than a wave's:
+    // dm is rows*K*N floats (660.6 MiB at 7,168 rows on this geometry, against the wave loop's 151 MiB), ha is
+    // act_bytes(rows*K, n_ff) (92.9 MiB against 21.2), slot/src add rows*K*8, and the cross-layer ring adds
+    // pf_fring_slots_ * pf_slot_bytes_ (596 MiB at 256 slots, against the wave ring's 298).  Net +881 MiB at the
+    // shipped geometry, which the tier keep has to give up; bulk_close restores the tier either way.
+    // Lever (c) of the Step 3b ruling: the ring streams the whole 48 x 512 blob set per chunk whatever the row count,
+    // so on short chunks it moves 35.98 MB/tok against the wave arm's 9.10 and loses.  Measured crossover on one
+    // 4,096-token prompt (ring vs the Step 2 routed-only wave arm): 1,024 rows +48.0% worse, 2,048 +9.9%, 3,072 a wash,
+    // 4,096 -3.3% better.  Default 4,096: chunks below it take the wave arm, chunks at/above take the ring.
+    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 4096);
+    pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
+                     && max_rows >= pf_fused_min_rows_;
+    if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
+        fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
+                (long long) max_rows, (long long) pf_fused_min_rows_);
+    pf_fring_slots_ = pf_fused_ring_
+        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 256)))
+        : 0;
+    pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
+    int64_t pf_fused_extra = 0;
+    if (pf_fring_slots_ > 0) {
+        // A delta over the §329 census, which already prices the wave loop's dm/ha at wave-entry scale and the wave
+        // ring: Step 3 replaces both.  The wave ring and its pinned host twin go unused when this arm runs, so they
+        // come back as room.
+        const sc::ModelGeometry& gg = model_->geometry();
+        const int64_t rows_k = max_rows * (int64_t) topk_;
+        const int64_t we = pf_wave_entries_;
+        pf_fused_extra = (rows_k - we) * (int64_t) gg.n_embd * 4        // dm: wave rows -> layer entry rows
+                       + (rows_k - we) * (int64_t) gg.n_ff * 9 / 8      // ha, same widening
+                       + rows_k * 8                                     // slot + src
+                       + (int64_t) (pf_fring_slots_ - pf_ring_slots_) * (int64_t) pf_slot_bytes_   // ring swap
+                       + (8ll << 20);                                   // group tables and slack
+    }
+
     // §325 ruling (tier release during bulk prime): release the ~6.4 GB VRAM expert tier's physical segments so
     // 4-7K-row chunks stream experts from RAM without competing against the decode tier.  The VMM virtual range
     // stays reserved, and `bulk_close` (or `begin_window` at the prompt->decode transition) restores and refills
     // it via the 07f76352 residency-break mechanism.  Small chunks that already fit beside the tier keep it warm.
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
-    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20);
+    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
     // §329 arm (a): HYDRAGEN_V2_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
     // pass instead of releasing the whole thing.  The slice is trimmed to what actually fits beside the pass
     // (kept + est_need + headroom <= free) and rounded DOWN to a segment boundary, so a keep request can never
@@ -194,7 +307,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             // per-row buffers plus 1,291 MB that does not scale with rows (copy ring, entry-space FFN
             // images, GDN row blocks, dequant scratch); at 4,352 rows the model says 3,031 MiB against
             // 3,024 MiB measured.  Round the keep DOWN to whole segments so it can never exceed the room.
-            pf_need = max_rows * 433868ll + (1291ll << 20);
+            pf_need = max_rows * 433868ll + (1291ll << 20) + pf_fused_extra;
             room = (int64_t) f_before + tier_target_bytes_ - pf_need - (512ll << 20);
             keep_bytes = std::min(keep_ask_mib << 20, room);
             if (keep_bytes < 0) keep_bytes = 0;
@@ -266,6 +379,24 @@ void CompositionHook::bulk_free_buffers() {
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
     f(p.deq_w); f(p.xh); f(p.xbf); f(p.hc_xn16); f(p.hc_lo16); f(p.hc_gated); f(p.bounds_dev);
     f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
+    // §334-C1 Step 2: the fused arm's buffers (file-scope: composition.hpp is outside this line's ownership).
+    f(pf_fused_xa); f(pf_fused_ha); f(pf_fused_scratch);
+    pf_fused_xa = pf_fused_ha = pf_fused_scratch = nullptr;
+    // §334-C1 Step 3: the zero-host-sync arm's maps, cross-layer ring, its events and its router readbacks.
+    f(pf_fused_slot); f(pf_fused_src); f(pf_fring);
+    pf_fused_slot = pf_fused_src = pf_fring = nullptr;
+    if (pf_hring) cudaFreeHost(pf_hring);
+    pf_hring = nullptr;
+    for (int i = 0; pf_f_ev_copy && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_copy[i]);
+    for (int i = 0; pf_f_ev_calc && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_calc[i]);
+    delete[] pf_f_ev_copy; delete[] pf_f_ev_calc;
+    pf_f_ev_copy = pf_f_ev_calc = nullptr;
+    for (int i = 0; i < 4; ++i) {
+        if (pf_h_ids[i]) cudaFreeHost(pf_h_ids[i]);
+        pf_h_ids[i] = nullptr;
+        if (pf_ev_pub[i]) cudaEventDestroy(pf_ev_pub[i]);
+        pf_ev_pub[i] = nullptr;
+    }
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep); g(p.h_ring);
@@ -462,7 +593,8 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev((void**) &p.head_logits, (size_t) sk::kFusedGrWideT * n_vocab_ * 4, "head_logits");
     dev(&p.xil, (int64_t) sk::native_q8_1_il_bytes((int) zmax, (int) sk::kFusedGrMaxT), "xil");
     dev((void**) &p.plan_dev, (size_t) plan_words * 4, "plan_dev");
-    dev((void**) &p.ring, (size_t) pf_ring_slots_ * pf_slot_bytes_, "expert ring");
+    if (pf_fring_slots_ == 0)
+        dev((void**) &p.ring, (size_t) pf_ring_slots_ * pf_slot_bytes_, "expert ring");
     dev((void**) &p.keep_dev, 16 * 4, "keep");
     dev((void**) &p.nkeep_dev, 4, "nkeep");
     dev(&p.expert_scratch, sk::native_expert_scratch_bytes(pf_wave_entries_, g.n_ff), "expert scratch");
@@ -483,10 +615,75 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     // The FP16 tensor-core FFN works in the plan's sorted ENTRY space, so these are sized by the wave's entry
     // cap rather than by the chunk's rows: the gathered activations, the gate/up product, its FP16 SwiGLU, and
     // the down product before the scatter back into token-major parts rows.
-    dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
-    dev((void**) &p.gu_out, (size_t) pf_wave_entries_ * 2 * g.n_ff * 4, "fp16 gate/up product");
-    dev((void**) &p.hh, (size_t) pf_wave_entries_ * g.n_ff * 2, "fp16 swiglu image");
-    dev((void**) &p.dm, (size_t) pf_wave_entries_ * N * 4, "fp16 down product");
+    // §334-C1 Step 2: when the fused prompt kernels cover every layer, the FP16 tensor-core FFN's entry-space trio
+    // (xf / gu_out / hh: 180 MiB at wave_entries 16,384 on this geometry) is never touched and p.dm is reused as the
+    // fused down product.  The fused arm pays act_bytes(rows, n_embd) + act_bytes(wave_entries, n_ff) + the group
+    // tables instead: net -147 MiB at the shipped geometry, which is what keeps live_slots off the floor.
+    pf_fused_all_ = false;
+    if (pf_fused_on()) {
+        const sk::cpu::ExpertLayout& xl = sk::cpu::expert_layout();
+        pf_fused_all_ = xl.native && xl.n_layers > 0 && (int64_t) xl.fmt.size() >= xl.n_layers;
+        int n_sup = 0, n_fold = 0;
+        for (int64_t l = 0; l < xl.n_layers; ++l) {
+            const sk::cpu::NativeFmt& fl = xl.fmt[(size_t) l];
+            if (strata::prefill::fused::native_supported(fl.gu_type, fl.d_type)) ++n_sup;
+            if (fl.had_gu || fl.had_d) ++n_fold;
+            if (!pf_fused_layer_ok(fl)) pf_fused_all_ = false;
+        }
+        std::fprintf(stderr, "pf fused layers: covered %d of %lld  native_supported %d  hadamard-folded %d\n",
+                     pf_fused_all_ ? (int) xl.n_layers : 0, (long long) xl.n_layers, n_sup, n_fold);
+        std::fflush(stderr);
+    }
+    if (!pf_fused_all_) {
+        dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
+        dev((void**) &p.gu_out, (size_t) pf_wave_entries_ * 2 * g.n_ff * 4, "fp16 gate/up product");
+        dev((void**) &p.hh, (size_t) pf_wave_entries_ * g.n_ff * 2, "fp16 swiglu image");
+    }
+    // §334-C1 Step 3: with the zero-host-sync arm, experts_native works in the LAYER's entry space (fused::group
+    // groups all rows*K pairs at once), so dm/ha/scratch widen from the wave's cap to the chunk's, and the arm adds
+    // group()'s two maps plus the cross-layer blob ring and its events.  The wave ring and its pinned host twin are
+    // not allocated at all: the wave loop never runs on this arm.
+    const int64_t pf_f_rows = pf_fring_slots_ ? capE : pf_wave_entries_;
+    dev((void**) &p.dm, (size_t) pf_f_rows * N * 4, "fp16 down product");
+    if (pf_fused_all_) {
+        dev(&pf_fused_xa, (size_t) strata::prefill::fused::act_bytes((int64_t) pf_rows_, (int64_t) g.n_embd),
+            "fused int8 activations");
+        dev(&pf_fused_ha, (size_t) strata::prefill::fused::act_bytes(pf_f_rows, (int64_t) g.n_ff),
+            "fused int8 swiglu image");
+        dev(&pf_fused_scratch,
+            (size_t) strata::prefill::fused::group_bytes(pf_f_rows, pf_fring_slots_ ? (int) NE : (int) pf_wave_),
+            "fused group tables");
+        if (pf_fring_slots_ > 0) {
+            dev(&pf_fused_slot, (size_t) capE * 4, "fused pair -> dm row map");
+            dev(&pf_fused_src, (size_t) capE * 4, "fused dm row -> token map");
+            dev(&pf_fring, (size_t) pf_fring_slots_ * pf_slot_bytes_, "fused cross-layer blob ring");
+            // Pinned host staging for source ranges the arena did not register: a pageable DMA runs at a fraction of
+            // the link, so those blobs are memcpy'd here and the DMA reads pinned memory.  Host RAM, not card RAM;
+            // 2 x the device ring so a staging slot is free by the issue bound (see pf_issue).
+            if (!pf_hring) {
+                if (cudaMallocHost((void**) &pf_hring, (size_t) (2 * pf_fring_slots_) * pf_slot_bytes_) != cudaSuccess) {
+                    err = "bulk: the fused pinned staging ring failed";
+                    return false;
+                }
+            }
+            pf_f_ev_copy = new cudaEvent_t[pf_fring_slots_];
+            pf_f_ev_calc = new cudaEvent_t[pf_fring_slots_];
+            for (int i = 0; i < pf_fring_slots_; ++i) {
+                if (cudaEventCreateWithFlags(&pf_f_ev_copy[i], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&pf_f_ev_calc[i], cudaEventDisableTiming) != cudaSuccess) {
+                    err = "bulk: the fused ring events failed";
+                    return false;
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                pin((void**) &pf_h_ids[i], (size_t) capE * 4, "fused router readback");
+                if (cudaEventCreateWithFlags(&pf_ev_pub[i], cudaEventDisableTiming) != cudaSuccess) {
+                    err = "bulk: the fused publish event failed";
+                    return false;
+                }
+            }
+        }
+    }
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
@@ -507,7 +704,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
     pin((void**) &p.h_grp_start, (size_t) (capE + 1) * 4, "h_grp_start");
     pin((void**) &p.h_grp_ptr, (size_t) capE * 8, "h_grp_ptr");
-    if (ok) {
+    if (ok && pf_fring_slots_ == 0) {
         // Pinned host staging ring for async PCIe Gen4 DMA of expert blobs (falls back to pageable if OOM).
         if (cudaHostAlloc((void**) &p.h_ring, (size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_,
                           cudaHostAllocDefault) != cudaSuccess) {
@@ -930,7 +1127,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     if (pf_nanscan_) {
         // Poison the two buffers a missing write would otherwise hide: an unfilled ring slot reads as whatever
         // cudaMalloc left there, and a stale parts row reads as the previous chunk's answer.
-        cudaMemsetAsync(p.ring, 0x7f, (size_t) pf_ring_slots_ * pf_slot_bytes_, s);
+        if (p.ring) cudaMemsetAsync(p.ring, 0x7f, (size_t) pf_ring_slots_ * pf_slot_bytes_, s);
+        if (pf_fring) cudaMemsetAsync(pf_fring, 0x7f, (size_t) pf_fring_slots_ * pf_slot_bytes_, s);
         cudaMemsetAsync(p.parts, 0x7f, (size_t) n * K * N * 4, s);
     }
 
@@ -947,6 +1145,85 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (!pf_stage_ || p.st_n[k] >= Pf::pf_stage_slots_) return;
         cudaEventRecord(p.st_b[k][p.st_n[k]], s);
         ++p.st_n[k];
+    };
+
+    // §334-C1 Step 3: the cross-layer blob stream, built before the first layer runs.  Which blobs the chunk must
+    // bring in is a residency question, not a routing one - every (layer, expert) the tier does not hold, in layer
+    // then expert order - so the answer exists up front and the router never has to reach the host
+    // (prefill.cpp:4362-4416's StreamEntry walk, minus the peer-held and kva cases v2 does not have).  An expert the
+    // routing does not pick still gets a slot and is given back with its batch, exactly as the frozen engine does.
+    size_t pf_k_issued = 0, pf_k_consumed = 0;
+    if (pf_fring_slots_ > 0) {
+        pf_f_seq.clear();
+        pf_f_seq_start.assign((size_t) g.n_layers + 1, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            pf_f_seq_start[(size_t) l] = (int32_t) pf_f_seq.size();
+            for (int64_t e = 0; e < NE; ++e) {
+                const int32_t slot = res_.empty() ? -1 : res_[(size_t) l * NE + (size_t) e];
+                if (slot >= 0) continue;
+                pf_f_seq.push_back((int32_t) (l * NE + e));
+            }
+        }
+        pf_f_seq_start[(size_t) g.n_layers] = (int32_t) pf_f_seq.size();
+        for (int i = 0; i < pf_fring_slots_; ++i)
+            if (cudaEventRecord(pf_f_ev_calc[i], s) != cudaSuccess) {
+                err = "bulk: the fused ring open event failed"; return false;
+            }
+        std::fprintf(stderr, "pf fused ring: %d slots x %lld B, %zu blobs to stream of %lld possible (%lld tier hits)\n",
+                     pf_fring_slots_, (long long) pf_slot_bytes_, pf_f_seq.size(),
+                     (long long) (g.n_layers * NE), (long long) (g.n_layers * NE) - (long long) pf_f_seq.size());
+        std::fflush(stderr);
+    }
+    // Issue the ring's H2D copies up to (exclusive) seq index `upto`, in order on the copy stream.  A slot's reuse
+    // waits on the GPU event its consuming batch records - never on the host - so the copy stream runs as far ahead
+    // of the compute as the ring allows and the host never blocks inside the layer loop.
+    auto pf_issue = [&](size_t upto) -> bool {
+        for (; pf_k_issued < upto; ++pf_k_issued) {
+            const int32_t le = pf_f_seq[pf_k_issued];
+            const int64_t l = le / NE, e = le % NE;
+            const size_t slot = pf_k_issued % (size_t) pf_fring_slots_;
+            // Diagnostic arm for the Step 3b attribution: with the ring's give-back wait in place, the copies-only and
+            // compute-only and full walls all land within 13% of each other (3,012 / 2,887 / 3,273 ms), which means the
+            // copy stream is being paced by the compute stream through ev_calc rather than by the link.  Dropping the
+            // wait measures the raw H2D rate in the real blob shape against the real source pages.  The copies then
+            // race the batches that read the same slots, so this arm is for timing only and never leaves PROBE.
+            if (!pf_f_free_copy_ && cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot], 0) != cudaSuccess) {
+                err = "bulk: the fused ring wait failed"; return false;
+            }
+            const uint8_t* src = model_->expert_source().blob_stable((int) l, (int) e);
+            if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+            uint8_t* dst = (uint8_t*) pf_fring + slot * pf_slot_bytes_;
+            const int64_t nb = (int64_t) sk::cpu::expert_layout().blob_bytes((size_t) l);
+            // Per entry, exactly as the frozen engine's walk decides (prefill.cpp:4406): a blob whose source range the
+            // arena registered goes straight over the link; the rest sit on pageable file pages, and a pageable DMA
+            // runs at a fraction of the link's rate, so those are copied into the pinned staging ring on the host
+            // first.  The staging ring is twice as deep as the device ring: at issue time k <= consumed + ring, so the
+            // slot's previous occupant is index k - 2*ring <= consumed - ring, whose copy the compute stream has
+            // already waited on and therefore completed - so reusing it needs no host sync.
+            const uint8_t* hsrc = src;
+            if (!pf_skip_h2d_) {   // Step 3b diagnostic arm: the compute stage with no blobs over the link
+            if (!model_->expert_source().pinned((int) l, (int) e)) {
+                uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
+                std::memcpy(hs, src, (size_t) nb);
+                hsrc = hs;
+                ++pf_f_staged_;
+            }
+            if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+                err = "bulk: the fused expert pull failed"; return false;
+            }
+            }
+            if (cudaEventRecord(pf_f_ev_copy[slot], p.copy_stream) != cudaSuccess) {
+                err = "bulk: the fused ring copy event failed"; return false;
+            }
+            pf_stats_.ring_slots++;
+            pf_stats_.h2d_bytes += nb;
+            ++pf_f_streamed_;
+            if (pf_probe_) {
+                uint8_t& seen = p.seen_blob[(size_t) l * (size_t) NE + (size_t) e];
+                if (seen) ++p.probe_refetch; else { seen = 1; ++p.probe_distinct; }
+            }
+        }
+        return true;
     };
 
     for (int64_t layer = 0; layer < g.n_layers; ++layer) {
@@ -1218,7 +1495,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (!w_router) return false;
         bfmm(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N, (int) NE, n);
         sk::native_router_top10_multi(p.router_logits, p.ids, p.w, (int) n, (void*) s);
-        if (cudaMemcpyAsync(p.h_ids, p.ids, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        // §334-C1 Step 3: on the zero-host-sync arm the router readback goes to a four-deep pinned ring and is not
+        // waited on here at all - the residency census below reads it three layers late, by which time the GPU has
+        // long since produced it.  The wave loop's arm keeps its single buffer and its in-layer wait.
+        if (pf_fring_slots_ > 0) {
+            const int pb = (int) layer & 3;
+            if (cudaMemcpyAsync(pf_h_ids[pb], p.ids, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaEventRecord(pf_ev_pub[pb], s) != cudaSuccess) {
+                err = "bulk: the fused publish staging failed"; return false;
+            }
+        } else if (cudaMemcpyAsync(p.h_ids, p.ids, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
             cudaMemcpyAsync(p.h_w, p.w, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
             cudaEventRecord(ev_pub_, s) != cudaSuccess) { err = "bulk: the publish staging failed"; return false; }
 
@@ -1268,9 +1554,22 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         if (pf_dbg_) { tend(&t_rtr_sh, "rtr+sh"); cudaEventRecord(p.te0, s); }
 
         const auto t_pub0 = std::chrono::steady_clock::now();   // §328 B1: the router readback's host stall
+        if (pf_fring_slots_ > 0) {
+            // The census, not the critical path: layer l-3's readback has been on the GPU's stream for three layers,
+            // so this wait costs the pass nothing while the tier still sees every layer's routing.
+            if (layer >= 3) {
+                const int pb = (int) (layer - 3) & 3;
+                if (cudaEventSynchronize(pf_ev_pub[pb]) != cudaSuccess) {
+                    err = "bulk: the fused publish event failed"; return false;
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                res_svc_.note((int) (layer - 3), pf_h_ids[pb], n * K);
+            }
+        } else {
         if (cudaEventSynchronize(ev_pub_) != cudaSuccess) { err = "bulk: the publish event failed"; return false; }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         res_svc_.note((int) layer, p.h_ids, n * K);
+        }
         if (pf_probe_) p.h_pub += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_pub0).count();
 
@@ -1284,8 +1583,30 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::hadamard_rows(p.mixed, p.xr, (int) n, (int) N, f.had_block, had_sx_, (void*) s);
             xsrc = p.xr;
         }
+        // §334-C1 Step 2: the fused prompt arm.  quantize_act_native once per layer over the chunk's rows in natural
+        // order; experts_native then reads each entry's activation row through the plan's token-row array, so no
+        // gather into entry space is needed.  A Hadamard-folded down rotates inside experts_native between
+        // set_down_rotation(true, signs) and the reset after the layer's waves (prefill.cpp:5425 / 5501).
+        const bool use_fused = pf_fused_all_ && pf_fused_layer_ok(f);
+        if (use_fused) {
+            if (f.had_d) strata::prefill::fused::set_down_rotation(true, had_sh_);
+            strata::prefill::fused::quantize_act_native(xsrc, n, (int) N, pf_fused_xa, (void*) s);
+            ++pf_fused_layers_;
+        }
         const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
         const bool use_i8 = pf_i8_ && sk::native_expert_i8_prompt(L, pf_avg * pf_wave_);
+        // §334-C1: what Strata's fused prompt kernels would take for this chunk - whether the shipped quant pair is
+        // covered on this card, and the activation / grouping scratch the fused launch needs.  Read-only report: the
+        // fused launch itself lands with the parity-gated arm.
+        if (pf_fused_on() && layer == 0)
+            std::fprintf(stderr,
+                         "pf fused: native_supported %d gu_type %d d_type %d  rows %lld  act_bytes %.1f MiB"
+                         "  group_bytes %.1f MiB  staged_fallbacks %d  override %d\n",
+                         strata::prefill::fused::native_supported(L.gu_type, L.d_type) ? 1 : 0, L.gu_type, L.d_type,
+                         (long long) n, strata::prefill::fused::act_bytes(n, (int) N) / 1048576.0,
+                         strata::prefill::fused::group_bytes(n * K, (int) NE) / 1048576.0,
+                         strata::prefill::fused::staged_blob_fallbacks(),
+                         strata::prefill::pf_fused_override().load());
         bool fallback_q_ready = false;
         auto ensure_fallback_q = [&]() {
             if (fallback_q_ready) return;
@@ -1302,6 +1623,9 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
 
         // Counting sort entries by expert, then sort active experts by descending row count (§326) so hot experts
         // pack together and gemm_iq_f16_grouped's grid.y = n_groups * ceil(max_take / 256) launches minimal empty CTAs.
+        // §334-C1 Step 3: fused::group() does this on the GPU from p.ids, so on the ring arm the host never reads
+        // the router's output at all - active_e stays empty and the wave loop below runs zero iterations.
+        if (pf_fring_slots_ == 0) {
         const auto t_sort0 = std::chrono::steady_clock::now();   // §328 B1: the host-side routing sort
         std::fill(cnt.begin(), cnt.end(), 0);
         for (int64_t e = 0; e < n * K; ++e) ++cnt[(size_t) p.h_ids[e]];
@@ -1319,6 +1643,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             p.h_sort += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_sort0).count();
             p.probe_layer_distinct += (int64_t) active_e.size();
+        }
         }
 
         const int64_t blob_bytes = (int64_t) lay.blob_bytes((size_t) layer);
@@ -1354,7 +1679,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 p.h_grp_start[n_groups] = (int32_t) n_entries;
                 const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
                 if (slot >= 0) { ++pf_stats_.tier_hits; all_h2d = false; }
-                if (pf_probe_ && (slot < 0 || pf_f16ffn_)) {
+                if (pf_probe_ && (slot < 0 || (pf_f16ffn_ && !use_fused))) {
                     // A blob this pass has already streamed in an earlier chunk is a redundant reload: the
                     // §328 B1 term that separates v2's MB/tok from the frozen arm's.
                     uint8_t& seen = p.seen_blob[(size_t) layer * (size_t) NE + (size_t) e];
@@ -1427,7 +1752,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 int64_t rpos = 0;
                 for (int gg = 0; gg < n_groups; ++gg) {
                     const int32_t slot = wave_slot[(size_t) gg];
-                    const bool seat = (slot < 0) || pf_f16ffn_;
+                    const bool seat = (slot < 0) || (pf_f16ffn_ && !use_fused);
                     if (!seat) {
                         p.h_grp_ptr[gg] = (unsigned long long) model_->experts().device_slot((size_t) slot);
                         continue;
@@ -1494,7 +1819,24 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 std::fflush(stderr);
             }
             bool ffn_f16 = pf_skip_ffn_ && n_groups > 0;   // diagnostic arm: no routed FFN launch at all
-            if (!pf_skip_ffn_ && pf_f16ffn_ && n_groups > 0) {
+            // §334-C1 Step 2: the fused launch, mirroring prefill.cpp:8235-8249.  One Batch for the wave's groups -
+            // their blob pointers are already in p.h_grp_ptr, the resident ones at their device slot, the streamed
+            // ones at the ring - the group bounds are the plan's own group-start array, and the down product lands in
+            // p.dm for the existing scatter into token-major parts rows.
+            if (!pf_skip_ffn_ && use_fused && n_groups > 0 && n_groups <= strata::prefill::fused::kMaxBatch) {
+                const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+                strata::prefill::fused::Batch fb;
+                fb.e0 = 0;
+                fb.e1 = n_groups;
+                for (int gg = 0; gg < n_groups; ++gg) fb.blob[gg] = (const uint8_t*) p.h_grp_ptr[gg];
+                strata::prefill::fused::group_bounds(p.plan_dev + 4, n_groups, pf_fused_scratch, (void*) s);
+                strata::prefill::fused::want_dm_f16(false);
+                strata::prefill::fused::experts_native(fb, ng, n_groups, n_entries, pf_fused_scratch, pf_fused_xa,
+                                                       p.plan_dev + 4 + (capE + 1) + capE, pf_fused_ha, p.dm, (void*) s);
+                v2ffn::scatter_f32_rows(p.dm, p.plan_dev + 4 + (capE + 1), p.parts, n_entries, (int) N, s);
+                ffn_f16 = true;
+                ++pf_fused_waves_;
+            } else if (!pf_skip_ffn_ && pf_f16ffn_ && p.xf && n_groups > 0) {
                 const uint8_t* run = d_run;
                 v2ffn::gather_f16_rows(xsrc, p.plan_dev + 4 + (capE + 1) + capE, p.xf, n_entries, (int) N, s);
                 bool ok = sk::gemm_iq_f16_grouped(L.gu_type, run, (size_t) layer_stride, (int) (2 * g.n_ff),
@@ -1539,6 +1881,84 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             ++global_wave;
         }
 
+        // §334-C1 Step 3: the zero-host-sync expert stage (prefill.cpp:5429-5499 ported).  group() puts the chunk's
+        // rows*K pairs into expert order on the GPU; the launches then walk the layer's experts in batches of at
+        // most kMaxBatch, at most a third of the ring streamed per batch, and each batch joins the copy stream
+        // through an event.  Nothing here reads the router, the plan or a ring slot back to the host.
+        if (pf_fring_slots_ > 0) {
+            if (!use_fused) { err = "bulk: the fused ring arm met a layer the fused kernels do not cover"; return false; }
+            // The ring's free window is [consumed, consumed + ring): a slot may only be re-issued once the batch
+            // that read its previous occupant has been launched, because that launch is what enqueues the
+            // cudaEventRecord the copy stream waits on.  Issuing past that window makes the wait refer to an older
+            // record and lets a copy overwrite a slot a pending batch still reads - the frozen engine's give_back
+            // (prefill.cpp:5496-5499) is the same invariant.
+            const int64_t ahead = std::min<int64_t>(layer + 2, g.n_layers);
+            const size_t want = (size_t) pf_f_seq_start[(size_t) ahead];
+            if (!pf_issue(pf_f_free_copy_ ? std::min(want, pf_k_issued + (size_t) 2048)
+                                          : std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
+            const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+            strata::prefill::fused::group(p.ids, n * K, (int) K, (int) NE, pf_fused_scratch,
+                                          (int32_t*) pf_fused_slot, (int32_t*) pf_fused_src, (void*) s);
+            const size_t kend = (size_t) pf_f_seq_start[(size_t) layer + 1];
+            size_t k = (size_t) pf_f_seq_start[(size_t) layer];
+            const size_t per = std::max<size_t>(1, (size_t) pf_fring_slots_ / 3);
+            const int per_launch = strata::prefill::fused::kMaxBatch;
+            const int32_t lbase = (int32_t) (layer * NE);
+            for (int32_t e = 0; e < NE; ) {
+                strata::prefill::fused::Batch b;
+                b.e0 = e;
+                const size_t k0 = k;
+                for (; e < NE && e - b.e0 < per_launch; ++e) {
+                    if (k < kend && pf_f_seq[k] == lbase + e) {
+                        if (k - k0 == per) break;   // at most a third of the ring streamed per launch (prefill.cpp:5433)
+                        b.blob[e - b.e0] = (const uint8_t*) pf_fring +
+                                           (k % (size_t) pf_fring_slots_) * pf_slot_bytes_;
+                        ++k;
+                    } else {                        // not streamed: resident, read in place at its device slot
+                        const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
+                        if (slot < 0) { err = "bulk: the fused blob stream lost an expert"; return false; }
+                        b.blob[e - b.e0] = (const uint8_t*) model_->experts().device_slot((size_t) slot);
+                        ++pf_f_resident_;
+                        ++pf_stats_.tier_hits;
+                    }
+                }
+                b.e1 = e;
+                if (k > k0 &&
+                    cudaStreamWaitEvent(s, pf_f_ev_copy[(k - 1) % (size_t) pf_fring_slots_], 0) != cudaSuccess) {
+                    err = "bulk: the fused ring join failed"; return false;
+                }
+                strata::prefill::fused::want_dm_f16(false);
+                if (!pf_skip_ffn_) {   // Step 3b diagnostic arm: the H2D stream with no expert kernels competing
+                strata::prefill::fused::experts_native(b, ng, (int) NE, n * K, pf_fused_scratch, pf_fused_xa,
+                                                       (const int32_t*) pf_fused_src, pf_fused_ha, p.dm, (void*) s);
+                }
+                for (size_t kk = k0; kk < k; ++kk)
+                    if (cudaEventRecord(pf_f_ev_calc[kk % (size_t) pf_fring_slots_], s) != cudaSuccess) {
+                        err = "bulk: the fused slot release failed"; return false;
+                    }
+                // The batch just launched is what frees those slots: advance the watermark and refill the ring to
+                // the top of its window, so the copy stream stays a full ring ahead of the compute (prefill.cpp:5498).
+                pf_k_consumed = std::max(pf_k_consumed, k);
+                if (!pf_issue(pf_f_free_copy_ ? std::min(want, pf_k_issued + (size_t) 2048)
+                                              : std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
+                ++pf_f_launches_;
+            }
+            // parts stays pair-major, the layout native_moe_combine_multi already reads: pair p's product sits at
+            // dm row slot[p], so the combine is a gather by group()'s map rather than the wave plan's scatter.
+            v2ffn::gather_f32_rows(p.dm, (const int32_t*) pf_fused_slot, p.parts, n * K, (int) N, s);
+            pf_stats_.entries += n * K;
+        }
+
+        if (use_fused && f.had_d) strata::prefill::fused::set_down_rotation(false, nullptr);
+        if (pf_fused_on()) {
+            std::fprintf(stderr, "pf fused waves: layers %lld waves %lld staged_fallbacks %d ring %d streamed %lld "
+                                 "launches %lld resident %lld host_staged %lld\n",
+                         (long long) pf_fused_layers_, (long long) pf_fused_waves_,
+                         strata::prefill::fused::staged_blob_fallbacks(),
+                         pf_fring_slots_, (long long) pf_f_streamed_, (long long) pf_f_launches_,
+                         (long long) pf_f_resident_, (long long) pf_f_staged_);
+            std::fflush(stderr);
+        }
         if (pf_probe_ && cudaEventRecord(p.cs1, p.copy_stream) != cudaSuccess) {
             err = "bulk: the copy span event failed"; return false;
         }
@@ -1558,6 +1978,19 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
         st_end(ST_COMB);
         if (pf_dbg_) tend(&t_exp, "exp");
+    }
+
+    // §334-C1 Step 3: the census lags the pass by three layers, so the last three layers' routing is noted here -
+    // their readbacks landed long ago and the tier's census stays complete.
+    if (pf_fring_slots_ > 0) {
+        for (int64_t l = std::max<int64_t>(0, g.n_layers - 3); l < g.n_layers; ++l) {
+            const int pb = (int) (l & 3);
+            if (cudaEventSynchronize(pf_ev_pub[pb]) != cudaSuccess) {
+                err = "bulk: the fused publish event failed"; return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            res_svc_.note((int) l, pf_h_ids[pb], n * K);
+        }
     }
 
     // The tier retargets on the pass's own routing census when the tier is still resident; when bulk_open released
