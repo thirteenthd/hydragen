@@ -135,10 +135,18 @@ int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe co
 // the Step 2 arm (fused launches inside the wave loop) for A/B against it.
 bool pf_fused_ring_ = false;        // this pass takes the Step 3 arm
 int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 256)
+// §334-C1 Step 3b lever (c) (Architect ruling, ledger 8e5830b6): the ring streams the whole 48 x 512 blob set per
+// chunk whatever the row count, so its H2D per token is (48 x 512 x blob) / rows - 8 MB/tok at 7,168 rows but 38
+// MB/tok at 1,024, and a short prompt measured SLOWER than the OFF path (33.5 s vs 30.6 s on the temp=0 harness).
+// Below this row count a pass dispatches to the Step 2 routed-only fused wave arm instead, which streams only the
+// experts a wave actually routes.  The threshold is the crossover the Step 3b sweep measures; 0 keeps the ring on
+// every pass so the sweep can price it.
+int64_t pf_fused_min_rows_ = 0;     // HYDRAGEN_V2_PF_FUSED_MIN_ROWS
 void* pf_fused_slot = nullptr;      // [pf_rows_ * K] int32: fused::group's pair -> dm row map
 void* pf_fused_src = nullptr;       // [pf_rows_ * K] int32: fused::group's dm row -> token map
 void* pf_fring = nullptr;           // pf_fring_slots_ x pf_slot_bytes_: the cross-layer blob ring
 uint8_t* pf_hring = nullptr;        // 2 x pf_fring_slots_ blobs of PINNED host staging (unregistered source ranges)
+bool pf_f_free_copy_ = false;       // PROBE-only diagnostic: issue the ring's copies with no give-back wait
 cudaEvent_t* pf_f_ev_copy = nullptr;  // [pf_fring_slots_]: a slot's H2D has landed
 cudaEvent_t* pf_f_ev_calc = nullptr;  // [pf_fring_slots_]: a slot's batch has been consumed
 int32_t* pf_h_ids[4] = {};          // pinned router readbacks, one layer of slack each
@@ -237,10 +245,16 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // act_bytes(rows*K, n_ff) (92.9 MiB against 21.2), slot/src add rows*K*8, and the cross-layer ring adds
     // pf_fring_slots_ * pf_slot_bytes_ (596 MiB at 256 slots, against the wave ring's 298).  Net +881 MiB at the
     // shipped geometry, which the tier keep has to give up; bulk_close restores the tier either way.
-    pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false);
+    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 0);
+    pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
+                     && max_rows >= pf_fused_min_rows_;
+    if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
+        fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
+                (long long) max_rows, (long long) pf_fused_min_rows_);
     pf_fring_slots_ = pf_fused_ring_
         ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 256)))
         : 0;
+    pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
     int64_t pf_fused_extra = 0;
     if (pf_fring_slots_ > 0) {
         // A delta over the §329 census, which already prices the wave loop's dm/ha at wave-entry scale and the wave
@@ -1163,7 +1177,12 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             const int32_t le = pf_f_seq[pf_k_issued];
             const int64_t l = le / NE, e = le % NE;
             const size_t slot = pf_k_issued % (size_t) pf_fring_slots_;
-            if (cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot], 0) != cudaSuccess) {
+            // Diagnostic arm for the Step 3b attribution: with the ring's give-back wait in place, the copies-only and
+            // compute-only and full walls all land within 13% of each other (3,012 / 2,887 / 3,273 ms), which means the
+            // copy stream is being paced by the compute stream through ev_calc rather than by the link.  Dropping the
+            // wait measures the raw H2D rate in the real blob shape against the real source pages.  The copies then
+            // race the batches that read the same slots, so this arm is for timing only and never leaves PROBE.
+            if (!pf_f_free_copy_ && cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot], 0) != cudaSuccess) {
                 err = "bulk: the fused ring wait failed"; return false;
             }
             const uint8_t* src = model_->expert_source().blob_stable((int) l, (int) e);
@@ -1177,6 +1196,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             // slot's previous occupant is index k - 2*ring <= consumed - ring, whose copy the compute stream has
             // already waited on and therefore completed - so reusing it needs no host sync.
             const uint8_t* hsrc = src;
+            if (!pf_skip_h2d_) {   // Step 3b diagnostic arm: the compute stage with no blobs over the link
             if (!model_->expert_source().pinned((int) l, (int) e)) {
                 uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
                 std::memcpy(hs, src, (size_t) nb);
@@ -1185,6 +1205,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             }
             if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
                 err = "bulk: the fused expert pull failed"; return false;
+            }
             }
             if (cudaEventRecord(pf_f_ev_copy[slot], p.copy_stream) != cudaSuccess) {
                 err = "bulk: the fused ring copy event failed"; return false;
@@ -1868,7 +1889,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             // (prefill.cpp:5496-5499) is the same invariant.
             const int64_t ahead = std::min<int64_t>(layer + 2, g.n_layers);
             const size_t want = (size_t) pf_f_seq_start[(size_t) ahead];
-            if (!pf_issue(std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
+            if (!pf_issue(pf_f_free_copy_ ? std::min(want, pf_k_issued + (size_t) 2048)
+                                          : std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
             const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
             strata::prefill::fused::group(p.ids, n * K, (int) K, (int) NE, pf_fused_scratch,
                                           (int32_t*) pf_fused_slot, (int32_t*) pf_fused_src, (void*) s);
@@ -1901,8 +1923,10 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                     err = "bulk: the fused ring join failed"; return false;
                 }
                 strata::prefill::fused::want_dm_f16(false);
+                if (!pf_skip_ffn_) {   // Step 3b diagnostic arm: the H2D stream with no expert kernels competing
                 strata::prefill::fused::experts_native(b, ng, (int) NE, n * K, pf_fused_scratch, pf_fused_xa,
                                                        (const int32_t*) pf_fused_src, pf_fused_ha, p.dm, (void*) s);
+                }
                 for (size_t kk = k0; kk < k; ++kk)
                     if (cudaEventRecord(pf_f_ev_calc[kk % (size_t) pf_fring_slots_], s) != cudaSuccess) {
                         err = "bulk: the fused slot release failed"; return false;
@@ -1910,7 +1934,8 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 // The batch just launched is what frees those slots: advance the watermark and refill the ring to
                 // the top of its window, so the copy stream stays a full ring ahead of the compute (prefill.cpp:5498).
                 pf_k_consumed = std::max(pf_k_consumed, k);
-                if (!pf_issue(std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
+                if (!pf_issue(pf_f_free_copy_ ? std::min(want, pf_k_issued + (size_t) 2048)
+                                              : std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
                 ++pf_f_launches_;
             }
             // parts stays pair-major, the layout native_moe_combine_multi already reads: pair p's product sits at
