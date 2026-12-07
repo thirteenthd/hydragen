@@ -649,10 +649,10 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     if (dump_at >= 0 && (dump_at == 0 || pos == dump_at)) {
         uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
         for (int64_t i = 0; i < need; ++i) { h ^= (unsigned char) blk[i]; h *= 1099511628211ULL; }
-        std::printf("state dump: site=%s boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
-                    site, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
-                    (long long) need, (unsigned long long) h);
-        std::fflush(stdout);
+        std::fprintf(stderr, "state dump: site=%s boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
+                     site, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
+                     (long long) need, (unsigned long long) h);
+        std::fflush(stderr);
     }
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
