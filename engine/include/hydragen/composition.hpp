@@ -177,19 +177,28 @@ public:
     const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
-    /// history, the two PLE predecessor ids, and the cell the stream has reached.  The sealed pages carry the
-    /// KV; this carries what the recurrence remembers.  A conversation cache needs BOTH at the same boundary:
-    /// adopt the pages, load this, and the next request starts feeding at that cell instead of re-reading it.
-    /// Host-backed rather than StreamStatePool's device checkpoints on purpose: 63 MiB per entry in VRAM prices
-    /// the cache in the same slots the expert tier is fighting for, and the copy costs ~3 ms either way.
+    /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
+    /// predecessor ids, and the cell the stream has reached.  The sealed pages carry the KV and the pooled indexer
+    /// keys; this carries what the recurrence remembers and the indexer is still accumulating.  A conversation
+    /// cache needs BOTH at the same boundary: adopt the pages, load this, and the next request starts feeding at
+    /// that cell instead of re-reading it.  Host-backed rather than StreamStatePool's device checkpoints on
+    /// purpose: 63 MiB per entry in VRAM prices the cache in the same slots the expert tier is fighting for, and
+    /// the copy costs ~3 ms either way.
     int64_t state_bytes(int64_t stream_id) const;
-    /// §334-B3 instrument: the field split of a saved block - [gdn_state][gdn_conv][ple_hist][ple_prev][pos_next],
-    /// the exact order CompositionHook::save_state writes.  A whole-block hash mismatch cannot say which field
-    /// moved, and the amendment's byte-level hunt is a question about fields.  Read-only getters; the shipped
-    /// path never calls them (the only caller is inside the HYDRAGEN_V2_STATE_DUMP block).
+    /// §334-B3 instrument: the field split of a saved block -
+    /// [gdn_state][gdn_conv][ple_hist][idx_state][ple_prev][pos_next], the exact order
+    /// CompositionHook::save_state writes.  A whole-block hash mismatch cannot say which field moved, and the
+    /// amendment's byte-level hunt is a question about fields.  Read-only getters; the shipped path never calls
+    /// them (the only caller is inside the HYDRAGEN_V2_STATE_DUMP block).
     int64_t state_gdn_state_bytes() const;
     int64_t state_gdn_conv_bytes() const;
     int64_t state_ple_bytes() const;
+    /// §334-B3 root cause (msg_1705c439e7dc): the indexer running state now rides the block.  native_qsa_indexer
+    /// .cu populates idx_dead only at pos==0 and qsa_select.cu reads it on every later block selection, so an
+    /// adopted stream that never restores it selects QSA blocks with an all-zero spare key.  It is ~2 KiB per QSA
+    /// layer, not the pooled keys: idx_pooled stays out, exactly as the §334-B2 audit established.
+    int64_t state_idx_floats_per_layer() const;
+    int64_t state_idx_bytes() const;
     bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out);
     bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next);
 

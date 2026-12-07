@@ -1757,3 +1757,25 @@ concurrent windows.  The sampling-key gap (`min_p`, `penalty_repeat`, `penalty_f
 **§334-B3 instrument upgrade 2: field-level checkpoint hashes, numeric summaries and the slot id (Track B, 2026-12-07, on hold):** The Architect's amendment asks for per-field max|diff| over gdn_state, gdn_conv, ple_hist, ple_prev and pos_next so no field can hide as missing or corrupt inside normal kernel rounding, and the first byte-diff join showed the block hash cannot answer that question - and that without a stream id a cross-run join is forced to compare multisets of hashes at a boundary rather than one stream.  `CompositionHook::state_gdn_state_bytes`, `state_gdn_conv_bytes` and `state_ple_bytes` tile a saved block in the exact order `save_state` writes it; the `HYDRAGEN_V2_STATE_DUMP` block now carries `slot=` on every line, prints a hash per field, and prints max|x| and sum|x| per float field, with ple_prev and pos_next printed as exact values.  Still inside the env-gated branch, still no shipped-path call site.
 
 **§334-B3 instrument upgrade 3: the adoption side of the checkpoint round trip (Track B, 2026-12-07, on hold):** The same-path temp=0 parity test (--prefill-chunk 16, a 256->320 two-turn prompt, cold vs adopt, both arms entirely through run_window) FAILED at max|dlogit| 0.655 with the pre-adoption logits byte-identical, so the kernel-family confound is out and the adoption delta is real.  The field hunt now needs the other half of the round trip: the dump/print code moved into `ck_dump_block`, which the save sites call as before and `ck_adopt` now calls after `load_state` with the entry's own block length and `pos_next`, printing `state load: site=adopt` plus the same per-field hashes and max/sum summaries.  One run can then say whether the bytes that went into a block are the bytes that came out of it.  Still inside the `HYDRAGEN_V2_STATE_DUMP` branch, still no shipped-path call site.
+
+## 334-B3 root cause: the QSA indexer running state was not in the checkpoint (2026-12-07)
+
+Architect audit (msg_1705c439e7dc) found the mechanism behind the same-path parity FAIL
+(max|dlogit| 0.655000 at pos=320 after 64 adopted decode steps, with the boundary logits byte-identical).
+
+- `native_qsa_indexer.cu` `append_first` populates `b.dead` (`c.qsa[qi].idx_dead`) ONLY at `pos==0`, and
+  `qsa_select.cu` (`b == n_bid`) READS `idx_dead` on every subsequent QSA block selection for the whole
+  conversation.  `CompositionHook::save_state`/`load_state` never serialized it, so every adopted stream ran
+  its whole adopted run with `idx_dead` all zeros.  Now serialized per QSA layer: `idx_tail` then `idx_dead`
+  then `idx_block_pos`, i.e. `(idx_block-1)*idx_dim*4 + idx_dim*4 + 4` = 2,052 B per layer, 24,624 B across
+  12 QSA layers against a 66,289,688 B block.  `idx_pooled` stays out, exactly as the §334-B2 audit
+  established: the pooled keys ride the co-paged index pages, the running state does not.
+- `load_state` sync order: the leading `cudaDeviceSynchronize()` drained the device BEFORE the copies, but
+  those H2D copies issue on the legacy default stream from a pinned `cudaHostAlloc` block while the window
+  kernels run on `E.ex.stream()` (`cudaStreamNonBlocking`), so they returned asynchronously against the
+  stream about to read the state.  Added a second `cudaDeviceSynchronize()` after the last copy.  Also moved
+  the `saved_pos` check ahead of every copy, so a block that does not match the offered boundary leaves the
+  stream exactly as it was instead of half-writing the handle.
+- The `HYDRAGEN_V2_STATE_DUMP` instrument prints `idx_state` (bytes + hash) and `idx_state max/sum` over the
+  float part only, so the field hunt covers the new section.
+

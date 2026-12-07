@@ -622,9 +622,9 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
                  verb, site, (long long) slot, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens),
                  (long long) pos, (long long) need, (unsigned long long) fnv(blk, need));
     const int64_t gs = E.hook.state_gdn_state_bytes(), gc = E.hook.state_gdn_conv_bytes(),
-                  ph = E.hook.state_ple_bytes();
-    const int64_t tl = need - gs - gc - ph;
-    if (gs > 0 && gc > 0 && ph > 0 && tl == 3 * (int64_t) sizeof(int64_t)) {
+                  ph = E.hook.state_ple_bytes(), ix = E.hook.state_idx_bytes();
+    const int64_t tl = need - gs - gc - ph - ix;
+    if (gs > 0 && gc > 0 && ph > 0 && ix >= 0 && tl == 3 * (int64_t) sizeof(int64_t)) {
         auto absd = [](double v) { return v < 0.0 ? -v : v; };
         auto stats_bf16 = [&](const char* p, int64_t n, double& mx, double& sum) {
             mx = 0.0; sum = 0.0;                       // bf16: the 16 high bits of an IEEE float
@@ -641,26 +641,37 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
                 double a = absd((double) f); if (a > mx) mx = a; sum += a;
             }
         };
-        double m1, s1, m2, s2, m3, s3;
+        double m1, s1, m2, s2, m3, s3, m4 = 0.0, s4 = 0.0;
         stats_bf16(blk, gs, m1, s1);
         stats_f32(blk + gs, gc, m2, s2);
         stats_f32(blk + gs + gc, ph, m3, s3);
+        // The indexer span is per layer [idx_tail][idx_dead][idx_block_pos]; the stats cover the two float
+        // fields only, so the int32 counter is never read as a float.
+        const int64_t fl = E.hook.state_idx_floats_per_layer();
+        const int64_t layer_bytes = fl * (int64_t) sizeof(float) + (int64_t) sizeof(int32_t);
+        for (int64_t off = 0; ix > 0 && off + layer_bytes <= ix; off += layer_bytes) {
+            double mm, ss;
+            stats_f32(blk + gs + gc + ph + off, fl * (int64_t) sizeof(float), mm, ss);
+            if (mm > m4) m4 = mm;
+            s4 += ss;
+        }
         int64_t pv0 = 0, pv1 = 0, pn = 0;
-        std::memcpy(&pv0, blk + gs + gc + ph, sizeof pv0);
-        std::memcpy(&pv1, blk + gs + gc + ph + sizeof pv0, sizeof pv1);
-        std::memcpy(&pn, blk + gs + gc + ph + 2 * (int64_t) sizeof(int64_t), sizeof pn);
+        std::memcpy(&pv0, blk + gs + gc + ph + ix, sizeof pv0);
+        std::memcpy(&pv1, blk + gs + gc + ph + ix + sizeof pv0, sizeof pv1);
+        std::memcpy(&pn, blk + gs + gc + ph + ix + 2 * (int64_t) sizeof(int64_t), sizeof pn);
         std::fprintf(stderr,
                      "state %s parts: slot=%lld pos_next=%lld gdn_state=%lld/%016llx gdn_conv=%lld/%016llx "
-                     "ple_hist=%lld/%016llx ple_prev=%lld,%lld pos_next_field=%lld\n",
+                     "ple_hist=%lld/%016llx idx_state=%lld/%016llx ple_prev=%lld,%lld pos_next_field=%lld\n",
                      verb, (long long) slot, (long long) pos,
                      (long long) gs, (unsigned long long) fnv(blk, gs),
                      (long long) gc, (unsigned long long) fnv(blk + gs, gc),
                      (long long) ph, (unsigned long long) fnv(blk + gs + gc, ph),
+                     (long long) ix, (unsigned long long) fnv(blk + gs + gc + ph, ix),
                      (long long) pv0, (long long) pv1, (long long) pn);
         std::fprintf(stderr,
                      "state %s stats: slot=%lld pos_next=%lld gdn_state max=%.9g sum=%.9g | "
-                     "gdn_conv max=%.9g sum=%.9g | ple_hist max=%.9g sum=%.9g\n",
-                     verb, (long long) slot, (long long) pos, m1, s1, m2, s2, m3, s3);
+                     "gdn_conv max=%.9g sum=%.9g | ple_hist max=%.9g sum=%.9g | idx_state max=%.9g sum=%.9g\n",
+                     verb, (long long) slot, (long long) pos, m1, s1, m2, s2, m3, s3, m4, s4);
     }
     std::fflush(stderr);
 }

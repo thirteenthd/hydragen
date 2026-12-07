@@ -1769,24 +1769,43 @@ void CompositionHook::residency_break(int64_t min_swaps) {
     res_svc_.break_epoch(min_swaps);
 }
 
-// §334-B2 amendment (Architect audit): the QSA indexer's running state is NOT part of the checkpoint.  Its pooled
-// block keys live in the pool's co-paged index component (kCompIdx), ck_pin pins those pages along with the KV
-// pages, and gather_indexer rebuilds the per-layer indexer rows from them, so serializing idx_pooled/idx_tail/
-// idx_dead/idx_block_pos copied 62.5 MB per 22K-token stream into every block for a copy nothing reads: blocks
-// went from ~22 MiB to 84.7 MB, 36 entries reached 47.9 GB of engine RSS, and the board hit the VRAM cliff.
-// The defect-4 hypothesis was wrong in its remedy - the state was already carried, by the pages.
+// §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).
+// The pooled indexer block keys are NOT part of the checkpoint and must not be: they live in the pool's
+// co-paged index component (kCompIdx), ck_pin pins those pages along with the KV pages, and gather_indexer
+// rebuilds the per-layer indexer rows from them.  Serializing idx_pooled copied 62.5 MB per 22K-token stream
+// into every block for a copy nothing reads - blocks went from ~22 MiB to 84.7 MB, 36 entries reached 47.9 GB
+// of engine RSS, and the board hit the VRAM cliff.  That half of the earlier note stands.
+// What the earlier note got wrong is the running state.  native_qsa_indexer.cu append_first populates
+// b.dead (c.qsa[qi].idx_dead) ONLY at pos==0, and qsa_select.cu reads idx_dead on every subsequent QSA block
+// selection for the whole conversation, so an adopted stream that never had it restored selects blocks with
+// an all-zero spare key.  idx_tail (the raw tail of the block being filled) and idx_block_pos are the same
+// class of state.  None of them is carried by the pages.  They are small: per QSA layer that is
+// (idx_block-1)*idx_dim*4 + idx_dim*4 + 4 bytes, about 2 KiB, ~24 KiB for the whole stream against a
+// 66 MB block.  They are serialized here.
 int64_t CompositionHook::state_bytes(int64_t stream_id) const {
     if (streams_.find(stream_id) == streams_.end() || !states_) return 0;
     const StreamStateBytes& sb = states_->bytes();
-    return sb.gdn_bytes + sb.ple_bytes + 3 * (int64_t) sizeof(int64_t);   // + ple_prev[2] and pos_next
+    return sb.gdn_bytes + sb.ple_bytes + state_idx_bytes() + 3 * (int64_t) sizeof(int64_t);
 }
 
 // §334-B3 instrument: the same split, field by field, so a checkpoint hash can be taken per field instead of per
-// block.  save_state writes gdn_state (bf16 block) then gdn_conv (fp32) then ple_hist (fp32) then ple_prev[2] then
-// pos_next, so these three lengths plus 3*sizeof(int64_t) tile the block exactly.
+// block.  save_state writes gdn_state (bf16 block) then gdn_conv (fp32) then ple_hist (fp32) then the per-layer
+// indexer running state then ple_prev[2] then pos_next, so these four lengths plus 3*sizeof(int64_t) tile the
+// block exactly.
 int64_t CompositionHook::state_gdn_state_bytes() const { return states_ ? states_->bytes().state_bytes : 0; }
 int64_t CompositionHook::state_gdn_conv_bytes() const { return states_ ? states_->bytes().conv_bytes : 0; }
 int64_t CompositionHook::state_ple_bytes() const { return states_ ? states_->bytes().ple_bytes : 0; }
+
+// The per-QSA-layer indexer running state, in the order save_state writes it: for each layer idx_tail, then
+// idx_dead, then idx_block_pos.  The float part (idx_tail + idx_dead) is what the instrument takes stats over;
+// idx_block_pos is an int32 counter and rides the hash only.
+int64_t CompositionHook::state_idx_floats_per_layer() const {
+    return sh_.idx_dim ? (sh_.idx_block - 1) * sh_.idx_dim + sh_.idx_dim : 0;
+}
+int64_t CompositionHook::state_idx_bytes() const {
+    if (!sh_.idx_dim || n_qsa_ <= 0) return 0;
+    return n_qsa_ * (state_idx_floats_per_layer() * (int64_t) sizeof(float) + (int64_t) sizeof(int32_t));
+}
 
 bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out) {
     auto it = streams_.find(stream_id);
@@ -1807,6 +1826,26 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     if (cudaMemcpy(p, c.handle.ple_hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
         return false;
     p += sb.ple_bytes;
+    // §334-B3 root cause (msg_1705c439e7dc): the indexer running state, per QSA layer, in the order load_state
+    // mirrors it.  idx_dead is populated only at pos==0 and read on every later block selection, so an adopted
+    // stream that never restores it selects QSA blocks with an all-zero spare key - which is exactly the shape
+    // of the same-path parity failure: byte-identical logits at the adoption boundary, divergent one decode step
+    // into the adopted run.
+    if (n_qsa_ > 0 && sh_.idx_dim > 0) {
+        if ((int64_t) c.qsa.size() != n_qsa_) return false;   // the block would not tile; refuse rather than write a short one
+        const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+        const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+        for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+            const strata::core::QsaState& qs = c.qsa[(size_t) qi];
+            if (!qs.idx_tail || !qs.idx_dead || !qs.idx_block_pos) return false;
+            if (cudaMemcpy(p, qs.idx_tail, (size_t) tb, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            p += tb;
+            if (cudaMemcpy(p, qs.idx_dead, (size_t) db, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            p += db;
+            if (cudaMemcpy(p, qs.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            p += sizeof(int32_t);
+        }
+    }
     std::memcpy(p, c.ple_prev, sizeof c.ple_prev);
     p += sizeof c.ple_prev;
     std::memcpy(p, &c.pos_next, sizeof c.pos_next);
@@ -1824,19 +1863,42 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     // §334-B3 defect 2, the load half: nothing may write this handle after we hand it a state.  The handle was
     // last touched by some other stream's window on a non-blocking stream, so drain the device first.
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // Validate the boundary before touching the handle: the block tail carries pos_next, and a block that does
+    // not match the boundary we were offered must leave this stream exactly as it was.
+    int64_t saved_pos = 0;
+    std::memcpy(&saved_pos, (const char*) host_src + sb.gdn_bytes + sb.ple_bytes + state_idx_bytes()
+                + sizeof c.ple_prev, sizeof saved_pos);
+    if (saved_pos != pos_next) return false;      // the block is not the state at the boundary we were offered
     if (cudaMemcpy(c.handle.gdn_state, p, (size_t) sb.gdn_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
     p += sb.gdn_bytes;
     if (cudaMemcpy(c.handle.ple_hist, p, (size_t) sb.ple_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
     p += sb.ple_bytes;
+    if (n_qsa_ > 0 && sh_.idx_dim > 0) {
+        if ((int64_t) c.qsa.size() != n_qsa_) return false;
+        const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+        const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+        for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+            strata::core::QsaState& qs = c.qsa[(size_t) qi];
+            if (!qs.idx_tail || !qs.idx_dead || !qs.idx_block_pos) return false;
+            if (cudaMemcpy(qs.idx_tail, p, (size_t) tb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            p += tb;
+            if (cudaMemcpy(qs.idx_dead, p, (size_t) db, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            p += db;
+            if (cudaMemcpy(qs.idx_block_pos, p, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            p += sizeof(int32_t);
+        }
+    }
     std::memcpy(c.ple_prev, p, sizeof c.ple_prev);
     p += sizeof c.ple_prev;
-    int64_t saved_pos = 0;
-    std::memcpy(&saved_pos, p, sizeof saved_pos);
-    p += sizeof saved_pos;
-    if (saved_pos != pos_next) return false;      // the block is not the state at the boundary we were offered
-    c.pos_next = pos_next;
+    c.pos_next = saved_pos;
+    // §334-B3 root cause item 2 (msg_1705c439e7dc): the sync above is not enough.  host_src is a pinned
+    // cudaHostAlloc block and these copies issue on the legacy default stream, while the window kernels run on
+    // E.ex.stream() (cudaStreamNonBlocking) - so the copies return asynchronously against the stream that is
+    // about to read this state, and the first adopted window can run on a half-written one.  Drain again after
+    // the last H2D copy.
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
     return true;
 }
 
