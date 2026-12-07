@@ -183,6 +183,11 @@ public:
     /// Host-backed rather than StreamStatePool's device checkpoints on purpose: 63 MiB per entry in VRAM prices
     /// the cache in the same slots the expert tier is fighting for, and the copy costs ~3 ms either way.
     int64_t state_bytes(int64_t stream_id) const;
+    /// §334-B3 instrument: the [gdn][ple][tail] split of a saved block.  A whole-block hash mismatch cannot say
+    /// which component moved, and the amendment's byte-level hunt is a question about components.  Read-only
+    /// getters; the shipped path never calls them (the only caller is inside the HYDRAGEN_V2_STATE_DUMP block).
+    int64_t state_gdn_bytes() const;
+    int64_t state_ple_bytes() const;
     bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out);
     bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next);
 

@@ -647,11 +647,27 @@ void ck_save(Engine& E, Slot& r, const char* site) {
         return v ? std::atoll(v) : -1;
     }();
     if (dump_at >= 0 && (dump_at == 0 || pos == dump_at)) {
-        uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
-        for (int64_t i = 0; i < need; ++i) { h ^= (unsigned char) blk[i]; h *= 1099511628211ULL; }
-        std::fprintf(stderr, "state dump: site=%s boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
-                     site, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
-                     (long long) need, (unsigned long long) h);
+        auto fnv = [](const char* p, int64_t n) {
+            uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
+            for (int64_t i = 0; i < n; ++i) { h ^= (unsigned char) p[i]; h *= 1099511628211ULL; }
+            return h;
+        };
+        std::fprintf(stderr, "state dump: site=%s slot=%lld boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
+                     site, (long long) r.id, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
+                     (long long) need, (unsigned long long) fnv(blk, need));
+        // §334-B3 field hunt: the block is [gdn_state][ple_hist][ple_prev][pos_next] (CompositionHook::save_state),
+        // so a whole-block mismatch still cannot say which component moved.  Hash the three components separately;
+        // a boundary where gdn matches and ple does not is a different defect from one where only the tail moves.
+        // The slot id is on both lines because several conversations file at the same pos_next concurrently, and
+        // without it a cross-run join can only compare the multiset of hashes at a boundary, never one stream.
+        const int64_t gdn = E.hook.state_gdn_bytes(), ple = E.hook.state_ple_bytes();
+        const int64_t tail = need - gdn - ple;
+        if (gdn > 0 && ple > 0 && tail > 0) {
+            std::fprintf(stderr, "state dump parts: slot=%lld pos_next=%lld gdn=%lld/%016llx ple=%lld/%016llx tail=%lld/%016llx\n",
+                         (long long) r.id, (long long) pos, (long long) gdn, (unsigned long long) fnv(blk, gdn),
+                         (long long) ple, (unsigned long long) fnv(blk + gdn, ple),
+                         (long long) tail, (unsigned long long) fnv(blk + gdn + ple, tail));
+        }
         std::fflush(stderr);
     }
     const uint64_t key = r.keys.back();
