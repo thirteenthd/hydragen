@@ -1675,3 +1675,89 @@ Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608
 `traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
 `v2-331f-accept.txt`, `dmon-v2-331f*.log`.
 
+---
+
+### §334-A — the T=1 block front captured as CUDA graphs replays every layer with bit-identical output and zero WAIT nodes, but the wall does not move: the control's own telemetry already shows host 19.12 ms < gpu 19.49 ms at T=1, so collapsing ~27 host launches per layer into one graph launch lands a +0.70 ms regression instead of the −1.5 ms target (branch `feat/cudagraph-334` @ `b765a956`, off `hydragen-v2 @ 8048c4cd`, arms `v2-334a-ctl` / `v2-334a-graph`)
+
+**What §334-A pre-registered for** (dev @ `fdf1aa3c`, counter 285): cut the T=1 decode host wall by capturing the
+per-layer non-expert GPU chain as CUDA graphs at T=1, with `fetch()` kept OUTSIDE the graph so the dynamic CPU-miss
+union and residency stay intact.  Gates: same-binary T=1 host delta >= −1.5 ms/win (target T=1 <= 17.5 ms, aim
+<= 16.5), C1 >= 54.45 on the >= 3,600-slot base (the Architect deferred that absolute check to the rebase onto merged
+334-B1b), T=4 <= 40.5 ms no regression, `spin_wait_nodes == 0` by census, default-OFF byte-identical (#4402),
+bit-identical token stream vs eager.
+
+**What was built** (`engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
+no other file touched — `hydragen_v2_serve.cpp`
+and `bulk_prefill.cpp` left to Track B): the whole T=1 block front (`execute_chain_`) captured per (T=1, layer);
+`fetch()` is a separate call and stays outside by construction; T>1 stays eager (the row count moves launch shapes)
+and layer 1 stays eager while PLE is open (per-stream PLE weights).  The nine dynamic arguments are the per-stream
+state slices — 2 GDN (`gdn_conv`, `gdn_state_f32`) plus the bf16 save slice, and 6 QSA (`page_table`, `idx_tail`,
+`idx_dead`, `idx_block_pos`, `idx_pooled`, the host state block) — found **by value** inside each kernel node's
+parameter bytes (`cuFuncGetParamInfo` for sizes) and rewritten with `cuGraphExecKernelNodeSetParams_v2`.  Driver entry
+points come from `dlopen("libcuda.so.1")`, never the link line, so CMakeLists is untouched and a driver without them
+leaves every layer eager.  Graphs keyed only by (T, layer) with a `cg_shape()` guard on the structural flags; a failed
+capture falls back to eager per layer, and a capture-invalidated stream hard-fails.
+
+**The capture-semantics finding (worth its own line).**  An event recorded inside a capture is capture-scoped: it does
+not become an external event-record node, and the host's `cudaEventSynchronize` on it fails.  The first smoke died
+exactly there — `fetch` layer 0, `ev_pub_`.  The three publish memcpys stay inside the graph; the publish event and the
+shared-expert join are taken on the stream after the replay, which is the same position in stream order and therefore
+the same wait.  The census confirms the fork and join became graph edges: 0 event-record nodes, 0 WAIT nodes.
+
+**Identity and census (ms01 `/var/tmp/opt334`, 7 arms, under `bench.lock` 23:11:41–23:15:32).**  Default-OFF sha
+`4362b631beca420af33db86d22e38821` identical to the base binary.  Graph-ON with residency LIVE (epoch 32, swaps 400)
+gives the SAME sha, hit rate 86.14 unchanged — the graph skips nothing.  Frozen pair `04c26ef9e68f4673f2b6533af372dfe9`
+at `--residency-swaps 0`.  Census: `captured layers 47 | replays 5922 (repatched 47) | eager 0 | capture failures 0 |
+nodes 1424 (kernel 1283, memcpy 141, memset 0, event-record 0, WAIT 0) | pointer edits 236` — 47 is 48 minus layer 1
+with PLE open, and `spin_wait_nodes == 0` is a measured figure, not an assertion.
+
+**Board (same binary `455ad3576a31e96aca72889396840287`, tcocs-on lever set, `8048c4cd` base, 334-B1b not merged).**
+
+| metric | ctl (graph off) | graph ON | delta |
+|---|---|---|---|
+| T=1 host ms/window | 19.12 | 19.82 | −0.70 (regression) |
+| T=1 gpu ms/window | 19.49 | 20.17 | −0.68 |
+| C1 decode tok/s | 49.5 | 47.6 | −1.9 |
+| T=4 host ms/window | 41.32 | 41.02 | +0.30 |
+| churn MiB | 105,295 | 111,430 | +6,135 |
+| C1-wave hit % | 89.51 | 86.83 | −2.68 |
+| swaps/window | 14.69 | 15.68 | +0.99 |
+| live slots (min restore) | 3,253 | 3,246 | −7 |
+
+Graph census on the board: 47 layers captured, 97,008 replays, 129 repatches, eager 0, capture failures 0, WAIT 0.
+Invariants hold in both arms: `spin_wait_nodes 0`, census leaks 0, `plan_rejects 0`, RES_VERIFY mismatches 0, `#2065`
+0 lines, `ERR ` 0 lines, fill 1.00/1.00, live slots >= 3,200, ALL-DONE failed=0.  Canary reads 4/5 in BOTH arms —
+inherited from this base (the §333-A tcocs arms read the same), not introduced here.  Units 337/339 control-identical
+(`142 ple_parity`, `338 cuda_spill_guard` are the permanent env failures), 38 VIOLATION lines identical to Track B's
+run on the same base.
+
+**Why the wall did not move.**  The control's own telemetry answers it: at T=1 the host is at 19.12 ms while the GPU
+chain is at 19.49 ms — the host is already behind the GPU, so removing ~27 host launches per layer buys nothing on the
+critical path.  What the graph adds is visible on the other side of the same line: gpu 19.49 → 20.17 ms, plus
+placement feedback through the residency law (churn +6,135 MiB, C1-wave hit −2.68 pts, swaps/window +0.99).  This is
+the §333-A wall met from the opposite direction: the T=1 wall is the eager 48-layer GPU chain, and neither a host-side
+bypass nor a host-side launch collapse can break it.  The lever that can is the GPU-side one already pre-registered as
+§334-C (non-expert kernel parity), not the launch mechanism.
+
+**Gate verdict.**  The −1.5 ms no-worse floor PASSES (regression 0.70 ms).  The target misses in the wrong direction:
+T=1 19.82 vs <= 17.5, and the delta sign is negative.  T=4 reads 41.02 ms against the 40.5 line, which FAILS on
+absolute value while showing no regression from this lever — the same-binary control on this base is 41.32 ms, so the
+40.5 line is a property of the `8048c4cd` + tcocs base, not of the graph; it is the merged-base board that can settle
+it.  HARD STOP for Architect review, nothing merged; the branch is banked at `b765a956` with the graph default-OFF and
+byte-identical when unset.
+
+**Options left to the Architect.**  (1) Retire unmerged on the structural argument above.  (2) Re-measure on the merged
+334-B1b >= 3,600-slot base, where the GPU floor and the host/GPU gap both change — the rebase board is already scripted
+(`/var/tmp/opt334/boards334a.sh` with `RECLAIM=1`).  (3) A repeat ctl/graph pair to bound the run-to-run spread before
+ruling: +0.70 ms is larger than the usual ±0.3–0.5 ms T=1 spread but not far outside it, and the churn/hit movement
+shows the two arms did not see identical placement.
+
+**Artifacts.**  Engine `feat/cudagraph-334` @ `b765a956` (parent `8048c4cd`; `186b2679` the graph path, `b765a956` the
+capture-scoped-event fix), `engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
+nothing else.  Build ms01 `/var/tmp/hydragen-332a/build-332a` (serve `455ad3576a31e96aca72889396840287`).  Scripts
+`/var/tmp/opt334/smoke_334a.py`, `boards334a.sh`, `units334a.sh`, `chain334a-units.sh`, `run334a.sh`, `table334a.py`;
+status `/var/tmp/opt334/status-334a-smoke.txt`, `status-334a-queue.txt`, `status-334a-boards.txt`,
+`status-334a-units.txt`, `violations-334a.txt`; arms `/var/tmp/opt328/logs/strata-v2-334a-ctl-fix.log`,
+`strata-v2-334a-graph-fix.log` with `v2-334a-ctl{,-fix}.out|.json`, `v2-334a-graph{,-fix}.out|.json`; ctest log
+`/var/tmp/opt334/logs/ctest-334a.log`.
+
