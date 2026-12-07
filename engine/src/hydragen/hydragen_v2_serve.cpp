@@ -509,7 +509,7 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
         const Engine::CkBlock dead = E.ckpt_free[best];
         E.ckpt_free.erase(E.ckpt_free.begin() + (long long) best);
         E.ckpt_free_bytes -= dead.bytes;
-        ++E.ckpt_blocks_freed;
+        ++E.ck_blocks_freed;
         if (dead.pinned) cudaFreeHost(dead.p); else std::free(dead.p);
     }
 }
@@ -1773,7 +1773,7 @@ int main(int argc, char** argv) {
                 (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
                 (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
-                (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ckpt_blocks_freed);
+                (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
