@@ -1710,7 +1710,7 @@ int main(int argc, char** argv) {
     // the running streams, which is the price of those cells.
     std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
-                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld\n",
+                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld\n",
                 E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
                 (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
                 (long long) E.prefix_pressure,
@@ -1718,7 +1718,7 @@ int main(int argc, char** argv) {
                 (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
                 (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
-                (long long) E.prefix_trim_drops);
+                (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
