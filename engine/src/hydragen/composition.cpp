@@ -1781,8 +1781,11 @@ int64_t CompositionHook::state_bytes(int64_t stream_id) const {
     return sb.gdn_bytes + sb.ple_bytes + 3 * (int64_t) sizeof(int64_t);   // + ple_prev[2] and pos_next
 }
 
-// §334-B3 instrument: the same split, so a checkpoint hash can be taken per component instead of per block.
-int64_t CompositionHook::state_gdn_bytes() const { return states_ ? states_->bytes().gdn_bytes : 0; }
+// §334-B3 instrument: the same split, field by field, so a checkpoint hash can be taken per field instead of per
+// block.  save_state writes gdn_state (bf16 block) then gdn_conv (fp32) then ple_hist (fp32) then ple_prev[2] then
+// pos_next, so these three lengths plus 3*sizeof(int64_t) tile the block exactly.
+int64_t CompositionHook::state_gdn_state_bytes() const { return states_ ? states_->bytes().state_bytes : 0; }
+int64_t CompositionHook::state_gdn_conv_bytes() const { return states_ ? states_->bytes().conv_bytes : 0; }
 int64_t CompositionHook::state_ple_bytes() const { return states_ ? states_->bytes().ple_bytes : 0; }
 
 bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out) {

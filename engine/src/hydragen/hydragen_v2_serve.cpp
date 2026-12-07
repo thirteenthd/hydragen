@@ -655,18 +655,53 @@ void ck_save(Engine& E, Slot& r, const char* site) {
         std::fprintf(stderr, "state dump: site=%s slot=%lld boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
                      site, (long long) r.id, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
                      (long long) need, (unsigned long long) fnv(blk, need));
-        // §334-B3 field hunt: the block is [gdn_state][ple_hist][ple_prev][pos_next] (CompositionHook::save_state),
-        // so a whole-block mismatch still cannot say which component moved.  Hash the three components separately;
-        // a boundary where gdn matches and ple does not is a different defect from one where only the tail moves.
-        // The slot id is on both lines because several conversations file at the same pos_next concurrently, and
-        // without it a cross-run join can only compare the multiset of hashes at a boundary, never one stream.
-        const int64_t gdn = E.hook.state_gdn_bytes(), ple = E.hook.state_ple_bytes();
-        const int64_t tail = need - gdn - ple;
-        if (gdn > 0 && ple > 0 && tail > 0) {
-            std::fprintf(stderr, "state dump parts: slot=%lld pos_next=%lld gdn=%lld/%016llx ple=%lld/%016llx tail=%lld/%016llx\n",
-                         (long long) r.id, (long long) pos, (long long) gdn, (unsigned long long) fnv(blk, gdn),
-                         (long long) ple, (unsigned long long) fnv(blk + gdn, ple),
-                         (long long) tail, (unsigned long long) fnv(blk + gdn + ple, tail));
+        // §334-B3 field hunt: the block is [gdn_state][gdn_conv][ple_hist][ple_prev][pos_next] in exactly the
+        // order CompositionHook::save_state writes them, so a whole-block mismatch still cannot say which field
+        // moved.  Hash every field, and for the three float fields also print max|x| and sum|x|: a field whose
+        // hash differs but whose max and sum match to the printed digits is a low-bit difference, while a field
+        // whose max or sum moves is a real value difference.  The two integer fields are printed as values, so
+        // their diff is exact.  The slot id rides on every line because several conversations file at the same
+        // pos_next concurrently, and without it a cross-run join can only compare multisets, never one stream.
+        const int64_t gs = E.hook.state_gdn_state_bytes(), gc = E.hook.state_gdn_conv_bytes(),
+                      ph = E.hook.state_ple_bytes();
+        const int64_t tl = need - gs - gc - ph;
+        if (gs > 0 && gc > 0 && ph > 0 && tl == 3 * (int64_t) sizeof(int64_t)) {
+            auto absd = [](double v) { return v < 0.0 ? -v : v; };
+            auto stats_bf16 = [&](const char* p, int64_t n, double& mx, double& sum) {
+                mx = 0.0; sum = 0.0;                       // bf16: the 16 high bits of an IEEE float
+                for (int64_t i = 0; i + 1 < n; i += 2) {
+                    uint16_t w; std::memcpy(&w, p + i, 2);
+                    uint32_t b = (uint32_t) w << 16; float f; std::memcpy(&f, &b, 4);
+                    double a = absd((double) f); if (a > mx) mx = a; sum += a;
+                }
+            };
+            auto stats_f32 = [&](const char* p, int64_t n, double& mx, double& sum) {
+                mx = 0.0; sum = 0.0;
+                for (int64_t i = 0; i + 3 < n; i += 4) {
+                    float f; std::memcpy(&f, p + i, 4);
+                    double a = absd((double) f); if (a > mx) mx = a; sum += a;
+                }
+            };
+            double m1, s1, m2, s2, m3, s3;
+            stats_bf16(blk, gs, m1, s1);
+            stats_f32(blk + gs, gc, m2, s2);
+            stats_f32(blk + gs + gc, ph, m3, s3);
+            int64_t pv0 = 0, pv1 = 0, pn = 0;
+            std::memcpy(&pv0, blk + gs + gc + ph, sizeof pv0);
+            std::memcpy(&pv1, blk + gs + gc + ph + sizeof pv0, sizeof pv1);
+            std::memcpy(&pn, blk + gs + gc + ph + 2 * (int64_t) sizeof(int64_t), sizeof pn);
+            std::fprintf(stderr,
+                         "state dump parts: slot=%lld pos_next=%lld gdn_state=%lld/%016llx gdn_conv=%lld/%016llx "
+                         "ple_hist=%lld/%016llx ple_prev=%lld,%lld pos_next_field=%lld\n",
+                         (long long) r.id, (long long) pos,
+                         (long long) gs, (unsigned long long) fnv(blk, gs),
+                         (long long) gc, (unsigned long long) fnv(blk + gs, gc),
+                         (long long) ph, (unsigned long long) fnv(blk + gs + gc, ph),
+                         (long long) pv0, (long long) pv1, (long long) pn);
+            std::fprintf(stderr,
+                         "state dump stats: slot=%lld pos_next=%lld gdn_state max=%.9g sum=%.9g | "
+                         "gdn_conv max=%.9g sum=%.9g | ple_hist max=%.9g sum=%.9g\n",
+                         (long long) r.id, (long long) pos, m1, s1, m2, s2, m3, s3);
         }
         std::fflush(stderr);
     }
