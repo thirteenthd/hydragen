@@ -365,6 +365,10 @@ private:
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)
     int32_t *h_tok_ = nullptr, *h_step_ = nullptr, *h_pos_ = nullptr, *h_ids_ = nullptr;
     float *h_x_ = nullptr, *h_w_ = nullptr, *h_ymiss_ = nullptr;
+    // §334-B2 BUG 2: one pinned PLE row per window row, not one per stream.  begin_window stages row t into this
+    // and uploads it with cudaMemcpyAsync on the window stream; the next row's collect would otherwise overwrite
+    // the buffer while row t's copy is still in flight.
+    float* ple_emb_rows_ = nullptr;
     cudaEvent_t ev_pub_ = nullptr;                ///< the publish crossing (a CPU wait, never a GPU one)
     static void publish_hit_plan(void* ctx);   ///< the plan sink's publish callback (M1-G3 hits)
 

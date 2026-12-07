@@ -488,26 +488,24 @@ void ck_release_pages(Engine& E, Engine::CkEntry& e) {
     e.keys.clear();
 }
 
-// Hand a superseded state block to the recycle list, keeping that list under a byte budget.  The budget exists
-// because the indexer section made blocks two orders of magnitude bigger than the GDN/PLE state they used to be:
-// a deepening conversation replaces its own boundary at every save, and the old block can never serve that
-// conversation again.  When the list overflows, the SMALLEST blocks go first - they are the ones a deep save
-// can never reuse, so they are the cheapest capacity to give back.  0 disables recycling entirely.
+// Hand a superseded state block to the recycle list, keeping that list short.  A deepening conversation replaces
+// its own boundary at every save, so a retired block is one the same conversation will never ask for again; the
+// §334-B2 amendment caps the cache at ~4 blocks (HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS) and hands the rest straight
+// back to the allocator, because a pinned 22 MiB block held for the life of the process is host memory the expert
+// tier and the KV pool cannot use.  Oldest first: the newest block is the one the next save of the same stream
+// reuses.  0 disables recycling, so every retired block is freed on the spot.
 void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
     if (!blk) return;
     E.ckpt_free.push_back({blk, bytes, pinned});
     E.ckpt_free_bytes += bytes;
-    static const int64_t budget = [] {
-        const char* v = std::getenv("HYDRAGEN_V2_PREFIX_STATE_FREE_MIB");
-        const int64_t mib = v ? std::atoll(v) : 512;
-        return (mib > 0 ? mib : 0) * 1024 * 1024;
+    static const int64_t cap = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS");
+        const int64_t n = v ? std::atoll(v) : 4;
+        return n > 0 ? n : 0;
     }();
-    while (E.ckpt_free_bytes > budget && !E.ckpt_free.empty()) {
-        size_t best = 0;
-        for (size_t i = 1; i < E.ckpt_free.size(); ++i)
-            if (E.ckpt_free[i].bytes < E.ckpt_free[best].bytes) best = i;
-        const Engine::CkBlock dead = E.ckpt_free[best];
-        E.ckpt_free.erase(E.ckpt_free.begin() + (long long) best);
+    while ((int64_t) E.ckpt_free.size() > cap) {
+        const Engine::CkBlock dead = E.ckpt_free.front();
+        E.ckpt_free.erase(E.ckpt_free.begin());
         E.ckpt_free_bytes -= dead.bytes;
         ++E.ck_blocks_freed;
         if (dead.pinned) cudaFreeHost(dead.p); else std::free(dead.p);
