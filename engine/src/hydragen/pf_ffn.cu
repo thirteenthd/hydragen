@@ -97,6 +97,19 @@ __global__ void scatter_f32_rows_kernel(const float* __restrict__ src, const int
         reinterpret_cast<const float4*>(src)[r * per + j];
 }
 
+// §334-C1 Step 3: the fused arm's combine.  fused::group() groups the layer's rows on the GPU and hands back
+// slot[pair] = the row of dm that pair's product landed on, so the pair-major `parts` rows the shipped combine
+// already reads are a gather, not a scatter: parts[p] = dm[slot[p]].  (The wave loop's plan knows each row's pair
+// index directly; the zero-host-sync grouping does not, and building the inverse map on the GPU would cost a pass.)
+__global__ void gather_f32_rows_kernel(const float* __restrict__ src, const int32_t* __restrict__ src_row,
+                                       float* __restrict__ dst, int64_t rows, int per) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * per) return;
+    const int64_t r = i / per, j = i % per;
+    reinterpret_cast<float4*>(dst)[i] =
+        reinterpret_cast<const float4*>(src)[(int64_t) src_row[r] * per + j];
+}
+
 // ---- Hyper-connection kernels (ported from engine/src/prefill/kernels.cu) ----
 
 __global__ void __launch_bounds__(PF_BLOCK)
@@ -345,6 +358,14 @@ void scatter_f32_rows(const float* src, const int32_t* dst_row, float* dst, int6
     const int64_t n = rows * (int64_t) per;
     scatter_f32_rows_kernel<<<(unsigned) ((n + PF_BLOCK - 1) / PF_BLOCK), PF_BLOCK, 0, s>>>(src, dst_row, dst, rows,
                                                                                            per);
+}
+
+void gather_f32_rows(const float* src, const int32_t* src_row, float* dst, int64_t rows, int width, cudaStream_t s) {
+    if (rows <= 0 || width <= 0 || width % 4 != 0) return;
+    const int per = width / 4;
+    const int64_t n = rows * (int64_t) per;
+    gather_f32_rows_kernel<<<(unsigned) ((n + PF_BLOCK - 1) / PF_BLOCK), PF_BLOCK, 0, s>>>(src, src_row, dst, rows,
+                                                                                          per);
 }
 
 void hc_write_norm_bf16(float* R, const float* bo_prev, const float* inj_prev, bool apply,
