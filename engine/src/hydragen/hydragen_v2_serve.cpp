@@ -596,6 +596,75 @@ bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
     return false;
 }
 
+// §334-B3 field hunt: hash one checkpoint block field by field and print it.  The block is
+// [gdn_state][gdn_conv][ple_hist][ple_prev][pos_next] in exactly the order CompositionHook::save_state writes
+// them, so a whole-block mismatch still cannot say which field moved.  Every float field also gets max|x| and
+// sum|x|: a field whose hash differs but whose max and sum match to the printed digits is a low-bit difference,
+// while a field whose max or sum moves is a real value difference.  The two integer fields print as values, so
+// their diff is exact.  The slot id rides on every line because several conversations file at the same pos_next
+// concurrently, and without it a cross-run join can only compare multisets, never one stream.  `verb` is "dump"
+// at a save site and "load" at an adoption, so one run can say whether the bytes that went into a block are the
+// bytes that came out of it - the question the same-path parity FAIL leaves open.  Reached only when
+// HYDRAGEN_V2_STATE_DUMP is set; the shipped path never calls it (#4402).
+void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, const char* blk,
+                   int64_t need, int64_t pos) {
+    static const int64_t dump_at = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP");
+        return v ? std::atoll(v) : -1;
+    }();
+    if (dump_at < 0 || (dump_at != 0 && pos != dump_at) || !blk || need <= 0) return;
+    auto fnv = [](const char* p, int64_t n) {
+        uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
+        for (int64_t i = 0; i < n; ++i) { h ^= (unsigned char) p[i]; h *= 1099511628211ULL; }
+        return h;
+    };
+    std::fprintf(stderr, "state %s: site=%s slot=%lld boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
+                 verb, site, (long long) slot, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens),
+                 (long long) pos, (long long) need, (unsigned long long) fnv(blk, need));
+    const int64_t gs = E.hook.state_gdn_state_bytes(), gc = E.hook.state_gdn_conv_bytes(),
+                  ph = E.hook.state_ple_bytes();
+    const int64_t tl = need - gs - gc - ph;
+    if (gs > 0 && gc > 0 && ph > 0 && tl == 3 * (int64_t) sizeof(int64_t)) {
+        auto absd = [](double v) { return v < 0.0 ? -v : v; };
+        auto stats_bf16 = [&](const char* p, int64_t n, double& mx, double& sum) {
+            mx = 0.0; sum = 0.0;                       // bf16: the 16 high bits of an IEEE float
+            for (int64_t i = 0; i + 1 < n; i += 2) {
+                uint16_t w; std::memcpy(&w, p + i, 2);
+                uint32_t b = (uint32_t) w << 16; float f; std::memcpy(&f, &b, 4);
+                double a = absd((double) f); if (a > mx) mx = a; sum += a;
+            }
+        };
+        auto stats_f32 = [&](const char* p, int64_t n, double& mx, double& sum) {
+            mx = 0.0; sum = 0.0;
+            for (int64_t i = 0; i + 3 < n; i += 4) {
+                float f; std::memcpy(&f, p + i, 4);
+                double a = absd((double) f); if (a > mx) mx = a; sum += a;
+            }
+        };
+        double m1, s1, m2, s2, m3, s3;
+        stats_bf16(blk, gs, m1, s1);
+        stats_f32(blk + gs, gc, m2, s2);
+        stats_f32(blk + gs + gc, ph, m3, s3);
+        int64_t pv0 = 0, pv1 = 0, pn = 0;
+        std::memcpy(&pv0, blk + gs + gc + ph, sizeof pv0);
+        std::memcpy(&pv1, blk + gs + gc + ph + sizeof pv0, sizeof pv1);
+        std::memcpy(&pn, blk + gs + gc + ph + 2 * (int64_t) sizeof(int64_t), sizeof pn);
+        std::fprintf(stderr,
+                     "state %s parts: slot=%lld pos_next=%lld gdn_state=%lld/%016llx gdn_conv=%lld/%016llx "
+                     "ple_hist=%lld/%016llx ple_prev=%lld,%lld pos_next_field=%lld\n",
+                     verb, (long long) slot, (long long) pos,
+                     (long long) gs, (unsigned long long) fnv(blk, gs),
+                     (long long) gc, (unsigned long long) fnv(blk + gs, gc),
+                     (long long) ph, (unsigned long long) fnv(blk + gs + gc, ph),
+                     (long long) pv0, (long long) pv1, (long long) pn);
+        std::fprintf(stderr,
+                     "state %s stats: slot=%lld pos_next=%lld gdn_state max=%.9g sum=%.9g | "
+                     "gdn_conv max=%.9g sum=%.9g | ple_hist max=%.9g sum=%.9g\n",
+                     verb, (long long) slot, (long long) pos, m1, s1, m2, s2, m3, s3);
+    }
+    std::fflush(stderr);
+}
+
 // The page boundary this slot just sealed is a place a future request can start: save the state there and pin
 // the prefix that reaches it.  The state is complete at this instant - every cell below `p` was fed by an
 // earlier window, and this window has not begun - which is why the save sits with the seal and not with the
@@ -642,69 +711,7 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
     // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
     // whether the two paths agree on the bytes; 0 hashes every boundary.
-    static const int64_t dump_at = [] {
-        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP");
-        return v ? std::atoll(v) : -1;
-    }();
-    if (dump_at >= 0 && (dump_at == 0 || pos == dump_at)) {
-        auto fnv = [](const char* p, int64_t n) {
-            uint64_t h = 1469598103934665603ULL;            // FNV-1a 64
-            for (int64_t i = 0; i < n; ++i) { h ^= (unsigned char) p[i]; h *= 1099511628211ULL; }
-            return h;
-        };
-        std::fprintf(stderr, "state dump: site=%s slot=%lld boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
-                     site, (long long) r.id, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens), (long long) pos,
-                     (long long) need, (unsigned long long) fnv(blk, need));
-        // §334-B3 field hunt: the block is [gdn_state][gdn_conv][ple_hist][ple_prev][pos_next] in exactly the
-        // order CompositionHook::save_state writes them, so a whole-block mismatch still cannot say which field
-        // moved.  Hash every field, and for the three float fields also print max|x| and sum|x|: a field whose
-        // hash differs but whose max and sum match to the printed digits is a low-bit difference, while a field
-        // whose max or sum moves is a real value difference.  The two integer fields are printed as values, so
-        // their diff is exact.  The slot id rides on every line because several conversations file at the same
-        // pos_next concurrently, and without it a cross-run join can only compare multisets, never one stream.
-        const int64_t gs = E.hook.state_gdn_state_bytes(), gc = E.hook.state_gdn_conv_bytes(),
-                      ph = E.hook.state_ple_bytes();
-        const int64_t tl = need - gs - gc - ph;
-        if (gs > 0 && gc > 0 && ph > 0 && tl == 3 * (int64_t) sizeof(int64_t)) {
-            auto absd = [](double v) { return v < 0.0 ? -v : v; };
-            auto stats_bf16 = [&](const char* p, int64_t n, double& mx, double& sum) {
-                mx = 0.0; sum = 0.0;                       // bf16: the 16 high bits of an IEEE float
-                for (int64_t i = 0; i + 1 < n; i += 2) {
-                    uint16_t w; std::memcpy(&w, p + i, 2);
-                    uint32_t b = (uint32_t) w << 16; float f; std::memcpy(&f, &b, 4);
-                    double a = absd((double) f); if (a > mx) mx = a; sum += a;
-                }
-            };
-            auto stats_f32 = [&](const char* p, int64_t n, double& mx, double& sum) {
-                mx = 0.0; sum = 0.0;
-                for (int64_t i = 0; i + 3 < n; i += 4) {
-                    float f; std::memcpy(&f, p + i, 4);
-                    double a = absd((double) f); if (a > mx) mx = a; sum += a;
-                }
-            };
-            double m1, s1, m2, s2, m3, s3;
-            stats_bf16(blk, gs, m1, s1);
-            stats_f32(blk + gs, gc, m2, s2);
-            stats_f32(blk + gs + gc, ph, m3, s3);
-            int64_t pv0 = 0, pv1 = 0, pn = 0;
-            std::memcpy(&pv0, blk + gs + gc + ph, sizeof pv0);
-            std::memcpy(&pv1, blk + gs + gc + ph + sizeof pv0, sizeof pv1);
-            std::memcpy(&pn, blk + gs + gc + ph + 2 * (int64_t) sizeof(int64_t), sizeof pn);
-            std::fprintf(stderr,
-                         "state dump parts: slot=%lld pos_next=%lld gdn_state=%lld/%016llx gdn_conv=%lld/%016llx "
-                         "ple_hist=%lld/%016llx ple_prev=%lld,%lld pos_next_field=%lld\n",
-                         (long long) r.id, (long long) pos,
-                         (long long) gs, (unsigned long long) fnv(blk, gs),
-                         (long long) gc, (unsigned long long) fnv(blk + gs, gc),
-                         (long long) ph, (unsigned long long) fnv(blk + gs + gc, ph),
-                         (long long) pv0, (long long) pv1, (long long) pn);
-            std::fprintf(stderr,
-                         "state dump stats: slot=%lld pos_next=%lld gdn_state max=%.9g sum=%.9g | "
-                         "gdn_conv max=%.9g sum=%.9g | ple_hist max=%.9g sum=%.9g\n",
-                         (long long) r.id, (long long) pos, m1, s1, m2, s2, m3, s3);
-        }
-        std::fflush(stderr);
-    }
+    ck_dump_block("dump", site, E, r.id, blk, need, pos);
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
     e.block = blk;
@@ -932,6 +939,11 @@ bool ck_adopt(Engine& E, Slot& r) {
     if (!prefix_no_reown()) E.ckpt[use_key].owner = r.id;   // this conversation owns this boundary
     const Engine::CkEntry& e = E.ckpt[use_key];
     if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
+    // §334-B3 field hunt, other half: hash the block this adoption just consumed.  Paired with the dump line the
+    // same run filed when it saved that boundary, this says whether the checkpoint round trip is faithful; if the
+    // two agree field for field, the adoption delta lives OUTSIDE the block (the QSA indexer state is deliberately
+    // not serialized) and not in save/restore.
+    ck_dump_block("load", "adopt", E, r.id, e.block, e.block_bytes, e.pos_next);
     r.sealed.assign(pages.begin(), pages.begin() + (size_t) (take * Q));
     for (int64_t i = 0; i < take; ++i) r.keys.push_back(keys[(size_t) i * (size_t) Q]);
     r.held_new = r.sealed;            // end_slot releases every holder this request took, adopted ones included
