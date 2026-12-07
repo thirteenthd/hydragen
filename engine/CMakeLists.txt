@@ -627,6 +627,13 @@ if(STRATA_NATIVE_EXPERTS)
   elseif(STRATA_ENABLE_HIP)
     strata_hip_pf_own()
   endif()
+  # §334-C1: the v2 prefill pass takes Strata's own fused prompt expert kernels (moe_fused_iq.cu, #136) behind
+  # HYDRAGEN_V2_PF_FUSED.  strata_pf_own is a standalone kernel library - strata_quant, ggml-base and the CUDA
+  # runtime only - so strata_prefill and strata_engine stay off the v2 link line.  hydragen_v2_engine() ran above
+  # this call, so the link is added here, where the target exists.
+  if(TARGET strata_pf_own AND TARGET hydragen_v2_core AND HYDRAGEN_V2_KERNELS)
+    target_link_libraries(hydragen_v2_core PUBLIC strata_pf_own)
+  endif()
   if(STRATA_ENABLE_CUDA)
     strata_cuda_prompt_tests()
   elseif(STRATA_ENABLE_HIP)

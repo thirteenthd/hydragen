@@ -71,6 +71,9 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/prefill/moe_fused.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/prefill/pf_fused_override.hpp"
 
 #include "hydragen/v2_kernels.hpp"
 #include "hydragen/pf_ffn.hpp"
@@ -94,6 +97,19 @@ inline bool pf_env_on(const char* n, bool d) {
 inline int64_t pf_env_i64(const char* n, int64_t d) {
     const char* v = std::getenv(n);
     return v ? std::atoll(v) : d;
+}
+// §334-C1: Strata's own fused prompt expert kernels (strata_pf_own: src/prefill/moe_fused_iq.cu, #136).  Opt-in:
+// HYDRAGEN_V2_PF_FUSED=1 sets the process-wide fused-kernels-only override - every fused reader asks
+// pf_fused_override() before the environment, so an unset STRATA_PF_FUSED reads as 1 and all 48 layers take the
+// fused int8 path without a second variable.  Default OFF: the shipped path stays the f16 grouped GEMM until the
+// fused arm clears the parity and speed gates (#4402).
+inline bool pf_fused_on() {
+    static const bool on = [] {
+        if (!pf_env_on("HYDRAGEN_V2_PF_FUSED", false)) return false;
+        strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
+        return true;
+    }();
+    return on;
 }
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
     if (cols <= 0) return false;
@@ -1286,6 +1302,18 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         }
         const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
         const bool use_i8 = pf_i8_ && sk::native_expert_i8_prompt(L, pf_avg * pf_wave_);
+        // §334-C1: what Strata's fused prompt kernels would take for this chunk - whether the shipped quant pair is
+        // covered on this card, and the activation / grouping scratch the fused launch needs.  Read-only report: the
+        // fused launch itself lands with the parity-gated arm.
+        if (pf_fused_on() && layer == 0)
+            std::fprintf(stderr,
+                         "pf fused: native_supported %d gu_type %d d_type %d  rows %lld  act_bytes %.1f MiB"
+                         "  group_bytes %.1f MiB  staged_fallbacks %d  override %d\n",
+                         strata::prefill::fused::native_supported(L.gu_type, L.d_type) ? 1 : 0, L.gu_type, L.d_type,
+                         (long long) n, strata::prefill::fused::act_bytes(n, (int) N) / 1048576.0,
+                         strata::prefill::fused::group_bytes(n * K, (int) NE) / 1048576.0,
+                         strata::prefill::fused::staged_blob_fallbacks(),
+                         strata::prefill::pf_fused_override().load());
         bool fallback_q_ready = false;
         auto ensure_fallback_q = [&]() {
             if (fallback_q_ready) return;
