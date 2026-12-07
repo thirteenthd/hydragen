@@ -311,6 +311,80 @@ gdn_out_norm_f16_kernel(const float* __restrict__ z, const float* __restrict__ g
     y16[at] = pf_hf_sat(v);
 }
 
+// §334-C1 fix 2 (HYDRAGEN_V2_PF_GDN_FUSE_NORM=1, default OFF): the recurrence and the output norm + z-gate in
+// ONE kernel.  gdn_rec_cols_pipe_kernel writes oc_out (fp32) and gdn_out_norm_f16_kernel reads it back, takes the
+// head RMS, applies gamma and sigmoid(z) and emits f16 - a full rows x ZV fp32 round trip per GDN layer.  This
+// block already holds every column of the head (GDN_CB * GDN_RG == GDN_S), so the RMS is one warp partial per rg
+// plus the same four-way combine in the same order as gdn_out_norm_f16_kernel's wsum[0]+wsum[1]+wsum[2]+wsum[3],
+// and `oc` below is the identical expression the recurrence wrote to oc_out; the bits match the two-step.
+__global__ void __launch_bounds__(GDN_CB * GDN_RG)
+gdn_rec_norm_f16_kernel(float* __restrict__ state, const float* __restrict__ h,
+                        const float* __restrict__ gate, const float* __restrict__ beta,
+                        const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+                        uint16_t* __restrict__ y16, int64_t T, int C, int HK, int HV) {
+    constexpr int NT = GDN_CB * GDN_RG, LPT = GDN_S / NT;   // 128 threads, LPT = 1
+    __shared__ float sk[GDN_S], sq[GDN_S], red[GDN_RG][GDN_CB], wsum[GDN_RG];
+    const int head = blockIdx.x / GDN_NCB, cb = blockIdx.x % GDN_NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * GDN_CB + c, col = cb * GDN_CB + c;
+    const int qh = head % HK;
+    float s[GDN_RPG];
+    float* base = state + ((size_t) (rg * GDN_RPG) * HV + head) * GDN_S + col;
+    const size_t rs = (size_t) HV * GDN_S;
+#pragma unroll
+    for (int r = 0; r < GDN_RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) {
+            nq[u] = ht[qh * GDN_S + tid + u * NT];
+            nk[u] = ht[HK * GDN_S + qh * GDN_S + tid + u * NT];
+        }
+        nv = ht[2 * HK * GDN_S + head * GDN_S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_RPG; ++r) kv = fmaf(s[r], sk[rg * GDN_RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * GDN_RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * GDN_RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        const float oc = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) GDN_S);
+        const float sp = pf_warp_sum(oc * oc);
+        if (c == 0) wsum[rg] = sp;
+        __syncthreads();
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const size_t at = (size_t) t * HV * GDN_S + (size_t) head * GDN_S + col;
+        y16[at] = pf_hf_sat(oc * rsqrtf(ss / (float) GDN_S + eps) * gamma[col] * pf_sigm(z[at]));
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < GDN_RPG; ++r) base[r * rs] = s[r];
+}
+
 }  // namespace
 
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, cudaStream_t s) {
@@ -395,6 +469,14 @@ void gdn_out_norm_f16(const float* z, const float* gamma, float eps, const float
                       int64_t rows, int hv, cudaStream_t s) {
     if (rows <= 0 || hv <= 0) return;
     gdn_out_norm_f16_kernel<<<dim3((unsigned) rows, (unsigned) hv), GDN_S, 0, s>>>(z, gamma, eps, y, y16, hv);
+}
+
+void gdn_rec_norm_f16(float* state, const float* h, const float* gate, const float* beta,
+                      const float* z, const float* gamma, float eps, uint16_t* y16,
+                      int64_t rows, int channels, int hk, int hv, cudaStream_t s) {
+    if (rows <= 0 || hv <= 0 || hk <= 0) return;
+    gdn_rec_norm_f16_kernel<<<(unsigned) (hv * GDN_NCB), dim3(GDN_CB, GDN_RG), 0, s>>>(
+        state, h, gate, beta, z, gamma, eps, y16, rows, channels, hk, hv);
 }
 
 }  // namespace v2ffn

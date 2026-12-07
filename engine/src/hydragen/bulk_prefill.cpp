@@ -80,6 +80,15 @@ namespace hydragen {
 namespace sk = strata::kernels;
 namespace sc = strata::core;
 
+// §334-C1 fix 2: the fused GDN recurrence + output norm entry point.  Declared here rather than in
+// hydragen/pf_ffn.hpp because §334-C1's file ownership is bulk_prefill.cpp + pf_ffn.cu only; the definition lives
+// in pf_ffn.cu with external linkage in this namespace.
+namespace v2ffn {
+void gdn_rec_norm_f16(float* state, const float* h, const float* gate, const float* beta,
+                      const float* z, const float* gamma, float eps, uint16_t* y16,
+                      int64_t rows, int channels, int hk, int hv, cudaStream_t s);
+}
+
 namespace {
 constexpr float EPS = 1e-6f;   // composition.cpp:752 (verify.cpp:111)
 // §326: full-chunk block sizes for the tensor-core HC and GDN stages (2,048 rows saturates Ampere tensor cores
@@ -95,6 +104,8 @@ inline int64_t pf_env_i64(const char* n, int64_t d) {
     const char* v = std::getenv(n);
     return v ? std::atoll(v) : d;
 }
+// §334-C1 fix 2 gate (default OFF, #4402): the GDN recurrence and its output norm + z-gate in one kernel.
+inline bool pf_gdn_fuse_norm() { return pf_env_on("HYDRAGEN_V2_PF_GDN_FUSE_NORM", false); }
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
     if (cols <= 0) return false;
     if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 29)
@@ -1080,8 +1091,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                     v2ffn::gdn_gates(p.ab, (const float*) wdt->data, (const float*) wsa->data,
                                      p.gate, p.beta, nb, (int) HV, s);
                     v2ffn::gdn_conv_l2(cx, p.qkv, (const float*) wc->data, p.h, nb, (int) C, (int) HK, EPS, s);
-                    v2ffn::gdn_rec_cols_pipe(stx, p.h, p.gate, p.beta, p.y, nb, (int) C, (int) HK, (int) HV, s);
-                    v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, EPS, p.y, (uint16_t*) p.xh, nb, (int) HV, s);
+                    if (pf_gdn_fuse_norm()) {
+                        // §334-C1 fix 2: recurrence + head RMS + gamma + sigmoid(z) + f16 in one kernel, so the
+                        // rows x ZV fp32 `p.y` round trip disappears.  Bit-identical to the two-step below.
+                        v2ffn::gdn_rec_norm_f16(stx, p.h, p.gate, p.beta, p.z, (const float*) wnm->data, EPS,
+                                                (uint16_t*) p.xh, nb, (int) C, (int) HK, (int) HV, s);
+                    } else {
+                        v2ffn::gdn_rec_cols_pipe(stx, p.h, p.gate, p.beta, p.y, nb, (int) C, (int) HK, (int) HV, s);
+                        v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, EPS, p.y, (uint16_t*) p.xh, nb,
+                                                (int) HV, s);
+                    }
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
                     }
