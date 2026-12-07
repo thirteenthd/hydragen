@@ -98,14 +98,15 @@ inline int64_t pf_env_i64(const char* n, int64_t d) {
     const char* v = std::getenv(n);
     return v ? std::atoll(v) : d;
 }
-// §334-C1: Strata's own fused prompt expert kernels (strata_pf_own: src/prefill/moe_fused_iq.cu, #136).  Opt-in:
-// HYDRAGEN_V2_PF_FUSED=1 sets the process-wide fused-kernels-only override - every fused reader asks
-// pf_fused_override() before the environment, so an unset STRATA_PF_FUSED reads as 1 and all 48 layers take the
-// fused int8 path without a second variable.  Default OFF: the shipped path stays the f16 grouped GEMM until the
-// fused arm clears the parity and speed gates (#4402).
+// §334-C1: Strata's own fused prompt expert kernels (strata_pf_own: src/prefill/moe_fused_iq.cu, #136).  Default ON
+// since the Step 3b merge ruling (Architect, ledger da2d58bd): HYDRAGEN_V2_PF_FUSED=0 is the clean revert and sets no
+// override, so every fused reader falls back to the environment and the shipped path is the f16 grouped GEMM again -
+// proven byte-identical to the pre-fused tree (md5 ed2b909505fa25799c8ed143885a8160 on the deterministic temp=0
+// harness).  With the override set, an unset STRATA_PF_FUSED reads as kPfFusedKernelsOnly and all 48 layers take the
+// fused int8 path without a second variable.
 inline bool pf_fused_on() {
     static const bool on = [] {
-        if (!pf_env_on("HYDRAGEN_V2_PF_FUSED", false)) return false;
+        if (!pf_env_on("HYDRAGEN_V2_PF_FUSED", true)) return false;
         strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
         return true;
     }();
@@ -245,7 +246,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // act_bytes(rows*K, n_ff) (92.9 MiB against 21.2), slot/src add rows*K*8, and the cross-layer ring adds
     // pf_fring_slots_ * pf_slot_bytes_ (596 MiB at 256 slots, against the wave ring's 298).  Net +881 MiB at the
     // shipped geometry, which the tier keep has to give up; bulk_close restores the tier either way.
-    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 0);
+    // Lever (c) of the Step 3b ruling: the ring streams the whole 48 x 512 blob set per chunk whatever the row count,
+    // so on short chunks it moves 35.98 MB/tok against the wave arm's 9.10 and loses.  Measured crossover on one
+    // 4,096-token prompt (ring vs the Step 2 routed-only wave arm): 1,024 rows +48.0% worse, 2,048 +9.9%, 3,072 a wash,
+    // 4,096 -3.3% better.  Default 4,096: chunks below it take the wave arm, chunks at/above take the ring.
+    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 4096);
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
