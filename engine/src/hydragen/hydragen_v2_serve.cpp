@@ -334,6 +334,7 @@ struct Engine {
     // sealed page.  The key chain is prefix-chained, so that one key names the whole prefix.
     struct CkEntry {
         char* block = nullptr;             // pinned host: the stream state at `pos_next`
+        int64_t block_bytes = 0;           // §334-B3: what that block was cut at (the indexer section grows with depth)
         int64_t pos_next = 0;
         int64_t owner = -1;                // the slot id whose conversation this boundary belongs to
         std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
@@ -341,7 +342,7 @@ struct Engine {
     };
     std::unordered_map<uint64_t, CkEntry> ckpt;
     std::deque<uint64_t> ckpt_lru;         // oldest first; the front is the first conversation to lose its pins
-    std::vector<char*> ckpt_free;          // recycled state blocks
+    std::vector<std::pair<char*, int64_t>> ckpt_free;   // recycled state blocks (ptr, capacity)
     std::unordered_map<PageId, int32_t> ck_refs;                  // the cache's own hold, per page
     std::unordered_map<PageId, std::pair<int32_t, uint64_t>> ck_where;   // layer + key, for the release
     int64_t ckpt_bytes = 0, ck_pages = 0;
@@ -484,7 +485,7 @@ void ck_drop(Engine& E, uint64_t key) {
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
     ck_release_pages(E, it->second);
-    if (it->second.block) E.ckpt_free.push_back(it->second.block);
+    if (it->second.block) E.ckpt_free.push_back({it->second.block, it->second.block_bytes});
     E.ckpt.erase(it);
     for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
         if (*q == key) { E.ckpt_lru.erase(q); break; }
@@ -576,18 +577,37 @@ void ck_save(Engine& E, Slot& r) {
     // from growing past the window, and the trim below is what actually prices it.  What must not happen is a
     // save that pins more than the whole budget and starves the running streams - the claim path flushes the
     // cache before it refuses a page, so the price is paid in evictions, never in a refused request.
-    if (E.ckpt_bytes <= 0) E.ckpt_bytes = E.states.bytes().total + 3 * (int64_t) sizeof(int64_t);
+    // §334-B3: the block now also carries the QSA indexer running state, whose size grows with the depth of the
+    // boundary (pooled keys: pos/idx_block + 1 rows per QSA layer).  Cut it at what THIS save needs and recycle
+    // only a block that actually fits, so a deep boundary can never be written into a shallow block.
+    const int64_t need = E.hook.state_bytes(r.id);
+    if (need <= 0) return;
+    if (need > E.ckpt_bytes) E.ckpt_bytes = need;      // the high-water mark, for the census
     char* blk = nullptr;
-    if (!E.ckpt_free.empty()) { blk = E.ckpt_free.back(); E.ckpt_free.pop_back(); }
-    else if (cudaHostAlloc((void**) &blk, (size_t) E.ckpt_bytes, cudaHostAllocDefault) != cudaSuccess) {
-        blk = (char*) std::malloc((size_t) E.ckpt_bytes);   // unpinned still works; the copy is just slower
+    int64_t blk_bytes = 0;
+    for (size_t i = E.ckpt_free.size(); i-- > 0;) {
+        if (E.ckpt_free[i].second >= need) {
+            blk = E.ckpt_free[i].first; blk_bytes = E.ckpt_free[i].second;
+            E.ckpt_free.erase(E.ckpt_free.begin() + (long long) i);
+            break;
+        }
+    }
+    if (!blk) {
+        char* pinned = nullptr;
+        if (cudaHostAlloc((void**) &pinned, (size_t) need, cudaHostAllocDefault) == cudaSuccess && pinned) {
+            blk = pinned; blk_bytes = need;
+        } else {
+            blk = (char*) std::malloc((size_t) need);   // unpinned still works; the copy is just slower
+            blk_bytes = need;
+        }
     }
     if (!blk) return;
     int64_t pos = 0;
-    if (!E.hook.save_state(r.id, blk, &pos)) { E.ckpt_free.push_back(blk); return; }
+    if (!E.hook.save_state(r.id, blk, &pos)) { E.ckpt_free.push_back({blk, blk_bytes}); return; }
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
     e.block = blk;
+    e.block_bytes = blk_bytes;
     e.pos_next = pos;
     e.owner = r.id;               // the budget is priced per conversation (see ck_trim / ck_drop_owner)
     for (int64_t i = 0; i < logical; ++i)
@@ -601,7 +621,8 @@ void ck_save(Engine& E, Slot& r) {
     auto it = E.ckpt.find(key);
     if (it != E.ckpt.end()) {
         ck_release_pages(E, it->second);
-        if (it->second.block && it->second.block != blk) E.ckpt_free.push_back(it->second.block);
+        if (it->second.block && it->second.block != blk)
+            E.ckpt_free.push_back({it->second.block, it->second.block_bytes});
         it->second = std::move(e);
     } else {
         E.ckpt[key] = std::move(e);
@@ -665,6 +686,17 @@ bool prefix_no_reown() {
 bool prefix_touch_owner() {
     static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TOUCH_OWNER") != nullptr;
     return on;
+}
+
+// §334-B3: a natural stop has to name the id that caused it.  Every canary failure in the §334-B2 sweep was a
+// finish=stop reply truncated inside the canary token with the engine itself ending the turn, and the log carried
+// no id - so "the model decided to stop" and "a corrupted state produced an EOS-looking logit" were
+// indistinguishable from the outside.  One line per natural stop, on stderr like the other engine diagnostics.
+void log_eos_stop(const Slot& r, int32_t tok, int64_t fed) {
+    std::fprintf(stderr, "eos stop: slot=%d tok=%d fed=%lld produced=%lld pos=%lld prompt=%lld adopted=%lld\n",
+                 r.id, (int) tok, (long long) fed, (long long) r.produced, (long long) r.pos,
+                 (long long) r.prompt_tokens, (long long) r.adopted_cells);
+    std::fflush(stderr);
 }
 
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
@@ -1130,9 +1162,20 @@ bool run_window(Engine& E) {
         // last cell: an answer token does not exist until its window ran.
         const int64_t chunk = std::max<int64_t>(0, E.o.prefill_chunk);
         int64_t want = 1;
-        if (chunk > 1 && pos < r.prompt_tokens)
+        if (chunk > 1 && pos < r.prompt_tokens) {
             want = std::min({chunk, share, r.prompt_tokens - pos,
                              (int64_t) strata::kernels::kWindowMaxT - (int64_t) wrows.size()});
+            // §334-B3 defect 1: the boundary work in the k-loop below (seal_pages + ck_save) runs BEFORE this
+            // window's rows execute - begin_window / run / finish_window and the stream sync all happen after the
+            // whole per-slot loop.  A block that starts mid-page and crosses the next 64-token boundary therefore
+            // seals a page whose last cells this very window has not written into KV yet, and snapshots a state
+            // that is the state at `pos` rather than the state at the boundary it is filed under.  Cap the block
+            // at the page edge: a boundary then always arrives as k == 0 of a window, where every cell below it
+            // was written by an earlier window and that window's cudaStreamSynchronize has already run.
+            const int64_t into_page = pos % E.geo.page_tokens;
+            if (into_page != 0 && want > E.geo.page_tokens - into_page)
+                want = E.geo.page_tokens - into_page;
+        }
         if (want < 1) continue;   // the window's row budget is spent; this slot rides the next window
         bool claimed = false;
         for (int64_t k = 0; k < want; ++k) {
@@ -1289,13 +1332,17 @@ bool run_window(Engine& E) {
                     const bool cont = !r.stop_req && r.produced == 1 && r.max_new > 1 && !over;
                     std::printf("BADM %d %d\n", r.id, cont ? 1 : 0);
                     trace_in("out BADM (the batch admission's answer)", "");
-                    if (!cont) { end_slot(E, r, over ? "stop" : "length", false); continue; }
+                    if (!cont) {
+                        if (over) log_eos_stop(r, best, fed);
+                        end_slot(E, r, over ? "stop" : "length", false);
+                        continue;
+                    }
                 }
             } else {
                 std::printf("BT %d %d\n", r.id, (int) best);
             }
             std::fflush(stdout);
-            if (eos && !r.ignore_eos) { end_slot(E, r, "stop"); continue; }   // the wrapper's word for a natural stop (v1 law)
+            if (eos && !r.ignore_eos) { log_eos_stop(r, best, fed); end_slot(E, r, "stop"); continue; }   // the wrapper's word for a natural stop (v1 law)
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
             // The wrapper's word for ITS stop (preempt STOP / BSTOP, and the slot->solo hand-back) is "cancel":
             // "stop" reads as a natural finish and the wrapper ENDS the request there instead of promoting it

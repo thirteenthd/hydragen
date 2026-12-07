@@ -599,6 +599,11 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         cudaMemset(st.idx_tail, 0, (size_t) (sh_.idx_block - 1) * sh_.idx_dim * 4);
         cudaMemset(st.idx_dead, 0, (size_t) sh_.idx_dim * 4);
         cudaMemset(st.idx_pooled, 0, (size_t) pooled_rows * sh_.idx_dim * 2);
+        // §334-B3 defect 3: idx_block_pos is the indexer's cursor - how many pooled rows this stream has written.
+        // The other three indexer buffers are zeroed here and this one was not, so a fresh stream starts from
+        // whatever the allocator left in those four bytes, and native_qsa_indexer_append pools the next block key
+        // into an arbitrary row of idx_pooled and scores the window against it.  Zero it on bind.
+        cudaMemset(st.idx_block_pos, 0, 4);
         std::vector<int32_t> pt((size_t) granules, -1);
         cudaMemcpy(st.page_table, pt.data(), (size_t) granules * 4, cudaMemcpyHostToDevice);
         st.n_pages = granules;
@@ -724,10 +729,16 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
             st_tab[(size_t) i] = slot;
             for (int64_t g = 0; g < gpp; ++g) gt[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
         }
-        if (cudaMemcpyAsync(c.qsa[(size_t) qi].page_table, gt.data(), (size_t) c.qsa[(size_t) qi].n_pages * 4,
-                            cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpyAsync(c.slot_tab[(size_t) qi], st_tab.data(), (size_t) c.slot_slots * 4,
-                            cudaMemcpyHostToDevice) != cudaSuccess) {
+        // §334-B3 defect 2: these uploads go on the legacy default stream while every window kernel runs on
+        // E.ex.stream(), which is cudaStreamNonBlocking (step_executor.cpp) - a non-blocking stream has no
+        // implicit ordering with stream 0, so a window launched right after a claim can gather against the OLD
+        // page_table/slot_tab.  The staging vectors are pageable, which makes cudaMemcpyAsync host-synchronous
+        // in practice, but that is an allocator accident, not a law: upload synchronously and the table is
+        // provably in place before the caller launches the window that needs it.
+        if (cudaMemcpy(c.qsa[(size_t) qi].page_table, gt.data(), (size_t) c.qsa[(size_t) qi].n_pages * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(c.slot_tab[(size_t) qi], st_tab.data(), (size_t) c.slot_slots * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "update_pages: a table upload failed"; return false;
         }
     }
@@ -1747,11 +1758,34 @@ void CompositionHook::residency_break(int64_t min_swaps) {
     res_svc_.break_epoch(min_swaps);
 }
 
+// §334-B3 defect 4: the QSA indexer's running state - the pooled block keys (idx_pooled), the partial-block tail
+// (idx_tail), the dead accumulator (idx_dead) and the block cursor (idx_block_pos) - is per-stream DEVICE state
+// that native_qsa_indexer_append writes and qsa_block_scores reads on every step.  The v2 checkpoint carried only
+// the GDN/PLE block, so a stream that adopted a 16,704-cell prefix arrived with those pages mapped and an indexer
+// that had pooled nothing: the block scores for the adopted prefix were absent, the top-k gather picked the wrong
+// blocks, and the logits were wrong from the first decoded token.  The v1 conversation-snapshot path
+// (core/conversation_state.cpp) has always carried these four buffers over the same `tokens/idx_block + 1` bound;
+// the v2 checkpoint does too now.
+namespace {
+int64_t qsa_indexer_rows(const std::vector<sc::QsaState>& qsa, const sk::QsaShapes& sh, int64_t pos_next) {
+    if (qsa.empty() || sh.idx_block <= 0 || pos_next <= 0) return 0;
+    const int64_t rows = pos_next / sh.idx_block + 1;
+    return std::min<int64_t>(rows, qsa.front().idx_pooled_rows);
+}
+int64_t qsa_indexer_bytes(const std::vector<sc::QsaState>& qsa, const sk::QsaShapes& sh, int64_t pos_next) {
+    const int64_t rows = qsa_indexer_rows(qsa, sh, pos_next);
+    if (qsa.empty() || rows <= 0 || sh.idx_dim <= 0) return 0;
+    const int64_t per = 4 + rows * sh.idx_dim * 2 + (sh.idx_block - 1) * sh.idx_dim * 4 + sh.idx_dim * 4;
+    return (int64_t) qsa.size() * per;
+}
+}  // namespace
+
 int64_t CompositionHook::state_bytes(int64_t stream_id) const {
     auto it = streams_.find(stream_id);
     if (it == streams_.end() || !states_) return 0;
     const StreamStateBytes& sb = states_->bytes();
-    return sb.gdn_bytes + sb.ple_bytes + 3 * (int64_t) sizeof(int64_t);   // + ple_prev[2] and pos_next
+    return sb.gdn_bytes + sb.ple_bytes + 3 * (int64_t) sizeof(int64_t)   // + ple_prev[2] and pos_next
+         + qsa_indexer_bytes(it->second.qsa, sh_, it->second.pos_next);  // §334-B3: the indexer running state
 }
 
 bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out) {
@@ -1759,6 +1793,11 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     if (it == streams_.end() || !states_ || !host_dst) return false;
     StreamCtx& c = it->second;
     const StreamStateBytes& sb = states_->bytes();
+    // §334-B3 defect 2, the save half: the window kernels run on E.ex.stream(), a cudaStreamNonBlocking stream,
+    // and cudaMemcpy is ordered only against the legacy default stream.  A checkpoint taken while a window is
+    // still in flight therefore copies a half-updated GDN/PLE block - which is what a ck_save issued inside the
+    // prompt-window loop produced.  Order the save against the device before reading any of it.
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
     char* p = (char*) host_dst;
     // The durable block is what the next window reads: in BF16 mode gdn_state_in re-derives the FP32 scratch
     // from it at every GDN layer, so the scratch is deliberately NOT part of the checkpoint.
@@ -1771,6 +1810,25 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     std::memcpy(p, c.ple_prev, sizeof c.ple_prev);
     p += sizeof c.ple_prev;
     std::memcpy(p, &c.pos_next, sizeof c.pos_next);
+    p += sizeof c.pos_next;
+    // One section per QSA layer, in the same order both halves walk: cursor, pooled rows a cold stream would
+    // have written by this cell, the partial-block tail, the dead accumulator.
+    const int64_t rows = qsa_indexer_rows(c.qsa, sh_, c.pos_next);
+    for (size_t qi = 0; qi < c.qsa.size(); ++qi) {
+        sc::QsaState& sx = c.qsa[qi];
+        if (rows <= 0) break;
+        int32_t block_pos = 0;
+        if (cudaMemcpy(&block_pos, sx.idx_block_pos, 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        std::memcpy(p, &block_pos, 4); p += 4;
+        if (cudaMemcpy(p, sx.idx_pooled, (size_t) rows * (size_t) sh_.idx_dim * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        p += (size_t) rows * (size_t) sh_.idx_dim * 2;
+        if (cudaMemcpy(p, sx.idx_tail, (size_t) (sh_.idx_block - 1) * (size_t) sh_.idx_dim * 4,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        p += (size_t) (sh_.idx_block - 1) * (size_t) sh_.idx_dim * 4;
+        if (cudaMemcpy(p, sx.idx_dead, (size_t) sh_.idx_dim * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        p += (size_t) sh_.idx_dim * 4;
+    }
     if (pos_out) *pos_out = c.pos_next;
     return true;
 }
@@ -1781,6 +1839,9 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     StreamCtx& c = it->second;
     const StreamStateBytes& sb = states_->bytes();
     const char* p = (const char*) host_src;
+    // §334-B3 defect 2, the load half: nothing may write this handle after we hand it a state.  The handle was
+    // last touched by some other stream's window on a non-blocking stream, so drain the device first.
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
     if (cudaMemcpy(c.handle.gdn_state, p, (size_t) sb.gdn_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
     p += sb.gdn_bytes;
@@ -1791,7 +1852,24 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     p += sizeof c.ple_prev;
     int64_t saved_pos = 0;
     std::memcpy(&saved_pos, p, sizeof saved_pos);
+    p += sizeof saved_pos;
     if (saved_pos != pos_next) return false;      // the block is not the state at the boundary we were offered
+    const int64_t rows = qsa_indexer_rows(c.qsa, sh_, pos_next);
+    for (size_t qi = 0; qi < c.qsa.size(); ++qi) {
+        sc::QsaState& sx = c.qsa[qi];
+        if (rows <= 0) break;
+        int32_t block_pos = 0;
+        std::memcpy(&block_pos, p, 4); p += 4;
+        if (cudaMemcpy(sx.idx_block_pos, &block_pos, 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (cudaMemcpy(sx.idx_pooled, p, (size_t) rows * (size_t) sh_.idx_dim * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+        p += (size_t) rows * (size_t) sh_.idx_dim * 2;
+        if (cudaMemcpy(sx.idx_tail, p, (size_t) (sh_.idx_block - 1) * (size_t) sh_.idx_dim * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        p += (size_t) (sh_.idx_block - 1) * (size_t) sh_.idx_dim * 4;
+        if (cudaMemcpy(sx.idx_dead, p, (size_t) sh_.idx_dim * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        p += (size_t) sh_.idx_dim * 4;
+    }
     c.pos_next = pos_next;
     return true;
 }
