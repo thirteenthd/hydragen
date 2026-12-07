@@ -699,6 +699,58 @@ void log_eos_stop(const Slot& r, int32_t tok, int64_t fed) {
     std::fflush(stderr);
 }
 
+// §334-B3 parity instruments, all default OFF (rule #4402: unset, the shipped path is byte-identical).
+//
+// HYDRAGEN_V2_TEMP0=1 forces the argmax path on every slot.  The adoption parity test has to compare the same
+// prompt's token stream with adoption off and on; the bench asks for temperature 0.2, where any divergence can
+// always be a sampling draw.  sample_row with temperature <= 0 is a pure argmax over the vocab, so with this
+// set a difference between the cold arm and the adopted arm is a state difference and nothing else.
+bool force_temp0() {
+    static const bool on = std::getenv("HYDRAGEN_V2_TEMP0") != nullptr;
+    return on;
+}
+// HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE=1 keeps the seal (the radix index still owns those pages) but files no
+// state checkpoint from the prompt-window path, so the only boundaries available to adopt are the bulk-prefill
+// ones.  The ruling's evidence separates those two sources (16,704 clean, 17,344+ truncated); this knob is how
+// an arm isolates one of them instead of taking whichever is deepest.
+bool no_window_save() {
+    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE") != nullptr;
+    return on;
+}
+// HYDRAGEN_V2_LOGIT_TOPK=<k> prints the k largest logits of the row that produced each reply's FIRST answer
+// token.  Token equality says the argmax agreed; this says how far it agreed, which is what separates a
+// batch-order rounding difference from a corrupted state that moved the distribution.
+void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t chosen) {
+    static const int64_t k = env_i64("HYDRAGEN_V2_LOGIT_TOPK", 0);
+    if (k <= 0 || !logits) return;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) k);
+    // A min-heap on the logit: the front is the SMALLEST of the kept set, so a larger logit evicts it and the
+    // vector ends up holding the k largest.
+    auto smaller = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first;
+    };
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        const float lg = logits[v];
+        if ((int64_t) top.size() < k) {
+            top.emplace_back(lg, (int) v);
+            std::push_heap(top.begin(), top.end(), smaller);
+        } else if (lg > top.front().first) {
+            std::pop_heap(top.begin(), top.end(), smaller);
+            top.back() = {lg, (int) v};
+            std::push_heap(top.begin(), top.end(), smaller);
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first;
+    });
+    std::fprintf(stderr, "logitdump: slot=%d pos=%lld prompt=%lld adopted=%lld chosen=%d top:", r.id,
+                 (long long) r.pos, (long long) r.prompt_tokens, (long long) r.adopted_cells, (int) chosen);
+    for (const auto& t : top) std::fprintf(stderr, " %d=%.5f", t.second, (double) t.first);
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 bool ck_adopt(Engine& E, Slot& r) {
     if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
@@ -983,6 +1035,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     r.temperature = rq.temperature;
     r.top_k = rq.top_k;
     r.top_p = rq.top_p;
+    if (force_temp0()) r.temperature = 0.0;   // §334-B3 parity instrument; unset, the request's keys stand
     r.seed = rq.seed;
     r.rng.seed(rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) slot + 0x5deece66dull));
     r.start_stats = E.hook.stats();
@@ -1187,7 +1240,8 @@ bool run_window(Engine& E) {
                 // r.cur is empty, so sealing it would read past the vector.
                 if ((int64_t) r.keys.size() <= logical) {
                     seal_pages(E, r, logical);
-                    ck_save(E, r);   // the state at this cell, plus the pins for the prefix that reaches it
+                    if (!no_window_save())
+                        ck_save(E, r);   // the state at this cell, plus the pins for the prefix that reaches it
                 }
             }
             if (p % E.geo.page_tokens == 0) {
@@ -1299,6 +1353,7 @@ bool run_window(Engine& E) {
         // inside its own prompt (first smoke: a 96-token prompt with max_new 40 stopped at 40).
         if (fed + 1 >= r.prompt_tokens) {
             ++r.produced;
+            if (r.produced == 1) log_logit_topk(r, row.data(), n_vocab, best);   // §334-B3 parity instrument
             // The prompt read just ended for this slot, and its routed census is the census the reply routes.
             // Say so now: the epoch cadence is counted in windows, a decode window is one cell, so left alone
             // the tier's next decision lands `epoch_windows` decoded tokens in - the warm-up transient §320
