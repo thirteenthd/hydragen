@@ -111,6 +111,24 @@ inline bool pf_fused_on() {
     }();
     return on;
 }
+// §334-C1 Step 2: the frozen engine's own rule for which layers may run on the fused native kernels
+// (prefill.cpp:5365-5370): a Hadamard-folded layer only qualifies at block 128 on the trellis type pairs, whose
+// types native_supported() answers for only with STRATA_PF_FUSED_TQ=1.  Every other folded layer keeps the staged
+// path, so the fused arm must not take it either.
+inline bool pf_fused_layer_ok(const sk::cpu::NativeFmt& f) {
+    if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type)) return false;
+    if (!f.had_gu && !f.had_d) return true;
+    return f.had_block == 128 &&
+           ((f.gu_type == 145 && f.d_type == 146) || (f.gu_type == 144 && f.d_type == 144));
+}
+// The fused arm's buffers.  File-scope rather than Pf members because this line's file ownership is
+// bulk_prefill.cpp plus the CMake wiring - composition.hpp is not in it.  bulk_free_buffers() releases them.
+void* pf_fused_xa = nullptr;        // act_bytes(pf_rows_, n_embd): the layer input as int8, natural order
+void* pf_fused_ha = nullptr;        // act_bytes(pf_wave_entries_, n_ff): the SwiGLU image as int8
+void* pf_fused_scratch = nullptr;   // group_bytes(pf_wave_entries_, pf_wave_): the fused group tables
+bool pf_fused_all_ = false;         // every layer fused-covered: the FP16 FFN trio is not allocated
+int64_t pf_fused_waves_ = 0;        // waves that ran experts_native (probe counter)
+int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe counter)
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
     if (cols <= 0) return false;
     if (ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22 || ty == 29)
@@ -282,6 +300,9 @@ void CompositionHook::bulk_free_buffers() {
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
     f(p.deq_w); f(p.xh); f(p.xbf); f(p.hc_xn16); f(p.hc_lo16); f(p.hc_gated); f(p.bounds_dev);
     f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
+    // §334-C1 Step 2: the fused arm's buffers (file-scope: composition.hpp is outside this line's ownership).
+    f(pf_fused_xa); f(pf_fused_ha); f(pf_fused_scratch);
+    pf_fused_xa = pf_fused_ha = pf_fused_scratch = nullptr;
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep); g(p.h_ring);
@@ -499,10 +520,39 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     // The FP16 tensor-core FFN works in the plan's sorted ENTRY space, so these are sized by the wave's entry
     // cap rather than by the chunk's rows: the gathered activations, the gate/up product, its FP16 SwiGLU, and
     // the down product before the scatter back into token-major parts rows.
-    dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
-    dev((void**) &p.gu_out, (size_t) pf_wave_entries_ * 2 * g.n_ff * 4, "fp16 gate/up product");
-    dev((void**) &p.hh, (size_t) pf_wave_entries_ * g.n_ff * 2, "fp16 swiglu image");
+    // §334-C1 Step 2: when the fused prompt kernels cover every layer, the FP16 tensor-core FFN's entry-space trio
+    // (xf / gu_out / hh: 180 MiB at wave_entries 16,384 on this geometry) is never touched and p.dm is reused as the
+    // fused down product.  The fused arm pays act_bytes(rows, n_embd) + act_bytes(wave_entries, n_ff) + the group
+    // tables instead: net -147 MiB at the shipped geometry, which is what keeps live_slots off the floor.
+    pf_fused_all_ = false;
+    if (pf_fused_on()) {
+        const sk::cpu::ExpertLayout& xl = sk::cpu::expert_layout();
+        pf_fused_all_ = xl.native && xl.n_layers > 0 && (int64_t) xl.fmt.size() >= xl.n_layers;
+        int n_sup = 0, n_fold = 0;
+        for (int64_t l = 0; l < xl.n_layers; ++l) {
+            const sk::cpu::NativeFmt& fl = xl.fmt[(size_t) l];
+            if (strata::prefill::fused::native_supported(fl.gu_type, fl.d_type)) ++n_sup;
+            if (fl.had_gu || fl.had_d) ++n_fold;
+            if (!pf_fused_layer_ok(fl)) pf_fused_all_ = false;
+        }
+        std::fprintf(stderr, "pf fused layers: covered %d of %lld  native_supported %d  hadamard-folded %d\n",
+                     pf_fused_all_ ? (int) xl.n_layers : 0, (long long) xl.n_layers, n_sup, n_fold);
+        std::fflush(stderr);
+    }
+    if (!pf_fused_all_) {
+        dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
+        dev((void**) &p.gu_out, (size_t) pf_wave_entries_ * 2 * g.n_ff * 4, "fp16 gate/up product");
+        dev((void**) &p.hh, (size_t) pf_wave_entries_ * g.n_ff * 2, "fp16 swiglu image");
+    }
     dev((void**) &p.dm, (size_t) pf_wave_entries_ * N * 4, "fp16 down product");
+    if (pf_fused_all_) {
+        dev(&pf_fused_xa, (size_t) strata::prefill::fused::act_bytes((int64_t) pf_rows_, (int64_t) g.n_embd),
+            "fused int8 activations");
+        dev(&pf_fused_ha, (size_t) strata::prefill::fused::act_bytes(pf_wave_entries_, (int64_t) g.n_ff),
+            "fused int8 swiglu image");
+        dev(&pf_fused_scratch, (size_t) strata::prefill::fused::group_bytes(pf_wave_entries_, (int) pf_wave_),
+            "fused group tables");
+    }
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
@@ -1300,6 +1350,16 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             sk::hadamard_rows(p.mixed, p.xr, (int) n, (int) N, f.had_block, had_sx_, (void*) s);
             xsrc = p.xr;
         }
+        // §334-C1 Step 2: the fused prompt arm.  quantize_act_native once per layer over the chunk's rows in natural
+        // order; experts_native then reads each entry's activation row through the plan's token-row array, so no
+        // gather into entry space is needed.  A Hadamard-folded down rotates inside experts_native between
+        // set_down_rotation(true, signs) and the reset after the layer's waves (prefill.cpp:5425 / 5501).
+        const bool use_fused = pf_fused_all_ && pf_fused_layer_ok(f);
+        if (use_fused) {
+            if (f.had_d) strata::prefill::fused::set_down_rotation(true, had_sh_);
+            strata::prefill::fused::quantize_act_native(xsrc, n, (int) N, pf_fused_xa, (void*) s);
+            ++pf_fused_layers_;
+        }
         const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
         const bool use_i8 = pf_i8_ && sk::native_expert_i8_prompt(L, pf_avg * pf_wave_);
         // §334-C1: what Strata's fused prompt kernels would take for this chunk - whether the shipped quant pair is
@@ -1382,7 +1442,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 p.h_grp_start[n_groups] = (int32_t) n_entries;
                 const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
                 if (slot >= 0) { ++pf_stats_.tier_hits; all_h2d = false; }
-                if (pf_probe_ && (slot < 0 || pf_f16ffn_)) {
+                if (pf_probe_ && (slot < 0 || (pf_f16ffn_ && !use_fused))) {
                     // A blob this pass has already streamed in an earlier chunk is a redundant reload: the
                     // §328 B1 term that separates v2's MB/tok from the frozen arm's.
                     uint8_t& seen = p.seen_blob[(size_t) layer * (size_t) NE + (size_t) e];
@@ -1455,7 +1515,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 int64_t rpos = 0;
                 for (int gg = 0; gg < n_groups; ++gg) {
                     const int32_t slot = wave_slot[(size_t) gg];
-                    const bool seat = (slot < 0) || pf_f16ffn_;
+                    const bool seat = (slot < 0) || (pf_f16ffn_ && !use_fused);
                     if (!seat) {
                         p.h_grp_ptr[gg] = (unsigned long long) model_->experts().device_slot((size_t) slot);
                         continue;
@@ -1522,7 +1582,24 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 std::fflush(stderr);
             }
             bool ffn_f16 = pf_skip_ffn_ && n_groups > 0;   // diagnostic arm: no routed FFN launch at all
-            if (!pf_skip_ffn_ && pf_f16ffn_ && n_groups > 0) {
+            // §334-C1 Step 2: the fused launch, mirroring prefill.cpp:8235-8249.  One Batch for the wave's groups -
+            // their blob pointers are already in p.h_grp_ptr, the resident ones at their device slot, the streamed
+            // ones at the ring - the group bounds are the plan's own group-start array, and the down product lands in
+            // p.dm for the existing scatter into token-major parts rows.
+            if (!pf_skip_ffn_ && use_fused && n_groups > 0 && n_groups <= strata::prefill::fused::kMaxBatch) {
+                const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+                strata::prefill::fused::Batch fb;
+                fb.e0 = 0;
+                fb.e1 = n_groups;
+                for (int gg = 0; gg < n_groups; ++gg) fb.blob[gg] = (const uint8_t*) p.h_grp_ptr[gg];
+                strata::prefill::fused::group_bounds(p.plan_dev + 4, n_groups, pf_fused_scratch, (void*) s);
+                strata::prefill::fused::want_dm_f16(false);
+                strata::prefill::fused::experts_native(fb, ng, n_groups, n_entries, pf_fused_scratch, pf_fused_xa,
+                                                       p.plan_dev + 4 + (capE + 1) + capE, pf_fused_ha, p.dm, (void*) s);
+                v2ffn::scatter_f32_rows(p.dm, p.plan_dev + 4 + (capE + 1), p.parts, n_entries, (int) N, s);
+                ffn_f16 = true;
+                ++pf_fused_waves_;
+            } else if (!pf_skip_ffn_ && pf_f16ffn_ && p.xf && n_groups > 0) {
                 const uint8_t* run = d_run;
                 v2ffn::gather_f16_rows(xsrc, p.plan_dev + 4 + (capE + 1) + capE, p.xf, n_entries, (int) N, s);
                 bool ok = sk::gemm_iq_f16_grouped(L.gu_type, run, (size_t) layer_stride, (int) (2 * g.n_ff),
@@ -1567,6 +1644,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             ++global_wave;
         }
 
+        if (use_fused && f.had_d) strata::prefill::fused::set_down_rotation(false, nullptr);
+        if (pf_fused_on()) {
+            std::fprintf(stderr, "pf fused waves: layers %lld waves %lld staged_fallbacks %d\n",
+                         (long long) pf_fused_layers_, (long long) pf_fused_waves_,
+                         strata::prefill::fused::staged_blob_fallbacks());
+            std::fflush(stderr);
+        }
         if (pf_probe_ && cudaEventRecord(p.cs1, p.copy_stream) != cudaSuccess) {
             err = "bulk: the copy span event failed"; return false;
         }
