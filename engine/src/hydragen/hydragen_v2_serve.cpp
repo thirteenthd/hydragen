@@ -647,7 +647,10 @@ int64_t reclaim_prefix_kv(Engine& E, int64_t want_live_slots, int64_t target_byt
         const int64_t got_bytes = E.pool.release_free(deficit);    // this eviction goes to the driver at once
         pages += got_pages;
         released += got_bytes;
-        if (!got_pages && !got_bytes) break;   // the entry's pages were spoken for elsewhere: no progress to make
+        // A victim whose pages are pinned by another boundary yields nothing.  That is not a reason to stop: the
+        // loop is bounded by the entry count (every iteration retires exactly one entry), so keep looking rather
+        // than abandoning the ask after one useless eviction - the first cut of this fix stopped there and the
+        // board showed 9 evictions buying 0 pages and 0 released bytes.
         deficit = deficit_of();
     }
     if (evicted || released) {
