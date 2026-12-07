@@ -30,6 +30,22 @@ __global__ void idx_scatter_kernel(const uint16_t* __restrict__ dense, uint16_t*
     for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) dst[i] = src[i];
 }
 
+// §335-P2A (a): the chunk's newly sealed indexer rows scattered back in ONE launch.  The per-block loop in
+// the bulk pass cost 21,504 launches per 7,168-row chunk (1,792 sealed blocks x 12 QSA layers) for 38.7 ms of
+// GPU work.  Rows are independent - each lands in its own (slot, row) home - so one block per row here writes
+// exactly the bytes the loop wrote, one launch per QSA layer instead of one per block.
+__global__ void idx_scatter_batch_kernel(const uint16_t* __restrict__ dense, uint16_t* __restrict__ arena,
+                                         const int32_t* __restrict__ page_table, int b_first, int n_b,
+                                         int idx_dim, int rows_per_page) {
+    const int b = b_first + blockIdx.x;
+    if (b >= b_first + n_b) return;
+    const int32_t slot = page_table[b / rows_per_page];
+    if (slot < 0) return;                            // no home for it: the dense window still holds the row
+    const uint16_t* src = dense + (int64_t) b * idx_dim;
+    uint16_t* dst = arena + ((int64_t) slot * rows_per_page + (b % rows_per_page)) * idx_dim;
+    for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) dst[i] = src[i];
+}
+
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -63,6 +79,14 @@ bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* 
 bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
                      int b, int idx_dim, int rows_per_page, cudaStream_t s) {
     idx_scatter_kernel<<<1, 128, 0, s>>>(dense, arena, page_table, b, idx_dim, rows_per_page);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool idx_scatter_batch_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
+                           int b_first, int n_b, int idx_dim, int rows_per_page, cudaStream_t s) {
+    if (n_b <= 0) return true;
+    idx_scatter_batch_kernel<<<(unsigned) n_b, 128, 0, s>>>(dense, arena, page_table, b_first, n_b,
+                                                            idx_dim, rows_per_page);
     return cudaGetLastError() == cudaSuccess;
 }
 
