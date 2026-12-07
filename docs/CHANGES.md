@@ -1675,3 +1675,74 @@ Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608
 `traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
 `v2-331f-accept.txt`, `dmon-v2-331f*.log`.
 
+
+## §334-B3 — prefix save/adopt/stream-sync state fixes (branch `feat/prefix-adopt-fix-334`, off `8048c4cd`)
+
+**Ruling.**  `44ce448c` named the target as save/adopt/stream-sync **state corruption** at four sites, not the router
+prior, and replaced the absolute canary clause with hard deterministic parity plus paired same-binary
+non-regression.  This entry pre-registers the fix and the parity instrument; the measurements land in the next entry.
+
+**What the four sites actually are in this tree.**
+
+1. *Premature seal + checkpoint inside the prompt-window loop* (`hydragen_v2_serve.cpp`, the `run_window` claim
+loop).  `seal_pages` + `ck_save` run per claimed cell, ahead of `begin_window`/`run`/`finish_window` and the
+`cudaStreamSynchronize(E.ex.stream())` that follows them.  A block that started mid-page and crossed the next
+64-token boundary therefore sealed a page whose last cells that very window had not written into KV, and filed a
+state snapshot taken at `pos` under the key of the boundary it names.  **Fix:** cap the claimed block at the page
+edge (`want <= page_tokens - pos % page_tokens`), so a boundary always arrives as `k == 0` of a window — every cell
+below it was written by an earlier window whose stream sync already returned.
+2. *Stream-0 uploads against a non-blocking stream.*  `update_pages` uploaded `page_table`/`slot_tab` with
+`cudaMemcpyAsync` on the legacy default stream while every window kernel runs on `E.ex.stream()`, which is
+`cudaStreamNonBlocking` (`step_executor.cpp`) — no implicit ordering, so a window launched right after a claim could
+gather against the old tables.  `load_state`'s H2D was already a synchronous `cudaMemcpy` (verified, not assumed),
+but nothing ordered it against a window still in flight on the other stream.  **Fix:** `update_pages` uploads
+synchronously; `save_state` and `load_state` each `cudaDeviceSynchronize()` before touching the handle, so a
+checkpoint can never read a half-written GDN/PLE block and an adopted state can never be overwritten by a window
+that was still running.
+3. *Uninitialised indexer cursor.*  `bind_stream` zeroed `idx_tail`, `idx_dead` and `idx_pooled` but not
+`idx_block_pos`, the cursor `native_qsa_indexer_append` uses to pick the pooled row it writes next.  A fresh stream
+started from allocator garbage and pooled its first block key into an arbitrary row.  **Fix:** `cudaMemset` it on
+bind.
+4. *The checkpoint was not the whole stream state.*  `save_state`/`load_state` carried `gdn_state`+`gdn_conv`
+(one `gdn_bytes` copy — the pool lays `gdn_conv = base + state_bytes`, so conv was covered after all), `ple_hist`,
+`ple_prev[2]` and `pos_next`, and **none of the QSA indexer's running state**.  An adopting stream therefore arrived
+with the adopted pages mapped in the page table and an indexer that had pooled nothing for them: `qsa_block_scores`
+had no block keys for the adopted prefix, the top-k gather selected the wrong blocks, and the logits were wrong from
+the first decoded token.  The v1 conversation-snapshot path (`core/conversation_state.cpp`) has always carried those
+four buffers over a `tokens/idx_block + 1` bound.  **Fix:** the checkpoint now carries `idx_block_pos`,
+`idx_pooled` (that row bound), `idx_tail` and `idx_dead` per QSA layer; `state_bytes()` reports the same size, and
+`ck_save` cuts each block at what that save needs and recycles only blocks whose capacity fits, so a deep boundary
+can never be written into a shallow block.
+
+**Instruments added (all default OFF, rule #4402: unset, the shipped path is byte-identical).**
+`HYDRAGEN_V2_TEMP0=1` forces temperature 0 on every slot — `sample_row` at `temperature <= 0` is a pure argmax over
+the vocab, so a cold-vs-adopted divergence stops being a sampling draw.  The bench asks for 0.2, which is why the
+parity test could not otherwise be deterministic.  `HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE=1` keeps the seal but files no
+checkpoint from the prompt-window path, isolating the bulk-prefill boundary source the ruling's evidence separates
+(16,704 clean against 17,344/19,008/21,504 truncated).  `HYDRAGEN_V2_LOGIT_TOPK=<k>` prints the k largest logits of
+the row that produced each reply's first answer token, keyed by prompt length and position, which is logit parity
+rather than token parity.  `log_eos_stop` prints the token id behind every natural `finish=stop` — the §334-B2 sweep
+had truncating replies with no id attached, which is exactly the ambiguity the ruling asked to remove.  The
+prefix-cache census line now carries `state_block_bytes_high`, the new price of a cached turn.
+
+**Planned matrix (off-lock build done; boards wait for the lock).**  One binary, prior 0.8, waves 1 and 4,
+`TEMP0=1` + `LOGIT_TOPK=8`: `cold` (`PREFIX_TOKENS=0`, the reference stream), `adopt` (both boundary sources),
+`bulk` (`CHUNK_SAVE=1` + `NO_WINDOW_SAVE=1`), `win` (`CHUNK_SAVE` off).  Parity is compared per
+`(wave, agent, turn)` on the captured reply text, and on the first-answer-token top-k logits at matching
+`(prompt_tokens, pos)`.  Then the natural-recovery pair at the bench's own temperature: `nat-on` against the banked
+§334-B2 prior-0.8 row (canary 2/5, C1 fill 0.26) and `nat-off` against the `nopfx` row (5/5, 1.00).
+
+**Artifacts.**  Engine branch `feat/prefix-adopt-fix-334` off `8048c4cd`: `cd076269` (the four fixes,
+`composition.cpp` +83/−5, `hydragen_v2_serve.cpp` +116/−14 across the three commits), `5dc39ace` (the parity
+instruments), `6095da92` (the census field).  Builds ms01 `/var/tmp/hydragen-334b3/build-334b3` (tree from
+`git archive 6095da92`): `hydragen_v2_serve` `77f83c78aea539ba11d697c183731a08` (44,997,480 B); the four-fix
+intermediate was `5284f144a98a23e10c7d1c65e0c9935a`, the instrumented one before the census field
+`34c523f507f45455946cca0855e8a7d1`.  Full target build `RC=0` (564/564).  Scripts `/var/tmp/opt334b3/build334b3.sh`,
+`rebuild334b3.sh`, `boards334b3.sh`, `parity334b3.py`; logs `/var/tmp/opt334b3/status-334b3-build.txt`,
+`build-334b3.log`, `build-334b3-all.log`, `build-334b3b.log`.  No board has run on this binary yet; `bench.lock`
+stayed with Track A throughout.
+
+**What is left.**  The parity matrix and the natural-recovery pair (board), the 337/339 units control on this
+binary, and the C4 T=4-vs-T=1 check under `PREFIX_TOKENS=0` that decides whether defects 1–3 also corrupt
+concurrent windows.  The sampling-key gap (`min_p`, `penalty_repeat`, `penalty_freq`, `penalty_presence`, `pen_from`,
+`slot_read`, `hold` all ignored by `sample_row`) stays a follow-on unless C4 fill is still low after these fixes.
