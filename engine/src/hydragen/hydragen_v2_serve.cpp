@@ -609,9 +609,9 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     // from growing past the window, and the trim below is what actually prices it.  What must not happen is a
     // save that pins more than the whole budget and starves the running streams - the claim path flushes the
     // cache before it refuses a page, so the price is paid in evictions, never in a refused request.
-    // §334-B3: the block now also carries the QSA indexer running state, whose size grows with the depth of the
-    // boundary (pooled keys: pos/idx_block + 1 rows per QSA layer).  Cut it at what THIS save needs and recycle
-    // only a block that actually fits, so a deep boundary can never be written into a shallow block.
+    // §334-B2: the block is the GDN/PLE state at this boundary (gdn_state+gdn_conv+ple_hist+ple_prev+pos_next);
+    // its size grows with the depth of the boundary, so cut it at what THIS save needs and recycle only a block
+    // that actually fits.  A deep boundary can never be written into a shallow block.
     const int64_t need = E.hook.state_bytes(r.id);
     if (need <= 0) return;
     if (need > E.ckpt_bytes) E.ckpt_bytes = need;      // the high-water mark, for the census
