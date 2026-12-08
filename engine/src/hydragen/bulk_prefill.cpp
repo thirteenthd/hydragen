@@ -507,6 +507,44 @@ void CompositionHook::bulk_free_buffers() {
     pf_rows_ = 0;
 }
 
+// §336-A VRAM headroom guard.  The prefix fix raises the expert hit rate, and the §331 residency law reads a
+// high hit rate as full-residency-safe: on the 12 GB board the tier ratcheted to 3,792/3,792 slots (6,314 MiB),
+// the card fell to 179 MiB, and the serve died in iq_embed_rows before wave 4 finished (#2065 fired first).
+// The guard runs at admission and before every window: when free bytes fall under the floor it retires whole
+// tier segments from the tail - the §329 partial-release mechanism, round-DOWN so free >= floor is guaranteed -
+// and drops the residency entries that pointed past the kept slice, exactly the cleanup the §329 keep does at
+// bulk_open.  It shrinks only the bytes the shortfall demands, so live slots stay far above the 3,250 floor.
+bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& err) {
+    if (tier_released_ || !model_ || !model_->experts().valid() || !model_->experts().segmented() ||
+        model_->experts().mapped_bytes() <= 0)
+        return true;
+    sc::ExpertCache& xc = model_->experts();
+    size_t f_now = 0, t_total = 0;
+    cudaMemGetInfo(&f_now, &t_total);
+    if ((int64_t) f_now >= min_free_bytes) return true;
+    const int64_t before_bytes = xc.mapped_bytes();
+    const int64_t before_slots = xc.slots();
+    const int64_t need = min_free_bytes - (int64_t) f_now;
+    const int64_t target = std::max<int64_t>(0, before_bytes - need);
+    const int64_t keep_segs = xc.segments_for(target, false);   // round DOWN: the floor can never be overshot
+    const int64_t cur_segs = xc.segments_for(before_bytes, true);
+    if (keep_segs >= cur_segs) return true;                     // nothing left to give
+    if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
+    const int64_t live = xc.slots();
+    xc.invalidate_residency_at_or_above(live);
+    for (auto& r : res_)
+        if (r >= live) r = sc::kNotResident;
+    if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
+    size_t f_after = 0;
+    cudaMemGetInfo(&f_after, &t_total);
+    std::fprintf(stderr, "v2 vram guard (§336-A): shrank expert tier (%lld MiB -> %lld MiB, %lld/%lld live slots); "
+                         "card free %zu -> %zu MiB (floor %lld MiB)\n",
+                 (long long) (before_bytes >> 20), (long long) (xc.mapped_bytes() >> 20),
+                 (long long) before_slots, (long long) live, f_now >> 20, f_after >> 20,
+                 (long long) (min_free_bytes >> 20));
+    return true;
+}
+
 bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     if (!tier_released_) return true;
     sc::ExpertCache& xc = model_->experts();

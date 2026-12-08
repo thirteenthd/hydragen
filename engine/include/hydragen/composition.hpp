@@ -139,6 +139,14 @@ public:
     bool tier_released() const { return tier_released_; }
     int64_t bulk_max_rows() const { return pf_rows_; }
 
+    /// §336-A VRAM headroom guard.  The serve calls it at request admission and before every decode window:
+    /// when card-free falls under `min_free_bytes`, retire whole expert-tier segments from the tail (the §329
+    /// partial-release mechanism, round-DOWN so the floor is guaranteed) and drop the residency entries that
+    /// pointed past the kept slice.  True when the card already has the headroom, the tier is released (a bulk
+    /// pass owns it), or the tier cannot shrink; false only when a driver call failed.  No-op arithmetic: it
+    /// never runs inside a pass and never grows anything back.
+    bool ensure_vram_headroom(int64_t min_free_bytes, std::string& err);
+
     /// Read `n` consecutive cells of one bound stream - absolute positions `pos0 .. pos0+n-1`, the stream's
     /// `pos_next` must equal `pos0` - through the prompt-kernel entries.  The caller owns the pages exactly as
     /// the window loop owns them: claim the page at every `page_tokens` boundary, seal the finished pages inline,

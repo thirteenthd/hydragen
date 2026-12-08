@@ -482,6 +482,12 @@ bool prefix_fix() {
     static const bool on = env_bool("HYDRAGEN_V2_PREFIX_FIX", true);
     return on;
 }
+// §336-A amendment: the VRAM headroom guard (CompositionHook::ensure_vram_headroom), default ON;
+// HYDRAGEN_V2_VRAM_GUARD=0 restores the pre-guard posture byte-identically.
+bool vram_guard() {
+    static const bool on = env_bool("HYDRAGEN_V2_VRAM_GUARD", true);
+    return on;
+}
 
 void ck_pin(Engine& E, PageId pg, int layer, uint64_t key) {
     if (pg == kNoPage) return;
@@ -1224,6 +1230,13 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     }
     Slot& r = E.slots[(size_t) slot];
     r = Slot{};
+    // §336-A amendment: pay for card headroom BEFORE admission, so the #2065 pressure warning never fires at
+    // admission and the request enters with the floor it needs.  The guard retires expert-tier tail segments.
+    if (vram_guard()) {
+        std::string gerr;
+        if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+            std::fprintf(stderr, "v2 vram guard (§336-A): admission shrink failed: %s\n", gerr.c_str());
+    }
     warn_vram_pressure();
     r.active = true;
     r.id = slot;
@@ -1799,6 +1812,9 @@ int main(int argc, char** argv) {
     // §336-A: name the resolved defect-fix posture the same way - one line, readable from the arm log.
     std::fprintf(stderr, "prefix fix (§336-A): PREFIX_FIX %d (adopted ancestors live outside the depth trim; "
                         "checkpoint owner = per-request id)\n", (int) prefix_fix());
+    // §336-A amendment: the VRAM headroom guard, same readability rule.
+    std::fprintf(stderr, "vram guard (§336-A): VRAM_GUARD %d (admission + every window keep >= 512 MiB card "
+                        "free; the expert tier's tail segments pay)\n", (int) vram_guard());
     std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
                          "to BulkPrefillPass up to %lld rows)\n",
                  (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
@@ -1893,6 +1909,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (bulk_err) continue;
+        }
+        // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
+        // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
+        // cudaMemGetInfo fast path whenever the card already has the headroom (all of C1: 815 MiB free).
+        if (vram_guard()) {
+            std::string gerr;
+            if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+                std::fprintf(stderr, "v2 vram guard (§336-A): window shrink failed: %s\n", gerr.c_str());
         }
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
