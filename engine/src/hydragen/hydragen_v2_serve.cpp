@@ -2024,10 +2024,12 @@ int main(int argc, char** argv) {
     {
         const auto ps = E.pool.stats();
         std::fprintf(stderr, "v2 serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
-                             "state %lld cache %lld refused_floor %lld refused_budget %lld releases %lld\n",
+                             "state %lld cache %lld takes %lld gives %lld double_gives %lld refused_floor %lld "
+                             "refused_budget %lld releases %lld\n",
                      ps.chunk_bytes / (1024.0 * 1024.0), (long long) ps.budget_chunks,
                      (long long) ps.minted_chunks, (long long) ps.free_chunks, (long long) ps.kv_chunks,
                      (long long) ps.state_chunks, (long long) ps.cache_chunks,
+                     (long long) ps.takes, (long long) ps.gives, (long long) ps.double_gives,
                      (long long) ps.refused_floor, (long long) ps.refused_budget, (long long) ps.releases);
     }
     // The conversation cache's own line: a hit is prompt read NOT done, so `cells` over `rows` is the share of
