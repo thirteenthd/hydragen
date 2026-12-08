@@ -544,7 +544,10 @@ private:
     enum PfCls : uint8_t { kPfPersist = 0, kPfQsa = 1, kPfGdn = 2, kPfMoe = 3, kPfShared = 4 };
     struct PfReq { void** dst; size_t bytes; const char* what; uint8_t cls; };
     bool pf_plan_buffers(std::string& err);     ///< geometry only: fills pf_reqs_, pins the host arrays, sets the census
-    bool borrow_expert_tail(std::string& err);  ///< §336-B1 (2): take the tier's tail instead of allocating
+    // keep_slots is the §329 release's own keep line: the borrow must leave exactly the slots the release
+    // would have left, because the resident set across the pass is what the fused arm's launch structure is
+    // built from.  See the §336-B1 parity amendment in bulk_prefill.cpp.
+    bool borrow_expert_tail(int64_t keep_slots, std::string& err);  ///< §336-B1 (2): take the tier's tail instead of allocating
     std::vector<PfReq> pf_reqs_;
     int64_t pf_plan_rows_ = -1;      ///< the row count pf_reqs_ was planned for (-1: nothing planned)
     int64_t pf_sum_persist_ = 0, pf_sum_qsa_ = 0, pf_sum_gdn_ = 0, pf_sum_moe_ = 0, pf_sum_shared_ = 0;

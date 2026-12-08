@@ -360,18 +360,50 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                      pf_borrow_ ? 1 : 0);
         std::fflush(stderr);
     }
+    // §325/§329 arithmetic, hoisted above the §336-B1 borrow decision.  The release and the borrow are two
+    // alternative fundings of the same footprint, and the borrow has to reach the same decision the release
+    // reaches about WHICH slots stay warm - so both read one copy of these numbers.  Under HYDRAGEN_V2_PF_BORROW=0
+    // nothing between here and the §329 block allocates anything, so the hoist cannot move a byte of it.
+    size_t f_before = 0, t_total = 0;
+    cudaMemGetInfo(&f_before, &t_total);
+    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
+    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
+    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
+                 (long long) keep_ask_mib);
+    const bool tier_release_arm =
+        pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
+        model_->experts().valid() && model_->experts().segmented() &&
+        model_->experts().mapped_bytes() > 0 &&
+        (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20));
+
     pf_fused_printed_ = false;
-    if (pf_borrow_ && !tier_released_ && !tier_borrowed_ && cfg_.use_hits &&
-        model_->experts().valid() && model_->experts().segmented() && model_->experts().mapped_bytes() > 0) {
+    if (pf_borrow_ && !tier_released_ && !tier_borrowed_ && tier_release_arm) {
         pf_rows_ = max_rows;
         if (!env_wave_entries)
             pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, max_rows * 4));
         std::string perr;
+        // §336-B1 parity amendment: keep exactly the §329 keep line.  The pre-registered formula
+        // (keep = slots_within(bytes - total_need)) kept 1,839 of 3,792 slots where the release keeps 1,333,
+        // and the pass then read 14,712 blobs from resident slots instead of 9,076 across 2,489 fused launches
+        // instead of 2,570.  That moved the sampled tokens.  It is not a borrow defect: the SHIPPED path moves
+        // the same hash on the same prompts with nothing but HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 (0 slots kept
+        // instead of 1,333 -> sha256_T 7bac6746d88d87ed against the banked 160ed90b58436720).  The resident set
+        // across the pass is load-bearing for the fused arm's numerics, so the borrow keeps what the release
+        // keeps and lends the rest.  If the released tail cannot fund the plan, fall back to the release.
+        const int64_t pf_need_329 = max_rows * 433868ll + (1291ll << 20) + pf_fused_extra;
+        const int64_t room_329 =
+            (int64_t) f_before + (int64_t) model_->experts().mapped_bytes() - pf_need_329 - (512ll << 20);
+        int64_t keep_bytes = std::min(keep_ask_mib << 20, room_329);
+        if (keep_bytes < 0) keep_bytes = 0;
+        const int64_t keep_segs = model_->experts().segments_for(keep_bytes, false);
+        const int64_t keep_slots = keep_segs > 0
+            ? model_->experts().slots_within(keep_segs * model_->experts().segment_bytes())
+            : 0;
         if (!pf_plan_buffers(perr)) {
             std::fprintf(stderr, "bulk: the §336-B1 footprint plan failed (%s); taking the shipped release path\n",
                          perr.c_str());
             bulk_free_buffers();
-        } else if (!borrow_expert_tail(perr)) {
+        } else if (!borrow_expert_tail(keep_slots, perr)) {
             tier_borrowed_ = false;
             tier_kept_slots_ = 0;
             pf_borrow_base_ = nullptr;
@@ -389,9 +421,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // 4-7K-row chunks stream experts from RAM without competing against the decode tier.  The VMM virtual range
     // stays reserved, and `bulk_close` (or `begin_window` at the prompt->decode transition) restores and refills
     // it via the 07f76352 residency-break mechanism.  Small chunks that already fit beside the tier keep it warm.
-    size_t f_before = 0, t_total = 0;
-    cudaMemGetInfo(&f_before, &t_total);
-    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
+    // §336-B1: f_before / t_total / est_need moved above the borrow decision (one copy of the numbers).
     // §329 arm (a): HYDRAGEN_V2_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
     // pass instead of releasing the whole thing.  The slice is trimmed to what actually fits beside the pass
     // (kept + est_need + headroom <= free) and rounded DOWN to a segment boundary, so a keep request can never
@@ -400,13 +430,8 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // the slots the shrink released.  keep 0 = §325 exactly: shrink(0), clear_residency(), full refill.
     // Default 4,086 MiB since the §335-P2B-2 gates: keeping the tier's leading segments mapped across the pass is
     // what holds the transition refill cheap.  HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 restores the §325 full release.
-    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
-    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
-                 (long long) keep_ask_mib);
-    if (!tier_released_ && !tier_borrowed_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
-        model_->experts().valid() && model_->experts().segmented() &&
-        model_->experts().mapped_bytes() > 0 &&
-        (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
+    // §336-B1: keep_ask_mib and its banner moved above the borrow decision (one copy of the numbers).
+    if (!tier_released_ && !tier_borrowed_ && tier_release_arm) {
         const auto t_rel = std::chrono::steady_clock::now();
         sc::ExpertCache& xc = model_->experts();
         tier_target_bytes_ = xc.mapped_bytes();
@@ -1059,15 +1084,13 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
 // sync plus arithmetic.  Nothing is unmapped, so the close has no grow at all - only the blobs that lived in the
 // borrowed slots have to come back, and the residency service refills exactly those over the pinned DMA path.
 // The tier's addresses never move, so nothing that holds an address into it goes stale.
-bool CompositionHook::borrow_expert_tail(std::string& err) {
+bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     sc::ExpertCache& xc = model_->experts();
     if (!xc.valid() || !xc.segmented() || xc.slots() <= 0 || xc.bytes() < pf_need_bytes_) return false;
+    if (keep_slots < 0 || keep_slots >= xc.slots()) return false;   // nothing kept, or nothing to lend
     // No decode kernel may still be reading the slots about to be overwritten.  This is the same device sync the
     // §329 release pays inside shrink_segments(); it is the one cost the borrow cannot avoid.
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "bulk borrow: the device sync failed"; return false; }
-    const int64_t keep_slots = xc.slots_within(xc.bytes() - pf_need_bytes_);
-    if (keep_slots <= 0 || keep_slots > 0x7fffffff) return false;   // the pass would take the whole tier: no warm
-                                                                    // tier left to keep
     const int64_t avail = xc.bytes() - (int64_t) xc.slot_offset(keep_slots);
     if (avail < pf_need_bytes_) return false;
     pf_borrow_base_ = xc.device_slot((int32_t) keep_slots);
@@ -1075,10 +1098,16 @@ bool CompositionHook::borrow_expert_tail(std::string& err) {
     pf_borrow_bytes_ = avail;
     // The tail's blobs stop being readable, cleanly: the cache drops their entries and parks every layer's
     // admission cursor at its live ceiling (so admit() cannot hand out a borrowed slot), and the hook's own
-    // residency mirror follows.
-    xc.invalidate_residency_at_or_above(keep_slots);
-    for (auto& r : res_)
-        if (r >= keep_slots) r = sc::kNotResident;
+    // residency mirror follows.  keep_slots == 0 is the §325 full release: the shipped path calls
+    // clear_residency() there, so the borrow calls the same thing.
+    if (keep_slots > 0) {
+        xc.invalidate_residency_at_or_above(keep_slots);
+        for (auto& r : res_)
+            if (r >= keep_slots) r = sc::kNotResident;
+    } else {
+        xc.clear_residency();
+        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+    }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
     tier_borrowed_ = true;
     tier_kept_slots_ = keep_slots;
