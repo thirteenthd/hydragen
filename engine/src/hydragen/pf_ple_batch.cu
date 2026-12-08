@@ -199,6 +199,8 @@ __global__ void ple_history_kernel(float* __restrict__ hist, const float* __rest
     for (int r = 0; r < history; ++r) hist[(size_t) c * history + r] = h[r];
 }
 
+}  // namespace
+
 // The whole Layer-1 PLE block for `n_tok` rows in five launches.  `key_proj` (n_tok x hc*n_cols) holds the
 // projected keys and is normalized in place, then reused to hold the normalized gated rows; `hidden`
 // (n_tok x hc*n_cols) becomes the result; `val_proj` (n_tok x n_cols); `gate_scratch` >= n_tok*hc floats;
@@ -226,6 +228,5 @@ bool ple_postops_batch(float* key_proj, float* hidden, const float* val_proj, fl
                                                                                        n_tok, d, history);
     return cudaGetLastError() == cudaSuccess;
 }
-}  // namespace
 }  // namespace v2ffn
 }  // namespace hydragen
