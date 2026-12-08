@@ -257,7 +257,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
 
     // §335-P2A: the launch-storm batching flag, opt-in per #4402.  The banner prints the resolved value on
     // stderr every open, so a parity run can prove which arm produced the token stream it is hashing.
-    pf_batch_ = pf_env_on("HYDRAGEN_V2_PF_BATCH", false);
+    pf_batch_ = pf_env_on("HYDRAGEN_V2_PF_BATCH", true);
     // §335-P2A diagnostic: the two families can be switched independently WITHIN the ON arm (both
     // default to the PF_BATCH value, so the shipped ON posture is unchanged).  A parity run that
     // enables one family alone localizes a divergence without any further code change.
