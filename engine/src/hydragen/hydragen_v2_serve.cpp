@@ -303,6 +303,14 @@ struct Slot {
     // found the whole prefix in the radix (`cells 11072 pages 2076`) and no state at any of the top four
     // (`try k 173 ... have 0`), so an 11K-token turn re-read 11K tokens.  This key is protected from the trim.
     uint64_t ckpt_keep = 0;
+    // §336-A bug 1: the boundary this request ADOPTED at admission (0 = none).  The adopted ancestor is NOT
+    // part of ckpt_chain - the chain tracks only the checkpoints THIS request saved - so the per-slot depth
+    // trim can never retire it; its eviction belongs to the LRU ck_trim alone.  ck_held_by_other counts it.
+    uint64_t adopted_key = 0;
+    // §336-A bug 2: monotonic request id assigned at admission (0 = unset).  With HYDRAGEN_V2_PREFIX_FIX on,
+    // ck_save keys CkEntry::owner by this id instead of the slot id, so the conversation a slot runs NEXT
+    // never inherits - or gets wiped by - the checkpoint ownership of the conversation it ran before.
+    int64_t req_id = 0;
 };
 
 struct Engine {
@@ -362,6 +370,10 @@ struct Engine {
     // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
     // another stream still does) from the real release (drop: nobody holds it), so the path is never blind again.
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
+    // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
+    // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
+    // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
+    int64_t next_req_id = 1;
 };
 
 // ------------------------------------------------------------------ sampling
@@ -461,6 +473,22 @@ bool push_tables(Engine& E, Slot& r) {
 // The cache's own hold on a page.  The boundaries of one conversation pin overlapping prefixes, so the hold is
 // counted per page: the first entry claims, the last one lets go.  Counted, because evicting a conversation's
 // shallower boundary must not unmap pages its deeper boundary is still using.
+// §336-A: the two prefix-cache defect fixes below (adopted-ancestor protection + per-request checkpoint
+// ownership), default ON; HYDRAGEN_V2_PREFIX_FIX=0 restores the f9fad7b1 behavior byte-identically, so the
+// flip-identity check can prove it.  env_bool is defined with the other prefix levers further down.
+bool env_bool(const char* k, bool dflt);
+bool prefix_no_reown();   // defined with the §332-P0 levers below; ck_save's owner-preserve rule reads it
+bool prefix_fix() {
+    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_FIX", true);
+    return on;
+}
+// §336-A amendment: the VRAM headroom guard (CompositionHook::ensure_vram_headroom), default ON;
+// HYDRAGEN_V2_VRAM_GUARD=0 restores the pre-guard posture byte-identically.
+bool vram_guard() {
+    static const bool on = env_bool("HYDRAGEN_V2_VRAM_GUARD", true);
+    return on;
+}
+
 void ck_pin(Engine& E, PageId pg, int layer, uint64_t key) {
     if (pg == kNoPage) return;
     if (++E.ck_refs[pg] == 1) {
@@ -530,6 +558,7 @@ void ck_drop(Engine& E, uint64_t key) {
         for (auto q = s.ckpt_chain.begin(); q != s.ckpt_chain.end();)
             q = (*q == key ? s.ckpt_chain.erase(q) : q + 1);
         if (s.ckpt_keep == key) s.ckpt_keep = 0;
+        if (s.adopted_key == key) s.adopted_key = 0;   // §336-A: a dead key must leave the adopted marker too
     }
 }
 
@@ -549,7 +578,9 @@ void ck_drop_owner(Engine& E, int64_t owner) {
     // A slot whose protected boundary just went must stop protecting it, or its depth trim would keep trying to
     // hold a key that no longer exists and the next save would drop nothing.
     for (auto& s : E.slots) {
-        if (s.id != owner) continue;
+        // §336-A bug 2: with the fix on, `owner` is a request id, not a slot id - match the slot that is
+        // RUNNING that request.  With it off this is the shipped slot-id match, byte for byte.
+        if (prefix_fix() ? s.req_id != owner : s.id != owner) continue;
         for (auto q = s.ckpt_chain.begin(); q != s.ckpt_chain.end();)
             q = (E.ckpt.count(*q) ? q + 1 : s.ckpt_chain.erase(q));
         if (s.ckpt_keep && !E.ckpt.count(s.ckpt_keep)) s.ckpt_keep = 0;
@@ -566,7 +597,25 @@ void ck_trim(Engine& E) {
     while (E.ckpt_lru.size() > 1 &&
            ((int64_t) E.ckpt.size() > E.o.prefix_cache_entries * std::max<int64_t>(1, E.o.prefix_cache_depth) ||
             E.ck_pages > page_budget)) {
-        const uint64_t k = E.ckpt_lru.front();
+        // §336-A bug 2: an entry owned by a request that is STILL RUNNING is the state that request's next
+        // turn will adopt; evicting it mid-flight is what wiped slot 0's fresh C4 Turn-3 checkpoint because an
+        // old C1 entry owned by the same slot id sat at the LRU front.  With the fix, walk the LRU for the
+        // OLDEST entry whose owner is not any live slot's current request, and only fall back to the LRU
+        // front when every entry is live-owned.  With the fix off, this is the shipped front pick.
+        uint64_t k = 0;
+        if (prefix_fix()) {
+            for (uint64_t kk : E.ckpt_lru) {
+                auto pre = E.ckpt.find(kk);
+                if (pre == E.ckpt.end()) continue;      // stale LRU row; the front path below reaps those
+                bool live = false;
+                for (const auto& s : E.slots)
+                    if (s.active && s.req_id == pre->second.owner) { live = true; break; }
+                if (!live) { k = kk; break; }
+            }
+            if (!k) k = E.ckpt_lru.front();
+        } else {
+            k = E.ckpt_lru.front();
+        }
         auto it = E.ckpt.find(k);
         if (it == E.ckpt.end()) { E.ckpt_lru.pop_front(); continue; }
         const int64_t owner = it->second.owner;
@@ -590,10 +639,14 @@ void ck_trim(Engine& E) {
 // ckpt_keep = use_key), so the live slots are the complete list of holders at the instant a save runs.  A slot
 // whose request has ended holds no chain (end_slot resets the Slot), which is right: its next turn re-adopts by
 // walking the radix and finds the entry by key, not by chain.
+// §336-A bug 1: with the fix ON, adoption records the ancestor in adopted_key instead of the chain (the chain
+// tracks only self-saved checkpoints), so the adopted marker counts as a hold here too.  With the fix OFF the
+// marker stays 0 and this check is inert.
 bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
     for (const auto& s : E.slots) {
         if (s.id == self) continue;
         if (s.ckpt_keep == key) return true;
+        if (s.adopted_key == key) return true;
         for (uint64_t k : s.ckpt_chain) if (k == key) return true;
     }
     return false;
@@ -732,7 +785,10 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     e.block_bytes = blk_bytes;
     e.block_pinned = blk_pinned;
     e.pos_next = pos;
-    e.owner = r.id;               // the budget is priced per conversation (see ck_trim / ck_drop_owner)
+    // The budget is priced per conversation (see ck_trim / ck_drop_owner).  §336-A bug 2: with the fix ON the
+    // key is the request's monotonic id, not the slot id - slot 0 running PRIME, then C1, then C4 Agent a3
+    // must not make all three conversations one evictable owner.
+    e.owner = prefix_fix() ? r.req_id : r.id;
     for (int64_t i = 0; i < logical; ++i)
         for (int64_t q = 0; q < Q; ++q) {
             const PageId pg = r.sealed[(size_t) (i * Q + q)];
@@ -743,10 +799,15 @@ void ck_save(Engine& E, Slot& r, const char* site) {
         }
     auto it = E.ckpt.find(key);
     if (it != E.ckpt.end()) {
+        const int64_t prev_owner = it->second.owner;
         ck_release_pages(E, it->second);
         if (it->second.block && it->second.block != blk)
             ck_retire_block(E, it->second.block, it->second.block_bytes, it->second.block_pinned);
         it->second = std::move(e);
+        // §336-A bug 2: with the no-reown posture, re-filing a boundary an EARLIER request saved must not
+        // move its ownership to the later request - the LRU prices the conversation that made the prefix, and
+        // a moved owner is how one request's eviction sweep wipes another request's fresh checkpoint.
+        if (prefix_fix() && prefix_no_reown()) it->second.owner = prev_owner;
     } else {
         E.ckpt[key] = std::move(e);
         E.ckpt_lru.push_back(key);
@@ -958,7 +1019,7 @@ bool ck_adopt(Engine& E, Slot& r) {
     // Adoption moves ownership to the adopting conversation, so a boundary shared by four conversations ends up
     // owned by whichever one asked last - and ck_drop_owner then takes the shared prime down with that one
     // conversation.  Leaving the original owner holds the shared boundary until it is genuinely the LRU front.
-    if (!prefix_no_reown()) E.ckpt[use_key].owner = r.id;   // this conversation owns this boundary
+    if (!prefix_no_reown()) E.ckpt[use_key].owner = prefix_fix() ? r.req_id : r.id;   // this conversation owns this boundary
     const Engine::CkEntry& e = E.ckpt[use_key];
     if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
     // §334-B3 field hunt, other half: hash the block this adoption just consumed.  Paired with the dump line the
@@ -971,7 +1032,18 @@ bool ck_adopt(Engine& E, Slot& r) {
     r.held_new = r.sealed;            // end_slot releases every holder this request took, adopted ones included
     r.pos = take * E.geo.page_tokens;
     r.adopted_cells = r.pos;
-    r.ckpt_chain = {use_key};   // the adopted boundary is the oldest one this conversation now holds
+    // §336-A bug 1: with the fix ON the adopted ancestor is recorded as adopted_key and NOT pushed into
+    // ckpt_chain - the chain tracks only the checkpoints this request saves itself, so the per-slot depth
+    // trim never even sees the ancestor.  At C1 the shared 16,704-token prime survived the three decode
+    // pages of saves that used to ck_drop it (chain {16704, ...}, keep overwritten to the prompt-end key,
+    // ck_held_by_other false on a solo stream), and every C4 Turn-1 could still adopt it instead of
+    // re-prefilling ~2,450 rows each.  Ancestor eviction belongs strictly to the LRU ck_trim, which prices
+    // the whole cache; a slot's depth trim only ever releases what that slot created.
+    if (prefix_fix()) {
+        r.adopted_key = use_key;
+    } else {
+        r.ckpt_chain = {use_key};   // the adopted boundary is the oldest one this conversation now holds
+    }
     r.ckpt_keep = use_key;      // and it is the one the next turn will want, so it stays protected
     give_back((size_t) (take * Q));
     ++E.prefix_hits;
@@ -1158,9 +1230,19 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     }
     Slot& r = E.slots[(size_t) slot];
     r = Slot{};
+    // §336-A amendment: pay for card headroom BEFORE admission, so the #2065 pressure warning never fires at
+    // admission and the request enters with the floor it needs.  The guard retires expert-tier tail segments.
+    if (vram_guard()) {
+        std::string gerr;
+        if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+            std::fprintf(stderr, "v2 vram guard (§336-A): admission shrink failed: %s\n", gerr.c_str());
+    }
     warn_vram_pressure();
     r.active = true;
     r.id = slot;
+    // §336-A bug 2: checkpoint ownership is per REQUEST, not per slot.  PRIME, C1 and C4 Agent a3 all ran on
+    // slot 0, so ck_trim's owner-based eviction took the fresh Turn-3 checkpoint down with the old C1 entries.
+    if (prefix_fix()) r.req_id = E.next_req_id++;
     r.solo = !rq.is_batch;
     r.toks = rq.ids;
     r.prompt_tokens = (int64_t) rq.ids.size();
@@ -1727,6 +1809,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "prefix levers (§335-P2B-2): entries %lld touch %d chunk_save %d no_reown %d touch_owner %d\n",
                  (long long) o.prefix_cache_entries, (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(),
                  (int) prefix_no_reown(), (int) prefix_touch_owner());
+    // §336-A: name the resolved defect-fix posture the same way - one line, readable from the arm log.
+    std::fprintf(stderr, "prefix fix (§336-A): PREFIX_FIX %d (adopted ancestors live outside the depth trim; "
+                        "checkpoint owner = per-request id)\n", (int) prefix_fix());
+    // §336-A amendment: the VRAM headroom guard, same readability rule.
+    std::fprintf(stderr, "vram guard (§336-A): VRAM_GUARD %d (admission + every window keep >= 512 MiB card "
+                        "free; the expert tier's tail segments pay)\n", (int) vram_guard());
     std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
                          "to BulkPrefillPass up to %lld rows)\n",
                  (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
@@ -1821,6 +1909,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (bulk_err) continue;
+        }
+        // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
+        // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
+        // cudaMemGetInfo fast path whenever the card already has the headroom (all of C1: 815 MiB free).
+        if (vram_guard()) {
+            std::string gerr;
+            if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
+                std::fprintf(stderr, "v2 vram guard (§336-A): window shrink failed: %s\n", gerr.c_str());
         }
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
