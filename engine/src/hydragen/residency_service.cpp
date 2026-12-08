@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
@@ -23,6 +24,73 @@ namespace {
 inline int64_t ns_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
 }
+
+// §335-P2B(b): the transition refill's host-side staging.  The shipped path (untouched when the flag is off)
+// double-buffers two max_blob pinned buffers and waits on the copy from two issues ago before it reuses one, so at
+// most two blobs are ever in flight and every blob pays a host memcpy first: on the f335m1 board that refill moved
+// ~2.61 GB per turn in 163.8 ms = 16.0 GB/s, against the 25.65 GB/s this link sustains in situ (floor 101.8 ms).
+// Two changes, both opt-in per #4402 - HYDRAGEN_V2_RES_DIRECT unset or 0 keeps the shipped path byte-identical:
+//   * a blob whose source range the expert source reports as pinned is DMA'd straight out of blob_stable.  That
+//     pointer is documented to stay valid for the source's lifetime (expert_source.hpp:199-201) precisely for
+//     "a copy that runs asynchronously long after the call (the adaptive tier's swap-ins)", and note_async_read
+//     covers the recycle rule (#1237) - so there is no staging copy and no per-blob host wait at all;
+//   * a blob that is not pinned keeps the memcpy, through a deeper ring (HYDRAGEN_V2_RES_STAGE_SLOTS, default 8),
+//     so eight copies are in flight instead of two.
+// File-scope rather than ResidencyService members because residency_service.hpp is outside this line's authorized
+// files - the same precedent bulk_prefill.cpp records for the fused arm's buffers.
+inline int res_env_i(const char* n, int dflt) {
+    const char* v = std::getenv(n);
+    return v && v[0] ? std::atoi(v) : dflt;
+}
+inline bool res_direct_on() { static const bool on = res_env_i("HYDRAGEN_V2_RES_DIRECT", 0) != 0; return on; }
+constexpr int kResStageMax = 32;
+uint8_t* res_stage_[kResStageMax] = {};
+void* res_stage_ev_[kResStageMax] = {};
+int res_stage_slots_ = 0;
+size_t res_stage_bytes_ = 0;
+int64_t res_direct_n_ = 0, res_staged_n_ = 0;   // which half an epoch took (printed only with the flag on)
+void free_res_stage() {
+    for (int i = 0; i < res_stage_slots_; ++i) {
+        if (res_stage_ev_[i]) {
+            cudaEventSynchronize(static_cast<cudaEvent_t>(res_stage_ev_[i]));
+            cudaEventDestroy(static_cast<cudaEvent_t>(res_stage_ev_[i]));
+            res_stage_ev_[i] = nullptr;
+        }
+        if (res_stage_[i]) { cudaFreeHost(res_stage_[i]); res_stage_[i] = nullptr; }
+    }
+    res_stage_slots_ = 0;
+    res_stage_bytes_ = 0;
+}
+// Allocate (or re-allocate larger) the deep ring.  False leaves the caller on the shipped 2-deep path.
+bool alloc_res_stage(size_t blob_bytes, std::string& err) {
+    static const int want = std::max(2, std::min(kResStageMax, res_env_i("HYDRAGEN_V2_RES_STAGE_SLOTS", 8)));
+    if (res_stage_slots_ == want && res_stage_bytes_ >= blob_bytes) return true;
+    free_res_stage();
+    int got = 0;
+    for (int i = 0; i < want; ++i) {
+        cudaEvent_t ev = nullptr;
+        if (cudaHostAlloc((void**) &res_stage_[i], blob_bytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            if (ev) cudaEventDestroy(ev);
+            break;
+        }
+        res_stage_ev_[i] = ev;
+        ++got;
+    }
+    res_stage_slots_ = got;      // so the cleanup below sees what was actually pinned
+    res_stage_bytes_ = blob_bytes;
+    if (got < 2) {
+        free_res_stage();
+        err.clear();
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::fprintf(stderr, "v2 res staging (§335-P2B): %d pinned slots x %zu B = %.1f MiB\n",
+                 got, blob_bytes, (double) ((int64_t) got * (int64_t) blob_bytes) / (1024.0 * 1024.0));
+    return true;
+}
+struct ResStageExit { ~ResStageExit() { free_res_stage(); } };
+ResStageExit res_stage_exit_;
 }  // namespace
 
 void ResidencyService::free_staging() {
@@ -410,7 +478,11 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // For large bulk refills (>= 64 blobs, e.g. prompt->decode tier restore after bulk prime), stage through a
     // tiny pinned double-buffer so PCIe runs at pinned DMA bandwidth instead of pageable bounce-buffer speed.
     bool use_pin = plan.size() >= 64 && lay.max_blob > 0;
-    if (use_pin && (pin_buf_[0] == nullptr || pin_bytes_ < lay.max_blob)) {
+    // §335-P2B(b): with HYDRAGEN_V2_RES_DIRECT the epoch DMAs pinned source ranges straight into the slot and stages
+    // only the unpinned remainder, through a deeper ring.  A failed deep-ring allocation leaves the shipped path.
+    bool deep = false;
+    if (use_pin && res_direct_on()) deep = alloc_res_stage((size_t) lay.max_blob, err);
+    if (use_pin && !deep && (pin_buf_[0] == nullptr || pin_bytes_ < lay.max_blob)) {
         free_staging();
         bool pok = true;
         for (int i = 0; i < 2; ++i) {
@@ -438,10 +510,14 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         if (b == nullptr) { ++st_.refused_no_source; st_.stage_ns += ns_since(t_stage); continue; }
         const int64_t nb = (int64_t) lay.blob_bytes(s.layer);
         const uint8_t* copy_src = b;
-        const int h = use_pin ? (int) (staged & 1) : 0;
-        if (use_pin) {
-            cudaEvent_t ev = static_cast<cudaEvent_t>(pin_ev_[h]);
-            if (staged >= 2) {
+        // §335-P2B(b): a pinned source range needs no staging at all - the DMA reads it where it lies.  The rest
+        // keep the memcpy, into a ring 8 deep instead of 2 so eight copies are in flight, not two.
+        const bool direct = deep && src.pinned(s.layer, s.incoming);
+        const int depth = deep ? res_stage_slots_ : 2;
+        const int h = use_pin ? (int) (staged % depth) : 0;
+        if (use_pin && !direct) {
+            cudaEvent_t ev = static_cast<cudaEvent_t>(deep ? res_stage_ev_[h] : pin_ev_[h]);
+            if (staged >= depth) {
                 st_.stage_ns += ns_since(t_stage);
                 auto t_sync = std::chrono::steady_clock::now();
                 if (cudaEventSynchronize(ev) != cudaSuccess) {
@@ -451,8 +527,8 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
                 st_.sync_ns += ns_since(t_sync);
                 t_stage = std::chrono::steady_clock::now();
             }
-            std::memcpy(pin_buf_[h], b, (size_t) nb);
-            copy_src = pin_buf_[h];
+            std::memcpy(deep ? res_stage_[h] : pin_buf_[h], b, (size_t) nb);
+            copy_src = deep ? res_stage_[h] : pin_buf_[h];
         }
         st_.stage_ns += ns_since(t_stage);
         auto t_issue = std::chrono::steady_clock::now();
@@ -460,9 +536,14 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             err = "residency epoch: slot " + std::to_string(s.slot) + ": " + err;
             return false;
         }
-        if (use_pin) {
-            cudaEventRecord(static_cast<cudaEvent_t>(pin_ev_[h]), cu_s);
+        if (direct) {
+            // #1237: the queued copy reads a buffer this source handed out; it is not recycled under it.
+            src.note_async_read(copy_src, stream);
+            ++res_direct_n_;
+        } else if (use_pin) {
+            cudaEventRecord(static_cast<cudaEvent_t>(deep ? res_stage_ev_[h] : pin_ev_[h]), cu_s);
             ++staged;
+            if (deep) ++res_staged_n_;
         }
         int32_t* r = &res[(size_t) s.layer * (size_t) n_expert_];
         if (s.victim >= 0) {
@@ -491,11 +572,21 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     }
     if (use_pin && staged > 0) {
         // Ensure the last two pinned buffers have finished DMA before returning (caller may call again immediately).
-        const int wait_n = staged >= 2 ? 2 : 1;
+        // §335-P2B(b): a deep ring has that many slots in flight, and only the ones this epoch actually wrote carry
+        // an event.  With every blob direct there is nothing to wait on: the copies sit on the caller's stream and
+        // the source pointers are stable for the source's lifetime.
+        const int wait_n = deep ? (int) std::min<int64_t>(staged, res_stage_slots_) : (staged >= 2 ? 2 : 1);
         auto t_sync = std::chrono::steady_clock::now();
         for (int i = 0; i < wait_n; ++i)
-            cudaEventSynchronize(static_cast<cudaEvent_t>(pin_ev_[i]));
+            cudaEventSynchronize(static_cast<cudaEvent_t>(deep ? res_stage_ev_[i] : pin_ev_[i]));
         st_.sync_ns += ns_since(t_sync);
+    }
+    if (deep) {
+        // Gate evidence, flag-gated so the shipped log stays byte-identical: how the epoch's copies were sourced.
+        std::fprintf(stderr, "v2 res refill (§335-P2B): plan %zu blobs, direct DMA %lld, staged %lld, ring %d x %zu B\n",
+                     plan.size(), (long long) res_direct_n_, (long long) res_staged_n_,
+                     res_stage_slots_, res_stage_bytes_);
+        res_direct_n_ = res_staged_n_ = 0;
     }
 
     for (auto& v : count_w_) v >>= cfg_.decay_shift;
