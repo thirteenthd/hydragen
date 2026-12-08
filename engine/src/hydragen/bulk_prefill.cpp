@@ -360,10 +360,10 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                      pf_borrow_ ? 1 : 0);
         std::fflush(stderr);
     }
-    // §325/§329 arithmetic, hoisted above the §336-B1 borrow decision.  The release and the borrow are two
-    // alternative fundings of the same footprint, and the borrow has to reach the same decision the release
-    // reaches about WHICH slots stay warm - so both read one copy of these numbers.  Under HYDRAGEN_V2_PF_BORROW=0
-    // nothing between here and the §329 block allocates anything, so the hoist cannot move a byte of it.
+    // §325/§329 arithmetic, hoisted above the §336-B1 borrow decision so both fundings read one copy of the free
+    // bytes, the §329 estimate and the keep ask.  The borrow does NOT reuse the release's keep line (amendment 1
+    // below): it prices the tier against its own aliased plan.  Under HYDRAGEN_V2_PF_BORROW=0 nothing between
+    // here and the §329 block allocates anything, so the hoist cannot move a byte of the shipped path.
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
@@ -382,38 +382,43 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         if (!env_wave_entries)
             pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, max_rows * 4));
         std::string perr;
-        // §336-B1 parity amendment: keep exactly the §329 keep line.  The pre-registered formula
-        // (keep = slots_within(bytes - total_need)) kept 1,839 of 3,792 slots where the release keeps 1,333,
-        // and the pass then read 14,712 blobs from resident slots instead of 9,076 across 2,489 fused launches
-        // instead of 2,570.  That moved the sampled tokens.  It is not a borrow defect: the SHIPPED path moves
-        // the same hash on the same prompts with nothing but HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 (0 slots kept
-        // instead of 1,333 -> sha256_T 7bac6746d88d87ed against the banked 160ed90b58436720).  The resident set
-        // across the pass is load-bearing for the fused arm's numerics, so the borrow keeps what the release
-        // keeps and lends the rest.  If the released tail cannot fund the plan, fall back to the release.
-        const int64_t pf_need_329 = max_rows * 433868ll + (1291ll << 20) + pf_fused_extra;
-        const int64_t room_329 =
-            (int64_t) f_before + (int64_t) model_->experts().mapped_bytes() - pf_need_329 - (512ll << 20);
-        int64_t keep_bytes = std::min(keep_ask_mib << 20, room_329);
-        if (keep_bytes < 0) keep_bytes = 0;
-        const int64_t keep_segs = model_->experts().segments_for(keep_bytes, false);
-        const int64_t keep_slots = keep_segs > 0
-            ? model_->experts().slots_within(keep_segs * model_->experts().segment_bytes())
-            : 0;
+        // §336-B1 amendment 1 (Architect ruling, 2026-12-08): the borrow keeps the tier against its OWN aliased
+        // footprint, capped by the §329 keep ask.  The interim in f7f3c4ed (reuse the §329 release's un-aliased
+        // room line) is REJECTED: it kept 1,333 of 3,792 slots where the aliased plan leaves 1,839 warm, and the
+        // 506 warm slots it threw away are exactly the aliasing gain this item exists to buy - it also left no
+        // room for FRING=512 on the ring arm.  keep_ask_mib == 0 is the §325 full release: keep_slots = 0, which
+        // borrow_expert_tail() answers with clear_residency().  Parity is judged at a PINNED keep
+        // (HYDRAGEN_V2_PF_TIER_KEEP_MIB=1200), where both arms land on the same keep_slots; at the shipped ask the
+        // keep line reads live free VRAM, so the two postures differ by a slot or two, which the ruling accepts
+        // as noise rather than a reason to cripple the borrow's VRAM win.
         if (!pf_plan_buffers(perr)) {
             std::fprintf(stderr, "bulk: the §336-B1 footprint plan failed (%s); taking the shipped release path\n",
                          perr.c_str());
             bulk_free_buffers();
-        } else if (!borrow_expert_tail(keep_slots, perr)) {
-            tier_borrowed_ = false;
-            tier_kept_slots_ = 0;
-            pf_borrow_base_ = nullptr;
-            pf_borrow_bytes_ = 0;
-            std::fprintf(stderr, "bulk: no tier borrow (need %lld MiB, tier %lld MiB / %lld slots%s); taking the "
-                                 "shipped release path\n",
-                         (long long) (pf_need_bytes_ >> 20), (long long) (model_->experts().bytes() >> 20),
-                         (long long) model_->experts().slots(),
-                         perr.empty() ? "" : (", " + perr).c_str());
-            std::fflush(stderr);
+        } else {
+            sc::ExpertCache& xc = model_->experts();
+            int64_t keep_slots = 0;
+            if (keep_ask_mib > 0)
+                keep_slots = xc.slots_within(std::max<int64_t>(
+                    0, std::min<int64_t>(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20)));
+            if (xc.bytes() < pf_need_bytes_ || keep_slots >= xc.slots()) {
+                std::fprintf(stderr, "bulk: no tier borrow (tier %lld MiB, need %lld MiB, %lld of %lld slots kept); "
+                                     "taking the shipped release path\n",
+                             (long long) (xc.bytes() >> 20), (long long) (pf_need_bytes_ >> 20),
+                             (long long) keep_slots, (long long) xc.slots());
+                std::fflush(stderr);
+            } else if (!borrow_expert_tail(keep_slots, perr)) {
+                tier_borrowed_ = false;
+                tier_kept_slots_ = 0;
+                pf_borrow_base_ = nullptr;
+                pf_borrow_bytes_ = 0;
+                std::fprintf(stderr, "bulk: no tier borrow (need %lld MiB, tier %lld MiB / %lld slots%s); taking the "
+                                     "shipped release path\n",
+                             (long long) (pf_need_bytes_ >> 20), (long long) (xc.bytes() >> 20),
+                             (long long) xc.slots(),
+                             perr.empty() ? "" : (", " + perr).c_str());
+                std::fflush(stderr);
+            }
         }
     }
 

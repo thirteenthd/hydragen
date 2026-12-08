@@ -136,7 +136,10 @@ public:
     bool bulk_close(cudaStream_t s, std::string& err);
     void bulk_close();
     bool bulk_ready() const { return pf_ != nullptr; }
-    bool tier_released() const { return tier_released_; }
+    // §336-B1 amendment 2 (Architect ruling): a borrow is a tier teardown of exactly the kind this counter
+    // prices, so a borrow arm's bulk_close is timed and logged by the serve path with ZERO serve.cpp edits.
+    // Engine internals read the private fields directly (tier_released_ / tier_borrowed_), never this accessor.
+    bool tier_released() const { return tier_released_ || tier_borrowed_; }
     int64_t bulk_max_rows() const { return pf_rows_; }
 
     /// §336-A VRAM headroom guard.  The serve calls it at request admission and before every decode window:
