@@ -136,7 +136,10 @@ public:
     bool bulk_close(cudaStream_t s, std::string& err);
     void bulk_close();
     bool bulk_ready() const { return pf_ != nullptr; }
-    bool tier_released() const { return tier_released_; }
+    // §336-B1 amendment 2 (Architect ruling): a borrow is a tier teardown of exactly the kind this counter
+    // prices, so a borrow arm's bulk_close is timed and logged by the serve path with ZERO serve.cpp edits.
+    // Engine internals read the private fields directly (tier_released_ / tier_borrowed_), never this accessor.
+    bool tier_released() const { return tier_released_ || tier_borrowed_; }
     int64_t bulk_max_rows() const { return pf_rows_; }
 
     /// §336-A VRAM headroom guard.  The serve calls it at request admission and before every decode window:
@@ -531,6 +534,34 @@ private:
     bool bulk_alloc(std::string& err);
     void bulk_free_buffers();
     bool restore_expert_tier(cudaStream_t s, std::string& err);
+
+    // §336-B1 (1): the pass's device footprint, planned before a byte is allocated.  Every device buffer the
+    // pass touches is classified by lifetime: PERSISTENT (live across the layer loop, or written before it), or
+    // one of the layer-phase unions - a layer runs QSA or GDN, never both, and the FFN stage starts only after
+    // the attention stage has written its output into p.bo, so the QSA, GDN and routed-MoE scratch never overlap
+    // in time and share ONE arena sized max(qsa, gdn, moe + shared); `shared` is the shared expert, which runs on
+    // its own stream beside the routed experts.  pf_plan_buffers() is the single source of truth for the sizes:
+    // bulk_alloc() lays the same list out, either with one cudaMalloc per buffer (PF_BORROW=0: byte-identical to
+    // 2728120b) or by bump-allocation out of the expert tier's borrowed tail (PF_BORROW=1: no cudaMalloc, no VMM
+    // shrink, no grow).
+    enum PfCls : uint8_t { kPfPersist = 0, kPfQsa = 1, kPfGdn = 2, kPfMoe = 3, kPfShared = 4 };
+    struct PfReq { void** dst; size_t bytes; const char* what; uint8_t cls; };
+    bool pf_plan_buffers(std::string& err);     ///< geometry only: fills pf_reqs_, pins the host arrays, sets the census
+    // keep_slots is the §329 release's own keep line: the borrow must leave exactly the slots the release
+    // would have left, because the resident set across the pass is what the fused arm's launch structure is
+    // built from.  See the §336-B1 parity amendment in bulk_prefill.cpp.
+    bool borrow_expert_tail(int64_t keep_slots, std::string& err);  ///< §336-B1 (2): take the tier's tail instead of allocating
+    std::vector<PfReq> pf_reqs_;
+    int64_t pf_plan_rows_ = -1;      ///< the row count pf_reqs_ was planned for (-1: nothing planned)
+    int64_t pf_sum_persist_ = 0, pf_sum_qsa_ = 0, pf_sum_gdn_ = 0, pf_sum_moe_ = 0, pf_sum_shared_ = 0;
+    int64_t pf_arena_bytes_ = 0;     ///< max(qsa, gdn, moe + shared): the shared layer-phase arena
+    int64_t pf_need_bytes_ = 0;      ///< persistent + arena: what the pass asks the card for
+    bool pf_borrow_ = false;         ///< HYDRAGEN_V2_PF_BORROW, resolved at every bulk_open
+    bool pf_borrow_banner_ = false;  ///< the resolved value is printed once, stderr only
+    bool pf_fused_printed_ = false;  ///< the fused-coverage line prints once per bulk_open, not once per plan
+    bool tier_borrowed_ = false;     ///< the pass's buffers ARE the expert tier's tail: nothing to free, nothing to grow
+    int64_t pf_borrow_bytes_ = 0;    ///< the borrowed tail's bytes
+    uint8_t* pf_borrow_base_ = nullptr;
     Pf* pf_ = nullptr;
     bool tier_released_ = false;
     int64_t tier_kept_slots_ = 0;   ///< slots a partial §329 release left mapped (0 = full §325 release)          ///< bulk_open released the expert tier's physical segments (shrink(0))

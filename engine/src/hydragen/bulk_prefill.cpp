@@ -135,7 +135,7 @@ int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe co
 // the host counting sort and the plan upload leave the 48-layer loop entirely.  HYDRAGEN_V2_PF_FUSED_WAVE=1 keeps
 // the Step 2 arm (fused launches inside the wave loop) for A/B against it.
 bool pf_fused_ring_ = false;        // this pass takes the Step 3 arm
-int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 256)
+int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 512)
 // §334-C1 Step 3b lever (c) (Architect ruling, ledger 8e5830b6): the ring streams the whole 48 x 512 blob set per
 // chunk whatever the row count, so its H2D per token is (48 x 512 x blob) / rows - 8 MB/tok at 7,168 rows but 38
 // MB/tok at 1,024, and a short prompt measured SLOWER than the OFF path (33.5 s vs 30.6 s on the temp=0 harness).
@@ -318,15 +318,18 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // Lever (c) of the Step 3b ruling: the ring streams the whole 48 x 512 blob set per chunk whatever the row count,
     // so on short chunks it moves 35.98 MB/tok against the wave arm's 9.10 and loses.  Measured crossover on one
     // 4,096-token prompt (ring vs the Step 2 routed-only wave arm): 1,024 rows +48.0% worse, 2,048 +9.9%, 3,072 a wash,
-    // 4,096 -3.3% better.  Default 4,096: chunks below it take the wave arm, chunks at/above take the ring.
-    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 4096);
+    // 4,096 -3.3% better.  Default 1,024 (§336-B1 arm-3 promotion): the §334-C1 crossover was measured while the
+    // fused ring competed with ~45 cudaMallocs for the tier's room; with the §336-B1 zero-copy tail borrow funding
+    // the pass, the 3-arm board made the ring arm strictly dominant at every width (PRIME 1,859.4 tok/s, C4 wall
+    // 138.0 s, gaps 12.82 pct, expert_rate 83.44), so chunks below 4,096 now take the ring too.
+    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 1024);
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
         fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
                 (long long) max_rows, (long long) pf_fused_min_rows_);
     pf_fring_slots_ = pf_fused_ring_
-        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 256)))
+        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 512)))
         : 0;
     pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
     int64_t pf_fused_extra = 0;
@@ -344,13 +347,89 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                        + (8ll << 20);                                   // group tables and slack
     }
 
+    // §336-B1 (2): the zero-copy tier borrow, decided BEFORE the §329 release below decides anything, because the
+    // two are alternative fundings of the same footprint.  The release unmaps the tier (device sync + VMM unmap,
+    // 148 ms open / 758 ms on the PRIME chunk) so ~45 cudaMallocs can find the pass's ~4 GiB beside it, then
+    // bulk_close maps it back and refills every slot (143 ms / 359 ms PRIME).  The borrow takes the tier's own
+    // tail instead: one device sync plus arithmetic at open, and at close no grow, no map, and a refill bounded
+    // by the slots actually overwritten.  It needs the plan, so the plan is priced here at the requested width,
+    // with the same wave-entry law the fit loop uses - the borrow line and the allocation agree to the byte.
+    // HYDRAGEN_V2_PF_BORROW=0 restores the shipped release + cudaMalloc path exactly.
+    pf_borrow_ = pf_env_on("HYDRAGEN_V2_PF_BORROW", true);
+    if (!pf_borrow_banner_) {
+        pf_borrow_banner_ = true;
+        std::fprintf(stderr, "pf borrow tier tail (§336-B1): HYDRAGEN_V2_PF_BORROW=%d "
+                             "(scratch aliasing + zero-copy expert-tier tail + lazy pinned rings)\n",
+                     pf_borrow_ ? 1 : 0);
+        std::fflush(stderr);
+    }
+    // §325/§329 arithmetic, hoisted above the §336-B1 borrow decision so both fundings read one copy of the free
+    // bytes, the §329 estimate and the keep ask.  The borrow does NOT reuse the release's keep line (amendment 1
+    // below): it prices the tier against its own aliased plan.  Under HYDRAGEN_V2_PF_BORROW=0 nothing between
+    // here and the §329 block allocates anything, so the hoist cannot move a byte of the shipped path.
+    size_t f_before = 0, t_total = 0;
+    cudaMemGetInfo(&f_before, &t_total);
+    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
+    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
+    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
+                 (long long) keep_ask_mib);
+    const bool tier_release_arm =
+        pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
+        model_->experts().valid() && model_->experts().segmented() &&
+        model_->experts().mapped_bytes() > 0 &&
+        (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20));
+
+    pf_fused_printed_ = false;
+    if (pf_borrow_ && !tier_released_ && !tier_borrowed_ && tier_release_arm) {
+        pf_rows_ = max_rows;
+        if (!env_wave_entries)
+            pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, max_rows * 4));
+        std::string perr;
+        // §336-B1 amendment 1 (Architect ruling, 2026-12-08): the borrow keeps the tier against its OWN aliased
+        // footprint, capped by the §329 keep ask.  The interim in f7f3c4ed (reuse the §329 release's un-aliased
+        // room line) is REJECTED: it kept 1,333 of 3,792 slots where the aliased plan leaves 1,839 warm, and the
+        // 506 warm slots it threw away are exactly the aliasing gain this item exists to buy - it also left no
+        // room for FRING=512 on the ring arm.  keep_ask_mib == 0 is the §325 full release: keep_slots = 0, which
+        // borrow_expert_tail() answers with clear_residency().  Parity is judged at a PINNED keep
+        // (HYDRAGEN_V2_PF_TIER_KEEP_MIB=1200), where both arms land on the same keep_slots; at the shipped ask the
+        // keep line reads live free VRAM, so the two postures differ by a slot or two, which the ruling accepts
+        // as noise rather than a reason to cripple the borrow's VRAM win.
+        if (!pf_plan_buffers(perr)) {
+            std::fprintf(stderr, "bulk: the §336-B1 footprint plan failed (%s); taking the shipped release path\n",
+                         perr.c_str());
+            bulk_free_buffers();
+        } else {
+            sc::ExpertCache& xc = model_->experts();
+            int64_t keep_slots = 0;
+            if (keep_ask_mib > 0)
+                keep_slots = xc.slots_within(std::max<int64_t>(
+                    0, std::min<int64_t>(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20)));
+            if (xc.bytes() < pf_need_bytes_ || keep_slots >= xc.slots()) {
+                std::fprintf(stderr, "bulk: no tier borrow (tier %lld MiB, need %lld MiB, %lld of %lld slots kept); "
+                                     "taking the shipped release path\n",
+                             (long long) (xc.bytes() >> 20), (long long) (pf_need_bytes_ >> 20),
+                             (long long) keep_slots, (long long) xc.slots());
+                std::fflush(stderr);
+            } else if (!borrow_expert_tail(keep_slots, perr)) {
+                tier_borrowed_ = false;
+                tier_kept_slots_ = 0;
+                pf_borrow_base_ = nullptr;
+                pf_borrow_bytes_ = 0;
+                std::fprintf(stderr, "bulk: no tier borrow (need %lld MiB, tier %lld MiB / %lld slots%s); taking the "
+                                     "shipped release path\n",
+                             (long long) (pf_need_bytes_ >> 20), (long long) (xc.bytes() >> 20),
+                             (long long) xc.slots(),
+                             perr.empty() ? "" : (", " + perr).c_str());
+                std::fflush(stderr);
+            }
+        }
+    }
+
     // §325 ruling (tier release during bulk prime): release the ~6.4 GB VRAM expert tier's physical segments so
     // 4-7K-row chunks stream experts from RAM without competing against the decode tier.  The VMM virtual range
     // stays reserved, and `bulk_close` (or `begin_window` at the prompt->decode transition) restores and refills
     // it via the 07f76352 residency-break mechanism.  Small chunks that already fit beside the tier keep it warm.
-    size_t f_before = 0, t_total = 0;
-    cudaMemGetInfo(&f_before, &t_total);
-    const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
+    // §336-B1: f_before / t_total / est_need moved above the borrow decision (one copy of the numbers).
     // §329 arm (a): HYDRAGEN_V2_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
     // pass instead of releasing the whole thing.  The slice is trimmed to what actually fits beside the pass
     // (kept + est_need + headroom <= free) and rounded DOWN to a segment boundary, so a keep request can never
@@ -359,13 +438,8 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // the slots the shrink released.  keep 0 = §325 exactly: shrink(0), clear_residency(), full refill.
     // Default 4,086 MiB since the §335-P2B-2 gates: keeping the tier's leading segments mapped across the pass is
     // what holds the transition refill cheap.  HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 restores the §325 full release.
-    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
-    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
-                 (long long) keep_ask_mib);
-    if (!tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
-        model_->experts().valid() && model_->experts().segmented() &&
-        model_->experts().mapped_bytes() > 0 &&
-        (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20))) {
+    // §336-B1: keep_ask_mib and its banner moved above the borrow decision (one copy of the numbers).
+    if (!tier_released_ && !tier_borrowed_ && tier_release_arm) {
         const auto t_rel = std::chrono::steady_clock::now();
         sc::ExpertCache& xc = model_->experts();
         tier_target_bytes_ = xc.mapped_bytes();
@@ -430,14 +504,19 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     cudaMemGetInfo(&f_open, &t_total);
     std::fprintf(stderr,
                  "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d, groups %d), wave %lld x %lld, "
-                 "plan blocks %d, sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
+                 "plan blocks %d, sel batch %lld, free %zu MiB of %zu MiB, tier_released %d, tier_borrowed %d, "
+                 "pinned_ring %zu MiB\n",
                  (long long) pf_rows_, (long long) pf_ring_slots_, (long long) pf_slot_bytes_,
                  // pinned_host reports the pass's pinned staging ring.  On a fused pass the wave ring is never
                  // allocated (bulk_alloc skips it when the fused ring is on), so the field read 0 there even
                  // though the fused arm's staging twin was pinned.  With the §335-P2B shared ring, either arm
                  // means the same buffer, so report it.  Flag off, this expression is the shipped one.
+                 // §336-B1: at PF_BORROW=1 both rings are lazy, so this reads 0 at open and the pinned_ring field
+                 // below is the honest one - the bytes actually pinned so far, 0 until a blob turns out to sit on
+                 // an unregistered source range (host_staged == 0 on every banked board, so: never).
                  (pf_->h_ring || (pf_pinring_ && pf_hring)) ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
-                 pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
+                 pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0,
+                 tier_borrowed_ ? 1 : 0, (pf_pinring_ ? pf_pin_ring_bytes_ : 0) >> 20);
     return true;
 }
 
@@ -445,8 +524,13 @@ void CompositionHook::bulk_free_buffers() {
     if (!pf_) return;
     Pf& p = *pf_;
     if (p.copy_stream) cudaStreamSynchronize(p.copy_stream);
+    // §336-B1: with the zero-copy borrow the device pointers below are the expert tier's OWN bytes.  Nothing of
+    // the pass's is on the card: drop the aliases and free no device memory at all.  The sync is the same one
+    // shrink_segments() used to pay before unmapping - no pass kernel may still be reading a slot the tier is
+    // about to refill.
+    if (tier_borrowed_) cudaDeviceSynchronize();
     if (p.cublas) { cublasDestroy((cublasHandle_t) p.cublas); p.cublas = nullptr; }
-    auto f = [](void* x) { if (x) cudaFree(x); };
+    auto f = [this](void* x) { if (x && !tier_borrowed_) cudaFree(x); };
     f(p.R); f(p.xn); f(p.emb); f(p.mixed); f(p.bo); f(p.shared); f(p.ple); f(p.inj); f(p.inj2); f(p.rs); f(p.lo);
     f(p.tok); f(p.step); f(p.pos); f(p.qkv); f(p.h); f(p.gate); f(p.beta); f(p.z); f(p.y); f(p.ab); f(p.idx_raw);
     f(p.qfull); f(p.qidx); f(p.qcur); f(p.attn); f(p.attn32); f(p.kcur); f(p.vcur); f(p.scores); f(p.sel);
@@ -505,6 +589,9 @@ void CompositionHook::bulk_free_buffers() {
     delete pf_;
     pf_ = nullptr;
     pf_rows_ = 0;
+    // §336-B1: every entry in the plan points into the Pf block that just went away.
+    pf_reqs_.clear();
+    pf_plan_rows_ = -1;
 }
 
 // §336-A VRAM headroom guard.  The prefix fix raises the expert hit rate, and the §331 residency law reads a
@@ -515,6 +602,11 @@ void CompositionHook::bulk_free_buffers() {
 // and drops the residency entries that pointed past the kept slice, exactly the cleanup the §329 keep does at
 // bulk_open.  It shrinks only the bytes the shortfall demands, so live slots stay far above the 3,250 floor.
 bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& err) {
+    // §336-B1: while the pass holds the tier's tail, the tier's bytes are the pass's buffers.  Shrinking segments
+    // out from under them - or reporting the card as short of headroom because the tier is still mapped, which is
+    // exactly the state a borrow leaves it in - would destroy a live pass.  The guard is a no-op by construction:
+    // it never runs inside a pass, and a borrowed pass has asked the card for no bytes at all.
+    if (tier_borrowed_) return true;
     if (tier_released_ || !model_ || !model_->experts().valid() || !model_->experts().segmented() ||
         model_->experts().mapped_bytes() <= 0)
         return true;
@@ -546,6 +638,53 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
 }
 
 bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
+    // §336-B1: return the borrowed tail.  The tier never lost a segment, so there is no grow, no map, no address
+    // that moved: reopen the admission cursors at the kept line and let the residency service refill exactly the
+    // slots the pass overwrote - the same direct pinned-DMA path the §329 partial keep uses, bounded by the
+    // borrowed count instead of the whole tier.
+    if (tier_borrowed_) {
+        sc::ExpertCache& xc = model_->experts();
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t kept = tier_kept_slots_;
+        const int64_t borrowed = xc.slots() - kept;
+        xc.rewind_admission_cursors(kept);
+        if (!res_.empty()) {
+            if (res_svc_.enabled()) {
+                res_svc_.break_epoch(borrowed > 0 ? borrowed : 0);
+                if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
+                                               &model_->expert_ranking()))
+                    return false;
+                st_.res_epochs = res_svc_.stats().epochs;
+                st_.res_swaps = res_svc_.stats().swaps;
+                st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+            } else {
+                // Residency off (standalone --hits without HYDRAGEN_V2_RESIDENCY): refill from the profile, the
+                // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
+                if (!model_->fill_expert_tier(err)) return false;
+                const sc::ModelGeometry& g = model_->geometry();
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+            }
+        }
+        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a refill re-seats slots; the next window's router
+                                                      // must read the restored table, not the borrowed one
+        const auto t1 = std::chrono::steady_clock::now();
+        tier_borrowed_ = false;
+        tier_kept_slots_ = 0;
+        pf_borrow_base_ = nullptr;
+        pf_borrow_bytes_ = 0;
+        size_t f_now = 0, t_total = 0;
+        cudaMemGetInfo(&f_now, &t_total);
+        std::fprintf(stderr,
+                     "bulk: returned the borrowed tier tail (§336-B1): %lld/%lld live slots (%lld MiB), %lld "
+                     "resident, %lld slots refilled in %.1f ms (no grow, no unmap); card free %zu MiB\n",
+                     (long long) xc.slots(), (long long) xc.full_slots(), (long long) (xc.bytes() >> 20),
+                     (long long) xc.resident(), (long long) borrowed,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(), f_now >> 20);
+        std::fflush(stderr);
+        return true;
+    }
     if (!tier_released_) return true;
     sc::ExpertCache& xc = model_->experts();
     if (!xc.valid() || !xc.segmented()) { tier_released_ = false; return true; }
@@ -626,8 +765,38 @@ void CompositionHook::bulk_close() {
         std::fprintf(stderr, "bulk: the expert tier restore FAILED: %s\n", dummy.c_str());
 }
 
-bool CompositionHook::bulk_alloc(std::string& err) {
-    pf_ = new Pf{};
+// §336-B1 (1): the pass's buffer plan, priced before a device byte is committed.  Every device buffer the pass
+// touches is classified by how long it lives, and the class decides where it sits:
+//
+//   PERSISTENT  live across the whole layer loop, or written before it: the residual stream and the mixer rows,
+//     the chunk's embeddings and PLE rows, the per-row hyper-connection state (rs/lo/xn), the plan block, the
+//     PCIe expert rings - the fused cross-layer ring streams AHEAD of the compute, so it is live in every phase
+//     of every layer - and the activation images the stages share (xh, xbf, deq_w, xq, xq_e, xr, hc_*).
+//   QSA / GDN   the attention stage.  A layer is one or the other (is_qsa_layer), never both, and the stage is
+//     over the moment its output lands in p.bo.
+//   MOE         the routed half of the FFN stage: router, expert entry images, the grouped GEMMs and the products
+//     their combine reads.  It starts after the attention-side hyper-connection read and ends at
+//     native_moe_combine_multi.
+//   SHARED      the shared expert's gate/up/gated/down rows.  It is NOT part of the MOE union: when the cuBLAS
+//     fast path is not taken the shared expert runs on sh_stream_ (the fork at ev_sh_fork_), CONCURRENT with the
+//     routed experts on the compute stream, so its rows must not share a byte with anything the routed experts
+//     touch.  It is still phase-bounded: the join (ev_sh_join_) is waited on by the compute stream at the
+//     combine, so no attention stage is ever live beside it.
+//
+// So the arena is max(qsa, gdn, moe + shared) rather than the sum of five separate allocations: at 7,168 rows on
+// this geometry that trades ~3.3 GiB of stage buffers for one arena, ~1.1-1.5 GiB back depending on the arm.
+// QSA, GDN and MOE all start at the arena's base (only one is live at a time); SHARED starts after the MOE
+// extent, which is exactly the window in which it is live.
+//
+// A buffer's class is looked up by its census name, so the allocation list below stays exactly where it was:
+// one source of truth for the sizes.  A name missing from the table defaults to PERSISTENT - it costs arena
+// room and never correctness - and says so on stderr the moment it happens.
+//
+// This function pins the pass's host arrays (host RAM, and their order relative to each other is the shipped
+// one) and RECORDS the device bytes.  bulk_alloc() commits those: one cudaMalloc per buffer at PF_BORROW=0,
+// one bump pass over the expert tier's borrowed tail at PF_BORROW=1.
+bool CompositionHook::pf_plan_buffers(std::string& err) {
+    if (!pf_) pf_ = new Pf{};
     Pf& p = *pf_;
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t PF = pf_rows_, N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels;
@@ -642,12 +811,34 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     const int64_t plan_words = p.ptr_off + 2 * capE;
 
     bool ok = true;
-    pf_alloc_dev_ = pf_alloc_pin_ = 0;
+    pf_reqs_.clear();
+    pf_alloc_pin_ = 0;
     pf_alloc_tab_.clear();
+    struct PfClsRow { const char* what; uint8_t cls; };
+    static const PfClsRow kPfCls[] = {
+        // The QSA stage: the scorer's wide query/key rows, the block scores and selection, the attention output.
+        {"qfull", kPfQsa}, {"qidx", kPfQsa}, {"qcur", kPfQsa}, {"attn", kPfQsa}, {"attn32", kPfQsa},
+        {"kcur", kPfQsa}, {"vcur", kPfQsa}, {"idx_raw", kPfQsa}, {"scores", kPfQsa}, {"sel", kPfQsa},
+        // The GDN stage: the row-blocked channel buffers.
+        {"qkv", kPfGdn}, {"h", kPfGdn}, {"gate", kPfGdn}, {"beta", kPfGdn}, {"z", kPfGdn}, {"y", kPfGdn},
+        {"ab", kPfGdn},
+        // The FFN stage: the router, the routed experts and their entry-space products.
+        {"shared", kPfShared}, {"parts", kPfMoe}, {"router_logits", kPfMoe}, {"ids", kPfMoe}, {"w", kPfMoe},
+        {"sh_gate", kPfShared}, {"sh_up", kPfShared}, {"sh_g", kPfShared}, {"sh_h16", kPfShared},
+        {"expert scratch", kPfMoe}, {"int8 activation image", kPfMoe}, {"int8 expert scratch", kPfMoe},
+        {"fp16 entry activations", kPfMoe}, {"fp16 gate/up product", kPfMoe}, {"fp16 swiglu image", kPfMoe},
+        {"fp16 down product", kPfMoe}, {"fused int8 activations", kPfMoe},
+        {"fused int8 swiglu image", kPfMoe}, {"fused group tables", kPfMoe},
+        {"fused pair -> dm row map", kPfMoe}, {"fused dm row -> token map", kPfMoe},
+    };
+    auto cls_of = [&](const char* what) -> uint8_t {
+        for (const PfClsRow& row : kPfCls)
+            if (std::strcmp(row.what, what) == 0) return row.cls;
+        std::fprintf(stderr, "pf footprint (§336-B1): '%s' is not in the lifetime table - held persistent\n", what);
+        return kPfPersist;
+    };
     auto dev = [&](void** dst, size_t bytes, const char* what) {
-        pf_alloc_dev_ += (int64_t) bytes;
-        if (pf_alloc_census_) pf_alloc_tab_.emplace_back(what, (int64_t) bytes);
-        if (cudaMalloc(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: ") + what + " failed"; ok = false; return false; }
+        pf_reqs_.push_back(PfReq{dst, bytes, what, cls_of(what)});
         return true;
     };
     auto pin = [&](void** dst, size_t bytes, const char* what) {
@@ -750,9 +941,12 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             if (fl.had_gu || fl.had_d) ++n_fold;
             if (!pf_fused_layer_ok(fl)) pf_fused_all_ = false;
         }
-        std::fprintf(stderr, "pf fused layers: covered %d of %lld  native_supported %d  hadamard-folded %d\n",
-                     pf_fused_all_ ? (int) xl.n_layers : 0, (long long) xl.n_layers, n_sup, n_fold);
-        std::fflush(stderr);
+        if (!pf_fused_printed_) {
+            pf_fused_printed_ = true;
+            std::fprintf(stderr, "pf fused layers: covered %d of %lld  native_supported %d  hadamard-folded %d\n",
+                         pf_fused_all_ ? (int) xl.n_layers : 0, (long long) xl.n_layers, n_sup, n_fold);
+            std::fflush(stderr);
+        }
     }
     if (!pf_fused_all_) {
         dev((void**) &p.xf, (size_t) pf_wave_entries_ * N * 2, "fp16 entry activations");
@@ -780,14 +974,22 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             // Pinned host staging for source ranges the arena did not register: a pageable DMA runs at a fraction of
             // the link, so those blobs are memcpy'd here and the DMA reads pinned memory.  Host RAM, not card RAM;
             // 2 x the device ring so a staging slot is free by the issue bound (see pf_issue).
-            if (pf_pinring_) {
-                // §335-P2B(a): the same pinned buffer every pass, instead of a fresh 1,192.8 MiB pin per open.
-                pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, err);
-                if (pf_hring == nullptr) return false;
-            } else if (!pf_hring) {
-                if (cudaMallocHost((void**) &pf_hring, (size_t) (2 * pf_fring_slots_) * pf_slot_bytes_) != cudaSuccess) {
-                    err = "bulk: the fused pinned staging ring failed";
-                    return false;
+            // §336-B1 (3): the pin is LAZY at PF_BORROW=1.  Every banked board reports host_staged == 0 across all
+            // 168,104 blobs (ArenaExpertSource registers 100 pct of the source ranges), so this buffer is never
+            // touched - yet it cost 1,192.8 MiB of cudaMallocHost = 517 ms on the PRIME open, every open.  pf_issue
+            // pins it on the first blob whose source range turns out not to be registered; the copy then takes the
+            // identical path it took when the eager pin succeeded.  PF_BORROW=0 keeps the eager pin, here, at the
+            // shipped point in the allocation sequence.
+            if (!pf_borrow_) {
+                if (pf_pinring_) {
+                    // §335-P2B(a): the same pinned buffer every pass, instead of a fresh 1,192.8 MiB pin per open.
+                    pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, err);
+                    if (pf_hring == nullptr) return false;
+                } else if (!pf_hring) {
+                    if (cudaMallocHost((void**) &pf_hring, (size_t) (2 * pf_fring_slots_) * pf_slot_bytes_) != cudaSuccess) {
+                        err = "bulk: the fused pinned staging ring failed";
+                        return false;
+                    }
                 }
             }
             pf_f_ev_copy = new cudaEvent_t[pf_fring_slots_];
@@ -831,7 +1033,11 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_ent_dst, (size_t) capE * 4, "h_ent_dst");
     pin((void**) &p.h_grp_start, (size_t) (capE + 1) * 4, "h_grp_start");
     pin((void**) &p.h_grp_ptr, (size_t) capE * 8, "h_grp_ptr");
-    if (ok && pf_fring_slots_ == 0) {
+    if (ok && !pf_borrow_ && pf_fring_slots_ == 0) {
+        // §336-B1 (3): at PF_BORROW=1 this pin is lazy too.  The wave arm reads the staging ring only for a blob
+        // whose source range the arena did not register, and host_staged has been 0 on every banked board; the
+        // ring is pinned on the first wave that actually needs it (see the wave loop's issue block), on the
+        // identical path.  PF_BORROW=0 pins it here, as shipped.
         // Pinned host staging ring for async PCIe Gen4 DMA of expert blobs (falls back to pageable if OOM).
         if (pf_pinring_) {
             // §335-P2B(a): reuse the shared buffer; a failure still degrades to pageable copies, as before.
@@ -846,6 +1052,126 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     }
     if (p.h_plan) std::memset(p.h_plan, 0, (size_t) plan_words * 4);   // a plan slot that is never written reads as 0
     p.h_ptr = reinterpret_cast<unsigned long long*>(p.h_plan + p.ptr_off);
+    if (!ok) { if (err.empty()) err = "bulk: allocation failed"; return false; }
+
+    // The footprint census, by lifetime class, 256 B per buffer: every buffer starts on a slot boundary, which is
+    // what lets the same layout be carved out of the expert tier's slot arena.  Printed at every open and at
+    // every fit retry, because §336-B1's whole claim is arithmetic a reader can check against the §329 census.
+    pf_sum_persist_ = pf_sum_qsa_ = pf_sum_gdn_ = pf_sum_moe_ = pf_sum_shared_ = 0;
+    for (const PfReq& r : pf_reqs_) {
+        const int64_t b = (int64_t) ((r.bytes + 255) & ~(size_t) 255);
+        switch (r.cls) {
+            case kPfQsa:    pf_sum_qsa_    += b; break;
+            case kPfGdn:    pf_sum_gdn_    += b; break;
+            case kPfMoe:    pf_sum_moe_    += b; break;
+            case kPfShared: pf_sum_shared_ += b; break;
+            default:        pf_sum_persist_ += b; break;
+        }
+    }
+    // QSA, GDN and MOE never live beside each other; the shared expert does live beside MOE (its own stream), so
+    // the arena is the largest of the three phase footprints with the shared expert's rows added to the FFN one.
+    pf_arena_bytes_ = std::max(pf_sum_qsa_, std::max(pf_sum_gdn_, pf_sum_moe_ + pf_sum_shared_));
+    pf_need_bytes_ = pf_sum_persist_ + pf_arena_bytes_;
+    pf_plan_rows_ = pf_rows_;
+    std::fprintf(stderr,
+                 "pf footprint (§336-B1): rows %lld  persistent %lld MiB  qsa %lld MiB  gdn %lld MiB  moe %lld MiB"
+                 "  shared %lld MiB  arena %lld MiB  total_need %lld MiB  (%lld B/row)\n",
+                 (long long) pf_rows_, (long long) (pf_sum_persist_ >> 20), (long long) (pf_sum_qsa_ >> 20),
+                 (long long) (pf_sum_gdn_ >> 20), (long long) (pf_sum_moe_ >> 20),
+                 (long long) (pf_sum_shared_ >> 20),
+                 (long long) (pf_arena_bytes_ >> 20), (long long) (pf_need_bytes_ >> 20),
+                 (long long) (pf_need_bytes_ / (pf_rows_ > 0 ? pf_rows_ : 1)));
+    std::fflush(stderr);
+    return true;
+}
+
+// §336-B1 (2): zero-copy borrow of the expert tier's tail.  The §329 release pays a device sync plus a VMM unmap
+// at open (148 ms, 758 ms on the PRIME chunk) and a map + grow + refill at close (143 ms, 359 ms PRIME) so that
+// ~45 cudaMalloc/cudaFree pairs can find ~4 GiB beside the tier.  The tier's tail bytes ARE that memory: park
+// the residency table below the borrow line and bump-allocate the pass out of the tail, and the open costs one
+// sync plus arithmetic.  Nothing is unmapped, so the close has no grow at all - only the blobs that lived in the
+// borrowed slots have to come back, and the residency service refills exactly those over the pinned DMA path.
+// The tier's addresses never move, so nothing that holds an address into it goes stale.
+bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
+    sc::ExpertCache& xc = model_->experts();
+    if (!xc.valid() || !xc.segmented() || xc.slots() <= 0 || xc.bytes() < pf_need_bytes_) return false;
+    if (keep_slots < 0 || keep_slots >= xc.slots()) return false;   // nothing kept, or nothing to lend
+    // No decode kernel may still be reading the slots about to be overwritten.  This is the same device sync the
+    // §329 release pays inside shrink_segments(); it is the one cost the borrow cannot avoid.
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "bulk borrow: the device sync failed"; return false; }
+    const int64_t avail = xc.bytes() - (int64_t) xc.slot_offset(keep_slots);
+    if (avail < pf_need_bytes_) return false;
+    pf_borrow_base_ = xc.device_slot((int32_t) keep_slots);
+    if (pf_borrow_base_ == nullptr) { err = "bulk borrow: the tier gave no address for its tail"; return false; }
+    pf_borrow_bytes_ = avail;
+    // The tail's blobs stop being readable, cleanly: the cache drops their entries and parks every layer's
+    // admission cursor at its live ceiling (so admit() cannot hand out a borrowed slot), and the hook's own
+    // residency mirror follows.  keep_slots == 0 is the §325 full release: the shipped path calls
+    // clear_residency() there, so the borrow calls the same thing.
+    if (keep_slots > 0) {
+        xc.invalidate_residency_at_or_above(keep_slots);
+        for (auto& r : res_)
+            if (r >= keep_slots) r = sc::kNotResident;
+    } else {
+        xc.clear_residency();
+        std::fill(res_.begin(), res_.end(), sc::kNotResident);
+    }
+    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
+    tier_borrowed_ = true;
+    tier_kept_slots_ = keep_slots;
+    std::fprintf(stderr,
+                 "bulk: borrowed expert tier tail (§336-B1): %lld of %lld slots kept (%lld MiB), %lld slots / "
+                 "%lld MiB borrowed for the pass (need %lld MiB, arena %lld MiB); resident %lld; no unmap, no cudaMalloc\n",
+                 (long long) keep_slots, (long long) xc.slots(), (long long) (xc.bytes_of(keep_slots) >> 20),
+                 (long long) (xc.slots() - keep_slots), (long long) (avail >> 20),
+                 (long long) (pf_need_bytes_ >> 20), (long long) (pf_arena_bytes_ >> 20),
+                 (long long) xc.resident());
+    std::fflush(stderr);
+    return true;
+}
+
+bool CompositionHook::bulk_alloc(std::string& err) {
+    if (pf_plan_rows_ != pf_rows_ && !pf_plan_buffers(err)) return false;
+    Pf& p = *pf_;
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t K = topk_, NE = g.n_expert, NFF = g.n_ff;   // the probe print's geometry line
+    bool ok = true;
+    pf_alloc_dev_ = 0;
+    // §336-B1: commit the plan.  PF_BORROW=0, or a tier with nothing to lend: the shipped per-buffer cudaMalloc,
+    // in the shipped order.  PF_BORROW=1: one bump pass over the borrowed tail - the persistent set first, then
+    // the layer-phase unions inside one arena (QSA, GDN and the routed MoE union share the arena's base because
+    // only one is live at a time; the shared expert's union sits after the routed extent, the window it shares).
+    if (tier_borrowed_) {
+        uint8_t* cur = pf_borrow_base_;
+        for (const PfReq& r : pf_reqs_)
+            if (r.cls == kPfPersist) { *r.dst = (void*) cur; cur += (int64_t) ((r.bytes + 255) & ~(size_t) 255); }
+        uint8_t* arena = (uint8_t*) (((uintptr_t) cur + 255) & ~(uintptr_t) 255);
+        int64_t off[5] = {0, 0, 0, 0, 0};
+        off[kPfShared] = pf_sum_moe_;   // the shared expert's rows sit after the routed extent: the two are live
+                                        // together, and the arena is sized for exactly that window
+        for (const PfReq& r : pf_reqs_) {
+            if (r.cls == kPfPersist) continue;
+            *r.dst = (void*) (arena + off[r.cls]);
+            off[r.cls] += (int64_t) ((r.bytes + 255) & ~(size_t) 255);
+        }
+        cur = arena + pf_arena_bytes_;
+        pf_alloc_dev_ = (int64_t) (cur - pf_borrow_base_);
+        if (pf_alloc_census_)
+            for (const PfReq& r : pf_reqs_) pf_alloc_tab_.emplace_back(r.what, (int64_t) r.bytes);
+        if (off[kPfQsa] > pf_arena_bytes_ || off[kPfGdn] > pf_arena_bytes_ ||
+            off[kPfMoe] > pf_sum_moe_ || off[kPfShared] > pf_arena_bytes_ ||
+            pf_alloc_dev_ > pf_borrow_bytes_) {
+            err = "bulk borrow: the pass's plan does not fit the borrowed tier tail";
+            return false;
+        }
+    } else {
+        auto dev = [&](void** dst, size_t bytes, const char* what) {
+            pf_alloc_dev_ += (int64_t) bytes;
+            if (pf_alloc_census_) pf_alloc_tab_.emplace_back(what, (int64_t) bytes);
+            if (cudaMalloc(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: ") + what + " failed"; ok = false; }
+        };
+        for (const PfReq& r : pf_reqs_) dev(r.dst, r.bytes, r.what);
+    }
     if (ok) {
         cublasHandle_t ch = nullptr;
         if (cublasCreate(&ch) != CUBLAS_STATUS_SUCCESS) { err = "bulk: cublasCreate failed"; ok = false; }
@@ -1335,10 +1661,23 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             const uint8_t* hsrc = src;
             if (!pf_skip_h2d_) {   // Step 3b diagnostic arm: the compute stage with no blobs over the link
             if (!model_->expert_source().pinned((int) l, (int) e)) {
-                uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
-                std::memcpy(hs, src, (size_t) nb);
-                hsrc = hs;
-                ++pf_f_staged_;
+                // §336-B1 (3): the staging ring is pinned on the first blob that actually needs it.  Every banked
+                // board reports host_staged == 0 - ArenaExpertSource registers 100 pct of the source ranges - so
+                // the eager pin bought 1,137 MiB of cudaMallocHost (517 ms on the PRIME open) for a buffer no pass
+                // ever read.  A pin failure is not fatal: the DMA reads the source pageable, exactly as it did
+                // when the eager pin failed under PF_PINRING=0.  PF_BORROW=0 pinned it in bulk_alloc and never
+                // comes here.
+                if (pf_hring == nullptr && pf_borrow_) {
+                    std::string rerr;
+                    pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, rerr);
+                    if (pf_hring == nullptr) (void) cudaGetLastError();
+                }
+                if (pf_hring != nullptr) {
+                    uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
+                    std::memcpy(hs, src, (size_t) nb);
+                    hsrc = hs;
+                    ++pf_f_staged_;
+                }
             }
             if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
                 err = "bulk: the fused expert pull failed"; return false;
@@ -1942,6 +2281,17 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                         const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
                         if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                         const void* copy_src = src;
+                        // §336-B1 (3): the wave arm's staging ring is pinned on the first blob that needs it, for
+                        // the same reason as the fused arm's (see pf_issue): host_staged has been 0 on every
+                        // banked board, and the eager 298.2 MiB pin was paid at every open anyway.  A pin failure
+                        // leaves h_run null and the copy reads the source pageable, as under PF_PINRING=0.
+                        if (pf_borrow_ && h_run == nullptr &&
+                            !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg])) {
+                            std::string rerr;
+                            p.h_ring = pf_pin_ring_get((size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_, rerr);
+                            if (p.h_ring == nullptr) (void) cudaGetLastError();
+                            else h_run = p.h_ring + (size_t) rslot * (size_t) slot_cap * (size_t) pf_slot_bytes_;
+                        }
                         if (h_run != nullptr && !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg])) {
                             uint8_t* h_dst = h_run + (size_t) rpos * (size_t) layer_stride;
                             std::memcpy(h_dst, src, (size_t) blob_bytes);
@@ -2170,7 +2520,13 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
     // The tier retargets on the pass's own routing census when the tier is still resident; when bulk_open released
     // the tier for wide streaming, the prompt's counts keep accumulating in res_svc_ and bulk_close (at the
     // prompt->decode transition) restores and refills the tier in one pass via 07f76352.
-    if (!tier_released_ && !res_.empty() && res_svc_.enabled()) {
+    // §336-B1: with the zero-copy borrow the tier is mapped and its tail IS the pass's scratch.  The residency
+    // service seats by scanning live slots for ones no entry claims (residency_service.cpp:642) and then
+    // assign_slot()s what it finds (residency_service.cpp:554) - the borrowed slots have no entries by
+    // construction, so an un-gated retarget here would DMA expert blobs across the pass's own buffers and publish
+    // them as resident.  The prompt's counts keep accumulating in res_svc_; the borrow return at bulk_close does
+    // the one refill, bounded by the slots actually overwritten.
+    if (!tier_released_ && !tier_borrowed_ && !res_.empty() && res_svc_.enabled()) {
         res_svc_.break_epoch(pf_res_swaps_);
         if (!res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
                                        &model_->expert_ranking()))
