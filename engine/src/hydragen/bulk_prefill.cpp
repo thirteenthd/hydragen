@@ -135,7 +135,7 @@ int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe co
 // the host counting sort and the plan upload leave the 48-layer loop entirely.  HYDRAGEN_V2_PF_FUSED_WAVE=1 keeps
 // the Step 2 arm (fused launches inside the wave loop) for A/B against it.
 bool pf_fused_ring_ = false;        // this pass takes the Step 3 arm
-int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 256)
+int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 512)
 // §334-C1 Step 3b lever (c) (Architect ruling, ledger 8e5830b6): the ring streams the whole 48 x 512 blob set per
 // chunk whatever the row count, so its H2D per token is (48 x 512 x blob) / rows - 8 MB/tok at 7,168 rows but 38
 // MB/tok at 1,024, and a short prompt measured SLOWER than the OFF path (33.5 s vs 30.6 s on the temp=0 harness).
@@ -318,15 +318,18 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // Lever (c) of the Step 3b ruling: the ring streams the whole 48 x 512 blob set per chunk whatever the row count,
     // so on short chunks it moves 35.98 MB/tok against the wave arm's 9.10 and loses.  Measured crossover on one
     // 4,096-token prompt (ring vs the Step 2 routed-only wave arm): 1,024 rows +48.0% worse, 2,048 +9.9%, 3,072 a wash,
-    // 4,096 -3.3% better.  Default 4,096: chunks below it take the wave arm, chunks at/above take the ring.
-    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 4096);
+    // 4,096 -3.3% better.  Default 1,024 (§336-B1 arm-3 promotion): the §334-C1 crossover was measured while the
+    // fused ring competed with ~45 cudaMallocs for the tier's room; with the §336-B1 zero-copy tail borrow funding
+    // the pass, the 3-arm board made the ring arm strictly dominant at every width (PRIME 1,859.4 tok/s, C4 wall
+    // 138.0 s, gaps 12.82 pct, expert_rate 83.44), so chunks below 4,096 now take the ring too.
+    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 1024);
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
         fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
                 (long long) max_rows, (long long) pf_fused_min_rows_);
     pf_fring_slots_ = pf_fused_ring_
-        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 256)))
+        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 512)))
         : 0;
     pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
     int64_t pf_fused_extra = 0;
