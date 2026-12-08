@@ -637,6 +637,72 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     return true;
 }
 
+// §336-B2: the grow-back direction of the bidirectional expert-tier elasticity.  The §336-A guard retires tier
+// segments when a wave squeezes the card; nothing ever gave those bytes back, so a tier shrunk once stayed shrunk
+// for the life of the process (the shipped board's live_slots_min 3,365 against a 3,792 full tier).  This runs at
+// slot end, when the wave that squeezed has drained: parked KV chunks have already been handed to the driver by
+// the serve's `VramPool::release_free` call, and the tier mints its segments driver-direct, so the reclaimed
+// bytes are spendable here.  The refill law is the §336-B1 borrow-return law: rewind the admission cursors at
+// the OLD slot line and let one residency epoch (swap floor = the delta) seat ONLY the new slots - the kept
+// slice's warm blobs and residency entries are never disturbed.
+bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_delta_bytes,
+                                           cudaStream_t s, std::string& err) {
+    // Fast-path no-op: a pass owns the tier (released or borrowed), or the tier is already whole.
+    if (tier_released_ || tier_borrowed_ || !model_ || !model_->experts().valid() ||
+        !model_->experts().segmented() || model_->experts().mapped_bytes() >= model_->experts().full_bytes())
+        return true;
+    sc::ExpertCache& xc = model_->experts();
+    size_t f_now = 0, t_total = 0;
+    if (cudaMemGetInfo(&f_now, &t_total) != cudaSuccess) return false;
+    // Hysteresis: grow ONLY when the card can hand over min_delta_bytes ON TOP of the standing headroom.  A tier
+    // shrunk to admit a new wave sits with the card near the 512 MiB floor; without this line the next slot end
+    // would buy the bytes straight back and the guard would shrink them again - thrash, and a refill per leg.
+    if ((int64_t) f_now < headroom_bytes + min_delta_bytes) return true;
+    const int64_t before_bytes = xc.mapped_bytes();
+    const int64_t want = std::min<int64_t>(xc.full_bytes(), before_bytes + ((int64_t) f_now - headroom_bytes));
+    const int64_t old_slots = xc.slots();
+    std::string gerr;
+    const bool grow_ok = xc.grow(want, gerr);
+    if (xc.slots() <= old_slots) {
+        if (!grow_ok) { err = "try_grow_expert_tier: grow failed: " + gerr; return false; }
+        return true;                                  // granularity rounded the ask to nothing: no refill needed
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    xc.rewind_admission_cursors(old_slots);           // the regrown range must be fillable
+    if (!res_.empty()) {
+        if (res_svc_.enabled()) {
+            res_svc_.break_epoch(xc.slots() - old_slots);
+            if (!res_svc_.epoch_window_end(xc, model_->expert_source(), res_, (void*) s, err,
+                                           &model_->expert_ranking()))
+                return false;
+            st_.res_epochs = res_svc_.stats().epochs;
+            st_.res_swaps = res_svc_.stats().swaps;
+            st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+        } else {
+            // Residency off (standalone --hits without HYDRAGEN_V2_RESIDENCY): refill from the profile, the
+            // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
+            if (!model_->fill_expert_tier(err)) return false;
+            const sc::ModelGeometry& g = model_->geometry();
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+        }
+    }
+    if (route_prior_ > 0.0f) res_dirty_ = true;       // §331f: the regrown tier is not the tier the router read
+    const auto t1 = std::chrono::steady_clock::now();
+    size_t f_after = 0;
+    cudaMemGetInfo(&f_after, &t_total);
+    std::fprintf(stderr, "v2 vram grow-back (§336-B2): grew expert tier (%lld MiB -> %lld MiB, %lld -> %lld/%lld "
+                         "live slots, refilled %lld in %.1f ms); card free %zu -> %zu MiB\n",
+                 (long long) (before_bytes >> 20), (long long) (xc.mapped_bytes() >> 20),
+                 (long long) old_slots, (long long) xc.slots(), (long long) xc.full_slots(),
+                 (long long) (xc.slots() - old_slots),
+                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                 f_now >> 20, f_after >> 20);
+    std::fflush(stderr);
+    return true;
+}
+
 bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
     // §336-B1: return the borrowed tail.  The tier never lost a segment, so there is no grow, no map, no address
     // that moved: reopen the admission cursors at the kept line and let the residency service refill exactly the

@@ -37,6 +37,7 @@ struct VramPoolStats {
     int64_t cache_chunks = 0;        ///< held by expert-cache slots
     int64_t floor_chunks = 0;        ///< the expert-cache floor (chunks that must stay reachable)
     int64_t takes = 0, gives = 0;
+    int64_t releases = 0;         ///< §334-B1b: parked chunks returned to the driver by `release_free`
     int64_t refused_floor = 0;       ///< takes denied because the expert-cache floor would breach
     int64_t refused_budget = 0;      ///< takes denied because the mint budget would breach
     int64_t double_gives = 0;        ///< a give of a chunk nobody holds (a leak-check trip; must stay 0)
@@ -79,6 +80,16 @@ public:
     bool zero_mapped(strata::core::VmmRange& r, int64_t lo, int64_t hi);
     /// Unmap chunk `i` of `r` and park its physical chunk back in the pool.
     bool unmap(strata::core::VmmRange& r, int64_t i, Consumer c);
+
+    /// §334-B1b: hand parked chunks back to the DRIVER - up to `max_bytes` of the free list is released with
+    /// `strata::core::vmm_chunk_free`.  This is the only way a parked chunk becomes visible to `cudaMemGetInfo`
+    /// and therefore usable by a consumer that mints outside this pool: the expert cache's own segments are
+    /// minted driver-direct (`ExpertCache::grow`), so a chunk parked here buys it nothing.  `free_chunks` AND
+    /// `minted_chunks` both go down, which is what keeps `leak_count()` balanced: the chunk is gone, not lost.
+    /// The caller owns the pressure decision - this deliberately does not consult the expert-cache floor,
+    /// because it exists precisely for the moment the cache is the thing that needs the bytes.
+    /// Returns the bytes actually released (0: nothing parked, or the pool is closed).
+    int64_t release_free(int64_t max_bytes);
 
     /// Chunks parked in the pool right now.  The capacity the expert cache can still reach is this plus the
     /// unminted headroom against the budget; `probe` answers that question, this one just reports the free list.

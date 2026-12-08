@@ -150,6 +150,17 @@ public:
     /// never runs inside a pass and never grows anything back.
     bool ensure_vram_headroom(int64_t min_free_bytes, std::string& err);
 
+    /// §336-B2: the OTHER direction of the elasticity - grow the expert tier back toward `full_bytes()` when the
+    /// card has room again (the serve calls it at slot end, once the wave that squeezed the tier has drained).
+    /// Inert while a bulk pass owns the tier (released or borrowed) or the tier is already whole.  Hysteresis:
+    /// it grows ONLY when card-free >= `headroom_bytes + min_delta_bytes`, so a tier that was just shrunk for a
+    /// new admission cannot immediately regrow the same bytes (shrink/grow thrash).  `want` leaves
+    /// `headroom_bytes` on the card, so the #2065 line can never fire behind this either.  On a real grow it
+    /// reopens the admission cursors at the old slot line and refills ONLY the new slots (residency epoch with
+    /// a swap floor of the delta; profile fill when residency is off), marks the §331f router mirror dirty, and
+    /// prints one stderr line.  True when nothing needed growing; false only on a driver failure.
+    bool try_grow_expert_tier(int64_t headroom_bytes, int64_t min_delta_bytes, cudaStream_t s, std::string& err);
+
     /// Read `n` consecutive cells of one bound stream - absolute positions `pos0 .. pos0+n-1`, the stream's
     /// `pos_next` must equal `pos0` - through the prompt-kernel entries.  The caller owns the pages exactly as
     /// the window loop owns them: claim the page at every `page_tokens` boundary, seal the finished pages inline,

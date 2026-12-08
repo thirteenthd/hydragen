@@ -120,6 +120,27 @@ bool VramPool::unmap(strata::core::VmmRange& r, int64_t i, Consumer c) {
     return true;
 }
 
+int64_t VramPool::release_free(int64_t max_bytes) {
+    if (!open_ || max_bytes <= 0 || free_.empty()) return 0;
+    if (zero_pending_) { cudaDeviceSynchronize(); zero_pending_ = false; }   // same law as unmap()
+    const int64_t G = s_.chunk_bytes;
+    if (G <= 0) return 0;
+    int64_t released = 0;
+    // Whole chunks only: the free list IS the granularity.  Newest parked first, matching take()'s back-pop so a
+    // release never strands a chunk that the next take would have reused anyway.
+    while (!free_.empty() && released + G <= max_bytes) {
+        const VmmChunk h = free_.back();
+        free_.pop_back();
+        strata::core::vmm_chunk_free(h);
+        --s_.free_chunks;
+        --s_.minted_chunks;      // the driver owns nothing of it now: minted counts chunks we still hold back
+        ++s_.releases;
+        released += G;
+    }
+    s_.outstanding = s_.minted_chunks - s_.free_chunks;
+    return released;
+}
+
 int64_t VramPool::cache_slots_from_free(int64_t slot_bytes) const {
     if (slot_bytes <= 0 || chunk_bytes() <= 0) return 0;
     const int64_t slots_per_chunk = chunk_bytes() / slot_bytes;
