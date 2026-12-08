@@ -33,11 +33,20 @@ if(STRATA_ENABLE_CUDA)
       # therefore composes natively in engine/src/hydragen/composition.cpp against the allowed strata_kernels
       # closure, with verify.cpp read-only as documentation, never linked or patched.  No core composition source
       # from src/core/ enters this target; the composition lives entirely under engine/.
-foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp v2_kernels.cu pf_ffn.cu)
+foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.cpp residency_service.cpp v2_kernels.cu pf_ffn.cu pf_ple_batch.cu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/${_hg_extra}")
       list(APPEND HYDRAGEN_V2_SOURCES src/hydragen/${_hg_extra})
     endif()
   endforeach()
+  # §335-P2A FLAG LAW: src/hydragen/pf_ple_batch.cu (the chunk-wide PLE block) must compile with the same
+  # FP flags as strata_kernels, whose per-token chain it is bitwise-identical to - strata_kernels carries
+  # --use_fast_math (build.ninja FLAGS; engine/cmake/backends/cuda.cmake).  Without it the same source
+  # shape compiles to div.rn / precise expf+sqrtf instead of div.approx / __expf / sqrt.approx (+FTZ) and
+  # the PLE gate's argmax flips: unit A/B measured 16843/163840 norm elements diverging, a verbatim copy
+  # of the reference source in a fast-math TU measured 0.  This flag lands on THIS file only - the rest of
+  # hydragen_v2_core keeps its shipped codegen, so the default (env-unset) path stays byte-identical.
+  set_source_files_properties(src/hydragen/pf_ple_batch.cu PROPERTIES
+    COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   add_library(hydragen_v2_core STATIC ${HYDRAGEN_V2_SOURCES})
   target_include_directories(hydragen_v2_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_include_directories(hydragen_v2_core PRIVATE ${_strata_gpu_include_directories})

@@ -156,6 +156,13 @@ std::vector<int32_t> pf_f_seq;          // the pass's streamed (layer * NE + exp
 std::vector<int32_t> pf_f_seq_start;    // [n_layers + 1]: seq index where each layer's blobs start
 int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0, pf_f_staged_ = 0;   // probe counters
 // (staged = the blob's source range is not registered, so it was memcpy'd into the pinned host ring first)
+// §335-P2A: launch-storm batching (Architect ruling, dev ledger).  Strictly opt-in per #4402: with
+// HYDRAGEN_V2_PF_BATCH unset the pass runs the per-block scatter loop and the per-token PLE block exactly
+// as they ran at e50b770a.  The one buffer the ON path adds is the batched PLE block's gate scalars.
+bool pf_batch_ = false;             // HYDRAGEN_V2_PF_BATCH, read at bulk_open
+bool pf_batch_scatter_ = false;     // PF_BATCH and the scatter family's sub-flag (default on within ON)
+bool pf_batch_ple_ = false;         // PF_BATCH and the PLE family's sub-flag (default on within ON)
+float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + c] for the batched PLE block
 // The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
 // how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
 inline bool pf_fused_covered_all() {
@@ -167,9 +174,18 @@ inline bool pf_fused_covered_all() {
     return true;
 }
 // gather_f32_rows lives in pf_ffn.cu; declared here rather than in pf_ffn.hpp, which is outside this line's files.
+// §335-P2A: the two batched entries the launch-storm arm calls, same arrangement.
 }  // namespace
 namespace v2ffn {
 void gather_f32_rows(const float* src, const int32_t* src_row, float* dst, int64_t rows, int width, cudaStream_t s);
+bool ple_postops_batch(float* key_proj, float* hidden, const float* val_proj, float* hist,
+                       const float* norm_key, const float* norm_query, const float* norm_conv,
+                       const uint16_t* conv_w, float* gate_scratch, int n_tok, int n_cols, int hc,
+                       int kern, int history, int dil, float eps, cudaStream_t s);
+}
+namespace v2k {
+bool idx_scatter_batch_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
+                           int b_first, int n_b, int idx_dim, int rows_per_page, cudaStream_t s);
 }
 namespace {
 inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
@@ -238,6 +254,17 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             return false;
         }
     pf_slot_bytes_ = (lay.max_blob + 255) & ~(size_t) 255;
+
+    // §335-P2A: the launch-storm batching flag, opt-in per #4402.  The banner prints the resolved value on
+    // stderr every open, so a parity run can prove which arm produced the token stream it is hashing.
+    pf_batch_ = pf_env_on("HYDRAGEN_V2_PF_BATCH", true);
+    // §335-P2A diagnostic: the two families can be switched independently WITHIN the ON arm (both
+    // default to the PF_BATCH value, so the shipped ON posture is unchanged).  A parity run that
+    // enables one family alone localizes a divergence without any further code change.
+    pf_batch_scatter_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_SCATTER", true);
+    pf_batch_ple_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_PLE", true);
+    fprintf(stderr, "pf batch launch storm (§335-P2A): HYDRAGEN_V2_PF_BATCH=%d scatter=%d ple=%d\n",
+            pf_batch_ ? 1 : 0, pf_batch_scatter_ ? 1 : 0, pf_batch_ple_ ? 1 : 0);
 
     // §334-C1 Step 3: price the zero-host-sync fused arm's buffers BEFORE the tier release below decides how much
     // of the tier to keep, because they are large and the release is what funds them.  fused::group() groups the
@@ -385,6 +412,9 @@ void CompositionHook::bulk_free_buffers() {
     // §334-C1 Step 3: the zero-host-sync arm's maps, cross-layer ring, its events and its router readbacks.
     f(pf_fused_slot); f(pf_fused_src); f(pf_fring);
     pf_fused_slot = pf_fused_src = pf_fring = nullptr;
+    // §335-P2A: the batched PLE block's gate scalars.
+    f(pf_ple_gate);
+    pf_ple_gate = nullptr;
     if (pf_hring) cudaFreeHost(pf_hring);
     pf_hring = nullptr;
     for (int i = 0; pf_f_ev_copy && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_copy[i]);
@@ -685,6 +715,9 @@ bool CompositionHook::bulk_alloc(std::string& err) {
         }
     }
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
+    // §335-P2A: the batched PLE block keeps its per-(token,stream) gate scalars in device memory; the
+    // normalized rows reuse p.head_key, so this is the whole extra footprint of the ON arm.
+    if (pf_batch_ple_) dev((void**) &pf_ple_gate, (size_t) PF * (size_t) sk::NG_HC * 4, "ple gate batch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
     pin((void**) &p.h_tok, (size_t) PF * 4, "h_tok");
@@ -1273,6 +1306,15 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 // Full-chunk cuBLAS BF16 projections into p.head_key / p.head_val (1 launch each instead of 448).
                 bfmm(p.ple, N, pw0.key_bf16, p.head_key, HC * N, N, HC * N, n);
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
+                if (pf_batch_ple_) {
+                    // §335-P2A: the whole block in five launches (pf_ffn.cu), bitwise the values of the loop.
+                    if (!v2ffn::ple_postops_batch(p.head_key, p.R, p.head_val, c.ple.hist,
+                                                  pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
+                                                  pf_ple_gate, (int) n, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
+                                                  sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s)) {
+                        err = "bulk: ple_postops_batch failed"; return false;
+                    }
+                } else {
                 for (int64_t row = 0; row < n; ++row) {
                     sk::PleWeights pw = c.ple.w;
                     sk::PleOut po{};
@@ -1282,6 +1324,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                     sk::ple_block_projected(p.head_key + (size_t) row * HC * N, p.head_val + (size_t) row * N,
                                             po.result, hist, pw, po, p.ple_scratch, (void*) s);
                     sk::ple_history_advance(hist, po.normalized, (void*) s);
+                }
                 }
             } else {
             if (batched) {
@@ -1293,6 +1336,17 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 }
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             }
+            if (batched && pf_batch_ple_ && sk::ple_native_postops_enabled()) {
+                // §335-P2A: same five-launch block over the projections above.  The guard matters: without
+                // native postops, ple_block runs the legacy ple.cu arithmetic (double-precision gnorm),
+                // which these kernels do not transcribe - then the per-token loop below stays authoritative.
+                if (!v2ffn::ple_postops_batch(p.head_key, p.R, p.head_val, c.ple.hist,
+                                              pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
+                                              pf_ple_gate, (int) n, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
+                                              sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s)) {
+                    err = "bulk: ple_postops_batch failed"; return false;
+                }
+            } else {
             for (int64_t t = 0; t < n; ++t) {
                 sk::PleWeights pw = c.ple.w;
                 if (batched) {
@@ -1305,6 +1359,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 float* hist = c.ple.hist;
                 sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
                 sk::ple_history_advance(hist, po.normalized, (void*) s);
+            }
             }
             }
             st_end(ST_PLE);
@@ -1477,8 +1532,28 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
             if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
-            for (int64_t pos = pos0; pos < pos0 + n; ++pos)
-                if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
+            if (pf_batch_scatter_) {
+                // §335-P2A: the chunk's sealed indexer rows go back in ONE launch per QSA layer (was one per
+                // sealed block: 1,792 launches per 7,168-row chunk, 21,504 per pass).  Same homes, same bytes:
+                // the rows are independent, so the loop's per-block launches and this grid write identical
+                // (slot, row) cells.  b_first/b_last are the loop's b = (pos + 1) / idx_block - 1 at the
+                // chunk's first and last sealed positions.
+                const int64_t b_first = (pos0 + sh_.idx_block) / sh_.idx_block - 1;
+                const int64_t b_last = (pos0 + n) / sh_.idx_block - 1;
+                if (b_last >= b_first) {
+                    const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
+                    if (!v2k::idx_scatter_batch_f16((const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled,
+                                                    (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx),
+                                                    c.slot_tab[(size_t) qsa_i], (int) b_first,
+                                                    (int) (b_last - b_first + 1),
+                                                    (int) sh_.idx_dim, (int) rows_per_page, s)) {
+                        err = "bulk: idx_scatter_batch failed"; return false;
+                    }
+                }
+            } else {
+                for (int64_t pos = pos0; pos < pos0 + n; ++pos)
+                    if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
+            }
             st_end(ST_QSA);
             if (pf_dbg_) { tend(&t_q5, "q5"); cudaEventRecord(p.te0, s); }
         }
