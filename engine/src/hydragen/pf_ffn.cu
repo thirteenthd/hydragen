@@ -492,6 +492,10 @@ __global__ void ple_norm_gate_kernel(const float* __restrict__ hidden, const flo
     partial = pf_warp_sum(partial);
     const float scale = rsqrtf(partial / (float) n_cols + epsilon);
     for (int col = tid; col < n_cols; col += PLE_NORM_BLOCK) qn[col] = scale * in[col] * gam[col];
+    // The gate dot below reads qn[d] for d = tid + j*512, so threads 0..511 read cells written by warps
+    // 16..31 above.  Without this barrier those reads race the writes (the §335-P2A argmax flip at token
+    // 5: Architect root cause, verified).  Every cross-thread shared read in this file is now behind one.
+    __syncthreads();
     if (tid < 512) {                                  // gate_kernel's SUM_ROWS shape, warps 0..15
         float sums8[8] = {};
         const float* krow = key_norm + row;
