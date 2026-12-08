@@ -70,7 +70,10 @@ public:
         /// for layer 0 and the copy spilled into the next slot).  The size check is what makes the global form
         /// safe; the per-layer range was the workaround.  §331h's cover_live lever is retired by this mode:
         /// there are no ranges left to cover.
-        int64_t global_slots = 0;
+        /// Default ON since the §335-P2B-2 gates: with the shipped epoch rule (cadence 32) the last four layers
+        /// starve to ~20 pct hit and the census loses 6.5 points, so the global pool is the shipped posture.
+        /// HYDRAGEN_V2_RES_GLOBAL=0 restores the pre-flip rule byte-identically.
+        int64_t global_slots = 1;
         /// §331c profile-as-prior: the `--expert-profile` ranking stays in the candidate score after boot, so a
         /// tier restore seats the hot global distribution instead of re-learning it from a thin census.  The
         /// prior is a per-layer Zipf weight on the profile's rank WITHIN the layer (48 sightings for the
@@ -114,7 +117,10 @@ public:
         /// already names, so residents decayed 1,791 -> 756 across 20 restores, census hit fell 63.55 -> 19.03, and
         /// every layer with zero residents froze (no victim, therefore no legal Swap).  Under §331e the seating
         /// half of `plan_global` runs first and the law gets the budget it leaves.
-        int64_t adapt_law = 0;
+        /// Default ON since the §335-P2B-2 gates: the law's usage-decayed candidate set is what holds the tail
+        /// layers, and it runs at cadence 1 (see the `residency policy 331:` boot line).
+        /// HYDRAGEN_V2_RES_ADAPT_LAW=0 restores the pre-flip epoch rule byte-identically.
+        int64_t adapt_law = 1;
         float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
         float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all
         float adapt_gain = 1.5f;     ///< and must beat its victim by at least this (--adapt-min-gain)

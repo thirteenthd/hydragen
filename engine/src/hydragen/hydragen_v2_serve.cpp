@@ -106,7 +106,10 @@ struct Options {
     // 2-4 re-read ~6,200 tokens each (reuse 70.2%, ttftT234 97.5 s p50) and fleet stayed at 6.1 against the
     // frozen arm's 49.5.  65,536 tokens is 1,024 logical pages x 12 QSA layers = 12,288 physical pages,
     // ~192 MiB of pinned KV: enough to hold three 20K conversations at once.
-    int64_t prefix_cache_entries = 4, prefix_cache_tokens = 65536;
+    // §335-P2B-2: 12 conversations is the shipped budget since the P2B-2 gates - with the §332-P0 prefix levers
+    // (touch / chunk-save / no-reown / touch-owner) armed, the wider cache converts reuse into hits instead of
+    // thrash.  --prefix-cache-entries or HYDRAGEN_V2_PREFIX_ENTRIES=4 restores the pre-flip budget exactly.
+    int64_t prefix_cache_entries = 12, prefix_cache_tokens = 65536;
     // How many page boundaries of ONE conversation stay cached.  The next turn's prompt is the conversation so
     // far, and adoption may not adopt the prompt's last page (the answer token is that page's logits), so the
     // boundary the next turn needs is the one BELOW the deepest.  One boundary and every turn after the first
@@ -790,21 +793,29 @@ int64_t env_i64(const char* k, int64_t dflt) {
     const char* v = std::getenv(k);
     return v && *v ? (int64_t) atoll(v) : dflt;
 }
+// §335-P2B-2: a bool knob whose DEFAULT can be ON.  The `getenv(k) != nullptr` pattern above treats "0" as true,
+// so a flipped default could not be reverted with =0.  env_bool resolves an unset or empty value to the default
+// and an explicit value to on unless it starts with '0' - the same rule bulk_prefill.cpp's pf_env_on uses.
+bool env_bool(const char* k, bool dflt) {
+    const char* v = std::getenv(k);
+    return v ? (v[0] != '0') : dflt;
+}
 bool prefix_trace() { static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TRACE") != nullptr; return on; }
+// The four §332-P0 levers below are default ON since the §335-P2B-2 gates; each honors an explicit =0.
 bool prefix_touch_on_adopt() {
-    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TOUCH") != nullptr;
+    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_TOUCH", true);
     return on;
 }
 bool prefix_chunk_save() {
-    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_CHUNK_SAVE") != nullptr;
+    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_CHUNK_SAVE", true);
     return on;
 }
 bool prefix_no_reown() {
-    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_NO_REOWN") != nullptr;
+    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_NO_REOWN", true);
     return on;
 }
 bool prefix_touch_owner() {
-    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TOUCH_OWNER") != nullptr;
+    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_TOUCH_OWNER", true);
     return on;
 }
 
@@ -1712,6 +1723,10 @@ int main(int argc, char** argv) {
                         "adopted)\n",
                 o.prefix_cache ? "on" : "off", (long long) o.prefix_cache_entries,
                 (long long) o.prefix_cache_depth, (long long) o.prefix_cache_tokens);
+    // §335-P2B-2: the flipped prefix posture has to be readable from the log, not inferred from the binary.
+    std::fprintf(stderr, "prefix levers (§335-P2B-2): entries %lld touch %d chunk_save %d no_reown %d touch_owner %d\n",
+                 (long long) o.prefix_cache_entries, (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(),
+                 (int) prefix_no_reown(), (int) prefix_touch_owner());
     std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
                          "to BulkPrefillPass up to %lld rows)\n",
                  (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
