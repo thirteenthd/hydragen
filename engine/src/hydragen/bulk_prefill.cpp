@@ -426,7 +426,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                  "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d, groups %d), wave %lld x %lld, "
                  "plan blocks %d, sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
                  (long long) pf_rows_, (long long) pf_ring_slots_, (long long) pf_slot_bytes_,
-                 pf_->h_ring ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
+                 // pinned_host reports the pass's pinned staging ring.  On a fused pass the wave ring is never
+                 // allocated (bulk_alloc skips it when the fused ring is on), so the field read 0 there even
+                 // though the fused arm's staging twin was pinned.  With the §335-P2B shared ring, either arm
+                 // means the same buffer, so report it.  Flag off, this expression is the shipped one.
+                 (pf_->h_ring || (pf_pinring_ && pf_hring)) ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
                  pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
     return true;
 }
