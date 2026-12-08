@@ -357,7 +357,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // starve the KV page pool the way §328 B2's unconditional keep did.  The kept slots keep their bytes AND their
     // residency entries, so they stay warm through the prefill (D2D reuse) and the transition refill covers only
     // the slots the shrink released.  keep 0 = §325 exactly: shrink(0), clear_residency(), full refill.
-    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 0);
+    // Default 4,086 MiB since the §335-P2B-2 gates: keeping the tier's leading segments mapped across the pass is
+    // what holds the transition refill cheap.  HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 restores the §325 full release.
+    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
+    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
+                 (long long) keep_ask_mib);
     if (!tier_released_ && pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
         model_->experts().valid() && model_->experts().segmented() &&
         model_->experts().mapped_bytes() > 0 &&
