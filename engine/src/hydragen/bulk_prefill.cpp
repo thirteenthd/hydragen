@@ -169,9 +169,9 @@ float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + 
 // host churn over the 20 pairs of the f335m1 board, at the 2.31 GB/s cudaMallocHost rate this box measures
 // (516.7 ms for one 1,192.8 MB call) - 2.85-3.36 s of the 12.355 s open+close total.  The geometry is constant
 // across turns, so the buffer is pinned once at the largest size any open asks for and reused.  Host RAM only:
-// nothing about the card's footprint changes.  Opt-in per #4402 - HYDRAGEN_V2_PF_PINRING unset or 0 keeps the
-// shipped per-open allocation byte-identical.
-bool pf_pinring_ = false;              // HYDRAGEN_V2_PF_PINRING (default 0)
+// nothing about the card's footprint changes.  Default ON since the §335-P2B-1 gates - HYDRAGEN_V2_PF_PINRING=0
+// keeps the shipped per-open allocation byte-identical to a2a14431.
+bool pf_pinring_ = false;              // HYDRAGEN_V2_PF_PINRING (default 1, resolved at every bulk_open)
 bool pf_pinring_banner_ = false;       // the resolved value is printed once, stderr only
 uint8_t* pf_pin_ring_ = nullptr;       // the shared pinned buffer
 size_t pf_pin_ring_bytes_ = 0;         // what it currently holds
@@ -265,8 +265,10 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         const long long q = std::atoll(v);
         if (q >= 1 && q <= 16) pf_ring_depth_ = (int) q;
     }
-    // §335-P2B(a): the shared pinned host ring.  Default OFF (#4402); the resolved value is printed once, stderr only.
-    pf_pinring_ = pf_env_on("HYDRAGEN_V2_PF_PINRING", false);
+    // §335-P2B(a): the shared pinned host ring.  Default ON since the §335-P2B-1 gates (10/10 paired board at
+    // f15e0af1, parity both shapes); HYDRAGEN_V2_PF_PINRING=0 restores the per-open allocation byte-identically to
+    // a2a14431.  The resolved value is printed once, stderr only.
+    pf_pinring_ = pf_env_on("HYDRAGEN_V2_PF_PINRING", true);
     if (pf_pinring_ && !pf_pinring_banner_) {
         pf_pinring_banner_ = true;
         std::fprintf(stderr, "bulk: pinned host ring (§335-P2B): HYDRAGEN_V2_PF_PINRING=1 (pinned once, reused every pass)\n");

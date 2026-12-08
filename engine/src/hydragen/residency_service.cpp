@@ -29,7 +29,8 @@ inline int64_t ns_since(std::chrono::steady_clock::time_point t) {
 // double-buffers two max_blob pinned buffers and waits on the copy from two issues ago before it reuses one, so at
 // most two blobs are ever in flight and every blob pays a host memcpy first: on the f335m1 board that refill moved
 // ~2.61 GB per turn in 163.8 ms = 16.0 GB/s, against the 25.65 GB/s this link sustains in situ (floor 101.8 ms).
-// Two changes, both opt-in per #4402 - HYDRAGEN_V2_RES_DIRECT unset or 0 keeps the shipped path byte-identical:
+// Two changes, default ON since the §335-P2B-1 gates (10/10 paired board at f15e0af1, parity both shapes) -
+// HYDRAGEN_V2_RES_DIRECT=0 keeps the shipped path byte-identical to a2a14431:
 //   * a blob whose source range the expert source reports as pinned is DMA'd straight out of blob_stable.  That
 //     pointer is documented to stay valid for the source's lifetime (expert_source.hpp:199-201) precisely for
 //     "a copy that runs asynchronously long after the call (the adaptive tier's swap-ins)", and note_async_read
@@ -42,7 +43,7 @@ inline int res_env_i(const char* n, int dflt) {
     const char* v = std::getenv(n);
     return v && v[0] ? std::atoi(v) : dflt;
 }
-inline bool res_direct_on() { static const bool on = res_env_i("HYDRAGEN_V2_RES_DIRECT", 0) != 0; return on; }
+inline bool res_direct_on() { static const bool on = res_env_i("HYDRAGEN_V2_RES_DIRECT", 1) != 0; return on; }
 constexpr int kResStageMax = 32;
 uint8_t* res_stage_[kResStageMax] = {};
 void* res_stage_ev_[kResStageMax] = {};
