@@ -163,6 +163,40 @@ bool pf_batch_ = false;             // HYDRAGEN_V2_PF_BATCH, read at bulk_open
 bool pf_batch_scatter_ = false;     // PF_BATCH and the scatter family's sub-flag (default on within ON)
 bool pf_batch_ple_ = false;         // PF_BATCH and the PLE family's sub-flag (default on within ON)
 float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + c] for the batched PLE block
+// §335-P2B(a): ONE persistent pinned host ring, shared by both arms.  The wave arm's ring
+// (pf_ring_slots_ x pf_slot_bytes_ = 298.2 MiB) and the fused arm's staging twin (2 x pf_fring_slots_ x
+// pf_slot_bytes_ = 1,192.8 MiB) were allocated and released on every bulk_open/bulk_close pair: 7,753 MB of pinned
+// host churn over the 20 pairs of the f335m1 board, at the 2.31 GB/s cudaMallocHost rate this box measures
+// (516.7 ms for one 1,192.8 MB call) - 2.85-3.36 s of the 12.355 s open+close total.  The geometry is constant
+// across turns, so the buffer is pinned once at the largest size any open asks for and reused.  Host RAM only:
+// nothing about the card's footprint changes.  Default ON since the §335-P2B-1 gates - HYDRAGEN_V2_PF_PINRING=0
+// keeps the shipped per-open allocation byte-identical to a2a14431.
+bool pf_pinring_ = false;              // HYDRAGEN_V2_PF_PINRING (default 1, resolved at every bulk_open)
+bool pf_pinring_banner_ = false;       // the resolved value is printed once, stderr only
+uint8_t* pf_pin_ring_ = nullptr;       // the shared pinned buffer
+size_t pf_pin_ring_bytes_ = 0;         // what it currently holds
+// Grow-on-demand: an open that needs more than the current buffer replaces it.  Nothing is in flight at
+// bulk_alloc time, so replacing it here is safe.  Null only when the pin itself failed.
+inline uint8_t* pf_pin_ring_get(size_t need, std::string& err) {
+    if (pf_pin_ring_bytes_ >= need) return pf_pin_ring_;
+    if (pf_pin_ring_) { cudaFreeHost(pf_pin_ring_); pf_pin_ring_ = nullptr; pf_pin_ring_bytes_ = 0; }
+    if (cudaHostAlloc((void**) &pf_pin_ring_, need, cudaHostAllocDefault) != cudaSuccess) {
+        pf_pin_ring_ = nullptr;
+        (void) cudaGetLastError();
+        err = "bulk: the shared pinned ring failed";
+        return nullptr;
+    }
+    pf_pin_ring_bytes_ = need;
+    std::fprintf(stderr, "bulk: shared pinned ring (§335-P2B): %zu MiB pinned once for every pass\n", need >> 20);
+    return pf_pin_ring_;
+}
+// The ruling frees the ring on CompositionHook::close; composition.cpp is outside this line's authorized files, so
+// the release sits here instead.  The CUDA context reclaims pinned host memory at teardown either way - this only
+// makes the release explicit and ordered ahead of it.
+struct PfPinRingExit {
+    ~PfPinRingExit() { if (pf_pin_ring_) { cudaFreeHost(pf_pin_ring_); pf_pin_ring_ = nullptr; pf_pin_ring_bytes_ = 0; } }
+};
+PfPinRingExit pf_pin_ring_exit_;
 // The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
 // how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
 inline bool pf_fused_covered_all() {
@@ -230,6 +264,14 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING_DEPTH")) {
         const long long q = std::atoll(v);
         if (q >= 1 && q <= 16) pf_ring_depth_ = (int) q;
+    }
+    // §335-P2B(a): the shared pinned host ring.  Default ON since the §335-P2B-1 gates (10/10 paired board at
+    // f15e0af1, parity both shapes); HYDRAGEN_V2_PF_PINRING=0 restores the per-open allocation byte-identically to
+    // a2a14431.  The resolved value is printed once, stderr only.
+    pf_pinring_ = pf_env_on("HYDRAGEN_V2_PF_PINRING", true);
+    if (pf_pinring_ && !pf_pinring_banner_) {
+        pf_pinring_banner_ = true;
+        std::fprintf(stderr, "bulk: pinned host ring (§335-P2B): HYDRAGEN_V2_PF_PINRING=1 (pinned once, reused every pass)\n");
     }
     if (pf_ring_slots_ < pf_ring_depth_) pf_ring_slots_ = pf_ring_depth_;
     if (pf_wave_ > pf_ring_slots_ / pf_ring_depth_) pf_wave_ = pf_ring_slots_ / pf_ring_depth_;
@@ -386,7 +428,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
                  "bulk: prompt pass open, %lld rows, ring %lld x %lld B (pinned_host %d, groups %d), wave %lld x %lld, "
                  "plan blocks %d, sel batch %lld, free %zu MiB of %zu MiB, tier_released %d\n",
                  (long long) pf_rows_, (long long) pf_ring_slots_, (long long) pf_slot_bytes_,
-                 pf_->h_ring ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
+                 // pinned_host reports the pass's pinned staging ring.  On a fused pass the wave ring is never
+                 // allocated (bulk_alloc skips it when the fused ring is on), so the field read 0 there even
+                 // though the fused arm's staging twin was pinned.  With the §335-P2B shared ring, either arm
+                 // means the same buffer, so report it.  Flag off, this expression is the shipped one.
+                 (pf_->h_ring || (pf_pinring_ && pf_hring)) ? 1 : 0, pf_ring_depth_, (long long) pf_wave_, (long long) pf_wave_entries_,
                  pf_plan_depth_, (long long) pf_sel_batch_, f_open >> 20, t_total >> 20, tier_released_ ? 1 : 0);
     return true;
 }
@@ -415,7 +461,8 @@ void CompositionHook::bulk_free_buffers() {
     // §335-P2A: the batched PLE block's gate scalars.
     f(pf_ple_gate);
     pf_ple_gate = nullptr;
-    if (pf_hring) cudaFreeHost(pf_hring);
+    // §335-P2B(a): with the shared ring the buffer outlives the pass - only this pass's alias is dropped.
+    if (!pf_pinring_ && pf_hring) cudaFreeHost(pf_hring);
     pf_hring = nullptr;
     for (int i = 0; pf_f_ev_copy && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_copy[i]);
     for (int i = 0; pf_f_ev_calc && i < pf_fring_slots_; ++i) cudaEventDestroy(pf_f_ev_calc[i]);
@@ -429,7 +476,8 @@ void CompositionHook::bulk_free_buffers() {
     }
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
-    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep); g(p.h_ring);
+    g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
+    if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
     for (int i = 0; i < pf_plan_depth_; ++i)
         if (p.ev_plan[i]) cudaEventDestroy(p.ev_plan[i]);
@@ -690,7 +738,11 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             // Pinned host staging for source ranges the arena did not register: a pageable DMA runs at a fraction of
             // the link, so those blobs are memcpy'd here and the DMA reads pinned memory.  Host RAM, not card RAM;
             // 2 x the device ring so a staging slot is free by the issue bound (see pf_issue).
-            if (!pf_hring) {
+            if (pf_pinring_) {
+                // §335-P2B(a): the same pinned buffer every pass, instead of a fresh 1,192.8 MiB pin per open.
+                pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, err);
+                if (pf_hring == nullptr) return false;
+            } else if (!pf_hring) {
                 if (cudaMallocHost((void**) &pf_hring, (size_t) (2 * pf_fring_slots_) * pf_slot_bytes_) != cudaSuccess) {
                     err = "bulk: the fused pinned staging ring failed";
                     return false;
@@ -739,8 +791,13 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     pin((void**) &p.h_grp_ptr, (size_t) capE * 8, "h_grp_ptr");
     if (ok && pf_fring_slots_ == 0) {
         // Pinned host staging ring for async PCIe Gen4 DMA of expert blobs (falls back to pageable if OOM).
-        if (cudaHostAlloc((void**) &p.h_ring, (size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_,
-                          cudaHostAllocDefault) != cudaSuccess) {
+        if (pf_pinring_) {
+            // §335-P2B(a): reuse the shared buffer; a failure still degrades to pageable copies, as before.
+            std::string rerr;
+            p.h_ring = pf_pin_ring_get((size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_, rerr);
+            if (p.h_ring == nullptr) (void) cudaGetLastError();
+        } else if (cudaHostAlloc((void**) &p.h_ring, (size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_,
+                                 cudaHostAllocDefault) != cudaSuccess) {
             p.h_ring = nullptr;
             (void) cudaGetLastError();
         }
