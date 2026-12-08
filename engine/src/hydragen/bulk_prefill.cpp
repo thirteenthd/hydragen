@@ -160,6 +160,8 @@ int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0, pf_f_staged_
 // HYDRAGEN_V2_PF_BATCH unset the pass runs the per-block scatter loop and the per-token PLE block exactly
 // as they ran at e50b770a.  The one buffer the ON path adds is the batched PLE block's gate scalars.
 bool pf_batch_ = false;             // HYDRAGEN_V2_PF_BATCH, read at bulk_open
+bool pf_batch_scatter_ = false;     // PF_BATCH and the scatter family's sub-flag (default on within ON)
+bool pf_batch_ple_ = false;         // PF_BATCH and the PLE family's sub-flag (default on within ON)
 float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + c] for the batched PLE block
 // The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
 // how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
@@ -256,7 +258,13 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // §335-P2A: the launch-storm batching flag, opt-in per #4402.  The banner prints the resolved value on
     // stderr every open, so a parity run can prove which arm produced the token stream it is hashing.
     pf_batch_ = pf_env_on("HYDRAGEN_V2_PF_BATCH", false);
-    fprintf(stderr, "pf batch launch storm (§335-P2A): HYDRAGEN_V2_PF_BATCH=%d\n", pf_batch_ ? 1 : 0);
+    // §335-P2A diagnostic: the two families can be switched independently WITHIN the ON arm (both
+    // default to the PF_BATCH value, so the shipped ON posture is unchanged).  A parity run that
+    // enables one family alone localizes a divergence without any further code change.
+    pf_batch_scatter_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_SCATTER", true);
+    pf_batch_ple_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_PLE", true);
+    fprintf(stderr, "pf batch launch storm (§335-P2A): HYDRAGEN_V2_PF_BATCH=%d scatter=%d ple=%d\n",
+            pf_batch_ ? 1 : 0, pf_batch_scatter_ ? 1 : 0, pf_batch_ple_ ? 1 : 0);
 
     // §334-C1 Step 3: price the zero-host-sync fused arm's buffers BEFORE the tier release below decides how much
     // of the tier to keep, because they are large and the release is what funds them.  fused::group() groups the
@@ -709,7 +717,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
     // §335-P2A: the batched PLE block keeps its per-(token,stream) gate scalars in device memory; the
     // normalized rows reuse p.head_key, so this is the whole extra footprint of the ON arm.
-    if (pf_batch_) dev((void**) &pf_ple_gate, (size_t) PF * (size_t) sk::NG_HC * 4, "ple gate batch");
+    if (pf_batch_ple_) dev((void**) &pf_ple_gate, (size_t) PF * (size_t) sk::NG_HC * 4, "ple gate batch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
     dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
     pin((void**) &p.h_tok, (size_t) PF * 4, "h_tok");
@@ -1298,7 +1306,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 // Full-chunk cuBLAS BF16 projections into p.head_key / p.head_val (1 launch each instead of 448).
                 bfmm(p.ple, N, pw0.key_bf16, p.head_key, HC * N, N, HC * N, n);
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
-                if (pf_batch_) {
+                if (pf_batch_ple_) {
                     // §335-P2A: the whole block in five launches (pf_ffn.cu), bitwise the values of the loop.
                     if (!v2ffn::ple_postops_batch(p.head_key, p.R, p.head_val, c.ple.hist,
                                                   pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
@@ -1328,7 +1336,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
                 }
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             }
-            if (batched && pf_batch_ && sk::ple_native_postops_enabled()) {
+            if (batched && pf_batch_ple_ && sk::ple_native_postops_enabled()) {
                 // §335-P2A: same five-launch block over the projections above.  The guard matters: without
                 // native postops, ple_block runs the legacy ple.cu arithmetic (double-precision gnorm),
                 // which these kernels do not transcribe - then the per-token loop below stays authoritative.
@@ -1524,7 +1532,7 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
             if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
-            if (pf_batch_) {
+            if (pf_batch_scatter_) {
                 // §335-P2A: the chunk's sealed indexer rows go back in ONE launch per QSA layer (was one per
                 // sealed block: 1,792 launches per 7,168-row chunk, 21,504 per pass).  Same homes, same bytes:
                 // the rows are independent, so the loop's per-block launches and this grid write identical
