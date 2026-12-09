@@ -1438,7 +1438,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     for (int64_t step = 0; step < total_steps * 8 + 32; ++step) {
         std::vector<CompositionHook::WindowRow> wrows;
         std::vector<StepRow> srows;
-        std::vector<int> run_outcome;                 // build order -> outcomes index
+        std::vector<int> row_outcome;                 // wrows order -> outcomes index (-1 for an ordinary row)
         for (int64_t s = n_p; s < n_streams; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;
@@ -1462,6 +1462,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 if (pos0 % geo.page_tokens == 0 && !claim_page(r, pos0 / geo.page_tokens)) return 3;
                 if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
                 wrows.push_back(w);
+                row_outcome.push_back(-1);
                 StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = pos0; sr.decode = true;
                 srows.push_back(sr);
                 continue;
@@ -1493,16 +1494,17 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
             if ((int64_t) r.toks.size() < pos0 + k) r.toks.resize((size_t) (pos0 + k), 1);
             for (int j = 0; j < k; ++j) r.toks[(size_t) (pos0 + j)] = cand[(size_t) j];
+            outcomes.push_back({k, planned, -1, pos0});
+            const int oi = (int) outcomes.size() - 1;
             for (int j = 0; j < k; ++j) {
                 CompositionHook::WindowRow w;
                 w.stream_id = s; w.token = cand[(size_t) j]; w.pos = pos0 + j; w.first = (pos0 + j == 0);
                 w.speculative = true;
                 wrows.push_back(w);
+                row_outcome.push_back(oi);
             }
             StepRow sr; sr.stream_id = s; sr.tokens = k; sr.prefix_cells = pos0; sr.decode = true;
             srows.push_back(sr);
-            outcomes.push_back({k, planned, -1, pos0});
-            run_outcome.push_back((int) outcomes.size() - 1);
             ++plan_i;
         }
         if (wrows.empty()) break;
@@ -1516,14 +1518,29 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
 
         // Acceptance per run, then the commit.  Row j's logits are the target's choice for position pos0+j+1,
         // so draft j is accepted iff it equals the greedy token of row j-1; the first mismatch hands back its
-        // own token (the bonus), which is what makes the step lossless.
-        size_t wi = 0;
-        for (size_t ri = 0; ri < run_outcome.size(); ++ri) {
+        // own token (the bonus), which is what makes the step lossless.  The walk follows the WINDOW's row
+        // order, not the build order of the runs: one window can interleave an ordinary row with a run (a
+        // stream generating alongside a stream still in its prompt), and the ordinary rows answer exactly like
+        // the shipped path.
+        for (size_t wi = 0; wi < wrows.size(); ) {
+            if (!wrows[wi].speculative) {
+                int64_t best = 0;
+                if (!greedy(hook.logits_row(wi), best, nan_total)) { std::printf("B tail logits\n"); return 2; }
+                StreamRun& tr = runs[(size_t) wrows[wi].stream_id];
+                if (tr.pos + 1 >= (int64_t) tr.toks.size() && tr.pos + 1 < gen_limit(tr))
+                    tr.toks.push_back((int32_t) best);
+                ++tr.pos;
+                ++wi;
+                continue;
+            }
             const int64_t s = wrows[wi].stream_id;
             StreamRun& r = runs[(size_t) s];
             const int64_t pos0 = wrows[wi].pos;
             const int k = hook.spec_run_len(s);
             if (k <= 0) { std::printf("B: stream %lld has no pending run\n", (long long) s); return 2; }
+            if ((int64_t) k > (int64_t) wrows.size() - wi) {
+                std::printf("B: a run of %d rows walks past the window\n", k); return 2;
+            }
             std::vector<int64_t> g((size_t) k);
             for (int j = 0; j < k; ++j) {
                 if (!greedy(hook.logits_row(wi + (size_t) j), g[(size_t) j], nan_total)) {
@@ -1541,7 +1558,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 return 2;
             }
             if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("B commit sync\n"); return 2; }
-            outcomes[(size_t) run_outcome[ri]].got = n_keep;
+            outcomes[(size_t) row_outcome[wi]].got = n_keep;
             if (n_keep < k) ++rollback_steps;
             // The transcript: the committed rows, then the bonus token at pos0+n_keep.
             r.toks.resize((size_t) (pos0 + n_keep));
@@ -1551,14 +1568,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             for (int64_t p = pos0 + 1; p <= r.pos; ++p)
                 if (p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
             wi += (size_t) k;
-        }
-        // Any non-spec tail rows (k<2) answer like the shipped path.
-        for (; wi < wrows.size(); ++wi) {
-            int64_t best = 0;
-            if (!greedy(hook.logits_row(wi), best, nan_total)) { std::printf("B tail logits\n"); return 2; }
-            StreamRun& r = runs[(size_t) wrows[wi].stream_id];
-            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < gen_limit(r)) r.toks.push_back((int32_t) best);
-            ++r.pos;
         }
     }
 
