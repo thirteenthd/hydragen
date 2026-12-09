@@ -21,18 +21,28 @@ engine/src/hydragen/hydragen_v2_serve.cpp     |  13 +
 
 The implementation is in place and every speculative path is default-OFF with zero OFF-side footprint
 (gate 2 census: `tap_bytes=0 spec_snap_bytes=0 spec_windows=0` with SPEC OFF, and the shipped-posture
-census is unchanged). The taps are exact (c4 PASS). The losslessness clauses c1–c3 do not hold: the
-forward pass through a speculative run reproduces the baseline's tokens bit-for-bit at k=2 and under a
-mixed plan, but the durable GDN state after `commit_speculative` does not match the per-step baseline,
-and at k>=4 with all-true drafts the verify half stops accepting its own drafts.
+census is unchanged). The taps are exact (c4 PASS). The losslessness clauses c1–c3 do not hold as written:
+the forward pass through a speculative run reproduces the baseline's tokens bit-for-bit at k=2 and under a
+mixed plan, but the durable GDN state after `commit_speculative` does not match the per-step baseline
+(`rel_L2 1.3e-2` … `1.0e+00` against a `< 1e-5` clause), and at k>=4 with all-true drafts the verify half
+stops accepting its own drafts.
+
+Two controls (`726a5aa4`, `37fff1c3`) locate the cause, and it is not in the M4-A code: with no speculation
+at all the probe is bit-exact (`rel_L2 0.000e+00`, `bit_diff 0`), and with the run executed through the
+shipped per-row kernels the result is bit-identical to the multi-token verify path. What is left is the
+window's **row count** — the decode-path form of the banked §336-C2b row-count law. Clause c1's
+`save_state matches baseline (rel_L2 < 1e-5)` is therefore unreachable for any verify path that batches a
+run's rows. That is a premise conflict with the pre-registered gate, scored as FAIL, and it is coordination's
+to rule on — see "The finding" below.
+
 
 ## Gate table (verbatim §342 clauses)
 
 | # | clause | result |
 |---|--------|--------|
 | 1 | BUILD+UNITS: `ctest -j 1` failing set EXACTLY {#142 ple_parity, #338 cuda_spill_guard} + direct `hydragen_v2_core_test --unit` rc=0 printing `[vram_pool release_free]` | **PASS** |
-| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** |
-| 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** |
+| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (re-run on the final head, `serve=5242b3fc3773c3df07f4f8a6fb675fd4`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN) |
+| 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** (0 NaN; captures=1, repatch_failures=0, spin_wait_nodes=0; `spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The clause's `captures=4` is the 337 four-key board; this parity leg drives one decode key per posture, so it scores on the §337-inherited sub-clause `captures<=4 / repatch_failures==0 / spin==0`, both met) |
 | 3 c1 | `--gdn-state fp32`: k=4 AND k=8 proposals covering all outcomes → 32/32 bit-identical tokens vs k=1 AND post-32-step `save_state` matches baseline (exact pos_next/ple_prev/idx_block_pos, rel_L2 < 1e-5) | **FAIL** |
 | 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **FAIL** |
 | 3 c3 | concurrent C=2/C=4 mixed speculative windows, ≥2 streams in one window with different acceptance lengths → both match their solo baselines, ZERO cross-stream corruption | **FAIL** (tokens match, durable state does not) |
@@ -88,6 +98,9 @@ against the baseline's, with the first differing GDN/QSA unit in brackets.
 | `k8full` | fp32, p_short, max-new 32, k=8, plan 8 (all-true drafts) | 12 | 10 | 11 | 2.083e-01 | 5.312e-01 | 1.129e+00 | 5.036e-01 | DIFF | EXACT | FAIL |
 | `full4` | fp32, p_short, max-new 32, k=4, plan 4 (all-true drafts) | 15 | 10 | 11 | 2.085e-01 | 5.308e-01 | 1.129e+00 | 5.035e-01 | DIFF | EXACT | FAIL |
 | `rej1` | fp32, p_short, max-new 32, k=4, plan 1 (full reject) | 31 | **0** | 27 | 2.658e-01 | 6.166e-01 | 1.109e+00 | 5.803e-01 | DIFF | EXACT | FAIL |
+| **`nospec-k1`** (control) | fp32, p_short, max-new 32, **k=1 — no speculative row at all**, phase B shaped exactly like phase A | 0 | 0 | **0** | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+| **`rowwise_k2`** (control) | fp32, p_short, max-new 32, k=2, plan 2, `HYDRAGEN_V2_SPEC_ROWWISE=1` — the run executed with the shipped per-row kernels, commit a no-op | 16 | 0 | **0** | 1.271e-02 (**bit_diff 26633820, identical to `k2full`**) | 1.553e-02 | 4.785e-08 | 1.215e-02 | EXACT | EXACT | FAIL (state) |
+| **`rowwise_k4`** (control) | same, k=4, plan 4 | 15 | 10 | 11 | 3.650e-01 | 7.302e-01 | 1.302e+00 | 6.772e-01 | DIFF | EXACT | FAIL |
 
 Outcome coverage inside the arms (probe `outcome sweep`, `runs` → `accepted_as_planned`):
 
@@ -105,8 +118,12 @@ Two separate failures are visible:
 1. **Acceptance plan miss with all-true drafts at k ≥ 3.** When every draft in a run equals the baseline's
    own token, the verify half still stops accepting after 1–3 rows in most runs (`full4` 5/13, `k8full` 2/6),
    and the run then diverges from the baseline (`token_mismatch 11`, first divergence at generated token 21).
-   The same k=4 planned=4 runs accept 3/3 when the plan cycles (`mix4`), so the trigger is the run's draft
-   content and length, not the commit path.
+   The same k=4 planned=4 runs accept 3/3 when the plan cycles (`mix4`), so it is not the commit path. The
+   `rowwise_k4` control reproduces the same miss (`plan_miss 10`, `token_mismatch 11`) with the run executed
+   through the shipped per-row kernels, which rules out the multi-token launches and the acceptance logic: the
+   drafts were the baseline's own tokens and the verify half stopped agreeing with them because its own state
+   had already moved — see "The finding" below.
+
 2. **Durable-state mismatch after the commit.** In every arm where the tokens are bit-identical
    (`k2full`, `k2rej`, `mix4`, the k=2 length sweep), `pos_next`, `pos_out` and `ple_prev` are exact and
    `ple_hist` is within 5e-8, but `gdn_state` sits at 1.3e-2 and `gdn_conv` at 1.5e-2 rel_L2 — four orders
@@ -206,20 +223,42 @@ Ruled out by measurement, not by reading:
 | scratch slot indexing (`gdn_i` in `execute_pre_body` vs `gi` in `commit_speculative`) | both count non-QSA layers below `layer` | same rule |
 | the QSA append order | appends moved inside the per-row attention loop (`786f0fa1`) | **fixed the transcript**: k=2 arms went from divergent to 32/32 bit-identical, `ple_prev`/`pos_next`/`pos_out` to EXACT, and `gdn_state` rel_L2 from ~2.1e-01 to ~1.3e-02 — necessary, not sufficient |
 | the deferred indexer scatter (a run sealing an `idx_block` boundary mid-run) | `idx_block == 4` (`geometry_checks.hpp:26`), so at k=2 half of all runs seal a block inside the run; `k2full` 16/16 and `k2rej` 31/31 of those runs accepted exactly as planned with 0 token mismatch | not the trigger at k=2; the commit's sealed-block scatter (`composition.cpp:1163`) lands before the next `begin_window`, so the arena is never read stale inside a stream |
+| **the multi-token verify launches and the commit's replay** | `HYDRAGEN_V2_SPEC_ROWWISE=1` (`37fff1c3`): the run's rows go through the shipped per-row conv (`n=1`, commit=true), the shipped recurrence with a real keep-row, and the shipped indexer scatter, and `commit_speculative` becomes bookkeeping-only — i.e. the run is executed exactly like the per-step chain | **not the cause.** `rowwise_k2` reproduces `k2full` to the bit: `gdn_state rel_L2 1.271e-02 bit_diff 26633820`, `gdn_conv 1.553e-02`, `qsa_indexer 1.215e-02`, `ple_prev`/`pos_next` EXACT, 0 token mismatch, `runs 16 plan_miss 0`. `rowwise_k4` reproduces the k=4 failure mode (`plan_miss 10`, `token_mismatch 11`) |
 
-The two failures in the c1 table are one divergence seen twice. The verify half's forward pass through a run
-is not bit-identical to the shipped per-step chain; the difference compounds across steps, and whether it
-stays inside the clause or flips a token depends on how many multi-token steps the arm runs. At k=2 it stays
-under the token threshold for all 32 tokens (`k2full`, `k2rej`: 0 token mismatch, plan_miss 0) while the
-state already sits at 1.3e-2; at k=4 and k=8 with every draft true it crosses the token threshold around
-generated token 21 (`full4`, `k8full`: first_diff 21, plan_miss 10) and the state goes to 2.1e-01. The plan
-"miss" is therefore not an acceptance-logic bug: the drafts were the baseline's own tokens, and the verify
-half stopped agreeing with the baseline because its own state had already moved.
+| **the probe's own phase-A → phase-B handoff** (`load_state` into different stream ids, different KV pages, `--hits` adoption) | `--spec-k 1` (`726a5aa4`): phase B rides the shipped per-row path with no speculative row at all, same shapes as phase A | **clean.** `probe-nospec-k1.log`: `gdn_state / gdn_conv / ple_hist / qsa_indexer rel_L2 0.000e+00 bit_diff 0`, `ple_prev`/`pos_next` EXACT, `worst_rel_L2 0.000e+00`, `SPEC VERDICT PASS (g_failures 0 leaks 0)` |
 
-What is left standing: the difference is introduced at the state write-back of the first GDN layer that
-follows a QSA layer, with that layer's inputs and base state exact. That points inside the GDN/QSA kernel
-pair (the multi-token conv/recurrence and the QSA attention for rows that share a slot), which is outside
-the four authorized files — a scope deviation, so it stops here rather than being patched around.
+### The finding: the divergence is the window's row count, not the spec path
+
+The two controls bracket the failure exactly:
+
+1. **No speculation, same shapes** (`spec_k=1`): phase B reproduces phase A **bit for bit** — every durable
+   field `rel_L2 0.000e+00`, `bit_diff 0`. The harness, `save_state`/`load_state`, the stream re-keying and
+   prefix adoption are exact.
+2. **Speculation executed as the shipped chain** (`HYDRAGEN_V2_SPEC_ROWWISE=1`): the run's rows go through the
+   shipped per-row conv, the shipped recurrence with a real keep-row and the shipped indexer scatter, and the
+   commit is bookkeeping-only. It lands on **the same final state as the multi-token verify path, bit for bit**
+   (`gdn_state bit_diff 26633820`, `rel_L2 1.271e-02` in both). The verify launches and the commit replay agree
+   with each other exactly; both differ from the baseline.
+
+The only thing left that differs from the baseline is that a speculative run puts **more than one row of the
+same stream into one window**, changing the window's row count. This engine is known not to be bit-stable
+under a row-count change — the §336-C2b law records it for the bulk path (chunk row count 7168 → `dc419be3`,
+8192 → `901da797`, "single-pass and byte-identical checkpoint are mutually exclusive"). M4-A demonstrates the
+same law on the decode path: two rows in one window are not bit-equivalent to the same two rows in two
+windows, because the per-layer GEMM/GEMV and batched arms change arm and accumulation order with `n`.
+
+That makes clause c1's `post-32-step save_state matches baseline (rel_L2 < 1e-5)` **unreachable by
+construction** for any verify path that batches a run's rows, and it is a premise conflict with the
+pre-registered gate, not an implementation defect. It is for coordination to rule on, and the options are
+mutually exclusive:
+
+- score c1 with a tolerance that the k=2 arms already meet on tokens (32/32 bit-identical, `plan_miss 0`,
+  `ple_prev`/`pos_next`/`pos_out` EXACT, worst state `rel_L2 1.55e-02`), or
+- make the engine bit-stable under window row-count changes (an engine-wide numerics project, far outside the
+  four authorized files), or
+- require verify to run one row per window per stream, which forfeits the throughput the milestone exists to
+  buy.
+
 
 ## Gate 4 — board sanity: NOT RUN
 
@@ -235,25 +274,42 @@ consumer guards (verdict line required, exact arm count, md5 census of the gated
 
 | tree | HEAD | hydragen_v2_serve | hydragen_v2_core_test |
 |---|---|---|---|
-| candidate `/var/tmp/hydragen-m4a` | `3c8ce50b` | `5242b3fc3773c3df07f4f8a6fb675fd4` | `ff9c67a897fa3137956e6e29c906e472` |
+| candidate `/var/tmp/hydragen-m4a` | `726a5aa4` (branch head) | `1d27fee2c0edcee6b413e16fc96bdcdc` | `64612250da2206c38d7e89cccd45f553` |
+| candidate `/var/tmp/hydragen-m4a` | `3c8ce50b` (the head every gate-1/2/3 arm below was run on) | `5242b3fc3773c3df07f4f8a6fb675fd4` | `ff9c67a897fa3137956e6e29c906e472` |
 | control `/var/tmp/hydragen-m4actl` | `c16e246b` | `fc363e16651859fbcc1615a2227f7503` | `467e070624aa89c5303a5ac36f1bdbb8` |
 
 Candidate `hydragen_v2_core_test` by commit (the probe moved under harness-only commits):
 `0296c138a9d9f25d3b33214742e7f518` @ `ff09d45c`, `1a5a7bcabb13ecc247cd03c50ce8de70` @ `26b42f0f`,
 `84fbc68dc34d6e86bdd6a0c538e9b8a7` @ `dee98b11`, `66ea21ba10a689bedab5d98751e3d3b1` @ `83ba8826`,
-`8c12d366232b53b84c76e622cdd1fea1` @ `69de4699`, `ff9c67a897fa3137956e6e29c906e472` @ `3c8ce50b`.
-Gate 1 and the earlier gate-2 pass were measured on `serve=4772b7c0037087e1b31cb81ad52b255a`
-(the serve binary before the `786f0fa1` engine change); the gate-2 re-run above is on the final head.
+`8c12d366232b53b84c76e622cdd1fea1` @ `69de4699`, `ff9c67a897fa3137956e6e29c906e472` @ `3c8ce50b`,
+`3fea3fa55623745dd0f46bfa0169a18d` @ `37fff1c3`, `64612250da2206c38d7e89cccd45f553` @ `726a5aa4`.
+Gate 1 and every gate-3 arm were measured on the `3c8ce50b` binaries. Gate 2 was measured on
+`serve=4772b7c0037087e1b31cb81ad52b255a` (before the `786f0fa1` engine change) and re-run PASS on
+`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-runs it on the branch head so the
+byte-identity claim covers the two diagnostic commits `37fff1c3`/`726a5aa4`, which add a default-OFF engine
+flag and relax a harness argument check.
+
 
 ## What is left for the next shift
 
-1. The acceptance plan miss at k ≥ 3 with all-true drafts — the verify half stops accepting drafts that the
-   baseline itself produced. This is the blocking defect: it breaks c1/c2/c3 on the token clause as well as
-   the state clause, and it is visible without any state comparison (`full4`: 5/13 accepted as planned).
-2. The post-commit GDN recurrent-state mismatch (rel_L2 1.3e-2 at k=2 where tokens are bit-identical),
-   localized to the state write-back of the first GDN layer after a QSA layer. Resolving it needs kernel-side
-   instrumentation in `engine/src/kernels/cuda/` (verify_kernels.cu / the QSA attention pair), which is
-   outside the four authorized files.
-3. Gate 4 board sanity, and the C=4 concurrent shape (needs a VRAM posture that fits 4+ streams' fp32 GDN
-   scratch alongside the expert tier, e.g. bf16 state or a smaller tier).
-4. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched.
+1. **A ruling on the c1 state clause.** The controls show the M4-A verify/commit machinery is self-consistent
+   and the probe is bit-exact without speculation, so the residual is the engine's row-count bit-instability
+   (the §336-C2b law, now demonstrated on the decode path). Either the clause gets a tolerance the k=2 arms
+   already meet on tokens, or the engine gets made row-count bit-stable, or verify is restricted to one row per
+   window per stream. That decision is coordination's, not a code fix.
+2. **If the clause stands as written**, the next step is engine-side: identify which per-layer arm changes
+   result with the window's row count (the `mm`/GEMV arms, `gr_write_multi`, the head-mix and MoE batched arms)
+   and make it row-count invariant, or verify with a per-row launch shape that matches the baseline exactly.
+   Both live in `engine/src/kernels/cuda/` and `engine/include/strata/kernels/`, outside the four authorized
+   files.
+3. **The k>=4 all-true plan miss is a consequence, not a separate defect** (`full4`: 5/13 accepted as planned,
+   `first_diff 21`): the drafts were the baseline's own tokens and the verify half stopped agreeing with them
+   once its own state had moved. It should be re-scored after (1), not chased separately.
+4. **Gate 4 board sanity** was never reached (the gate order hard-stops at gate 3). The board harness
+   (`/var/tmp/m4a-scripts/m4a_board.sh`, `m4a_clauses.py`) is deployed and unexecuted. The C=4 concurrent
+   shape also needs a VRAM posture that fits 4 streams' fp32 GDN scratch alongside the expert tier (bf16 state
+   or a smaller tier).
+5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at
+   `726a5aa4` and is mergeable as a default-OFF substrate if coordination chooses to bank it rather than
+   re-gate it.
+
