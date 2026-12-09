@@ -266,11 +266,14 @@ The two controls bracket the failure exactly:
    with each other exactly; both differ from the baseline.
 
 What is left is the window's shape, and the corrected profile narrows it further: at the first diverging layer
-(model layer 4) the conv history is still exact while the recurrent state is not, so the input side of that
-layer is not what moved. The one stage in `execute_pre_body` that batches by `n` regardless of every flag is
-the `mm` lambda (`composition.cpp:2088-2099`): `native_mmvq` / `native_mmvq_il` are always called with the
-window's `n`, and `STRATA_DEC_BATCH=0` does not reach them. `HYDRAGEN_V2_MM_ROWWISE=1` (default off) calls the
-same kernel once per row instead, which names or clears that stage without touching a kernel.
+(model layer 4) the conv history is still exact while the recurrent state is not. The conv history is written
+by the same `gdn_conv_l2_multi` that consumes this row's `qkv` slice and produces `hb`, so that path is exact
+for this row. What the recurrence consumes **besides** it is `gate`/`beta`, from `gdn_ab_multi`
+(`composition.cpp:2223`), and `z_`, from `mm(wg, z_, N, ZV)` (`composition.cpp:2225`) — two launches batched by
+the window's `n` that no environment flag turns off. Those are the candidates the stage dump separates.
+
+An earlier attempt at that test — `HYDRAGEN_V2_MM_ROWWISE`, calling `native_mmvq` once per row on a slice of
+`xq_` — produced NaN everywhere, so it tested nothing and is reverted; it is not evidence about n-invariance.
 
 ### What this packet no longer claims
 

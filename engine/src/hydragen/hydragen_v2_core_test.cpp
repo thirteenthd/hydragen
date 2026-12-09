@@ -1643,7 +1643,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 const std::string pre = std::string("1|") + stage + "|";
                 for (const auto& kv : d) {
                     if (kv.first.compare(0, pre.size(), pre) != 0) continue;
-                    const std::string kb = "2|" + stage + "|" + kv.first.substr(pre.size());
+                    const std::string kb = std::string("2|") + stage + "|" + kv.first.substr(pre.size());
                     auto ib = d.find(kb);
                     if (ib == d.end()) {
                         std::printf("  %-10s %-6s A ok  B MISSING\n", stage, kv.first.substr(pre.size()).c_str());
