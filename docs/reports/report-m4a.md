@@ -29,11 +29,15 @@ stops accepting its own drafts.
 
 Two controls (`726a5aa4`, `37fff1c3`) locate the cause, and it is not in the M4-A code: with no speculation
 at all the probe is bit-exact (`rel_L2 0.000e+00`, `bit_diff 0`), and with the run executed through the
-shipped per-row kernels the result is bit-identical to the multi-token verify path. What is left is the
-window's **row count** — the decode-path form of the banked §336-C2b row-count law. Clause c1's
-`save_state matches baseline (rel_L2 < 1e-5)` is therefore unreachable for any verify path that batches a
-run's rows. That is a premise conflict with the pre-registered gate, scored as FAIL, and it is coordination's
-to rule on — see "The finding" below.
+shipped per-row kernels the result is bit-identical to the multi-token verify path. The single-layer stage dump
+then names the first diverging tensor. At blk.3 the row's inputs, the indexer, the attention output projection,
+the router logits, the shared expert's row, the router weights, and the expert pool's own input row and expert
+ids read at the dispatch are all bit-identical between a 1-row window and the same row inside a 2-row window;
+the pool's **output** rows are not (max_abs 2.980e-08, 5671 of 25600 elements). The pool builds one job per
+distinct expert covering every row of the window that routes to it, so an expert shared by the window's rows runs
+with `nt=1` in one phase and `nt=2` in the other, and its per-token intermediate quantization turns a 1e-8 change
+into a 1e-5 one. That fix is not reachable from the four authorized files; the choice is with the Architect —
+see isolation (B) and `msg_8002c7c738fa`.
 
 
 ## Gate table (verbatim §342 clauses)
@@ -41,7 +45,7 @@ to rule on — see "The finding" below.
 | # | clause | result |
 |---|--------|--------|
 | 1 | BUILD+UNITS: `ctest -j 1` failing set EXACTLY {#142 ple_parity, #338 cuda_spill_guard} + direct `hydragen_v2_core_test --unit` rc=0 printing `[vram_pool release_free]` | **PASS** |
-| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (three legs; the last on the branch head `serve=1d27fee2c0edcee6b413e16fc96bdcdc`, `parity-run3.log`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN; `VERDICT: PASS` + `DONE-M4A-PARITY`) |
+| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (three legs; the last on the branch head `serve=1d27fee2c0edcee6b413e16fc96bdcdc`, `parity-run3.log`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN; `VERDICT: PASS` + `DONE-M4A-PARITY`; scored on `serve=1d27fee2…`, which is not the current head — re-run required on the diagnostics-stripped head, see the census note) |
 | 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** (0 NaN; captures=1, repatch_failures=0, spin_wait_nodes=0; `spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The clause's `captures=4` is the 337 four-key board; this parity leg drives one decode key per posture, so it scores on the §337-inherited sub-clause `captures<=4 / repatch_failures==0 / spin==0`, both met) |
 | 3 c1 | `--gdn-state fp32`: k=4 AND k=8 proposals covering all outcomes → 32/32 bit-identical tokens vs k=1 AND post-32-step `save_state` matches baseline (exact pos_next/ple_prev/idx_block_pos, rel_L2 < 1e-5) | **FAIL** |
 | 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **FAIL** |
@@ -372,7 +376,8 @@ consumer guards (verdict line required, exact arm count, md5 census of the gated
 
 | tree | HEAD | hydragen_v2_serve | hydragen_v2_core_test |
 |---|---|---|---|
-| candidate `/var/tmp/hydragen-m4a` | `726a5aa4` (branch head) | `1d27fee2c0edcee6b413e16fc96bdcdc` | `64612250da2206c38d7e89cccd45f553` |
+| candidate `/var/tmp/hydragen-m4a` | `e249958b` (branch head at the time of writing; `bb14d8d5` adds only this report) | `ebc51ab43f75b4bf84f1c38e44c34624` | `2c6635e479d712af97e4e0b3d92b5096` |
+| candidate `/var/tmp/hydragen-m4a` | `726a5aa4` | `1d27fee2c0edcee6b413e16fc96bdcdc` | `64612250da2206c38d7e89cccd45f553` |
 | candidate `/var/tmp/hydragen-m4a` | `3c8ce50b` (the head every gate-1/2/3 arm below was run on) | `5242b3fc3773c3df07f4f8a6fb675fd4` | `ff9c67a897fa3137956e6e29c906e472` |
 | control `/var/tmp/hydragen-m4actl` | `c16e246b` | `fc363e16651859fbcc1615a2227f7503` | `467e070624aa89c5303a5ac36f1bdbb8` |
 
@@ -381,34 +386,39 @@ Candidate `hydragen_v2_core_test` by commit (the probe moved under harness-only 
 `84fbc68dc34d6e86bdd6a0c538e9b8a7` @ `dee98b11`, `66ea21ba10a689bedab5d98751e3d3b1` @ `83ba8826`,
 `8c12d366232b53b84c76e622cdd1fea1` @ `69de4699`, `ff9c67a897fa3137956e6e29c906e472` @ `3c8ce50b`,
 `3fea3fa55623745dd0f46bfa0169a18d` @ `37fff1c3`, `64612250da2206c38d7e89cccd45f553` @ `726a5aa4`.
-Gate 1 and every gate-3 arm were measured on the `3c8ce50b` binaries. Gate 2 was measured on
+Gate 1 and every gate-3 arm were measured on the `3c8ce50b` binaries. The isolation (A)/(B) arms were measured on
+the `e249958b` binaries above. Gate 2 was measured on
 `serve=4772b7c0037087e1b31cb81ad52b255a` (before the `786f0fa1` engine change) and re-run PASS on
-`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-ran it on the branch head
+`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-ran it on
 `serve=1d27fee2c0edcee6b413e16fc96bdcdc` and **PASSED** both byte-identity families against the banked
 digests, so the claim covers the two diagnostic commits `37fff1c3`/`726a5aa4` (a default-OFF engine flag and a
-relaxed harness argument check).
+relaxed harness argument check). **Gate 2 does not cover the current head**: the stage-dump commits link
+`composition.cpp` into `hydragen_v2_serve`, so the serve binary is now `ebc51ab4…`. The dump code is inert unless
+`HYDRAGEN_V2_DUMP_LAYER`/`_POS` are set, but the parity leg has to be re-run on the diagnostics-stripped head
+before any merge, and that re-run is listed below as required work, not as done.
 
 
 ## What is left for the next shift
 
-1. **A ruling on the c1 state clause.** The controls show the M4-A verify/commit machinery is self-consistent
-   and the probe is bit-exact without speculation, so the residual is the engine's row-count bit-instability
-   (the §336-C2b law, now demonstrated on the decode path). Either the clause gets a tolerance the k=2 arms
-   already meet on tokens, or the engine gets made row-count bit-stable, or verify is restricted to one row per
-   window per stream. That decision is coordination's, not a code fix.
-2. **If the clause stands as written**, the next step is engine-side: identify which per-layer arm changes
-   result with the window's row count (the `mm`/GEMV arms, `gr_write_multi`, the head-mix and MoE batched arms)
-   and make it row-count invariant, or verify with a per-row launch shape that matches the baseline exactly.
-   Both live in `engine/src/kernels/cuda/` and `engine/include/strata/kernels/`, outside the four authorized
-   files.
+1. **A ruling on the fix path.** The stage dump names the first diverging tensor: the CPU expert pool's output rows
+   for a token, with that token's pool input row, expert ids and router weights bit-identical at the dispatch
+   (isolation (B) above). Three candidate fixes, none of them inside the four authorized files: (a) make the CPU
+   expert kernels bit-invariant in `ExpertJobMulti.nt`, i.e. the same per-token arithmetic whether an expert's job
+   carries one window row or several; (b) per-row pool dispatch from the hook, which is blocked because
+   `expert_pool_dispatch_multi` advances the layer counter once per call (`expert_source.cpp:5464`) and publishes one
+   plan per call that the window's single combine consumes; (c) score c1 on acceptance outcomes plus a state
+   tolerance. The (A)/(B) table and this question went to the Architect as `msg_8002c7c738fa`.
+2. **Whatever is chosen, the diagnostics come off before any final gate run**: `HYDRAGEN_V2_SPEC_ROWWISE`,
+   `HYDRAGEN_V2_DUMP_LAYER`, `HYDRAGEN_V2_DUMP_POS`, the hook's `dump_at`/`dump_host` and the harness's
+   `print_rows`/plan printer. Gate 2 then re-runs on the stripped head (see the census note above), gate 3 c1/c2/c3
+   re-runs with it (c3 with `HYDRAGEN_V2_TIER_RESERVE_MIB=2400`, authorized), and gate 4's board arm is the first
+   spend — `/var/tmp/m4a-scripts/m4a_board.sh` and `m4a_clauses.py` are deployed and unexecuted.
 3. **The k>=4 all-true plan miss is a consequence, not a separate defect** (`full4`: 5/13 accepted as planned,
    `first_diff 21`): the drafts were the baseline's own tokens and the verify half stopped agreeing with them
    once its own state had moved. It should be re-scored after (1), not chased separately.
-4. **Gate 4 board sanity** was never reached (the gate order hard-stops at gate 3). The board harness
-   (`/var/tmp/m4a-scripts/m4a_board.sh`, `m4a_clauses.py`) is deployed and unexecuted. The C=4 concurrent
-   shape also needs a VRAM posture that fits 4 streams' fp32 GDN scratch alongside the expert tier (bf16 state
-   or a smaller tier).
+4. **The C=4 concurrent shape needs a VRAM posture that fits 4 streams' fp32 GDN scratch alongside the expert
+   tier** — `HYDRAGEN_V2_TIER_RESERVE_MIB=2400` is the authorized posture and has not been exercised yet.
 5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at
-   `726a5aa4` and is mergeable as a default-OFF substrate if coordination chooses to bank it rather than
+   `bb14d8d5` and is mergeable as a default-OFF substrate if coordination chooses to bank it rather than
    re-gate it.
 
