@@ -1639,6 +1639,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
                         dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
             const auto& d = hook.dumps();
+            std::printf("  (dump map: %zu entries)\n", d.size());
             for (const char* stage : kOrder) {
                 const std::string pre = std::string("1|") + stage + "|";
                 for (const auto& kv : d) {
