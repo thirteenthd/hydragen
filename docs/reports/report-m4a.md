@@ -41,7 +41,7 @@ to rule on — see "The finding" below.
 | # | clause | result |
 |---|--------|--------|
 | 1 | BUILD+UNITS: `ctest -j 1` failing set EXACTLY {#142 ple_parity, #338 cuda_spill_guard} + direct `hydragen_v2_core_test --unit` rc=0 printing `[vram_pool release_free]` | **PASS** |
-| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (re-run on the final head, `serve=5242b3fc3773c3df07f4f8a6fb675fd4`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN) |
+| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (three legs; the last on the branch head `serve=1d27fee2c0edcee6b413e16fc96bdcdc`, `parity-run3.log`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN; `VERDICT: PASS` + `DONE-M4A-PARITY`) |
 | 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** (0 NaN; captures=1, repatch_failures=0, spin_wait_nodes=0; `spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The clause's `captures=4` is the 337 four-key board; this parity leg drives one decode key per posture, so it scores on the §337-inherited sub-clause `captures<=4 / repatch_failures==0 / spin==0`, both met) |
 | 3 c1 | `--gdn-state fp32`: k=4 AND k=8 proposals covering all outcomes → 32/32 bit-identical tokens vs k=1 AND post-32-step `save_state` matches baseline (exact pos_next/ple_prev/idx_block_pos, rel_L2 < 1e-5) | **FAIL** |
 | 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **FAIL** |
@@ -285,9 +285,10 @@ Candidate `hydragen_v2_core_test` by commit (the probe moved under harness-only 
 `3fea3fa55623745dd0f46bfa0169a18d` @ `37fff1c3`, `64612250da2206c38d7e89cccd45f553` @ `726a5aa4`.
 Gate 1 and every gate-3 arm were measured on the `3c8ce50b` binaries. Gate 2 was measured on
 `serve=4772b7c0037087e1b31cb81ad52b255a` (before the `786f0fa1` engine change) and re-run PASS on
-`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-runs it on the branch head so the
-byte-identity claim covers the two diagnostic commits `37fff1c3`/`726a5aa4`, which add a default-OFF engine
-flag and relax a harness argument check.
+`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-ran it on the branch head
+`serve=1d27fee2c0edcee6b413e16fc96bdcdc` and **PASSED** both byte-identity families against the banked
+digests, so the claim covers the two diagnostic commits `37fff1c3`/`726a5aa4` (a default-OFF engine flag and a
+relaxed harness argument check).
 
 
 ## What is left for the next shift
