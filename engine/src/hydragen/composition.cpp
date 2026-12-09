@@ -2294,18 +2294,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         // idx_snap: the batch_rec_ arm snapshots each slot's tail only when its rows do NOT keep (proposals);
         // every v2 row keeps, so the snapshot is skipped exactly as the shipped code skips it (keep_rows).
-        for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
-            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, step_dev_ + t * sk::kStepCount,
-                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, sh_, (void*) s,
-                                  &sx.host);
-        }
-        for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
-            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
-                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
-        }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
@@ -2361,6 +2349,19 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         for (int t = 0; t < n; ++t) {
             sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
+            // §342 M4-A: the KV append and the indexer append live INSIDE this loop, immediately before the row
+            // that consumes them.  The shipped order (append every row, then attend every row) is equivalent
+            // when each row is its own slot, which is what v2 always had.  A speculative run puts k rows in ONE
+            // slot, and the shipped order then lets row 0's block scores read pooled rows the run appended for
+            // rows 1..k-1: the selection would see the future, and the verify half would stop being a causal
+            // prefix.  Append-then-attend per row is the causal order, and for distinct slots it is the same
+            // set of launches in a different order - nothing else in the loop reads another slot's pools.
+            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                  step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
+                                  vcur_ + (size_t) t * NKV * HD, sh_, (void*) s, &sx.host);
+            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
+                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
             sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
                                  1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
             sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,

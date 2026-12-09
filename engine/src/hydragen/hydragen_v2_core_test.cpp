@@ -1375,6 +1375,11 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         for (int64_t s = 0; s < n_p; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;
+            // The same stop as phase B: the last row that can still PRODUCE a counted token sits at
+            // gen_limit-2, so both phases end with pos_next == prompt_len + max_new - 1.  Letting phase A run
+            // one row further compares a state at pos 232 against a state at pos 231, which is not a
+            // rollback failure - it is a different step.
+            if (r.pos + 1 >= gen_limit(r)) continue;
             const int64_t p = r.pos;
             if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
             if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
