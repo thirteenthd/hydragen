@@ -212,6 +212,43 @@ void test_range_map() {
     CHECK(pool.close() == 0, "close clean");
 }
 
+// §334-B1b: `release_free` is the only door a parked chunk has back to the driver, and therefore the only way the
+// expert tier - whose segments are minted driver-direct, outside this pool - can use bytes the KV pool gave up.
+// The accounting law the unit exists to hold: `free_chunks` AND `minted_chunks` fall together, so `leak_count()`
+// stays 0 and `close()` still finds nothing outstanding.
+void test_release_free() {
+    sync_check("[vram_pool release_free]");
+    std::printf("[vram_pool release_free]\n");
+    std::string err;
+    VramPool pool;
+    CHECK(pool.open(64 * MiB, 0, err), "open: %s", err.c_str());
+    const int64_t G = pool.chunk_bytes();
+    std::vector<strata::core::VmmChunk> h;
+    for (int i = 0; i < 4; ++i) {
+        const auto c = pool.take(Consumer::Kv);
+        CHECK(c != 0, "take %d", i);
+        h.push_back(c);
+    }
+    CHECK(pool.stats().minted_chunks == 4 && pool.free_chunks() == 0, "4 minted, none parked");
+    CHECK(pool.release_free(64 * MiB) == 0, "an empty free list releases nothing");
+    pool.give(h[0], Consumer::Kv);
+    pool.give(h[1], Consumer::Kv);
+    CHECK(pool.free_chunks() == 2, "two chunks parked");
+    CHECK(pool.release_free(G + G / 2) == G, "release_free must cap at max_bytes");
+    CHECK(pool.free_chunks() == 1 && pool.stats().minted_chunks == 3, "free and minted fall together");
+    CHECK(pool.leak_count() == 0, "leak count after a release: %lld", (long long) pool.leak_count());
+    CHECK(pool.release_free(64 * MiB) == G, "the rest of the free list goes");
+    CHECK(pool.free_chunks() == 0 && pool.stats().minted_chunks == 2, "minted counts only what the driver still owes");
+    CHECK(pool.stats().releases == 2, "the releases are counted: %lld", (long long) pool.stats().releases);
+    CHECK(pool.leak_count() == 0, "leak count after both releases: %lld", (long long) pool.leak_count());
+    const auto again = pool.take(Consumer::Kv);
+    CHECK(again != 0 && pool.stats().minted_chunks == 3, "a released chunk is re-minted, never resurrected");
+    pool.give(again, Consumer::Kv);
+    pool.give(h[2], Consumer::Kv);
+    pool.give(h[3], Consumer::Kv);
+    CHECK(pool.close() == 0, "close must find nothing outstanding");
+}
+
 void test_pages_and_radix() {
     sync_check("[paged_kv + radix]");
     std::printf("[paged_kv + radix]\n");
@@ -381,6 +418,7 @@ int unit_tests() {
     test_geometry();
     test_pool();
     test_range_map();
+    test_release_free();
     test_pages_and_radix();
     test_state_pool_and_gate();
     test_step_laws();

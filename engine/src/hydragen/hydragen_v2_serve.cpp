@@ -370,6 +370,11 @@ struct Engine {
     // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
     // another stream still does) from the real release (drop: nobody holds it), so the path is never blind again.
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
+    // §336-B2 diagnostic (336-C scoping, Architect ruling msg_cd41707be5fb): the checkpoint path's wall, priced
+    // before anyone proposes stream-ordering it.  Counters only; printed on one close line under
+    // HYDRAGEN_V2_DECODE_TELE=1.  ck_load covers ck_adopt, which carries the load_state copy inside it.
+    double ck_save_ms = 0.0, ck_load_ms = 0.0;
+    int64_t ck_save_n = 0, ck_load_n = 0;
     // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
@@ -486,6 +491,19 @@ bool prefix_fix() {
 // HYDRAGEN_V2_VRAM_GUARD=0 restores the pre-guard posture byte-identically.
 bool vram_guard() {
     static const bool on = env_bool("HYDRAGEN_V2_VRAM_GUARD", true);
+    return on;
+}
+// §336-B2: bidirectional expert-tier elasticity (VramPool::release_free + CompositionHook::try_grow_expert_tier
+// wired at end_slot), default ON; HYDRAGEN_V2_VRAM_ELASTIC=0 restores the bae1d34d posture byte-identically.
+bool vram_elastic() {
+    static const bool on = env_bool("HYDRAGEN_V2_VRAM_ELASTIC", true);
+    return on;
+}
+// §336-B2: the run_window prefill-share fix (the old share divided kWindowMaxT by EVERY feeding stream, so
+// decode streams silently ate the prompt budget: 3 decoding + 1 prefilling gave share 4, not 13).
+// HYDRAGEN_V2_SCHED_PREFILL_SHARE=0 restores the bae1d34d share byte-identically.
+bool sched_prefill_share() {
+    static const bool on = env_bool("HYDRAGEN_V2_SCHED_PREFILL_SHARE", true);
     return on;
 }
 
@@ -736,7 +754,16 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
 // the prefix that reaches it.  The state is complete at this instant - every cell below `p` was fed by an
 // earlier window, and this window has not begun - which is why the save sits with the seal and not with the
 // window end.
+// §336-B2 diagnostic: RAII wall timer for the checkpoint path (Engine::ck_* counters, one v2 tele close
+// line).  Two chrono calls per save/adopt; nothing else moves.  ck_adopt carries load_state inside it.
+struct CkWall {
+    double& acc; int64_t& n; const double t0;
+    CkWall(Engine& E, double& a, int64_t& c) : acc(a), n(c), t0(now_ms()) {}
+    ~CkWall() { acc += now_ms() - t0; ++n; }
+};
+
 void ck_save(Engine& E, Slot& r, const char* site) {
+    CkWall ck_wall(E, E.ck_save_ms, E.ck_save_n);
     if (!E.o.prefix_cache || r.keys.empty()) return;
     const int64_t Q = E.n_qsa;
     const int64_t logical = (int64_t) r.keys.size();
@@ -945,6 +972,7 @@ void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t
 
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 bool ck_adopt(Engine& E, Slot& r) {
+    CkWall ck_wall(E, E.ck_load_ms, E.ck_load_n);
     if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
     const int64_t Q = E.n_qsa;
     std::vector<PageId> pages;
@@ -1135,6 +1163,29 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
     r = Slot{};
     r.active = false;
+    // §336-B2: bidirectional expert-tier elasticity.  The §336-A guard only ever SHRINKS the tier; these lines
+    // are the other direction.  Once the wave that squeezed the card has drained (at most one stream still
+    // active), the KV pool's parked chunks are handed to the DRIVER (`release_free` - parked bytes are invisible
+    // to `ExpertCache::grow`, which mints driver-direct; the §334-B1b lesson), and the hook grows the tier back
+    // toward `full_bytes()` under its 512+128 MiB hysteresis.  With zero active streams (idle between waves) the
+    // unpinned cached KV chunks are evicted first: `evict_cached` only ever takes refcount==0 slots, so pinned
+    // prefix checkpoints are never touched.  HYDRAGEN_V2_VRAM_ELASTIC=0: this block never runs.
+    if (vram_elastic()) {
+        int64_t active_count = 0;
+        for (const auto& s2 : E.slots) if (s2.active) ++active_count;
+        auto& xc = E.mc.experts();
+        if (active_count <= 1 && xc.valid() && xc.segmented() && xc.mapped_bytes() < xc.full_bytes()) {
+            const int64_t want_bytes = xc.full_bytes() - xc.mapped_bytes();
+            if (active_count == 0) {
+                const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
+                E.kv.evict_cached((want_bytes + page_bytes - 1) / page_bytes);
+            }
+            E.pool.release_free(want_bytes);
+            std::string gerr;
+            if (!E.hook.try_grow_expert_tier(512ll << 20, 128ll << 20, E.ex.stream(), gerr))
+                std::fprintf(stderr, "v2 vram grow-back (§336-B2): failed: %s\n", gerr.c_str());
+        }
+    }
 }
 
 // ------------------------------------------------------------------ stdin
@@ -1422,7 +1473,24 @@ bool run_window(Engine& E) {
     // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
     // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
     // stream still takes sixteen.  Without this a chunked prefill starves every other slot.
-    const int64_t share = std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
+    // §336-B2: the old divisor counted EVERY feeding stream, but a decoding stream only ever claims one row
+    // (want stays 1 past the prompt end), so decode streams were charged sixteen rows' worth of budget they
+    // never spend: 3 decoding + 1 prefilling gave share 16/4 = 4, and the window ran T=7 while nine of its
+    // sixteen slots went begging - 134 such windows on the 336-B1 board, 11.56 s.  The fix charges the window
+    // for what the decode streams actually take (one row each) and divides the REST among the prefilling
+    // streams: 3dec+1prefill now claims 3 + 13 = 16 rows.  The conc_max/n_feeding recording above is a
+    // measurement fact about window width and stays exactly as it was.  HYDRAGEN_V2_SCHED_PREFILL_SHARE=0
+    // restores the bae1d34d share byte-identically.
+    int64_t n_prefill = 0, n_decode = 0;
+    if (sched_prefill_share())
+        for (const auto& r : E.slots) {
+            if (!r.active) continue;
+            if (r.pos < r.prompt_tokens) ++n_prefill;
+            else if (r.pos < (int64_t) r.toks.size()) ++n_decode;
+        }
+    const int64_t share = sched_prefill_share()
+        ? std::max<int64_t>(1, ((int64_t) strata::kernels::kWindowMaxT - n_decode) / std::max<int64_t>(1, n_prefill))
+        : std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
     for (auto& r : E.slots) {
         if (!r.active || r.pos >= (int64_t) r.toks.size()) continue;
         const int64_t pos = r.pos;
@@ -1815,6 +1883,14 @@ int main(int argc, char** argv) {
     // §336-A amendment: the VRAM headroom guard, same readability rule.
     std::fprintf(stderr, "vram guard (§336-A): VRAM_GUARD %d (admission + every window keep >= 512 MiB card "
                         "free; the expert tier's tail segments pay)\n", (int) vram_guard());
+    // §336-B2: the two new postures, named the same way - the elasticity's other direction and the window
+    // share fix.  A board that cannot see which posture it ran cannot be scored against the bae1d34d ctl.
+    std::fprintf(stderr, "vram elastic (§336-B2): VRAM_ELASTIC %d (at slot end with <=1 active stream, parked "
+                        "KV chunks go to the driver and the expert tier grows back toward full; 512+128 MiB "
+                        "hysteresis)\n", (int) vram_elastic());
+    std::fprintf(stderr, "sched prefill share (§336-B2): SCHED_PREFILL_SHARE %d (window share = "
+                        "(kWindowMaxT - decoding streams) / prefilling streams, not kWindowMaxT / all feeding "
+                        "streams)\n", (int) sched_prefill_share());
     std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
                          "to BulkPrefillPass up to %lld rows)\n",
                  (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
@@ -1941,6 +2017,21 @@ int main(int argc, char** argv) {
                 (long long) E.requests, (long long) E.refused,
                 (long long) c.spin_wait_nodes, (long long) c.split_violations,
                 (long long) (kc.leaks + E.pool.leak_count()));
+    // §336-B2: the physical-chunk ledger with the elasticity counters.  `releases` is the count of parked chunks
+    // `VramPool::release_free` handed back to the DRIVER - the only transfer the expert tier can spend, because
+    // `ExpertCache::grow` mints its segments driver-direct and a parked chunk buys it nothing (§334-B1b).  The
+    // elasticity-proof gate clause reads this line; `leaks` above stays the leak law (minted - free - held).
+    {
+        const auto ps = E.pool.stats();
+        std::fprintf(stderr, "v2 serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
+                             "state %lld cache %lld takes %lld gives %lld double_gives %lld refused_floor %lld "
+                             "refused_budget %lld releases %lld\n",
+                     ps.chunk_bytes / (1024.0 * 1024.0), (long long) ps.budget_chunks,
+                     (long long) ps.minted_chunks, (long long) ps.free_chunks, (long long) ps.kv_chunks,
+                     (long long) ps.state_chunks, (long long) ps.cache_chunks,
+                     (long long) ps.takes, (long long) ps.gives, (long long) ps.double_gives,
+                     (long long) ps.refused_floor, (long long) ps.refused_budget, (long long) ps.releases);
+    }
     // The conversation cache's own line: a hit is prompt read NOT done, so `cells` over `rows` is the share of
     // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
     // the running streams, which is the price of those cells.
@@ -2002,6 +2093,12 @@ int main(int argc, char** argv) {
                          E.bulk_opens ? E.ms_bulk_open_sum / (double) E.bulk_opens : 0.0,
                          (long long) E.bulk_closes,
                          E.bulk_closes ? E.ms_bulk_close_sum / (double) E.bulk_closes : 0.0);
+        if (v2_tele())   // §336-B2 diagnostic: the checkpoint path's wall (336-C scoping input)
+            std::fprintf(stderr, "v2 tele ckpt: saves %lld ms %.1f | loads %lld ms %.1f\n",
+                         (long long) E.ck_save_ms,
+                         E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
+                         (long long) E.ck_load_ms,
+                         E.ck_load_n ? E.ck_load_ms / (double) E.ck_load_n : 0.0);
     }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
