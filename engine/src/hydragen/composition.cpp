@@ -2086,7 +2086,18 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         sk::native_quantize_q8_1(x, xq_, n_in, n, (void*) s);
         il_ready = false;
     };
+    // §342 M4-A diagnostic (default OFF): the projections below are the one stage that batches by n no matter
+    // what STRATA_DEC_BATCH says.  A verify window adds rows to the batch, so if a batched projection is not
+    // invariant in n, a run's rows cannot reproduce the per-step chain bit-for-bit.  This arm runs the same
+    // kernel once per row (n=1) to decide that question, and nothing else.
+    static const bool mm_rowwise = env_on("HYDRAGEN_V2_MM_ROWWISE", false);
     auto mm = [&](const sc::WeightRef* w, float* out, int n_in, int n_out) {
+        if (mm_rowwise) {
+            for (int t = 0; t < n; ++t)
+                sk::native_mmvq(w->native_type, w->native_data, xq_ + (size_t) t * (size_t) n_in,
+                                out + (size_t) t * (size_t) n_out, n_in, n_out, 1, (void*) s);
+            return;
+        }
         if (mmvq_il && sk::native_mmvq_il_supported(w->native_type, n, n_out)) {
             if (!il_ready && n >= 2) {
                 sk::native_q8_1_interleave(xq_, xil_, n_in, n, (void*) s);
