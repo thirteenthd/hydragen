@@ -2006,6 +2006,21 @@ void CompositionHook::dump_at(int layer, const char* stage, const float* dev, in
            std::to_string(pos)] = std::move(v);
 }
 
+// The same map, from host memory: the CPU expert pool's own inputs live in pinned staging, not on the device.
+void CompositionHook::dump_host(int layer, const char* stage, const void* host, int64_t len, int64_t stream_id,
+                                int64_t pos) {
+    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
+                                            return e ? std::atoll(e) : (int64_t) -1; }();
+    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
+                                         return e ? std::atoll(e) : (int64_t) -1; }();
+    if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
+    if (pos < dump_pos) return;
+    std::vector<float> v((size_t) len);
+    std::memcpy(v.data(), host, (size_t) len * sizeof(float));
+    dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream_id) + ":" +
+           std::to_string(pos)] = std::move(v);
+}
+
 void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
@@ -2703,6 +2718,12 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
     disp_.layers = layer;
+    // §342 M4-A bisection: the pool's own inputs for each row, read at the dispatch itself.  With these exact and
+    // the parts not, "same input, different output" is measured at the named call, not inferred.
+    for (int t = 0; t < n; ++t) {
+        dump_host(layer, "x", h_x_ + (size_t) t * N, N, rows_[t].stream_id, rows_[t].pos);
+        dump_host(layer, "ids", h_ids_ + (size_t) t * K, K, rows_[t].stream_id, rows_[t].pos);
+    }
     sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;

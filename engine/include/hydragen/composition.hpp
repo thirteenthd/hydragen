@@ -591,6 +591,7 @@ private:
     std::map<std::string, std::vector<float>> dumps_;
     void dump_at(int layer, const char* stage, const float* dev, int64_t len, int64_t stream_id, int64_t pos,
                  cudaStream_t s);
+    void dump_host(int layer, const char* stage, const void* host, int64_t len, int64_t stream_id, int64_t pos);
     bool ensure_spec_snap(StreamCtx& c, std::string& err);   ///< allocate a stream's rollback buffers
     void free_spec_snap(StreamCtx& c);                       ///< release them (free_stream / close)
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)
