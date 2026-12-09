@@ -1687,6 +1687,20 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 const int64_t per = total / nl;
                 std::printf("  first %lld/%lld -> unit %lld", (long long) first_at, (long long) total,
                             (long long) (per > 0 ? first_at / per : -1));
+                // How many elements differ in each per-layer unit.  "0 0 0 0 12 40 ..." says where the drift
+                // starts and how it grows; a unit that is bit-exact while the one before it drifted is a
+                // different story from one that merely drifted by less than its neighbour.
+                if (per > 0 && nl <= 64) {
+                    std::vector<int64_t> hist((size_t) nl, 0);
+                    const int64_t es = bf16 ? 2 : 4;
+                    const uint8_t* pa = (const uint8_t*) sa.data() + at;
+                    const uint8_t* pb = (const uint8_t*) sb.data() + at;
+                    for (int64_t i = 0; i < total; ++i)
+                        if (std::memcmp(pa + (size_t) i * es, pb + (size_t) i * es, (size_t) es) != 0)
+                            ++hist[(size_t) (i / per)];
+                    std::printf("  per-unit:");
+                    for (int64_t u = 0; u < nl; ++u) std::printf(" %lld", (long long) hist[(size_t) u]);
+                }
             }
             std::printf("\n");
             at += (size_t) bytes;
