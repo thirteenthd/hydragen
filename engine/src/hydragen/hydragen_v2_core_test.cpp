@@ -1223,7 +1223,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 spec_k);
     for (size_t i = 0; i < plan.size(); ++i) std::printf("%s%d", i ? "," : "", plan[i]);
     std::printf("] ==\n");
-    if (spec_k < 2 || spec_k > CompositionHook::kSpecMaxK) { std::printf("spec_k must be 2..8\n"); return 2; }
+    if (spec_k < 1 || spec_k > CompositionHook::kSpecMaxK) { std::printf("spec_k must be 1..8 (1 = the no-speculation control: phase B rides the shipped per-row path exactly like phase A)\n"); return 2; }
     if (plan.empty()) { std::printf("the plan is empty\n"); return 2; }
     std::string err;
     std::vector<std::vector<int32_t>> prompts;
