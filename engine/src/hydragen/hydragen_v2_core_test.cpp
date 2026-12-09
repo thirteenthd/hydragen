@@ -1909,8 +1909,11 @@ int tap_probe_mode(const std::string& spec, int64_t max_new, const std::vector<i
         for (int64_t s = 0; s < n_streams; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;
+            // The T arms are window WIDTHS, not rows-per-stream: a window of 8 streams x 8 prompt rows is 64 rows,
+            // past kWindowMaxT.  One row per stream, and the width comes from how many streams are in the window:
+            // the first windows carry stream 0 alone (the T=1 arm), the rest carry every stream (the T=8 arm).
+            if (step < 24 && s != 0) continue;
             int64_t want = 1;
-            if (r.pos < r.prompt_len) want = std::min<int64_t>(8, r.prompt_len - r.pos);   // the T=8 arm
             for (int64_t k = 0; k < want; ++k) {
                 const int64_t p = r.pos + k;
                 if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
