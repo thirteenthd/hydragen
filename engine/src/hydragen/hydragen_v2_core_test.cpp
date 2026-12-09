@@ -1279,6 +1279,13 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
     if (hits && !mc.fill_expert_tier(err))
         { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    {   // the same VRAM census decode_mode prints, so a POOL REFUSED line says what the pool had to work with
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        std::printf("probe vram before hook.open: free %zu MiB of %zu MiB  tier_live %lld  pool_budget %lld MiB\n",
+                    f0 >> 20, t0 >> 20, (long long) mc.expert_tier_filled(),
+                    (long long) (((int64_t) free_b - 640 * MiB) >> 20));
+    }
     if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     WideBatchExecutor ex;
@@ -1298,7 +1305,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     };
     std::vector<StreamRun> runs((size_t) n_streams);
     const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
-    for (int64_t s = 0; s < n_streams; ++s) {
+    // The card, not the harness, is the constraint: a stream's device state is 117 MB in fp32 / 63 MB in bf16,
+    // and the KV pool lives in whatever the expert tier leaves.  So only phase A's streams are bound here;
+    // phase B binds its own after phase A's are snapshotted to host and released.
+    for (int64_t s = 0; s < n_p; ++s) {
         runs[(size_t) s].toks = prompts[(size_t) (s % n_p)];
         runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) (s % n_p)].size();
         if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
@@ -1387,6 +1397,32 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
             ++r.pos;
         }
+    }
+
+    // ---- phase A's state goes to host, its streams go back to the pool -------------------------------
+    // The comparison at the end reads these host snapshots; they are exactly the byte set save_state writes,
+    // taken at the same instant phase A ended.
+    std::vector<std::vector<uint8_t>> saved_a((size_t) n_p);
+    std::vector<int64_t> saved_a_pos((size_t) n_p, -1);
+    {
+        const int64_t sb0 = hook.state_bytes(0);
+        for (int64_t s = 0; s < n_p; ++s) {
+            saved_a[(size_t) s].assign((size_t) sb0, 0);
+            if (!hook.save_state(s, saved_a[(size_t) s].data(), &saved_a_pos[(size_t) s], ex.stream()))
+                { std::printf("A save_state failed\n"); return 2; }
+        }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("A save sync\n"); return 2; }
+        for (int64_t s = 0; s < n_p; ++s) hook.unbind_stream(s);
+        {
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            std::printf("probe vram after phase A release: free %zu MiB of %zu MiB\n", f0 >> 20, t0 >> 20);
+        }
+    }
+    for (int64_t s = n_p; s < n_streams; ++s) {
+        runs[(size_t) s].toks = prompts[(size_t) (s % n_p)];
+        runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) (s % n_p)].size();
+        if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
     }
 
     // ---- phase B: the speculative run, drafts from phase A, corrupted per the plan ------------------
@@ -1553,8 +1589,11 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     }
     auto bf2f = [](uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
     for (int64_t st_i = 0; st_i < n_p; ++st_i) {
-        int64_t pos_a = -1, pos_b = -1;
-        if (!hook.save_state(st_i, sa.data(), &pos_a, ex.stream())) { std::printf("save_state A failed\n"); return 2; }
+        int64_t pos_a = saved_a_pos[(size_t) st_i], pos_b = -1;
+        // Phase A's stream is already released, so its side of the comparison is the host snapshot taken when
+        // phase A ended - the same save_state byte set, at the same step.
+        sa = saved_a[(size_t) st_i];
+        if (sa.size() != sb.size()) { std::printf("save_state A snapshot size moved\n"); return 2; }
         if (!hook.save_state(st_i + n_p, sb.data(), &pos_b, ex.stream())) { std::printf("save_state B failed\n"); return 2; }
         if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("save sync\n"); return 2; }
         double worst_rel = 0.0;
