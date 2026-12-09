@@ -1986,6 +1986,26 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     post_publish(layer, s);
 }
 
+// §342 M4-A single-layer bisection.  The copy must ride the launch stream: a plain cudaMemcpy goes on the
+// legacy NULL stream, which is not ordered against a non-blocking stream, so it reads buffers the launches
+// have not finished writing - the same arm then gives different tables run to run.
+void CompositionHook::dump_at(int layer, const char* stage, const float* dev, int64_t len, int64_t stream_id,
+                              int64_t pos, cudaStream_t s) {
+    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
+                                            return e ? std::atoll(e) : (int64_t) -1; }();
+    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
+                                         return e ? std::atoll(e) : (int64_t) -1; }();
+    if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
+    if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
+    std::vector<float> v((size_t) len);
+    if (cudaMemcpyAsync(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the stage dump copy failed"; return;
+    }
+    dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream_id) + ":" +
+           std::to_string(pos)] = std::move(v);
+}
+
 void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
@@ -2101,23 +2121,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     // §342 M4-A single-layer bisection (inert unless HYDRAGEN_V2_DUMP_LAYER and _POS are set): copy one row's
     // tensors at each stage of a named layer into the hook's dump map, so the probe can name the stage where a
     // speculative window's row stops matching the per-step chain, instead of inferring it from the durable state.
-    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
-                                            return e ? std::atoll(e) : (int64_t) -1; }();
-    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
-                                         return e ? std::atoll(e) : (int64_t) -1; }();
     auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t stream, int64_t pos) {
-        if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
-        if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
-        std::vector<float> v((size_t) len);
-        // The copy must ride the launch stream.  A plain cudaMemcpy goes on the legacy NULL stream, which is
-        // not ordered against a non-blocking stream, so it reads buffers the launches have not finished
-        // writing - the same arm then gives different tables run to run.
-        if (cudaMemcpyAsync(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-            cudaStreamSynchronize(s) != cudaSuccess) {
-            failed_ = true; err_ = "execute: the stage dump copy failed"; return;
-        }
-        dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
-               std::to_string(pos)] = std::move(v);
+        dump_at(layer, stage, dev, len, stream, pos, s);
     };
     // The row's own inputs, taken before this layer touches anything: the embedding gather and the
     // hyper-connection streams.  A layer-0 `mixed` that differs can only come from one of these two.
@@ -2510,6 +2515,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                               ids_dev_, w_dev_, n, (void*) s);
     }
 
+    // §342 M4-A bisection: which experts this row was routed to.  The router takes the multi arm only when
+    // n > 1, so a window row and a per-step row can be routed differently; this is where that shows.
+    for (int t = 0; t < n; ++t)
+        dump_at(layer, "rlog", router_logits_ + (size_t) t * NE, NE, rows_[t].stream_id, rows_[t].pos, s);
+
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
     // expert below.  (The shipped doorbell's pinned publish is the same three spans; the rings/plan machinery
@@ -2844,6 +2854,14 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    // §342 M4-A bisection items (v) and (vi): the shared expert's row (blk.3's ffn_down_shexp is the first
+    // Q2_0 dense weight in the model) and the row after the MoE combine.  Both ride `s`, which the join above
+    // has already ordered after the shared expert's fork.
+    for (int t = 0; t < n; ++t) {
+        const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
+        dump_at(layer, "sh", shared_ + (size_t) t * N, N, rs, rp, s);
+        dump_at(layer, "comb", bo_ + (size_t) t * N, N, rs, rp, s);
+    }
     if (taps_on_) {
         // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
         // streams - captured for the drafter, right after the combine and before the last layer's final

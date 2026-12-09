@@ -1649,7 +1649,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (dl) {
             static const char* kOrder[] = {"emb", "R", "mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
                                            "state_out", "idx_raw", "kcur", "vcur", "qcur", "qidx", "scores",
-                                           "attn", "attn32", "bo"};
+                                           "attn", "attn32", "bo", "rlog", "sh", "comb"};
             std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
                         dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
             const auto& d = hook.dumps();
