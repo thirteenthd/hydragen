@@ -2845,6 +2845,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
+    // §342 M4-A bisection: the combine's inputs, as they stand BEFORE the combine.  `parts` must be read here,
+    // not after: the non-fused arms add the GPU's rows into parts_dev_ in place (2817-2822), the fused arm does
+    // not, so a post-combine read of `parts` compares two different buffers rather than the same tensor.
+    for (int t = 0; t < n; ++t)
+        dump_at(layer, "parts", parts_dev_ + (size_t) t * K * N, K * N, rows_[t].stream_id, rows_[t].pos, s);
     if (fused_hits)
         sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
                                                 plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
@@ -2856,12 +2861,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                                    bo_ + (size_t) t * N, N, K, (void*) s);
     // §342 M4-A bisection items (v) and (vi): the shared expert's row (blk.3's ffn_down_shexp is the first
     // Q2_0 dense weight in the model) and the row after the MoE combine.  Both ride `s`, which the join above
-    // has already ordered after the shared expert's fork.  `parts` is the combine's other input: the CPU pool's
-    // 10 expert rows for this row, as they sit on the device after the upload.
+    // has already ordered after the shared expert's fork.
     for (int t = 0; t < n; ++t) {
         const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
         dump_at(layer, "sh", shared_ + (size_t) t * N, N, rs, rp, s);
-        dump_at(layer, "parts", parts_dev_ + (size_t) t * K * N, K * N, rs, rp, s);
+        dump_at(layer, "w", w_dev_ + (size_t) t * K, K, rs, rp, s);
         dump_at(layer, "comb", bo_ + (size_t) t * N, N, rs, rp, s);
     }
     if (taps_on_) {
