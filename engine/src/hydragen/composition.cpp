@@ -1048,6 +1048,13 @@ int64_t CompositionHook::spec_snap_bytes_total() const {
 // that verified them and before the next window starts: the commit reads that window's per-layer scratch rows
 // (qkv_L_, h_L_, gate_L_, beta_L_, the z copy the spec path keeps, idx_raw_L_) and its step records, all of
 // which the next begin_window overwrites.
+// §342 M4-A diagnostic arm (HYDRAGEN_V2_SPEC_ROWWISE=1, default off): run a speculative window's rows through
+// the SHIPPED per-row GDN conv/recurrence and the shipped indexer scatter instead of the multi-token verify
+// launches, and make the commit a no-op.  Rollback is not modelled in this arm - it answers one question only:
+// is a run executed exactly like the shipped chain lossless, which separates "the multi-token verify launches
+// differ from the per-step chain" from "the commit's replay differs".  The shipped path never reads it.
+static const bool spec_rowwise = env_on("HYDRAGEN_V2_SPEC_ROWWISE", false);
+
 bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStream_t s, std::string& err) {
     if (!open_) { err = "commit_speculative: the hook is not open"; return false; }
     auto it = streams_.find(stream_id);
@@ -1075,6 +1082,16 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "commit_speculative: the keep count could not be uploaded";
         return false;
+    }
+    if (spec_rowwise) {
+        // The run already ran as shipped per-row steps, so the conv history, the recurrent state, the indexer
+        // and its arena rows are already exactly where the per-step chain leaves them.  Nothing to replay.
+        c.pos_next = c.spec_first + n_keep;
+        if (n_keep < c.spec_k) ++st_.spec_rollbacks; else ++st_.spec_commits;
+        c.spec_pending = false;
+        c.spec_k = 0;
+        c.spec_first = -1;
+        return true;
     }
 
     // ---- GDN: the commit halves, one launch pair per GDN layer -------------------------------------
@@ -2174,7 +2191,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // §342 M4-A: a speculative run takes ONE launch with commit=false - the history is read, never written,
         // and h[t] is the causal conv over [history | qkv_0..qkv_t] for every row of the run.
         for (int t = 0; t < n; ) {
-            if (!rows_[t].speculative) {
+            if (!rows_[t].speculative || spec_rowwise) {
                 StreamCtx& c = streams_.at(rows_[t].stream_id);
                 const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
                 sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
@@ -2205,7 +2222,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // nullptr - the verify half, which reads the state, writes y for every row of the run, and leaves the
         // state exactly as it found it (verify_kernels.hpp:53-65).
         for (int t = 0; t < n; ) {
-            if (!rows_[t].speculative) {
+            if (!rows_[t].speculative || spec_rowwise) {
                 StreamCtx& c = streams_.at(rows_[t].stream_id);
                 float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
                 sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
@@ -2225,7 +2242,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
         for (size_t r = 0; r < rows_.size(); ++r) {
-            if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
+            if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
@@ -2817,7 +2834,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
-            if (rows_[r].speculative) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
+            if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
                                                   // commit, for the kept prefix only (commit_speculative)
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
