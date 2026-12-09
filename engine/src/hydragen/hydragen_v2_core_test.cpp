@@ -25,6 +25,7 @@
 #include <csignal>
 #include <execinfo.h>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -1362,6 +1363,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                                                 [](int64_t a, const std::vector<int32_t>& p) {
                                                     return std::max(a, (int64_t) p.size());
                                                 }) + max_new;
+    // Each stream generates EXACTLY max_new tokens (the gate's "32 generated tokens"), not to a global step
+    // budget: a shared budget would make the short-prompt stream generate hundreds of tokens and end its
+    // pos_next somewhere the other stream never was.
+    auto gen_limit = [&](const StreamRun& r) { return r.prompt_len + max_new; };
 
     // ---- phase A: the k=1 baseline, one row per stream per step ------------------------------------
     for (int64_t step = 0; step < total_steps; ++step) {
@@ -1394,20 +1399,21 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             int64_t best = 0;
             if (!greedy(hook.logits_row(i), best, nan_total)) { std::printf("A logits\n"); return 2; }
             StreamRun& r = runs[(size_t) wrows[i].stream_id];
-            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
+            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < gen_limit(r)) r.toks.push_back((int32_t) best);
             ++r.pos;
         }
     }
 
     // ---- phase A's state goes to host, its streams go back to the pool -------------------------------
     // The comparison at the end reads these host snapshots; they are exactly the byte set save_state writes,
-    // taken at the same instant phase A ended.
+    // taken at the same instant phase A ended.  state_bytes is read HERE, while the streams are still bound:
+    // after unbind it returns 0 and the tile check below would compare against nothing.
     std::vector<std::vector<uint8_t>> saved_a((size_t) n_p);
     std::vector<int64_t> saved_a_pos((size_t) n_p, -1);
+    const int64_t sb_bytes = hook.state_bytes(0);
     {
-        const int64_t sb0 = hook.state_bytes(0);
         for (int64_t s = 0; s < n_p; ++s) {
-            saved_a[(size_t) s].assign((size_t) sb0, 0);
+            saved_a[(size_t) s].assign((size_t) sb_bytes, 0);
             if (!hook.save_state(s, saved_a[(size_t) s].data(), &saved_a_pos[(size_t) s], ex.stream()))
                 { std::printf("A save_state failed\n"); return 2; }
         }
@@ -1436,11 +1442,17 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         for (int64_t s = n_p; s < n_streams; ++s) {
             StreamRun& r = runs[(size_t) s];
             if (r.pos >= (int64_t) r.toks.size()) continue;
-            if (r.pos + 1 >= total_steps) continue;   // the baseline stopped sampling here
+            if (r.pos + 1 >= gen_limit(r)) continue;   // the baseline stopped sampling here
             const int64_t pos0 = r.pos;
             const StreamRun& base = runs[(size_t) (s - n_p)];
-            // Never let a run write past where the baseline stopped: the transcripts must be the same length.
-            const int k = std::min<int64_t>(spec_k, total_steps - pos0 - 1);   // the bonus cell must stay inside
+            // A speculative run only means something once the stream is GENERATING.  Inside the prompt the
+            // drafts are teacher-forced tokens the model would not have chosen itself, so every run would
+            // "reject" for a reason that has nothing to do with verify/commit.  The prompt rides ordinary
+            // rows; the first run may start on the last prompt cell, whose logits are the first sampled
+            // token.  The bonus cell must stay inside the generation budget, so k shrinks at the tail.
+            const int k = pos0 + 1 < r.prompt_len
+                              ? 1
+                              : std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);
 
             if (k < 2) {
                 // The tail: one ordinary row, exactly the shipped path, so the last cells match the baseline.
@@ -1545,7 +1557,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             int64_t best = 0;
             if (!greedy(hook.logits_row(wi), best, nan_total)) { std::printf("B tail logits\n"); return 2; }
             StreamRun& r = runs[(size_t) wrows[wi].stream_id];
-            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
+            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < gen_limit(r)) r.toks.push_back((int32_t) best);
             ++r.pos;
         }
     }
@@ -1563,19 +1575,42 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         for (int64_t i = 0; i < std::min(ga, gb); ++i)
             if (a.toks[(size_t) (np + i)] != b.toks[(size_t) (np + i)]) ++token_mismatch;
         std::printf("probe stream %lld baseline:", (long long) s);
-        for (int64_t i = np; i < (int64_t) a.toks.size(); ++i) std::printf(" %d", a.toks[(size_t) i]);
+        for (int64_t i = np; i < std::min(np + (int64_t) 40, (int64_t) a.toks.size()); ++i)
+            std::printf(" %d", a.toks[(size_t) i]);
+        if ((int64_t) a.toks.size() > np + 40) std::printf(" ...");
         std::printf("\nprobe stream %lld spec:   ", (long long) s);
-        for (int64_t i = np; i < (int64_t) b.toks.size(); ++i) std::printf(" %d", b.toks[(size_t) i]);
+        for (int64_t i = np; i < std::min(np + (int64_t) 40, (int64_t) b.toks.size()); ++i)
+            std::printf(" %d", b.toks[(size_t) i]);
+        if ((int64_t) b.toks.size() > np + 40) std::printf(" ...");
         std::printf("\n");
     }
-    std::printf("probe outcomes:");
-    for (const auto& o : outcomes) std::printf(" [k=%d planned=%d got=%d pos=%lld]", o.k, o.planned, o.got,
-                                               (long long) o.pos0);
-    std::printf("\n");
+    // The outcome sweep, and the law it has to satisfy: a run whose first `planned-1` drafts are the target's
+    // own choices and whose draft `planned-1` is deliberately wrong MUST accept exactly planned-1 and hand back
+    // the bonus, i.e. n_keep == planned.  Anything else means the verify half saw something other than the
+    // causal prefix.  The per-outcome lines are capped; the sweep table below is the packet's evidence.
+    std::map<std::pair<int, int>, std::pair<int, int>> sweep;   // (k, planned) -> (runs, accepted_as_planned)
+    int64_t plan_miss = 0;
+    for (const auto& o : outcomes) {
+        auto& cell = sweep[{o.k, o.planned}];
+        cell.first += 1;
+        if (o.got == o.planned) cell.second += 1;
+        else {
+            ++plan_miss;
+            ++g_failures;
+            if (plan_miss <= 12)
+                std::printf("PROBE PLAN MISS k=%d planned=%d got=%d pos=%lld\n", o.k, o.planned, o.got,
+                            (long long) o.pos0);
+        }
+    }
+    std::printf("probe outcome sweep (k, planned -> runs, accepted_as_planned):\n");
+    for (const auto& e : sweep)
+        std::printf("  k=%d planned=%d runs=%d accepted_as_planned=%d\n", e.first.first, e.first.second,
+                    e.second.first, e.second.second);
+    std::printf("probe runs %lld  plan_miss %lld\n", (long long) outcomes.size(), (long long) plan_miss);
 
     // The state comparison: save_state of the baseline stream against save_state of the spec stream.  The blob
-    // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.
-    const int64_t sb_bytes = hook.state_bytes(0);
+    // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.  sb_bytes was
+    // read while phase A's streams were still bound.
     std::vector<uint8_t> sa((size_t) sb_bytes), sb((size_t) sb_bytes);
     // save_state tiles its block gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] |
     // pos_next, and gdn_bytes ALONE covers the first two, so the tile sizes come from the field accessors.
