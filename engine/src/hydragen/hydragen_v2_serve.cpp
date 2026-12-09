@@ -1528,9 +1528,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             std::fflush(stdout);
             return false;
         }
-        // §336-C2 (2): `take + tail` rows, split inside the pass at `take`: the state at the sealed boundary is
-        // captured into `snap` there (composition.cpp's save_state, at its own offsets), and the tail cells
-        // continue from it.  With tail == 0 this is the dc5b2a0e call exactly (snap_at -1, no block).
+        // §336-C2 (2), amended: `take + tail` rows in ONE pass, with the sealed boundary at `take` captured from
+        // inside it (each layer lifts its own durable slice into `snap` at save_state's offsets as the pass goes).
+        // The pass does not stop at the boundary, so the prompt's last cells ride the chunk that was running
+        // anyway and the routed-expert stream happens once.  With tail == 0 this is the dc5b2a0e call exactly
+        // (snap_at -1, no block).
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
                                  0, nullptr, nullptr, tail > 0 ? take : -1, snap)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
@@ -2017,27 +2019,36 @@ int main(int argc, char** argv) {
     // device alias, uncached, inside the launch.  The staged transport (pcie_mode 2, the shipped engine's graph
     // arm: fetch_blobs + rebase_ptrs beside the CPU pool) is a different mechanism, so it is armed by its own
     // switch, HYDRAGEN_V2_PCIE_STAGED (default ON), and --tier-rebalance stays held off behind HYDRAGEN_V2_LEVERS
-    // either way.  HYDRAGEN_V2_PCIE_FRAC is the board's arm knob: the rig's serve line has no --pcie-frac, and a
-    // board must be able to move the share without editing the line.  The SHIPPED DEFAULT stays 0.0 - asking for
-    // a share is still an operator act.
-    if (const char* pf = std::getenv("HYDRAGEN_V2_PCIE_FRAC")) {
-        const double v = std::atof(pf);
-        if (v >= 0.0) o.pcie_frac = v;   // =0 is an explicit OFF: the rig's serve line carries --pcie-frac 0.5,
-                                         // and an arm that wants pcie_frac 0.0 must be able to say so.
+    // either way.  HYDRAGEN_V2_PCIE_FRAC is the board's arm knob: a board must be able to move the share without
+    // editing the serve line.  The SHIPPED DEFAULT stays 0.0 - asking for a share is still an operator act.
+    //
+    // §336-C2, CRITICAL FINDING I (the Architect's ruling on the 336-C2 packet): §336-C1's condition
+    // `pcie_staged && o.pcie_frac > 0.0` let the CLI flag arm PCIe on its own, because PCIE_STAGED defaults ON.
+    // The board rig's serve line carries --pcie-frac 0.5, so BOTH 336-C2 arms silently ran frac 0.500 (pcie_num
+    // 128/256, 407,896 fetch_blobs in the banner) - which is the dc5b2a0e parity-family shift (0da7cce7 is exactly
+    // c1-a3's frac-0.5 hash), c2ctl's regression against c1-a1, and the reason RES_ASYNC won at C1 (PCIe idle)
+    // and lost at T=4 (res_copy_stream_ colliding with 386K unintended fetch_blobs).  A CLI flag is not an opt-in
+    // to a lever the bank ruled net-negative: the opt-in is HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or
+    // HYDRAGEN_V2_LEVERS=1.  PCIE_STAGED then chooses the transport for whatever share IS opted in.
+    const char* pcie_frac_env = std::getenv("HYDRAGEN_V2_PCIE_FRAC");
+    const double pcie_frac_ask = pcie_frac_env ? std::atof(pcie_frac_env) : -1.0;
+    const bool pcie_opt_in = (pcie_frac_ask > 0.0) || std::getenv("HYDRAGEN_V2_LEVERS") != nullptr;
+    if (o.pcie_frac > 0.0 && !pcie_opt_in) {
+        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f is HELD OFF by the §329 bank ruling "
+                             "(net-negative in §328f); set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or "
+                             "HYDRAGEN_V2_LEVERS=1, to arm\n", o.pcie_frac);
+        o.pcie_frac = 0.0;
     }
-    const bool pcie_staged = env_bool("HYDRAGEN_V2_PCIE_STAGED", true);
-    if ((o.pcie_frac > 0.0 || o.tier_rebalance) && !std::getenv("HYDRAGEN_V2_LEVERS")) {
-        if (!(pcie_staged && o.pcie_frac > 0.0)) {
-            std::fprintf(stderr, "hydragen v2 serve: --pcie-frac and --tier-rebalance are HELD OFF by the "
-                                 "§329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_LEVERS=1 to arm\n");
-            o.pcie_frac = 0.0;
-            o.tier_rebalance = false;
-        } else if (o.tier_rebalance) {
-            std::fprintf(stderr, "hydragen v2 serve: --pcie-frac runs staged (HYDRAGEN_V2_PCIE_STAGED=1), but "
-                                 "--tier-rebalance is HELD OFF by the §329 bank ruling (net-negative in §328f); "
-                                 "set HYDRAGEN_V2_LEVERS=1 to arm\n");
-            o.tier_rebalance = false;
-        }
+    if (pcie_frac_ask >= 0.0) o.pcie_frac = pcie_frac_ask;   // =0 is an explicit OFF either way
+    if (o.tier_rebalance && !pcie_opt_in) {
+        std::fprintf(stderr, "hydragen v2 serve: --tier-rebalance is HELD OFF by the §329 bank ruling "
+                             "(net-negative in §328f); set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or "
+                             "HYDRAGEN_V2_LEVERS=1, to arm\n");
+        o.tier_rebalance = false;
+    }
+    if (o.pcie_frac > 0.0 && !env_bool("HYDRAGEN_V2_PCIE_STAGED", true)) {
+        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f runs mode 1 (uncached arena reads); "
+                             "HYDRAGEN_V2_PCIE_STAGED=1 (the default) runs the staged transport\n", o.pcie_frac);
     }
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.

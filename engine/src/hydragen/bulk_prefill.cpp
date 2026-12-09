@@ -1301,67 +1301,47 @@ bool CompositionHook::bulk_alloc(std::string& err) {
 
 // ------------------------------------------------------------------ the pass ---------------------------------------------------------------
 
-// §336-C2 (2): the wrapper.  `bulk_prefill_range` below is the dc5b2a0e chunk body, untouched; this is the only
-// thing between a caller and it.  With snap_at in (0, n) the chunk is run as two ranges - [pos0, pos0+snap_at)
-// then [pos0+snap_at, pos0+n) - and the stream's durable state is captured between them into the caller's block.
+// §336-C2 (2), amended per the Architect's ruling on the 336-C2 packet: the wrapper.  `bulk_prefill_range`
+// below is the chunk body; this is the only thing between a caller and it, and it forwards.
 //
-// WHY THAT IS THE RIGHT SPLIT, AND WHY IT IS BYTE-IDENTICAL.  The durable state (GDN state+conv, the PLE history,
-// the per-QSA indexer running state) is per-stream state that already travels between chunks: the shipped prompt
-// pass is a sequence of these calls, and each one lifts the state in at the layer front (`gdn_state_in`) and
-// writes it back at the layer end (`gdn_state_out`), the PLE block advances the history row by row, and the
-// indexer fills its tail and flushes whole blocks.  Nothing in that machinery reads the chunk's WIDTH as state -
-// width picks kernels and GEMM shapes, it does not change what the recurrence carries.  So a range of exactly
-// `snap_at` rows leaves the handle holding precisely the state a shipped chunk of `snap_at` rows leaves, and the
-// capture between the ranges is `save_state` itself, at its own offsets, on its own stream.  The tail range then
-// starts from that state exactly as the next shipped chunk would.
+// WHY THE FIRST SHAPE WAS WRONG.  The first implementation ran the chunk as TWO ranges - [pos0, pos0+snap_at)
+// then [pos0+snap_at, pos0+n) - with `save_state` between them.  That is byte-correct (gate (c) passed: the
+// mid-chunk block equalled the shipped save at the same boundary, 66,314,312 B, sha256 1b8b5dea...) and it is
+// also, as measured on the 336-C2 board, the whole regression: two ranges are two complete 48-layer passes, so
+// PRIME went chunks 18 -> 34, layers 864 -> 1,632, streamed blobs +402,946, chunks-phase +1,585 ms to buy a
+// 629 ms tail window.  Padding the 58-row tail range up to pf_wmma_min_ would still have double-streamed.
 //
-// The cost this pays is the one §336-C2 is buying: the prompt's last `rem` cells stop being a window of their own
-// (743 ms of tail window on PRIME at 16,763 tokens) and become rows of a chunk that was going to run anyway.
+// WHAT THE SINGLE PASS DOES INSTEAD.  One pass over all n rows: every stateless projection (QKV, O, HC, FFN,
+// router, shared expert) and every routed expert runs ONCE, and the routed-expert PCIe stream happens ONCE.
+// Only the three ops that are genuinely sequential in rows split at the boundary - the PLE history advance, the
+// GDN conv + recurrence, the QSA indexer append - and each layer lifts its own durable slice into the caller's
+// block at save_state's offsets at the moment its first half finishes.  That is sound because all three are
+// documented to leave their state exactly as row-at-a-time calls would (native_qsa_indexer_append_batch:
+// "leaving the buffers exactly as n calls of the single append in order would"; native_ple_postops_batch:
+// "element for element the arithmetic of T calls of native_ple_postops with the history advanced after each"),
+// and the shipped pass already calls the GDN pair once per GB block with the state carried between blocks - an
+// interior split is the same arithmetic at a smaller block.  What must NOT split is any GEMM: a sub-64-row GEMM
+// falls off the tensor-core path, which is why the projections stay on the full block and only the stateful
+// kernels take the halves.  Gate (c) is what proves every per-layer slice offset is right.
 bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                    cudaStream_t s, std::string& err, int64_t logits_stride,
                                    void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
                                    void* cb_ctx, int64_t snap_at, void* snap_host) {
-    if (snap_at <= 0 || snap_at >= n || snap_host == nullptr)
-        return bulk_prefill_range(stream_id, tokens, n, pos0, s, err, logits_stride, on_logits, cb_ctx);
-    // The caller owns the alignment: `snap_at` is a sealed page boundary (paged_kv.hpp:42, 64 tokens) computed
-    // from the same arithmetic the shipped pass uses for its chunk ends, so the capture lands where a shipped
-    // save would have landed.  Nothing here re-derives the page width.
-    if (!bulk_prefill_range(stream_id, tokens, snap_at, pos0, s, err, logits_stride, on_logits, cb_ctx))
-        return false;
-    if (!bulk_snapshot_state(stream_id, snap_host, pos0 + snap_at, s, err)) return false;
-    return bulk_prefill_range(stream_id, tokens + snap_at, n - snap_at, pos0 + snap_at, s, err,
-                              logits_stride, on_logits, cb_ctx);
-}
-
-// §336-C2 (2): the capture between the two ranges.  It is `save_state` and nothing else - same fields, same
-// order, same stream ordering rule - because the gate this track lives or dies on is that the mid-chunk snapshot
-// and the shipped end-of-chunk save are the SAME BYTES.  Re-implementing the layout here would have made that
-// gate a tautology of my own transcription instead of a property of the engine.
-bool CompositionHook::bulk_snapshot_state(int64_t stream_id, void* snap_host, int64_t pos_next_at_snap,
-                                          cudaStream_t s, std::string& err) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end() || !states_ || !snap_host) {
-        err = "bulk snapshot: the stream or its state block is missing"; return false;
-    }
-    if (it->second.pos_next != pos_next_at_snap) {
-        err = "bulk snapshot: the stream is at cell " + std::to_string(it->second.pos_next) +
-              ", the boundary asked for " + std::to_string(pos_next_at_snap);
+    if (snap_host != nullptr && (snap_at <= 0 || snap_at >= n)) {
+        // A block with no interior boundary is a caller bug, and silently skipping the capture would hand
+        // ck_save an uninitialised block.  Refuse loudly instead.
+        err = "bulk_prefill: snap_at must be inside (0, n) when a snapshot block is supplied (snap_at " +
+              std::to_string(snap_at) + ", n " + std::to_string(n) + ")";
         return false;
     }
-    int64_t pos_out = 0;
-    if (!save_state(stream_id, snap_host, &pos_out, s)) {
-        err = "bulk snapshot: the state save failed"; return false;
-    }
-    if (pos_out != pos_next_at_snap) {
-        err = "bulk snapshot: the saved pos_next is " + std::to_string(pos_out); return false;
-    }
-    return true;
+    return bulk_prefill_range(stream_id, tokens, n, pos0, s, err, logits_stride, on_logits, cb_ctx,
+                              snap_at, snap_host);
 }
 
 bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                          cudaStream_t s, std::string& err, int64_t logits_stride,
                                          void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                         void* cb_ctx) {
+                                         void* cb_ctx, int64_t snap_at, void* snap_host) {
     if (!pf_) { err = "bulk_prefill: the pass is not open"; return false; }
     if (n <= 0 || n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
     auto it = streams_.find(stream_id);
@@ -1383,6 +1363,46 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     const bool ple_open = ple_table_.is_open();
     if (p.cublas) cublasSetStream((cublasHandle_t) p.cublas, s);
 
+    // ---- §336-C2 (2), amended: the mid-chunk capture, assembled INSIDE this one pass ------------------------
+    // At the row where the sealed page boundary falls, each layer lifts its own durable slice into the caller's
+    // block at save_state's exact byte offsets, and the pass never stops.  One pass means one set of projections,
+    // one routed-expert PCIe stream, one layer visit - the two-range version paid all of that twice (PRIME:
+    // chunks 18 -> 34, layers 864 -> 1,632, +402,946 streamed blobs).
+    //
+    // The offsets come from StreamStateBytes, the same struct save_state walks (composition.cpp:2021-2075), so
+    // the block this assembles is comparable byte for byte with a shipped save at the same boundary.  Gate (c) is
+    // what catches a wrong per-layer slice offset - it is the whole point of the gate.
+    const bool snap_on = (snap_at > 0 && snap_at < n && snap_host != nullptr);
+    if (snap_on && !states_) { err = "bulk snapshot: the stream state pool is missing"; return false; }
+    char* const snap = snap_on ? (char*) snap_host : nullptr;
+    static const StreamStateBytes k_no_states{};
+    const StreamStateBytes& ssb = states_ ? states_->bytes() : k_no_states;
+    const int64_t st_f = ssb.state_floats_per_layer, cv_f = ssb.conv_floats_per_layer;
+    const int64_t st_esz = cfg_.gdn_bf16 ? 2 : 4;                // the handle's state dtype (paged_kv.cpp:466)
+    const int64_t tb_bytes = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+    const int64_t db_bytes = sh_.idx_dim * (int64_t) sizeof(float);
+    const int64_t qsa_stride = tb_bytes + db_bytes + (int64_t) sizeof(int32_t);
+    int64_t snap_ple_prev[2] = { 0, 0 };
+    int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
+    auto snap_gdn = [&](int64_t gdn_i) {          // this layer's state + conv, at save_state's offsets
+        if (cudaMemcpyAsync(snap + gdn_i * st_f * st_esz, c.handle.gdn_state + (size_t) gdn_i * st_f * st_esz,
+                            (size_t) st_f * st_esz, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(snap + ssb.state_bytes + gdn_i * cv_f * 4,
+                            c.handle.gdn_conv + (size_t) gdn_i * cv_f * 4,
+                            (size_t) cv_f * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+        ++snap_gdn_n;
+        return true;
+    };
+    auto snap_qsa = [&](int64_t qi) {             // this QSA layer's indexer running state
+        const sc::QsaState& qs = c.qsa[(size_t) qi];
+        char* q = snap + ssb.gdn_bytes + ssb.ple_bytes + qi * qsa_stride;
+        if (cudaMemcpyAsync(q, qs.idx_tail, (size_t) tb_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(q + tb_bytes, qs.idx_dead, (size_t) db_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(q + tb_bytes + db_bytes, qs.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
+        ++snap_qsa_n;
+        return true;
+    };
+
     // ---- stage the chunk: the window's begin_window at chunk width -------------------------------------
     std::memcpy(p.h_tok, tokens, (size_t) n * 4);
     for (int64_t t = 0; t < n; ++t) {
@@ -1402,6 +1422,12 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             c.ple_prev[0] = c.ple_prev[1];
             c.ple_prev[1] = tokens[t];
             c.ple_token = tokens[t];
+            // The PLE predecessors are host-side state, so the boundary's copy is taken here, at the row the
+            // sealed page ends on - the same two int64s save_state writes at the block's tail.
+            if (snap_on && t == snap_at - 1) {
+                snap_ple_prev[0] = c.ple_prev[0];
+                snap_ple_prev[1] = c.ple_prev[1];
+            }
         }
         if (!ple_table_.gather_batch(ple_rows.data(), (size_t) n, p.h_ple, err)) {
             err = "bulk PLE: gather_batch failed: " + err; return false;
@@ -1872,28 +1898,7 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                 // Full-chunk cuBLAS BF16 projections into p.head_key / p.head_val (1 launch each instead of 448).
                 bfmm(p.ple, N, pw0.key_bf16, p.head_key, HC * N, N, HC * N, n);
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
-                if (pf_batch_ple_) {
-                    // §335-P2A: the whole block in five launches (pf_ffn.cu), bitwise the values of the loop.
-                    if (!v2ffn::ple_postops_batch(p.head_key, p.R, p.head_val, c.ple.hist,
-                                                  pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
-                                                  pf_ple_gate, (int) n, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
-                                                  sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s)) {
-                        err = "bulk: ple_postops_batch failed"; return false;
-                    }
-                } else {
-                for (int64_t row = 0; row < n; ++row) {
-                    sk::PleWeights pw = c.ple.w;
-                    sk::PleOut po{};
-                    po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
-                    po.result = p.R + (size_t) row * HC * N;
-                    float* hist = c.ple.hist;
-                    sk::ple_block_projected(p.head_key + (size_t) row * HC * N, p.head_val + (size_t) row * N,
-                                            po.result, hist, pw, po, p.ple_scratch, (void*) s);
-                    sk::ple_history_advance(hist, po.normalized, (void*) s);
-                }
-                }
-            } else {
-            if (batched) {
+            } else if (batched) {
                 if (pw0.key_bf16)
                     bfmm(p.ple, N, pw0.key_bf16, p.head_key, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n);
                 else {
@@ -1902,31 +1907,64 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                 }
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             }
-            if (batched && pf_batch_ple_ && sk::ple_native_postops_enabled()) {
-                // §335-P2A: same five-launch block over the projections above.  The guard matters: without
-                // native postops, ple_block runs the legacy ple.cu arithmetic (double-precision gnorm),
-                // which these kernels do not transcribe - then the per-token loop below stays authoritative.
-                if (!v2ffn::ple_postops_batch(p.head_key, p.R, p.head_val, c.ple.hist,
-                                              pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
-                                              pf_ple_gate, (int) n, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
-                                              sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s)) {
-                    err = "bulk: ple_postops_batch failed"; return false;
+            // The postops over rows [r0, r0+rows).  The history advance is the only row-sequential part of the
+            // PLE block, so it is the only part the boundary splits; the projections above stay on the full
+            // chunk.  The batched kernel is documented as "element for element the arithmetic of T calls of
+            // native_ple_postops with the history advanced after each", so a call over a row range leaves the
+            // history exactly where the shipped single call over the whole chunk leaves it at that row.
+            const bool ple_batch_postops = ple_batch_kv
+                    ? pf_batch_ple_
+                    : (batched && pf_batch_ple_ && sk::ple_native_postops_enabled());
+            auto ple_postops = [&](int64_t r0, int64_t rows) -> bool {
+                if (rows <= 0) return true;
+                if (ple_batch_postops) {
+                    // §335-P2A: the whole block in five launches (pf_ffn.cu), bitwise the values of the loop.
+                    if (!v2ffn::ple_postops_batch(p.head_key + (size_t) r0 * HC * N, p.R + (size_t) r0 * HC * N,
+                                                  p.head_val + (size_t) r0 * N, c.ple.hist,
+                                                  pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
+                                                  pf_ple_gate, (int) rows, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
+                                                  sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s))
+                        return false;
+                    return true;
                 }
-            } else {
-            for (int64_t t = 0; t < n; ++t) {
-                sk::PleWeights pw = c.ple.w;
-                if (batched) {
-                    pw.pre_key = p.head_key + (size_t) t * sk::NG_HC_DIM;
-                    pw.pre_value = p.head_val + (size_t) t * N;
+                if (ple_batch_kv) {
+                    for (int64_t row = r0; row < r0 + rows; ++row) {
+                        sk::PleWeights pw = c.ple.w;
+                        sk::PleOut po{};
+                        po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
+                        po.result = p.R + (size_t) row * HC * N;
+                        float* hist = c.ple.hist;
+                        sk::ple_block_projected(p.head_key + (size_t) row * HC * N, p.head_val + (size_t) row * N,
+                                                po.result, hist, pw, po, p.ple_scratch, (void*) s);
+                        sk::ple_history_advance(hist, po.normalized, (void*) s);
+                    }
+                    return true;
                 }
-                sk::PleOut po{};
-                po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
-                po.result = p.R + (size_t) t * HC * N;
-                float* hist = c.ple.hist;
-                sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
-                sk::ple_history_advance(hist, po.normalized, (void*) s);
-            }
-            }
+                for (int64_t t = r0; t < r0 + rows; ++t) {
+                    sk::PleWeights pw = c.ple.w;
+                    if (batched) {
+                        pw.pre_key = p.head_key + (size_t) t * sk::NG_HC_DIM;
+                        pw.pre_value = p.head_val + (size_t) t * N;
+                    }
+                    sk::PleOut po{};
+                    po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
+                    po.result = p.R + (size_t) t * HC * N;
+                    float* hist = c.ple.hist;
+                    sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
+                    sk::ple_history_advance(hist, po.normalized, (void*) s);
+                }
+                return true;
+            };
+            if (!ple_postops(0, snap_on ? snap_at : n)) { err = "bulk: ple_postops_batch failed"; return false; }
+            if (snap_on) {
+                // The PLE history is one contiguous per-stream block, so the boundary's copy is a single lift at
+                // save_state's offset (right after the GDN state) - the same bytes the shipped save writes.
+                if (cudaMemcpyAsync(snap + ssb.gdn_bytes, c.ple.hist, (size_t) ssb.ple_bytes,
+                                    cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                    err = "bulk snapshot: the PLE history copy failed"; return false;
+                }
+                ++snap_ple_n;
+                if (!ple_postops(snap_at, n - snap_at)) { err = "bulk: ple_postops_batch failed"; return false; }
             }
             st_end(ST_PLE);
             if (pf_dbg_) { tend(&t_ple, "ple"); cudaEventRecord(p.te0, s); }
@@ -1984,8 +2022,33 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     }
                     v2ffn::gdn_gates(p.ab, (const float*) wdt->data, (const float*) wsa->data,
                                      p.gate, p.beta, nb, (int) HV, s);
-                    v2ffn::gdn_conv_l2(cx, p.qkv, (const float*) wc->data, p.h, nb, (int) C, (int) HK, EPS, s);
-                    v2ffn::gdn_rec_cols_pipe(stx, p.h, p.gate, p.beta, p.y, nb, (int) C, (int) HK, (int) HV, s);
+                    // §336-C2 (2), amended: the boundary falls inside this block.  Every GEMM above stays on the
+                    // full nb rows - a sub-64-row GEMM leaves the tensor-core path - and only the two kernels
+                    // that carry state across rows take the halves.  Both are documented to leave their buffers
+                    // exactly as row-at-a-time calls would (gdn_conv_l2 updates hist[c*3+0..2] "at the end of the
+                    // chunk"; gdn_rec_cols_pipe holds the recurrence "in registers across all `rows` tokens of
+                    // the block"), and the shipped pass already calls them once per GB block with the state
+                    // carried forward, so an interior split is the same arithmetic at a smaller block.
+                    const bool snap_here = snap_on && base <= snap_at && snap_at < base + nb;
+                    const int64_t sp = snap_here ? snap_at - base : nb;
+                    if (sp > 0) {
+                        v2ffn::gdn_conv_l2(cx, p.qkv, (const float*) wc->data, p.h, sp, (int) C, (int) HK, EPS, s);
+                        v2ffn::gdn_rec_cols_pipe(stx, p.h, p.gate, p.beta, p.y, sp, (int) C, (int) HK, (int) HV, s);
+                    }
+                    if (snap_here) {
+                        // The handle's slice for this layer, at save_state's offsets: in BF16 mode the durable
+                        // block is re-derived from the fp32 scratch, so the conversion has to run before the lift
+                        // (it is a no-op in fp32 mode, where the scratch IS the durable block).  The layer-end
+                        // gdn_state_out below runs again over the finished state, exactly as shipped.
+                        if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+                        if (!snap_gdn(gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                        const int64_t rest = nb - sp;
+                        v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) sp * C, (const float*) wc->data,
+                                           p.h + (size_t) sp * C, rest, (int) C, (int) HK, EPS, s);
+                        v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) sp * C, p.gate + (size_t) sp * HV,
+                                                 p.beta + (size_t) sp * HV, p.y + (size_t) sp * ZV, rest,
+                                                 (int) C, (int) HK, (int) HV, s);
+                    }
                     v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, EPS, p.y, (uint16_t*) p.xh, nb, (int) HV, s);
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
@@ -1994,8 +2057,15 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                 invalidate_act_cache();
             } else {
                 const int64_t gdn_small = std::min<int64_t>(sk::kVerifyMaxT, pf_rows_);
-                for (int64_t base = 0; base < n; base += gdn_small) {
-                    const int nb = (int) std::min<int64_t>(gdn_small, n - base);
+                for (int64_t base = 0; base < n; ) {
+                    // §336-C2 (2), amended: when the boundary falls inside this block the block ends at the
+                    // boundary instead.  These kernels already carry the conv history and the recurrence from
+                    // block to block, so the per-block arithmetic is the shipped one untouched; gdn_small is
+                    // kVerifyMaxT, far above any row floor, so no GEMM narrows.  The capture then lands exactly
+                    // where a shipped block end lands, which is the cheapest honest place to take it.
+                    int64_t bend = std::min<int64_t>(base + gdn_small, n);
+                    if (snap_on && base < snap_at && snap_at < bend) bend = snap_at;
+                    const int nb = (int) (bend - base);
                     if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                     if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
                     sk::gdn_conv_l2_multi(cx, p.qkv, (const float*) wc->data, p.h, (int) C, (int) (2 * HK), EPS, nb,
@@ -2011,8 +2081,13 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
                     sk::gdn_step_norm_multi(stx, p.h, (int) C, p.gate, p.beta, p.z, (const float*) wnm->data, EPS, p.y,
                                             (int) HK, (int) HV, nb, nullptr, (void*) s, 0);
+                    if (snap_on && bend == snap_at) {
+                        if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+                        if (!snap_gdn(gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                    }
                     quant_in(p.y, (int) ZV, nb);
                     if (!mm(wout, p.bo + (size_t) base * N, (int) ZV, (int) N, nb)) return false;
+                    base = bend;
                 }
             }
             if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
@@ -2051,8 +2126,22 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                                         &sx.host);
             if (pf_dbg_) { tend(&t_q1, "q1"); cudaEventRecord(p.te0, s); }
             const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-            sk::native_qsa_indexer_append_batch(p.idx_raw, n, pos0, 0, (const float*) wikn->data, EPS, ib, sh_,
-                                                sx.max_cells, rope_, (void*) s);
+            if (snap_on) {
+                // The indexer's running state (the tail, the dead spare, the block position) is the third and
+                // last row-sequential op in the pass.  native_qsa_indexer_append_batch is documented to leave
+                // "the buffers exactly as n calls of the single append in order would", so two calls over the
+                // halves equal the shipped one call up to the row the boundary falls on.  The QKV/O/attention
+                // around it - and the k_proj that produced p.idx_raw - run ONCE over all n rows.
+                sk::native_qsa_indexer_append_batch(p.idx_raw, snap_at, pos0, 0, (const float*) wikn->data, EPS, ib,
+                                                    sh_, sx.max_cells, rope_, (void*) s);
+                if (!snap_qsa(qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
+                sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) snap_at * ID, n - snap_at, pos0 + snap_at, 0,
+                                                    (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
+                                                    (void*) s);
+            } else {
+                sk::native_qsa_indexer_append_batch(p.idx_raw, n, pos0, 0, (const float*) wikn->data, EPS, ib, sh_,
+                                                    sx.max_cells, rope_, (void*) s);
+            }
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
             if (fuse_nr) {
@@ -2639,6 +2728,17 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
         if (pf_dbg_) tend(&t_exp, "exp");
     }
 
+    // A stream whose PLE table is closed never runs the PLE block, so its history region is whatever the handle
+    // holds for the whole pass.  Lift it here - still inside the pass's event span, so the tail write below sees
+    // it landed - and gate (c) stays a byte comparison rather than a comparison against uninitialised memory.
+    if (snap_on && !ple_open && ssb.ple_bytes > 0) {
+        if (cudaMemcpyAsync(snap + ssb.gdn_bytes, c.handle.ple_hist, (size_t) ssb.ple_bytes,
+                            cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+            err = "bulk snapshot: the PLE history copy failed"; return false;
+        }
+        ++snap_ple_n;
+    }
+
     // §334-C1 Step 3: the census lags the pass by three layers, so the last three layers' routing is noted here -
     // their readbacks landed long ago and the tier's census stays complete.
     if (pf_fring_slots_ > 0) {
@@ -2679,6 +2779,30 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     ++pf_stats_.chunks;
     pf_stats_.rows += n;
     c.pos_next = pos0 + n;
+    if (snap_on) {
+        // One pass, one chunk, one boundary.  If a stateful layer never saw the boundary the block would be
+        // silently short - refuse instead.  The per-layer lifts were queued before the pass's closing event, so
+        // the event sync above has already landed them in host memory.
+        if (snap_gdn_n != n_gdn_ || snap_qsa_n != n_qsa_ ||
+            snap_ple_n != ((ple_open || ssb.ple_bytes > 0) ? 1 : 0)) {
+            err = "bulk snapshot: the boundary did not reach every stateful layer (gdn " +
+                  std::to_string(snap_gdn_n) + "/" + std::to_string(n_gdn_) + ", qsa " +
+                  std::to_string(snap_qsa_n) + "/" + std::to_string(n_qsa_) + ", ple " +
+                  std::to_string(snap_ple_n) + ")";
+            return false;
+        }
+        // The block's tail, in save_state's order: the PLE predecessors as of the boundary row, then pos_next AT
+        // the boundary - not the chunk's end, which is what c.pos_next now holds for the stream.
+        char* snap_tail = snap + ssb.gdn_bytes + ssb.ple_bytes + state_idx_bytes();
+        std::memcpy(snap_tail, snap_ple_prev, sizeof snap_ple_prev);
+        const int64_t pos_at_snap = pos0 + snap_at;
+        std::memcpy(snap_tail + sizeof snap_ple_prev, &pos_at_snap, sizeof pos_at_snap);
+        std::fprintf(stderr,
+                     "pf snapshot single-pass: rows %lld boundary %lld slices gdn %lld/%lld qsa %lld/%lld ple %lld\n",
+                     (long long) n, (long long) snap_at, (long long) snap_gdn_n, (long long) n_gdn_,
+                     (long long) snap_qsa_n, (long long) n_qsa_, (long long) snap_ple_n);
+        std::fflush(stderr);
+    }
     if (pf_probe_) {
         float cs_ms = 0.f;
         if (cudaEventElapsedTime(&cs_ms, p.cs0, p.cs1) == cudaSuccess) p.c_copy += cs_ms;

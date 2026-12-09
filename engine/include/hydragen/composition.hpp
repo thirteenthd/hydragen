@@ -176,14 +176,15 @@ public:
                       std::string& err, int64_t logits_stride = 0,
                       void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
                       void* cb_ctx = nullptr,
-                      /// §336-C2 (2): mid-chunk durable-state snapshot.  With `snap_at` in (0, n) - always a
-                      /// multiple of the page width - the pass runs [pos0, pos0+snap_at) as one chunk, copies
-                      /// the stream's durable state (GDN state+conv, PLE history, per-QSA indexer running
-                      /// state, the two PLE predecessors, and pos_next = pos0+snap_at) into the caller's
-                      /// `snap_host` at the EXACT byte offsets `save_state` writes, then runs the remainder as
-                      /// a second chunk.  The caller gets the checkpoint the sealed boundary needs without a
-                      /// second save_state, so the prompt's last cells can ride the same chunk.  -1/nullptr is
-                      /// the dc5b2a0e single-chunk path.
+                      /// §336-C2 (2), amended: mid-chunk durable-state snapshot inside ONE pass.  With `snap_at`
+                      /// in (0, n) - always a multiple of the page width - the pass runs all n rows ONCE: every
+                      /// projection, every routed expert, every layer visit happens a single time.  Only the
+                      /// three genuinely row-sequential ops split at the boundary (the PLE history advance, the
+                      /// GDN conv + recurrence, the QSA indexer append), and each layer's own durable slice is
+                      /// lifted into the caller's `snap_host` at the EXACT byte offsets `save_state` writes.
+                      /// The caller gets the checkpoint the sealed boundary needs without a second save_state and
+                      /// without a second pass, so the prompt's last cells ride the chunk that was running
+                      /// anyway.  -1/nullptr is the dc5b2a0e single-chunk path, byte for byte.
                       int64_t snap_at = -1, void* snap_host = nullptr);
 
     struct BulkStats {
@@ -529,15 +530,13 @@ private:
     int emit_n_ = 0;
     /// §336-C2 (1): fill emit_ with the window rows the head must answer for; returns how many there are.
     int build_emit(const std::vector<WindowRow>& rows);
-    /// §336-C2 (2): one chunk of the prompt pass, the dc5b2a0e body verbatim.  `bulk_prefill` is the wrapper
-    /// that validates, splits at `snap_at`, snapshots between the two ranges, and calls this twice.
+    // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
+    // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
+    // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.
     bool bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                             std::string& err, int64_t logits_stride,
                             void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                            void* cb_ctx);
-    /// §336-C2 (2): the durable-state capture between the two ranges, at save_state's exact offsets.
-    bool bulk_snapshot_state(int64_t stream_id, void* snap_host, int64_t pos_next_at_snap,
-                             cudaStream_t s, std::string& err);
+                            void* cb_ctx, int64_t snap_at, void* snap_host);
 
     // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
     // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout
