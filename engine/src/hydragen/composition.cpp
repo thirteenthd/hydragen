@@ -2848,8 +2848,15 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // §342 M4-A bisection: the combine's inputs, as they stand BEFORE the combine.  `parts` must be read here,
     // not after: the non-fused arms add the GPU's rows into parts_dev_ in place (2817-2822), the fused arm does
     // not, so a post-combine read of `parts` compares two different buffers rather than the same tensor.
+    // `hit` is the GPU grouped launch's rows for this layer's published entries, and `plan` the entry list that
+    // says which experts those rows are - together they separate the CPU pool's rows from the resident ones.
     for (int t = 0; t < n; ++t)
         dump_at(layer, "parts", parts_dev_ + (size_t) t * K * N, K * N, rows_[t].stream_id, rows_[t].pos, s);
+    if (pub_entries_ > 0)
+        dump_at(layer, "hit", hit_out_, pub_entries_ * N, rows_[0].stream_id, rows_[0].pos, s);
+    if (pub_entries_ > 0)
+        dump_at(layer, "plan", (const float*) (plan_dev_ + 4), (sink_.cap + 1) * 2, rows_[0].stream_id,
+                rows_[0].pos, s);
     if (fused_hits)
         sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
                                                 plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);

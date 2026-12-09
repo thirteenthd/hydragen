@@ -1649,7 +1649,8 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (dl) {
             static const char* kOrder[] = {"emb", "R", "mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
                                            "state_out", "idx_raw", "kcur", "vcur", "qcur", "qidx", "scores",
-                                           "attn", "attn32", "bo", "rlog", "sh", "w", "parts", "comb"};
+                                           "attn", "attn32", "bo", "rlog", "sh", "w", "parts", "hit", "plan",
+                                           "comb"};
             std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
                         dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
             const auto& d = hook.dumps();
@@ -1689,6 +1690,20 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                                 (std::to_string(std::stoll(sp.substr(0, colon)) + n_p) + sp.substr(colon)).c_str(),
                                 (long long) A.size(), mx, rel, bits, (long long) first,
                                 bits == 0 ? "  EXACT" : "");
+                    if (std::strcmp(stage, "plan") == 0) {
+                        // The plan is an int32 array; read it as what it is, so the table says which experts
+                        // each phase sent to the GPU rather than only that the bits differ.
+                        auto ints = [](const std::vector<float>& v) {
+                            std::string o;
+                            for (size_t i = 0; i < v.size() && i < 24; ++i) {
+                                int32_t iv = 0;
+                                std::memcpy(&iv, &v[i], sizeof iv);
+                                o += std::to_string(iv) + " ";
+                            }
+                            return o;
+                        };
+                        std::printf("      plan A: %s\n      plan B: %s\n", ints(A).c_str(), ints(B).c_str());
+                    }
                 }
             }
         }
