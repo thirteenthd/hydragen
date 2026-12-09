@@ -2109,7 +2109,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
         if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
         std::vector<float> v((size_t) len);
-        if (cudaMemcpy(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        // The copy must ride the launch stream.  A plain cudaMemcpy goes on the legacy NULL stream, which is
+        // not ordered against a non-blocking stream, so it reads buffers the launches have not finished
+        // writing - the same arm then gives different tables run to run.
+        if (cudaMemcpyAsync(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaStreamSynchronize(s) != cudaSuccess) {
             failed_ = true; err_ = "execute: the stage dump copy failed"; return;
         }
         dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
