@@ -264,6 +264,11 @@ public:
     /// layer, not the pooled keys: idx_pooled stays out, exactly as the §334-B2 audit established.
     int64_t state_idx_floats_per_layer() const;
     int64_t state_idx_bytes() const;
+    /// The layer counts the state block is tiled by.  A consumer that names the layer a drift starts in must
+    /// read these rather than assume them: the runtime geometry decides, and the compiled geometry header and
+    /// the GGUF can disagree (48 layers / interval 4 here is 36 GDN + 12 QSA, not 48 + 12).
+    int64_t n_gdn_layers() const { return n_gdn_; }
+    int64_t n_qsa_layers() const { return n_qsa_; }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
     /// HYDRAGEN_V2_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two

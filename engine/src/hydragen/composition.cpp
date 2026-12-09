@@ -416,7 +416,10 @@ bool CompositionHook::alloc_window(std::string& err) {
     max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
     attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
     n_vocab_ = g.n_vocab;
-    const int64_t zmax = std::max(N, ZV);
+    // The Verifier sizes this scratch as max(max(N, ZV), NH*HD) (verify.cpp:957).  On the shipped geometry
+    // NH*HD == ZV (24*256 == 6144), so the missing term is latent here, but any geometry whose attention
+    // output is the widest tensor would overflow the window buffer.
+    const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
     auto alloc = [&](void** p, size_t floats, int elem, const char* what) {
         if (cudaMalloc(p, floats * (size_t) elem) != cudaSuccess) {
             err = std::string("CompositionHook: the window buffer ") + what + " failed";

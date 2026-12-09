@@ -1681,16 +1681,21 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             // The first element that differs, and which sub-block of the field it sits in.  The state block
             // carries one region per layer, so dividing the offset by the per-layer count names the layer the
             // drift starts in - which is the difference between "the commit is wrong" and "layer 5 inherited a
-            // drift layer 4 introduced".  48 GDN layers and 12 QSA layers at this geometry (interval 5).
+            // drift layer 4 introduced".  The counts come from the hook, never from a constant: this model is
+            // 48 layers at full_attention_interval 4, so 36 GDN units and 12 QSA units (the compiled geometry
+            // header says 60 layers, which is a different model), and the PLE region is tiled by its 128
+            // history rows.
             if (first_at >= 0) {
-                const int64_t nl = (std::strstr(name, "qsa") ? 12 : 48);
+                const int64_t nl = std::strstr(name, "qsa") ? hook.n_qsa_layers()
+                                 : std::strstr(name, "ple") ? 128
+                                 : hook.n_gdn_layers();
                 const int64_t per = total / nl;
                 std::printf("  first %lld/%lld -> unit %lld", (long long) first_at, (long long) total,
                             (long long) (per > 0 ? first_at / per : -1));
                 // How many elements differ in each per-layer unit.  "0 0 0 0 12 40 ..." says where the drift
                 // starts and how it grows; a unit that is bit-exact while the one before it drifted is a
                 // different story from one that merely drifted by less than its neighbour.
-                if (per > 0 && nl <= 64) {
+                if (per > 0 && nl <= 256) {
                     std::vector<int64_t> hist((size_t) nl, 0);
                     const int64_t es = bf16 ? 2 : 4;
                     const uint8_t* pa = (const uint8_t*) sa.data() + at;
