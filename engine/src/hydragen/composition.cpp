@@ -2098,6 +2098,24 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
     };
 
+    // §342 M4-A single-layer bisection (inert unless HYDRAGEN_V2_DUMP_LAYER and _POS are set): copy one row's
+    // tensors at each stage of a named layer into the hook's dump map, so the probe can name the stage where a
+    // speculative window's row stops matching the per-step chain, instead of inferring it from the durable state.
+    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
+                                            return e ? std::atoll(e) : (int64_t) -1; }();
+    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
+                                         return e ? std::atoll(e) : (int64_t) -1; }();
+    auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t stream, int64_t pos) {
+        if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
+        if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
+        std::vector<float> v((size_t) len);
+        if (cudaMemcpy(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            failed_ = true; err_ = "execute: the stage dump copy failed"; return;
+        }
+        dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
+               std::to_string(pos)] = std::move(v);
+    };
+
     // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
     // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's
     // pending ffn write before the PLE block reads R.
@@ -2220,23 +2238,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 failed_ = true; err_ = "execute: the speculative z copy failed"; return;
             }
         }
-        // §342 M4-A single-layer bisection (inert unless both knobs are set): copy this row's tensors at each
-        // stage into the hook's dump map, so the probe can name the stage where the row stops matching the
-        // per-step chain instead of inferring it from the durable state.
-        static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
-                                                return e ? std::atoll(e) : (int64_t) -1; }();
-        static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
-                                             return e ? std::atoll(e) : (int64_t) -1; }();
-        auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t stream, int64_t pos) {
-            if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
-            if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
-            std::vector<float> v((size_t) len);
-            if (cudaMemcpy(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                failed_ = true; err_ = "execute: the stage dump copy failed"; return;
-            }
-            dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
-                   std::to_string(pos)] = std::move(v);
-        };
         for (int t = 0; t < n; ++t) {
             StreamCtx& dc = streams_.at(rows_[t].stream_id);
             const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
@@ -2435,6 +2436,19 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
+        for (int t = 0; t < n; ++t) {   // §342 M4-A bisection: the QSA block's stages, per row
+            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
+            dump_row("mixed", mixed_ + (size_t) t * N, N, rs, rp);
+            dump_row("idx_raw", idx_raw + (size_t) t * ID, ID, rs, rp);
+            dump_row("kcur", kcur_ + (size_t) t * NKV * HD, NKV * HD, rs, rp);
+            dump_row("vcur", vcur_ + (size_t) t * NKV * HD, NKV * HD, rs, rp);
+            dump_row("qcur", qcur_ + (size_t) t * NH * HD, NH * HD, rs, rp);
+            dump_row("qidx", qidx_ + (size_t) t * IQ * ID, IQ * ID, rs, rp);
+            dump_row("scores", scores_ + (size_t) t * max_blocks_, max_blocks_, rs, rp);
+            dump_row("attn", attn_ + (size_t) t * NH * HD, NH * HD, rs, rp);
+            dump_row("attn32", attn32_ + (size_t) t * NH * HD, NH * HD, rs, rp);
+            dump_row("bo", bo_ + (size_t) t * N, N, rs, rp);
+        }
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared

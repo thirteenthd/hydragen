@@ -1635,7 +1635,8 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         const char* dp = std::getenv("HYDRAGEN_V2_DUMP_POS");
         if (dl) {
             static const char* kOrder[] = {"mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
-                                           "state_out", "bo"};
+                                           "state_out", "idx_raw", "kcur", "vcur", "qcur", "qidx", "scores",
+                                           "attn", "attn32", "bo"};
             std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
                         dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
             const auto& d = hook.dumps();
