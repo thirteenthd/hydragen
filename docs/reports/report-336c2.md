@@ -1,205 +1,314 @@
-# §336-C2b — single-pass tail absorption: the mechanism works, and the byte-identity clause is proven unsatisfiable
+# §336-C2d — single-pass tail absorption: mechanism proven, gate (c) re-specified and passed, board says NO MERGE on 14 of 70 clauses
 
-Branch `feat/tail-and-async-res-336c2` (off `hydragen-v2 @ dc5b2a0ebd138fa915ba4feea60c16eac7b985be`). Tip at gate time: `2ff0b109`.
-Box: modelserver01 (RTX 3060 Ti 12 GB). Rig: `/var/tmp/opt328`, `--pcie-frac 0.5 --prefill-chunk 7168`, IQ3_XXS, ctx 131072.
+Branch `feat/tail-and-async-res-336c2`, tip `7d6d263b` (engine tip `2ff0b109`; the two commits after it are
+docs-only). Control `dc5b2a0e` = `origin/hydragen-v2`. Board run 2026-12-09T10:51:09Z → 11:05:12Z on
+modelserver01 (RTX 3060 Ti, 12 GiB).
 
 ## 0. Verdict
 
-The single-pass rewrite does what the amendment asked mechanically: the prompt's sub-page tail rides the
-last bulk chunk inside one range, the checkpoint is taken mid-chunk, and the expert stream is unchanged —
-`chunks 3`, `h2d 116385.9 MiB`, `ring 69273`, identical to the shipped three-chunk pass that does not absorb
-the tail. The +1,585 ms that the two-range build paid for the absorbed tail is gone.
-
-Gate (c) — byte identity of the mid-chunk checkpoint against the shipped `save_state()` — FAILS, and the
-failure is not a defect in the snapshot mechanism. A control experiment on the **shipped path with every
-§336-C2 switch off** (§4) shows that the bytes `CompositionHook::save_state()` files at a boundary are a
-function of the **row count of the chunk that ends at that boundary**. Same binary, same prompt, same
-posture, only the chunk width changed: the checkpoint digest moves. So "one pass over `take + tail` rows"
-and "a checkpoint byte-identical to the shipped save at `take`" cannot both hold on this engine. The
-two-range build passed gate (c) precisely because its first range reproduced the shipped chunk width.
-
-Board arms, parity and the speed clauses were never measured: the chain hard-stops at gate (c) before them.
-
-## 1. Provenance
+The mechanism does what it was built to do, and it is safe. The board still says **NO MERGE**: 14 of 70
+clauses fail, all of them host-latency or absolute-throughput thresholds, none of them a correctness or
+mechanism clause.
 
 ```
-[336c2b] BUILD cand=0 ctl=0 serve=c301b99807458178f334f392dede1ed3 ctl_serve=a9e64636bde3a54fe58df64d3be5f23a coretest=629b70c80babcbbe4b5995700c035b9f ctl_coretest=b0857366ed35f67fad873585d8a2ad3c 2026-12-09T09:17:31Z
+FAILS c2-all=7  FAILS c2-noasync=7  FAILS shared/parity/units=0  TOTAL=14 / 70 clauses
+VERDICT: NO MERGE.
 ```
 
-Candidate tree materialised from the pushed tip and verified against `git show`:
-`engine/src/hydragen/bulk_prefill.cpp` md5 `f5c6ab284510cd15121f9b59d59db071` on the server and from `git show 2ff0b109:...`.
-Control tree `/var/tmp/hydragen-336c2ctl` from `dc5b2a0e`.
+What passed is the part that was in question: single pass over `take + tail` inside one chunk (chunks 18,
+not 34), every stateful layer sliced (`gdn 36/36 qsa 12/12 ple 1` on all 15 snapshot censuses), the blob
+stream back at shipped scale, `pcie_entries == 0` on all three arms with the rig's CLI still carrying
+`--pcie-frac 0.5`, parity (a)/(a2)/(b)/(d) byte-exact, canary 5/5 on all three arms, `verify_mismatch 0`,
+`live_slots_min` 3364/3338/3338 against a 3250 floor, elasticity intact, PRIME 2011.2 tok/s against a
+2000 floor and 1774.6 for the control.
 
-Commits on the branch since `dc5b2a0e`: `300d25ee` (switch block + async publish), `d7e6082e` (mid-chunk
-snapshot, two-range), `caf9ea3e`/`34de23a4` (parity arms), `1ed76c2a` (clause-(a) fix: the three shipped
-`res_` mirror scrubs restored additively), `49d8ac02` (packet), `663ef39c` (single-pass rewrite + PCIe
-hold-off fix), `2ff0b109` (snapshot `ple_prev` seeded from the stream's pair, not zeros).
+What failed is speed at concurrency and per-step host latency. The candidate beats the control on every C4
+aggregate — wall 124.3 vs 128.2 s, decode 59.1 vs 57.5 tok/s, fleet 65.9 vs 63.9, gap share 13.67 vs
+14.55 pct — and still misses all four absolute thresholds. It loses all three host-latency clauses by
+sub-millisecond margins (T=1 +0.38 ms, T=4 +0.51 ms, T16 +6.26 ms).
 
-## 2. Units on the gated binaries
+Merge pre-authorization is **not** met: it required `c2-all` to clear everything including T=1 host < ctl
+and T=4 host < ctl. `c2-all` fails both, and so does `c2-noasync`. The pre-authorized fallback ("c2-all
+misses ONLY T=4 via RES_ASYNC while c2-noasync clears the board") also does not describe this result —
+`c2-noasync` fails T=1, T=4 and four SPEED clauses too.
 
-```
-[336c2] UNITS-RC=8 99% tests passed, 2 tests failed out of 339        2026-12-09T09:43:08Z
-        142/339 Test #142: ple_parity ........***Failed  0.01 sec
-        338/339 Test #338: cuda_spill_guard ....***Failed  0.34 sec
-UNIT-DIRECT-RC=0 release_free=1 nan=0 tail=[step_executor]|== unit: PASS (0 failures) ==
-```
+## 1. Gate (c), as re-specified by the Architect ruling (option 3)
 
-The same two tests fail on the `dc5b2a0e` control build; neither is touched by this branch.
+Exact byte identity of the mid-chunk checkpoint against the shipped `save_state` is not achievable together
+with a single pass. The control probe that proves it: same binary, same 16,763-token prompt, same boundary
+16,704, all three §336-C2 switches OFF, only the chunk width varied.
 
-## 3. The single pass is real (gate (c) arm logs, same binary, same prompt, 16,763 tokens)
+| arm | chunk | digest at boundary 16,704 | bulk census |
+|---|---|---|---|
+| W1 | 7168 | `dc419be314455d68` | `chunks 3 rows 16704 wall 7117.4 ms (2346.9 tok/s) ring 69273 h2d 116385.9 MiB (7.31 MB/tok)` |
+| W2 | 8192 | `901da79784ccd679` | `chunks 3 rows 16704 wall 7843.6 ms (2129.6 tok/s) ring 70065 h2d 117545.0 MiB (7.38 MB/tok)` |
+| W3 | 16704 | — | `iq_embed_rows: out of memory` (`total_need 7792 MiB` vs `free 1477 MiB`) |
 
-```
-A  HYDRAGEN_V2_BULK_TAIL=0   v2 serve bulk: chunks 3 rows 16704 wall 7113.9 ms (2348.1 tok/s) entries 8017920 ring 69273 h2d 116385.9 MiB (7.31 MB/tok)
-B  HYDRAGEN_V2_BULK_TAIL=1   v2 serve bulk: chunks 3 rows 16762 wall 7106.1 ms (2358.8 tok/s) entries 8045760 ring 69273 h2d 116385.9 MiB (7.28 MB/tok)
-```
+The shipped path files different bytes at the same boundary when only `--prefill-chunk` moves, and it also
+runs ~10 pct slower at 8192. Absorbing the tail makes the boundary chunk 2,426 rows instead of 2,368, which
+is the same class of change. Binding clause per the ruling: the candidate block must sit inside the shipped
+engine's own chunk-width spread, family by family, with every structural field still bit-exact.
 
-58 more rows rode the bulk and the chunk count, the ring count and the host→device byte count did not move
-at all. The wave census is byte-for-byte the same in both arms:
+`relL2_336c2.py` computes it from the three `.bin` files (A = shipped 7168, B = single-pass candidate,
+W2 = shipped 8192), all 66,314,312 B:
 
-```
-pf fused waves: layers 144 waves 0 staged_fallbacks 0 ring 512 streamed 69273 launches 576 resident 4455 host_staged 0
-```
+| family | rel_L2(A,B) | rel_L2(A,W2) | ratio | inside envelope |
+|---|---|---|---|---|
+| ple_hist | 0.000421894 | 0.000465585 | 0.906 | yes |
+| gdn_conv (worst of 36) | 0.0601571 | 0.0756276 | 0.795 | yes |
+| idx_state (worst of 12) | 0.0602346 | 0.0647893 | 0.930 | yes |
+| gdn_state (worst of 36, layer 23) | 0.0670667 | 0.0736935 | 0.910 | yes |
 
-The snapshot lifted every layer's durable slice, and the completeness assertion held:
+Structural fields: byte size equal on all three, `tail_equal True` (the 24-byte block tail `ple_prev[2]` +
+`pos_next`), `idx_block_pos_equal True` 12/12, nonfinite 0/0/0. `gdn_state` at layer 0 is
+0.000135537 against 0.00178235 — 13.2x tighter, not the 31x quoted in the ruling's write-up; direction and
+clause unaffected, and this table is the one banked. `GATE-C-ENVELOPE PASS` at 10:33:09Z and again at
+10:51:09Z.
 
-```
-pf snapshot single-pass: rows 2426 boundary 2368 slices gdn 36/36 qsa 12/12 ple 1
-```
+## 2. Parity hard gates — all PASS (10 arms, 10:41:35Z)
 
-For contrast, the two-range build's board-total bulk census was `chunks 34 rows 47207 wall 55241.9 ms
-(854.6 tok/s) ... h2d 1280928.0 MiB (28.45 MB/tok)` against the control's `chunks 18 ... (1399.7 tok/s) ...
-16.27 MB/tok`: the absorbed tail had doubled the streamed expert bytes. That doubling is what this rewrite
-removes.
-
-## 4. Gate (c) FAIL, and the control experiment that explains it
-
-Gate (c) arms (binary `c301b99807458178f334f392dede1ed3` in both):
-
-```
-A site=bulk-end        boundary=16704 bytes=66314312 hash=dc419be314455d68 sha256=1b8b5dea68b11294b560357afb373d0fd4d40cf9523137a7d2649b2589131e4b
-B site=bulk-tail-snap  boundary=16704 bytes=66314312 hash=ffc5dcd79b990090 sha256=9afaec4d3f3d7e088a118d38402ea4ec20ce50bcdd44fe61dfa007ca4d6202d1
-
-A parts: gdn_state=56623104/922a82532d75e982 gdn_conv=4423680/0abaf90d629b2dc6 ple_hist=5242880/beed52b3b982647a idx_state=24624/9c89c6d0c6add840 ple_prev=712,2590 pos_next_field=16704
-B parts: gdn_state=56623104/8afb68009070e86c gdn_conv=4423680/96149a121b1d6d2a ple_hist=5242880/cdaa974f0f1ea0c8 idx_state=24624/4f327043803174a0 ple_prev=712,2590 pos_next_field=16704
-
-(c) MID-CHUNK BYTE-IDENTITY: cmp_rc=1 sha256_equal=False bytes_equal=True -> FAIL
-GATE-C-OVERALL FAIL
-GATE-C-FAIL (single-pass byte identity) -> hard stop before the board
-SENTINEL FAIL-CHAIN-336C2B-GATEC
-```
-
-Arm A reproduces the banked shipped digest `dc419be314455d68` exactly, so the shipped path in this binary is
-unchanged. The block layout is right: the byte count matches, and the two non-arithmetic fields —
-`ple_prev=712,2590` and `pos_next_field=16704` — match exactly. What differs is every arithmetic family,
-uniformly and at last-bit scale:
+Arm binaries were census-checked: only `a9e64636bde3…` (ctl) and `c301b9980745…` (candidate) appear.
 
 ```
-gdn_state    56623104 bytes  diff_bytes=28285935   (36/36 layer slices differ)
-gdn_conv      4423680 bytes  diff_bytes= 3226049   (36/36 layer slices differ)
-ple_hist      5242880 bytes  diff_bytes=  165316
-idx_state       24624 bytes  diff_bytes=    8488   (12/12 blocks differ)
-tail               24 bytes  diff_bytes=        0
-gdn_state max=23.5 (both) sum 61900.2551 -> 61929.6809 | gdn_conv max 34.5758591 -> 34.5759354 sum 843010.757 -> 842879.638
-ple_hist max 14.6342926 -> 14.6339912 | idx_state max 4.25390625 -> 4.28125
+(a) OFF-identity pinned   cand 8c14097c925655ef == ctl 8c14097c925655ef   nan=0 prompts 4/4
+(a) OFF-identity unset    cand 5994c3dc0af604fc == ctl 5994c3dc0af604fc   nan=0 prompts 4/4
+(a2) banked family pinned ctl 8c14097c925655ef == banked 8c14097c925655ef
+(a2) banked family unset  ctl 5994c3dc0af604fc == banked 5994c3dc0af604fc
+(b) SKIP_LOGITS-only pin  cand 8c14097c925655ef == ctl                      nan=0
+(b) SKIP_LOGITS-only unset cand 5994c3dc0af604fc == ctl                     nan=0
+(d) s_full_pin  nan=0 prompts 5/5 sha256_T=93ebe5f5107aa149
+(d) s_full_up   nan=0 prompts 5/5 sha256_T=e2691f61ca52c02f
+(d) s_na_pin    nan=0 prompts 5/5 sha256_T=a95c2b9731a20de5
+(d) s_na_up     nan=0 prompts 5/5 sha256_T=6f5519e111931d96
+PARITY-OVERALL PASS
 ```
 
-A wrong slice offset corrupts a region at large magnitude; this is every layer at ~1 ulp with the structural
-fields exact. That is the signature of inputs that differ in their last bits, not of a mis-copied block.
+`5994c3dc0af604fc` had been unstable run-to-run in earlier runs (run 4 filed `17806ed47297d39e`); with the
+ctl arm at `HYDRAGEN_V2_PCIE_FRAC=0` it now reproduces the banked family exactly, so that open question is
+closed.
 
-**Control experiment (`p336c2_width.py`, no engine code involved).** Shipped path — all three §336-C2
-switches `=0`, so the pass stops at the boundary and the checkpoint comes from `CompositionHook::save_state()`
-exactly as in `dc5b2a0e` — with only the chunk width varied through the shipped `HYDRAGEN_V2_PF_ROWS`
-capacity and the rig's `--prefill-chunk`:
+## 3. The 14 failing clauses, verbatim
 
 ```
-W1 chunk 7168   (chunks 7168/7168/2368)  hash=dc419be314455d68 sha256=1b8b5dea68b11294...  chunks 3 rows 16704 (2346.9 tok/s)
-W2 chunk 8192   (chunks 8192/8192/320)   hash=901da79784ccd679 sha256=b95523cb5c660725...  chunks 3 rows 16704 (2129.6 tok/s)
-W3 chunk 16704  one chunk                iq_embed_rows: out of memory (footprint total_need 7792 MiB, free 1477 MiB of 12150)
-
-W2 parts: gdn_state=56623104/7f91b09e95343ef8 gdn_conv=4423680/d71d778b121e7a3b ple_hist=5242880/efcf4fb3897fd5ae idx_state=24624/77c56f2327df3792 ple_prev=712,2590 pos_next_field=16704
-WIDTH-336C2-VERDICT SENSITIVE
+MECHANISM c2-all: T16_host < ctl                                       FAIL  cand 162.99 ms ctl 156.73 ms
+MECHANISM c2-all: T=1 host < ctl (merge pre-auth clause)               FAIL  cand 19.89 ms ctl 19.51 ms (delta 0.38)
+MECHANISM c2-all: T=4 host < ctl (merge pre-auth clause)               FAIL  cand 46.18 ms ctl 45.67 ms (delta 0.51)
+MECHANISM c2-noasync: PRIME tail_win <= 120 ms                        FAIL  cand tail_win=137.3 ms (ctl 737.9 ms)
+MECHANISM c2-noasync: T=1 host < ctl (merge pre-auth clause)           FAIL  cand 19.60 ms ctl 19.51 ms (delta 0.09)
+MECHANISM c2-noasync: T=4 host < ctl (merge pre-auth clause)           FAIL  cand 47.18 ms ctl 45.67 ms (delta 1.51)
+SPEED c2-all: C4 wall <= 122.0 s                                      FAIL  cand 124.3 s ctl 128.2 s
+SPEED c2-all: C4 dec >= 62.0                                          FAIL  cand 59.1 ctl 57.5
+SPEED c2-all: C4 fleet >= 66.5                                        FAIL  cand 65.9 ctl 63.9
+SPEED c2-all: g4_perreq <= 12.0%                                      FAIL  cand 13.67 pct ctl 14.55 pct
+SPEED c2-noasync: C4 wall <= 122.0 s                                  FAIL  cand 127.6 s ctl 128.2 s
+SPEED c2-noasync: C4 dec >= 62.0                                      FAIL  cand 57.7 ctl 57.5
+SPEED c2-noasync: C4 fleet >= 66.5                                    FAIL  cand 64.2 ctl 63.9
+SPEED c2-noasync: g4_perreq <= 12.0%                                  FAIL  cand 13.84 pct ctl 14.55 pct
 ```
 
-Same prompt, same binary, same posture, same boundary row: change only the width of the chunk that ends at
-the boundary and all four state families move at the same 1-ulp scale, with `ple_prev` and `pos_next` still
-exact. The fused bulk path is not bit-stable in the row count of the chunk — the projections feeding the QSA
-indexer, the GDN conv/recurrence and the PLE history all run at a different `M`, and the state carried at
-the boundary inherits the difference.
+Every mechanism, integrity, parity and units clause passes on both candidate arms except the five listed
+above for `c2-noasync` (`tail_win`) and the three host clauses.
 
-That closes the causal chain: absorbing the tail makes the boundary chunk 2,426 rows instead of 2,368, which
-is the same intervention the width probe applies, and it produces the same failure signature. The mid-chunk
-splits are not shown to be wrong; the clause they are being tested against is not achievable by a widened
-chunk.
-
-## 5. The §329 hold-off fix is proven on the rig's own posture
-
-The rig's serve line carries `--pcie-frac 0.5`, which is why every §336-C2 board arm ran the PCIe share
-(`pcie entries 386090 groups 373792`) and the board's control did not reproduce the banked `frac 0.0` parity
-family. At the tip the hold-off now covers a CLI ask:
+## 4. Census lines proving single pass (verbatim, from the arm logs)
 
 ```
-hydragen v2 serve: --pcie-frac 0.500 is HELD OFF by the §329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or HYDRAGEN_V2_LEVERS=1, to arm
-v2 serve expert: ... | pcie entries 0 groups 0
+c2ctl       v2 serve bulk: chunks 18 rows 43392 wall 30502.7 ms (1422.6 tok/s) entries 20828160 ring 390296 h2d 656528.1 MiB (15.87 MB/tok)
+c2-all      v2 serve bulk: chunks 18 rows 42194 wall 30243.6 ms (1395.1 tok/s) entries 20253120 ring 402218 h2d 676816.9 MiB (16.82 MB/tok)
+c2-noasync  v2 serve bulk: chunks 18 rows 43096 wall 30387.4 ms (1418.2 tok/s) entries 20686080 ring 402556 h2d 677219.8 MiB (16.48 MB/tok)
 ```
 
-`pcie_entries == 0` with the CLI still asking for 0.5, on the candidate. The control arm's explicit
-`HYDRAGEN_V2_PCIE_FRAC=0` is honoured by `dc5b2a0e`'s own code (`hydragen_v2_serve.cpp:1910-1913` treats `=0`
-as an explicit OFF), so both sides of the clause are covered.
-
-## 6. Not measured
-
-Parity (a)-(d) and the three board arms (`c2ctl`, `c2-all`, `c2-noasync`) never ran: the chain hard-stops at
-gate (c). So the amendment's speed clauses (PRIME ≥ 2,000 tok/s, C4 wall ≤ 122.0 s, C4 dec ≥ 62.0,
-fleet ≥ 66.5, g4_perreq ≤ 12.0 %, C1 dec ≥ ctl), the `chunks <= 20` board-total clause, `T16_n`, `p_hits`,
-`live_slots_min`, the canary clause and the RES_ASYNC/BULK_TAIL separation are all unmeasured on this build.
-
-## 7. Options for adjudication
-
-1. **Split every row-op at the boundary, inside the one pass.** The current rewrite splits only the three
-   row-sequential state ops (PLE postops, GDN conv+recurrence, QSA indexer) because those are the only ones
-   whose *state* crosses the boundary; the projections still run at 2,426 rows. Extending the split to the
-   row-parallel ops too makes rows ≤ boundary run at exactly the shipped `M = 2,368`, so the published
-   checkpoint is the shipped bytes, while the 58 tail rows run in their own segment (padded to
-   `pf_wmma_min_ = 64` to stay on the tensor-core path). Still one chunk, one expert stream, one layer loop —
-   the tier stays borrowed across the split, so the blob stream does not double. Cost: a second pass over the
-   dense weights per request.
-2. **Keep the two-range shape and fix its actual cost.** The +1,585 ms was not the narrow range: it was
-   +402,946 streamed expert blobs per request, because the borrowed tier is returned at the end of range 1 and
-   re-acquired for range 2. Holding the tier across the boundary save should remove it. `chunks` would be 4
-   per PRIME request (board total ~24), so the `chunks <= 20` clause would have to be re-specified as the
-   blob-stream census (`h2d MB/tok`, streamed blobs) instead of a chunk count.
-3. **Re-specify gate (c).** If the requirement is really "the prefix entry a later request adopts must be
-   what the shipped path files", byte identity is the right test and option 1 is the only shape that satisfies
-   it with a single pass. If the requirement is "adoption must not change served tokens", the parity arms
-   already test that and gate (c) can be relaxed for a widened chunk.
-
-## 8. Harness mutations (disclosed verbatim)
-
-- `board336c2.sh`: three arms (`c2ctl` with `HYDRAGEN_V2_PCIE_FRAC=0`, `c2-all`, `c2-noasync` with
-  `HYDRAGEN_V2_RES_ASYNC=0`); per-arm census greps added (`bulk-census`, `bulk-census-all`,
-  `snap-singlepass-n`, `pcie-entries`, `pcie-banner`, `holdoff`, `host-staged`, `tele-layers`,
-  `expert-census`, `open-banner`, `prime-all`).
-- `gate336c2b.py`: amended clause set — `MECHANISM chunks <= 20`, `PRIME tail_tok == 1`, `tail_win <= 120 ms`,
-  `pcie_entries == 0` on all three arms, `pcie_frac == 0.0` on all three, `snap_full` (all 36 GDN + 12 QSA +
-  1 PLE slices), `bulk_tok == 16762`, `tail_tok == 1`.
-- `p336c2_parity.py`: `FRAC0 = {"HYDRAGEN_V2_PCIE_FRAC": "0"}` added to the two control arms; three
-  `s_na_*` arms with `HYDRAGEN_V2_RES_ASYNC=0` for the clause-(a) RES_ASYNC isolation.
-- `p336c2_snap.py`: unchanged this run — arm A sets `HYDRAGEN_V2_SKIP_PROMPT_LOGITS=0 HYDRAGEN_V2_BULK_TAIL=0
-  HYDRAGEN_V2_RES_ASYNC=0`, arm B sets all three to 1. The three-switch confound is excluded by the prior
-  two-range build, which used the same arms and passed gate (c).
-- `p336c2_width.py` (new, instrument only): shipped posture, `HYDRAGEN_V2_PF_ROWS` and `--prefill-chunk`
-  varied to 7168 / 8192 / 16704; `HYDRAGEN_V2_PF_ROWS` is a shipped key, not a §336-C2 lever.
-- `diffprofile336c2.py` (new, instrument only): per-part and per-layer byte-diff of the two gate (c) blocks.
-- `chain336c2c.sh`: gate (c) runs before parity so a mechanism failure costs the snap legs, not the parity arms.
-- Templates under `/var/tmp/hydragen-336c1` were read, never edited.
-
-## 9. Reproduction
+Board-total chunks 18 on all three arms — the two-range build filed 34. Blob stream is back at shipped
+scale: 16.82 and 16.48 MB/tok against the control's 15.87 (+6.0 pct and +3.8 pct, inside the 1.10x clause),
+against 28.45 MB/tok for the two-range build. Snapshot census fires 15 times per candidate arm with every
+stateful layer sliced:
 
 ```
-ssh modelserver01.chung.lan
-cd /var/tmp/hydragen-336c2
-bash chain336c2c.sh                      # build pair -> units -> direct core_test -> gate (c) -> parity -> board -> gate
-python3 gate336c2b.py                    # re-grade the gate table from the logs already on disk
-python3 p336c2_width.py                  # the width-sensitivity control (takes ~/g9/bench.lock)
-python3 diffprofile336c2.py              # byte-diff of logs/snap-336c2 arm A vs arm B blocks
+c2-all      pf snapshot single-pass: rows 2426 boundary 2368 slices gdn 36/36 qsa 12/12 ple 1
+c2-all      pf snapshot single-pass: rows 1668 boundary 1664 slices gdn 36/36 qsa 12/12 ple 1
+            ... 12 more ...
+c2-all      pf snapshot single-pass: rows 1000 boundary 960 slices gdn 36/36 qsa 12/12 ple 1
+c2-noasync  pf snapshot single-pass: rows 999  boundary 960 slices gdn 36/36 qsa 12/12 ple 1
 ```
+
+Expert census tails, including the async census and the PCIe clause:
+
+```
+c2ctl       ... copy 107661.1 MiB counts window 240 bulk 0 (rank window) | pcie entries 0 groups 0
+c2-all      ... copy 110473.7 MiB counts window 240 bulk 0 (rank window) async 4046/715 | pcie entries 0 groups 0
+c2-noasync  ... copy 110288.8 MiB counts window 240 bulk 0 (rank window) async 0/0 | pcie entries 0 groups 0
+```
+
+The rig's arm line still carries `--pcie-frac 0.5`; both candidate arms print the hold-off and file zero
+PCIe entries, which is the §336-C2 hold-off fix working on the production posture:
+
+```
+hydragen v2 serve: --pcie-frac 0.500 is HELD OFF by the §329 bank ruling (net-negative in §328f);
+set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or HYDRAGEN_V2_LEVERS=1, to arm
+```
+
+Switch banners per arm (the control shows no 336-C2 line, as it must not):
+
+```
+c2ctl       hydragen v2 composition: 336-C1 switches - DEC_FAST 1 HIT_TIMING 0 PCIE_STAGED 1 CKPT_STREAM 1 (0 = the 10e9ab46 path)
+c2-all      ... 336-C2 switches - SKIP_PROMPT_LOGITS 1 BULK_TAIL 1 RES_ASYNC 1 (0 = the dc5b2a0e path)
+c2-noasync  ... 336-C2 switches - SKIP_PROMPT_LOGITS 1 BULK_TAIL 1 RES_ASYNC 0 (0 = the dc5b2a0e path)
+```
+
+Pool and checkpoint timers, and the elasticity census (identical shape on all three arms):
+
+```
+c2ctl       v2 tele ckpt: saves 1778 ms 9.6 | loads 62 ms 2.6
+c2-all      v2 tele ckpt: saves 1469 ms 7.9 | loads 61 ms 2.6
+c2-noasync  v2 tele ckpt: saves 1457 ms 7.9 | loads 61 ms 2.6
+all three   v2 serve vram pool: chunk 2.00 MiB budget 3206 minted 362 free 26 kv 336 state 0 cache 0 takes 1072 gives 736
+            double_gives 0 refused_floor 0 refused_budget 0 releases 102
+all three   vram elastic (§336-B2): VRAM_ELASTIC 1 (at slot end with <=1 active stream, parked KV chunks go to the driver
+            and the expert tier grows back toward full; 512+128 MiB hysteresis)   [releases=102 grow_n=2]
+```
+
+## 5. PRIME breakdown, the clause BULK_TAIL exists for
+
+```
+c2ctl       tok=16763 bulk_tok=16704 tail_tok=59 | open=111.9 chunks=8094.4 ck_save=93.6 close=112.9 tail_win=737.9 head_emit=0.3 total=9057.3
+c2-all      tok=16763 bulk_tok=16762 tail_tok=1  | open=47.5  chunks=8033.4 ck_save=62.9 close=116.7 tail_win=108.6 head_emit=0.6 total=8306.8
+c2-noasync  tok=16763 bulk_tok=16762 tail_tok=1  | open=43.6  chunks=8027.3 ck_save=63.1 close=108.0 tail_win=137.3 head_emit=0.3 total=8316.4
+```
+
+`tail_tok` 59 → 1 and `tail_win` 737.9 ms → 108.6 ms with `RES_ASYNC` on, 137.3 ms with it off. The
+`<= 120 ms` clause is therefore satisfied only in the presence of `RES_ASYNC`; the async publish path, not
+the bulk absorption itself, is what removes the last ~30 ms. PRIME throughput 1774.6 → 2011.2 tok/s
+(+13.3 pct), `prime_ttft` 9446 → 8335 ms.
+
+## 6. Paired scoreboard
+
+```
+field                c2ctl         c2-all     c2-noasync
+prime_tps           1774.6         2011.2         2009.0
+prime_ttft          9446.0         8335.0         8344.0
+c1_dec                47.9           48.7           48.2
+c1_fleet              41.2           42.0           41.6
+c1_wall               49.7           48.8           49.2
+c4_dec                57.5           59.1           57.7
+c4_fleet              63.9           65.9           64.2
+c4_wall              128.2          124.3          127.6
+g4_perreq            14.55          13.67          13.84
+g4_gap_ms            68242          62695          65178
+expert_rate          83.43           83.5          83.07
+churn_mib         107661.0       110473.0       110288.0
+swaps                63674          65246          64963
+epochs                4189           4176           4178
+bulk_tps            1422.6         1395.1         1418.2
+bulk_rows            43392          42194          43096
+bulk_wall          30502.7        30243.6        30387.4
+windows               4171           4158           4160
+mean_win             33.22          32.64          33.03
+slots                 3792           3792           3792
+canary                 5/5            5/5            5/5
+c1_fill / c4_fill     1.00           1.00           1.00
+leaks cross_leaks spin refused plan_rejects verify_mismatch warn_2065   0 on every arm
+T1_n                  2065           2063           2067
+T1_host              19.51          19.89           19.60
+T1_gpu               19.88          19.45           19.87
+T4_n                  1979           2004           2006
+T4_host              45.67          46.18           47.18
+T4_gpu               45.27          44.85           46.71
+T16_n                   67             43             43
+T16_host            156.73         162.99         155.47
+T16_gpu             163.53         154.44         157.31
+async_commits         None           4046              0
+async_deferred        None            715              0
+drain_n                  0              0              0
+live_slots_min        3338           3364           3338
+lay_med               84.7           85.2           84.9
+lay_max               98.0           98.0           97.9
+```
+
+## 7. What the arms separate
+
+`T16_n` 67 → 43 on **both** candidate arms, so the indexer-window win belongs to `SKIP_PROMPT_LOGITS`, not
+to `RES_ASYNC`. `RES_ASYNC` itself is worth: `tail_win` 137.3 → 108.6 ms, `T4_host` 47.18 → 46.18 ms
+(−1.0 ms), and it costs `T1_host` +0.29 ms and `T16_host` +7.52 ms. That single lever is the difference
+between `c2-noasync` passing `T16_host < ctl` (155.47 vs 156.73) and `c2-all` failing it (162.99).
+
+The T=1 and T=4 host losses are not attributable to `RES_ASYNC` alone: with `RES_ASYNC=0` the T=1 delta is
++0.09 ms and the T=4 delta is +1.51 ms. `BULK_TAIL` leaves a small residue on the decode path that the
+strict `< ctl` clause turns into a FAIL.
+
+## 8. Canary clause, graded honestly rather than by counter
+
+`canary 5/5` is binding, and all three arms file `5/5` with `cross_leaks 0`. What the counter means, from
+`~/g9/bench_agentic_v002_ts.py:689`: `own_canary_t4` counts, over the five agents' **turn-4** replies, how
+many still contain that agent's own `XXX-1234` code word — a long-context recall ratio. The contamination
+signal is the separate `cross_leaks`, which counts another agent's code word appearing in your text; it is 0
+on every arm of this board and 0 in every arm ever logged on this rig, including the §334-era arms that
+filed 4/5. `board336c2.sh:35` exports `TEXT_CAPTURE=1`, so a miss would have landed with its reply text in
+`traces-<slug>-fix.jsonl` for inspection. No waiver was needed or sought.
+
+## 9. Units
+
+```
+UNITS ctest 337/339 with failing set exactly {#142 ple_parity, #338 cuda_spill_guard}   PASS (clause)
+UNITS direct hydragen_v2_core_test --unit rc=0, [vram_pool release_free] present        PASS
+```
+
+## 10. Build provenance
+
+The chain md5-gates the build dirs rather than rebuilding, and the tip build was then run to close the
+loop (`logs/build-tip-7d6d263b.log`, 11:06:50Z, after the board; the binaries it produced are byte-identical
+to the ones the board ran, so the board ran the tip's engine):
+
+```
+[c2-build] src md5 ch=4c957b225654ad4107a25cca3aa73c84 cc=fb89c4eb28b4e82d5b7917d7417bad63
+           sv=b7d422b4265911013405fbec16ea3fe8 bp=f5c6ab284510cd15121f9b59d59db071 rs=55a5899d845caf725f491dc87be2d298 head=no-git
+[c2-build] TARGETS-RC=0 serve=c301b99807458178f334f392dede1ed3 coretest=629b70c80babcbbe4b5995700c035b9f
+[c2-build] FULL-RC=0    serve=c301b99807458178f334f392dede1ed3 coretest=629b70c80babcbbe4b5995700c035b9f
+```
+
+`bp=f5c6ab284510cd15121f9b59d59db071` is the engine md5 the ruling required unchanged, and
+`git diff --name-only 2ff0b109..7d6d263b` moves only `docs/reports/report-336c2.md` and
+`docs/reports/design-336c2-padded-tail.md`. Control tree `/var/tmp/hydragen-336c2ctl` at `dc5b2a0e`, serve
+`a9e64636bde3a54fe58df64d3be5f23a`, coretest `b0857366ed35f67fad873585d8a2ad3c`.
+
+## 11. Harness mutations, disclosed
+
+Templates under `/var/tmp/hydragen-336c1` were read, never edited. New copies in this tree:
+
+1. `chain336c2d.sh` — new chain: md5-gate the gated pair instead of rebuilding, rel_L2 envelope leg, parity
+   leg with three new guards (no `PARITY-OVERALL` line → stop; arm count != 10 → stop; arm md5 census
+   outside the gated pair → stop), a guarded parity **reuse** path (reuses only when the on-disk arms ran
+   exactly these two binaries and the JSON is newer than the binary), 3-arm board, amended gate table.
+2. `gate336c2b.py` — clause (c) replaced: exact SHA-256 equality of the two checkpoint blocks became the
+   rel_L2 envelope per the ruling (`rel_L2(A,B) <= rel_L2(A,W2)` per family plus exact size / `ple_prev` /
+   `pos_next` / `idx_block_pos` and 0 NaN/Inf).
+3. `relL2_336c2.py` — new, computes the envelope from the three `.bin` files.
+4. `bundle336c2d.py` — new, pulls the raw census lines reproduced in §4-§5.
+5. `p336c2_parity.py` — instrument defect fixed, see §12.
+
+## 12. Instrument defects found on this run
+
+* `p336c2_parity.py::main()` had **no arms path at all**: the `--verdict-only` branch returns early and the
+  arms loop below it was never restored by the refactor. A plain invocation printed nothing and exited 0.
+  The first launch logged `PARITY-RC=0` three seconds in with an empty log, and the chain would have graded
+  parity against the stale 07:52 JSON produced by the superseded two-range binary
+  `b5b689c46e8dfc5ff6f106c43f7268f9`. Fixed by restoring the arms loop (JSON rewritten after each arm); the
+  run was killed four minutes into the board and restarted behind a real parity leg.
+* The new md5 census guard itself misfired at 10:41:35Z: the arm lines print 12-character md5s and the
+  guard compared 32, so a PASSing parity run hard-stopped the chain. Fixed to compare the same 12
+  characters; parity was then reused under the guard instead of re-run, and the board started at 10:51:09Z.
+* `mkreport336c2b.py` emits a 3.7 MB dump (three ~1.18 MB per-arm lines). Not committed; this packet is
+  assembled from `gate-336c2b.txt`, `evidence-336c2d.txt` and `paired-336c2d.txt` instead.
+
+## 13. What a next attempt would need
+
+* The three host clauses are the binding problem, not the mechanism. `RES_ASYNC` is the only lever that
+  clears `tail_win <= 120` (108.6 vs 137.3 ms) and the only reason `T16_host` regresses (+7.5 ms). A
+  `RES_ASYNC` publish path that does not sit in the T16 host critical path would clear `T16_host` while
+  keeping `tail_win`.
+* The four C4 absolute thresholds are missed by 2.3 s of wall, 2.9 tok/s of decode, 0.6 of fleet and 1.67
+  pct of gap share, while every one of those metrics improves against the control. Either the thresholds
+  move or the C4 path needs a separate win; the levers on this branch are not enough on their own.
+* `BULK_TAIL`'s +0.09 ms T=1 residue with `RES_ASYNC=0` is the smallest remaining host cost. It is inside
+  run-to-run spread on this rig, which the strict `< ctl` clause does not acknowledge.
+* Option 1 (padded tail inside one chunk) is analysed and rejected by the ruling; the masking table stays
+  in `design-336c2-padded-tail.md` as the record of the row-op analysis and of the chunk-width cost
+  measurement (8192 at 2129.6 tok/s vs 7168 at 2346.9 tok/s for the same 16,704 rows).
