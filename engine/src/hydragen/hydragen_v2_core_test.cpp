@@ -1622,6 +1622,8 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     const int64_t leaks = kv.census().leaks + pool.leak_count();
     std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
                 (long long) pool.leak_count());
+    std::printf("SPEC VERDICT %s (g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
+                g_failures, (long long) leaks);
     ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
     return g_failures || leaks ? 1 : 0;
 }
@@ -1753,9 +1755,12 @@ int tap_probe_mode(const std::string& spec, int64_t max_new, const std::vector<i
             const float* a = hook.tap_row(wi);
             const float* b = hook.tap_row_ref(wi);
             if (!a || !b) { std::printf("TAP READ FAIL at row %zu\n", wi); ++g_failures; return; }
+            // The capture layout is the shipped one (verify.cpp:2488-2490): row t's taps start at t*n_taps*N and
+            // the taps inside the row are n_taps*N apart, so a row's five layers are NOT contiguous.
+            const int64_t nt = (int64_t) layers.size();
             for (size_t i = 0; i < layers.size(); ++i) {
-                if (cudaMemcpy(ha.data(), a + i * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                    cudaMemcpy(hb.data(), b + i * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                if (cudaMemcpy(ha.data(), a + i * nt * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    cudaMemcpy(hb.data(), b + i * nt * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                     std::printf("TAP COPY FAIL\n"); ++g_failures; return;
                 }
                 TapStat& ts = st_taps[i];
@@ -1847,6 +1852,8 @@ int tap_probe_mode(const std::string& spec, int64_t max_new, const std::vector<i
     const int64_t leaks = kv.census().leaks + pool.leak_count();
     std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
                 (long long) pool.leak_count());
+    std::printf("TAP VERDICT %s (g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
+                g_failures, (long long) leaks);
     ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
     return g_failures || leaks ? 1 : 0;
 }
