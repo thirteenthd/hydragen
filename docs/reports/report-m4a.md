@@ -311,10 +311,14 @@ unchanged in every dump arm (`gdn_state rel_L2 2.262e-03 bit_diff 21789268 → u
 | `rlog` — the 512 router logits | EXACT |
 | `sh` — the shared expert's row (blk.3's `ffn_down_shexp` is the model's first Q2_0 dense weight) | EXACT |
 | `w` — the 10 router weights | EXACT |
-| `x` — the expert pool's input row, read from the pinned host staging at the dispatch | EXACT |
-| `ids` — the 10 expert ids this row routes to | EXACT |
-| `parts` — the pool's 10 expert output rows for this row | **DIFF** max_abs 2.980e-08, rel_L2 1.124e-07, 5671/25600 elements |
+| `x` — the expert pool's input row, read from the pinned host staging at the dispatch | EXACT (hits on). In the `--hits`-off arm the same row reads 2.384e-07 / 4.994e-08 / 786 bits at pos 199 — see the hits-off paragraph |
+| `ids` — the 10 expert ids this row routes to | EXACT at pos 198, 199 and 200, in both hit postures |
+| `parts` — the pool's 10 expert output rows for this row | **DIFF** max_abs 8.909e-02, rel_L2 2.750e-01, 8231/25600 elements (pos 199); 1.227e-01 / 7.484e-01 / 20824 (pos 200) |
 | `comb` — the row after the MoE combine | **DIFF** max_abs 5.588e-09, rel_L2 1.049e-07, 1683/2560 |
+
+An earlier revision of this table put `parts` at "2.980e-08 / 1.124e-07 / 5671 elements". That row conflated arms:
+2.980e-08 is the `--hits`-off reading (its full line is 2.980e-08 / 1.881e-07 / 19227 at pos 199) and 5671 came from
+a `STRATA_DEC_BATCH=0` arm. The hits-on numbers are the ones above, from `probe-g3a.log`.
 
 Layers 0, 1 and 2 are clean end to end at the same positions: every per-row tensor EXACT. The only lines they print
 are the durable GDN state buffers (`state_in`/`state_out`), which differ because the window's verify half leaves the
@@ -350,6 +354,58 @@ launch. Inputs bit-identical at the dispatch (`x`, `ids`, `w` EXACT), output not
 reachable from the 4 authorized files: the hook cannot split a window into per-row pool calls, because
 `expert_pool_dispatch_multi` advances the layer counter once per call (`expert_source.cpp:5464`) and publishes one
 plan per call, which the window's single combine consumes.
+
+**Superseded by the next section.** The last sentence was wrong: the hook does not need per-row calls. The pool
+already takes an arithmetic mode as a seventh argument, and the engine already ships a mode whose whole purpose is
+to keep a row's expert output independent of how many rows share the job.
+
+### The fix: window-invariant pool arithmetic
+
+Architect ruling `msg_fdea419d4f0b`: no scope extension, no gate change — 342 stays verbatim, including
+`gdn_state rel_L2 < 1e-5`, and the fix is entirely inside the four authorized files.
+
+The engine ships `enum class NativeArithmetic { Default, WindowInvariant }`
+(`strata/kernels/cpu/native_expert.hpp:34`) and `expert_pool_dispatch_multi` takes it as its seventh parameter,
+defaulting to `Default` (`strata/core/expert_source.hpp:719-720`). Inside, `native_gu_rows_invariant`
+(`native_expert.cpp:726`) and `native_down_rows_invariant` (`:731`) instantiate the same row kernels with
+`const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;` (`:554`), which holds the
+`nt == 1` singleton dot at every job width instead of switching to the multi-token IQ kernels at
+`nt == 1 && nt < native_gu_mt_min(f.gu_type)` (`:493`, `:505`, `:553`). `pool.cpp:1224` and `:1237` select them from
+the member `narithmetic_`. The legacy driver already makes this choice on lossless speculative verify windows:
+`drive_pool_multi_invariant` (`program/generate.cpp:1512`), used at `:12782` and `:23623`.
+
+Three edits, all default-OFF:
+
+1. `composition.hpp` `CompositionHook::Config`: `bool spec_invariant_pool = false;`
+2. `composition.cpp` `fetch()`: the seventh argument is
+   `(win_spec_ || cfg_.spec_invariant_pool) ? WindowInvariant : Default`, where `win_spec_` is set by the row scan in
+   `begin_window` (`composition.cpp:1695-1699`) — so a speculative window asks for the invariant mode on its own, and
+   shipped serving (no speculative rows, flag off) keeps `Default` and its bits.
+3. `hydragen_v2_core_test.cpp` `spec_probe_mode()`: `hcfg.spec_invariant_pool = true`, so phase A's T≥2 windows and
+   phase B's speculative windows run the same arithmetic. Without it the baseline arms would be `Default` and the
+   spec arms `WindowInvariant`, which compares two different engines.
+
+Measured on `2dec02dd`, `--gdn-state fp32 --hits`, p_short, 32 new tokens, k=2 planned=2 and k=4 planned=4
+(`probe-inv-k2.log`, `probe-inv-k4.log`) — the same arms that produced `gdn_state rel_L2 1.271e-02 / 26633820 bits`
+and `2.085e-01 / plan_miss 10`:
+
+```
+inv-k2  probe runs 16  plan_miss 0
+        gdn_state 0.000e+00  bit_diff 0     gdn_conv  0.000e+00  bit_diff 0
+        ple_hist 0.000e+00  bit_diff 0      qsa_indexer 0.000e+00 bit_diff 0
+        ple_prev EXACT/EXACT   pos_next 231 EXACT      SPEC VERDICT PASS (g_failures 0 leaks 0)
+inv-k4  probe runs 8   plan_miss 0          all four fields 0.000e+00 / 0 bits, SPEC VERDICT PASS
+```
+
+The blk.3 stage dump on the same build (`probe-inv-dump3.log`) prints no diff at all through the combine: `x`, `ids`,
+`w`, `rlog`, `sh`, `mixed`, the whole indexer block and `comb` are EXACT at pos 198/199/200. The `parts` line still
+prints a difference there (8.909e-02 / 2.750e-01, 2560/25600 elements at pos 199) together with
+`hit 0:199 size moved 2560 vs 17920`: with the fused-hits arm the resident experts are zeroed in `parts_dev_` and added
+inside the combine, and the resident set is not the same in a 1-row window as in a 3-row one, so that line compares
+different bookkeeping, not different arithmetic. What the model consumes — `comb` — is bit-identical.
+
+All diagnostics were then stripped (`ef93b268`: `HYDRAGEN_V2_SPEC_ROWWISE`, the single-layer stage dump, the harness
+print block — 222 lines), and every gate below was re-measured on that clean binary.
 
 ### What this packet no longer claims
 
