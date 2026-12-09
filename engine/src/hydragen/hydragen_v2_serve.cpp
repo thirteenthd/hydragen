@@ -1540,6 +1540,11 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             std::fflush(stdout);
             return false;
         }
+        // §337 (1): the pass wrote indexer block keys into the arena (and into the dense copy for the rows it
+        // ran), so the dense `idx_pooled` the window path reads is only as wide as the pass made it.  Mark the
+        // stream's copy dirty so the next window re-gathers the sealed blocks from the arena the pages name.
+        // bulk_prefill's own file is outside §337's authorized set, so the note comes from the caller.
+        E.hook.invalidate_indexer(r.id);
         // Pages now hold written K/V and indexer rows: seal each completed page into the radix index.
         bool any_dedup = false;
         for (int64_t j = 0; j < n_pages; ++j) {
@@ -2346,6 +2351,17 @@ int main(int argc, char** argv) {
                      E.wave_all.look ? 100.0 * (double) E.wave_all.hit / (double) E.wave_all.look : 0.0,
                      (long long) hs.hit_entries, look,
                      look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0);
+        // §337: the decode graph's own line.  `captures` counts FULL n_layers passes (one per T-key rebuild),
+        // `replays` counts layer launches that went out as cudaGraphLaunch, `eager_fallbacks` counts the eligible
+        // layers that still ran the eager body.  `spin_wait_nodes` is the wait-class node census across every
+        // captured graph and must be 0 (v007 §5): a graph that carries a wait node is a GPU spin, not a launch.
+        // `idx_gathers` is the lazy gather's count - the shipped path gathered once per QSA layer per row.
+        std::fprintf(stderr, "v2 serve graph: dec_graph=%d active_keys=%lld captures=%lld replays=%lld "
+                             "eager_fallbacks=%lld nodes=%lld spin_wait_nodes=%lld idx_gathers=%lld\n",
+                     (int) E.hook.dec_graph_enabled(), (long long) E.hook.graph_active_keys(),
+                     (long long) hs.graph_captures, (long long) hs.graph_replays,
+                     (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
+                     (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

@@ -147,6 +147,15 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
                          "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
                  (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
+    // §337: the decode-graph pair, read once here for the same reason (rule #4402).  IDX_LAZY_GATHER moves the
+    // indexer gather and the residency mirror to the window's front; DEC_GRAPH captures the block front per
+    // layer for T=1..4 and replays it.  DEC_GRAPH is inert unless IDX_LAZY_GATHER is also on (the gather's
+    // block count is a pos-derived value a capture would bake), and both at =0 is the 811df2e1 path exactly.
+    idx_lazy_gather_ = env_on("HYDRAGEN_V2_IDX_LAZY_GATHER", true);
+    dec_graph_ = env_on("HYDRAGEN_V2_DEC_GRAPH", true);
+    std::fprintf(stderr, "hydragen v2 composition: 337 switches - IDX_LAZY_GATHER %d DEC_GRAPH %d "
+                         "(0 = the 811df2e1 path)\n",
+                 (int) idx_lazy_gather_, (int) dec_graph_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -596,6 +605,8 @@ void CompositionHook::close() {
     if (ev_win_a_) { cudaEventDestroy(ev_win_a_); ev_win_a_ = nullptr; }
     if (ev_win_b_) { cudaEventDestroy(ev_win_b_); ev_win_b_ = nullptr; }
     win_pair_ = false;
+    // §337 (2): the captured graphs name per-stream pointers, so they go before the streams they reference.
+    for (int t = 1; t <= kGraphMaxT; ++t) destroy_graph_slot(t);
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -781,8 +792,159 @@ void CompositionHook::free_stream(StreamCtx& c) {
 void CompositionHook::unbind_stream(int64_t stream_id) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return;
+    // §337 (2): free_stream below cudaFrees the per-stream staging a captured graph names (page_table, the four
+    // indexer buffers, the fp32 GDN scratch, the pinned PLE staging) and the StreamCtx itself carries addresses
+    // the kernels took by value (&qsa.host, the hc arrays).  Any graph whose row set contains this stream is
+    // therefore destroyed here, not merely left to a signature miss: the signature cannot see the fields that
+    // live inside the StreamCtx, so the destroy is what makes a replay safe.
+    destroy_graphs_for_stream(stream_id);
     free_stream(it->second);
     streams_.erase(it);
+}
+
+// ---- §337 (2): the per-layer decode graph -------------------------------------------------------------
+// One exec graph per (T, layer), T in 1..4.  A capture is the block front through the three publish copies; the
+// publish event and the shared expert stay eager.  Nothing inside a capture reads a host scalar that changes
+// per window: positions, block counts and the step vector all reach the kernels through the window's device
+// buffers, uploaded by begin_window ahead of the launch.
+void CompositionHook::destroy_graph_slot(int t) {
+    if (t < 0 || t > kGraphMaxT) return;
+    ExecGraphSlot& sl = exec_graphs_[t];
+    for (int l = 0; l < kGraphMaxLayers; ++l)
+        if (sl.pre[l]) { cudaGraphExecDestroy(sl.pre[l]); sl.pre[l] = nullptr; }
+    sl.valid = false;
+    sl.sig = 0;
+    sl.ids.clear();
+}
+
+void CompositionHook::destroy_graphs_for_stream(int64_t stream_id) {
+    for (int t = 1; t <= kGraphMaxT; ++t) {
+        ExecGraphSlot& sl = exec_graphs_[t];
+        if (!sl.valid) continue;
+        for (int64_t id : sl.ids)
+            if (id == stream_id) { destroy_graph_slot(t); break; }
+    }
+}
+
+int64_t CompositionHook::graph_active_keys() const {
+    int64_t n = 0;
+    for (int t = 1; t <= kGraphMaxT; ++t) if (exec_graphs_[t].valid) ++n;
+    return n;
+}
+
+void CompositionHook::invalidate_indexer(int64_t stream_id) {
+    auto it = streams_.find(stream_id);
+    if (it != streams_.end()) it->second.idx_dirty = true;
+}
+
+bool CompositionHook::graph_eligible(int t) const {
+    if (!dec_graph_ || !idx_lazy_gather_) return false;
+    if (t < 1 || t > kGraphMaxT || graph_dead_[t]) return false;
+    if ((int) rows_.size() != t) return false;
+    // Distinct stream ids: the capture bakes row t's per-stream pointers into slot t of every window buffer, so
+    // a window that repeats a stream would need a per-row ordering the T key alone does not describe.
+    for (int a = 0; a < t; ++a)
+        for (int b = a + 1; b < t; ++b)
+            if (rows_[(size_t) a].stream_id == rows_[(size_t) b].stream_id) return false;
+    return true;
+}
+
+// FNV-1a over every pointer a capture of this window would bake, plus the two switches that change the launch
+// list.  Deliberately NOT the page-table CONTENTS or `pos`: those reach the kernels through device buffers the
+// graph re-reads on every replay.  The StreamCtx-internal addresses (&qsa.host, the pinned PLE staging, the hc
+// arrays) are not here either - they cannot change while a stream stays bound, and unbind destroys the graphs.
+uint64_t CompositionHook::graph_sig(int t) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
+    };
+    mix((uint64_t) t);
+    for (int r = 0; r < t; ++r) {
+        const WindowRow& w = rows_[(size_t) r];
+        auto it = streams_.find(w.stream_id);
+        if (it == streams_.end()) return 0;
+        const StreamCtx& c = it->second;
+        mix((uint64_t) (uintptr_t) w.stream_id);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
+        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
+        mix((uint64_t) (uintptr_t) c.ple.hist);
+        for (const auto& st : c.qsa) {
+            mix((uint64_t) (uintptr_t) st.page_table);
+            mix((uint64_t) (uintptr_t) st.idx_tail);
+            mix((uint64_t) (uintptr_t) st.idx_dead);
+            mix((uint64_t) (uintptr_t) st.idx_pooled);
+            mix((uint64_t) (uintptr_t) st.idx_block_pos);
+        }
+    }
+    mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    mix((cfg_.use_hits && !res_.empty()) ? 1ull : 0ull);
+    return h;
+}
+
+// Capture every layer of this window's block front, inspect every node, instantiate.  On any failure the
+// partial set is destroyed and the caller falls back to eager for this T, permanently.
+bool CompositionHook::capture_graph_slot(int t, cudaStream_t s) {
+    destroy_graph_slot(t);
+    const int L = (int) model_->geometry().n_layers;
+    if (L <= 0 || L > kGraphMaxLayers) return false;
+    cudaGraphExec_t made[kGraphMaxLayers] = {};
+    int made_n = 0;
+    auto unwind = [&]() {
+        for (int l = 0; l < made_n; ++l) { cudaGraphExecDestroy(made[l]); made[l] = nullptr; }
+        made_n = 0;
+    };
+    for (int l = 0; l < L; ++l) {
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(l) +
+                   ": begin capture refused";
+            unwind(); return false;
+        }
+        execute_pre_body(l, s);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+        if (failed_) {                 // the body latched an error: the stream is openable again, the run is not
+            if (graph) cudaGraphDestroy(graph);
+            unwind(); return false;
+        }
+        if (end_err != cudaSuccess || graph == nullptr) {
+            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(l) + ": " +
+                   std::string(cudaGetErrorString(end_err));
+            unwind(); return false;
+        }
+        // v007 §5: a captured graph may carry no wait node.  Count the whole wait class - event wait (0x07),
+        // stream wait (0x08) and the batched-memop node (0x0c, the doorbell's spin) - and let the census answer.
+        size_t nn = 0;
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        const cudaError_t q = cudaGraphGetNodes(graph, nullptr, &nn);
+        if (q != cudaSuccess) { cudaGraphDestroy(graph); err_ = "graph census failed"; unwind(); return false; }
+        st_.graph_nodes += (int64_t) nn;
+        if (nn > 0) {
+            std::vector<cudaGraphNode_t> nodes(nn);
+            if (cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) {
+                cudaGraphDestroy(graph); err_ = "graph census failed"; unwind(); return false;
+            }
+            for (cudaGraphNode_t nd : nodes) {
+                if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) continue;
+                const int raw = (int) ty;
+                if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++st_.graph_spin_wait_nodes;
+            }
+        }
+        if (cudaGraphInstantiate(&made[made_n], graph, 0ULL) != cudaSuccess) {
+            cudaGraphDestroy(graph);
+            err_ = "graph instantiate T=" + std::to_string(t) + " layer " + std::to_string(l) + " failed";
+            unwind(); return false;
+        }
+        cudaGraphDestroy(graph);
+        ++made_n;
+    }
+    for (int l = 0; l < made_n; ++l) exec_graphs_[t].pre[l] = made[l];
+    exec_graphs_[t].valid = true;
+    exec_graphs_[t].sig = graph_sig(t);
+    exec_graphs_[t].ids.clear();
+    for (int r = 0; r < t; ++r) exec_graphs_[t].ids.push_back(rows_[(size_t) r].stream_id);
+    ++st_.graph_captures;   // one per FULL n_layers pass, per the §339 census law
+    return true;
 }
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
@@ -801,6 +963,16 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     StreamCtx& c = it->second;
     const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
     if (n_logical > c.slot_slots) { err = "update_pages: the slot table overflowed"; return false; }
+    // §337 (1): the dense `idx_pooled` copy holds arena rows these tables NAME.  A page index that was already
+    // mapped and now names a different page moves rows that were gathered long ago, so the copy is stale.  A page
+    // APPENDED at the tail names cells at or ahead of `pos`: the gather covers only the sealed blocks BEHIND pos,
+    // whose pages were claimed earlier, so an append changes nothing the copy holds.  Compare the prefix.
+    {
+        const size_t common = std::min(c.pages_seen.size(), pages.size());
+        for (size_t i = 0; i < common; ++i)
+            if (c.pages_seen[i] != pages[i]) { c.idx_dirty = true; break; }
+    }
+    c.pages_seen = pages;
     const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
@@ -920,6 +1092,30 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                         cudaMemcpyHostToDevice, s) != cudaSuccess) {
         err = "begin_window: a window upload failed"; return false;
     }
+    // §337 (1): the two host-side bookkeeping steps a window used to repeat move to its front.  The residency
+    // mirror is one upload per window when the tier retargeted slots (it was per layer before, and inside a
+    // captured layer it would be a graph node).  The indexer gather runs once per DIRTY stream instead of once
+    // per QSA layer per row: 12 launches per row per window before, one per dirty stream per window now.  A
+    // stream that only decoded since its last gather is not dirty and gathers nothing.  With the switch off this
+    // block does nothing and gather_indexer stays at its per-layer site in execute_pre_body.
+    if (idx_lazy_gather_) {
+        if (route_prior_ > 0.0f && res_dirty_ && res_dev_ != nullptr && !sync_res_dev(s, err)) {
+            err = "begin_window: the residency mirror upload failed";
+            return false;
+        }
+        for (size_t t = 0; t < rows_.size(); ++t) {
+            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            if (!c.idx_dirty) continue;
+            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                if (!gather_indexer(c, qi, rows_[t].pos, s)) {
+                    err = "begin_window: gather_indexer failed";
+                    return false;
+                }
+                ++st_.idx_gathers;
+            }
+            c.idx_dirty = false;
+        }
+    }
     // Embeddings: the native gather (the pack's token_embd is served by NativeEmbed; the skip law at
     // model_core.cpp keeps the quantized copy out of the dense table), then the residual broadcast
     // (verify.cpp:1466-1470: gather_dev + broadcast_streams).
@@ -992,9 +1188,59 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
 // The Verifier's `pre(l, grp)` (verify.cpp:1490-2270) for the oracle's arms: G=1, batch_rec_ rows, side mixer
 // off (sm_86 default), DF_BRANCH off under batch_rec_, QFUSE off (so q8_attn/q8_ffn are always false and every
 // projection quantizes in line, exactly like the oracle's decode windows).
+// §337: `execute` is the dispatcher (graph replay, or the eager pair below).  `execute_pre_body` is the block
+// front through the three publish copies - the half a CUDA graph can hold - and `post_publish` is the eager half:
+// the publish event, then the shared expert on its own stream.  Splitting at the copies is what keeps every
+// event record outside the graph: an event recorded inside a capture is capture-scoped, and a host
+// cudaEventSynchronize on it fails (the §334 capture lesson).
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     TeleSpan tele_exec(tele_.on, tele_.ms_exec);   // §328 A1: the block front's host wall (prep + launches)
     (void) table;
+    if (failed_) return;
+    const int n = (int) rows_.size();
+    if (graph_eligible(n)) {
+        ExecGraphSlot& sl = exec_graphs_[n];
+        const uint64_t sig = graph_sig(n);
+        if (sl.valid && sl.sig == sig) {
+            if (cudaGraphLaunch(sl.pre[layer], s) == cudaSuccess) {
+                ++st_.graph_replays;
+                post_publish(layer, s);
+                return;
+            }
+            graph_dead_[n] = true;
+            destroy_graph_slot(n);
+            if (!graph_logged_) {
+                graph_logged_ = true;
+                std::fprintf(stderr, "hydragen v2 graph: replay failed T=%d layer %d: %s (eager for T=%d from here)\n",
+                             n, layer, cudaGetErrorString(cudaGetLastError()), n);
+            }
+            ++st_.graph_eager_fallbacks;
+        } else if (layer == 0 && !graph_dead_[n]) {
+            // A signature miss is a row-set or pointer-set change: rebuild this T's whole set before layer 0 runs,
+            // so the window rides one capture through all its layers.
+            if (capture_graph_slot(n, s) && cudaGraphLaunch(exec_graphs_[n].pre[0], s) == cudaSuccess) {
+                ++st_.graph_replays;
+                post_publish(0, s);
+                return;
+            }
+            if (!graph_logged_ && !failed_) {
+                graph_logged_ = true;
+                std::fprintf(stderr, "hydragen v2 graph: capture failed T=%d: %s (eager for T=%d from here)\n",
+                             n, err_.c_str(), n);
+            }
+            graph_dead_[n] = true;
+            destroy_graph_slot(n);
+            ++st_.graph_eager_fallbacks;
+        } else {
+            ++st_.graph_eager_fallbacks;   // this T is dead, or the sig moved mid-window: the eager body
+        }
+    }
+    execute_pre_body(layer, s);
+    if (failed_) return;
+    post_publish(layer, s);
+}
+
+void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
@@ -1033,7 +1279,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     for (size_t r = 0; r < rows_.size(); ++r) {
         StreamCtx& c = streams_.at(rows_[r].stream_id);
         if (qsa) {
-            if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
+            // §337 (1): with the lazy gather on, begin_window already pulled this stream's sealed blocks into the
+            // dense copy (once, when it was dirty).  With it off this is the 811df2e1 site, unchanged.
+            if (!idx_lazy_gather_ &&
+                !gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
         }
@@ -1409,13 +1658,41 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
     if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaEventRecord(ev_pub_, s) != cudaSuccess) {
+        cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the publish staging failed"; return;
+    }
+}
+
+// §337: the eager half of the layer, run after the block front whether that front was issued eagerly or replayed
+// from a graph.  The event and the fork/join are the same calls in the same order as the 811df2e1 body.
+void CompositionHook::post_publish(int layer, cudaStream_t s) {
+    if (failed_) return;
+    const int n = (int) rows_.size();
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t N = g.n_embd, NFF = g.n_ff;
+    if (cudaEventRecord(ev_pub_, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
 
     // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
     // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
+    const std::string bp = "blk." + std::to_string(layer) + ".";
+    auto need = [&](const char* name) -> const sc::WeightRef* {
+        const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
+        if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                                                     " is not in the dense table"; }
+        return w;
+    };
+    auto native_of = [&](const sc::WeightRef* w, const char* name) -> bool {
+        if (!w) return false;
+        if (!w->native_data) {
+            failed_ = true;
+            err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                   " has no native image (the oracle runs the native pack; so must this core)";
+            return false;
+        }
+        return true;
+    };
     const sc::WeightRef* wgi = need("ffn_gate_inp_shexp.weight");
     const sc::WeightRef* wsg = need("ffn_gate_shexp.weight");
     const sc::WeightRef* wsu = need("ffn_up_shexp.weight");
@@ -2127,6 +2404,11 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     // cudaStreamSynchronize on the stream the copies rode.
     if (ck_str) { if (cudaStreamSynchronize(s) != cudaSuccess) return false; }
     else if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // §337 (1): the block carries idx_tail / idx_dead / idx_block_pos but NOT the pooled rows (they live in the
+    // pool's co-paged index component, and serializing them cost 62.5 MB per stream - see the note above
+    // state_bytes).  So an adopted stream's dense copy is empty against a cursor that says otherwise: dirty it,
+    // and the next begin_window re-gathers from the arena the adopted pages name.
+    c.idx_dirty = true;
     return true;
 }
 
