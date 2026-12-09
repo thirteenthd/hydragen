@@ -1541,15 +1541,26 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.
     const int64_t sb_bytes = hook.state_bytes(0);
     std::vector<uint8_t> sa((size_t) sb_bytes), sb((size_t) sb_bytes);
-    int64_t pos_a = -1, pos_b = -1;
-    if (!hook.save_state(0, sa.data(), &pos_a, ex.stream())) { std::printf("save_state A failed\n"); return 2; }
-    if (!hook.save_state(n_p, sb.data(), &pos_b, ex.stream())) { std::printf("save_state B failed\n"); return 2; }
-    if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("save sync\n"); return 2; }
-    {
-        const StreamStateBytes ss = StreamStateBytes::for_model(kCompiledGeometry, g_gdn_bf16);
-        auto bf2f = [](uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    // save_state tiles its block gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] |
+    // pos_next, and gdn_bytes ALONE covers the first two, so the tile sizes come from the field accessors.
+    const int64_t n_state = hook.state_gdn_state_bytes(), n_conv = hook.state_gdn_conv_bytes(),
+                  n_ple = hook.state_ple_bytes(), n_idx = hook.state_idx_bytes();
+    if (n_state + n_conv + n_ple + n_idx + 3 * (int64_t) sizeof(int64_t) != sb_bytes) {
+        std::printf("STATE TILE MISMATCH %lld + %lld + %lld + %lld + 24 != %lld\n",
+                    (long long) n_state, (long long) n_conv, (long long) n_ple, (long long) n_idx,
+                    (long long) sb_bytes);
+        ++g_failures;
+    }
+    auto bf2f = [](uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    for (int64_t st_i = 0; st_i < n_p; ++st_i) {
+        int64_t pos_a = -1, pos_b = -1;
+        if (!hook.save_state(st_i, sa.data(), &pos_a, ex.stream())) { std::printf("save_state A failed\n"); return 2; }
+        if (!hook.save_state(st_i + n_p, sb.data(), &pos_b, ex.stream())) { std::printf("save_state B failed\n"); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("save sync\n"); return 2; }
         double worst_rel = 0.0;
         size_t at = 0;
+        // exact_diff counts BIT differences (a float compare would call NaN != NaN a mismatch); rel_L2 is the
+        // tolerance the gate names, and it is only meaningful where the two sides are not already bit-equal.
         auto cmp_block = [&](int64_t bytes, const char* name, bool bf16) {
             double n2 = 0.0, d2 = 0.0;
             int64_t exact_diff = 0;
@@ -1562,34 +1573,37 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                     n2 += (x - y) * (x - y); d2 += x * x;
                 }
             } else {
+                const uint32_t* ua = (const uint32_t*) (sa.data() + at);
+                const uint32_t* ub = (const uint32_t*) (sb.data() + at);
                 const float* fa = (const float*) (sa.data() + at);
                 const float* fb = (const float*) (sb.data() + at);
                 for (int64_t i = 0; i < bytes / 4; ++i) {
-                    if (fa[i] != fb[i]) ++exact_diff;
+                    if (ua[i] != ub[i]) ++exact_diff;
                     const double x = fa[i], y = fb[i];
-                    n2 += (x - y) * (x - y); d2 += x * x;
+                    if (x == x && y == y) { n2 += (x - y) * (x - y); d2 += x * x; }
                 }
             }
             const double rel = d2 > 0 ? std::sqrt(n2 / d2) : (n2 > 0 ? 1.0 : 0.0);
             worst_rel = std::max(worst_rel, rel);
-            std::printf("state %-18s rel_L2 %.3e  exact_diff %lld\n", name, rel, (long long) exact_diff);
+            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld\n", (long long) st_i, name, rel,
+                        (long long) exact_diff);
             at += (size_t) bytes;
         };
-        cmp_block(ss.gdn_bytes, "gdn_state", g_gdn_bf16);
-        cmp_block(ss.conv_bytes, "gdn_conv", false);
-        cmp_block(ss.ple_bytes, "ple_hist", false);
-        cmp_block(hook.state_idx_bytes(), "qsa_indexer", false);
+        cmp_block(n_state, "gdn_state", g_gdn_bf16);
+        cmp_block(n_conv, "gdn_conv", false);
+        cmp_block(n_ple, "ple_hist", false);
+        cmp_block(n_idx, "qsa_indexer", false);
         at = (size_t) (sb_bytes - 3 * sizeof(int64_t));
         int64_t pa, pb;
         std::memcpy(&pa, sa.data() + at, 8); std::memcpy(&pb, sb.data() + at, 8);
-        std::printf("state ple_prev[0]: %lld vs %lld %s\n", (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        std::printf("state s%lld ple_prev[0]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
         std::memcpy(&pa, sa.data() + at + 8, 8); std::memcpy(&pb, sb.data() + at + 8, 8);
-        std::printf("state ple_prev[1]: %lld vs %lld %s\n", (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        std::printf("state s%lld ple_prev[1]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
         std::memcpy(&pa, sa.data() + at + 16, 8); std::memcpy(&pb, sb.data() + at + 16, 8);
-        std::printf("state pos_next:    %lld vs %lld %s\n", (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
-        std::printf("state pos_out:     %lld vs %lld %s\n", (long long) pos_a, (long long) pos_b,
+        std::printf("state s%lld pos_next:    %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        std::printf("state s%lld pos_out:     %lld vs %lld %s\n", (long long) st_i, (long long) pos_a, (long long) pos_b,
                     pos_a == pos_b ? "EXACT" : "DIFF");
-        std::printf("probe state worst_rel_L2 %.3e\n", worst_rel);
+        std::printf("probe state s%lld worst_rel_L2 %.3e\n", (long long) st_i, worst_rel);
         if (worst_rel >= 1e-5 || pos_a != pos_b) ++g_failures;
     }
 
