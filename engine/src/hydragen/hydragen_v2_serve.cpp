@@ -324,6 +324,9 @@ struct Slot {
     double pr_open = 0, pr_chunks = 0, pr_ck = 0, pr_close = 0, pr_tail = 0, pr_head = 0;
     int64_t pr_bulk_tok = 0, pr_tail_tok = 0;
     double pr_t_close = 0;             // wall at the end of the bulk_close that ended this request's pass
+    // §336-C2 (4): the prime breakdown describes admission, so it prints once per request.  The shipped trigger
+    // (`fed + 1 >= prompt_tokens`) stayed true for every decode row of a bulk-prefilled slot and reprinted it.
+    bool pr_printed = false;
 };
 
 struct Engine {
@@ -708,6 +711,26 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
     std::fprintf(stderr, "state %s: site=%s slot=%lld boundary=%lld pos_next=%lld bytes=%lld hash=%016llx\n",
                  verb, site, (long long) slot, (long long) (pos / E.geo.page_tokens * E.geo.page_tokens),
                  (long long) pos, (long long) need, (unsigned long long) fnv(blk, need));
+    // §336-C2 gate (c): the raw bytes, on disk, so the mid-chunk snapshot and the shipped end-of-chunk
+    // save_state at the SAME boundary can be compared with `cmp` and hashed with sha256sum - a 64-bit digest
+    // matching is strong evidence, a byte compare is the proof the gate asks for.  One file per (site, slot,
+    // pos_next); HYDRAGEN_V2_STATE_DUMP_DIR is unset in every board arm, so this never runs there.
+    static const char* dump_dir = [] {
+        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP_DIR");
+        return (v && *v) ? v : nullptr;
+    }();
+    if (dump_dir && std::strcmp(verb, "dump") == 0) {
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%s-slot%lld-pos%lld.bin", dump_dir, site,
+                      (long long) slot, (long long) pos);
+        if (FILE* f = std::fopen(path, "wb")) {
+            const size_t w = std::fwrite(blk, 1, (size_t) need, f);
+            std::fclose(f);
+            std::fprintf(stderr, "state dump file: %s (%zu/%lld bytes)\n", path, w, (long long) need);
+        } else {
+            std::fprintf(stderr, "state dump file: %s OPEN FAILED\n", path);
+        }
+    }
     const int64_t gs = E.hook.state_gdn_state_bytes(), gc = E.hook.state_gdn_conv_bytes(),
                   ph = E.hook.state_ple_bytes(), ix = E.hook.state_idx_bytes();
     const int64_t tl = need - gs - gc - ph - ix;
@@ -775,12 +798,16 @@ struct CkWall {
     ~CkWall() { acc += now_ms() - t0; ++n; }
 };
 
-void ck_save(Engine& E, Slot& r, const char* site) {
+void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
     CkWall ck_wall(E, E.ck_save_ms, E.ck_save_n);
-    if (!E.o.prefix_cache || r.keys.empty()) return;
+    // §336-C2 (2): `pre` is a state block the CALLER already filled at this boundary - the bulk pass's mid-chunk
+    // snapshot, captured inside the chunk that sealed it.  ck_save takes ownership either way: every path below
+    // either files the block or retires it, so a caller that hands one over never frees it.
+    auto refuse = [&]() { if (pre) ck_retire_block(E, pre, pre_bytes, true); };
+    if (!E.o.prefix_cache || r.keys.empty()) { refuse(); return; }
     const int64_t Q = E.n_qsa;
     const int64_t logical = (int64_t) r.keys.size();
-    if (logical * E.geo.page_tokens > E.o.prefix_cache_tokens) return;   // one conversation may not eat the window
+    if (logical * E.geo.page_tokens > E.o.prefix_cache_tokens) { refuse(); return; }   // one conversation may not eat the window
     // A boundary deeper than the budget is still worth saving on its own: the guard above stops a conversation
     // from growing past the window, and the trim below is what actually prices it.  What must not happen is a
     // save that pins more than the whole budget and starves the running streams - the claim path flushes the
@@ -789,12 +816,13 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     // its size grows with the depth of the boundary, so cut it at what THIS save needs and recycle only a block
     // that actually fits.  A deep boundary can never be written into a shallow block.
     const int64_t need = E.hook.state_bytes(r.id);
-    if (need <= 0) return;
+    if (need <= 0) { refuse(); return; }
+    if (pre && pre_bytes < need) { refuse(); return; }   // a short block cannot hold this boundary's state
     if (need > E.ckpt_bytes) E.ckpt_bytes = need;      // the high-water mark, for the census
-    char* blk = nullptr;
-    int64_t blk_bytes = 0;
-    bool blk_pinned = false;
-    for (size_t i = E.ckpt_free.size(); i-- > 0;) {
+    char* blk = pre;
+    int64_t blk_bytes = pre ? pre_bytes : 0;
+    bool blk_pinned = (pre != nullptr);   // the caller's snapshot block is pinned by construction
+    if (!blk) for (size_t i = E.ckpt_free.size(); i-- > 0;) {
         if (E.ckpt_free[i].bytes >= need) {
             blk = E.ckpt_free[i].p; blk_bytes = E.ckpt_free[i].bytes; blk_pinned = E.ckpt_free[i].pinned;
             E.ckpt_free_bytes -= blk_bytes;
@@ -818,7 +846,10 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     // that stream, and §334-B3 defect 1 caps a prompt block at the page edge so a boundary arrives only at
     // k == 0 of a window, after the previous window's cudaStreamSynchronize.  The block is therefore complete
     // when ck_dump_block hashes it below: save_state closes its own copies with one stream sync.
-    if (!E.hook.save_state(r.id, blk, &pos, E.ex.stream())) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
+    if (!pre && !E.hook.save_state(r.id, blk, &pos, E.ex.stream())) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
+    // A block the caller filled carries its own pos_next in the tail field save_state writes (composition.cpp's
+    // state layout), which is the boundary the snapshot was taken at.
+    if (pre) std::memcpy(&pos, pre + need - (int64_t) sizeof(int64_t), sizeof pos);
     // §334-B3 discriminator: the same page boundary can be filed from the bulk-prefill pass or from the prompt
     // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
     // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
@@ -986,6 +1017,16 @@ void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t
     for (const auto& t : top) std::fprintf(stderr, " %d=%.5f", t.second, (double) t.first);
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
+}
+
+// §336-C2 (3): the drain barrier.  The residency epoch pass can leave a batch of expert copies in flight on its
+// own stream; anything in the serve loop that moves the tier slots that batch is writing - the headroom guard, a
+// tier grow-back, the bulk pass's tier release, teardown - has to let it land first.  A no-op (no wait, no CUDA
+// call) when nothing is in flight, which is every arm that ran its epochs synchronously.
+void ck_drain_res(Engine& E, const char* site) {
+    std::string gerr;
+    if (!E.hook.drain_residency_async(gerr))
+        std::fprintf(stderr, "v2 residency drain (§336-C2, %s): %s\n", site, gerr.c_str());
 }
 
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
@@ -1212,6 +1253,8 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             }
             E.pool.release_free(want_bytes);
             std::string gerr;
+            // §336-C2 (3): growing the tier moves the slots a residency batch may be writing.  Land it first.
+            ck_drain_res(E, "grow-back");
             if (!E.hook.try_grow_expert_tier(512ll << 20, 128ll << 20, E.ex.stream(), gerr))
                 std::fprintf(stderr, "v2 vram grow-back (§336-B2): failed: %s\n", gerr.c_str());
         }
@@ -1315,6 +1358,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // admission and the request enters with the floor it needs.  The guard retires expert-tier tail segments.
     if (vram_guard()) {
         std::string gerr;
+        ck_drain_res(E, "admission");   // §336-C2 (3): the guard retires tier segments; a batch writing them lands first
         if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
             std::fprintf(stderr, "v2 vram guard (§336-A): admission shrink failed: %s\n", gerr.c_str());
     }
@@ -1388,7 +1432,18 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     const int64_t boundary = ((r.prompt_tokens - 1) / pt) * pt;
     if (boundary <= r.pos) return true;
     const int64_t need = boundary - r.pos;
-    const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need));
+    // §336-C2 (2): the prompt's last cells.  `boundary` is the deepest page edge strictly below prompt_tokens, so
+    // the shipped pass stops there and a window of prompt_tokens - boundary rows (1..64 of them) feeds the rest:
+    // on PRIME's 16,763 tokens that is 59 rows and, measured on the 336-C1 board, 743 ms of tail window.  With
+    // BULK_TAIL those cells ride the last chunk instead, and the state the sealed boundary needs is captured
+    // INSIDE that chunk at the boundary - so the checkpoint the next turn adopts is the same bytes, and the
+    // window that follows carries one row: the cell that answers.
+    const int64_t rem = E.hook.bulk_tail_enabled() ? (r.prompt_tokens - 1 - boundary) : 0;   // 0..pt-1
+    const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    // §336-C2 (3): bulk_open releases the expert tier to fit its buffers, so a residency batch still writing
+    // tier slots has to land before it.  This is also where a bulk pass stops the async pipeline for its own
+    // duration: the window epochs after it start a fresh batch.
+    ck_drain_res(E, "bulk-open");
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
     const bool pd = prime_diag();
     const double pr_o0 = pd ? now_ms() : 0.0;
@@ -1420,11 +1475,35 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     const double pr_l0 = pd ? now_ms() : 0.0;
     while (r.pos < boundary) {
         const int64_t pos = r.pos;
-        const int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
+        int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
+        // §336-C2 (2): the chunk that ends at the boundary also carries the prompt's last `rem` cells, so it has
+        // to fit the pass.  It normally does, because bulk_open was asked for `need + pt + rem` rows and the
+        // chunk width below is still capped by --prefill-chunk, so no shipped chunk boundary moves.  If the pass
+        // came back narrower (a 12 GB fit retry), take one page fewer HERE: this chunk becomes the penultimate
+        // one and the final chunk is a page plus the tail, which always fits the 256-row floor.  Never a
+        // sub-page chunk - a 20-row chunk would stage a whole pass's buffers for nothing.
+        int64_t tail = (rem > 0 && pos + take == boundary) ? rem : 0;
+        if (tail > 0 && take + tail > E.hook.bulk_rows()) {
+            if (take > pt) take -= pt;
+            else tail = 0;   // cannot carry it: this request falls back to the shipped window tail
+        }
+        // The snapshot block is allocated BEFORE the pages, because whether it exists decides how many pages
+        // this chunk claims.  ck_save takes ownership of it at the seal (or retires it), so nothing here frees
+        // it on a path where it was filled.
+        char* snap = nullptr;
+        int64_t snap_bytes = 0;
+        if (tail > 0) {
+            snap_bytes = E.hook.state_bytes(r.id);
+            if (snap_bytes <= 0 ||
+                cudaHostAlloc((void**) &snap, (size_t) snap_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                snap = nullptr; snap_bytes = 0; tail = 0;
+            }
+        }
         const int64_t n_pages = take / pt;
+        const int64_t n_alloc = n_pages + (tail > 0 ? 1 : 0);   // +1: the OPEN partial page the tail writes
         r.cur.clear();
-        r.cur.reserve((size_t) (n_pages * E.n_qsa));
-        for (int64_t j = 0; j < n_pages; ++j) {
+        r.cur.reserve((size_t) (n_alloc * E.n_qsa));
+        for (int64_t j = 0; j < n_alloc; ++j) {
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
                 if (pg == kNoPage && !E.ckpt.empty()) {
@@ -1449,7 +1528,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             std::fflush(stdout);
             return false;
         }
-        if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take, pos, E.ex.stream(), E.err)) {
+        // §336-C2 (2): `take + tail` rows, split inside the pass at `take`: the state at the sealed boundary is
+        // captured into `snap` there (composition.cpp's save_state, at its own offsets), and the tail cells
+        // continue from it.  With tail == 0 this is the dc5b2a0e call exactly (snap_at -1, no block).
+        if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
+                                 0, nullptr, nullptr, tail > 0 ? take : -1, snap)) {
+            if (snap) ck_retire_block(E, snap, snap_bytes, true);
             std::printf("ERR bulk_prefill: %s\n", E.err.c_str());
             std::fflush(stdout);
             return false;
@@ -1473,13 +1557,26 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                 r.sealed.push_back(owner);
             }
         }
-        r.cur.clear();
+        if (tail > 0) {
+            // The last page set is the OPEN partial page the tail cells wrote.  It is not sealed - the page is
+            // not full - so it stays in r.cur exactly as the window path leaves an open page, and the
+            // push_tables below publishes sealed pages plus this one.
+            r.cur.erase(r.cur.begin(), r.cur.end() - (long long) E.n_qsa);
+        } else {
+            r.cur.clear();
+        }
         if (any_dedup && !push_tables(E, r)) {
             std::printf("ERR tables: %s\n", E.err.c_str());
             std::fflush(stdout);
             return false;
         }
-        r.pos += take;
+        r.pos += take + tail;
+        if (tail > 0 && !r.keys.empty()) {
+            // The boundary's checkpoint is the block the pass filled INSIDE the chunk.  No second save_state:
+            // the bytes were captured at the boundary, before the tail cells moved the state past it.
+            ck_save(E, r, "bulk-tail-snap", snap, snap_bytes);
+            snap = nullptr;
+        }
         // §332: a slot mid-prompt has already sealed whole pages of a shared prefix, but the shipped path saves
         // only at the prompt end - so a stream that arrives later in the same wave finds the pages and no state,
         // and re-reads the whole chunk.  Saving at each sealed boundary inside the pass lets the second stream
@@ -1595,6 +1692,11 @@ bool run_window(Engine& E) {
             }
             CompositionHook::WindowRow w;
             w.stream_id = r.id; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+            // §336-C2 (1): a cell that is not the prompt's last one, and is not a decoded cell, answers nothing.
+            // The head (mix, LM-head GEMM, logits copy-out, the host read, the sample) is dead work for it, and
+            // finish_window drops those rows from its launch list.  The last prompt cell and every decode cell
+            // still emit, so a pure decode window - every window a reply runs in - is untouched.
+            w.need_logits = (p + 1 >= r.prompt_tokens);
             wrows.push_back(w);
             StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
             srows.push_back(sr);
@@ -1668,10 +1770,15 @@ bool run_window(Engine& E) {
         // the wrong row's distribution.  head_logits_ holds one row per window row; read it by row index, the
         // way the standalone harness does.
         const float* lg = E.hook.logits_row(wi);
+        const bool pr_last = prd && fed + 1 == r.prompt_tokens;   // §336-C1 (5): the row that answers token one
+        const double pr_h0 = pr_last ? now_ms() : 0.0;
+        // §336-C2 (1): a row that emits nothing has no logits to read, no token to sample and no answer to
+        // print.  Its cell was still fed to the model by this window - the KV, GDN, PLE and indexer state
+        // advanced exactly as before - so the only thing left for it is the slot's position.  With
+        // SKIP_PROMPT_LOGITS=0 the flag is true on every row and this is the dc5b2a0e path verbatim.
+        if (!w.need_logits) { ++r.pos; continue; }
         if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
-        const bool pr_last = prd && fed + 1 >= r.prompt_tokens;   // §336-C1 (5): the row that answers token one
-        const double pr_h0 = pr_last ? now_ms() : 0.0;
         cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
         if (v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
         if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
@@ -1680,12 +1787,17 @@ bool run_window(Engine& E) {
         }
         std::mt19937_64* use = &r.rng;
         const int32_t best = sample_row(row.data(), n_vocab, r, *use);
-        if (pr_last && r.pr_bulk) {
+        if (pr_last && r.pr_bulk && !r.pr_printed) {
             // §336-C1 (5): admission is complete at this row - the prompt's last cell has been fed and the
             // first answer token sampled - so this is where the prime's wall can be split.  `tail_win` is the
             // interval from the bulk_close that ended the pass to this row (it carries whatever else the
             // scheduler ran in between; the tail cells themselves are `tail_tok`), and `ck_save` is the part
             // of `chunks` that was checkpoint work.
+            // §336-C2 (4): the shipped trigger was `fed + 1 >= r.prompt_tokens`, which stays true for every
+            // DECODE row of a bulk-prefilled request - so the breakdown reprinted once per decoded token.  With
+            // the tail absorbed into the bulk pass (C2-2) that becomes one line per decode step of the longest
+            // request on the board.  The breakdown describes admission, so it prints at admission: the exact
+            // last prompt cell, once.
             r.pr_head += now_ms() - pr_h0;
             if (r.pr_t_close > 0.0) r.pr_tail = now_ms() - r.pr_t_close;
             const double pr_tot = r.pr_open + r.pr_chunks + r.pr_close + r.pr_tail + r.pr_head;
@@ -1694,6 +1806,7 @@ bool run_window(Engine& E) {
                          (long long) r.prompt_tokens, (long long) r.pr_bulk_tok, (long long) r.pr_tail_tok,
                          r.pr_open, r.pr_chunks, r.pr_ck, r.pr_close, r.pr_tail, r.pr_head, pr_tot);
             std::fflush(stderr);
+            r.pr_printed = true;
         }
         ++r.pos;
         // A prompt position feeds the model and answers nothing.  The answer starts at the position
@@ -2189,6 +2302,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
                              "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "
+                             "async %lld/%lld "
                              "| pcie entries %lld groups %lld\n",
                      (long long) hs.hit_entries, look,
                      look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0,
@@ -2200,6 +2314,11 @@ int main(int argc, char** argv) {
                      (long long) E.hook.residency_stats().mass_window,
                      (long long) E.hook.residency_stats().mass_bulk,
                      E.hook.residency_stats().ranking_is_window ? "window" : "combined",
+                     // §336-C2 (3): the async publish's own census - batches published by a poll at a window's
+                     // front (commits) versus batches whose copies had not retired when the poll ran
+                     // (deferred).  Both are ZERO host wait; a deferral costs a window of misses, not a stall.
+                     (long long) E.hook.residency_stats().async_commits,
+                     (long long) E.hook.residency_stats().async_deferred,
                      (long long) hs.pcie_entries, (long long) hs.pcie_groups);
         // §331d: the per-wave hit rate the frozen gate's C1 clause and the reference's C4 figure are actually
         // talking about.  `solo` counts only requests that never shared a decode window with another stream;

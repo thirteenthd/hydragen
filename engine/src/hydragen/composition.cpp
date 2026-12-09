@@ -137,6 +137,16 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 336-C1 switches - DEC_FAST %d HIT_TIMING %d PCIE_STAGED %d "
                          "CKPT_STREAM %d (0 = the 10e9ab46 path)\n",
                  (int) dec_fast_, (int) hit_timing_, (int) pcie_staged_, (int) ckpt_stream_);
+    // §336-C2: the decode-parity follow-on switches, read once here for the same reason (rule #4402).
+    // SKIP_PROMPT_LOGITS drops the head work of rows that answer nothing; BULK_TAIL lets the prompt's last
+    // cells ride the last bulk chunk with a mid-chunk state snapshot at the sealed boundary; RES_ASYNC moves
+    // the epoch swap's H2D onto its own stream behind the window's last-layer event.
+    skip_prompt_logits_ = env_on("HYDRAGEN_V2_SKIP_PROMPT_LOGITS", true);
+    bulk_tail_ = env_on("HYDRAGEN_V2_BULK_TAIL", true);
+    res_async_ = env_on("HYDRAGEN_V2_RES_ASYNC", true);
+    std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
+                         "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
+                 (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -476,6 +486,20 @@ bool CompositionHook::alloc_window(std::string& err) {
     if (cudaStreamCreateWithFlags(&sh_stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "CompositionHook: the shared-expert stream failed"; return false;
     }
+    // §336-C2 (3): the residency swap's own stream, plus the two disable-timing events that hand work to it -
+    // `ev_res_start_` is taken on the COMPUTE stream after the window's last layer (the copies wait on it, so
+    // no H2D can rewrite a slot a kernel is still reading), `ev_res_done_` closes the batch on the COPY stream
+    // (the publish polls it).  Non-blocking on purpose: this stream must never join the legacy default stream,
+    // which would put the whole device back in the wait.  Inert with RES_ASYNC=0 (no stream, no events).
+    if (res_async_) {
+        if (cudaStreamCreateWithFlags(&res_copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "CompositionHook: the residency copy stream failed"; return false;
+        }
+        if (cudaEventCreateWithFlags(&ev_res_start_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_res_done_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "CompositionHook: the residency copy events failed"; return false;
+        }
+    }
     return true;
 }
 
@@ -548,6 +572,15 @@ bool CompositionHook::sync_res_dev(cudaStream_t s, std::string& err) {
 }
 
 void CompositionHook::close() {
+    // §336-C2 (3): a batch still moving bytes lands before anything here is torn down - the events it is
+    // tracked by are destroyed at the bottom of this function, and the residency table it publishes into is
+    // the one the tier's own close reads.
+    if (open_ && res_svc_.async_pending()) {
+        std::string derr;
+        if (!res_svc_.drain_async(model_->experts(), res_, derr))
+            std::fprintf(stderr, "hydragen v2 composition: %s\n", derr.c_str());
+        res_dirty_ = true;
+    }
     if (tele_.on && tele_.windows > 0) {
         // The last window's GPU span has no following begin_window to close it; the stream is idle by here.
         if (win_pair_ && cudaEventSynchronize(ev_win_b_) == cudaSuccess) {
@@ -569,6 +602,11 @@ void CompositionHook::close() {
     for (auto& e : streams_) free_stream(e.second);
     streams_.clear();
     free_window();
+    // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
+    // tracking was drained at the top of this function.
+    if (ev_res_start_) { cudaEventDestroy(ev_res_start_); ev_res_start_ = nullptr; }
+    if (ev_res_done_) { cudaEventDestroy(ev_res_done_); ev_res_done_ = nullptr; }
+    if (res_copy_stream_) { cudaStreamDestroy(res_copy_stream_); res_copy_stream_ = nullptr; }
     // §336-C1 (3): the mode-2 PCIe staging belongs to open(), not to a window - it outlives every bulk pass and
     // every tier release, and it exists only when pcie_frac > 0 && pcie_staged_.
     if (pcie_staging_) cudaFree(pcie_staging_);
@@ -798,6 +836,13 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         // §328 A1: the tier rebuild inside the window's front (only when a rebuild actually happened).
         if (tele_.on && tele_was_released) tele_restore(tele_now_ms() - tele_r0, err);
     }
+    // §336-C2 (3): publish the residency batch the PREVIOUS window queued, here at the window's front and
+    // before any layer plans a pool.  A poll, never a wait: if the copies retired, the pairs enter the
+    // residency table and this window can hit them; if they did not, they stay misses for one more window and
+    // the census counts a deferral.  Either way the host did not stop.
+    if (res_async_ && res_svc_.async_pending() &&
+        res_svc_.commit_async(model_->experts(), res_))
+        res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
@@ -1684,6 +1729,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
 }
 
 // ------------------------------------------------------------------ the head (verify.cpp:2530-2645)
+// §336-C2 (1): the emit list - which window rows the head must answer for.  A row feeding a prompt cell emits
+// nothing, and skipping it drops that row's output_hc mix, its LM-head GEMM and its logits copy-out.  With
+// SKIP_PROMPT_LOGITS=0, or when every row emits (every decode window), the list is 0..T-1 and finish_window's
+// launch sequence is the shipped one exactly.
+int CompositionHook::build_emit(const std::vector<WindowRow>& rows) {
+    emit_n_ = 0;
+    for (int t = 0; t < (int) rows.size() && emit_n_ < kTeleMaxT; ++t)
+        if (!skip_prompt_logits_ || rows[(size_t) t].need_logits) emit_[emit_n_++] = t;
+    return emit_n_;
+}
+
 bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
     if (failed_) { err = err_; return false; }
     const int T = (int) rows.size();
@@ -1697,20 +1753,36 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     if (!hn || !hd || !hu) { err = "finish_window: an output_hc_* weight is missing"; return false; }
     static const bool head_mix_multi = env_on("STRATA_HEAD_MIX_MULTI", true);
     static const bool mmvq_il = env_on("STRATA_MMVQ_IL", true);
-    for (int h0 = 0; h0 < T; h0 += sk::kFusedGrMaxT) {
-        const int HT = std::min(T - h0, sk::kFusedGrMaxT);
+    // §336-C2 (3): the window's last-layer mark, taken on the COMPUTE stream before the LM head.  Everything the
+    // window's layers queued sits ahead of it, and the residency copies queued later on the COPY stream wait on
+    // it - which is what lets an epoch's H2D leave the window's stream without racing a kernel that is still
+    // reading the victim's slot.  Inert with RES_ASYNC=0.
+    if (res_async_ && ev_res_start_ && cudaEventRecord(ev_res_start_, s) != cudaSuccess) {
+        err = "finish_window: the residency start event failed to record"; return false;
+    }
+    // §336-C2 (1): the head runs on the EMITTING rows only.  A row feeding a prompt cell has no token to
+    // sample, and paying for it is pure waste: the output_hc mix reads HC*N per row, the LM head is a full
+    // n_vocab GEMM per row, and the copy-out is n_vocab floats per row.  On a 16-row prompt window that is 15
+    // rows of head nobody reads; on a 4-row window, 3.  The fix is an emit list, not a new code path: when
+    // every row emits the list is 0..T-1, so the launches, their arguments and their order are exactly the
+    // dc5b2a0e ones - which is why SKIP_PROMPT_LOGITS=0, and every decode window where every row answers, stay
+    // bit-identical by construction rather than by hope.
+    const int ne = build_emit(rows);
+    for (int h0 = 0; h0 < ne; h0 += sk::kFusedGrMaxT) {
+        const int HT = std::min(ne - h0, sk::kFusedGrMaxT);
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && model_->head().loaded();
         bool q8_head = false;
         if (mix_q8) {
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
-            for (int t = h0; t < h0 + HT; ++t) {
-                sk::FusedGrArgs& a = fa[t - h0];
+            for (int k = 0; k < HT; ++k) {
+                const int t = emit_[h0 + k];
+                sk::FusedGrArgs& a = fa[k];
                 a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
-                a.mixed = head_mixed_ + (size_t) t * N;
+                a.mixed = head_mixed_ + (size_t) k * N;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else if (head_mix_multi && model_->head().loaded()) {
@@ -1719,12 +1791,13 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 err = "finish_window: the output_hc_* weights have the wrong engine forms"; return false;
             }
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
-            for (int t = h0; t < h0 + HT; ++t) {
-                sk::FusedGrArgs& a = fa[t - h0];
+            for (int k = 0; k < HT; ++k) {
+                const int t = emit_[h0 + k];
+                sk::FusedGrArgs& a = fa[k];
                 a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
-                a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC; a.mixed = head_mixed_ + (size_t) t * N;
+                a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC; a.mixed = head_mixed_ + (size_t) k * N;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else {
@@ -1745,19 +1818,31 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                             head_logits_ + (size_t) h0 * g.n_vocab, (int) N, (int) g.n_vocab, HT, (void*) s);
         }
     }
-    for (int t = 0; t < T; ++t) {
-        StreamCtx& c = streams_.at(rows[t].stream_id);
-        if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) t * g.n_vocab, (size_t) g.n_vocab * 4,
+    // The copy-out stays per row and per stream - row wi's logits belong in ITS stream's buffer - but it walks
+    // the emit list, and slice k is the row the head wrote for emit_[k].  A row that emits nothing leaves its
+    // buffer untouched; the serve loop only reads that buffer after sample_row, which a pure prompt window skips.
+    for (int k = 0; k < ne; ++k) {
+        StreamCtx& c = streams_.at(rows[emit_[k]].stream_id);
+        if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) k * g.n_vocab, (size_t) g.n_vocab * 4,
                             cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
             err = "finish_window: the logits copy-out failed"; return false;
         }
     }
-    // The epoch boundary sits here, after every kernel of the window has been queued on this stream:
-    // the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
-    // after its last read and before the next window's grouped launch.  No wait node, no host sync.
-    if (!res_.empty() && !res_svc_.epoch_window_end(model_->experts(), model_->expert_source(),
-                                                   res_, (void*) s, err, &model_->expert_ranking())) {
-        failed_ = true; err_ = err; return false;
+    // The epoch boundary sits here, after every kernel of the window has been queued on this stream.
+    // SHIPPED: the swap's copies queue behind them on the SAME stream, so the driver orders a slot's rewrite
+    // after its last read and before the next window's grouped launch.  No wait node, no host sync - but the
+    // serve loop's stream sync then drains them too, and that is the term §336-C2 (3) moves off the token path.
+    // ASYNC: the copies go to the hook's copy stream behind the last-layer event taken above, the victims leave
+    // the residency table at once, and the incoming pairs publish when the copies retire (see begin_window).
+    if (!res_.empty()) {
+        const bool use_async = res_async_ && res_copy_stream_ && ev_res_start_ && ev_res_done_;
+        const bool ok = use_async
+            ? res_svc_.epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
+                                              (void*) res_copy_stream_, (void*) ev_res_start_,
+                                              (void*) ev_res_done_, err, &model_->expert_ranking())
+            : res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
+                                        &model_->expert_ranking());
+        if (!ok) { failed_ = true; err_ = err; return false; }
     }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
     st_.res_epochs = res_svc_.stats().epochs;
@@ -1857,7 +1942,31 @@ const float* CompositionHook::logits_dev(int64_t stream_id) const {
 const float* CompositionHook::logits_row(size_t row) const {
     // head_logits_ is MT_ rows wide; a row past the window is out of the window's data.
     if (row >= (size_t) MT_) return nullptr;
-    return head_logits_ + row * (size_t) model_->geometry().n_vocab;
+    // §336-C2 (1): the head wrote its slices in EMIT order, so a window row is found by looking it up.  While
+    // every row emits this is `head_logits_ + row * n_vocab` exactly - the shipped expression.  A row that
+    // emits nothing has no slice: nullptr, and the serve loop never asks for one (it skips sample_row there).
+    const int64_t n_vocab = model_->geometry().n_vocab;
+    for (int k = 0; k < emit_n_; ++k)
+        if ((size_t) emit_[k] == row) return head_logits_ + (size_t) k * (size_t) n_vocab;
+    return nullptr;
+}
+
+// §336-C2 (3): the two halves of the async publish, from the serve loop's side.
+// `commit_residency_async` is the poll - it runs at the front of begin_window and never waits.
+// `drain_residency_async` is the barrier - it waits once, and the serve loop calls it before anything that
+// moves tier slots or reads slot bytes from the host (bulk_open, the headroom guard, a tier grow, close).
+bool CompositionHook::commit_residency_async() {
+    if (!open_ || !res_svc_.async_pending()) return false;
+    const bool got = res_svc_.commit_async(model_->experts(), res_);
+    if (got) res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
+    return got;
+}
+
+bool CompositionHook::drain_residency_async(std::string& err) {
+    if (!open_ || !res_svc_.async_pending()) return true;
+    if (!res_svc_.drain_async(model_->experts(), res_, err)) return false;
+    res_dirty_ = true;
+    return true;
 }
 
 void CompositionHook::residency_break(int64_t min_swaps) {

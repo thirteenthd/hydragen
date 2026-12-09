@@ -97,6 +97,11 @@ public:
         int64_t token = 0;
         int64_t pos = 0;        ///< absolute cell index (0-based) this row writes
         bool first = false;     ///< the stream's first token: zero the state and broadcast R
+        /// §336-C2 (1): does this row ANSWER anything?  A row that feeds a prompt cell has no token to
+        /// sample, so its output_hc mix, its `native_mmvq_il` row and its logits copy-out are dead work.
+        /// The caller sets it (`pos + 1 >= prompt_tokens`); HYDRAGEN_V2_SKIP_PROMPT_LOGITS=0 leaves the
+        /// head running for every row exactly as dc5b2a0e did.
+        bool need_logits = true;
     };
 
     /// Window prep, OUTSIDE the layer loop and outside any capture: embed the token, broadcast the residual,
@@ -170,7 +175,16 @@ public:
     bool bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                       std::string& err, int64_t logits_stride = 0,
                       void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
-                      void* cb_ctx = nullptr);
+                      void* cb_ctx = nullptr,
+                      /// §336-C2 (2): mid-chunk durable-state snapshot.  With `snap_at` in (0, n) - always a
+                      /// multiple of the page width - the pass runs [pos0, pos0+snap_at) as one chunk, copies
+                      /// the stream's durable state (GDN state+conv, PLE history, per-QSA indexer running
+                      /// state, the two PLE predecessors, and pos_next = pos0+snap_at) into the caller's
+                      /// `snap_host` at the EXACT byte offsets `save_state` writes, then runs the remainder as
+                      /// a second chunk.  The caller gets the checkpoint the sealed boundary needs without a
+                      /// second save_state, so the prompt's last cells can ride the same chunk.  -1/nullptr is
+                      /// the dc5b2a0e single-chunk path.
+                      int64_t snap_at = -1, void* snap_host = nullptr);
 
     struct BulkStats {
         int64_t chunks = 0;           ///< prompt chunks the pass has read
@@ -187,6 +201,9 @@ public:
     // The chunk width the open pass actually holds: a 12 GB card may have shrunk it (bulk_open's fit retry), so a
     // caller that asks for a bigger chunk is refused.  0 when the pass is not open.
     int64_t bulk_rows() const { return pf_ ? pf_rows_ : 0; }
+    /// §336-C2 (2): whether the prompt's last cells may ride the last bulk chunk (HYDRAGEN_V2_BULK_TAIL).
+    /// The serve loop asks once per request, never per chunk.
+    bool bulk_tail_enabled() const { return bulk_tail_; }
 
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
@@ -197,6 +214,17 @@ public:
     /// §328 A2: what the residency policy saw - the two routing histograms it ranks by, and which one the last
     /// epoch read.  The census line prints it so a tier that is cold is attributable, not guessed.
     const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
+
+    /// §336-C2 (3): the async residency batch, published without a host wait.
+    /// `commit_residency_async` polls the copy event and publishes the pending (layer, incoming, slot)
+    /// entries if it retired; it runs at the FRONT of begin_window, before any layer plans a pool, so a
+    /// window never reads a slot whose H2D is still in flight.  Returns true when it published.
+    bool commit_residency_async();
+    /// Block once on the copy event and publish.  Required before anything that moves tier slots, shrinks or
+    /// grows the tier, or reads slot bytes back (bulk_open, ensure_vram_headroom, try_grow_expert_tier, a
+    /// break_epoch transition refill, close): those would race the in-flight H2D.
+    bool drain_residency_async(std::string& err);
+    bool residency_async_pending() const { return res_svc_.async_pending(); }
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
@@ -470,6 +498,41 @@ private:
     uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
     static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
     int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HYDRAGEN_V2_PCIE_CAP overrides)
+
+    // ---- §336-C2: three more switches, the same law (env_bool default-ON; =0 restores dc5b2a0e byte for
+    // byte, rule #4402).  Resolved once in open(); nothing reads the environment per layer.
+    // (1) HYDRAGEN_V2_SKIP_PROMPT_LOGITS: a window row that feeds a prompt cell answers nothing, so the
+    //     output_hc mix, the `native_mmvq_il` row and the logits copy-out for that row are dead work.
+    //     finish_window runs the head over the EMITTING rows only and maps `logits_row` through the emit list;
+    //     with every row emitting, the emit list is the identity and the launches are the dc5b2a0e launches.
+    // (2) HYDRAGEN_V2_BULK_TAIL: the prompt's last cells ride the last bulk chunk instead of a window.  The
+    //     pass splits that chunk at the sealed page boundary, snapshots the stream's durable state into the
+    //     caller's host block at save_state's byte offsets, and continues - see `bulk_prefill`'s snap_at.
+    // (3) HYDRAGEN_V2_RES_ASYNC: the epoch swap's H2D rides its own stream behind an event taken after the
+    //     window's last layer, so the serve's `cudaStreamSynchronize(ex.stream())` no longer waits for
+    //     residency bytes.  Victims leave the hook's residency table at ISSUE time (so the next window cannot
+    //     read a slot being overwritten) and the incoming pairs publish at the next begin_window once the
+    //     copy event retires.
+    bool skip_prompt_logits_ = false;   ///< HYDRAGEN_V2_SKIP_PROMPT_LOGITS (default ON)
+    bool bulk_tail_ = false;            ///< HYDRAGEN_V2_BULK_TAIL (default ON)
+    bool res_async_ = false;            ///< HYDRAGEN_V2_RES_ASYNC (default ON)
+    cudaStream_t res_copy_stream_ = nullptr;                    ///< (3): the epoch swap's H2D stream
+    cudaEvent_t ev_res_start_ = nullptr, ev_res_done_ = nullptr; ///< disable-timing: last layer done / copies done
+    /// §336-C2 (1): the window rows the head actually answered, in slice order, plus how many.  `logits_row`
+    /// maps a window row to its slice through this; while every row emits it is the identity (0..T-1).
+    int emit_[kTeleMaxT] = {};   // window rows 0..kWindowMaxT, the same span kTeleMaxT prices
+    int emit_n_ = 0;
+    /// §336-C2 (1): fill emit_ with the window rows the head must answer for; returns how many there are.
+    int build_emit(const std::vector<WindowRow>& rows);
+    /// §336-C2 (2): one chunk of the prompt pass, the dc5b2a0e body verbatim.  `bulk_prefill` is the wrapper
+    /// that validates, splits at `snap_at`, snapshots between the two ranges, and calls this twice.
+    bool bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
+                            std::string& err, int64_t logits_stride,
+                            void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
+                            void* cb_ctx);
+    /// §336-C2 (2): the durable-state capture between the two ranges, at save_state's exact offsets.
+    bool bulk_snapshot_state(int64_t stream_id, void* snap_host, int64_t pos_next_at_snap,
+                             cudaStream_t s, std::string& err);
 
     // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
     // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout

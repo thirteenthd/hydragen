@@ -166,6 +166,13 @@ public:
         int64_t verify_checked = 0;    // read-backs compared
         int64_t verify_bad = 0;        // and the mismatches: a slot the table names resident holds other bytes
         int64_t verify_skipped = 0;    // slots that changed hands before the re-checkpoint, so not comparable
+        // §336-C2 (3): the async publish census.  `commits` are batches whose copy event had retired at the
+        // next begin_window, so they published with ZERO host wait; `deferred` are batches that had not
+        // retired and stayed unpublished for another window (their pairs read as misses meanwhile, which is
+        // the cost this clause prices).  `pending_swaps` is the pairs currently in flight.
+        int64_t async_commits = 0;
+        int64_t async_deferred = 0;
+        int64_t async_pending_swaps = 0;
     };
 
     ResidencyService() = default;
@@ -229,6 +236,31 @@ public:
     bool epoch_window_end(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
                           std::vector<int32_t>& res, void* stream, std::string& err,
                           const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
+
+    /// §336-C2 (3): the SAME decision, with the copies on their own stream instead of the window's.
+    /// `ev_start` was recorded on the compute stream after the window's last layer, so
+    /// `cudaStreamWaitEvent(copy_stream, ev_start)` orders every H2D after the last kernel that could READ the
+    /// victim slot.  The victims leave `res` immediately (the next window cannot name a slot being rewritten)
+    /// and the incoming pairs are stashed: `commit_async` publishes them once the copies retire.  The
+    /// transition refill (break_epoch) and any batch still in flight fall back to the shipped synchronous
+    /// publish inside this call, so a caller can arm the async path unconditionally.
+    bool epoch_window_end_async(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+                                std::vector<int32_t>& res, void* compute_stream, void* copy_stream,
+                                void* ev_start, void* ev_done, std::string& err,
+                                const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
+    /// Poll the copy event: retired, publish the stashed pairs in `res` and ExpertCache's table and return
+    /// true; not retired, leave everything as it is (the pairs stay misses) and return false.  No host wait.
+    bool commit_async(strata::core::ExpertCache& cache, std::vector<int32_t>& res);
+    /// Block on the copy event once and publish.  Call before anything that moves tier slots or reads slot
+    /// bytes back: bulk_open, ensure_vram_headroom, try_grow_expert_tier, a transition refill, close.
+    bool drain_async(strata::core::ExpertCache& cache, std::vector<int32_t>& res, std::string& err);
+    bool async_pending() const { return !pending_.empty(); }
+
+    /// §336-C2 (3): the tier moved - slots at or above `slot` no longer exist.  Scrub them from the residency
+    /// table AND from a batch whose publish is still pending, or that publish would hand the kernel a slot that
+    /// is not there.  The copies themselves are safe: every tier move (bulk_open's release, a headroom shrink,
+    /// a borrow) waits for the device before it unmaps, and that wait retires the copy stream's work first.
+    void invalidate_at_or_above(int64_t slot);
 
 private:
     void free_staging();
@@ -297,6 +329,22 @@ private:
     bool verify_sample_ = false;    ///< §331e: does THIS decision take checksum samples (verify_stride gate)
     int64_t verify_taken_ = 0;      ///< samples taken for the decision now publishing (reset at each boundary)
     void* verify_stream_ = nullptr; ///< the stream the sampled copies were enqueued on
+
+    /// §336-C2 (3): a swap whose H2D is in flight on the copy stream.  The victim is already gone from `res`
+    /// (it was evicted at issue time, so no window can read the slot being rewritten); the incoming pair is
+    /// published by `publish_pending` when the copies retire.  `victim >= 0` records the ExpertCache::replace
+    /// that has to happen at publish, not at issue.
+    struct Pending { int32_t layer, victim, incoming, slot; int64_t bytes; };
+    std::vector<Pending> pending_;
+    /// Set for the duration of one epoch_window_end_async call: the copies go to `async_copy_` behind
+    /// `async_ev_start_` and the publish is deferred.  Null = the shipped synchronous publish.  `void*` rather
+    /// than cudaStream_t/cudaEvent_t for the same reason the rest of this header takes streams as void*: it is
+    /// included by TUs that do not pull in the CUDA headers.
+    void* async_copy_ = nullptr;
+    void* async_ev_start_ = nullptr, *async_ev_done_ = nullptr;
+    void* async_compute_ = nullptr;   ///< the window's stream, for the verify sampler's ordering note
+    /// Publish the stashed pairs (ExpertCache's table + the hook's residency table + the verify sample).
+    void publish_pending(strata::core::ExpertCache& cache, std::vector<int32_t>& res);
 };
 
 }  // namespace hydragen

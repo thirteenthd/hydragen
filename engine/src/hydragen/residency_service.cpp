@@ -230,6 +230,10 @@ void ResidencyService::close() {
     adaptive_ = false;
     n_layers_ = n_expert_ = 0;
     cfg_ = Config{};
+    // §336-C2 (3): the service does not own the copy stream or its events (the hook does, and destroys them in
+    // its own close), so closing here only drops what it owns: the unpublished batch and the arm flags.
+    pending_.clear();
+    async_copy_ = async_ev_start_ = async_ev_done_ = async_compute_ = nullptr;
 }
 
 bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
@@ -238,6 +242,11 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     if (!cfg_.enabled || res.empty()) return true;
     const int64_t live_slots = cache.slots();
     if (live_slots <= 0) return true;   // tier physically released (e.g. during bulk prime)
+    // §336-C2 (3): a batch whose H2D is still in flight lands BEFORE this decision publishes anything, or a
+    // second plan could retarget a slot the first batch is rewriting.  In the common case commit_async already
+    // published it at the next window's front and this is a no-op; it fires only when the copies outlived a
+    // whole window, which is the case the async clause has to price honestly.
+    if (!pending_.empty() && !drain_async(cache, res, err)) return false;
     // §331 ewma: the score decays once per WINDOW, which is the cadence the frozen comparator runs its
     // adaptation at (`--adapt-every 1 --adapt-decay 0.97`, and the v2 serve command line carries those flags
     // even though the v2 core has no consumer for them).  The shipped epoch histogram decays once per
@@ -476,9 +485,27 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     src.advise_pairs(advise.data(), (int64_t) advise.size());
     st_.warm_ns += ns_since(t_warm);
 
+    // §336-C2 (3): the async arm.  The copies ride the residency service's own stream, gated behind the event
+    // the window recorded after its LAST layer, so the serve's stream sync no longer waits for them and the
+    // H2D overlaps the LM head, the sampling and the next window's front.  Two conditions keep it honest: at
+    // most one batch may be in flight (the eviction below is only safe while nothing else retargets slots), and
+    // this must not be a transition refill - break_epoch seats hundreds of pairs at once and the tier restore's
+    // publish is what the first decode window reads.  Either way the shipped publish runs, byte-identical.
+    const bool amode = async_copy_ != nullptr && !transition_refill && pending_.empty();
+    if (amode &&
+        cudaStreamWaitEvent(static_cast<cudaStream_t>(async_copy_),
+                            static_cast<cudaEvent_t>(async_ev_start_), 0) != cudaSuccess) {
+        err = "residency epoch async: the copy stream could not wait on the window's event";
+        return false;
+    }
     // For large bulk refills (>= 64 blobs, e.g. prompt->decode tier restore after bulk prime), stage through a
     // tiny pinned double-buffer so PCIe runs at pinned DMA bandwidth instead of pageable bounce-buffer speed.
-    bool use_pin = plan.size() >= 64 && lay.max_blob > 0;
+    // §336-C2 (3): the async arm never stages.  The staging ring's reuse needs an event wait on the stream the
+    // copy ran on, and a host wait inside finish_window is exactly what this arm exists to remove; the copies
+    // go straight from the arena's host pages, which is the shipped small-plan path (the driver pipelines its
+    // own bounce buffer for a pageable H2D, and §335 measured the pinned ring to be net-negative below the
+    // bulk-refill sizes anyway).
+    bool use_pin = plan.size() >= 64 && lay.max_blob > 0 && !amode;
     // §335-P2B(b): with HYDRAGEN_V2_RES_DIRECT the epoch DMAs pinned source ranges straight into the slot and stages
     // only the unpinned remainder, through a deeper ring.  A failed deep-ring allocation leaves the shipped path.
     bool deep = false;
@@ -533,13 +560,17 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
         st_.stage_ns += ns_since(t_stage);
         auto t_issue = std::chrono::steady_clock::now();
-        if (!cache.fill_slot(s.slot, copy_src, stream, err, nb)) {
+        // §336-C2 (3): in the async arm the copy rides the residency stream (already ordered behind the
+        // window's last-layer event); otherwise it rides the window's stream exactly as before.
+        if (!cache.fill_slot(s.slot, copy_src, amode ? async_copy_ : stream, err, nb)) {
             err = "residency epoch: slot " + std::to_string(s.slot) + ": " + err;
             return false;
         }
         if (direct) {
-            // #1237: the queued copy reads a buffer this source handed out; it is not recycled under it.
-            src.note_async_read(copy_src, stream);
+            // #1237: the queued copy reads a buffer this source handed out; it is not recycled under it.  The
+            // note names the stream the copy was queued on, which in the async arm is the residency stream, not
+            // the window's.
+            src.note_async_read(copy_src, amode ? async_copy_ : stream);
             ++res_direct_n_;
         } else if (use_pin) {
             cudaEventRecord(static_cast<cudaEvent_t>(deep ? res_stage_ev_[h] : pin_ev_[h]), cu_s);
@@ -547,16 +578,26 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             if (deep) ++res_staged_n_;
         }
         int32_t* r = &res[(size_t) s.layer * (size_t) n_expert_];
-        if (s.victim >= 0) {
-            cache.replace(s.layer, s.victim, s.incoming);
-            r[s.victim] = sc::kNotResident;
+        if (amode) {
+            // Evict now, publish later.  The victim leaves the hook's table at issue time, so the NEXT window
+            // cannot name the slot this copy is rewriting; the incoming pair is not published until the copy
+            // event retires, so no window can read half-written bytes.  ExpertCache's own table moves at
+            // publish, in the same order the shipped path uses it (replace for a swap, assign_slot for a seat).
+            if (s.victim >= 0) r[s.victim] = sc::kNotResident;
+            pending_.push_back({s.layer, s.victim, s.incoming, s.slot, nb});
         } else {
-            cache.assign_slot(s.layer, s.incoming, s.slot);
+            if (s.victim >= 0) {
+                cache.replace(s.layer, s.victim, s.incoming);
+                r[s.victim] = sc::kNotResident;
+            } else {
+                cache.assign_slot(s.layer, s.incoming, s.slot);
+            }
+            r[s.incoming] = s.slot;
         }
-        r[s.incoming] = s.slot;
         // §331 integrity: sample a few published slots per epoch and re-read them at the next boundary, so the
         // claim tested is "the bytes in VRAM are the arena bytes of the expert the table names", not "a copy ran".
-        if (cfg_.verify_per_epoch > 0 && verify_sample_ && verify_taken_ < cfg_.verify_per_epoch) {
+        // The async arm defers the sample to publish (a read-back of a copy still in flight is not a test).
+        if (!amode && cfg_.verify_per_epoch > 0 && verify_sample_ && verify_taken_ < cfg_.verify_per_epoch) {
             verify_pending_.push_back({s.layer, s.incoming, s.slot, nb});
             verify_stream_ = stream;
             ++verify_taken_;
@@ -570,6 +611,17 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         ++st_.swaps;
         ++st_.last_epoch_swaps;
         st_.copy_bytes += nb;
+    }
+    if (amode) {
+        // One event closes the batch: everything the copy stream was told to do sits behind it.  The next
+        // begin_window polls it (commit_async) and publishes with ZERO host wait; drain_async waits on it.
+        if (cudaEventRecord(static_cast<cudaEvent_t>(async_ev_done_),
+                            static_cast<cudaStream_t>(async_copy_)) != cudaSuccess) {
+            err = "residency epoch async: the copy-stream event failed to record";
+            return false;
+        }
+        async_compute_ = stream;   // the verify sampler reads back against this stream (expert_cache.hpp:239-244)
+        st_.async_pending_swaps = (int64_t) pending_.size();
     }
     if (use_pin && staged > 0) {
         // Ensure the last two pinned buffers have finished DMA before returning (caller may call again immediately).
@@ -595,6 +647,109 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     st_.mass_window >>= cfg_.decay_shift;
     st_.mass_bulk >>= cfg_.decay_shift;
     return true;
+}
+
+// ---------------------------------------------------------------- §336-C2 (3): the async publish
+//
+// WHY THE COPIES LEAVE THE WINDOW'S STREAM.  The shipped epoch pass queues its H2D on the window's own stream:
+// that is what orders a slot's rewrite after its last read, and it costs nothing in correctness.  It costs
+// decode time in throughput, because the serve loop's `cudaStreamSynchronize(E.ex.stream())` after
+// finish_window drains the whole queue - the LM head, the logits copy-out, AND every residency byte the epoch
+// queued.  §330 P0 timed the pass by phase and §329 P2 put ~11 ms of every T=1 window outside every
+// instrumented span; this arm moves that term off the token path's critical line.
+//
+// What replaces the stream ordering is an event and an eviction:
+//   * `ev_start` is recorded on the compute stream at the top of finish_window - after the last layer's
+//     kernels, before the LM head - and the copy stream waits on it, so no copy can start while a kernel is
+//     still READING the victim's slot.
+//   * the victim leaves the hook's residency table at issue time, so the next window cannot name that slot, and
+//     the incoming pair is not in the table until its bytes are provably in place.  The table is what the pool
+//     plans against (`disp_.host_res`), so the eviction is the whole safety argument on the read side.
+// The publish itself is a host-side table write, so it can wait for the copies to retire without costing a
+// kernel launch: `commit_async` polls at the next window's front and publishes if the event retired (zero
+// wait), or leaves the pairs as misses for one more window (the deferred census).
+
+bool ResidencyService::epoch_window_end_async(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+                                              std::vector<int32_t>& res, void* compute_stream,
+                                              void* copy_stream, void* ev_start, void* ev_done,
+                                              std::string& err,
+                                              const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking) {
+    if (copy_stream == nullptr || ev_start == nullptr || ev_done == nullptr)
+        return epoch_window_end(cache, src, res, compute_stream, err, fallback_ranking);
+    async_copy_ = copy_stream;
+    async_ev_start_ = ev_start;
+    async_ev_done_ = ev_done;
+    const bool ok = epoch_window_end(cache, src, res, compute_stream, err, fallback_ranking);
+    // The arm is off for the next call.  async_ev_done_ and async_compute_ stay armed: they belong to the
+    // batch this call may have left in flight, and commit/drain/verify need them until it publishes.
+    async_copy_ = nullptr;
+    async_ev_start_ = nullptr;
+    if (!ok && !pending_.empty()) {
+        // A copy failed mid-batch: the slots it was rewriting are not trustworthy and no event was recorded,
+        // so drop the batch rather than publish pairs whose bytes may be partial.  The victims are already out
+        // of the table, which is the safe direction (they read as misses, never as half-written hits).
+        pending_.clear();
+        st_.async_pending_swaps = 0;
+    }
+    return ok;
+}
+
+void ResidencyService::publish_pending(sc::ExpertCache& cache, std::vector<int32_t>& res) {
+    for (const auto& p : pending_) {
+        int32_t* r = &res[(size_t) p.layer * (size_t) n_expert_];
+        if (p.victim >= 0) cache.replace(p.layer, p.victim, p.incoming);
+        else cache.assign_slot(p.layer, p.incoming, p.slot);
+        r[p.incoming] = p.slot;
+        // §331 integrity, deferred half: the read-back now tests bytes that are provably in the slot.
+        if (cfg_.verify_per_epoch > 0 && verify_sample_ && verify_taken_ < cfg_.verify_per_epoch) {
+            verify_pending_.push_back({p.layer, p.incoming, p.slot, p.bytes});
+            verify_stream_ = async_compute_;
+            ++verify_taken_;
+        }
+    }
+    pending_.clear();
+    st_.async_pending_swaps = 0;
+}
+
+bool ResidencyService::commit_async(sc::ExpertCache& cache, std::vector<int32_t>& res) {
+    if (pending_.empty() || async_ev_done_ == nullptr) return false;
+    const cudaError_t q = cudaEventQuery(static_cast<cudaEvent_t>(async_ev_done_));
+    if (q != cudaSuccess) {
+        // cudaErrorNotReady is the expected answer for a batch still moving bytes: publish nothing, wait for
+        // nothing, and let the pairs read as misses this window.  Any other error is left to drain_async,
+        // which reports it on a stream sync instead of guessing.
+        ++st_.async_deferred;
+        return false;
+    }
+    publish_pending(cache, res);
+    ++st_.async_commits;
+    return true;
+}
+
+bool ResidencyService::drain_async(sc::ExpertCache& cache, std::vector<int32_t>& res, std::string& err) {
+    if (pending_.empty()) return true;
+    if (async_ev_done_ == nullptr) { pending_.clear(); st_.async_pending_swaps = 0; return true; }
+    const cudaError_t e = cudaEventSynchronize(static_cast<cudaEvent_t>(async_ev_done_));
+    if (e != cudaSuccess) {
+        err = std::string("residency async drain: the copy event failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    publish_pending(cache, res);
+    ++st_.async_commits;
+    return true;
+}
+
+// §336-C2 (3): the tier shrank (or was released) and slots at or above `slot` are gone.  Scrub the residency
+// table AND a batch whose publish is still pending - the copies already landed (every tier move waits for the
+// device before it unmaps), but a pending publish would name a slot that no longer exists.
+void ResidencyService::invalidate_at_or_above(int64_t slot) {
+    for (auto& r : res) if (r >= slot) r = sc::kNotResident;
+    if (pending_.empty()) return;
+    size_t w = 0;
+    for (size_t i = 0; i < pending_.size(); ++i)
+        if (pending_[i].slot < slot) pending_[w++] = pending_[i];
+    pending_.resize(w);
+    st_.async_pending_swaps = (int64_t) pending_.size();
 }
 
 // ---------------------------------------------------------------- §331c: the GLOBAL tier

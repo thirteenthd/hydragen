@@ -464,11 +464,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         tier_kept_slots_ = xc.slots();
         if (keep_segs > 0) {
             xc.invalidate_residency_at_or_above(tier_kept_slots_);
-            for (auto& r : res_)
-                if (r >= tier_kept_slots_) r = sc::kNotResident;
+            res_svc_.invalidate_at_or_above(tier_kept_slots_);   // §336-C2 (3): scrub a batch whose publish is pending too
         } else {
             xc.clear_residency();
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
+            res_svc_.invalidate_at_or_above(0);                  // the whole tier is gone: nothing may publish into it
         }
         if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
         tier_released_ = true;
@@ -624,8 +624,7 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
     const int64_t live = xc.slots();
     xc.invalidate_residency_at_or_above(live);
-    for (auto& r : res_)
-        if (r >= live) r = sc::kNotResident;
+    res_svc_.invalidate_at_or_above(live);   // §336-C2 (3): a pending publish must not name a removed slot
     if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
@@ -1176,11 +1175,11 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     // clear_residency() there, so the borrow calls the same thing.
     if (keep_slots > 0) {
         xc.invalidate_residency_at_or_above(keep_slots);
-        for (auto& r : res_)
-            if (r >= keep_slots) r = sc::kNotResident;
+        res_svc_.invalidate_at_or_above(keep_slots);   // §336-C2 (3): scrub a batch whose publish is pending too
     } else {
         xc.clear_residency();
         std::fill(res_.begin(), res_.end(), sc::kNotResident);
+        res_svc_.invalidate_at_or_above(0);
     }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
     tier_borrowed_ = true;
@@ -1296,10 +1295,67 @@ bool CompositionHook::bulk_alloc(std::string& err) {
 
 // ------------------------------------------------------------------ the pass ---------------------------------------------------------------
 
+// §336-C2 (2): the wrapper.  `bulk_prefill_range` below is the dc5b2a0e chunk body, untouched; this is the only
+// thing between a caller and it.  With snap_at in (0, n) the chunk is run as two ranges - [pos0, pos0+snap_at)
+// then [pos0+snap_at, pos0+n) - and the stream's durable state is captured between them into the caller's block.
+//
+// WHY THAT IS THE RIGHT SPLIT, AND WHY IT IS BYTE-IDENTICAL.  The durable state (GDN state+conv, the PLE history,
+// the per-QSA indexer running state) is per-stream state that already travels between chunks: the shipped prompt
+// pass is a sequence of these calls, and each one lifts the state in at the layer front (`gdn_state_in`) and
+// writes it back at the layer end (`gdn_state_out`), the PLE block advances the history row by row, and the
+// indexer fills its tail and flushes whole blocks.  Nothing in that machinery reads the chunk's WIDTH as state -
+// width picks kernels and GEMM shapes, it does not change what the recurrence carries.  So a range of exactly
+// `snap_at` rows leaves the handle holding precisely the state a shipped chunk of `snap_at` rows leaves, and the
+// capture between the ranges is `save_state` itself, at its own offsets, on its own stream.  The tail range then
+// starts from that state exactly as the next shipped chunk would.
+//
+// The cost this pays is the one §336-C2 is buying: the prompt's last `rem` cells stop being a window of their own
+// (743 ms of tail window on PRIME at 16,763 tokens) and become rows of a chunk that was going to run anyway.
 bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                    cudaStream_t s, std::string& err, int64_t logits_stride,
                                    void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                   void* cb_ctx) {
+                                   void* cb_ctx, int64_t snap_at, void* snap_host) {
+    if (snap_at <= 0 || snap_at >= n || snap_host == nullptr)
+        return bulk_prefill_range(stream_id, tokens, n, pos0, s, err, logits_stride, on_logits, cb_ctx);
+    // The caller owns the alignment: `snap_at` is a sealed page boundary (paged_kv.hpp:42, 64 tokens) computed
+    // from the same arithmetic the shipped pass uses for its chunk ends, so the capture lands where a shipped
+    // save would have landed.  Nothing here re-derives the page width.
+    if (!bulk_prefill_range(stream_id, tokens, snap_at, pos0, s, err, logits_stride, on_logits, cb_ctx))
+        return false;
+    if (!bulk_snapshot_state(stream_id, snap_host, pos0 + snap_at, s, err)) return false;
+    return bulk_prefill_range(stream_id, tokens + snap_at, n - snap_at, pos0 + snap_at, s, err,
+                              logits_stride, on_logits, cb_ctx);
+}
+
+// §336-C2 (2): the capture between the two ranges.  It is `save_state` and nothing else - same fields, same
+// order, same stream ordering rule - because the gate this track lives or dies on is that the mid-chunk snapshot
+// and the shipped end-of-chunk save are the SAME BYTES.  Re-implementing the layout here would have made that
+// gate a tautology of my own transcription instead of a property of the engine.
+bool CompositionHook::bulk_snapshot_state(int64_t stream_id, void* snap_host, int64_t pos_next_at_snap,
+                                          cudaStream_t s, std::string& err) {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end() || !states_ || !snap_host) {
+        err = "bulk snapshot: the stream or its state block is missing"; return false;
+    }
+    if (it->second.pos_next != pos_next_at_snap) {
+        err = "bulk snapshot: the stream is at cell " + std::to_string(it->second.pos_next) +
+              ", the boundary asked for " + std::to_string(pos_next_at_snap);
+        return false;
+    }
+    int64_t pos_out = 0;
+    if (!save_state(stream_id, snap_host, &pos_out, s)) {
+        err = "bulk snapshot: the state save failed"; return false;
+    }
+    if (pos_out != pos_next_at_snap) {
+        err = "bulk snapshot: the saved pos_next is " + std::to_string(pos_out); return false;
+    }
+    return true;
+}
+
+bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
+                                         cudaStream_t s, std::string& err, int64_t logits_stride,
+                                         void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
+                                         void* cb_ctx) {
     if (!pf_) { err = "bulk_prefill: the pass is not open"; return false; }
     if (n <= 0 || n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
     auto it = streams_.find(stream_id);
