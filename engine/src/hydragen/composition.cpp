@@ -31,6 +31,10 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // §336-C1 (3): fetch_blobs + rebase_ptrs (the staged PCIe transport).
+                                              // A standalone strata_kernels header - its definitions live in
+                                              // kernels/cuda/verify_kernels.cu, not in core/verify.cpp, so this
+                                              // include pulls no verify.cpp linkage into the v2 core.
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -121,6 +125,18 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                            std::string& err) {
     if (open_) { err = "CompositionHook::open: already open"; return false; }
     model_ = &model; kv_ = &kv; states_ = &states; cfg_ = cfg;
+    // §336-C1: the decode-parity switches, read once here (never per layer).  Default-ON, and every one of
+    // them restores the 10e9ab46 path exactly at =0 (rule #4402): DEC_FAST off keeps the blocking hit-event
+    // wait, the host miss-zeroing and the standalone moe_hit_add; PCIE_STAGED off keeps pcie_mode 1;
+    // CKPT_STREAM off keeps the two device-wide syncs around the checkpoint copies.  HYDRAGEN_V2_HIT_TIMING=1
+    // asks for the blocking hit-event wait back on its own, so the =0 posture's ms_hit census still reads.
+    dec_fast_ = env_on("HYDRAGEN_V2_DEC_FAST", true);
+    hit_timing_ = env_on("HYDRAGEN_V2_HIT_TIMING", false);
+    pcie_staged_ = env_on("HYDRAGEN_V2_PCIE_STAGED", true);
+    ckpt_stream_ = env_on("HYDRAGEN_V2_CKPT_STREAM", true);
+    std::fprintf(stderr, "hydragen v2 composition: 336-C1 switches - DEC_FAST %d HIT_TIMING %d PCIE_STAGED %d "
+                         "CKPT_STREAM %d (0 = the 10e9ab46 path)\n",
+                 (int) dec_fast_, (int) hit_timing_, (int) pcie_staged_, (int) ckpt_stream_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -274,19 +290,41 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         if (cfg_.pcie_frac > 0.0) {
             const int64_t fn = (int64_t) (cfg_.pcie_frac * 256.0);
             disp_.pcie_num = (int32_t) std::max<int64_t>(1, std::min<int64_t>(256, fn));
-            sink_.pcie_mode = 1;
-            // The pool gates each PCIe fetch on `fetches < P.staging_cap` (expert_source.cpp:5113) before it even
-            // looks at the mode, so a sink that leaves the cap at 0 plans no PCIe group at all.  Mode 1 never
-            // touches the staging buffer itself - ptr2 carries the arena's device alias and the copy-engine fetch
-            // is skipped (P.fetch is called with 0 blobs when pcie_mode != 0) - so the cap is asked for without a
-            // buffer, at the pool's own hard limit of 64 groups per layer.
-            sink_.staging_cap = 64;
+            // §336-C1 (3): the PCIe share's transport.  Mode 1 (10e9ab46) hands the grouped kernel the ARENA's
+            // device alias and the kernel reads the blob over PCIe inside the launch, uncached and beside the
+            // CPU pool's own reads of the same pages - §328f measured that as the net-negative arm (25 s of
+            // pool saving bought with 69 s of upload).  Mode 2 (the shipped engine's graph arm) stages the
+            // blobs into a VRAM buffer with `fetch_blobs` and points the plan at the staging with
+            // `rebase_ptrs`, both stream-ordered on the publish stream beside the CPU pool, so the grouped
+            // launch reads VRAM.  The pool gates each layer's fetches at `staging_cap` (expert_source.cpp:5113),
+            // so the cap is the arm's real share limit and HYDRAGEN_V2_PCIE_CAP moves it for BOTH modes - the
+            // mode-1-vs-mode-2 parity check needs the same cap on both sides.
+            int64_t cap = 64;   // 10e9ab46: mode 1 asks for the pool's own hard limit, with no buffer behind it
+            const char* cap_env = std::getenv("HYDRAGEN_V2_PCIE_CAP");
+            const int64_t cap_set = cap_env ? std::atoll(cap_env) : 0;
+            if (cap_set > 0) cap = cap_set;
+            if (pcie_staged_) {
+                if (cap_set <= 0) cap = kPcieStagingBlobs;
+                const int64_t bb = (int64_t) sk::cpu::expert_layout().max_blob;
+                if (cudaMalloc((void**) &pcie_staging_, (size_t) cap * (size_t) bb) != cudaSuccess) {
+                    err = "CompositionHook: the PCIe staging buffer could not be allocated";
+                    close(); return false;
+                }
+                pcie_staging_cap_ = cap;
+                sink_.pcie_mode = 2;
+                sink_.staging_cap = cap;
+            } else {
+                sink_.pcie_mode = 1;
+                sink_.staging_cap = cap;
+            }
             int64_t pcie_layers = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (disp_.src->pcie_layer(l)) ++pcie_layers;
             std::fprintf(stderr, "hydragen v2 composition: PCIe expert share on decode path - pcie_num %d/256 "
-                                 "(frac %.3f), mode 1 (direct from the arena), %lld/%lld layers device-addressable\n",
-                         disp_.pcie_num, cfg_.pcie_frac, (long long) pcie_layers, (long long) g.n_layers);
+                                 "(frac %.3f), mode %d (%s), staging cap %lld, %lld/%lld layers device-addressable\n",
+                         disp_.pcie_num, cfg_.pcie_frac, sink_.pcie_mode,
+                         sink_.pcie_mode == 2 ? "fetch_blobs stages into VRAM" : "direct from the arena",
+                         (long long) sink_.staging_cap, (long long) pcie_layers, (long long) g.n_layers);
         }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
@@ -531,6 +569,10 @@ void CompositionHook::close() {
     for (auto& e : streams_) free_stream(e.second);
     streams_.clear();
     free_window();
+    // §336-C1 (3): the mode-2 PCIe staging belongs to open(), not to a window - it outlives every bulk pass and
+    // every tier release, and it exists only when pcie_frac > 0 && pcie_staged_.
+    if (pcie_staging_) cudaFree(pcie_staging_);
+    pcie_staging_ = nullptr; pcie_staging_cap_ = 0;
     if (rope_cos_) { cudaFree(rope_cos_); rope_cos_ = nullptr; }
     if (rope_sin_) { cudaFree(rope_sin_); rope_sin_ = nullptr; }
     if (ple_table_.is_open()) ple_table_.close();
@@ -1394,6 +1436,18 @@ void CompositionHook::publish_hit_plan(void* ctx) {
         static constexpr int64_t kPcieGroupRows = 4;   // verify.hpp:768, restated: v2 does not include verify.hpp
         unsigned long long* gp2 = gp + h.sink_.cap;
         int32_t* gs2 = h.plan_dev_ + h.s2_off_;
+        /// §336-C1 (3): the staged transport (the shipped engine's graph arm, verify.cpp's fetch_blobs +
+        /// rebase_ptrs pair).  ptr2 arrives holding the ARENA's device aliases; the fetch kernel pulls the
+        /// blobs those aliases name into VRAM staging with coalesced 16-byte loads, and rebase_ptrs rewrites
+        /// ptr2 to the staging slots.  Both ride the publish stream, so they are ordered after the plan copy
+        /// above and before the grouped launch below, and they run beside the CPU pool's own jobs exactly as
+        /// the VRAM groups do.  The pool already capped this layer's fetches at sink_.staging_cap
+        /// (expert_source.cpp:5113), which is the buffer's slot count, so the fetch never runs past it.
+        if (h.sink_.pcie_mode == 2 && h.pcie_staging_) {
+            const int64_t bb = (int64_t) lay.blob_bytes(h.disp_.layers);
+            sk::fetch_blobs(gp2, cnt + 2, h.pcie_staging_, bb, (int) h.pcie_staging_cap_, (void*) s);
+            sk::rebase_ptrs(gp2, cnt + 2, h.pcie_staging_, bb, (void*) s);
+        }
         sk::native_expert_grouped(L, gp2, gs2, cnt + 2, dst, tok, h.sink_.cap, h.sink_.cap, h.nat_xq_win_,
                                   h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
     }
@@ -1442,9 +1496,13 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             xsrc = nat_xr_win_;
         }
         sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+        // §336-C1 (2b): with DEC_FAST the parts upload is `copy_rows_from_mapped`, which writes +0.0 into every
+        // row the plan lists (the pool's own device-side zeroing, expert_source.cpp:5331) - so the host does not
+        // zero the resident rows first.  The count still runs: it is the same residency lookup the pool makes,
+        // and the residency table is static, so a row counted here is exactly a row the plan will list.
         for (int i = 0; i < n * (int) K; ++i)
             if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
-                std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+                if (!dec_fast_) std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
                 ++n_hit_rows;
             }
         pub_stream_ = s;
@@ -1471,7 +1529,10 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int32_t j = e0; j < e1; ++j) {
             const int32_t i = sink_.dst[j];
             if (i < 0 || i >= n * (int) K) continue;
-            std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
+            // §336-C1 (2b): the streamed rows are in the plan's dst list too, so copy_rows_from_mapped zeroes
+            // them on the device; the count stays either way, because the census's hit rate must not absorb
+            // them.
+            if (!dec_fast_) std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
             ++pcie_now;
         }
         st_.pcie_entries += pcie_now;
@@ -1535,6 +1596,14 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
+    // §336-C1 (2c): the fused combine arm.  `native_moe_combine_multi_hits_added` is `native_moe_combine_multi`
+    // with `moe_hit_add` folded into the same launch (native_moe.hpp:19-25): for the rows the plan lists the
+    // part it reads is parts + hits, bitwise what the add-then-combine pair produced.  It takes the k = 10 vec4
+    // shape only, so the support probe decides, and everything else runs the 10e9ab46 pair exactly.
+    static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
+    const bool fused_hits = dec_fast_ && hits_on && pub_entries_ > 0 && dec_batch_c && n > 1 && n <= 8 &&
+                            sk::native_moe_combine_enabled() &&
+                            sk::native_moe_combine_hits_supported(parts_dev_, shared_, bo_, N, K, (int) n);
     {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
         TeleSpan tele_up(tele_.on, tele_.ms_upload);
         // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
@@ -1543,13 +1612,40 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         if (cudaHostGetDevicePointer((void**) &y_dev, h_ymiss_, 0) != cudaSuccess || !y_dev) {
             failed_ = true; err_ = "fetch: the parts staging is not pinned"; return;
         }
-        sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
+        // §336-C1 (2b): the row-wise upload.  `copy_rows_from_mapped` moves the same n*K rows of N floats and
+        // writes +0.0 into the rows the plan lists, so the host never zeroes them (the shipped window path
+        // zeroes them in this same kernel, expert_source.cpp:5331).  The plan block is already on the device -
+        // publish_hit_plan copied it on THIS stream before its launches - so the row list is stream-ordered
+        // ahead of this kernel.  No publish this layer (pub_entries_ == 0) means no resident row this layer, so
+        // the plain full copy has nothing to zero and stays exactly as it was.
+        if (hits_on && pub_entries_ > 0 && dec_fast_)
+            sk::copy_rows_from_mapped(parts_dev_, y_dev, (int64_t) n * K, N,
+                                      plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1, (void*) s);
+        else
+            sk::copy_from_mapped(parts_dev_, y_dev, (int64_t) n * K * N, (void*) s);
         if (hits_on && pub_entries_ > 0) {
-            // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
-            // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
-            sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
-                            sink_.cap, N, (void*) s);
-            if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
+            if (!fused_hits) {
+                // The GPU's rows join the CPU's: parts += hit_out for exactly the planned entry rows (the same
+                // moe_hit_add the shipped window path uses; the plan's counts[1] is the device-side entry count).
+                sk::moe_hit_add(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1,
+                                sink_.cap, N, (void*) s);
+            }
+            // §336-C1 (2a): the host wait on the hit kernel's END event is a serialisation point - the window
+            // cannot issue its combine until the GPU's grouped launch has finished, which throws away the
+            // CPU-pool||GPU overlap the hit path exists for.  Nothing in the chain needs it: the grouped
+            // launch, the add and the combine all ride this same stream (pub_stream_ is set to `s` above), so
+            // the stream orders them.  The events stay recorded either way, so the non-blocking
+            // cudaEventQuery census (overlapped_layers / hit_started_layers) still reads, and ms_hit keeps
+            // filling whenever the span has closed.  DEC_FAST=0 puts the blocking wait back (the 10e9ab46
+            // posture); HYDRAGEN_V2_HIT_TIMING=1 asks for it back on the fast path, where it is the only way
+            // ms_hit sees the whole span.
+            const bool hit_wait = hit_timing_ || !dec_fast_;
+            if (hit_wait) {
+                if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
+                    float ms = 0.f;
+                    if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+                }
+            } else {
                 float ms = 0.f;
                 if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
             }
@@ -1559,8 +1655,10 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
-    static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
-    if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
+    if (fused_hits)
+        sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
+                                                plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
+    else if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())
         sk::native_moe_combine_multi(parts_dev_, w_dev_, shared_, bo_, N, K, n, (void*) s);
     else
         for (int t = 0; t < n; ++t)
@@ -1807,7 +1905,7 @@ int64_t CompositionHook::state_idx_bytes() const {
     return n_qsa_ * (state_idx_floats_per_layer() * (int64_t) sizeof(float) + (int64_t) sizeof(int32_t));
 }
 
-bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out) {
+bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out, cudaStream_t s) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end() || !states_ || !host_dst) return false;
     StreamCtx& c = it->second;
@@ -1816,15 +1914,23 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     // and cudaMemcpy is ordered only against the legacy default stream.  A checkpoint taken while a window is
     // still in flight therefore copies a half-updated GDN/PLE block - which is what a ck_save issued inside the
     // prompt-window loop produced.  Order the save against the device before reading any of it.
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // §336-C1 (4): with HYDRAGEN_V2_CKPT_STREAM=1 and a caller-supplied stream, that ordering is the STREAM's
+    // own - the serve saves at a boundary its window on `s` just wrote, so every kernel that touched this
+    // handle is already ahead of these copies in `s`'s queue.  The device-wide sync (which drains the CPU
+    // expert pool's peers, the residency swaps and every other stream in the process: 1,830 ms of ck_save on
+    // the 336-B2 board) goes away, and the copies ride `s` in order.  One stream sync closes the block.
+    const bool ck_str = ckpt_stream_ && s != nullptr;
+    if (!ck_str && cudaDeviceSynchronize() != cudaSuccess) return false;
+    auto d2h = [&](void* dst, const void* src, size_t bytes) {
+        return ck_str ? cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess
+                      : cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
     char* p = (char*) host_dst;
     // The durable block is what the next window reads: in BF16 mode gdn_state_in re-derives the FP32 scratch
     // from it at every GDN layer, so the scratch is deliberately NOT part of the checkpoint.
-    if (cudaMemcpy(p, c.handle.gdn_state, (size_t) sb.gdn_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-        return false;
+    if (!d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return false;
     p += sb.gdn_bytes;
-    if (cudaMemcpy(p, c.handle.ple_hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-        return false;
+    if (!d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return false;
     p += sb.ple_bytes;
     // §334-B3 root cause (msg_1705c439e7dc): the indexer running state, per QSA layer, in the order load_state
     // mirrors it.  idx_dead is populated only at pos==0 and read on every later block selection, so an adopted
@@ -1838,14 +1944,15 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
         for (int64_t qi = 0; qi < n_qsa_; ++qi) {
             const strata::core::QsaState& qs = c.qsa[(size_t) qi];
             if (!qs.idx_tail || !qs.idx_dead || !qs.idx_block_pos) return false;
-            if (cudaMemcpy(p, qs.idx_tail, (size_t) tb, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            if (!d2h(p, qs.idx_tail, (size_t) tb)) return false;
             p += tb;
-            if (cudaMemcpy(p, qs.idx_dead, (size_t) db, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            if (!d2h(p, qs.idx_dead, (size_t) db)) return false;
             p += db;
-            if (cudaMemcpy(p, qs.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            if (!d2h(p, qs.idx_block_pos, sizeof(int32_t))) return false;
             p += sizeof(int32_t);
         }
     }
+    if (ck_str && cudaStreamSynchronize(s) != cudaSuccess) return false;
     std::memcpy(p, c.ple_prev, sizeof c.ple_prev);
     p += sizeof c.ple_prev;
     std::memcpy(p, &c.pos_next, sizeof c.pos_next);
@@ -1854,7 +1961,7 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     return true;
 }
 
-bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_t pos_next) {
+bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_t pos_next, cudaStream_t s) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end() || !states_ || !host_src) return false;
     StreamCtx& c = it->second;
@@ -1862,18 +1969,24 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     const char* p = (const char*) host_src;
     // §334-B3 defect 2, the load half: nothing may write this handle after we hand it a state.  The handle was
     // last touched by some other stream's window on a non-blocking stream, so drain the device first.
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // §336-C1 (4): the stream path queues its H2D copies on `s` - the stream the adopting window is about to
+    // run on - so nothing can write the handle behind them and the drain they need is `s`'s own tail, not the
+    // whole device.  The boundary check still runs before a byte is queued.
+    const bool ck_str = ckpt_stream_ && s != nullptr;
+    if (!ck_str && cudaDeviceSynchronize() != cudaSuccess) return false;
     // Validate the boundary before touching the handle: the block tail carries pos_next, and a block that does
     // not match the boundary we were offered must leave this stream exactly as it was.
     int64_t saved_pos = 0;
     std::memcpy(&saved_pos, (const char*) host_src + sb.gdn_bytes + sb.ple_bytes + state_idx_bytes()
                 + sizeof c.ple_prev, sizeof saved_pos);
     if (saved_pos != pos_next) return false;      // the block is not the state at the boundary we were offered
-    if (cudaMemcpy(c.handle.gdn_state, p, (size_t) sb.gdn_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-        return false;
+    auto h2d = [&](void* dst, const void* src, size_t bytes) {
+        return ck_str ? cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess
+                      : cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+    if (!h2d(c.handle.gdn_state, p, (size_t) sb.gdn_bytes)) return false;
     p += sb.gdn_bytes;
-    if (cudaMemcpy(c.handle.ple_hist, p, (size_t) sb.ple_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-        return false;
+    if (!h2d(c.handle.ple_hist, p, (size_t) sb.ple_bytes)) return false;
     p += sb.ple_bytes;
     if (n_qsa_ > 0 && sh_.idx_dim > 0) {
         if ((int64_t) c.qsa.size() != n_qsa_) return false;
@@ -1882,11 +1995,11 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
         for (int64_t qi = 0; qi < n_qsa_; ++qi) {
             strata::core::QsaState& qs = c.qsa[(size_t) qi];
             if (!qs.idx_tail || !qs.idx_dead || !qs.idx_block_pos) return false;
-            if (cudaMemcpy(qs.idx_tail, p, (size_t) tb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (!h2d(qs.idx_tail, p, (size_t) tb)) return false;
             p += tb;
-            if (cudaMemcpy(qs.idx_dead, p, (size_t) db, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (!h2d(qs.idx_dead, p, (size_t) db)) return false;
             p += db;
-            if (cudaMemcpy(qs.idx_block_pos, p, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (!h2d(qs.idx_block_pos, p, sizeof(int32_t))) return false;
             p += sizeof(int32_t);
         }
     }
@@ -1897,8 +2010,10 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     // cudaHostAlloc block and these copies issue on the legacy default stream, while the window kernels run on
     // E.ex.stream() (cudaStreamNonBlocking) - so the copies return asynchronously against the stream that is
     // about to read this state, and the first adopted window can run on a half-written one.  Drain again after
-    // the last H2D copy.
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // the last H2D copy.  On the stream path the drain is the same act on a smaller scope: one
+    // cudaStreamSynchronize on the stream the copies rode.
+    if (ck_str) { if (cudaStreamSynchronize(s) != cudaSuccess) return false; }
+    else if (cudaDeviceSynchronize() != cudaSuccess) return false;
     return true;
 }
 

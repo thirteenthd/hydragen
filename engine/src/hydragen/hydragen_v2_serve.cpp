@@ -311,6 +311,19 @@ struct Slot {
     // ck_save keys CkEntry::owner by this id instead of the slot id, so the conversation a slot runs NEXT
     // never inherits - or gets wiped by - the checkpoint ownership of the conversation it ran before.
     int64_t req_id = 0;
+    // §336-C1 (5): the prime breakdown, diagnostic only (printed when HYDRAGEN_V2_TELE or HYDRAGEN_V2_PF_STAGE
+    // is set, one line per bulk-prefilled request at admission completion).  A prompt's wall splits into:
+    // `open` (bulk_open: the pass's buffers and the tier release), `chunks` (the pass itself plus the seal and
+    // checkpoint work inside it), `close` (bulk_close: map back and tier restore), `tail_win` (the wall from
+    // that close to the window row that fed the last prompt cell - the last 1..64 cells, which only the window
+    // path answers), and `head_emit` (the logits read-back and sample that answer the first token).  `ck_save`
+    // is the part of `chunks` that is checkpoint work - a sub-total of that span, not a sixth phase - and
+    // `total` is the sum of the five spans.  A request that adopted its whole prompt never opened the bulk
+    // path, so it prints no line.
+    bool pr_bulk = false;
+    double pr_open = 0, pr_chunks = 0, pr_ck = 0, pr_close = 0, pr_tail = 0, pr_head = 0;
+    int64_t pr_bulk_tok = 0, pr_tail_tok = 0;
+    double pr_t_close = 0;             // wall at the end of the bulk_close that ended this request's pass
 };
 
 struct Engine {
@@ -800,7 +813,12 @@ void ck_save(Engine& E, Slot& r, const char* site) {
     }
     if (!blk) return;
     int64_t pos = 0;
-    if (!E.hook.save_state(r.id, blk, &pos)) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
+    // §336-C1 (4): the save rides the executor's stream.  Every site that files a checkpoint does so at a
+    // boundary its own window or bulk pass just wrote on E.ex.stream() - the bulk pass ends by synchronising
+    // that stream, and §334-B3 defect 1 caps a prompt block at the page edge so a boundary arrives only at
+    // k == 0 of a window, after the previous window's cudaStreamSynchronize.  The block is therefore complete
+    // when ck_dump_block hashes it below: save_state closes its own copies with one stream sync.
+    if (!E.hook.save_state(r.id, blk, &pos, E.ex.stream())) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
     // §334-B3 discriminator: the same page boundary can be filed from the bulk-prefill pass or from the prompt
     // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
     // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
@@ -1049,7 +1067,10 @@ bool ck_adopt(Engine& E, Slot& r) {
     // conversation.  Leaving the original owner holds the shared boundary until it is genuinely the LRU front.
     if (!prefix_no_reown()) E.ckpt[use_key].owner = prefix_fix() ? r.req_id : r.id;   // this conversation owns this boundary
     const Engine::CkEntry& e = E.ckpt[use_key];
-    if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens)) { give_back(0); return false; }
+    // §336-C1 (4): the H2D rides the stream this slot's next window will run on, so the state cannot be
+    // overwritten by that window before the copies land, and the drain save_state needs is that stream's tail
+    // rather than the whole device.
+    if (!E.hook.load_state(r.id, e.block, take * E.geo.page_tokens, E.ex.stream())) { give_back(0); return false; }
     // §334-B3 field hunt, other half: hash the block this adoption just consumed.  Paired with the dump line the
     // same run filed when it saved that boundary, this says whether the checkpoint round trip is faithful; if the
     // two agree field for field, the adoption delta lives OUTSIDE the block (the QSA indexer state is deliberately
@@ -1084,6 +1105,15 @@ bool ck_adopt(Engine& E, Slot& r) {
 // answered.  Diagnostics only; a gate run never sets it, and it never changes what the engine sends.
 static bool v2_trace() { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_SERVE_TRACE") ? 1 : 0; return t == 1; }
 static bool v2_tele()  { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_DECODE_TELE") ? 1 : 0; return t == 1; }
+// §336-C1 (5): the prime-breakdown line is armed by the diagnostic switches the board already sets -
+// HYDRAGEN_V2_PF_STAGE (the bulk pass's stage probes) or HYDRAGEN_V2_TELE (the name the §336-C1 spec asks for;
+// HYDRAGEN_V2_DECODE_TELE, which arms the T=4 split, counts as well).  Diagnostic only: it costs a handful of
+// steady_clock reads per bulk pass and one stderr line per bulk-prefilled request.
+static bool prime_diag() {
+    static int d = -1;
+    if (d < 0) d = (v2_tele() || std::getenv("HYDRAGEN_V2_PF_STAGE") || std::getenv("HYDRAGEN_V2_TELE")) ? 1 : 0;
+    return d == 1;
+}
 static void trace_in(const char* what, const std::string& s) {
     if (!v2_trace()) return;
     std::fprintf(stderr, "trace %s: %s\n", what, s.substr(0, 140).c_str());
@@ -1360,7 +1390,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     const int64_t need = boundary - r.pos;
     const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need));
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
+    const bool pd = prime_diag();
+    const double pr_o0 = pd ? now_ms() : 0.0;
     const bool opened = E.hook.bulk_open(want_open, E.err);
+    if (pd) r.pr_open += now_ms() - pr_o0;   // §336-C1 (5): the pass's buffers + the tier release
     if (v2_tele()) {
         const double ms = now_ms() - tele_o0;
         E.ms_bulk_open_sum += ms; ++E.bulk_opens;
@@ -1381,6 +1414,10 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fflush(stderr);
         return true;
     }
+    // §336-C1 (5): the chunk span, and the checkpoint work inside it (a sub-total, not a sixth phase).
+    const int64_t pr_pos0 = r.pos;
+    const double pr_ck0 = pd ? E.ck_save_ms : 0.0;
+    const double pr_l0 = pd ? now_ms() : 0.0;
     while (r.pos < boundary) {
         const int64_t pos = r.pos;
         const int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
@@ -1455,6 +1492,12 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     }
     if (r.pos == boundary && !r.keys.empty()) {
         ck_save(E, r, "bulk-end");
+    }
+    if (pd) {
+        r.pr_bulk = true;
+        r.pr_chunks += now_ms() - pr_l0;
+        r.pr_ck += E.ck_save_ms - pr_ck0;
+        r.pr_bulk_tok += r.pos - pr_pos0;
     }
     return true;
 }
@@ -1613,10 +1656,12 @@ bool run_window(Engine& E) {
 
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab);
+    const bool prd = prime_diag();   // §336-C1 (5): the prime breakdown's tail/head spans
     for (size_t wi = 0; wi < wrows.size(); ++wi) {
         CompositionHook::WindowRow& w = wrows[wi];
         Slot& r = E.slots[(size_t) w.stream_id];
         const int64_t fed = w.pos;            // the row's own cell: a chunked window has several per slot
+        if (prd && r.pr_bulk && fed < r.prompt_tokens) ++r.pr_tail_tok;
         // The row's OWN logits.  logits_dev(stream) is the per-stream copy finish_window fills in row order,
         // so with a chunked prompt block every row of that slot reads the block's LAST row - the answer token
         // happens to be right (the block stops at the prompt's last cell) but every other row of the block is
@@ -1625,6 +1670,8 @@ bool run_window(Engine& E) {
         const float* lg = E.hook.logits_row(wi);
         if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
+        const bool pr_last = prd && fed + 1 >= r.prompt_tokens;   // §336-C1 (5): the row that answers token one
+        const double pr_h0 = pr_last ? now_ms() : 0.0;
         cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
         if (v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
         if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
@@ -1633,6 +1680,21 @@ bool run_window(Engine& E) {
         }
         std::mt19937_64* use = &r.rng;
         const int32_t best = sample_row(row.data(), n_vocab, r, *use);
+        if (pr_last && r.pr_bulk) {
+            // §336-C1 (5): admission is complete at this row - the prompt's last cell has been fed and the
+            // first answer token sampled - so this is where the prime's wall can be split.  `tail_win` is the
+            // interval from the bulk_close that ended the pass to this row (it carries whatever else the
+            // scheduler ran in between; the tail cells themselves are `tail_tok`), and `ck_save` is the part
+            // of `chunks` that was checkpoint work.
+            r.pr_head += now_ms() - pr_h0;
+            if (r.pr_t_close > 0.0) r.pr_tail = now_ms() - r.pr_t_close;
+            const double pr_tot = r.pr_open + r.pr_chunks + r.pr_close + r.pr_tail + r.pr_head;
+            std::fprintf(stderr, "v2 tele prime-breakdown: tok=%lld bulk_tok=%lld tail_tok=%lld | open=%.1f "
+                                 "chunks=%.1f ck_save=%.1f close=%.1f tail_win=%.1f head_emit=%.1f total=%.1f\n",
+                         (long long) r.prompt_tokens, (long long) r.pr_bulk_tok, (long long) r.pr_tail_tok,
+                         r.pr_open, r.pr_chunks, r.pr_ck, r.pr_close, r.pr_tail, r.pr_head, pr_tot);
+            std::fflush(stderr);
+        }
         ++r.pos;
         // A prompt position feeds the model and answers nothing.  The answer starts at the position
         // after the last prompt token; counting prompt positions against max_new ended the request
@@ -1725,6 +1787,43 @@ int main(int argc, char** argv) {
     mc.native_shards = {o.native_gguf};
     if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
     mc.expert_profile = o.expert_profile;
+    // §336-C1 (1): the sm_86 exact-switch table.  engine/src/core/nv_defaults.cpp:39-44 is the source of truth
+    // for the shipped path, where generate.cpp:4118 calls apply_nv_defaults before the model opens; the v2
+    // serve never called it, so the v2 core has been running decode with six exact switches off.  These six
+    // are the bitwise-exact members of the table (nv_defaults.hpp: "bit-exact switches" - the two that move
+    // timing or launch structure, STRATA_ADAPT_LAG and STRATA_SIDE_MIXER, are deliberately NOT here).  The
+    // write is non-overwriting, exactly like apply_nv_defaults: an operator who set a key by hand keeps their
+    // value.  It must run BEFORE the model opens, because the table is read at load and at the first decode.
+    // nv_defaults.cpp itself is a read-only reference for this TU: the table is not edited, only applied.
+    if (env_bool("HYDRAGEN_V2_SM86_PERF", true)) {
+        const char* perf_off = std::getenv("STRATA_SM86_PERF");
+        if (perf_off && perf_off[0] == '0') {
+            std::fprintf(stderr, "hydragen v2 serve: STRATA_SM86_PERF=0 - the sm_86 exact-switch table is skipped\n");
+        } else {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major == 8 && prop.minor == 6) {
+                static const char* const kSm86Exact[] = {
+                    "STRATA_CPU_IQ_ALL_EXACT1", "STRATA_ATTN_DAILY", "STRATA_GR_UP75",
+                    "STRATA_GU_SWIGLU", "STRATA_QSA_ROWS", "STRATA_B6_MMVQ_ROWS"};
+                std::string set_line, kept_line;
+                for (const char* k : kSm86Exact) {
+                    if (std::getenv(k)) { if (!kept_line.empty()) kept_line += ' '; kept_line += k; continue; }
+#ifdef _WIN32
+                    const bool ok = _putenv_s(k, "1") == 0;
+#else
+                    const bool ok = setenv(k, "1", 0) == 0;
+#endif
+                    if (!ok) continue;
+                    if (!set_line.empty()) set_line += ' ';
+                    set_line += k;
+                }
+                std::fprintf(stderr, "hydragen v2 serve: sm_86 exact-switch table (nv_defaults.cpp:39-44) - "
+                                     "set %s%s\n", set_line.empty() ? "nothing" : set_line.c_str(),
+                             kept_line.empty() ? "" : ("; operator values kept: " + kept_line).c_str());
+                std::fflush(stderr);
+            }
+        }
+    }
     if (!E.mc.open(mc, E.err)) { std::fprintf(stderr, "ERR model load: %s\n", E.err.c_str()); return 3; }
 
     E.geo = KvPageGeometry::for_model(kCompiledGeometry, 64, E.err);
@@ -1795,18 +1894,36 @@ int main(int argc, char** argv) {
             if (const char* g = std::getenv("HYDRAGEN_V2_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
         }
     }
-    // §329 bank ruling: the static tier rebalance and the synchronous PCIe expert share measured
-    // net-negative on this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window
-    // 73.08 -> 88.88 ms, and 25 s of CPU-pool saving bought with 69 s of upload).  The code stays in
-    // the tree because the start2 plan-block fix (ae255af) only has meaning with the PCIe CSR present,
-    // but both levers are HELD OFF in the banked build: a flag that asks for one is reported and
-    // ignored unless the operator sets HYDRAGEN_V2_LEVERS=1, which is the door the §329B diagnosis
-    // arms walk through.  Default path unchanged.
+    // §329 bank ruling: the static tier rebalance and the SYNCHRONOUS PCIe expert share measured net-negative on
+    // this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window 73.08 -> 88.88 ms, and 25 s of
+    // CPU-pool saving bought with 69 s of upload).  The code stays in the tree because the start2 plan-block fix
+    // (ae255af) only has meaning with the PCIe CSR present, but both levers are HELD OFF in the banked build: a
+    // flag that asks for one is reported and ignored unless the operator sets HYDRAGEN_V2_LEVERS=1, which is the
+    // door the §329B diagnosis arms walk through.  Default path unchanged.
+    // §336-C1 (3): that ruling measured mode 1 - the grouped kernel reading the blob straight out of the arena's
+    // device alias, uncached, inside the launch.  The staged transport (pcie_mode 2, the shipped engine's graph
+    // arm: fetch_blobs + rebase_ptrs beside the CPU pool) is a different mechanism, so it is armed by its own
+    // switch, HYDRAGEN_V2_PCIE_STAGED (default ON), and --tier-rebalance stays held off behind HYDRAGEN_V2_LEVERS
+    // either way.  HYDRAGEN_V2_PCIE_FRAC is the board's arm knob: the rig's serve line has no --pcie-frac, and a
+    // board must be able to move the share without editing the line.  The SHIPPED DEFAULT stays 0.0 - asking for
+    // a share is still an operator act.
+    if (const char* pf = std::getenv("HYDRAGEN_V2_PCIE_FRAC")) {
+        const double v = std::atof(pf);
+        if (v > 0.0) o.pcie_frac = v;
+    }
+    const bool pcie_staged = env_bool("HYDRAGEN_V2_PCIE_STAGED", true);
     if ((o.pcie_frac > 0.0 || o.tier_rebalance) && !std::getenv("HYDRAGEN_V2_LEVERS")) {
-        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac and --tier-rebalance are HELD OFF by the "
-                             "§329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_LEVERS=1 to arm\n");
-        o.pcie_frac = 0.0;
-        o.tier_rebalance = false;
+        if (!(pcie_staged && o.pcie_frac > 0.0)) {
+            std::fprintf(stderr, "hydragen v2 serve: --pcie-frac and --tier-rebalance are HELD OFF by the "
+                                 "§329 bank ruling (net-negative in §328f); set HYDRAGEN_V2_LEVERS=1 to arm\n");
+            o.pcie_frac = 0.0;
+            o.tier_rebalance = false;
+        } else if (o.tier_rebalance) {
+            std::fprintf(stderr, "hydragen v2 serve: --pcie-frac runs staged (HYDRAGEN_V2_PCIE_STAGED=1), but "
+                                 "--tier-rebalance is HELD OFF by the §329 bank ruling (net-negative in §328f); "
+                                 "set HYDRAGEN_V2_LEVERS=1 to arm\n");
+            o.tier_rebalance = false;
+        }
     }
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.
@@ -1956,10 +2073,12 @@ int main(int argc, char** argv) {
         if (E.o.prefill_chunk > 256) {
             bool did_bulk = false;
             bool bulk_err = false;
+            std::vector<int> bulked;   // §336-C1 (5): whose prime this pass's bulk_close belongs to
             for (auto& r : E.slots) {
                 if (!r.active || r.pos >= r.prompt_tokens) continue;
                 if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
                     did_bulk = true;
+                    if (prime_diag()) bulked.push_back(r.id);
                     if (!run_bulk_prefill_slot(E, r)) {
                         end_slot(E, r, "error");
                         bulk_err = true;
@@ -1970,7 +2089,19 @@ int main(int argc, char** argv) {
                 std::string cerr;
                 const bool tele_was_released = E.hook.tier_released();
                 const double tele_c0 = v2_tele() ? now_ms() : 0.0;
+                const double pr_c0 = prime_diag() ? now_ms() : 0.0;
                 const bool okc = E.hook.bulk_close(E.ex.stream(), cerr);
+                if (prime_diag()) {
+                    // One close serves the whole pass; every slot that bulked in it carries it, because the
+                    // prime line is per request.  pr_t_close anchors the tail-window span below.
+                    const double pr_c1 = now_ms();
+                    for (int sid : bulked) {
+                        Slot& br = E.slots[(size_t) sid];
+                        if (!br.active || !br.pr_bulk) continue;
+                        br.pr_close += pr_c1 - pr_c0;
+                        br.pr_t_close = pr_c1;
+                    }
+                }
                 if (v2_tele() && tele_was_released) {
                     const double ms = now_ms() - tele_c0;
                     E.ms_bulk_close_sum += ms; ++E.bulk_closes;
