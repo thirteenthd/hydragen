@@ -1636,24 +1636,26 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (dl) {
             static const char* kOrder[] = {"mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
                                            "state_out", "bo"};
-            std::printf("\n== M4-A stage dump: layer %s, pos %s, stream %s ==\n", dl, dp ? dp : "all",
-                        std::getenv("HYDRAGEN_V2_DUMP_STREAM") ? std::getenv("HYDRAGEN_V2_DUMP_STREAM") : "0");
+            std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
+                        dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
             const auto& d = hook.dumps();
             for (const char* stage : kOrder) {
                 const std::string pre = std::string("1|") + stage + "|";
                 for (const auto& kv : d) {
                     if (kv.first.compare(0, pre.size(), pre) != 0) continue;
-                    const std::string kb = std::string("2|") + stage + "|" + kv.first.substr(pre.size());
+                    const std::string sp = kv.first.substr(pre.size());   // "stream:pos"
+                    const size_t colon = sp.find(':');
+                    const std::string kb = std::string("2|") + stage + "|" +
+                        std::to_string(std::stoll(sp.substr(0, colon)) + n_p) + sp.substr(colon);
                     auto ib = d.find(kb);
                     if (ib == d.end()) {
-                        std::printf("  %-10s %-6s A ok  B MISSING\n", stage, kv.first.substr(pre.size()).c_str());
+                        std::printf("  %-10s %-10s A ok  B MISSING\n", stage, sp.c_str());
                         continue;
                     }
                     const std::vector<float>& A = kv.second;
                     const std::vector<float>& B = ib->second;
                     if (A.size() != B.size()) {
-                        std::printf("  %-10s %-6s size moved %zu vs %zu\n", stage,
-                                    kv.first.substr(pre.size()).c_str(), A.size(), B.size());
+                        std::printf("  %-10s %-10s size moved %zu vs %zu\n", stage, sp.c_str(), A.size(), B.size());
                         ++g_failures;
                         continue;
                     }
@@ -1667,9 +1669,11 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                         na += (double) A[i] * (double) A[i];
                     }
                     const double rel = (na > 1e-30) ? std::sqrt(se) / std::sqrt(na) : (se > 0.0 ? 1.0 : 0.0);
-                    std::printf("  %-10s pos %-6s n=%-8lld max_abs_diff %.3e  rel_L2 %.3e  bit_diff %zu  first %lld%s\n",
-                                stage, kv.first.substr(pre.size()).c_str(), (long long) A.size(), mx, rel,
-                                bits, (long long) first, bits == 0 ? "  EXACT" : "");
+                    std::printf("  %-10s A %-4s B %-4s n=%-8lld max_abs_diff %.3e  rel_L2 %.3e  bit_diff %zu  first %lld%s\n",
+                                stage, sp.c_str(),
+                                (std::to_string(std::stoll(sp.substr(0, colon)) + n_p) + sp.substr(colon)).c_str(),
+                                (long long) A.size(), mx, rel, bits, (long long) first,
+                                bits == 0 ? "  EXACT" : "");
                 }
             }
         }

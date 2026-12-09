@@ -2227,30 +2227,27 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                                 return e ? std::atoll(e) : (int64_t) -1; }();
         static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
                                              return e ? std::atoll(e) : (int64_t) -1; }();
-        static const int64_t dump_stream = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_STREAM");
-                                                return e ? std::atoll(e) : (int64_t) 0; }();
-        auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t pos) {
-            if (!dump_phase_ || dump_layer < 0 || layer != dump_layer) return;
-            if (dump_pos >= 0 && pos != dump_pos) return;   // -1 = every row of that stream at this layer
+        auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t stream, int64_t pos) {
+            if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
+            if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
             std::vector<float> v((size_t) len);
             if (cudaMemcpy(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 failed_ = true; err_ = "execute: the stage dump copy failed"; return;
             }
-            dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(pos)] =
-                std::move(v);
+            dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
+                   std::to_string(pos)] = std::move(v);
         };
         for (int t = 0; t < n; ++t) {
-            if (rows_[t].stream_id != dump_stream) continue;
             StreamCtx& dc = streams_.at(rows_[t].stream_id);
-            const int64_t rp = rows_[t].pos;
-            dump_row("mixed", mixed_ + (size_t) t * N, N, rp);
-            dump_row("qkv", qkv + (size_t) t * C, C, rp);
-            dump_row("hb", hb + (size_t) t * C, C, rp);
-            dump_row("gate", gate + (size_t) t * HV, HV, rp);
-            dump_row("beta", beta + (size_t) t * HV, HV, rp);
-            dump_row("z", z_ + (size_t) t * ZV, ZV, rp);
+            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
+            dump_row("mixed", mixed_ + (size_t) t * N, N, rs, rp);
+            dump_row("qkv", qkv + (size_t) t * C, C, rs, rp);
+            dump_row("hb", hb + (size_t) t * C, C, rs, rp);
+            dump_row("gate", gate + (size_t) t * HV, HV, rs, rp);
+            dump_row("beta", beta + (size_t) t * HV, HV, rs, rp);
+            dump_row("z", z_ + (size_t) t * ZV, ZV, rs, rp);
             dump_row("state_in", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                     sb.state_floats_per_layer, rp);
+                     sb.state_floats_per_layer, rs, rp);
         }
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
         // keeps its token, so n_keep = one).  §342 M4-A: a speculative run takes ONE launch with n_keep =
@@ -2277,13 +2274,12 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
         for (int t = 0; t < n; ++t) {
-            if (rows_[t].stream_id != dump_stream) continue;
             StreamCtx& dc = streams_.at(rows_[t].stream_id);
-            const int64_t rp = rows_[t].pos;
-            dump_row("y", y_ + (size_t) t * ZV, ZV, rp);
-            dump_row("bo", bo_ + (size_t) t * N, N, rp);
+            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
+            dump_row("y", y_ + (size_t) t * ZV, ZV, rs, rp);
+            dump_row("bo", bo_ + (size_t) t * N, N, rs, rp);
             dump_row("state_out", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                     sb.state_floats_per_layer, rp);
+                     sb.state_floats_per_layer, rs, rp);
         }
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: the verify half leaves the durable state alone
