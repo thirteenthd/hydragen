@@ -606,7 +606,7 @@ void CompositionHook::close() {
     if (ev_win_b_) { cudaEventDestroy(ev_win_b_); ev_win_b_ = nullptr; }
     win_pair_ = false;
     // §337 (2): the captured graphs name per-stream pointers, so they go before the streams they reference.
-    for (int t = 1; t <= kGraphMaxT; ++t) destroy_graph_slot(t);
+    destroy_graphs();
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -792,43 +792,109 @@ void CompositionHook::free_stream(StreamCtx& c) {
 void CompositionHook::unbind_stream(int64_t stream_id) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return;
-    // §337 (2): free_stream below cudaFrees the per-stream staging a captured graph names (page_table, the four
-    // indexer buffers, the fp32 GDN scratch, the pinned PLE staging) and the StreamCtx itself carries addresses
-    // the kernels took by value (&qsa.host, the hc arrays).  Any graph whose row set contains this stream is
-    // therefore destroyed here, not merely left to a signature miss: the signature cannot see the fields that
-    // live inside the StreamCtx, so the destroy is what makes a replay safe.
-    destroy_graphs_for_stream(stream_id);
+    // §337 (2), Option A: free_stream below cudaFrees the per-stream staging a captured graph names (page_table,
+    // the four indexer buffers, the fp32 GDN scratch, the pinned PLE staging).  The graphs are NOT destroyed -
+    // they are keyed by T and reused for the hook's lifetime - so what matters is that no replay may run against
+    // the pointers that are about to go away.  Clearing every signature forces the next window to patch its own
+    // pointers in before it launches.
+    invalidate_graph_sigs();
     free_stream(it->second);
     streams_.erase(it);
 }
 
-// ---- §337 (2): the per-layer decode graph -------------------------------------------------------------
-// One exec graph per (T, layer), T in 1..4.  A capture is the block front through the three publish copies; the
-// publish event and the shared expert stay eager.  Nothing inside a capture reads a host scalar that changes
-// per window: positions, block counts and the step vector all reach the kernels through the window's device
-// buffers, uploaded by begin_window ahead of the launch.
-void CompositionHook::destroy_graph_slot(int t) {
-    if (t < 0 || t > kGraphMaxT) return;
-    ExecGraphSlot& sl = exec_graphs_[t];
-    for (int l = 0; l < kGraphMaxLayers; ++l)
-        if (sl.pre[l]) { cudaGraphExecDestroy(sl.pre[l]); sl.pre[l] = nullptr; }
-    sl.valid = false;
-    sl.sig = 0;
-    sl.ids.clear();
+// ---- §337 (2), Option A: the per-layer decode graph, captured once per (T, layer) and repatched ----------
+// One graph per (T, layer), T in 1..4, built ONCE for the hook's lifetime.  A capture is the block front through
+// the three publish copies; the publish event and the shared expert stay eager.  Nothing inside a capture reads a
+// host scalar that changes per window: positions, block counts and the step vector all reach the kernels through
+// the window's device buffers, uploaded by begin_window ahead of the launch.
+//
+// What DOES move between windows is the row identity: row t's per-stream state slices are kernel arguments, so a
+// capture bakes the pointers of the streams that happened to be in the window when it was taken.  Rather than
+// recapture on every row change (an instantiate inside a window span), the capture records an EDIT TABLE: for each
+// kernel node, which of its parameter bytes hold one of the ten per-stream pointers.  A replay compares the
+// window's signature against the signature these parameters name; equal means ZERO patching, and a move costs a
+// handful of memcpys plus one driver call per edited node.  The table is built by matching the captured pointer
+// VALUE inside each node's parameter storage (parameter sizes from cuFuncGetParamInfo), so no kernel signature is
+// duplicated here and no launch site carries a patch hook.
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <cuda.h>   // the driver types only: the entry points below are resolved by dlopen, never linked
+namespace {
+typedef CUresult (*cg_get_params_fn)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (*cg_set_exec_params_fn)(CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (*cg_param_info_fn)(CUfunction, size_t, size_t*, size_t*);
+struct CgDriver {
+    void* h = nullptr;
+    cg_get_params_fn get = nullptr;
+    cg_set_exec_params_fn set = nullptr;
+    cg_param_info_fn info = nullptr;
+    CgDriver() {
+        h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!h) return;
+        // The _v2 names, not the plain ones: cuda.h maps cuGraphKernelNodeGetParams to ..._v2 and
+        // CUDA_KERNEL_NODE_PARAMS is the v2 struct with the kern/ctx tail.  The plain symbols are the v1 ABI -
+        // resolving those with a v2 struct would walk off the end of it.
+        get = (cg_get_params_fn) dlsym(h, "cuGraphKernelNodeGetParams_v2");
+        set = (cg_set_exec_params_fn) dlsym(h, "cuGraphExecKernelNodeSetParams_v2");
+        info = (cg_param_info_fn) dlsym(h, "cuFuncGetParamInfo");
+    }
+    bool ok() const { return get && set && info; }
+};
+const CgDriver& cgdrv() { static CgDriver d; return d; }
+}   // namespace
+#endif
+
+void CompositionHook::dyn_slots(const DynPtrs& d, void** out) {
+    out[0] = d.gdn_conv;
+    out[1] = d.gdn_state;
+    out[2] = d.gdn_state_bf16;
+    out[3] = d.qsa_page_table;
+    out[4] = d.qsa_idx_tail;
+    out[5] = d.qsa_idx_dead;
+    out[6] = d.qsa_idx_pooled;
+    out[7] = d.qsa_idx_block_pos;
+    out[8] = d.qsa_host;
+    out[9] = d.ple_hist;
 }
 
-void CompositionHook::destroy_graphs_for_stream(int64_t stream_id) {
-    for (int t = 1; t <= kGraphMaxT; ++t) {
-        ExecGraphSlot& sl = exec_graphs_[t];
-        if (!sl.valid) continue;
-        for (int64_t id : sl.ids)
-            if (id == stream_id) { destroy_graph_slot(t); break; }
+// The ten per-stream pointers this layer's block front can read.  The KV pools are NOT here: `QsaState::k_q`,
+// `v_q`, `k_scale`, `v_scale`, `k_pool`, `v_pool` are `kv_->arena_base(...)` (composition.cpp:672), the same
+// address for every stream, so they are fixed window-side addresses like x_win_.  The rope tables are not here
+// either: a stream may BORROW them (owns_rope false), so two streams can legitimately share one table, and a
+// shared value would make a by-value match ambiguous.  They are in the shape hash instead, so a window whose rope
+// tables differ from the captured one runs eager.
+CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c) const {
+    const sc::ModelGeometry& g = model_->geometry();
+    DynPtrs d;
+    d.ple_hist = c.ple.hist;
+    if (sc::is_qsa_layer(g, layer)) {
+        int64_t qi = 0;
+        for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi;
+        const sc::QsaState& st = c.qsa[(size_t) qi];
+        d.qsa_page_table = st.page_table;
+        d.qsa_idx_tail = st.idx_tail;
+        d.qsa_idx_dead = st.idx_dead;
+        d.qsa_idx_pooled = st.idx_pooled;
+        d.qsa_idx_block_pos = st.idx_block_pos;
+        d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
+    } else {
+        int64_t gi = 0;
+        for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
+        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        d.gdn_conv = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
+        if (cfg_.gdn_bf16) {
+            d.gdn_state = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
+            d.gdn_state_bf16 = c.gdn_state_f32 ? c.gdn_state_bf16 + (size_t) gi * sb.state_floats_per_layer : nullptr;
+        } else {
+            d.gdn_state = (float*) c.handle.gdn_state + (size_t) gi * sb.state_floats_per_layer;
+        }
     }
+    return d;
 }
 
 int64_t CompositionHook::graph_active_keys() const {
     int64_t n = 0;
-    for (int t = 1; t <= kGraphMaxT; ++t) if (exec_graphs_[t].valid) ++n;
+    for (int t = 1; t <= kGraphMaxT; ++t) if (graph_[t].valid) ++n;
     return n;
 }
 
@@ -837,22 +903,55 @@ void CompositionHook::invalidate_indexer(int64_t stream_id) {
     if (it != streams_.end()) it->second.idx_dirty = true;
 }
 
+// close() only.  An edit table holds node handles whose parameters name this hook's window buffers and the
+// streams' staging, so the graphs go before the streams and buffers they read.
+void CompositionHook::destroy_graphs() {
+    st_.graph_active_keys_at_close = graph_active_keys();   // the census prints after close(), so count it here
+    for (int t = 1; t <= kGraphMaxT; ++t) {
+        GraphKey& k = graph_[t];
+        for (GraphLayer& gl : k.layer) {
+            if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+            if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+            gl.nodes.clear();
+        }
+        k.layer.clear();
+        k.valid = false;
+        k.t = 0;
+    }
+}
+
+// unbind_stream(): the pointers a capture named are about to be cudaFreed, but the graph itself stays valid -
+// the next window with new pointers repatches it.  Clearing the signature is what forces that repatch.  A replay
+// can never slip past this: the signature mixes in the row's stream_id, so even if the allocator hands a new
+// stream the very same addresses, the signature moved and the patch runs.
+void CompositionHook::invalidate_graph_sigs() {
+    for (int t = 1; t <= kGraphMaxT; ++t)
+        for (GraphLayer& gl : graph_[t].layer) gl.last_sig = 0;
+}
+
 bool CompositionHook::graph_eligible(int t) const {
     if (!dec_graph_ || !idx_lazy_gather_) return false;
     if (t < 1 || t > kGraphMaxT || graph_dead_[t]) return false;
     if ((int) rows_.size() != t) return false;
+#if !defined(__linux__)
+    return false;                       // the driver entry points the edit table needs are Linux-only here
+#else
+    if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
+#endif
     // Distinct stream ids: the capture bakes row t's per-stream pointers into slot t of every window buffer, so
     // a window that repeats a stream would need a per-row ordering the T key alone does not describe.
-    for (int a = 0; a < t; ++a)
+    for (int a = 0; a < t; ++a) {
+        if (streams_.find(rows_[(size_t) a].stream_id) == streams_.end()) return false;
         for (int b = a + 1; b < t; ++b)
             if (rows_[(size_t) a].stream_id == rows_[(size_t) b].stream_id) return false;
+    }
     return true;
 }
 
-// FNV-1a over every pointer a capture of this window would bake, plus the two switches that change the launch
-// list.  Deliberately NOT the page-table CONTENTS or `pos`: those reach the kernels through device buffers the
-// graph re-reads on every replay.  The StreamCtx-internal addresses (&qsa.host, the pinned PLE staging, the hc
-// arrays) are not here either - they cannot change while a stream stays bound, and unbind destroys the graphs.
+// FNV-1a over the row identity a capture of this window would bake: the stream ids and the ten per-stream
+// pointers of every row, plus the two switches that change the launch list.  Deliberately NOT the page-table
+// CONTENTS or `pos`: those reach the kernels through device buffers the graph re-reads on every replay.  Bit 0 is
+// forced so a real signature can never collide with the 0 that unbind leaves behind.
 uint64_t CompositionHook::graph_sig(int t) const {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](uint64_t v) {
@@ -863,12 +962,13 @@ uint64_t CompositionHook::graph_sig(int t) const {
         const WindowRow& w = rows_[(size_t) r];
         auto it = streams_.find(w.stream_id);
         if (it == streams_.end()) return 0;
-        const StreamCtx& c = it->second;
         mix((uint64_t) (uintptr_t) w.stream_id);
-        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
-        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
-        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
+        const StreamCtx& c = it->second;
         mix((uint64_t) (uintptr_t) c.ple.hist);
+        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
+        mix((uint64_t) (uintptr_t) c.gdn_state_bf16);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
         for (const auto& st : c.qsa) {
             mix((uint64_t) (uintptr_t) st.page_table);
             mix((uint64_t) (uintptr_t) st.idx_tail);
@@ -879,73 +979,306 @@ uint64_t CompositionHook::graph_sig(int t) const {
     }
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
     mix((cfg_.use_hits && !res_.empty()) ? 1ull : 0ull);
-    return h;
+    return h | 1ull;
 }
 
-// Capture every layer of this window's block front, inspect every node, instantiate.  On any failure the
-// partial set is destroyed and the caller falls back to eager for this T, permanently.
-bool CompositionHook::capture_graph_slot(int t, cudaStream_t s) {
-    destroy_graph_slot(t);
-    const int L = (int) model_->geometry().n_layers;
-    if (L <= 0 || L > kGraphMaxLayers) return false;
-    cudaGraphExec_t made[kGraphMaxLayers] = {};
-    int made_n = 0;
-    auto unwind = [&]() {
-        for (int l = 0; l < made_n; ++l) { cudaGraphExecDestroy(made[l]); made[l] = nullptr; }
-        made_n = 0;
+// The per-stream state that changes which branches launch, or that a kernel takes as a VALUE rather than a
+// pointer.  A graph is keyed by (T, layer) alone, so a window whose shape differs from the captured one runs
+// eager rather than replay a chain with the wrong branches or a stale capacity.  `max_cells` is the clearest
+// case: native_qsa_indexer_append is handed it as an int64 argument (composition.cpp:1536).
+int CompositionHook::graph_shape(int t) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
     };
-    for (int l = 0; l < L; ++l) {
-        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(l) +
-                   ": begin capture refused";
-            unwind(); return false;
+    mix(cfg_.gdn_bf16 ? 1ull : 0ull);
+    mix(ple_table_.is_open() ? 1ull : 0ull);
+    mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) return -1;
+        const StreamCtx& c = it->second;
+        mix((uint64_t) (uintptr_t) c.ple.hist);
+        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
+        for (const auto& st : c.qsa) {
+            mix(st.kv_rot ? 1ull : 0ull);
+            mix(st.kv_hybrid ? 1ull : 0ull);
+            mix(st.kv_q4 ? 1ull : 0ull);
+            mix((uint64_t) st.kv_mode);
+            mix((uint64_t) st.max_cells);
+            mix((uint64_t) st.n_pages);
+            mix((uint64_t) st.idx_pooled_rows);
+            mix((uint64_t) (uintptr_t) st.cos_tab);   // shared only when borrowed; a move changes the chain
+            mix((uint64_t) (uintptr_t) st.sin_tab);
         }
-        execute_pre_body(l, s);
-        cudaGraph_t graph = nullptr;
-        const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
-        if (failed_) {                 // the body latched an error: the stream is openable again, the run is not
-            if (graph) cudaGraphDestroy(graph);
-            unwind(); return false;
-        }
-        if (end_err != cudaSuccess || graph == nullptr) {
-            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(l) + ": " +
-                   std::string(cudaGetErrorString(end_err));
-            unwind(); return false;
-        }
-        // v007 §5: a captured graph may carry no wait node.  Count the whole wait class - event wait (0x07),
-        // stream wait (0x08) and the batched-memop node (0x0c, the doorbell's spin) - and let the census answer.
-        size_t nn = 0;
-        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
-        const cudaError_t q = cudaGraphGetNodes(graph, nullptr, &nn);
-        if (q != cudaSuccess) { cudaGraphDestroy(graph); err_ = "graph census failed"; unwind(); return false; }
-        st_.graph_nodes += (int64_t) nn;
-        if (nn > 0) {
-            std::vector<cudaGraphNode_t> nodes(nn);
-            if (cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) {
-                cudaGraphDestroy(graph); err_ = "graph census failed"; unwind(); return false;
-            }
-            for (cudaGraphNode_t nd : nodes) {
-                if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) continue;
-                const int raw = (int) ty;
-                if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++st_.graph_spin_wait_nodes;
-            }
-        }
-        if (cudaGraphInstantiate(&made[made_n], graph, 0ULL) != cudaSuccess) {
-            cudaGraphDestroy(graph);
-            err_ = "graph instantiate T=" + std::to_string(t) + " layer " + std::to_string(l) + " failed";
-            unwind(); return false;
-        }
-        cudaGraphDestroy(graph);
-        ++made_n;
     }
-    for (int l = 0; l < made_n; ++l) exec_graphs_[t].pre[l] = made[l];
-    exec_graphs_[t].valid = true;
-    exec_graphs_[t].sig = graph_sig(t);
-    exec_graphs_[t].ids.clear();
-    for (int r = 0; r < t; ++r) exec_graphs_[t].ids.push_back(rows_[(size_t) r].stream_id);
+    return (int) (h & 0x7fffffffull);
+}
+
+// Recompute the window's graph posture once, at the window's front, so a per-layer replay is a signature
+// compare and nothing else.
+void CompositionHook::graph_window_state(int t) {
+    win_graph_ok_ = false;
+    win_sig_ = 0;
+    win_shape_ = 0;
+    if (!dec_graph_ || !idx_lazy_gather_) return;
+    if (!graph_eligible(t)) return;
+    const uint64_t s = graph_sig(t);
+    const int sh = graph_shape(t);
+    if (s == 0 || sh < 0) return;
+    win_sig_ = s;
+    win_shape_ = sh;
+    win_graph_ok_ = true;
+}
+
+// Capture every layer of this window's block front, inspect every node, build the edit table, instantiate.  On
+// any failure the partial key is dropped and the caller falls back to eager for this T, permanently.
+bool CompositionHook::capture_graph_key(int t, cudaStream_t s) {
+    const int L = (int) model_->geometry().n_layers;
+    if (L <= 0) return false;
+    graph_[t] = GraphKey{};
+    graph_[t].layer.resize((size_t) L);
+    graph_[t].t = t;
+    for (int l = 0; l < L; ++l) {
+        if (!capture_graph_layer(t, l, s)) {
+            for (GraphLayer& gl : graph_[t].layer) {
+                if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+                if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+                gl.nodes.clear();
+            }
+            graph_[t].valid = false;
+            return false;
+        }
+    }
+    graph_[t].valid = true;
     ++st_.graph_captures;   // one per FULL n_layers pass, per the §339 census law
     return true;
 }
+
+bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
+#if !defined(__linux__)
+    (void) t; (void) layer; (void) s;
+    return false;
+#else
+    GraphLayer& gl = graph_[t].layer[(size_t) layer];
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+               ": begin capture refused";
+        return false;
+    }
+    execute_pre_body(layer, s);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+    if (failed_) {                 // the body latched an error: the stream is openable again, the run is not
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    if (end_err != cudaSuccess || graph == nullptr) {
+        // An EndCapture refusal means the capture was invalidated: the stream is not a normal stream any more,
+        // so this is not a layer that can quietly run eager - the run stops with the reason (the §334 law).
+        (void) cudaGetLastError();
+        err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) + ": " +
+               std::string(cudaGetErrorString(end_err));
+        failed_ = true;
+        return false;
+    }
+    auto drop = [&]() { cudaGraphDestroy(graph); graph = nullptr; gl.nodes.clear(); };
+
+    // v007 §5: a captured graph may carry no wait node.  Count the whole wait class - event wait (0x07), stream
+    // wait (0x08) and the batched-memop node (0x0c, the doorbell's spin) - and let the census answer.  An
+    // unrecognised node type is not replayed blind.
+    size_t nn = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) { drop(); err_ = "graph census failed"; return false; }
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (nn && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) { drop(); err_ = "graph census failed"; return false; }
+    st_.graph_nodes += (int64_t) nn;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { drop(); err_ = "graph node type unreadable"; return false; }
+        const int raw = (int) ty;
+        if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++st_.graph_spin_wait_nodes;
+        else if (raw != (int) cudaGraphNodeTypeKernel && raw != (int) cudaGraphNodeTypeMemcpy &&
+                 raw != (int) cudaGraphNodeTypeMemset) {
+            drop();
+            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                   ": node type " + std::to_string(raw) + " is not replayable here";
+            return false;
+        }
+    }
+
+    // The dynamic values this capture baked in, one block of kDynSlots per row.  The ruling's assertions: every
+    // entry is a real address (>= 0x100000, so a small integer or a flag can never match by accident) and the
+    // rows' values do not alias, because a shared value would make a by-value match ambiguous and a patch would
+    // write one row's pointer over another's.
+    std::vector<void*> dyn((size_t) t * kDynSlots, nullptr);
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) { drop(); err_ = "graph capture: a row is unbound"; return false; }
+        void* s_[kDynSlots];
+        dyn_slots(dyn_for(layer, it->second), s_);
+        for (int k = 0; k < kDynSlots; ++k) {
+            dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
+            if (!s_[k]) continue;
+            if ((uintptr_t) s_[k] < 0x100000ull) {
+                drop();
+                err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                       ": dynamic slot " + std::to_string(k) + " holds a value below 0x100000";
+                return false;
+            }
+            for (int r2 = 0; r2 < r; ++r2)
+                if (dyn[(size_t) r2 * kDynSlots + (size_t) k] == s_[k]) {
+                    drop();
+                    err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                           ": dynamic slot " + std::to_string(k) + " aliases across rows";
+                    return false;
+                }
+        }
+    }
+    for (size_t a = 0; a < dyn.size(); ++a)
+        for (size_t b = a + 1; b < dyn.size(); ++b)
+            if (dyn[a] && dyn[a] == dyn[b]) {
+                drop();
+                err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                       ": two dynamic fields share one address";
+                return false;
+            }
+
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        cudaGraphNodeGetType(nd, &ty);
+        if (ty != cudaGraphNodeTypeKernel) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        if (cgdrv().get((CUgraphNode) nd, &np) != CUDA_SUCCESS) { drop(); err_ = "node params unreadable"; return false; }
+        if (np.extra) { drop(); err_ = "graph node built with an extra[] pack: not ours"; return false; }
+        GraphNode cn;
+        cn.node = nd;
+        cn.func = (void*) np.func;
+        cn.gx = np.gridDimX; cn.gy = np.gridDimY; cn.gz = np.gridDimZ;
+        cn.bx = np.blockDimX; cn.by = np.blockDimY; cn.bz = np.blockDimZ; cn.shm = np.sharedMemBytes;
+        for (size_t i = 0;; ++i) {
+            size_t off = 0, sz = 0;
+            if (cgdrv().info((CUfunction) np.func, i, &off, &sz) != CUDA_SUCCESS) break;
+            (void) off;   // the parameter's offset in the ABI struct: the copy is per-parameter, not by offset
+            if (!np.kernelParams || !np.kernelParams[i]) { drop(); err_ = "kernel parameter storage missing"; return false; }
+            std::vector<char> b(sz);
+            std::memcpy(b.data(), np.kernelParams[i], sz);
+            // Find the dynamic pointers by VALUE.  Only the per-stream state slices are candidates and each is a
+            // full 8-byte word at its natural alignment, so a match is unambiguous.  A parameter the chain never
+            // reads simply gets no edit.
+            for (size_t o = 0; o + 8 <= sz; o += 8) {
+                void* v = nullptr;
+                std::memcpy(&v, b.data() + o, 8);
+                if (!v) continue;
+                for (size_t k = 0; k < dyn.size(); ++k) {
+                    if (dyn[k] && v == dyn[k]) {
+                        GraphNode::Edit e;
+                        e.param = (int) i; e.off = o; e.slot = (int) k;
+                        cn.edit.push_back(e);
+                        break;
+                    }
+                }
+            }
+            cn.arg.push_back(std::move(b));
+        }
+        if (cn.edit.empty()) continue;                    // fixed-argument node: nothing to rewrite
+        for (auto& b : cn.arg) cn.argp.push_back(b.data());
+        gl.nodes.push_back(std::move(cn));
+    }
+    if (cudaGraphInstantiate(&gl.exec, graph, 0ULL) != cudaSuccess) {
+        (void) cudaGetLastError();
+        drop();
+        err_ = "graph instantiate T=" + std::to_string(t) + " layer " + std::to_string(layer) + " failed";
+        return false;
+    }
+    gl.graph = graph;                 // kept alive: the edit table holds this graph's node handles
+    gl.last_sig = 0;                  // force the first replay to patch in the row identity it names
+    gl.shape = win_shape_;
+    return true;
+#endif
+}
+
+// Rewrite the per-stream pointers of one layer graph.  Only nodes whose stored bytes actually moved get a driver
+// call, so a window that changed one row out of four costs the nodes that name that row.
+bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
+#if !defined(__linux__)
+    (void) gl; (void) t; (void) layer;
+    return false;
+#else
+    std::vector<void*> dyn((size_t) t * kDynSlots, nullptr);
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) return false;
+        void* s_[kDynSlots];
+        dyn_slots(dyn_for(layer, it->second), s_);
+        for (int k = 0; k < kDynSlots; ++k) dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
+    }
+    for (GraphNode& cn : gl.nodes) {
+        bool moved = false;
+        for (const auto& e : cn.edit) {
+            if (e.param < 0 || (size_t) e.param >= cn.arg.size() || e.off + 8 > cn.arg[e.param].size()) {
+                ++st_.graph_repatch_failures;
+                return false;
+            }
+            void* cur = nullptr;
+            std::memcpy(&cur, cn.arg[e.param].data() + e.off, 8);
+            if ((size_t) e.slot >= dyn.size()) { ++st_.graph_repatch_failures; return false; }
+            void* want = dyn[(size_t) e.slot];
+            // A field the capture saw as a real address cannot come back null: that would mean a bound stream
+            // lost a buffer, and patching a null in would fault the replay instead of reporting anything.
+            if (!want && cur) { ++st_.graph_repatch_failures; return false; }
+            if (want && (uintptr_t) want < 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            if (cur == want) continue;
+            std::memcpy(cn.arg[e.param].data() + e.off, &want, 8);
+            moved = true;
+        }
+        if (!moved) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        np.func = (CUfunction) cn.func;
+        np.gridDimX = cn.gx; np.gridDimY = cn.gy; np.gridDimZ = cn.gz;
+        np.blockDimX = cn.bx; np.blockDimY = cn.by; np.blockDimZ = cn.bz;
+        np.sharedMemBytes = cn.shm;
+        np.kernelParams = cn.argp.data();
+        np.extra = nullptr;
+        if (cgdrv().set((CUgraphExec) gl.exec, (CUgraphNode) cn.node, &np) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            ++st_.graph_repatch_failures;
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+// The replay: signature first (steady-state windows patch nothing), then the shape gate, then the launch.  A
+// layer that cannot be patched cleanly marks itself bad and runs eager from here on, counting the failure the
+// gate reads.
+bool CompositionHook::launch_graph_layer(int t, int layer, cudaStream_t s) {
+    GraphKey& k = graph_[t];
+    if (layer < 0 || layer >= (int) k.layer.size()) return false;
+    GraphLayer& gl = k.layer[(size_t) layer];
+    if (!gl.exec || gl.bad) return false;
+    if (gl.shape != win_shape_) return false;
+    if (gl.last_sig != win_sig_) {
+        if (!patch_graph_layer(gl, t, layer)) {
+            gl.bad = true;
+            ++st_.graph_eager_fallbacks;
+            return false;
+        }
+        gl.last_sig = win_sig_;
+        ++st_.graph_repatches;
+    }
+    if (cudaGraphLaunch(gl.exec, s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        gl.bad = true;
+        return false;
+    }
+    ++st_.graph_replays;
+    return true;
+}
+
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
@@ -1125,6 +1458,10 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    // §337 (2), Option A: the graph posture for this window, computed ONCE here.  A per-layer replay then costs a
+    // signature compare, not a scan: the edit table was built at capture, and a window whose row identity matches
+    // what the graphs already name patches nothing at all.
+    graph_window_state((int) rows_.size());
     if (tele_.on) {
         // The window's span starts after its staging: ev_win_a_ brackets the per-layer kernels and the head,
         // and the previous window's span (recorded in finish_window) is closed here, once the serve path has
@@ -1198,42 +1535,37 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     (void) table;
     if (failed_) return;
     const int n = (int) rows_.size();
-    if (graph_eligible(n)) {
-        ExecGraphSlot& sl = exec_graphs_[n];
-        const uint64_t sig = graph_sig(n);
-        if (sl.valid && sl.sig == sig) {
-            if (cudaGraphLaunch(sl.pre[layer], s) == cudaSuccess) {
-                ++st_.graph_replays;
-                post_publish(layer, s);
-                return;
+    // The window's posture was computed once at its front (graph_window_state), so a replay here is a signature
+    // compare against what these graphs' parameters already name: a steady-state window issues ZERO patch calls.
+    if (win_graph_ok_) {
+        GraphKey& k = graph_[n];
+        if (!k.valid && !graph_dead_[n] && layer == 0) {
+            if (capture_graph_key(n, s)) {
+                // fall through to the launch below
+            } else {
+                graph_dead_[n] = true;
+                if (!graph_logged_ && !failed_) {
+                    graph_logged_ = true;
+                    std::fprintf(stderr, "hydragen v2 graph: capture failed T=%d: %s (eager for T=%d from here)\n",
+                                 n, err_.c_str(), n);
+                }
+                // A capture invalidated mid-way leaves its stream returning errors for everything after.  A layer
+                // that falls back to eager on a healthy stream is a benign outcome; a poisoned stream must stop
+                // the run loudly rather than feed the board garbage.
+                if (cudaStreamQuery(s) == cudaErrorStreamCaptureInvalidated) {
+                    (void) cudaGetLastError();
+                    failed_ = true;
+                    err_ = "graph capture invalidated the stream at layer " + std::to_string(layer);
+                    return;
+                }
+                ++st_.graph_eager_fallbacks;
             }
-            graph_dead_[n] = true;
-            destroy_graph_slot(n);
-            if (!graph_logged_) {
-                graph_logged_ = true;
-                std::fprintf(stderr, "hydragen v2 graph: replay failed T=%d layer %d: %s (eager for T=%d from here)\n",
-                             n, layer, cudaGetErrorString(cudaGetLastError()), n);
-            }
-            ++st_.graph_eager_fallbacks;
-        } else if (layer == 0 && !graph_dead_[n]) {
-            // A signature miss is a row-set or pointer-set change: rebuild this T's whole set before layer 0 runs,
-            // so the window rides one capture through all its layers.
-            if (capture_graph_slot(n, s) && cudaGraphLaunch(exec_graphs_[n].pre[0], s) == cudaSuccess) {
-                ++st_.graph_replays;
-                post_publish(0, s);
-                return;
-            }
-            if (!graph_logged_ && !failed_) {
-                graph_logged_ = true;
-                std::fprintf(stderr, "hydragen v2 graph: capture failed T=%d: %s (eager for T=%d from here)\n",
-                             n, err_.c_str(), n);
-            }
-            graph_dead_[n] = true;
-            destroy_graph_slot(n);
-            ++st_.graph_eager_fallbacks;
-        } else {
-            ++st_.graph_eager_fallbacks;   // this T is dead, or the sig moved mid-window: the eager body
         }
+        if (k.valid && launch_graph_layer(n, layer, s)) {
+            post_publish(layer, s);
+            return;
+        }
+        if (k.valid) ++st_.graph_eager_fallbacks;   // this window's shape moved, or this layer went bad
     }
     execute_pre_body(layer, s);
     if (failed_) return;

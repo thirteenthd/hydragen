@@ -295,12 +295,18 @@ public:
         int64_t res_swaps = 0;         ///< slots it retargeted (each one a bounded PCIe copy)
         int64_t res_copy_bytes = 0;    ///< the bytes those swaps pulled over PCIe
         /// §337: the per-layer decode graph's census, and the indexer gather's own count.  Captures are counted
-        /// ONE PER FULL n_layers pass for a T-key (not per layer), so `captures` is how many times a slot had to
-        /// be rebuilt; `replays` counts layer launches served by cudaGraphLaunch.  `graph_spin_wait_nodes` sums
-        /// the wait-class nodes found in every captured graph and must stay 0 (v007 §5).
+        /// ONE PER FULL n_layers pass for a T-key (not per layer), so `captures` is how many times a key had to be
+        /// built; the Option A design expects at most one per T, so <= 4.  `replays` counts layer launches served
+        /// by cudaGraphLaunch.  `repatches` counts the layer graphs whose per-stream pointers were rewritten
+        /// because the window's row identity moved; `repatch_failures` counts the nodes whose parameter could not
+        /// be located or pushed - the binding clause is that it stays 0, and any such layer falls back to eager.
+        /// `graph_spin_wait_nodes` sums the wait-class nodes found in every captured graph and must stay 0 (v007 §5).
         int64_t graph_captures = 0;
         int64_t graph_replays = 0;
         int64_t graph_eager_fallbacks = 0;   ///< eligible layers that still ran the eager body
+        int64_t graph_active_keys_at_close = 0;   // live (T, layer) graph keys counted in close(), before destroy
+        int64_t graph_repatches = 0;
+        int64_t graph_repatch_failures = 0;
         int64_t graph_nodes = 0;
         int64_t graph_spin_wait_nodes = 0;
         int64_t idx_gathers = 0;             ///< gather_indexer calls the hook issued
@@ -574,27 +580,75 @@ private:
     bool dec_graph_ = false;         ///< HYDRAGEN_V2_DEC_GRAPH (default ON; inert without the switch above)
 
     static constexpr int kGraphMaxT = 4;          ///< the T-keys the cache holds
-    static constexpr int kGraphMaxLayers = 64;    ///< the widest layer count any supported family has
-    struct ExecGraphSlot {
-        bool valid = false;
-        uint64_t sig = 0;                 ///< the pointer set the capture baked (see graph_sig)
-        std::vector<int64_t> ids;         ///< the row set, in order: what unbind must invalidate
-        cudaGraphExec_t pre[kGraphMaxLayers] = {};   ///< one exec graph per layer
+    static constexpr int kDynSlots = 10;          ///< per-stream device pointers a capture bakes, per row
+
+    /// The per-stream device pointers one layer's block front reads.  Everything else in a captured kernel's
+    /// arguments is a fixed window address (x_win_/mixed_/R_/inj_/ids_dev_/w_dev_/pos_dev_/step_dev_/res_dev_)
+    /// or a pool arena base (`QsaState::k_q` and friends are `kv_->arena_base(...)`, the same value for every
+    /// stream), so these ten are the whole dynamic surface.  A field a layer does not use stays null and simply
+    /// gets no edit.
+    struct DynPtrs {
+        void* gdn_conv = nullptr;         ///< this layer's slice of the state pool's conv history
+        void* gdn_state = nullptr;        ///< this layer's fp32 GDN state slice
+        void* gdn_state_bf16 = nullptr;   ///< this layer's bf16 GDN state slice
+        void* qsa_page_table = nullptr;   ///< this stream's granule-granular KV page table
+        void* qsa_idx_tail = nullptr;
+        void* qsa_idx_dead = nullptr;
+        void* qsa_idx_pooled = nullptr;
+        void* qsa_idx_block_pos = nullptr;
+        void* qsa_host = nullptr;         ///< the host state block kv_append_q8_step is handed
+        void* ple_hist = nullptr;         ///< this stream's PLE history ring
     };
-    ExecGraphSlot exec_graphs_[kGraphMaxT + 1];   ///< keyed ONLY by T (1..4); slot 0 unused
-    bool graph_dead_[kGraphMaxT + 1] = {};        ///< capture/instantiate failed: eager forever for that T
-    bool graph_logged_ = false;                   ///< the failure line prints once, not per window
+    /// One fixed slot order, shared by the capture's scan and the replay's patch.
+    static void dyn_slots(const DynPtrs& d, void** out);
+    DynPtrs dyn_for(int layer, const StreamCtx& c) const;
+
+    struct GraphNode {                    ///< one kernel node whose parameters carry dynamic pointers
+        cudaGraphNode_t node = nullptr;
+        void* func = nullptr;             ///< the CUfunction the node launches (driver handle)
+        unsigned gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, shm = 0;
+        std::vector<std::vector<char>> arg;   ///< per-parameter storage, copied at capture
+        std::vector<void*> argp;              ///< kernelParams[] pointing into `arg`
+        struct Edit { int param = 0; size_t off = 0; int slot = 0; };   ///< slot = row*kDynSlots + field
+        std::vector<Edit> edit;
+    };
+    struct GraphLayer {                   ///< one (T, layer) graph plus the table that rewrites it
+        cudaGraph_t graph = nullptr;      ///< kept alive: the edit table holds this graph's node handles
+        cudaGraphExec_t exec = nullptr;
+        std::vector<GraphNode> nodes;     ///< only the nodes that carry edits
+        uint64_t last_sig = 0;            ///< the window signature these parameters currently name
+        int shape = 0;                    ///< the per-stream state the captured branches depend on
+        bool bad = false;                 ///< capture/instantiate/patch failed: this layer runs eager
+    };
+    struct GraphKey {                     ///< one row count T in 1..4, captured once for the hook's lifetime
+        bool valid = false;
+        int t = 0;
+        std::vector<GraphLayer> layer;    ///< n_layers entries
+    };
+    GraphKey graph_[kGraphMaxT + 1];      ///< keyed ONLY by T (1..4); slot 0 unused
+    bool graph_dead_[kGraphMaxT + 1] = {};///< capture/instantiate failed: eager forever for that T
+    bool graph_logged_ = false;           ///< the failure line prints once, not per window
+    uint64_t win_sig_ = 0;                ///< this window's row identity (see graph_sig)
+    int win_shape_ = 0;                   ///< this window's per-stream structural state (see graph_shape)
+    bool win_graph_ok_ = false;           ///< this window may ride a graph at all
 
     /// The block front: layer start through the three D2H publish copies.  Nothing here reads a per-window host
     /// scalar that is not already in a device buffer, which is what makes it capturable.
     void execute_pre_body(int layer, cudaStream_t s);
     /// The eager half: the publish event, then the shared expert on its own stream (fork/join unchanged).
     void post_publish(int layer, cudaStream_t s);
+    /// Recompute this window's graph posture at the window's front: eligibility, signature, shape.  Cheap
+    /// (at most 4 rows x 10 pointers) and it is what lets a replay check the signature and do ZERO patching.
+    void graph_window_state(int t);
     bool graph_eligible(int t) const;      ///< switch on, T in 1..4, distinct stream ids, T not dead
-    uint64_t graph_sig(int t) const;       ///< FNV-1a over the pointers a capture would bake
-    bool capture_graph_slot(int t, cudaStream_t s);   ///< n_layers captures + inspect + instantiate
-    void destroy_graph_slot(int t);
-    void destroy_graphs_for_stream(int64_t stream_id);
+    uint64_t graph_sig(int t) const;       ///< FNV-1a over the row identity a capture would bake
+    int graph_shape(int t) const;          ///< hash of the per-stream state that moves the chain's branches
+    bool capture_graph_key(int t, cudaStream_t s);   ///< n_layers captures + inspect + instantiate + edit table
+    bool capture_graph_layer(int t, int layer, cudaStream_t s);
+    bool launch_graph_layer(int t, int layer, cudaStream_t s);   ///< signature check first, then patch, then launch
+    bool patch_graph_layer(GraphLayer& gl, int t, int layer);      ///< rewrite only the nodes whose values moved
+    void destroy_graphs();                 ///< close() only: an edit table names this hook's buffers
+    void invalidate_graph_sigs();          ///< unbind: the pointers a capture named are going away
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.

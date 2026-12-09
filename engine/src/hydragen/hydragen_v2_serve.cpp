@@ -2356,10 +2356,16 @@ int main(int argc, char** argv) {
         // layers that still ran the eager body.  `spin_wait_nodes` is the wait-class node census across every
         // captured graph and must be 0 (v007 §5): a graph that carries a wait node is a GPU spin, not a launch.
         // `idx_gathers` is the lazy gather's count - the shipped path gathered once per QSA layer per row.
+        // `repatches` counts the layers whose per-stream pointers had to be rewritten because the window's row
+        // identity moved; a steady-state window contributes ZERO.  `repatch_failures` is the §339 binding clause:
+        // a node whose parameter cannot be located or patched falls that layer back to eager and lands here.
+        // `active_keys` is the live key count taken in close() before the graphs are destroyed.
         std::fprintf(stderr, "v2 serve graph: dec_graph=%d active_keys=%lld captures=%lld replays=%lld "
-                             "eager_fallbacks=%lld nodes=%lld spin_wait_nodes=%lld idx_gathers=%lld\n",
-                     (int) E.hook.dec_graph_enabled(), (long long) E.hook.graph_active_keys(),
+                             "repatches=%lld repatch_failures=%lld eager_fallbacks=%lld nodes=%lld "
+                             "spin_wait_nodes=%lld idx_gathers=%lld\n",
+                     (int) E.hook.dec_graph_enabled(), (long long) hs.graph_active_keys_at_close,
                      (long long) hs.graph_captures, (long long) hs.graph_replays,
+                     (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
                      (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
                      (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
         if (v2_tele())
