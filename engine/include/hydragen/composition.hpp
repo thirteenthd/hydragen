@@ -62,6 +62,12 @@ public:
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
         bool gdn_bf16 = true;          ///< §308: bf16 state (Mode B); false = fp32 (Mode A, the oracle form)
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
+        /// §342 M4-A: force the CPU expert pool's window-invariant arithmetic (`NativeArithmetic::WindowInvariant`)
+        /// on every window, not only the speculative ones.  Default OFF: shipped serving and the parity arms keep
+        /// `Default` and its bits.  A speculative window is the one place where the same token must produce the
+        /// same expert row at width 1 and at width n, and `Default` switches row arithmetic between `nt == 1`
+        /// (ggml-cpu's singleton dot) and `nt >= 2` (Strata's multi-token IQ kernels).
+        bool spec_invariant_pool = false;
         /// §328f (PCIe expert streaming on the decode path): the share of each layer's MISSES the GPU computes
         /// itself, reading the expert blob over PCIe from the pinned arena, instead of the CPU pool computing it.
         /// 0 (default) = today's path: every miss goes to the CPU pool.  The pool's `pcie_num`/256 is the fixed

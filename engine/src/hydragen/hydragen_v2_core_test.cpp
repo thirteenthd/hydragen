@@ -1270,6 +1270,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     CompositionHook::Config hcfg;
     hcfg.gdn_bf16 = g_gdn_bf16;
     hcfg.use_hits = hits;
+    // §342 M4-A: both phases must run the same pool arithmetic.  Phase A's windows are T=1..4 and non-speculative,
+    // phase B's are the speculative windows; under Default the pool's row arithmetic depends on the window's token
+    // count, so the two phases would not be comparable.  WindowInvariant fixes it at every width.
+    hcfg.spec_invariant_pool = true;
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;
     int64_t max_cells = 0;

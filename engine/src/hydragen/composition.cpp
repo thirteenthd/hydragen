@@ -2718,13 +2718,22 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
     disp_.layers = layer;
+    // §342 M4-A: a speculative window must give a token the same expert row it would get in a single-row window.
+    // Under Default the pool picks row arithmetic from the job's token count - ggml-cpu's singleton dot at nt == 1,
+    // Strata's multi-token IQ kernels at nt >= 2 (native_expert.cpp:493/505/553) - and that 1-ULP difference flips
+    // an act_quant_any bucket, which is what moves the durable state across a speculative run.  WindowInvariant
+    // keeps the nt == 1 arithmetic at every width (native_gu_rows_invariant / native_down_rows_invariant), which is
+    // the same choice generate.cpp makes for lossless speculative verify windows (drive_pool_multi_invariant).
+    const bool invariant_pool = win_spec_ || cfg_.spec_invariant_pool;
     // §342 M4-A bisection: the pool's own inputs for each row, read at the dispatch itself.  With these exact and
     // the parts not, "same input, different output" is measured at the named call, not inferred.
     for (int t = 0; t < n; ++t) {
         dump_host(layer, "x", h_x_ + (size_t) t * N, N, rows_[t].stream_id, rows_[t].pos);
         dump_host(layer, "ids", h_ids_ + (size_t) t * K, K, rows_[t].stream_id, rows_[t].pos);
     }
-    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
+    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
+                                   invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
+                                                  : sk::cpu::NativeArithmetic::Default);
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
