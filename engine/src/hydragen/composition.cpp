@@ -1782,7 +1782,10 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
-                a.mixed = head_mixed_ + (size_t) k * N;
+                // Slice (h0+k), not k: the quantize and the MMVQ below read the block at head_mixed_ + h0*N, and
+                // with an identity emit list h0+k IS t - the shipped expression.  Slicing by k would make a
+                // second block (T > kFusedGrMaxT) overwrite the first block's rows and gemm stale ones.
+                a.mixed = head_mixed_ + (size_t) (h0 + k) * N;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else if (head_mix_multi && model_->head().loaded()) {
@@ -1797,7 +1800,8 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 a.R = R_ + (size_t) t * HC * N; a.R_out = R_ + (size_t) t * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
-                a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC; a.mixed = head_mixed_ + (size_t) k * N;
+                a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
+                a.mixed = head_mixed_ + (size_t) (h0 + k) * N;   // slice (h0+k): see the q8 arm above
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else {

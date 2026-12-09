@@ -464,7 +464,9 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         tier_kept_slots_ = xc.slots();
         if (keep_segs > 0) {
             xc.invalidate_residency_at_or_above(tier_kept_slots_);
-            res_svc_.invalidate_at_or_above(tier_kept_slots_);   // §336-C2 (3): scrub a batch whose publish is pending too
+            for (auto& r : res_)
+                if (r >= tier_kept_slots_) r = sc::kNotResident;
+            res_svc_.invalidate_at_or_above(tier_kept_slots_);   // §336-C2 (3): plus a batch whose publish is pending
         } else {
             xc.clear_residency();
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
@@ -624,6 +626,8 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
     const int64_t live = xc.slots();
     xc.invalidate_residency_at_or_above(live);
+    for (auto& r : res_)
+        if (r >= live) r = sc::kNotResident;
     res_svc_.invalidate_at_or_above(live);   // §336-C2 (3): a pending publish must not name a removed slot
     if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
     size_t f_after = 0;
@@ -1175,7 +1179,9 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     // clear_residency() there, so the borrow calls the same thing.
     if (keep_slots > 0) {
         xc.invalidate_residency_at_or_above(keep_slots);
-        res_svc_.invalidate_at_or_above(keep_slots);   // §336-C2 (3): scrub a batch whose publish is pending too
+        for (auto& r : res_)
+            if (r >= keep_slots) r = sc::kNotResident;
+        res_svc_.invalidate_at_or_above(keep_slots);   // §336-C2 (3): plus a batch whose publish is pending
     } else {
         xc.clear_residency();
         std::fill(res_.begin(), res_.end(), sc::kNotResident);
@@ -1951,13 +1957,14 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                          (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
             float* cx = (float*) c.handle.gdn_conv +
                         (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
-            // §336-C2 (2): the row-count term used to be a bare `n >= 32`, but the fast path's projections go
-            // through mm_native_f16, which REFUSES below pf_wmma_min_ (64 by default) and its refusal surfaces as
-            // "GDN input cuBLAS GEMM failed".  A shipped chunk is always a page multiple >= 64, so the mismatch
-            // never bit; the mid-chunk split's tail range (1..63 rows) hits it.  max() keeps the shipped gate
-            // wherever it was the stricter of the two.
+            // §336-C2 (2): the shipped row term is a bare `n >= 32`, but this fast path's projections go through
+            // mm_native_f16, which REFUSES below pf_wmma_min_ (64 by default) and whose refusal surfaces as
+            // "GDN input cuBLAS GEMM failed".  A shipped chunk is a page multiple >= 64, so the mismatch never
+            // bit; the mid-chunk split's tail range (1..63 rows) hits it.  The widening is therefore gated on
+            // BULK_TAIL itself: with the lever OFF the predicate is the shipped one, character for character.
+            const int64_t gdn_min_rows = bulk_tail_ ? std::max<int64_t>(32, pf_wmma_min_) : 32;
             const bool gdn_fast = pf_wmma_ && p.cublas && p.deq_w && g.ssm_state_size == 128 &&
-                                  n >= std::max<int64_t>(32, pf_wmma_min_) &&
+                                  n >= gdn_min_rows &&
                                   (C % 128 == 0) && wa->data && wb->data &&
                                   wa->kind == sc::WeightKind::Bf16InF32 && wb->kind == sc::WeightKind::Bf16InF32 &&
                                   pf_dequant_f16_ok(wqkv->native_type, N) && pf_dequant_f16_ok(wg->native_type, N) &&
