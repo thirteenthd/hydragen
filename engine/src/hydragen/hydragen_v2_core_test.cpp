@@ -1350,17 +1350,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         for (PageId p : r.cur) all.push_back(p);
         return hook.update_pages(s, all, err);
     };
-    // The window rows, printed when the stage dump is on, so a dump line can be tied to the token and the
-    // speculative flag the harness actually handed the hook for that position.
-    const int64_t row_floor = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
-                                   return e ? std::atoll(e) : (int64_t) -1; }();
-    auto print_rows = [&](int phase, const std::vector<CompositionHook::WindowRow>& w) {
-        if (row_floor < 0) return;
-        for (const auto& r : w)
-            if (r.pos >= row_floor)
-                std::printf("  wrow phase %d stream %lld pos %lld token %d spec %d first %d\n", phase,
-                            (long long) r.stream_id, (long long) r.pos, r.token, (int) r.speculative, (int) r.first);
-    };
     std::vector<float> lrow((size_t) n_vocab);
     auto greedy = [&](const float* lg, int64_t& best, int64_t& nan) -> bool {
         if (!lg) return false;
@@ -1383,7 +1372,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // pos_next somewhere the other stream never was.
     auto gen_limit = [&](const StreamRun& r) { return r.prompt_len + max_new; };
 
-    hook.set_dump_phase(1);   // §342 M4-A stage dump: tag phase A's captures (no-op unless the knobs are set)
     // ---- phase A: the k=1 baseline, one row per stream per step ------------------------------------
     for (int64_t step = 0; step < total_steps; ++step) {
         std::vector<CompositionHook::WindowRow> wrows;
@@ -1410,7 +1398,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             srows.push_back(sr);
         }
         if (wrows.empty()) break;
-        print_rows(1, wrows);
         StepBatch batch; batch.rows = srows;
         if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("A begin_window: %s\n", err.c_str()); return 2; }
         WideBatchExecutor::Stats st;
@@ -1453,7 +1440,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
     }
 
-    hook.set_dump_phase(2);   // §342 M4-A stage dump: tag phase B's captures
     // ---- phase B: the speculative run, drafts from phase A, corrupted per the plan ------------------
     struct Outcome { int k; int planned; int got; int64_t pos0; };
     std::vector<Outcome> outcomes;
@@ -1531,7 +1517,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             ++plan_i;
         }
         if (wrows.empty()) break;
-        print_rows(2, wrows);
         ++spec_steps;
         StepBatch batch; batch.rows = srows;
         if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("B begin_window: %s\n", err.c_str()); return 2; }
@@ -1644,74 +1629,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // The state comparison: save_state of the baseline stream against save_state of the spec stream.  The blob
     // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.  sb_bytes was
     // read while phase A's streams were still bound.
-    // §342 M4-A stage dump: print the A-vs-B diff for every stage the hook captured at the dumped layer, in
-    // pipeline order.  The first stage whose row stops matching is the entry point; everything after it is
-    // propagation.  Inert unless HYDRAGEN_V2_DUMP_LAYER and HYDRAGEN_V2_DUMP_POS are both set.
-    {
-        const char* dl = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
-        const char* dp = std::getenv("HYDRAGEN_V2_DUMP_POS");
-        if (dl) {
-            static const char* kOrder[] = {"emb", "R", "mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
-                                           "state_out", "idx_raw", "kcur", "vcur", "qcur", "qidx", "scores",
-                                           "attn", "attn32", "bo", "rlog", "sh", "w", "x", "ids", "parts", "hit",
-                                           "plan", "comb"};
-            std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
-                        dl, dp ? dp : "UNSET - dump off", (size_t) n_p);
-            const auto& d = hook.dumps();
-            std::printf("  (dump map: %zu entries)\n", d.size());
-            for (const char* stage : kOrder) {
-                const std::string pre = std::string("1|") + stage + "|";
-                for (const auto& kv : d) {
-                    if (kv.first.compare(0, pre.size(), pre) != 0) continue;
-                    const std::string sp = kv.first.substr(pre.size());   // "stream:pos"
-                    const size_t colon = sp.find(':');
-                    const std::string kb = std::string("2|") + stage + "|" +
-                        std::to_string(std::stoll(sp.substr(0, colon)) + n_p) + sp.substr(colon);
-                    auto ib = d.find(kb);
-                    if (ib == d.end()) {
-                        std::printf("  %-10s %-10s A ok  B MISSING\n", stage, sp.c_str());
-                        continue;
-                    }
-                    const std::vector<float>& A = kv.second;
-                    const std::vector<float>& B = ib->second;
-                    if (A.size() != B.size()) {
-                        std::printf("  %-10s %-10s size moved %zu vs %zu\n", stage, sp.c_str(), A.size(), B.size());
-                        ++g_failures;
-                        continue;
-                    }
-                    double mx = 0.0, se = 0.0, na = 0.0;
-                    size_t bits = 0, first = (size_t) -1;
-                    for (size_t i = 0; i < A.size(); ++i) {
-                        if (!(A[i] == B[i])) { ++bits; if (first == (size_t) -1) first = i; }
-                        const double dd = std::fabs((double) A[i] - (double) B[i]);
-                        if (dd > mx) mx = dd;
-                        se += dd * dd;
-                        na += (double) A[i] * (double) A[i];
-                    }
-                    const double rel = (na > 1e-30) ? std::sqrt(se) / std::sqrt(na) : (se > 0.0 ? 1.0 : 0.0);
-                    std::printf("  %-10s A %-4s B %-4s n=%-8lld max_abs_diff %.3e  rel_L2 %.3e  bit_diff %zu  first %lld%s\n",
-                                stage, sp.c_str(),
-                                (std::to_string(std::stoll(sp.substr(0, colon)) + n_p) + sp.substr(colon)).c_str(),
-                                (long long) A.size(), mx, rel, bits, (long long) first,
-                                bits == 0 ? "  EXACT" : "");
-                    if (std::strcmp(stage, "plan") == 0) {
-                        // The plan is an int32 array; read it as what it is, so the table says which experts
-                        // each phase sent to the GPU rather than only that the bits differ.
-                        auto ints = [](const std::vector<float>& v) {
-                            std::string o;
-                            for (size_t i = 0; i < v.size() && i < 24; ++i) {
-                                int32_t iv = 0;
-                                std::memcpy(&iv, &v[i], sizeof iv);
-                                o += std::to_string(iv) + " ";
-                            }
-                            return o;
-                        };
-                        std::printf("      plan A: %s\n      plan B: %s\n", ints(A).c_str(), ints(B).c_str());
-                    }
-                }
-            }
-        }
-    }
 
     std::vector<uint8_t> sa((size_t) sb_bytes), sb((size_t) sb_bytes);
     // save_state tiles its block gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] |

@@ -49,7 +49,6 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <deque>
-#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -276,12 +275,6 @@ public:
     /// the GGUF can disagree (48 layers / interval 4 here is 36 GDN + 12 QSA, not 48 + 12).
     int64_t n_gdn_layers() const { return n_gdn_; }
     int64_t n_qsa_layers() const { return n_qsa_; }
-    /// §342 M4-A diagnostic (inert unless HYDRAGEN_V2_DUMP_LAYER and _POS are both set): copy one row's tensors
-    /// at one layer into a host map keyed "<phase>|<stage>|<pos>", so a probe can name the stage inside a layer
-    /// where a speculative window's row stops matching the per-step chain.  The probe tags the phases with
-    /// set_dump_phase; the cost is one synchronous host copy per named stage, on the diagnostic path only.
-    void set_dump_phase(int phase) { dump_phase_ = phase; }
-    const std::map<std::string, std::vector<float>>& dumps() const { return dumps_; }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
     /// HYDRAGEN_V2_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two
@@ -591,13 +584,6 @@ private:
     /// floats, 10.2 MB here), null - and never touched - otherwise.
     float* z_spec_ = nullptr;
     int64_t z_spec_bytes_ = 0;
-    /// §342 M4-A stage dump (see dumps()): 0 = off, 1 = phase A, 2 = phase B.  The layer/pos/stream selectors are
-    /// read from the environment once, in the hook, because they are consulted inside the launch sequence.
-    int dump_phase_ = 0;
-    std::map<std::string, std::vector<float>> dumps_;
-    void dump_at(int layer, const char* stage, const float* dev, int64_t len, int64_t stream_id, int64_t pos,
-                 cudaStream_t s);
-    void dump_host(int layer, const char* stage, const void* host, int64_t len, int64_t stream_id, int64_t pos);
     bool ensure_spec_snap(StreamCtx& c, std::string& err);   ///< allocate a stream's rollback buffers
     void free_spec_snap(StreamCtx& c);                       ///< release them (free_stream / close)
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)

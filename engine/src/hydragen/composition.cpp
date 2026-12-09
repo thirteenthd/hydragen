@@ -1051,12 +1051,6 @@ int64_t CompositionHook::spec_snap_bytes_total() const {
 // that verified them and before the next window starts: the commit reads that window's per-layer scratch rows
 // (qkv_L_, h_L_, gate_L_, beta_L_, the z copy the spec path keeps, idx_raw_L_) and its step records, all of
 // which the next begin_window overwrites.
-// §342 M4-A diagnostic arm (HYDRAGEN_V2_SPEC_ROWWISE=1, default off): run a speculative window's rows through
-// the SHIPPED per-row GDN conv/recurrence and the shipped indexer scatter instead of the multi-token verify
-// launches, and make the commit a no-op.  Rollback is not modelled in this arm - it answers one question only:
-// is a run executed exactly like the shipped chain lossless, which separates "the multi-token verify launches
-// differ from the per-step chain" from "the commit's replay differs".  The shipped path never reads it.
-static const bool spec_rowwise = env_on("HYDRAGEN_V2_SPEC_ROWWISE", false);
 
 bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStream_t s, std::string& err) {
     if (!open_) { err = "commit_speculative: the hook is not open"; return false; }
@@ -1085,16 +1079,6 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "commit_speculative: the keep count could not be uploaded";
         return false;
-    }
-    if (spec_rowwise) {
-        // The run already ran as shipped per-row steps, so the conv history, the recurrent state, the indexer
-        // and its arena rows are already exactly where the per-step chain leaves them.  Nothing to replay.
-        c.pos_next = c.spec_first + n_keep;
-        if (n_keep < c.spec_k) ++st_.spec_rollbacks; else ++st_.spec_commits;
-        c.spec_pending = false;
-        c.spec_k = 0;
-        c.spec_first = -1;
-        return true;
     }
 
     // ---- GDN: the commit halves, one launch pair per GDN layer -------------------------------------
@@ -1989,37 +1973,8 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
 // §342 M4-A single-layer bisection.  The copy must ride the launch stream: a plain cudaMemcpy goes on the
 // legacy NULL stream, which is not ordered against a non-blocking stream, so it reads buffers the launches
 // have not finished writing - the same arm then gives different tables run to run.
-void CompositionHook::dump_at(int layer, const char* stage, const float* dev, int64_t len, int64_t stream_id,
-                              int64_t pos, cudaStream_t s) {
-    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
-                                            return e ? std::atoll(e) : (int64_t) -1; }();
-    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
-                                         return e ? std::atoll(e) : (int64_t) -1; }();
-    if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
-    if (pos < dump_pos) return;   // DUMP_POS is the FLOOR: the prompt's rows would fill host RAM
-    std::vector<float> v((size_t) len);
-    if (cudaMemcpyAsync(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaStreamSynchronize(s) != cudaSuccess) {
-        failed_ = true; err_ = "execute: the stage dump copy failed"; return;
-    }
-    dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream_id) + ":" +
-           std::to_string(pos)] = std::move(v);
-}
 
 // The same map, from host memory: the CPU expert pool's own inputs live in pinned staging, not on the device.
-void CompositionHook::dump_host(int layer, const char* stage, const void* host, int64_t len, int64_t stream_id,
-                                int64_t pos) {
-    static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
-                                            return e ? std::atoll(e) : (int64_t) -1; }();
-    static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
-                                         return e ? std::atoll(e) : (int64_t) -1; }();
-    if (!dump_phase_ || dump_layer < 0 || dump_pos < 0 || layer != dump_layer) return;
-    if (pos < dump_pos) return;
-    std::vector<float> v((size_t) len);
-    std::memcpy(v.data(), host, (size_t) len * sizeof(float));
-    dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream_id) + ":" +
-           std::to_string(pos)] = std::move(v);
-}
 
 void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
@@ -2133,18 +2088,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
     };
 
-    // §342 M4-A single-layer bisection (inert unless HYDRAGEN_V2_DUMP_LAYER and _POS are set): copy one row's
-    // tensors at each stage of a named layer into the hook's dump map, so the probe can name the stage where a
-    // speculative window's row stops matching the per-step chain, instead of inferring it from the durable state.
-    auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t stream, int64_t pos) {
-        dump_at(layer, stage, dev, len, stream, pos, s);
-    };
-    // The row's own inputs, taken before this layer touches anything: the embedding gather and the
-    // hyper-connection streams.  A layer-0 `mixed` that differs can only come from one of these two.
-    for (int t = 0; t < n; ++t) {
-        dump_row("emb", emb_ + (size_t) t * N, N, rows_[t].stream_id, rows_[t].pos);
-        dump_row("R", R_ + (size_t) t * HC * N, HC * N, rows_[t].stream_id, rows_[t].pos);
-    }
 
     // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
     // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's
@@ -2242,7 +2185,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // §342 M4-A: a speculative run takes ONE launch with commit=false - the history is read, never written,
         // and h[t] is the causal conv over [history | qkv_0..qkv_t] for every row of the run.
         for (int t = 0; t < n; ) {
-            if (!rows_[t].speculative || spec_rowwise) {
+            if (!rows_[t].speculative) {
                 StreamCtx& c = streams_.at(rows_[t].stream_id);
                 const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
                 sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
@@ -2268,24 +2211,12 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 failed_ = true; err_ = "execute: the speculative z copy failed"; return;
             }
         }
-        for (int t = 0; t < n; ++t) {
-            StreamCtx& dc = streams_.at(rows_[t].stream_id);
-            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
-            dump_row("mixed", mixed_ + (size_t) t * N, N, rs, rp);
-            dump_row("qkv", qkv + (size_t) t * C, C, rs, rp);
-            dump_row("hb", hb + (size_t) t * C, C, rs, rp);
-            dump_row("gate", gate + (size_t) t * HV, HV, rs, rp);
-            dump_row("beta", beta + (size_t) t * HV, HV, rs, rp);
-            dump_row("z", z_ + (size_t) t * ZV, ZV, rs, rp);
-            dump_row("state_in", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                     sb.state_floats_per_layer, rs, rp);
-        }
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
         // keeps its token, so n_keep = one).  §342 M4-A: a speculative run takes ONE launch with n_keep =
         // nullptr - the verify half, which reads the state, writes y for every row of the run, and leaves the
         // state exactly as it found it (verify_kernels.hpp:53-65).
         for (int t = 0; t < n; ) {
-            if (!rows_[t].speculative || spec_rowwise) {
+            if (!rows_[t].speculative) {
                 StreamCtx& c = streams_.at(rows_[t].stream_id);
                 float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
                 sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
@@ -2304,16 +2235,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
-        for (int t = 0; t < n; ++t) {
-            StreamCtx& dc = streams_.at(rows_[t].stream_id);
-            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
-            dump_row("y", y_ + (size_t) t * ZV, ZV, rs, rp);
-            dump_row("bo", bo_ + (size_t) t * N, N, rs, rp);
-            dump_row("state_out", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
-                     sb.state_floats_per_layer, rs, rp);
-        }
         for (size_t r = 0; r < rows_.size(); ++r) {
-            if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: the verify half leaves the durable state alone
+            if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
@@ -2466,19 +2389,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
-        for (int t = 0; t < n; ++t) {   // §342 M4-A bisection: the QSA block's stages, per row
-            const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
-            dump_row("mixed", mixed_ + (size_t) t * N, N, rs, rp);
-            dump_row("idx_raw", idx_raw + (size_t) t * ID, ID, rs, rp);
-            dump_row("kcur", kcur_ + (size_t) t * NKV * HD, NKV * HD, rs, rp);
-            dump_row("vcur", vcur_ + (size_t) t * NKV * HD, NKV * HD, rs, rp);
-            dump_row("qcur", qcur_ + (size_t) t * NH * HD, NH * HD, rs, rp);
-            dump_row("qidx", qidx_ + (size_t) t * IQ * ID, IQ * ID, rs, rp);
-            dump_row("scores", scores_ + (size_t) t * max_blocks_, max_blocks_, rs, rp);
-            dump_row("attn", attn_ + (size_t) t * NH * HD, NH * HD, rs, rp);
-            dump_row("attn32", attn32_ + (size_t) t * NH * HD, NH * HD, rs, rp);
-            dump_row("bo", bo_ + (size_t) t * N, N, rs, rp);
-        }
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
@@ -2530,10 +2440,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                               ids_dev_, w_dev_, n, (void*) s);
     }
 
-    // §342 M4-A bisection: which experts this row was routed to.  The router takes the multi arm only when
-    // n > 1, so a window row and a per-step row can be routed differently; this is where that shows.
-    for (int t = 0; t < n; ++t)
-        dump_at(layer, "rlog", router_logits_ + (size_t) t * NE, NE, rows_[t].stream_id, rows_[t].pos, s);
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
@@ -2725,12 +2631,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // keeps the nt == 1 arithmetic at every width (native_gu_rows_invariant / native_down_rows_invariant), which is
     // the same choice generate.cpp makes for lossless speculative verify windows (drive_pool_multi_invariant).
     const bool invariant_pool = win_spec_ || cfg_.spec_invariant_pool;
-    // §342 M4-A bisection: the pool's own inputs for each row, read at the dispatch itself.  With these exact and
-    // the parts not, "same input, different output" is measured at the named call, not inferred.
-    for (int t = 0; t < n; ++t) {
-        dump_host(layer, "x", h_x_ + (size_t) t * N, N, rows_[t].stream_id, rows_[t].pos);
-        dump_host(layer, "ids", h_ids_ + (size_t) t * K, K, rows_[t].stream_id, rows_[t].pos);
-    }
     sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
                                    invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
                                                   : sk::cpu::NativeArithmetic::Default);
@@ -2875,18 +2775,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
-    // §342 M4-A bisection: the combine's inputs, as they stand BEFORE the combine.  `parts` must be read here,
-    // not after: the non-fused arms add the GPU's rows into parts_dev_ in place (2817-2822), the fused arm does
-    // not, so a post-combine read of `parts` compares two different buffers rather than the same tensor.
-    // `hit` is the GPU grouped launch's rows for this layer's published entries, and `plan` the entry list that
-    // says which experts those rows are - together they separate the CPU pool's rows from the resident ones.
-    for (int t = 0; t < n; ++t)
-        dump_at(layer, "parts", parts_dev_ + (size_t) t * K * N, K * N, rows_[t].stream_id, rows_[t].pos, s);
-    if (pub_entries_ > 0)
-        dump_at(layer, "hit", hit_out_, pub_entries_ * N, rows_[0].stream_id, rows_[0].pos, s);
-    if (pub_entries_ > 0)
-        dump_at(layer, "plan", (const float*) (plan_dev_ + 4), (sink_.cap + 1) * 2, rows_[0].stream_id,
-                rows_[0].pos, s);
     if (fused_hits)
         sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
                                                 plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
@@ -2896,15 +2784,6 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
-    // §342 M4-A bisection items (v) and (vi): the shared expert's row (blk.3's ffn_down_shexp is the first
-    // Q2_0 dense weight in the model) and the row after the MoE combine.  Both ride `s`, which the join above
-    // has already ordered after the shared expert's fork.
-    for (int t = 0; t < n; ++t) {
-        const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
-        dump_at(layer, "sh", shared_ + (size_t) t * N, N, rs, rp, s);
-        dump_at(layer, "w", w_dev_ + (size_t) t * K, K, rs, rp, s);
-        dump_at(layer, "comb", bo_ + (size_t) t * N, N, rs, rp, s);
-    }
     if (taps_on_) {
         // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
         // streams - captured for the drafter, right after the combine and before the last layer's final
@@ -2959,7 +2838,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
-            if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
+            if (rows_[r].speculative) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
                                                   // commit, for the kept prefix only (commit_speculative)
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
