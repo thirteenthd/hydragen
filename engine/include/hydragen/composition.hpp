@@ -580,7 +580,14 @@ private:
     bool dec_graph_ = false;         ///< HYDRAGEN_V2_DEC_GRAPH (default ON; inert without the switch above)
 
     static constexpr int kGraphMaxT = 4;          ///< the T-keys the cache holds
-    static constexpr int kDynSlots = 10;          ///< per-stream device pointers a capture bakes, per row
+    static constexpr int kPtrSlots = 10;          ///< per-stream device pointers a capture bakes, per row
+    /// Slot 10 is NOT a pointer: `native_qsa_indexer_append` is handed `QsaState::max_cells` as an int64 VALUE
+    /// (composition.cpp:1868), so a capture bakes the capacity of the stream that happened to be in that row.
+    /// It rides the same edit table, with two extra guards at the match: the parameter must be exactly 8 bytes
+    /// (a lone int64, never a field of a by-value struct) and the value must be below 0x100000, so a value slot
+    /// can never be confused with a device address.
+    static constexpr int kDynSlots = 11;
+    static bool dyn_slot_is_value(int k) { return k == kPtrSlots; }
 
     /// The per-stream device pointers one layer's block front reads.  Everything else in a captured kernel's
     /// arguments is a fixed window address (x_win_/mixed_/R_/inj_/ids_dev_/w_dev_/pos_dev_/step_dev_/res_dev_)
@@ -598,6 +605,7 @@ private:
         void* qsa_idx_block_pos = nullptr;
         void* qsa_host = nullptr;         ///< the host state block kv_append_q8_step is handed
         void* ple_hist = nullptr;         ///< this stream's PLE history ring
+        int64_t max_cells = 0;            ///< slot 10: the indexer's by-value capacity (0 on a GDN layer)
     };
     /// One fixed slot order, shared by the capture's scan and the replay's patch.
     static void dyn_slots(const DynPtrs& d, void** out);

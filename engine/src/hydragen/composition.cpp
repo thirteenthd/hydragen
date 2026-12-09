@@ -855,6 +855,7 @@ void CompositionHook::dyn_slots(const DynPtrs& d, void** out) {
     out[7] = d.qsa_idx_block_pos;
     out[8] = d.qsa_host;
     out[9] = d.ple_hist;
+    out[10] = (void*) (uintptr_t) d.max_cells;   // a VALUE, not an address (see dyn_slot_is_value)
 }
 
 // The ten per-stream pointers this layer's block front can read.  The KV pools are NOT here: `QsaState::k_q`,
@@ -877,6 +878,7 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
         d.qsa_idx_pooled = st.idx_pooled;
         d.qsa_idx_block_pos = st.idx_block_pos;
         d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
+        d.max_cells = st.max_cells;   // by-value at composition.cpp:1868, so it rides the edit table
     } else {
         int64_t gi = 0;
         for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
@@ -998,20 +1000,15 @@ int CompositionHook::graph_shape(int t) const {
         auto it = streams_.find(rows_[(size_t) r].stream_id);
         if (it == streams_.end()) return -1;
         const StreamCtx& c = it->second;
-        mix((uint64_t) (uintptr_t) c.ple.hist);
-        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
-        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
-        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
+        // Only what changes WHICH BRANCHES launch.  The per-stream ADDRESSES are not here (the edit table
+        // rewrites them) and neither is `max_cells` (the edit table rewrites that value too): mixing them in
+        // would veto every window whose row set moved, which is the churn this design exists to absorb.
         for (const auto& st : c.qsa) {
             mix(st.kv_rot ? 1ull : 0ull);
             mix(st.kv_hybrid ? 1ull : 0ull);
             mix(st.kv_q4 ? 1ull : 0ull);
+            mix(st.kv_int8 ? 1ull : 0ull);
             mix((uint64_t) st.kv_mode);
-            mix((uint64_t) st.max_cells);
-            mix((uint64_t) st.n_pages);
-            mix((uint64_t) st.idx_pooled_rows);
-            mix((uint64_t) (uintptr_t) st.cos_tab);   // shared only when borrowed; a move changes the chain
-            mix((uint64_t) (uintptr_t) st.sin_tab);
         }
     }
     return (int) (h & 0x7fffffffull);
@@ -1121,6 +1118,19 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
         dyn_slots(dyn_for(layer, it->second), s_);
         for (int k = 0; k < kDynSlots; ++k) {
             dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
+            if (dyn_slot_is_value(k)) {
+                // The value slot is a capacity, not an address: it is legitimately EQUAL across rows (every
+                // stream in a config has the same capacity), so the pointer assertions do not apply to it.  It
+                // must be a real capacity, and it must not look like an address, or the by-value match below
+                // could land on a pointer parameter.
+                if ((uintptr_t) s_[k] == 0 || (uintptr_t) s_[k] >= 0x100000ull) {
+                    drop();
+                    err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                           ": the by-value capacity slot is 0 or looks like an address";
+                    return false;
+                }
+                continue;
+            }
             if (!s_[k]) continue;
             if ((uintptr_t) s_[k] < 0x100000ull) {
                 drop();
@@ -1137,7 +1147,8 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
                 }
         }
     }
-    for (size_t a = 0; a < dyn.size(); ++a)
+    for (size_t a = 0; a < dyn.size(); ++a) {
+        if (dyn_slot_is_value((int) (a % (size_t) kDynSlots))) continue;
         for (size_t b = a + 1; b < dyn.size(); ++b)
             if (dyn[a] && dyn[a] == dyn[b]) {
                 drop();
@@ -1145,6 +1156,7 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
                        ": two dynamic fields share one address";
                 return false;
             }
+    }
 
     for (cudaGraphNode_t nd : nodes) {
         cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
@@ -1173,7 +1185,15 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
                 std::memcpy(&v, b.data() + o, 8);
                 if (!v) continue;
                 for (size_t k = 0; k < dyn.size(); ++k) {
-                    if (dyn[k] && v == dyn[k]) {
+                    if (!dyn[k]) continue;
+                    // A pointer may sit anywhere, including inside a by-value struct (QsaAttnPools carries
+                    // page_table).  A by-value int64 is only matched in a parameter that is EXACTLY 8 bytes, so
+                    // it can never be mistaken for a field of a wider by-value struct (QsaShape, RopeScaling).
+                    if (dyn_slot_is_value((int) k)) {
+                        if (sz != 8) continue;
+                        if ((uintptr_t) dyn[k] >= 0x100000ull) continue;
+                    }
+                    if (v == dyn[k]) {
                         GraphNode::Edit e;
                         e.param = (int) i; e.off = o; e.slot = (int) k;
                         cn.edit.push_back(e);
@@ -1207,7 +1227,10 @@ bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
     (void) gl; (void) t; (void) layer;
     return false;
 #else
-    std::vector<void*> dyn((size_t) t * kDynSlots, nullptr);
+    // Stack, not heap: this runs once per layer per window whose row identity moved, so a std::vector here would
+    // be a malloc in the hot path 48 times a window.
+    void* dyn[(size_t) kGraphMaxT * kDynSlots];
+    for (size_t i = 0; i < (size_t) t * kDynSlots; ++i) dyn[i] = nullptr;
     for (int r = 0; r < t; ++r) {
         auto it = streams_.find(rows_[(size_t) r].stream_id);
         if (it == streams_.end()) return false;
@@ -1224,12 +1247,18 @@ bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
             }
             void* cur = nullptr;
             std::memcpy(&cur, cn.arg[e.param].data() + e.off, 8);
-            if ((size_t) e.slot >= dyn.size()) { ++st_.graph_repatch_failures; return false; }
+            if ((size_t) e.slot >= (size_t) t * kDynSlots) { ++st_.graph_repatch_failures; return false; }
             void* want = dyn[(size_t) e.slot];
-            // A field the capture saw as a real address cannot come back null: that would mean a bound stream
-            // lost a buffer, and patching a null in would fault the replay instead of reporting anything.
-            if (!want && cur) { ++st_.graph_repatch_failures; return false; }
-            if (want && (uintptr_t) want < 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            if (dyn_slot_is_value(e.slot)) {
+                // A by-value capacity is never 0 and never looks like an address (asserted at capture); a move
+                // here is a different stream in this row, which is exactly what the patch exists for.
+                if ((uintptr_t) want == 0 || (uintptr_t) want >= 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            } else {
+                // A field the capture saw as a real address cannot come back null: that would mean a bound stream
+                // lost a buffer, and patching a null in would fault the replay instead of reporting anything.
+                if (!want && cur) { ++st_.graph_repatch_failures; return false; }
+                if (want && (uintptr_t) want < 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            }
             if (cur == want) continue;
             std::memcpy(cn.arg[e.param].data() + e.off, &want, 8);
             moved = true;

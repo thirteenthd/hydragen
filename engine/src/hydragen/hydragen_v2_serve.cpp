@@ -2359,11 +2359,12 @@ int main(int argc, char** argv) {
         // `repatches` counts the layers whose per-stream pointers had to be rewritten because the window's row
         // identity moved; a steady-state window contributes ZERO.  `repatch_failures` is the §339 binding clause:
         // a node whose parameter cannot be located or patched falls that layer back to eager and lands here.
-        // `active_keys` is the live key count taken in close() before the graphs are destroyed.
+        // `active_keys` is the live key count: this line prints before E.hook.close() (line ~2403), and Option A
+        // never destroys a graph on unbind, so the count here is the count the run actually held.
         std::fprintf(stderr, "v2 serve graph: dec_graph=%d active_keys=%lld captures=%lld replays=%lld "
                              "repatches=%lld repatch_failures=%lld eager_fallbacks=%lld nodes=%lld "
                              "spin_wait_nodes=%lld idx_gathers=%lld\n",
-                     (int) E.hook.dec_graph_enabled(), (long long) hs.graph_active_keys_at_close,
+                     (int) E.hook.dec_graph_enabled(), (long long) E.hook.graph_active_keys(),
                      (long long) hs.graph_captures, (long long) hs.graph_replays,
                      (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
                      (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
