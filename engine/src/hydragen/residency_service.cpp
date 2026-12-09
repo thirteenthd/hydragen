@@ -739,12 +739,14 @@ bool ResidencyService::drain_async(sc::ExpertCache& cache, std::vector<int32_t>&
     return true;
 }
 
-// §336-C2 (3): the tier shrank (or was released) and slots at or above `slot` are gone.  Scrub the residency
-// table AND a batch whose publish is still pending - the copies already landed (every tier move waits for the
-// device before it unmaps), but a pending publish would name a slot that no longer exists.
-void ResidencyService::invalidate_at_or_above(std::vector<int32_t>& res, int64_t slot) {
-    for (auto& r : res) if (r >= slot) r = sc::kNotResident;
-    if (pending_.empty()) return;
+// §336-C2 (3): the tier shrank (or was released).  This scrubs ONLY the async batch - the copies already
+// landed (every tier move waits for the device before it unmaps), but a publish still pending would name a
+// slot that no longer exists.  It is deliberately NOT a residency-table scrub: the shipped tier-move sites own
+// the hook's mirror (bulk_prefill.cpp:466/470 and :1178/1182 scrub the cache and, in the keep-0 branch, the
+// mirror), and scrubbing `res` here as well changed the shipped path with every switch OFF - parity clause
+// (a) caught it, the all-off expert census moved 6102/5469 -> 5623/4972 and the token stream with it.
+void ResidencyService::invalidate_at_or_above(int64_t slot) {
+    if (pending_.empty()) return;   // the shipped synchronous publish has nothing in flight
     size_t w = 0;
     for (size_t i = 0; i < pending_.size(); ++i)
         if (pending_[i].slot < slot) pending_[w++] = pending_[i];

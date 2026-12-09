@@ -464,11 +464,11 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         tier_kept_slots_ = xc.slots();
         if (keep_segs > 0) {
             xc.invalidate_residency_at_or_above(tier_kept_slots_);
-            res_svc_.invalidate_at_or_above(res_, tier_kept_slots_);   // §336-C2 (3): scrub a batch whose publish is pending too
+            res_svc_.invalidate_at_or_above(tier_kept_slots_);   // §336-C2 (3): scrub a batch whose publish is pending too
         } else {
             xc.clear_residency();
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
-            res_svc_.invalidate_at_or_above(res_, 0);                  // the whole tier is gone: nothing may publish into it
+            res_svc_.invalidate_at_or_above(0);                  // the whole tier is gone: nothing may publish into it
         }
         if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
         tier_released_ = true;
@@ -624,7 +624,7 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     if (!xc.shrink_segments(keep_segs, err)) return false;      // waits for the device first (expert_cache.hpp)
     const int64_t live = xc.slots();
     xc.invalidate_residency_at_or_above(live);
-    res_svc_.invalidate_at_or_above(res_, live);   // §336-C2 (3): a pending publish must not name a removed slot
+    res_svc_.invalidate_at_or_above(live);   // §336-C2 (3): a pending publish must not name a removed slot
     if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
@@ -1175,11 +1175,11 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
     // clear_residency() there, so the borrow calls the same thing.
     if (keep_slots > 0) {
         xc.invalidate_residency_at_or_above(keep_slots);
-        res_svc_.invalidate_at_or_above(res_, keep_slots);   // §336-C2 (3): scrub a batch whose publish is pending too
+        res_svc_.invalidate_at_or_above(keep_slots);   // §336-C2 (3): scrub a batch whose publish is pending too
     } else {
         xc.clear_residency();
         std::fill(res_.begin(), res_.end(), sc::kNotResident);
-        res_svc_.invalidate_at_or_above(res_, 0);
+        res_svc_.invalidate_at_or_above(0);
     }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
     tier_borrowed_ = true;

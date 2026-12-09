@@ -256,11 +256,11 @@ public:
     bool drain_async(strata::core::ExpertCache& cache, std::vector<int32_t>& res, std::string& err);
     bool async_pending() const { return !pending_.empty(); }
 
-    /// §336-C2 (3): the tier moved - slots at or above `slot` no longer exist.  Scrub them from the residency
-    /// table AND from a batch whose publish is still pending, or that publish would hand the kernel a slot that
-    /// is not there.  The copies themselves are safe: every tier move (bulk_open's release, a headroom shrink,
-    /// a borrow) waits for the device before it unmaps, and that wait retires the copy stream's work first.
-    void invalidate_at_or_above(std::vector<int32_t>& res, int64_t slot);
+    /// §336-C2 (3): the tier moved - slots at or above `slot` no longer exist.  Drop from a batch whose publish
+    /// is still pending - that publish would hand the kernel a slot that is not there.  It is NOT a residency-
+    /// table scrub: the shipped tier-move sites own the hook's mirror, and scrubbing it from here moved the
+    /// all-off expert census in parity clause (a).  The copies are safe: tier moves wait for the device first.
+    void invalidate_at_or_above(int64_t slot);
 
 private:
     void free_staging();
