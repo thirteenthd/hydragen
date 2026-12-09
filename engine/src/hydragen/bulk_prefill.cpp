@@ -1382,7 +1382,8 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     const int64_t tb_bytes = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t db_bytes = sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t qsa_stride = tb_bytes + db_bytes + (int64_t) sizeof(int32_t);
-    int64_t snap_ple_prev[2] = { 0, 0 };
+    int64_t snap_ple_prev[2] = { c.ple_prev[0], c.ple_prev[1] };   // the staging loop below overwrites this at
+                                                                   // the boundary row when PLE is open
     int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
     auto snap_gdn = [&](int64_t gdn_i) {          // this layer's state + conv, at save_state's offsets
         if (cudaMemcpyAsync(snap + gdn_i * st_f * st_esz, c.handle.gdn_state + (size_t) gdn_i * st_f * st_esz,
