@@ -182,33 +182,58 @@ present (24 windows of T=1, 184 of T=8), capture 819200 B = MT_ × 5 taps × 409
 
 ## Diagnosis of the gate-3 state failure
 
-The probe was extended to name the layer a drift starts in (first differing element ÷ per-layer unit size)
-and to print a per-unit diff histogram, because "unit 4 is exact" and "unit 4 drifted less than unit 5" are
-different claims. At the smallest possible arm — one spec run of k=2, full accept, no rollback, at
-`max-new 2` (`probe-k2n2.log`, `probe-k2n2b.log`) — the profile is:
+The probe names the layer a drift starts in (first differing element ÷ per-layer unit size) and prints a
+per-unit diff histogram, because "unit 4 is exact" and "unit 4 drifted less than unit 5" are different claims.
+The unit counts come from the hook (`n_gdn_layers()` / `n_qsa_layers()`), never from a constant: this model is
+48 layers at `full_attention_interval 4`, `is_qsa_layer` is `layer % 4 == 3`, so the state block carries
+**36 GDN units** of 786432 floats (`28311552 / 36 = 786432` exactly) and **12 QSA units** of 513 floats, and
+QSA sits at model layers 3, 7, 11 … An earlier revision of this packet divided by a hardcoded 48 and so named
+the wrong layer in every arm; the divisor is fixed on this branch and the numbers below are the corrected ones.
+
+At the smallest possible arm — one spec run of k=2, full accept, no rollback, at `max-new 2`
+(`probe-k2n2-fix.log`) — the profile is:
 
 ```
-state s0 gdn_state   rel_L2 2.262e-03  bit_diff 21789268  first 2359424/28311552 -> unit 4
-   per-unit: 0 0 0 0 181389 190820 188798 169023 211013 218728 ... 589109 589721 ... (units 15+ ~ all elements)
-state s0 gdn_conv    rel_L2 6.001e-03  bit_diff 450233   first 337922/1105920 -> unit 14
-   per-unit: 0 ×14, 2560, 7680 ×7, 10170, 15104, 15360 ... (one slot differs at 15-21, two at 22+)
+state s0 gdn_state   rel_L2 2.262e-03  bit_diff 21789268  first 2359424/28311552 -> unit 3
+   per-unit: 0 0 0 242321 262010 225699 282899 292375 284572 226685 313695 785469 786299
+             786385 786334 786326 786404 786421 786419 786425 786406 786420 786419 786412
+             786422 786397 786426 786410 786396 786407 786420 786429 786411 786428 786430
+state s0 gdn_conv    rel_L2 6.001e-03  bit_diff 450233   first 337922/1105920 -> unit 11
+   per-unit: 0 ×11, then 10240 ×7, 20154, 20480 ×13        (unit = 30720 floats = 3 conv slots)
 state s0 ple_hist    rel_L2 0.000e+00  bit_diff 0
 state s0 qsa_indexer rel_L2 3.583e-03  bit_diff 1113     first 1147/6156 -> unit 2
    per-unit: 0 0 1 114 121 124 124 125 126 125 126 127
 state s0 ple_prev[0]/[1] EXACT, pos_next 201 EXACT, pos_out 201 EXACT
 ```
 
-48 GDN units and 12 QSA units at this geometry (`is_qsa_layer`: `layer % 5 == 4`, so QSA sits at model layers
-4, 9, 14 …). GDN unit 4 is model layer 5 — the first GDN layer after the first QSA layer. So after a single
-full-accept commit:
+So after a single full-accept commit of one k=2 run:
 
-- the first four GDN layers' recurrent state is **bit-exact**;
-- every GDN layer from the one after the first QSA layer onward differs, and the difference saturates with
-  depth;
-- the conv history is bit-exact through unit 13, so the per-layer scratch the commit replays from
-  (`qkv_L_`, and with it the layer inputs) is exact through those layers;
-- the indexer running state is exact for the first two QSA layers, PLE is exact, positions are exact,
-  and the tokens are bit-identical.
+- GDN units 0, 1 and 2 — model layers 0, 1, 2 — are **bit-exact**;
+- the recurrent state first differs at **GDN unit 3 = model layer 4**, the first GDN layer after the first QSA
+  layer (blk.3), and the difference saturates with depth (from unit 11 on, essentially every element);
+- the conv history is bit-exact through GDN unit 10, and from unit 11 exactly one of its three slots differs
+  (10240 of 30720 floats), later two (20480) — so the layer inputs are exact through those layers;
+- the indexer running state is exact for the first two QSA layers, PLE is exact, positions and tokens are exact.
+
+### Isolation (A): the graph, the residency carry-over and the batched arms are exonerated
+
+Every earlier arm ran with `HYDRAGEN_V2_DEC_GRAPH=1` and `HYDRAGEN_V2_RES_ASYNC=1`, so the pos=0 capture and
+repatch, the radix seal/dedup and the `res_svc_` carry-over had never been separated from the spec path. Five
+postures of the same arm come out **byte-for-byte identical**, per-unit histograms included:
+
+| arm | posture | result |
+|---|---|---|
+| `k2n2-fix` | shipped (graph 1, async 1) | `gdn_state 2.262e-03 / 21789268 @ unit 3`, `gdn_conv 6.001e-03 / 450233 @ unit 11`, `qsa_indexer 3.583e-03 / 1113 @ unit 2` |
+| `k2n2-nograph` | `HYDRAGEN_V2_DEC_GRAPH=0` | identical bits, identical histograms |
+| `k2n2-noasync` | `HYDRAGEN_V2_RES_ASYNC=0` | identical bits, identical histograms |
+| `k2n2-both` | both 0 | identical bits, identical histograms |
+| `k2n2-rowwise` | `SPEC_ROWWISE=1 DEC_GRAPH=0 STRATA_DEC_BATCH=0` | identical bits, identical histograms |
+
+That closes three hypotheses at once. The §337 graph capture/repatch is not the mechanism — a window holding a
+speculative row never rides a graph (`graph_eligible` requires no speculative row) and turning graphs off
+changes nothing. The residency service's carry-over is not the mechanism. And the batched-versus-per-row arm
+choice is not the mechanism either: the arm that runs the GDN block per row **and** turns off the batched QSA
+arms lands on the same bits as the fully batched one.
 
 Ruled out by measurement, not by reading:
 
@@ -227,7 +252,7 @@ Ruled out by measurement, not by reading:
 
 | **the probe's own phase-A → phase-B handoff** (`load_state` into different stream ids, different KV pages, `--hits` adoption) | `--spec-k 1` (`726a5aa4`): phase B rides the shipped per-row path with no speculative row at all, same shapes as phase A | **clean.** `probe-nospec-k1.log`: `gdn_state / gdn_conv / ple_hist / qsa_indexer rel_L2 0.000e+00 bit_diff 0`, `ple_prev`/`pos_next` EXACT, `worst_rel_L2 0.000e+00`, `SPEC VERDICT PASS (g_failures 0 leaks 0)` |
 
-### The finding: the divergence is the window's row count, not the spec path
+### Where it enters
 
 The two controls bracket the failure exactly:
 
@@ -240,24 +265,22 @@ The two controls bracket the failure exactly:
    (`gdn_state bit_diff 26633820`, `rel_L2 1.271e-02` in both). The verify launches and the commit replay agree
    with each other exactly; both differ from the baseline.
 
-The only thing left that differs from the baseline is that a speculative run puts **more than one row of the
-same stream into one window**, changing the window's row count. This engine is known not to be bit-stable
-under a row-count change — the §336-C2b law records it for the bulk path (chunk row count 7168 → `dc419be3`,
-8192 → `901da797`, "single-pass and byte-identical checkpoint are mutually exclusive"). M4-A demonstrates the
-same law on the decode path: two rows in one window are not bit-equivalent to the same two rows in two
-windows, because the per-layer GEMM/GEMV and batched arms change arm and accumulation order with `n`.
+What is left is the window's shape, and the corrected profile narrows it further: at the first diverging layer
+(model layer 4) the conv history is still exact while the recurrent state is not, so the input side of that
+layer is not what moved. The one stage in `execute_pre_body` that batches by `n` regardless of every flag is
+the `mm` lambda (`composition.cpp:2088-2099`): `native_mmvq` / `native_mmvq_il` are always called with the
+window's `n`, and `STRATA_DEC_BATCH=0` does not reach them. `HYDRAGEN_V2_MM_ROWWISE=1` (default off) calls the
+same kernel once per row instead, which names or clears that stage without touching a kernel.
 
-That makes clause c1's `post-32-step save_state matches baseline (rel_L2 < 1e-5)` **unreachable by
-construction** for any verify path that batches a run's rows, and it is a premise conflict with the
-pre-registered gate, not an implementation defect. It is for coordination to rule on, and the options are
-mutually exclusive:
+### What this packet no longer claims
 
-- score c1 with a tolerance that the k=2 arms already meet on tokens (32/32 bit-identical, `plan_miss 0`,
-  `ple_prev`/`pos_next`/`pos_out` EXACT, worst state `rel_L2 1.55e-02`), or
-- make the engine bit-stable under window row-count changes (an engine-wide numerics project, far outside the
-  four authorized files), or
-- require verify to run one row per window per stream, which forfeits the throughput the milestone exists to
-  buy.
+An earlier revision of this packet called clause c1's `rel_L2 < 1e-5` "unreachable by construction" and put the
+residual down to the engine's bit-instability under a row-count change. That framing is withdrawn. The
+Architect's ruling keeps 342 verbatim and holds the residual to be a real bug rather than benign rounding
+(`gdn_parity` shows the kernels bitwise exact, blk.0 holds zero diffs over 32 tokens, and the PLE term
+4.785e-08 sits 200× under the clause), and the corrected divisor puts the entry point one layer earlier than
+the packet claimed. The row-count law stays valid where it was measured — the bulk path (§336-C2b: chunk row
+count 7168 → `dc419be3`, 8192 → `901da797`) — and is not a licence to score c1 loose.
 
 
 ## Gate 4 — board sanity: NOT RUN

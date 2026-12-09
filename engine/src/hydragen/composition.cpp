@@ -2086,18 +2086,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         sk::native_quantize_q8_1(x, xq_, n_in, n, (void*) s);
         il_ready = false;
     };
-    // §342 M4-A diagnostic (default OFF): the projections below are the one stage that batches by n no matter
-    // what STRATA_DEC_BATCH says.  A verify window adds rows to the batch, so if a batched projection is not
-    // invariant in n, a run's rows cannot reproduce the per-step chain bit-for-bit.  This arm runs the same
-    // kernel once per row (n=1) to decide that question, and nothing else.
-    static const bool mm_rowwise = env_on("HYDRAGEN_V2_MM_ROWWISE", false);
     auto mm = [&](const sc::WeightRef* w, float* out, int n_in, int n_out) {
-        if (mm_rowwise) {
-            for (int t = 0; t < n; ++t)
-                sk::native_mmvq(w->native_type, w->native_data, xq_ + (size_t) t * (size_t) n_in,
-                                out + (size_t) t * (size_t) n_out, n_in, n_out, 1, (void*) s);
-            return;
-        }
         if (mmvq_il && sk::native_mmvq_il_supported(w->native_type, n, n_out)) {
             if (!il_ready && n >= 2) {
                 sk::native_q8_1_interleave(xq_, xil_, n_in, n, (void*) s);
@@ -2231,6 +2220,38 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 failed_ = true; err_ = "execute: the speculative z copy failed"; return;
             }
         }
+        // §342 M4-A single-layer bisection (inert unless both knobs are set): copy this row's tensors at each
+        // stage into the hook's dump map, so the probe can name the stage where the row stops matching the
+        // per-step chain instead of inferring it from the durable state.
+        static const int64_t dump_layer = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
+                                                return e ? std::atoll(e) : (int64_t) -1; }();
+        static const int64_t dump_pos = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
+                                             return e ? std::atoll(e) : (int64_t) -1; }();
+        static const int64_t dump_stream = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_STREAM");
+                                                return e ? std::atoll(e) : (int64_t) 0; }();
+        auto dump_row = [&](const char* stage, const float* dev, int64_t len, int64_t pos) {
+            if (!dump_phase_ || dump_layer < 0 || layer != dump_layer) return;
+            if (dump_pos >= 0 && pos != dump_pos) return;   // -1 = every row of that stream at this layer
+            std::vector<float> v((size_t) len);
+            if (cudaMemcpy(v.data(), dev, (size_t) len * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                failed_ = true; err_ = "execute: the stage dump copy failed"; return;
+            }
+            dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(pos)] =
+                std::move(v);
+        };
+        for (int t = 0; t < n; ++t) {
+            if (rows_[t].stream_id != dump_stream) continue;
+            StreamCtx& dc = streams_.at(rows_[t].stream_id);
+            const int64_t rp = rows_[t].pos;
+            dump_row("mixed", mixed_ + (size_t) t * N, N, rp);
+            dump_row("qkv", qkv + (size_t) t * C, C, rp);
+            dump_row("hb", hb + (size_t) t * C, C, rp);
+            dump_row("gate", gate + (size_t) t * HV, HV, rp);
+            dump_row("beta", beta + (size_t) t * HV, HV, rp);
+            dump_row("z", z_ + (size_t) t * ZV, ZV, rp);
+            dump_row("state_in", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
+                     sb.state_floats_per_layer, rp);
+        }
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
         // keeps its token, so n_keep = one).  §342 M4-A: a speculative run takes ONE launch with n_keep =
         // nullptr - the verify half, which reads the state, writes y for every row of the run, and leaves the
@@ -2255,6 +2276,15 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
+        for (int t = 0; t < n; ++t) {
+            if (rows_[t].stream_id != dump_stream) continue;
+            StreamCtx& dc = streams_.at(rows_[t].stream_id);
+            const int64_t rp = rows_[t].pos;
+            dump_row("y", y_ + (size_t) t * ZV, ZV, rp);
+            dump_row("bo", bo_ + (size_t) t * N, N, rp);
+            dump_row("state_out", dc.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
+                     sb.state_floats_per_layer, rp);
+        }
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative && !spec_rowwise) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = streams_.at(rows_[r].stream_id);

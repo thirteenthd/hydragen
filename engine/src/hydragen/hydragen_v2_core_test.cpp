@@ -1368,6 +1368,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // pos_next somewhere the other stream never was.
     auto gen_limit = [&](const StreamRun& r) { return r.prompt_len + max_new; };
 
+    hook.set_dump_phase(1);   // §342 M4-A stage dump: tag phase A's captures (no-op unless the knobs are set)
     // ---- phase A: the k=1 baseline, one row per stream per step ------------------------------------
     for (int64_t step = 0; step < total_steps; ++step) {
         std::vector<CompositionHook::WindowRow> wrows;
@@ -1436,6 +1437,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
     }
 
+    hook.set_dump_phase(2);   // §342 M4-A stage dump: tag phase B's captures
     // ---- phase B: the speculative run, drafts from phase A, corrupted per the plan ------------------
     struct Outcome { int k; int planned; int got; int64_t pos0; };
     std::vector<Outcome> outcomes;
@@ -1625,6 +1627,54 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // The state comparison: save_state of the baseline stream against save_state of the spec stream.  The blob
     // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.  sb_bytes was
     // read while phase A's streams were still bound.
+    // §342 M4-A stage dump: print the A-vs-B diff for every stage the hook captured at the dumped layer, in
+    // pipeline order.  The first stage whose row stops matching is the entry point; everything after it is
+    // propagation.  Inert unless HYDRAGEN_V2_DUMP_LAYER and HYDRAGEN_V2_DUMP_POS are both set.
+    {
+        const char* dl = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
+        const char* dp = std::getenv("HYDRAGEN_V2_DUMP_POS");
+        if (dl) {
+            static const char* kOrder[] = {"mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
+                                           "state_out", "bo"};
+            std::printf("\n== M4-A stage dump: layer %s, pos %s, stream %s ==\n", dl, dp ? dp : "all",
+                        std::getenv("HYDRAGEN_V2_DUMP_STREAM") ? std::getenv("HYDRAGEN_V2_DUMP_STREAM") : "0");
+            const auto& d = hook.dumps();
+            for (const char* stage : kOrder) {
+                const std::string pre = std::string("1|") + stage + "|";
+                for (const auto& kv : d) {
+                    if (kv.first.compare(0, pre.size(), pre) != 0) continue;
+                    const std::string kb = "2|" + stage + "|" + kv.first.substr(pre.size());
+                    auto ib = d.find(kb);
+                    if (ib == d.end()) {
+                        std::printf("  %-10s %-6s A ok  B MISSING\n", stage, kv.first.substr(pre.size()).c_str());
+                        continue;
+                    }
+                    const std::vector<float>& A = kv.second;
+                    const std::vector<float>& B = ib->second;
+                    if (A.size() != B.size()) {
+                        std::printf("  %-10s %-6s size moved %zu vs %zu\n", stage,
+                                    kv.first.substr(pre.size()).c_str(), A.size(), B.size());
+                        ++g_failures;
+                        continue;
+                    }
+                    double mx = 0.0, se = 0.0, na = 0.0;
+                    size_t bits = 0, first = (size_t) -1;
+                    for (size_t i = 0; i < A.size(); ++i) {
+                        if (!(A[i] == B[i])) { ++bits; if (first == (size_t) -1) first = i; }
+                        const double dd = std::fabs((double) A[i] - (double) B[i]);
+                        if (dd > mx) mx = dd;
+                        se += dd * dd;
+                        na += (double) A[i] * (double) A[i];
+                    }
+                    const double rel = (na > 1e-30) ? std::sqrt(se) / std::sqrt(na) : (se > 0.0 ? 1.0 : 0.0);
+                    std::printf("  %-10s pos %-6s n=%-8lld max_abs_diff %.3e  rel_L2 %.3e  bit_diff %zu  first %lld%s\n",
+                                stage, kv.first.substr(pre.size()).c_str(), (long long) A.size(), mx, rel,
+                                bits, (long long) first, bits == 0 ? "  EXACT" : "");
+                }
+            }
+        }
+    }
+
     std::vector<uint8_t> sa((size_t) sb_bytes), sb((size_t) sb_bytes);
     // save_state tiles its block gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] |
     // pos_next, and gdn_bytes ALONE covers the first two, so the tile sizes come from the field accessors.
