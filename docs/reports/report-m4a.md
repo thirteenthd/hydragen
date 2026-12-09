@@ -265,15 +265,87 @@ The two controls bracket the failure exactly:
    (`gdn_state bit_diff 26633820`, `rel_L2 1.271e-02` in both). The verify launches and the commit replay agree
    with each other exactly; both differ from the baseline.
 
-What is left is the window's shape, and the corrected profile narrows it further: at the first diverging layer
-(model layer 4) the conv history is still exact while the recurrent state is not. The conv history is written
-by the same `gdn_conv_l2_multi` that consumes this row's `qkv` slice and produces `hb`, so that path is exact
-for this row. What the recurrence consumes **besides** it is `gate`/`beta`, from `gdn_ab_multi`
-(`composition.cpp:2223`), and `z_`, from `mm(wg, z_, N, ZV)` (`composition.cpp:2225`) — two launches batched by
-the window's `n` that no environment flag turns off. Those are the candidates the stage dump separates.
+What is left is the window's shape, and the stage dump in the next section separates it. At blk.3 every per-row
+tensor — the row's inputs, the block's input, the indexer, the attention output projection, the router logits, the
+shared expert's row, the router weights, and the expert pool's own input row and expert ids read at the dispatch —
+is bit-identical between a 1-row window and the same row inside a 2-row window. The first tensor that differs is the
+CPU expert pool's **output** rows for that token. The candidates named here before the dump existed (`gate`/`beta`
+from `gdn_ab_multi`, `z_` from `mm(wg, z_, N, ZV)`) are eliminated: both stages print EXACT.
 
 An earlier attempt at that test — `HYDRAGEN_V2_MM_ROWWISE`, calling `native_mmvq` once per row on a slice of
 `xq_` — produced NaN everywhere, so it tested nothing and is reverted; it is not evidence about n-invariance.
+
+### Isolation (B): the single-layer stage dump
+
+Instrument (default off, inert otherwise): `HYDRAGEN_V2_DUMP_LAYER` names one layer and `HYDRAGEN_V2_DUMP_POS` is a
+position floor. The hook copies that layer's per-row tensors at each stage into a map keyed
+`phase|stage|stream:pos`; the probe pairs phase A's row (a 1-row window) with the same row in phase B (the first row
+of the 2-row speculative window) and prints `max_abs_diff / rel_L2 / bit_diff / first`. The harness also prints the
+window rows it handed the hook (`wrow phase/stream/pos/token/spec`), which is how the k=2 window is shown to be
+T=3: `pos 198 spec 0`, `pos 199 spec 1`, `pos 200 spec 1` — one non-speculative row plus two draft rows.
+
+**The instrument was wrong first, and that is recorded here because it invalidated earlier tables.** The first dump
+used a plain `cudaMemcpy`, which runs on the legacy NULL stream and is *not* ordered against the hook's
+non-blocking launch stream, so it read buffers the launches had not finished writing. Two runs of the identical arm
+on the identical binary gave different tables (`probe-d0g` has `mixed` EXACT at 199; `probe-d0w` has it at
+5.922e+00). Fixed by putting the copy on the launch stream (`cudaMemcpyAsync(..., s)` + `cudaStreamSynchronize(s)`).
+The same arm run twice then reproduced byte for byte (`probe-e0a` vs `probe-e0b`: `diff` → IDENTICAL). Every table
+below is from the fixed copy; the layer-1 and layer-4 tables taken before it are withdrawn. The dump also only fires
+with `HYDRAGEN_V2_DEC_GRAPH=0` — with the decision graph on, phase A's T=1 rows are graph replays and the hook's
+launch sequence never runs. (A) already showed DEC_GRAPH is bit-neutral on the durable state, and the state line is
+unchanged in every dump arm (`gdn_state rel_L2 2.262e-03 bit_diff 21789268 → unit 3`).
+
+**blk.3 (layer 3 = QSA 0), pos 199, hits on, shipped arms** — phase A's 1-row window vs phase B's 2-row window:
+
+| stage | result |
+|---|---|
+| `emb`, `R` — the row's inputs before the block touches anything | EXACT |
+| `mixed` — the block's input after the hyper-connection read | EXACT |
+| `idx_raw`, `kcur`, `vcur`, `qcur`, `qidx` — the indexer | EXACT |
+| `scores` | one element (index 50 of 98) differs by 1.000e+09, at pos 198 only; `attn`/`attn32`/`bo` at that same position are bit-identical, so it is a dead-block sentinel, not a numeric divergence |
+| `attn`, `attn32`, `bo` — after `mm(wo)` | EXACT |
+| `rlog` — the 512 router logits | EXACT |
+| `sh` — the shared expert's row (blk.3's `ffn_down_shexp` is the model's first Q2_0 dense weight) | EXACT |
+| `w` — the 10 router weights | EXACT |
+| `x` — the expert pool's input row, read from the pinned host staging at the dispatch | EXACT |
+| `ids` — the 10 expert ids this row routes to | EXACT |
+| `parts` — the pool's 10 expert output rows for this row | **DIFF** max_abs 2.980e-08, rel_L2 1.124e-07, 5671/25600 elements |
+| `comb` — the row after the MoE combine | **DIFF** max_abs 5.588e-09, rel_L2 1.049e-07, 1683/2560 |
+
+Layers 0, 1 and 2 are clean end to end at the same positions: every per-row tensor EXACT. The only lines they print
+are the durable GDN state buffers (`state_in`/`state_out`), which differ because the window's verify half leaves the
+durable state where it was — a row's `state_in` is the state as of the previous row, not a numeric divergence.
+
+The ruling's six items land as: (i) `mixed_` EXACT, (ii) `kcur_/vcur_/qcur_/qidx_/idx_raw` EXACT, (iii)
+`scores_/attn_` EXACT, (iv) `bo_` after `mm(wo)` EXACT, (v) `shared_` after `shared_expert_multi` EXACT,
+(vi) `bo_` after the combine DIFF at 1e-9. The gap is inside the combine's inputs, and the input that differs is
+the pool's `parts`.
+
+**The combine arm is not the mechanism.** `comb` carries the same bits — 5.588e-09 / 7.451e-09, bit_diff 1683/1678 —
+in the shipped posture, with `STRATA_DEC_BATCH=0` (which forces the add-then-combine pair instead of the fused
+arm) and with `DEC_FAST=0`: three arms, identical. The two kernels are also arithmetically the same:
+`combine_k10_vec4_hits` does `p += h` and then the same fmaf chain (`native_moe.cu:126-137`) that `moe_hit_add`
+followed by `combine_k10_vec4` performs (`native_moe.cu:81-93`).
+
+**The parts difference is the CPU expert pool, not the GPU.** With `--hits` off no expert is resident, the plan has
+no GPU entries and every routed expert is a CPU miss; the same row's `parts` still differ (2.980e-08 at pos 199,
+5.397e-05 at pos 200) and the durable state is worse (`gdn_state rel_L2 4.958e-03`).
+
+Named mechanism. The hook hands the whole window to the pool in one call —
+`sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_)` (`composition.cpp:2721`). The pool builds
+**one job per distinct expert covering every row of the window that routes to it** (`ExpertJobMulti.nt`,
+`expert_source.cpp:5378-5382`) and splits the work into tasks by job count (`pool.cpp:1366-1368`,
+`phase_tasks(nb * f.n_ff)`). For a row processed both by a 1-row window and by a 2-row window, an expert the two
+rows share runs with `nt = 1` in one phase and `nt = 2` in the other. The pool quantizes the intermediate per token
+(`act_quant_any` / `native_quant_h`, `pool.cpp:1371-1374`), so a 1e-8 change in the intermediate flips a
+quantization step and lands on the expert's output row at 1e-5 — which is exactly the pos-200 `parts` line. From
+there the perturbation compounds across depth and windows into the durable state's 2.262e-03.
+
+This is the ruling's stop condition, with one qualification: the launch is a CPU one, not a CUDA `strata_kernels`
+launch. Inputs bit-identical at the dispatch (`x`, `ids`, `w` EXACT), output not (`parts` DIFF). And the fix is not
+reachable from the 4 authorized files: the hook cannot split a window into per-row pool calls, because
+`expert_pool_dispatch_multi` advances the layer counter once per call (`expert_source.cpp:5464`) and publishes one
+plan per call, which the window's single combine consumes.
 
 ### What this packet no longer claims
 
