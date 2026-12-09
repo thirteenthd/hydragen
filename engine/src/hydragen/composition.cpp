@@ -1647,7 +1647,12 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     // The kernel reads this layer's residency row from res_dev_, the device mirror of res_ (see sync_res_dev):
     // a memcpy on this same stream, never a wait node.
     if (route_prior_ > 0.0f && NE == 512 && K == 10 && res_dev_ != nullptr) {
-        if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
+        // §337 (1): with the lazy gather on, begin_window already pushed the mirror for this window (it runs the
+        // same call once, ahead of layer 0), and `res_dirty_` is false for the whole window after that - a tier
+        // restore retargets at a window boundary, never between two layers of one window.  The call is gated off
+        // here on purpose: a memcpy whose HOST-side fill runs only during capture would replay stale bytes.
+        // With the switch off this is the 811df2e1 per-layer site, unchanged.
+        if (!idx_lazy_gather_ && res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
         sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
     }
