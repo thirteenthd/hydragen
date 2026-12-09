@@ -147,6 +147,15 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
                          "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
                  (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
+    // §337: the decode-graph pair, read once here for the same reason (rule #4402).  IDX_LAZY_GATHER moves the
+    // indexer gather and the residency mirror to the window's front; DEC_GRAPH captures the block front per
+    // layer for T=1..4 and replays it.  DEC_GRAPH is inert unless IDX_LAZY_GATHER is also on (the gather's
+    // block count is a pos-derived value a capture would bake), and both at =0 is the 811df2e1 path exactly.
+    idx_lazy_gather_ = env_on("HYDRAGEN_V2_IDX_LAZY_GATHER", true);
+    dec_graph_ = env_on("HYDRAGEN_V2_DEC_GRAPH", true);
+    std::fprintf(stderr, "hydragen v2 composition: 337 switches - IDX_LAZY_GATHER %d DEC_GRAPH %d "
+                         "(0 = the 811df2e1 path)\n",
+                 (int) idx_lazy_gather_, (int) dec_graph_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -596,6 +605,8 @@ void CompositionHook::close() {
     if (ev_win_a_) { cudaEventDestroy(ev_win_a_); ev_win_a_ = nullptr; }
     if (ev_win_b_) { cudaEventDestroy(ev_win_b_); ev_win_b_ = nullptr; }
     win_pair_ = false;
+    // §337 (2): the captured graphs name per-stream pointers, so they go before the streams they reference.
+    destroy_graphs();
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -781,9 +792,522 @@ void CompositionHook::free_stream(StreamCtx& c) {
 void CompositionHook::unbind_stream(int64_t stream_id) {
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return;
+    // §337 (2), Option A: free_stream below cudaFrees the per-stream staging a captured graph names (page_table,
+    // the four indexer buffers, the fp32 GDN scratch, the pinned PLE staging).  The graphs are NOT destroyed -
+    // they are keyed by T and reused for the hook's lifetime - so what matters is that no replay may run against
+    // the pointers that are about to go away.  Clearing every signature forces the next window to patch its own
+    // pointers in before it launches.
+    invalidate_graph_sigs();
     free_stream(it->second);
     streams_.erase(it);
 }
+
+// ---- §337 (2), Option A: the per-layer decode graph, captured once per (T, layer) and repatched ----------
+// One graph per (T, layer), T in 1..4, built ONCE for the hook's lifetime.  A capture is the block front through
+// the three publish copies; the publish event and the shared expert stay eager.  Nothing inside a capture reads a
+// host scalar that changes per window: positions, block counts and the step vector all reach the kernels through
+// the window's device buffers, uploaded by begin_window ahead of the launch.
+//
+// What DOES move between windows is the row identity: row t's per-stream state slices are kernel arguments, so a
+// capture bakes the pointers of the streams that happened to be in the window when it was taken.  Rather than
+// recapture on every row change (an instantiate inside a window span), the capture records an EDIT TABLE: for each
+// kernel node, which of its parameter bytes hold one of the ten per-stream pointers.  A replay compares the
+// window's signature against the signature these parameters name; equal means ZERO patching, and a move costs a
+// handful of memcpys plus one driver call per edited node.  The table is built by matching the captured pointer
+// VALUE inside each node's parameter storage (parameter sizes from cuFuncGetParamInfo), so no kernel signature is
+// duplicated here and no launch site carries a patch hook.
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <cuda.h>   // the driver types only: the entry points below are resolved by dlopen, never linked
+namespace {
+typedef CUresult (*cg_get_params_fn)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (*cg_set_exec_params_fn)(CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (*cg_param_info_fn)(CUfunction, size_t, size_t*, size_t*);
+struct CgDriver {
+    void* h = nullptr;
+    cg_get_params_fn get = nullptr;
+    cg_set_exec_params_fn set = nullptr;
+    cg_param_info_fn info = nullptr;
+    CgDriver() {
+        h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!h) return;
+        // The _v2 names, not the plain ones: cuda.h maps cuGraphKernelNodeGetParams to ..._v2 and
+        // CUDA_KERNEL_NODE_PARAMS is the v2 struct with the kern/ctx tail.  The plain symbols are the v1 ABI -
+        // resolving those with a v2 struct would walk off the end of it.
+        get = (cg_get_params_fn) dlsym(h, "cuGraphKernelNodeGetParams_v2");
+        set = (cg_set_exec_params_fn) dlsym(h, "cuGraphExecKernelNodeSetParams_v2");
+        info = (cg_param_info_fn) dlsym(h, "cuFuncGetParamInfo");
+    }
+    bool ok() const { return get && set && info; }
+};
+const CgDriver& cgdrv() { static CgDriver d; return d; }
+}   // namespace
+#endif
+
+void CompositionHook::dyn_slots(const DynPtrs& d, void** out) {
+    out[0] = d.gdn_conv;
+    out[1] = d.gdn_state;
+    out[2] = d.gdn_state_bf16;
+    out[3] = d.qsa_page_table;
+    out[4] = d.qsa_idx_tail;
+    out[5] = d.qsa_idx_dead;
+    out[6] = d.qsa_idx_pooled;
+    out[7] = d.qsa_idx_block_pos;
+    out[8] = d.qsa_host;
+    out[9] = d.ple_hist;
+    out[10] = (void*) (uintptr_t) d.max_cells;   // a VALUE, not an address (see dyn_slot_is_value)
+}
+
+// The ten per-stream pointers this layer's block front can read.  The KV pools are NOT here: `QsaState::k_q`,
+// `v_q`, `k_scale`, `v_scale`, `k_pool`, `v_pool` are `kv_->arena_base(...)` (composition.cpp:672), the same
+// address for every stream, so they are fixed window-side addresses like x_win_.  The rope tables are not here
+// either: a stream may BORROW them (owns_rope false), so two streams can legitimately share one table, and a
+// shared value would make a by-value match ambiguous.  They are in the shape hash instead, so a window whose rope
+// tables differ from the captured one runs eager.
+CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c) const {
+    const sc::ModelGeometry& g = model_->geometry();
+    DynPtrs d;
+    d.ple_hist = c.ple.hist;
+    if (sc::is_qsa_layer(g, layer)) {
+        int64_t qi = 0;
+        for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi;
+        const sc::QsaState& st = c.qsa[(size_t) qi];
+        d.qsa_page_table = st.page_table;
+        d.qsa_idx_tail = st.idx_tail;
+        d.qsa_idx_dead = st.idx_dead;
+        d.qsa_idx_pooled = st.idx_pooled;
+        d.qsa_idx_block_pos = st.idx_block_pos;
+        d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
+        d.max_cells = st.max_cells;   // by-value at composition.cpp:1868, so it rides the edit table
+    } else {
+        int64_t gi = 0;
+        for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
+        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        d.gdn_conv = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
+        if (cfg_.gdn_bf16) {
+            d.gdn_state = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
+            d.gdn_state_bf16 = c.gdn_state_f32 ? c.gdn_state_bf16 + (size_t) gi * sb.state_floats_per_layer : nullptr;
+        } else {
+            d.gdn_state = (float*) c.handle.gdn_state + (size_t) gi * sb.state_floats_per_layer;
+        }
+    }
+    return d;
+}
+
+int64_t CompositionHook::graph_active_keys() const {
+    int64_t n = 0;
+    for (int t = 1; t <= kGraphMaxT; ++t) if (graph_[t].valid) ++n;
+    return n;
+}
+
+void CompositionHook::invalidate_indexer(int64_t stream_id) {
+    auto it = streams_.find(stream_id);
+    if (it != streams_.end()) it->second.idx_dirty = true;
+}
+
+// close() only.  An edit table holds node handles whose parameters name this hook's window buffers and the
+// streams' staging, so the graphs go before the streams and buffers they read.
+void CompositionHook::destroy_graphs() {
+    st_.graph_active_keys_at_close = graph_active_keys();   // the census prints after close(), so count it here
+    for (int t = 1; t <= kGraphMaxT; ++t) {
+        GraphKey& k = graph_[t];
+        for (GraphLayer& gl : k.layer) {
+            if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+            if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+            gl.nodes.clear();
+        }
+        k.layer.clear();
+        k.valid = false;
+        k.t = 0;
+    }
+}
+
+// unbind_stream(): the pointers a capture named are about to be cudaFreed, but the graph itself stays valid -
+// the next window with new pointers repatches it.  Clearing the signature is what forces that repatch.  A replay
+// can never slip past this: the signature mixes in the row's stream_id, so even if the allocator hands a new
+// stream the very same addresses, the signature moved and the patch runs.
+void CompositionHook::invalidate_graph_sigs() {
+    for (int t = 1; t <= kGraphMaxT; ++t)
+        for (GraphLayer& gl : graph_[t].layer) gl.last_sig = 0;
+}
+
+bool CompositionHook::graph_eligible(int t) const {
+    if (!dec_graph_ || !idx_lazy_gather_) return false;
+    if (t < 1 || t > kGraphMaxT || graph_dead_[t]) return false;
+    if ((int) rows_.size() != t) return false;
+#if !defined(__linux__)
+    return false;                       // the driver entry points the edit table needs are Linux-only here
+#else
+    if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
+#endif
+    // Distinct stream ids: the capture bakes row t's per-stream pointers into slot t of every window buffer, so
+    // a window that repeats a stream would need a per-row ordering the T key alone does not describe.
+    for (int a = 0; a < t; ++a) {
+        if (streams_.find(rows_[(size_t) a].stream_id) == streams_.end()) return false;
+        for (int b = a + 1; b < t; ++b)
+            if (rows_[(size_t) a].stream_id == rows_[(size_t) b].stream_id) return false;
+    }
+    return true;
+}
+
+// FNV-1a over the row identity a capture of this window would bake: the stream ids and the ten per-stream
+// pointers of every row, plus the two switches that change the launch list.  Deliberately NOT the page-table
+// CONTENTS or `pos`: those reach the kernels through device buffers the graph re-reads on every replay.  Bit 0 is
+// forced so a real signature can never collide with the 0 that unbind leaves behind.
+uint64_t CompositionHook::graph_sig(int t) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
+    };
+    mix((uint64_t) t);
+    for (int r = 0; r < t; ++r) {
+        const WindowRow& w = rows_[(size_t) r];
+        auto it = streams_.find(w.stream_id);
+        if (it == streams_.end()) return 0;
+        mix((uint64_t) (uintptr_t) w.stream_id);
+        const StreamCtx& c = it->second;
+        mix((uint64_t) (uintptr_t) c.ple.hist);
+        mix((uint64_t) (uintptr_t) c.gdn_state_f32);
+        mix((uint64_t) (uintptr_t) c.gdn_state_bf16);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_state);
+        mix((uint64_t) (uintptr_t) c.handle.gdn_conv);
+        for (const auto& st : c.qsa) {
+            mix((uint64_t) (uintptr_t) st.page_table);
+            mix((uint64_t) (uintptr_t) st.idx_tail);
+            mix((uint64_t) (uintptr_t) st.idx_dead);
+            mix((uint64_t) (uintptr_t) st.idx_pooled);
+            mix((uint64_t) (uintptr_t) st.idx_block_pos);
+        }
+    }
+    mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    mix((cfg_.use_hits && !res_.empty()) ? 1ull : 0ull);
+    return h | 1ull;
+}
+
+// The per-stream state that changes which branches launch, or that a kernel takes as a VALUE rather than a
+// pointer.  A graph is keyed by (T, layer) alone, so a window whose shape differs from the captured one runs
+// eager rather than replay a chain with the wrong branches or a stale capacity.  `max_cells` is the clearest
+// case: native_qsa_indexer_append is handed it as an int64 argument (composition.cpp:1536).
+int CompositionHook::graph_shape(int t) const {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xffull; h *= 1099511628211ull; }
+    };
+    mix(cfg_.gdn_bf16 ? 1ull : 0ull);
+    mix(ple_table_.is_open() ? 1ull : 0ull);
+    mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) return -1;
+        const StreamCtx& c = it->second;
+        // Only what changes WHICH BRANCHES launch.  The per-stream ADDRESSES are not here (the edit table
+        // rewrites them) and neither is `max_cells` (the edit table rewrites that value too): mixing them in
+        // would veto every window whose row set moved, which is the churn this design exists to absorb.
+        for (const auto& st : c.qsa) {
+            mix(st.kv_rot ? 1ull : 0ull);
+            mix(st.kv_hybrid ? 1ull : 0ull);
+            mix(st.kv_q4 ? 1ull : 0ull);
+            mix(st.kv_int8 ? 1ull : 0ull);
+            mix((uint64_t) st.kv_mode);
+        }
+    }
+    return (int) (h & 0x7fffffffull);
+}
+
+// Recompute the window's graph posture once, at the window's front, so a per-layer replay is a signature
+// compare and nothing else.
+void CompositionHook::graph_window_state(int t) {
+    win_graph_ok_ = false;
+    win_sig_ = 0;
+    win_shape_ = 0;
+    if (!dec_graph_ || !idx_lazy_gather_) return;
+    if (!graph_eligible(t)) return;
+    const uint64_t s = graph_sig(t);
+    const int sh = graph_shape(t);
+    if (s == 0 || sh < 0) return;
+    win_sig_ = s;
+    win_shape_ = sh;
+    win_graph_ok_ = true;
+}
+
+// Capture every layer of this window's block front, inspect every node, build the edit table, instantiate.  On
+// any failure the partial key is dropped and the caller falls back to eager for this T, permanently.
+bool CompositionHook::capture_graph_key(int t, cudaStream_t s) {
+    const int L = (int) model_->geometry().n_layers;
+    if (L <= 0) return false;
+    graph_[t] = GraphKey{};
+    graph_[t].layer.resize((size_t) L);
+    graph_[t].t = t;
+    for (int l = 0; l < L; ++l) {
+        if (!capture_graph_layer(t, l, s)) {
+            for (GraphLayer& gl : graph_[t].layer) {
+                if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+                if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+                gl.nodes.clear();
+            }
+            graph_[t].valid = false;
+            return false;
+        }
+    }
+    graph_[t].valid = true;
+    ++st_.graph_captures;   // one per FULL n_layers pass, per the §339 census law
+    return true;
+}
+
+bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
+#if !defined(__linux__)
+    (void) t; (void) layer; (void) s;
+    return false;
+#else
+    GraphLayer& gl = graph_[t].layer[(size_t) layer];
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+               ": begin capture refused";
+        return false;
+    }
+    execute_pre_body(layer, s);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+    if (failed_) {                 // the body latched an error: the stream is openable again, the run is not
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    if (end_err != cudaSuccess || graph == nullptr) {
+        // An EndCapture refusal means the capture was invalidated: the stream is not a normal stream any more,
+        // so this is not a layer that can quietly run eager - the run stops with the reason (the §334 law).
+        (void) cudaGetLastError();
+        err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) + ": " +
+               std::string(cudaGetErrorString(end_err));
+        failed_ = true;
+        return false;
+    }
+    auto drop = [&]() { cudaGraphDestroy(graph); graph = nullptr; gl.nodes.clear(); };
+
+    // v007 §5: a captured graph may carry no wait node.  Count the whole wait class - event wait (0x07), stream
+    // wait (0x08) and the batched-memop node (0x0c, the doorbell's spin) - and let the census answer.  An
+    // unrecognised node type is not replayed blind.
+    size_t nn = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) { drop(); err_ = "graph census failed"; return false; }
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (nn && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) { drop(); err_ = "graph census failed"; return false; }
+    st_.graph_nodes += (int64_t) nn;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { drop(); err_ = "graph node type unreadable"; return false; }
+        const int raw = (int) ty;
+        if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++st_.graph_spin_wait_nodes;
+        else if (raw != (int) cudaGraphNodeTypeKernel && raw != (int) cudaGraphNodeTypeMemcpy &&
+                 raw != (int) cudaGraphNodeTypeMemset) {
+            drop();
+            err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                   ": node type " + std::to_string(raw) + " is not replayable here";
+            return false;
+        }
+    }
+
+    // The dynamic values this capture baked in, one block of kDynSlots per row.  The ruling's assertions: every
+    // entry is a real address (>= 0x100000, so a small integer or a flag can never match by accident) and the
+    // rows' values do not alias, because a shared value would make a by-value match ambiguous and a patch would
+    // write one row's pointer over another's.
+    std::vector<void*> dyn((size_t) t * kDynSlots, nullptr);
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) { drop(); err_ = "graph capture: a row is unbound"; return false; }
+        void* s_[kDynSlots];
+        dyn_slots(dyn_for(layer, it->second), s_);
+        for (int k = 0; k < kDynSlots; ++k) {
+            dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
+            if (dyn_slot_is_value(k)) {
+                // The value slot is a capacity, not an address: it is legitimately EQUAL across rows (every
+                // stream in a config has the same capacity), so the pointer assertions do not apply to it.  Zero
+                // means this layer has no indexer at all (a GDN layer), which is simply no edit.  A non-zero
+                // value must stay below 0x100000, or the by-value match could land on a pointer parameter.
+                if ((uintptr_t) s_[k] >= 0x100000ull) {
+                    drop();
+                    err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                           ": the by-value capacity slot looks like an address";
+                    return false;
+                }
+                continue;
+            }
+            if (!s_[k]) continue;
+            if ((uintptr_t) s_[k] < 0x100000ull) {
+                drop();
+                err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                       ": dynamic slot " + std::to_string(k) + " holds a value below 0x100000";
+                return false;
+            }
+            for (int r2 = 0; r2 < r; ++r2)
+                if (dyn[(size_t) r2 * kDynSlots + (size_t) k] == s_[k]) {
+                    drop();
+                    err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                           ": dynamic slot " + std::to_string(k) + " aliases across rows";
+                    return false;
+                }
+        }
+    }
+    for (size_t a = 0; a < dyn.size(); ++a) {
+        if (dyn_slot_is_value((int) (a % (size_t) kDynSlots))) continue;
+        for (size_t b = a + 1; b < dyn.size(); ++b)
+            if (dyn[a] && dyn[a] == dyn[b]) {
+                drop();
+                err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
+                       ": two dynamic fields share one address";
+                return false;
+            }
+    }
+
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        cudaGraphNodeGetType(nd, &ty);
+        if (ty != cudaGraphNodeTypeKernel) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        if (cgdrv().get((CUgraphNode) nd, &np) != CUDA_SUCCESS) { drop(); err_ = "node params unreadable"; return false; }
+        if (np.extra) { drop(); err_ = "graph node built with an extra[] pack: not ours"; return false; }
+        GraphNode cn;
+        cn.node = nd;
+        cn.func = (void*) np.func;
+        cn.gx = np.gridDimX; cn.gy = np.gridDimY; cn.gz = np.gridDimZ;
+        cn.bx = np.blockDimX; cn.by = np.blockDimY; cn.bz = np.blockDimZ; cn.shm = np.sharedMemBytes;
+        for (size_t i = 0;; ++i) {
+            size_t off = 0, sz = 0;
+            if (cgdrv().info((CUfunction) np.func, i, &off, &sz) != CUDA_SUCCESS) break;
+            (void) off;   // the parameter's offset in the ABI struct: the copy is per-parameter, not by offset
+            if (!np.kernelParams || !np.kernelParams[i]) { drop(); err_ = "kernel parameter storage missing"; return false; }
+            std::vector<char> b(sz);
+            std::memcpy(b.data(), np.kernelParams[i], sz);
+            // Find the dynamic pointers by VALUE.  Only the per-stream state slices are candidates and each is a
+            // full 8-byte word at its natural alignment, so a match is unambiguous.  A parameter the chain never
+            // reads simply gets no edit.
+            for (size_t o = 0; o + 8 <= sz; o += 8) {
+                void* v = nullptr;
+                std::memcpy(&v, b.data() + o, 8);
+                if (!v) continue;
+                for (size_t k = 0; k < dyn.size(); ++k) {
+                    if (!dyn[k]) continue;
+                    // A pointer may sit anywhere, including inside a by-value struct (QsaAttnPools carries
+                    // page_table).  A by-value int64 is only matched in a parameter that is EXACTLY 8 bytes, so
+                    // it can never be mistaken for a field of a wider by-value struct (QsaShape, RopeScaling).
+                    if (dyn_slot_is_value((int) k)) {
+                        if (sz != 8) continue;
+                        if ((uintptr_t) dyn[k] >= 0x100000ull) continue;
+                    }
+                    if (v == dyn[k]) {
+                        GraphNode::Edit e;
+                        e.param = (int) i; e.off = o; e.slot = (int) k;
+                        cn.edit.push_back(e);
+                        break;
+                    }
+                }
+            }
+            cn.arg.push_back(std::move(b));
+        }
+        if (cn.edit.empty()) continue;                    // fixed-argument node: nothing to rewrite
+        for (auto& b : cn.arg) cn.argp.push_back(b.data());
+        gl.nodes.push_back(std::move(cn));
+    }
+    if (cudaGraphInstantiate(&gl.exec, graph, 0ULL) != cudaSuccess) {
+        (void) cudaGetLastError();
+        drop();
+        err_ = "graph instantiate T=" + std::to_string(t) + " layer " + std::to_string(layer) + " failed";
+        return false;
+    }
+    gl.graph = graph;                 // kept alive: the edit table holds this graph's node handles
+    gl.last_sig = 0;                  // force the first replay to patch in the row identity it names
+    gl.shape = win_shape_;
+    return true;
+#endif
+}
+
+// Rewrite the per-stream pointers of one layer graph.  Only nodes whose stored bytes actually moved get a driver
+// call, so a window that changed one row out of four costs the nodes that name that row.
+bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
+#if !defined(__linux__)
+    (void) gl; (void) t; (void) layer;
+    return false;
+#else
+    // Stack, not heap: this runs once per layer per window whose row identity moved, so a std::vector here would
+    // be a malloc in the hot path 48 times a window.
+    void* dyn[(size_t) kGraphMaxT * kDynSlots];
+    for (size_t i = 0; i < (size_t) t * kDynSlots; ++i) dyn[i] = nullptr;
+    for (int r = 0; r < t; ++r) {
+        auto it = streams_.find(rows_[(size_t) r].stream_id);
+        if (it == streams_.end()) return false;
+        void* s_[kDynSlots];
+        dyn_slots(dyn_for(layer, it->second), s_);
+        for (int k = 0; k < kDynSlots; ++k) dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
+    }
+    for (GraphNode& cn : gl.nodes) {
+        bool moved = false;
+        for (const auto& e : cn.edit) {
+            if (e.param < 0 || (size_t) e.param >= cn.arg.size() || e.off + 8 > cn.arg[e.param].size()) {
+                ++st_.graph_repatch_failures;
+                return false;
+            }
+            void* cur = nullptr;
+            std::memcpy(&cur, cn.arg[e.param].data() + e.off, 8);
+            if ((size_t) e.slot >= (size_t) t * kDynSlots) { ++st_.graph_repatch_failures; return false; }
+            void* want = dyn[(size_t) e.slot];
+            if (dyn_slot_is_value(e.slot)) {
+                // A by-value capacity is never 0 and never looks like an address (asserted at capture); a move
+                // here is a different stream in this row, which is exactly what the patch exists for.
+                if ((uintptr_t) want == 0 || (uintptr_t) want >= 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            } else {
+                // A field the capture saw as a real address cannot come back null: that would mean a bound stream
+                // lost a buffer, and patching a null in would fault the replay instead of reporting anything.
+                if (!want && cur) { ++st_.graph_repatch_failures; return false; }
+                if (want && (uintptr_t) want < 0x100000ull) { ++st_.graph_repatch_failures; return false; }
+            }
+            if (cur == want) continue;
+            std::memcpy(cn.arg[e.param].data() + e.off, &want, 8);
+            moved = true;
+        }
+        if (!moved) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        np.func = (CUfunction) cn.func;
+        np.gridDimX = cn.gx; np.gridDimY = cn.gy; np.gridDimZ = cn.gz;
+        np.blockDimX = cn.bx; np.blockDimY = cn.by; np.blockDimZ = cn.bz;
+        np.sharedMemBytes = cn.shm;
+        np.kernelParams = cn.argp.data();
+        np.extra = nullptr;
+        if (cgdrv().set((CUgraphExec) gl.exec, (CUgraphNode) cn.node, &np) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            ++st_.graph_repatch_failures;
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+// The replay: signature first (steady-state windows patch nothing), then the shape gate, then the launch.  A
+// layer that cannot be patched cleanly marks itself bad and runs eager from here on, counting the failure the
+// gate reads.
+bool CompositionHook::launch_graph_layer(int t, int layer, cudaStream_t s) {
+    GraphKey& k = graph_[t];
+    if (layer < 0 || layer >= (int) k.layer.size()) return false;
+    GraphLayer& gl = k.layer[(size_t) layer];
+    if (!gl.exec || gl.bad) return false;
+    if (gl.shape != win_shape_) return false;
+    if (gl.last_sig != win_sig_) {
+        if (!patch_graph_layer(gl, t, layer)) {
+            gl.bad = true;
+            ++st_.graph_eager_fallbacks;
+            return false;
+        }
+        gl.last_sig = win_sig_;
+        ++st_.graph_repatches;
+    }
+    if (cudaGraphLaunch(gl.exec, s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        gl.bad = true;
+        return false;
+    }
+    ++st_.graph_replays;
+    return true;
+}
+
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
@@ -801,6 +1325,20 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     StreamCtx& c = it->second;
     const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
     if (n_logical > c.slot_slots) { err = "update_pages: the slot table overflowed"; return false; }
+    // §337 (1): the dense `idx_pooled` copy holds the arena rows these tables NAME.  Two moves make it stale.
+    // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
+    // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
+    // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
+    // for a page this stream never processed (hydragen_v2_serve.cpp:470: `if (deduped) ... p = owner;`), and
+    // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
+    // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
+    {
+        const size_t common = std::min(c.pages_seen.size(), pages.size());
+        if (common != pages.size() || common != c.pages_seen.size()) c.idx_dirty = true;
+        for (size_t i = 0; i < common && c.idx_dirty == false; ++i)
+            if (c.pages_seen[i] != pages[i]) { c.idx_dirty = true; break; }
+    }
+    c.pages_seen = pages;
     const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
@@ -920,6 +1458,30 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                         cudaMemcpyHostToDevice, s) != cudaSuccess) {
         err = "begin_window: a window upload failed"; return false;
     }
+    // §337 (1): the two host-side bookkeeping steps a window used to repeat move to its front.  The residency
+    // mirror is one upload per window when the tier retargeted slots (it was per layer before, and inside a
+    // captured layer it would be a graph node).  The indexer gather runs once per DIRTY stream instead of once
+    // per QSA layer per row: 12 launches per row per window before, one per dirty stream per window now.  A
+    // stream that only decoded since its last gather is not dirty and gathers nothing.  With the switch off this
+    // block does nothing and gather_indexer stays at its per-layer site in execute_pre_body.
+    if (idx_lazy_gather_) {
+        if (route_prior_ > 0.0f && res_dirty_ && res_dev_ != nullptr && !sync_res_dev(s, err)) {
+            err = "begin_window: the residency mirror upload failed";
+            return false;
+        }
+        for (size_t t = 0; t < rows_.size(); ++t) {
+            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            if (!c.idx_dirty) continue;
+            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                if (!gather_indexer(c, qi, rows_[t].pos, s)) {
+                    err = "begin_window: gather_indexer failed";
+                    return false;
+                }
+                ++st_.idx_gathers;
+            }
+            c.idx_dirty = false;
+        }
+    }
     // Embeddings: the native gather (the pack's token_embd is served by NativeEmbed; the skip law at
     // model_core.cpp keeps the quantized copy out of the dense table), then the residual broadcast
     // (verify.cpp:1466-1470: gather_dev + broadcast_streams).
@@ -929,6 +1491,10 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    // §337 (2), Option A: the graph posture for this window, computed ONCE here.  A per-layer replay then costs a
+    // signature compare, not a scan: the edit table was built at capture, and a window whose row identity matches
+    // what the graphs already name patches nothing at all.
+    graph_window_state((int) rows_.size());
     if (tele_.on) {
         // The window's span starts after its staging: ev_win_a_ brackets the per-layer kernels and the head,
         // and the previous window's span (recorded in finish_window) is closed here, once the serve path has
@@ -992,9 +1558,54 @@ bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s)
 // The Verifier's `pre(l, grp)` (verify.cpp:1490-2270) for the oracle's arms: G=1, batch_rec_ rows, side mixer
 // off (sm_86 default), DF_BRANCH off under batch_rec_, QFUSE off (so q8_attn/q8_ffn are always false and every
 // projection quantizes in line, exactly like the oracle's decode windows).
+// §337: `execute` is the dispatcher (graph replay, or the eager pair below).  `execute_pre_body` is the block
+// front through the three publish copies - the half a CUDA graph can hold - and `post_publish` is the eager half:
+// the publish event, then the shared expert on its own stream.  Splitting at the copies is what keeps every
+// event record outside the graph: an event recorded inside a capture is capture-scoped, and a host
+// cudaEventSynchronize on it fails (the §334 capture lesson).
 void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStream_t s) {
     TeleSpan tele_exec(tele_.on, tele_.ms_exec);   // §328 A1: the block front's host wall (prep + launches)
     (void) table;
+    if (failed_) return;
+    const int n = (int) rows_.size();
+    // The window's posture was computed once at its front (graph_window_state), so a replay here is a signature
+    // compare against what these graphs' parameters already name: a steady-state window issues ZERO patch calls.
+    if (win_graph_ok_) {
+        GraphKey& k = graph_[n];
+        if (!k.valid && !graph_dead_[n] && layer == 0) {
+            if (capture_graph_key(n, s)) {
+                // fall through to the launch below
+            } else {
+                graph_dead_[n] = true;
+                if (!graph_logged_ && !failed_) {
+                    graph_logged_ = true;
+                    std::fprintf(stderr, "hydragen v2 graph: capture failed T=%d: %s (eager for T=%d from here)\n",
+                                 n, err_.c_str(), n);
+                }
+                // A capture invalidated mid-way leaves its stream returning errors for everything after.  A layer
+                // that falls back to eager on a healthy stream is a benign outcome; a poisoned stream must stop
+                // the run loudly rather than feed the board garbage.
+                if (cudaStreamQuery(s) == cudaErrorStreamCaptureInvalidated) {
+                    (void) cudaGetLastError();
+                    failed_ = true;
+                    err_ = "graph capture invalidated the stream at layer " + std::to_string(layer);
+                    return;
+                }
+                ++st_.graph_eager_fallbacks;
+            }
+        }
+        if (k.valid && launch_graph_layer(n, layer, s)) {
+            post_publish(layer, s);
+            return;
+        }
+        if (k.valid) ++st_.graph_eager_fallbacks;   // this window's shape moved, or this layer went bad
+    }
+    execute_pre_body(layer, s);
+    if (failed_) return;
+    post_publish(layer, s);
+}
+
+void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
     if (n <= 0 || n > MT_) { failed_ = true; err_ = "execute: the window is empty or wider than the buffers"; return; }
@@ -1033,7 +1644,10 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     for (size_t r = 0; r < rows_.size(); ++r) {
         StreamCtx& c = streams_.at(rows_[r].stream_id);
         if (qsa) {
-            if (!gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
+            // §337 (1): with the lazy gather on, begin_window already pulled this stream's sealed blocks into the
+            // dense copy (once, when it was dirty).  With it off this is the 811df2e1 site, unchanged.
+            if (!idx_lazy_gather_ &&
+                !gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
         }
@@ -1398,7 +2012,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // The kernel reads this layer's residency row from res_dev_, the device mirror of res_ (see sync_res_dev):
     // a memcpy on this same stream, never a wait node.
     if (route_prior_ > 0.0f && NE == 512 && K == 10 && res_dev_ != nullptr) {
-        if (res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
+        // §337 (1): with the lazy gather on, begin_window already pushed the mirror for this window (it runs the
+        // same call once, ahead of layer 0), and `res_dirty_` is false for the whole window after that - a tier
+        // restore retargets at a window boundary, never between two layers of one window.  The call is gated off
+        // here on purpose: a memcpy whose HOST-side fill runs only during capture would replay stale bytes.
+        // With the switch off this is the 811df2e1 per-layer site, unchanged.
+        if (!idx_lazy_gather_ && res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
         sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
     }
@@ -1409,13 +2028,41 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     // behind it feeds the GPU grouped launch, which the parity path does not run.)
     if (cudaMemcpyAsync(h_x_, mixed_, (size_t) n * N * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaMemcpyAsync(h_ids_, ids_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaEventRecord(ev_pub_, s) != cudaSuccess) {
+        cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+        failed_ = true; err_ = "execute: the publish staging failed"; return;
+    }
+}
+
+// §337: the eager half of the layer, run after the block front whether that front was issued eagerly or replayed
+// from a graph.  The event and the fork/join are the same calls in the same order as the 811df2e1 body.
+void CompositionHook::post_publish(int layer, cudaStream_t s) {
+    if (failed_) return;
+    const int n = (int) rows_.size();
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t N = g.n_embd, NFF = g.n_ff;
+    if (cudaEventRecord(ev_pub_, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
 
     // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
     // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
+    const std::string bp = "blk." + std::to_string(layer) + ".";
+    auto need = [&](const char* name) -> const sc::WeightRef* {
+        const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
+        if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                                                     " is not in the dense table"; }
+        return w;
+    };
+    auto native_of = [&](const sc::WeightRef* w, const char* name) -> bool {
+        if (!w) return false;
+        if (!w->native_data) {
+            failed_ = true;
+            err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
+                   " has no native image (the oracle runs the native pack; so must this core)";
+            return false;
+        }
+        return true;
+    };
     const sc::WeightRef* wgi = need("ffn_gate_inp_shexp.weight");
     const sc::WeightRef* wsg = need("ffn_gate_shexp.weight");
     const sc::WeightRef* wsu = need("ffn_up_shexp.weight");
@@ -2127,6 +2774,11 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
     // cudaStreamSynchronize on the stream the copies rode.
     if (ck_str) { if (cudaStreamSynchronize(s) != cudaSuccess) return false; }
     else if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    // §337 (1): the block carries idx_tail / idx_dead / idx_block_pos but NOT the pooled rows (they live in the
+    // pool's co-paged index component, and serializing them cost 62.5 MB per stream - see the note above
+    // state_bytes).  So an adopted stream's dense copy is empty against a cursor that says otherwise: dirty it,
+    // and the next begin_window re-gathers from the arena the adopted pages name.
+    c.idx_dirty = true;
     return true;
 }
 

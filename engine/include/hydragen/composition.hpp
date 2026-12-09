@@ -210,6 +210,9 @@ public:
      *  window row exactly as dc5b2a0e does, or "=0" is not the shipped path (rule #4402). The head gates on
      *  this same flag, so the two halves of the lever move together. */
     bool skip_prompt_logits_enabled() const { return skip_prompt_logits_; }
+    /// §337: the switch banner the gate arm reads back (the engine's own posture, not the environment's guess).
+    bool idx_lazy_gather_enabled() const { return idx_lazy_gather_; }
+    bool dec_graph_enabled() const { return dec_graph_ && idx_lazy_gather_; }
 
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
@@ -291,6 +294,22 @@ public:
         int64_t res_epochs = 0;        ///< epoch boundaries the residency service took
         int64_t res_swaps = 0;         ///< slots it retargeted (each one a bounded PCIe copy)
         int64_t res_copy_bytes = 0;    ///< the bytes those swaps pulled over PCIe
+        /// §337: the per-layer decode graph's census, and the indexer gather's own count.  Captures are counted
+        /// ONE PER FULL n_layers pass for a T-key (not per layer), so `captures` is how many times a key had to be
+        /// built; the Option A design expects at most one per T, so <= 4.  `replays` counts layer launches served
+        /// by cudaGraphLaunch.  `repatches` counts the layer graphs whose per-stream pointers were rewritten
+        /// because the window's row identity moved; `repatch_failures` counts the nodes whose parameter could not
+        /// be located or pushed - the binding clause is that it stays 0, and any such layer falls back to eager.
+        /// `graph_spin_wait_nodes` sums the wait-class nodes found in every captured graph and must stay 0 (v007 §5).
+        int64_t graph_captures = 0;
+        int64_t graph_replays = 0;
+        int64_t graph_eager_fallbacks = 0;   ///< eligible layers that still ran the eager body
+        int64_t graph_active_keys_at_close = 0;   // live (T, layer) graph keys counted in close(), before destroy
+        int64_t graph_repatches = 0;
+        int64_t graph_repatch_failures = 0;
+        int64_t graph_nodes = 0;
+        int64_t graph_spin_wait_nodes = 0;
+        int64_t idx_gathers = 0;             ///< gather_indexer calls the hook issued
     };
     const Stats& stats() const { return st_; }
 
@@ -300,6 +319,15 @@ public:
     /// `pub_entries_` counts, and every row of a window contributes K lookups.  That is what makes the C1-only and
     /// C4-only hit clauses measurable - the engine-wide census has always been a blend of both waves.
     bool stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const;
+
+    /// §337 (1): the dense `idx_pooled` copy of this stream's sealed indexer blocks is stale.  The hook sets the
+    /// flag itself at bind / load_state / a page-table move; the SERVE path calls this after a bulk pass, whose
+    /// own file is outside §337's authorized set.  Inert with HYDRAGEN_V2_IDX_LAZY_GATHER=0.
+    void invalidate_indexer(int64_t stream_id);
+
+    /// §337 (2): how many T-keys (1..4) currently hold a valid capture.  The gate clause is `active_keys <= 4`,
+    /// which the fixed 5-slot cache enforces by construction; this reports it rather than asserting it.
+    int64_t graph_active_keys() const;
 
     // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
     // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
@@ -373,6 +401,13 @@ private:
         // from the pool's own plan list, so a wave's rate is a measurement rather than an inference.
         int64_t exp_hit = 0;
         int64_t exp_look = 0;
+        /// §337 (1): the dense `idx_pooled` copy of this stream's sealed indexer blocks needs a re-gather.
+        /// True from bind (a fresh stream has an empty dense copy), from load_state (the checkpoint blob carries
+        /// idx_tail/idx_dead/idx_block_pos but NOT the pooled rows), from a bulk pass, and from update_pages
+        /// whenever an ALREADY-MAPPED page index starts naming a different page.  Appending new pages at the tail
+        /// does not dirty it: the gather covers only the sealed blocks behind `pos`, whose pages already exist.
+        bool idx_dirty = true;
+        std::vector<PageId> pages_seen;      ///< the page list the last update_pages installed (comparison base)
     };
 
     void free_stream(StreamCtx& c);
@@ -530,6 +565,98 @@ private:
     int emit_n_ = 0;
     /// §336-C2 (1): fill emit_ with the window rows the head must answer for; returns how many there are.
     int build_emit(const std::vector<WindowRow>& rows);
+    // ---- §337: two decode levers, the same law (env_bool default-ON; =0 restores 811df2e1 byte for byte,
+    // rule #4402).  Resolved once in open(); nothing reads the environment per layer.
+    // (1) HYDRAGEN_V2_IDX_LAZY_GATHER: the dense indexer gather runs ONCE PER DIRTY STREAM at the window's
+    //     front instead of once per QSA layer per row (12x per row per window before).  The residency mirror
+    //     upload moves to the same point, so a window's layers never touch host-side bookkeeping.
+    // (2) HYDRAGEN_V2_DEC_GRAPH: the block front through the publish (execute_pre_body) is captured ONCE per
+    //     layer into a CUDA graph per row-count T in 1..4, and replayed by cudaGraphLaunch.  It is active only
+    //     with (1) on, because the gather's block count is a `pos`-derived VALUE baked into a captured kernel:
+    //     with the gather outside the graph, nothing inside the graph depends on a per-window host scalar.
+    //     The publish's cudaEventRecord and the shared-expert fork stay eager, so the pool's wall still
+    //     overlaps the GPU and no wait node enters a graph.
+    bool idx_lazy_gather_ = false;   ///< HYDRAGEN_V2_IDX_LAZY_GATHER (default ON)
+    bool dec_graph_ = false;         ///< HYDRAGEN_V2_DEC_GRAPH (default ON; inert without the switch above)
+
+    static constexpr int kGraphMaxT = 4;          ///< the T-keys the cache holds
+    static constexpr int kPtrSlots = 10;          ///< per-stream device pointers a capture bakes, per row
+    /// Slot 10 is NOT a pointer: `native_qsa_indexer_append` is handed `QsaState::max_cells` as an int64 VALUE
+    /// (composition.cpp:1868), so a capture bakes the capacity of the stream that happened to be in that row.
+    /// It rides the same edit table, with two extra guards at the match: the parameter must be exactly 8 bytes
+    /// (a lone int64, never a field of a by-value struct) and the value must be below 0x100000, so a value slot
+    /// can never be confused with a device address.
+    static constexpr int kDynSlots = 11;
+    static bool dyn_slot_is_value(int k) { return k == kPtrSlots; }
+
+    /// The per-stream device pointers one layer's block front reads.  Everything else in a captured kernel's
+    /// arguments is a fixed window address (x_win_/mixed_/R_/inj_/ids_dev_/w_dev_/pos_dev_/step_dev_/res_dev_)
+    /// or a pool arena base (`QsaState::k_q` and friends are `kv_->arena_base(...)`, the same value for every
+    /// stream), so these ten are the whole dynamic surface.  A field a layer does not use stays null and simply
+    /// gets no edit.
+    struct DynPtrs {
+        void* gdn_conv = nullptr;         ///< this layer's slice of the state pool's conv history
+        void* gdn_state = nullptr;        ///< this layer's fp32 GDN state slice
+        void* gdn_state_bf16 = nullptr;   ///< this layer's bf16 GDN state slice
+        void* qsa_page_table = nullptr;   ///< this stream's granule-granular KV page table
+        void* qsa_idx_tail = nullptr;
+        void* qsa_idx_dead = nullptr;
+        void* qsa_idx_pooled = nullptr;
+        void* qsa_idx_block_pos = nullptr;
+        void* qsa_host = nullptr;         ///< the host state block kv_append_q8_step is handed
+        void* ple_hist = nullptr;         ///< this stream's PLE history ring
+        int64_t max_cells = 0;            ///< slot 10: the indexer's by-value capacity (0 on a GDN layer)
+    };
+    /// One fixed slot order, shared by the capture's scan and the replay's patch.
+    static void dyn_slots(const DynPtrs& d, void** out);
+    DynPtrs dyn_for(int layer, const StreamCtx& c) const;
+
+    struct GraphNode {                    ///< one kernel node whose parameters carry dynamic pointers
+        cudaGraphNode_t node = nullptr;
+        void* func = nullptr;             ///< the CUfunction the node launches (driver handle)
+        unsigned gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, shm = 0;
+        std::vector<std::vector<char>> arg;   ///< per-parameter storage, copied at capture
+        std::vector<void*> argp;              ///< kernelParams[] pointing into `arg`
+        struct Edit { int param = 0; size_t off = 0; int slot = 0; };   ///< slot = row*kDynSlots + field
+        std::vector<Edit> edit;
+    };
+    struct GraphLayer {                   ///< one (T, layer) graph plus the table that rewrites it
+        cudaGraph_t graph = nullptr;      ///< kept alive: the edit table holds this graph's node handles
+        cudaGraphExec_t exec = nullptr;
+        std::vector<GraphNode> nodes;     ///< only the nodes that carry edits
+        uint64_t last_sig = 0;            ///< the window signature these parameters currently name
+        int shape = 0;                    ///< the per-stream state the captured branches depend on
+        bool bad = false;                 ///< capture/instantiate/patch failed: this layer runs eager
+    };
+    struct GraphKey {                     ///< one row count T in 1..4, captured once for the hook's lifetime
+        bool valid = false;
+        int t = 0;
+        std::vector<GraphLayer> layer;    ///< n_layers entries
+    };
+    GraphKey graph_[kGraphMaxT + 1];      ///< keyed ONLY by T (1..4); slot 0 unused
+    bool graph_dead_[kGraphMaxT + 1] = {};///< capture/instantiate failed: eager forever for that T
+    bool graph_logged_ = false;           ///< the failure line prints once, not per window
+    uint64_t win_sig_ = 0;                ///< this window's row identity (see graph_sig)
+    int win_shape_ = 0;                   ///< this window's per-stream structural state (see graph_shape)
+    bool win_graph_ok_ = false;           ///< this window may ride a graph at all
+
+    /// The block front: layer start through the three D2H publish copies.  Nothing here reads a per-window host
+    /// scalar that is not already in a device buffer, which is what makes it capturable.
+    void execute_pre_body(int layer, cudaStream_t s);
+    /// The eager half: the publish event, then the shared expert on its own stream (fork/join unchanged).
+    void post_publish(int layer, cudaStream_t s);
+    /// Recompute this window's graph posture at the window's front: eligibility, signature, shape.  Cheap
+    /// (at most 4 rows x 10 pointers) and it is what lets a replay check the signature and do ZERO patching.
+    void graph_window_state(int t);
+    bool graph_eligible(int t) const;      ///< switch on, T in 1..4, distinct stream ids, T not dead
+    uint64_t graph_sig(int t) const;       ///< FNV-1a over the row identity a capture would bake
+    int graph_shape(int t) const;          ///< hash of the per-stream state that moves the chain's branches
+    bool capture_graph_key(int t, cudaStream_t s);   ///< n_layers captures + inspect + instantiate + edit table
+    bool capture_graph_layer(int t, int layer, cudaStream_t s);
+    bool launch_graph_layer(int t, int layer, cudaStream_t s);   ///< signature check first, then patch, then launch
+    bool patch_graph_layer(GraphLayer& gl, int t, int layer);      ///< rewrite only the nodes whose values moved
+    void destroy_graphs();                 ///< close() only: an edit table names this hook's buffers
+    void invalidate_graph_sigs();          ///< unbind: the pointers a capture named are going away
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.
