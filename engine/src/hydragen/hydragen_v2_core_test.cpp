@@ -1651,12 +1651,14 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         // tolerance the gate names, and it is only meaningful where the two sides are not already bit-equal.
         auto cmp_block = [&](int64_t bytes, const char* name, bool bf16) {
             double n2 = 0.0, d2 = 0.0;
-            int64_t exact_diff = 0;
+            int64_t exact_diff = 0, first_at = -1;
+            int64_t total = 0;
             if (bf16) {
                 const uint16_t* ba = (const uint16_t*) (sa.data() + at);
                 const uint16_t* bb = (const uint16_t*) (sb.data() + at);
+                total = bytes / 2;
                 for (int64_t i = 0; i < bytes / 2; ++i) {
-                    if (ba[i] != bb[i]) ++exact_diff;
+                    if (ba[i] != bb[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
                     const double x = bf2f(ba[i]), y = bf2f(bb[i]);
                     n2 += (x - y) * (x - y); d2 += x * x;
                 }
@@ -1665,16 +1667,28 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 const uint32_t* ub = (const uint32_t*) (sb.data() + at);
                 const float* fa = (const float*) (sa.data() + at);
                 const float* fb = (const float*) (sb.data() + at);
+                total = bytes / 4;
                 for (int64_t i = 0; i < bytes / 4; ++i) {
-                    if (ua[i] != ub[i]) ++exact_diff;
+                    if (ua[i] != ub[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
                     const double x = fa[i], y = fb[i];
                     if (x == x && y == y) { n2 += (x - y) * (x - y); d2 += x * x; }
                 }
             }
             const double rel = d2 > 0 ? std::sqrt(n2 / d2) : (n2 > 0 ? 1.0 : 0.0);
             worst_rel = std::max(worst_rel, rel);
-            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld\n", (long long) st_i, name, rel,
+            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld", (long long) st_i, name, rel,
                         (long long) exact_diff);
+            // The first element that differs, and which sub-block of the field it sits in.  The state block
+            // carries one region per layer, so dividing the offset by the per-layer count names the layer the
+            // drift starts in - which is the difference between "the commit is wrong" and "layer 5 inherited a
+            // drift layer 4 introduced".  48 GDN layers and 12 QSA layers at this geometry (interval 5).
+            if (first_at >= 0) {
+                const int64_t nl = (std::strstr(name, "qsa") ? 12 : 48);
+                const int64_t per = total / nl;
+                std::printf("  first %lld/%lld -> unit %lld", (long long) first_at, (long long) total,
+                            (long long) (per > 0 ? first_at / per : -1));
+            }
+            std::printf("\n");
             at += (size_t) bytes;
         };
         cmp_block(n_state, "gdn_state", g_gdn_bf16);
