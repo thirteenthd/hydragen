@@ -1325,13 +1325,17 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     StreamCtx& c = it->second;
     const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
     if (n_logical > c.slot_slots) { err = "update_pages: the slot table overflowed"; return false; }
-    // §337 (1): the dense `idx_pooled` copy holds arena rows these tables NAME.  A page index that was already
-    // mapped and now names a different page moves rows that were gathered long ago, so the copy is stale.  A page
-    // APPENDED at the tail names cells at or ahead of `pos`: the gather covers only the sealed blocks BEHIND pos,
-    // whose pages were claimed earlier, so an append changes nothing the copy holds.  Compare the prefix.
+    // §337 (1): the dense `idx_pooled` copy holds the arena rows these tables NAME.  Two moves make it stale.
+    // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
+    // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
+    // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
+    // for a page this stream never processed (hydragen_v2_serve.cpp:470: `if (deduped) ... p = owner;`), and
+    // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
+    // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
     {
         const size_t common = std::min(c.pages_seen.size(), pages.size());
-        for (size_t i = 0; i < common; ++i)
+        if (common != pages.size() || common != c.pages_seen.size()) c.idx_dirty = true;
+        for (size_t i = 0; i < common && c.idx_dirty == false; ++i)
             if (c.pages_seen[i] != pages[i]) { c.idx_dirty = true; break; }
     }
     c.pages_seen = pages;
