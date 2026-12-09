@@ -620,10 +620,11 @@ void CompositionHook::close() {
     // these are already null and this costs nothing.  The per-stream rollback buffers went with free_stream.
     if (tap_dev_) cudaFree(tap_dev_);
     if (tap_scratch_) cudaFree(tap_scratch_);
-    tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_bytes_ = 0;
+    if (tap_ref_dev_) cudaFree(tap_ref_dev_);
+    tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_ref_dev_ = nullptr; tap_bytes_ = 0;
     if (z_spec_) cudaFree(z_spec_);
     z_spec_ = nullptr; z_spec_bytes_ = 0;
-    taps_on_ = false; tap_ref_mode_ = false;
+    taps_on_ = false; tap_ref_mode_ = 0;
     tap_layers_.clear(); tap_slot_.clear();
     win_spec_ = false; win_spec_streams_.clear();
     free_window();
@@ -971,7 +972,12 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
     return true;
 }
 
-void CompositionHook::tap_reference_mode(bool on) { tap_ref_mode_ = on; }
+void CompositionHook::tap_reference_mode(int mode) { tap_ref_mode_ = mode < 0 ? 0 : (mode > 2 ? 2 : mode); }
+
+const float* CompositionHook::tap_row_ref(size_t wi) const {
+    if (!taps_on_ || !tap_ref_dev_ || wi >= rows_.size()) return nullptr;
+    return tap_ref_dev_ + wi * tap_layers_.size() * model_->geometry().n_embd;
+}
 
 int CompositionHook::tap_layer(int i) const {
     if (i < 0 || i >= (int) tap_layers_.size()) return -1;
@@ -2767,7 +2773,22 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
         if (slot >= 0) {
             const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
-            if (tap_ref_mode_) {
+            if (tap_ref_mode_ != 1) {
+                sk::df2_tap_gr(R_, HC * N, bo_, N, inj2_, HC, tap_dev_ + (size_t) slot * N, nt * N, n, N, (int) HC,
+                               (void*) s);
+            }
+            if (tap_ref_mode_ != 0) {
+                // The reference arm, verify.cpp:2491-2497's fallback.  In mode 2 it lands in its own buffer, so
+                // ONE window feeds both captures and the c4 comparison needs no replay.
+                if (tap_ref_mode_ == 2 && !tap_ref_dev_) {
+                    if (cudaMalloc((void**) &tap_ref_dev_, (size_t) tap_bytes_) != cudaSuccess) {
+                        tap_ref_dev_ = nullptr;
+                        failed_ = true; err_ = "fetch: the tap reference buffer could not be allocated"; return;
+                    }
+                    cudaMemset(tap_ref_dev_, 0, (size_t) tap_bytes_);
+                }
+                float* dst = tap_ref_mode_ == 2 ? tap_ref_dev_ : tap_dev_;
+                if (!dst) { failed_ = true; err_ = "fetch: no destination for the reference tap"; return; }
                 for (int t = 0; t < n; ++t) {
                     if (cudaMemcpyAsync(tap_scratch_, R_ + (size_t) t * HC * N, (size_t) HC * N * sizeof(float),
                                         cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
@@ -2775,12 +2796,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                     }
                     sk::gr_write(tap_scratch_, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
                                  sk::GrShapes{N, g.hc, g.hc_lr}, tap_scratch_, (void*) s);
-                    sk::hc_mean_streams(tap_scratch_, tap_dev_ + ((size_t) t * nt + (size_t) slot) * N, N, (int) HC,
+                    sk::hc_mean_streams(tap_scratch_, dst + ((size_t) t * nt + (size_t) slot) * N, N, (int) HC,
                                         (void*) s);
                 }
-            } else {
-                sk::df2_tap_gr(R_, HC * N, bo_, N, inj2_, HC, tap_dev_ + (size_t) slot * N, nt * N, n, N, (int) HC,
-                               (void*) s);
             }
             ++st_.tap_launches;
         }

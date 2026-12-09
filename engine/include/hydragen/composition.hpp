@@ -357,16 +357,19 @@ public:
     // it sits in `fetch` right after the combine and before the last layer's final `gr_write`, so what is
     // captured is the same quantity the engine's own tap captures.  Row `wi` of the window in flight owns
     // `n_taps * n_embd` floats at `tap_row(wi)`, layer `i` of the tap list at offset `i * n_embd`.
-    // `tap_reference_mode(true)` swaps the capture for the fallback the shipped tap uses where DFlash2 is not
-    // linked (`gr_write` into a scratch row, then `hc_mean_streams`): the M4-A gate (c4) runs both over the
-    // same window and compares them.  Taps are a probe: they never feed back into the arithmetic.
+    // `tap_reference_mode(m)`: 0 = the shipped df2_tap_gr capture only (the default), 1 = the fallback the same
+    // shipped tap uses where DFlash2 is not linked (`gr_write` into a scratch row, then `hc_mean_streams`),
+    // 2 = BOTH in the same window, the second into `tap_ref_dev_`, so the c4 gate compares the two captures over
+    // the same R/bo/inj2 with no replay and no second state advance.
     bool enable_taps(const std::vector<int>& layers, std::string& err);
-    void tap_reference_mode(bool on);                  ///< the c4 reference arm; default off (df2_tap_gr)
+    void tap_reference_mode(int mode);                 ///< 0 df2, 1 reference, 2 both
     bool taps_enabled() const { return taps_on_; }
     int64_t tap_count() const { return (int64_t) tap_layers_.size(); }
     int tap_layer(int i) const;                        ///< the layer behind tap slot i (-1: out of range)
     const float* tap_dev() const { return tap_dev_; }  ///< (MT_, n_taps, n_embd) f32, or null
+    const float* tap_ref_dev() const { return tap_ref_dev_; }   ///< the mode-2 reference capture, or null
     const float* tap_row(size_t wi) const;             ///< row wi of the window in flight, or null
+    const float* tap_row_ref(size_t wi) const;         ///< row wi of the reference capture, or null
     int64_t tap_bytes() const { return tap_bytes_; }   ///< 0 until enable_taps allocates
 
     // SPEC VERIFY.  The window carries each stream's run; the state the run touches (GDN conv history and
@@ -554,12 +557,13 @@ private:
     // Both are inert until asked for.  `tap_dev_` exists only after enable_taps; `win_spec_` is false for
     // every shipped window, and the shipped path never reads it beyond one branch on a bool.
     bool taps_on_ = false;                        ///< enable_taps took a layer list
-    bool tap_ref_mode_ = false;                   ///< the c4 reference arm (gr_write + hc_mean_streams)
+    int tap_ref_mode_ = 0;                        ///< 0 df2, 1 reference (gr_write + hc_mean_streams), 2 both
     std::vector<int> tap_layers_;                 ///< the layers asked for, in slot order
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_dev_, -1 if not tapped
     float* tap_dev_ = nullptr;                    ///< (MT_, n_taps, n_embd) f32; null until enable_taps
     int64_t tap_bytes_ = 0;                       ///< its size (0 = never allocated)
     float* tap_scratch_ = nullptr;                ///< the reference arm's row scratch (n_embd floats)
+    float* tap_ref_dev_ = nullptr;                ///< the mode-2 reference capture, same shape as tap_dev_
     bool win_spec_ = false;                       ///< the window in flight carries a spec run
     std::vector<int64_t> win_spec_streams_;       ///< the streams whose runs it carries
     std::vector<int> win_row_run_first_;          ///< row -> window row of its run's first row (-1: not spec)
