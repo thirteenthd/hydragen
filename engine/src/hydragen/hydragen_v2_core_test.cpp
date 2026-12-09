@@ -1469,18 +1469,18 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             }
             int planned = plan[(size_t) (plan_i % (int64_t) plan.size())];
             planned = std::min(planned, k);
-            // Row 0 is the stream's own next token (already the target's choice).  Rows 1..planned-2 are phase
-            // A's tokens (accepted); row planned-1 is a token the target will NOT choose (rejected); past that
-            // is filler.  For planned == k every draft is the truth, so the whole run is accepted.
+            // Row 0 is the stream's own next token, never a draft.  The DRAFTS are rows 1..k-1: phase A's
+            // tokens, i.e. the target's own choices, except that draft `planned` is deliberately wrong.  The run
+            // must then accept drafts 1..planned-1 and hand back row planned's bonus, so n_keep == planned.
+            // planned == k corrupts nothing, so the whole run is accepted (n_keep == k).  Corrupting row 0
+            // instead would put a token the stream never chose into the transcript, which is not a losslessness
+            // test at all - it is a different prompt.
             std::vector<int32_t> cand((size_t) k);
             cand[0] = r.toks[(size_t) pos0];
             for (int j = 1; j < k; ++j) {
                 const int64_t bp = pos0 + j;
                 const int32_t truth = bp < (int64_t) base.toks.size() ? base.toks[(size_t) bp] : 1;
-                if (planned == k) cand[(size_t) j] = truth;
-                else if (j < planned - 1) cand[(size_t) j] = truth;
-                else if (j == planned - 1) cand[(size_t) j] = (int32_t) ((truth + 1) % n_vocab);
-                else cand[(size_t) j] = truth;
+                cand[(size_t) j] = (j == planned) ? (int32_t) ((truth + 1) % n_vocab) : truth;
             }
             // Claim every page the run touches (a claim is only an allocation).  The SEAL law below follows
             // pos_next, so a page is never sealed on cells only a rejected row wrote.
@@ -1593,10 +1593,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if ((int64_t) b.toks.size() > np + 40) std::printf(" ...");
         std::printf("\n");
     }
-    // The outcome sweep, and the law it has to satisfy: a run whose first `planned-1` drafts are the target's
-    // own choices and whose draft `planned-1` is deliberately wrong MUST accept exactly planned-1 and hand back
-    // the bonus, i.e. n_keep == planned.  Anything else means the verify half saw something other than the
-    // causal prefix.  The per-outcome lines are capped; the sweep table below is the packet's evidence.
+    // The outcome sweep, and the law it has to satisfy: a run whose drafts 1..planned-1 are the target's own
+    // choices and whose draft `planned` is deliberately wrong MUST accept exactly those drafts and hand back
+    // row planned's bonus, i.e. n_keep == planned.  Anything else means the verify half saw something other
+    // than the causal prefix - it is the losslessness proof, stated per outcome rather than per transcript.
     std::map<std::pair<int, int>, std::pair<int, int>> sweep;   // (k, planned) -> (runs, accepted_as_planned)
     int64_t plan_miss = 0;
     for (const auto& o : outcomes) {
