@@ -1951,7 +1951,13 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                          (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
             float* cx = (float*) c.handle.gdn_conv +
                         (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
-            const bool gdn_fast = pf_wmma_ && p.cublas && p.deq_w && g.ssm_state_size == 128 && n >= 32 &&
+            // §336-C2 (2): the row-count term used to be a bare `n >= 32`, but the fast path's projections go
+            // through mm_native_f16, which REFUSES below pf_wmma_min_ (64 by default) and its refusal surfaces as
+            // "GDN input cuBLAS GEMM failed".  A shipped chunk is always a page multiple >= 64, so the mismatch
+            // never bit; the mid-chunk split's tail range (1..63 rows) hits it.  max() keeps the shipped gate
+            // wherever it was the stricter of the two.
+            const bool gdn_fast = pf_wmma_ && p.cublas && p.deq_w && g.ssm_state_size == 128 &&
+                                  n >= std::max<int64_t>(32, pf_wmma_min_) &&
                                   (C % 128 == 0) && wa->data && wb->data &&
                                   wa->kind == sc::WeightKind::Bf16InF32 && wb->kind == sc::WeightKind::Bf16InF32 &&
                                   pf_dequant_f16_ok(wqkv->native_type, N) && pf_dequant_f16_ok(wg->native_type, N) &&

@@ -1696,7 +1696,7 @@ bool run_window(Engine& E) {
             // The head (mix, LM-head GEMM, logits copy-out, the host read, the sample) is dead work for it, and
             // finish_window drops those rows from its launch list.  The last prompt cell and every decode cell
             // still emit, so a pure decode window - every window a reply runs in - is untouched.
-            w.need_logits = (p + 1 >= r.prompt_tokens);
+            w.need_logits = !E.hook.skip_prompt_logits_enabled() || (p + 1 >= r.prompt_tokens);
             wrows.push_back(w);
             StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
             srows.push_back(sr);

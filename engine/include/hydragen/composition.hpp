@@ -205,6 +205,11 @@ public:
     /// The serve loop asks once per request, never per chunk.
     bool bulk_tail_enabled() const { return bulk_tail_; }
 
+    /** (1) is the serve loop's, not just the head's: with the switch OFF the serve loop must sample EVERY
+     *  window row exactly as dc5b2a0e does, or "=0" is not the shipped path (rule #4402). The head gates on
+     *  this same flag, so the two halves of the lever move together. */
+    bool skip_prompt_logits_enabled() const { return skip_prompt_logits_; }
+
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
     /// the census its reply is about to route, and waiting for the epoch cadence to notice spends the first
