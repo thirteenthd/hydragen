@@ -221,8 +221,13 @@ public:
     /// layer, not the pooled keys: idx_pooled stays out, exactly as the §334-B2 audit established.
     int64_t state_idx_floats_per_layer() const;
     int64_t state_idx_bytes() const;
-    bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out);
-    bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next);
+    /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
+    /// HYDRAGEN_V2_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
+    /// one: the stream is already ordered against the window kernels that produced the state, so the two
+    /// device-wide `cudaDeviceSynchronize()` calls of §334-B3 are replaced by ONE stream sync at the end.
+    /// `s == nullptr`, or the switch off, is exactly the 10e9ab46 path (device sync + blocking cudaMemcpy).
+    bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out, cudaStream_t s = nullptr);
+    bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next, cudaStream_t s = nullptr);
 
     /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
@@ -447,6 +452,24 @@ private:
     int pub_entries_ = 0;                      ///< entries the last publish launched
     cudaEvent_t ev_sh_fork_ = nullptr, ev_sh_join_ = nullptr;   ///< the shared-expert stream's fork/join
     cudaStream_t sh_stream_ = nullptr;            ///< the shared expert's stream (the G||C overlap)
+
+    // ---- §336-C1: decode parity core.  Four switches, all `env_bool` default-ON, all inert at =0 (the
+    // 10e9ab46 path byte-for-byte, rule #4402).  Resolved once in open(); nothing reads the environment per
+    // layer.  (1) HYDRAGEN_V2_SM86_PERF lives in the serve TU (it must be set before the model opens).
+    // (2) HYDRAGEN_V2_DEC_FAST: the hit-plan path drops the blocking cudaEventSynchronize(ev_hit_b_)
+    // (HYDRAGEN_V2_HIT_TIMING=1 asks for it back), uploads the parts with the pool's own device-side row
+    // zeroing instead of the host memset + full copy, and folds moe_hit_add into the combine launch.
+    // (3) HYDRAGEN_V2_PCIE_STAGED: the PCIe share runs pcie_mode 2 - fetch_blobs + rebase_ptrs stage the
+    // blobs into this buffer inside the plan's stream, beside the CPU pool - instead of mode 1's direct
+    // reads from the arena's device alias.  (4) HYDRAGEN_V2_CKPT_STREAM: the checkpoint copies ride the
+    // caller's stream (see save_state).
+    bool dec_fast_ = false;        ///< HYDRAGEN_V2_DEC_FAST (default ON)
+    bool hit_timing_ = false;      ///< HYDRAGEN_V2_HIT_TIMING (default OFF: the blocking hit-event wait)
+    bool pcie_staged_ = false;     ///< HYDRAGEN_V2_PCIE_STAGED (default ON, only meaningful with pcie_frac > 0)
+    bool ckpt_stream_ = false;     ///< HYDRAGEN_V2_CKPT_STREAM (default ON)
+    uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
+    static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
+    int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HYDRAGEN_V2_PCIE_CAP overrides)
 
     // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
     // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout
