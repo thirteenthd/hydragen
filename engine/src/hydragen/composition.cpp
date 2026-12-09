@@ -2856,10 +2856,12 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                                    bo_ + (size_t) t * N, N, K, (void*) s);
     // §342 M4-A bisection items (v) and (vi): the shared expert's row (blk.3's ffn_down_shexp is the first
     // Q2_0 dense weight in the model) and the row after the MoE combine.  Both ride `s`, which the join above
-    // has already ordered after the shared expert's fork.
+    // has already ordered after the shared expert's fork.  `parts` is the combine's other input: the CPU pool's
+    // 10 expert rows for this row, as they sit on the device after the upload.
     for (int t = 0; t < n; ++t) {
         const int64_t rp = rows_[t].pos, rs = rows_[t].stream_id;
         dump_at(layer, "sh", shared_ + (size_t) t * N, N, rs, rp, s);
+        dump_at(layer, "parts", parts_dev_ + (size_t) t * K * N, K * N, rs, rp, s);
         dump_at(layer, "comb", bo_ + (size_t) t * N, N, rs, rp, s);
     }
     if (taps_on_) {
