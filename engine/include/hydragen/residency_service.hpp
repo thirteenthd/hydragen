@@ -260,7 +260,7 @@ public:
     /// table AND from a batch whose publish is still pending, or that publish would hand the kernel a slot that
     /// is not there.  The copies themselves are safe: every tier move (bulk_open's release, a headroom shrink,
     /// a borrow) waits for the device before it unmaps, and that wait retires the copy stream's work first.
-    void invalidate_at_or_above(int64_t slot);
+    void invalidate_at_or_above(std::vector<int32_t>& res, int64_t slot);
 
 private:
     void free_staging();

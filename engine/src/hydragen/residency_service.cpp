@@ -742,7 +742,7 @@ bool ResidencyService::drain_async(sc::ExpertCache& cache, std::vector<int32_t>&
 // §336-C2 (3): the tier shrank (or was released) and slots at or above `slot` are gone.  Scrub the residency
 // table AND a batch whose publish is still pending - the copies already landed (every tier move waits for the
 // device before it unmaps), but a pending publish would name a slot that no longer exists.
-void ResidencyService::invalidate_at_or_above(int64_t slot) {
+void ResidencyService::invalidate_at_or_above(std::vector<int32_t>& res, int64_t slot) {
     for (auto& r : res) if (r >= slot) r = sc::kNotResident;
     if (pending_.empty()) return;
     size_t w = 0;
