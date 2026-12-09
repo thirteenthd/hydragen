@@ -1909,7 +1909,8 @@ int main(int argc, char** argv) {
     // a share is still an operator act.
     if (const char* pf = std::getenv("HYDRAGEN_V2_PCIE_FRAC")) {
         const double v = std::atof(pf);
-        if (v > 0.0) o.pcie_frac = v;
+        if (v >= 0.0) o.pcie_frac = v;   // =0 is an explicit OFF: the rig's serve line carries --pcie-frac 0.5,
+                                         // and an arm that wants pcie_frac 0.0 must be able to say so.
     }
     const bool pcie_staged = env_bool("HYDRAGEN_V2_PCIE_STAGED", true);
     if ((o.pcie_frac > 0.0 || o.tier_rebalance) && !std::getenv("HYDRAGEN_V2_LEVERS")) {
