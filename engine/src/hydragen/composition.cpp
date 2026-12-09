@@ -2115,6 +2115,12 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         dumps_[std::string(dump_phase_ == 1 ? "1|" : "2|") + stage + "|" + std::to_string(stream) + ":" +
                std::to_string(pos)] = std::move(v);
     };
+    // The row's own inputs, taken before this layer touches anything: the embedding gather and the
+    // hyper-connection streams.  A layer-0 `mixed` that differs can only come from one of these two.
+    for (int t = 0; t < n; ++t) {
+        dump_row("emb", emb_ + (size_t) t * N, N, rows_[t].stream_id, rows_[t].pos);
+        dump_row("R", R_ + (size_t) t * HC * N, HC * N, rows_[t].stream_id, rows_[t].pos);
+    }
 
     // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
     // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's

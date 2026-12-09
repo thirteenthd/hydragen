@@ -1346,6 +1346,17 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         for (PageId p : r.cur) all.push_back(p);
         return hook.update_pages(s, all, err);
     };
+    // The window rows, printed when the stage dump is on, so a dump line can be tied to the token and the
+    // speculative flag the harness actually handed the hook for that position.
+    const int64_t row_floor = [] { const char* e = std::getenv("HYDRAGEN_V2_DUMP_POS");
+                                   return e ? std::atoll(e) : (int64_t) -1; }();
+    auto print_rows = [&](int phase, const std::vector<CompositionHook::WindowRow>& w) {
+        if (row_floor < 0) return;
+        for (const auto& r : w)
+            if (r.pos >= row_floor)
+                std::printf("  wrow phase %d stream %lld pos %lld token %d spec %d first %d\n", phase,
+                            (long long) r.stream_id, (long long) r.pos, r.token, (int) r.speculative, (int) r.first);
+    };
     std::vector<float> lrow((size_t) n_vocab);
     auto greedy = [&](const float* lg, int64_t& best, int64_t& nan) -> bool {
         if (!lg) return false;
@@ -1395,6 +1406,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             srows.push_back(sr);
         }
         if (wrows.empty()) break;
+        print_rows(1, wrows);
         StepBatch batch; batch.rows = srows;
         if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("A begin_window: %s\n", err.c_str()); return 2; }
         WideBatchExecutor::Stats st;
@@ -1515,6 +1527,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             ++plan_i;
         }
         if (wrows.empty()) break;
+        print_rows(2, wrows);
         ++spec_steps;
         StepBatch batch; batch.rows = srows;
         if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("B begin_window: %s\n", err.c_str()); return 2; }
@@ -1634,7 +1647,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         const char* dl = std::getenv("HYDRAGEN_V2_DUMP_LAYER");
         const char* dp = std::getenv("HYDRAGEN_V2_DUMP_POS");
         if (dl) {
-            static const char* kOrder[] = {"mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
+            static const char* kOrder[] = {"emb", "R", "mixed", "qkv", "hb", "gate", "beta", "z", "state_in", "y",
                                            "state_out", "idx_raw", "kcur", "vcur", "qcur", "qidx", "scores",
                                            "attn", "attn32", "bo"};
             std::printf("\n== M4-A stage dump: layer %s, pos floor %s (phase A stream s vs phase B stream s+%zu) ==\n",
