@@ -1120,13 +1120,13 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
             dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
             if (dyn_slot_is_value(k)) {
                 // The value slot is a capacity, not an address: it is legitimately EQUAL across rows (every
-                // stream in a config has the same capacity), so the pointer assertions do not apply to it.  It
-                // must be a real capacity, and it must not look like an address, or the by-value match below
-                // could land on a pointer parameter.
-                if ((uintptr_t) s_[k] == 0 || (uintptr_t) s_[k] >= 0x100000ull) {
+                // stream in a config has the same capacity), so the pointer assertions do not apply to it.  Zero
+                // means this layer has no indexer at all (a GDN layer), which is simply no edit.  A non-zero
+                // value must stay below 0x100000, or the by-value match could land on a pointer parameter.
+                if ((uintptr_t) s_[k] >= 0x100000ull) {
                     drop();
                     err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
-                           ": the by-value capacity slot is 0 or looks like an address";
+                           ": the by-value capacity slot looks like an address";
                     return false;
                 }
                 continue;
