@@ -2725,7 +2725,12 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
         for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + gen + 128);
         max_cells = (max_cells + 63) / 64 * 64;
         hcfg.max_cells = max_cells;
-        if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        // sg2 walks four streams at once, and the tier's default reserve is what starves that: the refusal
+        // printed "pool budget 3654 minted 292 refused_budget 1 | device free 1 MiB", i.e. the pool said no
+        // because the tier had taken everything but 640 MiB and four fp32 streams need ~470 MiB of state and
+        // ~110 MiB of KV pages beside it.  tier_reserve_mib's own comment names this exact starvation.
+        const int64_t tier_reserve = std::max(tier_reserve_mib(), (int64_t) (phase == 2 ? 1152 : 640) * MiB);
+        if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve, err))
             { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
         if (hits && !mc.fill_expert_tier(err))
             { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
