@@ -73,6 +73,13 @@ public:
         /// share; the arena must be registered (device-addressable) or the pool refuses the share and the layer
         /// runs as before.
         double pcie_frac = 0.0;
+        /// §346 M4-4A (GPU Top-64/argmax sampling): finish_window runs v2k::logits_topk64_rows on the window's
+        /// head_logits_ slices and writes each emitting row's exact top-64 (val,id) pairs into mapped pinned
+        /// h_topk_val_/h_topk_id_, skipping the ne x 993 KB D2D into c.logits; the sampler reads the 512 B/row
+        /// instead of the full row.  Default FALSE: existing callers (the core_test arms) keep the shipped
+        /// full-row path byte-for-byte.  serve arms it from HYDRAGEN_V2_GPU_TOPK (default ON there, legal only
+        /// because the §346 gate 2 proves byte-identical output at ON - the §344 SPEC_GRAPH precedent).
+        bool gpu_topk = false;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         ResidencyService::Config residency;
@@ -129,6 +136,15 @@ public:
     /// caller that wants every position's logits - the chunked-prefill parity comparison
     /// against the one-token arm - reads them by row here.
     const float* logits_row(size_t row) const;
+
+    /// §346 M4-4A: with Config::gpu_topk ON, finish_window also leaves each EMITTING window row's exact top-64
+    /// in mapped pinned host memory.  These map a window row through the same emit list as logits_row: the
+    /// value array is descending (ties by smaller id), the id array is the matching vocab ids (a tail padded
+    /// with id -1 means the row held fewer than 64 non-NaN values).  Null when the lever is off or the row
+    /// emitted nothing.  The caller must have synced the window stream before reading them.
+    const float* topk_val_row(size_t row) const;
+    const int32_t* topk_id_row(size_t row) const;
+    bool gpu_topk_enabled() const { return gpu_topk_; }
 
     // ---- §323 M1b: the fused prompt-kernel pass (v007 §4 item 4, BulkPrefillPass) ----------------
     //
@@ -640,6 +656,14 @@ private:
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)
     int32_t *h_tok_ = nullptr, *h_step_ = nullptr, *h_pos_ = nullptr, *h_ids_ = nullptr;
     float *h_x_ = nullptr, *h_w_ = nullptr, *h_ymiss_ = nullptr;
+    // §346 M4-4A: the GPU Top-64 set.  Allocated ONLY with cfg.gpu_topk, so an OFF arm moves neither the VRAM
+    // budget nor the launch sequence by a byte.  Device scratch: (MT_, kTopkBlocksPerRow, 64) pairs = 256 KiB
+    // at MT_=16.  Output: mapped pinned (MT_, 64) val/id pairs = 8 KiB, written by the stage-2 kernel itself.
+    bool gpu_topk_ = false;
+    float *topk_scratch_val_ = nullptr;
+    int32_t *topk_scratch_id_ = nullptr;
+    float *h_topk_val_ = nullptr;
+    int32_t *h_topk_id_ = nullptr;
     // §334-B2 BUG 2: one pinned PLE row per window row, not one per stream.  begin_window stages row t into this
     // and uploads it with cudaMemcpyAsync on the window stream; the next row's collect would otherwise overwrite
     // the buffer while row t's copy is still in flight.

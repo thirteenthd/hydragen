@@ -67,7 +67,134 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ in, uint16_t* __res
     out[i] = pack_bf16(in[i]);
 }
 
+// ---------------------------------------------------------------- §346 M4-4A: deterministic GPU Top-64
+// The serve sampler's law (hydragen_v2_serve.cpp sample_row): the argmax scan keeps the FIRST max (strict >),
+// and the top-k boundary admits only on STRICTLY greater, so a tie at any rank keeps the SMALLER id.  The
+// final list is descending by value, ties by ascending id.  That is a TOTAL order on (val, id) pairs (ids are
+// unique), so a block argmax under it is deterministic regardless of the reduction tree, and the two stages
+// below reproduce the CPU's kept set and order exactly.
+constexpr int kTopkThreads = 256;
+
+struct Cand { float v; int id; };   // id < 0: empty slot (padding)
+
+__device__ inline bool cand_better(const Cand& a, const Cand& b) {
+    if (a.id < 0) return false;
+    if (b.id < 0) return true;
+    if (a.v != b.v) return a.v > b.v;      // NaN never reaches here: dropped at load
+    return a.id < b.id;
+}
+
+__device__ inline Cand block_best(Cand c) {
+    __shared__ Cand sh[kTopkThreads];
+    sh[threadIdx.x] = c;
+    __syncthreads();
+    for (int stride = kTopkThreads / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const Cand other = sh[threadIdx.x + stride];
+            if (cand_better(other, sh[threadIdx.x])) sh[threadIdx.x] = other;
+        }
+        __syncthreads();
+    }
+    const Cand out = sh[0];
+    __syncthreads();                       // the next round must not overwrite while others read
+    return out;
+}
+
+// Stage 1: block (row, blk) reduces its chunk of the row to an exact local top-64, extraction order = the
+// final order.  Each thread holds its strided elements in registers (MAXE >= ceil(chunk / kTopkThreads));
+// 64 rounds of (local best, block argmax, kill the winner at its owner) walk the chunk once.
+template <int MAXE>
+__global__ void topk64_stage1_kernel(const float* __restrict__ logits, int64_t n_vocab, int chunk,
+                                     float* __restrict__ scratch_val, int32_t* __restrict__ scratch_id) {
+    const int row = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int64_t row0 = (int64_t) row * n_vocab;
+    const int64_t chunk0 = (int64_t) blk * chunk;          // row-relative chunk base
+    float v[MAXE];
+    unsigned char dead[MAXE];
+    int n_e = 0;
+    for (int e = 0; e < MAXE; ++e) {
+        const int64_t off = chunk0 + (int64_t) e * kTopkThreads + threadIdx.x;
+        if (off < n_vocab) {
+            const float f = logits[row0 + off];
+            v[e] = f;
+            dead[e] = (f != f) ? 1 : 0;                    // NaN is dropped, never displaces a finite value
+            n_e = e + 1;
+        } else dead[e] = 1;
+    }
+    float* sv = scratch_val + ((int64_t) row * gridDim.y + blk) * v2k::kTopk;
+    int32_t* si = scratch_id + ((int64_t) row * gridDim.y + blk) * v2k::kTopk;
+    for (int round = 0; round < v2k::kTopk; ++round) {
+        Cand best{0.0f, -1};
+        for (int e = 0; e < n_e; ++e) {
+            if (dead[e]) continue;
+            const Cand c{v[e], (int) (chunk0 + (int64_t) e * kTopkThreads + threadIdx.x)};
+            if (cand_better(c, best)) best = c;
+        }
+        best = block_best(best);
+        if (best.id < 0) { sv[round] = -INFINITY; si[round] = -1; continue; }   // chunk exhausted
+        sv[round] = best.v;
+        si[round] = best.id;
+        const int64_t win = (int64_t) best.id - chunk0 - threadIdx.x;           // only the owner kills
+        if (win >= 0 && win % kTopkThreads == 0) {
+            const int e = (int) (win / kTopkThreads);
+            if (e < n_e) dead[e] = 1;
+        }
+    }
+}
+
+// Stage 2: one block per row merges the kTopkBlocksPerRow x 64 local winners into the final top-64 and writes
+// it straight into mapped pinned host memory (8 KiB per 16 rows against 993 KB per row for the full row).
+__global__ void topk64_stage2_kernel(const float* __restrict__ scratch_val, const int32_t* __restrict__ scratch_id,
+                                     float* __restrict__ out_val, int32_t* __restrict__ out_id) {
+    const int row = blockIdx.x;
+    const int64_t base = (int64_t) row * v2k::kTopkBlocksPerRow * v2k::kTopk;
+    constexpr int N_E = v2k::kTopkBlocksPerRow * v2k::kTopk / kTopkThreads;   // 8 candidates per thread
+    float v[N_E];
+    int id[N_E];
+    unsigned char dead[N_E];
+    for (int e = 0; e < N_E; ++e) {
+        const int idx = e * kTopkThreads + threadIdx.x;
+        v[e] = scratch_val[base + idx];
+        id[e] = scratch_id[base + idx];
+        dead[e] = (id[e] < 0) ? 1 : 0;
+    }
+    float* ov = out_val + (int64_t) row * v2k::kTopk;
+    int32_t* oi = out_id + (int64_t) row * v2k::kTopk;
+    for (int round = 0; round < v2k::kTopk; ++round) {
+        Cand best{0.0f, -1};
+        for (int e = 0; e < N_E; ++e) {
+            if (dead[e]) continue;
+            const Cand c{v[e], id[e]};
+            if (cand_better(c, best)) best = c;
+        }
+        best = block_best(best);
+        if (best.id < 0) { ov[round] = -INFINITY; oi[round] = -1; continue; }
+        ov[round] = best.v;
+        oi[round] = best.id;
+        for (int e = 0; e < N_E; ++e) if (!dead[e] && id[e] == best.id) { dead[e] = 1; break; }
+    }
+}
+
 }  // namespace
+
+bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab, float* scratch_val, int32_t* scratch_id,
+                        float* out_val, int32_t* out_id, cudaStream_t s) {
+    if (ne <= 0) return true;
+    if (!logits || !scratch_val || !scratch_id || !out_val || !out_id || n_vocab <= 0) return false;
+    const int chunk = (int) ((n_vocab + v2k::kTopkBlocksPerRow - 1) / v2k::kTopkBlocksPerRow);
+    const int per_thread = (chunk + kTopkThreads - 1) / kTopkThreads;
+    dim3 g1((unsigned) ne, v2k::kTopkBlocksPerRow);
+    if (per_thread <= 32)
+        topk64_stage1_kernel<32><<<g1, kTopkThreads, 0, s>>>(logits, n_vocab, chunk, scratch_val, scratch_id);
+    else if (per_thread <= 64)
+        topk64_stage1_kernel<64><<<g1, kTopkThreads, 0, s>>>(logits, n_vocab, chunk, scratch_val, scratch_id);
+    else if (per_thread <= 128)
+        topk64_stage1_kernel<128><<<g1, kTopkThreads, 0, s>>>(logits, n_vocab, chunk, scratch_val, scratch_id);
+    else return false;   // a vocab wider than the register staging: the caller keeps the full-row path
+    topk64_stage2_kernel<<<(unsigned) ne, kTopkThreads, 0, s>>>(scratch_val, scratch_id, out_val, out_id);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* dense,
                     int n_bid, int idx_dim, int rows_per_page, cudaStream_t s) {

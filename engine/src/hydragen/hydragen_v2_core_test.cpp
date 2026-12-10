@@ -13,6 +13,7 @@
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
 #include "hydragen/dflash2_drafter.hpp"
+#include "hydragen/v2_kernels.hpp"
 
 #include "strata/core/geometry.hpp"
 
@@ -582,6 +583,203 @@ static void test_specpilot_alloc() {
     CHECK(std::abs(Wt[4] - (0.92 * 38.4 + 0.08 * 100.0)) < 1e-9, "out-of-table and non-positive samples ignored");
 }
 
+// ---------------------------------------------------------------- §346 M4-4A: [v2_gpu_topk]
+// The unit's claim is BIT-IDENTITY between the GPU Top-64 path and the shipped CPU sampler.  The two sampler
+// replicas below are verbatim transcriptions of hydragen_v2_serve.cpp sample_row / sample_row_topk64 with the
+// Slot's sampler fields passed as a struct - serve.cpp is a binary, not a library, so the replica is the only
+// way to hold the kernel to the sampler's exact law here.  The law: the argmax scan keeps the FIRST max
+// (strict >), the top-k boundary admits only on STRICTLY greater (ties keep the SMALLER id), the kept list is
+// ascending by value with larger ids at lower indices inside a tie group, and the draw walks it top-down.
+struct SamplerCfg { double temperature; int top_k; double top_p; };
+
+static int32_t ref_sample_row(const float* logits, int64_t n_vocab, const SamplerCfg& c, std::mt19937_64& rng) {
+    if (c.temperature <= 0.0) {
+        int64_t best = 0;
+        float bv = logits[0];
+        for (int64_t v = 1; v < n_vocab; ++v) if (logits[v] > bv) { bv = logits[v]; best = v; }
+        return (int32_t) best;
+    }
+    const int want = c.top_k > 0 ? std::min(c.top_k, 64) : 64;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want + 1);
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        const float lg = logits[v] / (float) c.temperature;
+        if ((int) top.size() < want) {
+            size_t at = 0;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.insert(top.begin() + (long) at, {lg, (int) v});
+        } else if (lg > top.front().first) {
+            size_t at = 1;
+            while (at < top.size() && top[at].first < lg) ++at;
+            top.front() = {lg, (int) v};
+            std::rotate(top.begin(), top.begin() + 1, top.begin() + (long) at);
+        }
+    }
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& e : top) sum += std::exp((double) e.first - mx);
+    double cut = sum;
+    if (c.top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= c.top_p * sum) { cut = acc; break; }
+        }
+    }
+    std::uniform_real_distribution<double> u(0.0, cut);
+    const double pick = u(rng);
+    double acc = 0.0;
+    for (size_t i = top.size(); i-- > 0;) {
+        acc += std::exp((double) top[i].first - mx);
+        if (acc >= pick) return (int32_t) top[i].second;
+    }
+    return (int32_t) top.back().second;
+}
+
+static int32_t ref_sample_topk64(const float* top_val, const int32_t* top_id, const SamplerCfg& c,
+                                 std::mt19937_64& rng) {
+    if (c.temperature <= 0.0) return top_id[0];
+    int avail = 0;
+    while (avail < 64 && top_id[avail] >= 0) ++avail;
+    int want = c.top_k > 0 ? std::min(c.top_k, 64) : 64;
+    want = std::min(want, avail);
+    if (want <= 0) return 0;
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want);
+    for (int j = want; j-- > 0;)
+        top.push_back({top_val[j] / (float) c.temperature, (int) top_id[j]});
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& e : top) sum += std::exp((double) e.first - mx);
+    double cut = sum;
+    if (c.top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= c.top_p * sum) { cut = acc; break; }
+        }
+    }
+    std::uniform_real_distribution<double> u(0.0, cut);
+    const double pick = u(rng);
+    double acc = 0.0;
+    for (size_t i = top.size(); i-- > 0;) {
+        acc += std::exp((double) top[i].first - mx);
+        if (acc >= pick) return (int32_t) top[i].second;
+    }
+    return (int32_t) top.back().second;
+}
+
+static void test_v2_gpu_topk() {
+    sync_check("[v2_gpu_topk]");
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    const int ne = 6;
+    std::vector<float> h((size_t) ne * n_vocab, 0.0f);
+    std::mt19937_64 hrng(20261210ull);
+    std::uniform_real_distribution<float> ud(-30.0f, 30.0f);
+    auto row = [&](int r) { return h.data() + (size_t) r * n_vocab; };
+    for (int64_t v = 0; v < n_vocab; ++v) { row(0)[v] = ud(hrng); row(1)[v] = ud(hrng); }
+    for (int64_t v = 0; v < n_vocab; ++v) row(2)[v] = 0.5f;                    // every id ties
+    for (int64_t v = 0; v < n_vocab; ++v) row(3)[v] = 4.9f;
+    for (int id = 1000; id <= 1100; ++id) row(3)[id] = 5.0f;                   // 101-way tie at the boundary
+    for (int64_t v = 0; v < n_vocab; ++v) row(4)[v] = ud(hrng);
+    row(4)[7] = -INFINITY; row(4)[8] = INFINITY; row(4)[9] = INFINITY;         // +inf tie -> id 8 first
+    row(4)[10] = -INFINITY; row(4)[11] = 1e38f;                                // extreme finite
+    for (int64_t v = 0; v < n_vocab; ++v) row(5)[v] = ud(hrng);
+    row(5)[0] = std::numeric_limits<float>::quiet_NaN();                       // NaN must not displace
+    row(5)[5] = 100.0f;                                                        // the finite max
+    row(5)[6] = std::numeric_limits<float>::quiet_NaN();
+
+    float* d_logits = nullptr; float* d_sv = nullptr; int32_t* d_si = nullptr;
+    float* h_tv = nullptr; int32_t* h_ti = nullptr; float* h_tv2 = nullptr; int32_t* h_ti2 = nullptr;
+    CHECK(cudaMalloc((void**) &d_logits, (size_t) ne * n_vocab * 4) == cudaSuccess, "d_logits");
+    CHECK(cudaMalloc((void**) &d_sv, (size_t) ne * v2k::kTopkBlocksPerRow * 64 * 4) == cudaSuccess, "d_sv");
+    CHECK(cudaMalloc((void**) &d_si, (size_t) ne * v2k::kTopkBlocksPerRow * 64 * 4) == cudaSuccess, "d_si");
+    CHECK(cudaHostAlloc((void**) &h_tv, (size_t) ne * 64 * 4, cudaHostAllocDefault) == cudaSuccess, "h_tv");
+    CHECK(cudaHostAlloc((void**) &h_ti, (size_t) ne * 64 * 4, cudaHostAllocDefault) == cudaSuccess, "h_ti");
+    CHECK(cudaHostAlloc((void**) &h_tv2, (size_t) ne * 64 * 4, cudaHostAllocDefault) == cudaSuccess, "h_tv2");
+    CHECK(cudaHostAlloc((void**) &h_ti2, (size_t) ne * 64 * 4, cudaHostAllocDefault) == cudaSuccess, "h_ti2");
+    CHECK(cudaMemcpy(d_logits, h.data(), (size_t) ne * n_vocab * 4, cudaMemcpyHostToDevice) == cudaSuccess,
+          "upload logits");
+    CHECK(v2k::logits_topk64_rows(d_logits, ne, n_vocab, d_sv, d_si, h_tv, h_ti, 0), "topk64 launch");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "topk64 sync");
+
+    // The order law on every row: descending by value, ties by strictly smaller id, ids unique until the pad.
+    for (int r = 0; r < ne; ++r) {
+        const float* tv = h_tv + (size_t) r * 64;
+        const int32_t* ti = h_ti + (size_t) r * 64;
+        bool ok = true;
+        for (int j = 1; j < 64; ++j) {
+            if (ti[j] < 0) continue;                       // padded tail
+            if (ti[j - 1] < 0) { ok = false; break; }      // pad then value: not a tail
+            if (!(tv[j] <= tv[j - 1])) { ok = false; break; }
+            if (tv[j] == tv[j - 1] && !(ti[j] > ti[j - 1])) { ok = false; break; }
+        }
+        CHECK(ok, "row %d: descending value, ties by ascending id", r);
+    }
+    // Exact ties: an all-equal row keeps ids 0..63; the 101-way boundary tie keeps the 64 SMALLEST ids.
+    bool r2 = true, r3 = true;
+    for (int j = 0; j < 64; ++j) {
+        if (h_ti[(size_t) 2 * 64 + j] != j) r2 = false;
+        if (h_ti[(size_t) 3 * 64 + j] != 1000 + j) r3 = false;
+    }
+    CHECK(r2, "all-equal row keeps ids 0..63 (got %d..%d)", h_ti[2 * 64], h_ti[2 * 64 + 63]);
+    CHECK(r3, "boundary tie keeps the smaller ids (got %d..%d)", h_ti[3 * 64], h_ti[3 * 64 + 63]);
+    // Negative/extreme: the +inf tie goes to the smaller id, then the extreme finite, and -inf sits below
+    // every finite value.
+    CHECK(h_ti[4 * 64] == 8 && h_ti[4 * 64 + 1] == 9 && h_ti[4 * 64 + 2] == 11,
+          "inf/extreme order (got %d,%d,%d want 8,9,11)", h_ti[4 * 64], h_ti[4 * 64 + 1], h_ti[4 * 64 + 2]);
+    // NaN must not displace a finite value: the finite max stays top-1 and no NaN reaches the output.
+    CHECK(h_ti[5 * 64] == 5, "NaN does not displace the finite max (top id %d want 5)", h_ti[5 * 64]);
+    bool no_nan = true;
+    for (int r = 0; r < ne; ++r)
+        for (int j = 0; j < 64; ++j) if (h_tv[(size_t) r * 64 + j] != h_tv[(size_t) r * 64 + j]) no_nan = false;
+    CHECK(no_nan, "no NaN in any top-64 output");
+    // Exact set/order vs a CPU reference sort on the random rows: (value DESC, id ASC) over the full row.
+    for (int r = 0; r < 2; ++r) {
+        std::vector<int32_t> idx((size_t) n_vocab);
+        std::iota(idx.begin(), idx.end(), 0);
+        const float* lv = row(r);
+        std::sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
+            return lv[a] != lv[b] ? lv[a] > lv[b] : a < b;
+        });
+        bool ok = true;
+        for (int j = 0; j < 64; ++j)
+            if (h_ti[(size_t) r * 64 + j] != idx[(size_t) j] || h_tv[(size_t) r * 64 + j] != lv[idx[(size_t) j]])
+                ok = false;
+        CHECK(ok, "row %d: exact top-64 set and order vs CPU sort", r);
+    }
+    // Determinism: the same input re-reduced gives byte-identical pairs.
+    CHECK(v2k::logits_topk64_rows(d_logits, ne, n_vocab, d_sv, d_si, h_tv2, h_ti2, 0), "topk64 re-launch");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "topk64 re-sync");
+    CHECK(std::memcmp(h_tv, h_tv2, (size_t) ne * 64 * 4) == 0 && std::memcmp(h_ti, h_ti2, (size_t) ne * 64 * 4) == 0,
+          "two runs byte-identical");
+    // temp=0: the GPU top-1 IS the CPU argmax scan's answer on every NaN-free row.  Row 5 (NaN at id 0) is
+    // deliberately EXCLUDED from the sampler comparisons: the shipped CPU scan's answer there is degenerate
+    // (no comparison against NaN succeeds, so it returns id 0), while the §346 kernel law drops NaN and
+    // returns the finite max.  The serve path cannot reach that divergence: the gate census pins 0 NaN.
+    for (int r = 0; r < ne - 1; ++r) {
+        std::mt19937_64 a(4242), b(4242);
+        const SamplerCfg c{0.0, 64, 1.0};
+        const int32_t cpu = ref_sample_row(row(r), n_vocab, c, a);
+        const int32_t gpu = ref_sample_topk64(h_tv + (size_t) r * 64, h_ti + (size_t) r * 64, c, b);
+        CHECK(cpu == gpu, "row %d temp=0: cpu %d gpu %d", r, cpu, gpu);
+    }
+    // temp=0.2 fixed seed: identical draws through the identical exp/top_p/rng loop, across sampler shapes.
+    const SamplerCfg cfgs[] = {{0.2, 64, 1.0}, {0.2, 40, 0.9}, {0.2, 0, 0.8}, {0.5, 64, 1.0}, {1.0, 5, 1.0}};
+    for (int r = 0; r < ne - 1; ++r) {
+        for (const SamplerCfg& c : cfgs) {
+            std::mt19937_64 a(20261210ull + (uint64_t) r * 977 + (uint64_t) c.top_k), b(a);
+            const int32_t cpu = ref_sample_row(row(r), n_vocab, c, a);
+            const int32_t gpu = ref_sample_topk64(h_tv + (size_t) r * 64, h_ti + (size_t) r * 64, c, b);
+            CHECK(cpu == gpu, "row %d temp=%.1f top_k=%d top_p=%.1f: cpu %d gpu %d",
+                  r, c.temperature, c.top_k, c.top_p, cpu, gpu);
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_sv); cudaFree(d_si);
+    cudaFreeHost(h_tv); cudaFreeHost(h_ti); cudaFreeHost(h_tv2); cudaFreeHost(h_ti2);
+    std::printf("[v2_gpu_topk]\n");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -593,6 +791,7 @@ int unit_tests() {
     test_step_laws();
     test_df2_index();
     test_specpilot_alloc();
+    test_v2_gpu_topk();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

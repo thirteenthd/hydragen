@@ -30,5 +30,20 @@ bool cvt_bf16_to_f32(const uint16_t* in, float* out, size_t n, cudaStream_t s);
 /// FP32 -> BF16, round-to-nearest-even (the GDN state leaving the kernels).
 bool cvt_f32_to_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t s);
 
+/// §346 M4-4A: deterministic 2-stage GPU Top-64 for each of `ne` logit rows (row r at `logits + r * n_vocab`).
+/// Stage 1: kTopkBlocksPerRow blocks per row reduce their chunk to an exact local top-64 in `scratch_val` /
+/// `scratch_id` (device, ne x kTopkBlocksPerRow x 64 each).  Stage 2: one block per row merges the 32 x 64
+/// candidates into the final top-64 and writes it to `out_val` / `out_id` (mapped pinned host, ne x 64 each).
+/// The order is EXACTLY the serve.cpp sample_row law: sorted DESCENDING by value, ties broken strictly by
+/// SMALLER id (the strict > at the argmax scan and at the top-k boundary keep the smallest id), so the greedy
+/// top-1 and any top-k <= 64 draw are bit-identical to the CPU sampler.  NaN never displaces a finite value:
+/// NaN entries are dropped, and a row with fewer than 64 non-NaN values pads the tail with val -inf, id -1.
+bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab,
+                        float* scratch_val, int32_t* scratch_id,
+                        float* out_val, int32_t* out_id, cudaStream_t s);
+
+constexpr int kTopk = 64;               ///< the fixed top-k (the CPU sampler's own cap)
+constexpr int kTopkBlocksPerRow = 32;   ///< stage-1 blocks per row
+
 }  // namespace v2k
 }  // namespace hydragen

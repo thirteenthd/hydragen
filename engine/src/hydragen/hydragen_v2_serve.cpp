@@ -507,6 +507,46 @@ int32_t sample_row(const float* logits, int64_t n_vocab, Slot& s, std::mt19937_6
     return (int32_t) top.back().second;
 }
 
+// §346 M4-4A: the GPU Top-64 sampler.  top_val/top_id hold the row's exact top-64 as written by
+// v2k::logits_topk64_rows: DESCENDING by value, ties by SMALLER id - the same total order sample_row's
+// strict-> scans induce.  temperature <= 0 is the pure argmax: top_id[0] is the smallest id among the maxima,
+// exactly the first-wins scan above.  temperature > 0 reverses the first `want` entries into the ascending
+// list sample_row builds (ascending value; reversing a smaller-id-first tie group puts the LARGER id at the
+// lower index, which is where sample_row's insert-before-equal placement leaves it) and runs the IDENTICAL
+// exp(lg-mx)/top_p/rng loop on the identical float lg = val / temperature, so a fixed seed draws the
+// identical token.  A tail padded with id < 0 (a row with fewer than 64 non-NaN values) shortens the list.
+int32_t sample_row_topk64(const float* top_val, const int32_t* top_id, Slot& s, std::mt19937_64& rng) {
+    if (s.temperature <= 0.0) return top_id[0];
+    int avail = 0;
+    while (avail < 64 && top_id[avail] >= 0) ++avail;
+    int want = s.top_k > 0 ? std::min(s.top_k, 64) : 64;
+    want = std::min(want, avail);
+    if (want <= 0) return 0;                       // an all-NaN row: the CPU scan's answer for no data
+    std::vector<std::pair<float, int>> top;
+    top.reserve((size_t) want);
+    for (int j = want; j-- > 0;)
+        top.push_back({top_val[j] / (float) s.temperature, (int) top_id[j]});
+    const double mx = (double) top.back().first;
+    double sum = 0.0;
+    for (auto& c : top) sum += std::exp((double) c.first - mx);
+    double cut = sum;
+    if (s.top_p < 1.0) {
+        double acc = 0.0;
+        for (size_t i = top.size(); i-- > 0;) {
+            acc += std::exp((double) top[i].first - mx);
+            if (acc >= s.top_p * sum) { cut = acc; break; }
+        }
+    }
+    std::uniform_real_distribution<double> u(0.0, cut);
+    const double pick = u(rng);
+    double acc = 0.0;
+    for (size_t i = top.size(); i-- > 0;) {
+        acc += std::exp((double) top[i].first - mx);
+        if (acc >= pick) return (int32_t) top[i].second;
+    }
+    return (int32_t) top.back().second;
+}
+
 // ------------------------------------------------------------------ pages
 bool claim_page(Engine& E, Slot& r) {
     r.cur.assign((size_t) E.n_qsa, kNoPage);
@@ -1077,6 +1117,20 @@ void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t
     std::fprintf(stderr, "logitdump: slot=%d pos=%lld prompt=%lld adopted=%lld chosen=%d top:", r.id,
                  (long long) r.pos, (long long) r.prompt_tokens, (long long) r.adopted_cells, (int) chosen);
     for (const auto& t : top) std::fprintf(stderr, " %d=%.5f", t.second, (double) t.first);
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+
+// §346 M4-4A: the same instrument from the GPU Top-64 - the pairs are already the top-64 in the exact order
+// the CPU scan would print (descending value, ties by smaller id), so the dump prints the first min(k,
+// k_avail) with zero full-row work.
+void log_logit_topk(const Slot& r, const float* top_val, const int32_t* top_id, int k_avail, int32_t chosen) {
+    static const int64_t k = env_i64("HYDRAGEN_V2_LOGIT_TOPK", 0);
+    if (k <= 0 || !top_val) return;
+    const int64_t kk = std::min<int64_t>(k, k_avail);
+    std::fprintf(stderr, "logitdump: slot=%d pos=%lld prompt=%lld adopted=%lld chosen=%d top:", r.id,
+                 (long long) r.pos, (long long) r.prompt_tokens, (long long) r.adopted_cells, (int) chosen);
+    for (int64_t j = 0; j < kk; ++j) std::fprintf(stderr, " %d=%.5f", (int) top_id[j], (double) top_val[j]);
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
 }
@@ -1900,15 +1954,27 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     // the bonus token that replaces the bad draft, so n_keep = j + 1 rows commit.
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab), first_row;
+    // §346 M4-4A: the GPU Top-64 posture of the parity instrument - the first row's pairs, when the lever is on.
+    const bool gtopk = E.hook.gpu_topk_enabled();
+    float first_val[64]; int32_t first_id[64];
     std::vector<int32_t> emitted;
     emitted.reserve((size_t) kd + 1);
     int n_keep = kd + 1;
     for (int j = 0; j <= kd; ++j) {
         const float* lg = E.hook.logits_row((size_t) j);
-        if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
-        cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
-        if (j == 0) first_row = row;
-        const int32_t t = sample_row(row.data(), n_vocab, r, r.rng);
+        const float* tv = gtopk ? E.hook.topk_val_row((size_t) j) : nullptr;
+        const int32_t* ti = gtopk ? E.hook.topk_id_row((size_t) j) : nullptr;
+        if (gtopk) { if (!tv || !ti) { std::printf("ERR no logits for slot %d\n", r.id); return false; } }
+        else if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        int32_t t;
+        if (gtopk) {
+            if (j == 0) { std::memcpy(first_val, tv, sizeof first_val); std::memcpy(first_id, ti, sizeof first_id); }
+            t = sample_row_topk64(tv, ti, r, r.rng);
+        } else {
+            cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+            if (j == 0) first_row = row;
+            t = sample_row(row.data(), n_vocab, r, r.rng);
+        }
         emitted.push_back(t);
         n_keep = j + 1;
         if (j < kd && t != drafts[j]) break;
@@ -1957,7 +2023,10 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         const int32_t best = emitted[j];
         const int64_t fed = pos0 + (int64_t) j;
         ++r.produced;
-        if (r.produced == 1) log_logit_topk(r, first_row.data(), n_vocab, best);   // §334-B3 parity instrument
+        if (r.produced == 1) {
+            if (gtopk) log_logit_topk(r, first_val, first_id, 64, best);   // §346: straight from the top-64
+            else log_logit_topk(r, first_row.data(), n_vocab, best);   // §334-B3 parity instrument
+        }
         if (r.produced == 1 && E.o.res_break_swaps >= 0)
             E.hook.residency_break(E.o.res_break_swaps);
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
@@ -2171,6 +2240,9 @@ int run_spec_window_multi(Engine& E) {
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab), first_row;
+    // §346 M4-4A: the GPU Top-64 posture of the parity instrument - the first row's pairs, when the lever is on.
+    const bool gtopk = E.hook.gpu_topk_enabled();
+    float first_val[64]; int32_t first_id[64];
     for (int oi = 0; oi < C; ++oi) {
         const int i = pl.order[oi];
         Slot& r = *act[i];
@@ -2182,12 +2254,22 @@ int run_spec_window_multi(Engine& E) {
         int n_keep = k + 1;
         for (int j = 0; j <= k; ++j) {
             const float* lg = E.hook.logits_row((size_t) base + j);
-            if (!lg) { E.err = "spec window logits row missing"; return -1; }
+            const float* tv = gtopk ? E.hook.topk_val_row((size_t) base + j) : nullptr;
+            const int32_t* ti = gtopk ? E.hook.topk_id_row((size_t) base + j) : nullptr;
+            if (gtopk) { if (!tv || !ti) { E.err = "spec window logits row missing"; return -1; } }
+            else if (!lg) { E.err = "spec window logits row missing"; return -1; }
             const double tl0 = now_ms();
-            cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
-            E.ms_logits_sum += now_ms() - tl0;
-            if (j == 0) first_row = row;
-            const int32_t t = sample_row(row.data(), n_vocab, r, r.rng);
+            int32_t t;
+            if (gtopk) {
+                if (j == 0) { std::memcpy(first_val, tv, sizeof first_val); std::memcpy(first_id, ti, sizeof first_id); }
+                t = sample_row_topk64(tv, ti, r, r.rng);
+                E.ms_logits_sum += now_ms() - tl0;   // §346: the actual post-sync topk-read + sample time
+            } else {
+                cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+                E.ms_logits_sum += now_ms() - tl0;
+                if (j == 0) first_row = row;
+                t = sample_row(row.data(), n_vocab, r, r.rng);
+            }
             emitted.push_back(t);
             n_keep = j + 1;
             if (j < k && t != dset[i][j]) break;
@@ -2231,7 +2313,10 @@ int run_spec_window_multi(Engine& E) {
             const int32_t best = emitted[j];
             const int64_t fed = pos0 + (int64_t) j;
             ++r.produced;
-            if (r.produced == 1) log_logit_topk(r, first_row.data(), n_vocab, best);
+            if (r.produced == 1) {
+                if (gtopk) log_logit_topk(r, first_val, first_id, 64, best);   // §346: straight from the top-64
+                else log_logit_topk(r, first_row.data(), n_vocab, best);
+            }
             if (r.produced == 1 && E.o.res_break_swaps >= 0) E.hook.residency_break(E.o.res_break_swaps);
             const bool eos_t = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
             if (v2_trace()) {
@@ -2587,6 +2672,13 @@ bool run_window(Engine& E) {
         // the wrong row's distribution.  head_logits_ holds one row per window row; read it by row index, the
         // way the standalone harness does.
         const float* lg = E.hook.logits_row(wi);
+        // §346 M4-4A: with the GPU Top-64 lever ON the row's exact top-64 already sits in host memory - the
+        // stage-2 kernel wrote it into mapped pinned and the ex sync above drained it - so the 993 KB D2H is
+        // gone and the read-back telemetry carries the actual post-sync topk-read + sample time.  With the
+        // lever OFF every call, order and measurement below is the shipped one exactly.
+        const bool gtopk = E.hook.gpu_topk_enabled();
+        const float* tv = gtopk ? E.hook.topk_val_row(wi) : nullptr;
+        const int32_t* ti = gtopk ? E.hook.topk_id_row(wi) : nullptr;
         const bool pr_last = prd && fed + 1 == r.prompt_tokens;   // §336-C1 (5): the row that answers token one
         const double pr_h0 = pr_last ? now_ms() : 0.0;
         // §336-C2 (1): a row that emits nothing has no logits to read, no token to sample and no answer to
@@ -2594,16 +2686,19 @@ bool run_window(Engine& E) {
         // advanced exactly as before - so the only thing left for it is the slot's position.  With
         // SKIP_PROMPT_LOGITS=0 the flag is true on every row and this is the dc5b2a0e path verbatim.
         if (!w.need_logits) { ++r.pos; continue; }
-        if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        if (gtopk) { if (!tv || !ti) { std::printf("ERR no logits for slot %d\n", r.id); return false; } }
+        else if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
         const double tele_l0 = v2_tele() ? now_ms() : 0.0;
-        cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
-        if (v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
+        if (!gtopk) cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+        if (!gtopk && v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
         if (r.pos + 1 >= r.prompt_tokens && !r.t_first) {
             r.t_first = now_ms();
             r.prompt_ms = (int64_t) (r.t_first - r.t_start);
         }
         std::mt19937_64* use = &r.rng;
-        const int32_t best = sample_row(row.data(), n_vocab, r, *use);
+        const int32_t best = gtopk ? sample_row_topk64(tv, ti, r, *use)
+                                   : sample_row(row.data(), n_vocab, r, *use);
+        if (gtopk && v2_tele()) { E.ms_logits_sum += now_ms() - tele_l0; ++E.logits_rows; }
         if (pr_last && r.pr_bulk && !r.pr_printed) {
             // §336-C1 (5): admission is complete at this row - the prompt's last cell has been fed and the
             // first answer token sampled - so this is where the prime's wall can be split.  `tail_win` is the
@@ -2631,7 +2726,10 @@ bool run_window(Engine& E) {
         // inside its own prompt (first smoke: a 96-token prompt with max_new 40 stopped at 40).
         if (fed + 1 >= r.prompt_tokens) {
             ++r.produced;
-            if (r.produced == 1) log_logit_topk(r, row.data(), n_vocab, best);   // §334-B3 parity instrument
+            if (r.produced == 1) {
+                if (gtopk) log_logit_topk(r, tv, ti, 64, best);   // §346: straight from the top-64
+                else log_logit_topk(r, row.data(), n_vocab, best);   // §334-B3 parity instrument
+            }
             // The prompt read just ended for this slot, and its routed census is the census the reply routes.
             // Say so now: the epoch cadence is counted in windows, a decode window is one cell, so left alone
             // the tier's next decision lands `epoch_windows` decoded tokens in - the warm-up transient §320
@@ -2831,6 +2929,10 @@ int main(int argc, char** argv) {
     hc.max_cells = (o.max_context + 63) / 64 * 64;
     hc.gdn_bf16 = o.gdn_state != "fp32";
     hc.use_hits = o.hits;
+    // §346 M4-4A: GPU Top-64/argmax sampling, SHIPPED DEFAULT ON.  Legal only because the §346 gate 2 proves
+    // byte-identical transcripts at ON (the §344 SPEC_GRAPH precedent); =0 cleanly reverts to the shipped
+    // full-row D2D + pageable D2H + CPU sample_row path in the same binary.
+    hc.gpu_topk = env_bool("HYDRAGEN_V2_GPU_TOPK", true);
     hc.ple_gguf = o.ple_gguf;
     hc.native_gguf = o.native_gguf;
     // §308 M1b: the tier starts from the learned profile and the epoch swap retargets it at the traffic this
