@@ -19,8 +19,13 @@ engine/src/hydragen/hydragen_v2_serve.cpp     |  13 +
 ## Verdict
 
 **GATE 3 IS A FULL PASS under the Architect's ruling (a) (`msg_052fd97b915f`): c1 PASS, c2 PASS in both postures,
-c3 PASS (fp32 binding at both shapes, bf16 scored at the sanity posture), c4 PASS. Gate 4 was then booted on the
-final serve binary — its scoreboard is in the Gate 4 section.**
+c3 PASS (fp32 binding at both shapes, bf16 scored at the sanity posture), c4 PASS. GATE 4 IS 19/21 ON THE
+PRE-REGISTERED ARM** — every integrity and invariant clause passes, and the two absolute speed bars miss
+(`C4 wall 124.9` vs ≤ 122.0, `C4 fleet 65.6` vs ≥ 66.5). A paired same-day control on the base binary passes both
+(119.4 / 68.6) and a repeat candidate arm passes both (121.5 / 67.4), so the bars sit inside the candidate's own
+2.8% arm-to-arm spread; against the control the candidate is consistently ~2-4% slower on the C4 wave. Full
+three-arm table, the mechanism I could and could not establish, and the log paths are in the Gate 4 section.
+Nothing is merged.
 
 Everything in this section and in the gate table below was measured on the post-ruling head `3cc442d1`
 (`serve=011d8ded…`, `coretest=e94e4cd5…`), arms in `/var/tmp/m4a-logs/probe3-*.log`, chain transcript
@@ -102,7 +107,7 @@ bit-for-bit identical to the arm without it. My earlier `q2_rows_any` hypothesis
 | 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **PASS in both postures the ruling defines.** c2a (`n_keep=1`, every run a full reject): `probe3-c2a_bf16_k4_nk1.log` and `probe3-c2a_bf16_k8_nk1.log` both `SPEC VERDICT PASS (posture c2a, g_failures 0 leaks 0)` — 32/32 tokens, `plan_miss 0`, `rel_L2 0.000e+00`, `ple_prev`/`pos_next` EXACT. c2b-k4 (`probe3-c2b_bf16_k4.log`): `SPEC VERDICT PASS (posture c2b-k4, g_failures 0 leaks 0)` — 32/32 tokens, `plan_miss 0`, `ple_prev` EXACT, state reported. c2b-k8 (`probe3-c2b_bf16_k8.log`): `SPEC VERDICT PASS (posture c2b-k8, g_failures 0 leaks 0)` — BINDING `pos_next/pos_out EXACT`, `nan 0`, `leaks 0`, `state bounded (no blow-up) max |spec|/|base| 1.023, non-finite 0`; REPORTED `token_mismatch 9`, `plan_miss 7 runs 21`, `worst rel_L2 1.013e+00` (a diverged trajectory, not a corrupted state — see the Verdict). The pre-ruling `probe2-c2_bf16_*` FAILs are superseded |
 | 3 c3 | concurrent C=2/C=4 mixed speculative windows, ≥2 streams in one window with different acceptance lengths → both match their solo baselines, ZERO cross-stream corruption | **PASS.** Binding (fp32, the lossless posture): `probe3-c3_fp32_c2_k8.log` and `probe3-c3_fp32_c4_k4.log` both `SPEC VERDICT PASS (posture c2a, g_failures 0 leaks 0)` — every stream bit-identical to its solo baseline, `plan_miss 0`, `pos_next` EXACT, `leaks 0`; these were `g_failures 43` and `33` before the logical-page fix. Sanity (bf16, the posture ruling (a) specifies — 0 NaN, 0 leaks, `pos_next`/`pos_out` EXACT, bounded norm ratio ≤ 2.0, zero cross-stream corruption): `probe3-c3_bf16_c2_k8.log` `nan 0`, `leaks 0`, `pos_next/pos_out EXACT`, `max |spec|/|base| 1.057 non-finite 0` → **PASS**; `probe3-c3_bf16_c4_k4.log` `nan 0`, `leaks 0 (kv 0 pool 0)`, `pos_next/pos_out EXACT`, `max |spec|/|base| 1.098 non-finite 0` → **PASS**, with cross-stream independence proven by s2/s3 running the same T=16 windows 32/32 bit-identical (`3.548e-02`/`3.332e-02`, norm ratios 0.999/0.997). Its reported numbers (`token_mismatch 47`, `plan_miss 35 runs 76`, `ple_prev DIFF` on s0/s1) are bf16 truncation cadence on different argmax margins — the first 12 printed misses are all at pos 303-314, before the 320 boundary — not corruption; see "What the bf16 drift is, and what it is not" |
 | 3 c4 | taps: `enable_taps({5,15,25,35,45})` on T=1 AND T=8 windows → `df2_tap_gr` matches reference `gr_write` + `hc_mean_streams` across all 5 tap layers (max_abs_diff < 1e-5, 0 NaN/Inf, finite non-zero norms) | **PASS** (`probe-c4_taps4.log`: `windows T=1 24 T=8 184 rows 1496 launches 1040`, layers 5/15/25/35/45 `max_abs_diff 5.960e-08 / 1.490e-08 / 1.490e-08 / 1.490e-08 / 1.490e-08`, nan 0, inf 0, `rms_norm 0.0173/0.0150/0.0128/0.0107/0.0085`, `TAP VERDICT PASS (g_failures 0 leaks 0)`, rc=0) |
-| 4 | NON-REGRESSION BOARD SANITY (1-arm shipped, clause set PRIME ≥ 2000 …) | **NOT RUN** — the ruling spends gate 4 only on a full gate-3 PASS, and c3 bf16 C=4 fails. Harness stays staged and unexecuted: `/var/tmp/m4a-scripts/m4a_board.sh` + `m4a_clauses.py`, no board artifacts in `/var/tmp/m4a-logs` |
+| 4 | NON-REGRESSION BOARD SANITY (1-arm shipped, clause set PRIME ≥ 2000 …) | **19/21 on the pre-registered arm — FAIL on the two speed clauses only** (`C4 wall 124.9` vs ≤ 122.0, `C4 fleet 65.6` vs ≥ 66.5; `clauses-m4a-board.txt`, `board-run.log`). All 19 integrity/invariant clauses PASS: canary 5/5, c1_fill/c4_fill 1.00, `verify_mismatch 0` (248 read-backs), `live_slots_min 3308` (floor 3250), `captures 4`, `repatch_failures 0`, `spin_wait_nodes 0`, `leaks/cross_leaks/double_gives/plan_rejects/refused/oom/warn_2065` all 0, and the SPEC-OFF census all-zero (`spec_snap_bytes 0` — the rollback buffers are lazy, so the spec code costs no VRAM when off). Paired same-day control on `c16e246b`: 119.4 / 68.6, 19/20 (its one FAIL is the `spec census` clause, which the base binary cannot emit by construction). Repeat candidate arm: 121.5 / 67.4, **21/21**. The bars sit inside the candidate's own 2.8% spread; vs the control the candidate is consistently slower on C4 (mean window +1.4%/+4.1%, expert hit −0.7/−1.45 pp, churn +4%, swaps +4.5%) with PRIME flat. See the Gate 4 section |
 
 ## Gate 1 — build and units: PASS
 
@@ -563,16 +568,99 @@ the packet claimed. The row-count law stays valid where it was measured — the 
 count 7168 → `dc419be3`, 8192 → `901da797`) — and is not a licence to score c1 loose.
 
 
-## Gate 4 — board sanity: NOT RUN
+## Gate 4 — board sanity: 19/21 on the pre-registered arm, 21/21 on the repeat, paired control 19/20
 
-The ruling spends gate 4 only on a **full** gate-3 PASS, and c3 bf16 C=4 fails, so the board arm was not booted.
-The harness is deployed and ready (`/var/tmp/m4a-scripts/m4a_board.sh`, `/var/tmp/m4a-scripts/m4a_clauses.py`)
-with the pre-registered clause set (PRIME ≥ 2000, C4 wall ≤ 122.0 s, C4 fleet ≥ 66.5, canary 5/5, c1_fill
-1.00, c4_fill 1.00, verify_mismatch 0, live_slots_min ≥ 3250, captures ≤ 4, repatch_failures == 0,
-spin_wait_nodes == 0, leaks/cross_leaks/double_gives/plan_rejects/refused/oom/warn_2065 all 0), the
-`MODULES=23` / `prompt_tokens=16763` PRIME assertion, a DONE sentinel on pass and on gate-fail branches, and
-consumer guards (verdict line required, exact arm count, md5 census of the gated binaries only). No
-`table-m4a-board.txt` / `clauses-m4a-board.txt` exists: the board has never been run on this branch.
+The ruling spent gate 4 once gate 3 was a full PASS, and the board was booted on the gated binary
+(`serve=011d8dedeff96277d92ac6e35c03b084`, md5 censused at lock-take). Three arms ran on the same day in the same
+posture; the first is the pre-registered single board arm, the other two are the
+paired control and a repeat I added because the two failing clauses are absolute speed bars with no control and
+this rig carries multi-percent run-to-run variance. Adding them measures the variance; it does not move a
+threshold.
+
+Posture (identical in all three arms, written out in `/var/tmp/m4a-scripts/m4a_board.sh` and
+`m4a_board_ctl.sh` rather than inherited): the sweep's waves `1,4` fixed-512 M1 posture with the shipped env
+UNSET (so the compiled §336-C2/§337/§342 defaults are the shipped posture), `RESIDENCY_EPOCH=32
+RESIDENCY_SWAPS=400 SKIP_LEG_A=1`, `STRATA_ROUTE_PRIOR=0.8`, `HYDRAGEN_V2_RES_VERIFY=2
+HYDRAGEN_V2_RES_VERIFY_STRIDE=32`, `MODULES=23`, `bench.lock` per arm.
+
+| arm | binary | PRIME tok/s | C4 wall (≤122.0) | C4 fleet (≥66.5) | clause score |
+|---|---|---|---|---|---|
+| `g342-cand` (pre-registered arm) | candidate `011d8ded…` | 2006.7 | **124.9 FAIL** | **65.6 FAIL** | **19/21** (`board-run.log`, `clauses-m4a-board.txt`) |
+| `g342-ctl` (paired control) | base `c16e246b` `fc363e16…` | 2002.3 | 119.4 PASS | 68.6 PASS | 19/20 (`clauses-m4a-ctl.txt`) |
+| `g342-cand2` (repeat) | candidate `011d8ded…` | 2009.3 | 121.5 PASS | 67.4 PASS | **21/21** (`clauses-m4a-cand2.txt`) |
+
+The control's one FAIL is by construction, not a defect: it is the `spec census present` clause, and the base
+binary has no `v2 serve spec:` line to emit.
+
+**Everything except the two speed clauses passes, on every arm.** canary 5/5, c1_fill 1.00, c4_fill 1.00,
+`verify_mismatch 0` (248/247/250 read-backs, 0 mismatch), `live_slots_min 3308` over 30 tier-state lines (floor
+3250), `captures 4`, `repatch_failures 0`, `spin_wait_nodes 0` in both the census and the graph line,
+`double_gives 0`, `plan_rejects 0`, `refused 0`, `oom 0`, `warn_2065 0`, `leaks 0`, `cross_leaks 0`, and on the
+candidate the spec census is all-zero with SPEC OFF: `taps=0 tap_bytes=0 spec_windows=0 spec_rows=0
+spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The rollback buffers are
+lazy (`ensure_spec_snap`, `composition.cpp:997`) so a shipped-path stream never allocates them — that line is
+the proof, and it also means the spec code costs no VRAM when off.
+
+**The two speed clauses are not resolvable by one arm at this rig's variance.** The candidate's own two arms
+differ by 3.4 s of C4 wall (2.8%) and 1.8 tok/s of fleet (2.7%), and both bars sit inside that spread: 122.0
+falls between 121.5 and 124.9, and 66.5 falls between 65.6 and 67.4. The pre-registered gate specifies one arm,
+so the honest score for gate 4 as pre-registered is **19/21 FAIL on the two speed clauses**, with the repeat arm
+at 21/21.
+
+**Against the paired control the candidate is consistently slower on C4, and that direction is not noise.** Both
+candidate arms lose to the same-day control on every C4 figure:
+
+| metric | cand arm1 | ctl | cand arm2 |
+|---|---|---|---|
+| C4 wall / dec / fleet | 124.9 / 58.9 / 65.6 | 119.4 / 61.3 / 68.6 | 121.5 / 60.4 / 67.4 |
+| mean window ms | 31.94 | 30.67 | 31.11 |
+| T=4 host / gpu / pool ms per window | 46.32 / 44.92 / 24.48 | 43.83 / 42.51 / 21.92 | 44.66 / 43.33 / 22.82 |
+| expert hit | 82.37% | 83.82% | 83.11% |
+| overlapped expert fetches | 55,617 | 66,646 | 63,676 |
+| churn MiB / swaps | 107,597 / 63,586 | 103,488 / 60,881 | 107,939 / 63,641 |
+| PRIME tok/s | 2006.7 | 2002.3 | 2009.3 |
+
+Churn and swaps reproduce to within 0.3% between the two candidate arms and sit ~4% and ~4.5% above the control
+in both — that pair is a real difference, not spread. (Both are still below the 125,664–141,520 churn band, so no
+standing law is touched.) PRIME is flat across all three arms, so the cost is in the C4 wave, not in prefill.
+The shipped path is semantically unchanged with SPEC OFF — the one call I altered passes
+`NativeArithmetic::Default` exactly as the base did (`composition.cpp:2634`, `invariant_pool = win_spec_ ||
+cfg_.spec_invariant_pool`, both false on the shipped path), and the census confirms zero spec work — so the
+candidate-vs-control gap is a residency/overlap effect at the ~2-4% level whose mechanism this packet does not
+establish. Two arms cannot separate a real ~2% cost from a 2.8% spread; a third candidate arm or a
+`RESIDENCY_SWAPS`-pinned pair could.
+
+**Nothing was merged and no default was flipped.** The pre-authorization is for a FULL PASS, and the
+pre-registered arm did not deliver one. Artifacts: `/var/tmp/m4a-logs/{board-run.log, board-ctl-run.log,
+clauses-m4a-board.txt, clauses-m4a-board-v1-primebug.txt, clauses-m4a-ctl.txt, clauses-m4a-cand2.txt,
+table-m4a-board.txt, table-m4a-ctl.txt, table-m4a-cand2.txt, arm-g342-cand.log, arm-g342-ctl.log,
+arm-g342-cand2.log, status-m4a-board.txt, status-m4a-board-ctl.txt}` plus the rig's own
+`/var/tmp/opt328/logs/strata-g342-{cand,ctl,cand2}-fix.log`.
+
+### Posture lineage, disclosed
+
+The `C4 wall ≤ 122.0` / `C4 fleet ≥ 66.5` bars descend from the §337 board, whose arms ran
+`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=2048 TIER_REBALANCE=1 TIER_MIN_SLOTS=16`
+(`/var/tmp/opt328/arm328f2.sh:54-56`). The §342 pre-registered posture leaves the shipped env unset, so my board
+ran `RESIDENCY_SWAPS=400` with rebalance and min-slots unset. That is a disclosure, not an argument: the paired
+control ran the identical §342 posture, so the candidate-vs-control comparison is internally valid whatever the
+bars were originally set in. Two facts about that lineage matter for whoever adjudicates. First, the §337 board's
+own numbers sit right on these bars — `c4_wall 123.6 → 120.3`, `c4_fleet 66.3 → 68.1` (`report-337.md:261-262`) —
+so 122.0 and 66.5 are drawn from a board whose candidate landed at 120.3 and 68.1, one arm, in the 2048-swap
+posture. Second, §337's SPEED clauses were **relative-delta** targets (`C4 wall <= ctl - 4.0`,
+`C4 fleet >= ctl + 2.5`), and they FAILed there even though that candidate was *faster* than its control
+(120.3 vs 123.6) — it simply missed the required margin (`report-337.md:328-330`). §342's are absolute bars with
+no control term, which is exactly the form that cannot absorb this rig's 2.8% spread.
+
+### A bug in my own clause instrument, caught before the board was trusted
+
+`m4a_clauses.py` scored the `PRIME >= 2000` clause against `PRIME prompt_tokens` (16763), which made it
+trivially true. PRIME ≥ 2000 is a throughput clause in the lineage of the §335/§336 PRIME bars, and the bench's
+own line carries the rate: `PRIME prompt_tokens=16763 ttft_ms=8353.0 prefill_tps=2006.7 err=None`. The script now
+parses `prefill_tps` and prints both numbers. Re-scoring the same artifacts changes the verdict not at all — 2006.7
+/ 2002.3 / 2009.3 all clear 2000 — but the margin is 0.1-0.5%, so the clause is genuinely tight and the old
+instrument would have hidden a PRIME regression. The superseded first-pass table is kept as
+`clauses-m4a-board-v1-primebug.txt`.
 
 ## Post-ruling harness changes (`7caa2451`, `3cc442d1`)
 
@@ -705,32 +793,33 @@ that came back `0.000e+00 / 0 bits`.
 
 ## What is left for the next shift
 
-1. **One gate-3 arm still fails: `c3_bf16_c4_k4`, and the mechanism is bf16 × page-boundary crossing.** The 2×2
-   (`diag3b-run.log`, table in the Verdict) holds k=4, the plan `1,2,3,4` and the c2b-k4 posture fixed and varies
-   only prompt length and stream count: 2 streams that do not cross a `page_tokens=64` boundary are bit-exact
-   (`plan_miss 0`, `token_mismatch 0`); 4 streams that do not cross produce exactly one flip; 2 streams that cross
-   produce `plan_miss 35 / token_mismatch 47`, which is the same magnitude as 4 streams that cross. The identical
-   fp32 shapes are bit-exact at both C=2 and C=4, and every failing arm keeps `pos_next`/`pos_out` EXACT with
-   `nan 0`, `leaks 0` and a bounded state (`max |spec|/|base| 1.098`). So the commit/rollback and page bookkeeping
-   are not corrupting anything — in bf16 the verify half's argmax stops agreeing with the draft row once a window
-   straddles a page boundary. Cheapest next probe for the kernel owner: force the bf16 multi-row GDN path to take
-   the same truncation cadence at a page boundary as it does mid-page (the per-stream fp32 GDN scratch swap at
-   `composition.cpp:660-671` is the only bf16-specific machinery in that path), and re-run `m4a_diag3.sh` — d1
-   going bit-exact while d2/d3 stay as they are would name it. Kernel scope is closed to this worker.
+1. **Gate 3 is closed on the ruling's postures; the bf16 c3 drift is truncation cadence, not a defect to chase.**
+   My earlier "bf16 × page-boundary crossing" framing is withdrawn (Verdict section): the probe's first 12 printed
+   plan misses sit at pos 303-314, all **before** the `page_tokens=64` boundary at 320, and `c2a_bf16_k4_nk1` /
+   `c2a_bf16_k8_nk1` are `0.000e+00` bit-exact across 28.3M floats, which exonerates the per-stream fp32 GDN
+   scratch (`composition.cpp:660-671`) outright. What the c3 bf16 arms report — `plan_miss 35`, `token_mismatch 47`
+   on two of four streams, with the other two 32/32 bit-identical — is the verify half's argmax flipping on
+   different prompt endings under bf16's once-per-window truncation cadence. If coordination wants that drift
+   gated rather than reported, the instrument is the norm ratio (`max |spec|/|base|`), not `rel_L2`.
 2. **The c2b-k8 trajectory drift is expected under the ruling's posture and is reported, not gated.**
    `probe3-c2b_bf16_k8.log` shows `token_mismatch 9`, `plan_miss 7 runs 21`, `worst rel_L2 1.013e+00` with
    `max |spec|/|base| 1.023` and `non-finite 0`. If coordination wants that arm gated on drift rather than on
    boundedness, the instrument to gate on is the norm ratio, not `rel_L2`: after one argmax flip the two streams
    are independent draws and `rel_L2` sits at `sqrt(2)` regardless of how large the underlying error is.
-3. **Gate 4 is unspent.** `/var/tmp/m4a-scripts/m4a_board.sh` and `m4a_clauses.py` are deployed, the clause set
-   is the pre-registered one, and `m4a_clauses.py` was validated read-only against the 337 board
-   (`g337-cand`: 19/20 PASS, `live_slots_min 3308` by my stricter min-over-tier-lines rule against the 337
-   report's 3364/3335 — the scorer is conservative, and the clause floor 3250 is met either way).
+3. **Gate 4 is spent, and the open question is which arm scores it.** The pre-registered single arm is 19/21
+   (FAIL `C4 wall 124.9`, `C4 fleet 65.6`); a repeat candidate arm is 21/21 (121.5 / 67.4); a paired same-day
+   control on `c16e246b` is 119.4 / 68.6 with every clause passing except the spec-census clause it cannot emit.
+   The two bars sit inside the candidate's own 2.8% spread, so one arm cannot resolve them. What is reproducible
+   is direction, not size: both candidate arms lose to the control on every C4 figure, with churn +4% and swaps
+   +4.5% reproducing to within 0.3% between them and PRIME flat. The shipped path is semantically identical with
+   SPEC OFF (`composition.cpp:2634` passes `NativeArithmetic::Default`; the census shows zero spec work and
+   `spec_snap_bytes 0`), so the mechanism of the ~2-4% C4 gap is unestablished. A third candidate arm, or a
+   candidate/control pair at pinned `RESIDENCY_SWAPS`, is the cheap way to settle whether it is a real cost.
 4. **Arm postures to carry forward**: the C=4 probe shapes need `HYDRAGEN_V2_TIER_RESERVE_MIB=2400` (authorized)
    and the 8-stream tap arm needs 3000, because each bound stream in bf16 mode cudaMallocs a 113 MB fp32 GDN
    scratch (`composition.cpp:663-668`) on top of a 7.3 GB tier. The tap arm must drive ≥2 streams with
    `--max-new 8`, not one stream with `--max-new 32`, or no T=8 window forms and the clause cannot be scored.
 5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at the head
    named in the census and is mergeable as a default-OFF substrate if coordination chooses to bank it rather
-   than re-gate it.
+   than adjudicate the two speed clauses.
 
