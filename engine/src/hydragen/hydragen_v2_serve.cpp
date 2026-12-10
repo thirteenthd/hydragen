@@ -2819,6 +2819,22 @@ int main(int argc, char** argv) {
                      (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
                      (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
                      (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
+        // §344 M4-3A: the speculative-window graph's own census, a SIBLING of the line above and never folded
+        // into it, so a non-spec window's numbers cannot move.  Every field is 0 with SPEC OFF: no spec window
+        // exists, so no spec graph is captured, replayed or patched.  `spec_repatches` counts the LAYERS whose
+        // distinct-stream patch table actually pushed a changed value (a steady-state window contributes ZERO),
+        // `spec_repatch_failures` is the binding clause and must stay 0, `spec_eager_fallbacks` counts eligible
+        // layers that still ran the eager body plus one per window whose key set was full, and
+        // `spec_spin_wait_nodes` is the wait-class census across every captured spec graph (v007 §5: 0).
+        // `spec_keys` is the live structural-key count, read before E.hook.close() for the same reason as
+        // `active_keys` above.
+        std::fprintf(stderr, "v2 serve spec_graph: spec_graph=%d spec_keys=%lld spec_captures=%lld "
+                             "spec_replays=%lld spec_repatches=%lld spec_repatch_failures=%lld "
+                             "spec_eager_fallbacks=%lld spec_spin_wait_nodes=%lld\n",
+                     (int) E.hook.spec_graph_enabled(), (long long) E.hook.spec_graph_active_keys(),
+                     (long long) hs.spec_graph_captures, (long long) hs.spec_graph_replays,
+                     (long long) hs.spec_graph_repatches, (long long) hs.spec_graph_repatch_failures,
+                     (long long) hs.spec_graph_eager_fallbacks, (long long) hs.spec_graph_spin_wait_nodes);
         // §342 M4-A: the speculative-verify census.  Every field here is zero unless a caller asked for taps or
         // put a WindowRow::speculative row in a window, and the serve path does neither - this line is the census
         // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps

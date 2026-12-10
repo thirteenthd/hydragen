@@ -2616,6 +2616,704 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
 
 }  // namespace
 
+// ============================================================================ §344 M4-3A gate 3
+// sg1 / sg2 / sg3: the speculative-window CUDA graph proofs (--spec-graph-probe --sg 1|2|3).
+//
+// sg1 (C=1, real DFlash2 drafts, fp32): the same walk the M4-2 probe runs, three times over - the k=1
+//       baseline, the SPEC_GRAPH=1 spec walk and the SPEC_GRAPH=0 eager spec walk - at temp 0 AND at temp 0.2
+//       with one fixed seed.  The graph path must be bit-identical to BOTH controls: same tokens, same state
+//       (rel_L2 < 1e-5, expected exactly 0.000e+00), and the census must show replays > 0 with zero
+//       repatch failures and zero wait nodes.
+// sg2 (C=4, fp32, no drafter): four streams verified in ONE window, pattern (2,2,2,2) T=8 and the mixed
+//       (2,1,2,1) T=6, then the same patterns on a SECOND cohort of four fresh stream ids.  The second cohort
+//       is the stream-rebind proof: the same structural key must repatch (values moved) with NO recapture.
+//       Drafts here are the baseline walk's own next token, deliberately corrupted on every third round: the
+//       drafter's context ring is single-stream by construction (invalidate_ring's own comment says a
+//       multi-stream window interrupts a draft lineage), so a 4-stream phase cannot feed it honestly.  A
+//       baseline-derived draft is a full-accept worst case for the graph path, and the deliberate corruption
+//       puts a rollback - the path that must NOT write state - into the same captured launch list.
+// sg3 (C=1, real drafts, bf16 = the shipped default): the mechanism clauses plus mean acceptance >= 2.0.
+int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::string& pack_path,
+                          const std::string& vocab_path, int kdraft, int phase, bool hits) {
+    if (phase < 1 || phase > 3) { std::printf("--sg wants 1, 2 or 3\n"); return 2; }
+    const bool need_drafter = (phase == 1 || phase == 3);
+    if (need_drafter && pack_path.empty()) { std::printf("sg1/sg3 want --dflash2-pack <DF2P pack>\n"); return 2; }
+    if (need_drafter && (kdraft < 1 || kdraft > 7)) { std::printf("--spec-k for sg1/sg3 must be 1..7\n"); return 2; }
+    // sg1 and sg2 score the fp32 law (rel_L2 < 1e-5 against the k=1 walk); sg3 scores the shipped bf16 default.
+    g_gdn_bf16 = (phase == 3);
+    std::printf("== M4-3A spec-graph probe sg%d: gdn-state=%s gen=%lld k_draft=%d pack=%s ==\n", phase,
+                g_gdn_bf16 ? "bf16" : "fp32", (long long) gen, kdraft,
+                pack_path.empty() ? "none (baseline-derived drafts)" : pack_path.c_str());
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_p = (int64_t) prompts.size();
+    for (int64_t i = 0; i < n_p; ++i)
+        std::printf("prompt %lld: %zu tokens (the walk runs to prompt_len + %lld, so it crosses pos 320)\n",
+                    (long long) i, prompts[(size_t) i].size(), (long long) gen);
+
+    size_t free_start = 0, total_b = 0;
+    cudaMemGetInfo(&free_start, &total_b);
+
+    // 344 round 2: the re-anchored teardown slack and the direct leak clauses read these, and they are
+    // captured in the narrower scope that owns kv and pool.  -1 means the teardown block never ran, which
+    // fails the clauses loudly rather than passing them by default.
+    int64_t kv_leaks = -1, pool_leaks = -1, spec_keys_at_teardown = -1;
+
+    int64_t sg_fail = 0;
+    auto clause = [&](bool ok, const char* what) {
+        if (!ok) { ++sg_fail; std::printf("  CLAUSE FAIL: %s\n", what); }
+    };
+    int64_t tok_match = 0, tok_total = 0, nan_all = 0;
+    int64_t rounds_all = 0, proposed_all = 0, accepted_all = 0;
+    int64_t rep_all = 0, rep2_all = 0, repfail_all = 0, eager_all = 0, spin_all = 0, cap_all = 0, keys_max = 0;
+    double worst_rel = 0.0;
+
+    {
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.pack_dir = g_pack_dir;
+        mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+        mcfg.expert_profile = g_expert_profile;
+        if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+        hydragen::Dflash2Drafter drafter;
+        if (need_drafter) {
+            if (!drafter.load(pack_path, 0, err)) { std::printf("DRAFTER LOAD FAIL: %s\n", err.c_str()); return 3; }
+            if (!drafter.bind_native(mc.embed(), mc.head(), (int64_t) kCompiledGeometry.n_vocab, err)) {
+                std::printf("DRAFTER BIND FAIL: %s\n", err.c_str()); return 3;
+            }
+            if (!vocab_path.empty() && !drafter.bind_vocab(vocab_path, err)) {
+                std::printf("DRAFTER VOCAB BIND FAIL: %s\n", err.c_str()); return 3;
+            }
+            if (!drafter.prepare(err)) { std::printf("DRAFTER PREPARE FAIL: %s\n", err.c_str()); return 3; }
+            std::printf("dflash2 drafter: vram=%lld MiB graphs=%lld wait_nodes=%lld\n",
+                        (long long) (drafter.vram_bytes() >> 20), (long long) drafter.graph_nodes,
+                        (long long) drafter.graph_wait_nodes);
+        }
+
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+        size_t free_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+        StreamStatePool states;
+        CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.gdn_bf16 = g_gdn_bf16;
+        hcfg.use_hits = hits;
+        hcfg.spec_invariant_pool = true;
+        hcfg.ple_gguf = g_ple_gguf;
+        hcfg.native_gguf = g_native_gguf;
+        int64_t max_cells = 0;
+        for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + gen + 128);
+        max_cells = (max_cells + 63) / 64 * 64;
+        hcfg.max_cells = max_cells;
+        // sg2 walks four streams at once, and the tier's default reserve is what starves that: the refusal
+        // printed "pool budget 3654 minted 292 refused_budget 1 | device free 1 MiB", i.e. the pool said no
+        // because the tier had taken everything but 640 MiB and four fp32 streams need ~470 MiB of state and
+        // ~110 MiB of KV pages beside it.  tier_reserve_mib's own comment names this exact starvation.
+        const int64_t tier_reserve = std::max(tier_reserve_mib(), (int64_t) (phase == 2 ? 1152 : 640) * MiB);
+        if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve, err))
+            { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+        if (hits && !mc.fill_expert_tier(err))
+            { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+        if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+        if (need_drafter && !hook.enable_taps(drafter.tap_layers(), err)) {
+            std::printf("ENABLE TAPS FAIL: %s\n", err.c_str()); return 2;
+        }
+        if (!hook.dec_graph_enabled() || !hook.spec_graph_enabled()) {
+            std::printf("this probe needs DEC_GRAPH and SPEC_GRAPH both on (HYDRAGEN_V2_DEC_GRAPH / "
+                        "HYDRAGEN_V2_SPEC_GRAPH unset or 1); got dec_graph=%d spec_graph=%d\n",
+                        (int) hook.dec_graph_enabled(), (int) hook.spec_graph_enabled());
+            return 2;
+        }
+        WideBatchExecutor ex;
+        {
+            std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+            CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+        }
+        const int64_t n_vocab = kCompiledGeometry.n_vocab;
+        const int64_t n_qsa = (int64_t) kCompiledGeometry.n_qsa_layers();
+
+        struct Cen {
+            int64_t cap = 0, rep = 0, rep2 = 0, fail = 0, eager = 0, spin = 0, keys = 0;
+            int64_t wins = 0, rows = 0, commits = 0, rolls = 0;
+        };
+        auto cen = [&]() {
+            const auto& s = hook.stats();
+            Cen c;
+            c.cap = s.spec_graph_captures; c.rep = s.spec_graph_replays; c.rep2 = s.spec_graph_repatches;
+            c.fail = s.spec_graph_repatch_failures; c.eager = s.spec_graph_eager_fallbacks;
+            c.spin = s.spec_graph_spin_wait_nodes; c.keys = hook.spec_graph_active_keys();
+            c.wins = s.spec_windows; c.rows = s.spec_rows; c.commits = s.spec_commits;
+            c.rolls = s.spec_rollbacks;
+            return c;
+        };
+        auto show_cen = [&](const char* tag, const Cen& a, const Cen& b) {
+            std::printf("  census %s: captures+%lld replays+%lld repatches+%lld repatch_failures+%lld "
+                        "eager_fallbacks+%lld spin_wait_nodes+%lld keys=%lld spec_windows+%lld spec_rows+%lld "
+                        "spec_commits+%lld spec_rollbacks+%lld\n",
+                        tag, (long long) (b.cap - a.cap), (long long) (b.rep - a.rep),
+                        (long long) (b.rep2 - a.rep2), (long long) (b.fail - a.fail),
+                        (long long) (b.eager - a.eager), (long long) (b.spin - a.spin), (long long) b.keys,
+                        (long long) (b.wins - a.wins), (long long) (b.rows - a.rows),
+                        (long long) (b.commits - a.commits), (long long) (b.rolls - a.rolls));
+            rep_all += b.rep - a.rep; rep2_all += b.rep2 - a.rep2; repfail_all += b.fail - a.fail;
+            eager_all += b.eager - a.eager; spin_all += b.spin - a.spin; cap_all += b.cap - a.cap;
+            if (b.keys > keys_max) keys_max = b.keys;
+        };
+
+        std::vector<float> lrow((size_t) n_vocab);
+        std::vector<double> pr((size_t) n_vocab);
+        auto sample = [&](const float* lg, double temp, std::mt19937_64& rng, int64_t& nan,
+                          int32_t& out) -> bool {
+            if (!lg) return false;
+            if (cudaMemcpy(lrow.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            if (temp <= 0.0) {
+                int32_t best = 0;
+                float bv = -std::numeric_limits<float>::infinity();
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                    if (lrow[(size_t) v] > bv) { bv = lrow[(size_t) v]; best = (int32_t) v; }
+                }
+                out = best;
+                return true;
+            }
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                if (lrow[(size_t) v] > mx) mx = lrow[(size_t) v];
+            }
+            double sum = 0.0;
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                const double x = std::isnan(lrow[(size_t) v])
+                                     ? 0.0 : std::exp(((double) lrow[(size_t) v] - (double) mx) / temp);
+                pr[(size_t) v] = x;
+                sum += x;
+            }
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            const double x = u(rng) * sum;
+            double c = 0.0;
+            int32_t pick = (int32_t) (n_vocab - 1);
+            for (int64_t v = 0; v < n_vocab; ++v) { c += pr[(size_t) v]; if (c >= x) { pick = (int32_t) v; break; } }
+            out = pick;
+            return true;
+        };
+
+        struct PhaseResult {
+            std::vector<int32_t> gen;
+            std::vector<uint8_t> state;
+            int64_t pos_out = -1, pos_next = -999;
+            int64_t n_state = 0, n_conv = 0, n_ple = 0, n_idx = 0;
+            int64_t rounds = 0, proposed = 0, accepted = 0, nan = 0;
+            bool ok = false;
+        };
+
+        // The state tile in tile order: gdn_state (bf16 when the shipped default is on), conv, ple hist, idx.
+        auto cmp_state = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag) {
+            if (X.state.size() != Y.state.size()) { std::printf("STATE SIZE %s\n", tag); ++sg_fail; return; }
+            size_t at = 0;
+            auto walk = [&](int64_t bytes, bool bf16, const char* name) {
+                double na = 0.0, nb = 0.0, d2 = 0.0;
+                for (int64_t e = 0; e < (bf16 ? bytes / 2 : bytes / 4); ++e) {
+                    double a, b;
+                    if (bf16) {
+                        uint16_t ua = *(const uint16_t*) (X.state.data() + at + (size_t) e * 2);
+                        uint16_t ub = *(const uint16_t*) (Y.state.data() + at + (size_t) e * 2);
+                        uint32_t fa = (uint32_t) ua << 16, fb = (uint32_t) ub << 16;
+                        float x, y;
+                        std::memcpy(&x, &fa, 4);
+                        std::memcpy(&y, &fb, 4);
+                        a = x; b = y;
+                    } else {
+                        float x, y;
+                        std::memcpy(&x, X.state.data() + at + (size_t) e * 4, 4);
+                        std::memcpy(&y, Y.state.data() + at + (size_t) e * 4, 4);
+                        a = x; b = y;
+                    }
+                    na += a * a; nb += b * b; d2 += (a - b) * (a - b);
+                }
+                const double rel = nb > 0 ? std::sqrt(d2 / nb) : (d2 > 0 ? 1.0 : 0.0);
+                if (rel > worst_rel) worst_rel = rel;
+                if (rel > 0.0) std::printf("  %s %s rel_L2 %.3e\n", tag, name, rel);
+                at += (size_t) bytes;
+            };
+            walk(Y.n_state, g_gdn_bf16, "gdn_state");
+            walk(Y.n_conv, false, "gdn_conv");
+            walk(Y.n_ple, false, "ple_hist");
+            walk(Y.n_idx, false, "idx");
+            if (X.pos_next != Y.pos_next) {
+                ++sg_fail;
+                std::printf("  %s POS_NEXT %lld vs %lld\n", tag, (long long) X.pos_next, (long long) Y.pos_next);
+            }
+            if (X.pos_out != Y.pos_out) {
+                ++sg_fail;
+                std::printf("  %s POS_OUT %lld vs %lld\n", tag, (long long) X.pos_out, (long long) Y.pos_out);
+            }
+        };
+        auto cmp_tokens = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag, bool binding) {
+            if (X.gen.size() != Y.gen.size()) {
+                ++sg_fail;
+                std::printf("  %s GEN LEN %zu vs %zu\n", tag, X.gen.size(), Y.gen.size());
+                return;
+            }
+            int64_t m = 0;
+            for (size_t j = 0; j < X.gen.size(); ++j) if (X.gen[j] == Y.gen[j]) ++m;
+            tok_match += m;
+            tok_total += (int64_t) X.gen.size();
+            if (m != (int64_t) X.gen.size()) {
+                if (binding) ++sg_fail;
+                std::printf("  %s TOKENS %lld/%zu DIFFER%s\n", tag, (long long) m, X.gen.size(),
+                            binding ? "" : " (observation: 344 registers no bf16 token identity vs the k=1 walk)");
+            } else {
+                std::printf("  %s tokens %zu/%zu identical\n", tag, X.gen.size(), X.gen.size());
+            }
+        };
+        auto capture_phase = [&](int64_t sid, PhaseResult& R) -> bool {
+            R.state.resize((size_t) hook.state_bytes(sid));
+            if (!hook.save_state(sid, R.state.data(), &R.pos_out, ex.stream())) {
+                std::printf("save_state fail: %s\n", err.c_str()); return false;
+            }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("state sync\n"); return false; }
+            R.n_state = hook.state_gdn_state_bytes();
+            R.n_conv = hook.state_gdn_conv_bytes();
+            R.n_ple = hook.state_ple_bytes();
+            R.n_idx = hook.state_idx_bytes();
+            if (R.state.size() >= 8) std::memcpy(&R.pos_next, R.state.data() + R.state.size() - 8, 8);
+            R.ok = true;
+            return true;
+        };
+
+        // ---- one stream, one phase: prefill-by-decode walk, k=1 or spec, exactly the M4-2 probe's shape ----
+        auto run_single = [&](int64_t sid, const std::vector<int32_t>& prompt, double temp, uint64_t seed,
+                              bool use_spec, PhaseResult& R) -> bool {
+            R = PhaseResult{};
+            if (!hook.bind_stream(sid, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+            struct Run {
+                std::vector<int32_t> toks;
+                int64_t prompt_len = 0, pos = 0;
+                std::vector<std::vector<PageId>> pages;
+                std::vector<PageId> held_new;
+            } r;
+            r.toks = prompt;
+            r.prompt_len = (int64_t) prompt.size();
+            const int64_t gen_limit = r.prompt_len + gen;
+            auto ensure_page = [&](int64_t logical) -> bool {
+                for (int64_t l = (int64_t) r.pages.size(); l <= logical; ++l) {
+                    std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+                    for (int64_t q = 0; q < n_qsa; ++q) {
+                        pg[(size_t) q] = kv.alloc_page((int) q);
+                        if (pg[(size_t) q] == kNoPage) return false;
+                        r.held_new.push_back(pg[(size_t) q]);
+                    }
+                    r.pages.push_back(std::move(pg));
+                }
+                return true;
+            };
+            auto push_tables = [&]() -> bool {
+                std::vector<PageId> all;
+                for (auto& pg : r.pages) for (PageId p : pg) all.push_back(p);
+                return hook.update_pages(sid, all, err);
+            };
+            std::mt19937_64 rng(seed);
+            int df_src_row = -1, df_src_n = 0;
+            int64_t df_src_pos = -1;
+            if (use_spec) drafter.begin_turn(r.toks.data(), r.prompt_len);
+            while (r.pos < (int64_t) r.toks.size() && r.pos + 1 < gen_limit) {
+                const int64_t pos0 = r.pos;
+                int kd = 0;
+                int32_t drafts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (use_spec && df_src_n >= 1 && df_src_pos + df_src_n == pos0) {
+                    int32_t dtmp[8];
+                    float ptmp[8];
+                    bool okd = drafter.draft_launch(hook.tap_row(df_src_row), df_src_n, df_src_pos,
+                                                    r.toks[pos0], err);
+                    if (okd) okd = drafter.draft_finish(dtmp, ptmp, err);
+                    if (okd) {
+                        ++R.rounds;
+                        kd = std::min(kdraft, (int) drafter.ndraft());
+                        for (int j = 0; j < kd; ++j) {
+                            if (dtmp[j] < 0) { kd = j; break; }
+                            drafts[j] = dtmp[j];
+                        }
+                        R.proposed += kd;
+                    } else {
+                        if (R.nan < 4) std::printf("  draft FAIL pos %lld: %s\n", (long long) pos0, err.c_str());
+                        err.clear();
+                    }
+                }
+                if (pos0 + kd > gen_limit - 2) kd = (int) std::max<int64_t>(0, gen_limit - 2 - pos0);
+                for (int64_t l = pos0 / geo.page_tokens; l <= (pos0 + kd) / geo.page_tokens; ++l)
+                    if (!ensure_page(l)) { std::printf("POOL REFUSED (page)\n"); return false; }
+                if (!push_tables()) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
+                std::vector<CompositionHook::WindowRow> wrows;
+                std::vector<StepRow> srows;
+                wrows.reserve((size_t) kd + 1);
+                srows.reserve((size_t) kd + 1);
+                wrows.push_back({sid, r.toks[pos0], pos0, pos0 == 0, true, kd >= 1});
+                for (int j = 0; j < kd; ++j)
+                    wrows.push_back({sid, drafts[j], pos0 + 1 + j, false, true, true});
+                { StepRow sr; sr.stream_id = sid; sr.tokens = kd + 1; sr.prefix_cells = pos0; sr.decode = true;
+                  srows.push_back(sr); }
+                if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
+                StepBatch batch; batch.rows = srows;
+                WideBatchExecutor::Stats st;
+                if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
+                if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
+                int n_keep = 1;
+                std::vector<int32_t> emitted;
+                bool bad = false;
+                for (int j = 0; j <= kd; ++j) {
+                    int32_t t = -1;
+                    if (!sample(hook.logits_row((size_t) j), temp, rng, R.nan, t)) { bad = true; break; }
+                    emitted.push_back(t);
+                    n_keep = j + 1;
+                    if (j < kd && t != drafts[j]) break;
+                }
+                if (bad) { std::printf("logits/sample fail\n"); return false; }
+                if (kd > 0) {
+                    if (!hook.commit_speculative(sid, n_keep, ex.stream(), err)) { std::printf("commit fail: %s\n", err.c_str()); return false; }
+                    if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("commit sync\n"); return false; }
+                }
+                for (size_t j = 0; j < emitted.size(); ++j) {
+                    const int64_t at = pos0 + 1 + (int64_t) j;
+                    if (at >= r.prompt_len && at < gen_limit) R.gen.push_back(emitted[j]);
+                    if (at < (int64_t) r.toks.size()) r.toks[(size_t) at] = emitted[j];
+                    else r.toks.push_back(emitted[j]);
+                }
+                r.pos = pos0 + n_keep;
+                if (use_spec) {
+                    drafter.note_tokens(emitted.data(), (int) emitted.size(), pos0 + 1);
+                    R.accepted += n_keep;
+                    df_src_row = 0;
+                    df_src_n = n_keep;
+                    df_src_pos = pos0;
+                    if (kd == 0) {
+                        if (!drafter.context_from_dev(hook.tap_row(0), 1, pos0, err)) {
+                            std::printf("  ctx feed FAIL pos %lld: %s\n", (long long) pos0, err.c_str());
+                            err.clear();
+                        }
+                        df_src_row = 0; df_src_n = 1; df_src_pos = pos0;
+                    }
+                }
+            }
+            if (!capture_phase(sid, R)) return false;
+            hook.unbind_stream(sid);
+            for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+            return true;
+        };
+
+        // ---- C streams in ONE window (sg2): the multi-stream spec-graph proof --------------------------
+        // `rps[i]` is the rows stream i contributes: 2 = an anchor plus one proposal, 1 = a plain row.  The
+        // proposal is the baseline walk's own token at that position (full accept), corrupted on every third
+        // round so a rollback runs inside the same captured launch list.
+        auto run_multi = [&](const std::vector<int64_t>& sids, const std::vector<int>& rps,
+                             const std::vector<std::vector<int32_t>>& base, double temp, uint64_t seed,
+                             bool use_spec, std::vector<PhaseResult>& out) -> bool {
+            const int C = (int) sids.size();
+            out.assign((size_t) C, PhaseResult{});
+            struct MS {
+                int64_t sid = 0, prompt_len = 0, pos = 0, limit = 0;
+                std::vector<int32_t> toks;
+                std::vector<std::vector<PageId>> pages;
+                std::vector<PageId> held;
+            };
+            std::vector<MS> v((size_t) C);
+            for (int i = 0; i < C; ++i) {
+                MS& m = v[(size_t) i];
+                m.sid = sids[(size_t) i];
+                if (!hook.bind_stream(m.sid, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+                m.toks = prompts[(size_t) i % (size_t) n_p];
+                m.prompt_len = (int64_t) m.toks.size();
+                m.pos = 0;
+                m.limit = m.prompt_len + gen;
+            }
+            auto ensure_page = [&](MS& m, int64_t logical) -> bool {
+                for (int64_t l = (int64_t) m.pages.size(); l <= logical; ++l) {
+                    std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+                    for (int64_t q = 0; q < n_qsa; ++q) {
+                        pg[(size_t) q] = kv.alloc_page((int) q);
+                        if (pg[(size_t) q] == kNoPage) return false;
+                        m.held.push_back(pg[(size_t) q]);
+                    }
+                    m.pages.push_back(std::move(pg));
+                }
+                return true;
+            };
+            std::mt19937_64 rng(seed);
+            int64_t round = 0;
+            while (true) {
+                ++round;
+                std::vector<CompositionHook::WindowRow> wrows;
+                std::vector<StepRow> srows;
+                std::vector<int> anchor((size_t) C, -1), runlen((size_t) C, 0), live;
+                std::vector<int32_t> draft((size_t) C, 0);
+                for (int i = 0; i < C; ++i) {
+                    MS& m = v[(size_t) i];
+                    if (m.pos + 1 >= m.limit) continue;
+                    int kd = 0;
+                    const int want = use_spec ? rps[(size_t) i] : 1;
+                    if (want >= 2 && m.pos + 1 < m.limit) {
+                        const int64_t dp = m.pos + 1;
+                        // base[i] is the BASELINE walk's GENERATED tokens, indexed from position prompt_len:
+                        // the draft for absolute position dp is the prompt's own token before prompt_len and the
+                        // baseline's token after it.  Indexing gen[] by an absolute position reads a token from
+                        // a different place (every round a miss) and past gen's end drops kd to 0, so the T=8
+                        // window would never form at all.
+                        const std::vector<int32_t>& b = base[(size_t) i];
+                        const std::vector<int32_t>& pp = prompts[(size_t) i % (size_t) n_p];
+                        int32_t d = -1;
+                        if (dp < m.prompt_len) d = pp[(size_t) dp];
+                        else if (dp - m.prompt_len < (int64_t) b.size()) d = b[(size_t) (dp - m.prompt_len)];
+                        if (d >= 0) {
+                            if (round % 3 == 2) d ^= 0x1f;      // a deliberate miss: forces a rollback
+                            draft[(size_t) i] = d;
+                            kd = 1;
+                            if (m.pos + 1 + kd > m.limit - 2) kd = 0;
+                        }
+                    }
+                    anchor[(size_t) i] = (int) wrows.size();
+                    runlen[(size_t) i] = kd + 1;
+                    live.push_back(i);
+                    wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, true, kd >= 1});
+                    for (int j = 0; j < kd; ++j)
+                        wrows.push_back({m.sid, draft[(size_t) i], m.pos + 1 + j, false, true, true});
+                    StepRow sr; sr.stream_id = m.sid; sr.tokens = kd + 1; sr.prefix_cells = m.pos; sr.decode = true;
+                    srows.push_back(sr);
+                    for (int64_t l = m.pos / geo.page_tokens; l <= (m.pos + kd) / geo.page_tokens; ++l)
+                        if (!ensure_page(m, l)) {
+                            const auto& ps = pool.stats();
+                            size_t f2 = 0, t2 = 0;
+                            cudaMemGetInfo(&f2, &t2);
+                            std::printf("POOL REFUSED (page): stream %d pos %lld layer %d | pool budget %lld "
+                                        "minted %lld free %lld kv %lld state %lld cache %lld floor %lld outstanding %lld "
+                                        "refused_floor %lld refused_budget %lld | device free %zu MiB\n",
+                                        m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
+                                        (long long) ps.minted_chunks, (long long) ps.free_chunks,
+                                        (long long) ps.kv_chunks, (long long) ps.state_chunks,
+                                        (long long) ps.cache_chunks, (long long) ps.floor_chunks,
+                                        (long long) ps.outstanding, (long long) ps.refused_floor,
+                                        (long long) ps.refused_budget, f2 / MiB);
+                            return false;
+                        }
+                }
+                if (wrows.empty()) break;
+                for (int i : live) {
+                    MS& m = v[(size_t) i];
+                    std::vector<PageId> all;
+                    for (auto& pg : m.pages) for (PageId p : pg) all.push_back(p);
+                    if (!hook.update_pages(m.sid, all, err)) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
+                }
+                if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
+                StepBatch batch; batch.rows = srows;
+                WideBatchExecutor::Stats st;
+                if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
+                if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
+                for (int i : live) {
+                    MS& m = v[(size_t) i];
+                    const int rl = runlen[(size_t) i];
+                    int n_keep = 1;
+                    std::vector<int32_t> emitted;
+                    for (int j = 0; j < rl; ++j) {
+                        int32_t t = -1;
+                        if (!sample(hook.logits_row((size_t) anchor[(size_t) i] + (size_t) j), temp, rng,
+                                    out[(size_t) i].nan, t)) { std::printf("logits/sample fail\n"); return false; }
+                        emitted.push_back(t);
+                        n_keep = j + 1;
+                        if (j + 1 < rl && t != draft[(size_t) i]) break;
+                    }
+                    if (rl >= 2) {
+                        if (!hook.commit_speculative(m.sid, n_keep, ex.stream(), err)) { std::printf("commit fail: %s\n", err.c_str()); return false; }
+                        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("commit sync\n"); return false; }
+                        out[(size_t) i].rounds += 1;
+                        out[(size_t) i].proposed += 1;
+                        out[(size_t) i].accepted += n_keep;
+                    }
+                    for (size_t j = 0; j < emitted.size(); ++j) {
+                        const int64_t at = m.pos + 1 + (int64_t) j;
+                        if (at >= m.prompt_len && at < m.limit) out[(size_t) i].gen.push_back(emitted[j]);
+                        if (at < (int64_t) m.toks.size()) m.toks[(size_t) at] = emitted[j];
+                        else m.toks.push_back(emitted[j]);
+                    }
+                    m.pos += n_keep;
+                }
+            }
+            for (int i = 0; i < C; ++i) {
+                if (!capture_phase(v[(size_t) i].sid, out[(size_t) i])) return false;
+                hook.unbind_stream(v[(size_t) i].sid);
+                for (PageId p : v[(size_t) i].held) if (p != kNoPage) kv.release_page(p);
+            }
+            return true;
+        };
+
+        const uint64_t kSeed = 0x5EED1234ull;
+
+        if (phase == 1 || phase == 3) {
+            for (int64_t i = 0; i < n_p; ++i) {
+                std::printf("-- prompt %lld (%zu tokens)\n", (long long) i, prompts[(size_t) i].size());
+                PhaseResult A, B, C0, D, D0;
+                Cen c0 = cen();
+                hook.set_spec_graph(false);
+                if (!run_single(6 * i + 0, prompts[(size_t) i], 0.0, 0, false, A)) return 3;
+                Cen c1 = cen(); show_cen("k=1 baseline", c0, c1);
+                hook.set_spec_graph(true);
+                if (!run_single(6 * i + 1, prompts[(size_t) i], 0.0, 0, true, B)) return 3;
+                Cen c2 = cen(); show_cen("spec SPEC_GRAPH=1 t0", c1, c2);
+                hook.set_spec_graph(false);
+                if (!run_single(6 * i + 2, prompts[(size_t) i], 0.0, 0, true, C0)) return 3;
+                Cen c3 = cen(); show_cen("spec SPEC_GRAPH=0 t0", c2, c3);
+                hook.set_spec_graph(true);
+                if (!run_single(6 * i + 3, prompts[(size_t) i], 0.2, kSeed, true, D)) return 3;
+                Cen c4 = cen(); show_cen("spec SPEC_GRAPH=1 t0.2", c3, c4);
+                hook.set_spec_graph(false);
+                if (!run_single(6 * i + 4, prompts[(size_t) i], 0.2, kSeed, true, D0)) return 3;
+                Cen c5 = cen(); show_cen("spec SPEC_GRAPH=0 t0.2", c4, c5);
+                cmp_tokens(A, B, "graph-vs-k1 t0", phase == 1);
+                cmp_tokens(A, C0, "eager-vs-k1 t0", phase == 1);
+                cmp_tokens(D, D0, "graph-vs-eager t0.2", true);
+                if (phase == 1) {
+                    cmp_state(A, B, "graph-vs-k1 t0");
+                    cmp_state(A, C0, "eager-vs-k1 t0");
+                }
+                nan_all += A.nan + B.nan + C0.nan + D.nan + D0.nan;
+                rounds_all += B.rounds; proposed_all += B.proposed; accepted_all += B.accepted;
+            }
+            clause(worst_rel < 1e-5, "worst state rel_L2 >= 1e-5");
+            clause(rep_all > 0, "spec_graph replays == 0: the spec windows never rode a graph");
+            clause(repfail_all == 0, "spec_graph repatch_failures != 0");
+            clause(spin_all == 0, "spec_graph spin_wait_nodes != 0");
+            clause(eager_all == 0, "spec_graph eager_fallbacks != 0");
+            clause(cap_all <= 8, "spec_graph captures > 8");
+            clause(nan_all == 0, "NaN in a sampled logit");
+            if (phase == 3) {
+                const double mean_acc = rounds_all > 0 ? (double) accepted_all / (double) rounds_all : 0.0;
+                std::printf("mean_acc = %.3f (accepted %lld / rounds %lld, proposed %lld)\n",
+                            mean_acc, (long long) accepted_all, (long long) rounds_all, (long long) proposed_all);
+                clause(mean_acc >= 2.0, "mean_acc < 2.0");
+            }
+        } else {
+            const std::vector<int> patA = {2, 2, 2, 2};   // T=8, C=4
+            const std::vector<int> patB = {2, 1, 2, 1};   // T=6, C=4, mixed spec and plain rows
+            for (int pat = 0; pat < 2; ++pat) {
+                const std::vector<int>& rps = (pat == 0) ? patA : patB;
+                int64_t T = 0;
+                for (int x : rps) T += x;
+                std::printf("-- pattern (%d,%d,%d,%d) T=%lld C=4\n", rps[0], rps[1], rps[2], rps[3],
+                            (long long) T);
+                std::vector<PhaseResult> base, g1, g2, e2;
+                Cen c0 = cen();
+                if (!run_multi({10, 11, 12, 13}, rps, {}, 0.0, 0, false, base)) return 3;
+                Cen c1 = cen(); show_cen("k=1 baseline (4 streams)", c0, c1);
+                std::vector<std::vector<int32_t>> gens;
+                for (auto& p : base) gens.push_back(p.gen);
+                hook.set_spec_graph(true);
+                if (!run_multi({20, 21, 22, 23}, rps, gens, 0.0, 0, true, g1)) return 3;
+                Cen c2 = cen(); show_cen("cohort 1 SPEC_GRAPH=1", c1, c2);
+                const int64_t cap_c1 = c2.cap;
+                if (!run_multi({30, 31, 32, 33}, rps, gens, 0.0, 0, true, g2)) return 3;
+                Cen c3 = cen(); show_cen("cohort 2 SPEC_GRAPH=1 (rebind)", c2, c3);
+                clause(c3.cap == cap_c1, "cohort 2 recaptured: spec_graph_captures moved");
+                clause(c3.rep2 - c2.rep2 > 0, "cohort 2 repatched nothing: the stream rebind did not move values");
+                hook.set_spec_graph(false);
+                if (!run_multi({40, 41, 42, 43}, rps, gens, 0.0, 0, true, e2)) return 3;
+                Cen c4 = cen(); show_cen("eager control SPEC_GRAPH=0", c3, c4);
+                for (int i = 0; i < 4; ++i) {
+                    char tag[64];
+                    std::snprintf(tag, sizeof tag, "stream %d graph", i);
+                    cmp_tokens(base[(size_t) i], g1[(size_t) i], tag, true);
+                    std::snprintf(tag, sizeof tag, "stream %d graph2", i);
+                    cmp_tokens(base[(size_t) i], g2[(size_t) i], tag, true);
+                    std::snprintf(tag, sizeof tag, "stream %d eager", i);
+                    cmp_tokens(base[(size_t) i], e2[(size_t) i], tag, true);
+                    std::snprintf(tag, sizeof tag, "stream %d state", i);
+                    cmp_state(base[(size_t) i], g1[(size_t) i], tag);
+                    std::snprintf(tag, sizeof tag, "stream %d state2", i);
+                    cmp_state(base[(size_t) i], g2[(size_t) i], tag);
+                    nan_all += base[(size_t) i].nan + g1[(size_t) i].nan + g2[(size_t) i].nan + e2[(size_t) i].nan;
+                    rounds_all += g1[(size_t) i].rounds + g2[(size_t) i].rounds;
+                    accepted_all += g1[(size_t) i].accepted + g2[(size_t) i].accepted;
+                    proposed_all += g1[(size_t) i].proposed + g2[(size_t) i].proposed;
+                }
+            }
+            clause(worst_rel == 0.0, "worst state rel_L2 != 0.000e+00");
+            clause(rep_all > 0, "spec_graph replays == 0: the spec windows never rode a graph");
+            clause(repfail_all == 0, "spec_graph repatch_failures != 0");
+            clause(spin_all == 0, "spec_graph spin_wait_nodes != 0");
+            clause(nan_all == 0, "NaN in a sampled logit");
+        }
+        std::printf("census totals: captures=%lld replays=%lld repatches=%lld repatch_failures=%lld "
+                    "eager_fallbacks=%lld spin_wait_nodes=%lld keys_max=%lld\n",
+                    (long long) cap_all, (long long) rep_all, (long long) rep2_all, (long long) repfail_all,
+                    (long long) eager_all, (long long) spin_all, (long long) keys_max);
+        std::printf("tokens: %lld/%lld identical; worst state rel_L2 %.3e; rounds %lld accepted %lld\n",
+                    (long long) tok_match, (long long) tok_total, worst_rel,
+                    (long long) rounds_all, (long long) accepted_all);
+        {
+            const auto& ps = pool.stats();
+            kv_leaks = (int64_t) kv.census().leaks;
+            pool_leaks = (int64_t) pool.leak_count();
+            spec_keys_at_teardown = hook.spec_graph_active_keys();
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            std::printf("before teardown: device free %zu MiB | pool budget %lld minted %lld free %lld kv %lld "
+                        "state %lld cache %lld floor %lld outstanding %lld releases %lld double_gives %lld\n",
+                        f0 / MiB, (long long) ps.budget_chunks, (long long) ps.minted_chunks,
+                        (long long) ps.free_chunks, (long long) ps.kv_chunks, (long long) ps.state_chunks,
+                        (long long) ps.cache_chunks, (long long) ps.floor_chunks, (long long) ps.outstanding,
+                        (long long) ps.releases, (long long) ps.double_gives);
+            hook.close();
+            std::printf("leaks after teardown: kv %lld pool %lld | spec keys instantiated at teardown %lld\n",
+                        (long long) kv_leaks, (long long) pool_leaks, (long long) spec_keys_at_teardown);
+            size_t f1 = 0, t1 = 0;
+            cudaMemGetInfo(&f1, &t1);
+            std::printf("after hook.close (graphs and execs destroyed): device free %zu MiB (returned %lld MiB)\n",
+                        f1 / MiB, (long long) (((int64_t) f1 - (int64_t) f0) / MiB));
+                        (void) t1;
+        }
+    }
+
+    size_t free_end = 0;
+    cudaMemGetInfo(&free_end, &total_b);
+    const int64_t lost_mib = ((int64_t) free_start - (int64_t) free_end) / MiB;
+    const int64_t slack_mib = 64 + 20 * (spec_keys_at_teardown > 0 ? spec_keys_at_teardown : 0);
+    std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack %lld = 64 + 20 * spec_keys %lld)\n",
+                free_start / MiB, free_end / MiB, (long long) lost_mib, (long long) slack_mib,
+                (long long) spec_keys_at_teardown);
+    clause(lost_mib <= slack_mib, "VRAM lost after teardown exceeds CUDA's noise for this key count");
+    clause(kv_leaks == 0, "the KV pool's leak census is not empty after teardown");
+    clause(pool_leaks == 0, "the VramPool's leak count is not zero after teardown");
+    std::fflush(stdout);
+    std::printf("SPEC GRAPH PROBE %s (sg%d, clause failures %lld)\n", sg_fail ? "FAIL" : "PASS", phase,
+                (long long) sg_fail);
+    std::fflush(stdout);
+    return sg_fail ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -2643,6 +3341,8 @@ int main(int argc, char** argv) {
     // §343 M4-2 probe knobs: inert unless --dflash2-probe is on the command line.
     std::string df2_pack, df2_vocab;
     int64_t df2_gen = 64;
+    // §344 M4-3A probe knob: which gate-3 probe to run (inert unless --spec-graph-probe is on the command line).
+    int sg_phase = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -2718,6 +3418,13 @@ int main(int argc, char** argv) {
         } else if (a == "--dflash2-gen") {
             if (i + 1 >= argc) { std::printf("--dflash2-gen wants a count\n"); return 2; }
             df2_gen = std::atoll(argv[++i]);
+        } else if (a == "--spec-graph-probe") {   // §344 M4-3A: the spec-graph proofs (sg1/sg2/sg3)
+            if (i + 1 >= argc) { std::printf("--spec-graph-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--spec-graph-probe";
+        } else if (a == "--sg") {                 // which gate-3 probe: 1, 2 or 3
+            if (i + 1 >= argc) { std::printf("--sg wants 1, 2 or 3\n"); return 2; }
+            sg_phase = std::atoi(argv[++i]);
         } else {
             mode = a;
         }
@@ -2734,6 +3441,8 @@ int main(int argc, char** argv) {
     if (mode == "--tap-probe") return tap_probe_mode(decode_spec, max_new, tap_layers, hits);
     if (mode == "--dflash2-probe")
         return dflash2_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, hits);
+    if (mode == "--spec-graph-probe")
+        return spec_graph_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, sg_phase, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "

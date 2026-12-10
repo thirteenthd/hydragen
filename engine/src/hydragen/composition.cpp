@@ -160,6 +160,13 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     std::fprintf(stderr, "hydragen v2 composition: 337 switches - IDX_LAZY_GATHER %d DEC_GRAPH %d "
                          "(0 = the 811df2e1 path)\n",
                  (int) idx_lazy_gather_, (int) dec_graph_);
+    // §344 M4-3A: the speculative-window graph.  Default ON, but inert unless BOTH §337 switches are on: the
+    // capture rides the same block front, and the same law that makes it capturable (no pos-derived host
+    // scalar inside the graph) is the lazy gather's.  =0 is the §342 eager spec verify, byte for byte, which is
+    // the paired control arm gate 4 scores the exec reduction against.
+    set_spec_graph_locked();
+    std::fprintf(stderr, "hydragen v2 composition: 344 switch - SPEC_GRAPH %d "
+                         "(0 = the eager spec verify of 342)\n", (int) spec_graph_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -614,6 +621,9 @@ void CompositionHook::close() {
     win_pair_ = false;
     // §337 (2): the captured graphs name per-stream pointers, so they go before the streams they reference.
     destroy_graphs();
+    // §344 M4-3A: same law for the spec-window graphs - their edit tables name this hook's window buffers and
+    // the streams' state slices, so they go before both.
+    destroy_spec_graphs();
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -627,6 +637,9 @@ void CompositionHook::close() {
     tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_ref_dev_ = nullptr; tap_bytes_ = 0;
     if (z_spec_) cudaFree(z_spec_);
     z_spec_ = nullptr; z_spec_bytes_ = 0;
+    // §344 M4-3A: the hook-level normalized-row snapshot went with the graphs that name it, like z_spec_.
+    if (ple_norm_snap_) cudaFree(ple_norm_snap_);
+    ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
     taps_on_ = false; tap_ref_mode_ = 0;
     tap_layers_.clear(); tap_slot_.clear();
     win_spec_ = false; win_spec_streams_.clear();
@@ -993,30 +1006,30 @@ const float* CompositionHook::tap_row(size_t wi) const {
 }
 
 // The per-stream rollback set.  Allocated the first time THIS stream rides a speculative window, never before.
+// §344 M4-3A: the normalized-row snapshot left this list - it is ONE hook-level buffer (ple_norm_snap_)
+// addressed by window row, because a captured memcpy node bakes its destination and a per-stream destination
+// cannot be repatched.  What stays here is per-stream by nature: the PLE history block and the indexer tails.
 bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
     if (c.ple_hist_snap) return true;
     const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), cfg_.gdn_bf16);
     const int64_t pb = sb.ple_bytes;                                            // the hist block (5.24 MB here)
-    const int64_t nb = (int64_t) MT_ * sk::NG_HC_DIM * (int64_t) sizeof(float);  // the normalized rows
     const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos
     if (cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess ||
-        cudaMalloc((void**) &c.ple_norm_snap, (size_t) nb) != cudaSuccess ||
         (ib > 0 && cudaMalloc((void**) &c.idx_snap, (size_t) ib) != cudaSuccess) ||
         cudaMalloc((void**) &c.keep_dev, sizeof(int32_t)) != cudaSuccess) {
         free_spec_snap(c);
         err = "ensure_spec_snap: a rollback buffer could not be allocated";
         return false;
     }
-    c.spec_snap_bytes = pb + nb + ib + (int64_t) sizeof(int32_t);
+    c.spec_snap_bytes = pb + ib + (int64_t) sizeof(int32_t);
     return true;
 }
 
 void CompositionHook::free_spec_snap(StreamCtx& c) {
     if (c.ple_hist_snap) cudaFree(c.ple_hist_snap);
-    if (c.ple_norm_snap) cudaFree(c.ple_norm_snap);
     if (c.idx_snap) cudaFree(c.idx_snap);
     if (c.keep_dev) cudaFree(c.keep_dev);
-    c.ple_hist_snap = nullptr; c.ple_norm_snap = nullptr; c.idx_snap = nullptr; c.keep_dev = nullptr;
+    c.ple_hist_snap = nullptr; c.idx_snap = nullptr; c.keep_dev = nullptr;
     c.spec_snap_bytes = 0;
     c.spec_pending = false; c.spec_k = 0; c.spec_first = -1;
 }
@@ -1115,13 +1128,18 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     // each row's normalized row was copied out of the window scratch before its advance ran.
     if (ple_table_.is_open()) {
         if (n_keep < c.spec_k) {
+            if (!ple_norm_snap_) { err = "commit_speculative: the normalized-row snapshot is not allocated"; return false; }
             if (cudaMemcpyAsync(c.ple.hist, c.ple_hist_snap, (size_t) sb.ple_bytes,
                                 cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                 err = "commit_speculative: the PLE history could not be restored";
                 return false;
             }
             for (int j = 0; j < n_keep; ++j) {
-                sk::ple_history_advance(c.ple.hist, c.ple_norm_snap + (size_t) j * sk::NG_HC_DIM, (void*) s);
+                // §344 M4-3A: the normalized rows live in ONE hook-level buffer, addressed by WINDOW ROW
+                // (row first_row + j of the window that verified this run), not by run index inside a
+                // per-stream buffer.  Same bytes, and now the copy node that wrote them has a fixed address.
+                sk::ple_history_advance(c.ple.hist, ple_norm_snap_ + (size_t) (first_row + j) * sk::NG_HC_DIM,
+                                        (void*) s);
                 ++st_.spec_replay_rows;
             }
         }
@@ -1587,6 +1605,417 @@ bool CompositionHook::launch_graph_layer(int t, int layer, cudaStream_t s) {
     return true;
 }
 
+// ============================================================================ §344 M4-3A
+// CUDA-graphed speculative verify.
+//
+// WHAT MOVES, AND WHAT MAY NOT.  A §337 graph is keyed by T alone: a shipped decode window is one row per
+// stream, so T rows name T streams and the launch list is a function of T.  A speculative window breaks both
+// halves.  Its rows REPEAT a stream (a run of k proposals sits in one slot), and the run structure changes
+// WHICH launches run: one gdn_conv_l2_multi / gdn_step_norm_multi pair per RUN with the non-writing verify
+// half, no gdn_state_out for a spec row, the z_spec_ copy per GDN layer, the normalized-row copy per spec row.
+// So the spec cache is keyed by the EXACT launch signature - (T, C, the per-row group id by first appearance,
+// the per-row speculative flag, the shape).  Two windows with the same key issue the same launches in the same
+// order with the same grid shapes, which is what makes a replay correct and a recapture unnecessary.
+//
+// THE PATCH TABLE IS INDEXED BY DISTINCT STREAM, NOT BY ROW.  With rows repeating a stream, a row-indexed
+// table would hold the same pointer kDynSlots times and the by-value match inside a node's parameters would be
+// ambiguous (two slots, one match, the first wins: the second row's edit would never be built, and a later
+// stream change would leave a stale pointer in the graph).  C * kDynSlots entries, streams in first-appearance
+// order, is unambiguous: every captured kernel parameter maps to exactly one (group, slot) pair.
+//
+// WHY THE SNAPSHOT BUFFERS HAD TO BECOME HOOK-LEVEL.  Option A repatches KERNEL nodes only
+// (cuGraphExecKernelNodeSetParams); a memcpy node's src/dst are baked.  The z_spec_ copy and the
+// normalized-row copy are memcpy nodes, so both destinations must be the same address in every window of the
+// key.  z_spec_ already was (hook-level, row-indexed); ple_norm_snap_ is now the same, addressed by window row.
+//
+// THE FALLBACK LAW.  Any doubt runs eager and says so in the census: an ineligible window is not counted, an
+// eligible window whose capture failed, whose patch failed, or whose key set is full counts in
+// spec_graph_eager_fallbacks, and a layer that failed to patch is never retried (gl.bad).  spec_graph_repatch_failures
+// staying 0 is the binding clause.
+
+void CompositionHook::set_spec_graph_locked() {
+    // open() only: the switch is resolved ONCE here, never per layer (rule #4402), and it can never be on
+    // unless both §337 switches it depends on are on.
+    spec_graph_ = dec_graph_ && idx_lazy_gather_ && env_on("HYDRAGEN_V2_SPEC_GRAPH", true);
+}
+
+void CompositionHook::set_spec_graph(bool on) {
+    // Probe-only: the sg1/sg2 arms flip the switch inside one process so the SPEC_GRAPH=1 and SPEC_GRAPH=0
+    // phases share the model, the pool, the streams and the binary.  It can never turn the feature on past the
+    // two §337 switches it depends on, and it takes effect at the next window's front.
+    spec_graph_ = on && dec_graph_ && idx_lazy_gather_;
+}
+
+bool CompositionHook::spec_graph_eligible(int t) const {
+    if (!win_spec_) return false;
+    if (!spec_graph_ || !dec_graph_ || !idx_lazy_gather_) return false;
+    if (t < 2 || t > kSpecGraphMaxT || t > MT_) return false;
+    if (win_spec_c_ < 1 || win_spec_c_ > kSpecGraphMaxC) return false;
+#if !defined(__linux__)
+    return false;                       // the driver entry points the edit table needs are Linux-only here
+#else
+    if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
+#endif
+    // Every row must name a bound stream: the patch table reads each distinct stream's state slices.
+    for (const WindowRow& r : rows_)
+        if (streams_.find(r.stream_id) == streams_.end()) return false;
+    return true;
+}
+
+// The window's spec-graph posture, computed ONCE at its front, exactly like graph_window_state for T-keys.
+void CompositionHook::spec_graph_window_state(int t) {
+    win_spec_graph_ok_ = false;
+    win_spec_key_ = -1;
+    win_spec_c_ = 0;
+    win_row_group_.assign((size_t) (t > 0 ? t : 0), 0);
+    win_group_stream_.clear();
+    if (!win_spec_) return;
+    if (!spec_graph_ || !dec_graph_ || !idx_lazy_gather_) return;
+    // Group ids by FIRST APPEARANCE: row r belongs to group g = the index of its stream in the window's
+    // distinct-stream list.  The key and the patch table both use this order, so a later window whose streams
+    // are different objects in the same pattern repatches the same slots.
+    for (int r = 0; r < t; ++r) {
+        const int64_t sid = rows_[(size_t) r].stream_id;
+        int g = -1;
+        for (size_t q = 0; q < win_group_stream_.size(); ++q)
+            if (win_group_stream_[(size_t) q] == sid) { g = (int) q; break; }
+        if (g < 0) { g = (int) win_group_stream_.size(); win_group_stream_.push_back(sid); }
+        win_row_group_[(size_t) r] = g;
+    }
+    win_spec_c_ = (int) win_group_stream_.size();
+    if (!spec_graph_eligible(t)) return;
+    const int sh = graph_shape(t);
+    if (sh < 0) return;
+    // The T-key path leaves win_shape_ 0 for a spec window (graph_eligible refuses it), so claiming it here
+    // cannot disturb a non-spec window: win_graph_ok_ is false for this window either way.
+    win_shape_ = sh;
+    int ki = spec_graph_find_key(t);
+    if (ki < 0) ki = spec_graph_new_key(t);
+    if (ki < 0) {
+        // The key set is full: a clean eager fallback, counted once per window, never a recapture storm.
+        ++st_.spec_graph_eager_fallbacks;
+        return;
+    }
+    win_spec_key_ = ki;
+    win_spec_graph_ok_ = true;
+}
+
+int CompositionHook::spec_graph_find_key(int t) const {
+    for (size_t i = 0; i < spec_keys_.size(); ++i) {
+        const SpecGraphKey& k = spec_keys_[(size_t) i];
+        if (!k.valid) continue;
+        if (k.t != t || k.c != win_spec_c_ || k.shape != win_shape_) continue;
+        bool same = true;
+        for (int r = 0; r < t && same; ++r) {
+            if (k.group[(size_t) r] != (int8_t) win_row_group_[(size_t) r]) { same = false; break; }
+            if (k.spec[(size_t) r] != (int8_t) (rows_[(size_t) r].speculative ? 1 : 0)) same = false;
+        }
+        if (same) return (int) i;
+    }
+    return -1;
+}
+
+int CompositionHook::spec_graph_new_key(int t) {
+    if ((int) spec_keys_.size() >= kSpecGraphMaxKeys) return -1;
+    SpecGraphKey k;
+    k.t = t;
+    k.c = win_spec_c_;
+    k.shape = win_shape_;
+    k.group.resize((size_t) t);
+    k.spec.resize((size_t) t);
+    for (int r = 0; r < t; ++r) {
+        k.group[(size_t) r] = (int8_t) win_row_group_[(size_t) r];
+        k.spec[(size_t) r] = (int8_t) (rows_[(size_t) r].speculative ? 1 : 0);
+    }
+    k.layer.assign((size_t) model_->geometry().n_layers, GraphLayer{});
+    spec_keys_.push_back(std::move(k));
+    return (int) spec_keys_.size() - 1;
+}
+
+// The dynamic values a spec capture baked, one block of kDynSlots per DISTINCT stream, first-appearance order.
+bool CompositionHook::spec_graph_dyn(int layer, std::vector<void*>& dyn) const {
+    const int C = win_spec_c_;
+    if (C < 1 || C > kSpecGraphMaxC) return false;
+    dyn.assign((size_t) C * kDynSlots, nullptr);
+    for (int g = 0; g < C; ++g) {
+        auto it = streams_.find(win_group_stream_[(size_t) g]);
+        if (it == streams_.end()) return false;
+        void* s_[kDynSlots];
+        dyn_slots(dyn_for(layer, it->second), s_);
+        for (int k = 0; k < kDynSlots; ++k) dyn[(size_t) g * kDynSlots + (size_t) k] = s_[k];
+    }
+    // Slot kPtrSlots is a VALUE (the indexer's by-value capacity), matched inside a parameter by comparing the
+    // 8 bytes.  Two distinct streams with DIFFERENT capacities would make that match ambiguous - the first
+    // matching slot wins, and the second stream's capacity would never be patched.  Every stream in a hook
+    // shares hcfg.max_cells, so refusing here costs nothing real and closes the ambiguity by construction.
+    for (int g = 1; g < C; ++g)
+        if (dyn[(size_t) g * kDynSlots + (size_t) kPtrSlots] != dyn[(size_t) kPtrSlots]) return false;
+    return true;
+}
+
+bool CompositionHook::capture_spec_graph_key(int ki, cudaStream_t s) {
+    if (ki < 0 || ki >= (int) spec_keys_.size()) return false;
+    SpecGraphKey& k = spec_keys_[(size_t) ki];
+    const int L = (int) model_->geometry().n_layers;
+    if (L <= 0 || k.layer.size() != (size_t) L) return false;
+    for (int l = 0; l < L; ++l) {
+        if (!capture_spec_graph_layer(ki, l, s)) {
+            for (GraphLayer& gl : k.layer) {
+                if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+                if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+                gl.nodes.clear();
+            }
+            k.valid = false;
+            return false;
+        }
+    }
+    k.valid = true;
+    ++st_.spec_graph_captures;   // one per FULL n_layers pass, the same census law as the §337 line
+    return true;
+}
+
+bool CompositionHook::capture_spec_graph_layer(int ki, int layer, cudaStream_t s) {
+#if !defined(__linux__)
+    (void) ki; (void) layer; (void) s;
+    return false;
+#else
+    if (ki < 0 || ki >= (int) spec_keys_.size()) return false;
+    SpecGraphKey& k = spec_keys_[(size_t) ki];
+    if (layer < 0 || layer >= (int) k.layer.size()) return false;
+    GraphLayer& gl = k.layer[(size_t) layer];
+    const std::string tag = "spec graph T=" + std::to_string(k.t) + " C=" + std::to_string(k.c) +
+                            " layer " + std::to_string(layer);
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err_ = tag + ": begin capture refused";
+        return false;
+    }
+    execute_pre_body(layer, s);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+    if (failed_) {                 // the body latched an error: the stream is openable again, the run is not
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    if (end_err != cudaSuccess || graph == nullptr) {
+        // An EndCapture refusal means the capture was invalidated: the stream is not a normal stream any more,
+        // so this is not a layer that can quietly run eager - the run stops with the reason (the §334 law).
+        (void) cudaGetLastError();
+        err_ = tag + ": " + std::string(cudaGetErrorString(end_err));
+        failed_ = true;
+        return false;
+    }
+    auto drop = [&]() { cudaGraphDestroy(graph); graph = nullptr; gl.nodes.clear(); };
+
+    // v007 §5, the same audit the §337 capture runs: a captured graph may carry no wait node.  Counted into the
+    // SPEC census so a spec graph can never hide inside the §337 line's numbers.
+    size_t nn = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) { drop(); err_ = tag + ": graph census failed"; return false; }
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (nn && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) { drop(); err_ = tag + ": graph census failed"; return false; }
+    st_.spec_graph_nodes += (int64_t) nn;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { drop(); err_ = tag + ": node type unreadable"; return false; }
+        const int raw = (int) ty;
+        if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++st_.spec_graph_spin_wait_nodes;
+        else if (raw != (int) cudaGraphNodeTypeKernel && raw != (int) cudaGraphNodeTypeMemcpy &&
+                 raw != (int) cudaGraphNodeTypeMemset) {
+            drop();
+            err_ = tag + ": node type " + std::to_string(raw) + " is not replayable here";
+            return false;
+        }
+    }
+
+    // The dynamic values this capture baked, kDynSlots per DISTINCT stream.  Same assertions as the §337
+    // capture, over C blocks instead of T: every entry is a real address (>= 0x100000), the value slot is a
+    // small integer, and no two fields share one address - with DISTINCT streams in the table, a collision
+    // here means two streams genuinely share a state slice, which a by-value patch could never separate.
+    std::vector<void*> dyn;
+    if (!spec_graph_dyn(layer, dyn)) { drop(); err_ = tag + ": the distinct-stream table is unusable"; return false; }
+    for (size_t a = 0; a < dyn.size(); ++a) {
+        const int slot = (int) (a % (size_t) kDynSlots);
+        if (dyn_slot_is_value(slot)) {
+            if ((uintptr_t) dyn[a] >= 0x100000ull) {
+                drop();
+                err_ = tag + ": the by-value capacity slot looks like an address";
+                return false;
+            }
+            continue;
+        }
+        if (!dyn[a]) continue;
+        if ((uintptr_t) dyn[a] < 0x100000ull) {
+            drop();
+            err_ = tag + ": dynamic slot " + std::to_string(slot) + " holds a value below 0x100000";
+            return false;
+        }
+        for (size_t b = a + 1; b < dyn.size(); ++b)
+            if (dyn[b] && dyn[a] == dyn[b]) {
+                drop();
+                err_ = tag + ": dynamic slot " + std::to_string(slot) + " aliases across distinct streams";
+                return false;
+            }
+    }
+
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+        cudaGraphNodeGetType(nd, &ty);
+        if (ty != cudaGraphNodeTypeKernel) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        if (cgdrv().get((CUgraphNode) nd, &np) != CUDA_SUCCESS) { drop(); err_ = tag + ": node params unreadable"; return false; }
+        if (np.extra) { drop(); err_ = tag + ": graph node built with an extra[] pack: not ours"; return false; }
+        GraphNode cn;
+        cn.node = nd;
+        cn.func = (void*) np.func;
+        cn.gx = np.gridDimX; cn.gy = np.gridDimY; cn.gz = np.gridDimZ;
+        cn.bx = np.blockDimX; cn.by = np.blockDimY; cn.bz = np.blockDimZ; cn.shm = np.sharedMemBytes;
+        for (size_t i = 0;; ++i) {
+            size_t off = 0, sz = 0;
+            if (cgdrv().info((CUfunction) np.func, i, &off, &sz) != CUDA_SUCCESS) break;
+            (void) off;   // the parameter's offset in the ABI struct: the copy is per-parameter, not by offset
+            if (!np.kernelParams || !np.kernelParams[i]) { drop(); err_ = tag + ": kernel parameter storage missing"; return false; }
+            std::vector<char> b(sz);
+            std::memcpy(b.data(), np.kernelParams[i], sz);
+            for (size_t o = 0; o + 8 <= sz; o += 8) {
+                void* v = nullptr;
+                std::memcpy(&v, b.data() + o, 8);
+                if (!v) continue;
+                for (size_t k = 0; k < dyn.size(); ++k) {
+                    if (!dyn[k]) continue;
+                    if (dyn_slot_is_value((int) k)) {
+                        if (sz != 8) continue;
+                        if ((uintptr_t) dyn[k] >= 0x100000ull) continue;
+                    }
+                    if (v == dyn[k]) {
+                        GraphNode::Edit e;
+                        e.param = (int) i; e.off = o; e.slot = (int) k;   // slot = group*kDynSlots + field
+                        cn.edit.push_back(e);
+                        break;
+                    }
+                }
+            }
+            cn.arg.push_back(std::move(b));
+        }
+        if (cn.edit.empty()) continue;                    // fixed-argument node: nothing to rewrite
+        for (auto& b : cn.arg) cn.argp.push_back(b.data());
+        gl.nodes.push_back(std::move(cn));
+    }
+    if (cudaGraphInstantiate(&gl.exec, graph, 0ULL) != cudaSuccess) {
+        (void) cudaGetLastError();
+        drop();
+        err_ = tag + ": instantiate failed";
+        return false;
+    }
+    gl.graph = graph;                 // kept alive: the edit table holds this graph's node handles
+    gl.last_sig = 0;                  // unused by the spec path (the patch is value-driven, not signature-driven)
+    gl.shape = win_shape_;
+    gl.bad = false;
+    return true;
+#endif
+}
+
+// Rewrite the distinct-stream pointers of one spec layer graph.  There is no signature to compare against:
+// rebuilding C * kDynSlots values (C <= 4, so 44 loads) is cheaper than hashing them, and the per-node
+// "did any byte move" test is what decides whether a driver call runs at all.  A steady-state window - the
+// same streams in the same pattern - therefore costs ZERO cuGraphExecKernelNodeSetParams calls, and a
+// stream-rebind cohort costs one per node whose values moved.
+bool CompositionHook::patch_spec_graph_layer(SpecGraphKey& k, GraphLayer& gl, int layer, int t) {
+#if !defined(__linux__)
+    (void) k; (void) gl; (void) layer; (void) t;
+    return false;
+#else
+    if (t != k.t || win_spec_c_ != k.c) return false;   // the key names a different window shape
+    std::vector<void*> dyn;
+    if (!spec_graph_dyn(layer, dyn)) { ++st_.spec_graph_repatch_failures; return false; }
+    const size_t nslots = dyn.size();
+    bool moved_any = false;
+    for (GraphNode& cn : gl.nodes) {
+        bool moved = false;
+        for (const auto& e : cn.edit) {
+            if (e.param < 0 || (size_t) e.param >= cn.arg.size() || e.off + 8 > cn.arg[e.param].size()) {
+                ++st_.spec_graph_repatch_failures;
+                return false;
+            }
+            void* cur = nullptr;
+            std::memcpy(&cur, cn.arg[e.param].data() + e.off, 8);
+            if ((size_t) e.slot >= nslots) { ++st_.spec_graph_repatch_failures; return false; }
+            void* want = dyn[(size_t) e.slot];
+            if (dyn_slot_is_value(e.slot)) {
+                if ((uintptr_t) want == 0 || (uintptr_t) want >= 0x100000ull) {
+                    ++st_.spec_graph_repatch_failures;
+                    return false;
+                }
+            } else {
+                // A field the capture saw as a real address cannot come back null: patching a null in would
+                // fault the replay instead of reporting anything.
+                if (!want && cur) { ++st_.spec_graph_repatch_failures; return false; }
+                if (want && (uintptr_t) want < 0x100000ull) { ++st_.spec_graph_repatch_failures; return false; }
+            }
+            if (cur == want) continue;
+            std::memcpy(cn.arg[e.param].data() + e.off, &want, 8);
+            moved = true;
+        }
+        if (!moved) continue;
+        CUDA_KERNEL_NODE_PARAMS np{};
+        np.func = (CUfunction) cn.func;
+        np.gridDimX = cn.gx; np.gridDimY = cn.gy; np.gridDimZ = cn.gz;
+        np.blockDimX = cn.bx; np.blockDimY = cn.by; np.blockDimZ = cn.bz;
+        np.sharedMemBytes = cn.shm;
+        np.kernelParams = cn.argp.data();
+        np.extra = nullptr;
+        if (cgdrv().set((CUgraphExec) gl.exec, (CUgraphNode) cn.node, &np) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            ++st_.spec_graph_repatch_failures;
+            return false;
+        }
+        moved_any = true;
+    }
+    if (moved_any) ++st_.spec_graph_repatches;   // one per LAYER whose parameters actually moved
+    return true;
+#endif
+}
+
+bool CompositionHook::launch_spec_graph_layer(int ki, int layer, cudaStream_t s) {
+    if (ki < 0 || ki >= (int) spec_keys_.size()) return false;
+    SpecGraphKey& k = spec_keys_[(size_t) ki];
+    if (layer < 0 || layer >= (int) k.layer.size()) return false;
+    GraphLayer& gl = k.layer[(size_t) layer];
+    if (!gl.exec || gl.bad) return false;
+    if (gl.shape != win_shape_) return false;
+    if (!patch_spec_graph_layer(k, gl, layer, (int) rows_.size())) {
+        gl.bad = true;
+        return false;
+    }
+    if (cudaGraphLaunch(gl.exec, s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        gl.bad = true;
+        return false;
+    }
+    ++st_.spec_graph_replays;
+    return true;
+}
+
+// close() only.  The edit tables name this hook's window buffers and the streams' staging, so the spec graphs
+// go before the streams and the buffers they read, exactly like destroy_graphs.
+void CompositionHook::destroy_spec_graphs() {
+    st_.spec_graph_active_keys_at_close = (int64_t) spec_keys_.size();
+    for (SpecGraphKey& k : spec_keys_) {
+        for (GraphLayer& gl : k.layer) {
+            if (gl.exec) { cudaGraphExecDestroy(gl.exec); gl.exec = nullptr; }
+            if (gl.graph) { cudaGraphDestroy(gl.graph); gl.graph = nullptr; }
+            gl.nodes.clear();
+        }
+        k.layer.clear();
+        k.valid = false;
+    }
+    spec_keys_.clear();
+    win_spec_graph_ok_ = false;
+    win_spec_key_ = -1;
+    win_spec_c_ = 0;
+    win_row_group_.clear();
+    win_group_stream_.clear();
+}
+
 
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
@@ -1715,6 +2144,19 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                     return false;
                 }
                 z_spec_bytes_ = zb;
+            }
+            // §344 M4-3A: the hook-level normalized-row snapshot, allocated on the SAME first speculative
+            // window as z_spec_ and never before: MT_ x NG_HC_DIM floats, 16 x 10240 x 4 = 655,360 B = 640 KiB
+            // at MT_=16 (320 KiB at MT_=8).  With SPEC OFF neither buffer exists, so the shipped posture's
+            // snap VRAM is still exactly 0.
+            if (!ple_norm_snap_) {
+                const int64_t nb = (int64_t) MT_ * sk::NG_HC_DIM * (int64_t) sizeof(float);
+                if (cudaMalloc((void**) &ple_norm_snap_, (size_t) nb) != cudaSuccess) {
+                    ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
+                    err = "begin_window: the speculative normalized-row snapshot could not be allocated";
+                    return false;
+                }
+                ple_norm_snap_bytes_ = nb;
             }
             const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
             if (ple_table_.is_open() &&
@@ -1860,6 +2302,10 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // signature compare, not a scan: the edit table was built at capture, and a window whose row identity matches
     // what the graphs already name patches nothing at all.
     graph_window_state((int) rows_.size());
+    // §344 M4-3A: the spec window's own posture, computed at the same point and only for a window that carries
+    // a speculative run.  It reads rows_ exactly as it stands here, so the group map names the same rows the
+    // block front is about to run.
+    spec_graph_window_state((int) rows_.size());
     if (tele_.on) {
         // The window's span starts after its staging: ev_win_a_ brackets the per-layer kernels and the head,
         // and the previous window's span (recorded in finish_window) is closed here, once the serve path has
@@ -1935,6 +2381,40 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     const int n = (int) rows_.size();
     // The window's posture was computed once at its front (graph_window_state), so a replay here is a signature
     // compare against what these graphs' parameters already name: a steady-state window issues ZERO patch calls.
+    //
+    // §344 M4-3A: a window that carries a speculative run rides its OWN cache, keyed by the window's exact
+    // launch signature instead of by T.  The capture/launch split is the §334 law unchanged - the capture wraps
+    // the block front only, never post_publish - and the §337 T-key path below is not consulted for this window
+    // at all (graph_eligible refuses any window with a speculative row, so win_graph_ok_ is false here).
+    if (win_spec_graph_ok_) {
+        SpecGraphKey& sk_ = spec_keys_[(size_t) win_spec_key_];
+        if (!sk_.valid && !sk_.bad && layer == 0) {
+            if (!capture_spec_graph_key(win_spec_key_, s)) {
+                sk_.bad = true;                     // this signature runs eager from here on
+                if (!spec_graph_logged_ && !failed_) {
+                    spec_graph_logged_ = true;
+                    std::fprintf(stderr, "hydragen v2 spec graph: capture failed (%s): eager for this shape from here\n",
+                                 err_.c_str());
+                }
+                // Same law as the T-key path: a layer that falls back to eager on a healthy stream is benign, a
+                // poisoned stream stops the run loudly.  capture_spec_graph_layer latches failed_ itself when
+                // EndCapture refuses, which is the invalidated-capture case.
+                if (failed_) return;
+                if (cudaStreamQuery(s) == cudaErrorStreamCaptureInvalidated) {
+                    (void) cudaGetLastError();
+                    failed_ = true;
+                    err_ = "spec graph capture invalidated the stream at layer " + std::to_string(layer);
+                    return;
+                }
+                ++st_.spec_graph_eager_fallbacks;
+            }
+        }
+        if (sk_.valid && launch_spec_graph_layer(win_spec_key_, layer, s)) {
+            post_publish(layer, s);
+            return;
+        }
+        if (sk_.valid) ++st_.spec_graph_eager_fallbacks;
+    }
     if (win_graph_ok_) {
         GraphKey& k = graph_[n];
         if (!k.valid && !graph_dead_[n] && layer == 0) {
@@ -2139,12 +2619,14 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                         ple_scratch_win_, (void*) s);
             else
                 sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
-            if (rows_[t].speculative && c.ple_norm_snap) {
+            if (rows_[t].speculative && ple_norm_snap_) {
                 // §342 M4-A: ple_history_advance is in place and ple_scratch_win_ is row-aliased, so the row
-                // this advance consumes is copied into the stream's snapshot at its run index.  A rollback puts
-                // the history back and replays exactly the kept rows' advances from here.
-                const int j = (int) t - win_row_run_first_[t];
-                if (cudaMemcpyAsync(c.ple_norm_snap + (size_t) j * sk::NG_HC_DIM, po.normalized,
+                // this advance consumes is copied out before the advance runs.  A rollback puts the history back
+                // and replays exactly the kept rows' advances from here.
+                // §344 M4-3A: the destination is row t of the HOOK-LEVEL snapshot, not slot j of the stream's
+                // own buffer.  A captured graph bakes this address, so it has to be one the next window - with
+                // other streams in these rows - shares.  commit_speculative reads the same rows by index.
+                if (cudaMemcpyAsync(ple_norm_snap_ + (size_t) t * sk::NG_HC_DIM, po.normalized,
                                     (size_t) sk::NG_HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice,
                                     s) != cudaSuccess) {
                     failed_ = true; err_ = "execute PLE: the normalized-row snapshot failed"; perr_ok = false;

@@ -349,6 +349,23 @@ public:
         int64_t spec_rollbacks = 0;    ///< commits that dropped at least one proposal
         int64_t spec_replay_rows = 0;  ///< state rows a rollback re-ran (PLE advance + indexer append)
         int64_t tap_launches = 0;      ///< tap captures issued (df2_tap_gr, or the c4 reference arm)
+        /// §344 M4-3A: the speculative-window graph's own census, a SIBLING of the §337 line above and never
+        /// folded into it, so a non-spec window's numbers cannot move.  `spec_graph_captures` counts FULL
+        /// n_layers passes (one per structural key built), `spec_graph_replays` counts layer launches that went
+        /// out as cudaGraphLaunch, `spec_graph_repatches` counts the LAYERS whose distinct-stream patch table
+        /// actually pushed a changed value (a steady-state window contributes ZERO), `spec_graph_repatch_failures`
+        /// is the binding clause and must stay 0, `spec_graph_eager_fallbacks` counts eligible layers that still
+        /// ran the eager body plus one per window whose key set was full, and `spec_graph_spin_wait_nodes` is the
+        /// wait-class census across every captured spec graph (v007 §5: must stay 0).  Every field is 0 with
+        /// SPEC OFF, because no spec window exists to capture.
+        int64_t spec_graph_captures = 0;
+        int64_t spec_graph_replays = 0;
+        int64_t spec_graph_repatches = 0;
+        int64_t spec_graph_repatch_failures = 0;
+        int64_t spec_graph_eager_fallbacks = 0;
+        int64_t spec_graph_nodes = 0;
+        int64_t spec_graph_spin_wait_nodes = 0;
+        int64_t spec_graph_active_keys_at_close = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -411,6 +428,23 @@ public:
     int64_t spec_snap_bytes(int64_t stream_id) const;
     /// Rollback bytes across every bound stream - the census's "snap VRAM" figure, 0 with SPEC OFF.
     int64_t spec_snap_bytes_total() const;
+    /// §344 M4-3A: the hook-level rollback buffers, allocated on the FIRST speculative window and 0 before
+    /// that: the normalized-row snapshot (MT_ x NG_HC_DIM floats) and the per-layer z copy (z_spec_bytes()).
+    int64_t spec_norm_rows_bytes() const { return ple_norm_snap_bytes_; }
+    int64_t spec_z_bytes() const { return z_spec_bytes_; }
+
+    // ---- §344 M4-3A: CUDA-graphed speculative verify (HYDRAGEN_V2_SPEC_GRAPH) -----------------------
+    /// A spec window's block front is captured per layer into a graph keyed by the window's EXACT launch
+    /// signature (T, the number of DISTINCT streams, the per-row group / speculative pattern, the shape), and
+    /// replayed for any later window with the same signature.  Inert unless DEC_GRAPH and IDX_LAZY_GATHER are
+    /// both on; =0 leaves the eager spec verify of §342 exactly as it shipped.
+    bool spec_graph_enabled() const { return spec_graph_; }
+    /// Probe-only (the sg1/sg2/sg3 arms): flip the switch between phases of ONE process, so the same-binary
+    /// SPEC_GRAPH=1 and SPEC_GRAPH=0 arms are compared with nothing else moved.  Takes effect at the next
+    /// window; it never turns the switch on when DEC_GRAPH or IDX_LAZY_GATHER is off.
+    void set_spec_graph(bool on);
+    /// Live structural keys (0 with SPEC OFF): the census prints this before close().
+    int64_t spec_graph_active_keys() const { return (int64_t) spec_keys_.size(); }
 
     // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
     // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
@@ -502,7 +536,11 @@ private:
         // (verify_kernels.hpp:33-51) and the commit half replays the kept prefix and writes them.  At this
         // model's geometry that is 5.24 MB (hist) + 640 KB (norm rows) + 24.7 KB (indexer) + 4 B per stream.
         float* ple_hist_snap = nullptr;   ///< the whole PLE hist block (StreamStateBytes::ple_bytes)
-        float* ple_norm_snap = nullptr;   ///< MT_ rows of NG_HC_DIM normalized rows, in run order
+        // §344 M4-3A: the normalized rows a run consumed are NOT per-stream any more.  They live in ONE
+        // hook-level buffer (ple_norm_snap_, MT_ rows), addressed by WINDOW ROW, because a captured graph
+        // bakes the memcpy destination and Option A (cuGraphExecKernelNodeSetParams, kernel nodes only)
+        // cannot repatch a memcpy node's address.  A per-stream buffer would give every stream's graph a
+        // different baked destination, so the second stream's replay would write the first stream's rows.
         float* idx_snap = nullptr;        ///< n_qsa_ * (idx_dim + 2) floats: tail, dead, block_pos
         int32_t* keep_dev = nullptr;      ///< one int32: the n_keep the commit kernels read
         int64_t spec_first = -1;          ///< the run's first cell
@@ -703,6 +741,11 @@ private:
     //     overlaps the GPU and no wait node enters a graph.
     bool idx_lazy_gather_ = false;   ///< HYDRAGEN_V2_IDX_LAZY_GATHER (default ON)
     bool dec_graph_ = false;         ///< HYDRAGEN_V2_DEC_GRAPH (default ON; inert without the switch above)
+    /// §344 M4-3A: HYDRAGEN_V2_SPEC_GRAPH (default ON, inert unless DEC_GRAPH and IDX_LAZY_GATHER are both on).
+    /// ON, a window that carries a speculative run rides a captured graph of its own, keyed by the window's
+    /// exact launch signature instead of by T alone.  =0, a spec window runs the §342 eager body exactly as it
+    /// shipped, which is what makes the same-binary A/B in gate 4 honest.
+    bool spec_graph_ = false;
 
     static constexpr int kGraphMaxT = 4;          ///< the T-keys the cache holds
     static constexpr int kPtrSlots = 10;          ///< per-stream device pointers a capture bakes, per row
@@ -765,6 +808,46 @@ private:
     int win_shape_ = 0;                   ///< this window's per-stream structural state (see graph_shape)
     bool win_graph_ok_ = false;           ///< this window may ride a graph at all
 
+    // ---- §344 M4-3A: the speculative-window graph cache (a SIBLING of graph_[1..4], never shared) ------
+    // WHY A SECOND CACHE.  A §337 graph is keyed by T alone because a shipped decode window is one row per
+    // stream: T rows, T streams, and the launch list is a function of T.  A speculative window breaks both
+    // halves of that premise.  Its rows repeat a stream (a run of k proposals sits in ONE slot), and the run
+    // structure changes WHICH launches run - one gdn_conv_l2_multi / gdn_step_norm_multi per RUN with the
+    // non-writing verify half, no gdn_state_out for a spec row, the z_spec_ copy, the normalized-row copy.  So
+    // the key must name the launch list exactly: (T, C, the per-row group id by first appearance, the per-row
+    // speculative flag, the shape).  Two windows with the same key issue the same launches in the same order,
+    // which is what makes a replay correct and a recapture unnecessary.
+    static constexpr int kSpecGraphMaxT = 8;      ///< the widest spec window a graph is built for
+    static constexpr int kSpecGraphMaxC = 4;      ///< the most DISTINCT streams one spec window may carry
+    static constexpr int kSpecGraphMaxKeys = 8;   ///< structural keys held before a window falls back to eager
+    ///< 344 round 2 ruling: 8 bounds the instantiated-exec footprint by construction (measured ~0.3 MiB per
+    ///  (key, layer) exec x 48 layers ~ 115 MiB) and aligns the ceiling with the gate-4 spec_captures <= 8
+    ///  clause.  C1 needs at most 7 keys (T=2..8), so the cap costs no coverage on the shipped path.
+    struct SpecGraphKey {                 ///< one launch signature, captured once for the hook's lifetime
+        bool valid = false;               ///< every layer captured and instantiated
+        bool bad = false;                 ///< capture failed: this signature runs eager from here on
+        int t = 0;                        ///< window rows
+        int c = 0;                        ///< distinct streams, in first-appearance order
+        std::vector<int8_t> group;        ///< row -> distinct-stream index (0..c-1), first appearance
+        std::vector<int8_t> spec;         ///< row -> WindowRow::speculative
+        int shape = 0;                    ///< graph_shape() at capture
+        std::vector<GraphLayer> layer;    ///< n_layers entries, same GraphLayer shape as the §337 path
+    };
+    std::vector<SpecGraphKey> spec_keys_;  ///< <= kSpecGraphMaxKeys live signatures
+    bool spec_graph_logged_ = false;       ///< the capture-failure line prints once, not per window
+    // This window's spec-graph posture, computed once at its front like graph_window_state does for T-keys.
+    bool win_spec_graph_ok_ = false;       ///< this window may ride a spec graph at all
+    int win_spec_key_ = -1;                ///< its slot in spec_keys_ (-1: none)
+    int win_spec_c_ = 0;                   ///< distinct streams in this window (first-appearance order)
+    std::vector<int> win_row_group_;       ///< row -> distinct-stream index
+    std::vector<int64_t> win_group_stream_;   ///< distinct-stream index -> stream_id
+    // The hook-level normalized-row snapshot (MT_ x NG_HC_DIM floats, 640 KiB at MT_=16).  Lazy like z_spec_:
+    // 0 bytes with SPEC OFF.  Row t of the window owns row t of this buffer, so the copy node a spec capture
+    // records has a fixed address for EVERY stream and EVERY window - the reason the per-stream
+    // c.ple_norm_snap of §342 could not ride a graph at all.
+    float* ple_norm_snap_ = nullptr;
+    int64_t ple_norm_snap_bytes_ = 0;
+
     /// The block front: layer start through the three D2H publish copies.  Nothing here reads a per-window host
     /// scalar that is not already in a device buffer, which is what makes it capturable.
     void execute_pre_body(int layer, cudaStream_t s);
@@ -782,6 +865,20 @@ private:
     bool patch_graph_layer(GraphLayer& gl, int t, int layer);      ///< rewrite only the nodes whose values moved
     void destroy_graphs();                 ///< close() only: an edit table names this hook's buffers
     void invalidate_graph_sigs();          ///< unbind: the pointers a capture named are going away
+
+    // §344 M4-3A: the spec-window sibling of the six calls above.  Same capture/inspect/instantiate/patch law,
+    // same zero-wait-node audit, different key and a patch table indexed by DISTINCT stream.
+    void set_spec_graph_locked();          ///< spec_graph_ = the env switch AND the two §337 switches
+    void spec_graph_window_state(int t);   ///< at the window's front: posture, group map, key lookup/creation
+    bool spec_graph_eligible(int t) const; ///< switches, T and C bounds, every row bound, driver ABI present
+    int spec_graph_find_key(int t) const;  ///< the live key matching this window's signature, or -1
+    int spec_graph_new_key(int t);         ///< claim a slot for this window's signature (-1: the cache is full)
+    bool spec_graph_dyn(int layer, std::vector<void*>& dyn) const;  ///< C x kDynSlots values for this window
+    bool capture_spec_graph_key(int ki, cudaStream_t s);            ///< n_layers captures + instantiate
+    bool capture_spec_graph_layer(int ki, int layer, cudaStream_t s);
+    bool patch_spec_graph_layer(SpecGraphKey& k, GraphLayer& gl, int layer, int t);
+    bool launch_spec_graph_layer(int ki, int layer, cudaStream_t s);
+    void destroy_spec_graphs();            ///< close() only, before the streams and buffers it names
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.
