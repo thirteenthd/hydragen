@@ -488,7 +488,9 @@ static void test_specpilot_alloc() {
     const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
     // The k_max ceilings (the ledger rule): C==1 -> T_cap, C==2 -> min(4, T_cap-1), C>=3 -> min(3, T_cap-C+1).
     CHECK(hydragen::specpilot_kmax(1, 8) == 8 && hydragen::specpilot_kmax(2, 8) == 4 &&
-          hydragen::specpilot_kmax(3, 8) == 2 && hydragen::specpilot_kmax(4, 8) == 1, "k_max ceilings");
+          hydragen::specpilot_kmax(3, 8) == 3 && hydragen::specpilot_kmax(4, 8) == 3, "k_max ceilings");
+    CHECK(hydragen::specpilot_kmax(4, 5) == 2 && hydragen::specpilot_kmax(2, 3) == 2,
+          "k_max ceilings at tight T_cap");
     double p[4][7];
     int avail[4], cap[4];
     // Strong drafts at C=2: growth from the (1,1) start stops at the marginal rule's crossing.
