@@ -2053,6 +2053,14 @@ bool run_window(Engine& E) {
             if (!fr.df_started) df_begin(E, fr);
             if (!E.drafter.context_from_dev(E.hook.tap_row(0), (int64_t) wrows.size(), wrows[0].pos, E.err))
                 std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
+            // The transcript side of the same feed: note_tokens keeps ring_toks_ a true prefix of the
+            // conversation, so the next turn's begin_turn can adopt instead of resetting.  Prompt windows
+            // re-note cells begin_turn already holds - note_tokens truncates to pos0 and re-appends the
+            // same ids, so that is a no-op; k=1 decode cells are the ones this adds.
+            std::vector<int32_t> ftok;
+            ftok.reserve(wrows.size());
+            for (const auto& fw : wrows) ftok.push_back(fw.token);
+            E.drafter.note_tokens(ftok.data(), (int64_t) ftok.size(), wrows[0].pos);
         }
     }
 

@@ -107,7 +107,7 @@ public:
     /// Note the committed decode tokens (the transcript the next begin_turn takes its LCP against).
     void note_tokens(const int32_t* ids, int64_t n, int64_t pos0);
     /// Drop the ring (a multi-stream window interrupts a single-stream draft lineage).
-    void invalidate_ring() { ++epoch_; have_ctx_ = 0; ++ring_invalidations; }
+    void invalidate_ring() { ++epoch_; have_ctx_ = 0; ring_toks_.clear(); ++ring_invalidations; }
 
     // ---- one draft round ------------------------------------------------------------------------------
     /// Launch the round on cs_: copy the n_new committed rows' taps (device pointer, or the drafter's
