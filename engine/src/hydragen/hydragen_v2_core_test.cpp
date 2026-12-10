@@ -3453,7 +3453,10 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             std::printf("DRAFTER VOCAB BIND FAIL: %s\n", err.c_str()); return 3;
         }
         if (!drafter.prepare(err)) { std::printf("DRAFTER PREPARE FAIL: %s\n", err.c_str()); return 3; }
-        if (phase == 1 && !drafter.prepare_multi(err)) {
+        // Every phase needs the multi graphs: mp1 exercises them directly, mp2/mp3 drive real
+        // multi-mode draft rounds through them.  A missing capture makes draft_launch refuse (the
+        // null-exec guard), which would silently degrade the walk to k=0 windows.
+        if (!drafter.prepare_multi(err)) {
             std::printf("DRAFTER PREPARE_MULTI FAIL: %s\n", err.c_str()); return 3;
         }
         std::printf("dflash2 drafter: vram=%lld MiB graphs=%lld wait_nodes=%lld\n",
@@ -3520,6 +3523,10 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, 0), "mp1 solo draft launch");
             clause(drafter.draft_finish(d, p, err), "mp1 solo draft finish");
             drafter.set_multi_mode(true);
+            // The ledger's law: set_multi_mode clears ring_toks_ with the epoch bump.  Ring 0 held
+            // a live turn before the flip, so its begin_turn INSIDE the loop (same prompt) must
+            // RESET, not adopt: all four rings reset.
+            const int64_t resets_pre = drafter.turn_resets;
             for (int r = 0; r < hydragen::Dflash2Drafter::kRings; ++r) {
                 drafter.begin_turn(toks.data(), 4, r);
                 drafter.set_ring_owner(r, r);
@@ -3527,13 +3534,16 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                 clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, r), "mp1 multi draft launch");
                 clause(drafter.draft_finish(d, p, err), "mp1 multi draft finish");
             }
-            // The ledger's law: set_multi_mode clears ring_toks_ with the epoch bump, so the first
-            // begin_turn after a flip RESETS (the ring's K/V is logically empty; the re-feed rebuilds).
+            clause(drafter.turn_resets == resets_pre + hydragen::Dflash2Drafter::kRings,
+                   "mp1 rings reset after the multi flip (ring_toks_ cleared)");
+            // Ring 1's transcript is live again (the loop re-armed it), so an extended prompt on it
+            // must ADOPT: the true-prefix rule, proven on a multi ring.
             std::vector<int32_t> toks2 = toks;
             toks2.push_back(1004);
-            const int64_t resets0 = drafter.turn_resets;
+            const int64_t adopts0 = drafter.turn_adopts;
             drafter.begin_turn(toks2.data(), (int64_t) toks2.size(), 1);
-            clause(drafter.turn_resets == resets0 + 1, "mp1 ring reset after the mode switch (ring_toks_ cleared)");
+            clause(drafter.turn_adopts == adopts0 + 1,
+                   "mp1 extended prompt adopts on the live ring 1 transcript");
             drafter.set_multi_mode(false);
             drafter.begin_turn(toks.data(), 4, 0);
             clause(drafter.context_from_host(taps.data(), 4, 0, err, 0), "mp1 solo re-feed");
