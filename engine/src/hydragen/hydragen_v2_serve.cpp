@@ -1776,6 +1776,10 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         CompositionHook::WindowRow w;
         w.stream_id = r.id; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
         w.need_logits = true;
+        // §342 law (the M4-A probe's phase B): the WHOLE run - the anchor row included - is one
+        // speculative run: begin_window validates that the speculative rows start at the stream's
+        // pos_next, and row 0 IS that cell.
+        w.speculative = true;
         wrows.push_back(w);
     }
     for (int j = 0; j < kd; ++j) {
@@ -1784,8 +1788,11 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         w.need_logits = true; w.speculative = true;
         wrows.push_back(w);
     }
-    for (const auto& w : wrows) {
-        StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = w.pos; sr.decode = true;
+    // One StepRow for the stream's whole run (the §342 probe's law): k cells starting at pos0, so the
+    // executor walks GDN/PLE/QSA state through the run once instead of treating each cell as its own
+    // single-cell stream run.
+    {
+        StepRow sr; sr.stream_id = r.id; sr.tokens = kd + 1; sr.prefix_cells = pos0; sr.decode = true;
         srows.push_back(sr);
     }
     if (v2_trace()) {

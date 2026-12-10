@@ -2373,13 +2373,14 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
                 std::vector<StepRow> srows;
                 wrows.reserve((size_t) kd + 1);
                 srows.reserve((size_t) kd + 1);
-                wrows.push_back({sid, r.toks[pos0], pos0, pos0 == 0, true, false});
+                // The anchor joins the run only when there IS a run: a lone speculative row would set
+                // spec_pending and the kd==0 path never commits it.
+                wrows.push_back({sid, r.toks[pos0], pos0, pos0 == 0, true, kd >= 1});
                 for (int j = 0; j < kd; ++j)
                     wrows.push_back({sid, drafts[j], pos0 + 1 + j, false, true, true});
-                for (const auto& w : wrows) {
-                    StepRow sr; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = w.pos; sr.decode = true;
-                    srows.push_back(sr);
-                }
+                // One StepRow for the whole run (§342 phase-B law): kd+1 cells from pos0.
+                { StepRow sr; sr.stream_id = sid; sr.tokens = kd + 1; sr.prefix_cells = pos0; sr.decode = true;
+                  srows.push_back(sr); }
                 if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
                 StepBatch batch; batch.rows = srows;
                 WideBatchExecutor::Stats st;
