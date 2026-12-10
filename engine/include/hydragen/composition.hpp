@@ -819,11 +819,13 @@ private:
     // which is what makes a replay correct and a recapture unnecessary.
     static constexpr int kSpecGraphMaxT = 8;      ///< the widest spec window a graph is built for
     static constexpr int kSpecGraphMaxC = 4;      ///< the most DISTINCT streams one spec window may carry
-    static constexpr int kSpecGraphMaxKeys = 12;  ///< structural keys held before a window falls back to eager
-    ///< 345: 12 = the 5 C1 keys the shipped --spec 6 path needs (T=2..6) plus up to 7 canonical C2/C4 keys
-    ///  (the descending-k_i row order collapses a k-multiset's C! row permutations to one signature).  The
-    ///  344 round-2 footprint law (~15 MiB per key across 48 layers) bounds the worst case at ~180 MiB, and
-    ///  the gate-4 live_slots_min >= 2880 guardrail prices exactly that 12 x 15 MiB retention.
+    static constexpr int kSpecGraphMaxKeys = 11;  ///< structural keys held before a window falls back to eager
+    ///< 345 ROUND 2 (msg_3d21f0c07720 item 3): 11 = the 5 C1 keys the shipped --spec 6 path needs (T=2..6)
+    ///  plus up to 6 canonical C2/C4 keys (the descending-k_i row order collapses a k-multiset's C! row
+    ///  permutations to one signature).  Round 1 measured 12 keys costing exactly one live slot more than
+    ///  the 2880 floor allows (2879 at 12 keys), so the cap comes back to 11.  The 344 round-2 footprint
+    ///  law (~15 MiB per key across 48 layers) bounds the worst case at ~165 MiB, and
+    ///  the gate-4 live_slots_min >= 2880 guardrail prices exactly that 11 x 15 MiB retention.
     struct SpecGraphKey {                 ///< one launch signature, captured once for the hook's lifetime
         bool valid = false;               ///< every layer captured and instantiated
         bool bad = false;                 ///< capture failed: this signature runs eager from here on

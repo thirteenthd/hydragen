@@ -485,60 +485,94 @@ static void test_df2_index() {
 // canonical descending-k_i order are unit-checked before any board time is spent.
 static void test_specpilot_alloc() {
     std::printf("[specpilot_alloc]\n");
-    const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
-    // The k_max ceilings (the ledger rule): C==1 -> T_cap, C==2 -> min(4, T_cap-1), C>=3 -> min(3, T_cap-C+1).
+    const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};   // W_solo seed
+    const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};  // W_multi seed
+    // The k_max ceilings (the ledger rule, ROWS incl. anchor): C==1 -> T_cap, C==2 -> min(4, T_cap-1),
+    // C>=3 -> min(3, T_cap-C+1).
     CHECK(hydragen::specpilot_kmax(1, 8) == 8 && hydragen::specpilot_kmax(2, 8) == 4 &&
           hydragen::specpilot_kmax(3, 8) == 3 && hydragen::specpilot_kmax(4, 8) == 3, "k_max ceilings");
     CHECK(hydragen::specpilot_kmax(4, 5) == 2 && hydragen::specpilot_kmax(2, 3) == 2,
           "k_max ceilings at tight T_cap");
     double p[4][7];
     int avail[4], cap[4];
-    // Strong drafts at C=2: growth from the (1,1) start stops at the marginal rule's crossing.
-    // E after (2,2) is 5.42 and the next S is 0.9^3 = 0.729 < 5.42 * (69.0-60.5)/60.5 = 0.761: T=6.
+    // ROUND 2 (2b): k_i is ROWS and starts at 1 (the disable).  Strong drafts at C=2 (D=0): growth
+    // stops where the marginal rule crosses - at T=6 the step 5.42*8.3/52.2 = 0.862 exceeds the best
+    // remaining S = 0.9^3 = 0.729.
     for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
-    avail[0] = avail[1] = 7; cap[0] = cap[1] = 4;
+    avail[0] = avail[1] = 8; cap[0] = cap[1] = 4;
     {
-        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0);
-        CHECK(pl.k[0] == 2 && pl.k[1] == 2 && pl.T == 6, "C=2 strong drafts grow to T=6 (k=%d,%d T=%d)",
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 3 && pl.k[1] == 3 && pl.T == 6, "C=2 strong drafts grow to T=6 (k=%d,%d T=%d)",
               pl.k[0], pl.k[1], pl.T);
         CHECK(pl.order[0] == 0 && pl.order[1] == 1, "ties break by stream index");
     }
-    // Weak drafts: the (1,1) start posture stands (the growth test fails at once), never below it.
+    // Weak drafts: EVERY stream stays at the k_i=1 disable (anchor row, zero drafts) - the posture
+    // never drops below it (k_i=0 would starve a stream).
     for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.05;
     {
-        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0);
-        CHECK(pl.k[0] == 1 && pl.k[1] == 1 && pl.T == 4, "weak drafts keep the (1,1) start");
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 1 && pl.k[1] == 1 && pl.T == 2, "weak drafts keep the (1,1) disable");
     }
-    // conf_floor gates growth where the marginal rule alone would pass: at p=0.8 the first growth
-    // clears the cost test (0.8 > 3.6 * 6.1/38.4 = 0.572) and reaches (2,1) T=5 with no floor, but a
-    // 0.9 floor sits above S=0.8 and blocks it.
+    // conf_floor gates growth where the marginal rule alone would pass: at p=0.8 the run reaches
+    // (3,2) T=5 with no floor (the T=5 step 4.24*7.7/44.5 = 0.734 exceeds the best S = 0.8^2 = 0.64),
+    // but a 0.9 floor sits above S=0.8 and blocks even the first growth.
     for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.8;
     {
-        const hydragen::SpecPilotPlan g = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0);
-        CHECK(g.k[0] == 2 && g.k[1] == 1 && g.T == 5, "p=0.8 grows to (2,1) with no floor (k=%d,%d T=%d)",
+        const hydragen::SpecPilotPlan g = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(g.k[0] == 3 && g.k[1] == 2 && g.T == 5, "p=0.8 grows to (3,2) with no floor (k=%d,%d T=%d)",
               g.k[0], g.k[1], g.T);
-        const hydragen::SpecPilotPlan f = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9);
+        const hydragen::SpecPilotPlan f = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0);
         CHECK(f.k[0] == 1 && f.k[1] == 1, "conf_floor 0.9 blocks the S=0.8 growth");
     }
-    // A stream with nothing available (or capped to 0 by the page-edge law) rides a plain row.
-    avail[0] = 0; avail[1] = 7; cap[0] = 0; cap[1] = 7;
-    for (int m = 0; m < 7; ++m) p[0][m] = 0.9;
+    // ROUND 2 (2b) draft-cost term at C>1: the FIRST draft on a stream pays D_launch on top of dW.
+    // At C=4 with the W_multi seed, D=0 grows to T=8 (k=(2,2,2,2)); D=50 makes even the cheapest
+    // growth need S > 4*(9.3+50)/46.5 = 5.10, so every stream stays disabled at T=4.
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+    avail[0] = avail[1] = avail[2] = avail[3] = 8;
+    cap[0] = cap[1] = cap[2] = cap[3] = 3;
     {
-        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0);
-        CHECK(pl.k[0] == 0 && pl.k[1] >= 1, "avail/cap 0 gives a plain row");
+        const hydragen::SpecPilotPlan g = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(g.T == 8 && g.k[0] == 2 && g.k[1] == 2 && g.k[2] == 2 && g.k[3] == 2,
+              "C=4 D=0 grows to T=8 (k=%d,%d,%d,%d T=%d)", g.k[0], g.k[1], g.k[2], g.k[3], g.T);
+        const hydragen::SpecPilotPlan d = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0);
+        CHECK(d.T == 4 && d.k[0] == 1 && d.k[1] == 1 && d.k[2] == 1 && d.k[3] == 1,
+              "C=4 D=50 disables every stream (T=%d)", d.T);
+    }
+    // The monotonic marginal step dW = max(5.0, W[T+1]-W[T]): a FLAT cost table still prices each
+    // row at 5.0 ms, so growth stops at E*5/30 > 0.9, i.e. E > 5.4: four growths, T=6.
+    const double Wf[9] = {0.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0};
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, Wf, 8, 0.0, 0.0);
+        CHECK(pl.T == 6 && pl.k[0] == 3 && pl.k[1] == 3, "dW floor 5.0 on a flat table (T=%d)", pl.T);
+    }
+    // A stream with nothing available (or capped below 1 by the page-edge law) still rides its anchor
+    // row: k_i = 1, never 0.
+    for (int m = 0; m < 7; ++m) p[0][m] = 0.05;
+    avail[0] = 0; cap[0] = 0;
+    for (int m = 0; m < 7; ++m) p[1][m] = 0.9;
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 1 && pl.k[1] >= 2, "avail/cap 0 still rides the anchor row (k=%d,%d)",
+              pl.k[0], pl.k[1]);
     }
     // Canonical descending-k_i order: the row order is a function of the k multiset alone, so every
     // permutation of the same posture collapses to one spec-graph key.
-    avail[0] = 0; avail[1] = avail[2] = avail[3] = 7;
-    cap[0] = 0; cap[1] = 3; cap[2] = 2; cap[3] = 4;
-    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.01;   // no growth: k = the start
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.01;
+    for (int m = 0; m < 7; ++m) p[0][m] = 0.9;
+    avail[0] = avail[1] = avail[2] = avail[3] = 8;
+    cap[0] = cap[1] = cap[2] = cap[3] = 3;
     {
-        hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(4, p, avail, cap, W, 8, 0.0);
-        CHECK(pl.k[0] == 0 && pl.k[1] == 1 && pl.k[2] == 1 && pl.k[3] == 1 && pl.T == 7,
-              "C=4 start posture (k=%d,%d,%d,%d T=%d)", pl.k[0], pl.k[1], pl.k[2], pl.k[3], pl.T);
-        CHECK(pl.order[0] == 1 && pl.order[1] == 2 && pl.order[2] == 3 && pl.order[3] == 0,
-              "descending-k order with the zero-k stream last");
+        hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 3 && pl.k[1] == 1 && pl.k[2] == 1 && pl.k[3] == 1 && pl.T == 6,
+              "C=4 one-strong-stream posture (k=%d,%d,%d,%d T=%d)", pl.k[0], pl.k[1], pl.k[2], pl.k[3], pl.T);
+        CHECK(pl.order[0] == 0 && pl.order[1] == 1 && pl.order[2] == 2 && pl.order[3] == 3,
+              "descending-k order puts the grown stream first, ties by index");
     }
+    // ROUND 2 (2c) S_req: the honest C->C+1 threshold.  C=4 W_multi D=0: 4*9.3/46.5 = 0.800;
+    // D=50: 4*59.3/46.5 = 5.103; solo C=1: 6.5/19.5 = 0.333 (no D term at C==1).
+    CHECK(std::abs(hydragen::specpilot_sreq(4, Wm, 0.0) - 4.0 * 9.3 / 46.5) < 1e-9, "S_req C=4 D=0");
+    CHECK(std::abs(hydragen::specpilot_sreq(4, Wm, 50.0) - 4.0 * 59.3 / 46.5) < 1e-9, "S_req C=4 D=50");
+    CHECK(std::abs(hydragen::specpilot_sreq(1, W, 50.0) - 6.5 / 19.5) < 1e-9, "S_req solo excludes D");
     // The EWMA fold: alpha 0.08, out-of-table samples ignored.
     double Wt[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
     hydragen::specpilot_note_window(Wt, 4, 100.0);
@@ -3799,7 +3833,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                     drafter.begin_turn(v[(size_t) i].toks.data(), v[(size_t) i].prompt_len, i);
                     drafter.set_ring_owner(i, (int) v[(size_t) i].sid);
                 }
-                double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+                double W[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};  // W_multi seed
                 const int T_cap = 8;
                 const int kmax = hydragen::specpilot_kmax(C, T_cap);
                 while (true) {
@@ -3819,7 +3853,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                         if (m.sp_cool > 0) {
                             --m.sp_cool;
                             if (m.df_src_n >= 1 && m.df_src_pos + m.df_src_n == m.pos &&
-                                !drafter.context_from_dev(hook.tap_row((size_t) m.df_src_row), m.df_src_n,
+                                !drafter.context_from_dev(hook.tap_row((size_t) m.df_src_row), 1,
                                                           m.df_src_pos, err, i)) {
                                 std::printf("  cooldown feed FAIL: %s\n", err.c_str()); err.clear();
                             }
@@ -3838,21 +3872,25 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                                     dset[i][a] = d[q]; p[i][a] = (double) pp[q]; ++a;
                                 }
                                 avail[i] = a;
-                                if (a > 0 && p[i][0] < 0.45) m.sp_cool = 3;
+                                // ROUND 2 (2c): the honest S_req threshold, skip_rem 8 (mirror of serve).
+                                if (a > 0 && p[i][0] < hydragen::specpilot_sreq(C, W, 0.0)) m.sp_cool = 8;
                             } else {
                                 std::printf("  draft FAIL pos %lld: %s\n", (long long) m.pos, err.c_str());
                                 err.clear();
                             }
                         }
                     }
-                    int cap_in[4];
-                    for (int i = 0; i < 4; ++i) { cap_in[i] = 0; avail[i] = i < C ? avail[i] : 0; }
+                    int cap_rows[4];
+                    for (int i = 0; i < 4; ++i) { cap_rows[i] = 1; avail[i] = i < C ? avail[i] + 1 : 1; }  // rows incl. anchor
                     for (int i : live) {
                         MS& m = v[(size_t) i];
-                        cap_in[i] = std::min(kmax, (int) std::max<int64_t>(0, m.limit - 2 - m.pos));
-                        cap_in[i] = std::min(cap_in[i], 7);
+                        // rows incl. anchor; the probe keeps one token of tail slack like the old cap.
+                        cap_rows[i] = std::min(kmax, (int) std::max<int64_t>(1, m.limit - 1 - m.pos));
                     }
-                    const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(C, p, avail, cap_in, W, T_cap, 0.0);
+                    const hydragen::SpecPilotPlan pl =
+                        hydragen::specpilot_allocate(C, p, avail, cap_rows, W, T_cap, 0.0, 0.0);
+                    int dk[4];                                                 // drafts = rows - 1
+                    for (int i = 0; i < C; ++i) dk[i] = pl.k[i] - 1;
                     // pages ahead: the probe pre-allocates every page the run touches, so no mid-window
                     // boundary work and no page-edge cap is needed here (the sg page-ahead law).
                     for (int i : live) {
@@ -3871,7 +3909,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                         const int i = pl.order[oi];
                         MS& m = v[(size_t) i];
                         anchor[(size_t) i] = (int) wrows.size();
-                        const int k = pl.k[i];
+                        const int k = dk[i];
                         wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, true, k >= 1});
                         for (int j = 0; j < k; ++j)
                             wrows.push_back({m.sid, dset[i][j], m.pos + 1 + j, false, true, true});
@@ -3890,7 +3928,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                         const int i = pl.order[oi];
                         MS& m = v[(size_t) i];
                         const int64_t pos0 = m.pos;
-                        const int k = pl.k[i];
+                        const int k = dk[i];
                         const int base = anchor[(size_t) i];
                         int n_keep = 1;
                         std::vector<int32_t> emitted;
