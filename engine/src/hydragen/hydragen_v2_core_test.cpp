@@ -3468,6 +3468,11 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
     int64_t tok_match = 0, tok_total = 0, nan_all = 0;
     int64_t rep_all = 0, repfail_all = 0, eager_all = 0, spin_all = 0, cap_all = 0, keys_max = 0;
     int64_t spec_wins = 0, spec_rounds = 0, spec_accepted = 0;
+    // ROUND 3 (Architect ratification msg_afb483855f9d): the mp2 mean_acc denominator is DRAFTED
+    // ROUNDS ONLY - a draft round counts when the launch succeeded AND the allocator kept k_i>1 for
+    // that stream (the window actually drafted rows).  All-rounds mean_acc stays printed as a
+    // diagnostic.  mp3 keeps the print REPORT-only (the pre-registered table binds mean_acc to mp2).
+    int64_t spec_drafted_rounds = 0, spec_acc_on_drafted = 0;
     double worst_rel = 0.0, worst_norm_ratio = 0.0;
 
     {
@@ -3951,6 +3956,8 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                             if (!hook.commit_speculative(m.sid, n_keep, ex.stream(), err)) { std::printf("commit fail: %s\n", err.c_str()); return false; }
                             if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("commit sync\n"); return false; }
                             spec_accepted += n_keep;
+                            ++spec_drafted_rounds;          // ratified denominator: this round drafted rows
+                            spec_acc_on_drafted += n_keep;
                         }
                         for (size_t j = 0; j < emitted.size(); ++j) {
                             const int64_t at = pos0 + 1 + (int64_t) j;
@@ -4000,12 +4007,21 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                 }
                 census("spec walk");
             }
-            std::printf("  spec windows %lld rounds %lld accepted %lld mean_acc %.2f\n",
+            std::printf("  spec windows %lld rounds %lld accepted %lld mean_acc %.2f (diagnostic, all-rounds basis)\n",
                         (long long) spec_wins, (long long) spec_rounds, (long long) spec_accepted,
                         spec_rounds ? (double) spec_accepted / (double) spec_rounds : 0.0);
             clause(spec_wins > 0, "no multi-stream spec window ran");
-            clause(spec_rounds > 0 && (double) spec_accepted / (double) spec_rounds >= 1.5,
-                   "multi_mean_acc below 1.5");
+            // ROUND 3 (msg_afb483855f9d): mp2 binds mean_acc on the DRAFTED-ROUNDS basis; the
+            // all-rounds line above is diagnostic.  mp3 keeps the print REPORT-only - the
+            // pre-registered table binds multi_mean_acc >= 1.5 to mp2 only ("mp3 bf16 sanity").
+            std::printf("  spec drafted rounds %lld accepted_on_drafted %lld mean_acc_drafted %.3f%s\n",
+                        (long long) spec_drafted_rounds, (long long) spec_acc_on_drafted,
+                        spec_drafted_rounds ? (double) spec_acc_on_drafted / (double) spec_drafted_rounds : 0.0,
+                        binding ? " (BINDING)" : " (report)");
+            if (binding)
+                clause(spec_drafted_rounds > 0 &&
+                       (double) spec_acc_on_drafted / (double) spec_drafted_rounds >= 1.5,
+                       "multi_mean_acc (drafted-rounds basis) below 1.5");
             clause(rep_all > 0, "the canonical keys never replayed");
             clause(repfail_all == 0, "spec_graph repatch failures");
             clause(spin_all == 0, "spec_graph spin/wait nodes");
