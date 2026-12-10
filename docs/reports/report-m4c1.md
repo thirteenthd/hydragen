@@ -253,8 +253,12 @@ keeps after every destructor has run.  Two controls isolate it
 ```
 ctl  (d6a824fc, no spec graphs exist there)  343 --dflash2-probe: free 11885 -> 11835 MiB (lost 50 MiB)  PASS rc=0
 cand (344 binary, SPEC_GRAPH default ON)     343 --dflash2-probe: free 11885 -> 11805 MiB (lost 80 MiB)  FAIL rc=1
-cand (344 binary, HYDRAGEN_V2_SPEC_GRAPH=0)  343 --dflash2-probe: <specoff result>
+cand (344 binary, HYDRAGEN_V2_SPEC_GRAPH=0)  343 --dflash2-probe: free 11885 -> 11835 MiB (lost 50 MiB)  PASS rc=0
 ```
+
+The third line is the attribution: the **same candidate binary** with the switch off reproduces the ctl
+number exactly, so the 344 code on the non-spec path costs nothing and the whole +30 MiB belongs to the
+spec-graph execs.
 
 so the slack is not empty on this rig — 50 MiB of the 64 is CUDA's own teardown retention with the 344
 path never entered — and the 344 path adds about 30 MiB on top of it.  That 30 MiB tracks the number of
@@ -376,6 +380,6 @@ would go.
 | gate 1 | `/var/tmp/m4c1-logs/{gate1-status.txt,ctest.log,unit-cand.log}` |
 | gate 2 | `/var/tmp/m4c1-logs/{parity-run.log,parity/*.json}` |
 | gate 3 | `/var/tmp/m4c1-logs/{gate3-status.txt,g3-sg1.log,g3-sg2.log,g3-sg3.log}` |
-| VRAM control | `/var/tmp/m4c1-logs/{vramctl-status.txt,vramctl-build-m4c1ctl.log,vramctl-build-m4c1.log}` |
+| VRAM control | `/var/tmp/m4c1-logs/{vramctl-status.txt,vramctl-build-m4c1ctl.log,vramctl-build-m4c1.log,specoff-status.txt,specoff-cand.log}` |
 | gate 4 | `/var/tmp/opt328/g344-*.out`, `/var/tmp/opt328/logs/strata-g344-*-fix.log`, `/var/tmp/opt328/traces-g344-*-fix.jsonl`, `/var/tmp/m4c1-logs/{board-status.txt,clauses.txt,turns.txt}` |
 | builds | `/var/tmp/m4c1-logs/{build-sentinel.txt,build-m4c1*.log}` |
