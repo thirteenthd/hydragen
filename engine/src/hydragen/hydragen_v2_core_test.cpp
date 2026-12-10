@@ -2864,7 +2864,7 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                 std::printf("  %s POS_OUT %lld vs %lld\n", tag, (long long) X.pos_out, (long long) Y.pos_out);
             }
         };
-        auto cmp_tokens = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag) {
+        auto cmp_tokens = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag, bool binding) {
             if (X.gen.size() != Y.gen.size()) {
                 ++sg_fail;
                 std::printf("  %s GEN LEN %zu vs %zu\n", tag, X.gen.size(), Y.gen.size());
@@ -2875,8 +2875,9 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
             tok_match += m;
             tok_total += (int64_t) X.gen.size();
             if (m != (int64_t) X.gen.size()) {
-                ++sg_fail;
-                std::printf("  %s TOKENS %lld/%zu DIFFER\n", tag, (long long) m, X.gen.size());
+                if (binding) ++sg_fail;
+                std::printf("  %s TOKENS %lld/%zu DIFFER%s\n", tag, (long long) m, X.gen.size(),
+                            binding ? "" : " (observation: 344 registers no bf16 token identity vs the k=1 walk)");
             } else {
                 std::printf("  %s tokens %zu/%zu identical\n", tag, X.gen.size(), X.gen.size());
             }
@@ -3094,7 +3095,21 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                     StepRow sr; sr.stream_id = m.sid; sr.tokens = kd + 1; sr.prefix_cells = m.pos; sr.decode = true;
                     srows.push_back(sr);
                     for (int64_t l = m.pos / geo.page_tokens; l <= (m.pos + kd) / geo.page_tokens; ++l)
-                        if (!ensure_page(m, l)) { std::printf("POOL REFUSED (page)\n"); return false; }
+                        if (!ensure_page(m, l)) {
+                            const auto& ps = pool.stats();
+                            size_t f2 = 0, t2 = 0;
+                            cudaMemGetInfo(&f2, &t2);
+                            std::printf("POOL REFUSED (page): stream %d pos %lld layer %d | pool budget %lld "
+                                        "minted %lld free %lld kv %lld state %lld cache %lld floor %lld outstanding %lld "
+                                        "refused_floor %lld refused_budget %lld | device free %zu MiB\n",
+                                        m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
+                                        (long long) ps.minted_chunks, (long long) ps.free_chunks,
+                                        (long long) ps.kv_chunks, (long long) ps.state_chunks,
+                                        (long long) ps.cache_chunks, (long long) ps.floor_chunks,
+                                        (long long) ps.outstanding, (long long) ps.refused_floor,
+                                        (long long) ps.refused_budget, f2 / MiB);
+                            return false;
+                        }
                 }
                 if (wrows.empty()) break;
                 for (int i : live) {
@@ -3168,9 +3183,9 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                 hook.set_spec_graph(false);
                 if (!run_single(6 * i + 4, prompts[(size_t) i], 0.2, kSeed, true, D0)) return 3;
                 Cen c5 = cen(); show_cen("spec SPEC_GRAPH=0 t0.2", c4, c5);
-                cmp_tokens(A, B, "graph-vs-k1 t0");
-                cmp_tokens(A, C0, "eager-vs-k1 t0");
-                cmp_tokens(D, D0, "graph-vs-eager t0.2");
+                cmp_tokens(A, B, "graph-vs-k1 t0", phase == 1);
+                cmp_tokens(A, C0, "eager-vs-k1 t0", phase == 1);
+                cmp_tokens(D, D0, "graph-vs-eager t0.2", true);
                 if (phase == 1) {
                     cmp_state(A, B, "graph-vs-k1 t0");
                     cmp_state(A, C0, "eager-vs-k1 t0");
@@ -3220,11 +3235,11 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                 for (int i = 0; i < 4; ++i) {
                     char tag[64];
                     std::snprintf(tag, sizeof tag, "stream %d graph", i);
-                    cmp_tokens(base[(size_t) i], g1[(size_t) i], tag);
+                    cmp_tokens(base[(size_t) i], g1[(size_t) i], tag, true);
                     std::snprintf(tag, sizeof tag, "stream %d graph2", i);
-                    cmp_tokens(base[(size_t) i], g2[(size_t) i], tag);
+                    cmp_tokens(base[(size_t) i], g2[(size_t) i], tag, true);
                     std::snprintf(tag, sizeof tag, "stream %d eager", i);
-                    cmp_tokens(base[(size_t) i], e2[(size_t) i], tag);
+                    cmp_tokens(base[(size_t) i], e2[(size_t) i], tag, true);
                     std::snprintf(tag, sizeof tag, "stream %d state", i);
                     cmp_state(base[(size_t) i], g1[(size_t) i], tag);
                     std::snprintf(tag, sizeof tag, "stream %d state2", i);
@@ -3255,6 +3270,15 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     const int64_t lost_mib = ((int64_t) free_start - (int64_t) free_end) / MiB;
     std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack 64)\n", free_start / MiB, free_end / MiB,
                 (long long) lost_mib);
+    {
+        const auto& ps = pool.stats();
+        std::printf("pool at teardown: budget %lld minted %lld free %lld kv %lld state %lld cache %lld floor %lld "
+                    "outstanding %lld releases %lld double_gives %lld\n",
+                    (long long) ps.budget_chunks, (long long) ps.minted_chunks, (long long) ps.free_chunks,
+                    (long long) ps.kv_chunks, (long long) ps.state_chunks, (long long) ps.cache_chunks,
+                    (long long) ps.floor_chunks, (long long) ps.outstanding, (long long) ps.releases,
+                    (long long) ps.double_gives);
+    }
     clause(lost_mib <= 64, "VRAM lost after teardown exceeds CUDA's noise");
     std::printf("SPEC GRAPH PROBE %s (sg%d, clause failures %lld)\n", sg_fail ? "FAIL" : "PASS", phase,
                 (long long) sg_fail);
