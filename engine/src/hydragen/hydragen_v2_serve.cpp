@@ -354,6 +354,11 @@ struct Slot {
     int64_t df_taps_first = 0, df_taps_rows = 0;
     bool df_taps_ready = false;
     int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
+    // §345 M4-3B: SpecPilot per-slot state.  sp_cool is the selective-draft cooldown: a draft round whose
+    // first pick's confidence fell under the honest S_req(T=C->C+1) threshold skips the full draft_launch
+    // and feeds its committed rows through context_from_dev for sp_cool more windows (8) before the ring
+    // re-probes a full draft_launch.
+    int sp_cool = 0;
 };
 
 struct Engine {
@@ -384,6 +389,25 @@ struct Engine {
     int64_t df_multi_windows = 0;      // tripwire: spec windows launched for a multi-slot-riding request
     int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
     double df_ms = 0.0;
+    // §345 M4-3B: SpecPilot, the shared-budget adaptive scheduler.  specpilot is draft_on AND
+    // HYDRAGEN_V2_SPECPILOT (default OFF per the 345 close-out msg_dc51837582ec; =1 opts in for
+    // M4-4 work; the OFF default IS the M4-3A posture in the same binary, for the paired A/B).
+    // sp_multi mirrors the drafter's pool
+    // mode.  ROUND 2 (msg_3d21f0c07720): the window-cost EWMA splits by concurrency class -
+    // sp_W_solo[1..8] is updated only by C==1 windows (seeded from the banked 344 c1graph curve),
+    // sp_W_multi[1..8] only by C>1 windows (seeded from the round-1 g345-specpilot T-curve);
+    // sp_D_solo/sp_D_multi are separate EWMA launch costs (one draft launch+finish wall), the
+    // draft-cost term the multi accept rule prices with.  df_inflight_slot names the one slot
+    // whose overlap round is live on cs_ (the drafter has ONE mapped output buffer, so at most one
+    // round's picks may cross a window boundary).
+    bool specpilot = false, sp_multi = false;
+    double sp_W_solo[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+    double sp_W_multi[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+    double sp_D_solo = 0.0, sp_D_multi = 0.0;
+    int sp_max_t = 8;
+    int df_inflight_slot = -1;
+    int64_t sp_solo_win = 0, sp_multi_win = 0, sp_multi_rounds = 0, sp_multi_proposed = 0, sp_multi_accepted = 0;
+    int64_t sp_launches = 0, sp_skips = 0, sp_ring_adopts = 0, sp_ring_resets = 0;
     // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
     // n_vocab-float DtoH per window row, into pageable host memory) and the bulk pass's open/close.
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
@@ -1227,6 +1251,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             std::fprintf(stderr, "v2 draft: end drain failed: %s\n", derr.c_str());
         E.df_ms += now_ms() - t0;
         E.df_inflight = false;
+        E.df_inflight_slot = -1;
     }
     if (v2_trace()) {
         std::fprintf(stderr, "trace end: slot=%d solo=%d finish=%s produced=%lld pos=%lld prompt=%lld\n",
@@ -1694,11 +1719,16 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
 // draft round is legal only while a single conversation owns the card: a pure single-slot decode window.
 // Anything else - two streams in flight, a stream inside its prompt - runs the standard k=1 window, and the
 // first such window after a drafted run invalidates the ring epoch once, so the next C1 turn starts clean.
-void df_begin(Engine& E, Slot& r) {
+void df_begin(Engine& E, Slot& r, int ring = 0) {
     if (r.df_started) return;
     r.df_started = true;
-    E.drafter.begin_turn(r.toks.data(), r.prompt_tokens);
+    // §345 M4-3B: the ring argument names the pool slot this conversation owns (0 in solo mode, the
+    // slot id in multi mode); the default keeps every M4-3A call site byte-identical.
+    if (E.drafter.begin_turn(r.toks.data(), r.prompt_tokens, ring)) {
+        if (E.specpilot && ring != 0) ++E.sp_ring_adopts;
+    }
     r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
+    if (E.specpilot && ring != 0) E.drafter.set_ring_owner(ring, r.id);
 }
 
 // Draft one round for the solo decoding slot: feed the bulk-captured prompt rows if they are still waiting,
@@ -1749,9 +1779,10 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         E.df_ms += now_ms() - t0;
     }
     int kd = std::min(E.k_draft_max, E.drafter.ndraft());
+    int nd = kd;
     double cum = 1.0;
     for (int j = 0; j < kd; ++j) {
-        if (d[j] < 0) { kd = j; break; }
+        if (d[j] < 0) { kd = j; nd = j; break; }
         if (E.o.draft_conf > 0.0f) {
             cum *= (double) p[j];
             if (cum < (double) E.o.draft_conf) { kd = j; break; }   // this pick and the ones behind it are untrusted
@@ -1761,6 +1792,26 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     // 64-token page boundary mid-window, so the seal/ck_save/claim work always lands at k == 0.
     const int64_t into = pos0 % E.geo.page_tokens;
     if (into != 0 && (int64_t) kd + 1 > E.geo.page_tokens - into) kd = (int) (E.geo.page_tokens - into) - 1;
+    if (E.specpilot) {
+        // §345 ROUND 2 (1): the ledger allocator governs the SOLO path too (T_cap = min(o.spec,8),
+        // rows = anchor + drafts, k=1 is the disable).  The flat-conf pick above is exactly what the
+        // SPECPILOT=0 revert posture keeps running in the same binary.
+        const int T_cap = std::min(E.sp_max_t, 8);
+        double sp_p[4][7] = {}; int sp_avail[4] = {1, 1, 1, 1}, sp_cap[4] = {1, 1, 1, 1};
+        for (int m = 0; m < nd && m < 7; ++m) sp_p[0][m] = (double) p[m];
+        sp_avail[0] = nd + 1;                       // anchor + every collected pick
+        int cap = T_cap;
+        if (into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));
+        cap = std::min(cap, (int) std::min<int64_t>(8, r.max_new - r.produced));
+        cap = std::min(cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
+        sp_cap[0] = std::max(cap, 1);
+        const double conf_floor = E.o.draft_conf > 0.0f ? (double) E.o.draft_conf : 0.0;
+        const hydragen::SpecPilotPlan pl =
+            hydragen::specpilot_allocate(1, sp_p, sp_avail, sp_cap, E.sp_W_solo, T_cap,
+                                         conf_floor, E.sp_D_solo);
+        kd = pl.k[0] - 1;
+        E.sp_D_solo = 0.9 * E.sp_D_solo + 0.1 * (now_ms() - t0);
+    }
     if (kd < 1) return 0;
     for (int j = 0; j < kd; ++j) out[j] = d[j];
     return kd;
@@ -1841,6 +1892,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    if (E.specpilot) { hydragen::specpilot_note_window(E.sp_W_solo, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
     // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
     // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
@@ -1878,6 +1930,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         if (E.drafter.draft_launch(E.hook.tap_row(0), n_keep, pos0, emitted.back(), derr)) {
             ++E.df_launches;
             E.df_inflight = true;
+            E.df_inflight_slot = r.id;
         } else {
             std::fprintf(stderr, "v2 draft: overlap launch failed: %s\n", derr.c_str());
         }
@@ -1924,6 +1977,280 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     return true;
 }
 
+// §345 M4-3B: one multi-stream speculative window under SpecPilot.  Every decoding stream owns its own
+// drafter ring (ring = slot id), the allocator hands out the shared T budget (canonical descending-k_i
+// row order - load-bearing for the §344 spec-graph key collapse), and the window carries each stream's
+// anchor row plus its k_i draft rows.  Returns 1 = a window ran, 0 = the allocator declined (all k_i
+// zero: the standard path runs this window), -1 = error (E.err set; the caller ends the window).
+int run_spec_window_multi(Engine& E) {
+    std::vector<Slot*> act;
+    for (auto& r : E.slots)
+        if (r.active && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
+    const int C = (int) act.size();
+    if (C < 2 || C > 4) return 0;
+    // §345 ROUND 2 (2c): the honest cooldown threshold.  Whenever the best FIRST-draft confidence p_0
+    // sits below the acceptance even the cheapest C->C+1 growth needs, a full draft round cannot pay
+    // for itself: skip the launch and feed the committed 1-row tap (df_skip_rem = 8, up from 3).
+    const double sp_sreq = hydragen::specpilot_sreq(C, E.sp_W_multi, E.sp_D_multi);
+    // ---- draft rounds.  The drafter has ONE mapped output buffer and cs_ is strictly ordered, so at
+    // most one round (the stream the last window kicked) may be in flight; the other rounds run
+    // launch+finish back to back here, each still beside the executor stream.  A cooling-down stream
+    // feeds its committed rows through context_from_dev (~0.15 ms, ring stays live) and proposes
+    // nothing until the cooldown expires.
+    int32_t dset[4][7];
+    double prob[4][7];
+    int avail[4] = {0, 0, 0, 0};
+    // The mapped output h_out_ is single buffered: the in-flight round's picks must be read before any
+    // fresh round writes the -1 sentinels, so collect it FIRST, whatever stream it belongs to.
+    for (int i = 0; i < C; ++i) {
+        if (!(E.df_inflight && E.df_inflight_slot == act[i]->id)) continue;
+        E.df_inflight = false; E.df_inflight_slot = -1;
+        std::string derr;
+        int32_t d[7]; float p[7];
+        const double t0 = now_ms();
+        bool have = false;
+        if (E.drafter.draft_finish(d, p, derr)) have = true;
+        else std::fprintf(stderr, "v2 draft: multi collect failed: %s\n", derr.c_str());
+        E.df_ms += now_ms() - t0;
+        if (have) {
+            int a = 0;
+            for (int m = 0; m < E.drafter.ndraft(); ++m) {
+                if (d[m] < 0) break;
+                dset[i][a] = d[m]; prob[i][a] = (double) p[m]; ++a;
+            }
+            avail[i] = a;
+            if (a > 0 && prob[i][0] < sp_sreq) act[i]->sp_cool = 8;
+        }
+    }
+    for (int i = 0; i < C; ++i) {
+        Slot& r = *act[i];
+        const int ring = r.id;
+        if (!r.df_started) df_begin(E, r, ring);
+        if (r.df_taps_ready) {
+            if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync before tap feed"; return -1; }
+            std::string ferr;
+            if (!E.drafter.context_from_host(r.df_host_taps, r.df_taps_rows, r.df_taps_first, ferr, ring))
+                std::fprintf(stderr, "v2 draft: prompt tap feed failed: %s\n", ferr.c_str());
+            r.df_taps_ready = false;
+            if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+        }
+        std::string derr;
+        const double t0 = now_ms();
+        bool have = false;
+        int32_t d[7]; float p[7];
+        if (avail[i] > 0) {
+            // the pre-pass already collected this stream's in-flight round into dset/prob
+        } else if (r.sp_cool > 0) {
+            --r.sp_cool;
+            ++E.sp_skips;
+            // ROUND 2 (2c): the cooldown feed is the committed 1-ROW tap only - enough to keep the
+            // ring's context continuous at ~0.15 ms, no draft work.
+            if (r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos) {
+                if (!E.drafter.context_from_dev(E.hook.tap_row((size_t) r.df_src_row), 1,
+                                                r.df_src_pos, derr, ring))
+                    std::fprintf(stderr, "v2 draft: cooldown feed failed: %s\n", derr.c_str());
+            }
+        } else if (r.df_src_n >= 1 && r.df_src_row >= 0 && r.df_src_pos + r.df_src_n == r.pos &&
+                   r.pos + 8 < E.o.max_context) {
+            if (E.drafter.draft_launch(E.hook.tap_row((size_t) r.df_src_row), r.df_src_n,
+                                        r.df_src_pos, r.toks[(size_t) r.pos], derr, ring)) {
+                ++E.df_launches; ++E.sp_launches;
+                if (E.drafter.draft_finish(d, p, derr)) have = true;
+                else std::fprintf(stderr, "v2 draft: multi finish failed: %s\n", derr.c_str());
+            } else {
+                std::fprintf(stderr, "v2 draft: multi launch failed: %s\n", derr.c_str());
+            }
+            const double dt = now_ms() - t0;
+            E.df_ms += dt;
+            E.sp_D_multi = 0.9 * E.sp_D_multi + 0.1 * dt;   // ROUND 2 (2b): launch-cost EWMA
+        }
+        if (have) {
+            int a = 0;
+            for (int m = 0; m < E.drafter.ndraft(); ++m) {
+                if (d[m] < 0) break;
+                dset[i][a] = d[m]; prob[i][a] = (double) p[m]; ++a;
+            }
+            avail[i] = a;
+            // Selective-draft cooldown (ledger 345 ROUND 2, 2c): a round whose FIRST pick cannot beat
+            // the honest C->C+1 threshold S_req means the lineage drifted; feed the committed row for
+            // eight windows before re-probing a full round.
+            if (a > 0 && prob[i][0] < sp_sreq) r.sp_cool = 8;
+        }
+    }
+    // ---- the shared-budget allocation.  Caps: per-stream k_max (the ledger rule), the 334-B3 page-edge
+    // law (a run may not straddle a 64-cell page), remaining max_new, and the context guard the solo
+    // draft uses (the block needs 8 free cells past the run).
+    const int T_cap = std::min(E.sp_max_t, 8);
+    const int kmax = hydragen::specpilot_kmax(C, T_cap);
+    const double conf_floor = E.o.draft_conf > 0.0f ? (double) E.o.draft_conf : 0.0;
+    int cap_rows[4], avail_rows[4];
+    for (int i = 0; i < C; ++i) {
+        Slot& r = *act[i];
+        int cap = kmax;                                        // rows, anchor included (ROUND 2)
+        const int64_t into = r.pos % E.geo.page_tokens;
+        if (into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));
+        cap = std::min(cap, (int) std::min<int64_t>(8, r.max_new - r.produced));
+        cap = std::min(cap, (int) std::min<int64_t>(8, E.o.max_context - r.pos - 8));
+        cap_rows[i] = std::max(cap, 1);
+        avail_rows[i] = avail[i] + 1;                          // anchor + collected picks
+    }
+    const hydragen::SpecPilotPlan pl =
+        hydragen::specpilot_allocate(C, prob, avail_rows, cap_rows, E.sp_W_multi, T_cap,
+                                     conf_floor, E.sp_D_multi);
+    if (pl.T <= C) return 0;   // every stream disabled (k_i=1): the standard path runs this window
+    int dk[4];                                                 // drafts per stream = rows - 1
+    for (int i = 0; i < C; ++i) dk[i] = pl.k[i] - 1;
+    // conc_max recording, exactly as the standard path does, so wave bucketing sees these windows.
+    for (auto* rp : act) if (rp->conc_max < (int64_t) C) rp->conc_max = C;
+    // ---- front page work per stream: the exact standard-path sequence (seal_pages + ck_save at a fresh
+    // boundary, claim_page with the checkpoint-eviction retry, push_tables on claim).  The page-edge cap
+    // above guarantees the boundary arrives as the run's first cell, so this mirrors the k == 0 law.
+    for (int oi = 0; oi < C; ++oi) {
+        Slot& r = *act[pl.order[oi]];
+        const int64_t pos0 = r.pos;
+        if (pos0 % E.geo.page_tokens == 0) {
+            const int64_t logical = pos0 / E.geo.page_tokens - 1;
+            if (pos0 > 0 && (int64_t) r.keys.size() <= logical) {
+                seal_pages(E, r, logical);
+                if (!no_window_save()) ck_save(E, r, "window");
+            }
+            bool got = claim_page(E, r);
+            if (!got && !E.ckpt.empty()) {
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                E.ckpt.clear();
+                ++E.prefix_pressure;
+                got = claim_page(E, r);
+            }
+            if (!got) {
+                std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                std::fflush(stdout);
+                return -1;
+            }
+            if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return -1; }
+        }
+    }
+    // ---- rows in CANONICAL descending-k_i order (load-bearing: the §344 spec-graph key names the
+    // per-row group id by first appearance, so the C! row permutations of one k-multiset must collapse
+    // to one key).
+    std::vector<CompositionHook::WindowRow> wrows;
+    std::vector<StepRow> srows;
+    int row_of[4];
+    wrows.reserve((size_t) pl.T); srows.reserve((size_t) C);
+    for (int oi = 0; oi < C; ++oi) {
+        const int i = pl.order[oi];
+        Slot& r = *act[i];
+        const int64_t pos0 = r.pos;
+        const int k = dk[i];
+        row_of[i] = (int) wrows.size();
+        CompositionHook::WindowRow w;
+        w.stream_id = r.id; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
+        w.need_logits = true; w.speculative = (k >= 1);
+        wrows.push_back(w);
+        for (int j = 0; j < k; ++j) {
+            CompositionHook::WindowRow dr;
+            dr.stream_id = r.id; dr.token = dset[i][j]; dr.pos = pos0 + j + 1; dr.first = false;
+            dr.need_logits = true; dr.speculative = true;
+            wrows.push_back(dr);
+        }
+        StepRow sr; sr.stream_id = r.id; sr.tokens = k + 1; sr.prefix_cells = pos0; sr.decode = true;
+        srows.push_back(sr);
+    }
+    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR begin_window: %s\n", E.err.c_str()); return -1; }
+    StepBatch batch; batch.rows = srows;
+    WideBatchExecutor::Stats st;
+    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
+    if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync"; return -1; }
+    ++E.windows;
+    E.rows_total += (int64_t) wrows.size();
+    E.ms_window_sum += st.ms_window;
+    hydragen::specpilot_note_window(E.sp_W_multi, (int) wrows.size(), st.ms_window);
+    ++E.sp_multi_win;
+    // ---- verify per stream, in canonical order: read each row's OWN logits and sample with the slot's
+    // own sampler and rng - the exact k=1 sampler - so the emitted sequence follows the target model's
+    // distribution at every temperature and stays seed-reproducible against the k=1 arm.
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    std::vector<float> row((size_t) n_vocab), first_row;
+    for (int oi = 0; oi < C; ++oi) {
+        const int i = pl.order[oi];
+        Slot& r = *act[i];
+        const int64_t pos0 = r.pos;
+        const int k = dk[i];
+        const int base = row_of[i];
+        std::vector<int32_t> emitted;
+        emitted.reserve((size_t) k + 1);
+        int n_keep = k + 1;
+        for (int j = 0; j <= k; ++j) {
+            const float* lg = E.hook.logits_row((size_t) base + j);
+            if (!lg) { E.err = "spec window logits row missing"; return -1; }
+            const double tl0 = now_ms();
+            cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+            E.ms_logits_sum += now_ms() - tl0;
+            if (j == 0) first_row = row;
+            const int32_t t = sample_row(row.data(), n_vocab, r, r.rng);
+            emitted.push_back(t);
+            n_keep = j + 1;
+            if (j < k && t != dset[i][j]) break;
+            if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
+            if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
+        }
+        const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end();
+        // Overlap the NEXT round for the last continuing stream only (one mapped output buffer): kick it
+        // on cs_ before the commit/flush below, exactly as the solo Fix B kick does.  Its taps (this
+        // window's rows base..base+n_keep-1) are device-synced above.
+        const bool cont = !eos && !r.stop_req &&
+                          r.produced + (int64_t) emitted.size() < r.max_new;
+        if (cont && oi == C - 1 && r.sp_cool <= 0 &&
+            r.produced + (int64_t) emitted.size() + 1 < r.max_new &&
+            pos0 + n_keep + 8 < E.o.max_context) {
+            std::string derr;
+            if (E.drafter.draft_launch(E.hook.tap_row((size_t) base), n_keep, pos0, emitted.back(), derr, r.id)) {
+                ++E.df_launches; ++E.sp_launches;
+                E.df_inflight = true; E.df_inflight_slot = r.id;
+            } else {
+                std::fprintf(stderr, "v2 draft: multi kick failed: %s\n", derr.c_str());
+            }
+        }
+        if (k >= 1) {
+            if (!E.hook.commit_speculative((int64_t) r.id, n_keep, E.ex.stream(), E.err)) {
+                std::printf("ERR commit_speculative: %s\n", E.err.c_str()); return -1;
+            }
+        }
+        // Census, transcript, and the source rows for the next draft (k=0 streams ran a plain row: the
+        // window feed below is not reached by this path, so record their committed row here).
+        if (k >= 1) {
+            ++E.df_rounds; E.df_proposed += k; E.df_accepted += n_keep;
+            r.df_offered += k; r.df_taken += n_keep - 1;
+            ++E.sp_multi_rounds; E.sp_multi_proposed += k; E.sp_multi_accepted += n_keep;
+        }
+        E.drafter.note_tokens(emitted.data(), (int64_t) emitted.size(), pos0 + 1, r.id);
+        r.pos = pos0 + n_keep;
+        r.df_src_row = base; r.df_src_n = n_keep; r.df_src_pos = pos0;
+        // Emit, in order, exactly the k=1 protocol.
+        for (size_t j = 0; j < emitted.size(); ++j) {
+            const int32_t best = emitted[j];
+            const int64_t fed = pos0 + (int64_t) j;
+            ++r.produced;
+            if (r.produced == 1) log_logit_topk(r, first_row.data(), n_vocab, best);
+            if (r.produced == 1 && E.o.res_break_swaps >= 0) E.hook.residency_break(E.o.res_break_swaps);
+            const bool eos_t = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
+            if (v2_trace()) {
+                std::fprintf(stderr, "trace out %s: slot=%d tok=%d fed=%lld produced=%lld specm\n",
+                             r.solo ? "T" : "BT", r.id, (int) best, (long long) fed, (long long) r.produced);
+                std::fflush(stderr);
+            }
+            if (r.solo || !r.admission_done) std::printf("T %d\n", (int) best);
+            else std::printf("BT %d %d\n", r.id, (int) best);
+            std::fflush(stdout);
+            if (eos_t && !r.ignore_eos) { log_eos_stop(r, best, fed); end_slot(E, r, "stop"); break; }
+            if (r.produced >= r.max_new) { end_slot(E, r, "length"); break; }
+            if (r.stop_req) { end_slot(E, r, "cancel"); break; }
+            r.toks.push_back(best);
+        }
+    }
+    return 1;
+}
+
 // ------------------------------------------------------------------ the window
 bool run_window(Engine& E) {
     // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
@@ -1941,7 +2268,51 @@ bool run_window(Engine& E) {
         // conc_max is per-request (the recording loop below raises it on every window the request rides),
         // so a single-slot token before the second slot arrives is legitimately C1, and a request that ever
         // rode a multi-slot window never drafts again.  No wave-id heuristics.
-        if (n_act == 1 && pure_decode) {
+        // §345 M4-3B: SpecPilot replaces the M4-3A C1-only latch and the invalidate-on-transition rule.
+        // The pool mode follows the live width: one decoding stream rides the solo ring (ring 0, the
+        // M4-3A geometry, byte-identical posture); two to four ride their own rings and share one T
+        // budget.  A mode flip drains the overlap round, bumps every ring epoch (O(1), no GPU work) and
+        // re-arms every turn.
+        if (E.specpilot) {
+            // The ring index IS the slot id, which is only honest while every active slot id fits the
+            // pool's kRings rings.  The board pins --batch 4; a wider batch keeps the standard path.
+            bool rings_ok = true;
+            for (auto& r : E.slots)
+                if (r.active && r.pos < (int64_t) r.toks.size() && r.id >= hydragen::Dflash2Drafter::kRings)
+                    rings_ok = false;
+            const bool want_multi = (n_act >= 2 && n_act <= 4) && rings_ok;
+            if (want_multi != E.sp_multi) {
+                if (E.df_inflight) {
+                    int32_t d[8]; float p[8]; std::string derr;
+                    const double t0 = now_ms();
+                    if (!E.drafter.draft_finish(d, p, derr))
+                        std::fprintf(stderr, "v2 draft: mode drain failed: %s\n", derr.c_str());
+                    E.df_ms += now_ms() - t0;
+                    E.df_inflight = false; E.df_inflight_slot = -1;
+                }
+                E.drafter.set_multi_mode(want_multi);
+                E.sp_multi = want_multi;
+                ++E.sp_ring_resets;
+                for (auto& r : E.slots) {
+                    r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1; r.sp_cool = 0;
+                }
+            }
+            if (n_act == 1 && pure_decode) {
+                Slot& r = E.slots[(size_t) only];
+                if (r.conc_max <= 1 && r.max_new - r.produced > 1) {
+                    int32_t dset[8];
+                    const int kd = df_draft(E, r, dset);
+                    if (kd > 0) {
+                        if (!run_spec_window(E, r, dset, kd)) return false;
+                        return true;
+                    }
+                }
+            } else if (n_act >= 2 && n_act <= 4 && pure_decode && rings_ok) {
+                const int ran = run_spec_window_multi(E);
+                if (ran < 0) { std::printf("ERR spec window multi: %s\n", E.err.c_str()); return false; }
+                if (ran > 0) return true;
+            }
+        } else if (n_act == 1 && pure_decode) {
             Slot& r = E.slots[(size_t) only];
             if (r.conc_max <= 1) {
                 E.draft_multi = false;
@@ -1977,6 +2348,7 @@ bool run_window(Engine& E) {
                 std::fprintf(stderr, "v2 draft: drain failed: %s\n", derr.c_str());
             E.df_ms += now_ms() - t0;
             E.df_inflight = false;
+            E.df_inflight_slot = -1;
         }
     }
     std::vector<CompositionHook::WindowRow> wrows;
@@ -2114,6 +2486,23 @@ bool run_window(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    // §345 M4-3B: fold this window's measured cost into the SpecPilot table when it was a pure decode
+    // window - the same quantity the allocator prices with.  Prefill rows make the sample meaningless
+    // for the decode budget, so they are skipped.
+    if (E.specpilot) {
+        bool all_decode = true;
+        for (const auto& w : wrows)
+            if (w.pos < E.slots[(size_t) w.stream_id].prompt_tokens) { all_decode = false; break; }
+        // ROUND 2 (2a): fold into the table for this window's CONCURRENCY CLASS - distinct streams in
+        // the window decide it (a pure decode window's C is its stream count).
+        if (all_decode) {
+            int n_cls = 0;
+            for (const auto& r : E.slots)
+                if (r.active && r.pos < (int64_t) r.toks.size()) ++n_cls;
+            hydragen::specpilot_note_window(n_cls <= 1 ? E.sp_W_solo : E.sp_W_multi,
+                                            (int) wrows.size(), st.ms_window);
+        }
+    }
     // §343 M4-2: the drafter's window feed.  A single-slot window's rows are consecutive cells, and the tap
     // capture (enable_taps armed at start-up) left their tap rows in tap_dev_ - feed them into the ring now,
     // while the taps are fresh.  This covers prompt cells (the draft block only ever carries the LAST
@@ -2121,6 +2510,31 @@ bool run_window(Engine& E) {
     // never reach here: their rejected rows must stay out of the ring, and their committed rows ride inside
     // the next draft graph's record_context.
     if (E.draft_on && !wrows.empty()) {
+        if (E.specpilot) {
+            // §345 M4-3B: feed every slot's OWN ring with its rows in this window (the standard path's
+            // build order keeps a slot's rows consecutive).  In multi mode each slot owns ring = its id;
+            // in solo mode the single slot owns ring 0 and the M4-3A feed law (solo && conc_max <= 1)
+            // still decides whether the ring is worth feeding at all.
+            size_t fi = 0;
+            while (fi < wrows.size()) {
+                size_t fj = fi;
+                while (fj < wrows.size() && wrows[fj].stream_id == wrows[fi].stream_id) ++fj;
+                Slot& fr = E.slots[(size_t) wrows[fi].stream_id];
+                const bool feed = E.sp_multi || (fr.solo && fr.conc_max <= 1);
+                if (feed) {
+                    const int ring = E.sp_multi ? fr.id : 0;
+                    if (!fr.df_started) df_begin(E, fr, ring);
+                    if (!E.drafter.context_from_dev(E.hook.tap_row(fi), (int64_t) (fj - fi), wrows[fi].pos,
+                                                    E.err, ring))
+                        std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
+                    std::vector<int32_t> ftok;
+                    ftok.reserve(fj - fi);
+                    for (size_t q = fi; q < fj; ++q) ftok.push_back(wrows[q].token);
+                    E.drafter.note_tokens(ftok.data(), (int64_t) (fj - fi), wrows[fi].pos, ring);
+                }
+                fi = fj;
+            }
+        } else {
         bool one_slot = true;
         for (const auto& w : wrows) if (w.stream_id != wrows[0].stream_id) { one_slot = false; break; }
         Slot& fr = E.slots[(size_t) wrows[0].stream_id];
@@ -2136,6 +2550,7 @@ bool run_window(Engine& E) {
             ftok.reserve(wrows.size());
             for (const auto& fw : wrows) ftok.push_back(fw.token);
             E.drafter.note_tokens(ftok.data(), (int64_t) ftok.size(), wrows[0].pos);
+        }
         }
     }
 
@@ -2380,12 +2795,24 @@ int main(int argc, char** argv) {
         }
         E.draft_on = true;
         E.k_draft_max = std::min(7, std::max(0, o.spec - 1));   // ledger 343: T = 1 + k_draft <= K
+        // §345 M4-3B close-out (disposition msg_dc51837582ec): SpecPilot is OFF by default — the
+        // shipped --draft dflash2 posture is the proven M4-3A one; SPECPILOT=1 opts in for M4-4.
+        // =0 keeps the exact M4-3A posture in the SAME binary (paired same-binary control clause).
+        E.specpilot = env_bool("HYDRAGEN_V2_SPECPILOT", false);
+        E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HYDRAGEN_V2_SPECPILOT_MAX_T", 8)));
+        // The multi-mode graphs must exist before the first multi round; capture them once here, at
+        // startup, exactly like the solo set.  (=0 never captures them: the M4-3A posture spends nothing.)
+        if (E.specpilot && !E.drafter.prepare_multi(E.err)) {
+            std::fprintf(stderr, "ERR drafter prepare_multi: %s\n", E.err.c_str());
+            return 3;
+        }
         std::fprintf(stderr, "hydragen v2 serve draft: dflash2 layers=%d hidden=%d vram=%lld MiB head=%s "
-                             "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f\n",
+                             "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f specpilot=%s max_t=%d\n",
                      (int) E.drafter.tap_layers().size(), E.drafter.hidden(),
                      (long long) (E.drafter.vram_bytes() >> 20), E.draft_vocab_head ? "vocab" : "native",
                      (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes,
-                     E.drafter.ms_capture, E.k_draft_max, (double) o.draft_conf);
+                     E.drafter.ms_capture, E.k_draft_max, (double) o.draft_conf,
+                     E.specpilot ? "on" : "off", E.sp_max_t);
         std::fflush(stderr);
     }
 
@@ -2876,6 +3303,35 @@ int main(int argc, char** argv) {
                      (long long) E.drafter.ring_invalidations, (long long) E.drafter.ctx_rows,
                      (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes,
                      (long long) E.df_multi_windows);
+        // §345 M4-3B: the SpecPilot census.  solo_spec_win / multi_spec_win count the speculative
+        // windows the scheduler ran; multi_mean_acc = accepted rows / drafted stream-windows (anchor
+        // included).  W_T is the live EWMA window-cost table the allocator priced with.  Every field
+        // is 0 with SPECPILOT off (the M4-3A posture), and with the drafter never opened the line
+        // still prints `off` + zeros, so shipped SPEC-OFF keeps its census zeros and the gate-2
+        // clause can read multi_spec_win 0 directly.
+        {
+            const double sp_mean = E.sp_multi_rounds > 0
+                ? (double) E.sp_multi_accepted / (double) E.sp_multi_rounds : 0.0;
+            std::fprintf(stderr, "v2 serve specpilot: %s solo_spec_win %lld multi_spec_win %lld "
+                                 "multi_rounds %lld multi_proposed %lld multi_accepted %lld "
+                                 "multi_mean_acc %.2f "
+                                 "multi_draft_launches %lld multi_draft_skips %lld "
+                                 "multi_ring_adopts %lld multi_ring_resets %lld "
+                                 "W_solo %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f "
+                                 "W_multi %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f "
+                                 "D_solo %.2f D_multi %.2f\n",
+                         E.specpilot ? "on" : "off",
+                         (long long) E.sp_solo_win, (long long) E.sp_multi_win,
+                         (long long) E.sp_multi_rounds,
+                         (long long) E.sp_multi_proposed, (long long) E.sp_multi_accepted, sp_mean,
+                         (long long) E.sp_launches, (long long) E.sp_skips,
+                         (long long) E.sp_ring_adopts, (long long) E.sp_ring_resets,
+                         E.sp_W_solo[1], E.sp_W_solo[2], E.sp_W_solo[3], E.sp_W_solo[4],
+                         E.sp_W_solo[5], E.sp_W_solo[6], E.sp_W_solo[7], E.sp_W_solo[8],
+                         E.sp_W_multi[1], E.sp_W_multi[2], E.sp_W_multi[3], E.sp_W_multi[4],
+                         E.sp_W_multi[5], E.sp_W_multi[6], E.sp_W_multi[7], E.sp_W_multi[8],
+                         E.sp_D_solo, E.sp_D_multi);
+        }
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

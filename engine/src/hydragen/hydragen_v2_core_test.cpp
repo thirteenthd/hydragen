@@ -480,6 +480,108 @@ static void test_df2_index() {
     }
 }
 
+// §345 M4-3B: the SpecPilot allocator, with no GPU.  The gate-4 posture is decided by this function on
+// every decode window, so its greedy marginal growth, the k_max ceilings, the conf_floor and the
+// canonical descending-k_i order are unit-checked before any board time is spent.
+static void test_specpilot_alloc() {
+    std::printf("[specpilot_alloc]\n");
+    const double W[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};   // W_solo seed
+    const double Wm[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};  // W_multi seed
+    // The k_max ceilings (the ledger rule, ROWS incl. anchor): C==1 -> T_cap, C==2 -> min(4, T_cap-1),
+    // C>=3 -> min(3, T_cap-C+1).
+    CHECK(hydragen::specpilot_kmax(1, 8) == 8 && hydragen::specpilot_kmax(2, 8) == 4 &&
+          hydragen::specpilot_kmax(3, 8) == 3 && hydragen::specpilot_kmax(4, 8) == 3, "k_max ceilings");
+    CHECK(hydragen::specpilot_kmax(4, 5) == 2 && hydragen::specpilot_kmax(2, 3) == 2,
+          "k_max ceilings at tight T_cap");
+    double p[4][7];
+    int avail[4], cap[4];
+    // ROUND 2 (2b): k_i is ROWS and starts at 1 (the disable).  Strong drafts at C=2 (D=0): growth
+    // stops where the marginal rule crosses - at T=6 the step 5.42*8.3/52.2 = 0.862 exceeds the best
+    // remaining S = 0.9^3 = 0.729.
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+    avail[0] = avail[1] = 8; cap[0] = cap[1] = 4;
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 3 && pl.k[1] == 3 && pl.T == 6, "C=2 strong drafts grow to T=6 (k=%d,%d T=%d)",
+              pl.k[0], pl.k[1], pl.T);
+        CHECK(pl.order[0] == 0 && pl.order[1] == 1, "ties break by stream index");
+    }
+    // Weak drafts: EVERY stream stays at the k_i=1 disable (anchor row, zero drafts) - the posture
+    // never drops below it (k_i=0 would starve a stream).
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.05;
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 1 && pl.k[1] == 1 && pl.T == 2, "weak drafts keep the (1,1) disable");
+    }
+    // conf_floor gates growth where the marginal rule alone would pass: at p=0.8 the run reaches
+    // (3,2) T=5 with no floor (the T=5 step 4.24*7.7/44.5 = 0.734 exceeds the best S = 0.8^2 = 0.64),
+    // but a 0.9 floor sits above S=0.8 and blocks even the first growth.
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.8;
+    {
+        const hydragen::SpecPilotPlan g = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(g.k[0] == 3 && g.k[1] == 2 && g.T == 5, "p=0.8 grows to (3,2) with no floor (k=%d,%d T=%d)",
+              g.k[0], g.k[1], g.T);
+        const hydragen::SpecPilotPlan f = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.9, 0.0);
+        CHECK(f.k[0] == 1 && f.k[1] == 1, "conf_floor 0.9 blocks the S=0.8 growth");
+    }
+    // ROUND 2 (2b) draft-cost term at C>1: the FIRST draft on a stream pays D_launch on top of dW.
+    // At C=4 with the W_multi seed, D=0 grows to T=8 (k=(2,2,2,2)); D=50 makes even the cheapest
+    // growth need S > 4*(9.3+50)/46.5 = 5.10, so every stream stays disabled at T=4.
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.9;
+    avail[0] = avail[1] = avail[2] = avail[3] = 8;
+    cap[0] = cap[1] = cap[2] = cap[3] = 3;
+    {
+        const hydragen::SpecPilotPlan g = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(g.T == 8 && g.k[0] == 2 && g.k[1] == 2 && g.k[2] == 2 && g.k[3] == 2,
+              "C=4 D=0 grows to T=8 (k=%d,%d,%d,%d T=%d)", g.k[0], g.k[1], g.k[2], g.k[3], g.T);
+        const hydragen::SpecPilotPlan d = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 50.0);
+        CHECK(d.T == 4 && d.k[0] == 1 && d.k[1] == 1 && d.k[2] == 1 && d.k[3] == 1,
+              "C=4 D=50 disables every stream (T=%d)", d.T);
+    }
+    // The monotonic marginal step dW = max(5.0, W[T+1]-W[T]): a FLAT cost table still prices each
+    // row at 5.0 ms, so growth stops at E*5/30 > 0.9, i.e. E > 5.4: four growths, T=6.
+    const double Wf[9] = {0.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0};
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, Wf, 8, 0.0, 0.0);
+        CHECK(pl.T == 6 && pl.k[0] == 3 && pl.k[1] == 3, "dW floor 5.0 on a flat table (T=%d)", pl.T);
+    }
+    // A stream with nothing available (or capped below 1 by the page-edge law) still rides its anchor
+    // row: k_i = 1, never 0.
+    for (int m = 0; m < 7; ++m) p[0][m] = 0.05;
+    avail[0] = 0; cap[0] = 0;
+    for (int m = 0; m < 7; ++m) p[1][m] = 0.9;
+    {
+        const hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(2, p, avail, cap, W, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 1 && pl.k[1] >= 2, "avail/cap 0 still rides the anchor row (k=%d,%d)",
+              pl.k[0], pl.k[1]);
+    }
+    // Canonical descending-k_i order: the row order is a function of the k multiset alone, so every
+    // permutation of the same posture collapses to one spec-graph key.
+    for (int i = 0; i < 4; ++i) for (int m = 0; m < 7; ++m) p[i][m] = 0.01;
+    for (int m = 0; m < 7; ++m) p[0][m] = 0.9;
+    avail[0] = avail[1] = avail[2] = avail[3] = 8;
+    cap[0] = cap[1] = cap[2] = cap[3] = 3;
+    {
+        hydragen::SpecPilotPlan pl = hydragen::specpilot_allocate(4, p, avail, cap, Wm, 8, 0.0, 0.0);
+        CHECK(pl.k[0] == 3 && pl.k[1] == 1 && pl.k[2] == 1 && pl.k[3] == 1 && pl.T == 6,
+              "C=4 one-strong-stream posture (k=%d,%d,%d,%d T=%d)", pl.k[0], pl.k[1], pl.k[2], pl.k[3], pl.T);
+        CHECK(pl.order[0] == 0 && pl.order[1] == 1 && pl.order[2] == 2 && pl.order[3] == 3,
+              "descending-k order puts the grown stream first, ties by index");
+    }
+    // ROUND 2 (2c) S_req: the honest C->C+1 threshold.  C=4 W_multi D=0: 4*9.3/46.5 = 0.800;
+    // D=50: 4*59.3/46.5 = 5.103; solo C=1: 6.5/19.5 = 0.333 (no D term at C==1).
+    CHECK(std::abs(hydragen::specpilot_sreq(4, Wm, 0.0) - 4.0 * 9.3 / 46.5) < 1e-9, "S_req C=4 D=0");
+    CHECK(std::abs(hydragen::specpilot_sreq(4, Wm, 50.0) - 4.0 * 59.3 / 46.5) < 1e-9, "S_req C=4 D=50");
+    CHECK(std::abs(hydragen::specpilot_sreq(1, W, 50.0) - 6.5 / 19.5) < 1e-9, "S_req solo excludes D");
+    // The EWMA fold: alpha 0.08, out-of-table samples ignored.
+    double Wt[9] = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+    hydragen::specpilot_note_window(Wt, 4, 100.0);
+    CHECK(std::abs(Wt[4] - (0.92 * 38.4 + 0.08 * 100.0)) < 1e-9, "EWMA alpha 0.08");
+    hydragen::specpilot_note_window(Wt, 9, 100.0);
+    hydragen::specpilot_note_window(Wt, 4, -1.0);
+    CHECK(std::abs(Wt[4] - (0.92 * 38.4 + 0.08 * 100.0)) < 1e-9, "out-of-table and non-positive samples ignored");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -490,6 +592,7 @@ int unit_tests() {
     test_state_pool_and_gate();
     test_step_laws();
     test_df2_index();
+    test_specpilot_alloc();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -3314,6 +3417,666 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     return sg_fail ? 1 : 0;
 }
 
+// §345 M4-3B: mp1/mp2/mp3 - the gate-3 proofs for the partitioned ring pool and the SpecPilot scheduler
+// (--specpilot-probe --mp 1|2|3).  mp1 is the mechanism proof: the pool's VRAM, the captured graphs'
+// wait-node law, and a clean Solo->Multi->Solo switch with real draft rounds on every ring.  mp2 is the
+// load-bearing law: a C=4 walk driven by REAL DFlash2 drafts through the SpecPilot allocator, in the
+// canonical descending-k_i row order, must be bit-identical to the k=1 walk on every stream at temp 0
+// AND temp 0.2 with a fixed seed, with the state tiles matching to rel_L2 < 1e-5.  mp3 is the shipped
+// bf16 sanity: no NaN, exact positions, state norms within 1.25x, the mechanism counters clean.
+int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string& pack_path,
+                         const std::string& vocab_path, int kdraft, int phase, bool hits) {
+    if (phase < 1 || phase > 3) { std::printf("--mp wants 1, 2 or 3\n"); return 2; }
+    if (pack_path.empty()) { std::printf("mp probes want --dflash2-pack <DF2P pack>\n"); return 2; }
+    (void) kdraft;
+    g_gdn_bf16 = (phase == 3);
+    std::printf("== M4-3B specpilot probe mp%d: gdn-state=%s gen=%lld pack=%s ==\n", phase,
+                g_gdn_bf16 ? "bf16" : "fp32", (long long) gen, pack_path.c_str());
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_p = (int64_t) prompts.size();
+    if (phase >= 2 && n_p < 4) { std::printf("mp2/mp3 want four prompt files (C=4)\n"); return 2; }
+    for (int64_t i = 0; i < n_p; ++i)
+        std::printf("prompt %lld: %zu tokens (the walk runs to prompt_len + %lld)\n",
+                    (long long) i, prompts[(size_t) i].size(), (long long) gen);
+
+    size_t free_start = 0, total_b = 0;
+    cudaMemGetInfo(&free_start, &total_b);
+    int64_t kv_leaks = -1, pool_leaks = -1, spec_keys_at_teardown = -1;
+
+    int64_t mp_fail = 0;
+    auto clause = [&](bool ok, const char* what) {
+        if (!ok) { ++mp_fail; std::printf("  CLAUSE FAIL: %s\n", what); }
+    };
+    int64_t tok_match = 0, tok_total = 0, nan_all = 0;
+    int64_t rep_all = 0, repfail_all = 0, eager_all = 0, spin_all = 0, cap_all = 0, keys_max = 0;
+    int64_t spec_wins = 0, spec_rounds = 0, spec_accepted = 0;
+    // ROUND 3 (Architect ratification msg_afb483855f9d): the mp2 mean_acc denominator is DRAFTED
+    // ROUNDS ONLY - a draft round counts when the launch succeeded AND the allocator kept k_i>1 for
+    // that stream (the window actually drafted rows).  All-rounds mean_acc stays printed as a
+    // diagnostic.  mp3 keeps the print REPORT-only (the pre-registered table binds mean_acc to mp2).
+    int64_t spec_drafted_rounds = 0, spec_acc_on_drafted = 0;
+    double worst_rel = 0.0, worst_norm_ratio = 0.0;
+
+    {
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.pack_dir = g_pack_dir;
+        mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+        mcfg.expert_profile = g_expert_profile;
+        if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+        hydragen::Dflash2Drafter drafter;
+        if (!drafter.load(pack_path, 0, err)) { std::printf("DRAFTER LOAD FAIL: %s\n", err.c_str()); return 3; }
+        if (!drafter.bind_native(mc.embed(), mc.head(), (int64_t) kCompiledGeometry.n_vocab, err)) {
+            std::printf("DRAFTER BIND FAIL: %s\n", err.c_str()); return 3;
+        }
+        if (!vocab_path.empty() && !drafter.bind_vocab(vocab_path, err)) {
+            std::printf("DRAFTER VOCAB BIND FAIL: %s\n", err.c_str()); return 3;
+        }
+        if (!drafter.prepare(err)) { std::printf("DRAFTER PREPARE FAIL: %s\n", err.c_str()); return 3; }
+        // Every phase needs the multi graphs: mp1 exercises them directly, mp2/mp3 drive real
+        // multi-mode draft rounds through them.  A missing capture makes draft_launch refuse (the
+        // null-exec guard), which would silently degrade the walk to k=0 windows.
+        if (!drafter.prepare_multi(err)) {
+            std::printf("DRAFTER PREPARE_MULTI FAIL: %s\n", err.c_str()); return 3;
+        }
+        std::printf("dflash2 drafter: vram=%lld MiB graphs=%lld wait_nodes=%lld\n",
+                    (long long) (drafter.vram_bytes() >> 20), (long long) drafter.graph_nodes,
+                    (long long) drafter.graph_wait_nodes);
+
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+        size_t free_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+        StreamStatePool states;
+        CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.gdn_bf16 = g_gdn_bf16;
+        hcfg.use_hits = hits;
+        hcfg.spec_invariant_pool = true;
+        hcfg.ple_gguf = g_ple_gguf;
+        hcfg.native_gguf = g_native_gguf;
+        int64_t max_cells = 0;
+        for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + gen + 128);
+        max_cells = (max_cells + 63) / 64 * 64;
+        hcfg.max_cells = max_cells;
+        const int64_t tier_reserve = std::max(tier_reserve_mib(), (int64_t) (phase >= 2 ? 1152 : 640) * MiB);
+        if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve, err))
+            { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+        if (hits && !mc.fill_expert_tier(err))
+            { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+        if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+        if (!hook.enable_taps(drafter.tap_layers(), err)) {
+            std::printf("ENABLE TAPS FAIL: %s\n", err.c_str()); return 2;
+        }
+        if (phase >= 2 && (!hook.dec_graph_enabled() || !hook.spec_graph_enabled())) {
+            std::printf("mp2/mp3 need DEC_GRAPH and SPEC_GRAPH both on; got dec_graph=%d spec_graph=%d\n",
+                        (int) hook.dec_graph_enabled(), (int) hook.spec_graph_enabled());
+            return 2;
+        }
+        WideBatchExecutor ex;
+        if (phase >= 2) {
+            std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+            CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+        }
+        const int64_t n_vocab = kCompiledGeometry.n_vocab;
+        const int64_t n_qsa = (int64_t) kCompiledGeometry.n_qsa_layers();
+
+        // ---- mp1: the mechanism proof, no model windows -------------------------------------------------
+        if (phase == 1) {
+            clause(drafter.vram_bytes() / MiB <= 440, "mp1 drafter VRAM exceeds 440 MiB");
+            clause(drafter.graph_wait_nodes == 0, "mp1 captured graphs carry wait/event nodes");
+            const int tap_n = (int) drafter.tap_layers().size() * drafter.hidden();
+            std::vector<float> taps((size_t) 8 * tap_n);
+            for (size_t q = 0; q < taps.size(); ++q) taps[q] = 0.002f * (float) ((q * 37) % 97 - 48);
+            std::vector<int32_t> toks(4);
+            for (int q = 0; q < 4; ++q) toks[(size_t) q] = 1000 + q;
+            int32_t d[8]; float p[8];
+            drafter.begin_turn(toks.data(), 4, 0);
+            drafter.set_ring_owner(0, 7);
+            clause(drafter.context_from_host(taps.data(), 4, 0, err, 0), "mp1 solo context feed");
+            clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, 0), "mp1 solo draft launch");
+            clause(drafter.draft_finish(d, p, err), "mp1 solo draft finish");
+            drafter.set_multi_mode(true);
+            // The ledger's law: set_multi_mode clears ring_toks_ with the epoch bump.  Ring 0 held
+            // a live turn before the flip, so its begin_turn INSIDE the loop (same prompt) must
+            // RESET, not adopt: all four rings reset.
+            const int64_t resets_pre = drafter.turn_resets;
+            for (int r = 0; r < hydragen::Dflash2Drafter::kRings; ++r) {
+                drafter.begin_turn(toks.data(), 4, r);
+                drafter.set_ring_owner(r, r);
+                clause(drafter.context_from_host(taps.data(), 4, 0, err, r), "mp1 multi context feed");
+                clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, r), "mp1 multi draft launch");
+                clause(drafter.draft_finish(d, p, err), "mp1 multi draft finish");
+            }
+            clause(drafter.turn_resets == resets_pre + hydragen::Dflash2Drafter::kRings,
+                   "mp1 rings reset after the multi flip (ring_toks_ cleared)");
+            // Ring 1's transcript is live again (the loop re-armed it), so an extended prompt on it
+            // must ADOPT: the true-prefix rule, proven on a multi ring.
+            std::vector<int32_t> toks2 = toks;
+            toks2.push_back(1004);
+            const int64_t adopts0 = drafter.turn_adopts;
+            drafter.begin_turn(toks2.data(), (int64_t) toks2.size(), 1);
+            clause(drafter.turn_adopts == adopts0 + 1,
+                   "mp1 extended prompt adopts on the live ring 1 transcript");
+            drafter.set_multi_mode(false);
+            drafter.begin_turn(toks.data(), 4, 0);
+            clause(drafter.context_from_host(taps.data(), 4, 0, err, 0), "mp1 solo re-feed");
+            clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, 0), "mp1 solo relaunch");
+            clause(drafter.draft_finish(d, p, err), "mp1 solo re-finish");
+            clause(drafter.mode_switches == 2, "mp1 mode switches != 2");
+            clause(!drafter.multi_mode(), "mp1 did not end solo");
+            std::printf("  mp1 counters: mode_switches %lld turn_adopts %lld turn_resets %lld "
+                        "ctx_rows %lld rounds %lld\n",
+                        (long long) drafter.mode_switches, (long long) drafter.turn_adopts,
+                        (long long) drafter.turn_resets, (long long) drafter.ctx_rows,
+                        (long long) drafter.rounds);
+        }
+
+        // ---- mp2/mp3: the walks ------------------------------------------------------------------------
+        if (phase >= 2) {
+            std::vector<float> lrow((size_t) n_vocab);
+            std::vector<double> pr((size_t) n_vocab);
+            auto sample = [&](const float* lg, double temp, std::mt19937_64& rng, int64_t& nan,
+                              int32_t& out) -> bool {
+                if (!lg) return false;
+                if (cudaMemcpy(lrow.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return false;
+                if (temp <= 0.0) {
+                    int32_t best = 0;
+                    float bv = -std::numeric_limits<float>::infinity();
+                    for (int64_t v = 0; v < n_vocab; ++v) {
+                        if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                        if (lrow[(size_t) v] > bv) { bv = lrow[(size_t) v]; best = (int32_t) v; }
+                    }
+                    out = best;
+                    return true;
+                }
+                float mx = -std::numeric_limits<float>::infinity();
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                    if (lrow[(size_t) v] > mx) mx = lrow[(size_t) v];
+                }
+                double sum = 0.0;
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    const double x = std::isnan(lrow[(size_t) v])
+                                         ? 0.0 : std::exp(((double) lrow[(size_t) v] - (double) mx) / temp);
+                    pr[(size_t) v] = x;
+                    sum += x;
+                }
+                std::uniform_real_distribution<double> u(0.0, 1.0);
+                const double x = u(rng) * sum;
+                double c = 0.0;
+                int32_t pick = (int32_t) (n_vocab - 1);
+                for (int64_t v = 0; v < n_vocab; ++v) { c += pr[(size_t) v]; if (c >= x) { pick = (int32_t) v; break; } }
+                out = pick;
+                return true;
+            };
+
+            struct PhaseResult {
+                std::vector<int32_t> gen;
+                std::vector<uint8_t> state;
+                int64_t pos_out = -1, pos_next = -999;
+                int64_t n_state = 0, n_conv = 0, n_ple = 0, n_idx = 0;
+                int64_t nan = 0;
+                bool ok = false;
+            };
+            auto capture_phase = [&](int64_t sid, PhaseResult& R) -> bool {
+                R.state.resize((size_t) hook.state_bytes(sid));
+                if (!hook.save_state(sid, R.state.data(), &R.pos_out, ex.stream())) {
+                    std::printf("save_state fail: %s\n", err.c_str()); return false;
+                }
+                if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("state sync\n"); return false; }
+                R.n_state = hook.state_gdn_state_bytes();
+                R.n_conv = hook.state_gdn_conv_bytes();
+                R.n_ple = hook.state_ple_bytes();
+                R.n_idx = hook.state_idx_bytes();
+                if (R.state.size() >= 8) std::memcpy(&R.pos_next, R.state.data() + R.state.size() - 8, 8);
+                R.ok = true;
+                return true;
+            };
+            auto cmp_walk = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag, bool binding) {
+                if (X.gen.size() != Y.gen.size()) {
+                    ++mp_fail;
+                    std::printf("  %s GEN LEN %zu vs %zu\n", tag, X.gen.size(), Y.gen.size());
+                    return;
+                }
+                int64_t m = 0;
+                for (size_t j = 0; j < X.gen.size(); ++j) if (X.gen[j] == Y.gen[j]) ++m;
+                tok_match += m;
+                tok_total += (int64_t) X.gen.size();
+                if (m != (int64_t) X.gen.size() && binding) {
+                    ++mp_fail;
+                    std::printf("  %s TOKENS %lld/%zu DIFFER\n", tag, (long long) m, X.gen.size());
+                } else {
+                    std::printf("  %s tokens %lld/%zu identical%s\n", tag, (long long) m, X.gen.size(),
+                                binding ? "" : " (observation: bf16)");
+                }
+                if (X.state.size() != Y.state.size()) { ++mp_fail; std::printf("STATE SIZE %s\n", tag); return; }
+                size_t at = 0;
+                auto walk = [&](int64_t bytes, bool bf16, const char* name) {
+                    double na = 0.0, nb = 0.0, d2 = 0.0;
+                    for (int64_t e = 0; e < (bf16 ? bytes / 2 : bytes / 4); ++e) {
+                        double a, b;
+                        if (bf16) {
+                            uint16_t ua = *(const uint16_t*) (X.state.data() + at + (size_t) e * 2);
+                            uint16_t ub = *(const uint16_t*) (Y.state.data() + at + (size_t) e * 2);
+                            uint32_t fa = (uint32_t) ua << 16, fb = (uint32_t) ub << 16;
+                            float x, y;
+                            std::memcpy(&x, &fa, 4);
+                            std::memcpy(&y, &fb, 4);
+                            a = x; b = y;
+                        } else {
+                            float x, y;
+                            std::memcpy(&x, X.state.data() + at + (size_t) e * 4, 4);
+                            std::memcpy(&y, Y.state.data() + at + (size_t) e * 4, 4);
+                            a = x; b = y;
+                        }
+                        na += a * a; nb += b * b; d2 += (a - b) * (a - b);
+                    }
+                    const double rel = nb > 0 ? std::sqrt(d2 / nb) : (d2 > 0 ? 1.0 : 0.0);
+                    if (rel > worst_rel) worst_rel = rel;
+                    const double ratio = nb > 0 ? std::sqrt(na / nb) : (na > 0 ? 9.0 : 1.0);
+                    if (ratio > worst_norm_ratio) worst_norm_ratio = ratio;
+                    if (rel > 0.0) std::printf("  %s %s rel_L2 %.3e norm_ratio %.4f\n", tag, name, rel, ratio);
+                    at += (size_t) bytes;
+                };
+                walk(Y.n_state, g_gdn_bf16, "gdn_state");
+                walk(Y.n_conv, false, "gdn_conv");
+                walk(Y.n_ple, false, "ple_hist");
+                walk(Y.n_idx, false, "idx");
+                if (X.pos_next != Y.pos_next) {
+                    ++mp_fail;
+                    std::printf("  %s POS_NEXT %lld vs %lld\n", tag, (long long) X.pos_next, (long long) Y.pos_next);
+                }
+                if (X.pos_out != Y.pos_out) {
+                    ++mp_fail;
+                    std::printf("  %s POS_OUT %lld vs %lld\n", tag, (long long) X.pos_out, (long long) Y.pos_out);
+                }
+            };
+            auto census = [&](const char* tag) {
+                const auto& s = hook.stats();
+                rep_all += s.spec_graph_replays; repfail_all += s.spec_graph_repatch_failures;
+                eager_all += s.spec_graph_eager_fallbacks; spin_all += s.spec_graph_spin_wait_nodes;
+                cap_all += s.spec_graph_captures;
+                const int64_t keys = hook.spec_graph_active_keys();
+                if (keys > keys_max) keys_max = keys;
+                std::printf("  census %s: captures %lld replays %lld repatch_failures %lld eager %lld "
+                            "spin %lld keys %lld\n", tag,
+                            (long long) s.spec_graph_captures, (long long) s.spec_graph_replays,
+                            (long long) s.spec_graph_repatch_failures, (long long) s.spec_graph_eager_fallbacks,
+                            (long long) s.spec_graph_spin_wait_nodes, (long long) keys);
+            };
+
+            // The k=1 baseline walk: one stream, one row per window, no drafter anywhere near it.
+            auto run_single_k1 = [&](int64_t sid, const std::vector<int32_t>& prompt, double temp,
+                                     uint64_t seed, PhaseResult& R) -> bool {
+                R = PhaseResult{};
+                if (!hook.bind_stream(sid, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+                struct Run {
+                    std::vector<int32_t> toks;
+                    int64_t prompt_len = 0, pos = 0;
+                    std::vector<std::vector<PageId>> pages;
+                    std::vector<PageId> held_new;
+                } r;
+                r.toks = prompt;
+                r.prompt_len = (int64_t) prompt.size();
+                const int64_t gen_limit = r.prompt_len + gen;
+                auto ensure_page = [&](int64_t logical) -> bool {
+                    for (int64_t l = (int64_t) r.pages.size(); l <= logical; ++l) {
+                        std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+                        for (int64_t q = 0; q < n_qsa; ++q) {
+                            pg[(size_t) q] = kv.alloc_page((int) q);
+                            if (pg[(size_t) q] == kNoPage) return false;
+                            r.held_new.push_back(pg[(size_t) q]);
+                        }
+                        r.pages.push_back(std::move(pg));
+                    }
+                    return true;
+                };
+                auto push_tables = [&]() -> bool {
+                    std::vector<PageId> all;
+                    for (auto& pg : r.pages) for (PageId p2 : pg) all.push_back(p2);
+                    return hook.update_pages(sid, all, err);
+                };
+                std::mt19937_64 rng(seed);
+                while (r.pos < (int64_t) r.toks.size() && r.pos + 1 < gen_limit) {
+                    const int64_t pos0 = r.pos;
+                    if (!ensure_page(pos0 / geo.page_tokens)) { std::printf("POOL REFUSED (page)\n"); return false; }
+                    if (!push_tables()) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
+                    std::vector<CompositionHook::WindowRow> wrows;
+                    std::vector<StepRow> srows;
+                    wrows.push_back({sid, r.toks[(size_t) pos0], pos0, pos0 == 0, true, false});
+                    { StepRow sr; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = pos0; sr.decode = true;
+                      srows.push_back(sr); }
+                    if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
+                    StepBatch batch; batch.rows = srows;
+                    WideBatchExecutor::Stats st;
+                    if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
+                    if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                    if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
+                    int32_t t = -1;
+                    if (!sample(hook.logits_row(0), temp, rng, R.nan, t)) { std::printf("sample fail\n"); return false; }
+                    const int64_t at = pos0 + 1;
+                    if (at >= r.prompt_len && at < gen_limit) R.gen.push_back(t);
+                    if (at < (int64_t) r.toks.size()) r.toks[(size_t) at] = t;
+                    else r.toks.push_back(t);
+                    r.pos = pos0 + 1;
+                }
+                if (!capture_phase(sid, R)) return false;
+                hook.unbind_stream(sid);
+                for (PageId p2 : r.held_new) if (p2 != kNoPage) kv.release_page(p2);
+                return true;
+            };
+
+            // The SpecPilot C=4 walk: real draft rounds per ring, the shared-budget allocator, canonical
+            // descending-k_i rows, per-stream samplers (the per-stream rng draw count after m committed
+            // tokens is m in BOTH walks, which is what makes the temp-0.2 parity exact).
+            auto run_multi_spec = [&](const std::vector<int64_t>& sids, double temp, uint64_t seed,
+                                      std::vector<PhaseResult>& out) -> bool {
+                const int C = (int) sids.size();
+                out.assign((size_t) C, PhaseResult{});
+                struct MS {
+                    int64_t sid = 0, prompt_len = 0, pos = 0, limit = 0;
+                    std::vector<int32_t> toks;
+                    std::vector<std::vector<PageId>> pages;
+                    std::vector<PageId> held;
+                    int df_src_row = -1, df_src_n = 0;
+                    int64_t df_src_pos = -1;
+                    int sp_cool = 0;
+                };
+                std::vector<MS> v((size_t) C);
+                for (int i = 0; i < C; ++i) {
+                    MS& m = v[(size_t) i];
+                    m.sid = sids[(size_t) i];
+                    if (!hook.bind_stream(m.sid, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+                    m.toks = prompts[(size_t) i];
+                    m.prompt_len = (int64_t) m.toks.size();
+                    m.pos = 0;
+                    m.limit = m.prompt_len + gen;
+                }
+                auto ensure_page = [&](MS& m, int64_t logical) -> bool {
+                    for (int64_t l = (int64_t) m.pages.size(); l <= logical; ++l) {
+                        std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+                        for (int64_t q = 0; q < n_qsa; ++q) {
+                            pg[(size_t) q] = kv.alloc_page((int) q);
+                            if (pg[(size_t) q] == kNoPage) return false;
+                            m.held.push_back(pg[(size_t) q]);
+                        }
+                        m.pages.push_back(std::move(pg));
+                    }
+                    return true;
+                };
+                std::vector<std::mt19937_64> rngs;
+                for (int i = 0; i < C; ++i) rngs.emplace_back(seed);
+                drafter.set_multi_mode(true);
+                for (int i = 0; i < C; ++i) {
+                    drafter.begin_turn(v[(size_t) i].toks.data(), v[(size_t) i].prompt_len, i);
+                    drafter.set_ring_owner(i, (int) v[(size_t) i].sid);
+                }
+                double W[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};  // W_multi seed
+                const int T_cap = 8;
+                const int kmax = hydragen::specpilot_kmax(C, T_cap);
+                while (true) {
+                    std::vector<int> live;
+                    for (int i = 0; i < C; ++i)
+                        if (v[(size_t) i].pos + 1 < v[(size_t) i].limit) live.push_back(i);
+                    if (live.empty()) break;
+                    // draft rounds: serialized launch+finish per ring (the probe has no overlap; the
+                    // overlap is the serve path's, and mp2 scores the mechanism and the law, not the
+                    // overlap).  A cooling stream feeds its committed rows instead of re-probing.
+                    double p[4][7];
+                    int avail[4] = {0, 0, 0, 0};
+                    int32_t dset[4][7];
+                    for (int i : live) {
+                        MS& m = v[(size_t) i];
+                        for (int q = 0; q < 7; ++q) p[i][q] = 0.0;
+                        if (m.sp_cool > 0) {
+                            --m.sp_cool;
+                            if (m.df_src_n >= 1 && m.df_src_pos + m.df_src_n == m.pos &&
+                                !drafter.context_from_dev(hook.tap_row((size_t) m.df_src_row), 1,
+                                                          m.df_src_pos, err, i)) {
+                                std::printf("  cooldown feed FAIL: %s\n", err.c_str()); err.clear();
+                            }
+                            continue;
+                        }
+                        if (m.df_src_n >= 1 && m.df_src_pos + m.df_src_n == m.pos && m.pos + 8 < max_cells) {
+                            int32_t d[8]; float pp[8];
+                            bool okd = drafter.draft_launch(hook.tap_row((size_t) m.df_src_row), m.df_src_n,
+                                                            m.df_src_pos, m.toks[(size_t) m.pos], err, i);
+                            if (okd) okd = drafter.draft_finish(d, pp, err);
+                            if (okd) {
+                                ++spec_rounds;
+                                int a = 0;
+                                for (int q = 0; q < drafter.ndraft() && q < 7; ++q) {
+                                    if (d[q] < 0) break;
+                                    dset[i][a] = d[q]; p[i][a] = (double) pp[q]; ++a;
+                                }
+                                avail[i] = a;
+                                // ROUND 2 (2c): the honest S_req threshold, skip_rem 8 (mirror of serve).
+                                if (a > 0 && p[i][0] < hydragen::specpilot_sreq(C, W, 0.0)) m.sp_cool = 8;
+                            } else {
+                                std::printf("  draft FAIL pos %lld: %s\n", (long long) m.pos, err.c_str());
+                                err.clear();
+                            }
+                        }
+                    }
+                    int cap_rows[4];
+                    for (int i = 0; i < 4; ++i) { cap_rows[i] = 1; avail[i] = i < C ? avail[i] + 1 : 1; }  // rows incl. anchor
+                    for (int i : live) {
+                        MS& m = v[(size_t) i];
+                        // rows incl. anchor; the probe keeps one token of tail slack like the old cap.
+                        cap_rows[i] = std::min(kmax, (int) std::max<int64_t>(1, m.limit - 1 - m.pos));
+                    }
+                    const hydragen::SpecPilotPlan pl =
+                        hydragen::specpilot_allocate(C, p, avail, cap_rows, W, T_cap, 0.0, 0.0);
+                    int dk[4];                                                 // drafts = rows - 1
+                    for (int i = 0; i < C; ++i) dk[i] = pl.k[i] - 1;
+                    // pages ahead: the probe pre-allocates every page the run touches, so no mid-window
+                    // boundary work and no page-edge cap is needed here (the sg page-ahead law).
+                    for (int i : live) {
+                        MS& m = v[(size_t) i];
+                        for (int64_t l = m.pos / geo.page_tokens; l <= (m.pos + pl.k[i]) / geo.page_tokens; ++l)
+                            if (!ensure_page(m, l)) { std::printf("POOL REFUSED (page)\n"); return false; }
+                        std::vector<PageId> all;
+                        for (auto& pg : m.pages) for (PageId pg2 : pg) all.push_back(pg2);
+                        if (!hook.update_pages(m.sid, all, err)) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
+                    }
+                    // canonical descending-k_i rows.  ROUND 2 probe fix: a stream that has reached
+                    // limit-1 FREEZES - it gets no row in later windows (the reference k=1 walk stops
+                    // at limit-1; letting a finished stream crawl +1/window overshot the walk and
+                    // poisoned the state comparison against it: POS 374 vs 363 in gate-3 r2).
+                    std::vector<CompositionHook::WindowRow> wrows;
+                    std::vector<StepRow> srows;
+                    std::vector<int> anchor((size_t) C, -1);
+                    for (int oi = 0; oi < C; ++oi) {
+                        const int i = pl.order[oi];
+                        MS& m = v[(size_t) i];
+                        if (m.pos + 1 >= m.limit) continue;   // frozen at the walk limit
+                        anchor[(size_t) i] = (int) wrows.size();
+                        const int k = dk[i];
+                        wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, true, k >= 1});
+                        for (int j = 0; j < k; ++j)
+                            wrows.push_back({m.sid, dset[i][j], m.pos + 1 + j, false, true, true});
+                        StepRow sr; sr.stream_id = m.sid; sr.tokens = k + 1; sr.prefix_cells = m.pos; sr.decode = true;
+                        srows.push_back(sr);
+                    }
+                    if (wrows.empty()) break;
+                    if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
+                    StepBatch batch; batch.rows = srows;
+                    WideBatchExecutor::Stats st;
+                    if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
+                    if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                    if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
+                    hydragen::specpilot_note_window(W, (int) wrows.size(), st.ms_window);
+                    ++spec_wins;
+                    for (int oi = 0; oi < C; ++oi) {
+                        const int i = pl.order[oi];
+                        if (anchor[(size_t) i] < 0) continue;   // frozen stream: no row, no commit
+                        MS& m = v[(size_t) i];
+                        const int64_t pos0 = m.pos;
+                        const int k = dk[i];
+                        const int base = anchor[(size_t) i];
+                        int n_keep = 1;
+                        std::vector<int32_t> emitted;
+                        for (int j = 0; j <= k; ++j) {
+                            int32_t t = -1;
+                            if (!sample(hook.logits_row((size_t) base + j), temp, rngs[(size_t) i], out[(size_t) i].nan, t)) {
+                                std::printf("logits/sample fail\n"); return false;
+                            }
+                            emitted.push_back(t);
+                            n_keep = j + 1;
+                            if (j < k && t != dset[i][j]) break;
+                        }
+                        if (k >= 1) {
+                            if (!hook.commit_speculative(m.sid, n_keep, ex.stream(), err)) { std::printf("commit fail: %s\n", err.c_str()); return false; }
+                            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("commit sync\n"); return false; }
+                            spec_accepted += n_keep;
+                            ++spec_drafted_rounds;          // ratified denominator: this round drafted rows
+                            spec_acc_on_drafted += n_keep;
+                        }
+                        for (size_t j = 0; j < emitted.size(); ++j) {
+                            const int64_t at = pos0 + 1 + (int64_t) j;
+                            if (at >= m.prompt_len && at < m.limit) out[(size_t) i].gen.push_back(emitted[j]);
+                            if (at < (int64_t) m.toks.size()) m.toks[(size_t) at] = emitted[j];
+                            else m.toks.push_back(emitted[j]);
+                        }
+                        m.pos = pos0 + n_keep;
+                        drafter.note_tokens(emitted.data(), (int) emitted.size(), pos0 + 1, i);
+                        m.df_src_row = base; m.df_src_n = n_keep; m.df_src_pos = pos0;
+                        if (k == 0) {
+                            if (!drafter.context_from_dev(hook.tap_row((size_t) base), 1, pos0, err, i)) {
+                                std::printf("  ctx feed FAIL pos %lld: %s\n", (long long) pos0, err.c_str());
+                                err.clear();
+                            }
+                            m.df_src_row = base; m.df_src_n = 1; m.df_src_pos = pos0;
+                        }
+                    }
+                }
+                for (int i = 0; i < C; ++i) {
+                    if (!capture_phase(v[(size_t) i].sid, out[(size_t) i])) return false;
+                    hook.unbind_stream(v[(size_t) i].sid);
+                    for (PageId p2 : v[(size_t) i].held) if (p2 != kNoPage) kv.release_page(p2);
+                }
+                return true;
+            };
+
+            const bool binding = (phase == 2);
+            const double temps[2] = {0.0, 0.2};
+            for (int ti = 0; ti < 2; ++ti) {
+                const double temp = temps[ti];
+                const uint64_t seed = 0x5d345ull + (uint64_t) ti;
+                std::vector<PhaseResult> base4, spec4;
+                base4.resize(4);
+                for (int i = 0; i < 4; ++i) {
+                    if (!run_single_k1(100 + 10 * ti + i, prompts[(size_t) i], temp, seed, base4[(size_t) i])) {
+                        std::printf("baseline walk fail\n"); return 3;
+                    }
+                }
+                std::vector<int64_t> sids = {200 + 10 * ti, 201 + 10 * ti, 202 + 10 * ti, 203 + 10 * ti};
+                if (!run_multi_spec(sids, temp, seed, spec4)) { std::printf("spec walk fail\n"); return 3; }
+                for (int i = 0; i < 4; ++i) {
+                    char tag[64];
+                    std::snprintf(tag, sizeof tag, "mp%d t%.1f stream %d", phase, temp, i);
+                    cmp_walk(spec4[(size_t) i], base4[(size_t) i], tag, binding);
+                    nan_all += spec4[(size_t) i].nan + base4[(size_t) i].nan;
+                }
+                census("spec walk");
+            }
+            std::printf("  spec windows %lld rounds %lld accepted %lld mean_acc %.2f (diagnostic, all-rounds basis)\n",
+                        (long long) spec_wins, (long long) spec_rounds, (long long) spec_accepted,
+                        spec_rounds ? (double) spec_accepted / (double) spec_rounds : 0.0);
+            clause(spec_wins > 0, "no multi-stream spec window ran");
+            // ROUND 3 (msg_afb483855f9d): mp2 binds mean_acc on the DRAFTED-ROUNDS basis; the
+            // all-rounds line above is diagnostic.  mp3 keeps the print REPORT-only - the
+            // pre-registered table binds multi_mean_acc >= 1.5 to mp2 only ("mp3 bf16 sanity").
+            std::printf("  spec drafted rounds %lld accepted_on_drafted %lld mean_acc_drafted %.3f%s\n",
+                        (long long) spec_drafted_rounds, (long long) spec_acc_on_drafted,
+                        spec_drafted_rounds ? (double) spec_acc_on_drafted / (double) spec_drafted_rounds : 0.0,
+                        binding ? " (BINDING)" : " (report)");
+            if (binding)
+                clause(spec_drafted_rounds > 0 &&
+                       (double) spec_acc_on_drafted / (double) spec_drafted_rounds >= 1.5,
+                       "multi_mean_acc (drafted-rounds basis) below 1.5");
+            clause(rep_all > 0, "the canonical keys never replayed");
+            clause(repfail_all == 0, "spec_graph repatch failures");
+            clause(spin_all == 0, "spec_graph spin/wait nodes");
+            // ROUND 2 probe fix: the 12-key cap law is on DISTINCT active keys (the board clause is
+            // spec_keys <= 12).  cap_all summed the CUMULATIVE captures counter once per temperature
+            // walk, double-counting the same keys (8 distinct keys printed 8+8=16 in gate-3 r2).
+            clause(keys_max <= 12, "spec_graph active keys exceed 12");
+            std::printf("  (report) spec_graph captures summed over walks %lld (cumulative counter, not distinct)\n",
+                        (long long) cap_all);
+            clause(nan_all == 0, "NaN in the walks");
+            if (binding) {
+                clause(worst_rel < 1e-5, "state rel_L2 against the k=1 walk exceeds 1e-5");
+                clause(tok_match == tok_total, "spec walk tokens differ from the k=1 walk");
+            } else {
+                clause(worst_norm_ratio <= 1.25, "bf16 state norm ratio exceeds 1.25");
+            }
+        }
+
+        {
+            const auto& ps = pool.stats();
+            kv_leaks = (int64_t) kv.census().leaks;
+            pool_leaks = (int64_t) pool.leak_count();
+            spec_keys_at_teardown = hook.spec_graph_active_keys();
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &total_b);
+            std::printf("before teardown: device free %zu MiB | pool minted %lld kv %lld state %lld outstanding %lld\n",
+                        f0 / MiB, (long long) ps.minted_chunks, (long long) ps.kv_chunks,
+                        (long long) ps.state_chunks, (long long) ps.outstanding);
+            hook.close();
+            std::printf("leaks after teardown: kv %lld pool %lld | spec keys at teardown %lld\n",
+                        (long long) kv_leaks, (long long) pool_leaks, (long long) spec_keys_at_teardown);
+        }
+    }
+
+    size_t free_end = 0;
+    cudaMemGetInfo(&free_end, &total_b);
+    const int64_t lost_mib = ((int64_t) free_start - (int64_t) free_end) / MiB;
+    const int64_t slack_mib = 64 + 20 * (spec_keys_at_teardown > 0 ? spec_keys_at_teardown : 0);
+    std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack %lld = 64 + 20 * spec_keys %lld)\n",
+                free_start / MiB, free_end / MiB, (long long) lost_mib, (long long) slack_mib,
+                (long long) spec_keys_at_teardown);
+    // The ledger binds the cudaMemGetInfo slack clause to MP1 only ("mp1 ... cudaMemGetInfo slack
+    // <= 64+20*spec_keys"); mp2/mp3 bind leaks==0 but not the slack number.  The print stays for
+    // every phase as REPORT telemetry; the clause fires only where the table binds it.
+    if (phase == 1)
+        clause(lost_mib <= slack_mib, "VRAM lost after teardown exceeds CUDA's noise for this key count");
+    clause(kv_leaks == 0, "the KV pool's leak census is not empty after teardown");
+    clause(pool_leaks == 0, "the VramPool's leak count is not zero after teardown");
+    std::fflush(stdout);
+    std::printf("SPECPILOT PROBE %s (mp%d, clause failures %lld)\n", mp_fail ? "FAIL" : "PASS", phase,
+                (long long) mp_fail);
+    std::fflush(stdout);
+    return mp_fail ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -3343,6 +4106,7 @@ int main(int argc, char** argv) {
     int64_t df2_gen = 64;
     // §344 M4-3A probe knob: which gate-3 probe to run (inert unless --spec-graph-probe is on the command line).
     int sg_phase = 1;
+    int mp_phase = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -3422,6 +4186,15 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--spec-graph-probe wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--spec-graph-probe";
+        } else if (a == "--specpilot-probe") {    // §345 M4-3B: the SpecPilot proofs (mp1/mp2/mp3)
+            if (i + 1 >= argc) { std::printf("--specpilot-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--specpilot-probe";
+        } else if (a == "--mp") {                  // which M4-3B probe: 1, 2 or 3
+            if (i + 1 >= argc) { std::printf("--mp wants 1, 2 or 3\n"); return 2; }
+            mp_phase = std::atoi(argv[i + 1]);
+            if (mp_phase < 1 || mp_phase > 3) { std::printf("--mp wants 1, 2 or 3\n"); return 2; }
+            i += 1;
         } else if (a == "--sg") {                 // which gate-3 probe: 1, 2 or 3
             if (i + 1 >= argc) { std::printf("--sg wants 1, 2 or 3\n"); return 2; }
             sg_phase = std::atoi(argv[++i]);
@@ -3443,6 +4216,8 @@ int main(int argc, char** argv) {
         return dflash2_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, hits);
     if (mode == "--spec-graph-probe")
         return spec_graph_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, sg_phase, hits);
+    if (mode == "--specpilot-probe")
+        return specpilot_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, mp_phase, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
