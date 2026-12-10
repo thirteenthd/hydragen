@@ -217,3 +217,96 @@ smoke-serve.out smoke-serve.err board.log (run 1) board2.log (scored) m4b_board.
 m4b_board2.sh m4b_run.sh m4b_mkcfg.py m4b_clauses.py m4b_parity.py m4b_smoke2.sh`.
 Engine logs: `/var/tmp/opt328/logs/strata-g343-{ctloff,candoff,draft,c4only,conf35,conf0}-fix.log`;
 bench scoreboards `/var/tmp/opt328/g343-*-agfix.out`.
+
+
+---
+
+# M4-2b — Architect adjudication fold, gate re-run, gate 4 verdict
+
+Adjudication (msg_59e2857f8506) folded as commit `86b2dfe01952de583333df9238404f2bc5a0a724`
+(branch `feat/dflash2-drafter-m4b`, pushed, `git ls-remote` confirmed). Chain:
+`16800302` (M4-2 packet) → `480009f9` (ring/engage fixes) → `86b2dfe0` (Fix A + Fix B +
+conc_max engage). Two source files touched: `engine/src/hydragen/composition.cpp` (one line
+plus comment) and `engine/src/hydragen/hydragen_v2_serve.cpp` (overlap draft, engage rule,
+census), plus the ms01 harness (`m4b_clauses.py`, `m4b_board.sh`) carrying the re-anchored
+bars before any arm scored against them.
+
+## What was folded
+
+- **Fix A** (`composition.cpp:2633`): `const bool invariant_pool = (win_spec_ && !cfg_.gdn_bf16) || cfg_.spec_invariant_pool;` — WindowInvariant now applies to spec windows only in fp32 (Mode A) serving; bf16 serving keeps the Default pool path with multi-token AVX2 expert weight sharing (`native_gu_mt_min=2`; CPU pool 5.66→27.85 ms from T=1 to T=6 = 4.9x when forced).
+- **Fix B** (serve): the next round's `draft_launch(hook.tap_row(0), n_keep, pos0, emitted.back())` is kicked on the drafter's own stream `cs_` inside `run_spec_window` right after verify, before `commit_speculative` + `cudaStreamSynchronize` + stdout flush; `draft_finish()` collects at the next engage. Every path that can rewrite the tap buffer (non-draft window, `end_slot`) drains an in-flight round first. Census counts `launches` separately from `spec_windows`.
+- **Point 2 engage**: `n_act == 1 && pure_decode && r.conc_max <= 1` (per-request; the secondary `wave_conc` tracker was deleted, so no engine-wide state can suppress a later C1 request after a C4 wave). Tripwire clause `multi_slot_spec_windows` added.
+- **Point 3 bars encoded before scoring**: Arm B C4 wall ≤ 128.0, `multi_slot_spec_windows == 0` binding; `g343-c4only` demoted to `binding=False` (its SPEC-OFF bars were physically inconsistent — the arm carries the 415 MiB drafter); sweep arms re-cut to conf {0.5, 0.65, 0.9, 0.95} alongside the standing 0.8 arm.
+- **Point 4**: drafter stays resident before `open_expert_tier`; `live_slots_min >= 3000` kept binding.
+
+## Gated binaries (this run)
+
+cand serve `cc8d905a7414e5f77e608f244e0e8e7e`, cand core_test `df080876a0f16529f0ea8a75448dcda4` (`/var/tmp/m4b-logs/md5s-m4b3.txt`); ctl serve `a2fd2b76b0ff4c6a86b4c2f76e33d115` (unchanged, `fd6bded3`).
+
+## Gates 1–3 (re-run on `86b2dfe0`, all PASS)
+
+- **Gate 1**: `UNIT-RC=0`; `[vram_pool release_free]` + `[dflash2_drafter]` units green; clean-sheet audit `FORBIDDEN-SERVE=0 FORBIDDEN-LIB=0 MEMBERS=0 DF2-SYMBOLS=43`.
+- **Gate 2** (`parity-run4.log`, `PARITY-DONE-RC=0`): pin family `sha256_T=8c14097c925655ef n_T=128 nan=0` byte-identical ctl==cand and matching banked; up family `5994c3dc0af604fc` byte-identical; cand SPEC-OFF census all zeros (`taps 0 tap_bytes 0 spec_windows 0 spec_snap_bytes 0`), `draft: mode off`. `VERDICT: PASS`.
+- **Gate 3 fp32** (`g3-fp32-m4b3.log`, `G3FP32-RC=0`): `t0: gen 64/64 match 64 | t0.2: gen 64/64 match 64`; d1/d2 all PASS BINDING — `vram 415 ≤ 480`, 0 spin nodes, `2.65 ms/round ≤ 3.5`, `mean_acc(temp0) 2.71 ≥ 2.0`, 64/64 bit-identical at both temperatures, `worst rel_L2 0.000e+00` (Fix A keeps fp32 parity exact), NaN 0, leaks slack 64. `DFLASH2 PROBE PASS (g_failures 0)`.
+- **Gate 3 bf16** (`g3-bf16-m4b3.log`, `G3BF16-RC=0`): d3 all PASS BINDING — NaN 0, `pos_next exact yes, pos_out exact yes`, `worst state norm ratio 1.0627 ≤ 1.25`, `mean_acc(temp0.2) 2.42 ≥ 2.0`; d2 rows report-only as pre-registered (`0/64`, `rel_L2 1.222e+00`).
+
+## Gate 4 — board run 4 (7 arms, 08:44:07Z–09:07Z, `board-m4b3.log`, `BOARD-RC=0`, `CLAUSES-RC=1`)
+
+Wave rows (bench scoreboards `/var/tmp/opt328/g343-*-agfix.out`):
+
+| arm | PRIME | C1 wall/dec | C4 wall/fleet | canary |
+|---|---|---|---|---|
+| g343-candoff (Arm A) | 2013.4 | 46.6 s / 51.4 | 119.6 s / 68.5 | 5/5 |
+| g343-draft (Arm B, conf 0.8) | 1991.5 | 39.4 s / **63.1** | 127.6 s / 64.2 | 5/5 |
+| g343-c4only (diagnostic) | 1992.8 | — | 122.0 s / 67.2 | 4/4 |
+| g343-conf50 | 1992.3 | 37.2 s / 67.8 | — | 1/1 |
+| g343-conf65 | 1992.3 | 37.3 s / 67.4 | — | 1/1 |
+| g343-conf90 | 1991.3 | 38.6 s / 64.6 | — | 1/1 |
+| g343-conf95 | 1990.9 | 39.8 s / 62.7 | — | 1/1 |
+
+Clause verdict: **one binding FAIL — `g343-draft C1 dec >= 75.0 → 63.1`.** Every other binding clause PASSes, including Arm A verbatim bars (PRIME 2013.4 ≥ 2000, C4 119.6 ≤ 122.0, fleet 68.5 ≥ 66.5, fills 1.00, canary 5/5, verify_mismatch 0 checked 248, spec_windows 0), Arm B PRIME 1991.5 ≥ 1920, C4 wall 127.6 ≤ 128.0, `live_slots_min 3023 ≥ 3000`, draft vram 415 ≤ 480, `mean_acc 2.72 ≥ 1.8`, wait_nodes 0, `spec_windows 622 > 0`, `multi_slot_spec_windows == 0`, verify_mismatch 0 (checked 187), oom/warn_2065/leaks/NaN 0. `g343-c4only` scored diagnostic-only (`binding=False`); its `spec_windows 2` are solo-ramp tokens, legitimate under Point 2, and Arm B `multi_slot_spec_windows == 0` confirms the engage rule on C4.
+
+## Per-turn C1 decode (tok/s, from `/var/tmp/opt328/traces-g343-*-fix.jsonl`, 512 tok/turn)
+
+| arm | T1 | T2 | T3 | T4 |
+|---|---|---|---|---|
+| candoff | 50.4 | 51.2 | 51.0 | 52.8 |
+| draft (0.8) | 64.7 | 67.1 | 56.3 | 65.7 |
+| conf50 | 62.6 | 78.2 | 62.9 | 69.6 |
+| conf65 | 63.5 | 70.9 | 68.9 | 66.9 |
+| conf90 | 64.0 | 68.3 | 61.6 | 65.0 |
+| conf95 | 62.4 | 58.8 | 59.6 | 71.7 |
+
+## Census — what the fixes bought (Arm B, whole run)
+
+- `v2 serve draft: rounds 622 proposed 1363 accepted 1694 mean_acc 2.72 draft_ms 940.2 (1.51 ms/r) ctx_ms 54.9 spec_windows 622 spec_rollbacks 203 launches 979 (0.96 ms/l)`
+- `v2 serve draft2: turn_adopts 4 turn_resets 3 ring_invalidations 1 ctx_rows 627 graphs 752 wait_nodes 0 multi_slot_spec_windows 0`
+
+vs M4-2 run 3: draft_ms 2320.5→940.2, ctx_ms 282.4→54.9, ring adopts 0→4, ctx_rows 8724→627 (feed work −93%), 979 launches at 0.96 ms each against the old serial 3.77 ms/r. Fix B and the ring fix did what they were specified to do.
+
+## Sweep census (C1, non-binding)
+
+| conf | rounds | proposed | accepted | mean_acc | draft ms/r | launches | rollbacks | dec |
+|---|---|---|---|---|---|---|---|---|
+| 0.5 | 620 | 1843 | 1960 | 3.16 | 0.38 | 708 | 291 | 67.8 |
+| 0.65 | 615 | 1555 | 1872 | 3.04 | 0.76 | 791 | 185 | 67.4 |
+| 0.8 | 622 | 1363 | 1694 | 2.72 | 1.51 | 979 | 203 | 63.1 |
+| 0.9 | 560 | 1158 | 1610 | 2.88 | 2.05 | 997 | 73 | 64.6 |
+| 0.95 | 550 | 1053 | 1468 | 2.67 | 2.75 | 1128 | 106 | 62.7 |
+
+The optimum shifted downward exactly as the adjudication predicted; 0.5–0.65 now beats 0.8.
+
+## Forensics on the residual gap (63.1 vs 75.0; best sweep point 67.8)
+
+1. Arm A baseline moved: candoff C1 dec 52.3 (run 3) → 51.4 (run 4), −1.7% run-to-run.
+2. The draft gain ratio shrank: draft/candoff 1.268 (run 3, conf 0.8) → 1.228 (run 4, conf 0.8). Measured draft+ctx cost fell ~1.6 s over the run, yet the C1 wall rose 37.8→39.4 s. The offset sits in acceptance: Fix A moves the T≥2 spec-window expert arithmetic off WindowInvariant, and the drafter proposals were tuned against the k=1 target path — mean_acc at 0.8 fell 2.90→2.72 and rollbacks rose 139→203 (replay rows 3302→4329). Under bf16 this is output-safe (canary 5/5, verify_mismatch 0, d3 PASS) but it costs verify throughput.
+3. Overlap hides most of the draft, but the residual wait grows with kd (0.38 ms/r at conf 0.5 → 2.75 at 0.95): long drafts do not fully hide behind short T=1 target windows.
+4. Even at the best observed point (conf 0.5, 67.8) the bar misses by 7.2 tok/s (9.6%). Closing it needs either higher acceptance at the faster pool path (re-tuned conf/kd policy, or drafter calibration against the Default-path logits) or a larger per-window win than pool batching alone provides.
+
+## Verdict and state
+
+**GATE 4 FAIL (one binding clause) → HARD STOP per merge policy. No merge.** Branch tip `86b2dfe01952de583333df9238404f2bc5a0a724` held for Architect ruling. ms01 candidate tree `/var/tmp/hydragen-m4b` @ `86b2dfe0` and gated binaries kept intact.
+
+## Telemetry index (M4-2b, ms01 `/var/tmp/m4b-logs/`)
+
+`md5s-m4b3.txt build-m4b3.log unit-m4b3.log parity-run4.log g3-fp32-m4b3.log g3-bf16-m4b3.log smoke-serve.err board-m4b3.log m4b3_clauses.txt m4b_turns.py status-m4b-board.txt`. Engine logs `/var/tmp/opt328/logs/strata-g343-{candoff,draft,c4only,conf50,conf65,conf90,conf95}-fix.log`; scoreboards `/var/tmp/opt328/g343-*-agfix.out`; per-turn traces `/var/tmp/opt328/traces-g343-*-fix.jsonl`.
