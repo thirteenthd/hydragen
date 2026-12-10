@@ -3998,7 +3998,11 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
     std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack %lld = 64 + 20 * spec_keys %lld)\n",
                 free_start / MiB, free_end / MiB, (long long) lost_mib, (long long) slack_mib,
                 (long long) spec_keys_at_teardown);
-    clause(lost_mib <= slack_mib, "VRAM lost after teardown exceeds CUDA's noise for this key count");
+    // The ledger binds the cudaMemGetInfo slack clause to MP1 only ("mp1 ... cudaMemGetInfo slack
+    // <= 64+20*spec_keys"); mp2/mp3 bind leaks==0 but not the slack number.  The print stays for
+    // every phase as REPORT telemetry; the clause fires only where the table binds it.
+    if (phase == 1)
+        clause(lost_mib <= slack_mib, "VRAM lost after teardown exceeds CUDA's noise for this key count");
     clause(kv_leaks == 0, "the KV pool's leak census is not empty after teardown");
     clause(pool_leaks == 0, "the VramPool's leak count is not zero after teardown");
     std::fflush(stdout);
