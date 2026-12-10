@@ -196,7 +196,7 @@ private:
     bool alloc(std::string& err);
     bool make_streams(std::string& err);
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols,
-              cudaStream_t cs, const void* xq, const void* xd);
+              cudaStream_t cs, const void* xq, const float* xd);
     // §345: every ring-touching recorder names WHICH ring it writes (pool offset, slot count, window).
     struct RingGeom { int ring = 0; int slots = kRing; int window = 0; };
     RingGeom geom_for(int ring) const;
