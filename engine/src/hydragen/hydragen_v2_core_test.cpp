@@ -2454,10 +2454,13 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
         for (int64_t i = 0; i < n_p; ++i) {
             std::printf("-- prompt %lld (%lld tokens)\n", (long long) i, (long long) prompts[(size_t) i].size());
             PhaseResult A, B, C, D;
-            if (!run_phase(0, prompts[(size_t) i], 0.0, 0, false, A)) return 3;
-            if (!run_phase(0, prompts[(size_t) i], 0.0, 0, true, B)) return 3;
-            if (!run_phase(0, prompts[(size_t) i], 0.2, kSeed, false, C)) return 3;
-            if (!run_phase(0, prompts[(size_t) i], 0.2, kSeed, true, D)) return 3;
+            // Fresh stream ids per phase AND per prompt: the hook keeps pos_next for a stream id across
+            // unbind/rebind (the §342 probe ran phase B on a different id for the same reason), and a
+            // speculative window must be contiguous from pos_next.
+            if (!run_phase(4 * i + 0, prompts[(size_t) i], 0.0, 0, false, A)) return 3;
+            if (!run_phase(4 * i + 1, prompts[(size_t) i], 0.0, 0, true, B)) return 3;
+            if (!run_phase(4 * i + 2, prompts[(size_t) i], 0.2, kSeed, false, C)) return 3;
+            if (!run_phase(4 * i + 3, prompts[(size_t) i], 0.2, kSeed, true, D)) return 3;
             auto cmp = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag) {
                 if (X.state.size() != Y.state.size()) { std::printf("STATE SIZE %s\n", tag); ++g_failures; return; }
                 // The real walk: offsets in tile order.
