@@ -3068,9 +3068,17 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                     const int want = use_spec ? rps[(size_t) i] : 1;
                     if (want >= 2 && m.pos + 1 < m.limit) {
                         const int64_t dp = m.pos + 1;
+                        // base[i] is the BASELINE walk's GENERATED tokens, indexed from position prompt_len:
+                        // the draft for absolute position dp is the prompt's own token before prompt_len and the
+                        // baseline's token after it.  Indexing gen[] by an absolute position reads a token from
+                        // a different place (every round a miss) and past gen's end drops kd to 0, so the T=8
+                        // window would never form at all.
                         const std::vector<int32_t>& b = base[(size_t) i];
-                        if (dp < (int64_t) b.size()) {
-                            int32_t d = b[(size_t) dp];
+                        const std::vector<int32_t>& pp = prompts[(size_t) i % (size_t) n_p];
+                        int32_t d = -1;
+                        if (dp < m.prompt_len) d = pp[(size_t) dp];
+                        else if (dp - m.prompt_len < (int64_t) b.size()) d = b[(size_t) (dp - m.prompt_len)];
+                        if (d >= 0) {
                             if (round % 3 == 2) d ^= 0x1f;      // a deliberate miss: forces a rollback
                             draft[(size_t) i] = d;
                             kd = 1;
@@ -3080,7 +3088,7 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                     anchor[(size_t) i] = (int) wrows.size();
                     runlen[(size_t) i] = kd + 1;
                     live.push_back(i);
-                    wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, kd >= 1, true});
+                    wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, true, kd >= 1});
                     for (int j = 0; j < kd; ++j)
                         wrows.push_back({m.sid, draft[(size_t) i], m.pos + 1 + j, false, true, true});
                     StepRow sr; sr.stream_id = m.sid; sr.tokens = kd + 1; sr.prefix_cells = m.pos; sr.decode = true;
