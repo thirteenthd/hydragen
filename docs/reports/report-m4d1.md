@@ -121,3 +121,29 @@ Coordinator ruling recorded: hard stop held — no sweep, no bonus, no re-run, n
 Correction to section 11's ancestry note, per the coordinator: af4252f2 on dev is by design — the ledger lives on dev/v0.0.3-pipeline-rewrite and hydragen-v2 merges never carry it; it stays out of the merge diff.
 
 Preservation verified on ms01 at 21:38Z (hold-dispatch probe): cand tree /var/tmp/hydragen-m4d1 @ c71505b5, ctl tree /var/tmp/hydragen-m4d1ctl @ dac26d31; md5s re-hashed and match build-md5.txt exactly (cand serve ae9a34dc82168a8a39eb0cd5da903a69, cand core_test 9d02253705250ac2bb6c4bebf0da50be, ctl serve 39765e4f370dd8e3cccb4e7f961e75bf, ctl core_test d3b85cb7d2f16209e7a795a8d7f91134); staged sweep harness m4d1_sweep.sh present with slugs g346-fr015/020/025 + g346-bonus unconsumed (0 artifacts); board1 poisoned g346-candoff/g346-draft50 artifacts preserved unjudged (13 files); scorer lineage intact (frozen m4d1_clauses.py + read-only clone m4d1_clauses2.py + clauses-m4d1-board2.txt + table-m4d1-board2.txt); bench.lock free; zero live m4d1/engine/rig processes; disk 11 G free.
+
+## 13. PCIE_FRAC calibration sweep (AUTHORIZED by Architect ruling msg_3cbe842107bc via coordinator handoff msg_11112640a47a; REPORT-ONLY)
+
+Run 2026-12-10T21:50:34Z-22:04:05Z via m4d1_sweep.sh (staged unchanged), slugs g346-fr015/020/025, same candidate binary md5-pinned at every lock-take (serve ae9a34dc82168a8a39eb0cd5da903a69, coretest 9d02253705250ac2bb6c4bebf0da50be), GPU_TOPK=1, DECODE_TELE=1, SPEC-OFF, waves 1,4, fixed-512 leg only. DONE-M4D1-SWEEP at 22:04:05Z, TABLE-RC=0 x3. Harness note (disclosed): the DONE token echoes to sweep-driver.log, not the status file, so the status-file watcher never fired; completion was read from the driver log.
+
+| metric | FRAC=0.0 (g346b-candoff) | 0.15 | 0.20 | 0.25 |
+|---|---|---|---|---|
+| PRIME tps | 2004.0 | 1999.3 | 2012.4 | 2011.1 |
+| C1 dec | 56.3 | 51.9 | 52.2 | 52.4 |
+| C4 wall | 119.7 | 120.5 | 119.7 | 121.0 |
+| C4 fleet | 68.4 | 68.0 | 68.4 | 67.7 |
+| T=1 host/gpu/pool ms/win | 17.02/17.24/3.39 | 18.57/18.54/5.21 | 18.47/18.45/5.11 | 18.38/18.36/5.00 |
+| T=4 host/gpu/pool ms/win | 44.66/43.92/22.84 | 45.00/44.20/23.08 | 44.62/43.85/22.73 | 45.38/44.61/23.46 |
+| T=6 | n/a | n/a | n/a | n/a |
+| win pub_wait/upload ms | 14.31/0.27 | 14.13/0.27 | 14.18/0.26 | 14.18/0.27 |
+| pcie entries/groups | 0/0 | 65050/63969 | 93109/91069 | 161939/158126 |
+| live_slots_min | 3308 | 3286 | 3286 | 3286 |
+| canary | 5/5 | 5/5 | 5/5 | 5/5 |
+| verify_mismatch | 0 (209) | 0 (243) | 0 (250) | 0 (240) |
+| NaN (bench lines) | 0 | 0 | 0 | 0 |
+
+T=6 note: the engine emits tele-T lines only for observed window token counts; the SPEC-OFF waves 1,4 posture produced T=1 and T=4 windows only (0 T=6 lines in all three logs). pub_wait/upload are per-window aggregates (v2 tele win), not per-T fields.
+
+Bonus-arm condition evaluation (vs FRAC=0.0 row: C4 wall 119.7, C1 dec 56.3, 0 defects): fr015 C4 120.5 worse / C1 51.9 worse; fr020 C4 119.7 TIE-not-beat / C1 52.2 worse; fr025 C4 121.0 worse / C1 52.4 worse. NO frac beats FRAC=0.0 on C4 wall or C1 dec -> NO bonus arm run.
+
+Calibration reading (report-only, for the owner's default ruling): staged PCIe transport engages cleanly and scales ~linearly with frac (65K/93K/162K entries), with zero defects at every frac, but it is net-negative on C1 decode (56.3 -> 51.9-52.4, ~7 pct) and flat-to-worse on C4 wall (within the documented 2.8 pct RES_ASYNC spread at fr020, worse at 0.15/0.25); the cost localizes to T=1 host/pool latency (pool 3.39 -> 5.0-5.2 ms/win). PRIME and live_slots_min are essentially flat (3308 -> 3286). This is consistent with the §329 bank ruling that synchronous PCIe share is net-negative at this posture.
