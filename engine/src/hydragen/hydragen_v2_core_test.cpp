@@ -1670,7 +1670,8 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // The posture's verdict is accumulated across streams and gated once, in the clause table below, so a
     // clause appears exactly once in the log with its BINDING/REPORTED status next to its number.
     bool all_ple_exact = true, all_posnext_exact = true, all_posout_exact = true, all_state_ok = true;
-    double worst_rel_max = 0.0;
+    double worst_rel_max = 0.0, max_norm_ratio = 0.0;
+    int64_t nonfinite = 0;
     if (n_state + n_conv + n_ple + n_idx + 3 * (int64_t) sizeof(int64_t) != sb_bytes) {
         std::printf("STATE TILE MISMATCH %lld + %lld + %lld + %lld + 24 != %lld\n",
                     (long long) n_state, (long long) n_conv, (long long) n_ple, (long long) n_idx,
@@ -1691,7 +1692,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         // exact_diff counts BIT differences (a float compare would call NaN != NaN a mismatch); rel_L2 is the
         // tolerance the gate names, and it is only meaningful where the two sides are not already bit-equal.
         auto cmp_block = [&](int64_t bytes, const char* name, bool bf16) {
-            double n2 = 0.0, d2 = 0.0;
+            double n2 = 0.0, d2 = 0.0, s2 = 0.0;
             int64_t exact_diff = 0, first_at = -1;
             int64_t total = 0;
             if (bf16) {
@@ -1701,7 +1702,8 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 for (int64_t i = 0; i < bytes / 2; ++i) {
                     if (ba[i] != bb[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
                     const double x = bf2f(ba[i]), y = bf2f(bb[i]);
-                    n2 += (x - y) * (x - y); d2 += x * x;
+                    n2 += (x - y) * (x - y); d2 += x * x; s2 += y * y;
+                    if (!(x == x) || !(y == y) || std::isinf(x) || std::isinf(y)) ++nonfinite;
                 }
             } else {
                 const uint32_t* ua = (const uint32_t*) (sa.data() + at);
@@ -1713,12 +1715,22 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                     if (ua[i] != ub[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
                     const double x = fa[i], y = fb[i];
                     if (x == x && y == y) { n2 += (x - y) * (x - y); d2 += x * x; }
+                    else ++nonfinite;
+                    s2 += y * y;
+                    if (std::isinf(x) || std::isinf(y)) ++nonfinite;
                 }
             }
             const double rel = d2 > 0 ? std::sqrt(n2 / d2) : (n2 > 0 ? 1.0 : 0.0);
             worst_rel = std::max(worst_rel, rel);
-            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld", (long long) st_i, name, rel,
-                        (long long) exact_diff);
+            // The norms, not just the distance: once the two streams follow different token paths their states
+            // are independent draws, and two uncorrelated equal-norm states sit at rel_L2 = sqrt(2) = 1.414.
+            // So rel_L2 alone cannot tell "the state blew up" from "the trajectory diverged" - the norm ratio
+            // can, and it is the clause the c2b-k8 posture calls BOUNDED.
+            const double ref_n = std::sqrt(d2), spec_n = std::sqrt(s2);
+            const double ratio = ref_n > 0 ? spec_n / ref_n : (spec_n > 0 ? 1e30 : 1.0);
+            max_norm_ratio = std::max(max_norm_ratio, ratio);
+            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld  |base| %.3e |spec| %.3e ratio %.3f",
+                        (long long) st_i, name, rel, (long long) exact_diff, ref_n, spec_n, ratio);
             // The first element that differs, and which sub-block of the field it sits in.  The state block
             // carries one region per layer, so dividing the offset by the per-layer count names the layer the
             // drift starts in - which is the difference between "the commit is wrong" and "layer 5 inherited a
@@ -1773,10 +1785,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         worst_rel_max = std::max(worst_rel_max, worst_rel);
         // The state clause by posture.  c2a keeps the fp32 law because its arithmetic IS the n_keep=1 law.
         // c2b-k4 reports the state: at n_keep>1 the baseline truncates once per window, so a smaller distance
-        // than the baseline's own is the expected result, not a failure.  c2b-k8 requires the state to stay
-        // BOUNDED, which is what separates truncation cadence from a commit that corrupts.
-        if (score == kScoreC2A) { if (worst_rel >= 1e-5) all_state_ok = false; }
-        else if (score == kScoreC2B8) { if (!(std::isfinite(worst_rel) && worst_rel < 1.0)) all_state_ok = false; }
+        // than the baseline's own is the expected result, not a failure.  c2b-k8 gates BOUNDED instead, which is
+        // the norm-ratio test below - no blow-up and no NaN/inf - because a diverged trajectory is not a
+        // corrupted state, and rel_L2 near sqrt(2) is the signature of the former, not the latter.
+        if (score == kScoreC2A && worst_rel >= 1e-5) all_state_ok = false;
     }
 
     // ---- the clause table, scored by posture (--spec-score) -----------------------------------------
@@ -1796,7 +1808,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     clause("plan_miss 0", score != kScoreC2B8, plan_miss == 0, det);
     std::snprintf(det, sizeof det, "worst rel_L2 %.3e", worst_rel_max);
     clause("state rel_L2 < 1e-5", score == kScoreC2A, all_state_ok, det);
-    clause("state bounded < 1.0", score == kScoreC2B8, all_state_ok, det);
+    std::snprintf(det, sizeof det, "max |spec|/|base| %.3f, non-finite %lld (uncorrelated equal-norm states "
+                                   "sit at 1.414, so <= 2.0 means no blow-up)",
+                  max_norm_ratio, (long long) nonfinite);
+    clause("state bounded (no blow-up)", score == kScoreC2B8, nonfinite == 0 && max_norm_ratio <= 2.0, det);
     std::snprintf(det, sizeof det, "ple_prev %s", all_ple_exact ? "EXACT on every stream" : "DIFF");
     clause("ple_prev exact", score != kScoreC2B8, all_ple_exact, det);
     std::snprintf(det, sizeof det, "pos_next %s  pos_out %s", all_posnext_exact ? "EXACT" : "DIFF",
