@@ -2369,6 +2369,19 @@ int main(int argc, char** argv) {
                      (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
                      (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
                      (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
+        // §342 M4-A: the speculative-verify census.  Every field here is zero unless a caller asked for taps or
+        // put a WindowRow::speculative row in a window, and the serve path does neither - this line is the census
+        // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps
+        // allocates, and `spec_snap_bytes` is the per-stream rollback total, which is lazy: 0 until a stream
+        // rides its first spec window.  It prints after the graph line and before close(), like active_keys.
+        std::fprintf(stderr, "v2 serve spec: taps=%d tap_bytes=%lld spec_windows=%lld spec_rows=%lld "
+                             "spec_commits=%lld spec_rollbacks=%lld spec_replay_rows=%lld tap_launches=%lld "
+                             "spec_snap_bytes=%lld\n",
+                     (int) E.hook.taps_enabled(), (long long) E.hook.tap_bytes(),
+                     (long long) hs.spec_windows, (long long) hs.spec_rows,
+                     (long long) hs.spec_commits, (long long) hs.spec_rollbacks,
+                     (long long) hs.spec_replay_rows, (long long) hs.tap_launches,
+                     (long long) E.hook.spec_snap_bytes_total());
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

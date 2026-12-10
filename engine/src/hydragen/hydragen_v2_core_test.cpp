@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <csignal>
 #include <execinfo.h>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -1193,6 +1195,885 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     return g_failures || leaks ? 1 : 0;
 }
 
+static std::vector<int> split_ints(const std::string& s) {
+    std::vector<int> v;
+    size_t at = 0;
+    while (at <= s.size()) {
+        size_t c = s.find(',', at);
+        v.push_back(std::atoi(s.substr(at, c == std::string::npos ? std::string::npos : c - at).c_str()));
+        if (c == std::string::npos) break;
+        at = c + 1;
+    }
+    return v;
+}
+
+// ============================================================================ §342 M4-A
+// The speculative-verify probe: the lossless proofs on the loaded model.
+//
+// WHY IT IS SHAPED THIS WAY.  A speculative step is lossless exactly when the committed prefix is the target's
+// own greedy prefix, so the probe runs the SAME prompt twice in one process.  Phase A is the k=1 baseline.
+// Phase B is the speculative run on a second stream, whose drafts come from phase A's transcript with one draft
+// deliberately corrupted per the plan, so the natural acceptance length IS the planned n_keep and the rollback
+// path runs.  If the commit is exact, phase B's transcript and its final state equal phase A's whatever the
+// drafts were.  The plan cycles the outcomes the gate names: n_keep=1 (full reject), partial accepts, and
+// n_keep=k (full accept).  This mode is inert unless --spec-verify-probe is on the command line.
+// §342 M4-A SCORING POSTURE (Architect ruling msg_cb6d22d5d465).  The fp32 clause `rel_L2 < 1e-5` is the
+// n_keep=1 clause.  In bf16 the state is truncated once per TOKEN at n_keep=1 and once per WINDOW at
+// n_keep>1, so a mixed-acceptance bf16 arm is strictly MORE accurate than the n_keep=1 baseline it is compared
+// against: applying 1e-5 there measures the baseline's own truncation cadence, not the commit.  The gate is
+// therefore scored in two postures, both binding on their own clauses:
+//   c2a  n_keep=1 arms: 32/32 bit-identical transcripts, plan_miss 0, rel_L2 < 1e-5, exact pos_next/ple_prev,
+//        0 NaN, 0 leaks.
+//   c2b  mixed n_keep>1 arms: NO 1e-5 state check.  Binding: 0 NaN, 0 leaks, exact pos_next/pos_out; at k=4
+//        also 32/32 exact tokens, plan_miss 0 and exact ple_prev; at k=8 the state is bounded and the argmax
+//        flip is reported as truncation cadence, not gated.
+enum SpecScore { kScoreC2A = 0, kScoreC2B4 = 1, kScoreC2B8 = 2 };
+static const char* score_name(int s) { return s == kScoreC2B4 ? "c2b-k4" : s == kScoreC2B8 ? "c2b-k8" : "c2a"; }
+
+int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const std::vector<int>& plan,
+                    bool hits, int score) {
+    std::printf("== M4-A spec probe: streams=[%s] max-new=%lld k=%d plan=[", spec.c_str(), (long long) max_new,
+                spec_k);
+    for (size_t i = 0; i < plan.size(); ++i) std::printf("%s%d", i ? "," : "", plan[i]);
+    std::printf("] score=%s ==\n", score_name(score));
+    if (spec_k < 1 || spec_k > CompositionHook::kSpecMaxK) { std::printf("spec_k must be 1..8 (1 = the no-speculation control: phase B rides the shipped per-row path exactly like phase A)\n"); return 2; }
+    if (plan.empty()) { std::printf("the plan is empty\n"); return 2; }
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_p = (int64_t) prompts.size();
+    const int64_t n_streams = 2 * n_p;          // phase A: 0..n_p-1, phase B: n_p..2*n_p-1
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    // §342 M4-A: both phases must run the same pool arithmetic.  Phase A's windows are T=1..4 and non-speculative,
+    // phase B's are the speculative windows; under Default the pool's row arithmetic depends on the window's token
+    // count, so the two phases would not be comparable.  WindowInvariant fixes it at every width.
+    hcfg.spec_invariant_pool = true;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    int64_t max_cells = 0;
+    for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + max_new + 128);
+    max_cells = (max_cells + 63) / 64 * 64;
+    hcfg.max_cells = max_cells;
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    {   // the same VRAM census decode_mode prints, so a POOL REFUSED line says what the pool had to work with
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        std::printf("probe vram before hook.open: free %zu MiB of %zu MiB  tier_live %lld  pool_budget %lld MiB\n",
+                    f0 >> 20, t0 >> 20, (long long) mc.expert_tier_filled(),
+                    (long long) (((int64_t) free_b - 640 * MiB) >> 20));
+    }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+
+    struct StreamRun {
+        std::vector<int32_t> toks;
+        int64_t prompt_len = 0;
+        int64_t pos = 0;
+        // §342 M4-A (Architect ruling msg_cb6d22d5d465): the page table is indexed by LOGICAL page, not by a
+        // single "currently unsealed" slot.  A speculative window claims every page its k rows touch BEFORE
+        // the run, and seals them only after the commit follows pos_next, so a run that crosses a page
+        // boundary (pos=320 at page_tokens=320) holds TWO live pages at once.  With one slot the second claim
+        // overwrote the first, push_tables then handed the hook a table missing a whole page, and the rows
+        // after the boundary read the wrong KV - which is the c3 failure, not a commit bug.
+        std::vector<std::vector<PageId>> pages;   // [logical][ordinal]; a sealed entry becomes the owner
+        int64_t sealed_count = 0;                 // logical pages already sealed (the seal law is in order)
+        std::vector<uint64_t> keys;
+        std::vector<PageId> held_new;
+    };
+    std::vector<StreamRun> runs((size_t) n_streams);
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+    // The card, not the harness, is the constraint: a stream's device state is 117 MB in fp32 / 63 MB in bf16,
+    // and the KV pool lives in whatever the expert tier leaves.  So only phase A's streams are bound here;
+    // phase B binds its own after phase A's are snapshotted to host and released.
+    for (int64_t s = 0; s < n_p; ++s) {
+        runs[(size_t) s].toks = prompts[(size_t) (s % n_p)];
+        runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) (s % n_p)].size();
+        if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+    }
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+
+    // ensure_page ALLOCATES a logical page the first time a row needs it and never touches it again.  The old
+    // claim_page reset a single "current" slot, so a window that claimed two pages lost the first one.
+    auto ensure_page = [&](StreamRun& r, int64_t logical) -> bool {
+        for (int64_t l = (int64_t) r.pages.size(); l <= logical; ++l) {
+            std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+            for (int64_t q = 0; q < n_qsa; ++q) {
+                pg[(size_t) q] = kv.alloc_page((int) q);
+                if (pg[(size_t) q] == kNoPage) return false;
+                r.held_new.push_back(pg[(size_t) q]);
+            }
+            r.pages.push_back(std::move(pg));
+        }
+        return true;
+    };
+    // The seal law: seal logical page `logical` only once the COMMITTED position has passed its end, and only in
+    // logical order.  A rejected speculative row wrote cells inside a page that pos_next never reached, so that
+    // page stays unsealed and its own pages stay in the table.
+    auto seal_pages = [&](StreamRun& r, int64_t logical) {
+        if (logical != r.sealed_count) return;
+        if (logical >= (int64_t) r.pages.size()) return;
+        if (r.pos < (logical + 1) * geo.page_tokens) return;
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId mine = r.pages[(size_t) logical][(size_t) q];
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, mine, deduped);
+            if (deduped) for (auto& p : r.held_new)
+                if (p == mine) { p = kNoPage; break; }
+            r.pages[(size_t) logical][(size_t) q] = owner;   // the table names the owner from here on
+        }
+        ++r.sealed_count;
+    };
+    auto push_tables = [&](int64_t s) -> bool {
+        StreamRun& r = runs[(size_t) s];
+        std::vector<PageId> all;
+        all.reserve((size_t) r.pages.size() * (size_t) n_qsa);
+        for (auto& pg : r.pages) for (PageId p : pg) all.push_back(p);   // logical order, then ordinal
+        return hook.update_pages(s, all, err);
+    };
+    std::vector<float> lrow((size_t) n_vocab);
+    auto greedy = [&](const float* lg, int64_t& best, int64_t& nan) -> bool {
+        if (!lg) return false;
+        if (cudaMemcpy(lrow.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        best = 0; float bv = lrow[0];
+        for (int64_t v = 1; v < n_vocab; ++v) {
+            if (!(lrow[(size_t) v] == lrow[(size_t) v])) { ++nan; continue; }
+            if (lrow[(size_t) v] > bv) { bv = lrow[(size_t) v]; best = v; }
+        }
+        return true;
+    };
+
+    int64_t nan_total = 0;
+    const int64_t total_steps = std::accumulate(prompts.begin(), prompts.end(), (int64_t) 0,
+                                                [](int64_t a, const std::vector<int32_t>& p) {
+                                                    return std::max(a, (int64_t) p.size());
+                                                }) + max_new;
+    // Each stream generates EXACTLY max_new tokens (the gate's "32 generated tokens"), not to a global step
+    // budget: a shared budget would make the short-prompt stream generate hundreds of tokens and end its
+    // pos_next somewhere the other stream never was.
+    auto gen_limit = [&](const StreamRun& r) { return r.prompt_len + max_new; };
+
+    // ---- phase A: the k=1 baseline, one row per stream per step ------------------------------------
+    for (int64_t step = 0; step < total_steps; ++step) {
+        std::vector<CompositionHook::WindowRow> wrows;
+        std::vector<StepRow> srows;
+        for (int64_t s = 0; s < n_p; ++s) {
+            StreamRun& r = runs[(size_t) s];
+            if (r.pos >= (int64_t) r.toks.size()) continue;
+            // The same stop as phase B: the last row that can still PRODUCE a counted token sits at
+            // gen_limit-2, so both phases end with pos_next == prompt_len + max_new - 1.  Letting phase A run
+            // one row further compares a state at pos 232 against a state at pos 231, which is not a
+            // rollback failure - it is a different step.
+            if (r.pos + 1 >= gen_limit(r)) continue;
+            const int64_t p = r.pos;
+            if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+            if (p % geo.page_tokens == 0 && !ensure_page(r, p / geo.page_tokens)) {
+                std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
+                return 3;
+            }
+            if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+            CompositionHook::WindowRow w;
+            w.stream_id = s; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+            wrows.push_back(w);
+            StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+            srows.push_back(sr);
+        }
+        if (wrows.empty()) break;
+        StepBatch batch; batch.rows = srows;
+        if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("A begin_window: %s\n", err.c_str()); return 2; }
+        WideBatchExecutor::Stats st;
+        if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("A run: %s\n", err.c_str()); return 2; }
+        if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("A finish_window: %s\n", err.c_str()); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("A sync\n"); return 2; }
+        for (size_t i = 0; i < wrows.size(); ++i) {
+            int64_t best = 0;
+            if (!greedy(hook.logits_row(i), best, nan_total)) { std::printf("A logits\n"); return 2; }
+            StreamRun& r = runs[(size_t) wrows[i].stream_id];
+            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < gen_limit(r)) r.toks.push_back((int32_t) best);
+            ++r.pos;
+        }
+    }
+
+    // ---- phase A's state goes to host, its streams go back to the pool -------------------------------
+    // The comparison at the end reads these host snapshots; they are exactly the byte set save_state writes,
+    // taken at the same instant phase A ended.  state_bytes is read HERE, while the streams are still bound:
+    // after unbind it returns 0 and the tile check below would compare against nothing.
+    std::vector<std::vector<uint8_t>> saved_a((size_t) n_p);
+    std::vector<int64_t> saved_a_pos((size_t) n_p, -1);
+    const int64_t sb_bytes = hook.state_bytes(0);
+    {
+        for (int64_t s = 0; s < n_p; ++s) {
+            saved_a[(size_t) s].assign((size_t) sb_bytes, 0);
+            if (!hook.save_state(s, saved_a[(size_t) s].data(), &saved_a_pos[(size_t) s], ex.stream()))
+                { std::printf("A save_state failed\n"); return 2; }
+        }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("A save sync\n"); return 2; }
+        for (int64_t s = 0; s < n_p; ++s) hook.unbind_stream(s);
+        {
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            std::printf("probe vram after phase A release: free %zu MiB of %zu MiB\n", f0 >> 20, t0 >> 20);
+        }
+    }
+    for (int64_t s = n_p; s < n_streams; ++s) {
+        runs[(size_t) s].toks = prompts[(size_t) (s % n_p)];
+        runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) (s % n_p)].size();
+        if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+    }
+
+    // ---- phase B: the speculative run, drafts from phase A, corrupted per the plan ------------------
+    struct Outcome { int k; int planned; int got; int64_t pos0; };
+    std::vector<Outcome> outcomes;
+    int64_t plan_i = 0, spec_steps = 0, rollback_steps = 0;
+    for (int64_t step = 0; step < total_steps * 8 + 32; ++step) {
+        std::vector<CompositionHook::WindowRow> wrows;
+        std::vector<StepRow> srows;
+        std::vector<int> row_outcome;                 // wrows order -> outcomes index (-1 for an ordinary row)
+        for (int64_t s = n_p; s < n_streams; ++s) {
+            StreamRun& r = runs[(size_t) s];
+            if (r.pos >= (int64_t) r.toks.size()) continue;
+            if (r.pos + 1 >= gen_limit(r)) continue;   // the baseline stopped sampling here
+            const int64_t pos0 = r.pos;
+            const StreamRun& base = runs[(size_t) (s - n_p)];
+            // A speculative run only means something once the stream is GENERATING.  Inside the prompt the
+            // drafts are teacher-forced tokens the model would not have chosen itself, so every run would
+            // "reject" for a reason that has nothing to do with verify/commit.  The prompt rides ordinary
+            // rows; the first run may start on the last prompt cell, whose logits are the first sampled
+            // token.  The bonus cell must stay inside the generation budget, so k shrinks at the tail.
+            const int k = pos0 + 1 < r.prompt_len
+                              ? 1
+                              : std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);
+
+            if (k < 2) {
+                // The tail: one ordinary row, exactly the shipped path, so the last cells match the baseline.
+                CompositionHook::WindowRow w;
+                w.stream_id = s; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
+                if (pos0 > 0 && pos0 % geo.page_tokens == 0) seal_pages(r, pos0 / geo.page_tokens - 1);
+                if (pos0 % geo.page_tokens == 0 && !ensure_page(r, pos0 / geo.page_tokens)) return 3;
+                if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                wrows.push_back(w);
+                row_outcome.push_back(-1);
+                StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = pos0; sr.decode = true;
+                srows.push_back(sr);
+                continue;
+            }
+            int planned = plan[(size_t) (plan_i % (int64_t) plan.size())];
+            planned = std::min(planned, k);
+            // Row 0 is the stream's own next token, never a draft.  The DRAFTS are rows 1..k-1: phase A's
+            // tokens, i.e. the target's own choices, except that draft `planned` is deliberately wrong.  The run
+            // must then accept drafts 1..planned-1 and hand back row planned's bonus, so n_keep == planned.
+            // planned == k corrupts nothing, so the whole run is accepted (n_keep == k).  Corrupting row 0
+            // instead would put a token the stream never chose into the transcript, which is not a losslessness
+            // test at all - it is a different prompt.
+            std::vector<int32_t> cand((size_t) k);
+            cand[0] = r.toks[(size_t) pos0];
+            for (int j = 1; j < k; ++j) {
+                const int64_t bp = pos0 + j;
+                const int32_t truth = bp < (int64_t) base.toks.size() ? base.toks[(size_t) bp] : 1;
+                cand[(size_t) j] = (j == planned) ? (int32_t) ((truth + 1) % n_vocab) : truth;
+            }
+            // Claim every page the run touches (a claim is only an allocation).  The SEAL law below follows
+            // pos_next, so a page is never sealed on cells only a rejected row wrote.  A run that walks across a
+            // page boundary therefore holds TWO live pages until the commit decides which one pos_next reached:
+            // the table is keyed by logical page so the earlier one survives the second claim.
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t p = pos0 + j;
+                if (p % geo.page_tokens == 0 && !ensure_page(r, p / geo.page_tokens)) {
+                    std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
+                    return 3;
+                }
+            }
+            if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+            if ((int64_t) r.toks.size() < pos0 + k) r.toks.resize((size_t) (pos0 + k), 1);
+            for (int j = 0; j < k; ++j) r.toks[(size_t) (pos0 + j)] = cand[(size_t) j];
+            outcomes.push_back({k, planned, -1, pos0});
+            const int oi = (int) outcomes.size() - 1;
+            for (int j = 0; j < k; ++j) {
+                CompositionHook::WindowRow w;
+                w.stream_id = s; w.token = cand[(size_t) j]; w.pos = pos0 + j; w.first = (pos0 + j == 0);
+                w.speculative = true;
+                wrows.push_back(w);
+                row_outcome.push_back(oi);
+            }
+            StepRow sr; sr.stream_id = s; sr.tokens = k; sr.prefix_cells = pos0; sr.decode = true;
+            srows.push_back(sr);
+            ++plan_i;
+        }
+        if (wrows.empty()) break;
+        ++spec_steps;
+        StepBatch batch; batch.rows = srows;
+        if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("B begin_window: %s\n", err.c_str()); return 2; }
+        WideBatchExecutor::Stats st;
+        if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("B run: %s\n", err.c_str()); return 2; }
+        if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("B finish_window: %s\n", err.c_str()); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("B sync\n"); return 2; }
+
+        // Acceptance per run, then the commit.  Row j's logits are the target's choice for position pos0+j+1,
+        // so draft j is accepted iff it equals the greedy token of row j-1; the first mismatch hands back its
+        // own token (the bonus), which is what makes the step lossless.  The walk follows the WINDOW's row
+        // order, not the build order of the runs: one window can interleave an ordinary row with a run (a
+        // stream generating alongside a stream still in its prompt), and the ordinary rows answer exactly like
+        // the shipped path.
+        for (size_t wi = 0; wi < wrows.size(); ) {
+            if (!wrows[wi].speculative) {
+                int64_t best = 0;
+                if (!greedy(hook.logits_row(wi), best, nan_total)) { std::printf("B tail logits\n"); return 2; }
+                StreamRun& tr = runs[(size_t) wrows[wi].stream_id];
+                if (tr.pos + 1 >= (int64_t) tr.toks.size() && tr.pos + 1 < gen_limit(tr))
+                    tr.toks.push_back((int32_t) best);
+                ++tr.pos;
+                ++wi;
+                continue;
+            }
+            const int64_t s = wrows[wi].stream_id;
+            StreamRun& r = runs[(size_t) s];
+            const int64_t pos0 = wrows[wi].pos;
+            const int k = hook.spec_run_len(s);
+            if (k <= 0) { std::printf("B: stream %lld has no pending run\n", (long long) s); return 2; }
+            if ((int64_t) k > (int64_t) wrows.size() - wi) {
+                std::printf("B: a run of %d rows walks past the window\n", k); return 2;
+            }
+            std::vector<int64_t> g((size_t) k);
+            for (int j = 0; j < k; ++j) {
+                if (!greedy(hook.logits_row(wi + (size_t) j), g[(size_t) j], nan_total)) {
+                    std::printf("B logits\n"); return 2;
+                }
+            }
+            int accepted = 0;
+            for (int j = 1; j < k; ++j) {
+                if (r.toks[(size_t) (pos0 + j)] == (int32_t) g[(size_t) (j - 1)]) ++accepted;
+                else break;
+            }
+            const int n_keep = accepted + 1;
+            if (!hook.commit_speculative(s, n_keep, ex.stream(), err)) {
+                std::printf("B commit_speculative(stream %lld, n_keep %d): %s\n", (long long) s, n_keep, err.c_str());
+                return 2;
+            }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("B commit sync\n"); return 2; }
+            outcomes[(size_t) row_outcome[wi]].got = n_keep;
+            if (n_keep < k) ++rollback_steps;
+            // The transcript: the committed rows, then the bonus token at pos0+n_keep.
+            r.toks.resize((size_t) (pos0 + n_keep));
+            r.toks.push_back((int32_t) g[(size_t) (n_keep - 1)]);
+            r.pos = pos0 + n_keep;
+            // The seal law follows pos_next: seal every page the committed span completed.
+            for (int64_t p = pos0 + 1; p <= r.pos; ++p)
+                if (p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+            wi += (size_t) k;
+        }
+    }
+
+    // ---- the verdict -------------------------------------------------------------------------------
+    int64_t token_mismatch = 0, gen_mismatch = 0;
+    for (int64_t s = 0; s < n_p; ++s) {
+        const StreamRun& a = runs[(size_t) s];
+        const StreamRun& b = runs[(size_t) (s + n_p)];
+        const int64_t np = prompts[(size_t) s].size();
+        const int64_t ga = (int64_t) a.toks.size() - np, gb = (int64_t) b.toks.size() - np;
+        std::printf("probe stream %lld: baseline gen %lld  spec gen %lld\n", (long long) s, (long long) ga,
+                    (long long) gb);
+        if (ga != gb) ++gen_mismatch;
+        for (int64_t i = 0; i < std::min(ga, gb); ++i)
+            if (a.toks[(size_t) (np + i)] != b.toks[(size_t) (np + i)]) ++token_mismatch;
+        std::printf("probe stream %lld baseline:", (long long) s);
+        for (int64_t i = np; i < std::min(np + (int64_t) 40, (int64_t) a.toks.size()); ++i)
+            std::printf(" %d", a.toks[(size_t) i]);
+        if ((int64_t) a.toks.size() > np + 40) std::printf(" ...");
+        std::printf("\nprobe stream %lld spec:   ", (long long) s);
+        for (int64_t i = np; i < std::min(np + (int64_t) 40, (int64_t) b.toks.size()); ++i)
+            std::printf(" %d", b.toks[(size_t) i]);
+        if ((int64_t) b.toks.size() > np + 40) std::printf(" ...");
+        std::printf("\n");
+    }
+    // The outcome sweep, and the law it has to satisfy: a run whose drafts 1..planned-1 are the target's own
+    // choices and whose draft `planned` is deliberately wrong MUST accept exactly those drafts and hand back
+    // row planned's bonus, i.e. n_keep == planned.  Anything else means the verify half saw something other
+    // than the causal prefix - it is the losslessness proof, stated per outcome rather than per transcript.
+    std::map<std::pair<int, int>, std::pair<int, int>> sweep;   // (k, planned) -> (runs, accepted_as_planned)
+    int64_t plan_miss = 0;
+    for (const auto& o : outcomes) {
+        auto& cell = sweep[{o.k, o.planned}];
+        cell.first += 1;
+        if (o.got == o.planned) cell.second += 1;
+        else {
+            ++plan_miss;
+            if (plan_miss <= 12)
+                std::printf("PROBE PLAN MISS k=%d planned=%d got=%d pos=%lld\n", o.k, o.planned, o.got,
+                            (long long) o.pos0);
+        }
+    }
+    std::printf("probe outcome sweep (k, planned -> runs, accepted_as_planned):\n");
+    for (const auto& e : sweep)
+        std::printf("  k=%d planned=%d runs=%d accepted_as_planned=%d\n", e.first.first, e.first.second,
+                    e.second.first, e.second.second);
+    std::printf("probe runs %lld  plan_miss %lld\n", (long long) outcomes.size(), (long long) plan_miss);
+
+    // The state comparison: save_state of the baseline stream against save_state of the spec stream.  The blob
+    // is gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] | pos_next.  sb_bytes was
+    // read while phase A's streams were still bound.
+
+    std::vector<uint8_t> sa((size_t) sb_bytes), sb((size_t) sb_bytes);
+    // save_state tiles its block gdn_state | gdn_conv | ple_hist | per-QSA indexer running state | ple_prev[2] |
+    // pos_next, and gdn_bytes ALONE covers the first two, so the tile sizes come from the field accessors.
+    const int64_t n_state = hook.state_gdn_state_bytes(), n_conv = hook.state_gdn_conv_bytes(),
+                  n_ple = hook.state_ple_bytes(), n_idx = hook.state_idx_bytes();
+    // The posture's verdict is accumulated across streams and gated once, in the clause table below, so a
+    // clause appears exactly once in the log with its BINDING/REPORTED status next to its number.
+    bool all_ple_exact = true, all_posnext_exact = true, all_posout_exact = true, all_state_ok = true;
+    double worst_rel_max = 0.0, max_norm_ratio = 0.0;
+    int64_t nonfinite = 0;
+    if (n_state + n_conv + n_ple + n_idx + 3 * (int64_t) sizeof(int64_t) != sb_bytes) {
+        std::printf("STATE TILE MISMATCH %lld + %lld + %lld + %lld + 24 != %lld\n",
+                    (long long) n_state, (long long) n_conv, (long long) n_ple, (long long) n_idx,
+                    (long long) sb_bytes);
+        ++g_failures;
+    }
+    auto bf2f = [](uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    for (int64_t st_i = 0; st_i < n_p; ++st_i) {
+        int64_t pos_a = saved_a_pos[(size_t) st_i], pos_b = -1;
+        // Phase A's stream is already released, so its side of the comparison is the host snapshot taken when
+        // phase A ended - the same save_state byte set, at the same step.
+        sa = saved_a[(size_t) st_i];
+        if (sa.size() != sb.size()) { std::printf("save_state A snapshot size moved\n"); return 2; }
+        if (!hook.save_state(st_i + n_p, sb.data(), &pos_b, ex.stream())) { std::printf("save_state B failed\n"); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("save sync\n"); return 2; }
+        double worst_rel = 0.0;
+        size_t at = 0;
+        // exact_diff counts BIT differences (a float compare would call NaN != NaN a mismatch); rel_L2 is the
+        // tolerance the gate names, and it is only meaningful where the two sides are not already bit-equal.
+        auto cmp_block = [&](int64_t bytes, const char* name, bool bf16) {
+            double n2 = 0.0, d2 = 0.0, s2 = 0.0;
+            int64_t exact_diff = 0, first_at = -1;
+            int64_t total = 0;
+            if (bf16) {
+                const uint16_t* ba = (const uint16_t*) (sa.data() + at);
+                const uint16_t* bb = (const uint16_t*) (sb.data() + at);
+                total = bytes / 2;
+                for (int64_t i = 0; i < bytes / 2; ++i) {
+                    if (ba[i] != bb[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
+                    const double x = bf2f(ba[i]), y = bf2f(bb[i]);
+                    n2 += (x - y) * (x - y); d2 += x * x; s2 += y * y;
+                    if (!(x == x) || !(y == y) || std::isinf(x) || std::isinf(y)) ++nonfinite;
+                }
+            } else {
+                const uint32_t* ua = (const uint32_t*) (sa.data() + at);
+                const uint32_t* ub = (const uint32_t*) (sb.data() + at);
+                const float* fa = (const float*) (sa.data() + at);
+                const float* fb = (const float*) (sb.data() + at);
+                total = bytes / 4;
+                for (int64_t i = 0; i < bytes / 4; ++i) {
+                    if (ua[i] != ub[i]) { ++exact_diff; if (first_at < 0) first_at = i; }
+                    const double x = fa[i], y = fb[i];
+                    if (x == x && y == y) { n2 += (x - y) * (x - y); d2 += x * x; }
+                    else ++nonfinite;
+                    s2 += y * y;
+                    if (std::isinf(x) || std::isinf(y)) ++nonfinite;
+                }
+            }
+            const double rel = d2 > 0 ? std::sqrt(n2 / d2) : (n2 > 0 ? 1.0 : 0.0);
+            worst_rel = std::max(worst_rel, rel);
+            // The norms, not just the distance: once the two streams follow different token paths their states
+            // are independent draws, and two uncorrelated equal-norm states sit at rel_L2 = sqrt(2) = 1.414.
+            // So rel_L2 alone cannot tell "the state blew up" from "the trajectory diverged" - the norm ratio
+            // can, and it is the clause the c2b-k8 posture calls BOUNDED.
+            const double ref_n = std::sqrt(d2), spec_n = std::sqrt(s2);
+            const double ratio = ref_n > 0 ? spec_n / ref_n : (spec_n > 0 ? 1e30 : 1.0);
+            max_norm_ratio = std::max(max_norm_ratio, ratio);
+            std::printf("state s%lld %-14s rel_L2 %.3e  bit_diff %lld  |base| %.3e |spec| %.3e ratio %.3f",
+                        (long long) st_i, name, rel, (long long) exact_diff, ref_n, spec_n, ratio);
+            // The first element that differs, and which sub-block of the field it sits in.  The state block
+            // carries one region per layer, so dividing the offset by the per-layer count names the layer the
+            // drift starts in - which is the difference between "the commit is wrong" and "layer 5 inherited a
+            // drift layer 4 introduced".  The counts come from the hook, never from a constant: this model is
+            // 48 layers at full_attention_interval 4, so 36 GDN units and 12 QSA units (the compiled geometry
+            // header says 60 layers, which is a different model), and the PLE region is tiled by its 128
+            // history rows.
+            if (first_at >= 0) {
+                const int64_t nl = std::strstr(name, "qsa") ? hook.n_qsa_layers()
+                                 : std::strstr(name, "ple") ? 128
+                                 : hook.n_gdn_layers();
+                const int64_t per = total / nl;
+                std::printf("  first %lld/%lld -> unit %lld", (long long) first_at, (long long) total,
+                            (long long) (per > 0 ? first_at / per : -1));
+                // How many elements differ in each per-layer unit.  "0 0 0 0 12 40 ..." says where the drift
+                // starts and how it grows; a unit that is bit-exact while the one before it drifted is a
+                // different story from one that merely drifted by less than its neighbour.
+                if (per > 0 && nl <= 256) {
+                    std::vector<int64_t> hist((size_t) nl, 0);
+                    const int64_t es = bf16 ? 2 : 4;
+                    const uint8_t* pa = (const uint8_t*) sa.data() + at;
+                    const uint8_t* pb = (const uint8_t*) sb.data() + at;
+                    for (int64_t i = 0; i < total; ++i)
+                        if (std::memcmp(pa + (size_t) i * es, pb + (size_t) i * es, (size_t) es) != 0)
+                            ++hist[(size_t) (i / per)];
+                    std::printf("  per-unit:");
+                    for (int64_t u = 0; u < nl; ++u) std::printf(" %lld", (long long) hist[(size_t) u]);
+                }
+            }
+            std::printf("\n");
+            at += (size_t) bytes;
+        };
+        cmp_block(n_state, "gdn_state", g_gdn_bf16);
+        cmp_block(n_conv, "gdn_conv", false);
+        cmp_block(n_ple, "ple_hist", false);
+        cmp_block(n_idx, "qsa_indexer", false);
+        at = (size_t) (sb_bytes - 3 * sizeof(int64_t));
+        int64_t pa, pb;
+        std::memcpy(&pa, sa.data() + at, 8); std::memcpy(&pb, sb.data() + at, 8);
+        if (pa != pb) all_ple_exact = false;
+        std::printf("state s%lld ple_prev[0]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        std::memcpy(&pa, sa.data() + at + 8, 8); std::memcpy(&pb, sb.data() + at + 8, 8);
+        if (pa != pb) all_ple_exact = false;
+        std::printf("state s%lld ple_prev[1]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        std::memcpy(&pa, sa.data() + at + 16, 8); std::memcpy(&pb, sb.data() + at + 16, 8);
+        if (pa != pb) all_posnext_exact = false;
+        std::printf("state s%lld pos_next:    %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        if (pos_a != pos_b) all_posout_exact = false;
+        std::printf("state s%lld pos_out:     %lld vs %lld %s\n", (long long) st_i, (long long) pos_a, (long long) pos_b,
+                    pos_a == pos_b ? "EXACT" : "DIFF");
+        std::printf("probe state s%lld worst_rel_L2 %.3e\n", (long long) st_i, worst_rel);
+        worst_rel_max = std::max(worst_rel_max, worst_rel);
+        // The state clause by posture.  c2a keeps the fp32 law because its arithmetic IS the n_keep=1 law.
+        // c2b-k4 reports the state: at n_keep>1 the baseline truncates once per window, so a smaller distance
+        // than the baseline's own is the expected result, not a failure.  c2b-k8 gates BOUNDED instead, which is
+        // the norm-ratio test below - no blow-up and no NaN/inf - because a diverged trajectory is not a
+        // corrupted state, and rel_L2 near sqrt(2) is the signature of the former, not the latter.
+        if (score == kScoreC2A && worst_rel >= 1e-5) all_state_ok = false;
+    }
+
+    // ---- the clause table, scored by posture (--spec-score) -----------------------------------------
+    // Every clause prints its number next to whether the posture makes it BINDING, so the report packet quotes
+    // the harness rather than a transcription of it.  A REPORTED clause still prints its number: the c2b-k8
+    // transcript drift is disclosed, not hidden.
+    auto clause = [&](const char* name, bool binding, bool ok, const char* detail) {
+        std::printf("CLAUSE %-26s %-8s %-44s %s\n", name, binding ? "BINDING" : "REPORTED", detail,
+                    binding ? (ok ? "PASS" : "FAIL") : "-");
+        if (binding && !ok) ++g_failures;
+    };
+    char det[160];
+    std::snprintf(det, sizeof det, "token_mismatch %lld gen_mismatch %lld (streams %lld x max_new %lld)",
+                  (long long) token_mismatch, (long long) gen_mismatch, (long long) n_p, (long long) max_new);
+    clause("transcript bit-identical", score != kScoreC2B8, !token_mismatch && !gen_mismatch, det);
+    std::snprintf(det, sizeof det, "plan_miss %lld runs %lld", (long long) plan_miss, (long long) outcomes.size());
+    clause("plan_miss 0", score != kScoreC2B8, plan_miss == 0, det);
+    std::snprintf(det, sizeof det, "worst rel_L2 %.3e", worst_rel_max);
+    clause("state rel_L2 < 1e-5", score == kScoreC2A, all_state_ok, det);
+    std::snprintf(det, sizeof det, "max |spec|/|base| %.3f, non-finite %lld (uncorrelated equal-norm states "
+                                   "sit at 1.414, so <= 2.0 means no blow-up)",
+                  max_norm_ratio, (long long) nonfinite);
+    clause("state bounded (no blow-up)", score == kScoreC2B8, nonfinite == 0 && max_norm_ratio <= 2.0, det);
+    std::snprintf(det, sizeof det, "ple_prev %s", all_ple_exact ? "EXACT on every stream" : "DIFF");
+    clause("ple_prev exact", score != kScoreC2B8, all_ple_exact, det);
+    std::snprintf(det, sizeof det, "pos_next %s  pos_out %s", all_posnext_exact ? "EXACT" : "DIFF",
+                  all_posout_exact ? "EXACT" : "DIFF");
+    clause("pos_next/pos_out exact", true, all_posnext_exact && all_posout_exact, det);
+    std::snprintf(det, sizeof det, "nan %lld", (long long) nan_total);
+    clause("0 NaN", true, nan_total == 0, det);
+    std::printf("probe: spec_steps %lld rollbacks %lld token_mismatch %lld gen_mismatch %lld nan %lld  "
+                "spec_windows %lld spec_rows %lld commits %lld rollbacks_stat %lld replays %lld  snap_bytes %lld\n",
+                (long long) spec_steps, (long long) rollback_steps, (long long) token_mismatch,
+                (long long) gen_mismatch, (long long) nan_total,
+                (long long) hook.stats().spec_windows, (long long) hook.stats().spec_rows,
+                (long long) hook.stats().spec_commits, (long long) hook.stats().spec_rollbacks,
+                (long long) hook.stats().spec_replay_rows, (long long) hook.spec_snap_bytes_total());
+
+    for (auto& r : runs) for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+    for (int64_t s = 0; s < n_streams; ++s) hook.unbind_stream(s);
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
+                (long long) pool.leak_count());
+    std::snprintf(det, sizeof det, "leaks %lld (kv %lld pool %lld)", (long long) leaks,
+                  (long long) kv.census().leaks, (long long) pool.leak_count());
+    clause("0 leaks", true, leaks == 0, det);
+    std::printf("SPEC VERDICT %s (posture %s, g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
+                score_name(score), g_failures, (long long) leaks);
+    ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
+    return g_failures || leaks ? 1 : 0;
+}
+
+// ============================================================================ §342 M4-A (c4)
+// The tap probe: enable_taps(layers) with tap_reference_mode(2), so ONE window feeds both the shipped
+// df2_tap_gr capture and the reference capture (gr_write into a scratch row, then hc_mean_streams - the
+// fallback the same shipped tap uses where DFlash2 is not linked, verify.cpp:2491-2497).  The two are compared
+// per tap layer over a T=8 window (the chunked prompt rows) and a T=1 window (the decode rows).
+int tap_probe_mode(const std::string& spec, int64_t max_new, const std::vector<int>& layers, bool hits) {
+    std::printf("== M4-A tap probe: streams=[%s] max-new=%lld layers=[", spec.c_str(), (long long) max_new);
+    for (size_t i = 0; i < layers.size(); ++i) std::printf("%s%d", i ? "," : "", layers[i]);
+    std::printf("] ==\n");
+    if (layers.empty()) { std::printf("the layer list is empty\n"); return 2; }
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_streams = (int64_t) prompts.size();
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    int64_t max_cells = 0;
+    for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + max_new + 64);
+    max_cells = (max_cells + 63) / 64 * 64;
+    hcfg.max_cells = max_cells;
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+    if (!hook.enable_taps(layers, err)) { std::printf("enable_taps FAIL: %s\n", err.c_str()); return 2; }
+    hook.tap_reference_mode(2);
+    std::printf("taps: bytes %lld (%.1f MiB) ref_bytes %lld\n", (long long) hook.tap_bytes(),
+                (double) hook.tap_bytes() / (1024.0 * 1024.0), (long long) hook.tap_bytes());
+
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+    struct StreamRun {
+        std::vector<int32_t> toks;
+        int64_t prompt_len = 0;
+        int64_t pos = 0;
+        std::vector<PageId> sealed, cur, held_new;
+        std::vector<uint64_t> keys;
+    };
+    std::vector<StreamRun> runs((size_t) n_streams);
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+    for (int64_t s = 0; s < n_streams; ++s) {
+        runs[(size_t) s].toks = prompts[(size_t) s];
+        runs[(size_t) s].prompt_len = (int64_t) prompts[(size_t) s].size();
+        if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+    }
+    auto claim_page = [&](StreamRun& r) -> bool {
+        r.cur.assign((size_t) n_qsa, kNoPage);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            r.cur[(size_t) q] = kv.alloc_page((int) q);
+            if (r.cur[(size_t) q] == kNoPage) return false;
+            r.held_new.push_back(r.cur[(size_t) q]);
+        }
+        return true;
+    };
+    auto seal_pages = [&](StreamRun& r, int64_t logical) {
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            if (deduped) for (auto& p : r.held_new)
+                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&](int64_t s) -> bool {
+        StreamRun& r = runs[(size_t) s];
+        std::vector<PageId> all = r.sealed;
+        for (PageId p : r.cur) all.push_back(p);
+        return hook.update_pages(s, all, err);
+    };
+
+    struct TapStat { double max_abs = 0.0, norm_sum = 0.0, worst_norm = 0.0; int64_t nan = 0, inf = 0, n = 0; };
+    std::vector<TapStat> st_taps(layers.size());
+    int64_t win_t1 = 0, win_t8 = 0, rows_seen = 0;
+    const int64_t N = kCompiledGeometry.n_embd;
+    std::vector<float> ha((size_t) N), hb((size_t) N);
+    auto compare_window = [&](int t_key) {
+        for (size_t wi = 0; wi < (size_t) t_key; ++wi) {
+            const float* a = hook.tap_row(wi);
+            const float* b = hook.tap_row_ref(wi);
+            if (!a || !b) { std::printf("TAP READ FAIL at row %zu\n", wi); ++g_failures; return; }
+            // The capture layout is the shipped one (verify.cpp:2488-2490): row t's taps start at t*n_taps*N and
+            // the taps inside the row are n_taps*N apart, so a row's five layers are NOT contiguous.
+            const int64_t nt = (int64_t) layers.size();
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (cudaMemcpy(ha.data(), a + i * nt * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    cudaMemcpy(hb.data(), b + i * nt * N, (size_t) N * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    std::printf("TAP COPY FAIL\n"); ++g_failures; return;
+                }
+                TapStat& ts = st_taps[i];
+                double n2 = 0.0;
+                for (int64_t v = 0; v < N; ++v) {
+                    const float x = ha[(size_t) v], y = hb[(size_t) v];
+                    if (!(x == x) || !(y == y)) { ++ts.nan; continue; }
+                    if (x > 1e30f || x < -1e30f || y > 1e30f || y < -1e30f) { ++ts.inf; continue; }
+                    const double d = std::fabs((double) x - (double) y);
+                    if (d > ts.max_abs) ts.max_abs = d;
+                    n2 += (double) x * (double) x;
+                    ++ts.n;
+                }
+                const double nrm = std::sqrt(n2 / (double) N);
+                ts.norm_sum += nrm;
+                if (nrm > ts.worst_norm) ts.worst_norm = nrm;
+            }
+            ++rows_seen;
+        }
+        if (t_key == 1) ++win_t1; else ++win_t8;
+    };
+
+    const int64_t total_steps = std::accumulate(prompts.begin(), prompts.end(), (int64_t) 0,
+                                                [](int64_t a, const std::vector<int32_t>& p) {
+                                                    return std::max(a, (int64_t) p.size());
+                                                }) + max_new;
+    for (int64_t step = 0; step < total_steps; ++step) {
+        std::vector<CompositionHook::WindowRow> wrows;
+        std::vector<StepRow> srows;
+        for (int64_t s = 0; s < n_streams; ++s) {
+            StreamRun& r = runs[(size_t) s];
+            if (r.pos >= (int64_t) r.toks.size()) continue;
+            // The T arms are window WIDTHS, not rows-per-stream: a window of 8 streams x 8 prompt rows is 64 rows,
+            // past kWindowMaxT.  One row per stream, and the width comes from how many streams are in the window:
+            // the first windows carry stream 0 alone (the T=1 arm), the rest carry every stream (the T=8 arm).
+            if (step < 24 && s != 0) continue;
+            int64_t want = 1;
+            for (int64_t k = 0; k < want; ++k) {
+                const int64_t p = r.pos + k;
+                if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+                if (p % geo.page_tokens == 0 && !claim_page(r)) {
+                    std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
+                    return 3;
+                }
+                CompositionHook::WindowRow w;
+                w.stream_id = s; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+                wrows.push_back(w);
+                StepRow sr; sr.stream_id = s; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+                srows.push_back(sr);
+            }
+            if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+        }
+        if (wrows.empty()) break;
+        const int t_key = (int) wrows.size();
+        StepBatch batch; batch.rows = srows;
+        if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window: %s\n", err.c_str()); return 2; }
+        WideBatchExecutor::Stats st;
+        if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run: %s\n", err.c_str()); return 2; }
+        if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window: %s\n", err.c_str()); return 2; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("sync\n"); return 2; }
+        compare_window(t_key);
+        std::vector<float> row((size_t) kCompiledGeometry.n_vocab);
+        for (size_t i = 0; i < wrows.size(); ++i) {
+            const float* lg = hook.logits_row(i);
+            if (!lg) { std::printf("no logits for row %zu\n", i); return 2; }
+            cudaMemcpy(row.data(), lg, (size_t) kCompiledGeometry.n_vocab * 4, cudaMemcpyDeviceToHost);
+            int64_t best = 0; float bv = row[0];
+            for (int64_t v = 1; v < kCompiledGeometry.n_vocab; ++v)
+                if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+            StreamRun& r = runs[(size_t) wrows[i].stream_id];
+            if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
+            ++r.pos;
+        }
+    }
+
+    std::printf("tap table (df2_tap_gr vs gr_write+hc_mean_streams, same window):\n");
+    std::printf("  layer  rows  max_abs_diff   nan  inf   rms_norm   max_norm\n");
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const TapStat& ts = st_taps[i];
+        std::printf("  %5d  %5lld  %.3e  %6lld %5lld  %.4f  %.4f\n", layers[i], (long long) rows_seen,
+                    ts.max_abs, (long long) ts.nan, (long long) ts.inf,
+                    rows_seen ? ts.norm_sum / (double) rows_seen : 0.0, ts.worst_norm);
+        if (ts.max_abs >= 1e-5 || ts.nan || ts.inf || ts.n == 0 || ts.worst_norm <= 0.0) ++g_failures;
+    }
+    std::printf("tap: windows T=1 %lld  T=8 %lld  rows %lld  launches %lld  tap_bytes %lld\n",
+                (long long) win_t1, (long long) win_t8, (long long) rows_seen,
+                (long long) hook.stats().tap_launches, (long long) hook.tap_bytes());
+    if (win_t1 == 0 || win_t8 == 0) { std::printf("TAP PROBE: a T arm never ran\n"); ++g_failures; }
+
+    for (auto& r : runs) for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+    for (int64_t s = 0; s < n_streams; ++s) hook.unbind_stream(s);
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
+                (long long) pool.leak_count());
+    std::printf("TAP VERDICT %s (g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
+                g_failures, (long long) leaks);
+    ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
+    return g_failures || leaks ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1214,6 +2095,11 @@ int main(int argc, char** argv) {
     int64_t prefill_chunk = 1;   // --prefill-chunk N: prompt cells per window row (M1b)
     int64_t bulk_rows = 0;       // --bulk-prefill N: prompt cells per fused pass, N_fresh > 256 (M1b, §323)
     bool hits = false;
+    // §342 M4-A probe knobs: inert unless --spec-verify-probe / --tap-probe is on the command line.
+    int spec_k = 4;
+    std::vector<int> spec_plan = {1, 2, 3, 4, 2, 1, 4, 3};
+    int spec_score = kScoreC2A;   // §342 M4-A posture (Architect ruling msg_cb6d22d5d465): c2a | c2b4 | c2b8
+    std::vector<int> tap_layers = {5, 15, 25, 35, 45};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -1244,6 +2130,30 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--decode wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--decode";
+        } else if (a == "--spec-verify-probe") {   // §342 M4-A: the lossless spec proofs (inert otherwise)
+            if (i + 1 >= argc) { std::printf("--spec-verify-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--spec-verify-probe";
+        } else if (a == "--tap-probe") {           // §342 M4-A: the c4 tap comparison
+            if (i + 1 >= argc) { std::printf("--tap-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--tap-probe";
+        } else if (a == "--spec-k") {
+            if (i + 1 >= argc) { std::printf("--spec-k wants a run length\n"); return 2; }
+            spec_k = std::atoi(argv[++i]);
+        } else if (a == "--spec-plan") {
+            if (i + 1 >= argc) { std::printf("--spec-plan wants 1,2,...\n"); return 2; }
+            spec_plan = split_ints(argv[++i]);
+        } else if (a == "--spec-score") {   // §342 M4-A: which clause set binds (default c2a, the fp32 law)
+            if (i + 1 >= argc) { std::printf("--spec-score wants c2a, c2b4 or c2b8\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "c2a") spec_score = kScoreC2A;
+            else if (v == "c2b4") spec_score = kScoreC2B4;
+            else if (v == "c2b8") spec_score = kScoreC2B8;
+            else { std::printf("--spec-score wants c2a, c2b4 or c2b8, got %s\n", v.c_str()); return 2; }
+        } else if (a == "--tap-layers") {
+            if (i + 1 >= argc) { std::printf("--tap-layers wants 5,15,...\n"); return 2; }
+            tap_layers = split_ints(argv[++i]);
         } else if (a == "--max-new") {
             if (i + 1 >= argc) { std::printf("--max-new wants a count\n"); return 2; }
             max_new = std::atoll(argv[++i]);
@@ -1264,9 +2174,14 @@ int main(int argc, char** argv) {
     if (mode == "--gate4") return gate4();
     if (mode == "--model-gates") return gate_model();
     if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk, bulk_rows);
+    if (mode == "--spec-verify-probe") return spec_probe_mode(decode_spec, max_new, spec_k, spec_plan, hits, spec_score);
+    if (mode == "--tap-probe") return tap_probe_mode(decode_spec, max_new, tap_layers, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
-                "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N]\n");
+                "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
+                "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] "
+                "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "
+                "[--tap-layers 5,15,...]\n");
     return 2;
 }
 

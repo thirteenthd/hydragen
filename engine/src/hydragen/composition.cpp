@@ -39,6 +39,10 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/dflash2.hpp"    // §342 M4-A: df2_tap_gr, the shipped DFlash2 layer tap.  A standalone
+                                        // strata_kernels header (kernels/cuda/dflash2.cu), so like
+                                        // verify_kernels.hpp above it pulls no engine/dflash2.cpp into the v2
+                                        // core - the boundary law of engine/cmake/hydragen_v2.cmake holds.
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -412,7 +416,10 @@ bool CompositionHook::alloc_window(std::string& err) {
     max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
     attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
     n_vocab_ = g.n_vocab;
-    const int64_t zmax = std::max(N, ZV);
+    // The Verifier sizes this scratch as max(max(N, ZV), NH*HD) (verify.cpp:957).  On the shipped geometry
+    // NH*HD == ZV (24*256 == 6144), so the missing term is latent here, but any geometry whose attention
+    // output is the widest tensor would overflow the window buffer.
+    const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
     auto alloc = [&](void** p, size_t floats, int elem, const char* what) {
         if (cudaMalloc(p, floats * (size_t) elem) != cudaSuccess) {
             err = std::string("CompositionHook: the window buffer ") + what + " failed";
@@ -612,6 +619,17 @@ void CompositionHook::close() {
     tier_target_bytes_ = 0;
     for (auto& e : streams_) free_stream(e.second);
     streams_.clear();
+    // §342 M4-A: the tap capture buffer belongs to enable_taps, not to open() - with the taps never asked for
+    // these are already null and this costs nothing.  The per-stream rollback buffers went with free_stream.
+    if (tap_dev_) cudaFree(tap_dev_);
+    if (tap_scratch_) cudaFree(tap_scratch_);
+    if (tap_ref_dev_) cudaFree(tap_ref_dev_);
+    tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_ref_dev_ = nullptr; tap_bytes_ = 0;
+    if (z_spec_) cudaFree(z_spec_);
+    z_spec_ = nullptr; z_spec_bytes_ = 0;
+    taps_on_ = false; tap_ref_mode_ = 0;
+    tap_layers_.clear(); tap_slot_.clear();
+    win_spec_ = false; win_spec_streams_.clear();
     free_window();
     // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
     // tracking was drained at the top of this function.
@@ -785,6 +803,7 @@ void CompositionHook::free_stream(StreamCtx& c) {
     if (c.ple_prev_host) cudaFreeHost(c.ple_prev_host);
     if (c.ple_emb_host) cudaFreeHost(c.ple_emb_host);
     if (c.logits) cudaFree(c.logits);
+    free_spec_snap(c);   // §342 M4-A: null unless this stream ever rode a speculative window
     if (c.handle.stream_id >= 0 && states_) states_->release(c.handle);
     c.handle = StreamStatePool::Handle{};
 }
@@ -905,6 +924,261 @@ void CompositionHook::invalidate_indexer(int64_t stream_id) {
     if (it != streams_.end()) it->second.idx_dirty = true;
 }
 
+// ============================================================================ §342 M4-A
+// Speculative verify, exact commit/rollback, and the DFlash2 layer tap.
+//
+// THE LAW THIS SECTION ENFORCES.  A speculative run of k proposals for one stream rides ONE window.  While it
+// is verified, no durable state of that stream may move: the GDN conv history and recurrent state, the PLE
+// history, and the QSA indexer's running tail are all advanced by the run's rows, and a rejected proposal would
+// leave its mark in them.  So the run is verified with the kernels' NON-MUTATING halves (verify_kernels.hpp:33-51
+// states this for the GDN pair: the verify half writes only the per-token outputs, the commit half replays the
+// kept prefix and writes the state), and the parts that have no non-mutating form - the PLE history advance,
+// which is in place, and the indexer append, which updates a running tail - are snapshotted before the window
+// and replayed for the kept prefix at commit.  What is deliberately NOT snapshotted: the recurrent state (the
+// commit halves make a snapshot of it unnecessary) and the paged KV / pooled indexer rows (a rejected cell sits
+// above `pos_next`: the next step overwrites the KV cell, and a pooled block row is rewritten when that block
+// seals again, which happens before any reader can address it as sealed).
+//
+// ZERO-OVERHEAD LAW.  None of this runs unless a window carries a `speculative` row or a caller calls
+// `enable_taps`: the buffers are lazy, the branches are on one bool, and with the feature unused the hook's
+// allocation set and launch list are the c16e246b ones.
+
+bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& err) {
+    if (!open_) { err = "CompositionHook::enable_taps: the hook is not open"; return false; }
+    if (taps_on_) { err = "CompositionHook::enable_taps: taps are already enabled"; return false; }
+    if (layers.empty()) { err = "enable_taps: the layer list is empty"; return false; }
+    const sc::ModelGeometry& g = model_->geometry();
+    for (int l : layers)
+        if (l < 0 || l >= (int) g.n_layers) {
+            err = "enable_taps: layer " + std::to_string(l) + " is outside 0.." + std::to_string(g.n_layers - 1);
+            return false;
+        }
+    tap_layers_ = layers;
+    tap_slot_.assign((size_t) g.n_layers, -1);
+    for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+    // (MT_, n_taps, n_embd) f32: 16 x 5 x 2560 x 4 B = 800 KB at this geometry.  The row stride is n_taps*N so
+    // one df2_tap_gr launch fills this layer's slot for every row of the window, exactly as verify.cpp:2488 does.
+    tap_bytes_ = (int64_t) MT_ * (int64_t) tap_layers_.size() * g.n_embd * (int64_t) sizeof(float);
+    if (cudaMalloc((void**) &tap_dev_, (size_t) tap_bytes_) != cudaSuccess) {
+        tap_dev_ = nullptr; tap_bytes_ = 0; tap_layers_.clear(); tap_slot_.clear();
+        err = "enable_taps: the tap capture buffer could not be allocated";
+        return false;
+    }
+    cudaMemset(tap_dev_, 0, (size_t) tap_bytes_);
+    if (cudaMalloc((void**) &tap_scratch_, (size_t) g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {
+        cudaFree(tap_dev_); tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_bytes_ = 0;
+        tap_layers_.clear(); tap_slot_.clear();
+        err = "enable_taps: the tap reference scratch could not be allocated";
+        return false;
+    }
+    taps_on_ = true;
+    return true;
+}
+
+void CompositionHook::tap_reference_mode(int mode) { tap_ref_mode_ = mode < 0 ? 0 : (mode > 2 ? 2 : mode); }
+
+const float* CompositionHook::tap_row_ref(size_t wi) const {
+    if (!taps_on_ || !tap_ref_dev_ || wi >= rows_.size()) return nullptr;
+    return tap_ref_dev_ + wi * tap_layers_.size() * model_->geometry().n_embd;
+}
+
+int CompositionHook::tap_layer(int i) const {
+    if (i < 0 || i >= (int) tap_layers_.size()) return -1;
+    return tap_layers_[(size_t) i];
+}
+
+const float* CompositionHook::tap_row(size_t wi) const {
+    if (!taps_on_ || wi >= rows_.size()) return nullptr;
+    return tap_dev_ + wi * tap_layers_.size() * model_->geometry().n_embd;
+}
+
+// The per-stream rollback set.  Allocated the first time THIS stream rides a speculative window, never before.
+bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
+    if (c.ple_hist_snap) return true;
+    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), cfg_.gdn_bf16);
+    const int64_t pb = sb.ple_bytes;                                            // the hist block (5.24 MB here)
+    const int64_t nb = (int64_t) MT_ * sk::NG_HC_DIM * (int64_t) sizeof(float);  // the normalized rows
+    const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos
+    if (cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess ||
+        cudaMalloc((void**) &c.ple_norm_snap, (size_t) nb) != cudaSuccess ||
+        (ib > 0 && cudaMalloc((void**) &c.idx_snap, (size_t) ib) != cudaSuccess) ||
+        cudaMalloc((void**) &c.keep_dev, sizeof(int32_t)) != cudaSuccess) {
+        free_spec_snap(c);
+        err = "ensure_spec_snap: a rollback buffer could not be allocated";
+        return false;
+    }
+    c.spec_snap_bytes = pb + nb + ib + (int64_t) sizeof(int32_t);
+    return true;
+}
+
+void CompositionHook::free_spec_snap(StreamCtx& c) {
+    if (c.ple_hist_snap) cudaFree(c.ple_hist_snap);
+    if (c.ple_norm_snap) cudaFree(c.ple_norm_snap);
+    if (c.idx_snap) cudaFree(c.idx_snap);
+    if (c.keep_dev) cudaFree(c.keep_dev);
+    c.ple_hist_snap = nullptr; c.ple_norm_snap = nullptr; c.idx_snap = nullptr; c.keep_dev = nullptr;
+    c.spec_snap_bytes = 0;
+    c.spec_pending = false; c.spec_k = 0; c.spec_first = -1;
+}
+
+bool CompositionHook::spec_pending(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it != streams_.end() && it->second.spec_pending;
+}
+
+int CompositionHook::spec_run_len(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it != streams_.end() ? (int) it->second.spec_k : 0;
+}
+
+int64_t CompositionHook::spec_first(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it != streams_.end() ? it->second.spec_first : -1;
+}
+
+int64_t CompositionHook::spec_snap_bytes(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it != streams_.end() ? it->second.spec_snap_bytes : 0;
+}
+
+int64_t CompositionHook::spec_snap_bytes_total() const {
+    int64_t t = 0;
+    for (const auto& e : streams_) t += e.second.spec_snap_bytes;
+    return t;
+}
+
+// Write exactly what the first `n_keep` proposals would have written, and nothing more.  Called after the window
+// that verified them and before the next window starts: the commit reads that window's per-layer scratch rows
+// (qkv_L_, h_L_, gate_L_, beta_L_, the z copy the spec path keeps, idx_raw_L_) and its step records, all of
+// which the next begin_window overwrites.
+
+bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStream_t s, std::string& err) {
+    if (!open_) { err = "commit_speculative: the hook is not open"; return false; }
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) { err = "commit_speculative: the stream is not bound"; return false; }
+    StreamCtx& c = it->second;
+    if (!c.spec_pending) { err = "commit_speculative: this stream has no speculative run awaiting a commit"; return false; }
+    if (n_keep < 1 || n_keep > c.spec_k) {
+        err = "commit_speculative: n_keep " + std::to_string(n_keep) + " is outside the run 1.." + std::to_string(c.spec_k);
+        return false;
+    }
+    // Locate the run's first window row.  A new begin_window would have replaced rows_, so a commit that arrives
+    // that late is a caller bug and is refused, not guessed at.
+    int first_row = -1;
+    for (size_t t = 0; t < rows_.size(); ++t)
+        if (rows_[t].speculative && rows_[t].stream_id == stream_id) { first_row = (int) t; break; }
+    if (first_row < 0 || first_row + c.spec_k > (int) rows_.size()) {
+        err = "commit_speculative: the run's window rows are gone - commit before the next begin_window";
+        return false;
+    }
+    const sc::ModelGeometry& g = model_->geometry();
+    constexpr float EPS = 1e-6f;   // the same constant execute_pre_body uses (verify.cpp:111)
+    const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
+                  HK = g.ssm_k_heads, ID = g.idx_key_dim;
+    const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "commit_speculative: the keep count could not be uploaded";
+        return false;
+    }
+
+    // ---- GDN: the commit halves, one launch pair per GDN layer -------------------------------------
+    // The conv history and the recurrent state still hold the PRE-window values (the verify half never wrote
+    // them), so gdn_conv_commit folds the kept prefix into the history and gdn_step_norm_multi with a real
+    // keep-row runs the kept prefix and writes the state - the same arithmetic, in the same order, as the
+    // single-token path would have run for those tokens.
+    int64_t gi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (sc::is_qsa_layer(g, l)) continue;
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
+        if (!wnm) { err = "commit_speculative: " + bp + "ssm_norm.weight is not in the dense table"; return false; }
+        const size_t r0 = (size_t) first_row;
+        float* qkv = qkv_L_ + (size_t) gi * MT_ * C + r0 * C;
+        float* hb = h_L_ + (size_t) gi * MT_ * C + r0 * C;
+        float* gate = gate_L_ + (size_t) gi * MT_ * HV + r0 * HV;
+        float* beta = beta_L_ + (size_t) gi * MT_ * HV + r0 * HV;
+        // z_ is a WINDOW buffer, so at commit time it names the LAST GDN layer's projection.  The spec path
+        // copies each layer's z into z_spec_ as it goes; that copy is issued only for spec windows.
+        float* zz = z_spec_ + (size_t) gi * MT_ * ZV + r0 * ZV;
+        float* cx = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
+        sk::gdn_conv_commit(cx, qkv, (int) C, c.keep_dev, (void*) s);
+        float* stx = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
+        sk::gdn_step_norm_multi(stx, hb, (int) C, gate, beta, zz, (const float*) wnm->data, EPS,
+                                y_ + r0 * ZV, (int) HK, (int) HV, c.spec_k, c.keep_dev, (void*) s, 0);
+        if (!gdn_state_out(c, gi, s)) { err = "commit_speculative: gdn_state_out failed"; return false; }
+        ++gi;
+    }
+    if (gi != n_gdn_) { err = "commit_speculative: the GDN layer count moved between the window and the commit"; return false; }
+
+    // ---- PLE: restore the history, then replay the kept advances ------------------------------------
+    // ple_history_advance has no non-mutating form, so the pre-window hist was snapshotted at begin_window and
+    // each row's normalized row was copied out of the window scratch before its advance ran.
+    if (ple_table_.is_open()) {
+        if (n_keep < c.spec_k) {
+            if (cudaMemcpyAsync(c.ple.hist, c.ple_hist_snap, (size_t) sb.ple_bytes,
+                                cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                err = "commit_speculative: the PLE history could not be restored";
+                return false;
+            }
+            for (int j = 0; j < n_keep; ++j) {
+                sk::ple_history_advance(c.ple.hist, c.ple_norm_snap + (size_t) j * sk::NG_HC_DIM, (void*) s);
+                ++st_.spec_replay_rows;
+            }
+        }
+        c.ple_prev[0] = c.spec_ple_prev[n_keep][0];
+        c.ple_prev[1] = c.spec_ple_prev[n_keep][1];
+        c.ple_token = c.spec_ple_token[n_keep];
+    }
+
+    // ---- QSA: restore the indexer tails, then replay the kept appends -------------------------------
+    // The append updates a running tail (and seals a block into the dense pooled rows); the restore puts the
+    // tail back and the replay re-runs exactly the kept rows from the raw keys the window already computed.
+    // The dense pooled rows the REJECTED rows sealed are left alone: a block row is rewritten when that block
+    // seals again, which happens before any reader can address it as sealed.
+    const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+    const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+    int64_t qi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (!sc::is_qsa_layer(g, l)) continue;
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
+        if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
+        sc::QsaState& sx = c.qsa[(size_t) qi];
+        if (n_keep < c.spec_k) {
+            char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
+            if (cudaMemcpyAsync(sx.idx_tail, snap, (size_t) tb, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(sx.idx_dead, snap + tb, (size_t) db, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(sx.idx_block_pos, snap + tb + db, sizeof(int32_t), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                err = "commit_speculative: an indexer tail could not be restored";
+                return false;
+            }
+            const float* raw = idx_raw_L_ + (size_t) qi * MT_ * ID + (size_t) first_row * ID;
+            for (int j = 0; j < n_keep; ++j) {
+                const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                sk::native_qsa_indexer_append(raw + (size_t) j * ID,
+                                              step_dev_ + (size_t) (first_row + j) * sk::kStepCount + sk::kStepPos, 0,
+                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                ++st_.spec_replay_rows;
+            }
+        }
+        // The sealed blocks the KEPT rows closed go to the paged arena now (the window deferred them).
+        for (int j = 0; j < n_keep; ++j) {
+            const int64_t pos = c.spec_first + j;
+            if (!scatter_indexer(c, qi, pos, s)) { err = "commit_speculative: scatter_indexer failed"; return false; }
+        }
+        ++qi;
+    }
+    if (qi != n_qsa_) { err = "commit_speculative: the QSA layer count moved between the window and the commit"; return false; }
+
+    // ---- the stream's own position ------------------------------------------------------------------
+    c.pos_next = c.spec_first + n_keep;
+    if (n_keep < c.spec_k) ++st_.spec_rollbacks; else ++st_.spec_commits;
+    c.spec_pending = false;
+    c.spec_k = 0;
+    c.spec_first = -1;
+    return true;
+}
+
 // close() only.  An edit table holds node handles whose parameters name this hook's window buffers and the
 // streams' staging, so the graphs go before the streams and buffers they read.
 void CompositionHook::destroy_graphs() {
@@ -935,6 +1209,11 @@ bool CompositionHook::graph_eligible(int t) const {
     if (!dec_graph_ || !idx_lazy_gather_) return false;
     if (t < 1 || t > kGraphMaxT || graph_dead_[t]) return false;
     if ((int) rows_.size() != t) return false;
+    // §342 M4-A: a window carrying a speculative run bypasses the exec graphs.  A 337 graph replays a fixed
+    // launch list for its T key; the spec path changes WHICH launches run (the GDN verify halves instead of
+    // the committing ones, no state write, no indexer scatter), so a spec window runs the eager body.  Normal
+    // T=1..4 windows never enter this loop's body and keep riding the graphs exactly as §337 shipped them.
+    for (const WindowRow& r : rows_) if (r.speculative) return false;
 #if !defined(__linux__)
     return false;                       // the driver entry points the edit table needs are Linux-only here
 #else
@@ -1391,6 +1670,83 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         row_ctx_.push_back(r.stream_id);
     }
     const int64_t NH = g.n_head, NKV = g.n_head_kv, IQ = g.idx_q_heads;
+    // ---- §342 M4-A: the window's speculative runs -----------------------------------------------
+    // A shipped window has no speculative row: this block reads one bool per row, leaves win_spec_ false, and
+    // issues nothing.  Where a run exists it is validated (contiguous, 1..kSpecMaxK rows, one stream, starting
+    // at that stream's pos_next), the stream's rollback buffers come into being, and the state the causal
+    // verify WILL touch - the PLE history and the indexer tails - is snapshotted.  The GDN halves need no
+    // snapshot: their verify form does not write them.
+    win_spec_ = false;
+    win_row_run_first_.assign(rows_.size(), -1);
+    win_spec_streams_.clear();
+    for (const auto& r : rows_) if (r.speculative) { win_spec_ = true; break; }
+    if (win_spec_) {
+        int64_t spec_rows_n = 0;
+        for (size_t t = 0; t < rows_.size(); ) {
+            if (!rows_[t].speculative) { ++t; continue; }
+            const int64_t sid = rows_[t].stream_id;
+            size_t u = t;
+            while (u < rows_.size() && rows_[u].speculative && rows_[u].stream_id == sid) ++u;
+            const int k = (int) (u - t);
+            if (k > kSpecMaxK) {
+                err = "begin_window: a speculative run of " + std::to_string(k) + " rows exceeds kSpecMaxK (" +
+                      std::to_string(kSpecMaxK) + ")";
+                return false;
+            }
+            StreamCtx& c = streams_.at(sid);
+            if (c.spec_pending) {
+                err = "begin_window: stream " + std::to_string(sid) +
+                      " carries a speculative run that was never committed";
+                return false;
+            }
+            for (size_t v = t; v < u; ++v) {
+                if (rows_[v].pos != c.pos_next + (int64_t) (v - t)) {
+                    err = "begin_window: a speculative run must be contiguous from the stream's pos_next";
+                    return false;
+                }
+                win_row_run_first_[v] = (int) t;
+            }
+            if (!ensure_spec_snap(c, err)) return false;
+            if (!z_spec_) {
+                const int64_t zb = n_gdn_ * (int64_t) MT_ * g.ssm_value_dim * (int64_t) sizeof(float);
+                if (cudaMalloc((void**) &z_spec_, (size_t) zb) != cudaSuccess) {
+                    z_spec_ = nullptr; z_spec_bytes_ = 0;
+                    err = "begin_window: the speculative z copy could not be allocated";
+                    return false;
+                }
+                z_spec_bytes_ = zb;
+            }
+            const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+            if (ple_table_.is_open() &&
+                cudaMemcpyAsync(c.ple_hist_snap, c.ple.hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                err = "begin_window: the PLE history snapshot failed";
+                return false;
+            }
+            const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+            const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                sc::QsaState& sx = c.qsa[(size_t) qi];
+                char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
+                if (cudaMemcpyAsync(snap, sx.idx_tail, (size_t) tb, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                    cudaMemcpyAsync(snap + tb, sx.idx_dead, (size_t) db, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                    cudaMemcpyAsync(snap + tb + db, sx.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                    err = "begin_window: an indexer tail snapshot failed";
+                    return false;
+                }
+            }
+            c.spec_first = rows_[t].pos;
+            c.spec_k = k;
+            c.spec_pending = true;
+            c.spec_ple_prev[0][0] = c.ple_prev[0];
+            c.spec_ple_prev[0][1] = c.ple_prev[1];
+            c.spec_ple_token[0] = c.ple_token;
+            win_spec_streams_.push_back(sid);
+            spec_rows_n += k;
+            t = u;
+        }
+        ++st_.spec_windows;
+        st_.spec_rows += spec_rows_n;
+    }
     for (size_t t = 0; t < rows_.size(); ++t) {
         const WindowRow& r = rows_[t];
         StreamCtx& c = streams_.at(r.stream_id);
@@ -1437,6 +1793,15 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             c.ple_prev[0] = c.ple_prev[1];
             c.ple_prev[1] = r.token;
             c.ple_token = r.token;
+            if (r.speculative) {
+                // §342 M4-A: record the pair a commit that keeps j of this run's rows must restore.  The host
+                // pair advances row by row exactly as the shipped path does, so the j-th entry is what a
+                // j-token single-token decode would have left behind.
+                const int jj = (int) t - win_row_run_first_[t] + 1;
+                c.spec_ple_prev[jj][0] = c.ple_prev[0];
+                c.spec_ple_prev[jj][1] = c.ple_prev[1];
+                c.spec_ple_token[jj] = c.ple_token;
+            }
             c.ple.emb_dev = ple_win_ + t * g.n_embd;
             c.ple.scratch = (float*) ple_scratch_win_;
         }
@@ -1605,6 +1970,12 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
     post_publish(layer, s);
 }
 
+// §342 M4-A single-layer bisection.  The copy must ride the launch stream: a plain cudaMemcpy goes on the
+// legacy NULL stream, which is not ordered against a non-blocking stream, so it reads buffers the launches
+// have not finished writing - the same arm then gives different tables run to run.
+
+// The same map, from host memory: the CPU expert pool's own inputs live in pinned staging, not on the device.
+
 void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
@@ -1717,6 +2088,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
     };
 
+
     // ---- PLE (verify.cpp:1490-1596): the layer-1 block.  `pending` is the layer-split's coverage question;
     // v2 never splits a layer, so pending = (layer > 0), and the layer-1 block's gr_write flushes layer 0's
     // pending ffn write before the PLE block reads R.
@@ -1767,6 +2139,17 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                         ple_scratch_win_, (void*) s);
             else
                 sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
+            if (rows_[t].speculative && c.ple_norm_snap) {
+                // §342 M4-A: ple_history_advance is in place and ple_scratch_win_ is row-aliased, so the row
+                // this advance consumes is copied into the stream's snapshot at its run index.  A rollback puts
+                // the history back and replays exactly the kept rows' advances from here.
+                const int j = (int) t - win_row_run_first_[t];
+                if (cudaMemcpyAsync(c.ple_norm_snap + (size_t) j * sk::NG_HC_DIM, po.normalized,
+                                    (size_t) sk::NG_HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice,
+                                    s) != cudaSuccess) {
+                    failed_ = true; err_ = "execute PLE: the normalized-row snapshot failed"; perr_ok = false;
+                }
+            }
             sk::ple_history_advance(hist, po.normalized, (void*) s);
         }
         (void) perr_ok;
@@ -1799,27 +2182,61 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         mm(wqkv, qkv, (int) N, (int) C);
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
-        for (int t = 0; t < n; ++t) {
-            StreamCtx& c = streams_.at(rows_[t].stream_id);
+        // §342 M4-A: a speculative run takes ONE launch with commit=false - the history is read, never written,
+        // and h[t] is the causal conv over [history | qkv_0..qkv_t] for every row of the run.
+        for (int t = 0; t < n; ) {
+            if (!rows_[t].speculative) {
+                StreamCtx& c = streams_.at(rows_[t].stream_id);
+                const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
+                sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
+                                      (int) (2 * HK), EPS, 1, (void*) s, 0, true);
+                ++t;
+                continue;
+            }
+            const int t0 = t;
+            while (t < n && rows_[t].speculative && rows_[t].stream_id == rows_[t0].stream_id) ++t;
+            StreamCtx& c = streams_.at(rows_[t0].stream_id);
             const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
-            sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
-                                  (int) (2 * HK), EPS, 1, (void*) s, 0, true);
+            sk::gdn_conv_l2_multi(cx, qkv + (size_t) t0 * C, (const float*) wc->data, hb + (size_t) t0 * C, (int) C,
+                                  (int) (2 * HK), EPS, t - t0, (void*) s, 0, false);
         }
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
         mm(wg, z_, (int) N, (int) ZV);
+        if (win_spec_ && z_spec_) {
+            // §342 M4-A: z_ names this layer's projection only until the next layer overwrites it, and the
+            // commit runs after the window.  One D2D copy per GDN layer of a SPEC window; nothing otherwise.
+            if (cudaMemcpyAsync(z_spec_ + (size_t) gdn_i * MT_ * ZV, z_, (size_t) n * ZV * sizeof(float),
+                                cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                failed_ = true; err_ = "execute: the speculative z copy failed"; return;
+            }
+        }
         // The recurrence: one state per row (the Verifier's per-slot gdn_step_norm_multi loop; a one-row window
-        // keeps its token, so n_keep = one).
-        for (int t = 0; t < n; ++t) {
-            StreamCtx& c = streams_.at(rows_[t].stream_id);
+        // keeps its token, so n_keep = one).  §342 M4-A: a speculative run takes ONE launch with n_keep =
+        // nullptr - the verify half, which reads the state, writes y for every row of the run, and leaves the
+        // state exactly as it found it (verify_kernels.hpp:53-65).
+        for (int t = 0; t < n; ) {
+            if (!rows_[t].speculative) {
+                StreamCtx& c = streams_.at(rows_[t].stream_id);
+                float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
+                sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
+                                        beta + (size_t) t * HV, z_ + (size_t) t * ZV, (const float*) wnm->data, EPS,
+                                        y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
+                ++t;
+                continue;
+            }
+            const int t0 = t;
+            while (t < n && rows_[t].speculative && rows_[t].stream_id == rows_[t0].stream_id) ++t;
+            StreamCtx& c = streams_.at(rows_[t0].stream_id);
             float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
-            sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
-                                    beta + (size_t) t * HV, z_ + (size_t) t * ZV, (const float*) wnm->data, EPS,
-                                    y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
+            sk::gdn_step_norm_multi(stx, hb + (size_t) t0 * C, (int) C, gate + (size_t) t0 * HV,
+                                    beta + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, (const float*) wnm->data, EPS,
+                                    y_ + (size_t) t0 * ZV, (int) HK, (int) HV, t - t0, nullptr, (void*) s, 0);
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
         for (size_t r = 0; r < rows_.size(); ++r) {
+            if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
@@ -1888,18 +2305,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         // idx_snap: the batch_rec_ arm snapshots each slot's tail only when its rows do NOT keep (proposals);
         // every v2 row keeps, so the snapshot is skipped exactly as the shipped code skips it (keep_rows).
-        for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
-            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, step_dev_ + t * sk::kStepCount,
-                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, sh_, (void*) s,
-                                  &sx.host);
-        }
-        for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
-            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
-                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
-        }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
@@ -1955,6 +2360,19 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         for (int t = 0; t < n; ++t) {
             sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
+            // §342 M4-A: the KV append and the indexer append live INSIDE this loop, immediately before the row
+            // that consumes them.  The shipped order (append every row, then attend every row) is equivalent
+            // when each row is its own slot, which is what v2 always had.  A speculative run puts k rows in ONE
+            // slot, and the shipped order then lets row 0's block scores read pooled rows the run appended for
+            // rows 1..k-1: the selection would see the future, and the verify half would stop being a causal
+            // prefix.  Append-then-attend per row is the causal order, and for distinct slots it is the same
+            // set of launches in a different order - nothing else in the loop reads another slot's pools.
+            sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                  step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
+                                  vcur_ + (size_t) t * NKV * HD, sh_, (void*) s, &sx.host);
+            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
+                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
             sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
                                  1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
             sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
@@ -2021,6 +2439,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
     }
+
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
@@ -2205,7 +2624,16 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
     disp_.layers = layer;
-    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_);
+    // §342 M4-A: a speculative window must give a token the same expert row it would get in a single-row window.
+    // Under Default the pool picks row arithmetic from the job's token count - ggml-cpu's singleton dot at nt == 1,
+    // Strata's multi-token IQ kernels at nt >= 2 (native_expert.cpp:493/505/553) - and that 1-ULP difference flips
+    // an act_quant_any bucket, which is what moves the durable state across a speculative run.  WindowInvariant
+    // keeps the nt == 1 arithmetic at every width (native_gu_rows_invariant / native_down_rows_invariant), which is
+    // the same choice generate.cpp makes for lossless speculative verify windows (drive_pool_multi_invariant).
+    const bool invariant_pool = win_spec_ || cfg_.spec_invariant_pool;
+    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
+                                   invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
+                                                  : sk::cpu::NativeArithmetic::Default);
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
@@ -2356,6 +2784,47 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    if (taps_on_) {
+        // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
+        // streams - captured for the drafter, right after the combine and before the last layer's final
+        // gr_write.  The shipped DFlash2 tap does the fold and the mean in one launch (dflash2.hpp:104-108),
+        // called exactly as verify.cpp:2488-2490 calls it: rows of the window, row stride n_taps*N, this layer's
+        // slot inside that stride.  The reference arm is the fallback the same shipped tap uses where DFlash2 is
+        // not linked (verify.cpp:2491-2497): copy the row, gr_write the fold, take the mean.  A tap is a probe -
+        // it writes only tap_dev_ and never feeds back into the arithmetic.
+        const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+        if (slot >= 0) {
+            const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
+            if (tap_ref_mode_ != 1) {
+                sk::df2_tap_gr(R_, HC * N, bo_, N, inj2_, HC, tap_dev_ + (size_t) slot * N, nt * N, n, N, (int) HC,
+                               (void*) s);
+            }
+            if (tap_ref_mode_ != 0) {
+                // The reference arm, verify.cpp:2491-2497's fallback.  In mode 2 it lands in its own buffer, so
+                // ONE window feeds both captures and the c4 comparison needs no replay.
+                if (tap_ref_mode_ == 2 && !tap_ref_dev_) {
+                    if (cudaMalloc((void**) &tap_ref_dev_, (size_t) tap_bytes_) != cudaSuccess) {
+                        tap_ref_dev_ = nullptr;
+                        failed_ = true; err_ = "fetch: the tap reference buffer could not be allocated"; return;
+                    }
+                    cudaMemset(tap_ref_dev_, 0, (size_t) tap_bytes_);
+                }
+                float* dst = tap_ref_mode_ == 2 ? tap_ref_dev_ : tap_dev_;
+                if (!dst) { failed_ = true; err_ = "fetch: no destination for the reference tap"; return; }
+                for (int t = 0; t < n; ++t) {
+                    if (cudaMemcpyAsync(tap_scratch_, R_ + (size_t) t * HC * N, (size_t) HC * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                        failed_ = true; err_ = "fetch: the tap reference copy failed"; return;
+                    }
+                    sk::gr_write(tap_scratch_, bo_ + (size_t) t * N, inj2_ + (size_t) t * HC,
+                                 sk::GrShapes{N, g.hc, g.hc_lr}, tap_scratch_, (void*) s);
+                    sk::hc_mean_streams(tap_scratch_, dst + ((size_t) t * nt + (size_t) slot) * N, N, (int) HC,
+                                        (void*) s);
+                }
+            }
+            ++st_.tap_launches;
+        }
+    }
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
     if (layer == (int) g.n_layers - 1) {
@@ -2369,6 +2838,8 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
+            if (rows_[r].speculative) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
+                                                  // commit, for the kept prefix only (commit_speculative)
             StreamCtx& c = streams_.at(rows_[r].stream_id);
             if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
         }

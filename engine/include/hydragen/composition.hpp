@@ -61,6 +61,12 @@ public:
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
         bool gdn_bf16 = true;          ///< §308: bf16 state (Mode B); false = fp32 (Mode A, the oracle form)
         bool use_hits = false;         ///< GPU hit path (off for parity, on for the speed runs)
+        /// §342 M4-A: force the CPU expert pool's window-invariant arithmetic (`NativeArithmetic::WindowInvariant`)
+        /// on every window, not only the speculative ones.  Default OFF: shipped serving and the parity arms keep
+        /// `Default` and its bits.  A speculative window is the one place where the same token must produce the
+        /// same expert row at width 1 and at width n, and `Default` switches row arithmetic between `nt == 1`
+        /// (ggml-cpu's singleton dot) and `nt >= 2` (Strata's multi-token IQ kernels).
+        bool spec_invariant_pool = false;
         /// §328f (PCIe expert streaming on the decode path): the share of each layer's MISSES the GPU computes
         /// itself, reading the expert blob over PCIe from the pinned arena, instead of the CPU pool computing it.
         /// 0 (default) = today's path: every miss goes to the CPU pool.  The pool's `pcie_num`/256 is the fixed
@@ -102,6 +108,12 @@ public:
         /// The caller sets it (`pos + 1 >= prompt_tokens`); HYDRAGEN_V2_SKIP_PROMPT_LOGITS=0 leaves the
         /// head running for every row exactly as dc5b2a0e did.
         bool need_logits = true;
+        /// §342 M4-A: this row is a SPECULATIVE proposal of its stream's run.  A window with no speculative row
+        /// runs the shipped path exactly - no extra launch, no extra byte, no extra branch taken.  Where they
+        /// exist, the rows of one stream's run are CONTIGUOUS in the window, start at that stream's `pos_next`,
+        /// and number 1..8; the state they touch is verified without being written, and the caller then decides
+        /// how many of them keep with `commit_speculative`.
+        bool speculative = false;
     };
 
     /// Window prep, OUTSIDE the layer loop and outside any capture: embed the token, broadcast the residual,
@@ -258,6 +270,11 @@ public:
     /// layer, not the pooled keys: idx_pooled stays out, exactly as the §334-B2 audit established.
     int64_t state_idx_floats_per_layer() const;
     int64_t state_idx_bytes() const;
+    /// The layer counts the state block is tiled by.  A consumer that names the layer a drift starts in must
+    /// read these rather than assume them: the runtime geometry decides, and the compiled geometry header and
+    /// the GGUF can disagree (48 layers / interval 4 here is 36 GDN + 12 QSA, not 48 + 12).
+    int64_t n_gdn_layers() const { return n_gdn_; }
+    int64_t n_qsa_layers() const { return n_qsa_; }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
     /// HYDRAGEN_V2_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two
@@ -310,6 +327,15 @@ public:
         int64_t graph_nodes = 0;
         int64_t graph_spin_wait_nodes = 0;
         int64_t idx_gathers = 0;             ///< gather_indexer calls the hook issued
+        /// §342 M4-A: the speculative path's own census.  Every counter here stays 0 with SPEC OFF, and the
+        /// gate's "zero tap/snap VRAM with SPEC OFF" clause reads `tap_bytes` / `spec_snap_bytes_total`, which
+        /// are allocation facts, not activity counts.
+        int64_t spec_windows = 0;      ///< windows that carried at least one speculative run
+        int64_t spec_rows = 0;         ///< speculative rows verified
+        int64_t spec_commits = 0;      ///< commits that kept the whole run (no rollback issued)
+        int64_t spec_rollbacks = 0;    ///< commits that dropped at least one proposal
+        int64_t spec_replay_rows = 0;  ///< state rows a rollback re-ran (PLE advance + indexer append)
+        int64_t tap_launches = 0;      ///< tap captures issued (df2_tap_gr, or the c4 reference arm)
     };
     const Stats& stats() const { return st_; }
 
@@ -328,6 +354,50 @@ public:
     /// §337 (2): how many T-keys (1..4) currently hold a valid capture.  The gate clause is `active_keys <= 4`,
     /// which the fixed 5-slot cache enforces by construction; this reports it rather than asserting it.
     int64_t graph_active_keys() const;
+
+    // ---- §342 M4-A: speculative verify, exact commit/rollback, and DFlash2 layer taps ------------------
+    //
+    // Everything here is OFF until a caller asks for it.  `enable_taps` is the only path that allocates
+    // `tap_dev_`, and a window with no `WindowRow::speculative` row never enters the spec branch, never
+    // allocates a rollback buffer and never issues a spec launch: with the feature unused the hook's VRAM and
+    // its launch sequence are the c16e246b ones, byte for byte.
+    //
+    // TAPS.  `enable_taps({5,15,25,35,45})` names the layers whose post-combine hidden state is captured for
+    // the drafter.  The capture is the shipped DFlash2 tap - `df2_tap_gr` folding the pending FFN write and
+    // the inject into the hc-stream mean (dflash2.hpp:104-108, called as verify.cpp:2488-2490 calls it) - and
+    // it sits in `fetch` right after the combine and before the last layer's final `gr_write`, so what is
+    // captured is the same quantity the engine's own tap captures.  Row `wi` of the window in flight owns
+    // `n_taps * n_embd` floats at `tap_row(wi)`, layer `i` of the tap list at offset `i * n_embd`.
+    // `tap_reference_mode(m)`: 0 = the shipped df2_tap_gr capture only (the default), 1 = the fallback the same
+    // shipped tap uses where DFlash2 is not linked (`gr_write` into a scratch row, then `hc_mean_streams`),
+    // 2 = BOTH in the same window, the second into `tap_ref_dev_`, so the c4 gate compares the two captures over
+    // the same R/bo/inj2 with no replay and no second state advance.
+    bool enable_taps(const std::vector<int>& layers, std::string& err);
+    void tap_reference_mode(int mode);                 ///< 0 df2, 1 reference, 2 both
+    bool taps_enabled() const { return taps_on_; }
+    int64_t tap_count() const { return (int64_t) tap_layers_.size(); }
+    int tap_layer(int i) const;                        ///< the layer behind tap slot i (-1: out of range)
+    const float* tap_dev() const { return tap_dev_; }  ///< (MT_, n_taps, n_embd) f32, or null
+    const float* tap_ref_dev() const { return tap_ref_dev_; }   ///< the mode-2 reference capture, or null
+    const float* tap_row(size_t wi) const;             ///< row wi of the window in flight, or null
+    const float* tap_row_ref(size_t wi) const;         ///< row wi of the reference capture, or null
+    int64_t tap_bytes() const { return tap_bytes_; }   ///< 0 until enable_taps allocates
+
+    // SPEC VERIFY.  The window carries each stream's run; the state the run touches (GDN conv history and
+    // recurrent state, the PLE history, the QSA indexer's running tail) is verified causally but NOT written,
+    // and the caller then commits a prefix.  `commit_speculative(stream, n_keep, s, err)` writes exactly what
+    // `n_keep` accepted tokens would have written and nothing else, so a rejected proposal leaves no trace in
+    // any state - the law verify_kernels.hpp:33-51 states for the GDN halves, applied to all three stateful
+    // parts of this model.  Rejected KV cells sit above `pos_next` and are overwritten by the next step.
+    bool commit_speculative(int64_t stream_id, int n_keep, cudaStream_t s, std::string& err);
+    static constexpr int kSpecMaxK = 8;            ///< the longest proposal run a window may carry
+    bool spec_pending(int64_t stream_id) const;        ///< a spec run awaits its commit
+    int spec_run_len(int64_t stream_id) const;         ///< its length (0: none)
+    int64_t spec_first(int64_t stream_id) const;       ///< its first cell
+    /// The rollback bytes this stream holds (0 until it first rides a spec window: the buffers are lazy).
+    int64_t spec_snap_bytes(int64_t stream_id) const;
+    /// Rollback bytes across every bound stream - the census's "snap VRAM" figure, 0 with SPEC OFF.
+    int64_t spec_snap_bytes_total() const;
 
     // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
     // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
@@ -408,6 +478,26 @@ private:
         /// does not dirty it: the gather covers only the sealed blocks behind `pos`, whose pages already exist.
         bool idx_dirty = true;
         std::vector<PageId> pages_seen;      ///< the page list the last update_pages installed (comparison base)
+
+        // ---- §342 M4-A: the speculative rollback set.  LAZY: every pointer is null until this stream first
+        // rides a speculative window, and free_stream releases them.  A spec run verifies the state it touches
+        // and writes none of it, so the rollback is not a snapshot of the big blocks but of the small running
+        // state the causal verify cannot avoid touching: the PLE history (its advance is in place), the
+        // normalized rows that advance consumed (ple_scratch_win_ is per-window and row-aliased), and the
+        // indexer's per-layer tail / dead / block_pos.  The GDN halves need NO snapshot at all - the verify
+        // half leaves the conv history and the recurrent state untouched by construction
+        // (verify_kernels.hpp:33-51) and the commit half replays the kept prefix and writes them.  At this
+        // model's geometry that is 5.24 MB (hist) + 640 KB (norm rows) + 24.7 KB (indexer) + 4 B per stream.
+        float* ple_hist_snap = nullptr;   ///< the whole PLE hist block (StreamStateBytes::ple_bytes)
+        float* ple_norm_snap = nullptr;   ///< MT_ rows of NG_HC_DIM normalized rows, in run order
+        float* idx_snap = nullptr;        ///< n_qsa_ * (idx_dim + 2) floats: tail, dead, block_pos
+        int32_t* keep_dev = nullptr;      ///< one int32: the n_keep the commit kernels read
+        int64_t spec_first = -1;          ///< the run's first cell
+        int32_t spec_k = 0;               ///< the run's length (1..8)
+        bool spec_pending = false;        ///< the run awaits its commit
+        int64_t spec_ple_prev[9][2];      ///< the (prev0, prev1) pair after j rows, j = 0..k
+        int64_t spec_ple_token[9];        ///< ple_token after j rows, j = 0..k
+        int64_t spec_snap_bytes = 0;      ///< the bytes those four buffers hold (0 = never allocated)
     };
 
     void free_stream(StreamCtx& c);
@@ -474,6 +564,28 @@ private:
     void* ple_scratch_win_ = nullptr;
     void *xq_ = nullptr, *xil_ = nullptr;         ///< the quantized-column staging (native_mmvq's input)
     int32_t* one_dev_ = nullptr;                  ///< the keep-row constant the GDN kernels read
+    // ---- §342 M4-A: taps and the window's speculative runs ---------------------------------------
+    // Both are inert until asked for.  `tap_dev_` exists only after enable_taps; `win_spec_` is false for
+    // every shipped window, and the shipped path never reads it beyond one branch on a bool.
+    bool taps_on_ = false;                        ///< enable_taps took a layer list
+    int tap_ref_mode_ = 0;                        ///< 0 df2, 1 reference (gr_write + hc_mean_streams), 2 both
+    std::vector<int> tap_layers_;                 ///< the layers asked for, in slot order
+    std::vector<int> tap_slot_;                   ///< layer -> slot in tap_dev_, -1 if not tapped
+    float* tap_dev_ = nullptr;                    ///< (MT_, n_taps, n_embd) f32; null until enable_taps
+    int64_t tap_bytes_ = 0;                       ///< its size (0 = never allocated)
+    float* tap_scratch_ = nullptr;                ///< the reference arm's row scratch (n_embd floats)
+    float* tap_ref_dev_ = nullptr;                ///< the mode-2 reference capture, same shape as tap_dev_
+    bool win_spec_ = false;                       ///< the window in flight carries a spec run
+    std::vector<int64_t> win_spec_streams_;       ///< the streams whose runs it carries
+    std::vector<int> win_row_run_first_;          ///< row -> window row of its run's first row (-1: not spec)
+    /// z_ is a WINDOW buffer (one row set per layer visit), but the commit runs after the window, when z_ names
+    /// the LAST GDN layer's projection.  A spec window copies each GDN layer's z rows into z_spec_ as it goes,
+    /// so the commit can replay them layer by layer.  Allocated on the first spec window (n_gdn_ x MT_ x ZV
+    /// floats, 10.2 MB here), null - and never touched - otherwise.
+    float* z_spec_ = nullptr;
+    int64_t z_spec_bytes_ = 0;
+    bool ensure_spec_snap(StreamCtx& c, std::string& err);   ///< allocate a stream's rollback buffers
+    void free_spec_snap(StreamCtx& c);                       ///< release them (free_stream / close)
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)
     int32_t *h_tok_ = nullptr, *h_step_ = nullptr, *h_pos_ = nullptr, *h_ids_ = nullptr;
     float *h_x_ = nullptr, *h_w_ = nullptr, *h_ymiss_ = nullptr;
