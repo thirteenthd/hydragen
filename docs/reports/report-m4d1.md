@@ -84,18 +84,33 @@ Fixes (disclosed verbatim):
 - m4d1_board2.sh generated from m4d1_board.sh by m4d1_board2_build.py (asserted substitutions, diff banked): (1) new slugs g346b-candoff / g346b-draft50 (slug-never-reused law); (2) `local i=0` in arm(); (3) before-counts and in-loop counts guarded with `${v:-0}`; (4) `mkdir -p /var/tmp/opt346; touch $STATUS` at board start; (5) sentinels DONE-M4D1-BOARD2 / DONE-M4D1-BOARD2-FAIL.
 - m4d1_sweep.sh patched in place by m4d1_sweep_fix.py (same count guards + touch; the script had never been executed, so in-place edit touches no live runner; its slugs g346-fr015/020/025 were never consumed).
 
-## 8. Gate 3 Arm A (g346b-candoff)
+## 8. Gate 3 Arm A (g346b-candoff) — ALL CLAUSES PASS
 
-PENDING — board2 live at 21:19:16Z, lock-take md5s serve=ae9a34dc82168a8a39eb0cd5da903a69 coretest=9d02253705250ac2bb6c4bebf0da50be (same-binary discipline vs Gate 1 R2).
+Board2 ran 21:19:16Z-21:28:16Z under bench.lock (lock-take md5s serve=ae9a34dc82168a8a39eb0cd5da903a69 coretest=9d02253705250ac2bb6c4bebf0da50be — identical to the Gate 1 R2 binaries). wave-fix rc=0, fills 1.00, canary 5/5.
+Key clause values (full table clauses-m4d1-board2.txt):
+- logits read-back TOTAL 16.0 ms over 10246 rows (0.00 ms/row) — bar ≤150 ms. The §345 same-shape baseline was 1727.2 ms over 10246 rows: a 108x cut on the measured instrument (the pre-registered 1940x is the per-row byte ratio 993 KB -> 512 B).
+- PRIME 2004.0 (bar ≥2000); C1 dec 56.3 (bar ≥51.5); C4 wall 119.7 (bar ≤122.0); C4 fleet 68.4 (bar ≥66.5).
+- Integrity: cross_leaks 0, verify_mismatch 0 (checked 209), leaks 0, oom 0, warn_2065 0, 0 NaN, spin 0; SPEC-OFF censuses all 0; graph captures 4 repatch_failures 0 spin_wait_nodes 0 eager_fallbacks 0.
+- live_slots_min (report) 3308; GPU_TOPK banner = 1; pcie entries 0 groups 0 (PCIE_FRAC unset = OFF, as scored).
 
-## 9. Gate 3 Arm B (g346b-draft50)
+## 9. Gate 3 Arm B (g346b-draft50) — 1 binding FAIL (C4 wall)
 
-PENDING.
+Same binary, same session, `--draft dflash2 --draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --spec 6 --draft-conf 0.5`, GPU_TOPK=1, SPECPILOT=0, PCIE_FRAC unset.
+- PASS: PRIME 1987.0 (≥1920); C1 dec 70.7 (≥70.0 — first bar clearance in the campaign; §344 flat-conf was 69.8); live_slots_min 2972 (≥2950); draft vram_mib 417 (≤440); spec_keys 5 captures 5 (≤11); spec_repatch_failures 0; spec_spin_wait_nodes 0; graph captures 4 repatch_failures 0 spin_wait_nodes 0 eager_fallbacks 0; canary 5/5; c1_fill/c4_fill 1.00; verify_mismatch 0 (checked 173); cross_leaks 0; leaks 0; oom 0; warn_2065 0; 0 NaN; multi_spec_win 0 (SPECPILOT off); ring continuity report adopts 4 resets 3 invalidations 1; spec_replays 30720; logits read-back (report) 13.0 ms over 8290 rows.
+- **FAIL: C4 wall 127.2 vs bar ≤127.0** — a 0.2 s (0.17%) miss. Context for adjudication (not a re-run request): the documented RES_ASYNC=1 C4 run-to-run spread is 2.8 pct (~3.6 s at this wall), and the §345/M4-3A draft-posture C4 walls banked 127.6-137.9. The never-re-run law stands: this is the recorded verdict.
+- C4 fleet 64.4 (report-only on this arm); T=1..6 breakdown in the clause table (T4 n=2098 host 47.42 gpu 46.67 pool 25.73).
 
-## 10. PCIE_FRAC calibration sweep (report-only)
+Scorer amendment (disclosed, per the scorer law): the frozen m4d1_clauses.py had the round-1 slugs baked in, so the board's own scorer pass scored the empty g346-* artifacts (42 None-FAILs, DONE-M4D1-BOARD2-FAIL sentinel). The verdict above comes from the read-only clone m4d1_clauses2.py — diff is slug strings only (3 lines, banked) — re-scoring the banked g346b logs; output clauses-m4d1-board2.txt. Table regenerated for g346b slugs (table-m4d1-board2.txt, report-only).
 
-PENDING.
+## 10. PCIE_FRAC calibration sweep — NOT RUN (hard stop)
+
+Arm B's binding FAIL engages the pre-registered MERGE POLICY hard stop; the sequence halts before the sweep. Slugs g346-fr015/020/025 and g346-bonus remain unconsumed; the sweep harness (m4d1_sweep.sh, count-guard-fixed) is staged and ready if the Architect authorizes the table despite the Arm B miss.
 
 ## 11. Verdict summary
 
-PENDING.
+- Gate 1: PASS (round 2; failing ctest set exactly {#142,#338}, unit rc=0 with [v2_gpu_topk], NM clean).
+- Gate 2: PASS (byte-identity at GPU_TOPK 0 AND 1 in both pre-registered families, matching the banked §344/§345 shas; shipped-posture pair is the known non-deterministic C2-ON pair).
+- Gate 3 Arm A: ALL PASS (read-back 16.0 ms vs ≤150 bar; C4 119.7 vs ≤122.0).
+- Gate 3 Arm B: FAIL on one binding clause (C4 wall 127.2 vs ≤127.0); every other clause PASS, including the C1 ≥70.0 bar at 70.7.
+- MERGE POLICY: ANY scored FAIL -> HARD STOP, no merge. The worker did not merge; feat/gpu-topk-pcie-m4d1 (tip c71505b5) and all evidence are banked for Architect adjudication. The sweep and bonus arm were not run.
+- Standing note for coordination: the §346 pre-registration commit af4252f2 lives on dev/v0.0.3-pipeline-rewrite and is NOT an ancestor of the feature branch; any future merge step must carry it.
