@@ -2765,6 +2765,15 @@ int main(int argc, char** argv) {
                      E.df_ms, E.df_rounds ? E.df_ms / (double) E.df_rounds : 0.0,
                      E.drafter.ms_ctx,
                      (long long) hs.spec_windows, (long long) hs.spec_rollbacks);
+        // §343 M4-2 ring continuity, supplementary (the pre-registered draft line above is unchanged):
+        // turn_adopts counts the begin_turn calls that kept the epoch because the ring's transcript
+        // covered the adopted prefix; turn_resets counts the epoch bumps; ring_invalidations counts the
+        // multi-slot latch.  Gate 4 Arm B reports these as the per-run ring continuity hits.
+        std::fprintf(stderr, "v2 serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
+                             "ctx_rows %lld graphs %lld wait_nodes %lld\n",
+                     (long long) E.drafter.turn_adopts, (long long) E.drafter.turn_resets,
+                     (long long) E.drafter.ring_invalidations, (long long) E.drafter.ctx_rows,
+                     (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

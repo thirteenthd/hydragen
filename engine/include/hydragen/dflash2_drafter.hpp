@@ -107,7 +107,7 @@ public:
     /// Note the committed decode tokens (the transcript the next begin_turn takes its LCP against).
     void note_tokens(const int32_t* ids, int64_t n, int64_t pos0);
     /// Drop the ring (a multi-stream window interrupts a single-stream draft lineage).
-    void invalidate_ring() { ++epoch_; have_ctx_ = 0; }
+    void invalidate_ring() { ++epoch_; have_ctx_ = 0; ++ring_invalidations; }
 
     // ---- one draft round ------------------------------------------------------------------------------
     /// Launch the round on cs_: copy the n_new committed rows' taps (device pointer, or the drafter's
@@ -125,6 +125,8 @@ public:
     int64_t ctx_rows = 0;
     int64_t graph_nodes = 0;        // nodes across exec_[1..8] (the d1 graph census)
     int64_t graph_wait_nodes = 0;   // wait-class nodes; the v007 law says this must be 0
+    // §343 M4-2 ring-continuity census: begin_turn adopt vs epoch-bump, and the multi-slot latch.
+    int64_t turn_adopts = 0, turn_resets = 0, ring_invalidations = 0;
 
 private:
     bool alloc(std::string& err);

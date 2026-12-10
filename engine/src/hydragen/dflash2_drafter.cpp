@@ -564,10 +564,12 @@ void Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len, i
     if (adopt_pos > 0 && lcp >= adopt_pos) {
         // The adopted prefix's K/V stays: keep the epoch, and the transcript keeps exactly the adopted
         // prefix - the prompt's remaining cells are appended below, not duplicated over it.
+        ++turn_adopts;
         ring_toks_.resize((size_t) adopt_pos);
         if (adopt_pos < prompt_len)
             ring_toks_.insert(ring_toks_.end(), prompt_ids + adopt_pos, prompt_ids + prompt_len);
     } else {
+        ++turn_resets;
         ++epoch_;                                       // O(1): every stale slot of every layer stops matching its tag
         ring_toks_.clear();
         ring_toks_.insert(ring_toks_.end(), prompt_ids, prompt_ids + prompt_len);
