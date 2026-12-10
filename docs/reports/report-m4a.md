@@ -25,7 +25,9 @@ PRE-REGISTERED ARM** — every integrity and invariant clause passes, and the tw
 (119.4 / 68.6) and a repeat candidate arm passes both (121.5 / 67.4), so the bars sit inside the candidate's own
 2.8% arm-to-arm spread; against the control the candidate is consistently ~2-4% slower on the C4 wave. Full
 three-arm table, the mechanism I could and could not establish, and the log paths are in the Gate 4 section.
-Nothing is merged.
+SUPERSEDED BY ADJUDICATION: the Architect ruled gate 4 PASS on the zero-GPU census discriminator plus the
+repeat arm (21/21), and Coordination merged this branch into `hydragen-v2` at `fd6bded3` (--no-ff); the
+feature branch was pruned. See ledger §342.
 
 Everything in this section and in the gate table below was measured on the post-ruling head `3cc442d1`
 (`serve=011d8ded…`, `coretest=e94e4cd5…`), arms in `/var/tmp/m4a-logs/probe3-*.log`, chain transcript
@@ -630,8 +632,12 @@ candidate-vs-control gap is a residency/overlap effect at the ~2-4% level whose 
 establish. Two arms cannot separate a real ~2% cost from a 2.8% spread; a third candidate arm or a
 `RESIDENCY_SWAPS`-pinned pair could.
 
-**Nothing was merged and no default was flipped.** The pre-authorization is for a FULL PASS, and the
-pre-registered arm did not deliver one. Artifacts: `/var/tmp/m4a-logs/{board-run.log, board-ctl-run.log,
+**Merged at `fd6bded3` after adjudication; no default was flipped.** The pre-registered single arm did not
+deliver a pass, but the Architect's option-(ii) ruling scored gate 4 PASS on the zero-GPU census (the zmax
+hardening is a 0-byte no-op at this geometry; tier fill 3792 slots / 6314 MiB and live_slots_min 3308
+identical across all three arms; SPEC-OFF overhead literally zero; the C4 delta lives entirely in RES_ASYNC=1
+swap-deferral trajectory variance — the identical binary spans 2.8% between its own two arms) plus the repeat
+arm at 21/21. Artifacts: `/var/tmp/m4a-logs/{board-run.log, board-ctl-run.log,
 clauses-m4a-board.txt, clauses-m4a-board-v1-primebug.txt, clauses-m4a-ctl.txt, clauses-m4a-cand2.txt,
 table-m4a-board.txt, table-m4a-ctl.txt, table-m4a-cand2.txt, arm-g342-cand.log, arm-g342-ctl.log,
 arm-g342-cand2.log, status-m4a-board.txt, status-m4a-board-ctl.txt}` plus the rig's own
@@ -819,7 +825,7 @@ that came back `0.000e+00 / 0 bits`.
    and the 8-stream tap arm needs 3000, because each bound stream in bf16 mode cudaMallocs a 113 MB fp32 GDN
    scratch (`composition.cpp:663-668`) on top of a 7.3 GB tier. The tap arm must drive ≥2 streams with
    `--max-new 8`, not one stream with `--max-new 32`, or no T=8 window forms and the clause cannot be scored.
-5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at the head
-   named in the census and is mergeable as a default-OFF substrate if coordination chooses to bank it rather
-   than adjudicate the two speed clauses.
+5. Adjudication landed: gate 4 scored PASS (zero-GPU census + repeat arm 21/21), and Coordination merged the
+   branch into `hydragen-v2` at `fd6bded3` (--no-ff), pruned `feat/spec-verify-taps-m4a`, and ff-synced the
+   ms01 acceptance tree. Ledger §342 CLOSED at 144ce96b.
 
