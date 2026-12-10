@@ -401,3 +401,64 @@ mp3 prints it REPORT-only via the existing `binding = (phase == 2)` gate. The al
 printed, tagged diagnostic. No serve/header change: serve md5 stays `e5652a2b4bf97046cabe3835267fc11e`
 through build10 (core_test `58f57e7a346a86a4a1ab5792a38a5acb`). `--unit` rc=0, 0 failures
 (`unit-cand-r4.txt`).
+
+### 8.2 Gate 3 r4 PASS (core_test `58f57e7a…`, lock-take 18:19:41Z, `g3-mp{1,2,3}-r4.log` banked)
+mp1 PASS (0 failures). mp2 PASS (0 failures): tokens 64/64 identical all 8 walks, keys 11, and the
+ratified clause measures `mean_acc_drafted = 1526/645 = 2.366 >= 1.5` BINDING (all-rounds
+diagnostic 1.42: windows 519 rounds 1075). mp3 PASS (0 failures): drafted-rounds 2.217 printed
+REPORT-only, norm ratios clean, leaks 0. `DONE-M4C2-GATE3 PASS`.
+
+### 8.3 Gate 4 Arm B g345-specpilot board (ONE arm, lock-take 18:28:15Z, serve md5 at lock-take
+`e5652a2b4bf97046cabe3835267fc11e` = the gate-2 gated binary, core_test `58f57e7a…`)
+VERDICT: FAIL — 3 binding clauses, 80 PASS lines (`clauses-m4c2-board-r2board.txt`,
+`table-m4c2-board-r2board.txt`, `turns-m4c2-r2board.txt`, `status-m4c2-board-r2.txt` all banked):
+- FAIL C1 dec >= 71.0 -> **65.9** (round 1: 52.0; Arm A: 52.2)
+- FAIL C4 wall <= 127.0 -> **130.9** (round 1: 137.9; Arm A: 122.3)
+- FAIL C4 fleet >= 64.5 -> **62.6** (round 1: 59.4; Arm A: 67.0)
+- PASS multi_spec_win >= 20 -> 276; PASS live_slots_min >= 2880 -> 2900 (keys 11 fixed the
+  one-slot miss); all integrity/VRAM/repatch/spin/canary clauses PASS; c1ctl re-scored read-only
+  from its banked round-1 logs under the ratified scorer (all revert clauses PASS).
+
+### 8.4 Telemetry (ruling-required, verbatim from the banked logs)
+specpilot census: `v2 serve specpilot: on solo_spec_win 886 multi_spec_win 276 multi_rounds 360
+multi_proposed 566 multi_accepted 893 multi_mean_acc 2.48 multi_draft_launches 1282
+multi_draft_skips 6256 multi_ring_adopts 9 multi_ring_resets 2`
+W_solo (T=1..8): 19.4 21.0 28.4 35.0 43.2 57.3 60.5 69.0 (seed 19.5 26.0 32.2 38.4 44.5 52.2 60.5 69.0)
+W_multi (T=1..8): 20.0 30.1 38.8 41.7 60.0 65.0 80.8 91.9 (seed 20.0 29.0 38.0 46.5 55.8 64.5 73.0 81.3)
+D_launch_ms: D_solo 0.24, D_multi 2.51.
+spec_graph census: `spec_graph=1 spec_keys=11 spec_captures=11 spec_replays=52512 spec_repatches=6000
+spec_repatch_failures=0 spec_eager_fallbacks=68 spec_spin_wait_nodes=0`.
+serve spec counters: spec_windows 1162 spec_rows 3345 spec_commits 906 spec_rollbacks 340
+spec_replay_rows 6825 tap_launches 14435.
+T=1..8 per-window-row (n, host ms/window, gpu, pool): T=1 42/27.68/19.29/5.85, T=2 541/24.65/23.88/9.32,
+T=3 132/30.76/29.63/13.08, T=4 1795/46.02/44.65/24.41, T=5 91/53.61/52.09/29.44, T=6 200/65.48/64.17/37.98,
+T=7 18/86.86/83.07/52.53, T=8 20/97.41/95.05/60.26 (T=10/15/16 are prefill/bulk rows).
+Arm A comparison rows: T=1 2064/18.49, T=4 2007/44.81; last tele win exec 2.47 ms (Arm A 2.00).
+Per-turn C1 (g345-specpilot): turn 1 62.1, turn 2 67.6, turn 3 66.8, turn 4 67.2 tok/s
+(Arm A: 50.2/53.0/52.5/53.5). C4 per-turn dec min/median/max 14.2/17.0/21.3 (Arm A 16.2/18.1/24.5).
+
+### 8.5 Diagnosis (no re-run, no bar edit — hard stop)
+Every mechanism the ruling ordered is live and measurably better: C1 solo spec gained +26% steady
+turns over Arm A (67.2 vs 53.5 at turn 4; the 65.9 mean is dragged by turn-1 warmup 62.1), C4
+speculation is selective (276 windows, mean_acc 2.48, 6256 cooldown skips vs 1282 launches),
+keys 11 restored live_slots_min (2900). But all three substantive bars still miss, and the deltas
+say the cost side is the binding constraint: C4 wall is 8.6 s ABOVE Arm A's spec-off 122.3
+(130.9 vs 127.0 bar), i.e. even selective C4 speculation nets negative on this box at C=4 — the
+T=4 window host cost rose 44.81 -> 46.02 ms and exec 2.00 -> 2.47 ms/window, while accepted tokens
+(893 over 16 requests) cannot repay it. C1 at 65.9 is 5.1 under 71.0: solo W_solo folded DOWN at
+T=2..5 (21.0/28.4/35.0/43.2 vs seeds), so the allocator grew depth where measured marginal cost
+said stop, yet the ceiling is the verify+draft cost itself, not the policy. The gap between the
+ruling's amended bars and the measured posture is now small and fully instrumented; the
+disposition (further bar amendment, a cost-side substrate change, or closing 345 at the round-3
+numbers) is the Architect's call.
+
+### 8.6 Preserved state + handoff
+Hard stop executed: no arm re-run, no bar/clause edit after the verdict. Trees: cand
+`/var/tmp/hydragen-m4c2` @ `d186ec93` (branch tip incl. this packet), ctl frozen `cda2e5ba`.
+Gated binaries: serve `e5652a2b4bf97046cabe3835267fc11e` (byte-identical since gate 2, md5 re-proven
+at both lock-takes), core_test `58f57e7a346a86a4a1ab5792a38a5acb`. Round-3 board artifacts banked:
+`status-m4c2-board-r2.txt`, `clauses-m4c2-board-r2board.txt`, `table-m4c2-board-r2board.txt`,
+`turns-m4c2-r2board.txt`, `board-r2-driver.log`, `g3-mp{1,2,3}-r4.log`, `gate3-status-r4.txt`,
+`unit-cand-r4.txt`, `build-m4c2-build10.log`. `bench.lock` free; no serve processes. Chain:
+`... 48ab41b0 -> d186ec93 -> (this packet)`. FINAL STATE: this worker is done; the Architect owns
+the disposition of the three remaining clause gaps (C1 -5.1, C4 wall +3.9, C4 fleet -1.9).
