@@ -3257,18 +3257,21 @@ int main(int argc, char** argv) {
         // §345 M4-3B: the SpecPilot census.  solo_spec_win / multi_spec_win count the speculative
         // windows the scheduler ran; multi_mean_acc = accepted rows / drafted stream-windows (anchor
         // included).  W_T is the live EWMA window-cost table the allocator priced with.  Every field
-        // is 0 with SPECPILOT off (the M4-3A posture), and the whole block is absent when the drafter
-        // never opened, so shipped SPEC-OFF keeps its census zeros.
+        // is 0 with SPECPILOT off (the M4-3A posture), and with the drafter never opened the line
+        // still prints `off` + zeros, so shipped SPEC-OFF keeps its census zeros and the gate-2
+        // clause can read multi_spec_win 0 directly.
         {
             const double sp_mean = E.sp_multi_rounds > 0
                 ? (double) E.sp_multi_accepted / (double) E.sp_multi_rounds : 0.0;
             std::fprintf(stderr, "v2 serve specpilot: %s solo_spec_win %lld multi_spec_win %lld "
-                                 "multi_proposed %lld multi_accepted %lld multi_mean_acc %.2f "
+                                 "multi_rounds %lld multi_proposed %lld multi_accepted %lld "
+                                 "multi_mean_acc %.2f "
                                  "multi_draft_launches %lld multi_draft_skips %lld "
                                  "multi_ring_adopts %lld multi_ring_resets %lld "
                                  "W_T %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
                          E.specpilot ? "on" : "off",
                          (long long) E.sp_solo_win, (long long) E.sp_multi_win,
+                         (long long) E.sp_multi_rounds,
                          (long long) E.sp_multi_proposed, (long long) E.sp_multi_accepted, sp_mean,
                          (long long) E.sp_launches, (long long) E.sp_skips,
                          (long long) E.sp_ring_adopts, (long long) E.sp_ring_resets,
