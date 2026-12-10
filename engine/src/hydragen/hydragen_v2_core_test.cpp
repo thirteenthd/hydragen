@@ -2365,7 +2365,11 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
                         err.clear();
                     }
                 }
-                if (pos0 + kd + 1 >= gen_limit) kd = (int) std::max<int64_t>(0, gen_limit - pos0 - 1);
+                // §342 stop law: the last row that can still PRODUCE a counted token sits at gen_limit-2,
+                // so both the k=1 and the spec phase end with pos_next == gen_limit-1.  Capping the last
+                // row at gen_limit-1 instead lets a fully accepted final round land one cell further, and
+                // the state comparison then walks two different steps.
+                if (pos0 + kd > gen_limit - 2) kd = (int) std::max<int64_t>(0, gen_limit - 2 - pos0);
                 for (int64_t l = pos0 / geo.page_tokens; l <= (pos0 + kd) / geo.page_tokens; ++l)
                     if (!ensure_page(l)) { std::printf("POOL REFUSED (page)\n"); return false; }
                 if (!push_tables()) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
