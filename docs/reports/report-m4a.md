@@ -17,40 +17,52 @@ engine/src/hydragen/hydragen_v2_serve.cpp     |  13 +
 
 ## Verdict
 
-**GATE 3 FAILS. Hard stop per the gate order — gate 4 (board sanity) was not run.**
+**GATE 3 PARTIALLY FAILS: c1 PASS, c4 PASS, c2 FAIL, c3 FAIL. Hard stop per the gate order — gate 4 (board
+sanity) was not run.** All six rows below were measured on the diagnostics-stripped head `ef93b268`
+(`serve=011d8dedeff96277d92ac6e35c03b084`, `coretest=3c1ee98943eb892ab34298ad5db0a77d`).
 
-The implementation is in place and every speculative path is default-OFF with zero OFF-side footprint
-(gate 2 census: `tap_bytes=0 spec_snap_bytes=0 spec_windows=0` with SPEC OFF, and the shipped-posture
-census is unchanged). The taps are exact (c4 PASS). The losslessness clauses c1–c3 do not hold as written:
-the forward pass through a speculative run reproduces the baseline's tokens bit-for-bit at k=2 and under a
-mixed plan, but the durable GDN state after `commit_speculative` does not match the per-step baseline
-(`rel_L2 1.3e-2` … `1.0e+00` against a `< 1e-5` clause), and at k>=4 with all-true drafts the verify half
-stops accepting its own drafts.
+The ruling's fix works, and it works exactly where the ruling said it would. **c1 (`--gdn-state fp32`) went from
+`FAIL` to `PASS` at every width**: k=1, 2, 4 and 8 all give `plan_miss 0`, 32/32 bit-identical tokens against the
+k=1 baseline, and `rel_L2 0.000e+00 / bit_diff 0` on all four durable fields plus EXACT `pos_next`/`ple_prev` for
+both streams. The `WindowInvariant` pool mode is the whole difference between `gdn_state 1.271e-02 / 26633820 bits`
+and `0.000e+00 / 0 bits` on the same arm.
 
-Two controls (`726a5aa4`, `37fff1c3`) locate the cause, and it is not in the M4-A code: with no speculation
-at all the probe is bit-exact (`rel_L2 0.000e+00`, `bit_diff 0`), and with the run executed through the
-shipped per-row kernels the result is bit-identical to the multi-token verify path. The single-layer stage dump
-then names the first diverging tensor. At blk.3 the row's inputs, the indexer, the attention output projection,
-the router logits, the shared expert's row, the router weights, and the expert pool's own input row and expert
-ids read at the dispatch are all bit-identical between a 1-row window and the same row inside a 2-row window;
-the pool's **output** rows are not (max_abs 2.980e-08, 5671 of 25600 elements). The pool builds one job per
-distinct expert covering every row of the window that routes to it, so an expert shared by the window's rows runs
-with `nt=1` in one phase and `nt=2` in the other, and its per-token intermediate quantization turns a 1e-8 change
-into a 1e-5 one. That fix is not reachable from the four authorized files; the choice is with the Architect —
-see isolation (B) and `msg_8002c7c738fa`.
+Two divergences survive it, and they are not the same mechanism:
+
+* **c2 (`--gdn-state bf16`, the shipped posture) fails at every width, including the smallest speculative window
+  (k=2, T=2).** The divergence starts at **GDN unit 0 = model layer 0** (`first 0/28311552`), i.e. upstream of the
+  MoE pool and upstream of PLE — PLE is applied at `layer == 1` (`composition.cpp:2095`), so it cannot move layer
+  0's state. With speculation switched off entirely in the same bf16 posture (`spec_k=1`) the probe is bit-exact
+  (`0.000e+00 / 0 bits`, PASS), so the bf16 state storage is fine and the divergence is created by the wider
+  window: the multi-row bf16 kernels (projection / `gr_write_multi` / GDN conv+recurrence) are not row-count
+  invariant the way their fp32 counterparts are. This is kernel scope, which is closed to this worker.
+* **c3 (concurrent mixed windows) fails in fp32 as well as bf16.** In the fp32 C=4 diagnostic the worst stream
+  diverges with the pool signature at **unit 3** (`first 2359424/28311552`) — the same fingerprint the pre-fix c1
+  arms had — so `WindowInvariant` does not cover every expert path once four streams share a window: the Q2_0
+  `down` branch at `pool.cpp:1229-1233` (`q2_rows_any`) has no invariant variant. From there one stream cascades to
+  a token mismatch (`token_mismatch 13`) and its PLE history is then wholly different.
+
+Gate 2 (OFF-identity) holds on the current head: the pinned and unset byte-identity families match the control
+binary and the banked hashes exactly. The taps (c4) pass on both T arms at ≤ 5.960e-08.
+
+The Architect's item-5 watchpoint is answered and the answer is **no action**: `ple_hist` does exceed 1e-5 in bf16
+(`1.551e-03`), but it is not the entry point (layer 0 diverges first, and PLE writes at layer 1), so gating
+`ple_batch_kv` would not close c2. `STRATA_PLE_BATCH` is not the switch for it either — `ple_batch_kv` is chosen
+independently of that knob (`composition.cpp:2104-2108`), which is why the `STRATA_PLE_BATCH=0` arm is
+bit-for-bit identical to the arm without it.
 
 
 ## Gate table (verbatim §342 clauses)
 
 | # | clause | result |
 |---|--------|--------|
-| 1 | BUILD+UNITS: `ctest -j 1` failing set EXACTLY {#142 ple_parity, #338 cuda_spill_guard} + direct `hydragen_v2_core_test --unit` rc=0 printing `[vram_pool release_free]` | **PASS** |
-| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (three legs; the last on the branch head `serve=1d27fee2c0edcee6b413e16fc96bdcdc`, `parity-run3.log`: pinned family `8c14097c925655ef` ctl==cand and == banked; unset-posture family `5994c3dc0af604fc` ctl==cand and == banked; 0 NaN; `VERDICT: PASS` + `DONE-M4A-PARITY`; scored on `serve=1d27fee2…`, which is not the current head — re-run required on the diagnostics-stripped head, see the census note) |
-| 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** (0 NaN; captures=1, repatch_failures=0, spin_wait_nodes=0; `spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The clause's `captures=4` is the 337 four-key board; this parity leg drives one decode key per posture, so it scores on the §337-inherited sub-clause `captures<=4 / repatch_failures==0 / spin==0`, both met) |
-| 3 c1 | `--gdn-state fp32`: k=4 AND k=8 proposals covering all outcomes → 32/32 bit-identical tokens vs k=1 AND post-32-step `save_state` matches baseline (exact pos_next/ple_prev/idx_block_pos, rel_L2 < 1e-5) | **FAIL** |
-| 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **FAIL** |
-| 3 c3 | concurrent C=2/C=4 mixed speculative windows, ≥2 streams in one window with different acceptance lengths → both match their solo baselines, ZERO cross-stream corruption | **FAIL** (tokens match, durable state does not) |
-| 3 c4 | taps: `enable_taps({5,15,25,35,45})` on T=1 AND T=8 windows → `df2_tap_gr` matches reference `gr_write` + `hc_mean_streams` across all 5 tap layers (max_abs_diff < 1e-5, 0 NaN/Inf, finite non-zero norms) | **PASS** |
+| 1 | BUILD+UNITS: `ctest -j 1` failing set EXACTLY {#142 ple_parity, #338 cuda_spill_guard} + direct `hydragen_v2_core_test --unit` rc=0 printing `[vram_pool release_free]` | **PASS** (re-measured on `ef93b268`: `units-run2.log` — `CTEST-RC=8`, `CTEST-FAILING-SET cuda_spill_guard,ple_parity`, `CTEST-FAILING-COUNT 2`, `CTEST-TOTALS tests passed, 2 tests failed out of 339`, `UNIT-RC=0`, `UNIT-RELEASE-FREE 1`, `== unit: PASS (0 failures) ==`; lock censused `serve=011d8ded… coretest=3c1ee989…`) |
+| 2 | PARITY HARD GATE (a) C2 keys=0 + SPEC OFF, 2 postures → BIT-IDENTICAL to `c16e246b`, 0 NaN | **PASS** (`parity-run4.log`, on the current head `serve=011d8dedeff96277d92ac6e35c03b084` vs control `fc363e16651859fbcc1615a2227f7503`: pinned family `sha256_T=8c14097c925655ef` ctl==cand and == banked; unset-posture family `sha256_T=5994c3dc0af604fc` ctl==cand and == banked; `n_T=128 nan=0 prompts=4` on all six arms; `VERDICT: PASS` + `DONE-M4A-PARITY`) |
+| 2 | PARITY HARD GATE (b) shipped posture env-unset 2 runs → 0 NaN, captures=4, repatch_failures=0, spin_wait_nodes=0, ZERO tap/snap VRAM with SPEC OFF | **PASS** (0 NaN on both shipped-posture arms; `spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0 tap_launches=0 spec_snap_bytes=0`. The clause's `captures=4` is the 337 four-key board; this parity leg drives one decode key per posture, so it scores on the §337-inherited sub-clause `captures<=4 / repatch_failures==0 / spin==0`, both met. The shipped-posture `sha256_T` is not equal across binaries — `0eab5a0b…` ctl vs `33d6c867…` cand — which is the ratified §339 posture: the C2-ON shipped path is not byte-reproducible and byte identity is scored only with the three C2 keys pinned to 0) |
+| 3 c1 | `--gdn-state fp32`: k=4 AND k=8 proposals covering all outcomes → 32/32 bit-identical tokens vs k=1 AND post-32-step `save_state` matches baseline (exact pos_next/ple_prev/idx_block_pos, rel_L2 < 1e-5) | **PASS** (`probe2-c1_fp32_k1/k2/k4/k8.log`: `plan_miss 0` at every k, `token_mismatch 0 gen_mismatch 0 nan 0`, all four durable fields `rel_L2 0.000e+00 bit_diff 0` on both streams, `ple_prev` and `pos_next` EXACT, `SPEC VERDICT PASS (g_failures 0 leaks 0)` — see the c1 table) |
+| 3 c2 | `--gdn-state bf16` (shipped default): same k sweep → 0 NaN, exact pos_next/ple_prev/idx_block_pos; n_keep=1 32/32 bit-identical vs k=1; mixed n_keep>1 32/32 tokens or max\|dlogit\| < 2e-2 with zero drift | **FAIL** (`probe2-c2_bf16_k4.log` `worst_rel_L2 3.156e-02`, `probe2-c2_bf16_k8.log` `1.013e+00` + `token_mismatch 9`; the k=2 diagnostic `diag2-diag-c2-k2.log` is already `4.127e-02`. Tokens and pos_next/ple_prev are exact at k=4; the durable state is not) |
+| 3 c3 | concurrent C=2/C=4 mixed speculative windows, ≥2 streams in one window with different acceptance lengths → both match their solo baselines, ZERO cross-stream corruption | **FAIL** (`probe2-c3_c4_k4.log` `gdn_state 2.939e-01`, `ple_hist 1.090e+00`, `token_mismatch 49`; `probe2-c3_c2_k8.log` `6.385e-01`, `token_mismatch 41`. Also fails in fp32: `diag2-diag-c3-fp32-k4.log` `2.252e-02` at unit 3 on one stream, `token_mismatch 13`) |
+| 3 c4 | taps: `enable_taps({5,15,25,35,45})` on T=1 AND T=8 windows → `df2_tap_gr` matches reference `gr_write` + `hc_mean_streams` across all 5 tap layers (max_abs_diff < 1e-5, 0 NaN/Inf, finite non-zero norms) | **PASS** (`probe-c4_taps4.log`: `windows T=1 24 T=8 184 rows 1496 launches 1040`, layers 5/15/25/35/45 `max_abs_diff 5.960e-08 / 1.490e-08 / 1.490e-08 / 1.490e-08 / 1.490e-08`, nan 0, inf 0, `rms_norm 0.0173/0.0150/0.0128/0.0107/0.0085`, `TAP VERDICT PASS (g_failures 0 leaks 0)`, rc=0) |
 | 4 | NON-REGRESSION BOARD SANITY (1-arm shipped, clause set PRIME ≥ 2000 …) | **NOT RUN** — the gate order hard-stops at gate 3 |
 
 ## Gate 1 — build and units: PASS
@@ -77,21 +89,77 @@ ok  OVERLOADED_SLA need=33 free=0 floor=0 est_step_ms=90.0
 == unit: PASS (0 failures) ==
 ```
 
+### Re-measured on the diagnostics-stripped head (`ef93b268`)
+
+`/var/tmp/m4a-logs/units-run2.log` (ctest log `ctest-m4a.log`, unit log `unit-m4a.log`), lock censused
+`serve=011d8dedeff96277d92ac6e35c03b084 coretest=3c1ee98943eb892ab34298ad5db0a77d`:
+
+```
+CTEST-RC=8  2026-12-09T23:22:33+00:00
+CTEST-FAILING-SET cuda_spill_guard,ple_parity
+CTEST-FAILING-COUNT 2
+CTEST-TOTALS 99% tests passed, 2 tests failed out of 339
+UNIT-RC=0
+UNIT-RELEASE-FREE 1
+== unit: PASS (0 failures) ==
+```
+
 ## Gate 2 — parity hard gate: PASS
 
 Byte-identity arms pin `HYDRAGEN_V2_SKIP_PROMPT_LOGITS=0 HYDRAGEN_V2_BULK_TAIL=0 HYDRAGEN_V2_RES_ASYNC=0`
 on both binaries and SPEC OFF, exactly the §339 ratified posture; 4 × 8192-token prompts, `GEN 32
 temperature=0.0 ignore_eos=1`, sha256 over the T lines. Harness `/var/tmp/m4a-scripts/m4a_parity.py`,
-log `/var/tmp/m4a-logs/parity-run2.log`, JSON `/var/tmp/hydragen-m4a/logs/parity-m4a.json`.
+final leg `/var/tmp/m4a-logs/parity-run4.log` on the head every gate row was measured on
+(`m_ctl_pin md5=fc363e16651859fbcc1615a2227f7503` control @ `c16e246b`,
+`m_cand_pin md5=011d8dedeff96277d92ac6e35c03b084` candidate @ `ef93b268`):
 
-GATE2_PLACEHOLDER
+```
+m_ctl_pin   sha256_T=8c14097c925655ef n_T=128 nan=0 prompts=4
+m_cand_pin  sha256_T=8c14097c925655ef n_T=128 nan=0 prompts=4
+m_ctl_up    sha256_T=5994c3dc0af604fc n_T=128 nan=0 prompts=4
+m_cand_up   sha256_T=5994c3dc0af604fc n_T=128 nan=0 prompts=4
+m_ctl_full  sha256_T=0eab5a0b4608e0e8 n_T=128 nan=0 prompts=4
+m_cand_full sha256_T=33d6c86730930e67 n_T=128 nan=0 prompts=4
+VERDICT: PASS
+DONE-M4A-PARITY
+```
 
-## Gate 3 c1 — fp32 lossless: FAIL
+Both byte-identity families match the control binary and the banked digests
+(`8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d`,
+`5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`), 0 NaN on all six arms. The
+shipped-posture pair differs by design — the C2-ON path is not byte-reproducible (§339 ratified posture,
+not re-litigated here) — and the SPEC-OFF census on the candidate prints
+`spec: taps=0 tap_bytes=0 spec_windows=0 spec_rows=0 spec_commits=0 spec_rollbacks=0 spec_replay_rows=0
+tap_launches=0 spec_snap_bytes=0`, i.e. zero OFF-side footprint.
+
+## Gate 3 c1 — fp32 lossless: PASS (on `ef93b268`)
 
 Arm config is the probe header line; `runs`/`plan_miss` is the probe's own census; `token_mismatch` is the
 count of generated tokens that differ from the same stream's k=1 baseline in the same process (phase A vs
 phase B, `save_state`/`load_state` handoff). State columns are rel_L2 of the post-run `save_state` block
 against the baseline's, with the first differing GDN/QSA unit in brackets.
+
+**Final measurement — `/var/tmp/m4a-logs/probe2-c1_fp32_*.log`, `coretest=3c1ee98943eb892ab34298ad5db0a77d`,
+two streams (p_long 600 tok, p_short 200 tok), max-new 32, `--hits`:**
+
+| arm | config | runs | plan_miss | token_mismatch | NaN | gdn_state | gdn_conv | ple_hist | qsa_indexer | ple_prev | pos_next | verdict |
+|-----|--------|------|-----------|----------------|-----|-----------|----------|----------|-------------|----------|----------|---------|
+| `c1_fp32_k1` | k=1, plan 1 (no speculative row — the control) | 0 | **0** | **0** | 0 | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+| `c1_fp32_k2` | k=2, plan 1,2 | 42 | **0** | **0** | 0 | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+| `c1_fp32_k4` | k=4, plan 1,2,3,4,2,1,4,3 | 26 | **0** | **0** | 0 | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+| `c1_fp32_k8` | k=8, plan 1,2,3,5,8,4,6,7 | 16 | **0** | **0** | 0 | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+
+Both streams in every arm: `baseline gen 32 spec gen 32`, the two token transcripts printed by the probe are
+identical, `ple_prev[0]/ple_prev[1]` EXACT (`999/10845` on p_long, `5090/15019` and `33358/494` on p_short),
+`pos_next` EXACT (`631`, `231`), `probe state sN worst_rel_L2 0.000e+00`, `teardown: leaks 0`,
+`SPEC VERDICT PASS (g_failures 0 leaks 0)`. The k=8 arm's sweep covers planned=1..8 with
+`accepted_as_planned == runs` at every width, so the clause's "all acceptance outcomes" is exercised, and the
+`plan_miss 10` / `token_mismatch 11` the same shapes produced before the fix are gone.
+
+### The same arms before the fix (kept as the before-picture)
+
+Measured on `726a5aa4`/`e249958b` (`serve=1d27fee2…`, `coretest=2c6635e4…`), same posture, no
+`WindowInvariant`:
 
 | arm | config | runs | plan_miss | token_mismatch | gdn_state | gdn_conv | ple_hist | qsa_indexer | ple_prev | pos_next | verdict |
 |-----|--------|------|-----------|----------------|-----------|----------|----------|-------------|----------|----------|---------|
@@ -106,7 +174,7 @@ against the baseline's, with the first differing GDN/QSA unit in brackets.
 | **`rowwise_k2`** (control) | fp32, p_short, max-new 32, k=2, plan 2, `HYDRAGEN_V2_SPEC_ROWWISE=1` — the run executed with the shipped per-row kernels, commit a no-op | 16 | 0 | **0** | 1.271e-02 (**bit_diff 26633820, identical to `k2full`**) | 1.553e-02 | 4.785e-08 | 1.215e-02 | EXACT | EXACT | FAIL (state) |
 | **`rowwise_k4`** (control) | same, k=4, plan 4 | 15 | 10 | 11 | 3.650e-01 | 7.302e-01 | 1.302e+00 | 6.772e-01 | DIFF | EXACT | FAIL |
 
-Outcome coverage inside the arms (probe `outcome sweep`, `runs` → `accepted_as_planned`):
+Outcome coverage inside those arms (probe `outcome sweep`, `runs` → `accepted_as_planned`):
 
 ```
 mix4     k=2 planned=2 1→1 | k=4 planned=1 3→3 | planned=2 3→3 | planned=3 3→3 | planned=4 3→3
@@ -117,74 +185,99 @@ k8full   k=8 planned=8 6→2, k=2..7 planned=k 1→0 each   (plan_miss 10)
 c1_fp32_k4  k=4 planned=1 8→8 | planned=2 8→5 | planned=3 8→4 | planned=4 7→5   (plan_miss 10)
 ```
 
-Two separate failures are visible:
+Two separate failures were visible there, and both are closed by the fix: the acceptance plan miss with
+all-true drafts at k ≥ 3 was a consequence of the state drift (the verify half stopped agreeing with its own
+drafts because its state had moved), and the durable-state mismatch after the commit was the pool's
+row-count-dependent arithmetic.
 
-1. **Acceptance plan miss with all-true drafts at k ≥ 3.** When every draft in a run equals the baseline's
-   own token, the verify half still stops accepting after 1–3 rows in most runs (`full4` 5/13, `k8full` 2/6),
-   and the run then diverges from the baseline (`token_mismatch 11`, first divergence at generated token 21).
-   The same k=4 planned=4 runs accept 3/3 when the plan cycles (`mix4`), so it is not the commit path. The
-   `rowwise_k4` control reproduces the same miss (`plan_miss 10`, `token_mismatch 11`) with the run executed
-   through the shipped per-row kernels, which rules out the multi-token launches and the acceptance logic: the
-   drafts were the baseline's own tokens and the verify half stopped agreeing with them because its own state
-   had already moved — see "The finding" below.
-
-2. **Durable-state mismatch after the commit.** In every arm where the tokens are bit-identical
-   (`k2full`, `k2rej`, `mix4`, the k=2 length sweep), `pos_next`, `pos_out` and `ple_prev` are exact and
-   `ple_hist` is within 5e-8, but `gdn_state` sits at 1.3e-2 and `gdn_conv` at 1.5e-2 rel_L2 — four orders
-   of magnitude above the clause's 1e-5.
-
-## Gate 3 c2 — bf16 (shipped default): FAIL
+## Gate 3 c2 — bf16 (shipped default): FAIL (on `ef93b268`)
 
 | arm | config | runs | plan_miss | token_mismatch | NaN | gdn_state | gdn_conv | ple_hist | qsa_indexer | ple_prev | pos_next | verdict |
 |-----|--------|------|-----------|----------------|-----|-----------|----------|----------|-------------|----------|----------|---------|
-| `c2_bf16_k2` | bf16, p_long+p_short, max-new 32, k=2, plan 2,1 | 42 | **0** | **0** | 0 | 4.648e-02 | 2.735e-02 | 1.792e-03 | 2.319e-02 | EXACT | EXACT | FAIL (state) |
-| `c2_bf16_k4` | bf16, p_long+p_short, max-new 32, k=4, plan 2,1,4,3 | 31 | 6 | 9 | 0 | 4.588e-02 | 3.101e-02 | 1.108e-03 | 2.497e-02 | EXACT (s0) / DIFF (s1) | EXACT | FAIL |
+| `diag-c2-k1` | bf16, p_long+p_short, max-new 32, **k=1 — no speculative row** (`diag-diag-c2-k1.log`) | 0 | **0** | **0** | 0 | **0.000e+00** | **0.000e+00** | **0.000e+00** | **0.000e+00** | EXACT | EXACT | **PASS** |
+| `diag-c2-k2` | bf16, k=2, plan 1,2 (`diag2-diag-c2-k2.log`) | 42 | **0** | **0** | 0 | 4.127e-02 | 2.594e-02 | 1.640e-03 | 1.976e-02 | EXACT | EXACT | FAIL (state) |
+| `c2_bf16_k4` | bf16, k=4, plan 1,2,3,4,2,1,4,3 (`probe2-c2_bf16_k4.log`) | 26 | **0** | **0** | 0 | 3.156e-02 | 2.706e-02 | 1.551e-03 | 2.110e-02 | EXACT | EXACT | FAIL (state) |
+| `c2_bf16_k8` | bf16, k=8, plan 1,2,3,5,8,4,6,7 (`probe2-c2_bf16_k8.log`) | 21 | 7 | 9 | 0 | s0 4.461e-02 / **s1 2.155e-01** (worst field 1.013e+00) | s1 5.792e-01 | s1 **1.013e+00** | s1 5.069e-01 | EXACT (s0) / **DIFF** (s1) | EXACT | FAIL |
+| `diag-c2-ple0` | bf16, k=4 as above + `STRATA_PLE_BATCH=0` (`diag-diag-c2-ple0.log`) | 26 | **0** | **0** | 0 | 3.156e-02 | 2.706e-02 | 1.551e-03 | 2.110e-02 | EXACT | EXACT | FAIL (state) |
 
-0 NaN in both arms and `pos_next` exact in both, as the clause asks. The state clause is not part of c2, but
-the drift is larger than in fp32 (4.6e-2) and starts at GDN unit 0 rather than unit 4: in bf16 mode the
-durable block is rounded per step, and the commit replays a run's rows through an unrounded fp32
-intermediate, which is exactly the FP32-intermediate effect the c2 clause anticipates. The plan-miss defect
-(1) is present here too (`plan_miss 6`, `token_mismatch 9`).
+0 NaN everywhere and `pos_next` exact everywhere, as the clause asks; at k=4 the tokens are 32/32 and
+`ple_prev` is exact, so the clause fails only on the durable state. The `diag-c2-k1` row is the decisive
+control: **in the shipped bf16 posture, with every window one row wide, the probe is bit-exact.** The
+divergence is created by widening the window, and it is already present at T=2.
 
-## Gate 3 c3 — concurrent mixed windows: FAIL
+Where it enters: `gdn_state first 0/28311552 -> unit 0` (model layer 0), `gdn_conv first 30720 -> unit 1`,
+`ple_hist first 0 -> unit 0`, `qsa_indexer first 0 -> unit 0`. That is upstream of the MoE pool and upstream
+of PLE — PLE is applied at `layer == 1` (`composition.cpp:2095`), so it cannot move layer 0's state. The
+fp32 arms at the same widths are bit-exact, so what is not row-count invariant here is the bf16 multi-row
+kernel path, not the CPU expert pool.
 
-`c1_fp32_k4` and `c2_bf16_k4` run two streams (p_long 600 tok, p_short 200 tok) in the same windows with
-different acceptance lengths in the same step; `mix4`/`solo-short` are the single-stream controls of the same
-plan. Cross-stream corruption is not observed: each stream's generated length matches its baseline
-(`probe stream N: baseline gen 32  spec gen 32`), the census reports `cross_leaks 0`/`leaks 0` at teardown,
-and the solo control and the 4-stream run of the same plan produce the same outcome census
-(`mix4` and `solo-short`: 13 runs, plan_miss 0, token_mismatch 0). The clause still fails because both
-streams' durable state mismatches (stream 1 in `c2_bf16_k4` reaches rel_L2 1.013e+00 with `ple_prev` DIFF,
-which is the plan-miss defect propagating, not a cross-stream write).
+The `diag-c2-ple0` row is a **disclosure, not a finding**: `STRATA_PLE_BATCH=0` produces numbers identical to
+`c2_bf16_k4` to the last digit because that knob does not gate the branch in question — `ple_batch_kv` is
+selected independently of it (`composition.cpp:2104-2108`: `ple_batch` requires the variable to be `1`, and
+`batched = !ple_batch_kv && ple_batch && …`). The ruling's item-5 remedy was therefore never exercised by
+that arm, and the layer-0 evidence says it would not close c2 anyway.
 
-The C=4 shape (≥4 streams in one window) could not be driven on this card: 8 bound streams × the fp32 GDN
-scratch plus the 7.3 GB expert tier over-commit the 12 GB device (`bind fail: CompositionHook: the GDN fp32
-scratch failed`), and 4 streams × 4 rows exceeded the probe's window budget. The 2-stream shape is what the
-numbers above are from.
+## Gate 3 c3 — concurrent mixed windows: FAIL (on `ef93b268`)
 
-## Gate 3 c4 — DFlash2 taps: PASS
+Four streams with four different acceptance lengths in the same windows, `HYDRAGEN_V2_TIER_RESERVE_MIB=2400`
+(the authorized T=16 posture), plus the fp32 control of the same shape:
 
-`--tap-probe --tap-layers 5,15,25,35,45`, 8 streams, bf16, `HYDRAGEN_V2_TIER_RESERVE_MIB=2400`
-(`/var/tmp/m4a-logs/taps-run.log`). The reference is the shipped fallback computed in the same window:
-`gr_write` + `hc_mean_streams` into `tap_ref_dev_`, compared row by row against the `df2_tap_gr` capture.
+| arm | config | runs | plan_miss | token_mismatch | NaN | per-stream worst rel_L2 | gdn_state | ple_prev | pos_next | verdict |
+|-----|--------|------|-----------|----------------|-----|-----------------------|-----------|----------|----------|---------|
+| `c3_c4_k4` | bf16, 4 streams (p_c3a..d), k=4, plan 1,2,3,4 (`probe2-c3_c4_k4.log`) | 78 | 37 | 49 | 0 | s0 1.090e+00, s1 **1.120e+00**, s2 3.892e-02, s3 1.026e+00 | 2.939e-01 / 5.048e-01 / 3.892e-02 / 2.180e-01 | DIFF (s0,s1,s3) / EXACT (s2) | EXACT | **FAIL** (`g_failures 43`) |
+| `c3_c2_k8` | bf16, 2 streams (p_c3a,b), k=8, plan 1,8 (`probe2-c3_c2_k8.log`) | 59 | 29 | 41 | 0 | s0 **1.077e+00**, s1 9.935e-01 | — (commits 0) | DIFF | EXACT | **FAIL** (`g_failures 33`) |
+| `diag-c3-fp32-k4` | **fp32**, 4 streams (p_c3a..d), k=4, plan 1,2,3,4 (`diag2-diag-c3-fp32-k4.log`) | 321 spec_steps, 21 windows | — | 13 | 0 | s1 4.605e-01, s2 4.881e-02, s3 **1.026e+00** | 2.252e-02 (s2, `first 2359424 -> unit 3`) / 2.169e-01 (s3, unit 0) | EXACT (s1,s2) / DIFF (s3) | EXACT | **FAIL** (`g_failures 16`) |
+
+The C=4 shape now runs (the earlier "could not be driven" note is withdrawn — 8 bound streams × the fp32 GDN
+scratch over-commit the card, but 4 streams fit with the tier reserve).
+
+The fp32 row is the important one: c1 at two streams is bit-exact, and the same posture at four streams is
+not. Stream s2 diverges with the **pool fingerprint at unit 3** (`first 2359424/28311552`) — the exact
+signature the pre-fix c1 arms had — so `WindowInvariant` does not cover every expert row path once four
+streams share a window. The candidate is named and unverified: the Q2_0 `down` branch at
+`pool.cpp:1229-1233` (`q2_rows_any`) has no invariant variant, unlike the `gu` branch at `:1224` and the
+`down` branch at `:1237`. From that divergence one stream cascades to a token mismatch (`token_mismatch 13`)
+and its PLE history becomes wholly different (`1.026e+00`), which is propagation, not a cross-stream write:
+`teardown: leaks 0`, and every stream's `pos_next` is exact.
+
+## Gate 3 c4 — DFlash2 taps: PASS (on `ef93b268`)
+
+`--tap-probe` with 8 streams of p_short, `--tap-layers 5,15,25,35,45`, bf16, `--hits`, max-new 8,
+`HYDRAGEN_V2_TIER_RESERVE_MIB=3000` (`/var/tmp/m4a-logs/probe-c4_taps4.log`, rc=0,
+`coretest=3c1ee98943eb892ab34298ad5db0a77d`). The reference is the shipped fallback computed in the same
+window: `gr_write` + `hc_mean_streams` into `tap_ref_dev_`, compared row by row against the `df2_tap_gr`
+capture.
 
 ```
 tap table (df2_tap_gr vs gr_write+hc_mean_streams, same window):
   layer  rows  max_abs_diff   nan  inf   rms_norm   max_norm
-      5   1496  2.980e-08       0     0  0.0174  0.0313
-     15   1496  2.980e-08       0     0  0.0150  0.0313
-     25   1496  2.980e-08       0     0  0.0128  0.0313
-     35   1496  2.980e-08       0     0  0.0107  0.0313
-     45   1496  2.980e-08       0     0  0.0086  0.0313
+      5   1496  5.960e-08       0     0  0.0173  0.0313
+     15   1496  1.490e-08       0     0  0.0150  0.0313
+     25   1496  1.490e-08       0     0  0.0128  0.0313
+     35   1496  1.490e-08       0     0  0.0107  0.0313
+     45   1496  1.490e-08       0     0  0.0085  0.0313
 tap: windows T=1 24  T=8 184  rows 1496  launches 1040  tap_bytes 819200
-teardown: leaks 0 (kv 0 pool 0)
 TAP VERDICT PASS (g_failures 0 leaks 0)
 ```
 
-max_abs_diff 2.98e-08 at every tap layer (clause: < 1e-5), 0 NaN, 0 Inf, non-zero finite norms, both T arms
+max_abs_diff ≤ 5.960e-08 at every tap layer (clause: < 1e-5), 0 NaN, 0 Inf, non-zero finite norms, both T arms
 present (24 windows of T=1, 184 of T=8), capture 819200 B = MT_ × 5 taps × 4096 × 4 as sized.
 
+Two arm defects, both mine, both disclosed: the first c4 attempt on this head used the single-stream
+`p_long` posture that `m4a_taps.sh` had been changed to, which forms **no T=8 window at all**
+(`probe-c4_taps.log`: `windows T=1 632 T=8 0`, `TAP PROBE: a T arm never ran`, `TAP VERDICT FAIL
+(g_failures 5)`, rc=1) — that FAIL is an arm defect, not an engine result, and the clause is scored from
+`probe-c4_taps4.log`. The second attempt (8 streams, no tier reserve) died at bind time
+(`bind fail: CompositionHook: the GDN fp32 scratch failed`, `probe-c4_taps2.log`) because the tier claimed
+7273 MiB and each bound stream needs a 113 MB fp32 GDN scratch in bf16 mode
+(`composition.cpp:663-668`); `TIER_RESERVE_MIB=3000` leaves the room and the tier then claims 4875 MiB.
+
 ## Diagnosis of the gate-3 state failure
+
+*This section is the pre-fix evidence trail and is kept as such: the fp32 half of what it describes was closed
+by the `WindowInvariant` fix (c1 now `0.000e+00 / 0 bits` at k=1/2/4/8), and the two divergences that survive it
+are the bf16 and C=4 ones scored in the c2/c3 tables above. The stage dumps it cites were stripped in
+`ef93b268`.*
 
 The probe names the layer a drift starts in (first differing element ÷ per-layer unit size) and prints a
 per-unit diff histogram, because "unit 4 is exact" and "unit 4 drifted less than unit 5" are different claims.
@@ -432,49 +525,66 @@ consumer guards (verdict line required, exact arm count, md5 census of the gated
 
 | tree | HEAD | hydragen_v2_serve | hydragen_v2_core_test |
 |---|---|---|---|
-| candidate `/var/tmp/hydragen-m4a` | `e249958b` (branch head at the time of writing; `bb14d8d5` adds only this report) | `ebc51ab43f75b4bf84f1c38e44c34624` | `2c6635e479d712af97e4e0b3d92b5096` |
+| candidate `/var/tmp/hydragen-m4a` | **`ef93b268` (the head every gate row above was measured on)** | **`011d8dedeff96277d92ac6e35c03b084`** | **`3c1ee98943eb892ab34298ad5db0a77d`** |
+| candidate `/var/tmp/hydragen-m4a` | `2dec02dd` (the fix, diagnostics still in) | `ad18958b3b12ee9ff70f79382141ca36` | `4768ca01e462d055553794a5acb11917` |
+| candidate `/var/tmp/hydragen-m4a` | `e249958b` | `ebc51ab43f75b4bf84f1c38e44c34624` | `2c6635e479d712af97e4e0b3d92b5096` |
 | candidate `/var/tmp/hydragen-m4a` | `726a5aa4` | `1d27fee2c0edcee6b413e16fc96bdcdc` | `64612250da2206c38d7e89cccd45f553` |
-| candidate `/var/tmp/hydragen-m4a` | `3c8ce50b` (the head every gate-1/2/3 arm below was run on) | `5242b3fc3773c3df07f4f8a6fb675fd4` | `ff9c67a897fa3137956e6e29c906e472` |
+| candidate `/var/tmp/hydragen-m4a` | `3c8ce50b` (the head the first gate-1/2/3 pass was run on) | `5242b3fc3773c3df07f4f8a6fb675fd4` | `ff9c67a897fa3137956e6e29c906e472` |
 | control `/var/tmp/hydragen-m4actl` | `c16e246b` | `fc363e16651859fbcc1615a2227f7503` | `467e070624aa89c5303a5ac36f1bdbb8` |
 
 Candidate `hydragen_v2_core_test` by commit (the probe moved under harness-only commits):
 `0296c138a9d9f25d3b33214742e7f518` @ `ff09d45c`, `1a5a7bcabb13ecc247cd03c50ce8de70` @ `26b42f0f`,
 `84fbc68dc34d6e86bdd6a0c538e9b8a7` @ `dee98b11`, `66ea21ba10a689bedab5d98751e3d3b1` @ `83ba8826`,
 `8c12d366232b53b84c76e622cdd1fea1` @ `69de4699`, `ff9c67a897fa3137956e6e29c906e472` @ `3c8ce50b`,
-`3fea3fa55623745dd0f46bfa0169a18d` @ `37fff1c3`, `64612250da2206c38d7e89cccd45f553` @ `726a5aa4`.
-Gate 1 and every gate-3 arm were measured on the `3c8ce50b` binaries. The isolation (A)/(B) arms were measured on
-the `e249958b` binaries above. Gate 2 was measured on
-`serve=4772b7c0037087e1b31cb81ad52b255a` (before the `786f0fa1` engine change) and re-run PASS on
-`serve=5242b3fc3773c3df07f4f8a6fb675fd4`; a third leg (`parity-run3.log`) re-ran it on
-`serve=1d27fee2c0edcee6b413e16fc96bdcdc` and **PASSED** both byte-identity families against the banked
-digests, so the claim covers the two diagnostic commits `37fff1c3`/`726a5aa4` (a default-OFF engine flag and a
-relaxed harness argument check). **Gate 2 does not cover the current head**: the stage-dump commits link
-`composition.cpp` into `hydragen_v2_serve`, so the serve binary is now `ebc51ab4…`. The dump code is inert unless
-`HYDRAGEN_V2_DUMP_LAYER`/`_POS` are set, but the parity leg has to be re-run on the diagnostics-stripped head
-before any merge, and that re-run is listed below as required work, not as done.
+`3fea3fa55623745dd0f46bfa0169a18d` @ `37fff1c3`, `64612250da2206c38d7e89cccd45f553` @ `726a5aa4`,
+`2c6635e479d712af97e4e0b3d92b5096` @ `e249958b`, `4768ca01e462d055553794a5acb11917` @ `2dec02dd`,
+`3c1ee98943eb892ab34298ad5db0a77d` @ `ef93b268`.
+
+The first gate-1/2/3 pass was measured on the `3c8ce50b` binaries; the isolation (A)/(B) arms on the
+`e249958b` binaries. Gate 2 was measured on `serve=4772b7c0037087e1b31cb81ad52b255a` (before the `786f0fa1`
+engine change), re-run PASS on `serve=5242b3fc3773c3df07f4f8a6fb675fd4`, again on
+`serve=1d27fee2c0edcee6b413e16fc96bdcdc` (`parity-run3.log`), and finally on the diagnostics-stripped head
+`serve=011d8dedeff96277d92ac6e35c03b084` (`parity-run4.log`) — **both byte-identity families PASS against the
+control binary and the banked digests on the head that every gate row above was measured on.** The earlier
+"gate 2 does not cover the current head" caveat is closed.
+
+### The invariant path's host note, quoted verbatim
+
+Every arm that runs the window-invariant pool prints this line once at startup (from
+`engine/src/kernels/cpu/native_expert.cpp`, the IQ4_NL reference check):
+
+```
+strata: the window-invariant IQ4_NL rows differ from this ggml-cpu's dot (n=96): its dot runs per token instead
+```
+
+It is a note about the reference comparator on this host, not a failure: the arms that print it are the ones
+that came back `0.000e+00 / 0 bits`.
 
 
 ## What is left for the next shift
 
-1. **A ruling on the fix path.** The stage dump names the first diverging tensor: the CPU expert pool's output rows
-   for a token, with that token's pool input row, expert ids and router weights bit-identical at the dispatch
-   (isolation (B) above). Three candidate fixes, none of them inside the four authorized files: (a) make the CPU
-   expert kernels bit-invariant in `ExpertJobMulti.nt`, i.e. the same per-token arithmetic whether an expert's job
-   carries one window row or several; (b) per-row pool dispatch from the hook, which is blocked because
-   `expert_pool_dispatch_multi` advances the layer counter once per call (`expert_source.cpp:5464`) and publishes one
-   plan per call that the window's single combine consumes; (c) score c1 on acceptance outcomes plus a state
-   tolerance. The (A)/(B) table and this question went to the Architect as `msg_8002c7c738fa`.
-2. **Whatever is chosen, the diagnostics come off before any final gate run**: `HYDRAGEN_V2_SPEC_ROWWISE`,
-   `HYDRAGEN_V2_DUMP_LAYER`, `HYDRAGEN_V2_DUMP_POS`, the hook's `dump_at`/`dump_host` and the harness's
-   `print_rows`/plan printer. Gate 2 then re-runs on the stripped head (see the census note above), gate 3 c1/c2/c3
-   re-runs with it (c3 with `HYDRAGEN_V2_TIER_RESERVE_MIB=2400`, authorized), and gate 4's board arm is the first
-   spend — `/var/tmp/m4a-scripts/m4a_board.sh` and `m4a_clauses.py` are deployed and unexecuted.
-3. **The k>=4 all-true plan miss is a consequence, not a separate defect** (`full4`: 5/13 accepted as planned,
-   `first_diff 21`): the drafts were the baseline's own tokens and the verify half stopped agreeing with them
-   once its own state had moved. It should be re-scored after (1), not chased separately.
-4. **The C=4 concurrent shape needs a VRAM posture that fits 4 streams' fp32 GDN scratch alongside the expert
-   tier** — `HYDRAGEN_V2_TIER_RESERVE_MIB=2400` is the authorized posture and has not been exercised yet.
-5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at
-   `bb14d8d5` and is mergeable as a default-OFF substrate if coordination chooses to bank it rather than
-   re-gate it.
+1. **c2 (bf16, the shipped posture) is a kernel-scope problem and needs a ruling.** With speculation off the
+   bf16 probe is bit-exact; at T=2 it is not, and the first dirty element is at GDN unit 0 = model layer 0
+   (`first 0/28311552`), upstream of the CPU expert pool and upstream of PLE (PLE writes at `layer == 1`,
+   `composition.cpp:2095`). The fp32 arms at the same widths are bit-exact, so the row-count dependence lives in
+   the bf16 multi-row path — the projection / `gr_write_multi` / GDN conv+recurrence family — which is outside
+   the four authorized files. The ruling's item-5 remedy (gate `ple_batch_kv` off) would not address it, and
+   `STRATA_PLE_BATCH` is not the switch for that branch anyway (`composition.cpp:2104-2108`).
+2. **c3 (concurrency) is a second, independent failure that also appears in fp32.** At C=4 in fp32 one stream
+   diverges with the pool fingerprint at unit 3 (`first 2359424/28311552`) even with `WindowInvariant` on, which
+   points at the one pool branch that has no invariant variant — the Q2_0 `down` path at `pool.cpp:1229-1233`
+   (`q2_rows_any`), against the invariant `gu` (`:1224`) and `down` (`:1237`) branches. That is a one-line-scale
+   question for the kernel owner, and it is the cheapest next probe: if a C=4 fp32 arm goes bit-exact with that
+   branch forced to the invariant form, c3's mechanism is named and closed.
+3. **Gate 4 is unspent.** `/var/tmp/m4a-scripts/m4a_board.sh` and `m4a_clauses.py` are deployed, the clause set
+   is the pre-registered one, and `m4a_clauses.py` was validated read-only against the 337 board
+   (`g337-cand`: 19/20 PASS, `live_slots_min 3308` by my stricter min-over-tier-lines rule against the 337
+   report's 3364/3335 — the scorer is conservative, and the clause floor 3250 is met either way).
+4. **Arm postures to carry forward**: the C=4 probe shapes need `HYDRAGEN_V2_TIER_RESERVE_MIB=2400` (authorized)
+   and the 8-stream tap arm needs 3000, because each bound stream in bf16 mode cudaMallocs a 113 MB fp32 GDN
+   scratch (`composition.cpp:663-668`) on top of a 7.3 GB tier. The tap arm must drive ≥2 streams with
+   `--max-new 8`, not one stream with `--max-new 32`, or no T=8 window forms and the clause cannot be scored.
+5. Nothing was merged; `hydragen-v2` and `docs/CHANGES.md` were not touched. The branch is pushed at the head
+   named in the census and is mergeable as a default-OFF substrate if coordination chooses to bank it rather
+   than re-gate it.
 
