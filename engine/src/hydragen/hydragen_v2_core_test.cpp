@@ -3525,13 +3525,13 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                 clause(drafter.draft_launch_host(taps.data(), 4, 0, 1234, err, r), "mp1 multi draft launch");
                 clause(drafter.draft_finish(d, p, err), "mp1 multi draft finish");
             }
-            // The ring transcript survives the mode switch's epoch bump: an extended prompt on the SAME
-            // ring adopts instead of resetting.
+            // The ledger's law: set_multi_mode clears ring_toks_ with the epoch bump, so the first
+            // begin_turn after a flip RESETS (the ring's K/V is logically empty; the re-feed rebuilds).
             std::vector<int32_t> toks2 = toks;
             toks2.push_back(1004);
-            const int64_t adopts0 = drafter.turn_adopts;
+            const int64_t resets0 = drafter.turn_resets;
             drafter.begin_turn(toks2.data(), (int64_t) toks2.size(), 1);
-            clause(drafter.turn_adopts == adopts0 + 1, "mp1 ring adopt after the switch");
+            clause(drafter.turn_resets == resets0 + 1, "mp1 ring reset after the mode switch (ring_toks_ cleared)");
             drafter.set_multi_mode(false);
             drafter.begin_turn(toks.data(), 4, 0);
             clause(drafter.context_from_host(taps.data(), 4, 0, err, 0), "mp1 solo re-feed");
@@ -3940,6 +3940,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                     char tag[64];
                     std::snprintf(tag, sizeof tag, "mp%d t%.1f stream %d", phase, temp, i);
                     cmp_walk(spec4[(size_t) i], base4[(size_t) i], tag, binding);
+                    nan_all += spec4[(size_t) i].nan + base4[(size_t) i].nan;
                 }
                 census("spec walk");
             }
@@ -3953,8 +3954,6 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             clause(repfail_all == 0, "spec_graph repatch failures");
             clause(spin_all == 0, "spec_graph spin/wait nodes");
             clause(cap_all <= 12, "spec_graph captures exceed 12");
-            for (auto& R : spec4) nan_all += R.nan;
-            for (auto& R : base4) nan_all += R.nan;
             clause(nan_all == 0, "NaN in the walks");
             if (binding) {
                 clause(worst_rel < 1e-5, "state rel_L2 against the k=1 walk exceeds 1e-5");
