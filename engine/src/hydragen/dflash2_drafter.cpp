@@ -125,7 +125,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
-    for (auto& e : exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& e : exec_solo_) if (e) cudaGraphExecDestroy(e);
+    for (auto& set : exec_multi_) for (auto& e : set) if (e) cudaGraphExecDestroy(e);
     for (auto& e : ev_ctx_) if (e) cudaEventDestroy(e);
     for (auto& e : ev_hs_) if (e) cudaEventDestroy(e);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
@@ -244,8 +245,12 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&hsel_, kDrafts * (size_t) idx_.rank) &&
               dev(&topscratch_, (size_t) kDrafts * sk::kDf2TopBlocks * sk::kDf2TopK * 2) &&
               dev(&tap_landing_, (size_t) kRows * nt * (size_t) idx_.N);
+    // §345 M4-3B: one kRingPool-slot allocation per layer.  Solo mode addresses pool slots [0, kRing)
+    // with the pack's window (byte-identical kernel parameters to §344); multi mode addresses ring r
+    // at pool slots [r*kRingMulti, (r+1)*kRingMulti) - pure base-pointer arithmetic, since df2_kv_ring
+    // writes slot pos % slots and df2_attention reads (lo + k) % slots, both relative to the base.
     for (int l = 0; ok && l < idx_.L; ++l)
-        ok = dev(&kring_[l], (size_t) kRing * idx_.NKV * idx_.HD) && dev(&vring_[l], (size_t) kRing * idx_.NKV * idx_.HD);
+        ok = dev(&kring_[l], (size_t) kRingPool * idx_.NKV * idx_.HD) && dev(&vring_[l], (size_t) kRingPool * idx_.NKV * idx_.HD);
     if (!ok) { err = "dflash2 drafter: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr; void* dd = nullptr;
     if (!mapped(32 * 4, &hd, &dd)) { err = "dflash2 drafter: mapped meta staging"; return false; }
@@ -258,16 +263,16 @@ bool Dflash2Drafter::alloc(std::string& err) {
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     sk::df2_rope_inv(idx_.theta, rope_inv_, nullptr);
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2 drafter: ring tags"; return false; }
-    vram_ += (uint64_t) kRing * 8;
-    cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
+    if (cudaMalloc((void**) &tag_, (size_t) kRingPool * 8) != cudaSuccess) { err = "dflash2 drafter: ring tags"; return false; }
+    vram_ += (uint64_t) kRingPool * 8;
+    cudaMemset(tag_, 0xff, (size_t) kRingPool * 8);   // -1: no slot holds a context row yet
     cudaMemset(xqp_, 0, (size_t) 5 * idx_.N * 8 + 4096);
     cudaMemset(xdp_, 0, ((size_t) 5 * idx_.N / 32 * 8 + 64) * 4);
     cudaMemset(xqc_, 0, (size_t) 5 * idx_.N * 8 + 4096);
     cudaMemset(xdc_, 0, ((size_t) 5 * idx_.N / 32 * 8 + 64) * 4);
     for (int l = 0; l < idx_.L; ++l) {
-        cudaMemset(kring_[l], 0, (size_t) kRing * idx_.NKV * idx_.HD * 4);
-        cudaMemset(vring_[l], 0, (size_t) kRing * idx_.NKV * idx_.HD * 4);
+        cudaMemset(kring_[l], 0, (size_t) kRingPool * idx_.NKV * idx_.HD * 4);
+        cudaMemset(vring_[l], 0, (size_t) kRingPool * idx_.NKV * idx_.HD * 4);
     }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
@@ -370,7 +375,25 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     sk::df2_gemm(mats, n, xq, xd, n_in, ncols, cs);
 }
 
-bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const void* xq, const float* xd, const int32_t* pos, std::string& err) {
+Dflash2Drafter::RingGeom Dflash2Drafter::geom_for(int ring) const {
+    // Solo mode: ring 0 spans the whole big ring (pool slots [0, kRing), the pack's 2048 window) -
+    // exactly the §344 geometry.  Multi mode: ring r is the 528-slot slice with a 512 window.
+    if (!multi_) return RingGeom{0, kRing, idx_.window};
+    return RingGeom{ring, kRingMulti, kWindowMulti};
+}
+
+void Dflash2Drafter::set_multi_mode(bool multi) {
+    if (multi == multi_) return;
+    multi_ = multi;
+    // O(1) and device-free: the epoch bump makes every recorded slot of every ring stale at once;
+    // no K/V byte is touched.  The pool's two geometries never overlap a live ring's slots while the
+    // other mode is running, because a mode switch just staled them all.
+    for (auto& rs : rings_) { ++rs.epoch; rs.have_ctx = 0; rs.toks.clear(); rs.owner_slot_id = -1; }
+    ++mode_switches;
+}
+
+bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const void* xq, const float* xd, const int32_t* pos, std::string& err,
+                               const RingGeom& g) {
     const int N = idx_.N, NKV = idx_.NKV, HD = idx_.HD;
     try {
         for (int l = 0; l < idx_.L; ++l) {
@@ -378,14 +401,14 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const void* xq, const flo
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd);
             sk::df2_kv_ring(kc_, vc_, f32at(blob_, idx_, (p + "self_attn.k_norm.weight").c_str()), pos, rt_ctx_,
-                            kring_[l], vring_[l], kRing, n, NKV, idx_.eps, cs, tag_, d_meta_ + 18);
+                            kbase(l, g), vbase(l, g), g.slots, n, NKV, idx_.eps, cs, tagbase(g), d_meta_ + 18);
             if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
         }
     } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
 
-bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope) {
+bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope, const RingGeom& g) {
     const int N = idx_.N;
     const int tap_n = (int) idx_.taps.size() * N;
     try {
@@ -393,12 +416,12 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         sk::df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
         gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_);
         sk::df2_rms_quant(fcy_, f32at(blob_, idx_, "hidden_norm.weight"), nullptr, n, N, idx_.eps, xqc_, xdc_, cs);
-        if (!record_kv(n, cs, xqc_, xdc_, d_meta_ + 0, err)) return false;
+        if (!record_kv(n, cs, xqc_, xdc_, d_meta_ + 0, err, g)) return false;
     } catch (const std::exception& e) { err = e.what(); return false; }
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, const RingGeom& g) {
     const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, HD = idx_.HD, I = idx_.I;
     try {
         if (rope) sk::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
@@ -416,7 +439,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                  f32at(blob_, idx_, (p + "self_attn.k_norm.weight").c_str()), rt_blk_, qn_, kblk_,
                                  B, NH, NKV, idx_.eps, cs);
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // this layer's context keys are in the ring
-            sk::df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, idx_.window, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18);
+            sk::df2_attention(qn_, kbase(l, g), vbase(l, g), kblk_, v_, d_meta_ + 17, g.slots, g.window, part_, xqp_, xdp_, cs, tagbase(g), d_meta_ + 18);
             gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             sk::df2_conv_rms_quant(o_, dyn_ + 320, 640, base_a + 2 * N, h_,
                                    f32at(blob_, idx_, (p + "post_attention_layernorm.weight").c_str()), xn_,
@@ -460,8 +483,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
 
 // ---- graphs ----------------------------------------------------------------------------------------------------------
 
-bool Dflash2Drafter::capture(int n, std::string& err) {
-    if (exec_[n]) return true;
+bool Dflash2Drafter::capture(cudaGraphExec_t* slot, const RingGeom& g, int n, std::string& err) {
+    if (*slot) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2 drafter: begin capture"; return false; }
     sk::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     sk::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block's tables in one launch, before the split
@@ -471,12 +494,12 @@ bool Dflash2Drafter::capture(int n, std::string& err) {
     // record_block, the selector fork and the head all replay in one launch, kernel/memcpy/memset nodes only.
     // The cs2_ machinery stays for the eager paths; fork_ stays false for the whole capture.
     fork_ = false;
-    bool ok = record_context(tap_landing_, n, cs_, err, false);
-    if (ok) ok = record_block(cs_, err, false);
+    bool ok = record_context(tap_landing_, n, cs_, err, false, g);
+    if (ok) ok = record_block(cs_, err, false, g);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_[n], graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess || cudaGraphInstantiate(slot, graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("dflash2 drafter: capture: ") + cudaGetErrorString(ce);
         return false;
@@ -494,7 +517,7 @@ bool Dflash2Drafter::capture(int n, std::string& err) {
             }
     }
     cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_[n], cs_);
+    cudaGraphUpload(*slot, cs_);
     cudaStreamSynchronize(cs_);
     return true;
 }
@@ -504,58 +527,85 @@ bool Dflash2Drafter::prepare(std::string& err) {
     const OnDevice on_device(device_);
     const Clock::tp t0 = Clock::now();
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;   // valid positions while the capture runs the kernels' parameter checks
+    const RingGeom solo = geom_for(0);            // solo mode: the §344 big-ring geometry
     for (int n = 1; n <= kRows; ++n)
-        if (!capture(n, err)) return false;
+        if (!capture(&exec_solo_[n], solo, n, err)) return false;
     ms_capture = Clock::ms_since(t0);
     return true;
 }
 
-// ---- the context ring --------------------------------------------------------------------------------------------------
-
-bool Dflash2Drafter::context_run(const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+bool Dflash2Drafter::prepare_multi(std::string& err) {
+    if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
     const OnDevice on_device(device_);
+    const Clock::tp t0 = Clock::now();
+    const bool was = multi_;
+    multi_ = true;                                // the multi geometry, whatever the live mode is
+    bool ok = true;
+    for (int r = 0; r < kRings && ok; ++r) {
+        const RingGeom g = geom_for(r);
+        for (int n = 1; n <= kRows && ok; ++n)   // n_new = committed rows since the last round: up to
+                                                 // k_max+1 = 5 at C==2, so capture the full 1..8 set
+            if (!capture(&exec_multi_[r][n], g, n, err)) ok = false;
+    }
+    multi_ = was;
+    ms_capture += Clock::ms_since(t0);
+    return ok;
+}
+
+// ---- the context ring --------------------------------------------------------------------------------------------------
+// §345 M4-3B: every entry point names the pool ring it addresses.  All rounds run on the drafter's own
+// stream cs_ and are serialized by it: a round writes the pinned h_meta_, copies it into d_meta_ with a
+// stream-ordered copy, and its graph reads only d_meta_ - so a fresh round may be enqueued while an
+// earlier graph still runs on cs_ (the copy lands after it), but the mapped OUTPUT h_out_ is single
+// buffered: the caller must draft_finish an in-flight round before launching the next one.
+
+bool Dflash2Drafter::context_run(const float* taps_dev, int64_t n, int64_t pos0, std::string& err, int ring) {
+    const OnDevice on_device(device_);
+    const RingGeom g = geom_for(ring);
     const int tap_n = (int) idx_.taps.size() * idx_.N;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
-        h_meta_[18] = epoch_;
+        h_meta_[18] = rings_[ring].epoch;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         sk::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-        if (!record_context(taps_dev + (size_t) r0 * (size_t) tap_n, m, cs_, err, true)) return false;
+        if (!record_context(taps_dev + (size_t) r0 * (size_t) tap_n, m, cs_, err, true, g)) return false;
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     }
-    have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+    rings_[ring].have_ctx = std::max<int64_t>(rings_[ring].have_ctx, pos0 + n);
     ctx_rows += n;
     return true;
 }
 
-bool Dflash2Drafter::context_from_dev(const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+bool Dflash2Drafter::context_from_dev(const float* taps_dev, int64_t n, int64_t pos0, std::string& err, int ring) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
+    if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n < 1 || pos0 < 0) { err = "dflash2 drafter: context rows out of range"; return false; }
     // §343 M4-2b: clamp.  Rows the ring already covers (from an adopted earlier turn) are skipped; the
     // tap row stride is (n_taps * N) f32.  Without this, an adopted prompt would be re-recorded whole
     // and the adoption would save nothing but the epoch bump.
-    if (pos0 < have_ctx_) {
-        const int64_t skip = std::min(n, have_ctx_ - pos0);
+    if (pos0 < rings_[ring].have_ctx) {
+        const int64_t skip = std::min(n, rings_[ring].have_ctx - pos0);
         taps_dev += (size_t) skip * (size_t) idx_.taps.size() * (size_t) idx_.N;
         pos0 += skip; n -= skip;
     }
     if (n < 1) return true;
     const Clock::tp t0 = Clock::now();
-    const bool ok = context_run(taps_dev, n, pos0, err);
+    const bool ok = context_run(taps_dev, n, pos0, err, ring);
     ms_ctx += Clock::ms_since(t0);
     return ok;
 }
 
-bool Dflash2Drafter::context_from_host(const float* taps_host, int64_t n, int64_t pos0, std::string& err) {
+bool Dflash2Drafter::context_from_host(const float* taps_host, int64_t n, int64_t pos0, std::string& err, int ring) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
+    if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n < 1 || pos0 < 0) { err = "dflash2 drafter: context rows out of range"; return false; }
     const OnDevice on_device(device_);
     const Clock::tp t0 = Clock::now();
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
     // §343 M4-2b: same clamp as context_from_dev - the adopted prefix's rows are already in the ring.
-    if (pos0 < have_ctx_) {
-        const int64_t skip = std::min(n, have_ctx_ - pos0);
+    if (pos0 < rings_[ring].have_ctx) {
+        const int64_t skip = std::min(n, rings_[ring].have_ctx - pos0);
         taps_host += (size_t) skip * row;
         pos0 += skip; n -= skip;
     }
@@ -567,74 +617,88 @@ bool Dflash2Drafter::context_from_host(const float* taps_host, int64_t n, int64_
             ms_ctx += Clock::ms_since(t0);
             return false;
         }
-        if (!context_run(tap_landing_, m, pos0 + r0, err)) { ms_ctx += Clock::ms_since(t0); return false; }
+        if (!context_run(tap_landing_, m, pos0 + r0, err, ring)) { ms_ctx += Clock::ms_since(t0); return false; }
     }
     ms_ctx += Clock::ms_since(t0);
     return true;
 }
 
-void Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len) {
+bool Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len, int ring) {
+    if (ring < 0 || ring >= kRings) ring = 0;      // defensive: callers map slot -> ring; never out of the pool
     // §343 M4-2b: the old contract demanded the ring cover the caller's whole committed prefix
     // (lcp >= adopt_pos), which a shorter previous conversation can never satisfy - adoption could
     // not fire, and the M4-2 board measured turn_adopts 0 with every turn re-feeding its prompt.
     // The sound rule is the reverse: adopt exactly when the ring's transcript is a TRUE PREFIX of
-    // the new turn's cells.  Then have_ctx_ <= ring size == lcp, no recorded cell sits past the
+    // the new turn's cells.  Then have_ctx <= ring size == lcp, no recorded cell sits past the
     // divergence, the epoch (and every adopted K/V slot) stays valid, and the clamped feeds record
-    // only the new cells.
+    // only the new cells.  §345: the transcript and epoch are per-ring; the return value names
+    // which branch ran so the SpecPilot census can count multi-ring adopts.
+    RingState& rs = rings_[ring];
     int64_t lcp = 0;
-    const int64_t want = std::min(prompt_len, (int64_t) ring_toks_.size());
-    while (lcp < want && ring_toks_[(size_t) lcp] == prompt_ids[(size_t) lcp]) ++lcp;
-    if (lcp > 0 && lcp == (int64_t) ring_toks_.size()) {
+    const int64_t want = std::min(prompt_len, (int64_t) rs.toks.size());
+    while (lcp < want && rs.toks[(size_t) lcp] == prompt_ids[(size_t) lcp]) ++lcp;
+    if (lcp > 0 && lcp == (int64_t) rs.toks.size()) {
         ++turn_adopts;
-        ring_toks_.insert(ring_toks_.end(), prompt_ids + lcp, prompt_ids + prompt_len);
-    } else {
-        ++turn_resets;
-        ++epoch_;                                       // O(1): every stale slot of every layer stops matching its tag
-        have_ctx_ = 0;                                  // the epoch bump staled every recorded cell
-        ring_toks_.clear();
-        ring_toks_.insert(ring_toks_.end(), prompt_ids, prompt_ids + prompt_len);
+        rs.toks.insert(rs.toks.end(), prompt_ids + lcp, prompt_ids + prompt_len);
+        return true;
     }
+    ++turn_resets;
+    ++rs.epoch;                                     // O(1): every stale slot of this ring stops matching its tag
+    rs.have_ctx = 0;                                // the epoch bump staled every recorded cell of this ring
+    rs.toks.clear();
+    rs.toks.insert(rs.toks.end(), prompt_ids, prompt_ids + prompt_len);
+    return false;
 }
 
-void Dflash2Drafter::note_tokens(const int32_t* ids, int64_t n, int64_t pos0) {
+void Dflash2Drafter::note_tokens(const int32_t* ids, int64_t n, int64_t pos0, int ring) {
     if (pos0 < 0 || n < 1) return;
-    if ((int64_t) ring_toks_.size() > pos0) {
+    if (ring < 0 || ring >= kRings) ring = 0;      // defensive clamp, as in begin_turn
+    RingState& rs = rings_[ring];
+    if ((int64_t) rs.toks.size() > pos0) {
         // §343 M4-2b: an adopted prompt already carries these cells - re-walking the prompt window by
         // window must be a no-op, not a truncate-and-reappend (that would chop the transcript back to
         // the window end and break the prefix for every later begin_turn).  Walk the matching run from
         // pos0; only a genuine divergence truncates.
         int64_t keep = pos0;
-        while (keep < (int64_t) ring_toks_.size() && keep < pos0 + n &&
-               ring_toks_[(size_t) keep] == ids[(size_t) (keep - pos0)]) ++keep;
+        while (keep < (int64_t) rs.toks.size() && keep < pos0 + n &&
+               rs.toks[(size_t) keep] == ids[(size_t) (keep - pos0)]) ++keep;
         if (keep >= pos0 + n) return;                       // the whole batch is already noted
-        ring_toks_.resize((size_t) keep);
-        ring_toks_.insert(ring_toks_.end(), ids + (keep - pos0), ids + n);
+        rs.toks.resize((size_t) keep);
+        rs.toks.insert(rs.toks.end(), ids + (keep - pos0), ids + n);
         return;
     }
-    if ((int64_t) ring_toks_.size() < pos0) return;    // a gap: the transcript stops being a prefix; leave it (the next begin_turn starts over)
-    ring_toks_.insert(ring_toks_.end(), ids, ids + n);
+    if ((int64_t) rs.toks.size() < pos0) return;    // a gap: the transcript stops being a prefix; leave it (the next begin_turn starts over)
+    rs.toks.insert(rs.toks.end(), ids, ids + n);
 }
 
 // ---- one draft round ----------------------------------------------------------------------------------------------------
 
-bool Dflash2Drafter::draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+bool Dflash2Drafter::draft_launch_common(int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) s;
-    h_meta_[18] = epoch_;
+    h_meta_[18] = rings_[ring].epoch;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = idx_.mask_token;
     for (int i = 0; i < kDrafts; ++i) ((volatile int32_t*) h_out_)[i] = -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    cudaGraphExec_t* slot = multi_ ? &exec_multi_[ring][n_new] : &exec_solo_[n_new];
+    if (!*slot) {
+        // §345: a multi graph not yet used is captured on first use (the serve path never pre-captures;
+        // only the mp1 probe calls prepare_multi).  Capture runs on cs_, stream-ordered after whatever
+        // round is already queued, and cudaStreamSynchronize below leaves cs_ drained.
+        if (!capture(slot, geom_for(ring), n_new, err)) return false;
+    }
+    if (cudaGraphLaunch(*slot, cs_) != cudaSuccess) { err = std::string("dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     return true;
 }
 
-bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
+    if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
-    if (!exec_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_[" + std::to_string(n_new) + "]"; return false; }
+    if (!multi_ && !exec_solo_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_solo_[" + std::to_string(n_new) + "]"; return false; }
     const OnDevice on_device(device_);
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
     // the graphs read only tap_landing_: copy the committed rows in on cs_, stream-ordered before the launch
@@ -642,20 +706,21 @@ bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
         err = "dflash2 drafter: the tap rows' copy into the landing";
         return false;
     }
-    return draft_launch_common(n_new, pos0, anchor, err);
+    return draft_launch_common(n_new, pos0, anchor, err, ring);
 }
 
-bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_t pos0, int32_t anchor, std::string& err, int ring) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
+    if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
-    if (!exec_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_[" + std::to_string(n_new) + "]"; return false; }
+    if (!multi_ && !exec_solo_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_solo_[" + std::to_string(n_new) + "]"; return false; }
     const OnDevice on_device(device_);
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
     if (cudaMemcpyAsync(tap_landing_, taps_host, (size_t) n_new * row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
         err = "dflash2 drafter: the tap rows' upload";
         return false;
     }
-    return draft_launch_common(n_new, pos0, anchor, err);
+    return draft_launch_common(n_new, pos0, anchor, err, ring);
 }
 
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
