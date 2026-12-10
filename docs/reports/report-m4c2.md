@@ -5,8 +5,11 @@ Measurement host ms01 (modelserver01.chung.lan). Candidate tree `/var/tmp/hydrag
 (build `build-m4c2`), control tree `/var/tmp/hydragen-m4c2ctl` @ `cda2e5ba` (build `build-m4c2ctl`).
 Logs/harness bank: `/var/tmp/m4c2-logs/`.
 
-**VERDICT: gates 1 PASS, 2 PASS, 3 PASS, 4 FAIL (Arm B: C1 52.0 vs 71.0, C4 wall 137.9 vs 121.0,
-fleet 59.4 vs 67.5, live_slots_min 2879 vs 2880; Arm A all-PASS). HARD STOP — see §2 gate 4 and §6.**
+**ROUND 2 VERDICT (task_c94811f9ea1c, Architect ruling msg_3d21f0c07720): gate 1 PASS, gate 2 PASS
+(byte-identity reproduced on the round-2 serve `e5652a2b…`), gate 3 FAIL — mp1 PASS, mp2/mp3 fail on
+exactly one clause each, `multi_mean_acc >= 1.5` (mp2 1.15, mp3 1.495); every other clause passes
+including 64/64 bit-exact tokens, keys 11 <= 12, POS/state clean. HARD STOP before any board arm —
+see §7. (Round 1: gates 1-3 PASS, gate 4 FAIL on Arm B's four substantive clauses — §2-§6.)**
 
 ## 1. What was built (code, commit chain on the branch)
 
@@ -281,3 +284,99 @@ Adjudication entry points: (a) C1 FAIL is an implementation gap — the ledger's
 (b) C4 FAIL is the pre-registered policy economics — the k_i=1 floor at C=4 costs ~50 ms/window
 for +0.88 accepted tokens/stream at mean_acc 1.88; (c) live_slots_min missed by one slot at the
 12-key cap. The Architect owns the disposition.
+
+## 7. ROUND 2 (task_c94811f9ea1c / ctx_d62b4ccfff19) — ruling applied, gate 3 FAIL, hard stop
+
+The Architect's ruling (msg_3d21f0c07720, relayed verbatim in msg_aaa8360e49d1) ordered: (1) wire the
+allocator into the C==1 solo path (T_cap=min(o.spec,8)); (2a) split W_T into W_solo/W_multi with the
+monotonic marginal step dW = max(5.0, W[T+1]-W[T]); (2b) draft-cost-aware accept rule with online
+D_launch EWMA, k_i=1 (1 anchor, 0 drafts) IS the per-stream disable, never k_i=0; (2c) honest C4
+cooldown at S_req(C->C+1), skip_rem 8, 1-row feed; (3) kSpecGraphMaxKeys 12 -> 11, live_slots_min
+>= 2880 verbatim; (4) read-only scorer corrections. Amended bars: C1 >= 71.0, C4 wall <= 127.0,
+fleet >= 64.5, multi_spec_win >= 20. THEN rebuild -> gate 1 -> gate 2 -> gate 3 -> ONE Arm B board.
+
+### 7.1 Code (chain `65ffe5ad -> 150ec145 -> 48ab41b0`, both pushed, ls-remote confirmed)
+`150ec145` (4 of the 5 authorized files): row-unit allocator (k_i = rows incl. anchor, start 1,
+T = sum(k_i)); `specpilot_allocate` gains `D_launch` — first draft on a stream pays `dW + D_launch`
+(C>1), `W_tot = W[T] + ndraft*D_launch`; new inline `specpilot_sreq`; solo override inside `df_draft`
+gated on `E.specpilot` (SPECPILOT=0 keeps the exact M4-3A posture — same-binary law); serve fields
+`sp_W_solo {19.5..69.0}` / `sp_W_multi {20.0..81.3}` / `sp_D_solo` / `sp_D_multi` (EWMA alpha 0.1,
+worker choice — the ruling fixed no alpha); multi cooldown at both trigger sites on
+`p_0 < specpilot_sreq(C, W_multi, D_multi)` -> `sp_cool = 8`, 1-row `context_from_dev` feed; W-fold
+by concurrency class (solo windows -> W_solo, multi -> W_multi, standard path by active-slot count);
+census prints `W_solo/W_multi/D_solo/D_multi`; `kSpecGraphMaxKeys = 11`; unit test re-simulated in
+Python against the exact C++ algorithm before build (all six posture expectations matched on first
+gate-1 run). `48ab41b0` probe fixes, disclosed in §7.4.
+
+### 7.2 Scorer corrections (ruling 4, read-only, originals banked)
+`m4c2_clauses.py` -> `m4c2_clauses.py.orig-round1`; `m4c2_turns.py` -> `m4c2_turns.py.orig-round1`.
+c1ctl now scores only its SPECPILOT=0 revert clauses (no wave-1/4 canary, no specpilot-on); Arm B
+bars amended to 127.0/64.5/20; turns SLUGS fixed to the arms that ran. Read-only re-score of the
+banked round-1 board (`clauses-m4c2-board-rescored-r2scorer.txt`): c1ctl now ALL-PASS on its revert
+clauses (specpilot off, solo/multi_spec_win 0, spec_windows 703, replays 33744, keys 5), the three
+scorer-artifact FAILs gone; Arm B round-1 numbers show exactly the four substantive FAILs against
+the amended bars (52.0, 137.9, 59.4, 2879); Arm A all-PASS; 79 PASS lines.
+
+### 7.3 Gates
+GATE 1 PASS (build8, 17:31:13Z, under noclobber bench.lock): ctest FAILED-SET exactly
+{142 ple_parity, 338 cuda_spill_guard}; `--unit` rc=0 with [specpilot_alloc] PASS; nm forbidden 0.
+Re-stamped after the probe-only fix (build9 core_test `5e438f9f…`, serve unchanged): unit rc=0,
+nm forbidden 0 (`unit-cand-r3.txt`).
+GATE 2 PASS (`parity-driver-r2.log`, DONE-M4C2-PARITY): pinned-prior sha256_T `8c14097c925655ef…`
+ctl==cand==banked; unset-prior `5994c3dc0af604fc…` ctl==cand==banked; shipped-posture SPEC-OFF
+census zeros on the round-2 candidate (spec_windows 0, spec_graph keys 0, draft mode off, specpilot
+off, 0 NaN). Round-2 candidate serve md5 `e5652a2b4bf97046cabe3835267fc11e` — unchanged through
+build9, so the Arm A STANDS byte-identity condition is met. (Shipped-posture sha differs ctl
+`c4e44fba…` vs cand `0eab5a0b…` — that path is not byte-reproducible per the §339 ruling, read for
+NaN/census only; round 1's match there was incidental.)
+GATE 3 r2 FAIL (17:42Z, `g3-mp{1,2,3}-r2.log` banked): mp1 PASS; mp2 13 failures, mp3 15. Diagnosis:
+two probe bugs, not engine bugs — (i) a stream that reached limit-1 kept crawling +1/window while
+other streams were still live, so the spec walk ended at POS 374 vs the reference walk's 363 and the
+state rel_L2 / bf16 norm-ratio comparisons ran at different positions; (ii) the 12-key clause summed
+the CUMULATIVE captures counter once per temperature walk (8 distinct keys printed 8+8=16).
+Token parity itself held 64/64 everywhere.
+
+### 7.4 Probe fixes (`48ab41b0`, disclosed per the round-1 run1/run2 precedent)
+(i) a stream at limit-1 now FREEZES (no row in later windows; the reference walk stops at limit-1);
+(ii) the 12-key clause binds on DISTINCT active keys (`keys_max <= 12`, the board's spec_keys <= 12
+law), captures-sum kept as a report print. No pre-registered bar or clause threshold was changed.
+
+### 7.5 GATE 3 r3 FAIL (core_test `5e438f9f…`, `g3-mp{1,2,3}-r3.log` + `gate3-status-r3.txt` banked)
+mp1 PASS (0 failures; lost 32 <= slack 64, keys 0, leaks 0). mp2 FAIL 1: tokens 64/64 identical all
+8 walks, POS/state clauses now clean, keys 11 <= 12, replays 12624, repatch_failures 0, spin 0,
+NaN 0, leaks 0 — sole FAIL `multi_mean_acc below 1.5` (windows 584 rounds 930 accepted 1070 -> 1.15).
+mp3 FAIL 1: norm ratios <= 1.25 clean, bf16 token observations as expected — sole FAIL the same
+clause (windows 581 rounds 901 accepted 1347 -> 1.495). GATE3-VERDICT: FAIL, DONE-M4C2-GATE3 FAIL.
+
+### 7.6 Diagnosis — the mean_acc clause vs the ruling's own economics
+Under the ruling's 2a/2b posture the C=4 first-growth threshold is
+S* > E*(dW + D_launch)/W_tot = 4*(max(5.0, W5-W4) + D)/W4. With the W_multi seed that is 0.80; as
+the EWMA folds measured probe windows (plain T=4 rows run ~15-20 ms on this box) W4 falls toward
+~18-20 while dW stays floored at 5.0, pushing the threshold to ~1.0+ — above any attainable S.
+Growth therefore converts rarely at C=4: draft rounds still accrue (the launch happens before the
+cooldown verdict, exactly as in the serve), accepted stays low, mean_acc = accepted/rounds lands at
+1.15-1.50. This is the posture the ruling itself legislated for the board when it dropped
+multi_spec_win 200 -> 20 (C4 mostly disabled) — but the probe's pre-registered mean_acc >= 1.5
+clause was anchored on the round-1 forced-k=1-floor posture where every window grew. The two are
+in tension; re-anchoring or re-defining that clause (e.g. mean_acc over windows that actually
+grew, or a lowered floor) is the Architect's call, not the worker's. No clause was edited.
+
+### 7.7 Preserved state (hard stop, nothing consumed)
+No gate-4 arm ran in round 2; no bar or clause edited after any verdict. Trees: cand
+`/var/tmp/hydragen-m4c2` @ `48ab41b0`, ctl frozen @ `cda2e5ba` (md5s `e778d4c3…`/`4420818a…`).
+Binaries: serve `e5652a2b…` (gate-2 gated), core_test `5e438f9f…`. Harness: `m4c2_board_r2.sh`
+(Arm-B-only driver, ready, unused), scorers patched with `.orig-round1` lineage, round-1
+table/clauses banked as `*.orig-round1`. Logs: `gate1-r2-wrapper.txt`, `gate1-status.txt`,
+`parity-driver-r2.log`, `gate3-status-r2.txt`/`-r3.txt`, `g3-mp{1,2,3}-r2.log`/`-r3.log`,
+`clauses-m4c2-board-rescored-r2scorer.txt`, `build-m4c2-build{8,9}.log`, `build8-md5.txt`,
+`unit-cand-r3.txt`. `bench.lock` free; no serve processes. Branch pushed: tip `48ab41b0`.
+
+### 7.8 ROUND 2 handoff block
+FINAL STATE (this worker is done): gate 1 PASS, gate 2 PASS, gate 3 FAIL on one pre-registered
+probe clause (`multi_mean_acc >= 1.5`) at mp2/mp3, hard stop executed before any board arm. The
+ruling's mechanism is demonstrably live and clean (solo wiring in, W split, sreq cooldown, keys 11,
+bit-exact tokens, zero leaks/repatch-failures/spin). Adjudication entry point: the mean_acc clause
+vs the ruling's own mostly-disabled-C4 economics (§7.6) — options the Architect may weigh: re-anchor
+the probe clause, define mean_acc over grown windows only, or direct a posture change (e.g. seed
+W_multi closer to measured so early windows grow before the fold). No board telemetry exists for
+round 2 because no arm ran.
