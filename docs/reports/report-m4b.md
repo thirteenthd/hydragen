@@ -310,3 +310,92 @@ The optimum shifted downward exactly as the adjudication predicted; 0.5–0.65 n
 ## Telemetry index (M4-2b, ms01 `/var/tmp/m4b-logs/`)
 
 `md5s-m4b3.txt build-m4b3.log unit-m4b3.log parity-run4.log g3-fp32-m4b3.log g3-bf16-m4b3.log smoke-serve.err board-m4b3.log m4b3_clauses.txt m4b_turns.py status-m4b-board.txt`. Engine logs `/var/tmp/opt328/logs/strata-g343-{candoff,draft,c4only,conf50,conf65,conf90,conf95}-fix.log`; scoreboards `/var/tmp/opt328/g343-*-agfix.out`; per-turn traces `/var/tmp/opt328/traces-g343-*-fix.jsonl`.
+
+
+---
+
+# M4-2c — FINAL: conf 0.5 Arm B, C1 bar re-anchored, FULL PASS
+
+Architect ruling msg_67cbc6ed7b06 (via coordination handoff): option (a) — re-anchor the
+Arm B C1 bar to >= 66.0 tok/s and score the measured conf 0.5 posture. No code changes on
+`86b2dfe0`. Gates 1–3, Arm A (`g343-candoff`) and diagnostic `g343-c4only` stand as passed
+on this exact binary and were not re-run. One full Arm B board run (waves 1+4), merge
+pre-authorized and executed by Coordination.
+
+## Harness encoding (before scoring)
+
+`m4b_clauses.py` patched first (`patch_clauses_m42c.py` → `CLAUSES-M42C-OK`, `CLAUSES-AST-OK`):
+binding Arm B arm is the new slug `g343-draft50` with `C1 dec >= 66.0` (re-anchored from
+75.0); the conf 0.8 arm demoted to a REPORT-only historical row; all other bars verbatim
+(mean_acc >= 1.8, PRIME >= 1920, C4 wall <= 128.0, live_slots_min >= 3000, vram <= 480,
+spec_windows > 0 on C1, multi_slot_spec_windows == 0, wait_nodes == 0, integrity verbatim).
+Board `m4b_board4.sh`: single arm, waves 1,4, `--draft dflash2 --draft-model <selq4 pack>
+--spec 6 --draft-conf 0.5`, posture verbatim from the M4-2b board.
+
+## Board run (09:23:49Z–09:28:20Z, `board-m42c.log`)
+
+Lock-taken md5s: serve `cc8d905a7414e5f77e608f244e0e8e7e`, core_test `df080876a0f16529f0ea8a75448dcda4` — the gated `86b2dfe0` binaries. `CLAUSES-RC=0`, `BOARD-RC=0`, **VERDICT: PASS (0 binding FAIL)**.
+
+Wave rows:
+
+```
+PRIME prompt_tokens=16763 ttft_ms=8415.0 prefill_tps=1992.0 err=None
+WAVE C=1 wall=37.1s comp=2048 prompt=81434 new=23571 reuse=71.1% fleet=55.3 dec=67.9 perstream=68.5 ttftT1=1496/1496 ttftT234=1793/1869 itl=0.0/60.5 fill=1.00 errs=0
+WAVE C=4 wall=125.8s comp=8192 prompt=323644 new=93378 reuse=71.1% fleet=65.1 dec=58.2 perstream=17.8 ttftT1=4769/6685 ttftT234=1782/1869 itl=47.8/74.9 fill=1.00 errs=0
+CANARY 5/5 cross_leaks=0 | peak RSS 0 MiB
+```
+
+Per-turn C1 decode (tok/s): 62.6 / 78.6 / 62.9 / 69.9.
+
+## Clause table, binding Arm B arm (verbatim, `clauses-m4b-board.txt`)
+
+```
+PASS  g343-draft50  PRIME >= 1920 (tok/s)              1992.0 tok/s (prompt_tokens 16763)
+PASS  g343-draft50  C1 dec >= 66.0 tok/s               67.9
+PASS  g343-draft50  c1_fill 1.00                       1.00
+PASS  g343-draft50  C4 wall <= 128.0 s                 125.8
+PASS  g343-draft50  c4_fill 1.00                       1.00
+PASS  g343-draft50  canary 5/5                         5/5
+PASS  g343-draft50  cross_leaks 0                      0
+PASS  g343-draft50  verify_mismatch 0                  0 (checked 172)
+PASS  g343-draft50  live_slots_min >= 3000             3024 over 30 tier-state lines
+PASS  g343-draft50  draft vram_mib <= 480              415
+PASS  g343-draft50  C1 mean_acc >= 1.8 tok/step        3.17
+PASS  g343-draft50  ring continuity (report)           adopts 4 resets 3 invalidations 1 ctx_rows 353
+PASS  g343-draft50  draft graphs wait_nodes == 0       0
+PASS  g343-draft50  C1 windows: spec_windows > 0       622
+PASS  g343-draft50  multi_slot_spec_windows == 0       0
+PASS  g343-draft50  oom 0                              0
+PASS  g343-draft50  warn_2065 0                        0
+PASS  g343-draft50  leaks 0                            0
+PASS  g343-draft50  0 NaN (bench lines)                0
+CLAUSES: 0 binding FAIL
+VERDICT: PASS
+```
+
+Arm A and c4only rows re-score PASS from their banked run-4 artifacts (same binary, same
+flags); the conf 0.8 arm appears as a REPORT-only historical row (C1 dec 63.1). Full table
+for all eight slugs in `/var/tmp/m4b-logs/clauses-m4b-board.txt`.
+
+## Census (g343-draft50, whole run)
+
+```
+v2 serve draft: mode dflash2 vram_mib 415 head native rounds 622 proposed 1851 accepted 1969 mean_acc 3.17 draft_ms 240.9 (0.39 ms/r) ctx_ms 17.6 spec_windows 622 spec_rollbacks 292 launches 710 (0.34 ms/l)
+v2 serve draft2: turn_adopts 4 turn_resets 3 ring_invalidations 1 ctx_rows 353 graphs 752 wait_nodes 0 multi_slot_spec_windows 0
+v2 serve spec: taps=1 tap_bytes=819200 spec_windows=622 spec_rows=2473 spec_commits=330 spec_rollbacks=292 spec_replay_rows=8242 tap_launches=14105 spec_snap_bytes=0
+v2 serve census: windows 2821 rows 11459 mean 43.58 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0
+residency verify: device read-backs checked 172 MISMATCH 0 skipped 0 (budget 2 per decision, stride 32, decisions sampled 88 of 2839)
+```
+
+C1 gain vs the same-board Arm A baseline (51.4 tok/s): +32.1 pct at conf 0.5, with mean_acc
+3.17 and 0.34 ms per draft launch fully hidden behind the target windows.
+
+## Verdict
+
+**GATE 4 FULL PASS on the re-anchored bars.** Merge pre-authorized; executed by
+Coordination per role boundary. Branch `feat/dflash2-drafter-m4b` tip `4de508602866ca918c7811afd6ddfe788eed46f9`
+(code tip `86b2dfe01952de583333df9238404f2bc5a0a724`).
+
+## Telemetry index (M4-2c, ms01)
+
+`/var/tmp/m4b-logs/`: `m4b_board4.sh patch_clauses_m42c.py board-m42c.log clauses-m4b-board.txt arm-g343-draft50.log status-m4b-board.txt table-m4b-board.txt`. Engine log `/var/tmp/opt328/logs/strata-g343-draft50-fix.log`; scoreboard `/var/tmp/opt328/g343-draft50-agfix.out`; traces `/var/tmp/opt328/traces-g343-draft50-fix.jsonl`.
