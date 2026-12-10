@@ -2392,10 +2392,12 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
                 for (int j = 0; j <= kd; ++j) {
                     int32_t t = -1;
                     if (!sample(hook.logits_row((size_t) j), temp, rng, R.nan, t)) { bad = true; break; }
-                    if (j == 0 || t == drafts[j - 1]) {
-                        emitted.push_back(t);
-                        n_keep = j + 1;
-                    } else break;
+                    // Row j's input was verified by the previous iteration; t is the true token at
+                    // pos0+j+1.  Keep it, and stop only when it disagrees with the draft that fed row j+1
+                    // - the exact formulation of serve's run_spec_window (distribution-preserving verify).
+                    emitted.push_back(t);
+                    n_keep = j + 1;
+                    if (j < kd && t != drafts[j]) break;
                 }
                 if (bad) { std::printf("logits/sample fail\n"); return false; }
                 if (kd > 0) {
