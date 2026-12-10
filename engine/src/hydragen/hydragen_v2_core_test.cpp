@@ -2571,6 +2571,7 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
         std::snprintf(buf, sizeof buf, "worst rel_L2 %.3e < 1e-5", worst_rel);
         clause("d2 rel_L2 < 1e-5", fp32 && worst_rel < 1e-5, fp32, buf);
         std::snprintf(buf, sizeof buf, "NaN %lld", (long long) nan_all);
+        clause("d2 0 NaN", fp32 && nan_all == 0, fp32, buf);
         clause("d3 0 NaN", !fp32 && nan_all == 0, !fp32, buf);
         std::snprintf(buf, sizeof buf, "pos_next exact %s, pos_out exact %s", posnext_exact ? "yes" : "NO",
                       posout_exact ? "yes" : "NO");
