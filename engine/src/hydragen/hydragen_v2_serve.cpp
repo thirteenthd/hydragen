@@ -378,7 +378,8 @@ struct Engine {
     hydragen::Dflash2Drafter drafter;
     bool draft_on = false, draft_vocab_head = false;
     int k_draft_max = 5;
-    bool draft_multi = false;          // latched once a non-single-slot window is seen (ring invalidated once)
+    bool draft_multi = false;          // latched once a TRUE multi-slot window is seen (ring invalidated once)
+    int wave_conc = 0;                 // §343 M4-2b: widest simultaneous active-slot count since the last idle; drafting needs it to stay 1
     int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
     double df_ms = 0.0;
     // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
@@ -1684,7 +1685,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
 void df_begin(Engine& E, Slot& r) {
     if (r.df_started) return;
     r.df_started = true;
-    E.drafter.begin_turn(r.toks.data(), r.prompt_tokens, r.pos);
+    E.drafter.begin_turn(r.toks.data(), r.prompt_tokens);
     r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
 }
 
@@ -1892,7 +1893,13 @@ bool run_window(Engine& E) {
                 ++n_act; only = r.id;
                 if (r.pos < r.prompt_tokens) pure_decode = false;
             }
-        if (n_act == 1 && pure_decode) {
+        // §343 M4-2b FIX 2 (C4-ramp solo windows): the fallback law is about the WAVE, not the window.
+        // wave_conc is the widest set of simultaneously active slots since the engine last went idle
+        // (the main loop zeroes it when nothing is in flight).  A C4 wave's ramp and drain windows can
+        // each see a single active slot, but the wave's concurrency is 4 and the law runs it undrafted:
+        // only a wave that has never been wider than one slot may draft.
+        if (n_act > E.wave_conc) E.wave_conc = n_act;
+        if (n_act == 1 && pure_decode && E.wave_conc == 1) {
             E.draft_multi = false;
             Slot& r = E.slots[(size_t) only];
             if (r.max_new - r.produced > 1) {
@@ -1903,7 +1910,12 @@ bool run_window(Engine& E) {
                     return true;
                 }
             }
-        } else if (!E.draft_multi) {
+        } else if (n_act > 1 && !E.draft_multi) {
+            // §343 M4-2b FIX 1 (ring lifecycle): the ring dies only on a TRUE multi-slot transition.
+            // A single-slot prompt window is the next turn arriving - it falls through to the standard
+            // path, where the window feed below records its rows and begin_turn attempts the LCP
+            // adoption.  M4-2 invalidated on ANY non-drafting window, which included the next turn's own
+            // prompt window: turn_adopts 0, every turn re-fed its whole prompt into the ring.
             E.draft_multi = true;
             E.drafter.invalidate_ring();
             for (auto& r : E.slots) {
@@ -2052,7 +2064,7 @@ bool run_window(Engine& E) {
     // committed row) and k=1 decode rows (a failed draft must not leave a hole in the ring).  Spec windows
     // never reach here: their rejected rows must stay out of the ring, and their committed rows ride inside
     // the next draft graph's record_context.
-    if (E.draft_on && !wrows.empty()) {
+    if (E.draft_on && E.wave_conc == 1 && !wrows.empty()) {
         bool one_slot = true;
         for (const auto& w : wrows) if (w.stream_id != wrows[0].stream_id) { one_slot = false; break; }
         Slot& fr = E.slots[(size_t) wrows[0].stream_id];
@@ -2061,9 +2073,9 @@ bool run_window(Engine& E) {
             if (!E.drafter.context_from_dev(E.hook.tap_row(0), (int64_t) wrows.size(), wrows[0].pos, E.err))
                 std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
             // The transcript side of the same feed: note_tokens keeps ring_toks_ a true prefix of the
-            // conversation, so the next turn's begin_turn can adopt instead of resetting.  Prompt windows
-            // re-note cells begin_turn already holds - note_tokens truncates to pos0 and re-appends the
-            // same ids, so that is a no-op; k=1 decode cells are the ones this adds.
+            // conversation, so the next turn's begin_turn can adopt instead of resetting.  After an
+            // adoption the prompt cells are already in the transcript and the re-walk is a no-op; k=1
+            // decode cells are the ones this adds.
             std::vector<int32_t> ftok;
             ftok.reserve(wrows.size());
             for (const auto& fw : wrows) ftok.push_back(fw.token);
@@ -2554,6 +2566,9 @@ int main(int argc, char** argv) {
         // Is anything decoding?  This decides whether the loop may idle at all.
         bool any = false;
         for (auto& r : E.slots) if (r.active) { any = true; break; }
+        // §343 M4-2b: idle closes the wave.  wave_conc (the widest active-slot count since the last
+        // idle) is what the engage rule consults, so the next request starts a fresh wave.
+        if (!any) E.wave_conc = 0;
 
         std::vector<std::string> lines;
         {

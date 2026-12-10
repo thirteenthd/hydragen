@@ -2338,7 +2338,7 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
             std::mt19937_64 rng(seed);
             int df_src_row = -1, df_src_n = 0;
             int64_t df_src_pos = -1;
-            if (use_spec) drafter.begin_turn(r.toks.data(), r.prompt_len, 0);
+            if (use_spec) drafter.begin_turn(r.toks.data(), r.prompt_len);
             while (r.pos < (int64_t) r.toks.size() && r.pos + 1 < gen_limit) {
                 const int64_t pos0 = r.pos;
                 int kd = 0;

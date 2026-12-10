@@ -97,13 +97,17 @@ public:
     /// Feed prompt/committed tap rows into the ring.  `taps_host` rows are (n_taps * N) f32 each; the
     /// copy into tap_landing_ and the record run in chunks of <= kRows.  Both entry points are
     /// synchronous (they drain cs_ before returning) so the caller's tap storage is free afterwards.
+    /// §343 M4-2b: both entry points clamp.  Rows already covered by the ring (pos0 < have_ctx_) are
+    /// skipped - after a begin_turn adoption the prompt's adopted prefix must not be re-recorded.
     bool context_from_host(const float* taps_host, int64_t n, int64_t pos0, std::string& err);
     bool context_from_dev(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
 
-    /// A new conversation turn.  If the ring's transcript shares the prompt's first `adopt_pos` cells
-    /// (and adopt_pos > 0), keep the epoch and truncate: the adopted prefix's K/V stays valid.  Any
-    /// other turn bumps the epoch - O(1), every stale slot of every layer stops matching its tag.
-    void begin_turn(const int32_t* prompt_ids, int64_t prompt_len, int64_t adopt_pos);
+    /// A new conversation turn (§343 M4-2b).  Adoption is the ring's transcript being a TRUE PREFIX of
+    /// the new turn's cells: every cell the ring's K/V covers was computed from the same token ids, so
+    /// the epoch stays and the feeds skip what is adopted (context_from_* clamp below have_ctx_).  Any
+    /// other turn bumps the epoch - O(1), every stale slot of every layer stops matching its tag - and
+    /// clears have_ctx_, because the epoch bump makes every recorded cell stale.
+    void begin_turn(const int32_t* prompt_ids, int64_t prompt_len);
     /// Note the committed decode tokens (the transcript the next begin_turn takes its LCP against).
     void note_tokens(const int32_t* ids, int64_t n, int64_t pos0);
     /// Drop the ring (a multi-stream window interrupts a single-stream draft lineage).

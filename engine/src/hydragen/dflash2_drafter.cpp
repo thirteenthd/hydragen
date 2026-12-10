@@ -532,6 +532,15 @@ bool Dflash2Drafter::context_run(const float* taps_dev, int64_t n, int64_t pos0,
 bool Dflash2Drafter::context_from_dev(const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
     if (!bound_) { err = "dflash2 drafter: not bound"; return false; }
     if (n < 1 || pos0 < 0) { err = "dflash2 drafter: context rows out of range"; return false; }
+    // §343 M4-2b: clamp.  Rows the ring already covers (from an adopted earlier turn) are skipped; the
+    // tap row stride is (n_taps * N) f32.  Without this, an adopted prompt would be re-recorded whole
+    // and the adoption would save nothing but the epoch bump.
+    if (pos0 < have_ctx_) {
+        const int64_t skip = std::min(n, have_ctx_ - pos0);
+        taps_dev += (size_t) skip * (size_t) idx_.taps.size() * (size_t) idx_.N;
+        pos0 += skip; n -= skip;
+    }
+    if (n < 1) return true;
     const Clock::tp t0 = Clock::now();
     const bool ok = context_run(taps_dev, n, pos0, err);
     ms_ctx += Clock::ms_since(t0);
@@ -544,6 +553,13 @@ bool Dflash2Drafter::context_from_host(const float* taps_host, int64_t n, int64_
     const OnDevice on_device(device_);
     const Clock::tp t0 = Clock::now();
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
+    // §343 M4-2b: same clamp as context_from_dev - the adopted prefix's rows are already in the ring.
+    if (pos0 < have_ctx_) {
+        const int64_t skip = std::min(n, have_ctx_ - pos0);
+        taps_host += (size_t) skip * row;
+        pos0 += skip; n -= skip;
+    }
+    if (n < 1) return true;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         if (cudaMemcpyAsync(tap_landing_, taps_host + (size_t) r0 * row, (size_t) m * row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
@@ -557,28 +573,44 @@ bool Dflash2Drafter::context_from_host(const float* taps_host, int64_t n, int64_
     return true;
 }
 
-void Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len, int64_t adopt_pos) {
+void Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len) {
+    // §343 M4-2b: the old contract demanded the ring cover the caller's whole committed prefix
+    // (lcp >= adopt_pos), which a shorter previous conversation can never satisfy - adoption could
+    // not fire, and the M4-2 board measured turn_adopts 0 with every turn re-feeding its prompt.
+    // The sound rule is the reverse: adopt exactly when the ring's transcript is a TRUE PREFIX of
+    // the new turn's cells.  Then have_ctx_ <= ring size == lcp, no recorded cell sits past the
+    // divergence, the epoch (and every adopted K/V slot) stays valid, and the clamped feeds record
+    // only the new cells.
     int64_t lcp = 0;
-    const int64_t want = std::min(adopt_pos, std::min<int64_t>(prompt_len, (int64_t) ring_toks_.size()));
+    const int64_t want = std::min(prompt_len, (int64_t) ring_toks_.size());
     while (lcp < want && ring_toks_[(size_t) lcp] == prompt_ids[(size_t) lcp]) ++lcp;
-    if (adopt_pos > 0 && lcp >= adopt_pos) {
-        // The adopted prefix's K/V stays: keep the epoch, and the transcript keeps exactly the adopted
-        // prefix - the prompt's remaining cells are appended below, not duplicated over it.
+    if (lcp > 0 && lcp == (int64_t) ring_toks_.size()) {
         ++turn_adopts;
-        ring_toks_.resize((size_t) adopt_pos);
-        if (adopt_pos < prompt_len)
-            ring_toks_.insert(ring_toks_.end(), prompt_ids + adopt_pos, prompt_ids + prompt_len);
+        ring_toks_.insert(ring_toks_.end(), prompt_ids + lcp, prompt_ids + prompt_len);
     } else {
         ++turn_resets;
         ++epoch_;                                       // O(1): every stale slot of every layer stops matching its tag
+        have_ctx_ = 0;                                  // the epoch bump staled every recorded cell
         ring_toks_.clear();
         ring_toks_.insert(ring_toks_.end(), prompt_ids, prompt_ids + prompt_len);
     }
 }
 
 void Dflash2Drafter::note_tokens(const int32_t* ids, int64_t n, int64_t pos0) {
-    if (pos0 < 0) return;
-    if ((int64_t) ring_toks_.size() > pos0) ring_toks_.resize((size_t) pos0);
+    if (pos0 < 0 || n < 1) return;
+    if ((int64_t) ring_toks_.size() > pos0) {
+        // §343 M4-2b: an adopted prompt already carries these cells - re-walking the prompt window by
+        // window must be a no-op, not a truncate-and-reappend (that would chop the transcript back to
+        // the window end and break the prefix for every later begin_turn).  Walk the matching run from
+        // pos0; only a genuine divergence truncates.
+        int64_t keep = pos0;
+        while (keep < (int64_t) ring_toks_.size() && keep < pos0 + n &&
+               ring_toks_[(size_t) keep] == ids[(size_t) (keep - pos0)]) ++keep;
+        if (keep >= pos0 + n) return;                       // the whole batch is already noted
+        ring_toks_.resize((size_t) keep);
+        ring_toks_.insert(ring_toks_.end(), ids + (keep - pos0), ids + n);
+        return;
+    }
     if ((int64_t) ring_toks_.size() < pos0) return;    // a gap: the transcript stops being a prefix; leave it (the next begin_turn starts over)
     ring_toks_.insert(ring_toks_.end(), ids, ids + n);
 }
