@@ -3901,13 +3901,17 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                         for (auto& pg : m.pages) for (PageId pg2 : pg) all.push_back(pg2);
                         if (!hook.update_pages(m.sid, all, err)) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
                     }
-                    // canonical descending-k_i rows
+                    // canonical descending-k_i rows.  ROUND 2 probe fix: a stream that has reached
+                    // limit-1 FREEZES - it gets no row in later windows (the reference k=1 walk stops
+                    // at limit-1; letting a finished stream crawl +1/window overshot the walk and
+                    // poisoned the state comparison against it: POS 374 vs 363 in gate-3 r2).
                     std::vector<CompositionHook::WindowRow> wrows;
                     std::vector<StepRow> srows;
                     std::vector<int> anchor((size_t) C, -1);
                     for (int oi = 0; oi < C; ++oi) {
                         const int i = pl.order[oi];
                         MS& m = v[(size_t) i];
+                        if (m.pos + 1 >= m.limit) continue;   // frozen at the walk limit
                         anchor[(size_t) i] = (int) wrows.size();
                         const int k = dk[i];
                         wrows.push_back({m.sid, m.toks[(size_t) m.pos], m.pos, m.pos == 0, true, k >= 1});
@@ -3916,6 +3920,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                         StepRow sr; sr.stream_id = m.sid; sr.tokens = k + 1; sr.prefix_cells = m.pos; sr.decode = true;
                         srows.push_back(sr);
                     }
+                    if (wrows.empty()) break;
                     if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
                     StepBatch batch; batch.rows = srows;
                     WideBatchExecutor::Stats st;
@@ -3926,6 +3931,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
                     ++spec_wins;
                     for (int oi = 0; oi < C; ++oi) {
                         const int i = pl.order[oi];
+                        if (anchor[(size_t) i] < 0) continue;   // frozen stream: no row, no commit
                         MS& m = v[(size_t) i];
                         const int64_t pos0 = m.pos;
                         const int k = dk[i];
@@ -4003,7 +4009,12 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             clause(rep_all > 0, "the canonical keys never replayed");
             clause(repfail_all == 0, "spec_graph repatch failures");
             clause(spin_all == 0, "spec_graph spin/wait nodes");
-            clause(cap_all <= 12, "spec_graph captures exceed 12");
+            // ROUND 2 probe fix: the 12-key cap law is on DISTINCT active keys (the board clause is
+            // spec_keys <= 12).  cap_all summed the CUMULATIVE captures counter once per temperature
+            // walk, double-counting the same keys (8 distinct keys printed 8+8=16 in gate-3 r2).
+            clause(keys_max <= 12, "spec_graph active keys exceed 12");
+            std::printf("  (report) spec_graph captures summed over walks %lld (cumulative counter, not distinct)\n",
+                        (long long) cap_all);
             clause(nan_all == 0, "NaN in the walks");
             if (binding) {
                 clause(worst_rel < 1e-5, "state rel_L2 against the k=1 walk exceeds 1e-5");
