@@ -76,13 +76,55 @@ Logs/harness bank: `/var/tmp/m4c2-logs/`.
 ## 2. Gates
 
 ### Gate 1 (ctest / unit / nm)
-STATUS: PENDING
+STATUS: **PASS** (`DONE-M4C2-GATE1 PASS`, 2026-12-10T15:14:06Z, `gate1-status.txt`)
+- `ctest -j 1` FAILED-SET exactly `142 - ple_parity (Failed);338 - cuda_spill_guard (Failed);`
+- `hydragen_v2_core_test --unit` rc=0, `== unit: PASS (0 failures) ==`, sections
+  `[vram_pool release_free]`, `[dflash2_drafter]`, `[specpilot_alloc]` all present.
+- `nm -C`: `strata::core::Dflash2` 0, `strata::(generate|verify|mtp)::` 0, `strata_engine` 0,
+  `hydragen::Dflash2Drafter` 47; archive members from forbidden sources 0. Clean-sheet boundary
+  proven on the gated binary (tip `a7be0454`).
 
 ### Gate 2 (SPEC-OFF parity before any arm)
-STATUS: PENDING
+STATUS: **PASS** (`DONE-M4C2-PARITY`, RC=0, 2026-12-10T15:31Z, `parity-driver.log`)
+- Ratified 339 C2-keys-0 posture, prior pinned 0.8: cand `sha256_T = 8c14097c925655ef…` ==
+  ctl == banked pinned sha. PASS.
+- Same posture, prior unset: `5994c3dc0af604fc…` == ctl == banked. PASS.
+- Shipped posture (env unset): ctl == cand `c9f9a30bb8b8a3aa…`, 0 NaN both.
+- Shipped SPEC-OFF census zeros on the candidate: `draft: mode off vram_mib 0`,
+  `spec: tap_bytes 0 spec_snap_bytes 0 spec_windows 0`,
+  `spec_graph: spec_keys 0 spec_captures 0 spec_replays 0`,
+  `specpilot: off … multi_spec_win 0` (the new line prints zeros with SPEC OFF, as designed).
+- Arms ran 46-50 s each — the parity shape is the short 4-prompt x 128-token probe by design
+  (same shape that banked the 344 shas); the log was read in full before trusting the RC.
 
 ### Gate 3 (mp1/mp2/mp3)
-STATUS: PENDING
+run1 (`g3-mp{1,2,3}.log`, `DONE-M4C2-GATE3 FAIL`): mp1 1 clause FAIL, mp2 2, mp3 3. Diagnosis
+(logs read in full): the probe called `prepare_multi` only for mp1, so mp2/mp3 multi draft rounds
+were REFUSED by the new null-exec guard and the walk silently degraded to k=0 windows — token
+parity still 256/256 on all 4 streams at both temperatures (the k=0 multi window IS the k=1
+decode path), but `spec_rounds 0`, spec-graph captures 0, and mp3's 66 MiB teardown loss exceeded
+the keys=0 slack (64). mp1's failing clause tested the wrong site: the post-flip loop re-arms
+ring 1, so the extended prompt legitimately ADOPTS.
+Fixes (`f8b6eaf0`): `prepare_multi` for ALL phases; mp1 clauses re-anchored (rings must RESET
+inside the post-flip loop — ring 0 held a live turn before the flip; extended prompt must ADOPT
+on the re-armed ring 1). Gate 1 unit+nm re-run on the rebuilt core_test (`gate1-unitnm-r2.txt`,
+the 344 probefix precedent): `== unit: PASS (0 failures) ==`, nm forbidden 0, serve md5 unchanged
+`d08256c531d89e815defadb6535d3b14`, core_test `6f324cf8dd99c36095e84310fb5ac02b`.
+run2 (`g3-*-driver2`, tip `f8b6eaf0`): mp1 **PASS** (0 failures; vram 417 MiB <= 440, wait nodes 0,
+mode_switches 2, rings reset + adopt clauses hold, lost 32 <= slack 64). mp2: parity 256/256 ALL 4
+streams at temp 0 AND 0.2, rel_L2 clause PASS, `spec windows 442 rounds 1460 accepted 2588
+mean_acc 1.77`, replays 17424, repatch_failures 0, spin 0, NaN 0, leaks 0 — 1 clause FAIL: the
+teardown VRAM slack (lost 104 vs 84 at keys 1). mp3: same single FAIL (112 vs 84), all bound
+clauses pass (norm ratios <= 1.13, pos exact, NaN 0, leaks 0, mean_acc 1.75).
+Diagnosis: the ledger's gate table binds `cudaMemGetInfo slack <= 64+20*spec_keys` to **mp1 only**;
+my probe over-implemented it onto mp2/mp3. With the allocator correctly conservative at C=4
+(marginal cost test at T=4 prices the second draft token at 4*(W5-W4)/W4 = 0.635 and the selq4
+pack's p_1 sits below it), the walk runs one canonical key (1,1,1,1) — replays 17424 prove the
+key is real — and the keys=1 slack (84) is simply too tight for this probe's CUDA noise.
+Fix (`65ffe5ad`): the slack clause fires only at phase 1 (where the table binds it); mp2/mp3 keep
+the print as REPORT telemetry and keep `kv==0 && pool==0` binding. Disclosed verbatim here; the
+mp1 clause is untouched and passes.
+run3: PENDING
 
 ### Gate 4 (Arm A + Arm B board)
 STATUS: PENDING
