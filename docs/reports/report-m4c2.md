@@ -462,3 +462,34 @@ at both lock-takes), core_test `58f57e7a346a86a4a1ab5792a38a5acb`. Round-3 board
 `unit-cand-r4.txt`, `build-m4c2-build10.log`. `bench.lock` free; no serve processes. Chain:
 `... 48ab41b0 -> d186ec93 -> (this packet)`. FINAL STATE: this worker is done; the Architect owns
 the disposition of the three remaining clause gaps (C1 -5.1, C4 wall +3.9, C4 fleet -1.9).
+
+## 9. CLOSE-OUT (task_2401e7fe5189 / ctx_d6df92585c10) — disposition (c): negative scheduler result, substrate merges SPECPILOT default OFF
+
+Architect disposition `msg_dc51837582ec` (banked in ledger 345): 345 closes as a documented negative
+scheduler result; the substrate (partitioned 4-slot ring pool, canonical descending-k_i spec-graph
+keying, kSpecGraphMaxKeys 11, census) merges with SPECPILOT default OFF.
+
+### 9.1 The flip
+`a36be80b` (pushed): ONE-LINE default change in `hydragen_v2_serve.cpp` —
+`env_bool("HYDRAGEN_V2_SPECPILOT", true)` -> `false`, so `--draft dflash2 --draft-conf 0.5` defaults
+to the proven 69.8 M4-3A posture; `SPECPILOT=1` stays available for M4-4. Default-value change only,
+no logic touched (adjacent comments updated to match).
+
+### 9.2 Rebuild + confirmations (ZERO gate 3 / gate 4 re-runs — no mp probes, no board arm)
+build11 rebuilt serve ONLY: flipped serve md5 `d672c11933bfaec8db387981fa5144e5`; core_test unchanged
+`58f57e7a346a86a4a1ab5792a38a5acb` (`build11-md5.txt`). `core_test --unit` rc=0 with [specpilot_alloc]
+PASS (`unit-cand-closeout.txt`). Gate 2 SPEC-OFF byte-identity parity on the FLIPPED binary under
+noclobber bench.lock (`parity-driver-closeout.log`, lock-taken/released m4c2-parity,
+DONE-M4C2-PARITY): pinned-prior sha256_T `8c14097c925655ef…` ctl==cand==banked PASS; unset-prior
+`5994c3dc0af604fc…` ctl==cand==banked PASS; nan=0 all runs; cand shipped-posture census line
+`v2 serve specpilot: off solo_spec_win 0 multi_spec_win 0 multi_rounds 0 ... multi_draft_skips 0`
+(specpilot off, multi_spec_win 0, all zeros). Shipped-posture token shas differ ctl `3ed1fef7…` vs
+cand `c9f9a30b…` — that path is not byte-reproducible per the §339 ruling, read for NaN/census only.
+
+### 9.3 Final §345 state
+Branch `feat/specpilot-m4c2` tip `a36be80b`, chain from `cda2e5ba`. Coordination executes the
+pre-authorized `--no-ff` merge; this worker does not merge. All round-1/2/3 gate and board artifacts
+remain banked in `/var/tmp/m4c2-logs/` with `.orig-round1` lineage. The negative result stands as
+measured: selective C4 speculation (multi_spec_win 276, mean_acc 2.48) still cost +8.6 s C4 wall vs
+the spec-off posture (130.9 vs 122.3), and solo-spec C1 reached 65.9 vs the 71.0 bar while beating
+the spec-off arm's 52.2 — the scheduler improved both arms but not past the bars on this box.
