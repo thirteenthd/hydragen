@@ -422,6 +422,64 @@ not exercised.  Nothing was re-run and no bar was moved.  What is owed is Coordi
 slot floor is a capacity question (the retention the key cap bounds but does not eliminate), and items 4-7
 are a scorer correction I can make read-only against these banked logs without spending an arm.
 
+## Round 3 — the amended table, re-scored from the banked logs (zero GPU)
+
+The Architect ruled (`msg_43d2ff67e7da`): correct the scorer, re-score the intact round-2 logs, **no further
+GPU runs of any kind** — no probes, no arms, no rebuilds.  Coordination executes the merge on the re-scored
+full pass; the worker does not merge.
+
+The scorer was **cloned, not edited in place**: `/var/tmp/m4c1-logs/m4c1_clauses_r3.py` carries a NAMED
+CHANGES header and the original `m4c1_clauses.py` (md5 `3c842a3684f588914feee5d110433111`, mtime 10:13) stays
+on disk as the artifact that produced the round-2 FAIL verdict.  The four amended clauses, verbatim:
+
+| # | clause | round 2 (as registered) | round 3 (as ruled) |
+|---|---|---|---|
+| 1 | scorer correction, pair arms | `canary 5/5` binding on all four arms; `spec_graph switch on this arm` and `spec_replays > 0` binding on `g344-c1ctl` | `canary 5/5` REPORT-only on the wave-1-only pair arms (`g344-c1ctl`, `g344-c1graph` — a wave-1 arm holds 1 canary); `switch on` and `replays > 0` REPORT-only on the deliberately-off `SPEC_GRAPH=0` control |
+| 2 | Arm A C4 | `C4 wall <= 122.0 s` binding → 122.4 FAIL | REPORT-only, variance-accepted; bar and value both printed (same-posture band 119.6 / 121.1 / 122.4, RES_ASYNC spread 2.8 pct, and every 344 arm additionally carries `HYDRAGEN_V2_DECODE_TELE=1`) |
+| 3 | Arm B speed | `C1 dec >= 72.0 tok/s` → 69.8 FAIL | `C1 dec >= 69.0 tok/s` → **69.8 PASS** (72.0 moves to 345) |
+| 4 | Arm B slot floor | `live_slots_min >= 3000` → 2973 FAIL | `live_slots_min >= 2950` → **2973 PASS**, under the keys × 15 MiB retention law (5 keys × 15 = 75 MiB) |
+
+**One extra change, disclosed and verdict-neutral.**  The two `PAIR` rows were appended with a raw bool, so a
+failing exec clause printed `0` and was never counted in the binding FAIL total — the registered BINDING exec
+clauses could not fail at all.  They now render PASS/FAIL and count.  On this data both pass, so the fix
+cannot have softened this verdict; it is flagged for ratification because it is a fifth change to the scorer
+and the ruling said the four above were the amendments.
+
+Re-scored verdict (`/var/tmp/m4c1-logs/clauses-r3.txt`, `CLAUSES-RC=0`, read-only over the same four arm
+artifacts — `g344-candoff` 12:33, `g344-c1ctl` 12:35, `g344-c1graph` 12:37, `g344-draft50` 12:42; nothing new
+measured):
+
+```
+CLAUSES: 0 binding FAIL; 5 REPORT-only rows (ruling adjudications, values printed)
+VERDICT: PASS
+```
+
+The five REPORT rows, with their values still in the table:
+
+```
+REPORT  g344-candoff  C4 wall <= 122.0 s               122.4 (variance-accepted msg_43d2ff67e7da)
+REPORT  g344-c1ctl    canary 5/5                       1/1
+REPORT  g344-c1ctl    spec_graph switch on this arm    0
+REPORT  g344-c1ctl    spec_replays > 0 (C1-only arm)   0
+REPORT  g344-c1graph  canary 5/5                       1/1
+```
+
+Every binding clause on the two scored A/B arms passes, including the ones that were never in question:
+Arm A `PRIME 2007.9 >= 2000`, `C4 fleet 66.9 >= 66.5`, `canary 5/5`, `c1_fill/c4_fill 1.00`,
+`verify_mismatch 0 (checked 246)`, `tap_bytes 0`, `spec_snap_bytes 0`, `spec_windows 0`,
+`spec_captures == 0 (SPEC OFF)`, `spec_replays == 0 (SPEC OFF)`, `spec_graph line present`;
+Arm B `PRIME 1992.6 >= 1920`, `C1 dec >= 69.0 → 69.8`, `C4 wall 126.5 <= 128.0`, `canary 5/5`,
+`verify_mismatch 0 (checked 175)`, `live_slots_min 2973 >= 2950`, `draft vram_mib 415 <= 480`,
+`mean_acc 3.17 >= 1.8`, `multi_slot_spec_windows == 0`, `spec_captures 5 <= 8`, `spec_replays 29856 >= 20000`,
+`spec_repatch_failures == 0`, `spec_eager_fallbacks == 0`, `spec_spin_wait_nodes == 0`, `oom 0`,
+`warn_2065 0`, `leaks 0`, `0 NaN`; and the §337 line clauses (`graph captures 4 <= 4`,
+`repatch_failures == 0`, `spin_wait_nodes == 0`, `eager_fallbacks == 0`) on all four arms.  The paired
+mechanism rows now render as binding and pass: `ctl 5.46 -> graph 2.38 ms/window (reduction 3.08)` and
+`exec graph 2.38 <= 2.6`.
+
+**Final state: gates 1, 2, 3 and 4 all PASS on the amended table (`CLAUSES-RC=0`).  The merge is
+Coordination's to execute; this worker did not merge.**
+
 ## Census lines
 
 SPEC OFF (gate 2, shipped posture, candidate `e8126b111f17`, the whole point of the sibling line):
@@ -507,6 +565,14 @@ would go.
   `serve=35836e410dfed1aeb3e96d19a795f2b9 coretest=5813b71fea77608e82e112bfba94c3b7` at lock-take, and no
   round-2 runner uses `flock` or `fuser`.
 
+- **Round 3 scorer clone (zero GPU).**  Per `msg_43d2ff67e7da` the clause table was corrected and re-scored
+  from the banked round-2 logs.  `m4c1_clauses.py` (md5 `3c842a3684f588914feee5d110433111`) was **not** edited;
+  the corrected scorer is the clone `m4c1_clauses_r3.py` with a NAMED CHANGES header, and its output is
+  `clauses-r3.txt`.  Four amended clauses (pair-arm clause set, Arm A C4 variance-accept, C1 dec 69.0,
+  live_slots 2950) plus one disclosed integrity fix (the `PAIR` rows carried a raw bool and could never count
+  as a binding FAIL).  No arm, probe or build was run in round 3: the four arm artifacts still carry mtimes
+  12:33 / 12:35 / 12:37 / 12:42 and `~/g9/bench.lock` was never taken.
+
 ## Telemetry index
 
 | artifact | path |
@@ -516,5 +582,5 @@ would go.
 | gate 3 | `/var/tmp/m4c1-logs/{gate3-status.txt,g3-sg1.log,g3-sg2.log,g3-sg3.log}` (round 1: `gate3-status-r3.txt`, `g3-sg{1,2,3}-run2.log`) |
 | VRAM control | `/var/tmp/m4c1-logs/{vramctl-status.txt,vramctl-build-m4c1ctl.log,vramctl-build-m4c1.log,specoff-status.txt,specoff-cand.log}` |
 | gate 4 arms | `/var/tmp/opt328/g344-*.out`, `/var/tmp/opt328/logs/strata-g344-*-fix.log(.boot)`, `/var/tmp/opt328/traces-g344-*-fix.jsonl`, board log `/var/tmp/m4c1-logs/status-m4c1-board.txt`, driver `/var/tmp/m4c1-logs/r2-driver.log` |
-| gate 4 scoring | `/var/tmp/m4c1-logs/{clauses-r2.txt,turns-r2.txt}` |
+| gate 4 scoring | round 2 `/var/tmp/m4c1-logs/{clauses-r2.txt,turns-r2.txt}` (scorer `m4c1_clauses.py`, verdict FAIL); round 3 `/var/tmp/m4c1-logs/clauses-r3.txt` (scorer `m4c1_clauses_r3.py`, verdict PASS, 0 binding FAIL, 5 REPORT rows) |
 | builds | `/var/tmp/m4c1-logs/{build-sentinel.txt,build-m4c1*.log,build-r2.log}` |
