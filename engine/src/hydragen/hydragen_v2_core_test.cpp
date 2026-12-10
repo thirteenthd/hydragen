@@ -1217,12 +1217,25 @@ static std::vector<int> split_ints(const std::string& s) {
 // path runs.  If the commit is exact, phase B's transcript and its final state equal phase A's whatever the
 // drafts were.  The plan cycles the outcomes the gate names: n_keep=1 (full reject), partial accepts, and
 // n_keep=k (full accept).  This mode is inert unless --spec-verify-probe is on the command line.
+// §342 M4-A SCORING POSTURE (Architect ruling msg_cb6d22d5d465).  The fp32 clause `rel_L2 < 1e-5` is the
+// n_keep=1 clause.  In bf16 the state is truncated once per TOKEN at n_keep=1 and once per WINDOW at
+// n_keep>1, so a mixed-acceptance bf16 arm is strictly MORE accurate than the n_keep=1 baseline it is compared
+// against: applying 1e-5 there measures the baseline's own truncation cadence, not the commit.  The gate is
+// therefore scored in two postures, both binding on their own clauses:
+//   c2a  n_keep=1 arms: 32/32 bit-identical transcripts, plan_miss 0, rel_L2 < 1e-5, exact pos_next/ple_prev,
+//        0 NaN, 0 leaks.
+//   c2b  mixed n_keep>1 arms: NO 1e-5 state check.  Binding: 0 NaN, 0 leaks, exact pos_next/pos_out; at k=4
+//        also 32/32 exact tokens, plan_miss 0 and exact ple_prev; at k=8 the state is bounded and the argmax
+//        flip is reported as truncation cadence, not gated.
+enum SpecScore { kScoreC2A = 0, kScoreC2B4 = 1, kScoreC2B8 = 2 };
+static const char* score_name(int s) { return s == kScoreC2B4 ? "c2b-k4" : s == kScoreC2B8 ? "c2b-k8" : "c2a"; }
+
 int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const std::vector<int>& plan,
-                    bool hits) {
+                    bool hits, int score) {
     std::printf("== M4-A spec probe: streams=[%s] max-new=%lld k=%d plan=[", spec.c_str(), (long long) max_new,
                 spec_k);
     for (size_t i = 0; i < plan.size(); ++i) std::printf("%s%d", i ? "," : "", plan[i]);
-    std::printf("] ==\n");
+    std::printf("] score=%s ==\n", score_name(score));
     if (spec_k < 1 || spec_k > CompositionHook::kSpecMaxK) { std::printf("spec_k must be 1..8 (1 = the no-speculation control: phase B rides the shipped per-row path exactly like phase A)\n"); return 2; }
     if (plan.empty()) { std::printf("the plan is empty\n"); return 2; }
     std::string err;
@@ -1303,8 +1316,14 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         std::vector<int32_t> toks;
         int64_t prompt_len = 0;
         int64_t pos = 0;
-        std::vector<PageId> sealed;
-        std::vector<PageId> cur;
+        // §342 M4-A (Architect ruling msg_cb6d22d5d465): the page table is indexed by LOGICAL page, not by a
+        // single "currently unsealed" slot.  A speculative window claims every page its k rows touch BEFORE
+        // the run, and seals them only after the commit follows pos_next, so a run that crosses a page
+        // boundary (pos=320 at page_tokens=320) holds TWO live pages at once.  With one slot the second claim
+        // overwrote the first, push_tables then handed the hook a table missing a whole page, and the rows
+        // after the boundary read the wrong KV - which is the c3 failure, not a commit bug.
+        std::vector<std::vector<PageId>> pages;   // [logical][ordinal]; a sealed entry becomes the owner
+        int64_t sealed_count = 0;                 // logical pages already sealed (the seal law is in order)
         std::vector<uint64_t> keys;
         std::vector<PageId> held_new;
     };
@@ -1320,34 +1339,46 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     }
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
 
-    auto claim_page = [&](StreamRun& r, int64_t logical) -> bool {
-        r.cur.assign((size_t) n_qsa, kNoPage);
-        for (int64_t q = 0; q < n_qsa; ++q) {
-            r.cur[(size_t) q] = kv.alloc_page((int) q);
-            if (r.cur[(size_t) q] == kNoPage) return false;
-            r.held_new.push_back(r.cur[(size_t) q]);
+    // ensure_page ALLOCATES a logical page the first time a row needs it and never touches it again.  The old
+    // claim_page reset a single "current" slot, so a window that claimed two pages lost the first one.
+    auto ensure_page = [&](StreamRun& r, int64_t logical) -> bool {
+        for (int64_t l = (int64_t) r.pages.size(); l <= logical; ++l) {
+            std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+            for (int64_t q = 0; q < n_qsa; ++q) {
+                pg[(size_t) q] = kv.alloc_page((int) q);
+                if (pg[(size_t) q] == kNoPage) return false;
+                r.held_new.push_back(pg[(size_t) q]);
+            }
+            r.pages.push_back(std::move(pg));
         }
-        (void) logical;
         return true;
     };
+    // The seal law: seal logical page `logical` only once the COMMITTED position has passed its end, and only in
+    // logical order.  A rejected speculative row wrote cells inside a page that pos_next never reached, so that
+    // page stays unsealed and its own pages stay in the table.
     auto seal_pages = [&](StreamRun& r, int64_t logical) {
+        if (logical != r.sealed_count) return;
+        if (logical >= (int64_t) r.pages.size()) return;
+        if (r.pos < (logical + 1) * geo.page_tokens) return;
         const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
         const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
         const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
         r.keys.push_back(key);
         for (int64_t q = 0; q < n_qsa; ++q) {
             bool deduped = false;
-            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            const PageId mine = r.pages[(size_t) logical][(size_t) q];
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, mine, deduped);
             if (deduped) for (auto& p : r.held_new)
-                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
-            r.sealed.push_back(owner);
+                if (p == mine) { p = kNoPage; break; }
+            r.pages[(size_t) logical][(size_t) q] = owner;   // the table names the owner from here on
         }
-        r.cur.clear();
+        ++r.sealed_count;
     };
     auto push_tables = [&](int64_t s) -> bool {
         StreamRun& r = runs[(size_t) s];
-        std::vector<PageId> all = r.sealed;
-        for (PageId p : r.cur) all.push_back(p);
+        std::vector<PageId> all;
+        all.reserve((size_t) r.pages.size() * (size_t) n_qsa);
+        for (auto& pg : r.pages) for (PageId p : pg) all.push_back(p);   // logical order, then ordinal
         return hook.update_pages(s, all, err);
     };
     std::vector<float> lrow((size_t) n_vocab);
@@ -1386,7 +1417,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             if (r.pos + 1 >= gen_limit(r)) continue;
             const int64_t p = r.pos;
             if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
-            if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
+            if (p % geo.page_tokens == 0 && !ensure_page(r, p / geo.page_tokens)) {
                 std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
                 return 3;
             }
@@ -1468,7 +1499,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 CompositionHook::WindowRow w;
                 w.stream_id = s; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
                 if (pos0 > 0 && pos0 % geo.page_tokens == 0) seal_pages(r, pos0 / geo.page_tokens - 1);
-                if (pos0 % geo.page_tokens == 0 && !claim_page(r, pos0 / geo.page_tokens)) return 3;
+                if (pos0 % geo.page_tokens == 0 && !ensure_page(r, pos0 / geo.page_tokens)) return 3;
                 if (!push_tables(s)) { std::printf("tables: %s\n", err.c_str()); return 2; }
                 wrows.push_back(w);
                 row_outcome.push_back(-1);
@@ -1492,10 +1523,12 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 cand[(size_t) j] = (j == planned) ? (int32_t) ((truth + 1) % n_vocab) : truth;
             }
             // Claim every page the run touches (a claim is only an allocation).  The SEAL law below follows
-            // pos_next, so a page is never sealed on cells only a rejected row wrote.
-            for (int j = 0; j < k; ++j) {
+            // pos_next, so a page is never sealed on cells only a rejected row wrote.  A run that walks across a
+            // page boundary therefore holds TWO live pages until the commit decides which one pos_next reached:
+            // the table is keyed by logical page so the earlier one survives the second claim.
+            for (int64_t j = 0; j < k; ++j) {
                 const int64_t p = pos0 + j;
-                if (p % geo.page_tokens == 0 && !claim_page(r, p / geo.page_tokens)) {
+                if (p % geo.page_tokens == 0 && !ensure_page(r, p / geo.page_tokens)) {
                     std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) s, (long long) p);
                     return 3;
                 }
@@ -1614,7 +1647,6 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         if (o.got == o.planned) cell.second += 1;
         else {
             ++plan_miss;
-            ++g_failures;
             if (plan_miss <= 12)
                 std::printf("PROBE PLAN MISS k=%d planned=%d got=%d pos=%lld\n", o.k, o.planned, o.got,
                             (long long) o.pos0);
@@ -1635,6 +1667,10 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
     // pos_next, and gdn_bytes ALONE covers the first two, so the tile sizes come from the field accessors.
     const int64_t n_state = hook.state_gdn_state_bytes(), n_conv = hook.state_gdn_conv_bytes(),
                   n_ple = hook.state_ple_bytes(), n_idx = hook.state_idx_bytes();
+    // The posture's verdict is accumulated across streams and gated once, in the clause table below, so a
+    // clause appears exactly once in the log with its BINDING/REPORTED status next to its number.
+    bool all_ple_exact = true, all_posnext_exact = true, all_posout_exact = true, all_state_ok = true;
+    double worst_rel_max = 0.0;
     if (n_state + n_conv + n_ple + n_idx + 3 * (int64_t) sizeof(int64_t) != sb_bytes) {
         std::printf("STATE TILE MISMATCH %lld + %lld + %lld + %lld + 24 != %lld\n",
                     (long long) n_state, (long long) n_conv, (long long) n_ple, (long long) n_idx,
@@ -1722,18 +1758,52 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
         at = (size_t) (sb_bytes - 3 * sizeof(int64_t));
         int64_t pa, pb;
         std::memcpy(&pa, sa.data() + at, 8); std::memcpy(&pb, sb.data() + at, 8);
+        if (pa != pb) all_ple_exact = false;
         std::printf("state s%lld ple_prev[0]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
         std::memcpy(&pa, sa.data() + at + 8, 8); std::memcpy(&pb, sb.data() + at + 8, 8);
+        if (pa != pb) all_ple_exact = false;
         std::printf("state s%lld ple_prev[1]: %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
         std::memcpy(&pa, sa.data() + at + 16, 8); std::memcpy(&pb, sb.data() + at + 16, 8);
+        if (pa != pb) all_posnext_exact = false;
         std::printf("state s%lld pos_next:    %lld vs %lld %s\n", (long long) st_i, (long long) pa, (long long) pb, pa == pb ? "EXACT" : "DIFF");
+        if (pos_a != pos_b) all_posout_exact = false;
         std::printf("state s%lld pos_out:     %lld vs %lld %s\n", (long long) st_i, (long long) pos_a, (long long) pos_b,
                     pos_a == pos_b ? "EXACT" : "DIFF");
         std::printf("probe state s%lld worst_rel_L2 %.3e\n", (long long) st_i, worst_rel);
-        if (worst_rel >= 1e-5 || pos_a != pos_b) ++g_failures;
+        worst_rel_max = std::max(worst_rel_max, worst_rel);
+        // The state clause by posture.  c2a keeps the fp32 law because its arithmetic IS the n_keep=1 law.
+        // c2b-k4 reports the state: at n_keep>1 the baseline truncates once per window, so a smaller distance
+        // than the baseline's own is the expected result, not a failure.  c2b-k8 requires the state to stay
+        // BOUNDED, which is what separates truncation cadence from a commit that corrupts.
+        if (score == kScoreC2A) { if (worst_rel >= 1e-5) all_state_ok = false; }
+        else if (score == kScoreC2B8) { if (!(std::isfinite(worst_rel) && worst_rel < 1.0)) all_state_ok = false; }
     }
 
-    for (const auto& o : outcomes) if (o.got != o.planned) { std::printf("PROBE PLAN MISS\n"); ++g_failures; break; }
+    // ---- the clause table, scored by posture (--spec-score) -----------------------------------------
+    // Every clause prints its number next to whether the posture makes it BINDING, so the report packet quotes
+    // the harness rather than a transcription of it.  A REPORTED clause still prints its number: the c2b-k8
+    // transcript drift is disclosed, not hidden.
+    auto clause = [&](const char* name, bool binding, bool ok, const char* detail) {
+        std::printf("CLAUSE %-26s %-8s %-44s %s\n", name, binding ? "BINDING" : "REPORTED", detail,
+                    binding ? (ok ? "PASS" : "FAIL") : "-");
+        if (binding && !ok) ++g_failures;
+    };
+    char det[160];
+    std::snprintf(det, sizeof det, "token_mismatch %lld gen_mismatch %lld (streams %lld x max_new %lld)",
+                  (long long) token_mismatch, (long long) gen_mismatch, (long long) n_p, (long long) max_new);
+    clause("transcript bit-identical", score != kScoreC2B8, !token_mismatch && !gen_mismatch, det);
+    std::snprintf(det, sizeof det, "plan_miss %lld runs %lld", (long long) plan_miss, (long long) outcomes.size());
+    clause("plan_miss 0", score != kScoreC2B8, plan_miss == 0, det);
+    std::snprintf(det, sizeof det, "worst rel_L2 %.3e", worst_rel_max);
+    clause("state rel_L2 < 1e-5", score == kScoreC2A, all_state_ok, det);
+    clause("state bounded < 1.0", score == kScoreC2B8, all_state_ok, det);
+    std::snprintf(det, sizeof det, "ple_prev %s", all_ple_exact ? "EXACT on every stream" : "DIFF");
+    clause("ple_prev exact", score != kScoreC2B8, all_ple_exact, det);
+    std::snprintf(det, sizeof det, "pos_next %s  pos_out %s", all_posnext_exact ? "EXACT" : "DIFF",
+                  all_posout_exact ? "EXACT" : "DIFF");
+    clause("pos_next/pos_out exact", true, all_posnext_exact && all_posout_exact, det);
+    std::snprintf(det, sizeof det, "nan %lld", (long long) nan_total);
+    clause("0 NaN", true, nan_total == 0, det);
     std::printf("probe: spec_steps %lld rollbacks %lld token_mismatch %lld gen_mismatch %lld nan %lld  "
                 "spec_windows %lld spec_rows %lld commits %lld rollbacks_stat %lld replays %lld  snap_bytes %lld\n",
                 (long long) spec_steps, (long long) rollback_steps, (long long) token_mismatch,
@@ -1741,15 +1811,17 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
                 (long long) hook.stats().spec_windows, (long long) hook.stats().spec_rows,
                 (long long) hook.stats().spec_commits, (long long) hook.stats().spec_rollbacks,
                 (long long) hook.stats().spec_replay_rows, (long long) hook.spec_snap_bytes_total());
-    if (token_mismatch || gen_mismatch || nan_total) ++g_failures;
 
     for (auto& r : runs) for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
     for (int64_t s = 0; s < n_streams; ++s) hook.unbind_stream(s);
     const int64_t leaks = kv.census().leaks + pool.leak_count();
     std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
                 (long long) pool.leak_count());
-    std::printf("SPEC VERDICT %s (g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
-                g_failures, (long long) leaks);
+    std::snprintf(det, sizeof det, "leaks %lld (kv %lld pool %lld)", (long long) leaks,
+                  (long long) kv.census().leaks, (long long) pool.leak_count());
+    clause("0 leaks", true, leaks == 0, det);
+    std::printf("SPEC VERDICT %s (posture %s, g_failures %d leaks %lld)\n", (g_failures || leaks) ? "FAIL" : "PASS",
+                score_name(score), g_failures, (long long) leaks);
     ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
     return g_failures || leaks ? 1 : 0;
 }
@@ -2011,6 +2083,7 @@ int main(int argc, char** argv) {
     // §342 M4-A probe knobs: inert unless --spec-verify-probe / --tap-probe is on the command line.
     int spec_k = 4;
     std::vector<int> spec_plan = {1, 2, 3, 4, 2, 1, 4, 3};
+    int spec_score = kScoreC2A;   // §342 M4-A posture (Architect ruling msg_cb6d22d5d465): c2a | c2b4 | c2b8
     std::vector<int> tap_layers = {5, 15, 25, 35, 45};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2056,6 +2129,13 @@ int main(int argc, char** argv) {
         } else if (a == "--spec-plan") {
             if (i + 1 >= argc) { std::printf("--spec-plan wants 1,2,...\n"); return 2; }
             spec_plan = split_ints(argv[++i]);
+        } else if (a == "--spec-score") {   // §342 M4-A: which clause set binds (default c2a, the fp32 law)
+            if (i + 1 >= argc) { std::printf("--spec-score wants c2a, c2b4 or c2b8\n"); return 2; }
+            const std::string v = argv[++i];
+            if (v == "c2a") spec_score = kScoreC2A;
+            else if (v == "c2b4") spec_score = kScoreC2B4;
+            else if (v == "c2b8") spec_score = kScoreC2B8;
+            else { std::printf("--spec-score wants c2a, c2b4 or c2b8, got %s\n", v.c_str()); return 2; }
         } else if (a == "--tap-layers") {
             if (i + 1 >= argc) { std::printf("--tap-layers wants 5,15,...\n"); return 2; }
             tap_layers = split_ints(argv[++i]);
@@ -2079,12 +2159,13 @@ int main(int argc, char** argv) {
     if (mode == "--gate4") return gate4();
     if (mode == "--model-gates") return gate_model();
     if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk, bulk_rows);
-    if (mode == "--spec-verify-probe") return spec_probe_mode(decode_spec, max_new, spec_k, spec_plan, hits);
+    if (mode == "--spec-verify-probe") return spec_probe_mode(decode_spec, max_new, spec_k, spec_plan, hits, spec_score);
     if (mode == "--tap-probe") return tap_probe_mode(decode_spec, max_new, tap_layers, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
-                "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] | --tap-probe FILES "
+                "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] "
+                "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "
                 "[--tap-layers 5,15,...]\n");
     return 2;
 }
