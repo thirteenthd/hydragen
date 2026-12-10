@@ -379,7 +379,9 @@ struct Engine {
     bool draft_on = false, draft_vocab_head = false;
     int k_draft_max = 5;
     bool draft_multi = false;          // latched once a TRUE multi-slot window is seen (ring invalidated once)
-    int wave_conc = 0;                 // §343 M4-2b: widest simultaneous active-slot count since the last idle; drafting needs it to stay 1
+    bool df_inflight = false;          // §343 M4-2b Fix B: a draft graph is running on the drafter stream
+    int64_t df_launches = 0;           // every draft_launch call (rounds rejected at kd==0 included)
+    int64_t df_multi_windows = 0;      // tripwire: spec windows launched for a multi-slot-riding request
     int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
     double df_ms = 0.0;
     // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
@@ -1216,6 +1218,16 @@ static void warn_vram_pressure() {
 
 void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     if (!r.active) return;
+    if (E.draft_on && E.df_inflight) {
+        // §343 M4-2b Fix B: the request ended with an overlap draft in flight - drain it here so no later
+        // window writes the tap buffer under a running graph.  The picks are discarded.
+        int32_t d[8]; float p[8]; std::string derr;
+        const double t0 = now_ms();
+        if (!E.drafter.draft_finish(d, p, derr))
+            std::fprintf(stderr, "v2 draft: end drain failed: %s\n", derr.c_str());
+        E.df_ms += now_ms() - t0;
+        E.df_inflight = false;
+    }
     if (v2_trace()) {
         std::fprintf(stderr, "trace end: slot=%d solo=%d finish=%s produced=%lld pos=%lld prompt=%lld\n",
                      r.id, r.solo ? 1 : 0, finish, (long long) r.produced, (long long) r.pos,
@@ -1708,21 +1720,34 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     }
     // The block's input rows are the rows committed since the last draft, and they must end exactly at the
     // slot's next cell - the invariant every path maintains (df_src_pos + df_src_n == pos).
-    if (r.df_src_n < 1 || r.df_src_row < 0 || r.df_src_pos + r.df_src_n != pos0) return 0;
     if (pos0 + 8 >= E.o.max_context) return 0;
     std::string derr;
-    const double t0 = now_ms();
-    if (!E.drafter.draft_launch(E.hook.tap_row((size_t) r.df_src_row), r.df_src_n, r.df_src_pos,
-                                r.toks[(size_t) pos0], derr)) {
-        std::fprintf(stderr, "v2 draft: launch failed: %s\n", derr.c_str());
-        return 0;
-    }
     int32_t d[8]; float p[8];
-    if (!E.drafter.draft_finish(d, p, derr)) {
-        std::fprintf(stderr, "v2 draft: finish failed: %s\n", derr.c_str());
-        return 0;
+    const double t0 = now_ms();
+    if (E.df_inflight) {
+        // §343 M4-2b Fix B (Architect): the graph was kicked at the end of the previous spec window and
+        // ran on the drafter stream behind the commit, the ex sync and the stdout flush.  Collect only.
+        E.df_inflight = false;
+        if (!E.drafter.draft_finish(d, p, derr)) {
+            std::fprintf(stderr, "v2 draft: finish failed: %s\n", derr.c_str());
+            return 0;
+        }
+        E.df_ms += now_ms() - t0;
+    } else {
+        // Synchronous round: the first draft of a turn, or the round after a standard window.
+        if (r.df_src_n < 1 || r.df_src_row < 0 || r.df_src_pos + r.df_src_n != pos0) return 0;
+        if (!E.drafter.draft_launch(E.hook.tap_row((size_t) r.df_src_row), r.df_src_n, r.df_src_pos,
+                                    r.toks[(size_t) pos0], derr)) {
+            std::fprintf(stderr, "v2 draft: launch failed: %s\n", derr.c_str());
+            return 0;
+        }
+        ++E.df_launches;
+        if (!E.drafter.draft_finish(d, p, derr)) {
+            std::fprintf(stderr, "v2 draft: finish failed: %s\n", derr.c_str());
+            return 0;
+        }
+        E.df_ms += now_ms() - t0;
     }
-    E.df_ms += now_ms() - t0;
     int kd = std::min(E.k_draft_max, E.drafter.ndraft());
     double cum = 1.0;
     for (int j = 0; j < kd; ++j) {
@@ -1838,6 +1863,25 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
         if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
     }
+    // §343 M4-2b Fix B (Architect): kick the NEXT round's draft on the drafter stream cs_ now, before
+    // commit_speculative + the ex sync + the stdout flush below, so the draft graph overlaps them.  The
+    // committed rows' taps (this window's rows 0..n_keep-1) are device-synced above, and the graph's first
+    // nodes copy them into its own landing buffer, so the next window cannot touch the tap buffer before
+    // draft_finish has synced cs_ (the engage collect, or the drain on a non-draft window).  A round whose
+    // slot ends below is drained and discarded.
+    const bool df_ends = r.stop_req ||
+        (!r.ignore_eos && std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end()) ||
+        r.produced + (int64_t) emitted.size() >= r.max_new;
+    if (E.draft_on && !df_ends && r.produced + (int64_t) emitted.size() + 1 < r.max_new &&
+        pos0 + n_keep + 8 < E.o.max_context) {
+        std::string derr;
+        if (E.drafter.draft_launch(E.hook.tap_row(0), n_keep, pos0, emitted.back(), derr)) {
+            ++E.df_launches;
+            E.df_inflight = true;
+        } else {
+            std::fprintf(stderr, "v2 draft: overlap launch failed: %s\n", derr.c_str());
+        }
+    }
     if (!E.hook.commit_speculative((int64_t) r.id, n_keep, E.ex.stream(), E.err)) {
         std::printf("ERR commit_speculative: %s\n", E.err.c_str()); return false;
     }
@@ -1893,21 +1937,22 @@ bool run_window(Engine& E) {
                 ++n_act; only = r.id;
                 if (r.pos < r.prompt_tokens) pure_decode = false;
             }
-        // §343 M4-2b FIX 2 (C4-ramp solo windows): the fallback law is about the WAVE, not the window.
-        // wave_conc is the widest set of simultaneously active slots since the engine last went idle
-        // (the main loop zeroes it when nothing is in flight).  A C4 wave's ramp and drain windows can
-        // each see a single active slot, but the wave's concurrency is 4 and the law runs it undrafted:
-        // only a wave that has never been wider than one slot may draft.
-        if (n_act > E.wave_conc) E.wave_conc = n_act;
-        if (n_act == 1 && pure_decode && E.wave_conc == 1) {
-            E.draft_multi = false;
+        // §343 M4-2b Point 2 (Architect, AMENDED): engage on n_act == 1 && pure_decode && r.conc_max <= 1.
+        // conc_max is per-request (the recording loop below raises it on every window the request rides),
+        // so a single-slot token before the second slot arrives is legitimately C1, and a request that ever
+        // rode a multi-slot window never drafts again.  No wave-id heuristics.
+        if (n_act == 1 && pure_decode) {
             Slot& r = E.slots[(size_t) only];
-            if (r.max_new - r.produced > 1) {
-                int32_t dset[8];
-                const int kd = df_draft(E, r, dset);
-                if (kd > 0) {
-                    if (!run_spec_window(E, r, dset, kd)) return false;
-                    return true;
+            if (r.conc_max <= 1) {
+                E.draft_multi = false;
+                if (r.max_new - r.produced > 1) {
+                    int32_t dset[8];
+                    const int kd = df_draft(E, r, dset);
+                    if (kd > 0) {
+                        if (n_act > 1 || r.conc_max > 1) ++E.df_multi_windows;   // tripwire; engage blocks it
+                        if (!run_spec_window(E, r, dset, kd)) return false;
+                        return true;
+                    }
                 }
             }
         } else if (n_act > 1 && !E.draft_multi) {
@@ -1921,6 +1966,17 @@ bool run_window(Engine& E) {
             for (auto& r : E.slots) {
                 r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
             }
+        }
+        if (E.df_inflight) {
+            // §343 M4-2b Fix B: this window is not a draft window (a second slot arrived, a prompt
+            // window, or the draft declined), so the in-flight overlap round is dead.  Collect it
+            // before the new window can write the tap buffer, and discard the picks.
+            int32_t d[8]; float p[8]; std::string derr;
+            const double t0 = now_ms();
+            if (!E.drafter.draft_finish(d, p, derr))
+                std::fprintf(stderr, "v2 draft: drain failed: %s\n", derr.c_str());
+            E.df_ms += now_ms() - t0;
+            E.df_inflight = false;
         }
     }
     std::vector<CompositionHook::WindowRow> wrows;
@@ -2064,11 +2120,11 @@ bool run_window(Engine& E) {
     // committed row) and k=1 decode rows (a failed draft must not leave a hole in the ring).  Spec windows
     // never reach here: their rejected rows must stay out of the ring, and their committed rows ride inside
     // the next draft graph's record_context.
-    if (E.draft_on && E.wave_conc == 1 && !wrows.empty()) {
+    if (E.draft_on && !wrows.empty()) {
         bool one_slot = true;
         for (const auto& w : wrows) if (w.stream_id != wrows[0].stream_id) { one_slot = false; break; }
         Slot& fr = E.slots[(size_t) wrows[0].stream_id];
-        if (one_slot && fr.solo) {
+        if (one_slot && fr.solo && fr.conc_max <= 1) {
             if (!fr.df_started) df_begin(E, fr);
             if (!E.drafter.context_from_dev(E.hook.tap_row(0), (int64_t) wrows.size(), wrows[0].pos, E.err))
                 std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
@@ -2566,9 +2622,6 @@ int main(int argc, char** argv) {
         // Is anything decoding?  This decides whether the loop may idle at all.
         bool any = false;
         for (auto& r : E.slots) if (r.active) { any = true; break; }
-        // §343 M4-2b: idle closes the wave.  wave_conc (the widest active-slot count since the last
-        // idle) is what the engage rule consults, so the next request starts a fresh wave.
-        if (!any) E.wave_conc = 0;
 
         std::vector<std::string> lines;
         {
@@ -2786,7 +2839,7 @@ int main(int argc, char** argv) {
         // (spec_windows == 0 on C4, > 0 on C1) scores off this line and the spec line above it.
         std::fprintf(stderr, "v2 serve draft: mode %s vram_mib %lld head %s rounds %lld proposed %lld "
                              "accepted %lld mean_acc %.2f draft_ms %.1f (%.2f ms/r) ctx_ms %.1f "
-                             "spec_windows %lld spec_rollbacks %lld\n",
+                             "spec_windows %lld spec_rollbacks %lld launches %lld (%.2f ms/l)\n",
                      E.draft_on ? "dflash2" : "off",
                      (long long) (E.draft_on ? (E.drafter.vram_bytes() >> 20) : 0),
                      E.draft_vocab_head ? "vocab" : "native",
@@ -2794,16 +2847,19 @@ int main(int argc, char** argv) {
                      E.df_rounds ? (double) E.df_accepted / (double) E.df_rounds : 0.0,
                      E.df_ms, E.df_rounds ? E.df_ms / (double) E.df_rounds : 0.0,
                      E.drafter.ms_ctx,
-                     (long long) hs.spec_windows, (long long) hs.spec_rollbacks);
+                     (long long) hs.spec_windows, (long long) hs.spec_rollbacks,
+                     (long long) E.df_launches,
+                     E.df_launches ? E.df_ms / (double) E.df_launches : 0.0);
         // §343 M4-2 ring continuity, supplementary (the pre-registered draft line above is unchanged):
         // turn_adopts counts the begin_turn calls that kept the epoch because the ring's transcript
         // covered the adopted prefix; turn_resets counts the epoch bumps; ring_invalidations counts the
         // multi-slot latch.  Gate 4 Arm B reports these as the per-run ring continuity hits.
         std::fprintf(stderr, "v2 serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
-                             "ctx_rows %lld graphs %lld wait_nodes %lld\n",
+                             "ctx_rows %lld graphs %lld wait_nodes %lld multi_slot_spec_windows %lld\n",
                      (long long) E.drafter.turn_adopts, (long long) E.drafter.turn_resets,
                      (long long) E.drafter.ring_invalidations, (long long) E.drafter.ctx_rows,
-                     (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes);
+                     (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes,
+                     (long long) E.df_multi_windows);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",

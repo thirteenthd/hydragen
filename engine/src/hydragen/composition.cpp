@@ -2630,7 +2630,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // an act_quant_any bucket, which is what moves the durable state across a speculative run.  WindowInvariant
     // keeps the nt == 1 arithmetic at every width (native_gu_rows_invariant / native_down_rows_invariant), which is
     // the same choice generate.cpp makes for lossless speculative verify windows (drive_pool_multi_invariant).
-    const bool invariant_pool = win_spec_ || cfg_.spec_invariant_pool;
+    // §343 M4-2b Fix A (Architect adjudication): WindowInvariant exists for fp32 bit-exact parity (2.98e-8);
+    // under bf16 serving the state already truncates once per window (3.9e-3, ~100,000x larger), so forcing it
+    // on every speculative window only costs the AVX2 multi-token expert weight sharing (native_gu_mt_min=2;
+    // the CPU pool scales ~4.9x from T=1 5.66 ms to T=6 27.85 ms).  bf16 spec windows take Default arithmetic.
+    const bool invariant_pool = (win_spec_ && !cfg_.gdn_bf16) || cfg_.spec_invariant_pool;
     sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
                                    invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
                                                   : sk::cpu::NativeArithmetic::Default);
