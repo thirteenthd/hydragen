@@ -65,18 +65,37 @@ Round 2 (c71505b5, DONE-M4D1-GATE1-R2 PASS at 2026-12-10T20:51:48Z, banked gate1
 
 Pre-run amendment (disclosed): the clone crashed at import with `dict(PIN, C2OFF, ...)` (two positional args); fixed to `dict(PIN, **C2OFF, ...)` on lines 30-31 before any arm ran (no lock taken, no GPU touched at crash time). py_compile re-verified.
 
-## 7. Gate 3 Arm A (g346-candoff)
+Verdict (DONE-M4D1-PARITY, VERDICT: PASS, banked parity-driver.log; 9 arms, bench.lock held by m4d1-parity, cand md5 ae9a34dc throughout):
+- pin family (C2 keys 0, PIN): m_ctl_pin == m_cand0_pin == m_cand1_pin == `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (the §344/§345 banked pin sha), n_T=128, 0 NaN; identical censuses across the three (graph replays 5952 nodes 1163 repatches 192 failures 0; expert hit 163109/182400 identical; census windows 140 rows 380 leaks 0).
+- up family (C2 keys 0, unset): m_ctl_up == m_cand0_up == m_cand1_up == `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (the banked up sha), 0 NaN; expert hit 128581/182400 identical across the three.
+- GPU_TOPK=1 (m_cand1 arms) is byte-identical to GPU_TOPK=0 (m_cand0) and to the ctl in both families — the default-ON justification holds.
+- shipped posture (C2 keys ON, env unset): m_ctl_full `c9f9a30bb8b8a3aa`, m_cand_full `3ed1fef76760fe91` — both values are the §345-banked non-deterministic C2-ON pair (RES_ASYNC=1 timing; §345 close-out banked the same two hashes across ctl and cand, swapped). No new hash value; identity not demanded in this posture by the §339 ruling, and the pre-registered Gate 2 clause covers the pin/up families.
+- report-only m_cand_pc020 (HYDRAGEN_V2_PCIE_FRAC=0.20): ran clean, 0 NaN, sha ea72944e64deef8c — staged transport engaged (pcie entries 957 groups 957 in the census).
+- SPEC-OFF engagement censuses on cand: tap_bytes 0, spec_snap_bytes 0, spec_windows 0, specpilot off, draft mode off vram_mib 0 — all zeros as required.
+- cand GPU_TOPK banner present (`346 M4-4A - GPU_TOPK 1`), ctl banner absent (pre-346 binary).
+
+## 7. Gate 3 board round 1 (g346-candoff / g346-draft50) — POISONED by harness bug, no verdict recorded
+
+The first board run (21:00:59Z) completed both arms in ~0s of board wait time. Root cause (my m4d1_board.sh clone): arm() omitted `local i=0` (present in the sweep clone, dropped in the board clone), and on a fresh OUT dir the `$STATUS` file did not exist when the before-counts were captured, so `grep -ac` printed nothing and the wait condition `[ "" -le "" ]` raised "integer expected" and evaluated false — the wait loop was skipped. The runner detaches itself (`exec setsid --fork bash "$0"`), so the board believed arm A had finished, released the lock, and launched arm B while arm A's runner was still live. The two runners then interleaved: each `stop_all` pkills every serve/server.py, so arm B killed arm A's engine mid-LEG-B and arm A's runner later booted its own engine into arm B's port window; two engines contended for 8181 and RAM and ms01 thrashed (sshd banner stalls) for ~15 minutes.
+
+Recovery (21:16-21:19Z): ssh returned, all m4d1 runners/engines/rigs killed (bracket-guarded pkill patterns — the first unguarded attempt self-killed the ssh session, disclosed), bench.lock cleared, memavail back to 59 GiB, no stray processes. Round-1 artifacts under /var/tmp/opt346 (g346-candoff*, g346-draft50*) are preserved on disk, unmeasured and unjudged — no scored arm verdict was recorded, so the never-re-run law is not engaged.
+
+Fixes (disclosed verbatim):
+- m4d1_board2.sh generated from m4d1_board.sh by m4d1_board2_build.py (asserted substitutions, diff banked): (1) new slugs g346b-candoff / g346b-draft50 (slug-never-reused law); (2) `local i=0` in arm(); (3) before-counts and in-loop counts guarded with `${v:-0}`; (4) `mkdir -p /var/tmp/opt346; touch $STATUS` at board start; (5) sentinels DONE-M4D1-BOARD2 / DONE-M4D1-BOARD2-FAIL.
+- m4d1_sweep.sh patched in place by m4d1_sweep_fix.py (same count guards + touch; the script had never been executed, so in-place edit touches no live runner; its slugs g346-fr015/020/025 were never consumed).
+
+## 8. Gate 3 Arm A (g346b-candoff)
+
+PENDING — board2 live at 21:19:16Z, lock-take md5s serve=ae9a34dc82168a8a39eb0cd5da903a69 coretest=9d02253705250ac2bb6c4bebf0da50be (same-binary discipline vs Gate 1 R2).
+
+## 9. Gate 3 Arm B (g346b-draft50)
 
 PENDING.
 
-## 8. Gate 3 Arm B (g346-draft50)
+## 10. PCIE_FRAC calibration sweep (report-only)
 
 PENDING.
 
-## 9. PCIE_FRAC calibration sweep (report-only)
-
-PENDING.
-
-## 10. Verdict summary
+## 11. Verdict summary
 
 PENDING.
