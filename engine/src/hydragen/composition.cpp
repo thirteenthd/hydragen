@@ -564,7 +564,8 @@ void CompositionHook::free_window() {
     sh_gate_ = sh_up_ = sh_g_ = parts_dev_ = nullptr;
     ple_scratch_win_ = nullptr;
     xq_ = xil_ = nullptr; one_dev_ = nullptr;
-    topk_scratch_val_ = topk_scratch_id_ = nullptr;
+    topk_scratch_val_ = nullptr;
+    topk_scratch_id_ = nullptr;
     void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
                    (void*) h_ymiss_, (void*) h_res_dev_, (void*) ple_emb_rows_,
                    (void*) h_topk_val_, (void*) h_topk_id_ };
@@ -572,7 +573,8 @@ void CompositionHook::free_window() {
     h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
     h_x_ = h_w_ = h_ymiss_ = nullptr;
     ple_emb_rows_ = nullptr;
-    h_topk_val_ = h_topk_id_ = nullptr;
+    h_topk_val_ = nullptr;
+    h_topk_id_ = nullptr;
     h_res_dev_ = nullptr; res_dev_ = nullptr;
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
     if (plan_dev_) cudaFree(plan_dev_);
