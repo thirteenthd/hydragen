@@ -3279,6 +3279,8 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                         (long long) ps.cache_chunks, (long long) ps.floor_chunks, (long long) ps.outstanding,
                         (long long) ps.releases, (long long) ps.double_gives);
             hook.close();
+            std::printf("leaks after teardown: kv %lld pool %lld\n", (long long) kv.census().leaks,
+                        (long long) pool.leak_count());
             size_t f1 = 0, t1 = 0;
             cudaMemGetInfo(&f1, &t1);
             std::printf("after hook.close (graphs and execs destroyed): device free %zu MiB (returned %lld MiB)\n",
@@ -3293,6 +3295,7 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack 64)\n", free_start / MiB, free_end / MiB,
                 (long long) lost_mib);
     clause(lost_mib <= 64, "VRAM lost after teardown exceeds CUDA's noise");
+    std::fflush(stdout);
     std::printf("SPEC GRAPH PROBE %s (sg%d, clause failures %lld)\n", sg_fail ? "FAIL" : "PASS", phase,
                 (long long) sg_fail);
     std::fflush(stdout);
