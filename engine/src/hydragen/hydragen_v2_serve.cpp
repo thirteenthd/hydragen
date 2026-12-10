@@ -390,8 +390,9 @@ struct Engine {
     int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
     double df_ms = 0.0;
     // §345 M4-3B: SpecPilot, the shared-budget adaptive scheduler.  specpilot is draft_on AND
-    // HYDRAGEN_V2_SPECPILOT (default ON when --draft dflash2 is active; =0 reverts to the M4-3A
-    // C1-only posture in the same binary, for the paired A/B).  sp_multi mirrors the drafter's pool
+    // HYDRAGEN_V2_SPECPILOT (default OFF per the 345 close-out msg_dc51837582ec; =1 opts in for
+    // M4-4 work; the OFF default IS the M4-3A posture in the same binary, for the paired A/B).
+    // sp_multi mirrors the drafter's pool
     // mode.  ROUND 2 (msg_3d21f0c07720): the window-cost EWMA splits by concurrency class -
     // sp_W_solo[1..8] is updated only by C==1 windows (seeded from the banked 344 c1graph curve),
     // sp_W_multi[1..8] only by C>1 windows (seeded from the round-1 g345-specpilot T-curve);
@@ -2794,9 +2795,10 @@ int main(int argc, char** argv) {
         }
         E.draft_on = true;
         E.k_draft_max = std::min(7, std::max(0, o.spec - 1));   // ledger 343: T = 1 + k_draft <= K
-        // §345 M4-3B: SpecPilot is ON by default whenever the drafter is active; =0 reverts to the
-        // M4-3A C1-only posture in the SAME binary (the paired same-binary control clause).
-        E.specpilot = env_bool("HYDRAGEN_V2_SPECPILOT", true);
+        // §345 M4-3B close-out (disposition msg_dc51837582ec): SpecPilot is OFF by default — the
+        // shipped --draft dflash2 posture is the proven M4-3A one; SPECPILOT=1 opts in for M4-4.
+        // =0 keeps the exact M4-3A posture in the SAME binary (paired same-binary control clause).
+        E.specpilot = env_bool("HYDRAGEN_V2_SPECPILOT", false);
         E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HYDRAGEN_V2_SPECPILOT_MAX_T", 8)));
         // The multi-mode graphs must exist before the first multi round; capture them once here, at
         // startup, exactly like the solo set.  (=0 never captures them: the M4-3A posture spends nothing.)
