@@ -2751,6 +2751,12 @@ int main(int argc, char** argv) {
         // M4-3A C1-only posture in the SAME binary (the paired same-binary control clause).
         E.specpilot = env_bool("HYDRAGEN_V2_SPECPILOT", true);
         E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HYDRAGEN_V2_SPECPILOT_MAX_T", 8)));
+        // The multi-mode graphs must exist before the first multi round; capture them once here, at
+        // startup, exactly like the solo set.  (=0 never captures them: the M4-3A posture spends nothing.)
+        if (E.specpilot && !E.drafter.prepare_multi(E.err)) {
+            std::fprintf(stderr, "ERR drafter prepare_multi: %s\n", E.err.c_str());
+            return 3;
+        }
         std::fprintf(stderr, "hydragen v2 serve draft: dflash2 layers=%d hidden=%d vram=%lld MiB head=%s "
                              "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f specpilot=%s max_t=%d\n",
                      (int) E.drafter.tap_layers().size(), E.drafter.hidden(),

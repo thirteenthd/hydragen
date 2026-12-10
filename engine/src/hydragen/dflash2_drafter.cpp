@@ -699,6 +699,7 @@ bool Dflash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
     if (!multi_ && !exec_solo_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_solo_[" + std::to_string(n_new) + "]"; return false; }
+    if (multi_ && !exec_multi_[ring][n_new]) { err = "dflash2 drafter: prepare_multi() did not capture exec_multi_[" + std::to_string(ring) + "][" + std::to_string(n_new) + "]"; return false; }
     const OnDevice on_device(device_);
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
     // the graphs read only tap_landing_: copy the committed rows in on cs_, stream-ordered before the launch
@@ -714,6 +715,7 @@ bool Dflash2Drafter::draft_launch_host(const float* taps_host, int n_new, int64_
     if (ring < 0 || ring >= kRings) { err = "dflash2 drafter: ring out of range"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2 drafter: draft rows out of range"; return false; }
     if (!multi_ && !exec_solo_[n_new]) { err = "dflash2 drafter: prepare() did not capture exec_solo_[" + std::to_string(n_new) + "]"; return false; }
+    if (multi_ && !exec_multi_[ring][n_new]) { err = "dflash2 drafter: prepare_multi() did not capture exec_multi_[" + std::to_string(ring) + "][" + std::to_string(n_new) + "]"; return false; }
     const OnDevice on_device(device_);
     const size_t row = (size_t) idx_.taps.size() * (size_t) idx_.N;
     if (cudaMemcpyAsync(tap_landing_, taps_host, (size_t) n_new * row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
