@@ -380,3 +380,24 @@ vs the ruling's own mostly-disabled-C4 economics (§7.6) — options the Archite
 the probe clause, define mean_acc over grown windows only, or direct a posture change (e.g. seed
 W_multi closer to measured so early windows grow before the fold). No board telemetry exists for
 round 2 because no arm ran.
+
+## 8. ROUND 3 (task_5bc0032133be / ctx_2b6c80ba464e) — ratified probe corrections, then ONE Arm B
+
+Architect ratification `msg_afb483855f9d` (banked in ledger 345), relayed verbatim by the coordinator:
+test-file-only changes to `hydragen_v2_core_test.cpp` — (1) mp3: remove the binding `multi_mean_acc`
+check, keep the print REPORT-only (the pre-registered table binds mean_acc to mp2 only; "mp3 bf16
+sanity"); (2) mp2: `multi_mean_acc` denominator to DRAFTED ROUNDS ONLY —
+`accepted_on_drafted_rounds / drafted_rounds_with_k_gt_1 >= 1.5` binding (a round counts as drafted
+when the launch succeeded AND the allocator kept k_i>1 for that stream), all-rounds mean_acc kept
+printed as diagnostic. THEN: rebuild core_test ONLY (serve `e5652a2b` stays byte-identical, md5
+re-recorded at lock-take), `--unit` quick confirm, Gate 3, and if PASS exactly ONE Gate 4 Arm B
+`g345-specpilot` board under the amended table. Gate 2 and Arm A STAND AS PASSED — not re-run.
+c1ctl re-scores read-only from its banked round-1 logs.
+
+### 8.1 Code (`d186ec93`, test file only, pushed)
+Counters `spec_drafted_rounds` / `spec_acc_on_drafted` incremented exactly at the commit site where
+`dk[i] >= 1` (k_i>1 rows actually drafted); the mp2 clause binds the drafted-rounds ratio >= 1.5;
+mp3 prints it REPORT-only via the existing `binding = (phase == 2)` gate. The all-rounds line stays
+printed, tagged diagnostic. No serve/header change: serve md5 stays `e5652a2b4bf97046cabe3835267fc11e`
+through build10 (core_test `58f57e7a346a86a4a1ab5792a38a5acb`). `--unit` rc=0, 0 failures
+(`unit-cand-r4.txt`).
