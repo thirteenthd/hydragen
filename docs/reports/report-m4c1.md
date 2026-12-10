@@ -303,6 +303,125 @@ costs one board cycle, not a rebuild:
   on.
 
 
+## Round 2 — the Architect's ruling and what changed
+
+Round 1 ended on one clause: the sg probes' raw `cudaMemGetInfo` teardown delta (76/90/80 MiB) against a
+flat 64 MiB slack, with the direct counters clean.  The controls pinned the mechanism (50 MiB on both
+binaries with SPEC off, +0.3 MiB per instantiated (key, layer) exec), and the Architect ruled
+(`msg_522b0758e279`): two changes, both inside the four authorized files, then the full re-run with no
+other threshold drift.
+
+| change | file | what |
+|---|---|---|
+| cap the key ceiling | `composition.hpp` | `kSpecGraphMaxKeys` 32 → 8.  Bounds the instantiated-exec footprint by construction (~8 x 48 x ~0.3 ~ 115 MiB) and aligns the ceiling with the gate-4 `spec_captures <= 8` clause.  C1 needs at most 7 keys (T=2..8), so the cap costs no coverage on the shipped path. |
+| re-anchor the leak instrument | `hydragen_v2_core_test.cpp` | the sg teardown slack becomes `64 + 20 * spec_keys` MiB, so 0 keys is strictly the `d6a824fc` `<= 64` behaviour; the direct counters (`kv.census().leaks == 0`, `pool.leak_count() == 0`) become binding clauses in their own right, captured before anything is destroyed. |
+
+Commit `5fca242d`.  Round-2 gated binaries (recorded at build, re-recorded at every lock-take):
+
+- `hydragen_v2_serve` `35836e410dfed1aeb3e96d19a795f2b9` (moved, as it must: `composition.hpp` changed)
+- `hydragen_v2_core_test` `5813b71fea77608e82e112bfba94c3b7`
+- ctl unchanged: serve `5af5f41a47162a16b59bdda5b176456f`, core_test `9958a901342d44aca192c23ae626e921`
+
+Round-1 artifacts are snapshotted, not overwritten: `gate1-status-r1.txt`, `ctest-r1.log`,
+`parity-run-r1.log`, `gate3-status-r3.txt`, `g3-*-run2.log`.  The chain is
+`/var/tmp/m4c1-logs/m4c1_r2.sh` → `r2-status.txt`, and it hard-stops before the board on any gate FAIL.
+
+**Lock law honoured for every remaining run:** the registered noclobber `~/g9/bench.lock` only.  The
+board's arm take is `while [ -f "$LOCK" ]; do …; done; echo "$2" > "$LOCK"` with `rm -f $LOCK` on
+release (`m4c1_run.sh:361`), `m4c1_gate3.sh` uses the same create-or-fail form, and no remaining runner
+uses `flock` or `fuser` — the two scripts that did (`m4c1_vramctl.sh`, `m4c1_vramctl2.sh`) are the ones
+named in the disclosure above and neither runs in round 2.
+
+### round 2 results
+
+Gates 1-3 PASS; **gate 4 FAILS — hard stop, no merge, nothing re-run.**
+
+| gate | verdict | verbatim |
+|---|---|---|
+| 1 units + nm | **PASS** | `FAILED-SET: 142 - ple_parity (Failed);338 - cuda_spill_guard (Failed);` · `CTEST-CLAUSE: PASS (failing set exactly {#142, #338})` · `UNIT-CLAUSE: PASS` · `NM-CLAUSE: PASS` |
+| 2 SPEC-OFF parity | **PASS** | `byte-identity ctl==cand: PASS   matches banked 8c14097c925655ef: PASS` · `byte-identity ctl==cand: PASS   matches banked 5994c3dc0af604fc: PASS` · `VERDICT: PASS` |
+| 3 sg1/sg2/sg3 | **PASS** | `sg1 rc=0` `sg2 rc=0` `sg3 rc=0`, `clause failures 0` in all three, `GATE3-VERDICT: PASS` |
+| 4 board | **FAIL (7 binding clauses)** | `CLAUSES: 7 binding FAIL` · `VERDICT: FAIL (7 clause(s))` · `DONE-M4C1-BOARD-FAIL` |
+
+Gate 2 also re-proves the §337 census is unmoved in **all three** postures, ctl vs candidate, character for
+character (`m_ctl_pin` 5952/1163 = `m_cand_pin` 5952/1163; `m_ctl_up` 5952/1115 = `m_cand_up` 5952/1115;
+`m_ctl_full` 6144/1115 = `m_cand_full` 6144/1115; `repatch_failures=0 spin_wait_nodes=0` everywhere), and
+the candidate's `v2 serve spec_graph:` line is present with every counter 0 while the ctl has no such line.
+
+Gate 3 with the re-anchored instrument (`slack 104 = 64 + 20 * spec_keys 2`):
+
+```
+sg1 rc=0  captures=2 replays=12288 repatches=12 repatch_failures=0 eager_fallbacks=0 spin_wait_nodes=0 keys_max=2
+          tokens: 192/192 identical; worst state rel_L2 0.000e+00; rounds 134 accepted 363
+          vram: 11885 -> 11809 MiB (lost 76 MiB, slack 104 = 64 + 20 * spec_keys 2)
+sg2 rc=0  captures=2 replays=64512 repatches=60 ... keys_max=2
+          tokens: 1536/1536 identical; worst state rel_L2 0.000e+00; rounds 4032 accepted 4332
+          vram: 11885 -> 11795 MiB (lost 90 MiB, slack 104 = 64 + 20 * spec_keys 2)
+sg3 rc=0  mean_acc = 2.574 (accepted 363 / rounds 141, proposed 705)
+          captures=2 replays=13968 repatches=48 ... keys_max=2
+          vram: 11885 -> 11805 MiB (lost 80 MiB, slack 104 = 64 + 20 * spec_keys 2)
+```
+
+The direct counters are now clauses in their own right and pass in all three:
+`leaks after teardown: kv 0 pool 0 | spec keys instantiated at teardown 2`.  Nothing about the retention
+changed — the ruling re-anchored the instrument that measures it, and the key cap (8) bounds the worst case.
+
+### gate 4 — the board cycle, four arms, all on the round-2 gated binaries
+
+Every arm took the registered noclobber lock and recorded the same pair at lock-take:
+`serve=35836e410dfed1aeb3e96d19a795f2b9 coretest=5813b71fea77608e82e112bfba94c3b7`.
+
+| arm | posture | C1 dec | C4 wall | C4 fleet | tele exec ms/window | spec_graph census |
+|---|---|---|---|---|---|---|
+| `g344-candoff` | candidate, no drafter, waves 1,4 | 51.8 | **122.4** (bar ≤ 122.0) | 66.9 | 2.04 (4158 win) | `spec_graph=1 spec_keys=0 spec_captures=0 spec_replays=0` |
+| `g344-c1ctl` | C1-only, `SPEC_GRAPH=0`, wave 1 | 67.8 | — | 55.2 | **5.46** (726 win) | `spec_graph=0 spec_keys=0 spec_captures=0 spec_replays=0` |
+| `g344-c1graph` | C1-only, `SPEC_GRAPH=1`, wave 1 | 69.8 | — | 56.5 | **2.38** (726 win) | `spec_keys=5 spec_captures=5 spec_replays=29760 spec_repatches=816 spec_repatch_failures=0 spec_eager_fallbacks=0 spec_spin_wait_nodes=0` |
+| `g344-draft50` | Arm B, waves 1,4 | **69.8** (bar ≥ 72.0) | 126.5 (≤ 128.0) | 64.7 | 2.27 (2819 win) | `spec_keys=5 spec_captures=5 spec_replays=29856 spec_repatches=912 spec_repatch_failures=0 spec_eager_fallbacks=0 spec_spin_wait_nodes=0` |
+
+The mechanism clauses pass.  The paired same-binary C1-only comparison — the one the 344 table registers for
+the exec claim — is `ctl 5.46 -> graph 2.38 ms/window (reduction 3.08)` against a `>= 2.5` bar, and
+`exec graph <= 2.6 ms/window` at 2.38.  The §337 line is untouched on the heaviest arm
+(`dec_graph=1 active_keys=4 captures=4 replays=102864 repatches=1392 repatch_failures=0 spin_wait_nodes=0`),
+`spec_captures=5 <= 8` with 5 keys, `multi_slot_spec_windows == 0`, `verify_mismatch 0 (checked 175)`,
+`leaks 0`, `oom 0`, `warn_2065 0`, mean acceptance 3.17, draft vram 415 MiB, ring `adopts 4 resets 3
+invalidations 1 ctx_rows 353`, canary 5/5 on both wave-1,4 arms.
+
+The seven binding FAILs, and what each one is:
+
+1. `g344-candoff  C4 wall <= 122.0 s   122.4` — Arm A, the candidate with no drafter.  0.33 % over.
+2. `g344-draft50  C1 dec >= 72.0 tok/s  69.8` — Arm B speed bar.  The graph arm gains +2.0 tok/s over its
+   own C1-only control (67.8 → 69.8); the bar wants +4.1 over the 343 landing's 67.9.
+3. `g344-draft50  live_slots_min >= 3000  2973 over 30 tier-state lines` — the guardrail the ruling told me
+   to watch.  The same arm in 343 measured **3024**; the max is identical (3552) on both, so the 5-key
+   retention costs ~51 slots of floor, exactly the mechanism the Architect predicted.
+4. `g344-c1ctl  canary 5/5   1/1` — **my scorer's fault, not the engine's.**  The C1-only pair arms run
+   wave 1 only and therefore hold 1 canary; the registered `canary 5/5` clause belongs to the wave-1,4 arms.
+5. `g344-c1ctl  spec_graph switch on this arm  0` — **scorer artifact.**  That arm is the deliberately-off
+   paired control; asserting the switch is on there is wrong by construction.
+6. `g344-c1ctl  spec_replays > 0 (C1-only arm)  0` — **scorer artifact**, same reason.
+7. `g344-c1graph  canary 5/5  1/1` — **scorer artifact**, same as (4).
+
+Items 4-7 are mis-parameterized clauses I applied to the two pair arms I added; the pre-registered 344 table
+did not define a clause set for them.  Correcting them would not touch items 1-3, and the ruling forbids
+threshold drift, so I did not touch anything: **hard stop, arms not re-run, bars not moved.**
+
+Where the speed bar actually stands: the C1 window's `exec` span is 5.46 ms of a 39.92 ms host window on the
+control.  Graphing removes 3.08 ms of that span, and the wall clock recovers ~0.9 ms/window — enough for
++2.0 tok/s, not enough for the +4.1 the 72.0 bar asks for.  Per-turn (C1, tok/s, turns 1-4):
+ctl `62.6 / 78.2 / 63.1 / 69.3`, graph `63.9 / 80.5 / 64.9 / 72.4`, Arm B `64.2 / 79.8 / 65.1 / 72.2`.
+The T-bucket breakdown for every arm is in `/var/tmp/m4c1-logs/turns-r2.txt`.
+
+### round 2 verdict and what is owed
+
+Gates 1, 2 and 3 PASS on `5fca242d` with the round-2 binaries.  Gate 4 FAILS: the mechanism is real and
+measurable (3.08 ms/window of exec removed, 0 repatch failures, 0 spin-wait nodes, 5 keys, 5 captures,
+§337 untouched), and it is not enough for the registered speed bar, with the C4 wall and the slot floor each
+missing by a fraction of a percent.  The merge pre-authorization was conditional on a full pass, so it is
+not exercised.  Nothing was re-run and no bar was moved.  What is owed is Coordination's reading of items
+1-3: the speed bar is a design question (what fraction of the C1 window the substrate can still take), the
+slot floor is a capacity question (the retention the key cap bounds but does not eliminate), and items 4-7
+are a scorer correction I can make read-only against these banked logs without spending an arm.
+
 ## Census lines
 
 SPEC OFF (gate 2, shipped posture, candidate `e8126b111f17`, the whole point of the sibling line):
@@ -372,14 +491,30 @@ would go.
   its wait loop would have fallen through and run a probe concurrently with gate 3; it was killed at
   11:29 before starting anything (`vramctl2-status.txt` empty, no probe log written).  Its replacement
   `m4c1_specoff.sh` uses the noclobber convention.
+- **Round 2 added one runner and five snapshots, and changed no scorer.**  New:
+  `/var/tmp/m4c1-logs/m4c1_r2.sh` (rebuild → gate 1 → gate 2 → gate 3 → board, hard stop before the board on
+  any gate FAIL, `DONE-M4C1-R2` / `DONE-M4C1-R2-FAIL` sentinels on both branches; its own body never touches
+  the GPU outside the registered runners).  Snapshots taken before the re-runs so round 1 survives:
+  `gate1-status-r1.txt`, `ctest-r1.log`, `parity-run-r1.log`, `gate3-status-r3.txt`, `g3-*-run2.log`.
+  Round-2 outputs land in `r2-status.txt`, `build-r2.log`, `parity-run-r2.log`, `clauses-r2.txt`,
+  `turns-r2.txt`.  `m4c1_gate1.sh`, `m4c1_gate3.sh`, `m4c1_parity.py`, `m4c1_board.sh`, `m4c1_run.sh`,
+  `m4c1_clauses.py` and `m4c1_turns.py` were **not** edited in round 2 — in particular the scorer's four
+  mis-parameterized pair-arm clauses were left exactly as they scored, because editing a scorer after seeing
+  its verdict is the same error as moving a bar.  `m4c1_gate3.sh` truncates `gate3-status.txt` on every run,
+  which is why the round-1 text is preserved in this packet rather than only on disk.
+- **Lock law in round 2:** every GPU run took the registered noclobber `~/g9/bench.lock` (board arm take at
+  `m4c1_run.sh`, release `rm -f $LOCK` at line 361; `m4c1_gate3.sh` create-or-fail), each arm recorded
+  `serve=35836e410dfed1aeb3e96d19a795f2b9 coretest=5813b71fea77608e82e112bfba94c3b7` at lock-take, and no
+  round-2 runner uses `flock` or `fuser`.
 
 ## Telemetry index
 
 | artifact | path |
 |---|---|
-| gate 1 | `/var/tmp/m4c1-logs/{gate1-status.txt,ctest.log,unit-cand.log}` |
-| gate 2 | `/var/tmp/m4c1-logs/{parity-run.log,parity/*.json}` |
-| gate 3 | `/var/tmp/m4c1-logs/{gate3-status.txt,g3-sg1.log,g3-sg2.log,g3-sg3.log}` |
+| gate 1 | `/var/tmp/m4c1-logs/{gate1-status.txt,ctest.log,unit-cand.log}` (round 1: `gate1-status-r1.txt`, `ctest-r1.log`) |
+| gate 2 | `/var/tmp/m4c1-logs/{parity-run-r2.log,parity/*.json}` (round 1: `parity-run-r1.log`) |
+| gate 3 | `/var/tmp/m4c1-logs/{gate3-status.txt,g3-sg1.log,g3-sg2.log,g3-sg3.log}` (round 1: `gate3-status-r3.txt`, `g3-sg{1,2,3}-run2.log`) |
 | VRAM control | `/var/tmp/m4c1-logs/{vramctl-status.txt,vramctl-build-m4c1ctl.log,vramctl-build-m4c1.log,specoff-status.txt,specoff-cand.log}` |
-| gate 4 | `/var/tmp/opt328/g344-*.out`, `/var/tmp/opt328/logs/strata-g344-*-fix.log`, `/var/tmp/opt328/traces-g344-*-fix.jsonl`, `/var/tmp/m4c1-logs/{board-status.txt,clauses.txt,turns.txt}` |
-| builds | `/var/tmp/m4c1-logs/{build-sentinel.txt,build-m4c1*.log}` |
+| gate 4 arms | `/var/tmp/opt328/g344-*.out`, `/var/tmp/opt328/logs/strata-g344-*-fix.log(.boot)`, `/var/tmp/opt328/traces-g344-*-fix.jsonl`, board log `/var/tmp/m4c1-logs/status-m4c1-board.txt`, driver `/var/tmp/m4c1-logs/r2-driver.log` |
+| gate 4 scoring | `/var/tmp/m4c1-logs/{clauses-r2.txt,turns-r2.txt}` |
+| builds | `/var/tmp/m4c1-logs/{build-sentinel.txt,build-m4c1*.log,build-r2.log}` |
