@@ -5,6 +5,9 @@ Measurement host ms01 (modelserver01.chung.lan). Candidate tree `/var/tmp/hydrag
 (build `build-m4c2`), control tree `/var/tmp/hydragen-m4c2ctl` @ `cda2e5ba` (build `build-m4c2ctl`).
 Logs/harness bank: `/var/tmp/m4c2-logs/`.
 
+**VERDICT: gates 1 PASS, 2 PASS, 3 PASS, 4 FAIL (Arm B: C1 52.0 vs 71.0, C4 wall 137.9 vs 121.0,
+fleet 59.4 vs 67.5, live_slots_min 2879 vs 2880; Arm A all-PASS). HARD STOP — see §2 gate 4 and §6.**
+
 ## 1. What was built (code, commit chain on the branch)
 
 - `cda2e5ba` base → `624e4e2a` (the §345 implementation, 5 files, +1409/−97) → `19c0cb44`
@@ -124,10 +127,90 @@ key is real — and the keys=1 slack (84) is simply too tight for this probe's C
 Fix (`65ffe5ad`): the slack clause fires only at phase 1 (where the table binds it); mp2/mp3 keep
 the print as REPORT telemetry and keep `kv==0 && pool==0` binding. Disclosed verbatim here; the
 mp1 clause is untouched and passes.
-run3: PENDING
+run3 (`g3-*-driver3`, tip `65ffe5ad`, core_test `21ad1235079aeb77b59f2859d38217a2`):
+**PASS** — `DONE-M4C2-GATE3 PASS`; mp1/mp2/mp3 all `clause failures 0`.
+mp1: vram 417 <= 440, wait nodes 0, mode_switches 2, ring-reset + adopt clauses hold, lost 32 <= 64.
+mp2: 256/256 bit-identical ALL 4 streams at temp 0 AND temp 0.2 fixed seed, save_state rel_L2 clause
+PASS, `spec windows 442 rounds 1460 accepted 2588 mean_acc 1.77`, replays 17424 on one canonical
+key, repatch_failures 0, spin 0, NaN 0, leaks 0. mp3: NaN 0, pos exact, norm ratios <= 1.13,
+mean_acc 1.75, leaks 0, spin 0. Gate 1 unit+nm re-stamped GPU-idle on this binary
+(`gate1-unitnm-r4.txt`): `== unit: PASS (0 failures) ==`, nm forbidden 0. (An earlier r4 attempt
+showed 7 unit failures — it raced the live GPU probe; the unit section allocates device buffers.
+Re-run GPU-idle: PASS. Not an engine defect.)
 
 ### Gate 4 (Arm A + Arm B board)
-STATUS: PENDING
+STATUS: **FAIL** — `DONE-M4C2-BOARD-FAIL`, `CLAUSES: 7 binding FAIL` (`clauses-m4c2-board.txt`).
+HARD STOP executed: no arm re-run, no bar edits. Scorer `m4c2_clauses.py` (validated read-only
+against the banked 344 board before the arms ran).
+
+**Arm A `g345-candoff` (SPEC-OFF, DECODE_TELE=1): ALL PASS.**
+PRIME 2012.7 (>= 2000), C4 wall 122.3 (<= 123.0), fleet 67.0 (>= 66.0), fills 1.00, canary 5/5,
+mismatch 0 (checked 250), vram 0, spec_keys 0, multi_spec_win 0, specpilot line present+off.
+The partitioned pool + SpecPilot code costs nothing on the SPEC-OFF path at the board scale.
+
+**Arm B `g345-specpilot` (--draft dflash2 --spec 6 --draft-conf 0.0, SPECPILOT=1 SPEC_GRAPH=1): 4 binding FAIL.**
+- C1 dec **52.0** vs bar 71.0 (Arm A same board: 52.2; 344 banked draft50 at conf 0.5: 69.8)
+- C4 wall **137.9** vs bar 121.0 (Arm A 122.3 — SpecPilot is 15.6 s NET NEGATIVE at C4)
+- C4 fleet **59.4** vs bar 67.5
+- live_slots_min **2879** vs bar 2880 (off by one; 12 keys live, exactly the 12 x 15 MiB law)
+Mechanism clauses all PASS: multi_spec_win 1166 (>= 200), spec_keys 12 (<= 12), repatch_failures 0,
+spin 0, vram 417 (<= 440), PRIME 1988.6 (>= 1920), canary 5/5, mismatch 0 (checked 121),
+tripwire multi_slot_spec_windows 0, wait_nodes 0.
+
+Census (Arm B): `v2 serve specpilot: on solo_spec_win 705 multi_spec_win 1166 multi_rounds 3785
+multi_proposed 4230 multi_accepted 7123 multi_mean_acc 1.88 multi_draft_launches 3865
+multi_draft_skips 779 multi_ring_adopts 9 multi_ring_resets 2 W_T 17.7 27.1 31.2 38.9 53.3 56.0
+79.6 73.2`
+`v2 serve spec_graph: spec_graph=1 spec_keys=12 spec_captures=12 spec_replays=87936
+spec_repatches=20795 spec_repatch_failures=0 spec_eager_fallbacks=39 spec_spin_wait_nodes=0`
+`v2 serve draft2: turn_adopts 16 turn_resets 7 ring_invalidations 0 ctx_rows 1618 graphs 3760
+wait_nodes 0 multi_slot_spec_windows 0`
+
+T=1..8 breakdown (Arm B wave 4, ms/window gpu): T=1 n=115 18.2 | T=2 n=9 28.3 | T=3 n=14 32.8 |
+T=4 n=26 44.4 | T=5 n=37 54.2 | T=6 n=835 51.9 | T=7 n=36 79.3 | T=8 n=934 79.0.
+The allocator NEVER grew past the k_i=1 floor (T=8 at C=4 IS the all-k=1 start; T=6 windows are
+tail streams capped to k=0). W_T drifted to W5 53.3 / W6 56.0 / W7 79.6 — the measured T=8 window
+cost (79 ms) is real, and the cost model correctly refused growth; the loss is the forced floor.
+
+**Diagnosis for adjudication (two independent causes):**
+1. C1 collapse is the POSTURE, not the pool: `--draft-conf 0.0` leaves the SpecPilot solo arm on
+   the M4-3A flat-conf `df_draft`, which at conf_floor 0.0 proposes up to k=7 unconditionally.
+   The paired SPECPILOT=0 arm (see harness disclosure) shows the same collapse on the same binary:
+   `spec_windows 703 proposed 3417 accepted 2034 mean_acc 2.89 spec_rollbacks 588` -> C1 52.2.
+   The ledger says the allocator governs "1<=C<=4" with k_max = T_cap at C==1; my implementation
+   left C==1 on the M4-3A df_draft. That is an implementation gap vs the ledger, and it is the
+   direct cause of the C1 52.0 vs 71.0 FAIL.
+2. C4 net-negative: the ledger policy floor (every stream k_i=1, T=8 at C=4) costs +50 ms/window
+   (79 vs ~31) for +0.88 accepted draft tokens/stream at mean_acc 1.88; plus 3865 serialized draft
+   launches and 20795 spec-graph repatches (12-key churn, failures 0). The mechanism is sound
+   (parity gate 3 clean, replays 87936, repatch_failures 0); the ECONOMICS of the pre-registered
+   policy are not, on this card, at this acceptance rate.
+3. live_slots_min 2879 vs 2880: the 12-key cap costs exactly the priced 12 x 15 MiB; the floor sits
+   one slot above what the board leaves. REPORT-only observation: at 8 keys (344 cap) the same
+   board would have ~2940.
+
+**Harness disclosures (verbatim):**
+- The optional pair arm `g345-c1ctl` was MISLABELED in `m4c2_board.sh`: it ran the CANDIDATE tree
+  with `HYDRAGEN_V2_SPECPILOT=0` (ARM-START line: `build=/var/tmp/hydragen-m4c2/build-m4c2
+  engine_env=[HYDRAGEN_V2_SPECPILOT=0 ...]`), i.e. it is the c1sp0 same-binary control, not a ctl
+  run. The intended ctl C1 arm `g345-c1sp0` never ran. Both are REPORT-only arms; no scored arm is
+  affected. The 3 scorer FAILs on `g345-c1ctl` (canary 5/5 vs 1/1, specpilot-on, solo_spec_win>0)
+  are my scorer's clause block mis-assigning Arm-B-style binding clauses to that REPORT-only arm;
+  the original scorer is untouched and NOT re-scored (hard stop).
+- `m4c2_turns.py` looked for slug `g345-draft50` (sed residue from the 344 lineage) and found no
+  engine log: the per-turn T1-T4 table is missing from this packet (REPORT-only).
+- Board md5 stamping prints the candidate md5 at every lock-take regardless of arm (cosmetic).
+
+**State preserved for adjudication (nothing deleted, nothing re-run):**
+- Trees: `/var/tmp/hydragen-m4c2` @ pushed tip `65ffe5ad`, `/var/tmp/hydragen-m4c2ctl` @ `cda2e5ba`
+  (built, frozen, md5s banked; the ctl serve binary was never used by any arm — see disclosure).
+- Binaries: candidate serve `d08256c531d89e815defadb6535d3b14`, core_test
+  `21ad1235079aeb77b59f2859d38217a2`; ctl serve `e778d4c327411430954bb459b7fc2e98`, core_test
+  `4420818ae461e93acdfe28e342e5b076`.
+- Full telemetry in `/var/tmp/m4c2-logs/`: `table-m4c2-board.txt`, `clauses-m4c2-board.txt`,
+  `arm-g345-*.log`, `/var/tmp/opt328/logs/strata-g345-*-fix.log` (full engine logs incl. tele T
+  lines and census), `board-driver.log`, gate1/2/3 statuses + logs, all build logs.
+- `bench.lock` free; no GPU processes; branch tip `65ffe5ad` on origin.
 
 ## 3. Same-binary discipline
 - ctl tree `/var/tmp/hydragen-m4c2ctl` detached at `cda2e5ba`, built once, FROZEN:
@@ -175,6 +258,21 @@ STATUS: PENDING
 4. `spec_eager_fallbacks` demoted to REPORT on gate 4 Arm B (see §4).
 5. mp1's post-switch clause tests the RESET law (`turn_resets + 1`) per the ledger's own
    `set_multi_mode` text, not an adopt.
+6. mp probe clause alignment (`65ffe5ad`): the teardown `cudaMemGetInfo` slack clause fires only at
+   mp1, where the ledger table binds it; the probe had over-implemented it onto mp2/mp3. The mp1
+   clause is untouched and passes; mp2/mp3 keep the print as REPORT telemetry and keep leaks==0.
+7. Gate-4 optional pair: `g345-c1ctl` ran the CANDIDATE with SPECPILOT=0 (mislabeled arm line in
+   `m4c2_board.sh`), so the packet carries the same-binary C1 control but no ctl C1 control;
+   `g345-c1sp0` never ran. REPORT-only arms; scored arms unaffected.
+8. `m4c2_turns.py` slug residue (`g345-draft50`) left the per-turn T1-T4 table unproduced.
 
 ## 6. Handoff block
-(kept current if context compacts again)
+FINAL STATE (this worker is done): gates 1 PASS, 2 PASS, 3 PASS (run3), 4 **FAIL** — hard stop
+executed, no arm re-run, no bar edits. Verdict detail, full telemetry pointers and preserved state
+are in the gate 4 section. Branch tip `65ffe5ad` (pushed, ls-remote confirmed); ms01 trees and all
+logs preserved at `/var/tmp/hydragen-m4c2*` and `/var/tmp/m4c2-logs/`; `bench.lock` free.
+Adjudication entry points: (a) C1 FAIL is an implementation gap — the ledger's allocator scope is
+"1<=C<=4" but the solo arm stayed on M4-3A flat-conf `df_draft`, which collapses at conf 0.0;
+(b) C4 FAIL is the pre-registered policy economics — the k_i=1 floor at C=4 costs ~50 ms/window
+for +0.88 accepted tokens/stream at mean_acc 1.88; (c) live_slots_min missed by one slot at the
+12-key cap. The Architect owns the disposition.
