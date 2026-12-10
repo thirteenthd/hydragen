@@ -3263,6 +3263,23 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
         std::printf("tokens: %lld/%lld identical; worst state rel_L2 %.3e; rounds %lld accepted %lld\n",
                     (long long) tok_match, (long long) tok_total, worst_rel,
                     (long long) rounds_all, (long long) accepted_all);
+        {
+            const auto& ps = pool.stats();
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            std::printf("before teardown: device free %zu MiB | pool budget %lld minted %lld free %lld kv %lld "
+                        "state %lld cache %lld floor %lld outstanding %lld releases %lld double_gives %lld\n",
+                        f0 / MiB, (long long) ps.budget_chunks, (long long) ps.minted_chunks,
+                        (long long) ps.free_chunks, (long long) ps.kv_chunks, (long long) ps.state_chunks,
+                        (long long) ps.cache_chunks, (long long) ps.floor_chunks, (long long) ps.outstanding,
+                        (long long) ps.releases, (long long) ps.double_gives);
+            hook.close();
+            size_t f1 = 0, t1 = 0;
+            cudaMemGetInfo(&f1, &t1);
+            std::printf("after hook.close (graphs and execs destroyed): device free %zu MiB (returned %lld MiB)\n",
+                        f1 / MiB, (long long) (((int64_t) f1 - (int64_t) f0) / MiB));
+                        (void) t1;
+        }
     }
 
     size_t free_end = 0;
@@ -3270,15 +3287,6 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     const int64_t lost_mib = ((int64_t) free_start - (int64_t) free_end) / MiB;
     std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack 64)\n", free_start / MiB, free_end / MiB,
                 (long long) lost_mib);
-    {
-        const auto& ps = pool.stats();
-        std::printf("pool at teardown: budget %lld minted %lld free %lld kv %lld state %lld cache %lld floor %lld "
-                    "outstanding %lld releases %lld double_gives %lld\n",
-                    (long long) ps.budget_chunks, (long long) ps.minted_chunks, (long long) ps.free_chunks,
-                    (long long) ps.kv_chunks, (long long) ps.state_chunks, (long long) ps.cache_chunks,
-                    (long long) ps.floor_chunks, (long long) ps.outstanding, (long long) ps.releases,
-                    (long long) ps.double_gives);
-    }
     clause(lost_mib <= 64, "VRAM lost after teardown exceeds CUDA's noise");
     std::printf("SPEC GRAPH PROBE %s (sg%d, clause failures %lld)\n", sg_fail ? "FAIL" : "PASS", phase,
                 (long long) sg_fail);
