@@ -2115,10 +2115,8 @@ int run_spec_window_multi(Engine& E) {
         StepRow sr; sr.stream_id = r.id; sr.tokens = k + 1; sr.prefix_cells = pos0; sr.decode = true;
         srows.push_back(sr);
     }
-    if (!E.hook.begin_window(wrows, E.err)) { std::printf("ERR begin_window: %s\n", E.err.c_str()); return -1; }
-    WideBatchExecutor::Batch batch;
-    batch.rows = wrows.data(); batch.n_rows = (int) wrows.size();
-    batch.steps = srows.data(); batch.n_steps = (int) srows.size();
+    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR begin_window: %s\n", E.err.c_str()); return -1; }
+    StepBatch batch; batch.rows = srows;
     WideBatchExecutor::Stats st;
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
@@ -2161,8 +2159,7 @@ int run_spec_window_multi(Engine& E) {
         // on cs_ before the commit/flush below, exactly as the solo Fix B kick does.  Its taps (this
         // window's rows base..base+n_keep-1) are device-synced above.
         const bool cont = !eos && !r.stop_req &&
-                          r.produced + (int64_t) emitted.size() < r.max_new &&
-                          !E.cancel.load(std::memory_order_relaxed);
+                          r.produced + (int64_t) emitted.size() < r.max_new;
         if (cont && oi == C - 1 && r.sp_cool <= 0 &&
             r.produced + (int64_t) emitted.size() + 1 < r.max_new &&
             pos0 + n_keep + 8 < E.o.max_context) {
