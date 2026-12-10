@@ -88,7 +88,16 @@ STATUS: PENDING
 STATUS: PENDING
 
 ## 3. Same-binary discipline
-STATUS: PENDING (md5s stamped at lock-take; ctl frozen after gate 2)
+- ctl tree `/var/tmp/hydragen-m4c2ctl` detached at `cda2e5ba`, built once, FROZEN:
+  serve `e778d4c327411430954bb459b7fc2e98`, core_test `4420818ae461e93acdfe28e342e5b076`.
+- candidate tree `/var/tmp/hydragen-m4c2` checked out at the pushed tip `a7be0454`
+  (chain: cda2e5ba → 624e4e2a → 19c0cb44 → e46e020d → 658d7433 → 4ed316e9 → af5fe3c5 → a7be0454);
+  built clean (`build-m4c2-build4/5.log`, RC=0): serve `d08256c531d89e815defadb6535d3b14`,
+  core_test `11d0c5fe63a9692d860f25163c2813ca`. Gate 1/2/3/4 all run against these binaries;
+  md5s are re-stamped by each gate script at lock-take.
+- `--unit` pre-flight on this binary: `== unit: PASS (0 failures) ==` including
+  `[specpilot_alloc]` (the k_max ceiling expectations were wrong in the first draft — C>=3 gives
+  min(3, T_cap−C+1) = 3 at T_cap=8 — caught by the pre-flight before gate 1, fixed in `a7be0454`).
 
 ## 4. Harness lineage and mutations (verbatim)
 - Build: `m4c2_build.sh` cloned from `m4c1_build3.sh` by sed (paths only). The ratified flag set
