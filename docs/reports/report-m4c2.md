@@ -129,6 +129,11 @@ the print as REPORT telemetry and keep `kv==0 && pool==0` binding. Disclosed ver
 mp1 clause is untouched and passes.
 run3 (`g3-*-driver3`, tip `65ffe5ad`, core_test `21ad1235079aeb77b59f2859d38217a2`):
 **PASS** — `DONE-M4C2-GATE3 PASS`; mp1/mp2/mp3 all `clause failures 0`.
+(Log-lineage disclosure: `m4c2_gate3.sh` writes `gate3-status.txt` and `g3-mp{1,2,3}.log` under
+fixed names, so run1/run2 raw logs were superseded by run3 before this was noticed. The run3
+copies are now banked as `g3-mp*-run3.log` / `gate3-status-run3.txt` with a lineage note at
+`gate3-run-lineage-NOTE.txt`; the run1/run2 verdict lines and clause numbers quoted in this
+section were read from the live files at the time and are preserved verbatim here.)
 mp1: vram 417 <= 440, wait nodes 0, mode_switches 2, ring-reset + adopt clauses hold, lost 32 <= 64.
 mp2: 256/256 bit-identical ALL 4 streams at temp 0 AND temp 0.2 fixed seed, save_state rel_L2 clause
 PASS, `spec windows 442 rounds 1460 accepted 2588 mean_acc 1.77`, replays 17424 on one canonical
