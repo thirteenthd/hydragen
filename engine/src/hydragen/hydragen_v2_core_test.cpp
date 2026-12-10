@@ -12,6 +12,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
+#include "hydragen/dflash2_drafter.hpp"
 
 #include "strata/core/geometry.hpp"
 
@@ -30,6 +31,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <random>
+#include <limits>
+#include <chrono>
 
 namespace {
 
@@ -59,6 +63,11 @@ void sync_check(const char* where) {
     } while (0)
 
 #define OK(...) std::printf("  ok  "), std::printf(__VA_ARGS__), std::printf("\n")
+
+/// Wall clock in ms for the §343 M4-2 probe's draft timing (the drafter's own census is separate).
+static double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 const int64_t MiB = 1024 * 1024;
 
@@ -415,6 +424,62 @@ static void test_step_laws() {
           (long long) b.T(), (long long) b.cells());
 }
 
+// §343 M4-2: the DF2P v1 index parser, with no GPU and no real pack.  The parser is the drafter's whole
+// on-disk contract (magic, version, cfg keys, tensor table, and the shape gate that keeps a pack written
+// for a different drafter from being half-loaded), so it is unit-checked before any board time is spent.
+static void test_df2_index() {
+    std::printf("[dflash2_drafter]\n");
+    auto pack_of = [](const std::string& index) {
+        std::string out;
+        uint32_t h[3];
+        std::memcpy(h, "DF2P", 4); h[1] = 1; h[2] = (uint32_t) index.size();
+        out.append((const char*) h, 12);
+        out += index;
+        out.append(4096, 0);
+        return out;
+    };
+    const std::string good =
+        "cfg hidden 2560\ncfg layers 5\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
+        "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
+        "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+        "t layers.0.attn.q_proj.weight q4_0 4096 2560 0 5242880\n"
+        "t norm.weight f32 2560 1 5242880 10240\n";
+    {
+        const std::string blob = pack_of(good);
+        hydragen::Df2PackIndex idx;
+        std::string err;
+        CHECK(hydragen::df2_parse_index((const uint8_t*) blob.data(), blob.size(), idx, err),
+              "df2p parse of a valid index: %s", err.c_str());
+        CHECK(idx.N == 2560 && idx.L == 5 && idx.NH == 32 && idx.NKV == 8 && idx.HD == 128 &&
+              idx.I == 7680 && idx.window == 2048 && idx.rank == 256 && idx.mask_token == 248077 &&
+              idx.vocab == 248320, "df2p cfg scalars");
+        CHECK(idx.taps.size() == 5 && idx.taps[0] == 5 && idx.taps[4] == 45, "df2p taps");
+        CHECK(idx.tensors.size() == 2 && idx.data_bytes == 5242880 + 10240, "df2p tensor table");
+        CHECK(idx.find("norm.weight") != nullptr && idx.find("nope") == nullptr, "df2p find");
+    }
+    {   // the rejections: wrong magic, wrong version, a shape this drafter was not written for
+        std::string bad = pack_of(good);
+        bad[0] = 'X';
+        hydragen::Df2PackIndex idx;
+        std::string err;
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) bad.data(), bad.size(), idx, err),
+              "df2p rejects a wrong magic");
+        bad = pack_of(good);
+        uint32_t ver = 2;
+        std::memcpy(bad.data() + 4, &ver, 4);
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) bad.data(), bad.size(), idx, err),
+              "df2p rejects a wrong version");
+        std::string wrong = good;
+        wrong = wrong.replace(0, wrong.find('\n') + 1, "cfg hidden 4096\n");
+        const std::string blob2 = pack_of(wrong);
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) blob2.data(), blob2.size(), idx, err),
+              "df2p rejects a shape it was not written for");
+        const std::string trunc = pack_of(good);
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) trunc.data(), 8, idx, err),
+              "df2p rejects a pack shorter than its header");
+    }
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -424,6 +489,7 @@ int unit_tests() {
     test_pages_and_radix();
     test_state_pool_and_gate();
     test_step_laws();
+    test_df2_index();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -2074,6 +2140,462 @@ int tap_probe_mode(const std::string& spec, int64_t max_new, const std::vector<i
     return g_failures || leaks ? 1 : 0;
 }
 
+// ------------------------------------------------- §343 M4-2: the DFlash2 draft probe (gate 3 d1/d2/d3)
+//
+// One process, the real pack, the real target head.  d1 is the drafter's own census (VRAM, captured-graph
+// spin nodes, ms/round, mean_acc at temp 0) and rides inside the d2 run.  d2 is the lossless proof in fp32:
+// the SAME prompt at the SAME seed runs k=1 and spec, and the transcripts must be bit-identical (64/64) at
+// temp 0 AND at temp 0.2, with the final state within rel_L2 1e-5.  d3 is the bf16 sanity posture: no token
+// identity is claimed there (the §342 window-truncation law), only 0 NaN, exact pos_next/pos_out, a bounded
+// state norm ratio, and mean_acc >= 2.0.  Which clauses BIND depends on --gdn-state: fp32 scores d1+d2,
+// bf16 scores d1+d3; the other family prints as REPORTED.
+//
+// The drafts are the drafter's own (no planned corruption, no conf truncation: kd = min(--spec-k, 7)), so
+// mean_acc measures the real acceptance rate the gate names.  The verify sampler is the serve sampler's
+// arithmetic (argmax at temp 0; temperature softmax with one uniform draw per EMITTED token at temp > 0),
+// and both phases draw from identically seeded rngs in the same order, which is what makes the temp-0.2
+// comparison bit-reproducible rather than merely similar.
+//
+// Page law (the §342 M4-A ruling): every page a window touches is claimed BEFORE the run and the table is
+// pushed once; pages are never sealed mid-window here, so a spec window may cross a 64-token page boundary -
+// the mid-window crossing the ledger keeps OUT of serve is tested HERE, deliberately.
+int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& pack_path,
+                       const std::string& vocab_path, int kdraft, bool hits) {
+    std::printf("== M4-2 dflash2 probe: pack=%s gen=%lld k_draft=%d vocab=%s ==\n", pack_path.c_str(),
+                (long long) gen, kdraft, vocab_path.empty() ? "native" : vocab_path.c_str());
+    if (pack_path.empty()) { std::printf("--dflash2-probe wants --dflash2-pack <DF2P pack>\n"); return 2; }
+    if (kdraft < 1 || kdraft > 7) { std::printf("--spec-k for this probe must be 1..7\n"); return 2; }
+    std::string err;
+    std::vector<std::vector<int32_t>> prompts;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            prompts.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    const int64_t n_p = (int64_t) prompts.size();
+
+    size_t free_start = 0, total_b = 0;
+    cudaMemGetInfo(&free_start, &total_b);
+
+    // The whole open/run/close lives in one scope so the leak clause can measure the card AFTER every
+    // destructor has run: free-after must come back to free-before within CUDA's own noise.
+    int probe_rc = 0;
+    {
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.pack_dir = g_pack_dir;
+        mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+        mcfg.expert_profile = g_expert_profile;
+        if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+        // The drafter opens BEFORE the pool budget is read, exactly like serve: its VRAM is priced in, not
+        // discovered late.
+        hydragen::Dflash2Drafter drafter;
+        const double tc0 = now_ms();
+        if (!drafter.load(pack_path, 0, err)) { std::printf("DRAFTER LOAD FAIL: %s\n", err.c_str()); return 3; }
+        if (!drafter.bind_native(mc.embed(), mc.head(), (int64_t) kCompiledGeometry.n_vocab, err)) {
+            std::printf("DRAFTER BIND FAIL: %s\n", err.c_str());
+            return 3;
+        }
+        if (!vocab_path.empty() && !drafter.bind_vocab(vocab_path, err)) {
+            std::printf("DRAFTER VOCAB BIND FAIL: %s\n", err.c_str());
+            return 3;
+        }
+        if (!drafter.prepare(err)) { std::printf("DRAFTER PREPARE FAIL: %s\n", err.c_str()); return 3; }
+        std::printf("dflash2 drafter: layers=%d hidden=%d vram=%lld MiB head=%s graphs=%lld wait_nodes=%lld "
+                    "capture=%.1f ms load+capture=%.1f ms\n",
+                    (int) drafter.tap_layers().size(), drafter.hidden(), (long long) (drafter.vram_bytes() >> 20),
+                    vocab_path.empty() ? "native" : "vocab", (long long) drafter.graph_nodes,
+                    (long long) drafter.graph_wait_nodes, drafter.ms_capture, now_ms() - tc0);
+
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+        size_t free_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+        StreamStatePool states;
+        CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.gdn_bf16 = g_gdn_bf16;
+        hcfg.use_hits = hits;
+        hcfg.spec_invariant_pool = true;
+        hcfg.ple_gguf = g_ple_gguf;
+        hcfg.native_gguf = g_native_gguf;
+        int64_t max_cells = 0;
+        for (auto& p : prompts) max_cells = std::max(max_cells, (int64_t) p.size() + gen + 128);
+        max_cells = (max_cells + 63) / 64 * 64;
+        hcfg.max_cells = max_cells;
+        if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+            { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+        if (hits && !mc.fill_expert_tier(err))
+            { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+        if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+        if (!hook.enable_taps(drafter.tap_layers(), err)) { std::printf("ENABLE TAPS FAIL: %s\n", err.c_str()); return 2; }
+        WideBatchExecutor ex;
+        {
+            std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+            CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+        }
+        const int64_t n_vocab = kCompiledGeometry.n_vocab;
+        const int64_t n_qsa = (int64_t) kCompiledGeometry.n_qsa_layers();
+
+        struct PhaseResult {
+            std::vector<int32_t> gen;
+            std::vector<uint8_t> state;
+            int64_t pos_out = -1, pos_next = -999;
+            int64_t n_state = 0, n_conv = 0, n_ple = 0, n_idx = 0;
+            int64_t rounds = 0, proposed = 0, accepted = 0, nan = 0, draft_fails = 0;
+            double draft_ms = 0.0;
+            bool ok = false;
+        };
+
+        std::vector<float> lrow((size_t) n_vocab);
+        std::vector<double> pr((size_t) n_vocab);
+        auto sample = [&](const float* lg, double temp, std::mt19937_64& rng, int64_t& nan,
+                          int32_t& out) -> bool {
+            if (!lg) return false;
+            if (cudaMemcpy(lrow.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            if (temp <= 0.0) {
+                int32_t best = 0;
+                float bv = -std::numeric_limits<float>::infinity();
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                    if (lrow[(size_t) v] > bv) { bv = lrow[(size_t) v]; best = (int32_t) v; }
+                }
+                out = best;
+                return true;
+            }
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                if (std::isnan(lrow[(size_t) v])) { ++nan; continue; }
+                if (lrow[(size_t) v] > mx) mx = lrow[(size_t) v];
+            }
+            double sum = 0.0;
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                const double x = std::isnan(lrow[(size_t) v])
+                                     ? 0.0 : std::exp(((double) lrow[(size_t) v] - (double) mx) / temp);
+                pr[(size_t) v] = x;
+                sum += x;
+            }
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            const double x = u(rng) * sum;
+            double c = 0.0;
+            int32_t pick = (int32_t) (n_vocab - 1);
+            for (int64_t v = 0; v < n_vocab; ++v) { c += pr[(size_t) v]; if (c >= x) { pick = (int32_t) v; break; } }
+            out = pick;
+            return true;
+        };
+
+        // One phase on one stream id: prefill windows (chunk 16), then decode to `gen` tokens, k=1 or spec.
+        auto run_phase = [&](int64_t sid, const std::vector<int32_t>& prompt, double temp, uint64_t seed,
+                             bool use_spec, PhaseResult& R) -> bool {
+            R = PhaseResult{};
+            if (!hook.bind_stream(sid, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+            struct Run {
+                std::vector<int32_t> toks;
+                int64_t prompt_len = 0, pos = 0;
+                std::vector<std::vector<PageId>> pages;
+                std::vector<PageId> held_new;
+            } r;
+            r.toks = prompt;
+            r.prompt_len = (int64_t) prompt.size();
+            const int64_t gen_limit = r.prompt_len + gen;
+            auto ensure_page = [&](int64_t logical) -> bool {
+                for (int64_t l = (int64_t) r.pages.size(); l <= logical; ++l) {
+                    std::vector<PageId> pg((size_t) n_qsa, kNoPage);
+                    for (int64_t q = 0; q < n_qsa; ++q) {
+                        pg[(size_t) q] = kv.alloc_page((int) q);
+                        if (pg[(size_t) q] == kNoPage) return false;
+                        r.held_new.push_back(pg[(size_t) q]);
+                    }
+                    r.pages.push_back(std::move(pg));
+                }
+                return true;
+            };
+            auto push_tables = [&]() -> bool {
+                std::vector<PageId> all;
+                for (auto& pg : r.pages) for (PageId p : pg) all.push_back(p);
+                return hook.update_pages(sid, all, err);
+            };
+            std::mt19937_64 rng(seed);
+            int df_src_row = -1, df_src_n = 0;
+            int64_t df_src_pos = -1;
+            if (use_spec) drafter.begin_turn(r.toks.data(), r.prompt_len, 0);
+            while (r.pos < (int64_t) r.toks.size() && r.pos + 1 < gen_limit) {
+                const int64_t pos0 = r.pos;
+                int kd = 0;
+                int32_t drafts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (use_spec && df_src_n >= 1 && df_src_pos + df_src_n == pos0) {
+                    int32_t dtmp[8];
+                    float ptmp[8];
+                    const double t0 = now_ms();
+                    bool okd = drafter.draft_launch(hook.tap_row(df_src_row), df_src_n, df_src_pos,
+                                                    r.toks[pos0], err);
+                    if (okd) okd = drafter.draft_finish(dtmp, ptmp, err);
+                    R.draft_ms += now_ms() - t0;
+                    if (okd) {
+                        ++R.rounds;
+                        kd = std::min(kdraft, (int) drafter.ndraft());
+                        for (int j = 0; j < kd; ++j) {
+                            if (dtmp[j] < 0) { kd = j; break; }
+                            drafts[j] = dtmp[j];
+                        }
+                        R.proposed += kd;
+                    } else {
+                        if (R.draft_fails < 4) std::printf("  draft FAIL pos %lld: %s\n", (long long) pos0, err.c_str());
+                        ++R.draft_fails;
+                        err.clear();
+                    }
+                }
+                if (pos0 + kd + 1 >= gen_limit) kd = (int) std::max<int64_t>(0, gen_limit - pos0 - 1);
+                for (int64_t l = pos0 / geo.page_tokens; l <= (pos0 + kd) / geo.page_tokens; ++l)
+                    if (!ensure_page(l)) { std::printf("POOL REFUSED (page)\n"); return false; }
+                if (!push_tables()) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
+                std::vector<CompositionHook::WindowRow> wrows;
+                wrows.reserve((size_t) kd + 1);
+                wrows.push_back({sid, r.toks[pos0], pos0, pos0 == 0, true, false});
+                for (int j = 0; j < kd; ++j)
+                    wrows.push_back({sid, drafts[j], pos0 + 1 + j, false, true, true});
+                if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
+                StrataBatch batch{StrataSeq::Decode, (int) wrows.size()};
+                StepExecutor::WindowStats st;
+                if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
+                if (!hook.finish_window(st, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
+                int n_keep = 1;
+                std::vector<int32_t> emitted;
+                bool bad = false;
+                for (int j = 0; j <= kd; ++j) {
+                    int32_t t = -1;
+                    if (!sample(hook.logits_row((size_t) j), temp, rng, R.nan, t)) { bad = true; break; }
+                    if (j == 0 || t == drafts[j - 1]) {
+                        emitted.push_back(t);
+                        n_keep = j + 1;
+                    } else break;
+                }
+                if (bad) { std::printf("logits/sample fail\n"); return false; }
+                if (kd > 0) {
+                    if (!hook.commit_speculative(sid, n_keep, ex.stream(), err)) { std::printf("commit_speculative fail: %s\n", err.c_str()); return false; }
+                    if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("commit sync\n"); return false; }
+                }
+                for (size_t j = 0; j < emitted.size(); ++j) {
+                    const int64_t at = pos0 + 1 + (int64_t) j;
+                    if (at >= r.prompt_len && at < gen_limit) R.gen.push_back(emitted[j]);
+                    if (at < (int64_t) r.toks.size()) r.toks[(size_t) at] = emitted[j];
+                    else r.toks.push_back(emitted[j]);
+                }
+                r.pos = pos0 + n_keep;
+                if (use_spec) {
+                    drafter.note_tokens(emitted.data(), (int) emitted.size(), pos0 + 1);
+                    R.accepted += n_keep;
+                    df_src_row = 0;
+                    df_src_n = n_keep;
+                    df_src_pos = pos0;
+                    if (kd == 0) {   // the k=1 rows just run enter the ring; a spec window's rows ride the next draft
+                        if (!drafter.context_from_dev(hook.tap_row(0), 1, pos0, err)) {
+                            std::printf("  ctx feed FAIL pos %lld: %s\n", (long long) pos0, err.c_str());
+                            err.clear();
+                        }
+                        df_src_row = 0;
+                        df_src_n = 1;
+                        df_src_pos = pos0;
+                    }
+                }
+                if (use_spec && kd > 0) { /* nothing else: the committed rows are the next draft's block input */ }
+            }
+            if (use_spec && !r.toks.empty()) { /* transcript kept for the next turn's LCP; phases here are single-turn */ }
+            R.state.resize((size_t) hook.state_bytes(sid));
+            if (!hook.save_state(sid, R.state.data(), &R.pos_out, ex.stream())) { std::printf("save_state fail\n"); return false; }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("state sync\n"); return false; }
+            R.n_state = hook.state_gdn_state_bytes();
+            R.n_conv = hook.state_gdn_conv_bytes();
+            R.n_ple = hook.state_ple_bytes();
+            R.n_idx = hook.state_idx_bytes();
+            if (R.state.size() >= 8) std::memcpy(&R.pos_next, R.state.data() + R.state.size() - 8, 8);
+            hook.unbind_stream(sid);
+            for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+            R.ok = true;
+            return true;
+        };
+
+        // Accumulators across prompts, scored once at the bottom.
+        int64_t t0_match = 0, t0_total = 0, t02_match = 0, t02_total = 0;
+        int64_t nan_all = 0, rounds_t0 = 0, proposed_t0 = 0, accepted_t0 = 0;
+        int64_t rounds_t02 = 0, accepted_t02 = 0, draft_fails = 0;
+        int64_t posnext_exact = 1, posout_exact = 1;
+        double worst_rel = 0.0, worst_norm_ratio = 0.0, draft_ms_t0 = 0.0, draft_ms_all = 0.0;
+        const uint64_t kSeed = 0x5EED1234ull;
+        for (int64_t i = 0; i < n_p; ++i) {
+            std::printf("-- prompt %lld (%lld tokens)\n", (long long) i, (long long) prompts[(size_t) i].size());
+            PhaseResult A, B, C, D;
+            if (!run_phase(0, prompts[(size_t) i], 0.0, 0, false, A)) return 3;
+            if (!run_phase(0, prompts[(size_t) i], 0.0, 0, true, B)) return 3;
+            if (!run_phase(0, prompts[(size_t) i], 0.2, kSeed, false, C)) return 3;
+            if (!run_phase(0, prompts[(size_t) i], 0.2, kSeed, true, D)) return 3;
+            auto cmp = [&](const PhaseResult& X, const PhaseResult& Y, const char* tag) {
+                if (X.state.size() != Y.state.size()) { std::printf("STATE SIZE %s\n", tag); ++g_failures; return; }
+                // The real walk: offsets in tile order.
+                size_t at = 0;
+                auto walk = [&](int64_t bytes, bool bf16, const char* name) {
+                    double na = 0.0, nb = 0.0, d2 = 0.0;
+                    for (int64_t e = 0; e < (bf16 ? bytes / 2 : bytes / 4); ++e) {
+                        double a, b;
+                        if (bf16) {
+                            uint16_t ua = *(const uint16_t*) (X.state.data() + at + (size_t) e * 2);
+                            uint16_t ub = *(const uint16_t*) (Y.state.data() + at + (size_t) e * 2);
+                            uint32_t fa = (uint32_t) ua << 16, fb = (uint32_t) ub << 16;
+                            float x, y;
+                            std::memcpy(&x, &fa, 4);
+                            std::memcpy(&y, &fb, 4);
+                            a = x; b = y;
+                        } else {
+                            float x, y;
+                            std::memcpy(&x, X.state.data() + at + (size_t) e * 4, 4);
+                            std::memcpy(&y, Y.state.data() + at + (size_t) e * 4, 4);
+                            a = x; b = y;
+                        }
+                        na += a * a;
+                        nb += b * b;
+                        d2 += (a - b) * (a - b);
+                    }
+                    const double rel = nb > 0 ? std::sqrt(d2 / nb) : (d2 > 0 ? 1.0 : 0.0);
+                    const double ra = std::sqrt(na), rb = std::sqrt(nb);
+                    const double ratio = (ra > 0 && rb > 0) ? std::max(ra / rb, rb / ra) : (ra == rb ? 1.0 : 9.9);
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (ratio > worst_norm_ratio) worst_norm_ratio = ratio;
+                    if (rel > 1e-5 || ratio > 1.05)
+                        std::printf("  %s %s rel_L2 %.3e norm_ratio %.4f\n", tag, name, rel, ratio);
+                    at += (size_t) bytes;
+                };
+                walk(Y.n_state, g_gdn_bf16, "gdn_state");
+                walk(Y.n_conv, false, "gdn_conv");
+                walk(Y.n_ple, false, "ple_hist");
+                walk(Y.n_idx, false, "idx");
+                if (X.pos_next != Y.pos_next) {
+                    posnext_exact = 0;
+                    std::printf("  %s POS_NEXT %lld vs %lld\n", tag, (long long) X.pos_next, (long long) Y.pos_next);
+                }
+                if (X.pos_out != Y.pos_out) {
+                    posout_exact = 0;
+                    std::printf("  %s POS_OUT %lld vs %lld\n", tag, (long long) X.pos_out, (long long) Y.pos_out);
+                }
+            };
+            cmp(A, B, "t0");
+            cmp(C, D, "t0.2");
+            for (size_t j = 0; j < A.gen.size() && j < B.gen.size(); ++j)
+                if (A.gen[j] == B.gen[j]) ++t0_match;
+            t0_total += (int64_t) std::min(A.gen.size(), B.gen.size());
+            for (size_t j = 0; j < C.gen.size() && j < D.gen.size(); ++j)
+                if (C.gen[j] == D.gen[j]) ++t02_match;
+            t02_total += (int64_t) std::min(C.gen.size(), D.gen.size());
+            if (A.gen.size() != B.gen.size() || C.gen.size() != D.gen.size()) {
+                std::printf("  GEN LEN MISMATCH t0 %zu/%zu t0.2 %zu/%zu\n", A.gen.size(), B.gen.size(),
+                            C.gen.size(), D.gen.size());
+            }
+            nan_all += A.nan + B.nan + C.nan + D.nan;
+            draft_fails += B.draft_fails + D.draft_fails;
+            rounds_t0 += B.rounds;
+            proposed_t0 += B.proposed;
+            accepted_t0 += B.accepted;
+            rounds_t02 += D.rounds;
+            accepted_t02 += D.accepted;
+            draft_ms_t0 += B.draft_ms;
+            draft_ms_all += B.draft_ms + D.draft_ms;
+            std::printf("  t0: gen %zu/%zu match %lld | t0.2: gen %zu/%zu match %lld | spec rounds %lld/%lld acc %lld/%lld\n",
+                        A.gen.size(), B.gen.size(), (long long) t0_match, C.gen.size(), D.gen.size(),
+                        (long long) t02_match, (long long) B.rounds, (long long) D.rounds,
+                        (long long) B.accepted, (long long) D.accepted);
+        }
+
+        const int64_t vram_mib = (int64_t) (drafter.vram_bytes() >> 20);
+        const double mean_acc_t0 = rounds_t0 ? (double) accepted_t0 / (double) rounds_t0 : 0.0;
+        const double mean_acc_t02 = rounds_t02 ? (double) accepted_t02 / (double) rounds_t02 : 0.0;
+        const double ms_per_round = rounds_t0 ? draft_ms_t0 / (double) rounds_t0 : 999.0;
+        std::printf("dflash2 census: vram_mib %lld head %s graphs %lld wait_nodes %lld capture_ms %.1f ctx_ms %.1f "
+                    "rounds %lld/%lld proposed %lld accepted %lld/%lld mean_acc %.2f/%.2f draft_ms %.1f (%.2f ms/r)\n",
+                    (long long) vram_mib, vocab_path.empty() ? "native" : "vocab",
+                    (long long) drafter.graph_nodes, (long long) drafter.graph_wait_nodes,
+                    drafter.ms_capture, drafter.ms_ctx, (long long) rounds_t0, (long long) rounds_t02,
+                    (long long) proposed_t0, (long long) accepted_t0, (long long) accepted_t02,
+                    mean_acc_t0, mean_acc_t02, draft_ms_all, ms_per_round);
+
+        // Clause table. BINDING follows the posture: fp32 scores d1+d2, bf16 scores d1+d3.
+        const bool fp32 = !g_gdn_bf16;
+        auto clause = [&](const char* name, bool pass, bool binding, const char* detail) {
+            std::printf("dflash2 clause %-28s %s %s  %s\n", name, pass ? "PASS" : "FAIL",
+                        binding ? "BINDING" : "reported", detail);
+            if (!pass && binding) ++g_failures;
+        };
+        char buf[192];
+        std::snprintf(buf, sizeof buf, "vram %lld MiB <= 480", (long long) vram_mib);
+        clause("d1 vram <= 480 MiB", vram_mib <= 480, true, buf);
+        std::snprintf(buf, sizeof buf, "graphs %lld, wait nodes %lld", (long long) drafter.graph_nodes,
+                      (long long) drafter.graph_wait_nodes);
+        clause("d1 graphs 0 spin nodes", drafter.graph_nodes > 0 && drafter.graph_wait_nodes == 0, true, buf);
+        std::snprintf(buf, sizeof buf, "%.2f ms/round <= 3.5 over %lld rounds", ms_per_round, (long long) rounds_t0);
+        clause("d1 <= 3.5 ms/round", rounds_t0 > 0 && ms_per_round <= 3.5, true, buf);
+        std::snprintf(buf, sizeof buf, "mean_acc(temp0) %.2f >= 2.0", mean_acc_t0);
+        clause("d1 mean_acc >= 2.0 (temp0)", rounds_t0 > 0 && mean_acc_t0 >= 2.0, true, buf);
+        std::snprintf(buf, sizeof buf, "temp0 %lld/%lld bit-identical (gen %lld)", (long long) t0_match,
+                      (long long) t0_total, (long long) gen);
+        clause("d2 64/64 tokens temp0", fp32 && t0_total == n_p * gen && t0_match == t0_total, fp32, buf);
+        std::snprintf(buf, sizeof buf, "temp0.2 seed %llu: %lld/%lld bit-identical", (unsigned long long) kSeed,
+                      (long long) t02_match, (long long) t02_total);
+        clause("d2 64/64 tokens temp0.2", fp32 && t02_total == n_p * gen && t02_match == t02_total, fp32, buf);
+        std::snprintf(buf, sizeof buf, "worst rel_L2 %.3e < 1e-5", worst_rel);
+        clause("d2 rel_L2 < 1e-5", fp32 && worst_rel < 1e-5, fp32, buf);
+        std::snprintf(buf, sizeof buf, "NaN %lld", (long long) nan_all);
+        clause("d3 0 NaN", !fp32 && nan_all == 0, !fp32, buf);
+        std::snprintf(buf, sizeof buf, "pos_next exact %s, pos_out exact %s", posnext_exact ? "yes" : "NO",
+                      posout_exact ? "yes" : "NO");
+        clause("d3 exact pos_next", !fp32 && posnext_exact && posout_exact, !fp32, buf);
+        std::snprintf(buf, sizeof buf, "worst state norm ratio %.4f <= 1.25", worst_norm_ratio);
+        clause("d3 norm ratio <= 1.25", !fp32 && worst_norm_ratio <= 1.25, !fp32, buf);
+        std::snprintf(buf, sizeof buf, "mean_acc(temp0.2) %.2f >= 2.0", mean_acc_t02);
+        clause("d3 mean_acc >= 2.0 (temp0.2)", !fp32 && rounds_t02 > 0 && mean_acc_t02 >= 2.0, !fp32, buf);
+        std::snprintf(buf, sizeof buf, "draft failures %lld", (long long) draft_fails);
+        clause("draft launches all succeed", draft_fails == 0, true, buf);
+
+        ex.close();
+        hook.close();
+        kv.close();
+        states.close();
+        pool.close();
+        mc.close();
+        probe_rc = g_failures ? 1 : 0;
+    }
+    // The leak clause: after every destructor, the card must be back where it started within CUDA's noise.
+    size_t free_end = 0, total_end = 0;
+    cudaDeviceSynchronize();
+    cudaMemGetInfo(&free_end, &total_end);
+    {
+        const int64_t lost_mib = (int64_t) ((free_start > free_end ? free_start - free_end : 0) >> 20);
+        std::printf("dflash2 clause %-28s %s %s  free %zu -> %zu MiB (lost %lld MiB, slack 64)\n", "0 leaks",
+                    lost_mib <= 64 ? "PASS" : "FAIL", "BINDING", lost_mib, lost_mib);
+        if (lost_mib > 64) ++g_failures;
+    }
+    std::printf("DFLASH2 PROBE %s (g_failures %d)\n", g_failures ? "FAIL" : "PASS", g_failures);
+    return probe_rc || g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2100,6 +2622,9 @@ int main(int argc, char** argv) {
     std::vector<int> spec_plan = {1, 2, 3, 4, 2, 1, 4, 3};
     int spec_score = kScoreC2A;   // §342 M4-A posture (Architect ruling msg_cb6d22d5d465): c2a | c2b4 | c2b8
     std::vector<int> tap_layers = {5, 15, 25, 35, 45};
+    // §343 M4-2 probe knobs: inert unless --dflash2-probe is on the command line.
+    std::string df2_pack, df2_vocab;
+    int64_t df2_gen = 64;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -2138,6 +2663,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--tap-probe wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--tap-probe";
+        } else if (a == "--dflash2-probe") {       // §343 M4-2: the DFlash2 draft probe (d1/d2/d3)
+            if (i + 1 >= argc) { std::printf("--dflash2-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--dflash2-probe";
         } else if (a == "--spec-k") {
             if (i + 1 >= argc) { std::printf("--spec-k wants a run length\n"); return 2; }
             spec_k = std::atoi(argv[++i]);
@@ -2162,6 +2691,15 @@ int main(int argc, char** argv) {
             logits_out = argv[++i];
         } else if (a == "--hits") {
             hits = true;                                // GPU-resident expert hits (the speed arm)
+        } else if (a == "--dflash2-pack") {
+            if (i + 1 >= argc) { std::printf("--dflash2-pack wants a path\n"); return 2; }
+            df2_pack = argv[++i];
+        } else if (a == "--dflash2-vocab") {
+            if (i + 1 >= argc) { std::printf("--dflash2-vocab wants a path\n"); return 2; }
+            df2_vocab = argv[++i];
+        } else if (a == "--dflash2-gen") {
+            if (i + 1 >= argc) { std::printf("--dflash2-gen wants a count\n"); return 2; }
+            df2_gen = std::atoll(argv[++i]);
         } else {
             mode = a;
         }
@@ -2176,6 +2714,8 @@ int main(int argc, char** argv) {
     if (mode == "--decode") return decode_mode(decode_spec, max_new, logits_out, hits, prefill_chunk, bulk_rows);
     if (mode == "--spec-verify-probe") return spec_probe_mode(decode_spec, max_new, spec_k, spec_plan, hits, spec_score);
     if (mode == "--tap-probe") return tap_probe_mode(decode_spec, max_new, tap_layers, hits);
+    if (mode == "--dflash2-probe")
+        return dflash2_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "

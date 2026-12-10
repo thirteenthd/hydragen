@@ -184,6 +184,18 @@ public:
     /// and `update_pages` before the call, so the device page table covers the whole chunk.
     /// `logits_stride` > 0 also runs the head at every that-many-th cell of the chunk and calls
     /// `on_logits(cb_ctx, absolute_position, logits)`; 0 runs it for the last cell only (the answer token).
+    /// §343 M4-2: zero-VRAM prompt-tap capture.  A non-null `tap_cap` asks the pass to also capture the
+    /// DFlash2 tap features (the same df2_tap_gr fold the window path takes at enable_taps layers) for the
+    /// chunk rows that fall in [first_pos, first_pos+n_rows), straight into pinned HOST memory.  Inactive
+    /// (0 B allocated, 0 extra kernels) when null.  When set: at each tap layer, right after the FFN
+    /// combine, <= 64-row tiles run into one 64*N*4 B device scratch and cudaMemcpyAsync into `host`
+    /// (row-major [row][tap][N]); the scratch is freed at bulk_close, so the capture costs <= 100 MiB of
+    /// pinned host RAM and 0 B of permanent VRAM.
+    struct BulkTapCapture {
+        int64_t first_pos = 0;      ///< absolute cell of host row 0
+        int64_t n_rows = 0;         ///< rows to capture: [first_pos, first_pos + n_rows)
+        float* host = nullptr;      ///< pinned host, n_rows * n_taps * N floats
+    };
     bool bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                       std::string& err, int64_t logits_stride = 0,
                       void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr,
@@ -197,7 +209,8 @@ public:
                       /// The caller gets the checkpoint the sealed boundary needs without a second save_state and
                       /// without a second pass, so the prompt's last cells ride the chunk that was running
                       /// anyway.  -1/nullptr is the dc5b2a0e single-chunk path, byte for byte.
-                      int64_t snap_at = -1, void* snap_host = nullptr);
+                      int64_t snap_at = -1, void* snap_host = nullptr,
+                      const BulkTapCapture* tap_cap = nullptr);
 
     struct BulkStats {
         int64_t chunks = 0;           ///< prompt chunks the pass has read
@@ -775,12 +788,16 @@ private:
     bool bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
                             std::string& err, int64_t logits_stride,
                             void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                            void* cb_ctx, int64_t snap_at, void* snap_host);
+                            void* cb_ctx, int64_t snap_at, void* snap_host,
+                            const BulkTapCapture* tap_cap);
 
     // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
     // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout
     // (counts|start|dst|tok, then the u64 group pointers) so the grouped launch reads it the same way.
     struct Pf {
+        // §343 M4-2: the prompt-tap capture's device scratch (64*N*4 B), allocated only when a chunk runs
+        // with a non-null BulkTapCapture and freed by bulk_free_buffers.  Null = never armed.
+        float* tap_scratch = nullptr;
         // residual-stream and mixer buffers, one row per prompt cell
         float *R = nullptr, *xn = nullptr, *emb = nullptr, *mixed = nullptr, *bo = nullptr, *shared = nullptr;
         float *ple = nullptr, *inj = nullptr, *inj2 = nullptr, *rs = nullptr, *lo = nullptr;

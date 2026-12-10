@@ -465,16 +465,14 @@ bool Dflash2Drafter::capture(int n, std::string& err) {
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2 drafter: begin capture"; return false; }
     sk::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     sk::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block's tables in one launch, before the split
-    fork_ = cs2_ != nullptr;
-    if (fork_) {
-        cudaEventRecord(ev_fork_, cs_);
-        cudaStreamWaitEvent(cs2_, ev_fork_, 0);
-    }
-    bool ok = record_context(tap_landing_, n, fork_ ? cs2_ : cs_, err, false);
-    if (fork_) cudaEventRecord(ev_join_, cs2_);
-    if (ok) ok = record_block(cs_, err, false);
-    if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
+    // v007 wait-node law (counted the way composition.cpp:1378 counts the decode graph's nodes): a captured
+    // graph must carry NO event/wait-class node.  A cs2_ fork/join inside the capture would land exactly such
+    // nodes (EventRecord/EventWaitHandle), so the graphs are captured single-stream on cs_: record_context,
+    // record_block, the selector fork and the head all replay in one launch, kernel/memcpy/memset nodes only.
+    // The cs2_ machinery stays for the eager paths; fork_ stays false for the whole capture.
     fork_ = false;
+    bool ok = record_context(tap_landing_, n, cs_, err, false);
+    if (ok) ok = record_block(cs_, err, false);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
@@ -482,6 +480,18 @@ bool Dflash2Drafter::capture(int n, std::string& err) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("dflash2 drafter: capture: ") + cudaGetErrorString(ce);
         return false;
+    }
+    // d1 census: node count and the wait-class count, taken the same way the v2 decode graph census takes it.
+    if (size_t nn = 0; cudaGraphGetNodes(graph, nullptr, &nn) == cudaSuccess) {
+        graph_nodes += (int64_t) nn;
+        std::vector<cudaGraphNode_t> nd(nn);
+        if (cudaGraphGetNodes(graph, nd.data(), &nn) == cudaSuccess)
+            for (auto node : nd) {
+                cudaGraphNodeType ty = cudaGraphNodeTypeKernel;
+                if (cudaGraphNodeGetType(node, &ty) != cudaSuccess) continue;
+                const int raw = (int) ty;
+                if (raw == 0x06 || raw == 0x07 || raw == 0x08 || raw == 0x0c) ++graph_wait_nodes;
+            }
     }
     cudaGraphDestroy(graph);
     cudaGraphUpload(exec_[n], cs_);
@@ -552,12 +562,16 @@ void Dflash2Drafter::begin_turn(const int32_t* prompt_ids, int64_t prompt_len, i
     const int64_t want = std::min(adopt_pos, std::min<int64_t>(prompt_len, (int64_t) ring_toks_.size()));
     while (lcp < want && ring_toks_[(size_t) lcp] == prompt_ids[(size_t) lcp]) ++lcp;
     if (adopt_pos > 0 && lcp >= adopt_pos) {
-        ring_toks_.resize((size_t) adopt_pos);          // the adopted prefix's K/V stays: keep the epoch
+        // The adopted prefix's K/V stays: keep the epoch, and the transcript keeps exactly the adopted
+        // prefix - the prompt's remaining cells are appended below, not duplicated over it.
+        ring_toks_.resize((size_t) adopt_pos);
+        if (adopt_pos < prompt_len)
+            ring_toks_.insert(ring_toks_.end(), prompt_ids + adopt_pos, prompt_ids + prompt_len);
     } else {
         ++epoch_;                                       // O(1): every stale slot of every layer stops matching its tag
         ring_toks_.clear();
+        ring_toks_.insert(ring_toks_.end(), prompt_ids, prompt_ids + prompt_len);
     }
-    ring_toks_.insert(ring_toks_.end(), prompt_ids, prompt_ids + prompt_len);
 }
 
 void Dflash2Drafter::note_tokens(const int32_t* ids, int64_t n, int64_t pos0) {

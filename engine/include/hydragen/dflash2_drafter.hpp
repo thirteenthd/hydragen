@@ -82,6 +82,9 @@ public:
     bool bind_vocab(const std::string& vocab_file, std::string& err);
 
     const std::vector<int>& tap_layers() const { return idx_.taps; }
+    int hidden() const { return idx_.N; }
+    int64_t ctx_window() const { return idx_.window; }   // the drafter's attention window (2048)
+    size_t tap_row_floats() const { return (size_t) idx_.taps.size() * (size_t) idx_.N; }
     int64_t vram_bytes() const { return vram_; }
     bool loaded() const { return blob_ != nullptr; }
     bool bound() const { return bound_; }
@@ -120,6 +123,8 @@ public:
     int64_t rounds = 0;
     double ms_draft = 0.0, ms_ctx = 0.0, ms_capture = 0.0;
     int64_t ctx_rows = 0;
+    int64_t graph_nodes = 0;        // nodes across exec_[1..8] (the d1 graph census)
+    int64_t graph_wait_nodes = 0;   // wait-class nodes; the v007 law says this must be 0
 
 private:
     bool alloc(std::string& err);

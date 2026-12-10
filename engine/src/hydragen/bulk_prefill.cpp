@@ -542,6 +542,7 @@ void CompositionHook::bulk_free_buffers() {
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
     f(p.deq_w); f(p.xh); f(p.xbf); f(p.hc_xn16); f(p.hc_lo16); f(p.hc_gated); f(p.bounds_dev);
     f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
+    f(p.tap_scratch); p.tap_scratch = nullptr;   // §343 M4-2: the prompt-tap capture scratch (armed passes only)
     // §334-C1 Step 2: the fused arm's buffers (file-scope: composition.hpp is outside this line's ownership).
     f(pf_fused_xa); f(pf_fused_ha); f(pf_fused_scratch);
     pf_fused_xa = pf_fused_ha = pf_fused_scratch = nullptr;
@@ -1326,7 +1327,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
 bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                    cudaStream_t s, std::string& err, int64_t logits_stride,
                                    void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                   void* cb_ctx, int64_t snap_at, void* snap_host) {
+                                   void* cb_ctx, int64_t snap_at, void* snap_host, const BulkTapCapture* tap_cap) {
     if (snap_host != nullptr && (snap_at <= 0 || snap_at >= n)) {
         // A block with no interior boundary is a caller bug, and silently skipping the capture would hand
         // ck_save an uninitialised block.  Refuse loudly instead.
@@ -1335,13 +1336,14 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
         return false;
     }
     return bulk_prefill_range(stream_id, tokens, n, pos0, s, err, logits_stride, on_logits, cb_ctx,
-                              snap_at, snap_host);
+                              snap_at, snap_host, tap_cap);
 }
 
 bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
                                          cudaStream_t s, std::string& err, int64_t logits_stride,
                                          void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                         void* cb_ctx, int64_t snap_at, void* snap_host) {
+                                         void* cb_ctx, int64_t snap_at, void* snap_host,
+                                         const BulkTapCapture* tap_cap) {
     if (!pf_) { err = "bulk_prefill: the pass is not open"; return false; }
     if (n <= 0 || n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
     auto it = streams_.find(stream_id);
@@ -2721,6 +2723,37 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
         if (pf_dbg_) pf_ck("combine");
         nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
         nan_scan(layer, "ffn out", p.bo, (size_t) n * N);
+        if (tap_cap && taps_on_) {
+            // §343 M4-2: the zero-VRAM prompt-tap capture, at exactly the point the window path takes its
+            // tap (composition.cpp:2787, right after the combine and before any later fold of bo into R).
+            // Rows of THIS chunk that fall in the capture window go through the same shipped df2_tap_gr in
+            // <= 64-row tiles into one 64*N*4 B scratch, then straight to pinned host.  Inactive callers
+            // (tap_cap == null, the shipped default) run zero extra kernels and allocate zero bytes here.
+            const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
+            const int64_t lo = std::max<int64_t>(pos0, tap_cap->first_pos);
+            const int64_t hi = std::min<int64_t>(pos0 + n, tap_cap->first_pos + tap_cap->n_rows);
+            if (slot >= 0 && hi > lo) {
+                const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
+                if (!p.tap_scratch &&
+                    cudaMalloc((void**) &p.tap_scratch, (size_t) 64 * (size_t) N * sizeof(float)) != cudaSuccess) {
+                    p.tap_scratch = nullptr;
+                    err = "bulk: the prompt-tap capture scratch could not be allocated";
+                    return false;
+                }
+                for (int64_t r0 = lo - pos0; r0 < hi - pos0; r0 += 64) {
+                    const int tr = (int) std::min<int64_t>(64, hi - pos0 - r0);
+                    sk::df2_tap_gr(p.R + (size_t) r0 * HC * N, HC * N, p.bo + (size_t) r0 * N, N,
+                                   p.inj2 + (size_t) r0 * HC, HC, p.tap_scratch, N, tr, N, (int) HC, (void*) s);
+                    const int64_t abs_row = pos0 + r0;
+                    float* dst = tap_cap->host + ((abs_row - tap_cap->first_pos) * nt + (int64_t) slot) * N;
+                    if (cudaMemcpyAsync(dst, p.tap_scratch, (size_t) tr * N * sizeof(float),
+                                        cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                        err = "bulk: the prompt-tap capture copy failed";
+                        return false;
+                    }
+                }
+            }
+        }
         if (layer + 1 == g.n_layers) {
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
             if (pf_dbg_) pf_ck("gr_write");

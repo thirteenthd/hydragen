@@ -27,6 +27,7 @@
 // replaces that), and there is no drafter, no session save/restore, no prompt-cache and no vision path.  A
 // config that asks for those gets a note at start-up, not a silent ignore.
 #include "hydragen/composition.hpp"
+#include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/step_executor.hpp"
@@ -116,6 +117,13 @@ struct Options {
     // re-reads its whole prompt; three costs 3 state blocks per conversation (63 MiB each at bf16).
     int64_t prefix_cache_depth = 3;
     int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
+    // §343 M4-2: the DFlash2 drafter.  ALL default-OFF: no flag, no drafter, no taps, no spec window - the
+    // shipped path stays byte-identical to the pre-M4-2 binary.  --draft dflash2 + --draft-model <pack> arm
+    // it; --spec K caps the verify window (T = 1 + k_draft <= K, clamped 1..8); --draft-conf P truncates the
+    // draft where the cumulative product of the drafter's own confidences falls below P.
+    std::string draft, draft_model, draft_vocab;
+    int spec = 6;
+    float draft_conf = 0.0f;
     std::vector<std::string> ignored;
 };
 
@@ -157,6 +165,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--tier-mib") { if (!take("--tier-mib")) return false; o.tier_mib = atoll(v.c_str()); i += 1; }
         else if (a == "--no-residency") o.residency = false;
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
+        // §343 M4-2: the drafter flags.  --draft-model keeps the legacy --dflash2-gguf alias; --draft-vocab
+        // keeps --mtp-draft-vocab.  None of them is in the ignored list once parsed.
+        else if (a == "--draft") { if (!take("--draft")) return false; o.draft = v; i += 1; }
+        else if (a == "--draft-model" || a == "--dflash2-gguf") { if (!take(a.c_str())) return false; o.draft_model = v; i += 1; }
+        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") { if (!take(a.c_str())) return false; o.draft_vocab = v; i += 1; }
+        else if (a == "--spec") { if (!take("--spec")) return false; o.spec = atoi(v.c_str()); i += 1; }
+        else if (a == "--draft-conf") { if (!take("--draft-conf")) return false; o.draft_conf = (float) atof(v.c_str()); i += 1; }
         else if (a == "--residency-epoch") { if (!take("--residency-epoch")) return false; o.res_epoch = atoll(v.c_str()); i += 1; }
         else if (a == "--residency-swaps") { if (!take("--residency-swaps")) return false; o.res_swaps = atoll(v.c_str()); i += 1; }
         // §328f: the decode path's PCIe expert share, and the tier's unequal per-layer split.  Both opt-in; with
@@ -327,6 +342,18 @@ struct Slot {
     // §336-C2 (4): the prime breakdown describes admission, so it prints once per request.  The shipped trigger
     // (`fed + 1 >= prompt_tokens`) stayed true for every decode row of a bulk-prefilled slot and reprinted it.
     bool pr_printed = false;
+    // §343 M4-2: DFlash2 drafter state for this conversation.  The drafter is ONE engine-wide ring, so each
+    // slot carries the pointers the next draft needs: which window row last fed the drafter (its tap row is
+    // the block input), how many committed rows that launch must record, and the pinned prompt-tap capture
+    // the bulk pass filled for this request's prompt (freed at the first draft, or at end_slot).
+    bool df_started = false;           // begin_turn has run for this turn
+    int df_src_row = -1;               // tap row index of the last committed row (hook.tap_row argument)
+    int df_src_n = 0;                  // committed rows since the last draft (draft_launch n_new)
+    int64_t df_src_pos = -1;           // position of the FIRST of those rows (df_src_pos + df_src_n == pos)
+    float* df_host_taps = nullptr;     // pinned prompt-tap capture (bulk-routed prompts only)
+    int64_t df_taps_first = 0, df_taps_rows = 0;
+    bool df_taps_ready = false;
+    int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
 };
 
 struct Engine {
@@ -346,6 +373,14 @@ struct Engine {
     // telemetry
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
     double ms_window_sum = 0.0;
+    // §343 M4-2: the drafter and its census.  draft_on is false unless --draft dflash2 armed it, and every
+    // speculative path in run_window is gated on it, so the shipped posture never touches these.
+    hydragen::Dflash2Drafter drafter;
+    bool draft_on = false, draft_vocab_head = false;
+    int k_draft_max = 5;
+    bool draft_multi = false;          // latched once a non-single-slot window is seen (ring invalidated once)
+    int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
+    double df_ms = 0.0;
     // §328 A1 probe: the serve-side walls the hook cannot see - the logits read-back (one synchronous
     // n_vocab-float DtoH per window row, into pageable host memory) and the bulk pass's open/close.
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
@@ -1194,9 +1229,13 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     if (r.solo && announce) {
         // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered>
         //      <reused> <hits> <lookups> <ram_blobs> <file_blobs> <file_mb> <prompt_read>
-        std::printf("DONE %lld %lld %lld %lld %s 0 0 %lld %lld %lld %lld %lld 0 %lld\n",
+        // §343 M4-2: the two draft fields carry this request's speculative counts (accepted = draft tokens
+        // that survived verify, offered = draft tokens proposed).  SPEC-OFF leaves both at 0, so the line is
+        // the pre-M4-2 bytes exactly.
+        std::printf("DONE %lld %lld %lld %lld %s %lld %lld %lld %lld %lld %lld %lld 0 %lld\n",
                     (long long) r.produced, (long long) r.prompt_tokens, (long long) r.prompt_ms,
                     (long long) r.decode_ms, finish,
+                    (long long) r.df_taken, (long long) r.df_offered,
                     (long long) r.adopted_cells,
                     hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
     } else if (announce) {
@@ -1232,6 +1271,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     }
     E.hook.unbind_stream(r.id);
     for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
+    if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
     // §336-B2: bidirectional expert-tier elasticity.  The §336-A guard only ever SHRINKS the tier; these lines
@@ -1473,6 +1513,26 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     const int64_t pr_pos0 = r.pos;
     const double pr_ck0 = pd ? E.ck_save_ms : 0.0;
     const double pr_l0 = pd ? now_ms() : 0.0;
+    // §343 M4-2: the zero-VRAM prompt-tap capture.  A solo C1 prompt routed through the bulk pass has its
+    // last `window - 1` prompt cells tapped BY THE PASS ITSELF (df2_tap_gr against the pass's own
+    // R/bo/inj2, in <= 64-row tiles into one 640 KiB scratch, then cudaMemcpyAsync into pinned host):
+    // <= 100 MiB of per-request RAM, 0 B of permanent VRAM, and 0 extra kernels for every caller that
+    // passes null - the shipped bulk path is untouched.  If the pinned buffer cannot be had, the capture
+    // is simply skipped and the drafter feeds from the window-path taps alone.
+    CompositionHook::BulkTapCapture cap;
+    bool cap_on = false;
+    if (E.draft_on && r.solo && r.pos < boundary) {
+        const int64_t first = std::max<int64_t>(0, r.prompt_tokens - (E.drafter.ctx_window() - 1));
+        const size_t bytes = (size_t) (r.prompt_tokens - first) * E.drafter.tap_row_floats() * sizeof(float);
+        if (bytes <= (size_t) 100 * 1024 * 1024 &&
+            cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
+            cap.first_pos = first;
+            cap.n_rows = r.prompt_tokens - first;
+            cap_on = true;
+            r.df_host_taps = cap.host;
+            r.df_taps_first = first;
+        }
+    }
     while (r.pos < boundary) {
         const int64_t pos = r.pos;
         int64_t take = std::min<int64_t>(max_chunk, boundary - pos);
@@ -1534,7 +1594,8 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // anyway and the routed-expert stream happens once.  With tail == 0 this is the dc5b2a0e call exactly
         // (snap_at -1, no block).
         if (!E.hook.bulk_prefill(r.id, r.toks.data() + pos, take + tail, pos, E.ex.stream(), E.err,
-                                 0, nullptr, nullptr, tail > 0 ? take : -1, snap)) {
+                                 0, nullptr, nullptr, tail > 0 ? take : -1, snap,
+                                 cap_on ? &cap : nullptr)) {
             if (snap) ck_retire_block(E, snap, snap_bytes, true);
             std::printf("ERR bulk_prefill: %s\n", E.err.c_str());
             std::fflush(stdout);
@@ -1597,6 +1658,15 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     if (r.pos == boundary && !r.keys.empty()) {
         ck_save(E, r, "bulk-end");
     }
+    // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
+    // window path still owes (the unabsorbed tail, if any) arrive through the window feed rule instead.
+    if (cap_on && r.pos > cap.first_pos) {
+        r.df_taps_rows = r.pos - cap.first_pos;
+        r.df_taps_ready = true;
+    } else if (cap_on && r.df_host_taps) {
+        cudaFreeHost(r.df_host_taps);
+        r.df_host_taps = nullptr;
+    }
     if (pd) {
         r.pr_bulk = true;
         r.pr_chunks += now_ms() - pr_l0;
@@ -1606,8 +1676,234 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     return true;
 }
 
+// ------------------------------------------------------------------ §343 M4-2: the draft round
+// C1 engage / C4 safe fallback.  The drafter is ONE engine-wide ring (one transcript, one K/V store), so a
+// draft round is legal only while a single conversation owns the card: a pure single-slot decode window.
+// Anything else - two streams in flight, a stream inside its prompt - runs the standard k=1 window, and the
+// first such window after a drafted run invalidates the ring epoch once, so the next C1 turn starts clean.
+void df_begin(Engine& E, Slot& r) {
+    if (r.df_started) return;
+    r.df_started = true;
+    E.drafter.begin_turn(r.toks.data(), r.prompt_tokens, r.pos);
+    r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
+}
+
+// Draft one round for the solo decoding slot: feed the bulk-captured prompt rows if they are still waiting,
+// replay exec_[n_new] over the last committed rows' taps, and collect the picks.  Returns the number of
+// drafts (0 = run the standard k=1 window instead; a draft failure never fails the request).
+int df_draft(Engine& E, Slot& r, int32_t* out) {
+    const int64_t pos0 = r.pos;
+    if (!r.df_started) df_begin(E, r);
+    if (r.df_taps_ready) {
+        // The bulk pass captured this prompt's taps into pinned host (row-major [row][tap][N]); they feed the
+        // ring before the first draft, and the buffer is freed the moment they are in - per-request RAM, not
+        // a resident hold.  The pass's D2H copies rode the executor stream, so drain it first.
+        if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) return 0;
+        std::string ferr;
+        if (!E.drafter.context_from_host(r.df_host_taps, r.df_taps_rows, r.df_taps_first, ferr))
+            std::fprintf(stderr, "v2 draft: prompt tap feed failed: %s\n", ferr.c_str());
+        r.df_taps_ready = false;
+        if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+    }
+    // The block's input rows are the rows committed since the last draft, and they must end exactly at the
+    // slot's next cell - the invariant every path maintains (df_src_pos + df_src_n == pos).
+    if (r.df_src_n < 1 || r.df_src_row < 0 || r.df_src_pos + r.df_src_n != pos0) return 0;
+    if (pos0 + 8 >= E.o.max_context) return 0;
+    std::string derr;
+    const double t0 = now_ms();
+    if (!E.drafter.draft_launch(E.hook.tap_row((size_t) r.df_src_row), r.df_src_n, r.df_src_pos,
+                                r.toks[(size_t) pos0], derr)) {
+        std::fprintf(stderr, "v2 draft: launch failed: %s\n", derr.c_str());
+        return 0;
+    }
+    int32_t d[8]; float p[8];
+    if (!E.drafter.draft_finish(d, p, derr)) {
+        std::fprintf(stderr, "v2 draft: finish failed: %s\n", derr.c_str());
+        return 0;
+    }
+    E.df_ms += now_ms() - t0;
+    int kd = std::min(E.k_draft_max, E.drafter.ndraft());
+    double cum = 1.0;
+    for (int j = 0; j < kd; ++j) {
+        if (d[j] < 0) { kd = j; break; }
+        if (E.o.draft_conf > 0.0f) {
+            cum *= (double) p[j];
+            if (cum < (double) E.o.draft_conf) { kd = j; break; }   // this pick and the ones behind it are untrusted
+        }
+    }
+    // Page-edge cap (§334-B3 law, matching the k=1 cap at the window builder): a spec window never crosses a
+    // 64-token page boundary mid-window, so the seal/ck_save/claim work always lands at k == 0.
+    const int64_t into = pos0 % E.geo.page_tokens;
+    if (into != 0 && (int64_t) kd + 1 > E.geo.page_tokens - into) kd = (int) (E.geo.page_tokens - into) - 1;
+    if (kd < 1) return 0;
+    for (int j = 0; j < kd; ++j) out[j] = d[j];
+    return kd;
+}
+
+// One speculative window: 1 anchor row + kd draft rows (WindowRow::speculative), verified against the
+// target's own logits with the slot's own sampler, then committed as a prefix.  The page-boundary work is
+// the k=1 law verbatim at k == 0; the draft rows never cross a boundary because df_draft capped them.
+bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
+    const int64_t pos0 = r.pos;
+    if (pos0 % E.geo.page_tokens == 0) {
+        if (pos0 > 0) {
+            const int64_t logical = pos0 / E.geo.page_tokens - 1;
+            if ((int64_t) r.keys.size() <= logical) {
+                seal_pages(E, r, logical);
+                if (!no_window_save())
+                    ck_save(E, r, "window");
+            }
+        }
+        bool got = claim_page(E, r);
+        if (!got && !E.ckpt.empty()) {
+            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+            E.ckpt.clear();
+            ++E.prefix_pressure;
+            got = claim_page(E, r);
+        }
+        if (!got) {
+            std::printf("ERR OVERLOADED the pool refused a KV page\n");
+            std::fflush(stdout);
+            return false;
+        }
+        if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+    }
+    std::vector<CompositionHook::WindowRow> wrows;
+    std::vector<StepRow> srows;
+    wrows.reserve((size_t) kd + 1);
+    srows.reserve((size_t) kd + 1);
+    {
+        CompositionHook::WindowRow w;
+        w.stream_id = r.id; w.token = r.toks[(size_t) pos0]; w.pos = pos0; w.first = (pos0 == 0);
+        w.need_logits = true;
+        wrows.push_back(w);
+    }
+    for (int j = 0; j < kd; ++j) {
+        CompositionHook::WindowRow w;
+        w.stream_id = r.id; w.token = drafts[j]; w.pos = pos0 + j + 1; w.first = false;
+        w.need_logits = true; w.speculative = true;
+        wrows.push_back(w);
+    }
+    for (const auto& w : wrows) {
+        StepRow sr; sr.stream_id = r.id; sr.tokens = 1; sr.prefix_cells = w.pos; sr.decode = true;
+        srows.push_back(sr);
+    }
+    if (v2_trace()) {
+        std::fprintf(stderr, "trace window: rows=%zu feeding=1 spec=%d slot=%d pos=%lld\n",
+                     wrows.size(), kd, r.id, (long long) pos0);
+        std::fflush(stderr);
+    }
+    StepBatch batch; batch.rows = srows;
+    if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
+        std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
+    }
+    WideBatchExecutor::Stats st;
+    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+    }
+    if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
+        std::printf("ERR finish_window: %s\n", E.err.c_str()); return false;
+    }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    ++E.windows;
+    E.rows_total += (int64_t) wrows.size();
+    E.ms_window_sum += st.ms_window;
+    // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
+    // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
+    // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
+    // row whose sample disagrees with the draft: rows 0..j ran on correct inputs, and row j's own sample is
+    // the bonus token that replaces the bad draft, so n_keep = j + 1 rows commit.
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    std::vector<float> row((size_t) n_vocab), first_row;
+    std::vector<int32_t> emitted;
+    emitted.reserve((size_t) kd + 1);
+    int n_keep = kd + 1;
+    for (int j = 0; j <= kd; ++j) {
+        const float* lg = E.hook.logits_row((size_t) j);
+        if (!lg) { std::printf("ERR no logits for slot %d\n", r.id); return false; }
+        cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+        if (j == 0) first_row = row;
+        const int32_t t = sample_row(row.data(), n_vocab, r, r.rng);
+        emitted.push_back(t);
+        n_keep = j + 1;
+        if (j < kd && t != drafts[j]) break;
+        if (std::find(E.eos_ids.begin(), E.eos_ids.end(), t) != E.eos_ids.end() && !r.ignore_eos) break;
+        if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
+    }
+    if (!E.hook.commit_speculative((int64_t) r.id, n_keep, E.ex.stream(), E.err)) {
+        std::printf("ERR commit_speculative: %s\n", E.err.c_str()); return false;
+    }
+    if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    // Census, transcript, and the source rows for the next draft.  The committed rows' K/V rides inside the
+    // next exec_[n] graph (record_context is captured in it), so there is no separate feed here - and the
+    // REJECTED rows were never fed at all, which is the whole point of the tagged ring.
+    ++E.df_rounds;
+    E.df_proposed += kd;
+    E.df_accepted += n_keep;
+    r.df_offered += kd;
+    r.df_taken += n_keep - 1;
+    E.drafter.note_tokens(emitted.data(), (int64_t) emitted.size(), pos0 + 1);
+    r.pos = pos0 + n_keep;
+    r.df_src_row = 0; r.df_src_n = n_keep; r.df_src_pos = pos0;
+    // Emit, in order, exactly the k=1 protocol: T/BT per token, the EOS/length/cancel ends, the parity
+    // instrument on token one.  A batch slot's admission rode an earlier prefill window (engage requires a
+    // pure decode slot), so the BADM block cannot fire here and is deliberately not repeated.
+    for (size_t j = 0; j < emitted.size(); ++j) {
+        const int32_t best = emitted[j];
+        const int64_t fed = pos0 + (int64_t) j;
+        ++r.produced;
+        if (r.produced == 1) log_logit_topk(r, first_row.data(), n_vocab, best);   // §334-B3 parity instrument
+        if (r.produced == 1 && E.o.res_break_swaps >= 0)
+            E.hook.residency_break(E.o.res_break_swaps);
+        const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), best) != E.eos_ids.end();
+        if (v2_trace()) {
+            std::fprintf(stderr, "trace out %s: slot=%d tok=%d fed=%lld produced=%lld spec\n",
+                         r.solo ? "T" : "BT", r.id, (int) best, (long long) fed, (long long) r.produced);
+            std::fflush(stderr);
+        }
+        if (r.solo || !r.admission_done) std::printf("T %d\n", (int) best);
+        else std::printf("BT %d %d\n", r.id, (int) best);
+        std::fflush(stdout);
+        if (eos && !r.ignore_eos) { log_eos_stop(r, best, fed); end_slot(E, r, "stop"); return true; }
+        if (r.produced >= r.max_new) { end_slot(E, r, "length"); return true; }
+        if (r.stop_req) { end_slot(E, r, "cancel"); return true; }
+        r.toks.push_back(best);
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ the window
 bool run_window(Engine& E) {
+    // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
+    // drafts; every other window shape runs the standard path, and the first such window after a drafted
+    // run drops the ring epoch once so the next C1 turn starts clean (M4-3 moves the multi-stream rings).
+    if (E.draft_on) {
+        int n_act = 0, only = -1;
+        bool pure_decode = true;
+        for (auto& r : E.slots)
+            if (r.active && r.pos < (int64_t) r.toks.size()) {
+                ++n_act; only = r.id;
+                if (r.pos < r.prompt_tokens) pure_decode = false;
+            }
+        if (n_act == 1 && pure_decode) {
+            E.draft_multi = false;
+            Slot& r = E.slots[(size_t) only];
+            if (r.max_new - r.produced > 1) {
+                int32_t dset[8];
+                const int kd = df_draft(E, r, dset);
+                if (kd > 0) {
+                    if (!run_spec_window(E, r, dset, kd)) return false;
+                    return true;
+                }
+            }
+        } else if (!E.draft_multi) {
+            E.draft_multi = true;
+            E.drafter.invalidate_ring();
+            for (auto& r : E.slots) {
+                r.df_started = false; r.df_src_row = -1; r.df_src_n = 0; r.df_src_pos = -1;
+            }
+        }
+    }
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
     int n_feeding = 0;
@@ -1743,6 +2039,22 @@ bool run_window(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    // §343 M4-2: the drafter's window feed.  A single-slot window's rows are consecutive cells, and the tap
+    // capture (enable_taps armed at start-up) left their tap rows in tap_dev_ - feed them into the ring now,
+    // while the taps are fresh.  This covers prompt cells (the draft block only ever carries the LAST
+    // committed row) and k=1 decode rows (a failed draft must not leave a hole in the ring).  Spec windows
+    // never reach here: their rejected rows must stay out of the ring, and their committed rows ride inside
+    // the next draft graph's record_context.
+    if (E.draft_on && !wrows.empty()) {
+        bool one_slot = true;
+        for (const auto& w : wrows) if (w.stream_id != wrows[0].stream_id) { one_slot = false; break; }
+        Slot& fr = E.slots[(size_t) wrows[0].stream_id];
+        if (one_slot && fr.solo) {
+            if (!fr.df_started) df_begin(E, fr);
+            if (!E.drafter.context_from_dev(E.hook.tap_row(0), (int64_t) wrows.size(), wrows[0].pos, E.err))
+                std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
+        }
+    }
 
     // PP: prompt progress, one line per slot per window that read prompt cells.  server.py's #481 watchdog
     // ends an engine that prints nothing for silence_s + tokens/PP_FLOOR_TOK_S (300 + 335 s on a 16,763-token
@@ -1872,6 +2184,11 @@ bool run_window(Engine& E) {
             // to a slot - the §327 C2 fill 0.13 collapse (server.py:2443 kill set, v1 generate.cpp:21066).
             if (r.stop_req) { end_slot(E, r, "cancel"); continue; }
             r.toks.push_back(best);
+            // §343 M4-2: this row's tap (row wi of the window just run) is the block input for the next
+            // draft, and it is the single committed row since the last draft.  A chunked prompt block
+            // overwrites this per emitting row, so it ends on the block's last row - the cell the draft
+            // anchors from.
+            if (E.draft_on) { r.df_src_row = (int) wi; r.df_src_n = 1; r.df_src_pos = fed; }
         }
     }
     return true;
@@ -1945,6 +2262,49 @@ int main(int argc, char** argv) {
         }
     }
     if (!E.mc.open(mc, E.err)) { std::fprintf(stderr, "ERR model load: %s\n", E.err.c_str()); return 3; }
+
+    // §343 M4-2: the DFlash2 drafter, opened BEFORE the free-VRAM query and the expert tier, so its ~445 MiB
+    // (324 MiB pack blob + 84.5 MiB K/V rings + scratch/logits) is priced into the 12 GB tier budget instead
+    // of being discovered at the first draft.  With no --draft flag this block allocates nothing and the
+    // free_b query below sees exactly the pre-M4-2 card state.
+    if (!o.draft.empty() && o.draft != "none") {
+        if (o.draft != "dflash2") {
+            std::fprintf(stderr, "ERR --draft %s: the v2 core drafts with dflash2 only\n", o.draft.c_str());
+            return 3;
+        }
+        if (o.draft_model.empty()) {
+            std::fprintf(stderr, "ERR --draft dflash2 needs --draft-model <DF2P pack>\n");
+            return 3;
+        }
+        if (!E.drafter.load(o.draft_model, 0, E.err)) {
+            std::fprintf(stderr, "ERR drafter load: %s\n", E.err.c_str());
+            return 3;
+        }
+        if (!E.drafter.bind_native(E.mc.embed(), E.mc.head(), (int64_t) kCompiledGeometry.n_vocab, E.err)) {
+            std::fprintf(stderr, "ERR drafter bind: %s\n", E.err.c_str());
+            return 3;
+        }
+        if (!o.draft_vocab.empty()) {
+            E.draft_vocab_head = true;
+            if (!E.drafter.bind_vocab(o.draft_vocab, E.err)) {
+                std::fprintf(stderr, "ERR drafter vocab bind: %s\n", E.err.c_str());
+                return 3;
+            }
+        }
+        if (!E.drafter.prepare(E.err)) {
+            std::fprintf(stderr, "ERR drafter prepare: %s\n", E.err.c_str());
+            return 3;
+        }
+        E.draft_on = true;
+        E.k_draft_max = std::min(7, std::max(0, o.spec - 1));   // ledger 343: T = 1 + k_draft <= K
+        std::fprintf(stderr, "hydragen v2 serve draft: dflash2 layers=%d hidden=%d vram=%lld MiB head=%s "
+                             "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f\n",
+                     (int) E.drafter.tap_layers().size(), E.drafter.hidden(),
+                     (long long) (E.drafter.vram_bytes() >> 20), E.draft_vocab_head ? "vocab" : "native",
+                     (long long) E.drafter.graph_nodes, (long long) E.drafter.graph_wait_nodes,
+                     E.drafter.ms_capture, E.k_draft_max, (double) o.draft_conf);
+        std::fflush(stderr);
+    }
 
     E.geo = KvPageGeometry::for_model(kCompiledGeometry, 64, E.err);
     E.n_qsa = kCompiledGeometry.n_qsa_layers();
@@ -2067,6 +2427,13 @@ int main(int argc, char** argv) {
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
     }
     if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::fprintf(stderr, "ERR hook open: %s\n", E.err.c_str()); return 3; }
+    // §343 M4-2: the drafter reads the target's tap rows (taps {5,15,25,35,45}) out of the window path, so
+    // the hook must own the tap buffer before the first window.  SPEC-OFF never calls enable_taps: tap_bytes
+    // stays 0 and the window hot path is the §342 path verbatim.
+    if (E.draft_on && !E.hook.enable_taps(E.drafter.tap_layers(), E.err)) {
+        std::fprintf(stderr, "ERR enable_taps: %s\n", E.err.c_str());
+        return 3;
+    }
     std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
     if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
 
@@ -2382,6 +2749,22 @@ int main(int argc, char** argv) {
                      (long long) hs.spec_commits, (long long) hs.spec_rollbacks,
                      (long long) hs.spec_replay_rows, (long long) hs.tap_launches,
                      (long long) E.hook.spec_snap_bytes_total());
+        // §343 M4-2: the draft census.  `accepted` counts the tokens each spec step advanced (the accepted
+        // drafts plus the bonus token), so mean_acc = accepted / rounds is tokens per draft step.  With no
+        // --draft flag every field is 0 and mode is off: the line exists to prove the shipped posture spent
+        // nothing.  `spec_windows`/`spec_rollbacks` are the hook's own counters, so the C4 clause
+        // (spec_windows == 0 on C4, > 0 on C1) scores off this line and the spec line above it.
+        std::fprintf(stderr, "v2 serve draft: mode %s vram_mib %lld head %s rounds %lld proposed %lld "
+                             "accepted %lld mean_acc %.2f draft_ms %.1f (%.2f ms/r) ctx_ms %.1f "
+                             "spec_windows %lld spec_rollbacks %lld\n",
+                     E.draft_on ? "dflash2" : "off",
+                     (long long) (E.draft_on ? (E.drafter.vram_bytes() >> 20) : 0),
+                     E.draft_vocab_head ? "vocab" : "native",
+                     (long long) E.df_rounds, (long long) E.df_proposed, (long long) E.df_accepted,
+                     E.df_rounds ? (double) E.df_accepted / (double) E.df_rounds : 0.0,
+                     E.df_ms, E.df_rounds ? E.df_ms / (double) E.df_rounds : 0.0,
+                     E.drafter.ms_ctx,
+                     (long long) hs.spec_windows, (long long) hs.spec_rollbacks);
         if (v2_tele())
             std::fprintf(stderr, "v2 tele serve: logits read-back %.1f ms over %lld rows (%.2f ms/row) | "
                                  "bulk_open %lld x mean %.1f ms | bulk_close %lld x mean %.1f ms\n",
