@@ -2370,15 +2370,21 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
                     if (!ensure_page(l)) { std::printf("POOL REFUSED (page)\n"); return false; }
                 if (!push_tables()) { std::printf("update_pages fail: %s\n", err.c_str()); return false; }
                 std::vector<CompositionHook::WindowRow> wrows;
+                std::vector<StepRow> srows;
                 wrows.reserve((size_t) kd + 1);
+                srows.reserve((size_t) kd + 1);
                 wrows.push_back({sid, r.toks[pos0], pos0, pos0 == 0, true, false});
                 for (int j = 0; j < kd; ++j)
                     wrows.push_back({sid, drafts[j], pos0 + 1 + j, false, true, true});
+                for (const auto& w : wrows) {
+                    StepRow sr; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = w.pos; sr.decode = true;
+                    srows.push_back(sr);
+                }
                 if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return false; }
-                StrataBatch batch{StrataSeq::Decode, (int) wrows.size()};
-                StepExecutor::WindowStats st;
+                StepBatch batch; batch.rows = srows;
+                WideBatchExecutor::Stats st;
                 if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return false; }
-                if (!hook.finish_window(st, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
+                if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return false; }
                 if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("window sync\n"); return false; }
                 int n_keep = 1;
                 std::vector<int32_t> emitted;
@@ -2589,7 +2595,8 @@ int dflash2_probe_mode(const std::string& spec, int64_t gen, const std::string& 
     {
         const int64_t lost_mib = (int64_t) ((free_start > free_end ? free_start - free_end : 0) >> 20);
         std::printf("dflash2 clause %-28s %s %s  free %zu -> %zu MiB (lost %lld MiB, slack 64)\n", "0 leaks",
-                    lost_mib <= 64 ? "PASS" : "FAIL", "BINDING", lost_mib, lost_mib);
+                    lost_mib <= 64 ? "PASS" : "FAIL", "BINDING", free_start >> 20, free_end >> 20,
+                    (long long) lost_mib);
         if (lost_mib > 64) ++g_failures;
     }
     std::printf("DFLASH2 PROBE %s (g_failures %d)\n", g_failures ? "FAIL" : "PASS", g_failures);

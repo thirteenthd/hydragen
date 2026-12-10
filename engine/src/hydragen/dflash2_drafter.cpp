@@ -110,7 +110,7 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
     }
     if (out.tensors.empty()) { err = "df2p: the index holds no tensors"; return false; }
     if (out.NH != 32 || out.NKV != 8 || out.HD != 128 || out.rank != 256 || out.N != 2560 || out.L > 8 ||
-        out.window + 16 > kRing) {
+        out.window + 16 > Dflash2Drafter::kRing) {
         err = "df2p: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
