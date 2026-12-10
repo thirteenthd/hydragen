@@ -129,6 +129,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                            std::string& err) {
     if (open_) { err = "CompositionHook::open: already open"; return false; }
     model_ = &model; kv_ = &kv; states_ = &states; cfg_ = cfg;
+    // §346 M4-4A: the GPU Top-64 lever comes from Config (serve arms it from HYDRAGEN_V2_GPU_TOPK; the
+    // core_test arms leave it false and keep the shipped full-row read-back byte-for-byte).
+    gpu_topk_ = cfg.gpu_topk;
+    std::fprintf(stderr, "hydragen v2 composition: 346 M4-4A - GPU_TOPK %d (0 = the shipped full-row "
+                         "D2D + CPU sample_row path)\n", (int) gpu_topk_);
     // §336-C1: the decode-parity switches, read once here (never per layer).  Default-ON, and every one of
     // them restores the 10e9ab46 path exactly at =0 (rule #4402): DEC_FAST off keeps the blocking hit-event
     // wait, the host miss-zeroing and the standalone moe_hit_add; PCIE_STAGED off keeps pcie_mode 1;
@@ -501,6 +506,17 @@ bool CompositionHook::alloc_window(std::string& err) {
         !host_pin((void**) &h_w_, (size_t) MT_ * K * 4, "h_w", err) ||
         !host_pin((void**) &h_ymiss_, (size_t) MT_ * K * N * 4, "h_ymiss", err) ||
         !host_pin((void**) &ple_emb_rows_, (size_t) MT_ * sk::NG_N_EMBD * 4, "ple_emb_rows", err)) return false;
+    // §346 M4-4A: the GPU Top-64 scratch + mapped pinned output, ONLY with the lever on.  Device scratch is
+    // MT_ x 32 x 64 pairs (256 KiB at MT_=16); the output is MT_ x 64 val/id pairs (8 KiB), written by the
+    // stage-2 kernel straight into host-addressable pinned memory.
+    if (gpu_topk_) {
+        if (!alloc((void**) &topk_scratch_val_, (size_t) MT_ * v2k::kTopkBlocksPerRow * v2k::kTopk, 4,
+                   "topk_scratch_val") ||
+            !alloc((void**) &topk_scratch_id_, (size_t) MT_ * v2k::kTopkBlocksPerRow * v2k::kTopk, 4,
+                   "topk_scratch_id")) return false;
+        if (!host_pin((void**) &h_topk_val_, (size_t) MT_ * v2k::kTopk * 4, "h_topk_val", err) ||
+            !host_pin((void**) &h_topk_id_, (size_t) MT_ * v2k::kTopk * 4, "h_topk_id", err)) return false;
+    }
     if (cudaEventCreate(&ev_pub_) != cudaSuccess ||
         cudaEventCreate(&ev_sh_fork_) != cudaSuccess ||
         cudaEventCreate(&ev_sh_join_) != cudaSuccess) {
@@ -535,7 +551,8 @@ void CompositionHook::free_window() {
                    (void*) kcur_, (void*) vcur_, (void*) scores_, (void*) sel_, (void*) attn_scratch_,
                    (void*) head_logits_, (void*) router_logits_, (void*) ids_dev_, (void*) w_dev_,
                    (void*) sh_gate_, (void*) sh_up_, (void*) sh_g_, (void*) parts_dev_, (void*) ple_scratch_win_,
-                   (void*) xq_, (void*) xil_, (void*) one_dev_, (void*) res_dev_ };
+                   (void*) xq_, (void*) xil_, (void*) one_dev_, (void*) res_dev_,
+                   (void*) topk_scratch_val_, (void*) topk_scratch_id_ };
     for (void* p : ps) if (p) cudaFree(p);
     R_ = xn_ = emb_ = mixed_ = head_mixed_ = bo_ = shared_ = ple_win_ = ple_val_win_ = ple_key_win_ = nullptr;
     inj_ = inj2_ = rs_ = lo_ = nullptr;
@@ -547,12 +564,15 @@ void CompositionHook::free_window() {
     sh_gate_ = sh_up_ = sh_g_ = parts_dev_ = nullptr;
     ple_scratch_win_ = nullptr;
     xq_ = xil_ = nullptr; one_dev_ = nullptr;
+    topk_scratch_val_ = topk_scratch_id_ = nullptr;
     void* hs[] = { (void*) h_tok_, (void*) h_step_, (void*) h_pos_, (void*) h_x_, (void*) h_ids_, (void*) h_w_,
-                   (void*) h_ymiss_, (void*) h_res_dev_, (void*) ple_emb_rows_ };
+                   (void*) h_ymiss_, (void*) h_res_dev_, (void*) ple_emb_rows_,
+                   (void*) h_topk_val_, (void*) h_topk_id_ };
     for (void* p : hs) if (p) cudaFreeHost(p);
     h_tok_ = h_step_ = h_pos_ = h_ids_ = nullptr;
     h_x_ = h_w_ = h_ymiss_ = nullptr;
     ple_emb_rows_ = nullptr;
+    h_topk_val_ = h_topk_id_ = nullptr;
     h_res_dev_ = nullptr; res_dev_ = nullptr;
     if (ev_pub_) { cudaEventDestroy(ev_pub_); ev_pub_ = nullptr; }
     if (plan_dev_) cudaFree(plan_dev_);
@@ -3429,11 +3449,23 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // The copy-out stays per row and per stream - row wi's logits belong in ITS stream's buffer - but it walks
     // the emit list, and slice k is the row the head wrote for emit_[k].  A row that emits nothing leaves its
     // buffer untouched; the serve loop only reads that buffer after sample_row, which a pure prompt window skips.
-    for (int k = 0; k < ne; ++k) {
-        StreamCtx& c = streams_.at(rows[emit_[k]].stream_id);
-        if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) k * g.n_vocab, (size_t) g.n_vocab * 4,
-                            cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
-            err = "finish_window: the logits copy-out failed"; return false;
+    // §346 M4-4A: with the GPU Top-64 lever ON the full-row D2D is dead work - the sampler only ever reads the
+    // row's top-64 (512 B), so the kernel reads the head's own slices and writes the (val,id) pairs straight
+    // into mapped pinned h_topk_val_/h_topk_id_, slice k = emit_[k]'s row, exactly the mapping topk_*_row
+    // resolves.  The kernel rides the window stream, so the serve loop's existing stream sync before the read
+    // loop orders it; nothing else consumes c.logits on the serve path.
+    if (gpu_topk_) {
+        if (!v2k::logits_topk64_rows(head_logits_, ne, g.n_vocab, topk_scratch_val_, topk_scratch_id_,
+                                     h_topk_val_, h_topk_id_, s)) {
+            err = "finish_window: the top-64 kernel failed"; return false;
+        }
+    } else {
+        for (int k = 0; k < ne; ++k) {
+            StreamCtx& c = streams_.at(rows[emit_[k]].stream_id);
+            if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) k * g.n_vocab, (size_t) g.n_vocab * 4,
+                                cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                err = "finish_window: the logits copy-out failed"; return false;
+            }
         }
     }
     // The epoch boundary sits here, after every kernel of the window has been queued on this stream.
@@ -3556,6 +3588,23 @@ const float* CompositionHook::logits_row(size_t row) const {
     const int64_t n_vocab = model_->geometry().n_vocab;
     for (int k = 0; k < emit_n_; ++k)
         if ((size_t) emit_[k] == row) return head_logits_ + (size_t) k * (size_t) n_vocab;
+    return nullptr;
+}
+
+// §346 M4-4A: the top-64 of the window row, resolved through the SAME emit list as logits_row - slice k of
+// h_topk_val_/h_topk_id_ is the row the head wrote for emit_[k].  Host memory: the caller reads it after the
+// window stream's sync, no copy involved.
+const float* CompositionHook::topk_val_row(size_t row) const {
+    if (!gpu_topk_ || row >= (size_t) MT_) return nullptr;
+    for (int k = 0; k < emit_n_; ++k)
+        if ((size_t) emit_[k] == row) return h_topk_val_ + (size_t) k * v2k::kTopk;
+    return nullptr;
+}
+
+const int32_t* CompositionHook::topk_id_row(size_t row) const {
+    if (!gpu_topk_ || row >= (size_t) MT_) return nullptr;
+    for (int k = 0; k < emit_n_; ++k)
+        if ((size_t) emit_[k] == row) return h_topk_id_ + (size_t) k * v2k::kTopk;
     return nullptr;
 }
 
