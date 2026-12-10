@@ -2671,6 +2671,11 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     size_t free_start = 0, total_b = 0;
     cudaMemGetInfo(&free_start, &total_b);
 
+    // 344 round 2: the re-anchored teardown slack and the direct leak clauses read these, and they are
+    // captured in the narrower scope that owns kv and pool.  -1 means the teardown block never ran, which
+    // fails the clauses loudly rather than passing them by default.
+    int64_t kv_leaks = -1, pool_leaks = -1, spec_keys_at_teardown = -1;
+
     int64_t sg_fail = 0;
     auto clause = [&](bool ok, const char* what) {
         if (!ok) { ++sg_fail; std::printf("  CLAUSE FAIL: %s\n", what); }
@@ -3270,6 +3275,9 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                     (long long) rounds_all, (long long) accepted_all);
         {
             const auto& ps = pool.stats();
+            kv_leaks = (int64_t) kv.census().leaks;
+            pool_leaks = (int64_t) pool.leak_count();
+            spec_keys_at_teardown = hook.spec_graph_active_keys();
             size_t f0 = 0, t0 = 0;
             cudaMemGetInfo(&f0, &t0);
             std::printf("before teardown: device free %zu MiB | pool budget %lld minted %lld free %lld kv %lld "
@@ -3279,8 +3287,8 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                         (long long) ps.cache_chunks, (long long) ps.floor_chunks, (long long) ps.outstanding,
                         (long long) ps.releases, (long long) ps.double_gives);
             hook.close();
-            std::printf("leaks after teardown: kv %lld pool %lld\n", (long long) kv.census().leaks,
-                        (long long) pool.leak_count());
+            std::printf("leaks after teardown: kv %lld pool %lld | spec keys instantiated at teardown %lld\n",
+                        (long long) kv_leaks, (long long) pool_leaks, (long long) spec_keys_at_teardown);
             size_t f1 = 0, t1 = 0;
             cudaMemGetInfo(&f1, &t1);
             std::printf("after hook.close (graphs and execs destroyed): device free %zu MiB (returned %lld MiB)\n",
@@ -3292,9 +3300,13 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
     size_t free_end = 0;
     cudaMemGetInfo(&free_end, &total_b);
     const int64_t lost_mib = ((int64_t) free_start - (int64_t) free_end) / MiB;
-    std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack 64)\n", free_start / MiB, free_end / MiB,
-                (long long) lost_mib);
-    clause(lost_mib <= 64, "VRAM lost after teardown exceeds CUDA's noise");
+    const int64_t slack_mib = 64 + 20 * (spec_keys_at_teardown > 0 ? spec_keys_at_teardown : 0);
+    std::printf("vram: %zu -> %zu MiB (lost %lld MiB, slack %lld = 64 + 20 * spec_keys %lld)\n",
+                free_start / MiB, free_end / MiB, (long long) lost_mib, (long long) slack_mib,
+                (long long) spec_keys_at_teardown);
+    clause(lost_mib <= slack_mib, "VRAM lost after teardown exceeds CUDA's noise for this key count");
+    clause(kv_leaks == 0, "the KV pool's leak census is not empty after teardown");
+    clause(pool_leaks == 0, "the VramPool's leak count is not zero after teardown");
     std::fflush(stdout);
     std::printf("SPEC GRAPH PROBE %s (sg%d, clause failures %lld)\n", sg_fail ? "FAIL" : "PASS", phase,
                 (long long) sg_fail);

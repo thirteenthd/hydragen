@@ -819,7 +819,10 @@ private:
     // which is what makes a replay correct and a recapture unnecessary.
     static constexpr int kSpecGraphMaxT = 8;      ///< the widest spec window a graph is built for
     static constexpr int kSpecGraphMaxC = 4;      ///< the most DISTINCT streams one spec window may carry
-    static constexpr int kSpecGraphMaxKeys = 32;  ///< structural keys held before a window falls back to eager
+    static constexpr int kSpecGraphMaxKeys = 8;   ///< structural keys held before a window falls back to eager
+    ///< 344 round 2 ruling: 8 bounds the instantiated-exec footprint by construction (measured ~0.3 MiB per
+    ///  (key, layer) exec x 48 layers ~ 115 MiB) and aligns the ceiling with the gate-4 spec_captures <= 8
+    ///  clause.  C1 needs at most 7 keys (T=2..8), so the cap costs no coverage on the shipped path.
     struct SpecGraphKey {                 ///< one launch signature, captured once for the hook's lifetime
         bool valid = false;               ///< every layer captured and instantiated
         bool bad = false;                 ///< capture failed: this signature runs eager from here on
