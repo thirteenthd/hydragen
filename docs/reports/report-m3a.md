@@ -343,3 +343,24 @@ The mechanism itself is proven where it was directly exercised: the Gate 3 probe
 3. `m3a_mkcfg.py` draft-arm pin corrected to `--kv-resident 8192` (md5 `55eadb69…` → `1554be1a…`) before any run of the staged script, matching the banked 346 `g346b-draft50-fix` comparator; the staged clone had inherited 20480. The flag is inert on the v2 core (feeds server.py's `vram_fit.fit_start`).
 4. chain9 gates the parity clause FAIL by content: only the ratified `coalesce-line-absent-m_ctl_*` clause is tolerated; any other parity clause FAIL aborts the chain.
 
+---
+
+# ROUND 4 — HOLD-STATE (dispatch task_49268f753691 / ctx_c3f4b736dc1b, 2026-12-11T07:21Z)
+
+Coordinator disposition banked verbatim: held per hard stop — no merge, no re-runs, no bar edits. Round-3 packet banked verbatim; the coordinator independently verified the census lines (prefix cache hits 21 cells 395520 vs 42931 rows, one `bulk_open(7168)` prime, BCOK 0) and the 346 C1 band (51.9–56.3 same binary). Boarded to the Architect: (a) paired-ctl variance comparator for C1 dec, (b) a NEW cold-wave arm with disjoint first-turn prompts (harness-side prompts, zero server.py edits) to price the mechanism where the wave predicate can actually hold, (c) merge-opt-in-with-cold-evidence vs shelve. The packet's three round-3 decision points map 1:1 onto (a)/(b)/(c).
+
+Preservation audit at `2026-12-11T07:21:36+00:00` — all items the disposition names are intact:
+
+| item | state |
+|---|---|
+| cand tree `/var/tmp/hydragen-m3a` | HEAD `b05ac4ffc22cd15a665682d07d5299245fbcda65` (clean except untracked build dir) |
+| ctl tree `/var/tmp/hydragen-m3actl` | HEAD `a9b7a14c6602f90f944f69d97494630e1d3a3388` (frozen) |
+| cand binaries | serve `7a93202dad6cb53d380abde7d923e921`, core_test `e7c39535c6878a0f2a24df558084e407` — re-hashed, match |
+| ctl binaries | serve `2987de30babb9e22576651bb242cbf78`, core_test `7dc08855b3cb4b13cd00cf0003e76a40` — re-hashed, match |
+| board rounds | `/var/tmp/opt347` (round 3, 67 files), `/var/tmp/opt347-round1-dead`, `/var/tmp/opt347-round2-noengage` — all three present |
+| scorer pair | `m3a_clauses.py` md5 `b2681abce304feb75dd5556f6ca060a4`, `table-m3a.py` md5 `7130d44cb0caabab9688aca19e70eee8` |
+| lock / processes | `~/g9/bench.lock` LOCK_FREE; NO_LIVE_PROCS |
+| disk | 98G total, 53G used, 41G free (57%) |
+
+If the Architect authorizes (b), the cold-wave arm is harness-side only: new slugs (e.g. `g347-cold` / `g347-cold-ctl`), disjoint first-turn prompt files generated under `/var/tmp/m3a-logs/prompts` so `ck_adopt` finds no prefix at admission and the burst still yields 3 BCOs — the existing `m3a_run.sh`/`m3a_mkcfg.py` clone machinery needs no engine change, and the wave predicate (`>256` fresh tokens, `co_staged`) then holds by construction.
+
