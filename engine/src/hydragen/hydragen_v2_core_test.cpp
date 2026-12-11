@@ -5134,15 +5134,17 @@ int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int
         }
         r.cur.clear();
     };
-    auto push_tables = [&](int64_t s, std::vector<StreamRun>& runs) -> bool {
-        std::vector<PageId> all = runs[(size_t) s].sealed;
-        for (PageId p : runs[(size_t) s].cur) all.push_back(p);
-        return hook.update_pages(s, all, err);
+    int base = 0;   // declared before push_tables: the lambda indexes runs by (id - base)
+    auto push_tables = [&](int64_t id, std::vector<StreamRun>& runs) -> bool {
+        // the stream's slot in THIS sub-run's vector: ids stay globally distinct across sub-runs
+        // (graph keys never see a repeated stream id), so index by id - base.
+        std::vector<PageId> all = runs[(size_t) (id - base)].sealed;
+        for (PageId p : runs[(size_t) (id - base)].cur) all.push_back(p);
+        return hook.update_pages(id, all, err);
     };
 
     int64_t windows_tot = 0;
     double window_ms_sum = 0.0;
-    int base = 0;
     for (int n = 5; n <= 8; ++n) {
         std::vector<StreamRun> runs((size_t) n);
         for (int s = 0; s < n; ++s) {
