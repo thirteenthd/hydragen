@@ -364,3 +364,40 @@ Preservation audit at `2026-12-11T07:21:36+00:00` — all items the disposition 
 
 If the Architect authorizes (b), the cold-wave arm is harness-side only: new slugs (e.g. `g347-cold` / `g347-cold-ctl`), disjoint first-turn prompt files generated under `/var/tmp/m3a-logs/prompts` so `ck_adopt` finds no prefix at admission and the burst still yields 3 BCOs — the existing `m3a_run.sh`/`m3a_mkcfg.py` clone machinery needs no engine change, and the wave predicate (`>256` fresh tokens, `co_staged`) then holds by construction.
 
+
+---
+
+# ROUND 4 — DEFER FIX + BOARD 4 (dispatch task_079f4a7401b8 / ctx_141a767f7e67, 2026-12-11T08:02Z)
+
+Engine: finishing-peer defer guard `e547584c` (hydragen_v2_serve.cpp only, zero server.py edits; gated
+default-on iff STRATA_COALESCE_PREFILL>1). Chain10 DONE 07:59:08Z:
+
+- build10: cand serve `a362e242628bc55e29151fc51801e0c7`, core_test `e7c39535c6878a0f2a24df558084e407`;
+  ctl frozen `2987de30`/`7dc08855` (re-hashed at every lock-take).
+- Gate 1: PASS — failing set exactly {#142 ple_parity, #338 cuda_spill_guard}, unit rc=0, NM clean.
+- Gate 2 (COALESCE=0 byte-identity): ctl==cand0==cand1 at BOTH ratified postures — GPU_TOPK=0
+  T=`8c14097c…` PASS, GPU_TOPK=1 T=`5994c3dc…` PASS — plus shipped posture T=`c9f9a30b…` identical;
+  cand coalesce census all-zero with COALESCE=0 (defer guard inert at COALESCE=0, as designed). The
+  only parity FAIL clauses are the ratified `coalesce-line-absent-m_ctl_*` exception (ctl predates the
+  census line); chain10 tolerates by content, any other FAIL aborts.
+- Gate 3: core_test untouched — stands PASS per the 78201a0e re-baseline, no re-run (per dispatch).
+
+Harness round-4 lineage (all NEW files; the round-2/3 originals are untouched):
+
+| file | md5 | named changes |
+|---|---|---|
+| `m3a_run4.sh` | `528a37496e6488df03d9a8fa61a68650` | bench path -> `${BENCH_PY:-…}` (default unchanged) |
+| `m3a_board4.sh` | `d7e1f147ff0edbfb3c52e4d53ab0c844` | fresh slugs, run4 runner, cold-wave arm, scorer r4, DEFER unsets between arms, DONE-M3A-BOARD4 sentinel |
+| `m3a_clauses_r4.py` | `3b9f5b908caa33c3984bf0b70e2b9c2d` | clone of `m3a_clauses.py` (`b2681abc…`, untouched); amended bars banked at 32d1f586 (ctl C1 dec floor 50.0; coal C1 dec paired >= ctl-1.5; chunks<=14, H2D<=13.0, bulk wall<=25.0, C4 wall<=115.0, fleet>=71.0); 49-line diff |
+| `bench_agentic_v002_ts_cold.py` | `db613a7beab5168656dc389a452259c5` | clone of `960fccbd…`; 16-line diff: `COLD_OFF` shifts each stream's module window (disjoint first-turn prompts, no checkpoint coverage); COLD_OFF unset = behavior identical to the ratified bench |
+
+Scorer smoke validation (read-only, against the ARCHIVED round-3 artifacts, not scored): the amended
+table flips exactly the two C1 clauses — ctl C1 dec 52.0 PASS at the 50.0 floor, coal C1 dec 51.0 PASS
+paired (floor 50.5) — while the seven round-3 mechanism/headline FAILs stay FAIL.
+
+Archive: round-3 artifacts `/var/tmp/opt347` -> `/var/tmp/opt347-round3-g347slugs` (noclobber mv);
+fresh `/var/tmp/opt347` holds only the four r4 slugs. No `g347-*` slug is re-run under any name.
+
+Board 4 launched 08:02:27Z (pid 2326072): arms g347r4-ctl (COALESCE=0), g347r4-coal (COALESCE=4
+TOKENS=131072 WAIT=15 MIN_REQS=2, defer default-on), g347r4-coldwave (report-only, cold bench clone
+COLD_OFF=1000, waves 4), g347r4-coal-draft50 (report-only). Arm A lock-take md5s match build10.
