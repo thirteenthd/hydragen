@@ -1844,12 +1844,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
 // and the open freezes the still-decoding peers ~2.4 s; each frozen peer's next turn then freezes the
 // next, leaving every stream staggered ~2.3 s for the whole run, so server.py's wait_lens is always
 // empty at BGEN arrival and no BCO ever coalesces.  While any active DECODING peer is within
-// HYDRAGEN_V2_COALESCE_DEFER_TOKS (default 16) of its budget, a slot that owes a bulk pass waits at its
-// page boundary — no bulk open, no window drip — until the peers finish, bounded by
-// HYDRAGEN_V2_COALESCE_DEFER_MS (default 1000) from admission so a never-finishing peer can never
-// livelock the request.  Gated by default on STRATA_COALESCE_PREFILL > 1 (the same env server.py reads,
-// exported into the engine env by the board): with coalesce off the predicate is constant false and the
-// engine stays byte-identical (Arm A, Gate 2, the shipped default).
+// HYDRAGEN_V2_COALESCE_DEFER_TOKS (default 32, round 5) of its budget, EVERY slot that owes a bulk pass
+// waits at its page boundary — no bulk open, no window drip — until the peers finish, bounded by
+// HYDRAGEN_V2_COALESCE_DEFER_MS (default 1500, round 5) from admission measured across ALL bulk-ready
+// slots, so a never-finishing peer can never livelock the request and no slot is ever held alone while
+// its peers ride a pass (the round-4 wave split).  Gated by default on STRATA_COALESCE_PREFILL > 1 (the
+// same env server.py reads, exported into the engine env by the board): with coalesce off the predicate
+// is constant false and the engine stays byte-identical (Arm A, Gate 2, the shipped default).
 bool co_defer_on() {
     static const bool on = [] {
         const char* o = getenv("HYDRAGEN_V2_COALESCE_DEFER");
@@ -1860,16 +1861,30 @@ bool co_defer_on() {
     return on;
 }
 bool co_deferred(const Engine& E, const Slot& r) {
-    if (!co_defer_on() || r.co_hold) return false;
+    if (!co_defer_on()) return false;
     if (r.pos >= r.prompt_tokens || r.prompt_tokens - r.pos <= 256) return false;
     if (r.pos % E.geo.page_tokens != 0 || !r.cur.empty()) return false;  // not a bulk candidate anyway
-    const double since = r.t_admission ? r.t_admission : r.t_start;
-    if (now_ms() - since >= env_i64("HYDRAGEN_V2_COALESCE_DEFER_MS", 1000)) return false;
-    const int64_t budget = env_i64("HYDRAGEN_V2_COALESCE_DEFER_TOKS", 16);
-    for (const auto& p : E.slots)
-        if (p.active && p.id != r.id && p.pos >= p.prompt_tokens && p.max_new - p.produced <= budget)
-            return true;
-    return false;
+    // §347 round 5 (A2, ledger 7499feaf): the defer decision is WAVE-LEVEL.  Round 4's per-slot predicate
+    // split the wave - a staged slot released while a direct slot held, and vice versa - giving two
+    // single-slot passes where one multi-segment pass was the point.  Every bulk-ready slot now gets the
+    // SAME answer: defer only while >= 1 active DECODING peer is within DEFER_TOKS of its budget AND
+    // every bulk-ready slot is still within DEFER_MS of admission; when no peer is near-done, or any
+    // bulk-ready slot hits DEFER_MS, all of them release into the same pass together.  The r.co_hold
+    // early return is gone: a staged slot is a bulk-ready slot like any other, and holding it separately
+    // is exactly the split this fix removes.
+    const int64_t budget = env_i64("HYDRAGEN_V2_COALESCE_DEFER_TOKS", 32);
+    const int64_t ms = env_i64("HYDRAGEN_V2_COALESCE_DEFER_MS", 1500);
+    bool any_near_done = false, all_within = true;
+    for (const auto& p : E.slots) {
+        if (!p.active) continue;
+        if (p.pos >= p.prompt_tokens) {
+            if (p.max_new - p.produced <= budget) any_near_done = true;
+        } else if (p.prompt_tokens - p.pos > 256 && p.pos % E.geo.page_tokens == 0 && p.cur.empty()) {
+            const double since = p.t_admission ? p.t_admission : p.t_start;
+            if (now_ms() - since >= ms) all_within = false;
+        }
+    }
+    return any_near_done && all_within;
 }
 
 bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes) {
@@ -3499,7 +3514,10 @@ int main(int argc, char** argv) {
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
-            if (any_co) {
+            if (any_co || (co_defer_on() && pend.size() >= 2)) {
+                // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
+                // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
+                // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).
                 did_bulk = true;
                 if (prime_diag()) for (Slot* r : pend) bulked.push_back(r->id);
                 if (!run_coalesce_wave(E, pend)) {
@@ -3547,7 +3565,11 @@ int main(int argc, char** argv) {
                     std::fflush(stderr);
                 }
             }
-            if (bulk_err) continue;
+            // §347 round 5 (A1, ledger 7499feaf): with the defer guard on, a pass that bulked anything ends
+            // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
+            // NOT in this pass right after the wave, re-staggering the peers the defer guard exists to
+            // align.  Gated on co_defer_on(): with coalesce off this is the shipped `if (bulk_err)`.
+            if (bulk_err || (did_bulk && co_defer_on())) continue;
         }
         // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
         // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
