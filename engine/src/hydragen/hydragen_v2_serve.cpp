@@ -1838,6 +1838,40 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
 // push_tables, pass, invalidate_indexer, seal (radix dedup swaps in the owner page), PP watchdog, and the
 // opt-in per-boundary checkpoint save.  tail machinery is absent by posture: BULK_TAIL is pinned 0 for the
 // gate arms, and a staged slot owes no window rows until its BGEN adopts.
+
+// §347 M3-1 round 4: finishing-peer bulk DEFER guard (ledger 32d1f586, banked pre-arm).  The board's
+// preemption domino: a stream whose turn ends first sends its next-turn BGEN into bulk_open immediately,
+// and the open freezes the still-decoding peers ~2.4 s; each frozen peer's next turn then freezes the
+// next, leaving every stream staggered ~2.3 s for the whole run, so server.py's wait_lens is always
+// empty at BGEN arrival and no BCO ever coalesces.  While any active DECODING peer is within
+// HYDRAGEN_V2_COALESCE_DEFER_TOKS (default 16) of its budget, a slot that owes a bulk pass waits at its
+// page boundary — no bulk open, no window drip — until the peers finish, bounded by
+// HYDRAGEN_V2_COALESCE_DEFER_MS (default 1000) from admission so a never-finishing peer can never
+// livelock the request.  Gated by default on STRATA_COALESCE_PREFILL > 1 (the same env server.py reads,
+// exported into the engine env by the board): with coalesce off the predicate is constant false and the
+// engine stays byte-identical (Arm A, Gate 2, the shipped default).
+bool co_defer_on() {
+    static const bool on = [] {
+        const char* o = getenv("HYDRAGEN_V2_COALESCE_DEFER");
+        if (o && *o) return env_bool("HYDRAGEN_V2_COALESCE_DEFER", true);
+        const char* cp = getenv("STRATA_COALESCE_PREFILL");
+        return cp != nullptr && atoll(cp) > 1;
+    }();
+    return on;
+}
+bool co_deferred(const Engine& E, const Slot& r) {
+    if (!co_defer_on() || r.co_hold) return false;
+    if (r.pos >= r.prompt_tokens || r.prompt_tokens - r.pos <= 256) return false;
+    if (r.pos % E.geo.page_tokens != 0 || !r.cur.empty()) return false;  // not a bulk candidate anyway
+    const double since = r.t_admission ? r.t_admission : r.t_start;
+    if (now_ms() - since >= env_i64("HYDRAGEN_V2_COALESCE_DEFER_MS", 1000)) return false;
+    const int64_t budget = env_i64("HYDRAGEN_V2_COALESCE_DEFER_TOKS", 16);
+    for (const auto& p : E.slots)
+        if (p.active && p.id != r.id && p.pos >= p.prompt_tokens && p.max_new - p.produced <= budget)
+            return true;
+    return false;
+}
+
 bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes) {
     const int64_t pt = E.geo.page_tokens;
     std::vector<CompositionHook::BulkSegment> bs;
@@ -2315,8 +2349,9 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
 int run_spec_window_multi(Engine& E) {
     std::vector<Slot*> act;
     // §347 M3-1: a co_hold slot owes no rows to any window until its BGEN adopts; it never rides a spec window.
+    // §347 round 4: a deferred slot (finishing-peer guard) likewise owes no rows until the peers land.
     for (auto& r : E.slots)
-        if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
+        if (r.active && !r.co_hold && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
     const int C = (int) act.size();
     if (C < 2 || C > 4) return 0;
     // §345 ROUND 2 (2c): the honest cooldown threshold.  Whenever the best FIRST-draft confidence p_0
@@ -2730,7 +2765,7 @@ bool run_window(Engine& E) {
         ? std::max<int64_t>(1, ((int64_t) strata::kernels::kWindowMaxT - n_decode) / std::max<int64_t>(1, n_prefill))
         : std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
     for (auto& r : E.slots) {
-        if (!r.active || r.co_hold || r.pos >= (int64_t) r.toks.size()) continue;
+        if (!r.active || r.co_hold || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size()) continue;
         const int64_t pos = r.pos;
         // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
         // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
@@ -3459,6 +3494,7 @@ int main(int argc, char** argv) {
             for (auto& r : E.slots) {
                 if (!r.active || r.pos >= r.prompt_tokens) continue;
                 if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
+                    if (co_deferred(E, r)) continue;  // §347 round 4: hold the open until near-done peers land
                     pend.push_back(&r);
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
