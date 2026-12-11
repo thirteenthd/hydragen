@@ -3455,7 +3455,7 @@ int main(int argc, char** argv) {
             }
             if (any_co) {
                 did_bulk = true;
-                if (prime_diag()) for (Slot* r : pend) bulked.push_back(r.id);
+                if (prime_diag()) for (Slot* r : pend) bulked.push_back(r->id);
                 if (!run_coalesce_wave(E, pend)) {
                     for (Slot* r : pend)
                         if (r->active) end_slot(E, *r, "error", !r->co_hold);
@@ -3464,7 +3464,7 @@ int main(int argc, char** argv) {
             } else {
                 for (Slot* r : pend) {
                     did_bulk = true;
-                    if (prime_diag()) bulked.push_back(r.id);
+                    if (prime_diag()) bulked.push_back(r->id);
                     if (!run_bulk_prefill_slot(E, *r)) {
                         end_slot(E, *r, "error");
                         bulk_err = true;
