@@ -1435,7 +1435,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // what catches a wrong per-layer slice offset - it is the whole point of the gate.
     // §347 M3-1: the capture is per segment - each segment carries its own block, boundary and counters.
     bool any_snap = false;
-    for (const PfSeg& sg : segs) if (sg.snap_on) any_snap = true;
+    for (PfSeg& sg : segs) if (sg.snap_on) any_snap = true;
     if (any_snap && !states_) { err = "bulk snapshot: the stream state pool is missing"; return false; }
     static const StreamStateBytes k_no_states{};
     const StreamStateBytes& ssb = states_ ? states_->bytes() : k_no_states;
@@ -1468,7 +1468,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     };
 
     // ---- stage the chunk: the window's begin_window at chunk width -------------------------------------
-    for (const PfSeg& sg : segs) {
+    for (PfSeg& sg : segs) {
         std::memcpy(p.h_tok + sg.off, sg.tokens, (size_t) sg.n * 4);
         for (int64_t t = 0; t < sg.n; ++t) {
             const int64_t r = sg.off + t;
@@ -2109,7 +2109,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     // carried forward, so an interior split is the same arithmetic at a smaller block.
                     // §347 M3-1: the conv history and the recurrence are per stream, so these two kernels walk
                     // the segment slices of this block; a one-segment block is the shipped call untouched.
-                    for (const PfSeg& sg : segs) {
+                    for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off);
                         const int64_t s1 = std::min<int64_t>(base + nb, sg.off + sg.n);
                         if (s0 >= s1) continue;
@@ -2156,13 +2156,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     // where a shipped block end lands, which is the cheapest honest place to take it.
                     // §347 M3-1: every segment's boundary is such a place; the block ends at the earliest one.
                     int64_t bend = std::min<int64_t>(base + gdn_small, n);
-                    for (const PfSeg& sg : segs)
+                    for (PfSeg& sg : segs)
                         if (sg.snap_on && base < sg.off + sg.snap_at && sg.off + sg.snap_at < bend)
                             bend = sg.off + sg.snap_at;
                     const int nb = (int) (bend - base);
                     if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                     if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
-                    for (const PfSeg& sg : segs) {
+                    for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
                         float* cx = (float*) sg.c->handle.gdn_conv + (size_t) gdn_i * cv_stride;
@@ -2180,7 +2180,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                           (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data,
                                           p.gate, p.beta, (int) N, (int) HV, nb, (void*) s);
                     if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
-                    for (const PfSeg& sg : segs) {
+                    for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
                         float* stx = sg.c->gdn_state_f32 + (size_t) gdn_i * st_stride;
@@ -2234,7 +2234,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             } else if (sx0.kv_hybrid) {
                 sk::fwht256_inplace_cuda(p.vcur, n * NKV, (void*) s);
             }
-            for (const PfSeg& sg : segs) {
+            for (PfSeg& sg : segs) {
                 sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
                 sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
                                        p.step + sg.off * sk::kStepCount, sk::kStepCount,
@@ -2248,7 +2248,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // halves equal the shipped one call up to the row the boundary falls on.  The QKV/O/attention
             // around it - and the k_proj that produced p.idx_raw - run ONCE over all n rows.
             // §347 M3-1: the append is per stream, so the loop is per segment; the snap split stays inside.
-            for (const PfSeg& sg : segs) {
+            for (PfSeg& sg : segs) {
                 sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 if (sg.snap_on) {
@@ -2287,7 +2287,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // Selection (§326): tensor-core scorer with active-block bound, matching prefill.cpp:5392.
             // §347 M3-1: the scorer reads each stream's own idx_pooled/idx_dead, so the loop is per segment;
             // the row staging (p.qidx, p.step, p.sel) stays one shared buffer addressed by absolute row.
-            for (const PfSeg& sg : segs) {
+            for (PfSeg& sg : segs) {
                 sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
                 for (int64_t t0 = sg.off; t0 < sg.off + sg.n; t0 += pf_sel_batch_) {
                     const int nb = (int) std::min<int64_t>(pf_sel_batch_, sg.off + sg.n - t0);
@@ -2322,7 +2322,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 // same prompt-attention kernel once per segment over its own rows.  The rows are independent
                 // (p.step/p.sel carry each row's visible blocks), so this is the shipped kernel at a smaller n;
                 // the coalesced parity bar is rel_L2, not bits.
-                for (const PfSeg& sg : segs) {
+                for (PfSeg& sg : segs) {
                     sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
                     if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, attn_pools(sx),
                                                    p.sel + (size_t) sg.off * cap_, p.step + sg.off * sk::kStepCount,
@@ -2347,7 +2347,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 // chunk's first and last sealed positions.
                 // §347 M3-1: each stream's pooled rows and page table are its own, so the launch is per segment
                 // with the segment's own position window.
-                for (const PfSeg& sg : segs) {
+                for (PfSeg& sg : segs) {
                     const int64_t b_first = (sg.pos0 + sh_.idx_block) / sh_.idx_block - 1;
                     const int64_t b_last = (sg.pos0 + sg.n) / sh_.idx_block - 1;
                     if (b_last >= b_first) {
@@ -2362,7 +2362,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     }
                 }
             } else {
-                for (const PfSeg& sg : segs)
+                for (PfSeg& sg : segs)
                     for (int64_t pos = sg.pos0; pos < sg.pos0 + sg.n; ++pos)
                         if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(*sg.c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
             }
@@ -2878,7 +2878,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // (tap_cap == null, the shipped default) run zero extra kernels and allocate zero bytes here.
             // §347 M3-1: the capture window is absolute positions, so it is intersected per segment.
             const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
-            for (const PfSeg& sg : segs) {
+            for (PfSeg& sg : segs) {
                 const int64_t lo = std::max<int64_t>(sg.pos0, tap_cap->first_pos);
                 const int64_t hi = std::min<int64_t>(sg.pos0 + sg.n, tap_cap->first_pos + tap_cap->n_rows);
                 if (slot >= 0 && hi > lo) {
@@ -3031,7 +3031,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // absolute position and its own logits callback (only the single-slot wrapper ever sets a callback).
     struct HeadRow { int64_t buf_row, pos; void (*fn)(void*, int64_t, const float*); void* ctx; };
     std::vector<HeadRow> rows;
-    for (const PfSeg& sg : segs) {
+    for (PfSeg& sg : segs) {
         if (sg.logits_stride > 0)
             for (int64_t t = 0; t < sg.n; ++t)
                 if ((sg.pos0 + t) % sg.logits_stride == 0)
@@ -3139,7 +3139,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // multi-segment pass, so the single-slot pass keeps its shipped output byte for byte.
     if (segs.size() > 1) {
         std::fprintf(stderr, "pf coalesce segs %zu rows %lld:", segs.size(), (long long) n);
-        for (const PfSeg& sg : segs)
+        for (PfSeg& sg : segs)
             std::fprintf(stderr, " stream %lld n %lld pos %lld", (long long) sg.stream_id,
                          (long long) sg.n, (long long) sg.pos0);
         std::fprintf(stderr, "\n");
