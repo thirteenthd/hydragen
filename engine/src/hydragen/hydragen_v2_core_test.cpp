@@ -4614,8 +4614,14 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     auto release_sealed = [&]() {
         for (auto& r : runs)
             for (size_t k = 0; k < r.keys.size(); ++k)
-                for (int64_t q = 0; q < n_qsa; ++q)
-                    radix.release(kv, (int) q, r.keys[k], r.sealed[k * (size_t) n_qsa + (size_t) q]);
+                for (int64_t q = 0; q < n_qsa; ++q) {
+                    const PageId pg = r.sealed[k * (size_t) n_qsa + (size_t) q];
+                    radix.release(kv, (int) q, r.keys[k], pg);
+                    // Ownership now lives in the sealed chain: drop it from held_new so a later
+                    // release_all() cannot double-release the same physical page.
+                    for (auto& p : r.held_new)
+                        if (p == pg) { p = kNoPage; break; }
+                }
     };
 
     // Run one prompt through the shipped single-slot entry, chunked to the granted width, logits at stride 4.
@@ -4662,10 +4668,13 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         for (int i = 0; i < 4; ++i)
             if (!run_single(i, 0, plen, granted, &A[(size_t) i])) return 2;
             hook.bulk_close();   // one arena per bulk_open: close before the next open (the serve pairing)
+            unbind_all();        // fresh StreamCtx per phase: pos_next must restart at 0 for the next phase
+            release_sealed();    // and the phase's pages back through the radix, or the leak clause reads the sum
+            reset_runs();
             auto s1 = bulk_stats_snapshot();
             const double h2dA = (double) (s1.first - s0.first);
             // ---- phase B: the M==1 wrapper, one segment per call: must be BIT-EXACT against A.
-            reset_runs();
+            if (!bind_all()) return 2;
             if (!hook.bulk_open(width, err)) { std::printf("bulk_open(B %lld): %s\n", (long long) width, err.c_str()); return 3; }
             for (int i = 0; i < 4; ++i) {
             StreamRun& r = runs[(size_t) i];
@@ -4690,6 +4699,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         }
         hook.bulk_close();
         unbind_all();
+        release_sealed();
         auto s2 = bulk_stats_snapshot();
         // ---- phase C: ONE M==4 pass over 4,096 rows.
         reset_runs();
@@ -4917,6 +4927,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         std::printf("co2: worst suffix rel_L2 %.3e  worst norm ratio %.4f  NaN %lld\n",
                     worst_rel, worst_ratio, (long long) nan_tot);
     }
+    release_sealed();
     release_all();
     const int64_t leaks = kv.census().leaks + pool.leak_count();
     std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
