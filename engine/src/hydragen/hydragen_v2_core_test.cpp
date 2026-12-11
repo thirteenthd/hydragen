@@ -4549,6 +4549,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     struct StreamRun {
         std::vector<int32_t> toks;
         int64_t pos = 0;
+        int64_t seal_base = 0;   // logical page index of r.cur[0] (set when a chunk's claim starts)
         std::vector<PageId> sealed, cur, held_new;
         std::vector<uint64_t> keys;
     };
@@ -4556,15 +4557,19 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     std::vector<StreamRun> runs(4);
     for (int i = 0; i < 4; ++i) runs[(size_t) i].toks = prompts[(size_t) i];
     auto claim_pages = [&](StreamRun& r, int64_t from_logical, int64_t n_pages) -> bool {
-        for (int64_t k = 0; k < n_pages; ++k) {
-            r.cur.assign((size_t) n_qsa, kNoPage);
+        // Pages claimed for a chunk ACCUMULATE in r.cur: logical page k lives at
+        // (k - r.seal_base) * n_qsa and seal_pages consumes it in place.  The old per-page
+        // r.cur.assign() left only the LAST claimed page visible, so every seal in a chunk
+        // re-sealed that one page: the co2 refcount-49 and the leak counts were this probe bug,
+        // not the engine.
+        if (r.cur.empty()) r.seal_base = from_logical;
+        for (int64_t k = 0; k < n_pages; ++k)
             for (int64_t q = 0; q < n_qsa; ++q) {
-                r.cur[(size_t) q] = kv.alloc_page((int) q);
-                if (r.cur[(size_t) q] == kNoPage) return false;
-                r.held_new.push_back(r.cur[(size_t) q]);
+                const PageId p = kv.alloc_page((int) q);
+                if (p == kNoPage) return false;
+                r.cur.push_back(p);
+                r.held_new.push_back(p);
             }
-            (void) from_logical;
-        }
         return true;
     };
     auto seal_pages = [&](StreamRun& r, int64_t logical, int* n_dedup = nullptr,
@@ -4573,26 +4578,29 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
         const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
         r.keys.push_back(key);
+        const size_t base = (size_t) (logical - r.seal_base) * (size_t) n_qsa;
         for (int64_t q = 0; q < n_qsa; ++q) {
+            const PageId mine = r.cur[base + (size_t) q];
             bool deduped = false;
             // The serve seal law: hand seal_page the PARENT key, never the page's own key (double-hashing
             // orphans the entry from release; the §335 probe112 lesson).  r.keys stores the page's own key,
             // which is exactly what seal_page computes from (parent, tokens).
-            const PageId owner = radix.seal_page(kv, (int) q, parent, toks, r.cur[(size_t) q], deduped);
+            const PageId owner = radix.seal_page(kv, (int) q, parent, toks, mine, deduped);
             if (deduped) {
                 if (n_dedup) ++*n_dedup;
                 for (auto& p : r.held_new)
-                    if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+                    if (p == mine) { p = kNoPage; break; }
             }
+            r.cur[base + (size_t) q] = kNoPage;   // consumed: ownership moved to the sealed chain
             if (owners) owners->push_back(owner);
             r.sealed.push_back(owner);
         }
-        r.cur.clear();
     };
     auto push_tables = [&](int64_t s) -> bool {
         StreamRun& r = runs[(size_t) s];
         std::vector<PageId> all = r.sealed;
-        for (PageId p : r.cur) all.push_back(p);
+        for (PageId p : r.cur)
+            if (p != kNoPage) all.push_back(p);
         return hook.update_pages(s, all, err);
     };
     auto bind_all = [&]() -> bool {
@@ -4602,7 +4610,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     };
     auto unbind_all = [&]() { for (int64_t s = 0; s < 4; ++s) hook.unbind_stream(s); };
     auto reset_runs = [&]() {
-        for (auto& r : runs) { r.pos = 0; r.sealed.clear(); r.cur.clear(); r.held_new.clear(); r.keys.clear(); }
+        for (auto& r : runs) { r.pos = 0; r.seal_base = 0; r.sealed.clear(); r.cur.clear(); r.held_new.clear(); r.keys.clear(); }
     };
     // Release every page the runs still hold (the tap-probe convention: held_new back to the pool, then close).
     auto release_all = [&]() {
@@ -4769,12 +4777,29 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                         "token match %lld/%lld  max abs %.3e\n",
                         i, d.rel_l2, d.norm_ratio, d.worst_row_ratio,
                         (long long) d.tok_match, (long long) d.tok_n, d.max_abs);
+            // Divergence onset: where along the prompt does the first argmax flip sit?  A prefix-local
+            // onset says state/positions broke; an onset deep in the suffix says late-stage drift.
+            {
+                int64_t first_bad = -1, pre_m = 0, pre_n = 0, suf_m = 0, suf_n = 0;
+                const CoSink& cs = C[(size_t) i];
+                const CoSink& bs = A[(size_t) i];
+                const size_t nn = std::min(cs.pos.size(), bs.pos.size());
+                for (size_t r = 0; r < nn; ++r) {
+                    if (cs.pos[r] != bs.pos[r]) continue;
+                    const bool m = cs.argmax[r] == bs.argmax[r];
+                    if (!m && first_bad < 0) first_bad = cs.pos[r];
+                    if (cs.pos[r] < shared) { pre_m += m; ++pre_n; } else { suf_m += m; ++suf_n; }
+                }
+                std::printf("co1 seg %d onset: first flip at pos %lld; prefix match %lld/%lld, suffix match %lld/%lld\n",
+                            i, (long long) first_bad, (long long) pre_m, (long long) pre_n,
+                            (long long) suf_m, (long long) suf_n);
+            }
             if (d.rel_l2 > worst_rel) worst_rel = d.rel_l2;
             if (d.norm_ratio > worst_ratio) worst_ratio = d.norm_ratio;
             match_tot += d.tok_match;
             CHECK(d.tok_n == 0 || (double) d.tok_match / (double) d.tok_n >= 0.98,
-                  "co1 seg %d: greedy token match %lld/%lld under 98 pct", (long long) d.tok_match,
-                  (long long) d.tok_n);
+                  "co1 seg %d: greedy token match %lld/%lld under 98 pct", i,
+                  (long long) d.tok_match, (long long) d.tok_n);
         }
         std::printf("co1: worst rel_L2 %.3e  worst norm ratio %.4f  worst cross-stream match %.3f\n",
                     worst_rel, worst_ratio, worst_cross);
@@ -4822,6 +4847,18 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             }
         }
         L.pos = shared;
+        // Diagnostic: the owner's holder count straight after the leader's own seals (want 1 per page).
+        {
+            int64_t lb_min = 1 << 30, lb_max = 0;
+            for (int64_t k = 0; k < shared / geo.page_tokens; ++k)
+                for (int64_t q = 0; q < n_qsa; ++q) {
+                    const int32_t rc0 = kv.refcount(L.sealed[(size_t) (k * n_qsa + q)]);
+                    lb_min = std::min<int64_t>(lb_min, rc0);
+                    lb_max = std::max<int64_t>(lb_max, rc0);
+                }
+            std::printf("co2 diag: owner refcount after leader seals: min %lld max %lld (want 1)\n",
+                        (long long) lb_min, (long long) lb_max);
+        }
         int dedup_seals = 0;   // the seal_pages lambda counts dedups in an int*
         std::vector<PageId> owners;
         for (int i = 1; i < 4; ++i) {
@@ -4844,11 +4881,11 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                     "(want %lld page-seals)\n",
                     (long long) (shared / geo.page_tokens), (long long) n_qsa,
                     (long long) refs_min, (long long) refs_max, (long long) ref_bad,
-                    (long long) dedup_seals, (long long) (3 * shared / geo.page_tokens));
+                    (long long) dedup_seals, (long long) (3 * shared / geo.page_tokens * n_qsa));
         CHECK(ref_bad == 0, "co2: %lld prefix pages without physical refcount 4", (long long) ref_bad);
-        CHECK(dedup_seals == 3 * shared / geo.page_tokens,
+        CHECK(dedup_seals == 3 * shared / geo.page_tokens * n_qsa,
               "co2: %lld follower page-seals deduped, want every one (%lld)", (long long) dedup_seals,
-              (long long) (3 * shared / geo.page_tokens));
+              (long long) (3 * shared / geo.page_tokens * n_qsa));
         // Adopt the leader's state at the boundary.
         const int64_t sb = hook.state_bytes(0);
         std::vector<char> block((size_t) sb);
