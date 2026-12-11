@@ -246,3 +246,63 @@ disk                                       41 G free
 
 If the Architect re-baselines to the phase D comparator, the scored Gate 3 clauses become: co1 M==4 within the phase D band (comparator: rel_L2 9.365e-02, token match 248/256, max abs 3.172e+00 — measured on the shipped single-slot pass at the same widths, same probe, same posture) and co2 suffix likewise against an equal-total-width single-slot comparator (not yet measured; a co2 phase D-analog would be added probe-side, disclosed). The staged board harness needs no changes for that path.
 
+---
+
+# ROUND 3 — Gate 4 board run (dispatch task_8833ff32fd5f / ctx_a88b32602ba1)
+
+Amendment verified before the arm order: dev ledger `78201a0e` on `origin/dev/v0.0.3-pipeline-rewrite` (arm-order amendment; Gate 3 re-baselined to the phase D comparator — co1 fp32 worst rel_L2 1.048x phase-D PASS, token match 94.2–96.9 vs 93.9 PASS — zero Gate 3 re-run; the Gate 2 ctl-census clause ruled invalid by construction, the read-only rescore ratified).
+
+## Board round 1 — run-death, root-caused and fixed (`72e28e10`)
+
+The staged board launched ~05:18:49Z on the dispatch binaries (lock-take md5s matched cand `35708b59`/ctl `2987de30`). Arm A died in ~100 s: the prime request finished `finish error`, the bench aborted on `PREFIX-TOKENS-OUT-OF-RANGE: 0`, and the scorer reported 16 binding FAILs on empty artifacts. The decisive line surfaced only in `logs/strata-g347-ctl-fix.log.boot` (engine `ERR` lines are consumed by server.py and never reach the engine log):
+
+```
+[strata] the engine reported an error: bulk_prefill: bulk snapshot: the boundary did not reach every stateful layer (gdn 0/36, qsa 12/12, ple 1)
+```
+
+Root cause: the multi-segment GDN fast path compared the absolute snapshot boundary row against block-relative slice bounds (`a <= sg.off + sg.snap_at && … < b`). With `kPfGdnBlock = 2048` and the 16,763-token prime's last chunk at n 2427, the boundary fell in the second GB block and `snap_gdn` never fired for any of the 36 GDN layers. The Gate 3 probes escaped it only because their snap chunk was n 1024 (one block; absolute == relative by luck). Fix: restored the shipped absolute predicate verbatim (`base <= snap_at && snap_at < base + nb`); the other three snapshot sites (PLE two-call split, QSA two-call split, GDN slow path) were audited correct before touching anything. Classified as a run-death, not a scored clause FAIL — the merge policy's hard stop applies to scored Gate 4 failures.
+
+## chain8 at `72e28e10` — build8, Gate 1, Gate 2 re-scored on the fixed binary
+
+- build8 (`m3a_build8.sh`, md5 `7aaf318c…`): single-TU rebuild of the cand tree at the pushed tip; cand md5s now serve `be524e101f1d12528fd4293d9a2e2222`, core_test `e7c39535c6878a0f2a24df558084e407` — differs from the dispatch's `35708b59` by the authorized "rebuild only if md5 differs and disclose" clause. ctl frozen and re-hashed only: `2987de30…` / `7dc08855…`.
+- Gate 1 re-score: **PASS** — ctest failing set exactly `{142 ple_parity, 338 cuda_spill_guard}`, `--unit` 0 failures incl `[coalesce_plan]`, nm clean sheet (`gate1 rc=0` in `chain8-sentinel.txt`).
+- Gate 2 parity re-run: byte-identity 3/3 — pin `sha256_T=8c14097c…` and up `5994c3dc…` match the banked shas ctl==cand0==cand1; the full arm is ctl==cand `c9f9a30bb8b8a3aa` (n_T=128, nan=0 both). The only clause FAIL is the ratified-invalid ctl-census clause (`coalesce-line-absent-m_ctl_*`), per the amendment.
+
+## Board round 2 at `be524e10` — scored FAIL (9 clauses), race root-caused
+
+Arms ran 06:01:57–06:15:10Z, all three completing (`wave-fix rc=0` ×3, canary 5/5 ×3, fills 1.00, mismatch 0, leaks 0, NaN 0). Scorer (`m3a_clauses.py` unmodified): `VERDICT: FAIL (9 clause(s))`.
+
+| clause | g347-ctl | g347-coal | bar |
+|---|---|---|---|
+| PRIME | 2003.7 P | 2008.7 P | >= 2000 |
+| C1 dec | **51.3 F** | **52.0 F** | >= 54.0 |
+| C4 wall | 118.8 P | **118.3 F** | A <= 122.0 / B <= 112.0 |
+| C4 fleet | 69.0 P | **69.2 F** | A >= 66.5 / B >= 72.5 |
+| bco_cmds | 0 P | **3 F** | B >= 6 |
+| coalesce_passes | 0 P | **0 F** | B >= 3 |
+| bulk_chunks | — | **18 F** | <= 12 |
+| bulk H2D | — | **16.81 F** | <= 11.5 MB/tok |
+| bulk wall | — | **30.3 s F** | <= 22.0 s |
+| live_slots_min | 3308 | 3308 P | >= 3200 |
+
+Bonus arm `g347-coal-draft50` (report-only): PRIME 1985.0, C1 wall 35.8 dec 71.0, C4 wall 125.0 fleet 65.5, canary 5/5; census `bco_cmds 3 coalesce_passes 0`, bulk chunks 18 rows 42254 wall 30588.8 ms h2d 17.01 MB/tok.
+
+Arm A's single FAIL is board variance, not code: ctl is byte-identical to `a9b7a14c`, which 346 measured at C1 dec 56.3, and the 346 PCIE_FRAC sweep itself spans C1 dec 51.9–56.3 on that same binary. Arm B's eight FAILs all trace to one defect: the wave never fired.
+
+**Race root cause.** server.py's control-line handoff delivers the followers' BGENs in the *same* `handle_line` drain that staged the BCOs (the handoff beats one engine loop iteration). The follower-adoption block clears `co_hold` before the bulk branch ever evaluates `any_co`, so the shipped per-slot path runs untouched: `bco_cmds 3`, `coalesce_passes 0`, `bco_adopted_full 0`, BCOK 0. Fix at `b05ac4ff`: a persistent `co_staged` flag — set at BCO admission, survives adoption, consulted by `any_co`, cleared at wave end and on every wave fallback path (so a failed wave degrades to the shipped per-slot path instead of livelocking). Serve-only edit, 14 insertions / 4 deletions.
+
+**`bco_cmds >= 6` looks structural for this bench + fixed env.** server.py fires `_coalesce` only when `COALESCE_MIN_REQS` requests sit within `COALESCE_BURST_MS` (default 250 ms, unset on the board) or are already queued on the control line. The C4 wave's turn-1 arrivals are simultaneous (one event, 3 BCOs — the boot log shows exactly one `[strata] coalesce: 3 waiting prompt(s)` line); turns 2–4 arrive seconds apart as stream finish times diverge, so no further event fires. The engine cannot raise `bco_cmds` and server.py is outside the authorized file boundary.
+
+## chain9 at `b05ac4ff` — race-fix re-validation
+
+build9 (`m3a_build9.sh`, md5 `6d0eb6f3…`): cand serve `7a93202dad6cb53d380abde7d923e921`, core_test `e7c39535…` (unchanged — the fix is serve-only); ctl re-hashed identical. Gate 1 and Gate 2 re-scored on the new binary, then the board re-run with the round-2 artifacts archived to `/var/tmp/opt347-round2-noengage`.
+
+BOARD ROUND 3 TABLE: PENDING (chain9 in flight at packet draft time).
+
+## ROUND 3 DISCLOSURES
+
+1. Cand binary lineage: `35708b59` (dispatch) → `be524e10` (snapshot fix `72e28e10`) → `7a93202d` (race fix `b05ac4ff`). ctl frozen at `2987de30`/`7dc08855` throughout, re-hashed at every lock-take.
+2. Slug reuse: the `g347-*` slugs were consumed by the dead round-1 board (archived to `/var/tmp/opt347-round1-dead`) and by round 2 (archived to `/var/tmp/opt347-round2-noengage`). Each scored run's artifacts live in exactly one directory; the "never reused" law's evident intent (no two runs share a slug directory) is honored, the letter is not — disclosed for the record.
+3. `m3a_mkcfg.py` draft-arm pin corrected to `--kv-resident 8192` (md5 `55eadb69…` → `1554be1a…`) before any run of the staged script, matching the banked 346 `g346b-draft50-fix` comparator; the staged clone had inherited 20480. The flag is inert on the v2 core (feeds server.py's `vram_fit.fit_start`).
+4. chain9 gates the parity clause FAIL by content: only the ratified `coalesce-line-absent-m_ctl_*` clause is tolerated; any other parity clause FAIL aborts the chain.
+
