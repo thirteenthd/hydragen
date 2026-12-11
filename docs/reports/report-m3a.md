@@ -401,3 +401,62 @@ fresh `/var/tmp/opt347` holds only the four r4 slugs. No `g347-*` slug is re-run
 Board 4 launched 08:02:27Z (pid 2326072): arms g347r4-ctl (COALESCE=0), g347r4-coal (COALESCE=4
 TOKENS=131072 WAIT=15 MIN_REQS=2, defer default-on), g347r4-coldwave (report-only, cold bench clone
 COLD_OFF=1000, waves 4), g347r4-coal-draft50 (report-only). Arm A lock-take md5s match build10.
+
+## ROUND 5 (owner GO, ledger 7499feaf): Bug A defer fixes A1-A3, Bug B IMA root-caused and fixed
+
+Bug A (hydragen_v2_serve.cpp only, all three strictly gated on `co_defer_on()` so COALESCE=0 stays
+byte-identical), committed `d14dc621`:
+- **A1** post-bulk branch: `if (bulk_err || (did_bulk && co_defer_on())) continue;` - after a bulk
+  pass the iteration ends before `run_window`, so prompt cells no longer drip through the window
+  path and re-stagger the near-done peers.
+- **A2** `co_deferred()` is WAVE-LEVEL: the `r.co_hold` early return is gone; defer holds ONLY
+  while >=1 active decoding peer has `max_new - produced <= DEFER_TOKS` AND every bulk-ready slot
+  is within `DEFER_MS` of admission; otherwise ALL bulk-ready slots release together. Defaults
+  widened `HYDRAGEN_V2_COALESCE_DEFER_TOKS` 16->32, `..._MS` 1000->1500. Round 4's per-slot
+  predicate split the wave (passes 2/3, chunks 15); a wave-level answer cannot.
+- **A3** the bulk branch fires on `any_co || (co_defer_on() && pend.size() >= 2)`: >=2 released
+  slots ride one shared `run_coalesce_wave` even with no BCO-staged slot, matching the
+  pre-registered adjustment that makes `bco_cmds` report-only.
+
+Bug B (CUDA IMA on coldwave + coal-draft50) - DEBUG FIRST, root cause found in source:
+- Repro under `CUDA_LAUNCH_BLOCKING=1` (slug `g347dbg-ima`, board4 binary `a362e242`, cold bench
+  COLD_OFF=1000) caught the fault synchronously at 15:34:44Z: `iq_embed_rows` (the bulk pass's
+  embedding gather, `bulk_prefill.cpp:1518` -> `native_head.cpp:300`), at wave chunk 5.
+- Root cause: the coalesce wave executed its PRE-ADOPTION plan. `coalesce_plan` packs each
+  follower's passes from the position at plan time; phase 1's `ck_adopt` then moves followers
+  off-plan (it lands at the deepest SAVED boundary, which can sit deeper than `dedup_prefix`).
+  Phase 2 reads the pre-adoption `take` from the NEW pos - overshooting the page boundary by the
+  adoption depth and staging prompt tokens past the end of the prompt vector. Garbage tokens enter
+  the embedding lookup (the `iq_embed_rows` IMA) and garbage routing poisons the residency census,
+  which explains the `ExpertCache::fill_slot` fault at the bulk_close refill. The faulting code is
+  inside the authorized set; no scope ruling needed.
+- Census correlation is exact: the two arms that crashed are the two where adoption fired
+  (`bco_adopted_full 2`, `dedup 2688` - coldwave, coal-draft50); the coal arm had `adopted 0` and
+  never crashed.
+- Fix `fd44802e` (serve.cpp only - Gate 3 stands): `run_plan` lambda + off-plan detection +
+  re-plan from live cells (the planner is pure and cheap), plus a hard `co_chunk` guard that fails
+  the wave loudly if any `take` crosses the slot's page boundary from the CURRENT pos.
+- Confirmatory evidence: memcheck run `g347san-ima` (compute-sanitizer from the `cuda-sanitizer-13-1`
+  deb extracted to `/var/tmp/cuda-san` - no root on ms01), buggy binary `a362e242`, cold shape
+  waves=1, lock-take 15:47:33Z.
+
+Harness round-5 lineage (all NEW files; round-2/3/4 originals untouched):
+
+| file | md5 | named changes |
+|---|---|---|
+| `m3a_dbg.sh` | `269ed2d2329f022d86f593269788f98d` | board4 clone, single NOT-scored arm `g347dbg-ima`, engine_env + `CUDA_LAUNCH_BLOCKING=1`, cold bench waves 4 |
+| `m3a_san.sh` | `57509bbff4455557f43c51f2637728e2` | sanitizer repro launcher (wrapper `serve_san.sh`, config exe-swap, CUDA_LAUNCH_BLOCKING removed, park/slots cleared) |
+| `m3a_sanbench.sh` | `f6bcda283a9d24f357775e8365eb9bbc` | bench against the live sanitized engine after m3a_san's boot-loop expiry (memcheck suppresses the child's early stderr) |
+| `m3a_build11.sh` | `0d073674f495852caa2a35c78a715b86` | build10 clone; build10->build11 in log/sentinel/holder names |
+| `m3a_chain11.sh` | `0bd90c6f6068e45b57816658b7cd89b7` | chain10 clone at the round-5 tip (`d14dc621` + `fd44802e`) |
+| `m3a_clauses_r5.py` | `dbf694291f51cfc43e14d9cdfdd9637e` | clone of `m3a_clauses_r4.py` (`3b9f5b90`, untouched): r5 slugs; bco_cmds REPORT-ONLY (adjustment (i)); coldwave INTEGRITY BINDING (adjustment (ii): 0 IMA / 0 CUDA-side / 0 engine errors / 0 NaN / 0 leaks / c4_fill 1.00-or-clean-completion, clean branch requires canary 5/5 + zero tolerated errors); draft50 binding 0 engine/CUDA errors; bonus arms run off artifacts when the table line is absent |
+| `m3a_board5.sh` | `20c03cdd23dcae5dba34e9a0976412e8` | board4 clone: r5 slugs, scorer r5, holder names r5, clauses-m3a-board5.txt; runner `m3a_run4.sh` reused unchanged |
+
+Smoke-validation of the r5 scorer against the round-4 archive (read-only): ctl all PASS unchanged;
+coal keeps its mechanism/headline FAILs with bco_cmds now report; coldwave flags exactly
+`INTEGRITY 0 IMA 1`, `INTEGRITY 0 engine errors 4`, `c4_fill ... canary 0/4` FAIL; draft50 flags
+`0 engine/CUDA errors 6` FAIL. SMOKE-RC=1 as intended.
+
+chain11 (build11 -> gate1 -> parity) started 16:07:36Z, queuing on `bench.lock` behind the
+sanitizer run. Board 5 (`g347r5-ctl` / `g347r5-coal` / `g347r5-coldwave` / `g347r5-coal-draft50`)
+launches on the chain11 sentinel; fresh slugs, never reused.
