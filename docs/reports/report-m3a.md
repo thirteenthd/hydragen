@@ -642,3 +642,73 @@ State at stop: bench.lock FREE, zero hydragen_v2_serve processes, /var/tmp/opt34
 g347r6-* slugs. Artifacts on ms01: /var/tmp/m3a-logs/{clauses-m3a-board6.txt,
 table-m3a-board.txt, status-m3a-board6.txt, board6-nohup.log, watcher-board6.log, launch6.log,
 chain12-sentinel.txt, build12-md5.txt, gate1-status.txt, parity-driver12.log}.
+
+## BOARD 7 RESULTS (20:35:33Z -> 20:50:35Z): VERDICT: PASS - 0 binding FAIL
+
+Round 7 under ruling msg_f3d6b60bc8e9, engine fix 672c6b66 (serve.cpp only, run_coalesce_wave
+only, 23+/5-). FIX (1): kv_need nets out already-minted VramPool chunks (stats struct:
+free_chunks x chunk_bytes, per the coordination API correction - the ruling sketch's
+free_chunks()/chunk_bytes() accessors are not what the census reads). FIX (2): after the
+payment, fit want_open inside the PF_BORROW envelope from live tier bytes
+E.mc.experts().bytes(): want_open > 4096 && tier_b < 4256 MiB steps the open to 5120
+(tier_b >= 3600) / 4096 (>= 3100) / 3584 instead of forcing the shipped release path.
+
+Pre-launch: g347r6-* archived noclobber to /var/tmp/opt347-round6-g347r6slugs (68 entries);
+bench.lock FREE; zero serve processes. Fresh slugs g347r7-coal / g347r7-coldwave /
+g347r7-coal-draft50. Arm A NOT re-spent (paired clause reads frozen g347r5-ctl 52.1,
+floor 50.6 - disclosed in the scorer header). No clause edits: the draft50 census clauses
+(specpilot line present + off, multi_spec_win 0) stayed BINDING as scored.
+
+Harness lineage (md5): m3a_build13.sh f9094d981cb6b7029ce31d6911808f30, m3a_chain13.sh
+e005fdaa00d775ea4ed55cbeffd3f671, m3a_board7.sh 8d75dbad4f33688feee87581a626971e,
+m3a_clauses_r7.py 8b5a6238dd03d8c3f85677416da99158, watcher-board7.sh
+c946be4b877d447c3e0b063001dd7789, m3a_launch7.sh 1659bc3892afb7acd3933e763d5d329d.
+Disclosure: the first launch7 clone (9f4da9e4386439af611482e7a41a5a4c) polled
+chain12-sentinel.txt - the lowercase sentinel path was missed by the clone substitutions - so
+board7 never launched and NO arm ran under it; the idle launch7 was killed, the path fixed,
+and launch7 relaunched at 20:35:33Z. Zero arm impact. board7/clauses_r7 are r6 clones with r7
+slug/holder/token renames (holders m3a-r7*); the uppercase DONE-M3A-BOARD6 tokens and holder
+names were caught pre-launch and fixed.
+
+Chain13: build13 rc=0 (incremental; tree at 672c6b66; cand serve
+28cc2e88aa695b1ca7f6e724e8d4c11b, coretest e7c39535c6878a0f2a24df558084e407 unchanged; ctl
+pair unchanged 2987de30babb9e22576651bb242cbf78 / 7dc08855b3cb4b13cd00cf0003e76a40). Gate 1
+PASS: failing set exactly {142 ple_parity, 338 cuda_spill_guard}, unit PASS with the
+[coalesce_plan] section, nm clean. Parity rc=0 20:28:27Z: sole FAILs are the ratified
+coalesce-line-absent-m_ctl* clause. DONE-M3A-CHAIN13.
+
+Board 7 scoreboard (md5 at lock-take, all three arms: serve 28cc2e88..., coretest e7c39535...):
+- g347r7-coal: EVERY binding bar PASS - PRIME 2012.1, C1 dec 51.8 vs frozen ctl 52.1 (floor
+  50.6), C4 wall 113.1 / fleet 72.4, c1_fill/c4_fill 1.00, canary 5/5, cross_leaks 0,
+  verify_mismatch 0 (checked 248), live_slots_min 3307, coalesce_passes 3, bulk_chunks 13,
+  H2D 12.35 MB/tok, bulk wall 24.6 s, zero-defect. Census bco 9 adopted 0 dedup 0 passes 3
+  (dedup_prefix 0 - FIX 1 byte-identical there, re-plan fired 0). boot ERR channel 0.
+- g347r7-coldwave: INTEGRITY BINDING all PASS - 0 IMA, 0 CUDA-side, 0 engine errors (log +
+  boot), 0 NaN, 0 leaks, c4_fill 1.00 (errs 0, oom 0, canary 4/4), DEFECTS defects=0.
+  PRIME 2013.0, C4 177.4 / fleet 46.2, census adopted 2 dedup 2688 passes 5. boot ERR 0.
+- g347r7-coal-draft50: the two round-6 binding FAILs are CLOSED - specpilot line present + off
+  PASS, multi_spec_win 0 PASS (census printed); 0 engine/CUDA errors (binding) PASS; canary
+  5/5 (r6: 1/5), DEFECTS defects=0 (r6: oom 2), wave4 fill 1.00 reuse 71.1% (r6: 0.80 / 0.0%),
+  PRIME 1988.9, C4 199.5 / fleet 41.1, census adopted 2 dedup 2688 passes 6. boot ERR 0.
+
+Fix evidence:
+- FIX (1) netting: the draft50 wave-guard cascade now ends at floor 1119 MiB (512 MiB + netted
+  KV) instead of r6's 1156 MiB cascade that drove the tier 36 MiB under pf_need_bytes_ 4183
+  MiB; draft50 shows 13 "borrowed expert tier tail (§336-B1)" lines ("need 4183 MiB ... no
+  unmap, no cudaMalloc"), zero iq_embed_rows OOM (r6: 2), zero release-path fallbacks.
+  coldwave's wave guard ends at floor 844 MiB - the Turn-1 KV payment is still fully made.
+- FIX (2) ladder: silent cap, zero OVERLOADED regression - refused_floor 0 refused_budget 0 on
+  all three arms (vram pool census: coal minted 336, coldwave 468, draft50 420); no
+  unmap/cudaMalloc release-path lines anywhere on the board.
+- Round-6 FIX 1 (phase split) still holds: re-plan after adoption drift fired coldwave 2 /
+  draft50 2 / coal 0; no co_chunk boundary trips (boot ERR 0 on all arms).
+
+Verdict: CLAUSES: 0 binding FAIL. VERDICT: PASS. All round-5 binding clauses held verbatim.
+347 M3-1 gate-4 board is green; merge pre-authorized per dispatch, to be executed by
+coordination.
+
+State at stop: bench.lock FREE, zero hydragen_v2_serve processes, /var/tmp/opt347 holds only
+g347r7-* slugs. Artifacts on ms01: /var/tmp/m3a-logs/{clauses-m3a-board7.txt,
+table-m3a-board.txt, status-m3a-board7.txt, board7-nohup.log, watcher7-nohup.log, launch7.log,
+launch7b-nohup.log, chain13-sentinel.txt, build13-md5.txt, gate1-status.txt,
+parity-driver13.log}.
