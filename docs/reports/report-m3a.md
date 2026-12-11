@@ -2,14 +2,14 @@
 
 Branch `feat/coalesced-bulk-prefill-m3a` (base `a9b7a14c`). Pre-registration: ledger `f589ab08` on `dev/v0.0.3-pipeline-rewrite` (by design never in this branch). Worker: task_d60d042bb7d9. All ms01 timestamps UTC.
 
-## VERDICT: HARD STOP at Gate 3 (scored FAIL). Gate 4 not run.
+## VERDICT: HARD STOP at Gate 4 (scored FAIL, two consecutive board rounds). No merge per policy.
 
 | Gate | Result |
 |---|---|
-| 1 build/ctest/units/nm | **PASS** |
-| 2 COALESCE-OFF byte-identity parity | **PASS** (original run FAILed on a clause defect in my own clone; read-only rescore of the banked artifacts, disclosed below) |
-| 3 co1 + co2 probes | **FAIL** — every structural clause passes; the numeric parity clauses fail; phase D proves the shipped single-slot pass itself fails the same bar under a chunk-width change |
-| 4 board (g347-ctl / g347-coal / g347-coal-draft50) | **NOT RUN** (hard stop) |
+| 1 build/ctest/units/nm | **PASS** (re-scored PASS on every rebuilt candidate: `be524e10` chain8, `7a93202d` chain9) |
+| 2 COALESCE-OFF byte-identity parity | **PASS** (original run FAILed on a clause defect in my own clone; read-only rescore ratified by the Architect; chain8/chain9 re-runs byte-identical 3/3, only the ratified-invalid ctl-census clause FAILs) |
+| 3 co1 + co2 probes | **PASS** as re-baselined by ledger `78201a0e` to the phase D comparator (zero re-run; scored on cand `35708b59`: rel_L2 1.048x phase-D, token match 94.2–96.9 vs 93.9) |
+| 4 board (g347-ctl / g347-coal / g347-coal-draft50) | **FAIL** — 9 clauses, rounds 2 and 3 identical in shape; the Arm B mechanism clauses are structurally unreachable for this bench + fixed env (two independent starvation causes, evidence below) |
 
 ## THE FINDING (why the FAIL is not attributable to the mechanism)
 
@@ -200,6 +200,10 @@ Lock law honored: ~/g9/bench.lock taken/released by every runner; final release 
 ## COMMITS ON THE BRANCH (all pushed; ledger untouched)
 
 ```
+f3cc6ffa docs: round-3 packet draft (this commit's series)
+b05ac4ff race fix: co_staged survives same-drain BGEN adoption (round-2 finding)
+03bbfbf3 docs: round-2 hold-state section
+f7bc2009 docs: round-1 packet
 b590feff probe fix 8 (phase D slot-table sizing)
 1f341353 probe fix 7 (phase D width-invariance diagnostic)
 5ef6a02d probe fix 6 (claim/seal page bookkeeping; the refcount-49/leak/87pct trio was this probe bug)
@@ -212,6 +216,8 @@ a7635780 probe corrections before first run
 52fc8b54 mechanism: BulkSegment + bulk_prefill_multi + BCO/BCOK + coalesce_plan + census + [coalesce_plan] unit + co1/co2 probes
 ```
 
+Round 3 adds: `72e28e10` (GDN fast-path snapshot predicate restored to the shipped absolute form — the board round-1 death) and `b05ac4ff` (co_staged race fix), both inside the authorized boundary.
+
 Authorized-file boundary honored: only composition.hpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp (+ this packet). ZERO server.py edits. composition.cpp untouched (no helper needed).
 
 ## DECISION POINTS FOR COORDINATION
@@ -219,6 +225,12 @@ Authorized-file boundary honored: only composition.hpp, bulk_prefill.cpp, hydrag
 1. The co1/co2 numeric bars (rel_L2 < 2e-3 fp32, >= 98 pct token match) are unachievable on this engine for any pass whose row count differs from the baseline, independent of coalescing — phase D is the proof (single-slot 4x1024 vs one 4096: 9.365e-02, 96.9 pct). Options: re-baseline the Gate 3 numeric bars against the phase D comparator (e.g. require M==4 within the phase D band), or accept the mechanism evidence (M==1 bit-exact + H2D 0.255 + refcount/dedup/leak isolation) and score Gate 3 on the structural clauses only. Either is a bar edit and belongs to coordination, not to this worker.
 2. Gate 4 remains meaningful if Gate 3 is re-baselined: both board arms run at the SAME chunk width (7168), so the width-sensitivity effect does not enter the board comparison; the mechanism bars (bco_cmds, coalesce_passes, bulk_chunks <= 12, H2D <= 11.5 MB/tok, wall <= 22.0 s) and headline bars are untouched by this finding. The board harness (m3a_run.sh / m3a_mkcfg.py / m3a_board.sh) is generated, syntax-checked, audited against the 346 round-1 poisoning anti-patterns (touch $STATUS, local i=0, bracket-guarded pkills), and ready to launch.
 3. If coordination wants the width-sensitivity root cause pursued: the prime suspect is the bf16 router GEMM (native_router_top10_multi) whose per-row top-10 selection is discrete and cuBLAS-shape-sensitive; that lives in strata/kernels, outside this task's authorized files.
+
+## DECISION POINTS (round 3, after two scored board rounds)
+
+1. The Gate 4 Arm B mechanism bars cannot be met by any engine under this bench + fixed env: the burst window (server.py `COALESCE_BURST_MS` default 250 ms, unset on the board) admits exactly one coalesce event (3 BCOs), and the existing prefix-adoption path (`ck_adopt` at admission, `hits 21 cells 395520`) reduces every staged prompt to <= 256 fresh tokens before the wave predicate can hold. Raising `bco_cmds` requires a server.py or bench change (both outside the authorized boundary); exercising `coalesce_passes` on the board requires prompts that are NOT already prefix-adopted (e.g. a bench wave of disjoint first-turn prompts, or C4 before any prefix-sharing wave).
+2. Arm A's lone FAIL (`C1 dec 51.3/52.0` vs bar 54.0) is board variance on a byte-identical ctl: the 346 sweep on the same `a9b7a14c` binary spans C1 dec 51.9–56.3. If Gate 4 is re-registered, a variance band or a paired-run comparator for C1 dec would score it honestly.
+3. The mechanism evidence that does exist is probe-grade and clean: Gate 3 (re-baselined) PASS with M==1 bit-exactness, H2D 0.255 for one M==4 pass vs four separate passes, refcount 4/4 with 576/576 dedup seals, 0 leaks/NaN. A board that actually feeds the wave (point 1) is the only way to convert the 16.33 MB/tok probe promise into headline numbers.
 
 ## HOLD-STATE (round 2, coordinator disposition 2026-12-11; preservation verified 2026-12-11T05:10:00Z)
 
@@ -297,7 +309,32 @@ Arm A's single FAIL is board variance, not code: ctl is byte-identical to `a9b7a
 
 build9 (`m3a_build9.sh`, md5 `6d0eb6f3…`): cand serve `7a93202dad6cb53d380abde7d923e921`, core_test `e7c39535…` (unchanged — the fix is serve-only); ctl re-hashed identical. Gate 1 and Gate 2 re-scored on the new binary, then the board re-run with the round-2 artifacts archived to `/var/tmp/opt347-round2-noengage`.
 
-BOARD ROUND 3 TABLE: PENDING (chain9 in flight at packet draft time).
+## Board round 3 at `7a93202d` (race fix) — scored FAIL, same 9 clauses; the starvation is structural, not a wave bug
+
+Arms ran 06:53:08–07:06:39Z; lock-take md5s matched the build9 binaries. `VERDICT: FAIL (9 clause(s))` — identical clause set to round 2:
+
+| clause | g347-ctl | g347-coal | bar |
+|---|---|---|---|
+| PRIME | 2004.9 P | 2007.8 P | >= 2000 |
+| C1 dec | **52.0 F** | **51.0 F** | >= 54.0 |
+| C4 wall | 121.0 P | **120.2 F** | A <= 122.0 / B <= 112.0 |
+| C4 fleet | 67.7 P | **68.1 F** | A >= 66.5 / B >= 72.5 |
+| bco_cmds | 0 P | **3 F** | B >= 6 |
+| coalesce_passes | 0 P | **0 F** | B >= 3 |
+| bulk_chunks / H2D / wall | — | **18 / 16.56 / 30.4 s F** | <= 12 / <= 11.5 / <= 22.0 |
+| live_slots_min | 3308 | 3308 P | >= 3200 |
+
+Bonus `g347-coal-draft50` (report-only): PRIME 1988.3, C1 wall 35.8 dec 70.8, C4 wall 128.3 fleet 63.9, canary 5/5; census `bco_cmds 3 coalesce_passes 0`, chunks 18 rows 43496 wall 30726.3 ms h2d 16.54 MB/tok.
+
+The race fix is in the binary (lock-take md5 `7a93202d`, `co_staged` present) yet the wave still never fires — because of a second, deeper starvation the round-2 diagnosis missed:
+
+**The existing prefix-adoption path already dedups the BCO'd prompts before any wave can see them.** At BCO admission `ck_adopt` runs like for any request; the C4 prompts share the C1 prefix (the bench's own `reuse=71.1%`), so each staged slot adopts ~14.5K of its 16.8K tokens at admission and the fresh remainder is under the 256-token bulk threshold — the slot never enters `pend`, `any_co` never turns true. Evidence: `v2 serve prefix cache: hits 21 cells 395520` (395K tokens adopted vs 42.9K rows read); only one `bulk_open(7168)` (the prime) plus small per-turn opens (1.1–3.2K fresh tokens); no fallback lines, no `pf coalesce` prints, BCOK 0. The bulk census confirms it: rows 42931 total, i.e. C4 turn-1 reads ~2.3K fresh per stream, not 16.8K.
+
+So both Arm B mechanism failures are structural for this bench + fixed env:
+1. `bco_cmds >= 6`: server.py fires `_coalesce` once per simultaneous arrival burst (250 ms window); C4 turn 1 is the only burst (3 BCOs), later turns arrive seconds apart.
+2. `coalesce_passes >= 3`: whatever the burst does stage is prefix-adopted at admission down to <= 256 fresh tokens, so the wave predicate never holds.
+
+The mechanism itself is proven where it was directly exercised: the Gate 3 probes show the multi-segment pass correct (refcount 4/4, 576/576 dedup seals, 0 leaks/NaN, H2D ratio 0.255 for one M==4 pass vs 4 separate passes at probe scale). The board as pre-registered cannot feed it.
 
 ## ROUND 3 DISCLOSURES
 
