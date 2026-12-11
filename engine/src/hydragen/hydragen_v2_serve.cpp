@@ -1892,6 +1892,20 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
     std::vector<CompositionHook::BulkSegment> bs;
     for (size_t i = 0; i < chunk.size(); ++i) {
         Slot& r = *chunk[i];
+        // Bug B hard line (ledger 7499feaf): a segment's rows may never cross its page boundary from the
+        // CURRENT pos.  The coldwave/draft50 IMA came from executing a pre-adoption plan after ck_adopt had
+        // already moved a follower forward: the take overshot the boundary by the adoption depth and staged
+        // past the prompt vector's end (garbage tokens into gather_dev's embedding lookup, poisoned routing
+        // into the residency census).  A correct plan never trips this, so tripping it is a memory-safety
+        // fault: fail the wave loudly rather than read the slack.
+        const int64_t bound = ((r.prompt_tokens - 1) / pt) * pt;
+        if (takes[i] <= 0 || takes[i] % pt || r.pos + takes[i] > bound) {
+            std::printf("ERR co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld\n",
+                        (long long) r.id, (long long) takes[i], (long long) r.pos, (long long) bound);
+            std::fflush(stdout);
+            E.err = "co_chunk: plan/execution position drift";
+            return false;
+        }
         const int64_t n_pages = takes[i] / pt;
         r.cur.clear();
         r.cur.reserve((size_t) (n_pages * E.n_qsa));
@@ -2027,42 +2041,78 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         return true;
     }
     const CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
-    // ---- phase 1: the shared prefix, read once by the leader, then adopted by every follower.
-    if (plan.dedup_prefix > 0 && !plan.leader_prefix.empty()) {
-        Slot* L = pend[(size_t) plan.leader_prefix.front().seg.front()];
-        const int64_t lend = ins[(size_t) plan.leader_prefix.front().seg.front()].pos + plan.dedup_prefix;
-        for (const auto& c : plan.leader_prefix) {
-            std::vector<Slot*> one{ pend[(size_t) c.seg[0]] };
-            const double pr_l0 = pd ? now_ms() : 0.0;
-            if (!co_chunk(E, one, c.take)) return false;
-            if (pd) L->pr_chunks += now_ms() - pr_l0;
-        }
-        if (L->pos == lend && !L->keys.empty()) {
-            ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
-            for (Slot* f : pend) {
-                if (f == L) continue;
-                if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
-                    if (f->pos >= plan.dedup_prefix) {
-                        ++E.co_adopted_full;
-                        E.co_dedup_tokens += f->pos;
+    // ---- Bug B fix (ledger 7499feaf): phase 1's adoption moves followers OFF the plan's cells.
+    // ck_adopt lands at the deepest SAVED boundary, which can sit deeper (or shallower) than
+    // dedup_prefix; the pre-adoption plan then packs `boundary - old_pos` rows for that follower
+    // and co_chunk reads them from the NEW pos - overshooting the boundary by the drift and
+    // staging past the prompt vector's end (the coldwave/draft50 IMA: garbage tokens into
+    // gather_dev's embedding lookup, poisoned routing into the residency census, and the
+    // fill_slot fault at the bulk_close refill downstream of that census).  Run the plan, and if
+    // any slot ended up where the plan did not schedule it, re-plan from the live cells (the
+    // planner is pure and cheap) and run again.  co_chunk's boundary guard is the backstop.
+    std::vector<int64_t> pos0;
+    pos0.reserve(pend.size());
+    for (Slot* r : pend) pos0.push_back(r->pos);
+    auto run_plan = [&](const CompositionHook::CoalescePlan& pl) -> bool {
+        // ---- phase 1: the shared prefix, read once by the leader, then adopted by every follower.
+        if (pl.dedup_prefix > 0 && !pl.leader_prefix.empty()) {
+            Slot* L = pend[(size_t) pl.leader_prefix.front().seg.front()];
+            const int64_t lend = ins[(size_t) pl.leader_prefix.front().seg.front()].pos + pl.dedup_prefix;
+            for (const auto& c : pl.leader_prefix) {
+                std::vector<Slot*> one{ pend[(size_t) c.seg[0]] };
+                const double pr_l0 = pd ? now_ms() : 0.0;
+                if (!co_chunk(E, one, c.take)) return false;
+                if (pd) L->pr_chunks += now_ms() - pr_l0;
+            }
+            if (L->pos == lend && !L->keys.empty()) {
+                ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
+                for (Slot* f : pend) {
+                    if (f == L) continue;
+                    if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
+                        if (f->pos >= pl.dedup_prefix) {
+                            ++E.co_adopted_full;
+                            E.co_dedup_tokens += f->pos;
+                        }
                     }
                 }
             }
         }
-    }
-    // ---- phase 2: the divergent suffixes, packed greedily page-aligned into multi-segment passes.
-    for (const auto& c : plan.passes) {
-        std::vector<Slot*> chunk;
-        for (int si : c.seg) chunk.push_back(pend[(size_t) si]);
-        const double pr_l0 = pd ? now_ms() : 0.0;
-        if (!co_chunk(E, chunk, c.take)) return false;
-        const double chunk_ms = pd ? now_ms() - pr_l0 : 0.0;
-        if (pd) for (Slot* r : chunk) r->pr_chunks += chunk_ms;   // a shared chunk's wall belongs to every member
-        if (chunk.size() >= 2) {
-            ++E.co_passes;
-            E.co_segs += (int64_t) chunk.size();
-            for (int64_t t : c.take) E.co_rows += t;
+        // ---- phase 2: the divergent suffixes, packed greedily page-aligned into multi-segment passes.
+        for (const auto& c : pl.passes) {
+            std::vector<Slot*> chunk;
+            for (int si : c.seg) chunk.push_back(pend[(size_t) si]);
+            const double pr_l0 = pd ? now_ms() : 0.0;
+            if (!co_chunk(E, chunk, c.take)) return false;
+            const double chunk_ms = pd ? now_ms() - pr_l0 : 0.0;
+            if (pd) for (Slot* r : chunk) r->pr_chunks += chunk_ms;   // a shared chunk's wall belongs to every member
+            if (chunk.size() >= 2) {
+                ++E.co_passes;
+                E.co_segs += (int64_t) chunk.size();
+                for (int64_t t : c.take) E.co_rows += t;
+            }
         }
+        return true;
+    };
+    if (!run_plan(plan)) return false;
+    std::vector<int64_t> expect = pos0;
+    for (const auto& c : plan.leader_prefix)
+        for (size_t j = 0; j < c.seg.size(); ++j) expect[(size_t) c.seg[j]] += c.take[j];
+    bool offplan = false;
+    for (size_t i = 0; i < pend.size(); ++i)
+        if (pend[i]->pos != expect[i]) { offplan = true; break; }
+    if (offplan) {
+        if (v2_tele()) { std::fprintf(stderr, "v2 tele coalesce: re-plan after adoption drift\n"); std::fflush(stderr); }
+        ins.clear();
+        for (Slot* r : pend) {
+            CompositionHook::CoalesceSeg cs;
+            cs.id = r->id;
+            cs.toks = r->toks.data();
+            cs.prompt_tokens = r->prompt_tokens;
+            cs.pos = r->pos;
+            ins.push_back(cs);
+        }
+        const CompositionHook::CoalescePlan plan2 = CompositionHook::coalesce_plan(ins, pt, max_chunk);
+        if (!run_plan(plan2)) return false;
     }
     // ---- BCOK: a staged slot whose prompt is read to its page boundary holds a waiting prompt.
     for (Slot* r : pend) {
