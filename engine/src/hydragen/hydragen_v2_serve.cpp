@@ -2010,7 +2010,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     }
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
-    const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
+    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
     // borrows the tier's tail.  The shipped path pays at admission (§336-A); the coalesce wave is
@@ -2021,14 +2021,32 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     // (~68K tokens x 13440 B/token over all QSA layers ~ 0.9 GiB of NEW KV) on top of
     // bulk_open(7168) with the expert tier still at full ratchet; ck_drop cannot save a wave whose
     // pages are all new, and later turns rode the same waves only after the admission guard had
-    // shrunk the tier 3588 -> 3085.  The floor is the shipped 512 MiB plus the wave's own KV:
-    // coal waves (~5K tokens) ask ~66 MiB extra - a no-op at the admission guard's floor - while a
-    // 4x16.8K cold wave asks ~0.9 GiB and retires the tier tail up front.
+    // shrunk the tier 3588 -> 3085.
+    // Round 7 (ruling msg_f3d6b60bc8e9): two corrections to that payment.  (1) Chunks the VramPool
+    // has ALREADY minted are headroom that exists - charging them again over-shrank the tier:
+    // draft50 board6 log:1575 shrank 4722 -> 4150 MiB, 36 MiB under the 7168-row pf_need_bytes_
+    // (4183 MiB, bulk_prefill.cpp:408-413), so the next bulk pass could not PF_BORROW (log:1613)
+    // and died in iq_embed_rows OOM (log:1652).  kv_need now nets out pool_free (stats struct,
+    // same fields as the census line).  (2) After the payment, fit want_open inside the PF_BORROW
+    // envelope from the LIVE tier bytes: a tier under 4256 MiB steps the open down (5120 / 4096 /
+    // 3584) instead of forcing the shipped release path (full unmap + cudaMalloc retry).  coal
+    // (~5300-6300 MiB) and coldwave Turns 1-4 (5284/4738/4426/4596) stay above 4256 - want_open
+    // unchanged, zero OVERLOADED regression, zero coal regression; draft50 Turn 3 (4150) steps to
+    // 5120 and stays on PF_BORROW (tier_borrowed 1, zero unmap, zero cudaMalloc, zero OOM).
     if (vram_guard()) {
         std::string gerr;
-        const int64_t kv_need = total_need * E.geo.bytes_per_token_all_layers();
+        const auto ps = E.pool.stats();
+        const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+        const int64_t kv_need =
+            std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
         if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
+    }
+    {
+        const int64_t tier_b = E.mc.experts().bytes();
+        if (want_open > 4096 && tier_b < (4256ll << 20))
+            want_open = tier_b >= (3600ll << 20) ? 5120
+                      : (tier_b >= (3100ll << 20) ? 4096 : 3584);
     }
     const bool pd = prime_diag();
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
