@@ -11,10 +11,12 @@
 //         T <id> / DONE ...                   (a GEN-origin request's token stream and its end line)
 //         BT <slot> <id> / BDONE <slot> <produced> <finish> <ms>   (a BGEN-origin slot)
 //         PP <done> <total> <ms> <tok/s>      (prompt-read progress, solo requests)
+//         BCOK <slot> <tokens>                (§347 M3-1: a BCO-staged prompt is read to its page boundary)
 //         BSTAT <windows> <rows> 0 <elapsed_ms>                     (idle heartbeat; never during a request)
 //         BADM <slot> 1                       (the slot was busy: the server tries another one, #1994)
 //         ERR <reason>                        (this request is refused; no DONE follows)
 //   in:   GEN <max_new> [k=v ...] <ids ...> / BGEN <slot> <max_new> [k=v ...] <ids ...>
+//         BCO <slot> <ids ...>                (§347 M3-1: stage a waiting request's prompt into a reserved slot)
 //         STOP / BSTOP <slot> / QUIT
 //
 // THE SCHEDULER (M1b item 1, first form): every in-flight request owns one slot; every window is ONE wide
@@ -226,6 +228,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
 struct RequestLine {
     bool ok = false;
     bool is_batch = false;
+    bool co = false;                   // §347 M3-1: BCO — a prompt staged into a reserved free slot
     int slot = -1;
     int64_t max_new = 0;
     std::vector<int32_t> ids;
@@ -245,8 +248,10 @@ RequestLine parse_request(const std::string& line) {
     ss >> head;
     if (head == "GEN") r.is_batch = false;
     else if (head == "BGEN") { r.is_batch = true; if (!(ss >> r.slot)) return r; }
+    else if (head == "BCO") { r.is_batch = true; r.co = true; if (!(ss >> r.slot)) return r; }
     else return r;
-    if (!(ss >> r.max_new)) return r;
+    // §347 M3-1: BCO carries no max_new — the sampling keys and budget arrive with the follower's BGEN.
+    if (!r.co && !(ss >> r.max_new)) return r;
     std::string tok;
     while (ss >> tok) {
         const std::string eq = tok.substr(0, tok.find('='));
@@ -359,6 +364,14 @@ struct Slot {
     // and feeds its committed rows through context_from_dev for sp_cool more windows (8) before the ring
     // re-probes a full draft_launch.
     int sp_cool = 0;
+    // §347 M3-1: coalesced bulk prefill (BCO/BCOK).  A BCO line stages a waiting request's prompt into a
+    // reserved free slot: the slot is admitted (stream bound, prompt held, prefix adopted if one exists) and
+    // bulk-prefilled inside the coalesced wave, but it must NOT decode or sample until the follower's BGEN
+    // arrives with the same prompt and its sampling keys.  co_bcok marks the one BCOK line emitted when the
+    // staged prompt's bulk pass completes; co_since arms the stale guard (a reserved slot whose request died
+    // server-side is ended, never held forever).
+    bool co_hold = false, co_bcok = false, co_staged = false;
+    double co_since = 0.0;
 };
 
 struct Engine {
@@ -413,6 +426,13 @@ struct Engine {
     double ms_logits_sum = 0.0, ms_bulk_open_sum = 0.0, ms_bulk_close_sum = 0.0;
     int64_t logits_rows = 0, bulk_opens = 0, bulk_closes = 0;
     int64_t hits_lookups = 0, hits_hits = 0;
+    // §347 M3-1: the coalesce census.  bco_cmds counts BCO lines admitted; bco_adopted_full counts follower
+    // slots that adopted a co-prefilled shared prefix instead of re-reading it; coprefill_dedup_tokens sums
+    // the prompt tokens NOT re-computed because of that adoption; coalesce_passes/segs/rows count the
+    // multi-segment bulk_prefill_multi calls, their segment counts, and their rows.  All zero when no BCO
+    // ever arrives, which is the COALESCE=0 posture the parity arm asserts.
+    int64_t co_bco_cmds = 0, co_adopted_full = 0, co_dedup_tokens = 0;
+    int64_t co_passes = 0, co_segs = 0, co_rows = 0;
     // §331d: the expert tier's hit rate per WAVE, from the hook's per-stream counters (CompositionHook::
     // stream_expert_stats), bucketed by the widest window each request rode.  The engine-wide census line has
     // always been one blended number over both waves, which is why the frozen gate's "hit >= 85% at C1" clause and
@@ -1469,6 +1489,28 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
         }
         if (E.slots[(size_t) rq.slot].active) {
+            // §347 M3-1: a BGEN landing on a co_hold slot is the follower arriving for the prompt that was
+            // staged there by BCO.  Same prompt: adopt the sampling keys and budget in place — the wave is
+            // already reading (or has read) the prompt, and the decode loop takes over at the page boundary.
+            // Different prompt: the pairing is broken; refuse rather than answer someone else's prompt.
+            Slot& ar = E.slots[(size_t) rq.slot];
+            if (ar.co_hold && !rq.co && ar.prompt_tokens == (int64_t) rq.ids.size() &&
+                std::equal(rq.ids.begin(), rq.ids.end(), ar.toks.begin())) {
+                ar.co_hold = false;
+                ar.max_new = rq.max_new > 0 ? rq.max_new
+                           : (E.o.max_new_default > 0 ? E.o.max_new_default : E.o.max_context);
+                ar.ignore_eos = rq.ignore_eos;
+                ar.temperature = rq.temperature;
+                ar.top_k = rq.top_k;
+                ar.top_p = rq.top_p;
+                ar.seed = rq.seed;
+                if (force_temp0()) ar.temperature = 0.0;
+                ar.rng.seed(rq.seed ? rq.seed : (uint64_t) (E.requests * 1000003u + (unsigned) rq.slot + 0x5deece66dull));
+                ar.start_stats = E.hook.stats();
+                ar.t_start = now_ms();
+                trace_in("co-adopt BGEN", line);
+                return true;
+            }
             trace_in("out BADM slot-busy", line);
             std::printf("BADM %d 1\n", rq.slot); std::fflush(stdout); ++E.refused; return true;
         }
@@ -1538,6 +1580,18 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         std::printf("ERR tables: %s\n", E.err.c_str());
         r = Slot{};
         return true;
+    }
+    // §347 M3-1: BCO admission.  The prompt is staged: the slot is stream-bound and prefix-adopted like any
+    // other, but it holds no sampling keys and must not decode until the follower's BGEN arrives.  The
+    // coalesced wave (main loop) reads it alongside the leader's prompt.
+    if (rq.co) {
+        r.co_hold = true;
+        r.co_staged = true;   // survives adoption: the wave must still fire even when the follower's BGEN
+                              // lands in the SAME handle_line drain as the BCO (server.py's control-line
+                              // handoff beats one engine loop iteration - the g347-coal race, round 2)
+        r.co_since = now_ms();
+        r.max_new = 0;
+        ++E.co_bco_cmds;
     }
     ++E.requests;
     (void) rng;
@@ -1764,6 +1818,347 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         r.pr_chunks += now_ms() - pr_l0;
         r.pr_ck += E.ck_save_ms - pr_ck0;
         r.pr_bulk_tok += r.pos - pr_pos0;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ §347 M3-1: coalesced multi-slot bulk prefill
+// A BCO line stages a waiting request's prompt into a reserved free slot.  When any such prompt is pending,
+// the main loop's bulk branch routes ALL pending prompts through one coalesced wave instead of the shipped
+// per-slot sequence:
+//   * one bulk_open for the wave (the shipped loop already pays one bulk_close per pass),
+//   * inline co-prefill dedup: when every segment starts at the same cell and they share a page-aligned
+//     token prefix of >= 256, that prefix is read ONCE (the leader's chunks), ck_save'd at the shared
+//     boundary, and every follower adopts it through the radix — pages refcounted, state block loaded —
+//     instead of re-reading it,
+//   * the divergent suffixes ride bulk_prefill_multi: token-independent ops run once over the concatenated
+//     rows and only the per-stream state families (GDN, PLE history, QSA indexer/attention, scatter) loop
+//     per segment.
+// The per-chunk page mechanics below are the shipped run_bulk_prefill_slot sequence, per segment: claim,
+// push_tables, pass, invalidate_indexer, seal (radix dedup swaps in the owner page), PP watchdog, and the
+// opt-in per-boundary checkpoint save.  tail machinery is absent by posture: BULK_TAIL is pinned 0 for the
+// gate arms, and a staged slot owes no window rows until its BGEN adopts.
+
+// §347 M3-1 round 4: finishing-peer bulk DEFER guard (ledger 32d1f586, banked pre-arm).  The board's
+// preemption domino: a stream whose turn ends first sends its next-turn BGEN into bulk_open immediately,
+// and the open freezes the still-decoding peers ~2.4 s; each frozen peer's next turn then freezes the
+// next, leaving every stream staggered ~2.3 s for the whole run, so server.py's wait_lens is always
+// empty at BGEN arrival and no BCO ever coalesces.  While any active DECODING peer is within
+// HYDRAGEN_V2_COALESCE_DEFER_TOKS (default 32, round 5) of its budget, EVERY slot that owes a bulk pass
+// waits at its page boundary — no bulk open, no window drip — until the peers finish, bounded by
+// HYDRAGEN_V2_COALESCE_DEFER_MS (default 1500, round 5) from admission measured across ALL bulk-ready
+// slots, so a never-finishing peer can never livelock the request and no slot is ever held alone while
+// its peers ride a pass (the round-4 wave split).  Gated by default on STRATA_COALESCE_PREFILL > 1 (the
+// same env server.py reads, exported into the engine env by the board): with coalesce off the predicate
+// is constant false and the engine stays byte-identical (Arm A, Gate 2, the shipped default).
+bool co_defer_on() {
+    static const bool on = [] {
+        const char* o = getenv("HYDRAGEN_V2_COALESCE_DEFER");
+        if (o && *o) return env_bool("HYDRAGEN_V2_COALESCE_DEFER", true);
+        const char* cp = getenv("STRATA_COALESCE_PREFILL");
+        return cp != nullptr && atoll(cp) > 1;
+    }();
+    return on;
+}
+bool co_deferred(const Engine& E, const Slot& r) {
+    if (!co_defer_on()) return false;
+    if (r.pos >= r.prompt_tokens || r.prompt_tokens - r.pos <= 256) return false;
+    if (r.pos % E.geo.page_tokens != 0 || !r.cur.empty()) return false;  // not a bulk candidate anyway
+    // §347 round 5 (A2, ledger 7499feaf): the defer decision is WAVE-LEVEL.  Round 4's per-slot predicate
+    // split the wave - a staged slot released while a direct slot held, and vice versa - giving two
+    // single-slot passes where one multi-segment pass was the point.  Every bulk-ready slot now gets the
+    // SAME answer: defer only while >= 1 active DECODING peer is within DEFER_TOKS of its budget AND
+    // every bulk-ready slot is still within DEFER_MS of admission; when no peer is near-done, or any
+    // bulk-ready slot hits DEFER_MS, all of them release into the same pass together.  The r.co_hold
+    // early return is gone: a staged slot is a bulk-ready slot like any other, and holding it separately
+    // is exactly the split this fix removes.
+    const int64_t budget = env_i64("HYDRAGEN_V2_COALESCE_DEFER_TOKS", 32);
+    const int64_t ms = env_i64("HYDRAGEN_V2_COALESCE_DEFER_MS", 1500);
+    bool any_near_done = false, all_within = true;
+    for (const auto& p : E.slots) {
+        if (!p.active) continue;
+        if (p.pos >= p.prompt_tokens) {
+            if (p.max_new - p.produced <= budget) any_near_done = true;
+        } else if (p.prompt_tokens - p.pos > 256 && p.pos % E.geo.page_tokens == 0 && p.cur.empty()) {
+            const double since = p.t_admission ? p.t_admission : p.t_start;
+            if (now_ms() - since >= ms) all_within = false;
+        }
+    }
+    return any_near_done && all_within;
+}
+
+bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& takes) {
+    const int64_t pt = E.geo.page_tokens;
+    std::vector<CompositionHook::BulkSegment> bs;
+    for (size_t i = 0; i < chunk.size(); ++i) {
+        Slot& r = *chunk[i];
+        // Bug B hard line (ledger 7499feaf): a segment's rows may never cross its page boundary from the
+        // CURRENT pos.  The coldwave/draft50 IMA came from executing a pre-adoption plan after ck_adopt had
+        // already moved a follower forward: the take overshot the boundary by the adoption depth and staged
+        // past the prompt vector's end (garbage tokens into gather_dev's embedding lookup, poisoned routing
+        // into the residency census).  A correct plan never trips this, so tripping it is a memory-safety
+        // fault: fail the wave loudly rather than read the slack.
+        const int64_t bound = ((r.prompt_tokens - 1) / pt) * pt;
+        if (takes[i] <= 0 || takes[i] % pt || r.pos + takes[i] > bound) {
+            std::printf("ERR co_chunk: slot %lld take %lld from pos %lld crosses boundary %lld\n",
+                        (long long) r.id, (long long) takes[i], (long long) r.pos, (long long) bound);
+            std::fflush(stdout);
+            E.err = "co_chunk: plan/execution position drift";
+            return false;
+        }
+        const int64_t n_pages = takes[i] / pt;
+        r.cur.clear();
+        r.cur.reserve((size_t) (n_pages * E.n_qsa));
+        for (int64_t j = 0; j < n_pages; ++j)
+            for (int64_t q = 0; q < E.n_qsa; ++q) {
+                PageId pg = E.kv.alloc_page((int) q);
+                if (pg == kNoPage && !E.ckpt.empty()) {
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    E.ckpt.clear();
+                    ++E.prefix_pressure;
+                    pg = E.kv.alloc_page((int) q);
+                }
+                if (pg == kNoPage) {
+                    r.cur.clear();
+                    trace_in("out ERR pool refused a KV page (coalesce)", "");
+                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                    std::fflush(stdout);
+                    return false;
+                }
+                r.cur.push_back(pg);
+                r.held_new.push_back(pg);
+            }
+        if (!push_tables(E, r)) {
+            std::printf("ERR tables: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        CompositionHook::BulkSegment sg;
+        sg.stream_id = r.id;
+        sg.tokens = r.toks.data() + r.pos;
+        sg.n = takes[i];
+        sg.pos0 = r.pos;
+        bs.push_back(sg);
+    }
+    if (!E.hook.bulk_prefill_multi(bs, E.ex.stream(), E.err)) {
+        std::printf("ERR bulk_prefill_multi: %s\n", E.err.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    for (size_t i = 0; i < chunk.size(); ++i) {
+        Slot& r = *chunk[i];
+        const int64_t pos = r.pos, take = takes[i];
+        // §337 (1), caller-side note: the pass wrote indexer block keys into the arena; the dense copy the
+        // window path reads is re-gathered on the next window.
+        E.hook.invalidate_indexer(r.id);
+        bool any_dedup = false;
+        const int64_t n_pages = take / pt;
+        for (int64_t j = 0; j < n_pages; ++j) {
+            const int64_t logical = pos / pt + j;
+            const int32_t* toks = r.toks.data() + logical * pt;
+            const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+            const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
+            r.keys.push_back(key);
+            for (int64_t q = 0; q < E.n_qsa; ++q) {
+                const PageId raw = r.cur[(size_t) (j * E.n_qsa + q)];
+                bool deduped = false;
+                const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks, raw, deduped);
+                if (deduped) {
+                    any_dedup = true;
+                    for (auto& h : r.held_new) if (h == raw) { h = owner; break; }
+                }
+                r.sealed.push_back(owner);
+            }
+        }
+        r.cur.clear();
+        if (any_dedup && !push_tables(E, r)) {
+            std::printf("ERR tables: %s\n", E.err.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+        r.pos += take;
+        if (prefix_chunk_save() && r.pos % pt == 0 && r.pos < ((r.prompt_tokens - 1) / pt) * pt)
+            ck_save(E, r, "bulk");
+        // Reset server.py's #481 watchdog after every chunk (a staged slot's waiting request is priced on
+        // the same clock; PP is a global liveness line, never attributed to a slot).
+        std::printf("PP %lld %lld %.1f\n", (long long) r.pos, (long long) r.prompt_tokens,
+                    (double) (now_ms() - r.t_start));
+        std::fflush(stdout);
+    }
+    return true;
+}
+
+bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
+    const int64_t pt = E.geo.page_tokens;
+    // The plan (dedup prefix + chunk packing) is the SAME pure function the [coalesce_plan] unit probe
+    // scores; the wave below only executes it against real pages and streams.
+    std::vector<CompositionHook::CoalesceSeg> ins;
+    int64_t total_need = 0;
+    for (Slot* r : pend) {
+        CompositionHook::CoalesceSeg cs;
+        cs.id = r->id;
+        cs.toks = r->toks.data();
+        cs.prompt_tokens = r->prompt_tokens;
+        cs.pos = r->pos;
+        ins.push_back(cs);
+        const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
+        if (b > r->pos) total_need += b - r->pos;
+    }
+    if (total_need <= 0) {
+        for (Slot* r : pend) r->co_staged = false;
+        return true;
+    }
+    // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
+    // inside bulk_open may grant less, and the packing below adapts to the granted width.
+    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
+    ck_drain_res(E, "co-bulk-open");
+    // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
+    // borrows the tier's tail.  The shipped path pays at admission (§336-A); the coalesce wave is
+    // the only path that claims n_qsa pages per prompt page without that pre-payment, and
+    // ensure_vram_headroom is a no-op once a pass holds the tier (tier_borrowed_, §336-B1) - this
+    // is the last moment the tier can still shrink.  coldwave Turn 1 died with
+    // "OVERLOADED the pool refused a KV page" (board5 boot:28): 4 disjoint 16.8K prompts
+    // (~68K tokens x 13440 B/token over all QSA layers ~ 0.9 GiB of NEW KV) on top of
+    // bulk_open(7168) with the expert tier still at full ratchet; ck_drop cannot save a wave whose
+    // pages are all new, and later turns rode the same waves only after the admission guard had
+    // shrunk the tier 3588 -> 3085.
+    // Round 7 (ruling msg_f3d6b60bc8e9): two corrections to that payment.  (1) Chunks the VramPool
+    // has ALREADY minted are headroom that exists - charging them again over-shrank the tier:
+    // draft50 board6 log:1575 shrank 4722 -> 4150 MiB, 36 MiB under the 7168-row pf_need_bytes_
+    // (4183 MiB, bulk_prefill.cpp:408-413), so the next bulk pass could not PF_BORROW (log:1613)
+    // and died in iq_embed_rows OOM (log:1652).  kv_need now nets out pool_free (stats struct,
+    // same fields as the census line).  (2) After the payment, fit want_open inside the PF_BORROW
+    // envelope from the LIVE tier bytes: a tier under 4256 MiB steps the open down (5120 / 4096 /
+    // 3584) instead of forcing the shipped release path (full unmap + cudaMalloc retry).  coal
+    // (~5300-6300 MiB) and coldwave Turns 1-4 (5284/4738/4426/4596) stay above 4256 - want_open
+    // unchanged, zero OVERLOADED regression, zero coal regression; draft50 Turn 3 (4150) steps to
+    // 5120 and stays on PF_BORROW (tier_borrowed 1, zero unmap, zero cudaMalloc, zero OOM).
+    if (vram_guard()) {
+        std::string gerr;
+        const auto ps = E.pool.stats();
+        const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+        const int64_t kv_need =
+            std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
+        if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
+            std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
+    }
+    {
+        const int64_t tier_b = E.mc.experts().bytes();
+        if (want_open > 4096 && tier_b < (4256ll << 20))
+            want_open = tier_b >= (3600ll << 20) ? 5120
+                      : (tier_b >= (3100ll << 20) ? 4096 : 3584);
+    }
+    const bool pd = prime_diag();
+    const double tele_o0 = v2_tele() ? now_ms() : 0.0;
+    const double pr_o0 = pd ? now_ms() : 0.0;
+    const bool opened = E.hook.bulk_open(want_open, E.err);
+    const double open_ms = pd ? now_ms() - pr_o0 : 0.0;
+    if (pd) for (Slot* r : pend) r->pr_open += open_ms;   // one open serves the wave; every slot carries it
+    if (v2_tele()) {
+        const double ms = now_ms() - tele_o0;
+        E.ms_bulk_open_sum += ms; ++E.bulk_opens;
+        std::fprintf(stderr, "v2 tele bulk_open(%lld): %.1f ms (tier released inside: %d)\n",
+                     (long long) want_open, ms, E.hook.tier_released() ? 1 : 0);
+        std::fflush(stderr);
+    }
+    if (!opened) {
+        std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
+                     (long long) want_open, E.err.c_str());
+        std::fflush(stderr);
+        for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
+        return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
+    }
+    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+    if (max_chunk < pt) {
+        std::fprintf(stderr, "v2 serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
+                     (long long) max_chunk, (long long) pt);
+        std::fflush(stderr);
+        for (Slot* r : pend) r->co_staged = false;
+        return true;
+    }
+    CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
+    // ---- Round 6 (ruling msg_ab48fcdd24b9): phase 1 and phase 2 execute as SEPARATE steps.
+    // Round 5's run_plan ran phase 1 (adoption) AND the pre-adoption phase 2 (pl.passes) inside one
+    // call and only then noticed the drift - the stale passes packed `boundary - old_pos` rows for
+    // a follower that ck_adopt had already moved, and co_chunk's guard tripped the wave (board5
+    // draft50 boot:68: slot 2 take 3456 from pos 14464 crosses boundary 16576 - the 1344 overshoot
+    // is exactly dedup_prefix; boot:308 the 7168 twin).  Here phase 1 runs alone; after it the plan
+    // is REBUILT from every slot's live post-adoption pos and phase 2 runs ONCE from that live
+    // plan: zero stale phase 2 by construction.  A follower whose ck_adopt/push_tables failed is
+    // still at pos 0 with empty keys, so the rebuilt plan may still pair it with a same-cell peer -
+    // the loop runs phase 1 again and re-plans until the live plan holds no dedup prefix.  Every
+    // round advances at least the leader by dedup_prefix >= pt against a bounded prompt, so the
+    // loop terminates; the bound below only turns a broken planner into a loud wave failure.  When
+    // plan.dedup_prefix == 0 the loop never runs and phase 2 executes the original packing -
+    // byte-identical to the shipped wave.  co_chunk's boundary guard stays as the backstop.
+    auto run_phase1 = [&](const CompositionHook::CoalescePlan& pl) -> bool {
+        // ---- phase 1: the shared prefix, read once by the leader, then adopted by every follower.
+        Slot* L = pend[(size_t) pl.leader_prefix.front().seg.front()];
+        const int64_t lend = ins[(size_t) pl.leader_prefix.front().seg.front()].pos + pl.dedup_prefix;
+        for (const auto& c : pl.leader_prefix) {
+            std::vector<Slot*> one{ pend[(size_t) c.seg[0]] };
+            const double pr_l0 = pd ? now_ms() : 0.0;
+            if (!co_chunk(E, one, c.take)) return false;
+            if (pd) L->pr_chunks += now_ms() - pr_l0;
+        }
+        if (L->pos == lend && !L->keys.empty()) {
+            ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
+            for (Slot* f : pend) {
+                if (f == L) continue;
+                if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
+                    if (f->pos >= pl.dedup_prefix) {
+                        ++E.co_adopted_full;
+                        E.co_dedup_tokens += f->pos;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    for (int rounds = 0; plan.dedup_prefix > 0 && !plan.leader_prefix.empty(); ++rounds) {
+        if (!run_phase1(plan)) return false;
+        if (rounds >= 64) {   // cannot happen: every round advances a pos by >= pt against a bounded prompt
+            std::fprintf(stderr, "ERR coalesce: phase-1 rounds exceeded the bound\n");
+            std::fflush(stderr);
+            E.err = "coalesce: phase-1 round bound";
+            return false;
+        }
+        if (v2_tele()) { std::fprintf(stderr, "v2 tele coalesce: re-plan after adoption drift\n"); std::fflush(stderr); }
+        ins.clear();
+        for (Slot* r : pend) {
+            CompositionHook::CoalesceSeg cs;
+            cs.id = r->id;
+            cs.toks = r->toks.data();
+            cs.prompt_tokens = r->prompt_tokens;
+            cs.pos = r->pos;
+            ins.push_back(cs);
+        }
+        plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
+    }
+    // ---- phase 2: the divergent suffixes, packed greedily page-aligned into multi-segment passes.
+    for (const auto& c : plan.passes) {
+        std::vector<Slot*> chunk;
+        for (int si : c.seg) chunk.push_back(pend[(size_t) si]);
+        const double pr_l0 = pd ? now_ms() : 0.0;
+        if (!co_chunk(E, chunk, c.take)) return false;
+        const double chunk_ms = pd ? now_ms() - pr_l0 : 0.0;
+        if (pd) for (Slot* r : chunk) r->pr_chunks += chunk_ms;   // a shared chunk's wall belongs to every member
+        if (chunk.size() >= 2) {
+            ++E.co_passes;
+            E.co_segs += (int64_t) chunk.size();
+            for (int64_t t : c.take) E.co_rows += t;
+        }
+    }
+    // ---- BCOK: a staged slot whose prompt is read to its page boundary holds a waiting prompt.
+    for (Slot* r : pend) {
+        const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
+        if ((r->co_hold || r->co_staged) && !r->co_bcok && r->pos == b && !r->keys.empty()) {
+            r->co_bcok = true;
+            std::printf("BCOK %d %lld\n", r->id, (long long) r->pos);
+            std::fflush(stdout);
+        }
+        // This wave WAS this prompt's read; a later turn on the same slot rides the shipped path.
+        r->co_staged = false;
     }
     return true;
 }
@@ -2053,8 +2448,10 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
 // zero: the standard path runs this window), -1 = error (E.err set; the caller ends the window).
 int run_spec_window_multi(Engine& E) {
     std::vector<Slot*> act;
+    // §347 M3-1: a co_hold slot owes no rows to any window until its BGEN adopts; it never rides a spec window.
+    // §347 round 4: a deferred slot (finishing-peer guard) likewise owes no rows until the peers land.
     for (auto& r : E.slots)
-        if (r.active && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
+        if (r.active && !r.co_hold && !co_deferred(E, r) && r.pos < (int64_t) r.toks.size()) act.push_back(&r);
     const int C = (int) act.size();
     if (C < 2 || C > 4) return 0;
     // §345 ROUND 2 (2c): the honest cooldown threshold.  Whenever the best FIRST-draft confidence p_0
@@ -2345,7 +2742,7 @@ bool run_window(Engine& E) {
         int n_act = 0, only = -1;
         bool pure_decode = true;
         for (auto& r : E.slots)
-            if (r.active && r.pos < (int64_t) r.toks.size()) {
+            if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) {
                 ++n_act; only = r.id;
                 if (r.pos < r.prompt_tokens) pure_decode = false;
             }
@@ -2439,11 +2836,12 @@ bool run_window(Engine& E) {
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
     int n_feeding = 0;
-    for (const auto& r : E.slots) if (r.active && r.pos < (int64_t) r.toks.size()) ++n_feeding;
+    // §347 M3-1: a co_hold slot is mid-prompt but owes no rows to any window until its BGEN lands.
+    for (const auto& r : E.slots) if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size()) ++n_feeding;
     // §331d: record the width of the window on every stream riding it, so a request's wave bucket is a fact about
     // the windows it actually shared rather than an assumption about which bench wave sent it.
     for (auto& r : E.slots)
-        if (r.active && r.pos < (int64_t) r.toks.size() && r.conc_max < (int64_t) n_feeding)
+        if (r.active && !r.co_hold && r.pos < (int64_t) r.toks.size() && r.conc_max < (int64_t) n_feeding)
             r.conc_max = (int64_t) n_feeding;
     // UnifiedScheduler fairness: the row budget is the window's, not the first stream's.  A stream claims at
     // most floor(kWindowMaxT / feeding_streams) prompt cells, so four streams take four cells each and a lone
@@ -2459,7 +2857,7 @@ bool run_window(Engine& E) {
     int64_t n_prefill = 0, n_decode = 0;
     if (sched_prefill_share())
         for (const auto& r : E.slots) {
-            if (!r.active) continue;
+            if (!r.active || r.co_hold) continue;
             if (r.pos < r.prompt_tokens) ++n_prefill;
             else if (r.pos < (int64_t) r.toks.size()) ++n_decode;
         }
@@ -2467,7 +2865,7 @@ bool run_window(Engine& E) {
         ? std::max<int64_t>(1, ((int64_t) strata::kernels::kWindowMaxT - n_decode) / std::max<int64_t>(1, n_prefill))
         : std::max<int64_t>(1, (int64_t) strata::kernels::kWindowMaxT / std::max(1, n_feeding));
     for (auto& r : E.slots) {
-        if (!r.active || r.pos >= (int64_t) r.toks.size()) continue;
+        if (!r.active || r.co_hold || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size()) continue;
         const int64_t pos = r.pos;
         // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
         // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
@@ -3166,6 +3564,11 @@ int main(int argc, char** argv) {
         }
         for (const auto& l : lines) if (!handle_line(E, l, rng)) break;
         if (g_stop_run) break;
+        // §347 M3-1: a staged slot whose follower never arrives (the request died server-side after the
+        // preslot was reserved) is ended after 60 s, so its stream, pages and pins come back.
+        for (auto& r : E.slots)
+            if (r.active && r.co_hold && now_ms() - r.co_since > 60000.0)
+                end_slot(E, r, "co-stale", false);   // silent: no BGEN was ever answered on this slot
 
         if (!any) {
             // The heartbeat only prints with nothing in flight: server.py's batch-slot reader treats
@@ -3183,13 +3586,36 @@ int main(int argc, char** argv) {
             bool did_bulk = false;
             bool bulk_err = false;
             std::vector<int> bulked;   // §336-C1 (5): whose prime this pass's bulk_close belongs to
+            // §347 M3-1: collect every prompt the bulk branch would route this pass.  If any of them is a
+            // staged BCO prompt, the whole set rides ONE coalesced wave (shared open, inline dedup,
+            // multi-segment passes); otherwise the shipped per-slot sequence runs untouched.
+            std::vector<Slot*> pend;
+            bool any_co = false;
             for (auto& r : E.slots) {
                 if (!r.active || r.pos >= r.prompt_tokens) continue;
                 if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
+                    if (co_deferred(E, r)) continue;  // §347 round 4: hold the open until near-done peers land
+                    pend.push_back(&r);
+                    if (r.co_hold || r.co_staged) any_co = true;
+                }
+            }
+            if (any_co || (co_defer_on() && pend.size() >= 2)) {
+                // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
+                // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
+                // on server.py emitting BCO lines (bco_cmds becomes report-only for round 5).
+                did_bulk = true;
+                if (prime_diag()) for (Slot* r : pend) bulked.push_back(r->id);
+                if (!run_coalesce_wave(E, pend)) {
+                    for (Slot* r : pend)
+                        if (r->active) end_slot(E, *r, "error", !r->co_hold);
+                    bulk_err = true;
+                }
+            } else {
+                for (Slot* r : pend) {
                     did_bulk = true;
-                    if (prime_diag()) bulked.push_back(r.id);
-                    if (!run_bulk_prefill_slot(E, r)) {
-                        end_slot(E, r, "error");
+                    if (prime_diag()) bulked.push_back(r->id);
+                    if (!run_bulk_prefill_slot(E, *r)) {
+                        end_slot(E, *r, "error");
                         bulk_err = true;
                     }
                 }
@@ -3224,7 +3650,11 @@ int main(int argc, char** argv) {
                     std::fflush(stderr);
                 }
             }
-            if (bulk_err) continue;
+            // §347 round 5 (A1, ledger 7499feaf): with the defer guard on, a pass that bulked anything ends
+            // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
+            // NOT in this pass right after the wave, re-staggering the peers the defer guard exists to
+            // align.  Gated on co_defer_on(): with coalesce off this is the shipped `if (bulk_err)`.
+            if (bulk_err || (did_bulk && co_defer_on())) continue;
         }
         // §336-A amendment: enter every decode window with >= 512 MiB card free, so iq_embed_rows and the
         // T=4 decode scratch can never OOM.  The guard waits for the device before it shrinks, and it is a
@@ -3288,6 +3718,12 @@ int main(int argc, char** argv) {
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
                 (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
                 (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed);
+    // §347 M3-1: the coalesce census.  Every figure is zero unless a BCO line arrived, so the COALESCE=0
+    // parity arm proves its own posture from this line.
+    std::fprintf(stderr, "v2 serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "
+                         "coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld\n",
+                 (long long) E.co_bco_cmds, (long long) E.co_adopted_full, (long long) E.co_dedup_tokens,
+                 (long long) E.co_passes, (long long) E.co_segs, (long long) E.co_rows);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.

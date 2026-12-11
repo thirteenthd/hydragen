@@ -1336,25 +1336,83 @@ bool CompositionHook::bulk_prefill(int64_t stream_id, const int32_t* tokens, int
               std::to_string(snap_at) + ", n " + std::to_string(n) + ")";
         return false;
     }
-    return bulk_prefill_range(stream_id, tokens, n, pos0, s, err, logits_stride, on_logits, cb_ctx,
-                              snap_at, snap_host, tap_cap);
+    // §347 M3-1: the single-slot call is a one-segment sweep.  off stays 0 and every per-segment loop has
+    // exactly one iteration, so the launch sequence below is the shipped pass, byte for byte.
+    PfSeg sg;
+    sg.stream_id = stream_id;
+    sg.tokens = tokens;
+    sg.n = n;
+    sg.pos0 = pos0;
+    sg.snap_at = snap_at;
+    sg.snap = snap_host != nullptr ? (char*) snap_host : nullptr;
+    sg.snap_on = snap_host != nullptr;
+    sg.logits_stride = logits_stride;
+    sg.on_logits = on_logits;
+    sg.cb_ctx = cb_ctx;
+    std::vector<PfSeg> segs(1, sg);
+    return bulk_prefill_multi_range(segs, s, err, tap_cap);
 }
 
-bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0,
-                                         cudaStream_t s, std::string& err, int64_t logits_stride,
-                                         void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                                         void* cb_ctx, int64_t snap_at, void* snap_host,
+// §347 M3-1: the coalesced entry.  BulkSegment -> PfSeg (the stream pointers and buffer offsets resolve
+// inside multi_range, where streams_ is in scope); each segment carries its own head law (logits_stride /
+// on_logits / cb_ctx), so a probe can score per-segment logits exactly as the single-slot call does.
+bool CompositionHook::bulk_prefill_multi(const std::vector<BulkSegment>& in, cudaStream_t s, std::string& err,
                                          const BulkTapCapture* tap_cap) {
-    if (!pf_) { err = "bulk_prefill: the pass is not open"; return false; }
-    if (n <= 0 || n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) { err = "bulk_prefill: the stream is not bound"; return false; }
-    StreamCtx& c = it->second;
-    if (c.pos_next != pos0) {
-        err = "bulk_prefill: stream " + std::to_string(stream_id) + " is at cell " + std::to_string(c.pos_next) +
-              ", the pass was asked for " + std::to_string(pos0);
-        return false;
+    std::vector<PfSeg> segs;
+    segs.reserve(in.size());
+    for (const BulkSegment& b : in) {
+        if (b.snap_host != nullptr && (b.snap_at <= 0 || b.snap_at >= b.n)) {
+            err = "bulk_prefill_multi: snap_at must be inside (0, n) when a snapshot block is supplied (snap_at " +
+                  std::to_string(b.snap_at) + ", n " + std::to_string(b.n) + ")";
+            return false;
+        }
+        PfSeg sg;
+        sg.stream_id = b.stream_id;
+        sg.tokens = b.tokens;
+        sg.n = b.n;
+        sg.pos0 = b.pos0;
+        sg.snap_at = b.snap_at;
+        sg.snap = b.snap_host != nullptr ? (char*) b.snap_host : nullptr;
+        sg.snap_on = b.snap_host != nullptr;
+        sg.logits_stride = b.logits_stride;
+        sg.on_logits = b.on_logits;
+        sg.cb_ctx = b.cb_ctx;
+        segs.push_back(sg);
     }
+    return bulk_prefill_multi_range(segs, s, err, tap_cap);
+}
+
+bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in, cudaStream_t s, std::string& err,
+                                               const BulkTapCapture* tap_cap) {
+    if (!pf_) { err = "bulk_prefill: the pass is not open"; return false; }
+    if (segs_in.empty()) { err = "bulk_prefill: no segments"; return false; }
+    std::vector<PfSeg> segs = segs_in;
+    int64_t n = 0;
+    for (PfSeg& sg : segs) {
+        if (sg.n <= 0) { err = "bulk_prefill: n is out of range"; return false; }
+        auto it = streams_.find(sg.stream_id);
+        if (it == streams_.end()) { err = "bulk_prefill: the stream is not bound"; return false; }
+        sg.c = &it->second;
+        if (sg.c->pos_next != sg.pos0) {
+            err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " is at cell " +
+                  std::to_string(sg.c->pos_next) + ", the pass was asked for " + std::to_string(sg.pos0);
+            return false;
+        }
+        if (sg.snap != nullptr && (sg.snap_at <= 0 || sg.snap_at >= sg.n)) {
+            err = "bulk_prefill: snap_at must be inside (0, n) when a snapshot block is supplied (snap_at " +
+                  std::to_string(sg.snap_at) + ", n " + std::to_string(sg.n) + ")";
+            return false;
+        }
+        sg.snap_on = sg.snap != nullptr;
+        sg.off = n;
+        n += sg.n;
+    }
+    for (size_t i = 0; i < segs.size(); ++i)
+        for (size_t j = i + 1; j < segs.size(); ++j)
+            if (segs[i].stream_id == segs[j].stream_id) {
+                err = "bulk_prefill: two segments name the same stream"; return false;
+            }
+    if (n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, HC = g.hc, K = topk_, NE = g.n_expert, NFF = g.n_ff;
     const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
@@ -1375,9 +1433,10 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     // The offsets come from StreamStateBytes, the same struct save_state walks (composition.cpp:2021-2075), so
     // the block this assembles is comparable byte for byte with a shipped save at the same boundary.  Gate (c) is
     // what catches a wrong per-layer slice offset - it is the whole point of the gate.
-    const bool snap_on = (snap_at > 0 && snap_at < n && snap_host != nullptr);
-    if (snap_on && !states_) { err = "bulk snapshot: the stream state pool is missing"; return false; }
-    char* const snap = snap_on ? (char*) snap_host : nullptr;
+    // §347 M3-1: the capture is per segment - each segment carries its own block, boundary and counters.
+    bool any_snap = false;
+    for (PfSeg& sg : segs) if (sg.snap_on) any_snap = true;
+    if (any_snap && !states_) { err = "bulk snapshot: the stream state pool is missing"; return false; }
     static const StreamStateBytes k_no_states{};
     const StreamStateBytes& ssb = states_ ? states_->bytes() : k_no_states;
     const int64_t st_f = ssb.state_floats_per_layer, cv_f = ssb.conv_floats_per_layer;
@@ -1385,59 +1444,70 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     const int64_t tb_bytes = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t db_bytes = sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t qsa_stride = tb_bytes + db_bytes + (int64_t) sizeof(int32_t);
-    int64_t snap_ple_prev[2] = { c.ple_prev[0], c.ple_prev[1] };   // the staging loop below overwrites this at
-                                                                   // the boundary row when PLE is open
-    int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
-    auto snap_gdn = [&](int64_t gdn_i) {          // this layer's state + conv, at save_state's offsets
-        if (cudaMemcpyAsync(snap + gdn_i * st_f * st_esz, c.handle.gdn_state + (size_t) gdn_i * st_f * st_esz,
+    for (PfSeg& sg : segs) {                                     // the staging loop below overwrites these at
+        sg.snap_ple_prev[0] = sg.c->ple_prev[0];                  // the boundary row when PLE is open
+        sg.snap_ple_prev[1] = sg.c->ple_prev[1];
+    }
+    auto snap_gdn = [&](PfSeg& sg, int64_t gdn_i) {       // this layer's state + conv, at save_state's offsets
+        if (cudaMemcpyAsync(sg.snap + gdn_i * st_f * st_esz, sg.c->handle.gdn_state + (size_t) gdn_i * st_f * st_esz,
                             (size_t) st_f * st_esz, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
-        if (cudaMemcpyAsync(snap + ssb.state_bytes + gdn_i * cv_f * 4,
-                            c.handle.gdn_conv + (size_t) gdn_i * cv_f * 4,
+        if (cudaMemcpyAsync(sg.snap + ssb.state_bytes + gdn_i * cv_f * 4,
+                            sg.c->handle.gdn_conv + (size_t) gdn_i * cv_f * 4,
                             (size_t) cv_f * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
-        ++snap_gdn_n;
+        ++sg.snap_gdn_n;
         return true;
     };
-    auto snap_qsa = [&](int64_t qi) {             // this QSA layer's indexer running state
-        const sc::QsaState& qs = c.qsa[(size_t) qi];
-        char* q = snap + ssb.gdn_bytes + ssb.ple_bytes + qi * qsa_stride;
+    auto snap_qsa = [&](PfSeg& sg, int64_t qi) {          // this QSA layer's indexer running state
+        const sc::QsaState& qs = sg.c->qsa[(size_t) qi];
+        char* q = sg.snap + ssb.gdn_bytes + ssb.ple_bytes + qi * qsa_stride;
         if (cudaMemcpyAsync(q, qs.idx_tail, (size_t) tb_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
         if (cudaMemcpyAsync(q + tb_bytes, qs.idx_dead, (size_t) db_bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
         if (cudaMemcpyAsync(q + tb_bytes + db_bytes, qs.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess) return false;
-        ++snap_qsa_n;
+        ++sg.snap_qsa_n;
         return true;
     };
 
     // ---- stage the chunk: the window's begin_window at chunk width -------------------------------------
-    std::memcpy(p.h_tok, tokens, (size_t) n * 4);
-    for (int64_t t = 0; t < n; ++t) {
-        sk::qsa_step_fill(p.h_step + t * sk::kStepCount, pos0 + t, sh_);
-        for (int64_t h = 0; h < NH; ++h) p.h_pos[(size_t) t * NH + h] = (int32_t) (pos0 + t);
-        for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) t * NKV + h] = (int32_t) (pos0 + t);
-        for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) t * IQ + h] = (int32_t) (pos0 + t);
+    for (PfSeg& sg : segs) {
+        std::memcpy(p.h_tok + sg.off, sg.tokens, (size_t) sg.n * 4);
+        for (int64_t t = 0; t < sg.n; ++t) {
+            const int64_t r = sg.off + t;
+            sk::qsa_step_fill(p.h_step + r * sk::kStepCount, sg.pos0 + t, sh_);
+            for (int64_t h = 0; h < NH; ++h) p.h_pos[(size_t) r * NH + h] = (int32_t) (sg.pos0 + t);
+            for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) r * NKV + h] = (int32_t) (sg.pos0 + t);
+            for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) r * IQ + h] = (int32_t) (sg.pos0 + t);
+        }
     }
     if (ple_open) {
         // §326: compute all n*16 n-gram row indices on host in exact token order, then gather the whole chunk in
         // one PleTable::gather_batch() call (page dedupe + full 256-deep SSD queue instead of n serial reads).
+        // §347 M3-1: the n-gram chain is per stream (each segment carries its own two predecessors); the
+        // gather stays ONE call over all n rows.
         std::vector<uint32_t> ple_rows((size_t) n * sk::PLE_N_HEADS);
-        for (int64_t t = 0; t < n; ++t) {
-            const int32_t tok32 = tokens[t];
-            const int32_t prev32[2] = { (int32_t) c.ple_prev[0], (int32_t) c.ple_prev[1] };
-            sk::ngram_rows(&tok32, prev32, 1, ple_consts_, ple_rows.data() + (size_t) t * sk::PLE_N_HEADS);
-            c.ple_prev[0] = c.ple_prev[1];
-            c.ple_prev[1] = tokens[t];
-            c.ple_token = tokens[t];
-            // The PLE predecessors are host-side state, so the boundary's copy is taken here, at the row the
-            // sealed page ends on - the same two int64s save_state writes at the block's tail.
-            if (snap_on && t == snap_at - 1) {
-                snap_ple_prev[0] = c.ple_prev[0];
-                snap_ple_prev[1] = c.ple_prev[1];
+        for (PfSeg& sg : segs) {
+            for (int64_t t = 0; t < sg.n; ++t) {
+                const int32_t tok32 = sg.tokens[t];
+                const int32_t prev32[2] = { (int32_t) sg.c->ple_prev[0], (int32_t) sg.c->ple_prev[1] };
+                sk::ngram_rows(&tok32, prev32, 1, ple_consts_,
+                               ple_rows.data() + (size_t) (sg.off + t) * sk::PLE_N_HEADS);
+                sg.c->ple_prev[0] = sg.c->ple_prev[1];
+                sg.c->ple_prev[1] = sg.tokens[t];
+                sg.c->ple_token = sg.tokens[t];
+                // The PLE predecessors are host-side state, so the boundary's copy is taken here, at the row the
+                // sealed page ends on - the same two int64s save_state writes at the block's tail.
+                if (sg.snap_on && t == sg.snap_at - 1) {
+                    sg.snap_ple_prev[0] = sg.c->ple_prev[0];
+                    sg.snap_ple_prev[1] = sg.c->ple_prev[1];
+                }
             }
         }
         if (!ple_table_.gather_batch(ple_rows.data(), (size_t) n, p.h_ple, err)) {
             err = "bulk PLE: gather_batch failed: " + err; return false;
         }
-        c.ple.emb_dev = p.ple;
-        c.ple.scratch = (float*) p.ple_scratch;
+        for (PfSeg& sg : segs) {
+            sg.c->ple.emb_dev = p.ple;
+            sg.c->ple.scratch = (float*) p.ple_scratch;
+        }
     }
     if (cudaMemcpyAsync(p.tok, p.h_tok, (size_t) n * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(p.step, p.h_step, (size_t) n * sk::kStepCount * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
@@ -1865,17 +1935,20 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             qsa_i = qsa ? qi : -1;
             gdn_i = qsa ? -1 : gi;
         }
-        const sc::QsaState* st0 = qsa ? &c.qsa[(size_t) qsa_i] : nullptr;
+        const sc::QsaState* st0 = qsa ? &segs[0].c->qsa[(size_t) qsa_i] : nullptr;
         if (qsa && st0->kv_mode != 0) { err = "bulk: KV streaming is not wired in the v2 core"; return false; }
 
         // The layer front: the indexer gather (one call for every block behind the chunk) or the GDN state lift.
+        // §347 M3-1: per stream - each segment's own dense copy / own state block.
         if (qsa) {
             st_beg(ST_QSA);
-            if (!gather_indexer(c, qsa_i, pos0, s)) { err = "bulk: gather_indexer failed"; return false; }
+            for (PfSeg& sg : segs)
+                if (!gather_indexer(*sg.c, qsa_i, sg.pos0, s)) { err = "bulk: gather_indexer failed"; return false; }
             st_end(ST_QSA);
         } else {
             st_beg(ST_GDN);
-            if (!gdn_state_in(c, gdn_i, s)) { err = "bulk: gdn_state_in failed"; return false; }
+            for (PfSeg& sg : segs)
+                if (!gdn_state_in(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_in failed"; return false; }
             st_end(ST_GDN);
         }
 
@@ -1888,7 +1961,7 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             st_beg(ST_PLE);
             if (pf_dbg_) cudaEventRecord(p.te0, s);
             sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
-            const sk::PleWeights& pw0 = c.ple.w;
+            const sk::PleWeights& pw0 = segs[0].c->ple.w;   // the fold's weights are model-wide; every stream shares them
             const bool nkey = pw0.key_native_data != nullptr && pw0.key_bf16 == nullptr;
             const bool ple_batch_kv = n > 1 && pw0.key_bf16 != nullptr && pw0.value_bf16 != nullptr &&
                                       sk::ple_native_bf16_enabled() && sk::ple_native_postops_enabled();
@@ -1916,15 +1989,16 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             // chunk.  The batched kernel is documented as "element for element the arithmetic of T calls of
             // native_ple_postops with the history advanced after each", so a call over a row range leaves the
             // history exactly where the shipped single call over the whole chunk leaves it at that row.
+            // §347 M3-1: the history is per stream, so the postops loop per segment; `r0` is a buffer row.
             const bool ple_batch_postops = ple_batch_kv
                     ? pf_batch_ple_
                     : (batched && pf_batch_ple_ && sk::ple_native_postops_enabled());
-            auto ple_postops = [&](int64_t r0, int64_t rows) -> bool {
+            auto ple_postops = [&](PfSeg& sg, int64_t r0, int64_t rows) -> bool {
                 if (rows <= 0) return true;
                 if (ple_batch_postops) {
                     // §335-P2A: the whole block in five launches (pf_ffn.cu), bitwise the values of the loop.
                     if (!v2ffn::ple_postops_batch(p.head_key + (size_t) r0 * HC * N, p.R + (size_t) r0 * HC * N,
-                                                  p.head_val + (size_t) r0 * N, c.ple.hist,
+                                                  p.head_val + (size_t) r0 * N, sg.c->ple.hist,
                                                   pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv1d_f16,
                                                   pf_ple_gate, (int) rows, (int) N, (int) HC, sk::PLE_CONV_KERNEL,
                                                   sk::NG_HIST, sk::NGRAM_SIZE, sk::NG_RMS_EPS, s))
@@ -1933,11 +2007,11 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                 }
                 if (ple_batch_kv) {
                     for (int64_t row = r0; row < r0 + rows; ++row) {
-                        sk::PleWeights pw = c.ple.w;
+                        sk::PleWeights pw = sg.c->ple.w;
                         sk::PleOut po{};
                         po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
                         po.result = p.R + (size_t) row * HC * N;
-                        float* hist = c.ple.hist;
+                        float* hist = sg.c->ple.hist;
                         sk::ple_block_projected(p.head_key + (size_t) row * HC * N, p.head_val + (size_t) row * N,
                                                 po.result, hist, pw, po, p.ple_scratch, (void*) s);
                         sk::ple_history_advance(hist, po.normalized, (void*) s);
@@ -1945,7 +2019,7 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     return true;
                 }
                 for (int64_t t = r0; t < r0 + rows; ++t) {
-                    sk::PleWeights pw = c.ple.w;
+                    sk::PleWeights pw = sg.c->ple.w;
                     if (batched) {
                         pw.pre_key = p.head_key + (size_t) t * sk::NG_HC_DIM;
                         pw.pre_value = p.head_val + (size_t) t * N;
@@ -1953,22 +2027,24 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     sk::PleOut po{};
                     po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
                     po.result = p.R + (size_t) t * HC * N;
-                    float* hist = c.ple.hist;
+                    float* hist = sg.c->ple.hist;
                     sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
                     sk::ple_history_advance(hist, po.normalized, (void*) s);
                 }
                 return true;
             };
-            if (!ple_postops(0, snap_on ? snap_at : n)) { err = "bulk: ple_postops_batch failed"; return false; }
-            if (snap_on) {
-                // The PLE history is one contiguous per-stream block, so the boundary's copy is a single lift at
-                // save_state's offset (right after the GDN state) - the same bytes the shipped save writes.
-                if (cudaMemcpyAsync(snap + ssb.gdn_bytes, c.ple.hist, (size_t) ssb.ple_bytes,
-                                    cudaMemcpyDeviceToHost, s) != cudaSuccess) {
-                    err = "bulk snapshot: the PLE history copy failed"; return false;
+            for (PfSeg& sg : segs) {
+                if (!ple_postops(sg, sg.off, sg.snap_on ? sg.snap_at : sg.n)) { err = "bulk: ple_postops_batch failed"; return false; }
+                if (sg.snap_on) {
+                    // The PLE history is one contiguous per-stream block, so the boundary's copy is a single lift at
+                    // save_state's offset (right after the GDN state) - the same bytes the shipped save writes.
+                    if (cudaMemcpyAsync(sg.snap + ssb.gdn_bytes, sg.c->ple.hist, (size_t) ssb.ple_bytes,
+                                        cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                        err = "bulk snapshot: the PLE history copy failed"; return false;
+                    }
+                    ++sg.snap_ple_n;
+                    if (!ple_postops(sg, sg.off + sg.snap_at, sg.n - sg.snap_at)) { err = "bulk: ple_postops_batch failed"; return false; }
                 }
-                ++snap_ple_n;
-                if (!ple_postops(snap_at, n - snap_at)) { err = "bulk: ple_postops_batch failed"; return false; }
             }
             st_end(ST_PLE);
             if (pf_dbg_) { tend(&t_ple, "ple"); cudaEventRecord(p.te0, s); }
@@ -1995,10 +2071,8 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             const sc::WeightRef* wdt = need((int) layer, "ssm_dt.bias");
             const sc::WeightRef* wsa = need((int) layer, "ssm_a");
             if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-            float* stx = c.gdn_state_f32 +
-                         (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
-            float* cx = (float*) c.handle.gdn_conv +
-                        (size_t) gdn_i * StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
+            const int64_t st_stride = StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
+            const int64_t cv_stride = StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
             // §336-C2 (2): the shipped row term is a bare `n >= 32`, but this fast path's projections go through
             // mm_native_f16, which REFUSES below pf_wmma_min_ (64 by default) and whose refusal surfaces as
             // "GDN input cuBLAS GEMM failed".  A shipped chunk is a page multiple >= 64, so the mismatch never
@@ -2033,25 +2107,43 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     // chunk"; gdn_rec_cols_pipe holds the recurrence "in registers across all `rows` tokens of
                     // the block"), and the shipped pass already calls them once per GB block with the state
                     // carried forward, so an interior split is the same arithmetic at a smaller block.
-                    const bool snap_here = snap_on && base <= snap_at && snap_at < base + nb;
-                    const int64_t sp = snap_here ? snap_at - base : nb;
-                    if (sp > 0) {
-                        v2ffn::gdn_conv_l2(cx, p.qkv, (const float*) wc->data, p.h, sp, (int) C, (int) HK, EPS, s);
-                        v2ffn::gdn_rec_cols_pipe(stx, p.h, p.gate, p.beta, p.y, sp, (int) C, (int) HK, (int) HV, s);
-                    }
-                    if (snap_here) {
-                        // The handle's slice for this layer, at save_state's offsets: in BF16 mode the durable
-                        // block is re-derived from the fp32 scratch, so the conversion has to run before the lift
-                        // (it is a no-op in fp32 mode, where the scratch IS the durable block).  The layer-end
-                        // gdn_state_out below runs again over the finished state, exactly as shipped.
-                        if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
-                        if (!snap_gdn(gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
-                        const int64_t rest = nb - sp;
-                        v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) sp * C, (const float*) wc->data,
-                                           p.h + (size_t) sp * C, rest, (int) C, (int) HK, EPS, s);
-                        v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) sp * C, p.gate + (size_t) sp * HV,
-                                                 p.beta + (size_t) sp * HV, p.y + (size_t) sp * ZV, rest,
-                                                 (int) C, (int) HK, (int) HV, s);
+                    // §347 M3-1: the conv history and the recurrence are per stream, so these two kernels walk
+                    // the segment slices of this block; a one-segment block is the shipped call untouched.
+                    for (PfSeg& sg : segs) {
+                        const int64_t s0 = std::max<int64_t>(base, sg.off);
+                        const int64_t s1 = std::min<int64_t>(base + nb, sg.off + sg.n);
+                        if (s0 >= s1) continue;
+                        float* stx = sg.c->gdn_state_f32 + (size_t) gdn_i * st_stride;
+                        float* cx = (float*) sg.c->handle.gdn_conv + (size_t) gdn_i * cv_stride;
+                        const int64_t a = s0 - base, b = s1 - base;
+                        // The boundary row is ABSOLUTE in the pass (sg.off + sg.snap_at), exactly as shipped
+                        // (`base <= snap_at && snap_at < base + nb`); a/b are block-relative.  Comparing the two
+                        // spaces killed the snapshot whenever the boundary sat in a non-first GB block - the
+                        // 16,763-token prime's last chunk (n 2427 > GB 2048) proved it on the g347-ctl arm.
+                        const bool snap_here = sg.snap_on &&
+                                               base <= sg.off + sg.snap_at && sg.off + sg.snap_at < base + nb;
+                        const int64_t sp = snap_here ? (sg.off + sg.snap_at) - base : b;
+                        if (sp > a) {
+                            v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) a * C, (const float*) wc->data,
+                                               p.h + (size_t) a * C, (int) (sp - a), (int) C, (int) HK, EPS, s);
+                            v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) a * C, p.gate + (size_t) a * HV,
+                                                     p.beta + (size_t) a * HV, p.y + (size_t) a * ZV, (int) (sp - a),
+                                                     (int) C, (int) HK, (int) HV, s);
+                        }
+                        if (snap_here) {
+                            // The handle's slice for this layer, at save_state's offsets: in BF16 mode the durable
+                            // block is re-derived from the fp32 scratch, so the conversion has to run before the lift
+                            // (it is a no-op in fp32 mode, where the scratch IS the durable block).  The layer-end
+                            // gdn_state_out below runs again over the finished state, exactly as shipped.
+                            if (!gdn_state_out(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+                            if (!snap_gdn(sg, gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                            const int64_t rest = b - sp;
+                            v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) sp * C, (const float*) wc->data,
+                                               p.h + (size_t) sp * C, (int) rest, (int) C, (int) HK, EPS, s);
+                            v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) sp * C, p.gate + (size_t) sp * HV,
+                                                     p.beta + (size_t) sp * HV, p.y + (size_t) sp * ZV, (int) rest,
+                                                     (int) C, (int) HK, (int) HV, s);
+                        }
                     }
                     v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, EPS, p.y, (uint16_t*) p.xh, nb, (int) HV, s);
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
@@ -2067,40 +2159,62 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                     // block to block, so the per-block arithmetic is the shipped one untouched; gdn_small is
                     // kVerifyMaxT, far above any row floor, so no GEMM narrows.  The capture then lands exactly
                     // where a shipped block end lands, which is the cheapest honest place to take it.
+                    // §347 M3-1: every segment's boundary is such a place; the block ends at the earliest one.
                     int64_t bend = std::min<int64_t>(base + gdn_small, n);
-                    if (snap_on && base < snap_at && snap_at < bend) bend = snap_at;
+                    for (PfSeg& sg : segs)
+                        if (sg.snap_on && base < sg.off + sg.snap_at && sg.off + sg.snap_at < bend)
+                            bend = sg.off + sg.snap_at;
                     const int nb = (int) (bend - base);
                     if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                     if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
-                    sk::gdn_conv_l2_multi(cx, p.qkv, (const float*) wc->data, p.h, (int) C, (int) (2 * HK), EPS, nb,
-                                          (void*) s, 0, false);
-                    *p.h_nkeep = nb;
-                    if (cudaMemcpyAsync(p.nkeep_dev, p.h_nkeep, 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
-                        err = "bulk: the conv commit failed"; return false;
+                    for (PfSeg& sg : segs) {
+                        const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
+                        if (s0 >= s1) continue;
+                        float* cx = (float*) sg.c->handle.gdn_conv + (size_t) gdn_i * cv_stride;
+                        const int64_t a = s0 - base, b = s1 - base;
+                        sk::gdn_conv_l2_multi(cx, p.qkv + (size_t) a * C, (const float*) wc->data,
+                                              p.h + (size_t) a * C, (int) C, (int) (2 * HK), EPS, (int) (b - a),
+                                              (void*) s, 0, false);
+                        *p.h_nkeep = (int) (b - a);
+                        if (cudaMemcpyAsync(p.nkeep_dev, p.h_nkeep, 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                            err = "bulk: the conv commit failed"; return false;
+                        }
+                        sk::gdn_conv_commit(cx, p.qkv + (size_t) a * C, (int) C, (const int32_t*) p.nkeep_dev, (void*) s);
                     }
-                    sk::gdn_conv_commit(cx, p.qkv, (int) C, (const int32_t*) p.nkeep_dev, (void*) s);
                     sk::gdn_ab_multi(p.mixed + (size_t) base * N, (const uint16_t*) wa->data,
                                           (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data,
                                           p.gate, p.beta, (int) N, (int) HV, nb, (void*) s);
                     if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
-                    sk::gdn_step_norm_multi(stx, p.h, (int) C, p.gate, p.beta, p.z, (const float*) wnm->data, EPS, p.y,
-                                            (int) HK, (int) HV, nb, nullptr, (void*) s, 0);
-                    if (snap_on && bend == snap_at) {
-                        if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
-                        if (!snap_gdn(gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                    for (PfSeg& sg : segs) {
+                        const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
+                        if (s0 >= s1) continue;
+                        float* stx = sg.c->gdn_state_f32 + (size_t) gdn_i * st_stride;
+                        const int64_t a = s0 - base, b = s1 - base;
+                        sk::gdn_step_norm_multi(stx, p.h + (size_t) a * C, (int) C, p.gate + (size_t) a * HV,
+                                                p.beta + (size_t) a * HV, p.z + (size_t) a * ZV,
+                                                (const float*) wnm->data, EPS, p.y + (size_t) a * ZV,
+                                                (int) HK, (int) HV, (int) (b - a), nullptr, (void*) s, 0);
+                        if (sg.snap_on && bend == sg.off + sg.snap_at && s1 == bend) {
+                            if (!gdn_state_out(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+                            if (!snap_gdn(sg, gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
+                        }
                     }
                     quant_in(p.y, (int) ZV, nb);
                     if (!mm(wout, p.bo + (size_t) base * N, (int) ZV, (int) N, nb)) return false;
                     base = bend;
                 }
             }
-            if (!gdn_state_out(c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
+            for (PfSeg& sg : segs)
+                if (!gdn_state_out(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
             st_end(ST_GDN);
             if (pf_dbg_) { tend(&t_gdn, "gdn"); cudaEventRecord(p.te0, s); }
         } else {
             st_beg(ST_QSA);
             // ---- QSA (composition.cpp:959-1107) ---------------------------------------------------------
-            sc::QsaState& sx = c.qsa[(size_t) qsa_i];
+            // §347 M3-1: the rope tables and the kv_rot flags are model-wide (every stream's QsaState carries
+            // the same tables), so the global projections read segs[0]'s copy; the pools, the indexer running
+            // state and the selection loops are per stream and walk the segments.
+            sc::QsaState& sx0 = segs[0].c->qsa[(size_t) qsa_i];
             const sc::WeightRef* wik = need((int) layer, "indexer.k_proj.weight");
             const sc::WeightRef* wq = need((int) layer, "attn_q.weight");
             const sc::WeightRef* wk = need((int) layer, "attn_k.weight");
@@ -2118,33 +2232,44 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
             if (!mm(wk, p.kcur, (int) N, (int) (NKV * HD), (int) n)) return false;
             if (!mm(wv, p.vcur, (int) N, (int) (NKV * HD), (int) n)) return false;
-            norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx.cos_tab, sx.sin_tab);
-            if (sx.kv_rot) {
+            norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx0.cos_tab, sx0.sin_tab);
+            if (sx0.kv_rot) {
                 sk::fwht256_inplace_cuda(p.kcur, n * NKV, (void*) s);
                 sk::fwht256_inplace_cuda(p.vcur, n * NKV, (void*) s);
-            } else if (sx.kv_hybrid) {
+            } else if (sx0.kv_hybrid) {
                 sk::fwht256_inplace_cuda(p.vcur, n * NKV, (void*) s);
             }
-            sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table, p.step,
-                                        sk::kStepCount, p.kcur, p.vcur, (int) (NKV * HD), (int) n, sh_, (void*) s,
-                                        &sx.host);
+            for (PfSeg& sg : segs) {
+                sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                sk::kv_append_q8_steps(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
+                                       p.step + sg.off * sk::kStepCount, sk::kStepCount,
+                                       p.kcur + (size_t) sg.off * NKV * HD, p.vcur + (size_t) sg.off * NKV * HD,
+                                       (int) (NKV * HD), (int) sg.n, sh_, (void*) s, &sx.host);
+            }
             if (pf_dbg_) { tend(&t_q1, "q1"); cudaEventRecord(p.te0, s); }
-            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-            if (snap_on) {
-                // The indexer's running state (the tail, the dead spare, the block position) is the third and
-                // last row-sequential op in the pass.  native_qsa_indexer_append_batch is documented to leave
-                // "the buffers exactly as n calls of the single append in order would", so two calls over the
-                // halves equal the shipped one call up to the row the boundary falls on.  The QKV/O/attention
-                // around it - and the k_proj that produced p.idx_raw - run ONCE over all n rows.
-                sk::native_qsa_indexer_append_batch(p.idx_raw, snap_at, pos0, 0, (const float*) wikn->data, EPS, ib,
-                                                    sh_, sx.max_cells, rope_, (void*) s);
-                if (!snap_qsa(qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
-                sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) snap_at * ID, n - snap_at, pos0 + snap_at, 0,
-                                                    (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
-                                                    (void*) s);
-            } else {
-                sk::native_qsa_indexer_append_batch(p.idx_raw, n, pos0, 0, (const float*) wikn->data, EPS, ib, sh_,
-                                                    sx.max_cells, rope_, (void*) s);
+            // The indexer's running state (the tail, the dead spare, the block position) is the third and
+            // last row-sequential op in the pass.  native_qsa_indexer_append_batch is documented to leave
+            // "the buffers exactly as n calls of the single append in order would", so two calls over the
+            // halves equal the shipped one call up to the row the boundary falls on.  The QKV/O/attention
+            // around it - and the k_proj that produced p.idx_raw - run ONCE over all n rows.
+            // §347 M3-1: the append is per stream, so the loop is per segment; the snap split stays inside.
+            for (PfSeg& sg : segs) {
+                sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                if (sg.snap_on) {
+                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0, 0,
+                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
+                                                        (void*) s);
+                    if (!snap_qsa(sg, qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
+                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) (sg.off + sg.snap_at) * ID,
+                                                        sg.n - sg.snap_at, sg.pos0 + sg.snap_at, 0,
+                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
+                                                        (void*) s);
+                } else {
+                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0, 0,
+                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
+                                                        (void*) s);
+                }
             }
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
@@ -2158,41 +2283,62 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             }
             else {
                 sk::copy_rows_strided(p.qcur, p.qfull, n * NH, HD, 2 * HD, (void*) s);
-                norm_rope(p.qcur, wqn, (int) (n * NH), (int) HD, p.pos, sx.cos_tab, sx.sin_tab);
+                norm_rope(p.qcur, wqn, (int) (n * NH), (int) HD, p.pos, sx0.cos_tab, sx0.sin_tab);
             }
-            if (sx.kv_rot) sk::fwht256_inplace_cuda(p.qcur, n * NH, (void*) s);
+            if (sx0.kv_rot) sk::fwht256_inplace_cuda(p.qcur, n * NH, (void*) s);
             bfmm(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N, (int) (IQ * ID), n);
-            norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx.cos_tab, sx.sin_tab);
+            norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx0.cos_tab, sx0.sin_tab);
             if (pf_dbg_) { tend(&t_q3, "q3"); cudaEventRecord(p.te0, s); }
             // Selection (§326): tensor-core scorer with active-block bound, matching prefill.cpp:5392.
-            for (int64_t t0 = 0; t0 < n; t0 += pf_sel_batch_) {
-                const int nb = (int) std::min<int64_t>(pf_sel_batch_, n - t0);
-                const int64_t active = (int64_t) p.h_step[(size_t) ((t0 + nb - 1) * sk::kStepCount + sk::kStepNBid)] + 1;
-                if (!sk::qsa_block_scores_tc(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
+            // §347 M3-1: the scorer reads each stream's own idx_pooled/idx_dead, so the loop is per segment;
+            // the row staging (p.qidx, p.step, p.sel) stays one shared buffer addressed by absolute row.
+            for (PfSeg& sg : segs) {
+                sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                for (int64_t t0 = sg.off; t0 < sg.off + sg.n; t0 += pf_sel_batch_) {
+                    const int nb = (int) std::min<int64_t>(pf_sel_batch_, sg.off + sg.n - t0);
+                    const int64_t active = (int64_t) p.h_step[(size_t) ((t0 + nb - 1) * sk::kStepCount + sk::kStepNBid)] + 1;
+                    if (!sk::qsa_block_scores_tc(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
+                                                 p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
+                                                 p.scores, (void*) s, active)) {
+                        sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
                                              p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
-                                             p.scores, (void*) s, active)) {
-                    sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
-                                         p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
-                                         p.scores, (void*) s, active);
+                                             p.scores, (void*) s, active);
+                    }
+                    sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
+                                       (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s, active);
                 }
-                sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
-                                   (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s, active);
             }
             if (pf_dbg_) { tend(&t_q4, "q4"); cudaEventRecord(p.te0, s); }
-            if (pf_env_on("HYDRAGEN_V2_PF_ATTN_OLD", false)) {
-                for (int64_t t0 = 0; t0 < n; t0 += 32) {
-                    const int nb = (int) std::min<int64_t>(32, n - t0);
-                    sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx),
-                                                   p.sel + (size_t) t0 * cap_, p.step + t0 * sk::kStepCount,
-                                                   (int) cap_, sh_, attn_scratch_, p.attn + (size_t) t0 * NH * HD, nb,
-                                                   (void*) s);
+            if (segs.size() == 1) {
+                if (pf_env_on("HYDRAGEN_V2_PF_ATTN_OLD", false)) {
+                    for (int64_t t0 = 0; t0 < n; t0 += 32) {
+                        const int nb = (int) std::min<int64_t>(32, n - t0);
+                        sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx0),
+                                                      p.sel + (size_t) t0 * cap_, p.step + t0 * sk::kStepCount,
+                                                      (int) cap_, sh_, attn_scratch_, p.attn + (size_t) t0 * NH * HD, nb,
+                                                      (void*) s);
+                    }
+                } else if (!sk::qsa_prompt_attn_batch(p.qcur, attn_pools(sx0), p.sel, p.step, (int) cap_, sh_, p.attn,
+                                                      (int) n, (void*) s)) {
+                    err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
                 }
-            } else if (!sk::qsa_prompt_attn_batch(p.qcur, attn_pools(sx), p.sel, p.step, (int) cap_, sh_, p.attn,
-                                                  (int) n, (void*) s)) {
-                err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
+            } else {
+                // §347 M3-1: the attention reads each stream's own KV pools, so a multi-segment pass calls the
+                // same prompt-attention kernel once per segment over its own rows.  The rows are independent
+                // (p.step/p.sel carry each row's visible blocks), so this is the shipped kernel at a smaller n;
+                // the coalesced parity bar is rel_L2, not bits.
+                for (PfSeg& sg : segs) {
+                    sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                    if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, attn_pools(sx),
+                                                   p.sel + (size_t) sg.off * cap_, p.step + sg.off * sk::kStepCount,
+                                                   (int) cap_, sh_, p.attn + (size_t) sg.off * NH * HD,
+                                                   (int) sg.n, (void*) s)) {
+                        err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
+                    }
+                }
             }
             if (pf_dbg_) pf_ck("q5 attn");
-            if (sx.kv_rot) sk::fwht256_inplace_cuda(p.attn, n * NH, (void*) s);
+            if (sx0.kv_rot) sk::fwht256_inplace_cuda(p.attn, n * NH, (void*) s);
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
@@ -2204,21 +2350,26 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                 // the rows are independent, so the loop's per-block launches and this grid write identical
                 // (slot, row) cells.  b_first/b_last are the loop's b = (pos + 1) / idx_block - 1 at the
                 // chunk's first and last sealed positions.
-                const int64_t b_first = (pos0 + sh_.idx_block) / sh_.idx_block - 1;
-                const int64_t b_last = (pos0 + n) / sh_.idx_block - 1;
-                if (b_last >= b_first) {
-                    const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
-                    if (!v2k::idx_scatter_batch_f16((const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled,
-                                                    (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx),
-                                                    c.slot_tab[(size_t) qsa_i], (int) b_first,
-                                                    (int) (b_last - b_first + 1),
-                                                    (int) sh_.idx_dim, (int) rows_per_page, s)) {
-                        err = "bulk: idx_scatter_batch failed"; return false;
+                // §347 M3-1: each stream's pooled rows and page table are its own, so the launch is per segment
+                // with the segment's own position window.
+                for (PfSeg& sg : segs) {
+                    const int64_t b_first = (sg.pos0 + sh_.idx_block) / sh_.idx_block - 1;
+                    const int64_t b_last = (sg.pos0 + sg.n) / sh_.idx_block - 1;
+                    if (b_last >= b_first) {
+                        const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
+                        if (!v2k::idx_scatter_batch_f16((const uint16_t*) sg.c->qsa[(size_t) qsa_i].idx_pooled,
+                                                        (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx),
+                                                        sg.c->slot_tab[(size_t) qsa_i], (int) b_first,
+                                                        (int) (b_last - b_first + 1),
+                                                        (int) sh_.idx_dim, (int) rows_per_page, s)) {
+                            err = "bulk: idx_scatter_batch failed"; return false;
+                        }
                     }
                 }
             } else {
-                for (int64_t pos = pos0; pos < pos0 + n; ++pos)
-                    if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
+                for (PfSeg& sg : segs)
+                    for (int64_t pos = sg.pos0; pos < sg.pos0 + sg.n; ++pos)
+                        if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(*sg.c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
             }
             st_end(ST_QSA);
             if (pf_dbg_) { tend(&t_q5, "q5"); cudaEventRecord(p.te0, s); }
@@ -2730,27 +2881,31 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             // Rows of THIS chunk that fall in the capture window go through the same shipped df2_tap_gr in
             // <= 64-row tiles into one 64*N*4 B scratch, then straight to pinned host.  Inactive callers
             // (tap_cap == null, the shipped default) run zero extra kernels and allocate zero bytes here.
+            // §347 M3-1: the capture window is absolute positions, so it is intersected per segment.
             const int slot = layer < (int) tap_slot_.size() ? tap_slot_[(size_t) layer] : -1;
-            const int64_t lo = std::max<int64_t>(pos0, tap_cap->first_pos);
-            const int64_t hi = std::min<int64_t>(pos0 + n, tap_cap->first_pos + tap_cap->n_rows);
-            if (slot >= 0 && hi > lo) {
-                const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
-                if (!p.tap_scratch &&
-                    cudaMalloc((void**) &p.tap_scratch, (size_t) 64 * (size_t) N * sizeof(float)) != cudaSuccess) {
-                    p.tap_scratch = nullptr;
-                    err = "bulk: the prompt-tap capture scratch could not be allocated";
-                    return false;
-                }
-                for (int64_t r0 = lo - pos0; r0 < hi - pos0; r0 += 64) {
-                    const int tr = (int) std::min<int64_t>(64, hi - pos0 - r0);
-                    sk::df2_tap_gr(p.R + (size_t) r0 * HC * N, HC * N, p.bo + (size_t) r0 * N, N,
-                                   p.inj2 + (size_t) r0 * HC, HC, p.tap_scratch, N, tr, N, (int) HC, (void*) s);
-                    const int64_t abs_row = pos0 + r0;
-                    float* dst = tap_cap->host + ((abs_row - tap_cap->first_pos) * nt + (int64_t) slot) * N;
-                    if (cudaMemcpyAsync(dst, p.tap_scratch, (size_t) tr * N * sizeof(float),
-                                        cudaMemcpyDeviceToHost, s) != cudaSuccess) {
-                        err = "bulk: the prompt-tap capture copy failed";
+            for (PfSeg& sg : segs) {
+                const int64_t lo = std::max<int64_t>(sg.pos0, tap_cap->first_pos);
+                const int64_t hi = std::min<int64_t>(sg.pos0 + sg.n, tap_cap->first_pos + tap_cap->n_rows);
+                if (slot >= 0 && hi > lo) {
+                    const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
+                    if (!p.tap_scratch &&
+                        cudaMalloc((void**) &p.tap_scratch, (size_t) 64 * (size_t) N * sizeof(float)) != cudaSuccess) {
+                        p.tap_scratch = nullptr;
+                        err = "bulk: the prompt-tap capture scratch could not be allocated";
                         return false;
+                    }
+                    for (int64_t r0 = lo - sg.pos0; r0 < hi - sg.pos0; r0 += 64) {
+                        const int tr = (int) std::min<int64_t>(64, hi - sg.pos0 - r0);
+                        const int64_t r = sg.off + r0;
+                        sk::df2_tap_gr(p.R + (size_t) r * HC * N, HC * N, p.bo + (size_t) r * N, N,
+                                       p.inj2 + (size_t) r * HC, HC, p.tap_scratch, N, tr, N, (int) HC, (void*) s);
+                        const int64_t abs_row = sg.pos0 + r0;
+                        float* dst = tap_cap->host + ((abs_row - tap_cap->first_pos) * nt + (int64_t) slot) * N;
+                        if (cudaMemcpyAsync(dst, p.tap_scratch, (size_t) tr * N * sizeof(float),
+                                            cudaMemcpyDeviceToHost, s) != cudaSuccess) {
+                            err = "bulk: the prompt-tap capture copy failed";
+                            return false;
+                        }
                     }
                 }
             }
@@ -2766,12 +2921,13 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     // A stream whose PLE table is closed never runs the PLE block, so its history region is whatever the handle
     // holds for the whole pass.  Lift it here - still inside the pass's event span, so the tail write below sees
     // it landed - and gate (c) stays a byte comparison rather than a comparison against uninitialised memory.
-    if (snap_on && !ple_open && ssb.ple_bytes > 0) {
-        if (cudaMemcpyAsync(snap + ssb.gdn_bytes, c.handle.ple_hist, (size_t) ssb.ple_bytes,
+    for (PfSeg& sg : segs) {
+        if (!sg.snap_on || ple_open || ssb.ple_bytes <= 0) continue;
+        if (cudaMemcpyAsync(sg.snap + ssb.gdn_bytes, sg.c->handle.ple_hist, (size_t) ssb.ple_bytes,
                             cudaMemcpyDeviceToHost, s) != cudaSuccess) {
             err = "bulk snapshot: the PLE history copy failed"; return false;
         }
-        ++snap_ple_n;
+        ++sg.snap_ple_n;
     }
 
     // §334-C1 Step 3: the census lags the pass by three layers, so the last three layers' routing is noted here -
@@ -2813,29 +2969,30 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     pf_stats_.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count();
     ++pf_stats_.chunks;
     pf_stats_.rows += n;
-    c.pos_next = pos0 + n;
-    if (snap_on) {
+    for (PfSeg& sg : segs) {
+        sg.c->pos_next = sg.pos0 + sg.n;
+        if (!sg.snap_on) continue;
         // One pass, one chunk, one boundary.  If a stateful layer never saw the boundary the block would be
         // silently short - refuse instead.  The per-layer lifts were queued before the pass's closing event, so
         // the event sync above has already landed them in host memory.
-        if (snap_gdn_n != n_gdn_ || snap_qsa_n != n_qsa_ ||
-            snap_ple_n != ((ple_open || ssb.ple_bytes > 0) ? 1 : 0)) {
+        if (sg.snap_gdn_n != n_gdn_ || sg.snap_qsa_n != n_qsa_ ||
+            sg.snap_ple_n != ((ple_open || ssb.ple_bytes > 0) ? 1 : 0)) {
             err = "bulk snapshot: the boundary did not reach every stateful layer (gdn " +
-                  std::to_string(snap_gdn_n) + "/" + std::to_string(n_gdn_) + ", qsa " +
-                  std::to_string(snap_qsa_n) + "/" + std::to_string(n_qsa_) + ", ple " +
-                  std::to_string(snap_ple_n) + ")";
+                  std::to_string(sg.snap_gdn_n) + "/" + std::to_string(n_gdn_) + ", qsa " +
+                  std::to_string(sg.snap_qsa_n) + "/" + std::to_string(n_qsa_) + ", ple " +
+                  std::to_string(sg.snap_ple_n) + ")";
             return false;
         }
         // The block's tail, in save_state's order: the PLE predecessors as of the boundary row, then pos_next AT
         // the boundary - not the chunk's end, which is what c.pos_next now holds for the stream.
-        char* snap_tail = snap + ssb.gdn_bytes + ssb.ple_bytes + state_idx_bytes();
-        std::memcpy(snap_tail, snap_ple_prev, sizeof snap_ple_prev);
-        const int64_t pos_at_snap = pos0 + snap_at;
-        std::memcpy(snap_tail + sizeof snap_ple_prev, &pos_at_snap, sizeof pos_at_snap);
+        char* snap_tail = sg.snap + ssb.gdn_bytes + ssb.ple_bytes + state_idx_bytes();
+        std::memcpy(snap_tail, sg.snap_ple_prev, sizeof sg.snap_ple_prev);
+        const int64_t pos_at_snap = sg.pos0 + sg.snap_at;
+        std::memcpy(snap_tail + sizeof sg.snap_ple_prev, &pos_at_snap, sizeof pos_at_snap);
         std::fprintf(stderr,
                      "pf snapshot single-pass: rows %lld boundary %lld slices gdn %lld/%lld qsa %lld/%lld ple %lld\n",
-                     (long long) n, (long long) snap_at, (long long) snap_gdn_n, (long long) n_gdn_,
-                     (long long) snap_qsa_n, (long long) n_qsa_, (long long) snap_ple_n);
+                     (long long) sg.n, (long long) sg.snap_at, (long long) sg.snap_gdn_n, (long long) n_gdn_,
+                     (long long) sg.snap_qsa_n, (long long) n_qsa_, (long long) sg.snap_ple_n);
         std::fflush(stderr);
     }
     if (pf_probe_) {
@@ -2875,11 +3032,18 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
     // head supports it.  The shipped env gates (STRATA_HEAD_MIX_MULTI, STRATA_MMVQ_IL) default on; the pass
     // takes the shipped defaults rather than re-reading the environment.
     st_beg(ST_HEAD);
-    std::vector<int64_t> rows;
-    if (logits_stride > 0)
-        for (int64_t t = 0; t < n; ++t)
-            if ((pos0 + t) % logits_stride == 0) rows.push_back(t);
-    if (rows.empty() || rows.back() != n - 1) rows.push_back(n - 1);
+    // §347 M3-1: the head answers the stride rows plus the last row of EVERY segment.  Each row carries its
+    // absolute position and its own logits callback (only the single-slot wrapper ever sets a callback).
+    struct HeadRow { int64_t buf_row, pos; void (*fn)(void*, int64_t, const float*); void* ctx; };
+    std::vector<HeadRow> rows;
+    for (PfSeg& sg : segs) {
+        if (sg.logits_stride > 0)
+            for (int64_t t = 0; t < sg.n; ++t)
+                if ((sg.pos0 + t) % sg.logits_stride == 0)
+                    rows.push_back({sg.off + t, sg.pos0 + t, sg.on_logits, sg.cb_ctx});
+        if (rows.empty() || rows.back().buf_row != sg.off + sg.n - 1)
+            rows.push_back({sg.off + sg.n - 1, sg.pos0 + sg.n - 1, sg.on_logits, sg.cb_ctx});
+    }
     const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
     const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
     const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
@@ -2892,7 +3056,7 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
         if (mix_q8) {
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int t = 0; t < HT; ++t) {
-                const int64_t r = rows[r0 + (size_t) t];
+                const int64_t r = rows[r0 + (size_t) t].buf_row;
                 sk::FusedGrArgs& a = fa[t];
                 a.R = p.R + (size_t) r * HC * N; a.R_out = p.R + (size_t) r * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
@@ -2909,7 +3073,7 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
             }
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int t = 0; t < HT; ++t) {
-                const int64_t r = rows[r0 + (size_t) t];
+                const int64_t r = rows[r0 + (size_t) t].buf_row;
                 sk::FusedGrArgs& a = fa[t];
                 a.R = p.R + (size_t) r * HC * N; a.R_out = p.R + (size_t) r * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
@@ -2929,8 +3093,10 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                             p.head_logits, (int) N, (int) g.n_vocab, HT, (void*) s);
         }
         if (cudaStreamSynchronize(s) != cudaSuccess) { err = "bulk: the head did not finish"; return false; }
-        for (int t = 0; t < HT; ++t)
-            if (on_logits) on_logits(cb_ctx, pos0 + rows[r0 + t], p.head_logits + (size_t) t * n_vocab_);
+        for (int t = 0; t < HT; ++t) {
+            const HeadRow& hr = rows[r0 + (size_t) t];
+            if (hr.fn) hr.fn(hr.ctx, hr.pos, p.head_logits + (size_t) t * n_vocab_);
+        }
     }
     st_end(ST_HEAD);
     if (pf_dbg_) {
@@ -2972,6 +3138,16 @@ bool CompositionHook::bulk_prefill_range(int64_t stream_id, const int32_t* token
                      (long long) n, hc, p.st_ms[ST_GDN], p.st_ms[ST_QSA], p.st_ms[ST_SH],
                      p.st_ms[ST_PLE] + p.st_ms[ST_COMB] + p.st_ms[ST_HEAD], nonexp, p.st_ms[ST_WAVE],
                      wall - sum);
+        std::fflush(stderr);
+    }
+    // §347 M3-1: per-wave segment packing, the census the coalesce packet needs.  Printed only for a real
+    // multi-segment pass, so the single-slot pass keeps its shipped output byte for byte.
+    if (segs.size() > 1) {
+        std::fprintf(stderr, "pf coalesce segs %zu rows %lld:", segs.size(), (long long) n);
+        for (PfSeg& sg : segs)
+            std::fprintf(stderr, " stream %lld n %lld pos %lld", (long long) sg.stream_id,
+                         (long long) sg.n, (long long) sg.pos0);
+        std::fprintf(stderr, "\n");
         std::fflush(stderr);
     }
     return true;
