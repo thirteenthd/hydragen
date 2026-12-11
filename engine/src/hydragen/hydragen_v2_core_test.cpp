@@ -5135,6 +5135,13 @@ int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int
         r.cur.clear();
     };
     int base = 0;   // declared before push_tables: the lambda indexes runs by (id - base)
+    auto card_mib = []() -> long long {
+        // the same census decode_mode prints, so a bind/page failure says what the card had.
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        return (long long) (f / (size_t) MiB);
+    };
+    std::printf("m3a card after tier fill: %lld MiB free\n", card_mib());
     auto push_tables = [&](int64_t id, std::vector<StreamRun>& runs) -> bool {
         // the stream's slot in THIS sub-run's vector: ids stay globally distinct across sub-runs
         // (graph keys never see a repeated stream id), so index by id - base.
@@ -5151,8 +5158,13 @@ int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int
             runs[(size_t) s].toks = prompts[(size_t) s];
             runs[(size_t) s].prompt_len = plen;
             const int64_t id = base + s;
-            if (!hook.bind_stream(id, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+            if (!hook.bind_stream(id, {}, err)) {
+                std::printf("bind fail: %s (card free %lld MiB, bound %d of %d)\n",
+                            err.c_str(), card_mib(), s, n);
+                return 2;
+            }
         }
+        std::printf("m3a subrun n=%d bound (card free %lld MiB)\n", n, card_mib());
         const int64_t total_steps = plen + max_new;
         for (int64_t step = 0; step < total_steps; ++step) {
             std::vector<CompositionHook::WindowRow> wrows;
