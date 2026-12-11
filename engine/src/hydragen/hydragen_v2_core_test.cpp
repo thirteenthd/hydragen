@@ -4815,6 +4815,43 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         CHECK(h2dA > 0.0 && ratio < 0.55, "co1: expert H2D ratio %.3f must be < 0.55 (A %.0f B %.0f C %.0f bytes)",
               ratio, h2dA, (double) (s2.first - s1.first), h2dC);
         (void) match_tot;
+        // ---- phase D (diagnostic): width-invariance of the SHIPPED single-slot pass.  The same
+        // 4,096-token stream (the four prompts end to end) runs on stream 0 chunked at 1,024 and
+        // in ONE 4,096-row pass.  If the shipped pass is not width-invariant, the co1 bars measure
+        // the engine's own chunking sensitivity, not the coalescing.  Reported for the packet.
+        {
+            std::vector<int32_t> cat;
+            for (int i = 0; i < 4; ++i) {
+                const std::vector<int32_t>& p = prompts[(size_t) i];
+                cat.insert(cat.end(), p.begin(), p.end());
+            }
+            release_sealed();
+            reset_runs();
+            runs[0].toks = cat;
+            if (!bind_all()) return 2;
+            if (!hook.bulk_open(4096, err)) { std::printf("bulk_open(4096 D1): %s\n", err.c_str()); return 3; }
+            if (hook.bulk_rows() < 4096) {
+                std::printf("co1 D: granted width %lld cannot hold 4096 rows\n", (long long) hook.bulk_rows());
+                ++g_failures;
+            } else {
+                std::vector<CoSink> D1(1), D2(1);
+                if (!run_single(0, 0, 4096, 1024, &D1[0])) return 2;
+                hook.bulk_close();
+                unbind_all();
+                release_sealed();
+                reset_runs();
+                runs[0].toks = cat;
+                if (!bind_all()) return 2;
+                if (!hook.bulk_open(4096, err)) { std::printf("bulk_open(4096 D2): %s\n", err.c_str()); return 3; }
+                if (!run_single(0, 0, 4096, 4096, &D2[0])) return 2;
+                const CoDiff d = co_compare(D2[0], D1[0]);
+                std::printf("co1 D width-invariance (single-slot 4x1024 vs one 4096): rel_L2 %.3e  "
+                            "norm ratio %.4f  token match %lld/%lld  max abs %.3e\n",
+                            d.rel_l2, d.norm_ratio, (long long) d.tok_match, (long long) d.tok_n, d.max_abs);
+            }
+            hook.bulk_close();
+            unbind_all();
+        }
     } else {
         // ---- co2: cold co-prefill.  Baseline first: four full 1,536-cell prompts, single-slot.
         std::vector<CoSink> base(4), coal(4);
