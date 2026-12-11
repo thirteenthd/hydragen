@@ -370,7 +370,7 @@ struct Slot {
     // arrives with the same prompt and its sampling keys.  co_bcok marks the one BCOK line emitted when the
     // staged prompt's bulk pass completes; co_since arms the stale guard (a reserved slot whose request died
     // server-side is ended, never held forever).
-    bool co_hold = false, co_bcok = false;
+    bool co_hold = false, co_bcok = false, co_staged = false;
     double co_since = 0.0;
 };
 
@@ -1586,6 +1586,9 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     // coalesced wave (main loop) reads it alongside the leader's prompt.
     if (rq.co) {
         r.co_hold = true;
+        r.co_staged = true;   // survives adoption: the wave must still fire even when the follower's BGEN
+                              // lands in the SAME handle_line drain as the BCO (server.py's control-line
+                              // handoff beats one engine loop iteration - the g347-coal race, round 2)
         r.co_since = now_ms();
         r.max_new = 0;
         ++E.co_bco_cmds;
@@ -1938,7 +1941,10 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
         if (b > r->pos) total_need += b - r->pos;
     }
-    if (total_need <= 0) return true;
+    if (total_need <= 0) {
+        for (Slot* r : pend) r->co_staged = false;
+        return true;
+    }
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
     const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
@@ -1960,6 +1966,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
                      (long long) want_open, E.err.c_str());
         std::fflush(stderr);
+        for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
         return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
     }
     const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
@@ -1967,6 +1974,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         std::fprintf(stderr, "v2 serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
         std::fflush(stderr);
+        for (Slot* r : pend) r->co_staged = false;
         return true;
     }
     const CompositionHook::CoalescePlan plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
@@ -2010,11 +2018,13 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     // ---- BCOK: a staged slot whose prompt is read to its page boundary holds a waiting prompt.
     for (Slot* r : pend) {
         const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
-        if (r->co_hold && !r->co_bcok && r->pos == b && !r->keys.empty()) {
+        if ((r->co_hold || r->co_staged) && !r->co_bcok && r->pos == b && !r->keys.empty()) {
             r->co_bcok = true;
             std::printf("BCOK %d %lld\n", r->id, (long long) r->pos);
             std::fflush(stdout);
         }
+        // This wave WAS this prompt's read; a later turn on the same slot rides the shipped path.
+        r->co_staged = false;
     }
     return true;
 }
@@ -3450,7 +3460,7 @@ int main(int argc, char** argv) {
                 if (!r.active || r.pos >= r.prompt_tokens) continue;
                 if (r.prompt_tokens - r.pos > 256 && r.pos % E.geo.page_tokens == 0 && r.cur.empty()) {
                     pend.push_back(&r);
-                    if (r.co_hold) any_co = true;
+                    if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
             if (any_co) {
