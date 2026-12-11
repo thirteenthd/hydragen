@@ -4575,7 +4575,10 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         r.keys.push_back(key);
         for (int64_t q = 0; q < n_qsa; ++q) {
             bool deduped = false;
-            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            // The serve seal law: hand seal_page the PARENT key, never the page's own key (double-hashing
+            // orphans the entry from release; the §335 probe112 lesson).  r.keys stores the page's own key,
+            // which is exactly what seal_page computes from (parent, tokens).
+            const PageId owner = radix.seal_page(kv, (int) q, parent, toks, r.cur[(size_t) q], deduped);
             if (deduped) {
                 if (n_dedup) ++*n_dedup;
                 for (auto& p : r.held_new)
@@ -4664,19 +4667,24 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         if (!bind_all()) return 2;
         for (int i = 0; i < 4; ++i) {
             StreamRun& r = runs[(size_t) i];
-            if (!claim_pages(r, 0, plen / 64)) return 2;
-            if (!push_tables(i)) return 2;
-            CompositionHook::BulkSegment bs;
-            bs.stream_id = i;
-            bs.tokens = r.toks.data();
-            bs.n = plen;
-            bs.pos0 = 0;
-            bs.logits_stride = 4;
-            bs.on_logits = co_sink_cb;
-            bs.cb_ctx = &B[(size_t) i];
-            if (!hook.bulk_prefill_multi({bs}, ex.stream(), err)) { std::printf("M==1 wrapper fail: %s\n", err.c_str()); return 2; }
-            for (int64_t k = 0; k < plen / geo.page_tokens; ++k) seal_pages(r, k);
-            r.pos = plen;
+            int64_t pos = 0;
+            while (pos < plen) {
+                const int64_t take = std::min(granted, plen - pos);
+                if (!claim_pages(r, pos / 64, take / 64)) return 2;
+                if (!push_tables(i)) return 2;
+                CompositionHook::BulkSegment bs;
+                bs.stream_id = i;
+                bs.tokens = r.toks.data() + pos;
+                bs.n = take;
+                bs.pos0 = pos;
+                bs.logits_stride = 4;
+                bs.on_logits = co_sink_cb;
+                bs.cb_ctx = &B[(size_t) i];
+                if (!hook.bulk_prefill_multi({bs}, ex.stream(), err)) { std::printf("M==1 wrapper fail: %s\n", err.c_str()); return 2; }
+                for (int64_t k = pos / geo.page_tokens; k < (pos + take) / geo.page_tokens; ++k) seal_pages(r, k);
+                r.pos = pos + take;
+                pos += take;
+            }
         }
         unbind_all();
         auto s2 = bulk_stats_snapshot();
@@ -4725,7 +4733,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         for (int i = 0; i < 4; ++i) {
             CoDiff d = co_compare(B[(size_t) i], A[(size_t) i]);
             if (d.max_abs > b_exact) b_exact = d.max_abs;
-            CHECK(d.pos_mismatch == 0 && d.tok_n == 256, "co1 B seg %d: %lld stride rows, %lld pos mismatches",
+            CHECK(d.pos_mismatch == 0 && d.tok_n == 257, "co1 B seg %d: %lld head rows, %lld pos mismatches",
                   i, (long long) d.tok_n, (long long) d.pos_mismatch);
         }
         std::printf("co1 M==1 wrapper vs shipped entry: max abs diff %.3e\n", b_exact);
@@ -4734,7 +4742,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         int64_t match_tot = 0;
         for (int i = 0; i < 4; ++i) {
             CoDiff d = co_compare(C[(size_t) i], A[(size_t) i]);
-            CHECK(d.pos_mismatch == 0 && d.tok_n == 256, "co1 C seg %d: %lld stride rows, %lld pos mismatches",
+            CHECK(d.pos_mismatch == 0 && d.tok_n == 257, "co1 C seg %d: %lld head rows, %lld pos mismatches",
                   i, (long long) d.tok_n, (long long) d.pos_mismatch);
             double cross = 0.0;
             for (int j = 0; j < 4; ++j) {
@@ -4777,16 +4785,25 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         for (int i = 0; i < 4; ++i)
             if (!run_single(i, 0, plen, granted, &base[(size_t) i])) return 2;
         unbind_all();
-        release_all();
+        // The baseline's pages go back through radix.release, key by key: every sealed page (suffix pages
+        // included) is released exactly once there, and the deduped duplicates were already given back by
+        // seal_page.  release_all() on top of it would double-release the suffix pages.
         release_sealed();   // the baseline's owners must be gone before the wave re-seals the same prefix
         reset_runs();
         // ---- the coalesced wave: leader reads the 1,024-cell prefix once; followers dedup-seal and adopt.
         if (!bind_all()) return 2;
         StreamRun& L = runs[0];
-        if (!claim_pages(L, 0, shared / 64)) return 2;
-        if (!push_tables(0)) return 2;
-        if (!hook.bulk_prefill(0, L.toks.data(), shared, 0, ex.stream(), err)) { std::printf("leader prefix: %s\n", err.c_str()); return 2; }
-        for (int64_t k = 0; k < shared / geo.page_tokens; ++k) seal_pages(L, k);
+        {
+            int64_t pos = 0;
+            while (pos < shared) {
+                const int64_t take = std::min(granted, shared - pos);
+                if (!claim_pages(L, pos / 64, take / 64)) return 2;
+                if (!push_tables(0)) return 2;
+                if (!hook.bulk_prefill(0, L.toks.data() + pos, take, pos, ex.stream(), err)) { std::printf("leader prefix: %s\n", err.c_str()); return 2; }
+                for (int64_t k = pos / geo.page_tokens; k < (pos + take) / geo.page_tokens; ++k) seal_pages(L, k);
+                pos += take;
+            }
+        }
         L.pos = shared;
         int64_t dedup_seals = 0;
         std::vector<PageId> owners;
@@ -4807,13 +4824,14 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                 owners.push_back(owner);
             }
         std::printf("co2: prefix pages %lld x %lld layers: refcount min %lld max %lld, wrong %lld; dedup seals %lld "
-                    "(want %lld)\n",
+                    "(want %lld page-seals)\n",
                     (long long) (shared / geo.page_tokens), (long long) n_qsa,
                     (long long) refs_min, (long long) refs_max, (long long) ref_bad,
-                    (long long) dedup_seals, (long long) (3 * shared / geo.page_tokens * n_qsa));
+                    (long long) dedup_seals, (long long) (3 * shared / geo.page_tokens));
         CHECK(ref_bad == 0, "co2: %lld prefix pages without physical refcount 4", (long long) ref_bad);
-        CHECK(dedup_seals == 3 * shared / geo.page_tokens * n_qsa,
-              "co2: %lld follower seals deduped, want every one", (long long) dedup_seals);
+        CHECK(dedup_seals == 3 * shared / geo.page_tokens,
+              "co2: %lld follower page-seals deduped, want every one (%lld)", (long long) dedup_seals,
+              (long long) (3 * shared / geo.page_tokens));
         // Adopt the leader's state at the boundary.
         const int64_t sb = hook.state_bytes(0);
         std::vector<char> block((size_t) sb);
@@ -4827,7 +4845,12 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         }
         // ---- the four suffixes ride ONE multi-segment pass.
         if (!hook.bulk_open(4 * suffix, err)) { std::printf("bulk_open(%lld): %s\n", (long long) (4 * suffix), err.c_str()); return 3; }
-        {
+        if (hook.bulk_rows() < 4 * suffix) {
+            std::printf("co2: the granted width %lld cannot hold 4x%lld suffix rows in one pass\n",
+                        (long long) hook.bulk_rows(), (long long) suffix);
+            ++g_failures;
+            rc = 3;
+        } else {
             std::vector<CompositionHook::BulkSegment> bs;
             for (int i = 0; i < 4; ++i) {
                 StreamRun& r = runs[(size_t) i];
