@@ -463,6 +463,12 @@ class QueueWaitExpired(RuntimeError):
     """An inference call waited too long for its first engine turn."""
 
 
+class EngineOverloaded(RuntimeError):
+    """§348 M3-2: the engine refused the request with "ERR OVERLOADED <reason>" - its opt-in interactive-SLA
+    / VRAM-floor admission gate tripped before the request was initialized.  A structured refusal, not a
+    bad request and not an engine fault: the HTTP layer answers 503 + Retry-After and nothing restarts."""
+
+
 class QueueCancelled(RuntimeError):
     """The client left before its first serial engine turn."""
 
@@ -1919,7 +1925,10 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
-                raise ValueError(line[4:].strip())
+                msg = line[4:].strip()
+                if msg.startswith("OVERLOADED"):         # §348 M3-2: a structured refusal, never a 400
+                    raise EngineOverloaded(msg)
+                raise ValueError(msg)
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -2882,7 +2891,10 @@ class StrataEngine:
                     done = True
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    msg = line[4:].strip()
+                    if msg.startswith("OVERLOADED"):     # §348 M3-2: the engine's admission gate tripped:
+                        raise EngineOverloaded(msg)      # 503 + Retry-After, not a 400, and no restart
+                    raise ValueError(msg)
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
@@ -6609,6 +6621,10 @@ class Service:
                             finish = "error"
                             timed_out = True
                             raise
+                        except EngineOverloaded as e:         # §348 M3-2: the engine's admission gate tripped: a
+                            finish = "error"                  # structured refusal - the engine stays alive and
+                            print(f"[strata] the engine refused (overloaded): {e}", flush=True)   # is not restarted
+                            raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
                             finish = "error"
                             print(f"[strata] the engine reported an error: {e}", flush=True)
@@ -8445,6 +8461,12 @@ def make_handler(svc: Service):
                 body = responses_error_body(str(e), "server_error", code="queue_wait_timeout") \
                     if path == "/v1/responses" else {"error": error}
                 self._json(429, body, retry_after=1)
+            except EngineOverloaded as e:                    # §348 M3-2: the engine's admission gate refused it
+                error = {"type": "overloaded", "code": "overloaded", "message": str(e)}   # before the answer
+                self._note(error=error)                      # started: a structured 503, never a 400
+                body = responses_error_body(str(e), "server_error", code="overloaded") \
+                    if path == "/v1/responses" else {"error": error}
+                self._json(503, body, retry_after=1)
             except StructuredOutputError as e:
                 self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
                                           "message": str(e)}})
@@ -8804,6 +8826,10 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except EngineOverloaded as e:                    # §348 M3-2: the engine refused before its first
+                err = {"error": {"type": "overloaded", "code": "overloaded", "message": str(e)}}   # token: the
+                self._note(error=err["error"])               # headers are sent, so the structured error rides
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")   # in-stream
             except StructuredOutputError as e:
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
@@ -8880,6 +8906,9 @@ def make_handler(svc: Service):
                                                                 code="server_error"))
                 except EngineNonFinite as e:                 # #879, twice: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                except EngineOverloaded as e:                # §348 M3-2: the engine's admission gate refused it
+                    return self._json(503, responses_error_body(str(e), "server_error", code="overloaded"),
+                                      retry_after=1)
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
@@ -8912,6 +8941,8 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, died_note(e), "server_error", send)
             except QueueWaitExpired as e:
                 self._responses_failed(asm, str(e), "queue_wait_timeout", send)
+            except EngineOverloaded as e:                    # §348 M3-2: refused after the headers: response.failed
+                self._responses_failed(asm, str(e), "overloaded", send)
             except StructuredOutputError as e:
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
             except ValueError as e:                          # the engine's ERR after the stream started
@@ -9041,6 +9072,11 @@ def make_handler(svc: Service):
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
+                self._note(error=err["error"])
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except EngineOverloaded as e:                    # §348 M3-2: refused after the headers: the error
+                err = {"type": "error", "error": {"type": "overloaded", "code": "overloaded",   # event carries
+                                                   "message": str(e)}}                          # the same code
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started

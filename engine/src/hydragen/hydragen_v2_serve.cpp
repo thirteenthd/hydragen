@@ -433,6 +433,14 @@ struct Engine {
     // ever arrives, which is the COALESCE=0 posture the parity arm asserts.
     int64_t co_bco_cmds = 0, co_adopted_full = 0, co_dedup_tokens = 0;
     int64_t co_passes = 0, co_segs = 0, co_rows = 0;
+    // §348 M3-2: the interactive-SLA / VRAM-floor admission census and its EWMA.  Both knobs default 0:
+    // unset, the predicates never fire and dec_ewma_ms stays 0.00 on the census line (the shipped path is
+    // byte-identical).  The EWMA folds every EXECUTED window's ms at alpha 0.25 and resets at admission
+    // whenever no non-hold slot is live: the first request of an idle engine never rides a stale estimate.
+    double dec_ewma_ms = 0.0;
+    double sla_max_ms = 0.0;             // HYDRAGEN_V2_SLA_MAX_MS (0: inert)
+    int64_t admit_min_tier_mib = 0;      // HYDRAGEN_V2_ADMIT_MIN_TIER_MIB (0: inert)
+    int64_t refused_sla = 0, refused_vram = 0;
     // §331d: the expert tier's hit rate per WAVE, from the hook's per-stream counters (CompositionHook::
     // stream_expert_stats), bucketed by the widest window each request rode.  The engine-wide census line has
     // always been one blended number over both waves, which is why the frozen gate's "hit >= 85% at C1" clause and
@@ -1522,6 +1530,39 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             std::printf("ERR OVERLOADED no free slot\n"); std::fflush(stdout); ++E.refused; return true;
         }
     }
+    // §348 M3-2: the opt-in admission gates, refused BEFORE any slot init/bind, in the existing
+    // "ERR OVERLOADED" convention (server.py turns the prefix into HTTP 503 + Retry-After).  A BCO
+    // follower adopted above already returned inside the busy-slot branch, so follower adoption is never
+    // gated here.  active_non_hold counts live slots that are not a staged co-wave hold: at 0 this is a
+    // solo arrival on an idle engine, which is NEVER refused, and the EWMA resets so the first request of
+    // an idle engine never rides a stale estimate.  Both knobs default 0: unset, both predicates are inert.
+    {
+        int active_non_hold = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
+        if (active_non_hold == 0) E.dec_ewma_ms = 0.0;
+        if (hydragen::V2Admit::sla_trip(E.dec_ewma_ms, E.sla_max_ms, active_non_hold)) {
+            std::printf("ERR OVERLOADED interactive sla (ewma=%.1fms > max=%.1fms active=%d)\n",
+                        E.dec_ewma_ms, E.sla_max_ms, active_non_hold);
+            std::fflush(stdout); ++E.refused_sla; ++E.refused; return true;
+        }
+        if (E.admit_min_tier_mib > 0) {
+            const int64_t max_new = rq.max_new > 0 ? rq.max_new
+                                  : (E.o.max_new_default > 0 ? E.o.max_new_default : E.o.max_context);
+            const int64_t cells = std::min<int64_t>((int64_t) rq.ids.size() + max_new, E.o.max_context);
+            const auto ps = E.pool.stats();
+            const int64_t tier_b = E.mc.experts().bytes();   // the live tier, same source as the §347 fit ladder
+            int64_t need_b = 0;
+            if (hydragen::V2Admit::vram_trip(active_non_hold, tier_b,
+                                             cells * E.geo.bytes_per_token_all_layers(),
+                                             ps.free_chunks * ps.chunk_bytes,
+                                             E.states.checkpoint_bytes(),
+                                             E.admit_min_tier_mib, need_b)) {
+                std::printf("ERR OVERLOADED vram floor (tier=%lldMiB min=%lldMiB need=%lldMiB)\n",
+                            (long long) (tier_b >> 20), (long long) E.admit_min_tier_mib, (long long) (need_b >> 20));
+                std::fflush(stdout); ++E.refused_vram; ++E.refused; return true;
+            }
+        }
+    }
     if (v2_trace()) {
         std::fprintf(stderr, "trace admitted: slot=%d solo=%d\n", slot, rq.is_batch ? 0 : 1);
         std::fflush(stderr);
@@ -2341,6 +2382,8 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
+        E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     if (E.specpilot) { hydragen::specpilot_note_window(E.sp_W_solo, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
     // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
     // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
@@ -2630,6 +2673,8 @@ int run_spec_window_multi(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
+        E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     hydragen::specpilot_note_window(E.sp_W_multi, (int) wrows.size(), st.ms_window);
     ++E.sp_multi_win;
     // ---- verify per stream, in canonical order: read each row's OWN logits and sample with the slot's
@@ -2969,6 +3014,8 @@ bool run_window(Engine& E) {
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
+    if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
+        E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
     // §345 M4-3B: fold this window's measured cost into the SpecPilot table when it was a pure decode
     // window - the same quantity the allocator prices with.  Prefill rows make the sample meaningless
     // for the decode budget, so they are skipped.
@@ -3208,6 +3255,14 @@ int main(int argc, char** argv) {
     E.o = o;
     E.slots.resize((size_t) o.batch);
     for (size_t i = 0; i < E.slots.size(); ++i) E.slots[i].id = (int) i;
+    // §348 M3-2: the admission knobs, read ONCE at boot (rule #4402).  Both default 0: unset, the
+    // predicates never fire and the shipped path stays byte-identical.  The stderr banner is the knob-
+    // engagement proof the 4B arms read: an arm whose knob did not land shows no banner, not a silent miss.
+    { const char* v = std::getenv("HYDRAGEN_V2_SLA_MAX_MS"); if (v && *v) E.sla_max_ms = std::atof(v); }
+    E.admit_min_tier_mib = env_i64("HYDRAGEN_V2_ADMIT_MIN_TIER_MIB", 0);
+    if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)
+        std::fprintf(stderr, "v2 serve admit armed: HYDRAGEN_V2_SLA_MAX_MS=%.1f HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=%lld\n",
+                     E.sla_max_ms, (long long) E.admit_min_tier_mib);
 
     std::fprintf(stderr, "hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
                 o.batch, (long long) o.max_context, o.gdn_state.c_str(), (int) o.hits);
@@ -3724,6 +3779,11 @@ int main(int argc, char** argv) {
                          "coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld\n",
                  (long long) E.co_bco_cmds, (long long) E.co_adopted_full, (long long) E.co_dedup_tokens,
                  (long long) E.co_passes, (long long) E.co_segs, (long long) E.co_rows);
+    // §348 M3-2: the admission census, its own line (the existing census formats are untouched).  Zero on
+    // every unset-knob arm; the 4B proof arms read their refusals off this line, and dec_ewma_ms shows
+    // the estimate the SLA predicate was pricing against at the last admission.
+    std::fprintf(stderr, "v2 serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f\n",
+                 (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.

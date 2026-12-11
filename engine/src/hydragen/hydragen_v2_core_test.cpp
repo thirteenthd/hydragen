@@ -894,6 +894,34 @@ static void test_coalesce_plan() {
     }
 }
 
+// §348 M3-2: the admission predicate unit.  hydragen_v2_serve.cpp's handle_line calls the SAME
+// hydragen::V2Admit functions (composition.hpp), so this grades the shipped gate, not a shadow.
+static void test_m3_admit() {
+    std::printf("[m3_admit_graph8 admit]\n");
+    // Solo is NEVER refused, whatever the numbers say (the first request of an idle engine always rides).
+    CHECK(!hydragen::V2Admit::sla_trip(999.0, 50.0, 0), "solo SLA must never trip");
+    int64_t need = 0;
+    CHECK(!hydragen::V2Admit::vram_trip(0, 5300ll << 20, 4ll << 30, 0, 22ll << 20, 5800, need),
+          "solo VRAM floor must never trip");
+    // SLA trip: knob set, live streams, EWMA past the budget; and the unset knob is inert.
+    CHECK(hydragen::V2Admit::sla_trip(61.0, 50.0, 2), "SLA must trip at ewma 61 > max 50 with 2 live");
+    CHECK(!hydragen::V2Admit::sla_trip(49.0, 50.0, 2), "no SLA trip under the budget");
+    CHECK(!hydragen::V2Admit::sla_trip(999.0, 0.0, 4), "unset SLA knob is inert");
+    // VRAM-floor trip: paying the need leaves the tier under the floor; the need nets out parked chunks
+    // (the §347 round-7 law) and adds exactly one stream-state block.
+    CHECK(hydragen::V2Admit::vram_trip(1, 5300ll << 20, 1ll << 30, 0, 22ll << 20, 5800, need),
+          "VRAM must trip: 5300 MiB tier minus need falls under the 5800 MiB floor");
+    CHECK(need == (1ll << 30) + (22ll << 20), "need = kv minus free pool plus one state block, got %lld",
+          (long long) need);
+    CHECK(!hydragen::V2Admit::vram_trip(2, 6300ll << 20, 1ll << 30, 0, 22ll << 20, 5000, need),
+          "no VRAM trip while the tier stays above the floor");
+    CHECK(!hydragen::V2Admit::vram_trip(2, 5300ll << 20, 1ll << 30, 1ll << 30, 22ll << 20, 5000, need),
+          "a fully-parked pool leaves only the state block to pay");
+    CHECK(!hydragen::V2Admit::vram_trip(2, 100ll << 20, 4ll << 30, 0, 22ll << 20, 0, need),
+          "unset VRAM knob is inert");
+    OK("admission predicate: solo immune, SLA/VRAM trips, unset inert");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -907,6 +935,7 @@ int unit_tests() {
     test_specpilot_alloc();
     test_v2_gpu_topk();
     test_coalesce_plan();
+    test_m3_admit();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -5013,6 +5042,210 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     return (g_failures || leaks || rc) ? 1 : 0;
 }
 
+// §348 M3-2: the graph8 proof ([m3_admit_graph8] graph arm).  kGraphMaxT 4->8 widened the T-key cache;
+// this probe rides pure-decode windows at T=5,6,7,8 - the keys the C1..C8 board newly captures - and the
+// harness runs it TWICE, DEC_GRAPH=1 and DEC_GRAPH=0, diffing the per-stream sampled tokens for bit-exact
+// replay.  Four sub-runs of 5/6/7/8 streams share ONE model load; stream ids stay distinct across them.
+// The window loop is decode_mode's, minus the bulk path: graph eligibility needs one row per stream, and
+// only the decode windows have it (prefill rows repeat a stream and stay eager, exactly as shipped).
+int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int64_t prefill_chunk) {
+    std::printf("== M3-2 graph8 probe (%s, dec_graph=%d) ==\n", g_gdn_bf16 ? "bf16" : "fp32",
+                (int) (std::getenv("HYDRAGEN_V2_DEC_GRAPH") ? std::atoi(std::getenv("HYDRAGEN_V2_DEC_GRAPH")) : 1));
+    std::string err;
+    std::FILE* f = std::fopen(spec.c_str(), "rb");
+    if (!f) { std::printf("cannot open %s\n", spec.c_str()); return 2; }
+    std::vector<int32_t> file_toks;
+    long v;
+    while (std::fscanf(f, "%ld", &v) == 1) file_toks.push_back((int32_t) v);
+    std::fclose(f);
+    const int64_t plen = 512;
+    if ((int64_t) file_toks.size() < plen + 7 * 64) {
+        std::printf("%s holds %zu tokens, the probe needs %lld\n", spec.c_str(), file_toks.size(),
+                    (long long) (plen + 7 * 64));
+        return 2;
+    }
+    std::vector<std::vector<int32_t>> prompts(8);
+    for (int s = 0; s < 8; ++s)
+        prompts[(size_t) s].assign(file_toks.begin() + s * 64, file_toks.begin() + s * 64 + plen);
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    hcfg.max_cells = (plen + max_new + 128 + 63) / 64 * 64;
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+
+    struct StreamRun {
+        std::vector<int32_t> toks;
+        int64_t prompt_len = 0, pos = 0;
+        std::vector<PageId> sealed, cur, held_new;
+        std::vector<uint64_t> keys;
+    };
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    auto claim_page = [&](StreamRun& r) -> bool {
+        r.cur.assign((size_t) n_qsa, kNoPage);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            r.cur[(size_t) q] = kv.alloc_page((int) q);
+            if (r.cur[(size_t) q] == kNoPage) return false;
+            r.held_new.push_back(r.cur[(size_t) q]);
+        }
+        return true;
+    };
+    auto seal_pages = [&](StreamRun& r, int64_t logical) {
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            if (deduped) for (auto& p : r.held_new)
+                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&](int64_t s, std::vector<StreamRun>& runs) -> bool {
+        std::vector<PageId> all = runs[(size_t) s].sealed;
+        for (PageId p : runs[(size_t) s].cur) all.push_back(p);
+        return hook.update_pages(s, all, err);
+    };
+
+    int64_t windows_tot = 0;
+    double window_ms_sum = 0.0;
+    int base = 0;
+    for (int n = 5; n <= 8; ++n) {
+        std::vector<StreamRun> runs((size_t) n);
+        for (int s = 0; s < n; ++s) {
+            runs[(size_t) s].toks = prompts[(size_t) s];
+            runs[(size_t) s].prompt_len = plen;
+            const int64_t id = base + s;
+            if (!hook.bind_stream(id, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return 2; }
+        }
+        const int64_t total_steps = plen + max_new;
+        for (int64_t step = 0; step < total_steps; ++step) {
+            std::vector<CompositionHook::WindowRow> wrows;
+            std::vector<StepRow> srows;
+            for (int s = 0; s < n; ++s) {
+                StreamRun& r = runs[(size_t) s];
+                if (r.pos >= (int64_t) r.toks.size()) continue;
+                const int64_t id = base + s;
+                const int64_t pos = r.pos;
+                int64_t want = 1;
+                if (prefill_chunk > 1 && pos < r.prompt_len)
+                    want = std::min({prefill_chunk, r.prompt_len - pos, (int64_t) 16 - (int64_t) wrows.size()});
+                for (int64_t k = 0; k < want; ++k) {
+                    const int64_t p = pos + k;
+                    if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+                    if (p % geo.page_tokens == 0 && !claim_page(r)) {
+                        std::printf("POOL REFUSED a page at stream %lld pos %lld\n", (long long) id, (long long) p);
+                        return 3;
+                    }
+                    if (p % geo.page_tokens == 0 && !push_tables(id, runs)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                    CompositionHook::WindowRow w;
+                    w.stream_id = id; w.token = r.toks[(size_t) p]; w.pos = p; w.first = (p == 0);
+                    wrows.push_back(w);
+                    StepRow sr; sr.stream_id = id; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+                    srows.push_back(sr);
+                }
+            }
+            if (wrows.empty()) break;
+            StepBatch batch; batch.rows = srows;
+            if (!hook.begin_window(wrows, ex.stream(), err)) { std::printf("begin_window fail: %s\n", err.c_str()); return 2; }
+            WideBatchExecutor::Stats st;
+            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::printf("run fail: %s\n", err.c_str()); return 2; }
+            if (!hook.finish_window(wrows, ex.stream(), err)) { std::printf("finish_window fail: %s\n", err.c_str()); return 2; }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::printf("sync fail\n"); return 2; }
+            window_ms_sum += st.ms_window; ++windows_tot;
+            std::vector<float> row((size_t) n_vocab);
+            for (size_t i = 0; i < wrows.size(); ++i) {
+                const float* lg = hook.logits_row(i);
+                if (!lg) { std::printf("no logits for window row %zu\n", i); return 2; }
+                cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost);
+                int64_t best = 0; float bv = row[0];
+                for (int64_t t = 1; t < n_vocab; ++t) if (row[(size_t) t] > bv) { bv = row[(size_t) t]; best = t; }
+                StreamRun& r = runs[(size_t) wrows[i].stream_id - base];
+                if (r.pos + 1 >= (int64_t) r.toks.size() && r.pos + 1 < total_steps) r.toks.push_back((int32_t) best);
+                ++r.pos;
+            }
+        }
+        for (int s = 0; s < n; ++s) {
+            const int64_t id = base + s;
+            std::printf("m3a stream %lld tokens %lld:", (long long) id, (long long) runs[(size_t) s].toks.size());
+            for (int64_t i = plen; i < (int64_t) runs[(size_t) s].toks.size(); ++i)
+                std::printf(" %d", runs[(size_t) s].toks[(size_t) i]);
+            std::printf("\n");
+            for (PageId p : runs[(size_t) s].held_new) if (p != kNoPage) kv.release_page(p);
+            hook.unbind_stream(id);
+        }
+        std::printf("m3a subrun n=%d done (windows %lld, mean %.2f ms)\n", n, (long long) windows_tot,
+                    windows_tot ? window_ms_sum / (double) windows_tot : 0.0);
+        base += n;
+    }
+
+    const auto& hs = hook.stats();
+    const auto& c = ex.census();
+    std::printf("m3a census: windows %lld mean %.2f ms  dec_graph %d active_keys %lld captures %lld replays %lld "
+                "repatches %lld repatch_failures %lld eager_windows %lld spin_wait_nodes %lld\n",
+                (long long) windows_tot, windows_tot ? window_ms_sum / (double) windows_tot : 0.0,
+                (int) hook.dec_graph_enabled(), (long long) hook.graph_active_keys(),
+                (long long) hs.graph_captures, (long long) hs.graph_replays,
+                (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
+                (long long) c.eager_windows, (long long) hs.graph_spin_wait_nodes);
+    if (hook.failed()) std::printf("HOOK FAILED at first error: %s\n", hook.error().c_str());
+    if (hook.dec_graph_enabled()) {
+        // The graph arm's own clauses: keys 5..8 captured, replayed, and the edit table never failed.
+        CHECK(!hook.failed(), "graph8 arm: the hook failed: %s", hook.error().c_str());
+        CHECK(hs.graph_captures >= 4, "graph8 arm: captures %lld < 4 (keys 5..8 must each capture)",
+              (long long) hs.graph_captures);
+        CHECK(hs.graph_replays > 0, "graph8 arm: replays %lld, the graphs never rode a window",
+              (long long) hs.graph_replays);
+        CHECK(hs.graph_repatch_failures == 0, "graph8 arm: repatch_failures %lld", (long long) hs.graph_repatch_failures);
+        CHECK(hs.graph_spin_wait_nodes == 0, "graph8 arm: spin_wait_nodes %lld", (long long) hs.graph_spin_wait_nodes);
+        std::printf("[m3_admit_graph8 graph8] %s (captures %lld replays %lld repatch_fail %lld spin %lld)\n",
+                    g_failures ? "FAIL" : "PASS", (long long) hs.graph_captures, (long long) hs.graph_replays,
+                    (long long) hs.graph_repatch_failures, (long long) hs.graph_spin_wait_nodes);
+    } else {
+        std::printf("[m3_admit_graph8 ctl] DEC_GRAPH=0 arm ran %lld windows eager\n", (long long) windows_tot);
+    }
+    ex.close(); hook.close();
+    const int64_t kv_close = kv.close(), states_close = states.close(), pool_close = pool.close();
+    CHECK(kv_close == 0 && states_close == 0 && pool_close == 0,
+          "teardown clean: kv %lld states %lld pool %lld", (long long) kv_close, (long long) states_close,
+          (long long) pool_close);
+    std::printf("== m3_admit_probe: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
+    return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -5131,6 +5364,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--coalesce-probe wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--coalesce-probe";
+        } else if (a == "--m3-admit-probe") {     // §348 M3-2: the graph8 proof (T=5..8 capture/replay)
+            if (i + 1 >= argc) { std::printf("--m3-admit-probe wants a token file\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--m3-admit-probe";
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
             co_phase = std::atoi(argv[++i]);
@@ -5164,6 +5401,7 @@ int main(int argc, char** argv) {
     if (mode == "--specpilot-probe")
         return specpilot_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, mp_phase, hits);
     if (mode == "--coalesce-probe") return coalesce_probe_mode(decode_spec, co_phase, hits);
+    if (mode == "--m3-admit-probe") return m3_admit_probe_mode(decode_spec, max_new, hits, prefill_chunk);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
