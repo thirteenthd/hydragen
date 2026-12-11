@@ -567,3 +567,78 @@ State at stop: bench.lock FREE, zero hydragen_v2_serve processes, /var/tmp/opt34
 g347r5-* slugs. Artifacts on ms01: /var/tmp/m3a-logs/{clauses-m3a-board5.txt,
 table-m3a-board.txt, status-m3a-board5.txt, board5-nohup.log, watcher-board5.log,
 board5-launch-md5.txt, m3a_board5.sh + m3a_board5.sh.orig-20c03cdd}.
+
+## BOARD 6 RESULTS (19:20:38Z -> 19:34:40Z): 2 binding FAILs - hard stop, no re-run
+
+Round 6 under ruling msg_ab48fcdd24b9, engine fix baa3c378 (serve.cpp only, Gate 3 untouched):
+FIX 1 splits the coalesce wave's phase 1 (adoption) from phase 2 (passes) - phase 2 runs ONCE
+from a plan rebuilt on live post-adoption positions, zero stale packing by construction; FIX 2
+pre-pays ensure_vram_headroom(512 MiB + wave KV need) before bulk_open in run_coalesce_wave.
+
+Pre-launch state: /var/tmp/opt347 archived noclobber to /var/tmp/opt347-round5-g347r5slugs
+(86 entries); bench.lock FREE; zero serve processes. Fresh slugs g347r6-coal / g347r6-coldwave /
+g347r6-coal-draft50. Arm A NOT re-spent (frozen a9b7a14c comparator; the paired clause reads the
+g347r5-ctl C1 dec 52.1, floor 50.6 - disclosed in the scorer header).
+
+Harness lineage (md5): m3a_build12.sh 20e8a6e6e567da9b9e0dd558c6343a7b, m3a_chain12.sh
+3d5b0201c6990bb08e74be2c4301010a (a bash-quoting bug caught by bash -n pre-launch; the clone
+also corrects chain11's carried-over DONE-M3A-CHAIN10 token to DONE-M3A-CHAIN12), m3a_board6.sh
+936ebf6dfe26bcd72e11122a1e252a15, m3a_clauses_r6.py 1044b039e72b8f272be3ea93ef662793,
+watcher-board6.sh 05e42ee55c0e4b73e8c6e2e8c64ba1f0, m3a_launch6.sh 5e8b118838f2ca15507df75a7811ad2d
+(new chain->board handoff driver). board6 NAMED CHANGES: r6 slugs/holders, the ctl arm REMOVED
+(Arm A frozen), scorer r6, clauses/status/DONE-token renames, table loop over the three r6 slugs,
+plus two additive telemetry lines per arm (vram pool census; boot ERR-channel count). Scorer r6
+NAMED CHANGES: r6 slugs; frozen ctl comparator 52.1; the integrity/draft50 error clauses now also
+scan the .boot transcript (the engine stdout ERR channel, relayed as "the engine reported an
+error:") and count "co_chunk"; the coldwave clean-completion branch accepts a full canary at the
+arm's own shape (4/4). Prior-round scripts untouched. Harness incident (disclosed): the first
+launch6/watcher6 launch died because my ssh one-liner backgrounded the `cd` with the nohup chain,
+so the scripts ran from $HOME; relaunched with absolute paths at 18:54:37Z, before chain12
+finished - no arm impact.
+
+Chain12: build12 rc=0 (incremental - only serve.cpp recompiled; binary provenance verified by
+strings: both new round-6 messages present), cand serve 35811aab1fef6676e5ead7c43cab2520, cand
+coretest e7c39535c6878a0f2a24df558084e407, ctl pair unchanged (2987de30babb9e22576651bb242cbf78 /
+7dc08855b3cb4b13cd00cf0003e76a40). Gate 1 PASS: failing set exactly {142 ple_parity, 338
+cuda_spill_guard}, unit PASS (0 failures) with the [coalesce_plan] section, nm clean. Parity:
+sole FAILs are the ratified coalesce-line-absent-m_ctl* clause. DONE-M3A-CHAIN12 19:20:25Z.
+
+Board 6 scoreboard (md5 at lock-take: serve 35811aab..., coretest e7c39535...):
+- g347r6-coal: EVERY binding clause PASS - PRIME 2010.0, C1 dec 51.9 (paired floor 50.6), C4
+  wall 114.9 / fleet 71.3, c1_fill/c4_fill 1.00, canary 5/5, cross_leaks 0, verify_mismatch 0
+  (checked 250), live_slots_min 3283, coalesce_passes 3, bulk_chunks 13, H2D 11.74 MB/tok, bulk
+  wall 24.7 s, zero-defect 0. Census bco 9 adopted 0 dedup 0 (dedup_prefix 0 -> FIX 1 is
+  byte-identical there; re-plan fired 0). boot ERR channel: 0 lines.
+- g347r6-coldwave: INTEGRITY BINDING all PASS - 0 IMA, 0 CUDA-side, 0 engine errors (log + boot),
+  0 NaN, 0 leaks, c4_fill 1.00 (errs 0, oom 0, canary 4/4). FIX 2 cleared the Turn-1 OVERLOADED:
+  boot ERR channel 0 lines (r5: boot:28 OVERLOADED), vram pool refused_floor 0 refused_budget 0
+  (minted 444, releases 560). Census adopted 2 dedup 2688 passes 5; re-plan fired 2. wave4 wall
+  185.0 fleet 44.3 fill 1.00.
+- g347r6-coal-draft50: FIX 1 cleared the co_chunk trips - boot ERR channel 0 lines (r5: boot:68
+  and boot:308 boundary trips), binding "0 engine/CUDA errors" = 0, re-plan fired 4. BUT the arm
+  DIED mid-run: the FIX 2 wave guard fired with a deeper floor (log 951-960: cascade 5914 ->
+  4290 MiB, live slots 3551 -> 2682, floor 1156 MiB = 512 MiB + wave KV need), and the next bulk
+  pass (tier keep ask 4086 MiB, footprint total_need 2810 MiB) opened with only 1359 MiB free ->
+  `iq_embed_rows: out of memory` (log:1652, log:2887) -> engine exit 1 (boot: "the engine
+  stopped unexpectedly (exit code 1)" x4). canary 1/5, wave4 fill 0.80 reuse 0.0% new 152273,
+  DEFECTS oom 2. The close-time census never printed, so the two census-presence clauses FAIL:
+
+      FAIL    [g347r6-coal-draft50] specpilot line present + off (absent)
+      FAIL    [g347r6-coal-draft50] multi_spec_win 0 (SPECPILOT off) None
+
+  CLAUSES: 2 binding FAIL. VERDICT: FAIL (2 clause(s)). Disclosure: the banked 7499feaf error
+  pattern set does not include the OOM strings, so the draft50 binding error clause scored 0
+  despite the engine death; the census-absent clauses are what caught it.
+
+Verdict: both round-6 fixes hit their targets - the co_chunk boundary trips are gone (FIX 1), the
+coldwave OVERLOADED/refused class is gone (FIX 2, refused_floor/budget 0), and coal is unregressed
+(live_slots 3283 >= 3200, every bar met). But FIX 2 introduced a NEW fault on the draft50 arm:
+the wave pre-payment competes with the bulk pass's own tier keep (4086 MiB) and shrank the tier
+below what the next bulk_open needs. Bounding the guard (cap the pre-payment against the bulk
+keep, or skip it when a bulk pass is imminent) stays inside serve.cpp - a round-7 question for
+the Architect. HARD STOP per the round-6 OUTCOME rule: no re-run.
+
+State at stop: bench.lock FREE, zero hydragen_v2_serve processes, /var/tmp/opt347 holds only
+g347r6-* slugs. Artifacts on ms01: /var/tmp/m3a-logs/{clauses-m3a-board6.txt,
+table-m3a-board.txt, status-m3a-board6.txt, board6-nohup.log, watcher-board6.log, launch6.log,
+chain12-sentinel.txt, build12-md5.txt, gate1-status.txt, parity-driver12.log}.
