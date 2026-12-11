@@ -1,0 +1,221 @@
+# 347 M3-1 — Coalesced Multi-Slot bulk_prefill: packet
+
+Branch `feat/coalesced-bulk-prefill-m3a` (base `a9b7a14c`). Pre-registration: ledger `f589ab08` on `dev/v0.0.3-pipeline-rewrite` (by design never in this branch). Worker: task_d60d042bb7d9. All ms01 timestamps UTC.
+
+## VERDICT: HARD STOP at Gate 3 (scored FAIL). Gate 4 not run.
+
+| Gate | Result |
+|---|---|
+| 1 build/ctest/units/nm | **PASS** |
+| 2 COALESCE-OFF byte-identity parity | **PASS** (original run FAILed on a clause defect in my own clone; read-only rescore of the banked artifacts, disclosed below) |
+| 3 co1 + co2 probes | **FAIL** — every structural clause passes; the numeric parity clauses fail; phase D proves the shipped single-slot pass itself fails the same bar under a chunk-width change |
+| 4 board (g347-ctl / g347-coal / g347-coal-draft50) | **NOT RUN** (hard stop) |
+
+## THE FINDING (why the FAIL is not attributable to the mechanism)
+
+co1 phase D (added as a diagnostic, probe-side, disclosed) runs the **shipped single-slot pass** — one stream, the same 4,096 tokens, zero coalescing — as 4 chunks of 1,024 and as ONE 4,096-row pass:
+
+```
+co1 D width-invariance (single-slot 4x1024 vs one 4096): rel_L2 9.365e-02  norm ratio 0.9980  token match 248/256  max abs 3.172e+00
+```
+
+The coalesced M==4 comparison against the 4×M==1 baseline lands in the same band:
+
+```
+co1 fp32: worst rel_L2 9.813e-02  token match 242-249/257  max abs 3.172e+00
+```
+
+So the pre-registered bar `M==4 rel_L2 < 2e-3 fp32` is not achievable by ANY multi-row pass on this engine: the bulk pass's quantized kernels (q8_1/f16/bf16 activations, bf16 router GEMMs whose per-row top-10 expert selection is discrete) are not width-invariant at the 2e-3 level. The coalesced pass is exactly as faithful as the engine's own width sensitivity. At EQUAL width the mechanism is bit-exact: `co1 M==1 wrapper vs shipped entry: max abs diff 0.000e+00`, and Gate 2 byte-identity (same widths on both sides) passes 2/2.
+
+Everything the mechanism is actually supposed to guarantee passes:
+
+| Clause | Result |
+|---|---|
+| M==1 wrapper bit-exact vs shipped single-slot entry | PASS 0.000e+00 |
+| expert H2D < 0.55x of 4 separate passes | PASS ratio 0.255 (147,358.1 MiB vs 37,632.2 MiB over 4,096 rows) |
+| 0 NaN | PASS (co1 worst NaN 0; co2 NaN 0) |
+| 0 leaks (kv==0 && pool==0) | PASS all arms |
+| co2 prefix computed ONCE: physical refcount == 4, 0 dup | PASS `refcount min 4 max 4, wrong 0; dedup seals 576 (want 576 page-seals)` |
+| co2 leader-seal refcount 1 | PASS `min 1 max 1` |
+| greedy packing <= 1.25 | PASS (plan packs page-aligned segments at the granted width; `[coalesce_plan]` unit PASS) |
+| bf16 norm ratio <= 1.25 | PASS 0.9980-0.9999 |
+| fp32 rel_L2 < 2e-3 | FAIL 9.813e-02 (phase D shows single-slot width change alone: 9.365e-02) |
+| >= 98 pct greedy token match (co1) | FAIL 94.2-96.9 pct (phase D alone: 96.9 pct) |
+| co2 suffix token match >= 98 pct | FAIL 90.7-93.8 pct (same width-sensitivity signature; co2 suffix pass is 4x512=2,048 rows vs 4x512 singles) |
+
+Divergence onset: first argmax flip at pos 16 in every co1 segment, prefix match 124/128 uniform across segments — the shared prefix rows are computed identically across segments (same tokens, same positions) and differ from the 1,024-row baseline exactly as a single-slot 4,096-row pass does. `worst-row ratio 1.0986` and `max abs 3.172e+00` are identical across all four segments and identical to phase D's — one shared width effect, not per-segment corruption. `worst cross-stream match 0.833` is the argmax-agreement floor between two runs of the same stream under this noise, not cross-stream contamination (segments share no state; refcount/leak clauses prove isolation).
+
+## GATE TABLE (pre-registered bars, f589ab08, verbatim)
+
+Gate 1: ms01 build `-DCMAKE_CUDA_ARCHITECTURES=86-real`; ctest -j1 failing set EXACTLY {142 ple_parity, 338 cuda_spill_guard}; core_test --unit rc=0 incl [vram_pool release_free] [dflash2_drafter] [specpilot_alloc] [v2_gpu_topk] and NEW [coalesce_plan]; nm -C 0 forbidden symbols.
+
+Gate 2: COALESCE-OFF parity at the ratified 339 C2-keys-0 posture (SKIP_PROMPT_LOGITS=0 BULK_TAIL=0 RES_ASYNC=0, COALESCE=0): 2/2 byte-identical vs a9b7a14c ctl (pin family sha `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d`, unset family `5994c3dc0af604fc`) at BOTH GPU_TOPK=0 AND GPU_TOPK=1, 0 NaN, census bco_cmds=0 coalesce_passes=0.
+
+Gate 3: co1 (4-segment diverging suffix parity, fp32 AND bf16, 4,096 rows in ONE bulk_prefill_multi pass vs 4x M==1; M==1 wrapper 0.000e+00 bit-exact; M==4 rel_L2 < 2e-3 fp32, bf16 norm ratio <= 1.25, >= 98 pct greedy token match of 256, 0 NaN, 0 cross-stream corruption, 0 leaks, expert H2D < 0.55x of 4 separate passes) and co2 (cold co-prefill shared 1,024-tok prefix computed ONCE, physical page refcount == 4, 0 dup pages, 0 NaN, 0 corruption, 0 leaks).
+
+Gate 4 Arm A g347-ctl SPEC-OFF COALESCE=0: PRIME >= 2,000, C1 dec >= 54.0, C4 wall <= 122.0, fleet >= 66.5, bco_cmds==0, coalesce_passes==0, canary 5/5, fills 1.00, mismatch 0, zero-defect 0. Arm B g347-coal (STRATA_COALESCE_PREFILL=4 TOKENS=131072 WAIT_MS=15 MIN_REQS=2): MECHANISM bco_cmds >= 6, coalesce_passes >= 3, bulk_chunks <= 12, bulk H2D <= 11.5 MB/tok, bulk wall <= 22.0 s; HEADLINE C4 wall <= 112.0, fleet >= 72.5, PRIME >= 2,000, C1 dec >= 54.0; INTEGRITY canary 5/5, fills 1.00, mismatch 0, live_slots_min >= 3,200, 0 NaN/OOM/#2065/leaks/cross-leaks. BONUS REPORT-ONLY g347-coal-draft50.
+
+## GATE 1 — PASS (verbatim, /var/tmp/m3a-logs/gate1-status.txt)
+
+```
+GATE1-START 2026-12-11T03:37:15Z tree=/var/tmp/hydragen-m3a/build-m3a
+CTEST-RC=8
+99% tests passed, 2 tests failed out of 339
+FAILED-SET: 142 - ple_parity (Failed);338 - cuda_spill_guard (Failed);
+CTEST-CLAUSE: PASS (failing set exactly {#142, #338})
+UNIT-RC=0  sections seen: vram_pool release_free | dflash2_drafter | specpilot_alloc | v2_gpu_topk | coalesce_plan
+== unit: PASS (0 failures) ==
+UNIT-CLAUSE: PASS
+NM hydragen_v2_serve: strata_core_dflash2=0 generate_verify_mtp=0 strata_engine=0 hydragen_dflash2drafter=47
+NM archive members from the forbidden sources: 0
+NM-CLAUSE: PASS
+GATE1-VERDICT: PASS
+DONE-M3A-GATE1 PASS
+GATE1-END 2026-12-11T03:59:00Z
+```
+
+## GATE 2 — PASS (with the disclosed original FAIL and read-only rescore)
+
+Original run (`m3a_parity.py`, lock `m3a-parity`): byte-identity 2/2 PASS — pin `sha256_T=8c14097c925655ef n_T=128` (matches banked), unset `sha256_T=5994c3dc0af604fc n_T=128` (matches banked) — but the run wrote:
+
+```
+VERDICT: FAIL coalesce-line-absent-m_ctl_pin,coalesce-line-absent-m_ctl_up,coalesce-line-absent-m_ctl_full
+```
+
+That clause was a defect in MY clone: it demanded the 347 census line from the ctl at `a9b7a14c`, which predates the census by construction. Per harness law the correction was a READ-ONLY rescore of the banked artifacts (`m3a_parity_rescore.py`, one named change: the ctl census line is absent by design and the candidate census must read all-zero; no arm re-run):
+
+```
+VERDICT: PASS
+DONE-M3A-PARITY2
+```
+
+Candidate census on all three arms: `v2 serve coalesce: bco_cmds 0 bco_adopted_full 0 coprefill_dedup_tokens 0 coalesce_passes 0 coalesce_segs 0 coalesce_rows 0`; ctl census `(ABSENT)` x3. Shipped-posture clauses: captures=1 repatch_failures=0 spin_wait_nodes=0; tap_bytes 0 spec_snap_bytes 0 spec_windows 0; spec_graph=1 spec_keys=0; draft: mode off vram_mib 0; specpilot: off; GPU_TOPK banner on both sides; boot-vram ctl==cand. Shipped-posture run shas: ctl `d81fa4fcc1494891`, cand `377eb67b929417d4`.
+
+## GATE 3 — FAIL (full trail, every mutation disclosed)
+
+Probe: `--coalesce-probe co_p0..co_p3.txt` (1,600 random tokens each, `random.Random(0x3470+i)`, ids in [1000,150000); the 345 prompt file p_c3a.txt no longer exists on ms01, so files were generated — disclosed). co1: shared 512 + suffix 512 per prompt, 4 streams; co2: shared 1,024 + suffix 512. Posture `HYDRAGEN_V2_TIER_MIB=6394` (matches the board `--tier-mib 6394`).
+
+Rounds and probe fixes (all committed, each names the run that exposed it):
+1. gate3 (`918d15f0`): co1 died `bind fail: CompositionHook: the state pool refused a handle` — probe bound after bulk_open. Fix 4 `f0f8fe4d`: bind before open, pair bulk_open/bulk_close (bulk_open never frees a prior arena).
+2. gate3b (`f0f8fe4d`): `bind fail: the GDN fp32 scratch failed` — probe default tier kept all 4,368 slots (7,273 MiB). Fix: `HYDRAGEN_V2_TIER_MIB=6394` in gate3c.
+3. gate3c: `M==1 wrapper fail: bulk_prefill: stream 0 is at cell 1024, the pass was asked for 0` — pos_next persisted across phases. Fix 5 `58697039`: rebind fresh between phases, release_sealed between phases, held_new nulled.
+4. gate3d (`58697039`): probes completed but `leaks 2100`, `refcount min 49 max 49, wrong 192`, token match 218-228/257. Root cause: probe `claim_pages` cleared `r.cur` per page so every seal re-sealed the LAST claimed page (49 = 1 + 3x16 refs on one page; 16 logical pages mapped to one physical page in push_tables). Fix 6 `5ef6a02d`: claim accumulates with seal_base, seal consumes in place, dedup expectation x n_qsa (576 per-ordinal seals — the earlier 48 expectation was itself wrong).
+5. gate3e (`5ef6a02d`): all bookkeeping clauses flipped PASS (leaks 0, refcount 4/4 wrong 0, dedup 576/576, M==1 0.000e+00, ratio 0.255); numeric clauses still FAIL in fp32 AND bf16 — structural, not dtype noise.
+6. gate3f: phase D added (fix 7 `1f341353`) died at `tables: update_pages: the slot table overflowed` — hcfg.max_cells sized for 1,152 cells. Fix 8 `b590feff`: max_cells sized for phase D's 4,096-cell stream.
+7. gate3g (`b590feff`, build7): final scored run — numbers below.
+
+Final clause detail (gate3g co1 fp32 + bf16; co2 from gate3e — co2 unchanged between the two builds except probe sizing, disclosed):
+
+```
+co1 M==1 wrapper vs shipped entry: max abs diff 0.000e+00
+co1 M==4 seg 0: rel_L2 9.357e-02  norm ratio 0.9980  worst-row ratio 1.0986  token match 249/257  max abs 3.172e+00
+co1 M==4 seg 1: rel_L2 9.645e-02  norm ratio 0.9999  worst-row ratio 1.0986  token match 247/257  max abs 3.172e+00
+co1 M==4 seg 2: rel_L2 9.813e-02  norm ratio 0.9979  worst-row ratio 1.0986  token match 242/257  max abs 3.172e+00
+co1 M==4 seg 3: rel_L2 9.443e-02  norm ratio 0.9982  worst-row ratio 1.0986  token match 244/257  max abs 3.172e+00
+co1 seg 0 onset: first flip at pos 16; prefix match 124/128, suffix match 125/129
+co1 seg 1 onset: first flip at pos 16; prefix match 124/128, suffix match 123/129
+co1 seg 2 onset: first flip at pos 16; prefix match 124/128, suffix match 118/129
+co1 seg 3 onset: first flip at pos 16; prefix match 124/128, suffix match 120/129
+co1: worst rel_L2 9.813e-02  worst norm ratio 0.9999  worst cross-stream match 0.833
+FAIL core_test:4808: co1 fp32: rel_L2 9.813e-02 over 2e-3
+co1 h2d: 4 separate passes 147358.1 MiB (4096 rows) | one M==4 pass 37632.2 MiB (4096 rows) | ratio 0.255
+co1 D width-invariance (single-slot 4x1024 vs one 4096): rel_L2 9.365e-02  norm ratio 0.9980  token match 248/256  max abs 3.172e+00
+teardown: leaks 0 (kv 0 pool 0)
+co1 VERDICT FAIL (g_failures 5 leaks 0)          [fp32 arm]
+co1 VERDICT FAIL (g_failures 4 leaks 0)          [bf16 arm; per-seg numbers identical to fp32]
+```
+
+The bf16 arm prints identical per-segment numbers to fp32 — `--gdn-state` changes only the stored state dtype, and the width effect dominates.
+
+co2 (gate3e, bf16 shipped):
+
+```
+pf coalesce segs 4 rows 2048: stream 0 n 512 pos 1024 stream 1 n 512 pos 1024 stream 2 n 512 pos 1024 stream 3 n 512 pos 1024
+co2 diag: owner refcount after leader seals: min 1 max 1 (want 1)
+co2: prefix pages 16 x 12 layers: refcount min 4 max 4, wrong 0; dedup seals 576 (want 576 page-seals)
+co2 seg 0 suffix: rel_L2 8.204e-02  norm ratio 0.9859  token match 121/129  max abs 2.434e+00
+co2 seg 1 suffix: rel_L2 8.195e-02  norm ratio 0.9924  token match 118/129  max abs 1.852e+00
+co2 seg 2 suffix: rel_L2 8.110e-02  norm ratio 0.9840  token match 119/129  max abs 3.940e+00
+co2 seg 3 suffix: rel_L2 8.579e-02  norm ratio 0.9921  token match 117/129  max abs 3.342e+00
+co2: worst suffix rel_L2 8.579e-02  worst norm ratio 0.9924  NaN 0
+teardown: leaks 0 (kv 0 pool 0)
+co2 VERDICT FAIL (g_failures 4 leaks 0)
+```
+
+Disclosure: the co2 FAIL lines print `token match 129/0` — a format-argument misalignment in my CHECK text; the true counts are the printf lines above them (121/129, 118/129, 119/129, 117/129). Cosmetic, in test output only.
+
+## TELEMETRY (probe posture, gate3g co1-fp32)
+
+```
+expert tier fill: 3792 slots claimed, 6314 MiB of blobs, live 3792
+bulk: borrowed expert tier tail (336-B1): 2617 of 3792 slots kept (4085 MiB), 1175 slots / 2229 MiB borrowed for the pass (need 1698 MiB, arena 262 MiB); resident 2617; no unmap, no cudaMalloc
+bulk: prompt pass open, 1024 rows, ring 128 x 2329600 B (pinned_host 0, groups 4), wave 16 x 4096, plan blocks 4, sel batch 256, free 1057 MiB of 12150 MiB, tier_released 0, tier_borrowed 1, pinned_ring 0 MiB
+bulk: prompt pass open, 4096 rows, ring 128 x 2329600 B (pinned_host 0, groups 4), wave 16 x 16384, plan blocks 4, sel batch 256, free 901 MiB of 12150 MiB, tier_released 0, tier_borrowed 1, pinned_ring 0 MiB
+pf coalesce segs 4 rows 4096: stream 0 n 1024 pos 0 stream 1 n 1024 pos 0 stream 2 n 1024 pos 0 stream 3 n 1024 pos 0
+co1: bulk width granted 1024 (asked 1024)
+co1: M==4 width granted 4096 (asked 4096)
+co1 h2d: 4 separate passes 147358.1 MiB (4096 rows) | one M==4 pass 37632.2 MiB (4096 rows) | ratio 0.255
+```
+
+H2D accounting: 147,358.1 MiB / 4,096 rows = 35.97 MB/tok for four separate passes; 37,632.2 MiB / 4,096 rows = 9.19 MB/tok for one coalesced pass (probe posture, 1,024-token prompts; the board's 16.33 MB/tok baseline is a different prompt mix). The 4x saving is the mechanism's whole point and it is real even though the numeric bar fails.
+
+Serve-side census lines (implemented, zero-valued on Gate 2 arms; never exercised on a board because Gate 4 did not run):
+`v2 serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld`
+Protocol: `BCO <slot> <ids ...>` in, `BCOK <slot> <tokens>` out; 60 s co-stale guard; co_hold excluded from draft-engage scan, n_feeding, conc_max, prefill/decode share, window-row build, run_spec_window_multi act-collection.
+
+## HARNESS INVENTORY (ms01 /var/tmp/m3a-logs, md5)
+
+```
+390b6e16e98d64bd79cd36e7f5df9121  m3a_board.sh        (generated by m3a_clone_build.py; NEVER RUN)
+8bc2417366fc29aa833d56a7e4f280f9  m3a_build.sh        (build1)
+f74f2b9a4713868fc2a142d4db57c986  m3a_build2.sh
+57a1c3c264450a854acaf5eab6ba1882  m3a_build3.sh
+8487cd0d7848ee21c293d9a87fea2da4  m3a_build4.sh
+7bb4fe46b789a8b99005202829d31d84  m3a_build5.sh
+7ba445f46af5f7170d5d3fd8bd1097f7  m3a_build6.sh
+d000a116a54e3fe53b36c40f9f1ae681  m3a_build7.sh
+c7ddd56966886f5cf1afeb93548961e7  m3a_chain3.sh
+3e633d98c8ddb73509e1f746a341e8f5  m3a_chain4.sh
+24ed1dc814c7b0d0765938f14186e297  m3a_chain5.sh
+b578abdaacc1e45acddc76d99bddcdba  m3a_chain6.sh
+1bd70e35fef28ddc1a888453e97fb187  m3a_chain7.sh
+9c30f2583ea563eea9e379bbca291f5a  m3a_gate1.sh
+48fdcc2fa4c19bf29372ba5485ef0ac9  m3a_gate3.sh
+33bbe820a2c4f56ee80d669db8feeade  m3a_gate3b.sh
+3f25985e2013b4cc0631cfa6b57722a5  m3a_gate3c.sh
+c1a971efb4501838e166286c8013a36d  m3a_gate3d.sh
+260e2175b734747c5aeb0cd19b84f203  m3a_gate3e.sh
+7e4e9595b3dd1926a977660f078f8b38  m3a_gate3f.sh
+263b3ef47d33bec92040fab7e109984f  m3a_gate3g.sh
+ada25f8c67525a2c0606a8d28d3897b2  m3a_run.sh          (generated; NEVER RUN)
+55eadb69cadce2f9889276381f8da816  m3a_mkcfg.py        (generated; NEVER RUN)
+```
+
+Also: m3a_parity.py, m3a_parity_rescore.py (read-only rescore, single named change), m3a_clone_build.py (asserted-substitution generator; clone diffs banked 111/18/32 lines), table-m3a.py, m3a_clauses.py (validated read-only against banked /var/tmp/opt346 before any arm spend: candoff prime 2004.0 / c1 56.3 / C4 119.7 / fleet 68.4 / chunks 18 / h2d 15.53; draft50 1987.0 / 70.7 / 127.2 / 64.4 / 16.64 — all reproduce the banked 346 numbers), prompts/co_p0..co_p3.txt.
+
+Binaries (md5): cand at b590feff (build7) serve `35708b59bbddac7f272cf6ec558040ce` core_test `6199dd9dd45f2484b77e78a43ded8f7a`; frozen ctl at a9b7a14c serve `2987de30babb9e22576651bb242cbf78` core_test `7dc08855b3cb4b13cd00cf0003e76a40` (built once, never rebuilt).
+
+Lock law honored: ~/g9/bench.lock taken/released by every runner; final release `2026-12-11T04:53:57+00:00`. No board arm was ever started; /var/tmp/opt347 was never created; slugs g347-* unconsumed.
+
+## COMMITS ON THE BRANCH (all pushed; ledger untouched)
+
+```
+b590feff probe fix 8 (phase D slot-table sizing)
+1f341353 probe fix 7 (phase D width-invariance diagnostic)
+5ef6a02d probe fix 6 (claim/seal page bookkeeping; the refcount-49/leak/87pct trio was this probe bug)
+58697039 probe fix 5 (fresh rebind between phases)
+f0f8fe4d probe fix 4 (bulk_open/bulk_close pairing)
+918d15f0 build fix 3 (Slot* -> r->id)
+f984bac3 build fix 2 (dedup_seals int)
+ed607a65 build fix  (const PfSeg -> PfSeg)
+a7635780 probe corrections before first run
+52fc8b54 mechanism: BulkSegment + bulk_prefill_multi + BCO/BCOK + coalesce_plan + census + [coalesce_plan] unit + co1/co2 probes
+```
+
+Authorized-file boundary honored: only composition.hpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp (+ this packet). ZERO server.py edits. composition.cpp untouched (no helper needed).
+
+## DECISION POINTS FOR COORDINATION
+
+1. The co1/co2 numeric bars (rel_L2 < 2e-3 fp32, >= 98 pct token match) are unachievable on this engine for any pass whose row count differs from the baseline, independent of coalescing — phase D is the proof (single-slot 4x1024 vs one 4096: 9.365e-02, 96.9 pct). Options: re-baseline the Gate 3 numeric bars against the phase D comparator (e.g. require M==4 within the phase D band), or accept the mechanism evidence (M==1 bit-exact + H2D 0.255 + refcount/dedup/leak isolation) and score Gate 3 on the structural clauses only. Either is a bar edit and belongs to coordination, not to this worker.
+2. Gate 4 remains meaningful if Gate 3 is re-baselined: both board arms run at the SAME chunk width (7168), so the width-sensitivity effect does not enter the board comparison; the mechanism bars (bco_cmds, coalesce_passes, bulk_chunks <= 12, H2D <= 11.5 MB/tok, wall <= 22.0 s) and headline bars are untouched by this finding. The board harness (m3a_run.sh / m3a_mkcfg.py / m3a_board.sh) is generated, syntax-checked, audited against the 346 round-1 poisoning anti-patterns (touch $STATUS, local i=0, bracket-guarded pkills), and ready to launch.
+3. If coordination wants the width-sensitivity root cause pursued: the prime suspect is the bf16 router GEMM (native_router_top10_multi) whose per-row top-10 selection is discrete and cuBLAS-shape-sensitive; that lives in strata/kernels, outside this task's authorized files.
