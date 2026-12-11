@@ -460,3 +460,110 @@ coal keeps its mechanism/headline FAILs with bco_cmds now report; coldwave flags
 chain11 (build11 -> gate1 -> parity) started 16:07:36Z, queuing on `bench.lock` behind the
 sanitizer run. Board 5 (`g347r5-ctl` / `g347r5-coal` / `g347r5-coldwave` / `g347r5-coal-draft50`)
 launches on the chain11 sentinel; fresh slugs, never reused.
+
+## BOARD 5 RESULTS (17:50:00Z -> 18:09:13Z): 3 binding FAILs - hard stop, no re-run
+
+Pre-launch state check (17:49Z): bench.lock FREE, zero hydragen_v2_serve processes, no
+status-m3a-board5.txt. The chain11 sentinel lacks its DONE line (the chain11 clone reuses
+chain10 token names, so parity-driver10.log is the shared parity trail) - proceeded on live
+state per dispatch.
+
+Harness disclosure (pre-run worker patch, disclosed in the script header): the board5 clone
+still pointed Q at status-m3a-board4.txt and printed its DONE token to stdout only; the
+watcher contract needs the token in the tailed file. Three-line patch applied before launch:
+Q -> status-m3a-board5.txt; DONE-M3A-BOARD5 / DONE-M3A-BOARD5-FAIL tee'd to $Q. Pristine copy
+banked as m3a_board5.sh.orig-20c03cdd (md5 20c03cdd23dcae5dba34e9a0976412e8); patched md5
+8056f083a38182b61a5f39169b2a6419; diff = exactly those hunks; bash -n clean.
+watcher-board5.sh md5 249c3fbc90c755635153badd35011d2c.
+
+Archive: the dbg/san round (g347dbg-ima*, g347san-ima) moved noclobber to
+/var/tmp/opt347-dbg-g347dbg (33 entries); /var/tmp/opt347 was empty at launch and holds only
+g347r5-* slugs plus runner-regenerated v0a-v3 infra files at stop.
+
+Lock-take 17:50:00Z (holder m3a-r5-board, released before arms; each arm re-took its own):
+cand serve 880b0a52afeb781e3e58110b340c7667 / coretest e7c39535c6878a0f2a24df558084e407;
+ctl serve 2987de30babb9e22576651bb242cbf78 / coretest 7dc08855b3cb4b13cd00cf0003e76a40
+(board5-launch-md5.txt). Arm A lock-take 17:50:11Z matches.
+
+chain11 reconciliation: build11 rc=0 16:07:42Z (cand tip fd44802e); unit suite PASS 16:29:18Z
+(0 failures, 7 [coalesce_plan] cases); parity 16:35:41Z: pin/up byte-identity PASS and
+bank-matched (pin sha 8c14097c..., up 5994c3dc... across m_ctl/m_cand0/m_cand1); sole FAIL
+clause coalesce-line-absent-m_ctl* is the pre-ratified ctl-census clause (ctl is the 346 tip
+and cannot print the 347 census line); the full-tier sha differs (ctl 3ed1fef7... vs cand
+c9f9a30b...) - not a scored clause (RES_ASYNC posture is non-deterministic by design).
+
+Incident: the board's STRAY guard false-positived at 17:50:01Z - its
+`pgrep -af 'build-m3a.*hydragen_v2_serve'` matched the worker's own launch shell (pid 2914802)
+and pkill'd it. The board itself (2914810, setsid) was unaffected; all four arms ran normally.
+The watcher was launched separately (pid 2915130, WATCHER-START 17:50:55Z,
+WATCHER-EXIT 18:09:16Z token=DONE-M3A-BOARD5-FAIL).
+
+Arms: g347r5-ctl 17:50:11->17:54:41, g347r5-coal ->17:59:11, g347r5-coldwave ->18:03:42,
+g347r5-coal-draft50 ->18:09:13. TABLE-RC=0 x4, CLAUSES-RC=1, DONE-M3A-BOARD5-FAIL 18:09:13Z.
+
+Headline scoreboard (full table: table-m3a-board.txt; full clause list: clauses-m3a-board5.txt):
+
+| arm | PRIME | C1 dec | C4 wall/fleet | fill | canary | coalesce bco/adopted/dedup/passes/segs/rows | bulk chunks/rows/wall/MB-tok |
+|---|---|---|---|---|---|---|---|
+| g347r5-ctl | 2012.3 | 52.1 | 121.7 / 67.3 | 1.00 | 5/5 | 0/0/0/0/0/0 | 18 / 42945 / 30.4 s / 16.55 |
+| g347r5-coal | 2015.5 | 51.6 | 114.9 / 71.3 | 1.00 | 5/5 | 9/0/0/3/9/14720 | 13 / 41977 / 24.6 s / 12.32 |
+| g347r5-coldwave | 1939.5 | - | 180.9 / 42.4 | 0.94 | 4/4 | 6/2/2688/8/16/53824 | 36 / 217334 / 91.1 s / 6.85 |
+| g347r5-coal-draft50 | 1991.2 | 70.1 | 172.1 / 35.7 | 0.80 | 4/5 | 8/4/5376/6/12/39296 | 43 / 235503 / 103.9 s / 7.60 |
+
+Binding FAILs (verbatim, clauses-m3a-board5.txt lines 95/98/118):
+
+    FAIL    [g347r5-coldwave] INTEGRITY 0 engine errors      3
+    FAIL    [g347r5-coldwave] INTEGRITY c4_fill 1.00 or clean OOM-free completion fill 0.94 errs 0 oom 0 canary 4/4
+    FAIL    [g347r5-coal-draft50] 0 engine/CUDA errors (report-only arm, binding) 6
+
+What the round-5 fixes demonstrably achieved:
+- Bug A: the coal arm meets EVERY binding bar - coalesce_passes 3 >= 3, bulk_chunks 13 <= 14,
+  H2D 12.32 <= 13.0, bulk wall 24.6 <= 25.0, C4 wall 114.9 <= 115.0, fleet 71.3 >= 71.0,
+  paired C1 51.6 vs ctl 52.1 (floor 50.6), live_slots_min 3307 >= 3200, canary 5/5, fills
+  1.00, verify 0/246. ctl all PASS (PRIME 2012.3). Round 4's wave-splitting (passes 2/3,
+  chunks 15) is gone.
+- Bug B crash class eliminated: coldwave INTEGRITY 0 IMA PASS, 0 CUDA-side errors PASS,
+  0 NaN, 0 leaks, 0 OOM, 0 #2065, verify MISMATCH 0 (checked 125); every arm completed
+  (ALL-DONE failed=0). The re-plan path fired (re-plan after adoption drift: coldwave 3,
+  coal-draft50 2, coal 3) and no `ERR co_chunk` guard line printed.
+
+The new fault (the 3 FAILs) - telemetry:
+- coldwave lines 687-689: slots 0/2/3, conc_max 0, prompts 16621/16898/16862, produced 0,
+  `finish error`, t_end 1797012006878/886/894 (8 ms apart), immediately after
+  `pf coalesce segs 2 rows 7168: stream 0 n 896 pos 15680 stream 2 n 6272 pos 1344` and
+  followed by a `v2 res refill` line. draft50 lines 1251-1253 (wave1: slots 0/2/3, conc_max
+  0, prompts 16898/16621/16862, t_end ...347502/510/517) and 2482-2484 (wave4: slots 1/2/3,
+  conc_max 3/3/0, prompts 22974/21722/21732, t_end ...445625/633/642). tele finish
+  histogram: coldwave 16 length / 3 error / 2 cancel; draft50 17 / 6 / 2. ctl and coal: zero
+  finish errors.
+- Census correlation is the same axis as Bug B: only the ADOPTED arms fail (coldwave
+  bco_adopted_full 2, draft50 4; the adopted-0 arms are clean).
+- The scorer counts these via the `finish error` alternation in the §331f tele line
+  (`v2 tele wave: ... finish error ...`, serve.cpp:1373); `finish cancel` (2 per arm) is not
+  counted.
+- Telemetry gap (unconfirmed static analysis): every engine `printf` channel is absent from
+  the board logs - zero matches for T/BT/PP/BCOK/ERR in all four r5 logs and in the dbg/san
+  logs - while `fprintf(stderr)` lines (census, tele, pf coalesce) are present; the serve
+  wrapper captures stderr only. The specific `ERR ...` line behind these failures is
+  therefore invisible in board logs, including fd44802e's own `ERR co_chunk` guard line.
+- end_slot(..., "error") call sites (serve.cpp): 3575 (run_coalesce_wave failed - loops all
+  pend slots, matches the 8 ms burst), 3583 (per-slot bulk failed), 3633 (run_window
+  failed). run_coalesce_wave's only failure route that prints nothing to stderr is the
+  co_chunk guard (printf). Working hypothesis, explicitly unconfirmed: fd44802e converts the
+  round-4 IMA into a clean wave failure - crash class gone, but the adopted arms still fail
+  one wave (coldwave) / two waves (draft50), degrading fill (0.94 / 0.80) and canary (4/4,
+  4/5). Localizing the surviving trip needs the stdout channel captured (or ERR lines moved
+  to stderr) - a ruling question, not a worker edit.
+
+Sanitizer evidence appendix (as instructed): the g347san-ima run finished DONE-M3A-SAN
+16:08:15Z; /var/tmp/opt347-dbg-g347dbg/san-g347san-ima.log contains only the 28-byte
+`========= COMPUTE-SANITIZER` marker. Honest note: the confirmatory bench invocation died on
+an argparse ambiguity (`--out could match --out-json, --out-traces`, BENCH-RC=2) before
+generating traffic, so the memcheck run produced no sanitizer report; the Bug B root cause
+stands on the source analysis + census correlation, and round 5's 0-IMA-with-adoption-firing
+result supports the fix for the crash class.
+
+State at stop: bench.lock FREE, zero hydragen_v2_serve processes, /var/tmp/opt347 holds only
+g347r5-* slugs. Artifacts on ms01: /var/tmp/m3a-logs/{clauses-m3a-board5.txt,
+table-m3a-board.txt, status-m3a-board5.txt, board5-nohup.log, watcher-board5.log,
+board5-launch-md5.txt, m3a_board5.sh + m3a_board5.sh.orig-20c03cdd}.
