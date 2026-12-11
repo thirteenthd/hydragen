@@ -4652,20 +4652,22 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         // ---- phase A: the shipped entry, four single-slot passes (the baseline + the H2D denominator).
         std::vector<CoSink> A(4), B(4), C(4);
         const int64_t width = 1024;
+        // Bind BEFORE bulk_open: the arena mint takes the pool headroom the state blocks need, and a
+        // state handle minted after it is refused (the decode probe's order - bind, then open).
+        if (!bind_all()) return 2;
         if (!hook.bulk_open(width, err)) { std::printf("bulk_open(%lld): %s\n", (long long) width, err.c_str()); return 3; }
         const int64_t granted = std::min<int64_t>(width, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
         std::printf("co1: bulk width granted %lld (asked %lld)\n", (long long) hook.bulk_rows(), (long long) width);
         auto s0 = bulk_stats_snapshot();
-        if (!bind_all()) return 2;
         for (int i = 0; i < 4; ++i)
             if (!run_single(i, 0, plen, granted, &A[(size_t) i])) return 2;
-        unbind_all();
-        auto s1 = bulk_stats_snapshot();
-        const double h2dA = (double) (s1.first - s0.first);
-        // ---- phase B: the M==1 wrapper, one segment per call: must be BIT-EXACT against A.
-        reset_runs();
-        if (!bind_all()) return 2;
-        for (int i = 0; i < 4; ++i) {
+            hook.bulk_close();   // one arena per bulk_open: close before the next open (the serve pairing)
+            auto s1 = bulk_stats_snapshot();
+            const double h2dA = (double) (s1.first - s0.first);
+            // ---- phase B: the M==1 wrapper, one segment per call: must be BIT-EXACT against A.
+            reset_runs();
+            if (!hook.bulk_open(width, err)) { std::printf("bulk_open(B %lld): %s\n", (long long) width, err.c_str()); return 3; }
+            for (int i = 0; i < 4; ++i) {
             StreamRun& r = runs[(size_t) i];
             int64_t pos = 0;
             while (pos < plen) {
@@ -4686,14 +4688,15 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                 pos += take;
             }
         }
+        hook.bulk_close();
         unbind_all();
         auto s2 = bulk_stats_snapshot();
         // ---- phase C: ONE M==4 pass over 4,096 rows.
         reset_runs();
+        if (!bind_all()) return 2;
         if (!hook.bulk_open(4 * width, err)) { std::printf("bulk_open(4096): %s\n", err.c_str()); return 3; }
         const int64_t granted4 = std::min<int64_t>(4 * width, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
         std::printf("co1: M==4 width granted %lld (asked %lld)\n", (long long) hook.bulk_rows(), (long long) (4 * width));
-        if (!bind_all()) return 2;
         {
             std::vector<CompositionHook::BulkSegment> bs;
             for (int i = 0; i < 4; ++i) {
@@ -4725,6 +4728,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                 rc = 3;
             }
         }
+        hook.bulk_close();
         unbind_all();
         auto s3 = bulk_stats_snapshot();
         const double h2dC = (double) (s3.first - s2.first);
@@ -4779,11 +4783,12 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     } else {
         // ---- co2: cold co-prefill.  Baseline first: four full 1,536-cell prompts, single-slot.
         std::vector<CoSink> base(4), coal(4);
+        if (!bind_all()) return 2;
         if (!hook.bulk_open(plen, err)) { std::printf("bulk_open(%lld): %s\n", (long long) plen, err.c_str()); return 3; }
         const int64_t granted = std::min<int64_t>(plen, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
-        if (!bind_all()) return 2;
         for (int i = 0; i < 4; ++i)
             if (!run_single(i, 0, plen, granted, &base[(size_t) i])) return 2;
+        hook.bulk_close();
         unbind_all();
         // The baseline's pages go back through radix.release, key by key: every sealed page (suffix pages
         // included) is released exactly once there, and the deduped duplicates were already given back by
@@ -4792,11 +4797,13 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
         reset_runs();
         // ---- the coalesced wave: leader reads the 1,024-cell prefix once; followers dedup-seal and adopt.
         if (!bind_all()) return 2;
+        if (!hook.bulk_open(shared, err)) { std::printf("bulk_open(wave %lld): %s\n", (long long) shared, err.c_str()); return 3; }
+        const int64_t granted_w = std::min<int64_t>(shared, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
         StreamRun& L = runs[0];
         {
             int64_t pos = 0;
             while (pos < shared) {
-                const int64_t take = std::min(granted, shared - pos);
+                const int64_t take = std::min(granted_w, shared - pos);
                 if (!claim_pages(L, pos / 64, take / 64)) return 2;
                 if (!push_tables(0)) return 2;
                 if (!hook.bulk_prefill(0, L.toks.data() + pos, take, pos, ex.stream(), err)) { std::printf("leader prefix: %s\n", err.c_str()); return 2; }
@@ -4844,6 +4851,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             if (!push_tables(i)) return 2;
         }
         // ---- the four suffixes ride ONE multi-segment pass.
+        hook.bulk_close();
         if (!hook.bulk_open(4 * suffix, err)) { std::printf("bulk_open(%lld): %s\n", (long long) (4 * suffix), err.c_str()); return 3; }
         if (hook.bulk_rows() < 4 * suffix) {
             std::printf("co2: the granted width %lld cannot hold 4x%lld suffix rows in one pass\n",
@@ -4873,6 +4881,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
                 r.pos = plen;
             }
         }
+        hook.bulk_close();
         unbind_all();
         // ---- score: suffix rows against the baseline at the same absolute positions.
         double worst_rel = 0.0, worst_ratio = 0.0;
