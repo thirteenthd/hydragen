@@ -4534,7 +4534,8 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
     hcfg.use_hits = hits;
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;
-    hcfg.max_cells = (plen + 128 + 63) / 64 * 64;
+    // co1 phase D streams 4,096 cells through one stream, so the slot tables must be sized for it.
+    hcfg.max_cells = (std::max<int64_t>(plen, phase == 1 ? 4096 : 0) + 128 + 63) / 64 * 64;
     if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
         { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
     if (hits && !mc.fill_expert_tier(err))
