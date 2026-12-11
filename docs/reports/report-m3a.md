@@ -219,3 +219,30 @@ Authorized-file boundary honored: only composition.hpp, bulk_prefill.cpp, hydrag
 1. The co1/co2 numeric bars (rel_L2 < 2e-3 fp32, >= 98 pct token match) are unachievable on this engine for any pass whose row count differs from the baseline, independent of coalescing — phase D is the proof (single-slot 4x1024 vs one 4096: 9.365e-02, 96.9 pct). Options: re-baseline the Gate 3 numeric bars against the phase D comparator (e.g. require M==4 within the phase D band), or accept the mechanism evidence (M==1 bit-exact + H2D 0.255 + refcount/dedup/leak isolation) and score Gate 3 on the structural clauses only. Either is a bar edit and belongs to coordination, not to this worker.
 2. Gate 4 remains meaningful if Gate 3 is re-baselined: both board arms run at the SAME chunk width (7168), so the width-sensitivity effect does not enter the board comparison; the mechanism bars (bco_cmds, coalesce_passes, bulk_chunks <= 12, H2D <= 11.5 MB/tok, wall <= 22.0 s) and headline bars are untouched by this finding. The board harness (m3a_run.sh / m3a_mkcfg.py / m3a_board.sh) is generated, syntax-checked, audited against the 346 round-1 poisoning anti-patterns (touch $STATUS, local i=0, bracket-guarded pkills), and ready to launch.
 3. If coordination wants the width-sensitivity root cause pursued: the prime suspect is the bf16 router GEMM (native_router_top10_multi) whose per-row top-10 selection is discrete and cuBLAS-shape-sensitive; that lives in strata/kernels, outside this task's authorized files.
+
+## HOLD-STATE (round 2, coordinator disposition 2026-12-11; preservation verified 2026-12-11T05:10:00Z)
+
+Coordinator disposition banked: held per hard stop — no Gate 4 arms, no bar edits, no re-runs. The round-1 packet was banked verbatim (the coordinator re-read g3g-co1-fp32.log, the parity driver log and the rescore trail independently: phase D finding confirmed, shipped 4x1024-vs-1x4096 delta 9.365e-02 ~= co1 9.813e-02 with identical first-flip pos 16; the Gate 2 sentinel was the clone's census clause, correctly rescored read-only). Boarded to the Architect: re-baseline the Gate 3 numeric clauses to the phase D comparator (the probe fix 7 diagnostic is the comparator) and proceed to Gate 4 on the staged harness; alternatives named: reject-as-infeasible, or equal-width-only.
+
+ms01 preservation audit (all re-hashed, not trusted from round 1):
+
+```
+cand tree /var/tmp/hydragen-m3a            HEAD b590feff (the built tip; branch tip f7bc2009 is docs-only)
+ctl tree  /var/tmp/hydragen-m3actl         HEAD a9b7a14c (frozen, built once)
+cand serve    35708b59bbddac7f272cf6ec558040ce   (matches the parity-run md5 the coordinator cites)
+cand core_test 6199dd9dd45f2484b77e78a43ded8f7a
+ctl serve     2987de30babb9e22576651bb242cbf78
+ctl core_test 7dc08855b3cb4b13cd00cf0003e76a40
+~/g9/bench.lock                            FREE
+live m3a/hydragen/server processes         ZERO
+/var/tmp/opt347                            ABSENT - g347-ctl / g347-coal / g347-coal-draft50 unconsumed
+/var/tmp/m3a-logs                          119 files; gate1-status, parity2-verdict, gate3e/gate3g status,
+                                           g3g-co1-fp32/bf16 logs, g3e-co2 log, staged board harness
+                                           (m3a_run.sh ada25f8c / m3a_mkcfg.py 55eadb69 / m3a_board.sh 390b6e16),
+                                           smoke-validated m3a_clauses.py + table-m3a.py, m3a_parity_rescore.py,
+                                           and the full gate3..gate3g round trail all present
+disk                                       41 G free
+```
+
+If the Architect re-baselines to the phase D comparator, the scored Gate 3 clauses become: co1 M==4 within the phase D band (comparator: rel_L2 9.365e-02, token match 248/256, max abs 3.172e+00 — measured on the shipped single-slot pass at the same widths, same probe, same posture) and co2 suffix likewise against an equal-total-width single-slot comparator (not yet measured; a co2 phase D-analog would be added probe-side, disclosed). The staged board harness needs no changes for that path.
+
