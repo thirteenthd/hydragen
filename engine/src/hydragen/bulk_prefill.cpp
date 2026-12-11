@@ -2116,7 +2116,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         float* stx = sg.c->gdn_state_f32 + (size_t) gdn_i * st_stride;
                         float* cx = (float*) sg.c->handle.gdn_conv + (size_t) gdn_i * cv_stride;
                         const int64_t a = s0 - base, b = s1 - base;
-                        const bool snap_here = sg.snap_on && a <= sg.off + sg.snap_at && sg.off + sg.snap_at < b;
+                        // The boundary row is ABSOLUTE in the pass (sg.off + sg.snap_at), exactly as shipped
+                        // (`base <= snap_at && snap_at < base + nb`); a/b are block-relative.  Comparing the two
+                        // spaces killed the snapshot whenever the boundary sat in a non-first GB block - the
+                        // 16,763-token prime's last chunk (n 2427 > GB 2048) proved it on the g347-ctl arm.
+                        const bool snap_here = sg.snap_on &&
+                                               base <= sg.off + sg.snap_at && sg.off + sg.snap_at < base + nb;
                         const int64_t sp = snap_here ? (sg.off + sg.snap_at) - base : b;
                         if (sp > a) {
                             v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) a * C, (const float*) wc->data,
