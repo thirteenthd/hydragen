@@ -228,6 +228,129 @@ public:
                       int64_t snap_at = -1, void* snap_host = nullptr,
                       const BulkTapCapture* tap_cap = nullptr);
 
+    /// §347 M3-1: coalesced multi-slot bulk prefill.  ONE layer-major sweep reads the chunks of
+    /// several bound streams in one pass.  Every token-independent op - embed, the HC reads, all
+    /// projections, the PLE fold's projections, the QSA projections, the selection scorer's row
+    /// staging, the FFN router, the shared expert, the routed-expert waves and the combine, the
+    /// head - runs ONCE over the concatenated `N_tot = sum(segs[i].n)` rows.  Only the four
+    /// genuinely per-stream op families loop per segment: the PLE history advance (+ its snap
+    /// lift), the GDN conv + recurrence and state in/out (+ snap), the QSA indexer append, block
+    /// selection and attention, and the indexer scatter.  Each segment reads `n` consecutive
+    /// cells of its own bound stream at absolute positions `pos0 .. pos0+n-1` (that stream's
+    /// `pos_next` must equal `pos0`); segments must name distinct streams, and the caller owns
+    /// each stream's pages exactly as `bulk_prefill` requires (claim, seal, `update_pages` before
+    /// the call).  A one-segment call is the single-slot pass, byte for byte: the per-segment
+    /// loops have exactly one iteration and every buffer offset is zero.
+    struct BulkSegment {
+        int64_t stream_id = 0;
+        const int32_t* tokens = nullptr;   ///< `n` host cells
+        int64_t n = 0;                     ///< this stream's rows in the pass
+        int64_t pos0 = 0;                  ///< absolute cell of this stream's row 0
+        int64_t snap_at = -1;              ///< in (0, n): lift this stream's durable slice at that cell
+        void* snap_host = nullptr;
+        int64_t logits_stride = 0;         ///< per-segment head, same law as `bulk_prefill`
+        void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr;
+        void* cb_ctx = nullptr;
+    };
+    bool bulk_prefill_multi(const std::vector<BulkSegment>& segs, cudaStream_t s, std::string& err,
+                            const BulkTapCapture* tap_cap = nullptr);
+
+    /// §347 M3-1: the coalesce plan, as pure logic (no CUDA, no engine state) so the serve wave and the
+    /// `[coalesce_plan]` unit probe score the SAME function.  Given the pending prompts (each at its own
+    /// `pos`), the page size, and the granted chunk width, it decides:
+    ///   * `dedup_prefix` — the longest page-aligned token prefix shared by EVERY segment (all segments
+    ///     starting at the same cell), capped by the shallowest boundary and honored only at >= `min_dedup`
+    ///     tokens; 0 means no dedup.  The leader reads [pos, pos+dedup_prefix) alone; followers adopt it.
+    ///   * `leader_prefix` — the leader's single-segment chunks that read the shared prefix.
+    ///   * `passes` — the greedy page-aligned packing of the divergent suffixes: every chunk names its
+    ///     segments and their row counts, and no chunk exceeds `max_pack` rows.  A chunk with >= 2
+    ///     segments is one multi-segment `bulk_prefill_multi` pass.
+    /// Segments whose boundary (deepest page edge strictly below prompt_tokens) is not above `pos` are
+    /// skipped everywhere.  `seg` indices name the caller's input vector.
+    struct CoalesceSeg {
+        int64_t id = 0;
+        const int32_t* toks = nullptr;
+        int64_t prompt_tokens = 0;
+        int64_t pos = 0;
+    };
+    struct CoalesceChunk {
+        std::vector<int> seg;          ///< indices into the input
+        std::vector<int64_t> take;     ///< rows for each named segment
+    };
+    struct CoalescePlan {
+        int64_t dedup_prefix = 0;
+        std::vector<CoalesceChunk> leader_prefix;
+        std::vector<CoalesceChunk> passes;
+    };
+    static CoalescePlan coalesce_plan(const std::vector<CoalesceSeg>& segs, int64_t pt, int64_t max_pack,
+                                      int64_t min_dedup = 256) {
+        CoalescePlan out;
+        const size_t K = segs.size();
+        std::vector<int64_t> boundary(K, 0), at(K, 0);
+        std::vector<char> live(K, 0);
+        for (size_t i = 0; i < K; ++i) {
+            boundary[i] = ((segs[i].prompt_tokens - 1) / pt) * pt;
+            at[i] = segs[i].pos;
+            live[i] = (boundary[i] > segs[i].pos) ? 1 : 0;
+        }
+        if (K >= 2) {
+            bool same = true;
+            int64_t bmin = 0;
+            bool first = true;
+            for (size_t i = 0; i < K; ++i) {
+                if (!live[i]) continue;
+                if (first) { bmin = boundary[i]; first = false; }
+                if (segs[i].pos != segs[0].pos) same = false;
+                bmin = std::min(bmin, boundary[i]);
+            }
+            if (same && !first) {
+                const int32_t* a = segs[0].toks;
+                int64_t L = 0;
+                while (L < bmin) {
+                    bool eq = true;
+                    for (size_t i = 0; i < K && eq; ++i)
+                        if (live[i] && segs[i].toks[L] != a[L]) eq = false;
+                    if (!eq) break;
+                    ++L;
+                }
+                int64_t lp = (L / pt) * pt;
+                if (lp >= min_dedup) out.dedup_prefix = lp;
+            }
+        }
+        // leader prefix: the first live segment reads [pos, pos+dedup_prefix) alone.
+        size_t leader = K;
+        for (size_t i = 0; i < K; ++i) if (live[i]) { leader = i; break; }
+        if (out.dedup_prefix > 0 && leader < K) {
+            const int64_t end = segs[leader].pos + out.dedup_prefix;
+            while (at[leader] < end) {
+                int64_t take = std::min(max_pack, end - at[leader]);
+                take = (take / pt) * pt;
+                if (take < pt) break;
+                CoalesceChunk c; c.seg.push_back((int) leader); c.take.push_back(take);
+                out.leader_prefix.push_back(c);
+                at[leader] += take;
+            }
+        }
+        // divergent suffixes: greedy page-aligned packing, one pass at a time.
+        for (;;) {
+            CoalesceChunk c;
+            int64_t budget = max_pack;
+            for (size_t i = 0; i < K; ++i) {
+                if (!live[i] || at[i] >= boundary[i] || budget < pt) continue;
+                int64_t take = std::min(budget, boundary[i] - at[i]);
+                take = (take / pt) * pt;
+                if (take < pt) continue;
+                c.seg.push_back((int) i);
+                c.take.push_back(take);
+                budget -= take;
+            }
+            if (c.seg.empty()) break;
+            for (size_t j = 0; j < c.seg.size(); ++j) at[(size_t) c.seg[j]] += c.take[j];
+            out.passes.push_back(c);
+        }
+        return out;
+    }
+
     struct BulkStats {
         int64_t chunks = 0;           ///< prompt chunks the pass has read
         int64_t rows = 0;             ///< cells it has read
@@ -909,11 +1032,27 @@ private:
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.
-    bool bulk_prefill_range(int64_t stream_id, const int32_t* tokens, int64_t n, int64_t pos0, cudaStream_t s,
-                            std::string& err, int64_t logits_stride,
-                            void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits),
-                            void* cb_ctx, int64_t snap_at, void* snap_host,
-                            const BulkTapCapture* tap_cap);
+    // §347 M3-1: the body is the multi-segment sweep.  A PfSeg is one stream's slice of the pass buffer: rows
+    // [off, off+n) of the shared wide buffers, absolute positions [pos0, pos0+n).  `n` inside the body is the
+    // TOTAL row count, so every token-independent launch keeps its shipped shape; the per-stream op families
+    // walk the segment vector.  With one segment (off 0) the call sequence is the single-slot pass exactly.
+    struct PfSeg {
+        int64_t stream_id = 0;
+        StreamCtx* c = nullptr;
+        const int32_t* tokens = nullptr;
+        int64_t n = 0, pos0 = 0, off = 0;
+        int64_t snap_at = -1;              ///< segment-relative, as in BulkSegment
+        char* snap = nullptr;
+        bool snap_on = false;
+        int64_t logits_stride = 0;
+        void (*on_logits)(void* ctx, int64_t abs_pos, const float* logits) = nullptr;
+        void* cb_ctx = nullptr;
+        // per-segment snapshot scratch (the pass validates the counts at the end, per segment)
+        int64_t snap_ple_prev[2] = {-1, -1};
+        int64_t snap_gdn_n = 0, snap_qsa_n = 0, snap_ple_n = 0;
+    };
+    bool bulk_prefill_multi_range(const std::vector<PfSeg>& segs, cudaStream_t s, std::string& err,
+                                  const BulkTapCapture* tap_cap);
 
     // ---- §323: the prompt pass's wide buffers.  One block, allocated once, addressed by row index; the pass
     // owns no pool memory and nothing here outlives bulk_close().  The plan block reuses the pool's layout

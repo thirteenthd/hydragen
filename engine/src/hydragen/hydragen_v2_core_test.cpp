@@ -780,6 +780,120 @@ static void test_v2_gpu_topk() {
     std::printf("[v2_gpu_topk]\n");
 }
 
+// ---------------------------------------------------------------- §347 M3-1: [coalesce_plan]
+// The wave planner is pure logic in composition.hpp, so the unit scores the SAME function the serve wave
+// executes.  Clauses: the dedup prefix is the longest page-aligned shared prefix at >= 256 tokens, only
+// when every live segment starts at the same cell; the leader reads it once; the divergent suffixes pack
+// greedily so no chunk exceeds the granted width, every take is page-aligned, and every segment reads
+// exactly boundary - pos rows in total.
+static void test_coalesce_plan() {
+    std::printf("[coalesce_plan]\n");
+    using Seg = CompositionHook::CoalesceSeg;
+    using Plan = CompositionHook::CoalescePlan;
+    const int64_t pt = 64;
+    std::vector<std::vector<int32_t>> keep;   // the tokens must outlive every plan call
+    auto build = [&](int nseg, int64_t len, int64_t shared, int64_t pos_each) {
+        std::vector<Seg> segs;
+        for (int i = 0; i < nseg; ++i) {
+            std::vector<int32_t> t((size_t) len);
+            for (int64_t j = 0; j < len; ++j)
+                t[(size_t) j] = (j < shared) ? (int32_t) (1000 + j) : (int32_t) (100000 + 1000 * i + j);
+            keep.push_back(std::move(t));
+            Seg s;
+            s.id = i;
+            s.toks = keep.back().data();
+            s.prompt_tokens = len;
+            s.pos = pos_each;
+            segs.push_back(s);
+        }
+        return segs;
+    };
+    auto invariants = [&](const Plan& p, const std::vector<Seg>& segs, int64_t max_pack) -> bool {
+        std::vector<int64_t> sum(segs.size(), 0);
+        for (const auto* group : {&p.leader_prefix, &p.passes})
+            for (const auto& c : *group) {
+                if (c.seg.empty() || c.seg.size() != c.take.size()) return false;
+                int64_t tot = 0;
+                for (size_t j = 0; j < c.seg.size(); ++j) {
+                    if (c.take[j] <= 0 || c.take[j] % pt) return false;
+                    sum[(size_t) c.seg[j]] += c.take[j];
+                    tot += c.take[j];
+                }
+                if (tot > max_pack) return false;
+            }
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const int64_t b = ((segs[i].prompt_tokens - 1) / pt) * pt;
+            const int64_t want = b > segs[i].pos ? b - segs[i].pos : 0;
+            if (sum[i] != want) return false;
+        }
+        return true;
+    };
+    {   // (1) 4 x 4096 sharing 1024 at width 8192: dedup 1024, one leader chunk, suffixes pack in 2 passes.
+        auto segs = build(4, 4096, 1024, 0);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 1024, "shared 1024: dedup %lld, want 1024", (long long) p.dedup_prefix);
+        CHECK(p.leader_prefix.size() == 1 && p.leader_prefix[0].take[0] == 1024,
+              "the leader reads the shared prefix in one chunk");
+        CHECK(p.passes.size() == 2, "suffixes 4x3008 at width 8192 pack in 2 passes, got %zu", p.passes.size());
+        CHECK(invariants(p, segs, 8192), "packing invariants (1)");
+        OK("4x4096 shared 1024: dedup %lld, leader chunks %zu, suffix passes %zu",
+           (long long) p.dedup_prefix, p.leader_prefix.size(), p.passes.size());
+    }
+    {   // (2) shared 192 < the 256 floor: no dedup, everything packs from 0.
+        auto segs = build(4, 1024, 192, 0);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 0, "shared 192 must fall under the 256 floor, got %lld", (long long) p.dedup_prefix);
+        CHECK(p.leader_prefix.empty(), "no leader prefix without dedup");
+        CHECK(p.passes.size() == 1 && p.passes[0].seg.size() == 4, "one 4-segment pass of the 960-row suffixes");
+        CHECK(invariants(p, segs, 8192), "packing invariants (2)");
+        OK("shared 192: dedup 0, one 4-segment pass");
+    }
+    {   // (3) divergence at token 500: the prefix floors to 448 (7 whole pages).
+        auto segs = build(4, 1024, 500, 0);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 448, "divergence at 500: dedup must floor to 448, got %lld",
+              (long long) p.dedup_prefix);
+        CHECK(invariants(p, segs, 8192), "packing invariants (3)");
+        OK("divergence at 500: dedup %lld (page-floored)", (long long) p.dedup_prefix);
+    }
+    {   // (4) segments starting at different cells: dedup is refused, packing starts at each segment's pos.
+        auto segs = build(4, 1024, 1024, 0);
+        segs[2].pos = 64;
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 0, "mixed start cells must refuse dedup");
+        CHECK(invariants(p, segs, 8192), "packing invariants (4)");
+        OK("mixed start cells: dedup 0, per-segment totals still exact");
+    }
+    {   // (5) one segment: no dedup, the shipped single-slot chunk shape (4032 rows at width 2048).
+        auto segs = build(1, 4096, 4096, 0);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 2048);
+        CHECK(p.dedup_prefix == 0 && p.leader_prefix.empty(), "one segment never dedups");
+        CHECK(p.passes.size() == 2 && p.passes[0].seg.size() == 1, "4032 rows at width 2048: 2 single-seg chunks");
+        CHECK(p.passes.size() == 2 && p.passes[0].take[0] == 2048 && p.passes[1].take[0] == 1984,
+              "chunk sizes 2048 + 1984");
+        CHECK(invariants(p, segs, 2048), "packing invariants (5)");
+        OK("single segment: the shipped chunk shape is preserved");
+    }
+    {   // (6) narrow width: no chunk exceeds the granted width, every take page-aligned.
+        auto segs = build(4, 2500, 0, 0);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 3000);
+        CHECK(p.dedup_prefix == 0, "no shared tokens: no dedup");
+        CHECK(invariants(p, segs, 3000), "packing invariants (6)");
+        OK("width 3000 over 4x2496: %zu passes, budget respected", p.passes.size());
+    }
+    {   // (7) a dead segment (prompt under one page) rides nothing; the live ones still dedup among themselves.
+        auto segs = build(4, 1024, 1024, 0);
+        segs[1].prompt_tokens = 64;   // boundary 0: nothing to read
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 960, "the three live segments dedup to 960, got %lld", (long long) p.dedup_prefix);
+        CHECK(invariants(p, segs, 8192), "packing invariants (7)");
+        for (const auto* group : {&p.leader_prefix, &p.passes})
+            for (const auto& c : *group)
+                for (int si : c.seg) CHECK(si != 1, "the dead segment must not ride any chunk");
+        OK("dead segment excluded from every chunk; live dedup intact");
+    }
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -792,6 +906,7 @@ int unit_tests() {
     test_df2_index();
     test_specpilot_alloc();
     test_v2_gpu_topk();
+    test_coalesce_plan();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -4276,6 +4391,510 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
     return mp_fail ? 1 : 0;
 }
 
+// ------------------------------------------------- §347 M3-1: the coalesce probes (gate 3 co1/co2)
+//
+// co1 (--coalesce-probe --co 1): four streams x 1,024 cells = 4,096 rows in ONE bulk_prefill_multi pass
+// against four single-slot passes over the same prompts.  The prompts share their first 512 cells (file 0's
+// head) and diverge for the next 512 (each file's own), so the per-stream state families genuinely carry
+// different histories by the suffix.  Clauses: the M==1 wrapper (bulk_prefill_multi with one segment) is
+// BIT-EXACT against the shipped bulk_prefill entry (max abs diff 0.000e+00); the M==4 pass holds rel_L2
+// < 2e-3 in fp32, a bf16 norm ratio <= 1.25, >= 98 pct greedy token match over the 256 stride rows per
+// stream, 0 NaN, 0 cross-stream corruption (each stream matches ITS OWN baseline, and the worst cross-
+// stream match is printed for the record), and expert H2D < 0.55x of the four separate passes.
+//
+// co2 (--coalesce-probe --co 2): the cold co-prefill proof.  Four streams share a 1,024-cell prefix and
+// diverge for 512.  The leader reads the prefix ONCE and seals it; every follower's seal dedups onto the
+// owner page - the clause is physical refcount == 4 on every prefix page of every QSA layer and 0 dup
+// pages kept - and adopts the leader's saved state at the boundary.  The four 512-cell suffixes then ride
+// ONE multi-segment pass.  The suffix logits must match a full-prompt single-slot baseline at the same
+// absolute positions: 0 corruption (fp32: rel_L2 < 2e-3 and 100 pct token match; bf16: norm ratio <= 1.25
+// and >= 98 pct), 0 NaN, 0 leaks.
+struct CoSink {
+    std::vector<float> rows;         // vocab-stride rows in emission order
+    std::vector<int64_t> pos;        // absolute position of each row
+    std::vector<int32_t> argmax;
+    int64_t nan = 0;
+    bool failed = false;
+};
+
+static void co_sink_cb(void* ctx, int64_t abs_pos, const float* dev_logits) {
+    CoSink* snk = (CoSink*) ctx;
+    const int64_t V = kCompiledGeometry.n_vocab;
+    static std::vector<float> row;   // the callback runs after the head's stream sync, so a sync copy is safe
+    if (row.size() != (size_t) V) row.resize((size_t) V);
+    if (cudaMemcpy(row.data(), dev_logits, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        snk->failed = true;
+        return;
+    }
+    float bv = row[0];
+    int64_t best = 0;
+    for (int64_t v = 0; v < V; ++v) {
+        if (std::isnan(row[(size_t) v])) ++snk->nan;
+        if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+    }
+    snk->rows.insert(snk->rows.end(), row.begin(), row.end());
+    snk->pos.push_back(abs_pos);
+    snk->argmax.push_back((int32_t) best);
+}
+
+// Compare two sinks row-for-row (same absolute positions expected).
+struct CoDiff {
+    double max_abs = 0.0, rel_l2 = 0.0, norm_ratio = 0.0, worst_row_ratio = 0.0;
+    int64_t tok_match = 0, tok_n = 0, pos_mismatch = 0;
+};
+static CoDiff co_compare(const CoSink& a, const CoSink& b) {   // a = candidate, b = baseline
+    CoDiff d;
+    const int64_t V = kCompiledGeometry.n_vocab;
+    const size_t n = std::min(a.pos.size(), b.pos.size());
+    double num = 0.0, den = 0.0, na = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (a.pos[i] != b.pos[i]) { ++d.pos_mismatch; continue; }
+        const float* ra = a.rows.data() + i * (size_t) V;
+        const float* rb = b.rows.data() + i * (size_t) V;
+        double row_num = 0.0, row_b = 0.0, row_a = 0.0;
+        for (int64_t v = 0; v < V; ++v) {
+            const double df = (double) ra[v] - (double) rb[v];
+            if (std::fabs(df) > d.max_abs) d.max_abs = std::fabs(df);
+            row_num += df * df;
+            row_b += (double) rb[v] * rb[v];
+            row_a += (double) ra[v] * ra[v];
+        }
+        num += row_num;
+        den += row_b;
+        na += row_a;
+        if (row_b > 0.0) {
+            const double rr = std::sqrt(row_a / row_b);
+            if (rr > d.worst_row_ratio) d.worst_row_ratio = rr;
+        }
+        if (a.argmax[i] == b.argmax[i]) ++d.tok_match;
+        ++d.tok_n;
+    }
+    if (den > 0.0) {
+        d.rel_l2 = std::sqrt(num / den);
+        d.norm_ratio = std::sqrt(na / den);
+    }
+    return d;
+}
+
+int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
+    std::printf("== M3-1 coalesce probe co%d (%s) ==\n", phase, g_gdn_bf16 ? "bf16" : "fp32");
+    if (phase != 1 && phase != 2) { std::printf("--co wants 1 or 2\n"); return 2; }
+    std::string err;
+    std::vector<std::vector<int32_t>> files;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            files.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+    if (files.size() != 4) { std::printf("the coalesce probes take exactly 4 token files, got %zu\n", files.size()); return 2; }
+    const int64_t shared = phase == 1 ? 512 : 1024;
+    const int64_t suffix = phase == 1 ? 512 : 512;
+    const int64_t plen = shared + suffix;
+    for (auto& f : files)
+        if ((int64_t) f.size() < plen) { std::printf("a file holds %zu tokens, the probe needs %lld\n", f.size(), (long long) plen); return 2; }
+    std::vector<std::vector<int32_t>> prompts(4);
+    for (int i = 0; i < 4; ++i) {
+        prompts[(size_t) i].assign(files[0].begin(), files[0].begin() + shared);
+        prompts[(size_t) i].insert(prompts[(size_t) i].end(), files[(size_t) i].begin() + shared,
+                                   files[(size_t) i].begin() + plen);
+    }
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    hcfg.max_cells = (plen + 128 + 63) / 64 * 64;
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+
+    struct StreamRun {
+        std::vector<int32_t> toks;
+        int64_t pos = 0;
+        std::vector<PageId> sealed, cur, held_new;
+        std::vector<uint64_t> keys;
+    };
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+    std::vector<StreamRun> runs(4);
+    for (int i = 0; i < 4; ++i) runs[(size_t) i].toks = prompts[(size_t) i];
+    auto claim_pages = [&](StreamRun& r, int64_t from_logical, int64_t n_pages) -> bool {
+        for (int64_t k = 0; k < n_pages; ++k) {
+            r.cur.assign((size_t) n_qsa, kNoPage);
+            for (int64_t q = 0; q < n_qsa; ++q) {
+                r.cur[(size_t) q] = kv.alloc_page((int) q);
+                if (r.cur[(size_t) q] == kNoPage) return false;
+                r.held_new.push_back(r.cur[(size_t) q]);
+            }
+            (void) from_logical;
+        }
+        return true;
+    };
+    auto seal_pages = [&](StreamRun& r, int64_t logical, int* n_dedup = nullptr,
+                          std::vector<PageId>* owners = nullptr) {
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            if (deduped) {
+                if (n_dedup) ++*n_dedup;
+                for (auto& p : r.held_new)
+                    if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            }
+            if (owners) owners->push_back(owner);
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&](int64_t s) -> bool {
+        StreamRun& r = runs[(size_t) s];
+        std::vector<PageId> all = r.sealed;
+        for (PageId p : r.cur) all.push_back(p);
+        return hook.update_pages(s, all, err);
+    };
+    auto bind_all = [&]() -> bool {
+        for (int64_t s = 0; s < 4; ++s)
+            if (!hook.bind_stream(s, {}, err)) { std::printf("bind fail: %s\n", err.c_str()); return false; }
+        return true;
+    };
+    auto unbind_all = [&]() { for (int64_t s = 0; s < 4; ++s) hook.unbind_stream(s); };
+    auto reset_runs = [&]() {
+        for (auto& r : runs) { r.pos = 0; r.sealed.clear(); r.cur.clear(); r.held_new.clear(); r.keys.clear(); }
+    };
+    // Release every page the runs still hold (the tap-probe convention: held_new back to the pool, then close).
+    auto release_all = [&]() {
+        for (auto& r : runs) for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+    };
+    // Give back the sealed pages too: the documented holder's release, key by key.  co2 needs this between
+    // the baseline and the coalesced wave - the baseline's four runs share the same prefix and would leave
+    // owners in the radix, so the wave's refcount clause would read the baseline's refs, not the wave's.
+    auto release_sealed = [&]() {
+        for (auto& r : runs)
+            for (size_t k = 0; k < r.keys.size(); ++k)
+                for (int64_t q = 0; q < n_qsa; ++q)
+                    radix.release(kv, (int) q, r.keys[k], r.sealed[k * (size_t) n_qsa + (size_t) q]);
+    };
+
+    // Run one prompt through the shipped single-slot entry, chunked to the granted width, logits at stride 4.
+    auto run_single = [&](int seg, int64_t from, int64_t to, int64_t width, CoSink* sink) -> bool {
+        StreamRun& r = runs[(size_t) seg];
+        int64_t pos = from;
+        while (pos < to) {
+            const int64_t take = std::min(width, to - pos);
+            if (!claim_pages(r, pos / geo.page_tokens, take / geo.page_tokens)) {
+                std::printf("POOL REFUSED at stream %d pos %lld\n", seg, (long long) pos);
+                return false;
+            }
+            if (!push_tables(seg)) { std::printf("tables: %s\n", err.c_str()); return false; }
+            if (!hook.bulk_prefill(seg, r.toks.data() + pos, take, pos, ex.stream(), err,
+                                   4, sink ? co_sink_cb : nullptr, sink)) {
+                std::printf("bulk_prefill fail: %s\n", err.c_str());
+                return false;
+            }
+            for (int64_t k = pos / geo.page_tokens; k < (pos + take) / geo.page_tokens; ++k)
+                seal_pages(r, k);
+            r.pos = pos + take;
+            pos += take;
+        }
+        return true;
+    };
+
+    auto bulk_stats_snapshot = [&]() {
+        const auto& bs = hook.bulk_stats();
+        return std::make_pair(bs.h2d_bytes, bs.rows);
+    };
+
+    int rc = 0;
+    if (phase == 1) {
+        // ---- phase A: the shipped entry, four single-slot passes (the baseline + the H2D denominator).
+        std::vector<CoSink> A(4), B(4), C(4);
+        const int64_t width = 1024;
+        if (!hook.bulk_open(width, err)) { std::printf("bulk_open(%lld): %s\n", (long long) width, err.c_str()); return 3; }
+        const int64_t granted = std::min<int64_t>(width, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
+        std::printf("co1: bulk width granted %lld (asked %lld)\n", (long long) hook.bulk_rows(), (long long) width);
+        auto s0 = bulk_stats_snapshot();
+        if (!bind_all()) return 2;
+        for (int i = 0; i < 4; ++i)
+            if (!run_single(i, 0, plen, granted, &A[(size_t) i])) return 2;
+        unbind_all();
+        auto s1 = bulk_stats_snapshot();
+        const double h2dA = (double) (s1.first - s0.first);
+        // ---- phase B: the M==1 wrapper, one segment per call: must be BIT-EXACT against A.
+        reset_runs();
+        if (!bind_all()) return 2;
+        for (int i = 0; i < 4; ++i) {
+            StreamRun& r = runs[(size_t) i];
+            if (!claim_pages(r, 0, plen / 64)) return 2;
+            if (!push_tables(i)) return 2;
+            CompositionHook::BulkSegment bs;
+            bs.stream_id = i;
+            bs.tokens = r.toks.data();
+            bs.n = plen;
+            bs.pos0 = 0;
+            bs.logits_stride = 4;
+            bs.on_logits = co_sink_cb;
+            bs.cb_ctx = &B[(size_t) i];
+            if (!hook.bulk_prefill_multi({bs}, ex.stream(), err)) { std::printf("M==1 wrapper fail: %s\n", err.c_str()); return 2; }
+            for (int64_t k = 0; k < plen / geo.page_tokens; ++k) seal_pages(r, k);
+            r.pos = plen;
+        }
+        unbind_all();
+        auto s2 = bulk_stats_snapshot();
+        // ---- phase C: ONE M==4 pass over 4,096 rows.
+        reset_runs();
+        if (!hook.bulk_open(4 * width, err)) { std::printf("bulk_open(4096): %s\n", err.c_str()); return 3; }
+        const int64_t granted4 = std::min<int64_t>(4 * width, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
+        std::printf("co1: M==4 width granted %lld (asked %lld)\n", (long long) hook.bulk_rows(), (long long) (4 * width));
+        if (!bind_all()) return 2;
+        {
+            std::vector<CompositionHook::BulkSegment> bs;
+            for (int i = 0; i < 4; ++i) {
+                StreamRun& r = runs[(size_t) i];
+                if (granted4 >= 4 * width) {
+                    if (!claim_pages(r, 0, plen / 64)) return 2;
+                    if (!push_tables(i)) return 2;
+                    CompositionHook::BulkSegment one;
+                    one.stream_id = i;
+                    one.tokens = r.toks.data();
+                    one.n = plen;
+                    one.pos0 = 0;
+                    one.logits_stride = 4;
+                    one.on_logits = co_sink_cb;
+                    one.cb_ctx = &C[(size_t) i];
+                    bs.push_back(one);
+                }
+            }
+            if (granted4 >= 4 * width) {
+                if (!hook.bulk_prefill_multi(bs, ex.stream(), err)) { std::printf("M==4 pass fail: %s\n", err.c_str()); return 2; }
+                for (int i = 0; i < 4; ++i) {
+                    StreamRun& r = runs[(size_t) i];
+                    for (int64_t k = 0; k < plen / geo.page_tokens; ++k) seal_pages(r, k);
+                    r.pos = plen;
+                }
+            } else {
+                std::printf("co1: the granted width %lld cannot hold 4x1024 in one pass\n", (long long) granted4);
+                ++g_failures;
+                rc = 3;
+            }
+        }
+        unbind_all();
+        auto s3 = bulk_stats_snapshot();
+        const double h2dC = (double) (s3.first - s2.first);
+        // ---- score.
+        double b_exact = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            CoDiff d = co_compare(B[(size_t) i], A[(size_t) i]);
+            if (d.max_abs > b_exact) b_exact = d.max_abs;
+            CHECK(d.pos_mismatch == 0 && d.tok_n == 256, "co1 B seg %d: %lld stride rows, %lld pos mismatches",
+                  i, (long long) d.tok_n, (long long) d.pos_mismatch);
+        }
+        std::printf("co1 M==1 wrapper vs shipped entry: max abs diff %.3e\n", b_exact);
+        CHECK(b_exact == 0.0, "the M==1 wrapper must be bit-exact (0.000e+00), got %.3e", b_exact);
+        double worst_rel = 0.0, worst_ratio = 0.0, worst_cross = 0.0;
+        int64_t match_tot = 0;
+        for (int i = 0; i < 4; ++i) {
+            CoDiff d = co_compare(C[(size_t) i], A[(size_t) i]);
+            CHECK(d.pos_mismatch == 0 && d.tok_n == 256, "co1 C seg %d: %lld stride rows, %lld pos mismatches",
+                  i, (long long) d.tok_n, (long long) d.pos_mismatch);
+            double cross = 0.0;
+            for (int j = 0; j < 4; ++j) {
+                if (j == i) continue;
+                CoDiff x = co_compare(C[(size_t) i], A[(size_t) j]);
+                const double m = x.tok_n ? (double) x.tok_match / (double) x.tok_n : 0.0;
+                if (m > worst_cross) worst_cross = m;
+            }
+            std::printf("co1 M==4 seg %d: rel_L2 %.3e  norm ratio %.4f  worst-row ratio %.4f  "
+                        "token match %lld/%lld  max abs %.3e\n",
+                        i, d.rel_l2, d.norm_ratio, d.worst_row_ratio,
+                        (long long) d.tok_match, (long long) d.tok_n, d.max_abs);
+            if (d.rel_l2 > worst_rel) worst_rel = d.rel_l2;
+            if (d.norm_ratio > worst_ratio) worst_ratio = d.norm_ratio;
+            match_tot += d.tok_match;
+            CHECK(d.tok_n == 0 || (double) d.tok_match / (double) d.tok_n >= 0.98,
+                  "co1 seg %d: greedy token match %lld/%lld under 98 pct", (long long) d.tok_match,
+                  (long long) d.tok_n);
+        }
+        std::printf("co1: worst rel_L2 %.3e  worst norm ratio %.4f  worst cross-stream match %.3f\n",
+                    worst_rel, worst_ratio, worst_cross);
+        if (g_gdn_bf16) CHECK(worst_ratio <= 1.25, "co1 bf16: norm ratio %.4f over 1.25", worst_ratio);
+        else CHECK(worst_rel < 2e-3, "co1 fp32: rel_L2 %.3e over 2e-3", worst_rel);
+        int64_t nan_tot = 0;
+        for (int i = 0; i < 4; ++i) nan_tot += A[(size_t) i].nan + B[(size_t) i].nan + C[(size_t) i].nan;
+        CHECK(nan_tot == 0, "co1: %lld NaN logits", (long long) nan_tot);
+        const double ratio = h2dA > 0.0 ? h2dC / h2dA : 0.0;
+        std::printf("co1 h2d: 4 separate passes %.1f MiB (%lld rows) | one M==4 pass %.1f MiB (%lld rows) | ratio %.3f\n",
+                    h2dA / (1024.0 * 1024.0), (long long) (s1.second - s0.second),
+                    h2dC / (1024.0 * 1024.0), (long long) (s3.second - s2.second), ratio);
+        CHECK(h2dA > 0.0 && ratio < 0.55, "co1: expert H2D ratio %.3f must be < 0.55 (A %.0f B %.0f C %.0f bytes)",
+              ratio, h2dA, (double) (s2.first - s1.first), h2dC);
+        (void) match_tot;
+    } else {
+        // ---- co2: cold co-prefill.  Baseline first: four full 1,536-cell prompts, single-slot.
+        std::vector<CoSink> base(4), coal(4);
+        if (!hook.bulk_open(plen, err)) { std::printf("bulk_open(%lld): %s\n", (long long) plen, err.c_str()); return 3; }
+        const int64_t granted = std::min<int64_t>(plen, std::max<int64_t>(64, hook.bulk_rows() / 64 * 64));
+        if (!bind_all()) return 2;
+        for (int i = 0; i < 4; ++i)
+            if (!run_single(i, 0, plen, granted, &base[(size_t) i])) return 2;
+        unbind_all();
+        release_all();
+        release_sealed();   // the baseline's owners must be gone before the wave re-seals the same prefix
+        reset_runs();
+        // ---- the coalesced wave: leader reads the 1,024-cell prefix once; followers dedup-seal and adopt.
+        if (!bind_all()) return 2;
+        StreamRun& L = runs[0];
+        if (!claim_pages(L, 0, shared / 64)) return 2;
+        if (!push_tables(0)) return 2;
+        if (!hook.bulk_prefill(0, L.toks.data(), shared, 0, ex.stream(), err)) { std::printf("leader prefix: %s\n", err.c_str()); return 2; }
+        for (int64_t k = 0; k < shared / geo.page_tokens; ++k) seal_pages(L, k);
+        L.pos = shared;
+        int64_t dedup_seals = 0;
+        std::vector<PageId> owners;
+        for (int i = 1; i < 4; ++i) {
+            StreamRun& f = runs[(size_t) i];
+            if (!claim_pages(f, 0, shared / 64)) return 2;
+            for (int64_t k = 0; k < shared / geo.page_tokens; ++k) seal_pages(f, k, &dedup_seals);
+        }
+        // Physical refcount == 4 on every prefix page of every QSA layer, and 0 dup pages kept.
+        int64_t ref_bad = 0, refs_min = 1 << 30, refs_max = 0;
+        for (int64_t k = 0; k < shared / geo.page_tokens; ++k)
+            for (int64_t q = 0; q < n_qsa; ++q) {
+                const PageId owner = L.sealed[(size_t) (k * n_qsa + q)];
+                const int32_t rcnt = kv.refcount(owner);
+                if (rcnt != 4) ++ref_bad;
+                refs_min = std::min<int64_t>(refs_min, rcnt);
+                refs_max = std::max<int64_t>(refs_max, rcnt);
+                owners.push_back(owner);
+            }
+        std::printf("co2: prefix pages %lld x %lld layers: refcount min %lld max %lld, wrong %lld; dedup seals %lld "
+                    "(want %lld)\n",
+                    (long long) (shared / geo.page_tokens), (long long) n_qsa,
+                    (long long) refs_min, (long long) refs_max, (long long) ref_bad,
+                    (long long) dedup_seals, (long long) (3 * shared / geo.page_tokens * n_qsa));
+        CHECK(ref_bad == 0, "co2: %lld prefix pages without physical refcount 4", (long long) ref_bad);
+        CHECK(dedup_seals == 3 * shared / geo.page_tokens * n_qsa,
+              "co2: %lld follower seals deduped, want every one", (long long) dedup_seals);
+        // Adopt the leader's state at the boundary.
+        const int64_t sb = hook.state_bytes(0);
+        std::vector<char> block((size_t) sb);
+        int64_t pos_out = -1;
+        if (!hook.save_state(0, block.data(), &pos_out, ex.stream())) { std::printf("save_state: %s\n", err.c_str()); return 2; }
+        CHECK(pos_out == shared, "co2: save_state pos_out %lld, want %lld", (long long) pos_out, (long long) shared);
+        for (int i = 1; i < 4; ++i) {
+            if (!hook.load_state(i, block.data(), shared, ex.stream())) { std::printf("load_state %d: %s\n", i, err.c_str()); return 2; }
+            runs[(size_t) i].pos = shared;
+            if (!push_tables(i)) return 2;
+        }
+        // ---- the four suffixes ride ONE multi-segment pass.
+        if (!hook.bulk_open(4 * suffix, err)) { std::printf("bulk_open(%lld): %s\n", (long long) (4 * suffix), err.c_str()); return 3; }
+        {
+            std::vector<CompositionHook::BulkSegment> bs;
+            for (int i = 0; i < 4; ++i) {
+                StreamRun& r = runs[(size_t) i];
+                if (!claim_pages(r, shared / 64, suffix / 64)) return 2;
+                if (!push_tables(i)) return 2;
+                CompositionHook::BulkSegment one;
+                one.stream_id = i;
+                one.tokens = r.toks.data() + shared;
+                one.n = suffix;
+                one.pos0 = shared;
+                one.logits_stride = 4;
+                one.on_logits = co_sink_cb;
+                one.cb_ctx = &coal[(size_t) i];
+                bs.push_back(one);
+            }
+            if (!hook.bulk_prefill_multi(bs, ex.stream(), err)) { std::printf("co2 suffix pass: %s\n", err.c_str()); return 2; }
+            for (int i = 0; i < 4; ++i) {
+                StreamRun& r = runs[(size_t) i];
+                for (int64_t k = shared / geo.page_tokens; k < plen / geo.page_tokens; ++k) seal_pages(r, k);
+                r.pos = plen;
+            }
+        }
+        unbind_all();
+        // ---- score: suffix rows against the baseline at the same absolute positions.
+        double worst_rel = 0.0, worst_ratio = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            CoSink bl;   // slice the baseline to the suffix window
+            const int64_t V = kCompiledGeometry.n_vocab;
+            for (size_t r = 0; r < base[(size_t) i].pos.size(); ++r)
+                if (base[(size_t) i].pos[r] >= shared) {
+                    bl.pos.push_back(base[(size_t) i].pos[r]);
+                    bl.argmax.push_back(base[(size_t) i].argmax[r]);
+                    const float* row = base[(size_t) i].rows.data() + r * (size_t) V;
+                    bl.rows.insert(bl.rows.end(), row, row + V);
+                }
+            CoDiff d = co_compare(coal[(size_t) i], bl);
+            std::printf("co2 seg %d suffix: rel_L2 %.3e  norm ratio %.4f  token match %lld/%lld  max abs %.3e\n",
+                        i, d.rel_l2, d.norm_ratio, (long long) d.tok_match, (long long) d.tok_n, d.max_abs);
+            CHECK(d.pos_mismatch == 0, "co2 seg %d: %lld position mismatches", i, (long long) d.pos_mismatch);
+            if (g_gdn_bf16) {
+                CHECK(d.norm_ratio <= 1.25, "co2 bf16 seg %d: norm ratio %.4f over 1.25", i, d.norm_ratio);
+                CHECK(d.tok_n == 0 || (double) d.tok_match / (double) d.tok_n >= 0.98,
+                      "co2 bf16 seg %d: token match %lld/%lld under 98 pct", (long long) d.tok_match, (long long) d.tok_n);
+            } else {
+                CHECK(d.rel_l2 < 2e-3, "co2 fp32 seg %d: rel_L2 %.3e over 2e-3", i, d.rel_l2);
+                CHECK(d.tok_match == d.tok_n, "co2 fp32 seg %d: token match %lld/%lld must be exact",
+                      (long long) d.tok_match, (long long) d.tok_n);
+            }
+            if (d.rel_l2 > worst_rel) worst_rel = d.rel_l2;
+            if (d.norm_ratio > worst_ratio) worst_ratio = d.norm_ratio;
+        }
+        int64_t nan_tot = 0;
+        for (int i = 0; i < 4; ++i) nan_tot += base[(size_t) i].nan + coal[(size_t) i].nan;
+        CHECK(nan_tot == 0, "co2: %lld NaN logits", (long long) nan_tot);
+        std::printf("co2: worst suffix rel_L2 %.3e  worst norm ratio %.4f  NaN %lld\n",
+                    worst_rel, worst_ratio, (long long) nan_tot);
+    }
+    release_all();
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    std::printf("teardown: leaks %lld (kv %lld pool %lld)\n", (long long) leaks, (long long) kv.census().leaks,
+                (long long) pool.leak_count());
+    std::printf("co%d VERDICT %s (g_failures %d leaks %lld)\n", phase, (g_failures || leaks) ? "FAIL" : "PASS",
+                g_failures, (long long) leaks);
+    ex.close(); hook.close(); kv.close(); states.close(); pool.close(); mc.close();
+    return (g_failures || leaks || rc) ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -4306,6 +4925,7 @@ int main(int argc, char** argv) {
     // §344 M4-3A probe knob: which gate-3 probe to run (inert unless --spec-graph-probe is on the command line).
     int sg_phase = 1;
     int mp_phase = 1;
+    int co_phase = 1;   // §347 M3-1 probe knob: inert unless --coalesce-probe is on the command line
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -4389,6 +5009,14 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--specpilot-probe wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--specpilot-probe";
+        } else if (a == "--coalesce-probe") {     // §347 M3-1: the coalesce proofs (co1/co2)
+            if (i + 1 >= argc) { std::printf("--coalesce-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--coalesce-probe";
+        } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
+            if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
+            co_phase = std::atoi(argv[++i]);
+            if (co_phase != 1 && co_phase != 2) { std::printf("--co wants 1 or 2\n"); return 2; }
         } else if (a == "--mp") {                  // which M4-3B probe: 1, 2 or 3
             if (i + 1 >= argc) { std::printf("--mp wants 1, 2 or 3\n"); return 2; }
             mp_phase = std::atoi(argv[i + 1]);
@@ -4417,6 +5045,7 @@ int main(int argc, char** argv) {
         return spec_graph_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, sg_phase, hits);
     if (mode == "--specpilot-probe")
         return specpilot_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, mp_phase, hits);
+    if (mode == "--coalesce-probe") return coalesce_probe_mode(decode_spec, co_phase, hits);
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
