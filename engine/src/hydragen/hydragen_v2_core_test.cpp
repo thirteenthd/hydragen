@@ -4805,7 +4805,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             }
         }
         L.pos = shared;
-        int64_t dedup_seals = 0;
+        int dedup_seals = 0;   // the seal_pages lambda counts dedups in an int*
         std::vector<PageId> owners;
         for (int i = 1; i < 4; ++i) {
             StreamRun& f = runs[(size_t) i];
