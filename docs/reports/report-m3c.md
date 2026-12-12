@@ -674,8 +674,9 @@ coordination's bank of these md5s (bank-then-arm).
 
 ## 5i. Gate 3 re-run under R1 with the fix (`g349r2-p3-*`): the 503-of-512 class is closed, one shipped repeat-guard cut remains — hard-stopped, Gate 4 not armed
 
-RESUME GO banked at dev ledger 354 / counter 312 (`msg_4fff21119afa`): board2 only under R1 with the fresh
-slugs, proceed to Gate 4 on PASS, hard-stop and board on any binding FAIL. Armed at **22:15:37Z** on the same
+RESUME GO banked at dev `9c6d0823`, ledger 354 / counter 312 (`msg_4fff21119afa`, hash corrected in
+`msg_b1b93a6bf374`): board2 only under R1 with the fresh slugs, proceed to Gate 4 on PASS, hard-stop and board
+on any binding FAIL. Armed at **22:15:37Z** on the same
 md5 set coordination verified by hand (board2 `fefa0f93…`, scorer `be5ed239…`, quiesce `e24bf31b…`, chain
 `e96ede49…`, server.py `c68d2c5c…` in both trees, binaries `53e6280e`/`d2d499b0`/`97f8e669`/`8c3f4b5c`).
 Run-1 board2 artifacts were rotated to `.run1`, not deleted. `QUIESCE_SETTLE_S=20` exported at launch so the
