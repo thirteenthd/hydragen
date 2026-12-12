@@ -295,9 +295,31 @@ as one observation-only script, `m3c_crashcap.sh` (md5 `561a60749e9725b06815ad87
 `dmesg` panic/mce/xid lines, `-b -1 -p err` over 19:10–20:10 and `-b -2 -p err` over 15:40–16:35,
 the OOM-kill history, `gate1-status.txt`, `parity-m3c.out` with the byte size of every `logs/*.err`
 leg, and from `ramwatch.log` the max RSS per engine process plus the samples nearest each death.
-Per coordination (`msg_f5093fd0275a`) that RSS block decides the branch: RSS in the 24–43 GB band at
-the death instant is the known host-RAM pressure class; healthy host RAM at that instant makes ms01 a
-faulty-hardware question for the owner, not a workload question.
+
+**Crashcap amended for the power hypothesis (md5 chain `561a60749e9725b06815ad875318f2da` →
+`965e70b47201ccfc787c6a38830b6407`, 5,034 B, `bash -n` clean).** Per coordination
+`msg_b6c856ad58ed` (owner assessment: the box powers off, a load transient tripping PSU OCP/OPP
+protection, which fits two instant deaths with no journal error entries at high-H2D/high-compute
+boundaries and a clean 2 h idle between them), the same one-shot capture now also carries, before any
+relaunch: `nvidia-smi --query-gpu` power draw/limits (current, average, enforced, default, min, max)
+plus `temperature.gpu` and `clocks_event_reasons.active`, and `nvidia-smi -q -d PERFORMANCE,POWER`
+grepped for HW Power Brake / SW Power Cap / Power Readings — read at boot because this state is live,
+not historical; `journalctl -b all -k` grepped for `NVRM|Xid` across every boot, plus the same grep
+restricted to the final seconds of each death (Xid 79/62 before the box loss would show a GPU drop
+preceding it, while no NVRM line at all supports instant power loss); the identity of the GPU fan/temp
+monitor and its samples around both deaths; and PCI/PSU context readable without sudo (`lspci -nn`,
+nvidia-persistenced / systemd units / `rc.local` / any `nvidia-smi -pl` configuration). The RSS block
+stays: host pinned-buffer allocation adds system draw, so the two hypotheses are not exclusive. No
+power limit is applied by me under any circumstance — a `-pl` cap is a posture decision above this
+worker and belongs to coordination and the Architect.
+
+**What the fan monitor already tells us from the capture taken before the second death.** The process
+that wrote the last line of the first crashed boot is a `python3` fan controller logging to journald
+every ~2 s: `Dec 12 16:23:39 ... GPU Temp: 54°C -> Fan Speed: 53% (target: 53%)`, `16:24:01 ...
+56°C -> 56%`, `16:24:03 ... 52°C -> 53% (target: 50%)`. It carries temperature and fan duty only —
+no power-draw column, so it is not a direct power trace — but it is a 2-second heartbeat right up to
+the death, and 52-56 °C is nowhere near a thermal trip, which argues against overheating and with an
+electrical event.
 
 **The crashed run's Gate-1 clause list is disclosure, not a scored pass** (coordination ruling
 `msg_c187717bdb99`: gates are scored as wholes and the box died mid-run). For the record it was:
