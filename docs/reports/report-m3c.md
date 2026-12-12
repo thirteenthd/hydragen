@@ -672,13 +672,77 @@ State at this commit: ms01 idle on boot 0 (`aad5bb3d-71bb-45de-ba0b-69bd61707492
 ramwatch pid 4071 live, boot-id breaker still armed. Nothing re-armed or launched: the Gate 3 re-run waits for
 coordination's bank of these md5s (bank-then-arm).
 
+## 5i. Gate 3 re-run under R1 with the fix (`g349r2-p3-*`): the 503-of-512 class is closed, one shipped repeat-guard cut remains — hard-stopped, Gate 4 not armed
+
+RESUME GO banked at dev ledger 354 / counter 312 (`msg_4fff21119afa`): board2 only under R1 with the fresh
+slugs, proceed to Gate 4 on PASS, hard-stop and board on any binding FAIL. Armed at **22:15:37Z** on the same
+md5 set coordination verified by hand (board2 `fefa0f93…`, scorer `be5ed239…`, quiesce `e24bf31b…`, chain
+`e96ede49…`, server.py `c68d2c5c…` in both trees, binaries `53e6280e`/`d2d499b0`/`97f8e669`/`8c3f4b5c`).
+Run-1 board2 artifacts were rotated to `.run1`, not deleted. `QUIESCE_SETTLE_S=20` exported at launch so the
+boundaries match the run already verified. Both `arm()` gates crossed (`clear procs=0 gpu_used=9MiB
+gpu_util=0pct host_avail_kb=61976508 / 61962744 after 0s; settling 20s` → `OK`), boot id unchanged, breaker
+never tripped, zero power-offs. Sentinel `DONE-M3C-BOARD2-FAIL` at 22:22:55Z.
+
+**The `ignore_eos` fix is proven against the exact defect it targeted.** Run 1 (pre-fix) calib: five replies
+at 512 and one at **503** with engine tele `produced 505 finish cancel` and boot `done: 503 tokens (stop,
+cancel=False)`. Run 2 (post-fix) calib: five replies at **exactly 512** (`finish length`), and the 503-of-512
+shape is gone from both arms. q429 is now `fill_200 1.0` with 6/6 at 512.
+
+**The remaining Gate 3 FAIL is a different, shipped mechanism.** Calib's sixth admitted request (prompt 19474)
+came back HTTP 200 with **346** of 512 tokens. The boot log names the cause verbatim:
+
+    [strata] the reply repeated one token ('<|im_start|>') 64 times in a row: ended as "length"
+             (repeat_stop_tokens in strata-<model>.json; 0 turns this off. If a new request with a short
+             prompt does the same, restart the server and report it (#606))
+    [strata] done: 346 tokens in 15 s (54.5 tok/s) (length, cancel=False), expert cache 89.5% hit
+
+with engine tele `v2 tele wave: slot 0 conc_max 1 hit 149537 look 167040 rate 89.52% prompt 19474 produced 348
+finish cancel t_end 1797113849945` — the wrapper's shipped #606 repeat guard (`server.py:6632`,
+`self.repeat_stop_tokens`, default 64) ended a degenerate repetition in a random 20K-word payload, the engine
+kept decoding to 348, and the wrapper's close propagated as the cancel tele. This is the wrapper stopping on
+purpose, not a capacity edge and not the §349 refusal path (all 42 refusals are `finish error`, `produced 0`).
+
+Counts (both arms, from `clauses-m3c-board2.txt` and the flood JSONs):
+
+| arm | 200 | 503 | 429 | 400 | 5xx-other | conn-err | OOM | starts | leaks | refused_bulk | fill_200 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `g349r2-p3-calib` C=8 | 6 (five at 512, one at 346) | 42 structured | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 42 | **0.8333** |
+| `g349r2-p3-q429` C=12 `--max-queue 0` | 6 (all 512) | 42 structured | 24 `admission_full` | 0 | 0 | 0 | 0 | 1 | 0 | 42 | 1.0 |
+
+29 Gate 3 clause lines, **1 failing** (`gate3-calib fill-200`); every capacity/structure clause PASSes on both
+arms: 0 `iq_embed_rows` OOM, starts 1, 0 IMA/NaN/leaks/boot-errors, status shape exact, all 42 503s carry
+`Retry-After: 1` + `code overloaded`, all 24 429s carry `code admission_full`, census `refused_bulk 42` with
+`refused_sla 0 refused_vram 0`, headroom banner present, `tier-released-opens 0`, `bulk-open-lines 48/49`.
+
+**Rarity, so the ruling can weigh it:** the guard fired **1 of 6** admitted requests on calib and **0 of 6** on
+q429; **0** in the run-1 arms (`g349-p3-*`) and **0** in the 348 r6 reference arms (`g348r6-ovl-calib`,
+`g348r6-ovl-q429`) — the payload draws differ per arm (min prompt 19474 vs 19446), so this is payload-conditional
+degeneration, not a posture or capacity property. The §336-A guard lines are unchanged from run 1 (4 lines,
+card free 351/233 → 513) and the decode ran clean after them, consistent with the ruling's clearance of that path.
+
+**Filed for the ruling, not decided by me** — `fill_200 == 1.0` is binding on the admitted set, and the only
+thing between Gate 3 and PASS is a shipped repeat-guard cut on random flood payload. Three ways to close it,
+all above my pay grade: (a) bank as a known limit and accept 0.8333 with the #606 line as the named cause;
+(b) scorer clause: allow fill < 1.0 only when a #606 guard line names the request, capacity clauses unmoved;
+(c) set `repeat_stop_tokens: 0` in the flood-arm rig config — a posture change on the bench that I will not
+apply unilaterally, and it removes the shipped guard's coverage from the very arm that measures the flood.
+
+**Harness observation (disclosed, not fixed):** `m3c_flood.py` rows carry `finish: None` — the flood does not
+record `finish_reason` from the non-streaming response body, so classifying a short fill needs the wrapper's
+boot log. A one-field addition (`finish_reason` into the row) would make future fill clause failures
+self-explanatory; it changes no clause and no bar, so it waits for a ruling.
+
+State: **hard-stopped, Gate 4 not armed.** ms01 idle on boot 0 (`aad5bb3d…` unchanged), lock free, zero
+engines, GPU 9 MiB / 0 % / 35.26 W, ramwatch pid 4071 live, breaker not tripped. Nothing merged, pruned or
+ff-synced.
+
 ## 6. Gates
 
 | gate | status | evidence |
 |---|---|---|
 | Gate 1 | **PASS (stands, not re-run)** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39` |
 | Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs at `21:10-21:20Z` under R1; both pinned shas byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; rescore table `clauses-m3c-rescore1.txt` |
-| Gate 3 | **1 clause FAIL, hard-stopped, ruling owed** | `g349-p3-calib` fill_200 0.8333 (5/6); every other Gate 3 clause PASS on both arms, including 0 OOM / starts 1 / 0 leaks / all 503 structured / 24 structured 429 | — root cause found and fixed in server.py at `62b520c9` (§5h); re-run pending under R1 with `g349r2-p3-*`
+| Gate 3 | **1 clause FAIL on the re-run, hard-stopped, ruling owed** | `g349r2-p3-calib` fill_200 0.8333 — one shipped #606 repeat-guard cut at 346/512; the 503-of-512 `ignore_eos` class is closed (five replies at exactly 512, q429 fill 1.0); all capacity/structure clauses PASS both arms | §5i: ruling owed on the repeat-guard cut (bank / scorer carve-out / `repeat_stop_tokens: 0` posture) |
 | Gate 4 | not run (chain stopped before it) | `g349-coal`, `g349-auto-scale`, `g349-auto-flood` slugs unused |
 
 §7 defects and §8 what is left are pending the Gate 3 ruling.
