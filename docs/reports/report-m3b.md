@@ -32,26 +32,38 @@ Engine commit under test: see md5 table below. Board slugs `g348-*`; scratch
 
 ## Gate 1 — unit/ctest/probe
 
-PENDING (chain2: gate1-status.txt).
+PASS (chain r3, verdict 2026-12-12T00:51:28Z, gate1-status.txt):
+- CTEST-CLAUSE PASS — failing set exactly {#142, #338} (the two banked pre-existing failures).
+- UNIT-CLAUSE PASS — vram_pool release_free, dflash2_drafter, specpilot_alloc, v2_gpu_topk,
+  coalesce_plan, `m3_admit_graph8 admit` patterns, `== unit: PASS (0 failures) ==`.
+- NM-CLAUSE PASS, PY-COMPILE PASS, 503TEST-CLAUSE PASS (ERR OVERLOADED -> 503 + Retry-After +
+  code overloaded via serve/server.py; 429 admission_full untouched; 5 tests OK, zero restarts).
+- GRAPH8-CLAUSE PASS — probe at HYDRAGEN_V2_TIER_MIB=5800 (probe-only, see disclosures): all four
+  sub-runs n=5..8 complete; census `captures 4 replays 104448 repatches 192 repatch_failures 0
+  spin_wait_nodes 0`; 26/26 token lines byte-identical DEC_GRAPH=1 vs DEC_GRAPH=0 (bit-exact
+  T=5..8 decode graph). rc=0 both arms after the teardown fix.
 
 ## Gate 2 — default-unset parity vs 76a2d5ac
 
-PENDING (parity-m3b.out: 2/2 byte-identical, refused/refused_sla/refused_vram 0).
+ctl build at 76a2d5ac: CTL-BUILD-OK 00:58:24Z, serve md5 42a0be698d626863a77edafaa58f0c57,
+core_test md5 b02606dab2ce676814ad8f64036e4637 (/var/tmp/hydragen-m3bctl/build-m3bctl).
+PENDING (parity-m3b.out: 2/2 byte-identical vs banked 8c14097c.../5994c3dc..., refused /
+refused_sla / refused_vram all 0 on candidate arms).
 
-## Gate 3 — needle battery (g348-needle)
+## Gate 3 — needle battery (g348r2-needle)
 
-PENDING (needles-g348-needle.json: 12/12 recall, 128k leg prompt_tokens >= 120000, zero
+PENDING (needles-g348r2-needle.json: 12/12 recall, 128k leg prompt_tokens >= 120000, zero
 OOM/IMA/CUDA/restarts/leaks/NaN).
 
-## Gate 4A — C1..C8 scaling (g348-scale)
+## Gate 4A — C1..C8 scaling (g348r2-scale)
 
 PENDING (curve table).
 
-## Gate 4B — overload proof (g348-ovl-calib / -sla / -vram / -q429)
+## Gate 4B — overload proof (g348r2-ovl-calib / -sla / -vram / -q429)
 
 PENDING (flood tables).
 
-## Gate 4C — C4 non-regression (g348-coal, Arm A = frozen g347r5-ctl)
+## Gate 4C — C4 non-regression (g348r2-coal, Arm A = frozen g347r5-ctl)
 
 PENDING (coal board).
 
@@ -75,8 +87,23 @@ PENDING (coal board).
   `m3a card after tier fill: 1547 MiB free` ... `bind fail ... (card free 65 MiB, bound 7 of 8)`).
   The probe has no tier guard (the shipped wave/PF_BORROW guard is serve-side), so the probe
   arms run at 5800 MiB. Serve arms stay at 6394 exactly as banked.
-- Harness clones (ms01, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity.py, m3b_board1.sh,
-  m3b_board2.sh, m3b_run.sh, m3b_mkcfg.py, table-m3b.py, m3b_clauses.py, m3b_flood.py,
+- m3b_parity.py harness fix (00:58Z crash, disclosed): the first clone generated prompts with a
+  vocab map + random.sample over the full id range and pointed at a vocab json that does not exist
+  on ms01 (FileNotFoundError, parity hard-stop). Replaced with the banked lineage family
+  (m3a_parity.py:42-43: random.Random(334), randint(10, 5000) raw token ids over the stdin GEN
+  protocol) and the m3a ARGS cleaning (drop --expert-profile-save and --max-new, append
+  --max-new 32) - without both the banked sha256_T family could never reproduce.
+- chain1d parity resume (harness, disclosed): gate1 PASSed 00:51:28Z and CTL-BUILD-OK landed
+  00:58:24Z at the same binaries; only the parity harness changed after, so the resume re-runs
+  parity only (m3b_chain1d.sh) instead of re-spending ~35 min of GPU on gate1 + ctl build. The
+  DONE sentinel still lands in the watched m3b-chain1-status.txt.
+- gate1 ctl-arm GPU-release wait (harness, disclosed): the standalone smoke showed the DEC_GRAPH=0
+  arm bind-failing at 3 of 5 because it started while the dead graph arm's 5.9 GB was still being
+  reclaimed (589 MiB free post-tier-fill vs 2107 for the graph arm). gate1 now waits for
+  nvidia-smi used < 500 MiB (up to 120 s) before the ctl arm.
+- Harness clones (ms01, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity.py, m3b_chain1d.sh,
+  m3b_board1.sh, m3b_board2.sh, m3b_run.sh, m3b_mkcfg.py, table-m3b.py, m3b_clauses.py,
+  m3b_flood.py,
   m3b_payload_{needle,flood}.sh — each carries its named-change header; the 347 artifacts
   (/var/tmp/hydragen-m3a, /var/tmp/m3a-logs, /var/tmp/opt347*) were read-only.
 - m3b_flood.py (scratch tool, not in the authorized 5): closed-loop NON-streaming poster so an
