@@ -61,6 +61,12 @@ PENDING (coal board).
   globally-distinct stream id (base + s); sub-run 2 read out of bounds -> SIGSEGV in both
   graph8 probe arms (first gate1 run, GRAPH8-CLAUSE FAIL rc=139). Index by (id - base).
   core_test probe only; no shipped-path change.
+- Probe teardown leak (8a54f72a): the second gate1 run (23:42Z) completed all four sub-runs at
+  the 5800 tier (captures 4, replays 104448, repatch_failures 0, spin_wait_nodes 0; token lines
+  26/26 byte-identical graph vs DEC_GRAPH=0 - the T=5..8 bit-exactness evidence) but both arms
+  failed one CHECK: `teardown clean: kv 504 states 0 pool 0` - the sub-run end released only
+  the unsealed `held_new` pages, never the sealed radix pages. Fixed by handing each
+  (key, page) back through `radix.release` at sub-run end. Probe-only.
 - Probe telemetry (b6436bfb): the probe prints card-free at tier fill and at each sub-run bind
   (the bind-fail line carries free MiB and bound count).
 - Probe tier 5800 (gate1 harness, disclosed): the 8-bind shape costs ~1517 MiB after the tier
