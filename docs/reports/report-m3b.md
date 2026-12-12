@@ -123,3 +123,33 @@ PENDING (coal board).
   engine refusal lands as a real HTTP 503 + Retry-After (the rig bench always streams, and the
   wrapper sends SSE headers before the first token, so a streaming refusal cannot show the
   header shape).
+
+## Gate 3/4 board-1 round 1 (g348r2-needle/coal/scale) FAIL 02:50:13Z — forensics and fixes
+
+Board-1 round 1 FAILed with 27 binding clauses. All three arms ran 360 s and none ran its
+intended load; three harness defects, no engine regression found:
+
+1. Cross-arm env leak (harness defect, fixed): the needle arm exports SKIP_BENCH=1 and PAYLOAD=
+   needle via eval (B4) and board1 never cleared them, so the coal and scale arms ALSO ran the
+   needle payload instead of the agentic bench — PRIME/wave/canary/coalesce clauses all None, and
+   each picked 2 INTEGRITY engine errors from the leaked 128k legs. Fix (B7): arm() now unsets
+   SKIP_BENCH PAYLOAD FLOOD_C FLOOD_ROUNDS SERVER_EXTRA PARALLEL_ARM BATCH_ARM before the eval.
+2. Needle 128k legs refused with HTTP 503: the boot ERR channel shows the engine's own
+   `ERR OVERLOADED the pool refused a KV page` (hydragen_v2_serve.cpp:1765, after drop-all-ckpt
+   + retry) at 93,184 and 121,856 read-tokens on the 123,083-token legs. This refusal predates
+   §348 (message introduced 3a5dd445, M1b era; 76a2d5ac's server.py already maps OVERLOADED),
+   so it is NOT a §348 admission-gate effect — the arm ran with both admission knobs unset. It
+   is a KV-pool capacity squeeze first measured by this battery: the posture pins
+   --prefix-cache-tokens 65536 (1,024 pages at the 64-token default) while a 123k-token leg
+   needs ~1,923 pages against the ~2,368 pages implied by the boot args (context 131,072 +
+   --kv-resident 20,480). Fix (posture, needle arm only, disclosed): PREFIX_CACHE_TOKENS=0 via the
+   mkcfg rig knob (m3b_mkcfg.py:157) — the battery legs are disjoint single-turn conversations,
+   the prefix pin buys nothing here. First attempt used SERVER_EXTRA, which reaches the wrapper
+   (argparse rejected it); the mkcfg knob is the supported path.
+3. Census race (harness, fixed R7): stop_all pkills the wrapper then SIGKILLs the engine; the
+   needle arm lost its shutdown census line to the race (coal/scale logs have it, needle's does
+   not). m3b_run.sh now sleeps 10 s between the two.
+
+Re-run uses fresh slugs g348r3-needle / g348r3-coal / g348r3-scale (g348r2-* consumed), launched
+03:03:37Z. Gate 1 (00:51:28Z) and Gate 2 (02:30:29Z) stand; binaries unchanged
+(serve 89e4e08f68a7f57a5a65f6ec54423410, core_test b314ee8a5ddd01185f83762659cfa91c).
