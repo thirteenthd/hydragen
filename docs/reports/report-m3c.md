@@ -331,6 +331,71 @@ OK), `PROBE-RC graph=0 ctl=0`, `GRAPH8-CLAUSE: PASS`. Neither the 15:52:50Z run 
 re-run counts as a scored pass — both were cut short by a box that died mid-run — so the scored
 Gate 1 is the next run on a clean box.
 
+## 5d. Crashcap run on boot 0 — the crash picture, banked (all lines produced by this worker)
+
+`m3c_crashcap.sh` (ms01 md5 `965e70b47201ccfc787c6a38830b6407`, identical to local) was run at
+20:24:56Z on the fresh boot, before anything was launched. Output:
+`/var/tmp/m3c-logs/crashcap-20261212T202456Z.txt`, md5 `0e64e1b5d0c3b92285683f6f5a3b3837`, 38,214 B.
+
+**Live GPU power state at boot 0 (pre-relaunch).** P8; SW Power Cap / HW Power Brake / HW and SW
+Thermal Slowdown all `Not Active`; counters `SW Power Capping 0 us`, `SW Thermal 0 us`,
+`HW Thermal 0 us` — reset at boot, so they are **not** treated as exoneration. `Current Power Limit
+260.00 W`, `Requested 260.00 W`, `Default 400.00 W`, Min 100, Max 450; idle draw 26.29 W average.
+This independently confirms the 260 W clamp (`gpu-management.service`) was in effect. Harness defect
+disclosed: `nvidia-smi --query-gpu` rejects `power.average_draw` as an invalid field on driver
+595.91.07, so that line errored; the `-q -d PERFORMANCE,POWER` block supplied the readings.
+
+**NVRM/Xid.** Across all boots the only Dec 12 kernel NVRM lines are `loading NVIDIA UNIX x86_64
+Kernel Module 595.91.07` at 17:56:28 (boot −1) and 20:09:32 (boot 0). The final-seconds greps for
+**both** death windows are empty: no Xid 79, no Xid 62, no GPU-drop record before either box loss.
+Prior, unrelated GPU-fault history banked as context: Dec 11 08:12:25 an Xid 13 graphics-exception
+storm plus Xid 31 MMU faults naming `hydragen_v2_ser` (further Xid 31 at 08:15:34, 15:34:43).
+
+**pstore.** This worker could not read it: `ls: cannot open directory '/sys/fs/pstore/': Permission
+denied` (non-root), and `systemd-pstore.service` is `inactive dead` — consistent with coordination's
+finding that no panic record exists. `dmesg` of boot 0 has no panic/mce/machine-check/hardware-error
+line.
+
+**Journal.** `-b -1 -p err` over 19:10–20:10 → `-- No entries --`; `-b -2 -p err` over 15:40–16:35 →
+`-- No entries --`.
+
+**Death times pinned from file mtimes (corrects the journal floor).** Last write on boot −1 is
+`logs/m_ctl_pin.err` at **19:49:21.107916504Z**. Final write chain: ramwatch last sample 19:49:19.24 →
+`g8-ctl.log` 19:49:20.84 → `g8-graph-tokens.txt`/`g8-ctl-tokens.txt` 19:49:20.92 (4,658 B each) →
+`gate1-status.txt` 19:49:20.93 → `m3c-chain-status.txt` 19:49:20.93 → `parity-m3c.out` 19:49:20.97 →
+`bench.lock` 19:49:20.97 → `logs/m_ctl_pin.out` 19:49:21.04 → `logs/m_ctl_pin.err` 19:49:21.11. So
+death 2 = **19:49:21.1Z** (the journal lost 3.5 min of tail; 19:45:50 is only its floor). Death 1 =
+**16:24:27.06** (mtime of `logs/m_cand0_pin.err`, 0 B), 48 s after Gate 1's verdict at 16:23:38.
+
+**Torn-write signature.** `gate1-status.txt` is 4,096 B with its tail NUL-filled to the end,
+`m3c-chain-status.txt` 166 B with NULs, `bench.lock` was 0 bytes (holder line lost), `m3c_chain.out`
+empty. The last second of page-cache data is gone — the shape of power removal, not of a panic that
+flushes the journal.
+
+**Workload delta.** Neither death reached `bulk_open`: both land within 0.2 s of the parity driver
+creating a leg's engine out/err files, and both legs hold **0 bytes** of engine stderr (run 1
+`m_cand0_pin.err` at 16:24:27.06; run 2 `m_ctl_pin.out`/`.err` at 19:49:21.04/21.11) — the engine
+never emitted a line, so it never reached CUDA-init logging. No `OVERLOADED bulk headroom` or
+halving-retry line exists in any engine log; the only 5 occurrences on the box are in
+`testauto349.log`, the new unit test's own fixture text. ramwatch covers only death 2 (started
+19:18:36Z): last sample 19:49:19.24Z shows `hydragen_v2_cor` pid 578421 RSS **42,837,060 kB
+(40.85 GB)**, VSZ 117,382,004 kB, etime 04:32; host used 43,769 MiB of 62,168, **available 18,398
+MiB**; GPU 11,579 MiB used. Max RSS seen 42,925,976 kB, flat from 19:47:28 to 19:49:19. The 40.85 GB
+holder was the graph8 probe's **comparator** arm (`g8-ctl`, started 19:44:47, wrote `g8-ctl.log`
+19:49:20.84). Fan correlation exists only for death 1 (50→56 °C in 22 s, fan lagging target, death
+24 s later); boot −1's journal lost every fan sample after 19:45:50.
+
+**Verdict (worker's assessment, not a posture action).** Electrical, with the 349 code path cleared.
+Run 2 died booting the **comparator** binary (`m_ctl_pin`, the `8b2de81b` pre-349 serve) 0.27 s after
+that same binary finished the probe ctl arm; run 1 died booting the candidate after the comparator leg
+had completed. In neither death was any 349 code executing — the engine had written zero bytes. With
+no NVRM/Xid and no journal err entry in either window, no pstore, and a lost page-cache tail, the
+pattern is instant power removal at the exec/CUDA-init burst of an engine boot, with the heavy
+posture (40.85 GB RSS, 11.58 GB GPU used) as a plausible co-factor rather than the delta. Host-RAM
+pressure is not the mechanism at death 2: 18.4 GB was available and RSS had been flat for over two
+minutes. **No power limit has been applied by this worker** — a `-pl` cap for the probe/parity legs is
+a posture decision held by coordination and the Architect.
+
 ## 6. Gates
 
 PENDING — filled in as each gate lands (§7 defects, §8 what is left).
