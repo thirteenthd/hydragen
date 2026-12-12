@@ -5219,6 +5219,14 @@ int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int
                 std::printf(" %d", runs[(size_t) s].toks[(size_t) i]);
             std::printf("\n");
             for (PageId p : runs[(size_t) s].held_new) if (p != kNoPage) kv.release_page(p);
+            // The sealed pages are held under their content keys: hand each (key, page) back through the
+            // radix release (one holder's release; the pool's refcount decides). Without this the probe
+            // leaks every sealed page and the teardown CHECK (kv.close() == 0) fails.
+            for (size_t i = 0; i < runs[(size_t) s].keys.size(); ++i)
+                for (int64_t q = 0; q < n_qsa; ++q) {
+                    const PageId p = runs[(size_t) s].sealed[(size_t) i * (size_t) n_qsa + (size_t) q];
+                    if (p != kNoPage) radix.release(kv, (int) q, runs[(size_t) s].keys[i], p);
+                }
             hook.unbind_stream(id);
         }
         std::printf("m3a subrun n=%d done (windows %lld, mean %.2f ms)\n", n, (long long) windows_tot,
