@@ -293,19 +293,29 @@ public:
             at[i] = segs[i].pos;
             live[i] = (boundary[i] > segs[i].pos) ? 1 : 0;
         }
-        if (K >= 2) {
+        // §348 round-5 ruling (latent §347 bug, exposed at batch 8): resolve the
+        // leader (first live segment) BEFORE the >=2-live check, compare against
+        // segs[leader] not segs[0] (segs[0] may be dead), and scan L from
+        // pos0 = segs[leader].pos with lp relative to pos0.  Phase-1 dedup is
+        // gated on pos0 == 0, matching the serve-side adoption gate (f->pos == 0,
+        // hydragen_v2_serve.cpp:2149); with the scan bounded by bmin this makes
+        // end = pos0 + dedup_prefix <= bmin by construction, so leader_prefix
+        // chunks can never schedule takes past a page boundary.
+        size_t leader = K;
+        int64_t n_live = 0;
+        for (size_t i = 0; i < K; ++i) if (live[i]) { if (leader == K) leader = i; ++n_live; }
+        if (n_live >= 2) {
+            const int64_t pos0 = segs[leader].pos;
             bool same = true;
-            int64_t bmin = 0;
-            bool first = true;
+            int64_t bmin = boundary[leader];
             for (size_t i = 0; i < K; ++i) {
                 if (!live[i]) continue;
-                if (first) { bmin = boundary[i]; first = false; }
-                if (segs[i].pos != segs[0].pos) same = false;
+                if (segs[i].pos != pos0) same = false;
                 bmin = std::min(bmin, boundary[i]);
             }
-            if (same && !first) {
-                const int32_t* a = segs[0].toks;
-                int64_t L = 0;
+            if (same && pos0 == 0) {
+                const int32_t* a = segs[leader].toks;
+                int64_t L = pos0;
                 while (L < bmin) {
                     bool eq = true;
                     for (size_t i = 0; i < K && eq; ++i)
@@ -313,13 +323,11 @@ public:
                     if (!eq) break;
                     ++L;
                 }
-                int64_t lp = (L / pt) * pt;
+                int64_t lp = ((L - pos0) / pt) * pt;
                 if (lp >= min_dedup) out.dedup_prefix = lp;
             }
         }
         // leader prefix: the first live segment reads [pos, pos+dedup_prefix) alone.
-        size_t leader = K;
-        for (size_t i = 0; i < K; ++i) if (live[i]) { leader = i; break; }
         if (out.dedup_prefix > 0 && leader < K) {
             const int64_t end = segs[leader].pos + out.dedup_prefix;
             while (at[leader] < end) {
@@ -894,7 +902,11 @@ private:
     /// shipped, which is what makes the same-binary A/B in gate 4 honest.
     bool spec_graph_ = false;
 
-    static constexpr int kGraphMaxT = 4;          ///< the T-keys the cache holds
+    // §348 M3-2: 4 -> 8.  Keys 1..4 capture exactly as §337 shipped them (the Gate 2 parity arms ride
+    // them); keys 5..8 capture lazily on their first eligible window through the SAME per-key machinery -
+    // graph_[t] is sized by this constant and invalidate_graph_sigs/graph_eligible/patch_graph_layer
+    // (composition.cpp:1244/:1249/:1549) already scale off it.  The C1..C8 scaling board rides 5..8.
+    static constexpr int kGraphMaxT = 8;          ///< the T-keys the cache holds
     static constexpr int kPtrSlots = 10;          ///< per-stream device pointers a capture bakes, per row
     /// Slot 10 is NOT a pointer: `native_qsa_indexer_append` is handed `QsaState::max_cells` as an int64 VALUE
     /// (composition.cpp:1868), so a capture bakes the capacity of the stream that happened to be in that row.
@@ -1218,6 +1230,28 @@ private:
     bool pf_alloc_census_ = false;        ///< HYDRAGEN_V2_PF_ALLOC=1: per-buffer footprint table (the §329 anatomy step)
     std::vector<std::pair<std::string, int64_t>> pf_alloc_tab_;   ///< (buffer, bytes) in allocation order, census arm only
     BulkStats pf_stats_{};
+};
+
+// §348 M3-2: the serve-side admission predicates (HYDRAGEN_V2_SLA_MAX_MS / HYDRAGEN_V2_ADMIT_MIN_TIER_MIB).
+// Inline in the header so hydragen_v2_serve.cpp and the hydragen_v2_core_test unit suite score ONE
+// definition - a serve-local copy would let the unit test grade a shadow of the shipped gate.
+struct V2Admit {
+    /// SLA gate: trips only while other streams are live (active_non_hold >= 1), the knob is set, and the
+    /// decode-window EWMA has run past the interactive budget.  Solo (active_non_hold == 0) is NEVER refused.
+    static bool sla_trip(double dec_ewma_ms, double sla_max_ms, int active_non_hold) {
+        return sla_max_ms > 0.0 && active_non_hold >= 1 && dec_ewma_ms > sla_max_ms;
+    }
+    /// VRAM-floor gate: need = the incoming request's KV minus the chunks the VramPool has ALREADY minted
+    /// (parked headroom is netted out, never double-charged - the §347 round-7 law), plus one stream-state
+    /// block.  Trips only when the knob is set, other streams are live, and paying `need` would leave the
+    /// expert tier below the floor.  `need_bytes_out` carries the priced figure for the ERR line.
+    static bool vram_trip(int active_non_hold, int64_t tier_bytes, int64_t kv_bytes,
+                          int64_t pool_free_bytes, int64_t state_block_bytes,
+                          int64_t min_tier_mib, int64_t& need_bytes_out) {
+        need_bytes_out = (kv_bytes > pool_free_bytes ? kv_bytes - pool_free_bytes : 0) + state_block_bytes;
+        return min_tier_mib > 0 && active_non_hold >= 1
+            && tier_bytes - need_bytes_out < min_tier_mib * (1ll << 20);
+    }
 };
 
 }  // namespace hydragen
