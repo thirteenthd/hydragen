@@ -859,6 +859,50 @@ which never carries that text) means the census-based reading would instead see 
 28 `refused_vram`. The bench's streaming path receives an admit refusal as an in-stream error, which
 is why `errs` stays 0 while `fill` drops to 0.90.
 
+## 5l. The s3b census clone — built, staged, NOT armed; and what it does not fix
+
+Coordination ratified a separate named change (ledger 358, dev `5fc-next`): the gate4a wave-C6/C8
+structured-refusal count should come from the engine's `v2 serve admit:` census instead of grepping
+`ERR OVERLOADED` in the engine log. Built as ordered from the ratified S3 clone, staged, not swapped:
+
+* cloner `clone349_s3b.py` `9e910c3329e0ccfbb679e897688c0306` — asserts the source md5
+  `e0ca37424b349f2bcc2b2ab34f3f8a09` before writing, prints before/after md5s and line counts;
+* output `m3c_clauses_s3b.py` **`d4606fa77fe3e2bd0e0f03e08e7748c1`**, 337 → 350 lines, **one edit
+  region** at source lines 234–238: the code grep `grepc(L, "ERR OVERLOADED")` goes 1 → 0 and the
+  count becomes `refused_vram + refused_bulk` read from the census. `diff` prints two hunk headers
+  only because the `ok =` line and the `emit(` line are byte-identical in both files. The excuse
+  predicate, the status-shape and 503/429 mapping clauses, and `common_integrity` (0 OOM / restarts /
+  400 / leaks) are untouched; S3 scope unchanged. `py_compile` OK on ms01.
+* both files sit in `/var/tmp/m3c-logs/r1/`. Board scorer paths were **not** swapped:
+  `m3c_board1.sh:210` and `m3c_board3.sh:157` still call `m3c_clauses_s3.py`.
+
+**Read-only zero-GPU rescore of the banked Gate 4 outputs under s3b:**
+`/var/tmp/m3c-logs/clauses-m3c-gate4-s3b-rescore.txt` `8596be873c07720ec9702d5a9219bc5b`, 86 clause
+lines, **still 4 failing**. The C6 line now reads `census-structured-refusals 32 (refused_vram 28 +
+refused_bulk 4, read from the v2 serve admit: census per s3b)` and **still FAILs**, because the excuse
+branch requires bench `errs > 0` and the bench reported `errs 0` for that wave: the rig bench's
+streaming path receives an admit refusal as a short completion, not as an error, so its `errs` counter
+never sees the 32 refusals the census counts. s3b fixes the evidence source, not the counter that
+gates the excuse. Making C6 pass on a census-vs-fill-shortfall comparison would be a change to the
+excuse predicate — a bar change — and was not written. s3b also cannot reach wave-C8 at all: there is
+no WAVE line to score there, that clause is the wedge.
+
+Two facts pinned for the wedge ruling. First, the guard census in the arm log
+(`strata-g349-auto-scale-fix.log`): **44** `v2 vram guard (§336-A)` lines, which equal **44**
+`shrank expert tier` lines, interleaved with **16** `v2 vram grow-back (§336-B2)` lines; tier steps
+start at 6316/6314 MiB and reach 4572 MiB, below the auto-calibrated admission floor 4735; the boot
+log carries **0** guard lines. Second, the fix location: `CompositionHook::ensure_vram_headroom` is
+**defined** at `engine/src/hydragen/bulk_prefill.cpp:711` and declared at
+`engine/include/hydragen/composition.hpp:184`; `hydragen_v2_serve.cpp` only *calls* it, at `:1606`,
+`:2165` and `:3821`, and `hydragen_v2_serve.cpp:665` is the comment above the `vram_guard()`
+env-switch reader (`HYDRAGEN_V2_VRAM_GUARD`). Both `.cpp` files are inside the authorized 349 set, so
+a floor-clamp candidate has a home either way, but the shrink arithmetic is in `bulk_prefill.cpp`.
+
+State at the freeze: no slugs burned beyond `g349-coal` and `g349-auto-scale`, `g349-auto-flood`
+unspent, no posture change, no scorer swap, nothing merged, pruned or ff-synced. Box idle on boot
+`aad5bb3d-71bb-45de-ba0b-69bd61707492`, GPU `9 MiB / 0 %`, `bench.lock` absent, zero runners, ramwatch
+pid 4071 live.
+
 ## 6. Gates
 
 | gate | status | evidence |
