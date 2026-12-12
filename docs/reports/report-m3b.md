@@ -455,3 +455,54 @@ calib arm lock-taken m3b-r6calib with serve c39185f2 / coretest f5c20969, engine
 COALENV WITHOUT STRATA_COALESCE_PREFILL (A6 live), rig FLOOD_C=8. Arms: g348r6-ovl-calib,
 g348r6-ovl-sla, g348r6-ovl-vram, g348r6-ovl-q429 (FLOOD_C=12). Verdict tables follow below when
 the board closes.
+
+## Board 2 r6 (g348r6-ovl-*) verdict 10:26Z - HARD STOP, 4 binding FAIL (was 8)
+
+clauses-m3b-board2-r6.txt md5 7c9f668ff38c9986ab0fcdedd5e2e0cf (scorer m3b_clauses_r6.py
+b6bd8494, E6 clone). Verdict line: DONE-M3B-BOARD2-FAIL; CLAUSES: 4 binding FAIL. FAIL clauses
+VERBATIM:
+  FAIL    [g348r6-ovl-sla] excess 503 all Retry-After:1 + code overloaded n503=32 ra1=27 code=27
+  FAIL    [g348r6-ovl-sla] engine started <= 1 (zero restarts)           2
+  FAIL    [g348r6-ovl-q429] zero 503 (admission knobs unset)             n503=43
+  FAIL    [g348r6-ovl-q429] engine started <= 1 (zero restarts)          5
+
+WHAT RULINGS B AND C PROVED (all now PASS with exact numbers):
+- C (ignore_eos): fill_200 = 1.0 on ALL FOUR arms (r5: 0.7/0.5714/null); every admitted 200
+  completes exactly 512/512. prompt_tokens_min_200 19,434-19,475.
+- B (C=12 vs limit 8): q429 n429=24, ALL 24 code=admission_full WITH Retry-After: 1 - the shipped
+  cap path fires exactly as the admission_limit arithmetic predicts.
+- vram arm FULL PASS: refused_vram 40, ALL 40 503s mapped (ra1=40 code=40), ZERO OOM, ZERO
+  restarts, leaks 0, dec_ewma_ms 14.61. The tier-floor gate eliminated the OOM class entirely.
+- sla refused_sla 2 PASS, calib census present (refused 0 0, dec_ewma_ms 28.62, leaks 0) PASS,
+  zero 400 / zero 5xx-other / zero connection errors on every arm.
+
+THE ONE REMAINING FAULT CLASS (all 4 FAILs trace to it): iq_embed_rows: out of memory at bulk
+prompt-pass open under the closed-loop flood, WITH COALESCE OFF. Engine starts per arm
+("engine started:" count): calib 4 (3 OOMs), sla 2 (1 OOM), vram 1 (0 OOM), q429 5 (4 OOMs).
+The open line banks the arithmetic: "bulk: prompt pass open, 3584 rows, ring 128 x 2329600 B
+(groups 4), wave 16 x 14336, free 505 MiB of 12150 MiB" - each concurrent uncoalesced bulk pass
+holds a 286 MiB ring plus embed-row scratch, and card free at open is 505 MiB with tier 6394
+shipped posture ("tier released inside: 1" - the release already happened and free is still
+505). Two or three overlapping flood bulks breach; the vram arm proves the gate (refuse before
+admission) is the mechanism that removes the overlap. This is the SAME card-free capacity law
+boarded in r5 (tier leaves the card free; budget never binding), now quantified at the bulk ring
+instead of KV minting: pre-§348 class, not a §348 regression - §348 touched no bulk/embed path,
+and the identical binary ran the agentic C8 wave fill 1.00 zero-defect minutes earlier (board1).
+Clause attribution: sla ra1/code 27-of-32 - the 5 unmapped 503s are server_draining/not-sent
+inside the single death window; q429 n503=43 = 13 mapped ERR OVERLOADED (KV-page refusal,
+capacity, knobs unset as designed) + 30 draining across 4 death windows.
+
+Per-arm flood summaries (C=8 unless noted, rounds=6, max_tokens=512):
+  calib  wall 474.9s  13x200 35x503 (12 mapped)  n429 0  fill 1.0  census refused 0 0 leaks 0
+  sla    wall 324.7s  16x200 32x503 (27 mapped)  n429 0  fill 1.0  refused_sla 2 leaks 0
+  vram   wall 132.4s   8x200 40x503 (40 mapped)  n429 0  fill 1.0  refused_vram 40 leaks 0
+  q429   wall 467.0s   5x200 43x503 (13 mapped) 24x429 (24 admission_full) fill 1.0  C=12
+restart-fail markers: g348r6-ovl-{calib,sla,q429}; none on vram. TIER_MIN 5800 / SLA_MAX 55.0
+exactly as ruled. Binaries unchanged all board (serve c39185f2, coretest f5c20969 at every
+lock-take). ms01 clean after verdict.
+
+Boarded question for the Architect: the q429 clause set (zero 503 + zero restarts) collides with
+the ruling-B posture (C=12 uncoalesced flood on tier-6394 shipped posture) at the bulk-ring
+capacity boundary above; options are posture-side (e.g. lower TIER_MIB on the q429 arm only, or
+smaller --prefill-chunk) or clause-side - engine-side bulk changes are OUTSIDE the authorized
+file set and outside §348 scope.
