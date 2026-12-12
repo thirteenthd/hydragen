@@ -571,6 +571,14 @@ r5 coal 2, r6 calib 4, r6 q429 5 cancels), but in those arms every admitted requ
 `finish error` tele lines and the `refused_bulk` census field, so the board's own
 `bulk-headroom-refusals 0` metric is misleading; the scorer reads the census field instead (PASS).
 
+**Mechanism correlation (banked logs, zero GPU spend).** `g349-p3-calib` logged **4** `v2 vram guard
+(§336-A)` tier-shrink lines — card free fell to 351 MiB once and 233 MiB three times (6316→6154 and
+6314→6034 MiB, 3792/3714 and 3791/3650 live slots) — and has 2 `finish cancel` lines, one of them the
+admitted request that produced 505. `g349-p3-q429` (`--max-queue 0`, `PREFIX_CACHE_TOKENS=0`) logged
+**0** guard lines and filled 6/6; its only cancel is a `produced 3` slot. The identical benign cancel
+(`hit 1256 look 1440 produced 3`) appears in both arms. The arm that never entered the 233 MiB-free band
+filled every admitted request; the arm that entered it lost one decode 9 tokens short.
+
 **Harness defect of mine, fixed and staged, not armed:** `m3c_clauses.py` looked for `parity-m3c.json`
 in `O/` while `m3c_parity2.py` writes it under `O/logs/`, which produced two phantom `gate2 parity-json`
 FAILs in the live clause table. `b857dae39fcc7c74db4b7d78b84c7090` → `6d22ec43a6a2537396a32cbafa3f9cd2`,
