@@ -536,3 +536,52 @@ dec_ewma_ms and STOP AND BOARD via coordination - no knob tuning.
 Board 2 r7 launched 10:43:02Z (pid 2242830, SLA_MAX=55.0 TIER_MIN=5800 exactly as ruled): calib
 lock-taken m3b-r7calib, rig shows TIER_MIB=4300 live, engine_env shows coalesce PREFILL absent.
 Verdict tables follow below when the board closes.
+
+## Board 2 r7 (g348r7-ovl-*) verdict ~11:12Z - HARD STOP, 5 binding FAIL
+
+clauses-m3b-board2-r7.txt md5 7be3ac693c77a3a60160d811340e8533 (scorer m3b_clauses_r7.py
+5e732aea). Verdict line: DONE-M3B-BOARD2-FAIL; CLAUSES: 5 binding FAIL. FAIL clauses VERBATIM:
+  FAIL    [g348r7-ovl-sla] excess 503 all Retry-After:1 + code overloaded n503=46 ra1=16 code=16
+  FAIL    [g348r7-ovl-sla] engine started <= 1 (zero restarts)           5
+  FAIL    [g348r7-ovl-q429] zero 503 (admission knobs unset)             n503=48
+  FAIL    [g348r7-ovl-q429] engine started <= 1 (zero restarts)          6
+  FAIL    [g348r7-ovl-q429] leaks 0                                      no census
+
+P1 POSTURE PROVED NEGATIVE, WITH THE MECHANISM BANKED: the tier-4300 boot geometry is exactly the
+needle precedent (v2 serve geometry: batch_slots=8 expert_slots=2544 expert_cache_mib=4236
+free_mib=3589 tier_mib=4300; q429 also prefix-cache-tokens 0) - yet the bulk-open line reads
+IDENTICAL to r6's tier-6394 posture: "bulk: prompt pass open, 3584 rows, ring 128 x 2329600 B,
+free 505 MiB of 12150 MiB, tier_released 1, tier_borrowed 0". Shrinking the expert tier just grows
+the KV pool, which fills the freed card before any bulk opens: free at boot 3,589 MiB -> free at
+bulk open 505 MiB in BOTH postures. iq_embed_rows OOM counts got WORSE at 4300: calib 6 (r6: 3),
+sla 4 (r6: 1), q429 6 (r6: 4), vram 0 (r6: 0). The binding envelope is the CONCURRENT BULK RING:
+each uncoalesced flood bulk holds 128 x 2,329,600 B = 286.4 MiB plus embed scratch, and 505 MiB
+free admits ONE bulk; the flood (C=8/12 closed-loop, batch 8, coalesce OFF) overlaps two or more.
+This is the P3/M3-3 bulk-open headroom guard territory - posture-side tier sizing cannot fix it.
+
+Vram arm r7 RE-RUN CONFIRMS r6 EXACTLY (re-run-path disclosure holds): 8x200 fill 1.0, 40x503
+ALL mapped (ra1=40 code=40), refused_vram 40, started=1, oom=0, leaks 0, dec_ewma_ms 14.95 (r6:
+14.61), wall 132.0 s (r6: 132.4). Every vram clause PASS at r7.
+
+sla watch rule: refused_sla = 2 (NOT 0) at tier 4300, dec_ewma_ms 14.71 - no watch trigger; the
+ruling's expectation that tier 4300 raises dec_ewma did NOT materialize (14.71 vs 14.62 at 6394,
+flat - the flood's decode windows are not tier-starved on this card); the
+sla FAILs are the death-window class again (5 starts, 4 OOMs; 30 of 46 503s unmapped draining,
+16 mapped). q429: n429=24 ALL admission_full (B6 mechanism stable across r6+r7), but 6 starts /
+6 OOMs -> 48 unmapped 503s and NO census (final engine died mid-flood, restart-fail marker).
+calib: 6 starts / 6 OOMs, n200=0, all 48 503s unmapped draining - calib clauses are census-report
+only, so it contributes no binding FAIL.
+
+Per-arm r7 summaries (rounds=6, max_tokens=512):
+  calib  tier4300  wall 432.4s   0x200 48x503 (0 mapped)   started 6 oom 6  no census
+  sla    tier4300  wall 349.1s   2x200 46x503 (16 mapped)  started 5 oom 4  refused_sla 2 ewma 14.71
+  vram   tier6394  wall 132.0s   8x200 40x503 (40 mapped)  started 1 oom 0  refused_vram 40 ewma 14.95
+  q429   tier4300  wall 477.7s   0x200 48x503 (0 mapped) 24x429 (24 mapped) started 6 oom 6  C=12
+
+Boarded for the Architect: across r6 (tier 6394) and r7 (tier 4300) the ungated flood arms hit
+the SAME 505 MiB free-at-bulk-open and the zero-restart clauses cannot be met at ANY tier with
+coalesce OFF and C>=8 - the only posture that clears them is an admission gate in front of the
+bulk (vram tier-floor: 0 OOM both rounds). Either the flood arms get a gate/posture the clauses
+accept, or the P3 bulk-open guard (banked M3-3) is the real fix; both are rulings, not worker
+tuning. Binaries unchanged all board (c39185f2/f5c20969 at every lock-take); ms01 clean after
+verdict; r6/r7 banked artifacts byte-frozen.
