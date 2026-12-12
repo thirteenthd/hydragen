@@ -251,3 +251,36 @@ engines — after lock-take, any live `bash /var/tmp/m3b-logs/m3b_run.sh` belong
 and is killed by explicit PID with `ARM STRAY-RUNNER-KILLED pids=...` logged (a looping stale
 runner would otherwise re-arm inside the next board and poison census attribution). Applied to
 m3b_board1.sh and m3b_board2.sh, bash -n clean.
+
+## Round 5 (Architect ruling msg_b863560363b0, ledger a8120883): coalesce_plan fix + re-arms
+
+Engine fix (commit 1b11d490, composition.hpp + core_test only): the latent §347 bug in
+coalesce_plan — when >=2 live slots share the same NON-ZERO pos0, the Phase-1 scan started at
+L=0 with a = segs[0].toks, dedup_prefix became the full prefix from 0, and
+end = segs[leader].pos + dedup_prefix (16384+16384=32768) scheduled leader_prefix takes past the
+page boundary: the g348r4-scale C8 trips (slot 0 take 7168 from pos 14336 crosses boundary
+16768). Secondary: comparisons used segs[0].pos/.toks even when live[0]==0 (the old scan also
+read a dead short toks out of bounds). Fix per ruling: leader (first live) resolved before the
+>=2-live check; comparisons vs segs[leader]; n_live counted; scan L from pos0 with
+lp = ((L-pos0)/pt)*pt; Phase-1 dedup gated on pos0 == 0 (matches the serve.cpp:2149 adoption
+gate f->pos == 0); end <= bmin by construction. test_coalesce_plan cases 8a
+build(4,16832,16384,16384) -> dedup 0 + leader_prefix empty + invariants(7168); 8b dead segs[0]
+(64 tok) + 3 live peers -> leader index 1 + dedup 960 + invariants. g348r5-ctlscale SKIPPED per
+ruling (no GPU spend; bug proven at source level).
+
+Round-5 posture: Gate 3 RATIFIED PASS (no needle re-run; board1 needle arm commented out,
+disclosed). Gates 1+2 re-run on the rebuilt binary (composition.hpp is a header — the serve TU
+changes). Gate 1 adds binding unit patterns for the case-8 OK lines (harness G5). Slugs g348r5-*.
+
+4B calibration conflict BOARDED BEFORE RUNNING (ruling order; values NOT adjusted): the ruling
+sets HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=5800. My banked g348r4-scale wave-8 telemetry puts the live
+expert tier at 4723 -> 6142 MiB with a dip floor of 3856 MiB (53 shrink / 19 grow lines, boot
+6394) — 5800 sits INSIDE the observed range, so vram refusals will dominate the flood arm and
+admits will be the minority (the predicate refuses when tier - need < floor; solo never refuses).
+Bar (ii) only demands excess 503 + refused_vram > 0 + zero-defect, which this satisfies; it does
+NOT demand >=2 admitted (that bar belongs to (i)). If the flood arm's tier trajectory stays
+under 5800 - need for the whole run, expect near-total refusal after the first rides — that is
+the calibrated floor doing its job, and the telemetry will say so. SLA_MAX_MS=55.0 vs banked
+scale census mean 39.04 ms/window at C4-C8 bench shape: under the C=8 closed-loop flood windows
+stretch, and the calib arm (SLA_MAX_MS=999999, armed-never-trips) banks the actual dec_ewma_ms
+for the record.
