@@ -231,6 +231,69 @@ What changed, complete:
    commit replaces the file with a clean rebuild from `a30a51cf` plus the §5/§5b/Appendix A content.
    No code, harness or gate artifact was affected - only this markdown file.
 
+## 5c. The ms01 outage, the crash evidence, and the recovery (all lines produced by this worker)
+
+Timeline of the crashed run (from the artifacts, which survived the power-cycle on `/var/tmp`):
+
+| UTC | event |
+|---|---|
+| 15:52:50 | `m3c_chain.sh` started Gate 1 (`GATE1-START … tree=/var/tmp/hydragen-m3c/build-g349`) |
+| 16:23:38 | `GATE1-VERDICT: PASS`, `DONE-M3C-GATE1 PASS`, `GATE1-END` written |
+| 16:23:38.8 | `~/g9/bench.lock` created by the Gate-2 driver, holder line `m3c-parity2` |
+| 16:24:03 | last line of the previous boot's journal (the GPU fan monitor), nothing after it |
+| ~16:27 | box unreachable (ssh timeout); coordination confirmed no ping, 22/8181/8080 closed |
+| 17:56:25 | box back up (owner power-cycle), GPU 9 MiB used, 59 GB RAM free |
+| 19:18:38 | recovery sequence done, `m3c_chain.sh` relaunched with Gate 1 in full |
+
+**Where the death actually landed (correction to the "8-bind probe" hypothesis).** The crashed run's
+`gate1-status.txt` carries the complete Gate-1 clause list ending with `[m3_admit_graph8 graph8]
+PASS (captures 4 replays 104448 repatch_fail 0 spin 0)`, `GRAPH8-CLAUSE: PASS (bit-exact vs
+DEC_GRAPH=0, clause PASS)`, `GATE1-VERDICT: PASS`. Gate 2 then started: `parity-m3c.out` written at
+16:24, `logs/m_ctl_pin.err` = 40,960 B (comparator leg ran to completion), `logs/m_cand0_pin.err` =
+**0 bytes**. So the box died ~25 s after the probe finished clean, during the **first candidate-engine
+boot of the Gate-2 parity legs**. On this evidence the carried probe section is cleared as the crash
+mechanism; the open question is a candidate engine boot at parity posture on a 60 GB host with the
+journal history below.
+
+**Journal evidence (previous boot is persistent).** `journalctl -b -1 -p err --since "2026-12-12
+15:40" --until "2026-12-12 16:35"` → `-- No entries --`: no error-priority entry in the death window,
+consistent with an instant fault rather than a slow degradation. The same boot carries the host-RAM
+kill history for this class:
+
+```
+Dec 04 20:33:23 kernel: Out of memory: Killed process 3765367 (hydragen_v2_cor) total-vm:50853412kB, anon-rss:24273388kB, file-rss:70280kB, shmem-rss:8192kB
+Dec 07 01:22:18 kernel: Out of memory: Killed process 2732062 (hydragen_v2_ser) total-vm:121484564kB, anon-rss:42629444kB, file-rss:67724kB, shmem-rss:1636488kB
+Dec 07 05:38:08 kernel: Out of memory: Killed process 2781486 (hydragen_v2_ser) total-vm:119398268kB, anon-rss:42620180kB, file-rss:67800kB, shmem-rss:1663352kB
+Dec 10 21:12:52 kernel: Out of memory: Killed process 4148609 (hydragen_v2_ser) total-vm:51504112kB, anon-rss:31247716kB, file-rss:65156kB, shmem-rss:0kB
+```
+
+No cause is inferred from these lines: the 16:24 death is **not** logged as an OOM kill. They are
+banked because they show 24-43 GB anon-RSS engine processes are routine on this box, which is what
+the RAM watcher below is there to measure.
+
+**Stale lock, cleared per the noclobber rule.** Holder line verbatim: `m3c-parity2` (12 bytes, mtime
+`2026-12-12 16:23:38.819780884 +0000`). It is m3c-lineage from the crashed chain (the Gate-2 parity
+driver writes the bare holder name; the Gate-1 probe writes `m3c-gate1 <timestamp>`), released with
+`rm -f`, never `echo FREE`.
+
+**Same-binary law re-proved after the reboot** (identical to the pre-crash values): cand
+`hydragen_v2_serve 53e6280e03c011b65c5f9a08b4fcd4b2`, cand `hydragen_v2_core_test
+d2d499b06d5f9a2dd436d3b656111d2c`, comparator serve `97f8e66980b29d2ce0a01042702bc49e`, comparator
+core_test `8c3f4b5c666070b8d499429d60373af5`; trees at `9641c462` (cand) and `8b2de81b` (comparator).
+
+**New observation-only harness file.** `m3c_ramwatch.sh` (md5 `e35cc0f25939c08c5a33d8bfabaf8ede`,
+ms01 md5 identical) logs host free RAM, engine RSS/VSZ and GPU used-mem every 10 s to
+`/var/tmp/m3c-logs/ramwatch.log`. It scores nothing, touches no gate script, and exists so that a
+second death leaves the RAM trajectory behind. Started alongside the chain at 19:18:36Z.
+
+**The crashed run's Gate-1 clause list is disclosure, not a scored pass** (coordination ruling
+`msg_c187717bdb99`: gates are scored as wholes and the box died mid-run). For the record it was:
+`CTEST-CLAUSE: PASS (failing set exactly {#142, #338})`, `UNIT-RC=0` with `coalesce_plan`,
+`m3_admit_graph8 admit` and `m3_batch_auto_guard` each `lines=1`, `NM-CLAUSE: PASS` (0 forbidden,
+0 archive members), `ENGAGE-CLAUSE: PASS` (5/1/2/1/2/1 lines for the six literals), `PYCOMPILE repo:
+PASS`, `PYCOMPILE clone: PASS` (both `e520d44bb86087d0d8f1648f67e4fc23`), `503TEST-RC=0` (8 tests
+OK), `PROBE-RC graph=0 ctl=0`, `GRAPH8-CLAUSE: PASS`. The re-run at 19:18:38Z is the scored one.
+
 ## 6. Gates
 
 PENDING — filled in as each gate lands (§7 defects, §8 what is left).
