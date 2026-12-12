@@ -142,14 +142,22 @@ intended load; three harness defects, no engine regression found:
    is a KV-pool capacity squeeze first measured by this battery: the posture pins
    --prefix-cache-tokens 65536 (1,024 pages at the 64-token default) while a 123k-token leg
    needs ~1,923 pages against the ~2,368 pages implied by the boot args (context 131,072 +
-   --kv-resident 20,480). Fix (posture, needle arm only, disclosed): PREFIX_CACHE_TOKENS=0 via the
-   mkcfg rig knob (m3b_mkcfg.py:157) — the battery legs are disjoint single-turn conversations,
-   the prefix pin buys nothing here. First attempt used SERVER_EXTRA, which reaches the wrapper
-   (argparse rejected it); the mkcfg knob is the supported path.
+   --kv-resident 20,480). Fix attempt 1 (posture, needle arm only, disclosed):
+   PREFIX_CACHE_TOKENS=0 via the mkcfg rig knob (m3b_mkcfg.py:157) — the battery legs are
+   disjoint single-turn conversations, the prefix pin buys nothing here. First attempt used
+   SERVER_EXTRA, which reaches the wrapper (argparse rejected it); the mkcfg knob is the
+   supported path. That alone did NOT clear it: the g348r3-needle arm with 0 pinned prefix
+   tokens still refused the 128k legs at the same place, so the binding constraint is the
+   shared VramPool envelope — geometry free_mib=1511 beside the 6314 MiB expert tier, and the
+   123k-token leg (~2.9 GiB of int8 KV at the observed ~24 KB/token all-layer rate) outruns the
+   ~1.5 GiB plus tier borrow (refusal measured at ~93k tokens ~ 2.3 GiB). Fix 2 (mkcfg named
+   change M7, needle arm only, disclosed): TIER_MIB env knob, needle arm runs TIER_MIB=4300 —
+   ~2.0 GiB more KV headroom; the battery scores recall and prompt_tokens, not expert-cache
+   throughput, and the coal/scale arms keep the banked 6394 tier for the 4C/4A comparisons.
 3. Census race (harness, fixed R7): stop_all pkills the wrapper then SIGKILLs the engine; the
    needle arm lost its shutdown census line to the race (coal/scale logs have it, needle's does
    not). m3b_run.sh now sleeps 10 s between the two.
 
-Re-run uses fresh slugs g348r3-needle / g348r3-coal / g348r3-scale (g348r2-* consumed), launched
-03:03:37Z. Gate 1 (00:51:28Z) and Gate 2 (02:30:29Z) stand; binaries unchanged
+Re-run uses fresh slugs g348r4-needle / g348r4-coal / g348r4-scale (g348r2-* and g348r3-*
+consumed), launched 03:11:14Z. Gate 1 (00:51:28Z) and Gate 2 (02:30:29Z) stand; binaries unchanged
 (serve 89e4e08f68a7f57a5a65f6ec54423410, core_test b314ee8a5ddd01185f83762659cfa91c).
