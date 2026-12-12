@@ -161,3 +161,56 @@ intended load; three harness defects, no engine regression found:
 Re-run uses fresh slugs g348r4-needle / g348r4-coal / g348r4-scale (g348r2-* and g348r3-*
 consumed), launched 03:11:14Z. Gate 1 (00:51:28Z) and Gate 2 (02:30:29Z) stand; binaries unchanged
 (serve 89e4e08f68a7f57a5a65f6ec54423410, core_test b314ee8a5ddd01185f83762659cfa91c).
+
+## Gate 3/4 board-1 round 2 (g348r4-*) verdict 03:35:47Z — HARD STOP, 3 binding FAIL
+
+CLAUSES: 3 binding FAIL, 74 PASS. Verbatim FAIL lines:
+
+    FAIL    [g348r4-coal] PRIME >= 2000                                    1987.4
+    FAIL    [g348r4-scale] canary 5/5                                      18/21
+    FAIL    [g348r4-scale] INTEGRITY 0 engine errors (log + boot ERR channel) 56
+
+Gate 3 (g348r4-needle) PASS in full: 12/12 recall, 0 request errors, no context-skip line,
+per-length prompt_tokens 18k:16,591 32k:31,664 64k:65,099 128k:123,083 (128k legs >= 120000 bar),
+NEEDLE-RC=0, zero IMA/CUDA/refusals, census leaks 0. Posture delta vs banked: PREFIX_CACHE_TOKENS=0
++ TIER_MIB=4300 (geometry free_mib 3589, expert_slots 2544) — disclosed above.
+
+Gate 4C (g348r4-coal, batch 4, waves 1,4, COALESCE=4, admission unset): every bar PASSes except
+PRIME — C1 dec 52.1 (== frozen g347r5-ctl 52.1), C4 wall 113.5 (<= 116.0), fleet 72.1 (>= 70.5),
+dec 76.8 (>= 72.0), fills 1.00, errs 0/0, canary 5/5, cross_leaks 0, verify_mismatch 0 (243
+checked), live_slots_min 3284 (>= 3200), coalesce_passes 3 (bco 9 segs 9 rows 14784), refused 0
+(census + admit), admit banner absent, graph repatch_failures 0 spin 0, INTEGRITY all zero.
+PRIME 1987.4 vs bar 2000 is a single boot-probe reading (prompt 16763, ttft 8434 ms); the scale
+arm booted five minutes later on the same rig and read PRIME 2013.4 (ttft 8326 ms) — a 1.3%
+boot-probe noise band straddling the bar. Proposed (awaiting ruling): one coal re-spend,
+g348r5-coal, to settle it.
+
+Gate 4A (g348r4-scale, batch 8, waves 1,2,4,6,8, COALESCE=4, admission unset):
+kGraphMaxT 8 engaged and clean — graph captures 6, active_keys 6 (T>=5 captured), replays 468,336,
+repatches 3,936, eager_fallbacks 0, repatch_failures 0, spin 0. Wave curve (wall/fleet/dec/fill):
+C1 46.0/44.5/52.1/1.00, C2 69.2/59.2/65.5/1.00, C4 115.3/71.1/75.5/1.00, C6 198.2/59.4/38.9/0.96,
+C8 94.4/54.2/26.8/0.67 (comp 5123 of 16384, reuse 39.7%); every wave errs=0. The two binding
+FAILs localize to one defect class: 10 boot-channel lines `co_chunk: slot N take X from pos Y
+crosses boundary Z` (e.g. slot 1 take 5120 from pos 16384 crosses boundary 16832 — a 448-token
+remainder given an 80-page take), all inside the C8 window (t_end 1797046195158 = 03:30:15Z),
+plus 36 main-log `finish error` wave-tele lines (produced 0, conc_max 0 — the wrapper retried, so
+bench errs stayed 0), canary 18/21, census refused 13. The coalesce census is
+bco_cmds 39 bco_adopted_full 0 coprefill_dedup_tokens 0 coalesce_passes 16 coalesce_segs 38
+coalesce_rows 100928 — the trips are on the PLAIN coalesce path (zero adoption, zero dedup), at
+batch 8, which §347 never measured (347 validated batch 4 waves 1,4 plus coldwave/draft50 boots).
+
+Classification for the ruling: the §348 diff does not touch run_coalesce_wave/co_chunk (the
+admission knobs were unset on this arm; kGraphMaxT is the decode-graph capture ceiling; the
+server.py change is the 503 map). The guard and planner are byte-identical to ctl 76a2d5ac
+(fd44802e + baa3c378 lineage). Proposed (awaiting ruling): one ctl scale arm g348r5-ctlscale
+(76a2d5ac binary, same posture) to settle regression-vs-pre-existing at batch 8.
+
+4B calibration inputs banked from this arm: tier dip floor 3856 MiB over 53 shrink / 19 grow
+lines (boot tier 6394); wave-8 live tier 4723 -> 6142 MiB (2944 -> 3708/3792 live slots);
+live_slots min 2506 over 115 tier-state lines; admit line refused_sla 0 refused_vram 0
+dec_ewma_ms 0.00 (knobs unset). Gate 4B (board2, ovl arms) NOT started — hard stop per contract.
+
+Harness notes this round: two m3b_run.sh processes orphaned after their board exited (stuck in
+post-ALL-DONE cleanup; one had to be killed by PID before relaunch, the other after the verdict —
+both killed by explicit PID, no engine interference; the trips above are from the ORIGINAL scale
+arm window, verified by t_end arithmetic).
