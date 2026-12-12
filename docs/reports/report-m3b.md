@@ -215,12 +215,19 @@ post-ALL-DONE cleanup; one had to be killed by PID before relaunch, the other af
 both killed by explicit PID, no engine interference; the trips above are from the ORIGINAL scale
 arm window, verified by t_end arithmetic).
 
-## Law candidate: the mkcfg prefix-cache pin starves long single-turn legs (capacity, pre-348)
+## Law candidate: KV minting is bounded by card free left behind by the expert tier (capacity, pre-348)
 
-Pinning prefix-cache 65536 tokens (1024 pages) starves single-turn legs above ~93k read-tokens
-into engine-level refusal — `ERR OVERLOADED the pool refused a KV page`
-(hydragen_v2_serve.cpp:1765, message since 3a5dd445; ctl server.py already maps OVERLOADED).
-This is a capacity interaction independent of §348 and the owner will care about it.
+Primary law (coordinator wording correction msg_e0be1b8fcb77): the VramPool budget of 3206 chunks
+(6412 MiB) is never the binding constraint on this card — minting is bounded by the card free that
+the expert tier leaves behind. Tier 6394 -> 1511 MiB free -> ~755-chunk mint ceiling, while the
+needle battery peaks at 816 chunks / 1632 MiB; the refusal (ERR OVERLOADED the pool refused a KV
+page, hydragen_v2_serve.cpp:1765, message since 3a5dd445) lands wherever peak KV holding crosses
+that ceiling. The RAM-upgrade A/B should read this variable (tier / card-free), not the cache pin.
+
+The prefix-cache pin (mkcfg default 65536 tokens = 1024 pages) is an aggravator that lowers the
+crossing point, not the mechanism: with PREFIX_CACHE_TOKENS=0 the 123k legs STILL refused at
+banked tier 6394, first leg between 86,016 and 93,184 read-tokens (r1 with the pin on: 93,184 and
+121,856). Independent of §348.
 
 Boarded arithmetic (coordinator order msg_3d525444b334):
 - VramPool census is identical across arms: chunk 2.00 MiB, budget 3206 chunks (6412 MiB) at
