@@ -87,12 +87,15 @@ PENDING (coal board).
   `m3a card after tier fill: 1547 MiB free` ... `bind fail ... (card free 65 MiB, bound 7 of 8)`).
   The probe has no tier guard (the shipped wave/PF_BORROW guard is serve-side), so the probe
   arms run at 5800 MiB. Serve arms stay at 6394 exactly as banked.
-- m3b_parity.py harness fix (00:58Z crash, disclosed): the first clone generated prompts with a
-  vocab map + random.sample over the full id range and pointed at a vocab json that does not exist
-  on ms01 (FileNotFoundError, parity hard-stop). Replaced with the banked lineage family
-  (m3a_parity.py:42-43: random.Random(334), randint(10, 5000) raw token ids over the stdin GEN
-  protocol) and the m3a ARGS cleaning (drop --expert-profile-save and --max-new, append
-  --max-new 32) - without both the banked sha256_T family could never reproduce.
+- Parity driver (disclosed, per coordination msg_25eec58ae67d): my hand-authored m3b_parity.py is
+  retired - it merged serve stderr into stdout and SIGTERM-killed the process group instead of
+  QUIT+wait, so census lines never printed, and its tok_lines check demanded 4 where the banked
+  family has 128 (18-defect FAIL at 01:09:14Z). The driver now used is m3b_parity2.py, a
+  BYTE-CLONE of the proven board7 driver /var/tmp/m3a-logs/m3a_parity.py (source md5
+  66477514a817fe7e5df614d3173d3a8d -> clone md5 44b4c6f5373fb70ba21d2e009569cf72): the diff is
+  header comment + CTL/CAND/OUT/HOLDER paths + parity-m3b.json + M3B sentinel names only. The
+  §348 admit census (v2 serve admit: refused_sla 0 refused_vram 0) is verified from
+  logs/<tag>.err after the run, not by editing the driver.
 - chain1d parity resume (harness, disclosed): gate1 PASSed 00:51:28Z and CTL-BUILD-OK landed
   00:58:24Z at the same binaries; only the parity harness changed after, so the resume re-runs
   parity only (m3b_chain1d.sh) instead of re-spending ~35 min of GPU on gate1 + ctl build. The
@@ -101,9 +104,9 @@ PENDING (coal board).
   arm bind-failing at 3 of 5 because it started while the dead graph arm's 5.9 GB was still being
   reclaimed (589 MiB free post-tier-fill vs 2107 for the graph arm). gate1 now waits for
   nvidia-smi used < 500 MiB (up to 120 s) before the ctl arm.
-- Harness clones (ms01, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity.py, m3b_chain1d.sh,
-  m3b_board1.sh, m3b_board2.sh, m3b_run.sh, m3b_mkcfg.py, table-m3b.py, m3b_clauses.py,
-  m3b_flood.py,
+- Harness clones (ms01, not repo): m3b_gate1.sh, m3b_build2.sh, m3b_parity2.py, m3b_chain1d.sh,
+  m3b_chain2.sh, m3b_board1.sh, m3b_board2.sh, m3b_run.sh, m3b_mkcfg.py, table-m3b.py,
+  m3b_clauses.py, m3b_flood.py,
   m3b_payload_{needle,flood}.sh — each carries its named-change header; the 347 artifacts
   (/var/tmp/hydragen-m3a, /var/tmp/m3a-logs, /var/tmp/opt347*) were read-only.
 - m3b_flood.py (scratch tool, not in the authorized 5): closed-loop NON-streaming poster so an
