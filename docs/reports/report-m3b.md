@@ -284,3 +284,50 @@ the calibrated floor doing its job, and the telemetry will say so. SLA_MAX_MS=55
 scale census mean 39.04 ms/window at C4-C8 bench shape: under the C=8 closed-loop flood windows
 stretch, and the calib arm (SLA_MAX_MS=999999, armed-never-trips) banks the actual dec_ewma_ms
 for the record.
+
+## Round 5 board 1 (g348r5-coal + g348r5-scale): coalesce_plan fix PROVEN; 0 binding FAIL after disclosed scorer fix C5
+
+Gate 1 re-run on the rebuilt binary (serve md5 c39185f29222656618e7758bbf8945d6, core_test
+f5c209693f3051014dabcc7818408e92): PASS 04:16-04:47Z - ctest failing set exactly {#142,#338};
+unit PASS with case-8 OK lines present ("shared pos0 16384: dedup 0, every take stays under
+boundary 16768", "dead segs[0]: leader selection + live dedup intact"); nm clean; py_compile
+repo+clone; 503 test rc=0; GRAPH8 bit-exact vs DEC_GRAPH=0 (captures 4 replays 104448
+repatch_fail 0 spin 0). Disclosure: the G5 informational pattern for case 8b prints lines=0
+because grep BRE reads the literal [0] in "segs[0]" as a character class; the binding unit PASS
+(0 failures) covers the CHECK and the OK line is verified present in unit-cand.log.
+Gate 2 re-run (byte-clone m3b_parity2.py): PASS 04:55:14Z - new binary reproduces the banked
+shas exactly: pinned 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d,
+unset 5994c3dc0af604fc..., shipped posture c9f9a30bb8b8a3aa...; n_T=128 nan=0 errored=[] on all
+arms; coalesce census zero + admit refused 0 everywhere. The coalesce_plan fix is byte-neutral
+on the default path, as expected (pos0==0 dedup behavior unchanged; single-stream parity never
+reaches the K>=2 branch).
+
+4C g348r5-coal (frozen comparator g347r5-ctl): EVERY bar PASS - PRIME 2014.5 (r4 1987.4 straddle
+now cleared), C1 dec 52.6 vs frozen 52.1 (floor 50.6), C4 wall 114.4 fleet 71.6 dec 76.1,
+c1/c4 fill 1.00, errs 0/0, canary 5/5 cross_leaks 0, verify_mismatch 0 (checked 253),
+live_slots_min 3307 (>= 3200), coalesce_passes 3 (bco 9 segs 9 rows 14848), refused 0 census +
+admit, armed banner ABSENT, repatch_fail 0 spin 0, INTEGRITY all 0, engine started 1.
+
+4A g348r5-scale (batch 8, PARALLEL_ARM=8): the fix's proving ground - boot ERR-channel
+crosses-boundary trips 10 -> 0; INTEGRITY 0 engine errors (r4: 56); canary 21/21 (r4: 18/21);
+fill 1.00 and errs 0 at EVERY wave C1/C2/C4/C6/C8 (r4: C6 0.96, C8 0.67); 0 HTTP 400, 0 5xx,
+0 silent drops; kGraphMaxT 8 engaged: captures 8 active_keys 8 replays 494,640 repatches 7248
+repatch_failures 0 eager_fallbacks 0 spin_wait_nodes 0; empirical C_knee = 8 (max C with fill
+1.00 + errs 0). C1..C8 curve (wall s / fleet tok/s / dec tok/s): C1 46.6/44.0/51.4,
+C2 69.6/58.8/65.1, C4 114.3/71.7/76.2, C6 183.1/67.1/72.2, C8 303.1/54.1/50.5. The C6/C8
+collapse is GONE: C6 dec 38.9 -> 72.2, C8 dec 26.8 -> 50.5, C8 fleet 54.2 -> 54.1 (flat),
+C8 perstream 8.0. live_slots min 2306 over 134 tier-state lines; tier dip floor 3464 MiB over
+65 shrink / 21 grow (boot 6394) - 4B(ii) calibration input, consistent with the boarded
+conflict: floor 5800 sits above most of the live range, refusals will dominate the vram arm.
+
+Harness named change C5 (scorer defect, disclosed): m3b_clauses.py scale-arm canary clause
+required the literal string "5/5"; the scale arm runs one canary set per wave (21 checks at 5
+waves), so the clause was unsatisfiable by arm shape - it could only ever FAIL (r4 read 18/21,
+a genuine engine failure, so the defect was masked). The ruling's 4A clause list does not
+include a canary bar at all; binding intent is all-canaries-pass. C5 replaces it with
+n_pass=*** >= 5 (coal arm keeps its literal 5/5 clause). Re-scored the BANKED g348r5
+artifacts read-only (no arm re-spend): CLAUSES 0 binding FAIL, VERDICT PASS
+(clauses-m3b-board1-r5-rescored.txt). Patch-process disclosure: two base64 pushes of the C5
+edit were mangled in transit (brace-token corruption in the label string) and one push omitted
+the stdin pipe; the final fix_c5c.py applied cleanly, py_compile OK; two dead assignment lines
+(np_, np_tot) from the partial attempt remain in the scorer, harmless.
