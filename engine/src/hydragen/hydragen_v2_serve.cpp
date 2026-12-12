@@ -63,6 +63,18 @@
 #include <thread>
 #include <vector>
 
+// §349 M3-3: the P3 bulk-open predicates and the --batch auto floor live in bulk_prefill.cpp (composition.hpp
+// is outside this item's authorized set), so this TU declares them the way hydragen_v2_core_test.cpp does.
+// One definition, three callers: the fit loop in bulk_open, the per-slot path here, and the unit test.
+namespace hydragen {
+int64_t v2_bulk_min_free_mib();
+int v2_bulk_open_headroom_action(int64_t free_mib, int64_t min_free_mib, int64_t tried_rows);
+int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
+bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
+int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
+int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+}  // namespace hydragen
+
 namespace {
 
 using namespace hydragen;
@@ -82,6 +94,7 @@ struct Options {
     std::string gdn_state = "bf16";
     int64_t max_context = 16384;
     int batch = 4;
+    bool batch_auto = false;           // §349 M3-3: --batch auto (the engine sizes the slots and the floor)
     bool hits = true;
     int64_t tier_mib = 0;            // 0: everything the pools leave, minus the reserve
     int64_t reserve_mib = 640;
@@ -160,7 +173,18 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--expert-profile") { if (!take("--expert-profile")) return false; o.expert_profile = v; i += 1; }
         else if (a == "--gdn-state") { if (!take("--gdn-state")) return false; o.gdn_state = v; i += 1; }
         else if (a == "--max-context") { if (!take("--max-context")) return false; o.max_context = atoll(v.c_str()); i += 1; }
-        else if (a == "--batch") { if (!take("--batch")) return false; o.batch = atoi(v.c_str()); i += 1; }
+        else if (a == "--batch") {
+            if (!take("--batch")) return false;
+            // §349 M3-3: `--batch auto` hands the slot count to the engine.  The shipped numeric form is
+            // untouched; the auto form takes the window ceiling (kWindowMaxT slots) and calibrates the
+            // admission floor from the tier the boot actually maps (main(), next to the geometry banner).
+            // Case-insensitive, because server.py and hand-postures both write it.
+            std::string lv = v;
+            for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (lv == "auto") { o.batch_auto = true; o.batch = (int) strata::kernels::kWindowMaxT; }
+            else o.batch = atoi(v.c_str());
+            i += 1;
+        }
         else if (a == "--expert-cache") { if (!take("--expert-cache")) return false; i += 1; }   // the tier is sized in MiB here
         else if (a == "--hits") o.hits = true;
         else if (a == "--no-hits") o.hits = false;
@@ -441,6 +465,11 @@ struct Engine {
     double sla_max_ms = 0.0;             // HYDRAGEN_V2_SLA_MAX_MS (0: inert)
     int64_t admit_min_tier_mib = 0;      // HYDRAGEN_V2_ADMIT_MIN_TIER_MIB (0: inert)
     int64_t refused_sla = 0, refused_vram = 0;
+    // §349 M3-3 P3: refusals the BULK PASS itself raises, because the card has no room for the pass's buffers
+    // or for the KV its next chunk claims.  The 348 boards could only count these as engine deaths (an
+    // ungated bulk dies in iq_embed_rows and leaves no census); this counter is what a structured refusal
+    // leaves behind instead.
+    int64_t refused_bulk = 0;
     // §331d: the expert tier's hit rate per WAVE, from the hook's per-stream counters (CompositionHook::
     // stream_expert_stats), bucketed by the widest window each request rode.  The engine-wide census line has
     // always been one blended number over both waves, which is why the frozen gate's "hit >= 85% at C1" clause and
@@ -1666,7 +1695,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // INSIDE that chunk at the boundary - so the checkpoint the next turn adopts is the same bytes, and the
     // window that follows carries one row: the cell that answers.
     const int64_t rem = E.hook.bulk_tail_enabled() ? (r.prompt_tokens - 1 - boundary) : 0;   // 0..pt-1
-    const int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
+    // path (the same shared predicate, so one arithmetic).  A wide open on a tier that cannot fund it steps
+    // down 7168 -> 5120/4096/3584 instead of forcing the shipped release path - and the release path is the one
+    // that lands the card at ~505 MiB free and dies in iq_embed_rows under a concurrent flood.  Inert while the
+    // mapped tier is >= 4256 MiB, which is every coal/C4 posture this repo gates, so the shipped arm is
+    // untouched; it fires on the cold-wave tiers (4150/4426/4738 MiB) the 347 boards named.
+    want_open = v2_pf_borrow_want_open(want_open, E.mc.experts().bytes());
     // §336-C2 (3): bulk_open releases the expert tier to fit its buffers, so a residency batch still writing
     // tier slots has to land before it.  This is also where a bulk pass stops the async pipeline for its own
     // duration: the window epochs after it start a fresh batch.
@@ -1684,6 +1720,22 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fflush(stderr);
     }
     if (!opened) {
+        // §349 M3-3 P3: a headroom refusal is a STRUCTURED refusal of this request, not a licence to drip the
+        // prompt through the window path - under a flood the window path holds the card at the same floor and
+        // the next bulk dies in the same place.  The caller's pass-level bulk_close (did_bulk is set before the
+        // call) is what closes the hook cleanly here, and end_slot("error") retires the slot's pages, so the
+        // refusal leaves 0 leaks.  Any OTHER bulk_open failure keeps the shipped fall-through untouched.
+        if (E.err.rfind("OVERLOADED bulk headroom", 0) == 0) {
+            size_t f_h = 0, t_h = 0;
+            if (cudaMemGetInfo(&f_h, &t_h) != cudaSuccess) f_h = 0;
+            const int64_t need_mib = v2_bulk_min_free_mib();
+            trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
+            std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
+                        f_h >> 20, (long long) need_mib);
+            std::fflush(stdout);
+            ++E.refused; ++E.refused_bulk;
+            return false;
+        }
         std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); falling back to window path\n",
                      (long long) want_open, E.err.c_str());
         std::fflush(stderr);
@@ -1733,6 +1785,36 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         if (tail > 0 && take + tail > E.hook.bulk_rows()) {
             if (take > pt) take -= pt;
             else tail = 0;   // cannot carry it: this request falls back to the shipped window tail
+        }
+        // §349 M3-3 P3(b): the pre-KV-chunk headroom check, BEFORE this chunk claims a page or a snapshot
+        // block.  The 348 flood arms showed what an ungated chunk does at concurrency: the pass opens, the
+        // chunk claims its KV, and the card runs out between the two - the pool guard answers with
+        // "refused a KV page" only after the buffers are already live, and the release-path arms died in
+        // iq_embed_rows instead.  A chunk that cannot leave the card its own KV plus the 384 MiB the pass's
+        // kernels run in is refused HERE, while the answer is still a 503.  Solo is never refused (the §348
+        // law), and the checkpoint cache is flushed first - the same pressure response the page-allocation
+        // failure path already makes - so the refusal only happens after the engine has paid for room.
+        {
+            int active_non_hold = 0;
+            for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
+            const int64_t chunk_kv_mib =
+                (int64_t) ((take + tail) * E.geo.bytes_per_token_all_layers() >> 20);
+            size_t f_k = 0, t_k = 0;
+            if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
+            if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                E.ckpt.clear();
+                ++E.prefix_pressure;
+                if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
+                if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
+                    trace_in("out ERR OVERLOADED bulk headroom (kv chunk)", "");
+                    std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
+                                f_k >> 20, (long long) (chunk_kv_mib + 384));
+                    std::fflush(stdout);
+                    ++E.refused; ++E.refused_bulk;
+                    return false;
+                }
+            }
         }
         // The snapshot block is allocated BEFORE the pages, because whether it exists decides how many pages
         // this chunk claims.  ck_save takes ownership of it at the seal (or retires it), so nothing here frees
@@ -2084,10 +2166,9 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
     }
     {
-        const int64_t tier_b = E.mc.experts().bytes();
-        if (want_open > 4096 && tier_b < (4256ll << 20))
-            want_open = tier_b >= (3600ll << 20) ? 5120
-                      : (tier_b >= (3100ll << 20) ? 4096 : 3584);
+        // §349 M3-3: the same shared predicate run_bulk_prefill_slot now calls - one arithmetic in one place,
+        // graded by the [m3_batch_auto_guard] unit instead of by eye.  Thresholds and results are unchanged.
+        want_open = v2_pf_borrow_want_open(want_open, E.mc.experts().bytes());
     }
     const bool pd = prime_diag();
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
@@ -3259,7 +3340,12 @@ int main(int argc, char** argv) {
     // predicates never fire and the shipped path stays byte-identical.  The stderr banner is the knob-
     // engagement proof the 4B arms read: an arm whose knob did not land shows no banner, not a silent miss.
     { const char* v = std::getenv("HYDRAGEN_V2_SLA_MAX_MS"); if (v && *v) E.sla_max_ms = std::atof(v); }
+    bool admit_floor_from_env = false;   // §349 M3-3: did the operator name the floor?
     E.admit_min_tier_mib = env_i64("HYDRAGEN_V2_ADMIT_MIN_TIER_MIB", 0);
+    // §349 M3-3: whether the operator named the floor.  --batch auto calibrates it from the boot tier ONLY
+    // when they did not - an explicit env always wins, including an explicit 0 (floor off).
+    { const char* v = std::getenv("HYDRAGEN_V2_ADMIT_MIN_TIER_MIB");
+      admit_floor_from_env = v && *v; }
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)
         std::fprintf(stderr, "v2 serve admit armed: HYDRAGEN_V2_SLA_MAX_MS=%.1f HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=%lld\n",
                      E.sla_max_ms, (long long) E.admit_min_tier_mib);
@@ -3573,6 +3659,22 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "prompt chunk: %lld cell%s (<=256: window rows per stream; >256: N_fresh > 256 routed "
                          "to BulkPrefillPass up to %lld rows)\n",
                  (long long) o.prefill_chunk, o.prefill_chunk == 1 ? "" : "s", (long long) o.prefill_chunk);
+    // §349 M3-3: --batch auto's admission floor, calibrated from the tier THIS boot mapped rather than from a
+    // number an operator typed.  The auto posture's law is that the engine keeps enough of the expert tier
+    // standing for the decode path while a bulk pass runs: three quarters of the boot tier, never below the
+    // 4,352 MiB the 348 boards showed funds, and never within 512 MiB of the boot figure (a floor that high
+    // refuses everything).  An explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins.  The banner is the
+    // engagement proof the 4A arm reads - a posture that did not land shows no line, not a silent miss.
+    if (o.batch_auto) {
+        const int64_t boot_tier_mib = (int64_t) (E.mc.expert_tier_bytes() >> 20);
+        // The precedence lives in the graded predicate, not in an if here: an explicit env passes straight
+        // through, an unset one calibrates.
+        E.admit_min_tier_mib = v2_auto_admit_floor(boot_tier_mib, E.admit_min_tier_mib, admit_floor_from_env);
+        std::fprintf(stderr, "v2 serve batch=auto -> slots=%d auto_admit_min_tier_mib=%lld (boot_tier=%lld MiB%s)\n",
+                     o.batch, (long long) E.admit_min_tier_mib, (long long) boot_tier_mib,
+                     admit_floor_from_env ? ", HYDRAGEN_V2_ADMIT_MIN_TIER_MIB explicit" : "");
+        std::fflush(stderr);
+    }
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
@@ -3782,8 +3884,9 @@ int main(int argc, char** argv) {
     // §348 M3-2: the admission census, its own line (the existing census formats are untouched).  Zero on
     // every unset-knob arm; the 4B proof arms read their refusals off this line, and dec_ewma_ms shows
     // the estimate the SLA predicate was pricing against at the last admission.
-    std::fprintf(stderr, "v2 serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f\n",
-                 (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms);
+    std::fprintf(stderr, "v2 serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f refused_bulk %lld\n",
+                 (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms,
+                 (long long) E.refused_bulk);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
