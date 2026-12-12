@@ -214,3 +214,33 @@ Harness notes this round: two m3b_run.sh processes orphaned after their board ex
 post-ALL-DONE cleanup; one had to be killed by PID before relaunch, the other after the verdict —
 both killed by explicit PID, no engine interference; the trips above are from the ORIGINAL scale
 arm window, verified by t_end arithmetic).
+
+## Law candidate: the mkcfg prefix-cache pin starves long single-turn legs (capacity, pre-348)
+
+Pinning prefix-cache 65536 tokens (1024 pages) starves single-turn legs above ~93k read-tokens
+into engine-level refusal — `ERR OVERLOADED the pool refused a KV page`
+(hydragen_v2_serve.cpp:1765, message since 3a5dd445; ctl server.py already maps OVERLOADED).
+This is a capacity interaction independent of §348 and the owner will care about it.
+
+Boarded arithmetic (coordinator order msg_3d525444b334):
+- VramPool census is identical across arms: chunk 2.00 MiB, budget 3206 chunks (6412 MiB) at
+  tier 6394 AND at tier 4300 — the budget is not tier-derived; minting is bounded by card free.
+- Banked tier 6394: expert_cache_mib 6314, card free_mib 1511 -> pool mint ceiling ~755 chunks.
+- A 123k leg = 123,083 tokens = 1,924 pages (page_tokens 64). Measured peak KV holding for the
+  battery: 816 chunks = 1,632 MiB (g348r4-needle census: minted 848, kv 816, free 32).
+  1,632 MiB > 1,511 MiB: at the banked tier the leg's KV footprint exceeds the card free the
+  expert tier leaves behind — the refusal is a real 12 GB KV/prefill limit, not a §348 effect.
+- Observed refusal points: r1 (pin 65536 on) at 93,184 and 121,856 read-tokens; r3 (pin off,
+  tier still 6394) first leg died between 86,016 and 93,184, second between 114,688 and 121,856.
+- Tier 4300 posture: card free 3589 -> mint ceiling ~1,794 chunks >= 848 peak -> 12/12 found.
+
+Disclosure of ordering: the TIER_MIB=4300 knob was spent before the coordinator's boundary mail
+landed. Per that boundary, the banked-tier (6394) result stands as the gate-3 capacity finding
+above; the g348r4-needle 12/12 pass is posture-dependent (PREFIX_CACHE_TOKENS=0 + TIER_MIB=4300)
+and is reported as such. Context and batch were never lowered.
+
+Harness named change R9 (this round): the STRAY guard now extends to m3b_run.sh itself, not just
+engines — after lock-take, any live `bash /var/tmp/m3b-logs/m3b_run.sh` belongs to a dead board
+and is killed by explicit PID with `ARM STRAY-RUNNER-KILLED pids=...` logged (a looping stale
+runner would otherwise re-arm inside the next board and poison census attribution). Applied to
+m3b_board1.sh and m3b_board2.sh, bash -n clean.
