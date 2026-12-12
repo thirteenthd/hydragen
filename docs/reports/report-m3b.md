@@ -637,3 +637,61 @@ Disclosure: first patcher push lost its stdin redirect (empty file, python no-op
 detected immediately (scorer absent), re-pushed with redirect - zero artifact impact; the
 empty `clauses-m3b-board2-r7-s2.txt` from that no-op run (`d41d8cd9...`) was overwritten by
 the real rescore (`572266c0...`). ms01 untouched otherwise: no lock, no process, GPU idle.
+
+## Round 9 S2-on-r6 rescore (ruling msg_16e7f207924f, banked on dev at de83f0cc, counter 305): round-choice deviation, VERDICT PASS
+
+Scorer chain with md5s (all byte-unchanged, re-proved on ms01 after the rescore):
+`m3b_clauses.py` `8c31ff0f5a562235d420a64ba2a4acd4` -> `_r5fix` `0e12e20af202b803e21d0e9b98376b49`
+(S1) -> `_r6` `b6bd8494b18029ba269f8d00ac9c84ee` -> `_r7` `5e732aea9578eaeb7b52674323752518` ->
+`_s2` `24b6093919eb50b930799652adf5c48c` -> NEW slug-only variant `m3b_clauses_s2r6.py`
+`6e41a95caf05898c5d2beb2a7aa03ea4` via `patch_s2r6.py`: 19 `g348r7` tokens swapped to
+`g348r6`, 13 changed lines, every changed line asserted to contain the slug token (line count
+identical, compile OK). Banked clause files byte-unchanged: `clauses-m3b-board1.txt`
+`1842288bd8af5dc3b40f78cd5723f800`, `clauses-m3b-board1-r5fix.txt` `6e86f0b1416e749b8e98727fd0074956`,
+`clauses-m3b-board2-r6.txt` `7c9f668ff38c9986ab0fcdedd5e2e0cf`, `clauses-m3b-board2-r7.txt`
+`7be3ac693c77a3a60160d811340e8533`, `clauses-m3b-board2-r7-s2.txt` `572266c029a851411a44adc72c29edcd`.
+Read-only rescore of banked g348r6-* artifacts (logs `strata-g348r6-ovl-{calib,sla,vram,q429}-fix.log{,.boot}`,
+flood JSONs); zero GPU re-spend, no engine start, no bench, no lock-take.
+
+Rescore output `clauses-m3b-board2-r6-s2.txt` md5 `5c358d5e9f18d66a8e2df8ece7141eb3`:
+**CLAUSES: 0 binding FAIL / VERDICT: PASS**. Binding clause results (per arm; the two
+per-request flood-row report lines are in the banked output file):
+
+```
+  PASS [g348r6-ovl-calib] S2 fill_200 == 1.0                    n200=13 fill=1.0
+  PASS [g348r6-ovl-calib] S2 zero 400 / zero 5xx other          0 / 0
+  PASS [g348r6-ovl-calib] S2 census refused_sla==0 and refused_vram==0  0/0 (admit line live, dec_ewma_ms 28.62)
+  PASS [g348r6-ovl-calib] S2 ungated-bulk OOM/restarts (report-only, M3-3 P3)  oom=3 started=4
+  PASS [g348r6-ovl-sla]   >=2 admitted 200 with fill 1.00       n200=16 fill=1.0
+  PASS [g348r6-ovl-sla]   S2 refused_sla responses all Retry-After:1 + code overloaded  refused_sla=2 ra1=27 code=27
+  PASS [g348r6-ovl-sla]   refused_sla > 0                       2
+  PASS [g348r6-ovl-sla]   S2 death-window unmapped 503s (report-only, M3-3 P3)  unmapped=5 err_codes=['None']
+  PASS [g348r6-ovl-sla]   zero 400 / zero 5xx other / zero conn errors  0 / 0 / 0
+  PASS [g348r6-ovl-sla]   S2 engine started (report-only, M3-3 P3)  started=2
+  PASS [g348r6-ovl-sla]   leaks 0 / 0 IMA / 0 CUDA-side         0 / 0 / 0
+  PASS [g348r6-ovl-vram]  excess 503 all Retry-After:1 + code overloaded  n503=40 ra1=40 code=40 (ZERO clause edits)
+  PASS [g348r6-ovl-vram]  refused_vram > 0                      40
+  PASS [g348r6-ovl-vram]  zero 400 / zero 5xx other / zero conn errors  0 / 0 / 0
+  PASS [g348r6-ovl-vram]  engine started <= 1 (zero restarts)   1
+  PASS [g348r6-ovl-vram]  leaks 0 / 0 IMA / 0 CUDA-side         0 / 0 / 0
+  PASS [g348r6-ovl-q429]  excess 429 all code admission_full    n429=24 code=24
+  PASS [g348r6-ovl-q429]  S2 all 429 rows Retry-After:1         n429=24 ra=['1']
+  PASS [g348r6-ovl-q429]  S2 fill_200 == 1.0                    n200=5 fill=1.0
+  PASS [g348r6-ovl-q429]  S2 census refused_sla==0 and refused_vram==0  0/0 (admit line live)
+  PASS [g348r6-ovl-q429]  S2 503s pool-guard + death-window (report-only, M3-3 P3)  n503=43 mapped_overloaded=13
+  PASS [g348r6-ovl-q429]  zero 400 / zero 5xx other / zero conn errors  0 / 0 / 0
+  PASS [g348r6-ovl-q429]  S2 engine started (report-only, M3-3 P3)  started=5
+  PASS [g348r6-ovl-q429]  leaks 0 / 0 IMA / 0 CUDA-side         0 / 0 / 0
+```
+
+MANDATORY DISCLOSURE (v), verbatim from the ruling, for the merge message + ledger alongside
+(i)-(iv): "S2 closure scored on banked g348r6-* (shipped TIER_MIB=6394, where all four arms
+captured live admit censuses, n200 fill_200=1.0, and leaks=0) rather than negative-P1 r7
+(TIER_MIB=4300, where dynamic KV expanded into the freed ~2 GiB before bulk_open, pinning card
+free at ~505 MiB and causing 6x OOM deaths before census). The r6-vs-r7 inversion is banked
+verbatim as the empirical motivation for M3-3 P3 (bulk-open free-headroom guard)."
+
+Note for the merge author: the calib report line prints dec_ewma_ms=None because the scorer's
+census_val regex is integer-anchored and the shipped value is 28.62 (float); report-only line,
+zero effect on any binding clause - the raw admit line is quoted above. No merge executed here:
+the --no-ff merge / prune / ff-sync / closure sequence belongs to coordination per ruling.
