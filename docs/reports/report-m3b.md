@@ -356,3 +356,53 @@ arms + calib, SLA_MAX=55.0 TIER_MIN=5800) was already launched 08:02Z pre-relay 
 Architect calibration note: SLA_MAX=55.0 sits cleanly in the C4 ~44 ms/win vs C6/C8 83-158 ms/win
 gap - the earlier 4B floor-conflict board is moot for arm (i); arm (ii) keeps the measured-tier
 calibration rule with the final TIER_MIN disclosed.
+
+## Board 2 (g348r5-ovl-calib/sla/vram/q429) verdict 09:20:52Z — HARD STOP, 8 binding FAIL
+
+FAIL clauses verbatim (clauses-m3b-board2.txt, scored by the restored original scorer):
+  FAIL    [g348r5-ovl-sla] >=2 admitted 200 with fill 1.00               n200=30 fill=0.7
+  FAIL    [g348r5-ovl-sla] zero connection errors (no silent drops/crashes) 5
+  FAIL    [g348r5-ovl-vram] zero connection errors (no silent drops/crashes) 5
+  FAIL    [g348r5-ovl-q429] excess 429 all code admission_full           n429=0 code=0
+  FAIL    [g348r5-ovl-q429] zero 503 (admission knobs unset)             n503=48
+  FAIL    [g348r5-ovl-q429] engine started <= 1 (zero restarts)          6
+  FAIL    [g348r5-ovl-q429] leaks 0                                      no census
+  FAIL    [g348r5-scale] canary 5/5                                      21/21
+
+Clause 8 is the KNOWN S1 clause typo re-scoring board1's scale arm inside the board2 scorer run
+(the board2 run used the restored original scorer per relay msg_e3faed123b2e; the S1 clone
+already PASSes it 21/21 in clauses-m3b-board1-r5fix.txt). Seven real FAILs, three causes:
+
+CAUSE 1 - flood posture breaches the bulk envelope at tier 6394 (calib + q429 engine deaths).
+The C=8 x ~20K-token closed-loop flood with coalesce ON merges waiting prompts into one bulk
+wave (boot: "coalesce: 3 waiting prompt(s) (58610 tokens) read with this request's 19554");
+bulk opens 1792 rows with "free 987 MiB of 12150 MiB" against total_need 2059 MiB and dies
+"iq_embed_rows: out of memory" (engine exit 1). calib: 6 engine starts, 48/48 503 WITHOUT
+Retry-After/overloaded (server.py engine-stopped path, not the 348 map), census never printed.
+q429: same death x6. This is the same card-free law as the needle battery, now on the BULK side:
+tier 6394 leaves ~1511 MiB card free; the flood's coalesced wave needs ~2059 MiB at bulk open.
+The gate-armed arms survived BECAUSE the gates throttled admission (refused_sla 13,
+refused_vram 32) and kept waves inside the envelope - the 348 gate is what kept those engines
+alive.
+
+CAUSE 2 - the q429 clause is unsatisfiable at arm shape. server.py admission_limit =
+max(1, engine.batch) + max_queue (server.py:5106-5108); the arm ran --batch 8 --max-queue 0 ->
+limit 8; the flood runs exactly C=8 closed-loop, so the 9th concurrent request never exists and
+reserve_inference never returns False: n429=0 by construction. 429 proof needs flood C >
+batch + max_queue (e.g. C=12 vs batch 8 + queue 0, or batch 4 + queue 0 at C=8).
+
+CAUSE 3 - flood client/payload artifacts (sla + vram arms). (a) 5 TimeoutError per arm at the
+flood tool's 900 s per-request timeout: queueing math under 48 x ~20K-token prompts
+(~960K prompt tokens at ~2000 tps prefill) - late-round requests wait > 900 s. (b) fill_200
+counts 200s with completion_tokens EXACTLY == max_tokens 512; random-word prompts make the
+model EOS at 511 sometimes (sla 21/30 exact, vram 8/14) - fill 0.7 / 0.571.
+
+WHAT THE 4B ARMS DID PROVE (where the engine survived): the 348 overload map works end to end.
+sla arm: HYDRAGEN_V2_SLA_MAX_MS=55.0 armed, refused_sla 13, ALL 13 503s carry Retry-After: 1
+AND code overloaded, n200=30 with prompt_tokens_min 19434, 0 HTTP 400, 0 5xx_other, 0 restarts,
+census leaks 0. vram arm: HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=5800 armed, refused_vram 32, ALL 29
+503s correctly mapped, 0 400, 0 restarts. admit census lines present on both armed arms;
+dec_ewma_ms 17.61 (sla) / 15.13 (vram) banked as the calibration record. The calib arm's
+intended calibration census is LOST (engine died) - the sla/vram dec_ewma_ms lines replace it.
+TIER_MIN used: 5800 exactly as ruled (measured-tier rule banked: wave-8 live range 4723-6142,
+board min tier 3464); refusals dominated as boarded.
