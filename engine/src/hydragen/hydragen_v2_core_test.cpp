@@ -36,6 +36,22 @@
 #include <limits>
 #include <chrono>
 
+// §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
+// (composition.hpp is outside this item's authorized set).  They are declared here, OUTSIDE the anonymous
+// namespace below, exactly as hydragen_v2_serve.cpp declares them: this TU links hydragen_v2_core, which
+// compiles bulk_prefill.cpp, so every CHECK in test_m3_batch_auto_guard grades the arithmetic the shipped
+// fit loop and the shipped per-slot path actually run - not a shadow of it.  (A `namespace hydragen` block
+// placed inside the anonymous namespace would shadow ::hydragen for the whole test body - the first build
+// of this test failed exactly that way at the Dflash2Drafter site.)
+namespace hydragen {
+int64_t v2_bulk_min_free_mib();
+int v2_bulk_open_headroom_action(int64_t free_mib, int64_t min_free_mib, int64_t tried_rows);
+int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
+bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
+int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
+int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+}  // namespace hydragen
+
 namespace {
 
 using namespace hydragen;
@@ -948,19 +964,8 @@ static void test_m3_admit() {
     OK("admission predicate: solo immune, SLA/VRAM trips, unset inert");
 }
 
-// §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates.  These live in bulk_prefill.cpp
-// (composition.hpp is outside this item's authorized set), declared here exactly as hydragen_v2_serve.cpp does:
-// this TU links hydragen_v2_core, which compiles bulk_prefill.cpp, so every CHECK below grades the arithmetic
-// the shipped fit loop and the shipped per-slot path actually run - not a shadow of it.
-namespace hydragen {
-int64_t v2_bulk_min_free_mib();
-int v2_bulk_open_headroom_action(int64_t free_mib, int64_t min_free_mib, int64_t tried_rows);
-int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
-bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
-int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
-int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
-}  // namespace hydragen
-
+// §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates are declared at the top of
+// this file (outside the anonymous namespace); see the note there for why they live in bulk_prefill.cpp.
 static void test_m3_batch_auto_guard() {
     std::printf("[m3_batch_auto_guard]\n");
     using hydragen::v2_auto_admit_min_tier_mib;
