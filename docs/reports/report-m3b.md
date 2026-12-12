@@ -331,3 +331,24 @@ artifacts read-only (no arm re-spend): CLAUSES 0 binding FAIL, VERDICT PASS
 edit were mangled in transit (brace-token corruption in the label string) and one push omitted
 the stdin pipe; the final fix_c5c.py applied cleanly, py_compile OK; two dead assignment lines
 (np_, np_tot) from the partial attempt remain in the scorer, harmless.
+
+## Board 1 r5 CLOSED FULL PASS (Architect ruling msg_7dbae7c3135e banked at 2a72c987, relay msg_7eea831884ba): named change S1 clone rescore
+
+Ordering disclosure: my C5 in-place scorer fix + rescore ran BEFORE the hold mail landed; on the
+ruling I RESTORED m3b_clauses.py to the pre-C5 original (md5 8c31ff0f5a562235d420a64ba2a4acd4)
+and produced the ruling's clone form instead. The pre-ruling rescore file
+clauses-m3b-board1-r5-rescored.txt remains on disk as a process artifact; the authoritative
+artifact is clauses-m3b-board1-r5fix.txt.
+S1: clone scorer m3b_clauses_r5fix.py (md5 0e12e20af202b803e21d0e9b98376b49) = original scorer
+with ONLY the scale-arm canary expectation 5/5 -> 21/21 (clause label bumped to match,
+disclosed). Banked original verdict clauses-m3b-board1.txt UNTOUCHED (md5
+1842288bd8af5dc3b40f78cd5723f800). Read-only rescore of the banked g348r5-coal/g348r5-scale
+artifacts: clauses-m3b-board1-r5fix.txt (md5 6e86f0b1416e749b8e98727fd0074956):
+CLAUSES 0 binding FAIL, VERDICT PASS.
+Board 1 CLOSED FULL PASS with the Architect's verbatim numbers: coal PRIME 2014.5 / C4 114.4 s /
+fleet 71.6 / dec 76.1; scale canary 21/21, 0 co_chunk, 0 engine errors, fill 1.00 C1..C8,
+captures 8 / replays 494,640 / repatch_failures 0 / spin 0. Board 2 (Gate 4B three overload
+arms + calib, SLA_MAX=55.0 TIER_MIN=5800) was already launched 08:02Z pre-relay and continues;
+Architect calibration note: SLA_MAX=55.0 sits cleanly in the C4 ~44 ms/win vs C6/C8 83-158 ms/win
+gap - the earlier 4B floor-conflict board is moot for arm (i); arm (ii) keeps the measured-tier
+calibration rule with the final TIER_MIN disclosed.
