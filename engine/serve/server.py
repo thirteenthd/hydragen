@@ -1734,6 +1734,12 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        # §348 M3-2 round 6 (ruling C): an OpenAI-body ignore_eos that is present and truthy rides the
+        # request line as ignore_eos=1 (hydragen_v2_serve.cpp reads it); absent or false/0 sends NOTHING,
+        # so the shipped default path stays byte-identical (rule #4402).
+        ie = sampling.get("ignore_eos")
+        if (isinstance(ie, bool) and ie) or (isinstance(ie, int) and not isinstance(ie, bool) and ie != 0):
+            keys += " ignore_eos=1"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
