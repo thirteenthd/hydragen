@@ -444,6 +444,69 @@ Forensic gap noted for the hardware pass: `clocks.max.sm` reports the hardware m
 so the service's `--max-clock 1650` ceiling is **not** observable from that field — only the
 `--min-clock 210` floor is (idle SM = 210 MHz).
 
+## 5f. R1 ruling implemented — quiesce wrapper built, staged, NOT armed (bank-then-arm)
+
+Architect ruling (relayed by coordination `msg_e08e958e7a39`): **R1 approved**, **R2 (`-pl` cap)
+rejected** — the 260 W + 1650 MHz baseline clamp stays exactly as shipped and this worker touches no
+power setting; **strict 1-strike circuit breaker** — one power-off under R1 hard-stops all GPU arms and
+holds for the owner hardware/PSU pass, no retries; **Gate 1 STANDS** — it PASSed in full at
+`16:23:38Z` on the unchanged binaries (md5s re-proved after both reboots) and the crash landed 48 s
+after the verdict, so it is **not** re-run and the chain **resumes at Gate 2 parity** under R1.
+
+> Correction to §5c: the sentence there that "the scored Gate 1 is the next run on a clean box" is
+> superseded by this ruling. The scored Gate 1 **is** the `15:52:50Z → 16:23:38Z` run on the unchanged
+> binaries; the `19:18:38Z` re-run remains disclosure only and is not needed for the bar.
+
+**R1 spec verbatim as implemented** (harness-only, zero engine/bar changes), between EVERY engine/probe
+invocation: (a) wait until zero `hydragen_v2_*` processes remain; (b) poll `nvidia-smi` until
+`memory.used <= 512 MiB` **and** `utilization.gpu <= 5 pct`; (c) verify host `MemAvailable >= 40 GiB`;
+(d) sleep **5 s** to let VRAM/P-state settle before execing the next binary. `ramwatch.sh` stays active
+throughout. One implementation only: `/var/tmp/m3c-logs/m3c_quiesce.sh`, called by the chain driver at
+stage boundaries, by the parity driver per leg, by every board `arm()`, and by the Gate-1 probe between
+its two arms. Worker additions beyond the spec, both named and overridable: `QUIESCE_MAX_WAIT_S=300`
+(timeout returns 1 → caller hard-stops, never launches anyway), `QUIESCE_POLL_S=10`, and a **boot-id
+breaker** — if `/var/tmp/m3c-logs/boot-id.txt` differs from the live boot id the gate returns 3, so a
+re-armed chain cannot walk past a reboot.
+
+**Wrapper diff = before → after md5s** (local md5 == ms01 md5 for every file; CRLF strip caused no
+drift):
+
+| file | before (armed, still live) | after (staged, not armed) |
+|---|---|---|
+| `m3c_quiesce.sh` | — (new) | `e24bf31b6f4a116d2d95f6c4c927f4b0` |
+| `m3c_chain.sh` → `m3c_chain_r1.sh` | `6ceeb7ef842f7a56122f4c2bf107f80d` | `777df65f8c16bb279116b2dda5db91cf` |
+| `m3c_gate1.sh` | `9c0d3e4ccde281a5c26eb71ff395aab9` | `68dfa128d31b813cca1f675d81de3ced` |
+| `m3c_parity2.py` | `17218586b36ba8dec39b46767ae7aa7a` | `58e76e3f16f7fffeac40055f016b4065` |
+| `m3c_board1.sh` | `663776e7c259df743193707d9c36d56f` | `cca60a2d566998d3e1ce144e64cf2ab5` |
+| `m3c_board2.sh` | `76051bea096e53dda23be2747c3a9f11` | `998d0f282f9b913ecf499b0a67e24694` |
+| `m3c_board3.sh` | `015af58a713050a1b26812d5c20da6ea` | `ca5932e74599db3d22e81009288ac151` |
+
+Named changes per file: chain → resume at Gate 2 with a `GATE1: [STANDS …]` record line, gate at
+`pre-gate2 / pre-gate3 / pre-gate4 / pre-board3`, ramwatch auto-ensure, boot-id printed at start.
+parity → `quiesce()` helper delegating to the gate script + a gate call before every leg exec, failure
+breaks the leg loop (missing legs make the verdict FAIL, never a silent skip). boards → gate call
+immediately after `ARM lock-taken`, before the engine exec; failure prints `ARM QUIESCE-FAIL` and exits
+1. gate1 → the r2 ad-hoc `24 × 5 s until memory.used < 500` loop replaced by the shared gate at both
+probe arms (carried safety patch; Gate 1 is not re-run under this ruling).
+
+**Bank-then-arm respected.** All seven files are staged in `/var/tmp/m3c-logs/r1/` and the **live armed
+harness is byte-unchanged** (re-checked after staging: `6ceeb7ef / 9c0d3e4c / 17218586 / 663776e7 /
+76051bea / 015af58a`). Nothing was launched. Arming is a `mv` of the staged files into place, done only
+after coordination banks these md5s on dev.
+
+**Gate proven on the live idle box** (launches nothing): clear path
+`QUIESCE dryrun-clear: clear procs=0 gpu_used=9MiB gpu_util=0pct host_avail_kb=61952676 after 0s;
+settling 5s` → `OK`, `GATE-RC=0`; breaker path with a faked prior boot id
+`BREAKER dryrun-breaker: boot-id changed prev=00000000-dead-beef-… now=aad5bb3d-71bb-45de-… - the box
+rebooted mid-chain; 1-strike breaker, no GPU arm may proceed` → `BREAKER-RC=3`, boot id then restored to
+`aad5bb3d-71bb-45de-ba0b-69bd61707492`. The per-leg Python call path is compile-verified under
+`~/hydragen-live-venv/bin/python3` (`PYCOMPILE-OK-ms01`) and delegates to the proven gate script; the
+call itself has not been exercised because that would boot an engine before the bank.
+
+Merge note: the ruling restates the pre-authorized `--no-ff` merge. Nothing has been merged, pruned or
+ff-synced by this worker; the merge will be executed only after all four gates PASS and after
+coordination's go-ahead in the bank-then-arm sequence.
+
 ## 6. Gates
 
 PENDING — filled in as each gate lands (§7 defects, §8 what is left).
