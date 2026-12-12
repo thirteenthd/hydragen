@@ -2431,4 +2431,8 @@ MD5 CHAIN armed -> staged (local == ms01, no CRLF drift; live armed harness re-c
 
 SCORED-GATE1 RECORD CORRECTED (worker self-disclosure, adopted): the scored Gate 1 is the 15:52:50Z-16:23:38Z run on the unchanged binaries (cand 53e6280e/d2d499b0, comparator 97f8e669/8c3f4b5c); the 19:18:38Z re-run remains disclosure only. Packet section 5f at d7fec5ca on feat/m3-batch-auto-bulk-guard-349. ARM GO: worker installs staged files (mv), arms Gate 2 parity with g349 slugs under R1, ramwatch live throughout; 1-strike breaker in force; no -pl change of any kind. counter 309.
 
+## 352. 349 R1 md5 correction (worker self-disclosed, supersedes the chain-driver md5 in 351)
+
+m3c_chain_r1.sh staged FINAL md5 is e96ede49ab2b88fca75424c6f8417420, not 777df65f8c16bb279116b2dda5db91cf banked in 351; progression for the record: 4327f262315182ee5e3f702711245730 (prepared draft, proposed thresholds) -> 777df65f8c16bb279116b2dda5db91cf (spec-aligned) -> e96ede49ab2b88fca75424c6f8417420 (final, settle-20 export). All other 351 md5s unchanged and confirmed: quiesce e24bf31b, gate1 68dfa128, parity2 58e76e3f, board1 cca60a2d, board2 998d0f28, board3 ca5932e7, crashcap 3eb07241. Alignment verified point by point: used<=512 MiB AND util<=5 pct (GPU_FREE_MIN_MIB draft gone), MemAvailable >= 41943040 kB exact, per-leg quiesce in parity2 leg loop with leg-loop break on gate failure, QUIESCE_SETTLE_S=20 exported by chain, ramwatch auto-ensure, boot-id breaker RC=3. Live armed harness re-checked byte-unchanged pre-arm. Packet 5f at 169eacbc. ARM GO re-issued against this final chain. counter 310.
+
 
