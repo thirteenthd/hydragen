@@ -892,6 +892,32 @@ static void test_coalesce_plan() {
                 for (int si : c.seg) CHECK(si != 1, "the dead segment must not ride any chunk");
         OK("dead segment excluded from every chunk; live dedup intact");
     }
+    {   // (8a) §348 round-5 regression (the batch-8 C8 shape that tripped the co_chunk
+        // boundary guard): >=2 live slots share a NON-ZERO pos0.  Phase-1 dedup is gated
+        // on pos0 == 0, so dedup is refused and no chunk may cross boundary 16768.
+        auto segs = build(4, 16832, 16384, 16384);
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 7168);
+        CHECK(p.dedup_prefix == 0, "shared NON-ZERO pos0: dedup must be 0, got %lld",
+              (long long) p.dedup_prefix);
+        CHECK(p.leader_prefix.empty(), "no leader prefix when pos0 != 0");
+        CHECK(invariants(p, segs, 7168), "packing invariants (8a)");
+        OK("shared pos0 16384: dedup 0, every take stays under boundary 16768");
+    }
+    {   // (8b) dead segs[0] (prompt_tokens 64, boundary 0) with 3 live peers: the leader
+        // is the first LIVE segment and every comparison uses segs[leader], not segs[0].
+        auto segs = build(4, 1024, 1024, 0);
+        segs[0].prompt_tokens = 64;
+        Plan p = CompositionHook::coalesce_plan(segs, pt, 8192);
+        CHECK(p.dedup_prefix == 960, "live peers dedup among themselves to 960, got %lld",
+              (long long) p.dedup_prefix);
+        CHECK(!p.leader_prefix.empty() && p.leader_prefix[0].seg[0] == 1,
+              "the leader must be the first live segment (index 1), not the dead segs[0]");
+        CHECK(invariants(p, segs, 8192), "packing invariants (8b)");
+        for (const auto* group : {&p.leader_prefix, &p.passes})
+            for (const auto& c : *group)
+                for (int si : c.seg) CHECK(si != 0, "the dead segs[0] must not ride any chunk");
+        OK("dead segs[0]: leader selection + live dedup intact");
+    }
 }
 
 // §348 M3-2: the admission predicate unit.  hydragen_v2_serve.cpp's handle_line calls the SAME

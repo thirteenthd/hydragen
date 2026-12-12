@@ -293,19 +293,29 @@ public:
             at[i] = segs[i].pos;
             live[i] = (boundary[i] > segs[i].pos) ? 1 : 0;
         }
-        if (K >= 2) {
+        // §348 round-5 ruling (latent §347 bug, exposed at batch 8): resolve the
+        // leader (first live segment) BEFORE the >=2-live check, compare against
+        // segs[leader] not segs[0] (segs[0] may be dead), and scan L from
+        // pos0 = segs[leader].pos with lp relative to pos0.  Phase-1 dedup is
+        // gated on pos0 == 0, matching the serve-side adoption gate (f->pos == 0,
+        // hydragen_v2_serve.cpp:2149); with the scan bounded by bmin this makes
+        // end = pos0 + dedup_prefix <= bmin by construction, so leader_prefix
+        // chunks can never schedule takes past a page boundary.
+        size_t leader = K;
+        int64_t n_live = 0;
+        for (size_t i = 0; i < K; ++i) if (live[i]) { if (leader == K) leader = i; ++n_live; }
+        if (n_live >= 2) {
+            const int64_t pos0 = segs[leader].pos;
             bool same = true;
-            int64_t bmin = 0;
-            bool first = true;
+            int64_t bmin = boundary[leader];
             for (size_t i = 0; i < K; ++i) {
                 if (!live[i]) continue;
-                if (first) { bmin = boundary[i]; first = false; }
-                if (segs[i].pos != segs[0].pos) same = false;
+                if (segs[i].pos != pos0) same = false;
                 bmin = std::min(bmin, boundary[i]);
             }
-            if (same && !first) {
-                const int32_t* a = segs[0].toks;
-                int64_t L = 0;
+            if (same && pos0 == 0) {
+                const int32_t* a = segs[leader].toks;
+                int64_t L = pos0;
                 while (L < bmin) {
                     bool eq = true;
                     for (size_t i = 0; i < K && eq; ++i)
@@ -313,13 +323,11 @@ public:
                     if (!eq) break;
                     ++L;
                 }
-                int64_t lp = (L / pt) * pt;
+                int64_t lp = ((L - pos0) / pt) * pt;
                 if (lp >= min_dedup) out.dedup_prefix = lp;
             }
         }
         // leader prefix: the first live segment reads [pos, pos+dedup_prefix) alone.
-        size_t leader = K;
-        for (size_t i = 0; i < K; ++i) if (live[i]) { leader = i; break; }
         if (out.dedup_prefix > 0 && leader < K) {
             const int64_t end = segs[leader].pos + out.dedup_prefix;
             while (at[leader] < end) {
