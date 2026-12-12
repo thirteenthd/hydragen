@@ -521,9 +521,85 @@ Merge note: the ruling restates the pre-authorized `--no-ff` merge. Nothing has 
 ff-synced by this worker; the merge will be executed only after all four gates PASS and after
 coordination's go-ahead in the bank-then-arm sequence.
 
+## 5g. R1 armed — Gate 2 PASS, Gate 3 one binding FAIL, chain hard-stopped
+
+**Armed at `21:10:11Z`** after the bank (`81b6968f`, counter 309): the seven staged files were `mv`'d
+into place and the armed md5s re-read on ms01 equal the banked chain exactly (`e24bf31b / e96ede49 /
+68dfa128 / 58e76e3f / cca60a2d / 998d0f28 / ca5932e7`). Run-2 artifacts rotated, not deleted
+(`m3c-chain-status.txt.run2`, `parity-m3c.out.run2`). Same-binary md5s re-printed at launch
+(`53e6280e / d2d499b0 / 97f8e669 / 8c3f4b5c`).
+
+**R1 held.** Ten quiesce gates were crossed — `pre-gate2`, all eight parity legs, `pre-gate3`, and both
+board-2 `arm()` gates — and the box survived every engine-boot boundary that killed the two earlier
+runs. No power-off, no reboot: boot id unchanged (`aad5bb3d-71bb-45de-ba0b-69bd61707492`), post-run
+state GPU 9 MiB / 0 % / 35.10 W, `bench.lock` free, zero `hydragen_v2_` processes, ramwatch still live
+(pid 4071). The 1-strike breaker was never armed.
+
+**Gate 2 = PASS** (`VERDICT: PASS`, 8/8 legs): byte-identity `ctl==cand0==cand1` on both pinned
+families — `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc` —
+census `refused 0` on all 8 legs, admit `refused_bulk 0` on the 4 candidate legs (comparator legs SKIP:
+that field does not exist at `8b2de81b`).
+
+**Gate 3 — the P3 OOM class is gone, but one clause FAILs.** Both arms at `TIER_MIB=6394`, `--batch 8`,
+COALESCE-prefill unset (census `coalesce_passes 0`, identical to the 348 r6 reference arms), admission
+knobs unset:
+
+| arm | 200 | 503 | 429 | 400 | 5xx-other | conn-err | OOM | starts | leaks | refused_bulk |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `g349-p3-calib` C=8 | 6 | 42 (all `Retry-After: 1` + `code overloaded`) | 0 | 0 | 0 | 0 | **0** | 1 | 0 | 42 |
+| `g349-p3-q429` C=12 `--max-queue 0` | 6 (fill 1.0) | 42 (all structured) | 24 (all `code admission_full`) | 0 | 0 | 0 | **0** | 1 | 0 | 42 |
+
+Reference: the same flood on the pre-349 binary at r7 produced `0x200` with six engine deaths; at r6
+(TIER_MIB=4300) it produced fill 1.0 with 13/5 admitted requests. The candidate's headroom banner is
+present in both arms (`bulk: open headroom guard (§349 P3): HYDRAGEN_V2_BULK_MIN_FREE_MIB=512 MiB`),
+`tier-released-opens 0`, `bulk-open-lines 48/49`.
+
+**Binding FAIL — `gate3-calib fill-200`: fill_200 0.8333 (5/6).** One admitted request (round 3,
+seed 1003, `prompt_tokens 19481`) returned HTTP 200 with `completion_tokens 503` of `max_tokens 512`.
+Engine tele: `v2 tele wave: slot 0 conc_max 1 … prompt 19481 produced 505 finish cancel`. The line
+immediately before it is the shipped capacity guard: `v2 vram guard (§336-A): shrank expert tier
+(6314 MiB -> 6034 MiB, 3791/3650 live slots); card free 233 -> 513 MiB (floor 512 MiB)` — the card fell
+to 233 MiB free and the tier shrink dropped 1,141 live slots while that decode was in flight. This is
+**not** the §349 refusal path: all 42 §349 refusals are `produced 0 finish error`, this one is
+`finish cancel`. Root cause is NOT established (tier-shrink slot eviction vs a server-side cancel); no
+code was changed and nothing was re-armed.
+
+Disclosures around that FAIL: `finish cancel` is pre-existing shipped behaviour at this posture (348
+r5 coal 2, r6 calib 4, r6 q429 5 cancels), but in those arms every admitted request still filled
+(`fill_200 1.0`). And the §349 `ERR OVERLOADED bulk headroom` text never reaches the engine log
+(`grep -c OVERLOADED` = 0 in both arm logs) — the refusal is observable only in the HTTP body, the
+`finish error` tele lines and the `refused_bulk` census field, so the board's own
+`bulk-headroom-refusals 0` metric is misleading; the scorer reads the census field instead (PASS).
+
+**Harness defect of mine, fixed and staged, not armed:** `m3c_clauses.py` looked for `parity-m3c.json`
+in `O/` while `m3c_parity2.py` writes it under `O/logs/`, which produced two phantom `gate2 parity-json`
+FAILs in the live clause table. `b857dae39fcc7c74db4b7d78b84c7090` → `6d22ec43a6a2537396a32cbafa3f9cd2`,
+staged at `/var/tmp/m3c-logs/r1/m3c_clauses.py`; the live scorer is unchanged at `b857dae3…`. A
+**zero-GPU rescore** of the banked Gate 2 + Gate 3 outputs with the fixed scorer
+(`/var/tmp/m3c-logs/clauses-m3c-rescore1.txt`) gives **52 lines, 1 failing**, and the only failure is
+`gate3-calib fill-200`.
+
+**Bar question filed, not decided:** the Gate 3 letter binds "every request HTTP 200 (`fill_200 == 1.0`)
+OR structured HTTP 503 … OR (q429) HTTP 429". The scorer reads `fill_200 == 1.0` as binding on the
+admitted set, so 5/6 FAILs and the chain hard-stopped per protocol. If the intended reading is
+per-request (each request is either a 200 or a structured 503/429), calib satisfies it and the
+short-fill becomes a separate defect to rule on. Either way the mid-decode short-fill at the 12 GB
+capacity edge is real and needs a ruling: fix inside 349 (protect admitted decodes from tier-shrink
+eviction, or convert the truncation into a structured refusal) or bank it as a known limit.
+
+Chain state: `DONE-M3C-CHAIN-FAIL gate3-board2 2026-12-12T21:28:28Z`. Nothing re-armed, no GPU spend
+after the stop, nothing merged, pruned or ff-synced.
+
 ## 6. Gates
 
-PENDING — filled in as each gate lands (§7 defects, §8 what is left).
+| gate | status | evidence |
+|---|---|---|
+| Gate 1 | **PASS (stands, not re-run)** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39` |
+| Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs at `21:10-21:20Z` under R1; both pinned shas byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; rescore table `clauses-m3c-rescore1.txt` |
+| Gate 3 | **1 clause FAIL, hard-stopped, ruling owed** | `g349-p3-calib` fill_200 0.8333 (5/6); every other Gate 3 clause PASS on both arms, including 0 OOM / starts 1 / 0 leaks / all 503 structured / 24 structured 429 |
+| Gate 4 | not run (chain stopped before it) | `g349-coal`, `g349-auto-scale`, `g349-auto-flood` slugs unused |
+
+§7 defects and §8 what is left are pending the Gate 3 ruling.
 
 ## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 7e93cc06ecc287ea96ac6216aa49c48e)
 
