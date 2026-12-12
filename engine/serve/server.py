@@ -1042,6 +1042,16 @@ def btrace(*a):
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
+def ignore_eos_on(sampling) -> bool:
+    """§349 M3-3: does this request ask the engine to ignore end-of-stream tokens?  The exact truthiness of
+    the §348 forward in sampling_keys (present and truthy only), so a request that does not set ignore_eos,
+    or sets it false/0, keeps the shipped path byte-identical (rule #4402).  60c97a99 forwarded
+    ignore_eos=1 to the C++ engine but server.py's own token loops still stopped on the stop token, which
+    cut a flood request at 503 of 512 tokens while the engine had decoded 505."""
+    ie = (sampling or {}).get("ignore_eos")
+    return (isinstance(ie, bool) and ie) or (isinstance(ie, int) and not isinstance(ie, bool) and ie != 0)
+
+
 # The engine's own words for a verifier that cannot go on (its GPU waits were released, or an earlier window never
 # finished, #267): the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
@@ -2319,6 +2329,10 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
+        # §349 M3-3: when the request told the engine to ignore end-of-stream tokens, this loop must not end the
+        # generation on an EOS token either - the engine keeps decoding to max_new.  Absent/false ignore_eos leaves
+        # every condition below exactly as shipped.
+        ignore_eos = ignore_eos_on(sampling)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2423,7 +2437,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (not ignore_eos and out and out[-1] in EOS_IDS):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2621,7 +2635,7 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
+                                and (ignore_eos or not (out and out[-1] in EOS_IDS))):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
@@ -6388,6 +6402,9 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
+        # §349 M3-3: read after the merge, like the budget.  When the request told the engine to ignore
+        # end-of-stream tokens, the loop below must not break on a stop token either.
+        ignore_eos = ignore_eos_on(sampling)
         budget = self.reasoning_budget(sampling) if thinking else None
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
@@ -6600,7 +6617,7 @@ class Service:
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
-                                if t in self.stop_ids:
+                                if not ignore_eos and t in self.stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
