@@ -286,13 +286,28 @@ ms01 md5 identical) logs host free RAM, engine RSS/VSZ and GPU used-mem every 10
 `/var/tmp/m3c-logs/ramwatch.log`. It scores nothing, touches no gate script, and exists so that a
 second death leaves the RAM trajectory behind. Started alongside the chain at 19:18:36Z.
 
+**Second death and the pre-staged capture.** The full re-run (chain 19:18:38Z) reached the Gate-1
+clauses through `AUTO503-CLAUSE: PASS` — the new `test_batch_auto_349.py` passed 9/9 on ms01 under
+`~/hydragen-live-venv/bin/python3` — and the box went unreachable between ~19:52 and 19:57 UTC, up
+only 2 h 1 m between failures. Chain hard-stopped, nothing relaunched. The artifact pull is pre-staged
+as one observation-only script, `m3c_crashcap.sh` (md5 `561a60749e9725b06815ad875318f2da`, 2,328 B,
+`bash -n` clean, authored locally and not yet shippable while the box is down): it dumps pstore,
+`dmesg` panic/mce/xid lines, `-b -1 -p err` over 19:10–20:10 and `-b -2 -p err` over 15:40–16:35,
+the OOM-kill history, `gate1-status.txt`, `parity-m3c.out` with the byte size of every `logs/*.err`
+leg, and from `ramwatch.log` the max RSS per engine process plus the samples nearest each death.
+Per coordination (`msg_f5093fd0275a`) that RSS block decides the branch: RSS in the 24–43 GB band at
+the death instant is the known host-RAM pressure class; healthy host RAM at that instant makes ms01 a
+faulty-hardware question for the owner, not a workload question.
+
 **The crashed run's Gate-1 clause list is disclosure, not a scored pass** (coordination ruling
 `msg_c187717bdb99`: gates are scored as wholes and the box died mid-run). For the record it was:
 `CTEST-CLAUSE: PASS (failing set exactly {#142, #338})`, `UNIT-RC=0` with `coalesce_plan`,
 `m3_admit_graph8 admit` and `m3_batch_auto_guard` each `lines=1`, `NM-CLAUSE: PASS` (0 forbidden,
 0 archive members), `ENGAGE-CLAUSE: PASS` (5/1/2/1/2/1 lines for the six literals), `PYCOMPILE repo:
 PASS`, `PYCOMPILE clone: PASS` (both `e520d44bb86087d0d8f1648f67e4fc23`), `503TEST-RC=0` (8 tests
-OK), `PROBE-RC graph=0 ctl=0`, `GRAPH8-CLAUSE: PASS`. The re-run at 19:18:38Z is the scored one.
+OK), `PROBE-RC graph=0 ctl=0`, `GRAPH8-CLAUSE: PASS`. Neither the 15:52:50Z run nor the 19:18:38Z
+re-run counts as a scored pass — both were cut short by a box that died mid-run — so the scored
+Gate 1 is the next run on a clean box.
 
 ## 6. Gates
 
