@@ -585,3 +585,55 @@ bulk (vram tier-floor: 0 OOM both rounds). Either the flood arms get a gate/post
 accept, or the P3 bulk-open guard (banked M3-3) is the real fix; both are rulings, not worker
 tuning. Binaries unchanged all board (c39185f2/f5c20969 at every lock-take); ms01 clean after
 verdict; r6/r7 banked artifacts byte-frozen.
+
+## Round 8 S2 rescore (ruling msg_8e504dddec49, banked on dev at ebef60a7, counter 304): read-only, zero GPU re-spend
+
+S2 clone scorer `m3b_clauses_s2.py` md5 `24b6093919eb50b930799652adf5c48c`, built from the r7
+scorer by named-change patcher `patch_s2.py` (every edit site asserted exactly-1 occurrence).
+Byte-unchanged proof (md5sum on ms01 after the rescore): scorers `m3b_clauses.py`
+`8c31ff0f5a562235d420a64ba2a4acd4`, `_r5fix` `0e12e20af202b803e21d0e9b98376b49`, `_r6`
+`b6bd8494b18029ba269f8d00ac9c84ee`, `_r7` `5e732aea9578eaeb7b52674323752518`; clause files
+`clauses-m3b-board1.txt` `1842288bd8af5dc3b40f78cd5723f800`, `clauses-m3b-board1-r5fix.txt` `6e86f0b1416e749b8e98727fd0074956`,
+`clauses-m3b-board2-r6.txt` `7c9f668ff38c9986ab0fcdedd5e2e0cf`, `clauses-m3b-board2-r7.txt`
+`7be3ac693c77a3a60160d811340e8533`. No engine start, no bench, no lock-take; banked r7
+logs/flood JSONs read only.
+
+S2 edits exactly as ruled: vram ZERO clause edits; sla mapping clause re-scoped to
+refused_sla responses (binding) + death-window unmapped 503s report-only + restart count
+report-only; q429 zero-503 -> report-only, + binding fill_200==1.0, census refused_sla==0 &&
+refused_vram==0, all-429-rows Retry-After:1; calib + binding fill_200==1.0, zero 400, zero
+5xx-other, census 0/0; OOM/restart report-only. All report-only lines labelled "pre-348
+ungated-bulk limitation, M3-3 P3".
+
+Rescore output `clauses-m3b-board2-r7-s2.txt` md5 `572266c029a851411a44adc72c29edcd`:
+**CLAUSES: 5 binding FAIL / VERDICT: FAIL**. Binding FAILs verbatim:
+
+```
+  FAIL    [g348r7-ovl-calib] S2 fill_200 == 1.0                          n200=0 fill=None
+  FAIL    [g348r7-ovl-calib] S2 census refused_sla==0 and refused_vram==0 refused_sla=None refused_vram=None line=NO ADMIT LINE IN BANKED LOG
+  FAIL    [g348r7-ovl-q429] S2 fill_200 == 1.0                           n200=0 fill=None
+  FAIL    [g348r7-ovl-q429] S2 census refused_sla==0 and refused_vram==0 refused_sla=None refused_vram=None line=NO ADMIT LINE IN BANKED LOG
+  FAIL    [g348r7-ovl-q429] leaks 0                                      no census
+```
+
+Exact artifact state (no census invented, no re-arm): `grep -c "v2 serve admit:"` = 0 in BOTH
+`strata-g348r7-ovl-calib-fix.log{,.boot}` and `strata-g348r7-ovl-q429-fix.log{,.boot}`; no
+`v2 serve census:` line either (engines died 6x each via iq_embed_rows OOM before any clean
+exit). calib flood: 48x503 all unmapped err_code=None (death-window), 0x200 -> fill None.
+q429 flood: 24x429 all admission_full+Retry-After:1 (PASS), 48x503 mapped_overloaded=0, 0x200
+-> fill None. sla arm FULL PASS under S2 (refused_sla 2, mapped 16>=2, fill 1.0 n200=2, leaks
+0, started 5 report-only); vram arm FULL PASS with zero edits (40/40 mapped, refused_vram 40,
+1 start, 0 OOM, 0 leaks).
+
+Structural finding for the board: S2 re-classified restarts/503s as report-only, but the
+surviving binding fill_200 and census clauses on the ungated arms still TRANSITIVELY depend on
+the engine surviving the same pre-348 ungated-bulk OOM class - at C>=8 ungated that never
+happened in r6 or r7, so those clauses cannot be met from banked artifacts by construction.
+The §348-specific evidence (sla refusals mapped, 429 path, vram-gate full envelope) is 100%
+PASS; the 5 FAILs are all census/fill captures blocked by the pre-348 class S2 itself
+discloses. Ruling says: STOP AND BOARD, do not re-arm to manufacture a census.
+
+Disclosure: first patcher push lost its stdin redirect (empty file, python no-op, exit 0);
+detected immediately (scorer absent), re-pushed with redirect - zero artifact impact; the
+empty `clauses-m3b-board2-r7-s2.txt` from that no-op run (`d41d8cd9...`) was overwritten by
+the real rescore (`572266c0...`). ms01 untouched otherwise: no lock, no process, GPU idle.
