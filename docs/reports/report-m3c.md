@@ -474,7 +474,7 @@ drift):
 | file | before (armed, still live) | after (staged, not armed) |
 |---|---|---|
 | `m3c_quiesce.sh` | — (new) | `e24bf31b6f4a116d2d95f6c4c927f4b0` |
-| `m3c_chain.sh` → `m3c_chain_r1.sh` | `6ceeb7ef842f7a56122f4c2bf107f80d` | `777df65f8c16bb279116b2dda5db91cf` |
+| `m3c_chain.sh` → `m3c_chain_r1.sh` | `6ceeb7ef842f7a56122f4c2bf107f80d` | `e96ede49ab2b88fca75424c6f8417420` |
 | `m3c_gate1.sh` | `9c0d3e4ccde281a5c26eb71ff395aab9` | `68dfa128d31b813cca1f675d81de3ced` |
 | `m3c_parity2.py` | `17218586b36ba8dec39b46767ae7aa7a` | `58e76e3f16f7fffeac40055f016b4065` |
 | `m3c_board1.sh` | `663776e7c259df743193707d9c36d56f` | `cca60a2d566998d3e1ce144e64cf2ab5` |
@@ -488,6 +488,20 @@ breaks the leg loop (missing legs make the verdict FAIL, never a silent skip). b
 immediately after `ARM lock-taken`, before the engine exec; failure prints `ARM QUIESCE-FAIL` and exits
 1. gate1 → the r2 ad-hoc `24 × 5 s until memory.used < 500` loop replaced by the shared gate at both
 probe arms (carried safety patch; Gate 1 is not re-run under this ruling).
+
+**Threshold alignment to the ruling letter** (coordination `msg_166c28b3ea79`): the gate's GPU condition
+is `memory.used <= 512 MiB` **AND** `utilization.gpu <= 5 pct` — the earlier prepared draft's
+`GPU_FREE_MIN_MIB=10240` is gone, and the utilization check is present. The host floor is
+`MemAvailable >= 41943040 kB` = **40960 MiB = 40 GiB exact** (the earlier `40000` is gone). The per-leg
+parity-driver patch is applied as ORDERED, not merely offered: `quiesce()` before every leg exec, with
+the byte-clone lineage and md5 chain intact. Settle time: the gate ships the ruling letter's **5 s**
+minimum; coordination said "your `QUIESCE_SETTLE_S=20` exceeds the 5 s minimum — keep it", so the chain
+driver exports `QUIESCE_SETTLE_S=20` and the gate default stays 5. Proven:
+`QUIESCE dryrun-settle20: clear procs=0 gpu_used=9MiB gpu_util=0pct host_avail_kb=61954044 after 0s;
+settling 20s` → `RC=0`.
+Chain-driver md5 progression, all disclosed: `4327f262315182ee5e3f702711245730` (prepared draft with my
+proposed thresholds, superseded) → `777df65f8c16bb279116b2dda5db91cf` (spec-aligned, superseded by the
+settle export) → **`e96ede49ab2b88fca75424c6f8417420`** (final, staged).
 
 **Bank-then-arm respected.** All seven files are staged in `/var/tmp/m3c-logs/r1/` and the **live armed
 harness is byte-unchanged** (re-checked after staging: `6ceeb7ef / 9c0d3e4c / 17218586 / 663776e7 /
