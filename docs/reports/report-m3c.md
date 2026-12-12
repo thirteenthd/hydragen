@@ -737,16 +737,138 @@ State: **hard-stopped, Gate 4 not armed.** ms01 idle on boot 0 (`aad5bb3d…` un
 engines, GPU 9 MiB / 0 % / 35.26 W, ramwatch pid 4071 live, breaker not tripped. Nothing merged, pruned or
 ff-synced.
 
+## 5j. S3 named-change clone scorer, the `finish_reason` field, and the zero-GPU rescore that closed Gate 3
+
+The S3 ruling landed at dev `fe3260b7` (ledger 355, counter 313): option (b) approved, option (c)
+`repeat_stop_tokens: 0` rejected — the shipped #606 guard stays active in measuring arms.
+
+Two harness changes, both armed before Gate 4 as ordered:
+
+1. `m3c_flood.py` one-field edit (`e449fdb47cd5782b7a4a631a9da78011 → 6edc8fa63be5967aa5a923cb09f5874e`,
+   local md5 == ms01 md5 after CRLF strip): inside the HTTP-200 branch,
+   `rec["finish_reason"] = (out.get("choices") or [{}])[0].get("finish_reason")`, with an
+   `except` that sets `finish_reason_unparsed` instead of raising. Diagnostic only — no clause and no
+   bar reads the field, and the summary block is untouched. The field cannot itself carry the
+   carve-out, because the #606 guard ends the reply as `length`.
+2. `m3c_clauses_s3.py`, a clone built from the armed `m3c_clauses.py` `be5ed23956a1342b49e773d890444e6a`
+   by a printed cloner (`clone349_s3.py`) that asserts the source md5 before writing. The banked
+   original is untouched (S1/S2 precedent). v1 `4cc766a593b695f395c769600d09812d` (251 → 321 lines)
+   was what coordination banked at ledger 356 / counter 314. v2
+   `e0ca37424b349f2bcc2b2ab34f3f8a09` (251 → 338 lines) adds the engine-tele cross-check that
+   coordination adopted in `msg_bf3b791c5d05` and is the file that is armed. Both diffs are exactly
+   four hunks — header lineage, helper block, the gate3 fill emit, the gate4b fill emit — and the only
+   lines removed from the armed original are the two strict `fill_200` emits, so "every other clause
+   byte-identical" is checkable, not asserted.
+
+The keying, written into the clone header as coordination asked: a short HTTP 200 with
+`completion_tokens = N < max_tokens` and `prompt_tokens = P` is excused only when all four hold —
+the arm's `.log.boot` carries a #606 guard line; that guard line's `done: N tokens … (length,
+cancel=False)` line is within the next 3 boot lines with `N < max_tokens`; the multiset of paired N
+equals the multiset of short `completion_tokens` exactly (1-to-1, no unused guard line, no unexcused
+short row); and the engine log carries `prompt P produced N+2 finish cancel` for that same request.
+Adjacency is mandatory because each boot log holds 49 `done:` lines, including pre-flood
+`done: 1 tokens … (length)` and many `done: 0 tokens … (error)` lines.
+
+Zero-GPU rescore of the banked `g349r2-p3-calib` / `g349r2-p3-q429` outputs:
+`/var/tmp/m3c-logs/clauses-m3c-board2-s3.txt`, v1 md5 `604728d035aa2c49a749c4ef786dfb03`, v2 md5
+`360dfa16922aec026364fec55c5de168` — 54 lines, 52 clause lines, **0 failing**, RC=0. calib
+`fill-200` now PASSes through the carve-out (short 200s `[346]`, guard lines 1, paired `[346]`,
+unpaired 0, tele `[True]`); q429 PASSes with 6 of 6 exact and 0 guard lines. **Gate 3 is closed.**
+
+Board scorer paths were swapped to the clone so the Gate 4 flood clause is scored with the S3 text:
+`m3c_board1.sh 4814ddc1b812033713b4231adc34da48` (line 210, from `cca60a2d…`) and
+`m3c_board3.sh 2dcb3650f55bb49800c83906bae925d0` (line 157, from `ca5932e7…`), one line each plus a
+named-change comment. The Gate 4 driver is a new file, `m3c_gate4_r1.sh`
+`b6c0879ca7529531adc056a42d56cea5`, the chain driver's Gate 4 block verbatim with two named
+differences: Gates 1–3 are not re-spent, and the final clause run uses the S3 clone.
+
+## 5k. Gate 4 under R1 — armed, 4C scored, 4A wedged at C=8, hard-stopped; 4B never armed
+
+Armed `22:59:09Z` on boot `aad5bb3d-71bb-45de-ba0b-69bd61707492` (unchanged), lock free, zero
+engines, ramwatch pid 4071, four scored binaries byte-identical to the banked set
+(`53e6280e… / d2d499b0… / 97f8e669… / 8c3f4b5c…`), both `server.py` `c68d2c5c…`. Quiesce gates
+`pre-gate4`, `arm-m3c-r1coal`, `arm-m3c-r1autoscale` all cleared (`gpu_used=9MiB gpu_util=0pct
+host_avail_kb≈61.97e6 after 0s; settling 20s → OK`). No power-off, no breaker trip.
+
+**4C `g349-coal` (waves 1,4; `--batch 8` shipped default) `22:59:52Z → 23:04:52Z`, 300 s.**
+PASS: PRIME `prefill_tps 2020.0` (bar ≥ 2000), `coalesce_passes 3`, `live_slots_min 3290` over 33
+tier lines (bar ≥ 3200), `CANARY 5/5 cross_leaks=0`, wave fills `[1.0, 1.0]`, residency verify
+`MISMATCH 0` (247 read-backs), census `refused 0`, admit `refused_sla 0 refused_vram 0 refused_bulk 0`,
+`spin_wait_nodes 0`, `split_violations 0`, `plan_rejects 0`, leaks 0, OOM 0, `engine started: 1`,
+`tier-released-opens 0`, `bulk-open-lines 10`.
+**FAIL: `C4-wall` 117.2 s against the ≤ 116.0 bar, and `C4-fleet` 69.9 against the ≥ 70.5 bar.**
+The 348 reference arm read `wall=114.4s fleet=71.6 dec=76.1`; this arm reads `wall=117.2s
+fleet=69.9 dec=74.1` — 2.8 s slower and 1.7 tok/s lower, with `dec` still above its bar. Whether that
+is run-to-run variance or a real non-regression miss is a ruling question, not mine to wave through.
+
+**4A `g349-auto-scale` (`PARALLEL_ARM=16 BATCH_ARG=auto`, waves 1,2,4,6,8) `23:05:13Z → 23:41:44Z`.**
+The `--batch auto` engagement is proven exactly as designed: boot banner
+`v2 serve batch=auto -> slots=16 auto_admit_min_tier_mib=4735 (boot_tier=6314 MiB)`, geometry
+`batch_slots=16 expert_slots=3792 expert_cache_mib=6314 tier_mib=6394`, auto-floor 4735 ≥ 4352.
+C1 `fill=1.00 errs=0`, C2 `fill=1.00 errs=0`, C4 `fill=1.00 errs=0` (`wall=118.2s fleet=69.3
+dec=77.7`). C6 `fill=0.90 errs=0` (`wall=100.3s comp=4609 fleet=46.0 dec=53.1`) → **FAIL**. C8 has
+**no WAVE line** → **FAIL**, for the reason below.
+Engine-side census for the arm: `windows 8899 rows 24928 requests 54 refused 44 leaks 0`, admit
+`refused_sla 0 refused_vram 28 dec_ewma_ms 26.36 refused_bulk 4`, residency verify 531 read-backs
+`MISMATCH 0`, OOM 0, `engine started: 1`, `tier-released-opens 0`, `bulk-open-lines 29`. The §349
+headroom banner is present. Note that the census `refused 44` (the shipped pool counter) and the
+admit counters `refused_vram 28 + refused_bulk 4` are not reconciled by me — I report both, I do not
+claim the mapping.
+
+**The C=8 wedge (the headline finding).** From `23:14:14Z` the engine wrote nothing to its log for
+26 min 47 s while the bench kept two requests in flight. The boot log's own progress timers read
+`reading the prompt: 18,492 tokens, 1653 s so far` and `reading the prompt: 20,825 tokens, 1640 s so
+far`, each paired with `answering: 1 of max 512 tokens, 0.0 tok/s`. During that window the GPU held
+`11393 MiB` used at **0 % utilization, 34.24 W, SM clock 210 MHz** — idle clock, no work. The arm
+logged **44** `v2 vram guard (§336-A)` shrink lines (tier path stepping down through 4888 → 4596 →
+4572 MiB, i.e. **below the auto-calibrated admission floor 4735**) interleaved with `v2 vram
+grow-back (§336-B2)` lines growing 4572 → 6314 MiB and refilling 933 blobs; the C=8 wave teles top
+out at `conc_max 7`, so the wave never reached 8 concurrent streams. Host side: engine RSS
+45,192,948 kB, `MemAvailable 15,958,108 kB` — not an OOM condition, and `iq_embed_rows: out of
+memory` count is 0. Snapshot: `/var/tmp/m3c-logs/wedge-g349-auto-scale.txt`
+`436ffc0aa89cb9f95c1ca3a2b31684b2` (78 lines).
+
+**Worker action, disclosed.** The runner has no bench timeout and board1's wait loop allows 240 × 30 s,
+so the arm could have sat for two hours. At `23:40:59Z` I sent `SIGTERM` to the bench process
+(pid 18836) only. The runner's teardown then stopped the engine, which printed its census at
+`23:41:01Z`; board1 completed its own table and scorer pass at `23:41:44Z` and wrote its own
+`DONE-M3C-BOARD1-FAIL`; the driver wrote `DONE-M3C-GATE4-FAIL gate4-board1 2026-12-12T23:41:44Z` and
+stopped. Box state after: GPU `9 MiB, 0 %, 34.50 W`, `MemAvailable 61,982,848 kB`, lock absent, zero
+runners. My `kill 17382` (board1) returned `No such process` — board1 had already exited.
+**Ordering defect of mine, disclosed:** at `23:42:14Z` I appended a `HARD-STOP-WORKER` marker plus a
+second `DONE-M3C-BOARD1-FAIL` token to `status-m3c-board1.txt`, not knowing board1 had emitted its own
+30 s earlier. The driver had already read board1's own token, so nothing was scored on my line, but
+the file now ends with a duplicate FAIL token and a worker marker.
+
+**Clause file:** `/var/tmp/m3c-logs/clauses-m3c-board1.txt` `f533740cc766ccd4f50c55b1eae49e7e`,
+86 clause lines, **4 failing**: `gate4a wave-C6`, `gate4a wave-C8`, `gate4c C4-wall`,
+`gate4c C4-fleet`. Driver status `m3c-gate4-status.txt` `596933cd85032884108ea8ad40fc08fb`;
+board1 status `status-m3c-board1.txt` `638a0909fbefd898a5248100e4a99a66`; arm outputs
+`g349-coal-agfix.out 9684511b78e23d6362467f0ed8a4a538`,
+`g349-auto-scale-agfix.out b20a0048b3ee0cf185538ece003c0549`; engine logs
+`strata-g349-coal-fix.log deb95115478fd46495d5d32473865665`,
+`strata-g349-auto-scale-fix.log a8ddb8645d9619516f3a52f243aa485e`.
+
+**4B `g349-auto-flood` was never armed** — the driver stopped at board1, so that slug is unspent and
+the S3 carve-out is still untested under the 16-slot `--batch auto` posture.
+
+On the C6 FAIL, both readings are on the table and neither is mine to pick: the clause as written
+needs `fill == 1.00` with `errs == 0`, and the pre-disclosed log-absence technicality (the clause's
+`engine-structured-refusals 0` comes from grepping `OVERLOADED bulk headroom` in the engine log,
+which never carries that text) means the census-based reading would instead see 4 `refused_bulk` +
+28 `refused_vram`. The bench's streaming path receives an admit refusal as an in-stream error, which
+is why `errs` stays 0 while `fill` drops to 0.90.
+
 ## 6. Gates
 
 | gate | status | evidence |
 |---|---|---|
-| Gate 1 | **PASS (stands, not re-run)** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39` |
+| Gate 1 | **PASS (stands, not re-run)** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39`; the `server.py` parts re-ran after the fix (`AUTO503TEST-RC=0`, 14 units) |
 | Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs at `21:10-21:20Z` under R1; both pinned shas byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; rescore table `clauses-m3c-rescore1.txt` |
-| Gate 3 | **1 clause FAIL on the re-run, hard-stopped, ruling owed** | `g349r2-p3-calib` fill_200 0.8333 — one shipped #606 repeat-guard cut at 346/512; the 503-of-512 `ignore_eos` class is closed (five replies at exactly 512, q429 fill 1.0); all capacity/structure clauses PASS both arms | §5i: ruling owed on the repeat-guard cut (bank / scorer carve-out / `repeat_stop_tokens: 0` posture) |
-| Gate 4 | not run (chain stopped before it) | `g349-coal`, `g349-auto-scale`, `g349-auto-flood` slugs unused |
+| Gate 3 | **PASS under the S3 named change (closed)** | `clauses-m3c-board2-s3.txt` v2 `360dfa16922aec026364fec55c5de168`, 52 clause lines, 0 failing, RC=0; the one short fill is the shipped #606 repeat guard, excused 1-to-1 by its own guard+done pair plus its tele; q429 6/6 exact; ruling `fe3260b7` ledger 355, banked ledger 356 / counter 314 |
+| Gate 4 | **FAIL, hard-stopped** | `clauses-m3c-board1.txt` `f533740cc766ccd4f50c55b1eae49e7e`, 86 lines, 4 failing: `gate4a wave-C6` (fill 0.90, `refused_bulk 4` + `refused_vram 28`), `gate4a wave-C8` (no WAVE line — engine wedged at C=8 with the GPU idle at 210 MHz for 26 min), `gate4c C4-wall` (117.2 vs ≤ 116.0), `gate4c C4-fleet` (69.9 vs ≥ 70.5); 4B `g349-auto-flood` never armed |
 
-§7 defects and §8 what is left are pending the Gate 3 ruling.
+§7 defects and §8 what is left wait on the Gate 4 ruling.
 
 ## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, ms01 identical)
 
