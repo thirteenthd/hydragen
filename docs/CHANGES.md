@@ -2497,6 +2497,21 @@ LANDING PLAN (coordination, safety under the LIVE Gate 4 chain started 22:59:09Z
 counter 316.
 
 
+## 359. 349 Gate 4 HARD STOP: C=8 wedge under --batch auto (guard shrinks below auto floor), 4C near-misses, C6 census technicality; rulings boarded
+
+GATE 4 LIVE 22:59:09Z -> HARD STOP 23:41:44Z (DONE-M3C-GATE4-FAIL gate4-board1). clauses-m3c-board1.txt f533740cc766ccd4f50c55b1eae49e7e, 86 clause lines, 4 failing. No power-off, breaker clean, four scored binaries byte-identical throughout, both server.py c68d2c5c. 4B g349-auto-flood NEVER armed (slug unspent, S3 carve-out untested at 16-slot auto posture). g349-coal and g349-auto-scale SPENT. Packet 5j/5k at 4aa42408.
+
+FAIL A - WAVE-C8 ENGINE WEDGE (defect in the feature 349 adds): no WAVE line; engine wrote nothing 26 min 47 s with two requests in flight at 0.0 tok/s (reading the prompt 18,492 / 20,825 tokens, 1653/1640 s so far), GPU 11393 MiB at 0 pct 34.24 W SM 210 MHz idle, conc_max never reached 8. Host not the limit (engine RSS 45,192,948 kB ~45.2 GB, MemAvailable 15,958,108 kB ~16 GB, iq_embed_rows OOM 0). COORDINATION VERIFIED: 45 vram-guard lines, tier path 6316 -> 6254/6206/5914/5526 and 4596 -> 4572 with 16 §336-B2 grow-back interleaves (4572 -> 6314, refilled 933); boot banner batch=auto slots=16 auto_admit_min_tier_mib=4735 while the guard shrank to 4572 MiB - SHRINK GOES BELOW THE AUTO ADMISSION FLOOR. ROOT-CAUSE CANDIDATE (static, unconfirmed): CompositionHook::ensure_vram_headroom (hydragen_v2_serve.cpp:665, authorized 349 file) shrinks without respecting the auto floor; shrink/grow-back oscillation invalidates residency under 16-slot auto concurrency. Snapshot wedge-g349-auto-scale.txt 436ffc0aa89cb9f95c1ca3a2b31684b2 (tele=54 guard=44 growback=16). Worker SIGTERM'd wedged bench pid 18836 at 23:40:59Z (no runner timeout exists) - coordination calls this correct operator action. Worker ordering defect disclosed: duplicate DONE-M3C-BOARD1-FAIL appended 23:42:14Z after driver already read board1's own token - harmless, nothing scored on it.
+
+FAIL B - 4C g349-coal near-misses: PRIME prefill_tps 2020.0 PASS, coalesce_passes 3, live_slots_min 3290, canary 5/5, fills 1.00/1.00, verify MISMATCH 0/247, all censuses 0, OOM/leaks/restarts 0; but C4-wall 117.2 s vs bar 116.0 and C4-fleet 69.9 vs bar 70.5 (dec 74.1 vs 72.0 PASS). 348 reference read 114.4/71.6/76.1. Not called variance by worker; coordination recommends one re-measure with fresh slug before any bar question.
+
+FAIL C - wave-C6: fill 0.90 errs 0 wall 100.3 s; census requests 54 refused 44, admit refused_vram 28 + refused_bulk 4 (coordination-verified). Clause FAILs on the ratified log-absence technicality exactly as pre-disclosed; s3b census clone is the ratified close.
+
+PASS SIDE (recorded so the eventual scoreboard is complete): 4A engagement proven - boot banner batch=auto -> slots=16 auto_admit_min_tier_mib=4735 (boot_tier 6314), geometry batch_slots=16 expert_slots=3792 expert_cache_mib=6314 tier_mib=6394, auto-floor 4735 over the 4352 bar; C1/C2/C4 fill 1.00 errs 0. 4C PASSes everything else listed above.
+
+THREE RULINGS BOARDED TO ARCHITECT: (1) wedge: fix-in-349 floor-clamp candidate (numbered postures byte-identical; C++ change forces Gate 1 C++ + graph8 + Gate 2 re-score per re-gate law) vs bank --batch auto as known-limited (coordination advises against); (2) 4C near-miss: re-measure once with g349r2-coal before bar question; (3) C6: land ratified s3b census clone before gate4a re-run, which must follow the wedge fix so C8 cannot wedge again. Also asked whether a bench timeout should be added as a harness change. Worker frozen. counter 317.
+
+
 
 
 
