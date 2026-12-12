@@ -342,7 +342,11 @@ artifact is clauses-m3b-board1-r5fix.txt.
 S1: clone scorer m3b_clauses_r5fix.py (md5 0e12e20af202b803e21d0e9b98376b49) = original scorer
 with ONLY the scale-arm canary expectation 5/5 -> 21/21 (clause label bumped to match,
 disclosed). Banked original verdict clauses-m3b-board1.txt UNTOUCHED (md5
-1842288bd8af5dc3b40f78cd5723f800). Read-only rescore of the banked g348r5-coal/g348r5-scale
+1842288bd8af5dc3b40f78cd5723f800). Scorer md5 set per relay msg_e3faed123b2e: restored
+original 8c31ff0f5a562235d420a64ba2a4acd4, clone 0e12e20af202b803e21d0e9b98376b49; the
+intermediate C5-state scorer md5 was NOT captured before the restore - that state was transient
+(it carried two dead assignment lines from a mangled mid-push, disclosed in 0fe99972) and is
+not a scored artifact; the binding rescore ran on the clone only. Read-only rescore of the banked g348r5-coal/g348r5-scale
 artifacts: clauses-m3b-board1-r5fix.txt (md5 6e86f0b1416e749b8e98727fd0074956):
 CLAUSES 0 binding FAIL, VERDICT PASS.
 Board 1 CLOSED FULL PASS with the Architect's verbatim numbers: coal PRIME 2014.5 / C4 114.4 s /
