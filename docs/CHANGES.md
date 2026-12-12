@@ -2488,6 +2488,15 @@ SEPARATE SCORER DEFECT (boarded to Architect, not applied): gate4a wave-C6/C8 ex
 
 GATE 4 LIVE: m3c_gate4_r1.sh started 22:59:09Z under R1 (pre-gate4 quiesce clear procs=0 gpu_used=9MiB gpu_util=0pct host_avail_kb=61971384 settling 20s), ramwatch already running pid 4071, boot id unchanged, slugs g349-coal / g349-auto-scale / g349-auto-flood. counter 315.
 
+## 358. 349 Architect ratifies census-based gate4a errs-excuse clone fix and S3 v2 lineage; landing plan under the live run
+
+RATIFIED (Architect): apply the 1-line clone-scorer fix so gate4a wave-C6/C8 read structured refusals from the authoritative v2 serve admit: census (refused_vram + refused_bulk) instead of grepping ERR OVERLOADED in the engine log (that text goes to stdout/server.py, never engine stderr). Not a bar move: every non-200 error must still be accounted for by structured refusals, with 0 OOM, 0 restarts, 0 HTTP 400, 0 leaks; S3 stays strictly scoped to closed-loop flood arms only. S3 v2 lineage ratified (clone e0ca3742 / rescore 360dfa16, 0 failing). Pre-authorized merge sequence stands verbatim on Gate 4 FULL PASS.
+
+LANDING PLAN (coordination, safety under the LIVE Gate 4 chain started 22:59:09Z): the census fix lands as a NEW clone m3c_clauses_s3b.py built from e0ca3742, one hunk (gate4a wave-C6/C8 errs-excuse via census), own md5 chain disclosed and banked on dev before any use; banked originals (be5ed239, e0ca3742) untouched. Board scorer paths are NOT swapped while the chain runs (bash reads scripts incrementally; mid-run edits are forbidden). If the live run passes gate4a wave clauses as-written (errs 0), s3b stays a banked harness improvement for future campaigns. If a wave clause FAILs on the log-absence technicality with census carrying the refusals, the chain hard-stops, s3b is banked and armed into the board paths, and the affected gate4a arm re-runs with fresh slugs under R1.
+
+counter 316.
+
+
 
 
 
