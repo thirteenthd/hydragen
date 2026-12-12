@@ -47,8 +47,18 @@ PASS (chain r3, verdict 2026-12-12T00:51:28Z, gate1-status.txt):
 
 ctl build at 76a2d5ac: CTL-BUILD-OK 00:58:24Z, serve md5 42a0be698d626863a77edafaa58f0c57,
 core_test md5 b02606dab2ce676814ad8f64036e4637 (/var/tmp/hydragen-m3bctl/build-m3bctl).
-PENDING (parity-m3b.out: 2/2 byte-identical vs banked 8c14097c.../5994c3dc..., refused /
-refused_sla / refused_vram all 0 on candidate arms).
+PASS (chain2, VERDICT PASS rc=0 at 2026-12-12T02:30:29Z, parity-m3b2.out; driver = byte-clone
+m3b_parity2.py, see disclosures). Candidate serve md5 89e4e08f68a7f57a5a65f6ec54423410:
+- pinned family (prior 0.8, C2 keys 0): ctl == cand0 == cand1 = 8c14097c925655ef... n_T=128 nan=0,
+  matches banked 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d: PASS.
+- unset family (C2 keys 0): ctl == cand0 == cand1 = 5994c3dc0af604fc... n_T=128 nan=0, matches
+  banked 5994c3dc0af604fc: PASS.
+- shipped posture (env fully unset): ctl == cand sha256_T = c9f9a30bb8b8a3aa, n_T=128 nan=0;
+  graph census captures<=4 repatch_failures 0 spin_wait_nodes 0; spec/spec_graph/specpilot/draft
+  all off-zero; GPU_TOPK banner on both sides; boot lines identical.
+- coalesce census zero (bco_cmds 0 coalesce_passes 0) on all 8 arms.
+- §348 admit census on every candidate arm (logs/<tag>.err): `v2 serve admit: refused_sla 0
+  refused_vram 0 dec_ewma_ms 0.00` - armed but inert on the shipped default path.
 
 ## Gate 3 — needle battery (g348r2-needle)
 
