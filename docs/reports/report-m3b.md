@@ -406,3 +406,52 @@ dec_ewma_ms 17.61 (sla) / 15.13 (vram) banked as the calibration record. The cal
 intended calibration census is LOST (engine died) - the sla/vram dec_ewma_ms lines replace it.
 TIER_MIN used: 5800 exactly as ruled (measured-tier rule banked: wave-8 live range 4723-6142,
 board min tier 3464); refusals dominated as boarded.
+
+## Round 6 (ruling msg_7a4805d9dd37, banked on dev at e665427c): A-F executed, slugs g348r6-*
+
+Ruling C first (the only code change): server.py had ZERO occurrences of ignore_eos - the OpenAI
+body field was silently dropped at the HTTP layer even though m3b_flood.py:29 sends ignore_eos:1
+and hydragen_v2_serve.cpp:266 parses it (that is why every admitted 200 stopped at 511/512 and
+fill_200 could not reach 1.00). Fix at server.py sampling_keys (the request body IS the sampling
+dict - svc.run receives it directly): an ignore_eos that is present and truthy (bool True or
+non-zero int) rides the engine request line as exactly " ignore_eos=1"; absent / false / 0 / null
+/ non-number sends NOTHING, so the shipped default path stays byte-identical (rule #4402).
+Commit 60c97a99 (server.py only; C++ sources and binaries UNCHANGED - serve md5 stays
+c39185f29222656618e7758bbf8945d6, core_test f5c209693f3051014dabcc7818408e92, re-proven at the
+r6 lock-take). Gates 1 C++ / 2 parity / 3 needle / board1 all STAND per ruling - not re-run.
+
+Test extension (ruling C): test_overloaded_503.py gains TestIgnoreEosForwarding - three unit
+checks: truthy (True/1/2) -> " temperature=0.7 ignore_eos=1"; absent/False/0/None -> byte-identical
+to no-field; string/list/dict not forwarded. md5 7e02cd6fb243e7b5d28c4f4fc64f43dd ->
+691dec9d65206c2d27a9f3f329ee0efd. On ms01 at tip 60c97a99: py_compile server.py PASS (md5
+2f856da113f8ba3030eca9707466db74), 503 suite 8 tests RC=0 OK (test503-r6.log).
+
+Harness named changes (patch_r6.py, all disclosed):
+  A6 m3b_board2.sh COALENV: STRATA_COALESCE_PREFILL UNSET on all four 4B arms (the coalesce-ON
+     58,610-token merged bulk wave was the r5 iq_embed_rows OOM driver); remaining
+     STRATA_COALESCE_* knobs kept (inert without PREFILL). md5 01dbe00ec804a2718c9e75ce44e670ce ->
+     d9933772b9ce1d369069b2bc6edfd507.
+  B6 q429 arm floods FLOOD_C=12 against --batch 8 --max-queue 0 (admission_limit 8 -> 4 excess
+     expected -> HTTP 429 code admission_full; server.py:8383 already sends retry_after=1 on that
+     path - verified by read, no code change).
+  D6 m3b_flood.py client timeout default 900 -> 1800 s. md5 e3d25dc0400edfcaf671b77b4b64e4a2 ->
+     d00260d60bf83e96729c446acb95650a. fill_200 == completion_tokens == max_tokens stays binding
+     (now satisfiable via the ignore_eos forward).
+  E6 board2 scored by m3b_clauses_r6.py = byte-copy of the S1 clone m3b_clauses_r5fix.py (md5
+     0e12e20af202b803e21d0e9b98376b49, untouched) with ONLY the slug string g348r5 -> g348r6;
+     r6 md5 b6bd8494b18029ba269f8d00ac9c84ee. Banked clauses-m3b-board2.txt and
+     m3b_clauses.py stay byte-frozen.
+  r6 renames: status-m3b-board2-r6.txt (fresh), table-m3b-board2-r6.txt,
+     clauses-m3b-board2-r6.txt; holders m3b-r6*; DONE token unchanged.
+
+Disclosure: the ruling-C commit initially landed on a DETACHED HEAD (this worktree was detached
+from 844e9d42; push said "Everything up-to-date" while the remote stayed at 844e9d42). Repaired
+by checking the branch out and merge --ff-only 60c97a99, then push; remote tip verified
+60c97a99b9417e73fc25259a12779367449ac602 before the ms01 ff-sync. No arm impact (launch was
+after the repair).
+
+Board 2 r6 launched 09:58:45Z (pid 2237982, SLA_MAX=55.0 TIER_MIN=5800 exactly as ruled):
+calib arm lock-taken m3b-r6calib with serve c39185f2 / coretest f5c20969, engine_env shows
+COALENV WITHOUT STRATA_COALESCE_PREFILL (A6 live), rig FLOOD_C=8. Arms: g348r6-ovl-calib,
+g348r6-ovl-sla, g348r6-ovl-vram, g348r6-ovl-q429 (FLOOD_C=12). Verdict tables follow below when
+the board closes.
