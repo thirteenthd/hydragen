@@ -253,7 +253,18 @@ DEC_GRAPH=0, clause PASS)`, `GATE1-VERDICT: PASS`. Gate 2 then started: `parity-
 **0 bytes**. So the box died ~25 s after the probe finished clean, during the **first candidate-engine
 boot of the Gate-2 parity legs**. On this evidence the carried probe section is cleared as the crash
 mechanism; the open question is a candidate engine boot at parity posture on a 60 GB host with the
-journal history below.
+journal history below. (§5d later pins the exact instants from file mtimes — 16:24:27.06Z and
+19:49:21.107Z — and clears the 349 code path; this paragraph is kept as written at the time.)
+
+**GPU-degradation context banked for the owner hardware pass** (coordination `msg_75cbc4da9c7e`). The
+crashcap's all-boot NVRM/Xid sweep found a prior GPU fault storm on this card that is **not** part of
+either death but is material to a hardware verdict: Dec 11 08:12:25 an `Xid 13` (graphics exception)
+storm plus `Xid 31` MMU-fault lines naming pid 2327646 `hydragen_v2_ser`, with further `Xid 31` at
+08:15:34 and 15:34:43. Neither Dec 12 death window contains any `NVRM` or `Xid` line at all (no Xid 79
+fell-off-bus, no Xid 62), which is why the deaths read as power removal rather than a GPU drop. Also
+banked here as a harness defect, now fixed: `nvidia-smi --query-gpu` rejects `power.average_draw` on
+driver 595.91.07, so the first crashcap's live-draw line errored — see §5e for the field-list fix and
+the corrected capture.
 
 **Journal evidence (previous boot is persistent).** `journalctl -b -1 -p err --since "2026-12-12
 15:40" --until "2026-12-12 16:35"` → `-- No entries --`: no error-priority entry in the death window,
@@ -395,6 +406,43 @@ posture (40.85 GB RSS, 11.58 GB GPU used) as a plausible co-factor rather than t
 pressure is not the mechanism at death 2: 18.4 GB was available and RSS had been flat for over two
 minutes. **No power limit has been applied by this worker** — a `-pl` cap for the probe/parity legs is
 a posture decision held by coordination and the Architect.
+
+## 5e. R1 quiesce gate — prepared, NOT armed (coordination `msg_75cbc4da9c7e`)
+
+`m3c_chain_r1.sh` (local md5 == ms01 md5 `4327f262315182ee5e3f702711245730`, 5,524 B, `bash -n` OK)
+is the chain driver plus an R1 **quiesce gate** at every stage boundary. The armed driver on ms01 is
+still the un-patched `m3c_chain.sh` md5 `6ceeb7ef842f7a56122f4c2bf107f80d` — nothing was installed,
+nothing was launched. Arming is a one-file install once the Architect rules.
+
+Gate semantics (harness-only; no engine posture, no clause, no bar change): after each stage and
+before the next engine-bearing stage, poll until (a) `pgrep -c -f "[h]ydragen_v2_"` is 0, (b)
+`nvidia-smi --query-gpu=memory.free` ≥ **10,240 MiB** of 12,288, and (c) `free -m` available ≥
+**40,000 MiB** of 62,168; then sleep a **settle time of 20 s**; then exec the next stage. Poll
+interval 10 s, **max wait 300 s**, and a timeout is a hard-stop
+(`DONE-M3C-CHAIN-FAIL quiesce-<stage>`), never a launch-anyway. Threshold rationale is written into
+the file header: the engine boots idle at ~9 MiB used with `reserve_mib=1536`, and at death 2 host
+available was 18,398 MiB with 40.85 GB RSS still resident, so the floors force the previous stage's
+GPU tier and RSS to be reclaimed before the next exec.
+
+Functional proof on the idle box (`m3c_quiesce_test.sh` md5 `26e4b9fcde337e5e1483660c711db811`,
+extracts and calls `quiesce()` only — launches nothing): clear path
+`QUIESCE dryrun: clear procs=0 gpu_free=12142MiB host_avail=60526MiB after 0s; settling 3s` →
+`QUIESCE dryrun: OK`, `DRYRUN-RC=0`; unreachable-floor path
+`QUIESCE dryrun-tight: TIMEOUT after 15s … (floors gpu>=10240MiB host>=999999MiB)` → `DRYRUN2-RC=1`.
+Both branches verified. The gate sits at chain stage boundaries only; per-leg quiesce inside
+`m3c_parity2.py` (8 sequential engine boots in one driver) is the same one-liner and is **offered, not
+applied**, because that file is a banked byte-clone with a disclosed md5 chain.
+
+**crashcap field-list fix (the disclosed harness defect).** `m3c_crashcap.sh` md5
+`965e70b47201ccfc787c6a38830b6407` → **`3eb07241dcb007441631a138ed43f25d`**: driver 595.91.07 rejects
+`power.average_draw` as an invalid property, which failed the whole `--query-gpu` line in capture
+`0e64e1b5…`; the query now uses `power.draw` + `power.draw.instant` with a minimal-field fallback.
+Re-run on the still-idle box: `crashcap-20261212T204757Z.txt` md5 `55c79039ade574c30f906e644b5ac721`,
+38,542 B. Live line now reads: `RTX 3080 Ti, 26.49 W, 26.45 W, 260.00 W, 400.00 W, 100.00 W, 450.00 W,
+29 C, clocks_event_reasons.active 0x…0001 (GPU Idle), SM 210 MHz / max 2100 MHz, mem 405 MHz`.
+Forensic gap noted for the hardware pass: `clocks.max.sm` reports the hardware max 2100 MHz at idle,
+so the service's `--max-clock 1650` ceiling is **not** observable from that field — only the
+`--min-clock 210` floor is (idle SM = 210 MHz).
 
 ## 6. Gates
 
