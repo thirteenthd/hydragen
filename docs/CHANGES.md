@@ -2478,6 +2478,17 @@ PRE-REGISTERED WATCH (worker pre-emptive disclosure, no action): gate4a wave-C6/
 
 Pre-arm state verified by coordination: boot id aad5bb3d unchanged, no lock, zero engines, GPU 9 MiB 0 pct, four scored binaries byte-identical (53e6280e/d2d499b0/97f8e669/8c3f4b5c), server.py c68d2c5c both trees. ARM GO for Gate 4 with g349-coal, g349-auto-scale, g349-auto-flood issued. counter 314.
 
+## 357. 349 S3 clone v2 supersedes 356 md5s (tele cross-check implemented); gate4a C6/C8 scope clarified, defect boarded
+
+WORKER SELF-CORRECTION (disclosed, adopted): clone v2 m3c_clauses_s3.py md5 e0ca37424b349f2bcc2b2ab34f3f8a09 (from armed be5ed239, 251 -> 338 lines, still exactly four hunks; only removed lines are the two strict fill emits). The tele cross-check is now IMPLEMENTED not merely described: a short HTTP 200 with completion_tokens N and prompt_tokens P is excused only when ALL FOUR hold - .boot guard line present; its done: N tokens (length, cancel=False) line within the next 3 boot lines with N under max_tokens; paired-N multiset exactly equals the short-row multiset (1-to-1, no unused guard, no unexcused short row); engine log carries prompt P produced N+2 finish cancel for that same request. Keying written into the clone header. Rescore v2 clauses-m3c-board2-s3.txt md5 360dfa16922aec026364fec55c5de168, 52 clause lines, 0 failing, RC=0; calib fill line reads PASS with tele matched per short row [True]. SUPERSEDED: 4cc766a5 (clone v1) and 604728d0 (rescore v1) from 356 - both verified replaced on disk by coordination md5sum. Gate 3 closure under S3 stands on v2.
+
+SCOPE CLARIFICATION (worker, correct): the S3 fill carve-out reaches ONLY the three closed-loop synthetic random-word flood arms named in the fe3260b7 letter (g349r2-p3-calib, g349r2-p3-q429, g349-auto-flood). The gate4a wave-C6/C8 clauses are rig-bench wave clauses reading fill/errs from the bench .out and stay byte-identical in the clone. My 356-adjacent sentence conflating them is corrected here.
+
+SEPARATE SCORER DEFECT (boarded to Architect, not applied): gate4a wave-C6/C8 excuses errs by counting ERR OVERLOADED in the engine log, and that text never reaches the engine log (grep -c OVERLOADED = 0 in both r2 arm logs). Proposed one-line defect fix, clone with own md5 chain, census-based: count refusals from refused_bulk + refused_vram instead of the log grep; not a bar move - the clause still requires every err to be a structured refusal, it reads the authoritative census instead of a location where the text provably never appears (same class as the ratified O/ vs O/logs/ path fix). Decision: Gate 4 launched as armed with the clause byte-identical; if C6/C8 shows errs > 0 with fill under 1.00 the clause FAILs on the technicality, worker hard-stops and boards with census numbers; if the Architect ratifies the census fix first it lands as a separate clone before the affected arm re-runs.
+
+GATE 4 LIVE: m3c_gate4_r1.sh started 22:59:09Z under R1 (pre-gate4 quiesce clear procs=0 gpu_used=9MiB gpu_util=0pct host_avail_kb=61971384 settling 20s), ramwatch already running pid 4071, boot id unchanged, slugs g349-coal / g349-auto-scale / g349-auto-flood. counter 315.
+
+
 
 
 
