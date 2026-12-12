@@ -579,6 +579,17 @@ admitted request that produced 505. `g349-p3-q429` (`--max-queue 0`, `PREFIX_CAC
 (`hit 1256 look 1440 produced 3`) appears in both arms. The arm that never entered the 233 MiB-free band
 filled every admitted request; the arm that entered it lost one decode 9 tokens short.
 
+**Static site named (unconfirmed static analysis, reading only, no measurement).** The guard that fired is
+`CompositionHook::ensure_vram_headroom()` at `engine/src/hydragen/bulk_prefill.cpp:711`, documented as
+running "at admission and before every window". When free bytes fall under the floor it calls
+`xc.shrink_segments(keep_segs, err)` (which waits for the device), then
+`xc.invalidate_residency_at_or_above(live)` plus `res_[r] = kNotResident` for every `r >= live` and
+`res_svc_.invalidate_at_or_above(live)` (lines 731-736). Because it runs before every window, it can fire
+between the decode windows of an already-admitted request and retire the tier slots that request's
+residency points into — the mechanism candidate for the 505-token `finish cancel`. What actually converts
+that eviction into a `cancel` rather than an `error` was not established from reading, and no experiment
+was run on it.
+
 **Harness defect of mine, fixed and staged, not armed:** `m3c_clauses.py` looked for `parity-m3c.json`
 in `O/` while `m3c_parity2.py` writes it under `O/logs/`, which produced two phantom `gate2 parity-json`
 FAILs in the live clause table. `b857dae39fcc7c74db4b7d78b84c7090` → `6d22ec43a6a2537396a32cbafa3f9cd2`,
