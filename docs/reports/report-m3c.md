@@ -609,18 +609,81 @@ eviction, or convert the truncation into a structured refusal) or bank it as a k
 Chain state: `DONE-M3C-CHAIN-FAIL gate3-board2 2026-12-12T21:28:28Z`. Nothing re-armed, no GPU spend
 after the stop, nothing merged, pruned or ff-synced.
 
+## 5h. The ruling landed: the short-fill was a `server.py` `ignore_eos` gap — fixed, tested, md5s banked
+
+Coordination's GO ruling (`msg_b6d3d92f232d`, dev ledger entry 353 at `8870ce81c8e48c7119457ae7edc958b9609181f4`,
+counter 311) corrected the mechanism against me: the short-fill is **not** the §336-A tier-shrink path my §5g
+log-correlation pointed at (the guard fired at end-of-prefill and decode then ran clean; the boot log line reads
+`done: 503 tokens (stop, cancel=False)`). The verified root cause is in `engine/serve/server.py`: `60c97a99`
+forwards an OpenAI-body `ignore_eos=1` to the C++ engine, but server.py's own token loop still broke on the stop
+token at `:6603`, set `finish = "stop"`, and `gen.close()` produced the engine's `produced 505 finish cancel` tele.
+My §5g static-site paragraph stays as a disclosure of what I read, explicitly marked unconfirmed and superseded.
+
+**The ordered fix (server.py only, zero C++ edits), landed at `62b520c9`:**
+- one helper `ignore_eos_on(sampling)` at `:1045` carrying the exact truthiness of the §348 forward in
+  `sampling_keys` (present and truthy only: `True`/`1`/`7` yes; `None`/`False`/`0`/strings/containers no);
+- read once per request in `StrataEngine.generate_batched` (`:2335`) and in `Service._run` (`:6395`, after the
+  sampler merge, like the reasoning budget);
+- three gated checks: the `stop_ids` break (was `:6603`) now `if not ignore_eos and t in self.stop_ids:`, the
+  EOS return in `generate_batched` (was `:2426`) now `... or (not ignore_eos and out and out[-1] in EOS_IDS)`,
+  and the solo-requeue guard (was `:2624`) now `... and (ignore_eos or not (out and out[-1] in EOS_IDS))`.
+- **Absent or false/0 `ignore_eos` keeps the shipped path byte-for-byte**: each condition keeps its original
+  shape, the new branch is additive, and the helper returns False for a missing key or a `None` sampling object
+  (rule #4402: unset predicate inert).
+- **Disclosed scope limit:** `EOS_IDS` also appears at `:2672` (`phase == "slot"` requeue bookkeeping). The ruling
+  names three sites; `:2672` is untouched, minimal-diff, zero bar moves.
+
+**Test extension (ordered, both directions)** — `/var/tmp/opt349/test_batch_auto_349.py`, md5
+`7e93cc06ecc287ea96ac6216aa49c48e` → **`b3d7e716509dfab311bcb65b4cca39c7`** (local == ms01 after CRLF strip), 9 → 14
+units, new class `IgnoreEosStopToken` driving the real `Service` + `serve()` over HTTP against a mock engine that
+keeps decoding past the end-of-turn id (the shape of the calib arm: engine 505, wrapper 503):
+- `ignore_eos=True` and `ignore_eos=1`: runs past a mid-stream stop token to `max_tokens` (20/20, `finish=length`,
+  fill 1.0);
+- absent, `False`, `0`: still terminates on the stop token (`finish=stop`, 11 of 20, the stop id kept in the reply
+  exactly as shipped);
+- helper truthiness table against the §348 forward.
+Local run `Ran 14 tests ... OK`; ms01 run with `~/hydragen-live-venv/bin/python3` → `AUTO503TEST-RC=0`,
+`Ran 14 tests in 2.173s`, `OK` (`/var/tmp/m3c-logs/testauto349-r2.log`). Zero GPU.
+
+**md5 chain and tree state (ms01, re-read after the change):**
+- `engine/serve/server.py` `e520d44bb86087d0d8f1648f67e4fc23` → **`c68d2c5c553e97bd5fb53c5dad88606e`** (20 insertions,
+  3 deletions); both `/var/tmp/hydragen-m3c/engine/serve/server.py` and the rig clone
+  `/var/tmp/m3c-serve/serve/server.py` now read `c68d2c5c…`, `py_compile` PASS on both.
+- The candidate tree's HEAD stays `9641c462` (the built C++ tip); `engine/serve/server.py` is checked out at the
+  pushed tip `62b520c9` — a disclosed file-vs-HEAD state, no C++ source moved.
+- **All four scored binaries re-proved byte-unchanged**: cand serve `53e6280e03c011b65c5f9a08b4fcd4b2`, cand
+  core_test `d2d499b06d5f9a2dd436d3b656111d2c`, ctl serve `97f8e66980b29d2ce0a01042702bc49e`, ctl core_test
+  `8c3f4b5c666070b8d499429d60373af5`. Per the ruling, Gate 1 C++ and Gate 2 STAND without re-run.
+
+**Harness arming ordered by the same ruling (done, md5s re-read on ms01):**
+- ratified scorer fix armed: `m3c_clauses.py` `b857dae39fcc7c74db4b7d78b84c7090` → `6d22ec43a6a2537396a32cbafa3f9cd2`
+  (the `logs/parity-m3c.json` path fix), then a **slug-only** edit for the fresh arms →
+  **`be5ed23956a1342b49e773d890444e6a`** (one line, `:94`; clauses, thresholds and bars untouched).
+- `m3c_board2.sh` **slug-only** edit `998d0f282f9b913ecf499b0a67e24694` → **`fefa0f938d6822059dd5298507d51021`**
+  (5 lines: 9, 10, 158, 159, 161). Posture arguments are byte-unchanged: `$BATCH8`, `TIER_MIB=6394`,
+  `$FLOODK`/`$FLOODK12`, `SERVER_EXTRA="--max-queue 0"`, `PREFIX_CACHE_TOKENS=0` on the q429 arm.
+- Fresh slugs now armed in the harness: **`g349r2-p3-calib`**, **`g349r2-p3-q429`** (`g349-p3-calib` and
+  `g349-p3-q429` are spent and never reused).
+- The rest of the armed R1 set is unchanged: `m3c_quiesce.sh e24bf31b…`, `m3c_chain_r1.sh e96ede49…`,
+  `m3c_gate1.sh 68dfa128…`, `m3c_parity2.py 58e76e3f…`, `m3c_board1.sh cca60a2d…`, `m3c_board3.sh ca5932e7…`.
+  `bash -n` on the three shell drivers and `py_compile` on the scorer: `SYNTAX-OK`.
+
+State at this commit: ms01 idle on boot 0 (`aad5bb3d-71bb-45de-ba0b-69bd61707492`), lock free, zero engines,
+ramwatch pid 4071 live, boot-id breaker still armed. Nothing re-armed or launched: the Gate 3 re-run waits for
+coordination's bank of these md5s (bank-then-arm).
+
 ## 6. Gates
 
 | gate | status | evidence |
 |---|---|---|
 | Gate 1 | **PASS (stands, not re-run)** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39` |
 | Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs at `21:10-21:20Z` under R1; both pinned shas byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; rescore table `clauses-m3c-rescore1.txt` |
-| Gate 3 | **1 clause FAIL, hard-stopped, ruling owed** | `g349-p3-calib` fill_200 0.8333 (5/6); every other Gate 3 clause PASS on both arms, including 0 OOM / starts 1 / 0 leaks / all 503 structured / 24 structured 429 |
+| Gate 3 | **1 clause FAIL, hard-stopped, ruling owed** | `g349-p3-calib` fill_200 0.8333 (5/6); every other Gate 3 clause PASS on both arms, including 0 OOM / starts 1 / 0 leaks / all 503 structured / 24 structured 429 | — root cause found and fixed in server.py at `62b520c9` (§5h); re-run pending under R1 with `g349r2-p3-*`
 | Gate 4 | not run (chain stopped before it) | `g349-coal`, `g349-auto-scale`, `g349-auto-flood` slugs unused |
 
 §7 defects and §8 what is left are pending the Gate 3 ruling.
 
-## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 7e93cc06ecc287ea96ac6216aa49c48e)
+## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, ms01 identical)
 
 The banked Gate-1 units (a) and (b), carried here so the packet is self-contained. The file
 lives in `/var/tmp/opt349` on ms01; its md5 after CRLF strip is printed into
@@ -848,6 +911,318 @@ class HeadroomReaderChain(unittest.TestCase):
         self.assertTrue(self.e.alive())
         self.assertIsNotNone(self.e.proc)
         self.assertIsNone(self.e.proc.poll())           # same pid, never restarted
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+#!/usr/bin/env python3
+"""349 M3-3 Gate-1 unit test (NEW file - not a clone; the banked Gate 1 at 69b3b5ef binds units
+proving (a) `--batch auto` parses with zero ValueError and adopts INFO batch_slots=16 and (b) an
+engine "ERR OVERLOADED bulk headroom (...)" becomes a structured HTTP 503 + Retry-After: 1 + code
+"overloaded" with 0 restarts.  No GPU.
+
+Scratch harness (the authorized file set is five files; test files are not one of them), run
+against the repo's engine/serve/server.py at the pushed branch tip; the packet carries this source.
+
+Run from the engine/ directory of the tree under test:
+    cd /var/tmp/hydragen-m3c/engine && python3 /var/tmp/opt349/test_batch_auto_349.py -v
+"""
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from serve.frontend import ChatTemplate
+from serve.server import (BATCH_AUTO_SLOTS, ByteTokenizer, EngineOverloaded, IM_END, MockEngine, Service,
+                          StrataEngine, batch_asked, batch_is_auto, ignore_eos_on, parallel_slots, serve)
+
+ROOT = Path(os.environ.get("M3C_SERVE_ROOT", Path(__file__).resolve().parents[1]))
+CTX = 131072
+HEADROOM = "OVERLOADED bulk headroom (free=402MiB need=512MiB)"
+APIS = (("/v1/chat/completions", "max_tokens"),
+        ("/v1/messages", "max_tokens"),
+        ("/v1/responses", "max_output_tokens"))
+
+
+def _try_unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def fake_engine_exe(src):
+    """A runnable fake engine.  POSIX: the shebang script itself.  Windows: a .bat shim that runs
+    the same source through the running interpreter (CreateProcess cannot exec a bare .py).  The
+    ms01 run - the scored one - takes the POSIX path; the shim only lets the same assertions run
+    on a Windows workstation."""
+    script = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+    script.write(src)
+    script.close()
+    os.chmod(script.name, 0o755)
+    if os.name != "nt":
+        return script.name
+    bat = tempfile.NamedTemporaryFile("w", suffix=".bat", delete=False)
+    bat.write('@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, script.name))
+    bat.close()
+    return bat.name
+
+
+class BatchAutoParsing(unittest.TestCase):
+    """(a) the wrapper's slot math answers `auto` the way the engine does: 16, never ValueError."""
+
+    def test_batch_is_auto_is_case_insensitive_like_the_engine(self):
+        for yes in ("auto", "AUTO", " Auto ", "aUtO"):
+            self.assertTrue(batch_is_auto(yes), yes)
+        for no in ("8", "0", "", None, 16, "automatic", True):
+            self.assertFalse(batch_is_auto(no), repr(no))
+
+    def test_batch_asked_reads_auto_as_16_and_numbers_unchanged(self):
+        self.assertEqual(batch_asked(["--batch", "auto"]), BATCH_AUTO_SLOTS)
+        self.assertEqual(batch_asked(["--batch", "AUTO"]), BATCH_AUTO_SLOTS)
+        self.assertEqual(batch_asked(["--slots", "auto"]), BATCH_AUTO_SLOTS)
+        self.assertEqual(batch_asked(["--batch", "8"]), 8)          # shipped path unchanged
+        self.assertEqual(batch_asked(["--batch", "4"]), 4)
+        self.assertEqual(batch_asked([]), 0)                        # nothing asked
+        self.assertEqual(batch_asked(["--batch"]), 0)               # dangling flag, no raise
+
+    def test_parallel_slots_never_hands_a_non_numeric_slot_figure_downstream(self):
+        self.assertEqual(parallel_slots({"args": ["--batch", "auto"]}), BATCH_AUTO_SLOTS)
+        self.assertEqual(parallel_slots({"args": ["--batch", "8"]}), 8)
+        self.assertEqual(parallel_slots({"args": [], "parallel": 4}), 4)
+        self.assertEqual(parallel_slots({"args": []}), 0)
+
+    def test_auto_adopts_the_engine_info_batch_slots_16_with_zero_valueerror(self):
+        """The engine's INFO line is the authority: asked auto, batch_slots=16 -> e.batch == 16."""
+        e = self.start(["--max-context", str(CTX), "--batch", "auto"],
+                       info="INFO context=%d batch_slots=16 expert_slots=3792" % CTX)
+        try:
+            self.assertEqual(e.info.get("batch_slots"), 16, e.info)
+            self.assertEqual(e.batch, 16)
+            self.assertEqual(batch_asked(e.spawn[1]), BATCH_AUTO_SLOTS)
+        finally:
+            self.stop(e)
+
+    def test_the_shipped_numbered_form_still_adopts_what_the_engine_reports(self):
+        e = self.start(["--max-context", str(CTX), "--batch", "8"],
+                       info="INFO context=%d batch_slots=8" % CTX)
+        try:
+            self.assertEqual(e.info.get("batch_slots"), 8, e.info)
+            self.assertEqual(e.batch, 8)
+        finally:
+            self.stop(e)
+
+    def start(self, args, info):
+        path = fake_engine_exe(FAKE_ENGINE % (info, CTX))
+        e = StrataEngine(path, args, lazy=True)
+        e.restart(tries=1)                    # spawn + block until READY (INFO lines parsed first)
+        self.addCleanup(_try_unlink, path)
+        return e
+
+    def stop(self, e):
+        try:
+            e.close()
+        except Exception:
+            pass
+
+
+FAKE_ENGINE = '''#!/usr/bin/env python3
+import sys
+print("%s", flush=True)
+print("READY %d", flush=True)
+for line in sys.stdin:
+    if line.strip() == "QUIT":
+        break
+'''
+
+
+class HeadroomEngine(MockEngine):
+    """A mock engine that refuses like the §349 P3 guard: raise, never yield."""
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        raise EngineOverloaded(HEADROOM)
+        yield 0  # pragma: no cover - keeps this a generator function
+
+
+class HeadroomHttpMapping(unittest.TestCase):
+    """(b) the bulk-headroom refusal is a structured 503 on every API, and never a restart."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.engine = HeadroomEngine(tok, "ok", max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.port = cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, path, stream=False):
+        body = {"input": "hi"} if path == "/v1/responses" else {
+            "messages": [{"role": "user", "content": "hi"}]}
+        body["stream"] = stream
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        finally:
+            c.close()
+
+    def test_bulk_headroom_is_a_structured_503_on_every_api_never_a_400(self):
+        for path, _key in APIS:
+            with self.subTest(path=path):
+                status, headers, raw = self.post(path)
+                self.assertEqual(status, 503, raw)
+                self.assertEqual(headers.get("Retry-After"), "1", headers)
+                err = (json.loads(raw) or {}).get("error") or {}
+                self.assertEqual(err.get("code"), "overloaded", raw)
+                self.assertIn("OVERLOADED bulk headroom", err.get("message", ""), raw)
+
+    def test_the_engine_is_never_restarted_by_a_headroom_refusal(self):
+        before = self.svc.engine
+        for _ in range(2):
+            self.post("/v1/chat/completions")
+        self.assertIs(self.svc.engine, before)          # same object: no restart path
+
+
+FAKE_REFUSER = '''#!/usr/bin/env python3
+import sys
+print("READY %d", flush=True)
+for line in sys.stdin:
+    if line.startswith(("GEN", "BGEN")):
+        print("ERR %s", flush=True)
+    elif line.strip() == "QUIT":
+        break
+''' % (CTX, HEADROOM)
+
+
+class HeadroomReaderChain(unittest.TestCase):
+    """The real StrataEngine reader: ERR OVERLOADED bulk headroom raises EngineOverloaded (not
+    ValueError) and leaves the engine process up - zero restarts across refusals."""
+
+    def setUp(self):
+        self.exe_path = fake_engine_exe(FAKE_REFUSER)
+        self.e = StrataEngine(self.exe_path, ["--max-context", str(CTX), "--batch", "auto"], lazy=True)
+        self.e.batch = 0                                # the plain GEN path, not generate_batched
+        self.e.restart(tries=1)
+
+    def tearDown(self):
+        try:
+            self.e.close()
+        except Exception:
+            pass
+        _try_unlink(self.exe_path)
+
+    def drive(self):
+        cancel = threading.Event()
+        return list(self.e.generate([1, 2, 3, 4], 8, {"temperature": 0.0}, cancel))
+
+    def test_err_bulk_headroom_raises_the_structured_class_not_valueerror(self):
+        with self.assertRaises(EngineOverloaded) as got:
+            self.drive()
+        self.assertIn("OVERLOADED bulk headroom", str(got.exception))
+
+    def test_two_headroom_refusals_ride_the_same_process_zero_restarts(self):
+        for _ in range(2):
+            with self.assertRaises(EngineOverloaded):
+                self.drive()
+        self.assertTrue(self.e.alive())
+        self.assertIsNotNone(self.e.proc)
+        self.assertIsNone(self.e.proc.poll())           # same pid, never restarted
+
+
+class StopTokenEngine(MockEngine):
+    """A mock engine that keeps decoding past the end-of-turn token, exactly what the real engine did in
+    g349-p3-calib: the request rode ignore_eos=1, the engine decoded to 505, and server.py's own loop cut
+    the reply at 503 on the stop token.  Yields ordinary ids, the end-of-turn id at position `stop_at`,
+    then more ordinary ids up to max_new."""
+
+    def __init__(self, tokenizer, script, stop_at, max_context: int = CTX):
+        super().__init__(tokenizer, script, max_context=max_context)
+        self.stop_at = stop_at
+        self.stop_id = tokenizer.encode(IM_END, parse_special=True)[0]
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.last_prompt = list(ids)
+        for i in range(int(max_new)):
+            yield self.stop_id if i == self.stop_at else (i + 1)
+
+
+class IgnoreEosStopToken(unittest.TestCase):
+    """§349 M3-3: ignore_eos has to reach server.py's own token loop, not only the C++ engine.  60c97a99
+    forwarded it to the engine (which decoded past the stop token) but the wrapper still broke on the stop
+    id, so a closed-loop flood request came back HTTP 200 with 503 of 512 tokens."""
+
+    MAX_NEW, STOP_AT = 20, 10
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.engine = StopTokenEngine(tok, "filler", cls.STOP_AT, max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.port = cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def ask(self, ignore_eos=...):
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": self.MAX_NEW,
+                "temperature": 0.0, "stream": False}
+        if ignore_eos is not ...:
+            body["ignore_eos"] = ignore_eos
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            c.close()
+
+    def completion(self, **kw):
+        status, raw = self.ask(**kw)
+        self.assertEqual(status, 200, raw)
+        choice = (raw.get("choices") or [{}])[0]
+        return int((raw.get("usage") or {}).get("completion_tokens") or 0), choice.get("finish_reason")
+
+    def test_ignore_eos_true_runs_past_a_mid_stream_stop_token_to_max_tokens(self):
+        n, finish = self.completion(ignore_eos=True)
+        self.assertEqual(n, self.MAX_NEW, "ignore_eos=True must fill to max_tokens")
+        self.assertEqual(finish, "length")
+
+    def test_ignore_eos_int_one_behaves_like_true(self):
+        n, finish = self.completion(ignore_eos=1)
+        self.assertEqual(n, self.MAX_NEW)
+        self.assertEqual(finish, "length")
+
+    def test_absent_ignore_eos_still_stops_on_the_stop_token(self):
+        n, finish = self.completion()
+        self.assertEqual(finish, "stop")
+        self.assertEqual(n, self.STOP_AT + 1)      # the stop id is kept in the reply, as shipped
+
+    def test_false_and_zero_ignore_eos_still_stop_on_the_stop_token(self):
+        for value in (False, 0):
+            with self.subTest(value=value):
+                n, finish = self.completion(ignore_eos=value)
+                self.assertEqual(finish, "stop")
+                self.assertEqual(n, self.STOP_AT + 1)
+
+    def test_the_helper_matches_the_348_forward_truthiness_exactly(self):
+        for yes in (True, 1, 7):
+            self.assertTrue(ignore_eos_on({"ignore_eos": yes}), repr(yes))
+        for no in (None, False, 0, "x", [], {}, {"ignore_eos": 0}):
+            self.assertFalse(ignore_eos_on(no if isinstance(no, dict) else {"ignore_eos": no}), repr(no))
+        self.assertFalse(ignore_eos_on(None))            # a caller that passes no sampling at all
 
 
 if __name__ == "__main__":
