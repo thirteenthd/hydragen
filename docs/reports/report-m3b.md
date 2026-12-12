@@ -506,3 +506,33 @@ the ruling-B posture (C=12 uncoalesced flood on tier-6394 shipped posture) at th
 capacity boundary above; options are posture-side (e.g. lower TIER_MIB on the q429 arm only, or
 smaller --prefill-chunk) or clause-side - engine-side bulk changes are OUTSIDE the authorized
 file set and outside §348 scope.
+
+## Round 7 (ruling msg_86324aa60358, banked on dev at 95296d53): P1-P3, slugs g348r7-*
+
+P1 posture-only, ZERO clause relaxations: HYDRAGEN_V2 tier sized via the mkcfg M7 rig knob
+TIER_MIB=4300 on the three ungated flood arms calib/sla/q429 (needle-precedent posture, geometry
+expert_slots=2544 expert_cache_mib=4236 free_mib=3589); PLUS PREFIX_CACHE_TOKENS=0 on q429 ONLY.
+vram arm stays 6394/5800 (mkcfg default + HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=5800).
+Vram-PASS path disclosure: the ruling allows g348r6-ovl-vram to stand IF the clone scorer accepts
+mixed r6/r7 slugs - it cannot (the scorer scans one slug family per run), so the RE-RUN path was
+taken: vram re-run UNCHANGED as g348r7-ovl-vram. All four arms are r7; the r6 vram PASS numbers
+stay banked above as corroboration.
+Named changes (patch_r7.py + comment-repair follow-up):
+  B8 m3b_board2.sh between-arms unset block now clears TIER_MIB (r7 arms set it; without B8 the
+     calib 4300 would leak into the vram arm and break its 6394 posture).
+  P1 rig knobs as above (rig strings: "$FLOODK TIER_MIB=4300" calib/sla; "$FLOODK12 TIER_MIB=4300
+     PREFIX_CACHE_TOKENS=0" q429; vram rig unchanged).
+  E7 m3b_clauses_r7.py = byte-copy of m3b_clauses_r6.py (b6bd8494) with ONLY g348r6 -> g348r7;
+     r7 md5 5e732aea9578eaeb7b52674323752518. r6/r5/banked scorers untouched.
+  board2.sh md5 chain: d9933772 (r6) -> fea28dd6 (patch_r7) -> b19b3478 (comment-repair follow-up:
+     the P1 inline comments swallowed the trailing "$B" "" "1" arm args, same BRE-comment pitfall
+     as the r5 gate1 G5 line; args restored, comments moved to their own lines, bash -n clean).
+P2 verbatim: A6 coalesce UNSET all arms, B6 FLOOD_C=12 q429, D6 flood timeout 1800 s, C
+ignore_eos on-branch 60c97a99; C++/binaries UNCHANGED - no rebuild (serve c39185f2, core_test
+f5c20969 re-proved before launch AND at the r7 lock-take); Gates 1C++/2/3/board1 STAND.
+P3 no action (bulk-open headroom guard banked for M3-3).
+sla-leg watch rule acknowledged: if refused_sla == 0 under the flood at tier 4300, report
+dec_ewma_ms and STOP AND BOARD via coordination - no knob tuning.
+Board 2 r7 launched 10:43:02Z (pid 2242830, SLA_MAX=55.0 TIER_MIN=5800 exactly as ruled): calib
+lock-taken m3b-r7calib, rig shows TIER_MIB=4300 live, engine_env shows coalesce PREFILL absent.
+Verdict tables follow below when the board closes.
