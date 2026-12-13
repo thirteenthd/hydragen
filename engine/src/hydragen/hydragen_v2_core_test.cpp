@@ -5698,16 +5698,18 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     };
 
     // One lane's window, exactly the shipped WideBatchExecutor::eager fork/join on that lane's streams.
+    // Every bail keeps the underlying message: a bare label sent the first reader to the wrong layer.
+    auto cuda_here = [] { return std::string(cudaGetErrorString(cudaGetLastError())); };
     auto lane_window_eager = [&](M5aLane& ln) -> bool {
-        if (!ln.h->begin_window(ln.rows, ln.s, err)) { err = std::string("begin_window A: ") + err; return false; }
+        if (!ln.h->begin_window(ln.rows, ln.s, err)) { err = std::string("begin_window: ") + err; return false; }
         for (int l = 0; l < n_layers; ++l) {
             ln.h->execute(l, tbl, ln.s);
             if (!ln.h->all_resident(l)) {
-                if (cudaEventRecord(ln.ev_join, ln.s) != cudaSuccess) { err = "record join"; return false; }
-                if (cudaStreamWaitEvent(ln.side, ln.ev_join, 0) != cudaSuccess) { err = "side wait"; return false; }
+                if (cudaEventRecord(ln.ev_join, ln.s) != cudaSuccess) { err = "record join " + cuda_here(); return false; }
+                if (cudaStreamWaitEvent(ln.side, ln.ev_join, 0) != cudaSuccess) { err = "side wait " + cuda_here(); return false; }
                 ln.h->fetch(l, tbl, ln.side);
-                if (cudaEventRecord(ln.ev_fetch, ln.side) != cudaSuccess) { err = "record fetch"; return false; }
-                if (cudaStreamWaitEvent(ln.s, ln.ev_fetch, 0) != cudaSuccess) { err = "join back"; return false; }
+                if (cudaEventRecord(ln.ev_fetch, ln.side) != cudaSuccess) { err = "record fetch " + cuda_here(); return false; }
+                if (cudaStreamWaitEvent(ln.s, ln.ev_fetch, 0) != cudaSuccess) { err = "join back " + cuda_here(); return false; }
             }
         }
         if (!ln.h->finish_window(ln.rows, ln.s, err)) { err = std::string("finish_window: ") + err; return false; }
@@ -5715,8 +5717,8 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     };
     // The candidate: the same two windows, but their per-layer halves INTERLEAVED on this one thread.
     auto lanes_pingpong = [&](M5aLane& a, M5aLane& b) -> bool {
-        if (!a.h->begin_window(a.rows, a.s, err)) { err = "begin_window A"; return false; }
-        if (!b.h->begin_window(b.rows, b.s, err)) { err = "begin_window B"; return false; }
+        if (!a.h->begin_window(a.rows, a.s, err)) { err = std::string("begin_window A: ") + err; return false; }
+        if (!b.h->begin_window(b.rows, b.s, err)) { err = std::string("begin_window B: ") + err; return false; }
         // Prologue l=0.  This is the capture law in code: hookA's (T, layer) capture on stream_A completes
         // before hookB's capture on stream_B begins, and nothing else is in capture while either runs.
         a.h->execute(0, tbl, a.s);
@@ -5738,8 +5740,8 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 }
             }
         }
-        if (!a.h->finish_window(a.rows, a.s, err)) { err = "finish_window A"; return false; }
-        if (!b.h->finish_window(b.rows, b.s, err)) { err = "finish_window B"; return false; }
+        if (!a.h->finish_window(a.rows, a.s, err)) { err = std::string("finish_window A: ") + err; return false; }
+        if (!b.h->finish_window(b.rows, b.s, err)) { err = std::string("finish_window B: ") + err; return false; }
         return true;
     };
 
