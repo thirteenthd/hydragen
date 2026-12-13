@@ -102,8 +102,21 @@ public:
         /// A borrower that shares the owner's RoPE table must not ask for more `max_cells` than that table was
         /// built for; the probe gives both hooks the same capacity.
         int window_max_t = 0;
+        /// §367 (350 M5-A Gate 4 amendment): SINGLE-OWNER RESIDENCY.  Non-null: this hook does not open or run
+        /// a ResidencyService of its own.  It feeds its routing census into the owner's service - so every lane
+        /// of every arm counts into ONE histogram - and it never fires a swap.  Default nullptr = the shipped
+        /// owning path, byte-identical for every existing caller.
+        /// WHY IT MUST BE ONE OWNER.  Each hook holds a PRIVATE res_ vector (composition.hpp:893, built at
+        /// composition.cpp:286) and hands it to the CPU pool as `disp_.host_res` (:325) plus a device mirror for
+        /// the router (:638).  Two live services over one shared ExpertPool would each move slots in that tier
+        /// while keeping their own map of where the experts are: the second hook's stale res_ then names a slot
+        /// another expert now owns, and the pool computes the WRONG expert for a row it believes is a hit.  That
+        /// is a correctness failure, not a slowdown, so a borrowing hook must reload its view (refresh_residency)
+        /// after every epoch the owner advances.
+        ResidencyService* shared_res_svc = nullptr;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
+        // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
         ResidencyService::Config residency;
         int pool_threads = 11;         ///< the CPU expert pool's workers
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
@@ -416,7 +429,18 @@ public:
 
     /// §328 A2: what the residency policy saw - the two routing histograms it ranks by, and which one the last
     /// epoch read.  The census line prints it so a tier that is cold is attributable, not guessed.
-    const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
+    const ResidencyService::Stats& residency_stats() const { return res_svc_p_->stats(); }
+
+    /// §367 (350 M5-A): the service this hook actually feeds - its own when it owns residency, the owner's when
+    /// Config::shared_res_svc named one.  Hand this to the second hook's Config to make ONE service cover both
+    /// lanes of a two-hook arm.
+    ResidencyService* residency_service() const { return res_svc_p_; }
+    bool owns_residency() const { return res_owner_; }
+    /// §367: reload this hook's residency view from the tier after the OWNER's epoch moved slots.  Cheap
+    /// (n_layers x n_expert slot_of lookups, once per epoch, not once per window) and it is what keeps a
+    /// borrowing lane's `disp_.host_res` - the pool's own hit test - pointing at the right slots.  Marks the
+    /// router's device mirror dirty so the next window uploads the new table.
+    void refresh_residency();
 
     /// §336-C2 (3): the async residency batch, published without a host wait.
     /// `commit_residency_async` polls the copy event and publishes the pending (layer, incoming, slot)
@@ -427,7 +451,7 @@ public:
     /// grows the tier, or reads slot bytes back (bulk_open, ensure_vram_headroom, try_grow_expert_tier, a
     /// break_epoch transition refill, close): those would race the in-flight H2D.
     bool drain_residency_async(std::string& err);
-    bool residency_async_pending() const { return res_svc_.async_pending(); }
+    bool residency_async_pending() const { return res_svc_p_->async_pending(); }
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
@@ -577,7 +601,7 @@ public:
     /// rules with no model, no CUDA context and no allocation.  A half-set RoPE pair is NOT a borrow: both
     /// halves or neither, and the shipped owning path is what a half-set Config gets.
     struct Posture {
-        bool owns_pool = true, owns_rope = true, owns_ple = true;
+        bool owns_pool = true, owns_rope = true, owns_ple = true, owns_res = true;
         int mt_cap = strata::kernels::kWindowMaxT;
     };
     static Posture posture_for(const Config& c) {
@@ -585,6 +609,10 @@ public:
         p.owns_pool = (c.shared_pool == nullptr);
         p.owns_rope = !(c.shared_rope_cos != nullptr && c.shared_rope_sin != nullptr);
         p.owns_ple = (c.shared_ple == nullptr);
+        // §367: a hook that names another hook's ResidencyService never runs one of its own.  The predicate is
+        // static so the unit suite can grade the rule with no model and no CUDA context, exactly like the
+        // pool/RoPE/PLE rules above.
+        p.owns_res = (c.shared_res_svc == nullptr);
         p.mt_cap = window_cap_for(c.window_max_t);
         return p;
     }
@@ -906,6 +934,12 @@ public:
 private:
     strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
     ResidencyService res_svc_;   // §308 M1b: counts the routing, retargets the tier
+    // §367 (350 M5-A): the service this hook actually drives.  &res_svc_ unless Config::shared_res_svc named
+    // another hook's, in which case res_owner_ is false and this hook never opens, breaks or epoch-fires that
+    // service - it only notes its routing into it.  With the Config knob at its default this is &res_svc_ and
+    // every call below behaves exactly as the shipped single-owner path.
+    ResidencyService* res_svc_p_ = &res_svc_;
+    bool res_owner_ = true;
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout

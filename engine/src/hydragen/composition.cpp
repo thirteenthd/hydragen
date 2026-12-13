@@ -187,7 +187,23 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
-    res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
+    // §367 (350 M5-A): ONE service per tier.  A hook that names Config::shared_res_svc feeds that service with
+    // its routing and never fires a swap of its own; the owner alone retargets the tier, and the borrower
+    // reloads its own residency view with refresh_residency() after each epoch advance.  A borrower that also
+    // asked for its own epoch cadence would be a bug in the caller, not a configuration, so it is refused here
+    // rather than silently downgraded.
+    res_owner_ = (cfg_.shared_res_svc == nullptr);
+    if (!res_owner_ && cfg_.residency.enabled) {
+        err = "CompositionHook: a hook with Config::shared_res_svc must leave Config::residency disabled "
+              "(single-owner residency, 367)";
+        return false;
+    }
+    res_svc_p_ = res_owner_ ? &res_svc_ : cfg_.shared_res_svc;
+    if (res_owner_)
+        res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
+    std::fprintf(stderr, "hydragen v2 composition: 367 residency - owner %d cadence %lld max_swaps %lld\n",
+                 (int) res_owner_, (long long) (res_owner_ ? cfg_.residency.epoch_windows : 0),
+                 (long long) (res_owner_ ? cfg_.residency.max_swaps_per_epoch : 0));
     const sc::ModelGeometry& g = model.geometry();
 
     // The co-paged indexer stores POOLED FP16 rows (§308); the kernels read the flag from the environment at
@@ -651,7 +667,10 @@ void CompositionHook::close() {
     // §336-C2 (3): a batch still moving bytes lands before anything here is torn down - the events it is
     // tracked by are destroyed at the bottom of this function, and the residency table it publishes into is
     // the one the tier's own close reads.
-    if (open_ && res_svc_.async_pending()) {
+    // §367: only the OWNER drains.  A borrowing hook has no batch of its own (it never fires a swap), and
+    // draining the owner's service through the borrower would publish the owner's pending pairs into the
+    // borrower's private res_ - exactly the stale-map failure single-owner residency exists to prevent.
+    if (open_ && res_owner_ && res_svc_.async_pending()) {
         std::string derr;
         if (!res_svc_.drain_async(model_->experts(), res_, derr))
             std::fprintf(stderr, "hydragen v2 composition: %s\n", derr.c_str());
@@ -2191,8 +2210,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // before any layer plans a pool.  A poll, never a wait: if the copies retired, the pairs enter the
     // residency table and this window can hit them; if they did not, they stay misses for one more window and
     // the census counts a deferral.  Either way the host did not stop.
-    if (res_async_ && res_svc_.async_pending() &&
-        res_svc_.commit_async(model_->experts(), res_))
+    if (res_owner_ && res_async_ && res_svc_p_->async_pending() &&
+        res_svc_p_->commit_async(model_->experts(), res_))
         res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
     rows_ = rows;
     row_ctx_.clear();
@@ -3228,7 +3247,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3559,20 +3578,25 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // serve loop's stream sync then drains them too, and that is the term §336-C2 (3) moves off the token path.
     // ASYNC: the copies go to the hook's copy stream behind the last-layer event taken above, the victims leave
     // the residency table at once, and the incoming pairs publish when the copies retire (see begin_window).
-    if (!res_.empty()) {
+    // §367: the epoch boundary belongs to the tier's ONE owner.  A borrowing hook never fires it - its own res_
+    // would move while the owner's map stayed put, and the two would then disagree about who owns which slot.
+    // The borrower's view is reloaded by refresh_residency(), which the caller runs after any window where the
+    // owner's epoch count advanced.  The stats below still read the shared service, so a borrowing lane's census
+    // line reports the tier's real epoch and swap counts rather than a zero of its own.
+    if (!res_.empty() && res_owner_) {
         const bool use_async = res_async_ && res_copy_stream_ && ev_res_start_ && ev_res_done_;
         const bool ok = use_async
-            ? res_svc_.epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
-                                              (void*) res_copy_stream_, (void*) ev_res_start_,
-                                              (void*) ev_res_done_, err, &model_->expert_ranking())
-            : res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
-                                        &model_->expert_ranking());
+            ? res_svc_p_->epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
+                                                 (void*) res_copy_stream_, (void*) ev_res_start_,
+                                                 (void*) ev_res_done_, err, &model_->expert_ranking())
+            : res_svc_p_->epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
+                                           &model_->expert_ranking());
         if (!ok) { failed_ = true; err_ = err; return false; }
     }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
-    st_.res_epochs = res_svc_.stats().epochs;
-    st_.res_swaps = res_svc_.stats().swaps;
-    st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+    st_.res_epochs = res_svc_p_->stats().epochs;
+    st_.res_swaps = res_svc_p_->stats().swaps;
+    st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
     if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
     return true;
 }
@@ -3698,15 +3722,17 @@ const int32_t* CompositionHook::topk_id_row(size_t row) const {
 // `drain_residency_async` is the barrier - it waits once, and the serve loop calls it before anything that
 // moves tier slots or reads slot bytes from the host (bulk_open, the headroom guard, a tier grow, close).
 bool CompositionHook::commit_residency_async() {
-    if (!open_ || !res_svc_.async_pending()) return false;
-    const bool got = res_svc_.commit_async(model_->experts(), res_);
+    if (!open_ || !res_owner_ || !res_svc_p_->async_pending()) return false;
+    const bool got = res_svc_p_->commit_async(model_->experts(), res_);
     if (got) res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
     return got;
 }
 
 bool CompositionHook::drain_residency_async(std::string& err) {
-    if (!open_ || !res_svc_.async_pending()) return true;
-    if (!res_svc_.drain_async(model_->experts(), res_, err)) return false;
+    // §367: a borrowing hook has no batch of its own to drain, and draining the owner's here would publish the
+    // owner's pending pairs into this hook's private res_.  The owner drains; the borrower refreshes.
+    if (!open_ || !res_owner_ || !res_svc_p_->async_pending()) return true;
+    if (!res_svc_p_->drain_async(model_->experts(), res_, err)) return false;
     res_dirty_ = true;
     return true;
 }
@@ -3715,7 +3741,26 @@ void CompositionHook::residency_break(int64_t min_swaps) {
     // The service decides at its own epoch boundary; this only says "the census you have been counting is the
     // one that matters now".  A caller with hits off (res_ empty) gets nothing: epoch_window_end returns at
     // once, which is the same answer the cadence would have given.
-    res_svc_.break_epoch(min_swaps);
+    // §367: the policy belongs to the tier's one owner.  A borrower asking for a break is a caller bug, and
+    // silently advancing the shared epoch from a lane that never fires it would make the cadence untraceable.
+    if (!res_owner_) return;
+    res_svc_p_->break_epoch(min_swaps);
+}
+
+// §367 (350 M5-A): reload this hook's residency view from the tier.  The tier's ONE owner moves slots at its
+// epoch boundary; every other hook over that tier must re-read where its experts live before it next plans a
+// pool, or its `disp_.host_res` hit test names slots another expert now owns and the pool computes the wrong
+// expert for a row it believes is resident.  Same lookup the hook already ran once at open() (composition.cpp
+// res_ build), so the only new thing is that it now runs once per epoch instead of once per process.
+void CompositionHook::refresh_residency() {
+    if (!open_ || res_.empty() || model_ == nullptr) return;
+    const sc::ModelGeometry& g = model_->geometry();
+    sc::ExpertCache& xc = model_->experts();
+    if (!xc.valid()) return;   // the tier is released (a bulk pass holds it); the next refresh re-reads it
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t e = 0; e < g.n_expert; ++e)
+            res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+    res_dirty_ = true;   // the router's device mirror must follow the new table
 }
 
 // §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).

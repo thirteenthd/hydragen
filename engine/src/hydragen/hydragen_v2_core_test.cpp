@@ -1122,8 +1122,27 @@ static void test_m5a_borrow_posture() {
     const Hook::Posture pw = Hook::posture_for(w);
     CHECK(pw.mt_cap == shipped, "an over-wide window_max_t moved the cap off the shipped %d", shipped);
     CHECK(!pw.owns_pool && !pw.owns_rope, "an over-wide window_max_t changed the borrow axes");
-    OK("m5a borrow posture: shipped cap %d, default owns all three, lane-B borrows all three at cap 4",
-       shipped);
+    // (f) §367 single-owner residency.  The shipped path owns its service and leaves residency disabled; a hook
+    // that names another hook's service does not own one.  This is the posture the M5-A Gate 4 arms run, and
+    // the rule is graded here with no model, no tier and no CUDA context.
+    CHECK(d.shared_res_svc == nullptr, "a default Config no longer defaults shared_res_svc to null");
+    CHECK(!d.residency.enabled, "a default Config turned residency on - the shipped tier is static");
+    CHECK(p0.owns_res, "a default Config is not the residency-owning path");
+    CHECK(p1.owns_res, "a pool/RoPE/PLE borrower must still own its residency service unless it names one");
+    static ResidencyService fake_svc;
+    Hook::Config r = b;
+    r.shared_res_svc = &fake_svc;
+    r.residency.enabled = false;
+    const Hook::Posture pr = Hook::posture_for(r);
+    CHECK(!pr.owns_res, "a hook naming Config::shared_res_svc still claims it owns a ResidencyService");
+    CHECK(!pr.owns_pool && pr.mt_cap == 4, "the residency borrow changed the pool/window axes");
+    // A borrower that also asked for its own epoch cadence is a caller bug (open() refuses it); the predicate
+    // must not be what hides it, so posture_for reports ownership from the pointer alone.
+    Hook::Config rb = r;
+    rb.residency.enabled = true;
+    CHECK(!Hook::posture_for(rb).owns_res, "posture_for inferred residency ownership from the cadence, not the pointer");
+    OK("m5a borrow posture: shipped cap %d, default owns all three + residency, lane-B borrows all three at cap 4, "
+       "shared_res_svc = non-owning residency", shipped);
 }
 
 int unit_tests() {
@@ -5625,6 +5644,23 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // would refuse that arm.  Each §366 arm runs as its own process invocation, so this only ever fires for
     // the pp2x4 invocation.
     if (arms.size() == 1 && arms[0].pingpong && arms[0].rows == 4) hcfg.window_max_t = 4;
+    // §367 (Gate 4 amendment, Architect-approved): the amended posture runs a LIVE single-owner
+    // ResidencyService over the tier - cadence 16 windows, 1024 swaps per epoch, async publish off (the chain
+    // exports HYDRAGEN_V2_RES_ASYNC=0) - identical for u4, s2x2, pp2x2 and the two bonus arms.  The parity
+    // invocation (compare) stays on the STATIC tier verbatim: Gate 2 scores bit-exact arithmetic, and a tier
+    // that moves between the two postures would score the swap schedule instead of the numbers.
+    if (!compare) {
+        hcfg.residency.enabled = true;
+        hcfg.residency.epoch_windows = 16;
+        hcfg.residency.max_swaps_per_epoch = 1024;
+        // §331d shipped `adapt_law = 1`, and that law ENFORCES cadence 1 - it decides every window and reads
+        // `epoch_windows` not at all (residency_service.cpp:190, :276: `adapt_law > 0 ? 1 : epoch_windows`).
+        // The amended posture names an interval of 16 windows and the res83 evidence it cites is the
+        // "epoch 16 x 1024" climb line, which is the pre-flip epoch rule.  So the law is put down here to make
+        // the stated interval real; HYDRAGEN_V2_RES_ADAPT_LAW=0 is the same switch, and the value is printed in
+        // the posture line so the board reads the policy, not an inference.
+        hcfg.residency.adapt_law = 0;
+    }
     if (!hookA.open(mc, kv, states, hcfg, err)) { std::printf("HOOK A OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     CompositionHook::Config bcfg = hcfg;
@@ -5633,6 +5669,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     bcfg.shared_rope_sin = const_cast<float*>(hookA.rope_sin());
     bcfg.shared_ple = hookA.ple_table();
     bcfg.window_max_t = 4;
+    // §367: ONE ResidencyService per tier.  hookB feeds hookA's histogram (so all 4 or 8 streams of every arm
+    // count into the same census) and never fires a swap of its own; the probe reloads hookB's residency view
+    // whenever hookA's epoch count advances.  Left untouched for the parity invocation, where residency is off
+    // on both hooks and the static tier stays verbatim.
+    if (!compare) {
+        bcfg.residency.enabled = false;
+        bcfg.shared_res_svc = hookA.residency_service();
+    }
     size_t f_before = 0, t_before = 0, f_after = 0, t_after = 0;
     cudaMemGetInfo(&f_before, &t_before);
     const int64_t slots_before = mc.expert_tier_filled();
@@ -5650,6 +5694,17 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 hookB.window_cap(), (int) hookB.owns_pool(), (int) hookB.owns_rope(), (int) hookB.owns_ple(),
                 (int) (hookA.expert_pool() == hookB.expert_pool()),
                 (int) (hookA.rope_cos() == hookB.rope_cos() && hookA.rope_sin() == hookB.rope_sin()));
+    // §367: the residency posture is part of the tier's identity.  Print which hook owns the service, the
+    // cadence it runs, and that both hooks point at ONE service - the 75 pct hit floor and the 0.5 pp cross-arm
+    // identity are only meaningful if the tier behind them is the same tier.
+    std::printf("[m5a gate3] residency: owner A %d owner B %d  one_service %d  cadence %lld max_swaps %lld  "
+                "adapt_law %lld  async %d\n",
+                (int) hookA.owns_residency(), (int) hookB.owns_residency(),
+                (int) (hookA.residency_service() == hookB.residency_service()),
+                (long long) (hookA.owns_residency() ? hcfg.residency.epoch_windows : 0),
+                (long long) (hookA.owns_residency() ? hcfg.residency.max_swaps_per_epoch : 0),
+                (long long) (hookA.owns_residency() ? hcfg.residency.adapt_law : -1),
+                (int) (getenv("HYDRAGEN_V2_RES_ASYNC") && strcmp(getenv("HYDRAGEN_V2_RES_ASYNC"), "0") == 0 ? 0 : 1));
 
     // ---- the lane plumbing ---------------------------------------------------------------------------
     struct M5aStream {
@@ -5706,7 +5761,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // One lane's window, exactly the shipped WideBatchExecutor::eager fork/join on that lane's streams.
     // Every bail keeps the underlying message: a bare label sent the first reader to the wrong layer.
     auto cuda_here = [] { return std::string(cudaGetErrorString(cudaGetLastError())); };
-    auto lane_window_eager = [&](M5aLane& ln) -> bool {
+    auto lane_window_body = [&](M5aLane& ln) -> bool {
         if (!ln.h->begin_window(ln.rows, ln.s, err)) { err = std::string("begin_window: ") + err; return false; }
         for (int l = 0; l < n_layers; ++l) {
             ln.h->execute(l, tbl, ln.s);
@@ -5718,8 +5773,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 if (cudaStreamWaitEvent(ln.s, ln.ev_fetch, 0) != cudaSuccess) { err = "join back " + cuda_here(); return false; }
             }
         }
+        return true;
+    };
+    auto lane_finish = [&](M5aLane& ln) -> bool {
         if (!ln.h->finish_window(ln.rows, ln.s, err)) { err = std::string("finish_window: ") + err; return false; }
         return true;
+    };
+    auto lane_window_eager = [&](M5aLane& ln) -> bool {
+        return lane_window_body(ln) && lane_finish(ln);
     };
     // The candidate: the same two windows, but their per-layer halves INTERLEAVED on this one thread.
     auto lanes_pingpong = [&](M5aLane& a, M5aLane& b) -> bool {
@@ -5746,8 +5807,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 }
             }
         }
-        if (!a.h->finish_window(a.rows, a.s, err)) { err = std::string("finish_window A: ") + err; return false; }
+        // §367 epilogue order.  The NON-owner finishes and drains FIRST: hookA's finish_window is where the
+        // tier's single ResidencyService fires its epoch, and it must not move slots while stream_B still has
+        // work in flight that reads them.  The reverse order is the race single-owner residency exists to kill.
         if (!b.h->finish_window(b.rows, b.s, err)) { err = std::string("finish_window B: ") + err; return false; }
+        if (cudaStreamSynchronize(b.s) != cudaSuccess) { err = "sync B" + cuda_here(); return false; }
+        if (!a.h->finish_window(a.rows, a.s, err)) { err = std::string("finish_window A: ") + err; return false; }
         return true;
     };
 
@@ -5970,6 +6035,23 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             }
             return true;
         };
+        // §367: the epoch-advance check.  hookA's finish_window is where the tier's ONE ResidencyService fires,
+        // so whenever its epoch count moves, every OTHER hook over that tier must reload its residency view
+        // before it next plans a pool - otherwise its `disp_.host_res` hit test names slots another expert now
+        // owns and the pool computes the wrong expert for a row it believes is resident.  The window index of
+        // each advance is recorded so the arm's log carries swap_window_indices: that is what lets the cross-arm
+        // cadence identity behind the 0.5 pp hit-rate clause be read from the logs instead of assumed.
+        int64_t res_win_index = 0, res_last_epochs = hookA.stats().res_epochs;
+        std::vector<int64_t> res_swap_windows;
+        auto res_epoch_check = [&]() {
+            const int64_t ep = hookA.stats().res_epochs;
+            if (ep != res_last_epochs) {
+                res_last_epochs = ep;
+                res_swap_windows.push_back(res_win_index);
+                if (ar.hooks == 2) hookB.refresh_residency();
+            }
+            ++res_win_index;
+        };
         auto one_step = [&](bool record, bool last) -> bool {
             for (auto& ln : lanes) {
                 if (!build_rows(ln)) return false;
@@ -5991,15 +6073,24 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 if (!ex.run(batch, tbl, st, err)) { err = std::string("executor run: ") + err; return false; }
                 if (!hookA.finish_window(lanes[0].rows, lanes[0].s, err)) { err = "finish_window"; return false; }
                 if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync"; return false; }
+                res_epoch_check();
             } else if (ar.pingpong) {
                 if (!lanes_pingpong(lanes[0], lanes[1])) { std::printf("ping-pong step: %s\n", err.c_str()); return false; }
                 if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync A"; return false; }
-                if (cudaStreamSynchronize(lanes[1].s) != cudaSuccess) { err = "sync B"; return false; }
+                res_epoch_check();
             } else {
-                if (!lane_window_eager(lanes[0])) { std::printf("serial lane A: %s\n", err.c_str()); return false; }
-                if (!lane_window_eager(lanes[1])) { std::printf("serial lane B: %s\n", err.c_str()); return false; }
-                if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync A"; return false; }
+                // §367: the serial reference arm keeps its windows SERIAL - lane A's whole window, then lane B's
+                // whole window, which is exactly what isolates the split-batch dense-weight penalty from any
+                // overlap gain - but the tier's OWNER finishes LAST.  hookA's finish_window fires the epoch, so it
+                // is deferred until lane B has finished and drained; otherwise lane B would run its window against
+                // a residency table the epoch had already moved under it.
+                if (!lane_window_body(lanes[0])) { std::printf("serial lane A: %s\n", err.c_str()); return false; }
+                if (!lane_window_body(lanes[1])) { std::printf("serial lane B: %s\n", err.c_str()); return false; }
+                if (!lane_finish(lanes[1])) { std::printf("serial finish B: %s\n", err.c_str()); return false; }
                 if (cudaStreamSynchronize(lanes[1].s) != cudaSuccess) { err = "sync B"; return false; }
+                if (!lane_finish(lanes[0])) { std::printf("serial finish A: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync A"; return false; }
+                res_epoch_check();
             }
             for (auto& ln : lanes) {
                 if (!sample_lane(ln, record ? &R.gen : nullptr,
@@ -6082,6 +6173,18 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         {
             const ResidencyService::Stats& rA = hookA.residency_stats();
             const ResidencyService::Stats& rB = hookB.residency_stats();
+            // §367 names the fields the board reads: res_epochs, res_swaps, res_copy_mib, swap_window_indices.
+            // swap_window_indices is derived here from the per-window epoch delta the probe already watches (the
+            // ResidencyService's own Stats carries no index list), so the cadence identity across u4 / s2x2 /
+            // pp2x2 is checkable line by line in the logs.
+            std::string swap_idx;
+            for (size_t i = 0; i < res_swap_windows.size(); ++i) {
+                if (i) swap_idx += ",";
+                swap_idx += std::to_string((long long) res_swap_windows[i]);
+            }
+            std::printf("[%s] res_epochs %lld res_swaps %lld res_copy_mib %.1f  swap_window_indices %s\n",
+                        ar.slug, (long long) rA.epochs, (long long) rA.swaps,
+                        (double) rA.copy_bytes / (1024.0 * 1024.0), swap_idx.empty() ? "-" : swap_idx.c_str());
             std::printf("[%s] residency A epochs %lld swaps %lld copy_bytes %lld windows %lld  "
                         "B epochs %lld swaps %lld copy_bytes %lld windows %lld\n",
                         ar.slug, (long long) rA.epochs, (long long) rA.swaps, (long long) rA.copy_bytes,
