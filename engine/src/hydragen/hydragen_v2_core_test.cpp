@@ -5753,9 +5753,16 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     }
 
     int64_t nan_total = 0;
-    auto sample_lane = [&](M5aLane& ln, std::vector<int32_t>* gen, std::vector<std::vector<float>>* final_row) -> bool {
+    // ONE sample pass per LANE, not one per row.  The first version was called once per row and walked every
+    // row inside itself, so pos advanced n_rows times per window and the next window asked for a cell the hook
+    // had never run ('stream 0 is at cell 513, the window asked for 514').  The logits readback is also keyed
+    // on `last` rather than on which sampler ran: Gate 2 compares FINAL LOGITS, and a gpu_topk arm still has
+    // to hand them over.
+    auto sample_lane = [&](M5aLane& ln, std::map<int64_t, std::vector<int32_t>>* gen,
+                           std::map<int64_t, std::vector<float>>* final_rows) -> bool {
         for (size_t i = 0; i < ln.ids.size(); ++i) {
-            M5aStream& r = runs[ln.ids[i]];
+            const int64_t id = ln.ids[i];
+            M5aStream& r = runs[id];
             int32_t best = -1;
             if (gpu_topk) {
                 const float* tv = ln.h->topk_val_row(i);
@@ -5776,14 +5783,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     if (std::isnan(row[(size_t) v])) { ++nan_total; continue; }
                     if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = (int32_t) v; }
                 }
-                if (final_row) (*final_row)[i] = std::move(row);
-            } else if (final_row) {
+                if (final_rows) (*final_rows)[id] = std::move(row);
+            } else if (final_rows) {
                 const float* lg = ln.h->logits_row(i);
-                if (lg) {
-                    (*final_row)[i].resize((size_t) n_vocab);
-                    if (cudaMemcpy((*final_row)[i].data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost)
-                            != cudaSuccess) { err = "logits readback"; return false; }
-                }
+                if (!lg) { err = "no logits for a window row"; return false; }
+                std::vector<float> row((size_t) n_vocab);
+                if (cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    { err = "logits readback"; return false; }
+                (*final_rows)[id] = std::move(row);
             }
             // The shipped token law (decode_mode): the sampled token is appended ONLY when pos+1 has no token
             // yet.  During the prompt phase pos+1 already holds the next prompt cell, so appending there
@@ -5791,7 +5798,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             // window row.
             if (r.pos + 1 >= (int64_t) r.toks.size()) r.toks.push_back(best);
             ++r.pos;
-            if (gen) gen->push_back(best);
+            if (gen) (*gen)[id].push_back(best);
         }
         return true;
     };
@@ -5980,14 +5987,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 if (cudaStreamSynchronize(lanes[1].s) != cudaSuccess) { err = "sync B"; return false; }
             }
             for (auto& ln : lanes) {
-                for (size_t i = 0; i < ln.ids.size(); ++i) {
-                    const int64_t id = ln.ids[i];
-                    std::vector<int32_t>* g = record ? &R.gen[id] : nullptr;
-                    std::vector<std::vector<float>> tmp;
-                    std::vector<std::vector<float>>* fr = nullptr;
-                    if (record && last) { tmp.resize(ln.ids.size()); fr = &tmp; }
-                    if (!sample_lane(ln, g, fr)) { std::printf("sample: %s\n", err.c_str()); return false; }
-                    if (fr && i < tmp.size() && !tmp[i].empty()) R.final_rows[id] = std::move(tmp[i]);
+                if (!sample_lane(ln, record ? &R.gen : nullptr,
+                                 (record && last) ? &R.final_rows : nullptr)) {
+                    std::printf("sample: %s\n", err.c_str()); return false;
                 }
             }
             return true;
