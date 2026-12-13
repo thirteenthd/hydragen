@@ -6759,6 +6759,14 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     }
     const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers;
     const int64_t V = kCompiledGeometry.n_vocab;
+    // embed_rows_kernel indexes the embedding table by token with NO bounds check (iq_kernels.cu), so
+    // probe prompts must be real vocabulary ids: make_tokens spans 2^31, which is what killed the
+    // first probe run in iq_embed_rows. Decode samples come from argmax over logits, always < V.
+    auto prompt_tokens = [&](int64_t n, uint64_t seed) {
+        std::vector<int32_t> t = make_tokens(n, seed);
+        for (auto& x : t) x %= (int32_t) V;
+        return t;
+    };
 
     // unique_ptr: the service holds mutexes and a worker thread, so it is not move-assignable; the
     // close/reopen cycle of g3.2/g3.3 rebuilds the instance (RAM tier empty, --park files kept).
@@ -6956,7 +6964,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     // ---------------------------------------------------------------- g3.1: RAM round trip, bit-exact
     {
         std::printf("g3.1 ram round trip (4,096 cells, 16 decode tokens)\n");
-        const std::vector<int32_t> prompt = make_tokens(4096, 0xA11CEull);
+        const std::vector<int32_t> prompt = prompt_tokens(4096, 0xA11CEull);
         int32_t first = -1;
         bool ok = prefill(prompt, first);
         clause(ok, "g3.1 prefill");
@@ -6988,7 +6996,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     // ---------------------------------------------------------------- g3.2: disk round trip after reopen
     {
         std::printf("g3.2 disk round trip (service reopen: RAM tier empty, --park kept)\n");
-        const std::vector<int32_t> prompt = make_tokens(4096, 0xA11CEull);   // same prompt as g3.1
+        const std::vector<int32_t> prompt = prompt_tokens(4096, 0xA11CEull);   // same prompt as g3.1
         int32_t first = -1;
         bool ok = prefill(prompt, first);
         clause(ok, "g3.2 prefill");
@@ -7017,10 +7025,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::printf("g3.3 churn: 8 conversations x 14,080 cells, 2,048-cell shared prefix, 32,768-cell VRAM budget\n");
         const int64_t plen = 14080, shared = 2048;
         std::vector<std::vector<int32_t>> convs(8);
-        const std::vector<int32_t> prefix = make_tokens(shared, 0x51E0ull);
+        const std::vector<int32_t> prefix = prompt_tokens(shared, 0x51E0ull);
         for (int i = 0; i < 8; ++i) {
             std::vector<int32_t> t = prefix;
-            const std::vector<int32_t> tail = make_tokens(plen - shared, 0xBEEF01ull + (uint64_t) i);
+            const std::vector<int32_t> tail = prompt_tokens(plen - shared, 0xBEEF01ull + (uint64_t) i);
             t.insert(t.end(), tail.begin(), tail.end());
             convs[(size_t) i] = std::move(t);
         }
