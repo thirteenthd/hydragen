@@ -134,6 +134,18 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     gpu_topk_ = cfg.gpu_topk;
     std::fprintf(stderr, "hydragen v2 composition: 346 M4-4A - GPU_TOPK %d (0 = the shipped full-row "
                          "D2D + CPU sample_row path)\n", (int) gpu_topk_);
+    // §366 (350 M5-A): the borrow posture, resolved once here.  With every Config borrow knob at its default
+    // (nullptr / 0) this is the shipped owning path exactly: owns_* all true, mt_cap_ = kWindowMaxT = 16, and
+    // every allocation and free below behaves as it did before.  A second hook that passes shared_pool +
+    // shared_rope_cos/sin borrows instead of building, and its close() skips those frees.
+    {   // the same arithmetic, through the one predicate the unit suite grades (posture_for)
+        const Posture p = posture_for(cfg_);
+        mt_cap_ = p.mt_cap; owns_pool_ = p.owns_pool; owns_rope_ = p.owns_rope; owns_ple_ = p.owns_ple;
+    }
+    std::fprintf(stderr, "hydragen v2 composition: 366 M5-A borrow posture - pool %s rope %s ple %s, "
+                         "window_max_t %d -> MT_ %d (own = built here, borrow = the owner frees it)\n",
+                 owns_pool_ ? "own" : "BORROW", owns_rope_ ? "own" : "BORROW",
+                 owns_ple_ ? "own" : "BORROW", cfg_.window_max_t, mt_cap_);
     // §336-C1: the decode-parity switches, read once here (never per layer).  Default-ON, and every one of
     // them restores the 10e9ab46 path exactly at =0 (rule #4402): DEC_FAST off keeps the blocking hit-event
     // wait, the host miss-zeroing and the standalone moe_hit_add; PCIE_STAGED off keeps pcie_mode 1;
@@ -252,8 +264,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     topk_ = g.n_expert_used;
 
     // The CPU expert pool: the same adapter the shipped drive uses, minus the tier (parity: no cache, no
-    // residency - every routed expert is computed by the pool).
-    pool_ = new sk::cpu::ExpertPool(cfg.pool_threads);
+    // residency - every routed expert is computed by the pool).  §366: a borrower takes the owner's pool
+    // instead of building its own - the ping-pong probe is single-threaded, so the two lanes enter the pool
+    // one at a time and the shared pool needs no lock.
+    pool_ = owns_pool_ ? new sk::cpu::ExpertPool(cfg.pool_threads) : cfg_.shared_pool;
     disp_.pool = pool_;
     disp_.src = &model.expert_source();
     disp_.n_expert = g.n_expert;
@@ -282,7 +296,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         static const char* const rp_env = std::getenv("STRATA_ROUTE_PRIOR");
         route_prior_ = strata::route_prior_resolve(rp_env, false, false, 0.0);
         res_dirty_ = true;
-        const int64_t cap = (int64_t) sk::kWindowMaxT * topk_;
+        const int64_t cap = (int64_t) mt_cap_ * topk_;
         // The pool writes every plan array unconditionally - start2[fetches] included, even with no PCIe share -
         // so the block carries all of them: counts(4), start(cap+1), dst(cap), tok(cap), ptr(cap)+ptr2(cap) as
         // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
@@ -362,16 +376,16 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                          (long long) sink_.staging_cap, (long long) pcie_layers, (long long) g.n_layers);
         }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
-            cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess ||
-            cudaMalloc(&nat_xq_win_, (size_t) sk::kWindowMaxT * (g.n_embd / 32) * 36) != cudaSuccess ||
+            cudaMalloc((void**) &hit_out_, (size_t) mt_cap_ * topk_ * g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) mt_cap_ * topk_, g.n_ff)) != cudaSuccess ||
+            cudaMalloc(&nat_xq_win_, (size_t) mt_cap_ * (g.n_embd / 32) * 36) != cudaSuccess ||
             cudaEventCreate(&ev_hit_a_) != cudaSuccess || cudaEventCreate(&ev_hit_b_) != cudaSuccess) {
             err = "CompositionHook: the hit path could not allocate"; close(); return false;
         }
         const auto& lay = sk::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any_ = had_gu_any_ || lay.fmt[l].had_gu;
         if (had_gu_any_) {
-            if (cudaMalloc((void**) &nat_xr_win_, (size_t) sk::kWindowMaxT * g.n_embd * 4) != cudaSuccess) {
+            if (cudaMalloc((void**) &nat_xr_win_, (size_t) mt_cap_ * g.n_embd * 4) != cudaSuccess) {
                 err = "CompositionHook: the Hadamard staging failed"; close(); return false;
             }
             had_sx_ = (const float*) sk::hadamard_device_signs(sk::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
@@ -380,21 +394,38 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         }
     }
 
-    if (!cfg_.ple_gguf.empty()) {
+    if (!owns_ple_) {
+        // §366 (350 M5-A): the borrower maps nothing - the owner's PLE shard is the same read-only table, and
+        // the ping-pong's issue/collect pair is self-contained per row and runs on one host thread, so two
+        // hooks sharing it never interleave inside a row.  close() leaves the borrowed table alone.
+        if (!cfg_.shared_ple->is_open()) {
+            err = "CompositionHook: the borrowed PLE table is not open";
+            if (owns_pool_) delete pool_;
+            pool_ = nullptr;
+            return false;
+        }
+    } else if (!cfg_.ple_gguf.empty()) {
         sk::PleIoOptions pio;   // default: mmap the second shard
         if (!ple_table_.open(cfg_.ple_gguf, err, pio)) {
             err = "CompositionHook: PLE table open: " + err;
-            delete pool_; pool_ = nullptr;
+            if (owns_pool_) delete pool_;
+            pool_ = nullptr;
             return false;
         }
     }
 
     // One RoPE table for the hook's capacity, shared by every stream's QsaStates (float64-built on the host).
-    if (cudaMalloc((void**) &rope_cos_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess ||
-        cudaMalloc((void**) &rope_sin_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess) {
-        err = "CompositionHook: the RoPE tables failed"; close(); return false;
-    }
-    {
+    // §366: with both shared_rope_cos and shared_rope_sin set the hook borrows the owner's tables - same
+    // capacity, same rope config, so the numbers are identical and the VRAM is not paid twice.  The owner
+    // already registered them with sk::rope_table_set (a process-global), so the borrower skips that too.
+    if (!owns_rope_) {
+        rope_cos_ = cfg_.shared_rope_cos;
+        rope_sin_ = cfg_.shared_rope_sin;
+    } else {
+        if (cudaMalloc((void**) &rope_cos_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess ||
+            cudaMalloc((void**) &rope_sin_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess) {
+            err = "CompositionHook: the RoPE tables failed"; close(); return false;
+        }
         std::vector<float> hc((size_t) cfg.max_cells * (sh_.n_rot / 2)), hs((size_t) cfg.max_cells * (sh_.n_rot / 2));
         sk::build_rope_table((int) sh_.n_rot, rope_, (int) cfg.max_cells, hc.data(), hs.data());
         cudaMemcpy(rope_cos_, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
@@ -423,7 +454,7 @@ bool CompositionHook::alloc_window(std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
                   HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads,
                   ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
-    MT_ = sk::kWindowMaxT;
+    MT_ = mt_cap_;   // §366: window_cap_for(cfg_.window_max_t); kWindowMaxT unless a lane asked for less
     cap_ = sk::qsa_selection_width(sk::kTopkMaxCells, sh_);
     max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
     attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
@@ -675,10 +706,17 @@ void CompositionHook::close() {
     // every tier release, and it exists only when pcie_frac > 0 && pcie_staged_.
     if (pcie_staging_) cudaFree(pcie_staging_);
     pcie_staging_ = nullptr; pcie_staging_cap_ = 0;
-    if (rope_cos_) { cudaFree(rope_cos_); rope_cos_ = nullptr; }
-    if (rope_sin_) { cudaFree(rope_sin_); rope_sin_ = nullptr; }
-    if (ple_table_.is_open()) ple_table_.close();
-    delete pool_; pool_ = nullptr;
+    // §366 (350 M5-A): a borrower never frees what it did not build.  The pointers still go null, so a second
+    // close() of the same hook stays as inert as it always was, and the owner's pool / RoPE tables / PLE shard
+    // outlive every borrower's teardown.
+    if (owns_rope_) {
+        if (rope_cos_) cudaFree(rope_cos_);
+        if (rope_sin_) cudaFree(rope_sin_);
+    }
+    rope_cos_ = nullptr; rope_sin_ = nullptr;
+    if (owns_ple_ && ple_table_.is_open()) ple_table_.close();
+    if (owns_pool_) delete pool_;
+    pool_ = nullptr;
     disp_ = sc::ExpertDispatch{};
     open_ = false;
 }
@@ -952,6 +990,47 @@ int64_t CompositionHook::graph_active_keys() const {
     int64_t n = 0;
     for (int t = 1; t <= kGraphMaxT; ++t) if (graph_[t].valid) ++n;
     return n;
+}
+
+// §366 (350 M5-A): the live census.  A gate clause that says "spin-wait nodes 0" should be able to ask the
+// graphs that are actually installed at the end of an arm, not only the ones counted at capture time: this
+// walks every (T, layer) graph object the hook still holds, cudaGraphGetNodes over each, cudaGraphNodeGetType
+// over each node, and classifies with the SAME raw values the capture census uses (0x07 event wait, 0x08
+// stream wait, 0x0c the batched-memop/doorbell class), while also keeping the raw histogram so the report can
+// show which enum values this CUDA actually produced.  Read-only: no launch, no patch, no allocation beyond a
+// scratch node list per graph.
+CompositionHook::Census CompositionHook::census() const {
+    Census c;
+    const int64_t n_layers = model_->geometry().n_layers;
+    for (int t = 1; t <= kGraphMaxT; ++t) {
+        if (!graph_[t].valid) continue;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const cudaGraph_t gr = graph_[t].layer[l].graph;
+            if (!gr) continue;
+            ++c.live_graphs;
+            size_t n = 0;
+            if (cudaGraphGetNodes(gr, nullptr, &n) != cudaSuccess) continue;
+            std::vector<cudaGraphNode_t> nodes(n);
+            if (n && cudaGraphGetNodes(gr, nodes.data(), &n) != cudaSuccess) continue;
+            c.nodes += (int64_t) n;
+            for (cudaGraphNode_t nd : nodes) {
+                cudaGraphNodeType ty;
+                if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { ++c.other_nodes; continue; }
+                const int raw = (int) ty;
+                if (raw >= 0 && raw < 16) ++c.type_hist[raw];
+                if (raw == 0x07 || raw == 0x08) ++c.wait_nodes;
+                else if (raw == 0x0c) ++c.batch_memop_nodes;
+                else if (ty != cudaGraphNodeTypeKernel && ty != cudaGraphNodeTypeMemcpy &&
+                         ty != cudaGraphNodeTypeMemset) ++c.other_nodes;
+            }
+        }
+    }
+    c.captures = st_.graph_captures;
+    c.replays = st_.graph_replays;
+    c.eager_fallbacks = st_.graph_eager_fallbacks;
+    c.repatch_failures = st_.graph_repatch_failures;
+    c.spin_wait_nodes_at_capture = st_.graph_spin_wait_nodes;
+    return c;
 }
 
 void CompositionHook::invalidate_indexer(int64_t stream_id) {

@@ -45,6 +45,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -80,6 +81,27 @@ public:
         /// full-row path byte-for-byte.  serve arms it from HYDRAGEN_V2_GPU_TOPK (default ON there, legal only
         /// because the §346 gate 2 proves byte-identical output at ON - the §344 SPEC_GRAPH precedent).
         bool gpu_topk = false;
+        // ---- §366 (350 M5-A): the standalone 2-lane ping-pong probe's BORROW knobs.  Every one defaults to
+        // 0/nullptr, and at those defaults open() takes the shipped OWNING path byte for byte: it constructs
+        // its own ExpertPool, cudaMallocs + fills + registers its own RoPE tables, opens its own PLE shard,
+        // and sizes the window at strata::kernels::kWindowMaxT (16).  Nothing here changes an existing caller.
+        //
+        // WHY BORROWING EXISTS.  The M5-A probe runs two graphed decode lanes (Lane A on stream_A, Lane B on
+        // stream_B) interleaved LAYER BY LAYER on ONE host thread, so Lane A's CPU expert-pool wall hides behind
+        // Lane B's graphed GPU front and the other way round.  Two hooks are needed (each owns its window
+        // buffers, its publish event and its captured graphs), but ONE CPU expert pool and ONE RoPE table: the
+        // ping-pong is single-threaded, so the pool is never entered by two callers at once and needs no mutex,
+        // and a second RoPE table would be duplicated VRAM for identical numbers.  A borrower never frees what
+        // it did not construct - close() releases only what it owns (see owns_pool()/owns_rope()/owns_ple()).
+        strata::kernels::cpu::ExpertPool* shared_pool = nullptr;   ///< non-null: borrow it, never delete it
+        float* shared_rope_cos = nullptr;   ///< BOTH non-null: borrow the tables, skip malloc/copy/rope_table_set
+        float* shared_rope_sin = nullptr;   ///< (one null half = the shipped owning path, both tables built here)
+        strata::kernels::PleTable* shared_ple = nullptr;  ///< non-null: borrow the mapped shard, never close it
+        /// > 0 and <= kWindowMaxT: size MT_ and the hit-path/sink buffers to it, so a narrow lane-B hook costs a
+        /// fraction of a window's VRAM.  0 (or anything above kWindowMaxT) keeps the shipped 16 verbatim.
+        /// A borrower that shares the owner's RoPE table must not ask for more `max_cells` than that table was
+        /// built for; the probe gives both hooks the same capacity.
+        int window_max_t = 0;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         ResidencyService::Config residency;
@@ -532,6 +554,62 @@ public:
     /// which the fixed 5-slot cache enforces by construction; this reports it rather than asserting it.
     int64_t graph_active_keys() const;
 
+    // ---- §366 (350 M5-A): read-only borrow/census accessors.  Nothing here launches, patches or allocates:
+    // a gate can ask the question AFTER a run instead of trusting only the counters taken at capture time.
+    /// What this hook owns vs borrows.  A borrower's close() leaves these alone; the owner frees them once.
+    strata::kernels::cpu::ExpertPool* expert_pool() const { return pool_; }
+    const float* rope_cos() const { return rope_cos_; }
+    const float* rope_sin() const { return rope_sin_; }
+    bool owns_pool() const { return owns_pool_; }
+    bool owns_rope() const { return owns_rope_; }
+    bool owns_ple() const { return owns_ple_; }
+    /// The PLE table this hook actually reads: its own mapped shard, or the owner's when shared_ple was set.
+    strata::kernels::PleTable* ple_table() { return owns_ple_ ? &ple_table_ : cfg_.shared_ple; }
+    /// The window width this hook's buffers are sized for: strata::kernels::kWindowMaxT unless
+    /// Config::window_max_t asked for less.  begin_window refuses a wider window than this.
+    int window_cap() const { return MT_; }
+    /// The pure predicate open() uses, exposed so the unit suite can grade the arithmetic without a model.
+    static int window_cap_for(int requested) {
+        return (requested > 0 && requested <= strata::kernels::kWindowMaxT)
+                   ? requested : strata::kernels::kWindowMaxT;
+    }
+    /// The ownership posture open() resolves from a Config - pure, so the unit suite can grade the borrow
+    /// rules with no model, no CUDA context and no allocation.  A half-set RoPE pair is NOT a borrow: both
+    /// halves or neither, and the shipped owning path is what a half-set Config gets.
+    struct Posture {
+        bool owns_pool = true, owns_rope = true, owns_ple = true;
+        int mt_cap = strata::kernels::kWindowMaxT;
+    };
+    static Posture posture_for(const Config& c) {
+        Posture p;
+        p.owns_pool = (c.shared_pool == nullptr);
+        p.owns_rope = !(c.shared_rope_cos != nullptr && c.shared_rope_sin != nullptr);
+        p.owns_ple = (c.shared_ple == nullptr);
+        p.mt_cap = window_cap_for(c.window_max_t);
+        return p;
+    }
+    /// A live walk of every captured graph this hook still holds: cudaGraphGetNodes + cudaGraphNodeGetType over
+    /// each (T, layer) key.  The wait class is event-wait (0x07), stream-wait (0x08) and the batched-memop node
+    /// (CU_GRAPH_NODE_TYPE_BATCH_MEM_OP == 0x0c, the doorbell's spin); v007 §5 binds all three to 0, and
+    /// `batch_memop_nodes` is the 0x0c clause the M5-A gate reads on its own.
+    struct Census {
+        int64_t live_graphs = 0;             ///< (T, layer) graph objects held right now
+        int64_t nodes = 0;                   ///< cudaGraphGetNodes total across them
+        int64_t wait_nodes = 0;              ///< 0x07 | 0x08
+        int64_t batch_memop_nodes = 0;       ///< 0x0c
+        int64_t other_nodes = 0;             ///< not kernel / memcpy / memset
+        int64_t captures = 0;                ///< st_.graph_captures (one per full n_layers pass per key)
+        int64_t replays = 0;                 ///< st_.graph_replays (layer launches via cudaGraphLaunch)
+        int64_t eager_fallbacks = 0;         ///< st_.graph_eager_fallbacks
+        int64_t repatch_failures = 0;        ///< st_.graph_repatch_failures
+        int64_t spin_wait_nodes_at_capture = 0;   ///< st_.graph_spin_wait_nodes
+        /// Raw cudaGraphNodeGetType histogram (index = the enum value as an int).  The classification above is
+        /// the shipped capture census's mapping; the histogram is what a report quotes so the number is
+        /// auditable against the CUDA version the arm actually ran on.
+        int64_t type_hist[16] = {};
+    };
+    Census census() const;
+
     // ---- §342 M4-A: speculative verify, exact commit/rollback, and DFlash2 layer taps ------------------
     //
     // Everything here is OFF until a caller asks for it.  `enable_taps` is the only path that allocates
@@ -722,6 +800,12 @@ private:
     strata::kernels::PleTable ple_table_;         ///< shared across streams (host mapping)
     strata::core::ExpertDispatch disp_{};         ///< the CPU pool's adapter
     strata::kernels::cpu::ExpertPool* pool_ = nullptr;
+    // §366 (350 M5-A): who owns the three shared objects above.  With the Config borrow knobs at their
+    // defaults all three are true and close() is exactly the shipped teardown; a borrower sets the ones it
+    // borrows to false and its close() skips those frees.  `mt_cap_` is the window width open() sizes for
+    // (window_cap_for(cfg_.window_max_t)); alloc_window copies it into MT_ and the hit-path buffers use it.
+    bool owns_pool_ = true, owns_rope_ = true, owns_ple_ = true;
+    int mt_cap_ = 0;
     strata::kernels::PleConsts ple_consts_{};     ///< the artifact constants, overridden by the model file's
     strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;

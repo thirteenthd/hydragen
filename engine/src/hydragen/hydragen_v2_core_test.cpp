@@ -1066,6 +1066,66 @@ static void test_m3_batch_auto_guard() {
     OK("batch auto floor + P3 headroom + BCO stdout invariant: formula, precedence, ladder, floors, solo immune");
 }
 
+// §366 (350 M5-A) Gate 1: the borrow posture, graded with no model, no CUDA context and no allocation.
+// The clause has two halves.  (1) A DEFAULT Config must leave the shipped owning path exactly as it was: the
+// window at strata::kernels::kWindowMaxT (16), and the hook building - and therefore freeing - its own
+// ExpertPool, RoPE tables and PLE shard.  (2) A narrow lane-B borrower (window_max_t = 4 with a non-owning
+// shared_pool and a shared_rope_cos/sin pair) must be recognised as a borrower on every axis, because that
+// flag is the ONLY thing standing between its close() and a double free of the owner's objects.
+// The open/close hygiene itself - two live hooks, one borrowing, the cudaMemGetInfo delta, the leak census -
+// runs on the card, where only a model can open a hook: --m5a-pingpong-probe prints it as [m5a gate3].
+// What this unit grades is the arithmetic that decides that hygiene, which is the part that can be wrong
+// without a GPU.
+static void test_m5a_borrow_posture() {
+    using Hook = CompositionHook;
+    const int shipped = strata::kernels::kWindowMaxT;
+    // (a) the shipped width: 0, a negative and an over-contract request all fall back to kWindowMaxT, never
+    // to a narrower window - a lane that asks for more than the kernels address must not shrink the default.
+    CHECK(Hook::window_cap_for(0) == shipped, "window_cap_for(0) = %d, want the shipped %d",
+          Hook::window_cap_for(0), shipped);
+    CHECK(Hook::window_cap_for(-4) == shipped, "window_cap_for(-4) fell off the shipped width");
+    CHECK(Hook::window_cap_for(shipped + 1) == shipped, "window_cap_for(%d) exceeded the kernel contract",
+          shipped + 1);
+    CHECK(Hook::window_cap_for(4) == 4, "window_cap_for(4) is not 4");
+    CHECK(Hook::window_cap_for(shipped) == shipped, "window_cap_for(kWindowMaxT) moved the shipped width");
+    // (b) a default Config owns everything it is given: the borrow knobs are inert at their defaults.
+    Hook::Config d;
+    CHECK(d.shared_pool == nullptr && d.shared_rope_cos == nullptr && d.shared_rope_sin == nullptr,
+          "a default Config no longer defaults the pool/RoPE borrow knobs to null");
+    CHECK(d.shared_ple == nullptr && d.window_max_t == 0,
+          "a default Config no longer defaults shared_ple/window_max_t to 0");
+    const Hook::Posture p0 = Hook::posture_for(d);
+    CHECK(p0.owns_pool && p0.owns_rope && p0.owns_ple, "a default Config is not the owning path");
+    CHECK(p0.mt_cap == shipped, "a default Config's window cap moved off %d", shipped);
+    // (c) the M5-A lane-B borrower: narrow window, borrowed pool, borrowed RoPE pair, borrowed PLE shard.
+    // The addresses are fakes on purpose - posture_for only ever compares them against nullptr, and a fake
+    // keeps this unit off the GPU.
+    static int fake_pool = 0, fake_ple = 0;
+    static float fake_rope[2] = {0.0f, 0.0f};
+    Hook::Config b = d;
+    b.shared_pool = reinterpret_cast<strata::kernels::cpu::ExpertPool*>(&fake_pool);
+    b.shared_rope_cos = fake_rope;
+    b.shared_rope_sin = fake_rope + 1;
+    b.shared_ple = reinterpret_cast<strata::kernels::PleTable*>(&fake_ple);
+    b.window_max_t = 4;
+    const Hook::Posture p1 = Hook::posture_for(b);
+    CHECK(!p1.owns_pool && !p1.owns_rope && !p1.owns_ple, "a full borrow Config did not borrow all three");
+    CHECK(p1.mt_cap == 4, "window_max_t = 4 did not size the window to 4 (got %d)", p1.mt_cap);
+    // (d) a HALF-set RoPE pair is not a borrow.  Both halves or neither: a Config that sets one pointer must
+    // not end up skipping the cudaFree of a table another hook still points at.
+    Hook::Config h = d;
+    h.shared_rope_cos = fake_rope;
+    CHECK(Hook::posture_for(h).owns_rope, "a half-set RoPE pair was treated as a borrow");
+    // (e) an over-wide request keeps the shipped cap even when the hook is otherwise a borrower.
+    Hook::Config w = b;
+    w.window_max_t = shipped + 8;
+    const Hook::Posture pw = Hook::posture_for(w);
+    CHECK(pw.mt_cap == shipped, "an over-wide window_max_t moved the cap off the shipped %d", shipped);
+    CHECK(!pw.owns_pool && !pw.owns_rope, "an over-wide window_max_t changed the borrow axes");
+    OK("m5a borrow posture: shipped cap %d, default owns all three, lane-B borrows all three at cap 4",
+       shipped);
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1081,6 +1141,7 @@ int unit_tests() {
     test_coalesce_plan();
     test_m3_admit();
     test_m3_batch_auto_guard();
+    test_m5a_borrow_posture();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -5413,6 +5474,631 @@ int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int
     return g_failures ? 1 : 0;
 }
 
+// ============================================================================================================
+// §366 (350 M5-A): the standalone 2-lane ping-pong micro-probe.
+//
+// THE QUESTION, AND NOTHING ELSE: does interleaving TWO graphed decode lanes on ONE host thread hide one
+// lane's CPU expert-pool wall behind the OTHER lane's graphed GPU front, by enough (>= 1.15x tokens/s over
+// the shipped unified graphed T=4) to be worth a second window?  This is a probe, not a feature: nothing
+// here merges regardless of outcome.  The only engine-side support it needed is the Config borrow knobs
+// (shared pool / RoPE / PLE, window_max_t) and the read-only census accessor - both inert at their defaults.
+//
+// THE CAPTURE LAW, and why it is CRITICAL.  cudaStreamBeginCapture in cudaStreamCaptureModeThreadLocal is
+// per-THREAD, not per-stream: if Lane B's hook entered a capture while Lane A's capture were still open, the
+// two captures would merge into ONE graph and the second cudaStreamEndCapture would close both.  The census
+// would then describe a graph neither lane can replay and the failure would surface far from its cause, as a
+// replay of the wrong launch list.  So the first window of every T-key captures SERIALLY: Lane A's hook
+// captures its (T, layer) graphs on stream_A with nothing else in capture, and only then does Lane B's hook
+// capture on stream_B.  The loop below gets that for free BY CONSTRUCTION - the prologue runs
+// hookA.execute(0, ...) to completion (capture included) before hookB.execute(0, ...) begins - and the
+// >= 8 warmup windows put every key's capture in that serial order long before a timed window runs.
+// Never wrap two hooks' execute() inside one capture region.
+//
+// THE PING-PONG SHAPE.  One host thread, two lane streams, one side stream per lane (the CPU-pool stream),
+// two events per lane (join / fetch-back): exactly the shipped WideBatchExecutor::eager fork/join WITHIN a
+// lane, with the two lanes' halves INTERLEAVED layer by layer ACROSS lanes.  cudaStreamQuery() after each
+// execute() is the flush - it pushes the just-issued graph launch to the driver so the GPU starts while the
+// thread walks over to the other lane's CPU pool.  cudaStreamQuery never blocks: it returns the stream's
+// state, so it cannot become a hidden synchronisation point that would serialise the two lanes.
+// ============================================================================================================
+
+struct M5aArm {
+    const char* slug = "";
+    int hooks = 1;        // 1 = one hook owns every row; 2 = hookA + hookB (hookB borrows pool + RoPE)
+    int rows = 4;         // window rows PER LANE (T_lane)
+    int streams = 4;      // total active streams
+    int ctx = 8192;       // prompt cells per stream, read through bulk_prefill
+    bool pingpong = false;
+};
+static bool m5a_arm_for(const std::string& a, M5aArm& out) {
+    const std::string k = (a.compare(0, 5, "m5a-") == 0) ? a.substr(5) : a;   // accept the slug or the short name
+    if (k == "u4")         out = {"m5a-u4",    1, 4, 4, 8192, false};
+    else if (k == "s2x2")  out = {"m5a-s2x2",  2, 2, 4, 8192, false};
+    else if (k == "pp2x2") out = {"m5a-pp2x2", 2, 2, 4, 8192, true};
+    else if (k == "u8")    out = {"m5a-u8",    1, 8, 8, 4096, false};
+    else if (k == "pp2x4") out = {"m5a-pp2x4", 2, 4, 8, 4096, true};
+    else return false;
+    return true;
+}
+
+int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_names, int64_t ctx_ovr,
+                   int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk, bool compare) {
+    std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
+    for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
+    std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s ==\n",
+                (long long) ctx_ovr, (long long) warmup, (long long) timed, (long long) bulk_rows,
+                (int) hits, (int) gpu_topk, g_gdn_bf16 ? "bf16" : "fp32");
+    std::string err;
+    if (!hits) { std::printf("M5-A needs --hits: the ping-pong hides the CPU MISS pool behind the other lane\n"); return 2; }
+    std::vector<M5aArm> arms;
+    for (auto& a : arm_names) {
+        M5aArm ar;
+        if (!m5a_arm_for(a, ar)) { std::printf("unknown arm %s (u4 | s2x2 | pp2x2 | u8 | pp2x4)\n", a.c_str()); return 2; }
+        if (ctx_ovr > 0) ar.ctx = (int) ctx_ovr;
+        arms.push_back(ar);
+    }
+    const int64_t n_layers = kCompiledGeometry.n_layers;
+    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    const int64_t n_qsa = kCompiledGeometry.n_qsa_layers();
+
+    // ---- the token source -----------------------------------------------------------------------------
+    // `streams` files = one prompt per stream.  ONE file = slice it: stream i starts at i * (ctx/2), which
+    // keeps the streams genuinely different while sharing page-aligned prefixes, so the radix dedups the way
+    // the M3 capacity workload's does.
+    std::vector<std::vector<int32_t>> files;
+    {
+        size_t at = 0;
+        while (at <= spec.size()) {
+            size_t comma = spec.find(',', at);
+            const std::string path = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) { std::printf("cannot open %s\n", path.c_str()); return 2; }
+            std::vector<int32_t> toks;
+            long v;
+            while (std::fscanf(f, "%ld", &v) == 1) toks.push_back((int32_t) v);
+            std::fclose(f);
+            if (toks.empty()) { std::printf("%s holds no tokens\n", path.c_str()); return 2; }
+            files.push_back(std::move(toks));
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+    }
+
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    std::printf("[m5a vram] card free %zu MiB of %zu MiB before any allocation\n", free_b >> 20, total_b >> 20);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+
+    // The static, profile-filled tier: identical for every arm in the process, residency off (interval 0),
+    // so the hit rate is a property of the profile and the prompts, not of an epoch that moved slots.
+    if (!mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (!mc.fill_expert_tier(err)) { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    {
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        std::printf("[m5a tier] live_slots %lld  card free %zu MiB  tier_mib_env %lld  reserve_mib %lld\n",
+                    (long long) mc.expert_tier_filled(), f0 >> 20,
+                    (long long) tier_budget_mib(1 << 20), (long long) tier_reserve_mib());
+    }
+
+    // ---- the two hooks -------------------------------------------------------------------------------
+    // hookA is the SHIPPED posture: default Config, so it owns its ExpertPool(11), builds and registers its
+    // own RoPE tables, opens its own PLE shard and sizes its window at kWindowMaxT = 16.  hookB is the
+    // borrower: the same pool, the same RoPE tables, the same PLE shard, and a 4-row window.
+    int64_t max_cells = 0;
+    for (auto& ar : arms) max_cells = std::max(max_cells, (int64_t) ar.ctx + timed + warmup + 128);
+    max_cells = (max_cells + 63) / 64 * 64;
+
+    CompositionHook hookA, hookB;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.gpu_topk = gpu_topk;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    hcfg.max_cells = max_cells;
+    if (!hookA.open(mc, kv, states, hcfg, err)) { std::printf("HOOK A OPEN FAIL: %s\n", err.c_str()); return 2; }
+
+    CompositionHook::Config bcfg = hcfg;
+    bcfg.shared_pool = hookA.expert_pool();
+    bcfg.shared_rope_cos = const_cast<float*>(hookA.rope_cos());
+    bcfg.shared_rope_sin = const_cast<float*>(hookA.rope_sin());
+    bcfg.shared_ple = hookA.ple_table();
+    bcfg.window_max_t = 4;
+    size_t f_before = 0, t_before = 0, f_after = 0, t_after = 0;
+    cudaMemGetInfo(&f_before, &t_before);
+    const int64_t slots_before = mc.expert_tier_filled();
+    if (!hookB.open(mc, kv, states, bcfg, err)) { std::printf("HOOK B OPEN FAIL: %s\n", err.c_str()); return 2; }
+    cudaMemGetInfo(&f_after, &t_after);
+    const double hookB_vram_mib = (double) (f_before - f_after) / (1024.0 * 1024.0);
+    std::printf("[m5a gate3] hookB_vram_mib %.2f (cudaMemGetInfo free %zu -> %zu MiB)  "
+                "live_slots %lld -> %lld (lost %lld)\n",
+                hookB_vram_mib, f_before >> 20, f_after >> 20,
+                (long long) slots_before, (long long) mc.expert_tier_filled(),
+                (long long) (slots_before - mc.expert_tier_filled()));
+    std::printf("[m5a gate3] hookA cap %d owns(pool %d rope %d ple %d)  hookB cap %d owns(pool %d rope %d ple %d)  "
+                "pool shared %d  rope shared %d\n",
+                hookA.window_cap(), (int) hookA.owns_pool(), (int) hookA.owns_rope(), (int) hookA.owns_ple(),
+                hookB.window_cap(), (int) hookB.owns_pool(), (int) hookB.owns_rope(), (int) hookB.owns_ple(),
+                (int) (hookA.expert_pool() == hookB.expert_pool()),
+                (int) (hookA.rope_cos() == hookB.rope_cos() && hookA.rope_sin() == hookB.rope_sin()));
+
+    // ---- the lane plumbing ---------------------------------------------------------------------------
+    struct M5aStream {
+        std::vector<int32_t> toks;
+        int64_t prompt_len = 0, pos = 0;
+        std::vector<PageId> sealed, cur, held_new;
+        std::vector<uint64_t> keys;
+    };
+    struct M5aLane {
+        CompositionHook* h = nullptr;
+        cudaStream_t s = nullptr, side = nullptr;
+        cudaEvent_t ev_join = nullptr, ev_fetch = nullptr;
+        std::vector<int64_t> ids;
+        std::vector<CompositionHook::WindowRow> rows;
+    };
+    std::map<int64_t, M5aStream> runs;
+    const StreamDeviceTable tbl{};      // the paged path reads the per-stream tables, not this one
+
+    auto claim_page = [&](M5aStream& r) -> bool {
+        r.cur.assign((size_t) n_qsa, kNoPage);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            r.cur[(size_t) q] = kv.alloc_page((int) q);
+            if (r.cur[(size_t) q] == kNoPage) return false;
+            r.held_new.push_back(r.cur[(size_t) q]);
+        }
+        return true;
+    };
+    auto seal_pages = [&](M5aStream& r, int64_t logical) {
+        const int32_t* toks = r.toks.data() + logical * geo.page_tokens;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, geo.page_tokens);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < n_qsa; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            if (deduped) for (auto& p : r.held_new)
+                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&](M5aLane& ln, int64_t id) -> bool {
+        M5aStream& r = runs[id];
+        std::vector<PageId> all = r.sealed;
+        for (PageId p : r.cur) all.push_back(p);
+        return ln.h->update_pages(id, all, err);
+    };
+    auto page_law = [&](M5aStream& r, int64_t p) -> bool {
+        if (p > 0 && p % geo.page_tokens == 0) seal_pages(r, p / geo.page_tokens - 1);
+        if (p % geo.page_tokens == 0 && !claim_page(r)) return false;
+        return true;
+    };
+
+    // One lane's window, exactly the shipped WideBatchExecutor::eager fork/join on that lane's streams.
+    auto lane_window_eager = [&](M5aLane& ln) -> bool {
+        if (!ln.h->begin_window(ln.rows, ln.s, err)) { err = std::string("begin_window A: ") + err; return false; }
+        for (int l = 0; l < n_layers; ++l) {
+            ln.h->execute(l, tbl, ln.s);
+            if (!ln.h->all_resident(l)) {
+                if (cudaEventRecord(ln.ev_join, ln.s) != cudaSuccess) { err = "record join"; return false; }
+                if (cudaStreamWaitEvent(ln.side, ln.ev_join, 0) != cudaSuccess) { err = "side wait"; return false; }
+                ln.h->fetch(l, tbl, ln.side);
+                if (cudaEventRecord(ln.ev_fetch, ln.side) != cudaSuccess) { err = "record fetch"; return false; }
+                if (cudaStreamWaitEvent(ln.s, ln.ev_fetch, 0) != cudaSuccess) { err = "join back"; return false; }
+            }
+        }
+        if (!ln.h->finish_window(ln.rows, ln.s, err)) { err = std::string("finish_window: ") + err; return false; }
+        return true;
+    };
+    // The candidate: the same two windows, but their per-layer halves INTERLEAVED on this one thread.
+    auto lanes_pingpong = [&](M5aLane& a, M5aLane& b) -> bool {
+        if (!a.h->begin_window(a.rows, a.s, err)) { err = "begin_window A"; return false; }
+        if (!b.h->begin_window(b.rows, b.s, err)) { err = "begin_window B"; return false; }
+        // Prologue l=0.  This is the capture law in code: hookA's (T, layer) capture on stream_A completes
+        // before hookB's capture on stream_B begins, and nothing else is in capture while either runs.
+        a.h->execute(0, tbl, a.s);
+        b.h->execute(0, tbl, b.s);
+        cudaStreamQuery(a.s); cudaStreamQuery(b.s);
+        for (int l = 0; l < n_layers; ++l) {
+            M5aLane* two[2] = {&a, &b};
+            for (M5aLane* ln : two) {
+                if (!ln->h->all_resident(l)) {
+                    if (cudaEventRecord(ln->ev_join, ln->s) != cudaSuccess) { err = "record join"; return false; }
+                    if (cudaStreamWaitEvent(ln->side, ln->ev_join, 0) != cudaSuccess) { err = "side wait"; return false; }
+                    ln->h->fetch(l, tbl, ln->side);
+                    if (cudaEventRecord(ln->ev_fetch, ln->side) != cudaSuccess) { err = "record fetch"; return false; }
+                    if (cudaStreamWaitEvent(ln->s, ln->ev_fetch, 0) != cudaSuccess) { err = "join back"; return false; }
+                }
+                if (l + 1 < n_layers) {
+                    ln->h->execute(l + 1, tbl, ln->s);
+                    cudaStreamQuery(ln->s);   // flush before walking over to the other lane's CPU pool
+                }
+            }
+        }
+        if (!a.h->finish_window(a.rows, a.s, err)) { err = "finish_window A"; return false; }
+        if (!b.h->finish_window(b.rows, b.s, err)) { err = "finish_window B"; return false; }
+        return true;
+    };
+
+    // The shipped single-hook arm rides the shipped component, so the baseline is not my re-implementation.
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) n_layers, &hookA);
+        CHECK(ex.open((int) n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+
+    int64_t nan_total = 0;
+    auto sample_lane = [&](M5aLane& ln, std::vector<int32_t>* gen, std::vector<std::vector<float>>* final_row) -> bool {
+        for (size_t i = 0; i < ln.ids.size(); ++i) {
+            M5aStream& r = runs[ln.ids[i]];
+            int32_t best = -1;
+            if (gpu_topk) {
+                const float* tv = ln.h->topk_val_row(i);
+                const int32_t* ti = ln.h->topk_id_row(i);
+                if (tv && ti) {
+                    best = ti[0];                       // the list is sorted DESC, ties by smaller id
+                    for (int k = 0; k < v2k::kTopk; ++k) if (std::isnan(tv[k])) ++nan_total;
+                }
+            }
+            if (best < 0) {
+                const float* lg = ln.h->logits_row(i);
+                if (!lg) { err = "no logits for a window row"; return false; }
+                std::vector<float> row((size_t) n_vocab);
+                if (cudaMemcpy(row.data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    { err = "logits readback"; return false; }
+                float bv = row[0]; best = 0;
+                for (int64_t v = 1; v < n_vocab; ++v) {
+                    if (std::isnan(row[(size_t) v])) { ++nan_total; continue; }
+                    if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = (int32_t) v; }
+                }
+                if (final_row) (*final_row)[i] = std::move(row);
+            } else if (final_row) {
+                const float* lg = ln.h->logits_row(i);
+                if (lg) {
+                    (*final_row)[i].resize((size_t) n_vocab);
+                    if (cudaMemcpy((*final_row)[i].data(), lg, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost)
+                            != cudaSuccess) { err = "logits readback"; return false; }
+                }
+            }
+            // The shipped token law (decode_mode): the sampled token is appended ONLY when pos+1 has no token
+            // yet.  During the prompt phase pos+1 already holds the next prompt cell, so appending there
+            // would corrupt the stream; past the prompt, this is what keeps toks[pos] in range for the next
+            // window row.
+            if (r.pos + 1 >= (int64_t) r.toks.size()) r.toks.push_back(best);
+            ++r.pos;
+            if (gen) gen->push_back(best);
+        }
+        return true;
+    };
+
+    // ---- one arm: bind, bulk-prefill, warm up, time --------------------------------------------------
+    struct M5aResult {
+        M5aArm arm;
+        bool ok = false;
+        double wall_ms = 0, per_step = 0, tok_s = 0;
+        double exec = 0, pub = 0, pool = 0, upload = 0, combine = 0;
+        int64_t hit = 0, miss = 0, windows = 0, rows = 0;
+        double hit_rate = 0;
+        int64_t slots = 0;
+        CompositionHook::Census cA, cB;
+        std::map<int64_t, std::vector<int32_t>> gen;
+        std::map<int64_t, std::vector<float>> final_rows;
+    };
+    std::vector<M5aResult> results;
+
+    for (const M5aArm& ar : arms) {
+        std::printf("\n---- arm %s: hooks %d, %d rows per lane, %d streams, ctx %d, pingpong %d ----\n",
+                    ar.slug, ar.hooks, ar.rows, ar.streams, ar.ctx, (int) ar.pingpong);
+        M5aResult R;
+        R.arm = ar;
+        const int64_t id_base = (int64_t) results.size() * 10;   // distinct ids per arm in one process
+        std::vector<M5aLane> lanes;
+        for (int h = 0; h < ar.hooks; ++h) {
+            M5aLane ln;
+            ln.h = (h == 0) ? &hookA : &hookB;
+            if (cudaStreamCreateWithFlags(&ln.s, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&ln.side, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreate(&ln.ev_join) != cudaSuccess || cudaEventCreate(&ln.ev_fetch) != cudaSuccess) {
+                std::printf("lane stream create failed\n"); return 2;
+            }
+            for (int i = 0; i < ar.rows; ++i) ln.ids.push_back(id_base + h * ar.rows + i);
+            lanes.push_back(ln);
+        }
+        // prompts
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            for (size_t j = 0; j < lanes[i].ids.size(); ++j) {
+                const int64_t id = lanes[i].ids[j];
+                const int64_t k = (int64_t) (i * ar.rows + j);
+                const std::vector<int32_t>& src = files[k % files.size()];
+                const int64_t off = (files.size() == 1) ? k * (ar.ctx / 2) : 0;
+                if ((int64_t) src.size() < off + ar.ctx + 8) {
+                    std::printf("token file %zu holds %zu tokens: stream %lld needs %lld at offset %lld\n",
+                                k % files.size(), src.size(), (long long) id, (int64_t) ar.ctx + 8,
+                                (long long) off);
+                    return 2;
+                }
+                M5aStream& r = runs[id];
+                r.toks.assign(src.begin() + off, src.begin() + off + ar.ctx);
+                r.prompt_len = ar.ctx;
+                r.pos = 0;
+                if (!lanes[i].h->bind_stream(id, {}, err)) {
+                    std::printf("bind fail stream %lld: %s\n", (long long) id, err.c_str()); return 2;
+                }
+            }
+        }
+        // bulk prefill, per lane (the M1b pass: claim at every page boundary, seal inline, push, then read)
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (!lanes[i].h->bulk_open(bulk_rows, err)) {
+                std::printf("bulk_open fail: %s\n", err.c_str()); return 2;
+            }
+            for (int64_t id : lanes[i].ids) {
+                M5aStream& r = runs[id];
+                int64_t pos = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                while (pos < ar.ctx) {
+                    // The pass may hold fewer rows than was asked (a 12 GB card shrinks it to fit): never ask
+                    // for more than the arena took, or the pass reads past its own row buffers.
+                    const int64_t take = std::min({bulk_rows, lanes[i].h->bulk_rows(), (int64_t) ar.ctx - pos});
+                    if (take <= 0) { std::printf("bulk arena took no rows\n"); return 3; }
+                    for (int64_t k = 0; k < take; ++k) {
+                        if (!page_law(r, pos + k)) { std::printf("POOL REFUSED a page (stream %lld)\n", (long long) id); return 3; }
+                    }
+                    if (!push_tables(lanes[i], id)) { std::printf("tables: %s\n", err.c_str()); return 2; }
+                    if (!lanes[i].h->bulk_prefill(id, r.toks.data() + pos, take, pos, lanes[i].s, err)) {
+                        std::printf("bulk_prefill fail stream %lld pos %lld: %s\n", (long long) id,
+                                    (long long) pos, err.c_str()); return 2;
+                    }
+                    pos += take;
+                }
+                r.pos = pos;   // the prompt is in: the next cell the window loop writes is ctx
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0).count();
+                std::printf("[m5a prefill] %s stream %lld cells %d  %.1f ms  %.1f tok/s\n", ar.slug,
+                            (long long) id, ar.ctx, ms, ar.ctx / (ms / 1000.0));
+            }
+            if (!lanes[i].h->bulk_close(lanes[i].s, err)) { std::printf("bulk_close fail: %s\n", err.c_str()); return 2; }
+        }
+        {
+            size_t f0 = 0, t0 = 0;
+            cudaMemGetInfo(&f0, &t0);
+            std::printf("[m5a tier] %s after prefill: live_slots %lld  card free %zu MiB\n", ar.slug,
+                        (long long) mc.expert_tier_filled(), f0 >> 20);
+        }
+
+        // warmup: >= 8 windows, and the first one carries BOTH captures in the serial order the law demands.
+        auto build_rows = [&](M5aLane& ln) {
+            ln.rows.clear();
+            for (int64_t id : ln.ids) {
+                M5aStream& r = runs[id];
+                CompositionHook::WindowRow w;
+                w.stream_id = id; w.token = r.toks[(size_t) r.pos]; w.pos = r.pos; w.first = (r.pos == 0);
+                ln.rows.push_back(w);
+            }
+        };
+        auto one_step = [&](bool record, bool last) -> bool {
+            for (auto& ln : lanes) {
+                build_rows(ln);
+                for (int64_t id : ln.ids) {
+                    if (!page_law(runs[id], runs[id].pos)) { std::printf("POOL REFUSED a decode page\n"); return false; }
+                    if (runs[id].pos % geo.page_tokens == 0 && !push_tables(ln, id)) {
+                        std::printf("tables: %s\n", err.c_str()); return false;
+                    }
+                }
+            }
+            if (ar.hooks == 1) {
+                StepBatch batch;
+                for (int64_t id : lanes[0].ids) {
+                    StepRow sr; sr.stream_id = id; sr.tokens = 1; sr.prefix_cells = runs[id].pos; sr.decode = true;
+                    batch.rows.push_back(sr);
+                }
+                WideBatchExecutor::Stats st;
+                if (!hookA.begin_window(lanes[0].rows, lanes[0].s, err)) { err = "begin_window"; return false; }
+                if (!ex.run(batch, tbl, st, err)) { err = std::string("executor run: ") + err; return false; }
+                if (!hookA.finish_window(lanes[0].rows, lanes[0].s, err)) { err = "finish_window"; return false; }
+                if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync"; return false; }
+            } else if (ar.pingpong) {
+                if (!lanes_pingpong(lanes[0], lanes[1])) { std::printf("ping-pong step: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync A"; return false; }
+                if (cudaStreamSynchronize(lanes[1].s) != cudaSuccess) { err = "sync B"; return false; }
+            } else {
+                if (!lane_window_eager(lanes[0])) { std::printf("serial lane A: %s\n", err.c_str()); return false; }
+                if (!lane_window_eager(lanes[1])) { std::printf("serial lane B: %s\n", err.c_str()); return false; }
+                if (cudaStreamSynchronize(lanes[0].s) != cudaSuccess) { err = "sync A"; return false; }
+                if (cudaStreamSynchronize(lanes[1].s) != cudaSuccess) { err = "sync B"; return false; }
+            }
+            for (auto& ln : lanes) {
+                for (size_t i = 0; i < ln.ids.size(); ++i) {
+                    const int64_t id = ln.ids[i];
+                    std::vector<int32_t>* g = record ? &R.gen[id] : nullptr;
+                    std::vector<std::vector<float>> tmp;
+                    std::vector<std::vector<float>>* fr = nullptr;
+                    if (record && last) { tmp.resize(ln.ids.size()); fr = &tmp; }
+                    if (!sample_lane(ln, g, fr)) { std::printf("sample: %s\n", err.c_str()); return false; }
+                    if (fr && i < tmp.size() && !tmp[i].empty()) R.final_rows[id] = std::move(tmp[i]);
+                }
+            }
+            return true;
+        };
+
+        // warmup windows (never recorded): the capture law runs here, serially, lane A then lane B.
+        for (int64_t w = 0; w < warmup; ++w) {
+            if (!one_step(false, false)) { std::printf("warmup step %lld failed: %s\n", (long long) w, err.c_str()); return 2; }
+        }
+        // the anatomy snapshot: everything below is the delta across the timed phase only
+        const CompositionHook::Tele tA0 = hookA.tele(), tB0 = hookB.tele();
+        const CompositionHook::Stats sA0 = hookA.stats(), sB0 = hookB.stats();
+        const auto clock0 = std::chrono::steady_clock::now();
+        for (int64_t w = 0; w < timed; ++w) {
+            if (!one_step(true, w + 1 == timed)) {
+                std::printf("timed step %lld failed: %s\n", (long long) w, err.c_str());
+                return 2;
+            }
+        }
+        R.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clock0).count();
+        R.windows = timed;
+        R.rows = timed * ar.streams;
+        R.per_step = R.wall_ms / (double) timed;
+        R.tok_s = (double) R.rows / (R.wall_ms / 1000.0);
+        const CompositionHook::Tele& tA = hookA.tele();
+        const CompositionHook::Tele& tB = hookB.tele();
+        R.exec = (tA.ms_exec - tA0.ms_exec) + (tB.ms_exec - tB0.ms_exec);
+        R.pub = (tA.ms_pub_wait - tA0.ms_pub_wait) + (tB.ms_pub_wait - tB0.ms_pub_wait);
+        R.pool = (tA.ms_pool - tA0.ms_pool) + (tB.ms_pool - tB0.ms_pool);
+        R.upload = (tA.ms_upload - tA0.ms_upload) + (tB.ms_upload - tB0.ms_upload);
+        R.combine = (tA.ms_combine - tA0.ms_combine) + (tB.ms_combine - tB0.ms_combine);
+        const CompositionHook::Stats& sA = hookA.stats();
+        const CompositionHook::Stats& sB = hookB.stats();
+        R.hit = (sA.hit_entries - sA0.hit_entries) + (sB.hit_entries - sB0.hit_entries);
+        R.miss = (sA.miss_entries - sA0.miss_entries) + (sB.miss_entries - sB0.miss_entries);
+        R.hit_rate = (R.hit + R.miss) ? 100.0 * (double) R.hit / (double) (R.hit + R.miss) : 0.0;
+        R.slots = mc.expert_tier_filled();
+        R.cA = hookA.census();
+        if (ar.hooks == 2) R.cB = hookB.census();
+        R.ok = true;
+
+        // the per-arm metric line set §366 names
+        const double per = (double) timed;
+        std::printf("[%s] wall_ms %.1f wall_ms_per_step %.4f decode_tok_s %.4f\n", ar.slug, R.wall_ms,
+                    R.per_step, R.tok_s);
+        std::printf("[%s] ms_exec %.2f ms_pub_wait %.2f ms_pool %.2f ms_upload %.2f ms_combine %.2f"
+                    "  (per window: exec %.3f pub_wait %.3f pool %.3f upload %.3f combine %.3f)\n",
+                    ar.slug, R.exec, R.pub, R.pool, R.upload, R.combine,
+                    R.exec / per, R.pub / per, R.pool / per, R.upload / per, R.combine / per);
+        std::printf("[%s] observed_hit_rate %.4f pct (hit %lld miss %lld)  live_slots %lld\n",
+                    ar.slug, R.hit_rate, (long long) R.hit, (long long) R.miss, (long long) R.slots);
+        std::printf("[%s] hookB_vram_mib %.2f\n", ar.slug, hookB_vram_mib);
+        auto census_line = [&](const char* who, const CompositionHook::Census& c) {
+            std::printf("[%s graph %s] graph_captures %lld graph_replays %lld graph_eager_fallbacks %lld "
+                        "repatch_failures %lld spin_wait_nodes %lld  live_graphs %lld nodes %lld "
+                        "wait_nodes(0x07|0x08) %lld batch_memop_nodes(0x0c) %lld other_nodes %lld\n",
+                        ar.slug, who, (long long) c.captures, (long long) c.replays,
+                        (long long) c.eager_fallbacks, (long long) c.repatch_failures,
+                        (long long) c.spin_wait_nodes_at_capture, (long long) c.live_graphs,
+                        (long long) c.nodes, (long long) c.wait_nodes, (long long) c.batch_memop_nodes,
+                        (long long) c.other_nodes);
+            std::printf("[%s graph %s] node type histogram:", ar.slug, who);
+            for (int t = 0; t < 16; ++t) if (c.type_hist[t]) std::printf(" 0x%02x=%lld", t, (long long) c.type_hist[t]);
+            std::printf("\n");
+        };
+        census_line("A", R.cA);
+        if (ar.hooks == 2) census_line("B", R.cB);
+        // overlap_efficiency: the share of the two lanes' summed work wall that did NOT sit on the critical
+        // path.  A fully serial arm lands near 0; two perfectly overlapped equal lanes approach 0.5.
+        const double work_wall = R.exec + R.pub + R.pool + R.upload + R.combine;
+        const double eff = work_wall > 0.0 ? (work_wall - R.wall_ms) / work_wall : 0.0;
+        std::printf("[%s] work_wall_ms %.1f elapsed_ms %.1f overlap_efficiency %.4f\n",
+                    ar.slug, work_wall, R.wall_ms, eff > 0.0 ? eff : 0.0);
+        if (!hookA.tele().on)
+            std::printf("[%s] NOTE: HYDRAGEN_V2_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
+                        ar.slug);
+
+        // tear this arm's streams down, leaving the pools and the tier for the next arm
+        for (auto& ln : lanes) {
+            for (int64_t id : ln.ids) {
+                M5aStream& r = runs[id];
+                for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+                ln.h->unbind_stream(id);
+            }
+            cudaStreamDestroy(ln.s); cudaStreamDestroy(ln.side);
+            cudaEventDestroy(ln.ev_join); cudaEventDestroy(ln.ev_fetch);
+        }
+        results.push_back(std::move(R));
+    }
+    ex.close();
+
+    // ---- the §366 verdict arithmetic -----------------------------------------------------------------
+    const M5aResult* u4 = nullptr;
+    for (auto& R : results) if (std::string(R.arm.slug) == "m5a-u4") u4 = &R;
+    const M5aResult* s2 = nullptr;
+    for (auto& R : results) if (std::string(R.arm.slug) == "m5a-s2x2") s2 = &R;
+    for (auto& R : results) {
+        double vs_u4 = 0.0, vs_s2 = 0.0;
+        if (u4 && u4 != &R) vs_u4 = 100.0 * (R.tok_s / u4->tok_s - 1.0);
+        if (s2 && s2 != &R) vs_s2 = 100.0 * (R.tok_s / s2->tok_s - 1.0);
+        std::printf("[%s] pct_vs_u4 %.4f pct_vs_s2x2 %.4f\n", R.arm.slug, vs_u4, vs_s2);
+    }
+    for (auto& R : results) {
+        if (std::string(R.arm.slug) != "m5a-pp2x2" || !u4) continue;
+        const double ratio = R.tok_s / u4->tok_s;
+        std::printf("[m5a verdict] pp2x2_tok_s %.4f u4_tok_s %.4f ratio %.4f  KILL/GO line 1.1500 -> %s\n",
+                    R.tok_s, u4->tok_s, ratio, ratio >= 1.15 ? "GO" : "KILL");
+    }
+
+    // ---- Gate 2: the parity table (only when this process ran the arms side by side) ------------------
+    if (compare && results.size() >= 2) {
+        const M5aResult& a = results[0];      // serial 2xT=2
+        const M5aResult& b = results[1];      // ping-pong 2xT=2
+        int64_t tok_total = 0, tok_same = 0;
+        double max_abs = 0.0;
+        for (auto& kvpair : a.gen) {
+            const std::vector<int32_t>& ta = kvpair.second;
+            auto it = b.gen.find(kvpair.first);
+            if (it == b.gen.end()) continue;
+            const std::vector<int32_t>& tb = it->second;
+            tok_total += (int64_t) std::min(ta.size(), tb.size());
+            for (size_t i = 0; i < std::min(ta.size(), tb.size()); ++i) if (ta[i] == tb[i]) ++tok_same;
+            auto fa = a.final_rows.find(kvpair.first), fb = b.final_rows.find(kvpair.first);
+            if (fa == a.final_rows.end() || fb == b.final_rows.end()) continue;
+            for (size_t i = 0; i < std::min(fa->second.size(), fb->second.size()); ++i) {
+                const double d = std::fabs((double) fa->second[i] - (double) fb->second[i]);
+                if (d > max_abs) max_abs = d;
+            }
+        }
+        std::printf("[m5a parity] pp2x2 vs s2x2: tokens %lld/%lld exact  final-logits max_abs_diff %.3e\n",
+                    (long long) tok_same, (long long) tok_total, max_abs);
+        if (results.size() >= 3) {
+            const M5aResult& u = results[2];  // unified T=4
+            int64_t n = 0, same = 0;
+            double num = 0.0, da = 0.0, db = 0.0;
+            for (auto& kvpair : b.gen) {
+                const std::vector<int32_t>& tb = kvpair.second;
+                auto it = u.gen.find(kvpair.first);
+                if (it == u.gen.end()) continue;
+                const std::vector<int32_t>& tu = it->second;
+                n += (int64_t) std::min(tb.size(), tu.size());
+                for (size_t i = 0; i < std::min(tb.size(), tu.size()); ++i) if (tb[i] == tu[i]) ++same;
+                auto fb = b.final_rows.find(kvpair.first), fu = u.final_rows.find(kvpair.first);
+                if (fb == b.final_rows.end() || fu == u.final_rows.end()) continue;
+                for (size_t i = 0; i < std::min(fb->second.size(), fu->second.size()); ++i) {
+                    const double x = fb->second[i], y = fu->second[i];
+                    num += (x - y) * (x - y); da += x * x; db += y * y;
+                }
+            }
+            const double rel = (da > 0.0 && db > 0.0) ? std::sqrt(num / (std::sqrt(da) * std::sqrt(db))) : 0.0;
+            std::printf("[m5a report-only] 2xT=2 vs unified T=4: tokens %lld/%lld (%.2f pct)  final-logits "
+                        "rel_L2 %.3e  (report-only: the nt=2 vs nt=4 Default pool arithmetic differs)\n",
+                        (long long) same, (long long) n, n ? 100.0 * (double) same / (double) n : 0.0, rel);
+        }
+    }
+
+    std::printf("[m5a nan] NaN seen in sampled rows: %lld\n", (long long) nan_total);
+    std::printf("[m5a radix] hits %lld dedups %lld keyed %lld\n", (long long) radix.hits(),
+                (long long) radix.dedups(), (long long) radix.keyed_pages());
+    const int64_t leaks = kv.census().leaks + pool.leak_count();
+    std::printf("[m5a teardown] leaks %lld (kv %lld pool %lld)  cuda_get_last_error: %s\n", (long long) leaks,
+                (long long) kv.census().leaks, (long long) pool.leak_count(),
+                cudaGetErrorString(cudaGetLastError()));
+    hookB.close(); hookA.close(); kv.close(); states.close(); pool.close(); mc.close();
+    return g_failures || leaks ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -5444,6 +6130,13 @@ int main(int argc, char** argv) {
     int sg_phase = 1;
     int mp_phase = 1;
     int co_phase = 1;   // §347 M3-1 probe knob: inert unless --coalesce-probe is on the command line
+    // §366 (350 M5-A) probe knobs: inert unless --m5a-pingpong-probe / --m5a-parity is on the command line.
+    std::vector<std::string> m5a_arms;
+    int64_t m5a_ctx = 0;        // 0 = the arm's own registered context (8,192 for the 4-stream arms)
+    int64_t m5a_warmup = 8;     // the registered law: >= 8 warmup windows before any timed window
+    int64_t m5a_timed = 256;    // the registered law: 256 timed steady-state decode windows
+    int64_t m5a_bulk = 2048;    // prompt cells per bulk_prefill chunk
+    bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -5547,6 +6240,24 @@ int main(int argc, char** argv) {
         } else if (a == "--sg") {                 // which gate-3 probe: 1, 2 or 3
             if (i + 1 >= argc) { std::printf("--sg wants 1, 2 or 3\n"); return 2; }
             sg_phase = std::atoi(argv[++i]);
+        } else if (a == "--m5a-arm") {            // §366: u4 | s2x2 | pp2x2 | u8 | pp2x4 (repeatable)
+            if (i + 1 >= argc) { std::printf("--m5a-arm wants u4|s2x2|pp2x2|u8|pp2x4\n"); return 2; }
+            m5a_arms.push_back(argv[++i]);
+        } else if (a == "--m5a-ctx") {
+            if (i + 1 >= argc) { std::printf("--m5a-ctx wants a cell count\n"); return 2; }
+            m5a_ctx = std::atoll(argv[++i]);
+        } else if (a == "--m5a-warmup") {
+            if (i + 1 >= argc) { std::printf("--m5a-warmup wants a window count\n"); return 2; }
+            m5a_warmup = std::atoll(argv[++i]);
+        } else if (a == "--m5a-timed") {
+            if (i + 1 >= argc) { std::printf("--m5a-timed wants a window count\n"); return 2; }
+            m5a_timed = std::atoll(argv[++i]);
+        } else if (a == "--m5a-bulk") {
+            if (i + 1 >= argc) { std::printf("--m5a-bulk wants a row count\n"); return 2; }
+            m5a_bulk = std::atoll(argv[++i]);
+        } else if (a == "--m5a-gpu-topk") {       // §366 Gate 4 runs gpu_topk = true; =0 restores the CPU row
+            if (i + 1 >= argc) { std::printf("--m5a-gpu-topk wants 0 or 1\n"); return 2; }
+            m5a_topk = std::atoi(argv[++i]) != 0;
         } else {
             mode = a;
         }
@@ -5569,12 +6280,28 @@ int main(int argc, char** argv) {
         return specpilot_probe_mode(decode_spec, df2_gen, df2_pack, df2_vocab, spec_k, mp_phase, hits);
     if (mode == "--coalesce-probe") return coalesce_probe_mode(decode_spec, co_phase, hits);
     if (mode == "--m3-admit-probe") return m3_admit_probe_mode(decode_spec, max_new, hits, prefill_chunk);
+    if (mode == "--m5a-pingpong-probe") {
+        if (m5a_arms.empty()) m5a_arms.push_back("u4");
+        return m5a_probe_mode(decode_spec, m5a_arms, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk, hits,
+                              m5a_topk, false);
+    }
+    if (mode == "--m5a-parity") {
+        // §366 Gate 2: the two 2xT=2 postures side by side in ONE process, so "identical initial states" is
+        // the same prompts, the same static tier and the same prefill, and the third arm (unified T=4) is the
+        // report-only nt=2-vs-nt=4 diagnostic.  4 streams x 64 steps = the registered 256 tokens.
+        if (m5a_ctx == 0) m5a_ctx = 4096;
+        if (m5a_timed == 256) m5a_timed = 64;
+        return m5a_probe_mode(decode_spec, {"s2x2", "pp2x2", "u4"}, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk,
+                              hits, m5a_topk, true);
+    }
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
                 "--spec-verify-probe FILES [--spec-k K] [--spec-plan 1,2,...] "
                 "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "
-                "[--tap-layers 5,15,...]\n");
+                "[--tap-layers 5,15,...] | --m5a-pingpong-probe FILES [--m5a-arm u4|s2x2|pp2x2|u8|pp2x4] "
+                "[--m5a-ctx N] [--m5a-warmup N] [--m5a-timed N] [--m5a-bulk N] [--m5a-gpu-topk 0|1] | "
+                "--m5a-parity FILES [--m5a-ctx 4096] [--m5a-timed 64]\n");
     return 2;
 }
 
