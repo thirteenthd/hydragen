@@ -6307,7 +6307,16 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         }
         std::printf("[%s] hookB_vram_mib %.2f\n", ar.slug, hookB_vram_mib);
         auto census_line = [&](const char* who, const CompositionHook::Census& c) {
-            std::printf("[%s graph %s] graph_captures %lld graph_replays %lld graph_eager_fallbacks %lld "
+            // §351 print-atomicity repair (373 class, ruling msg on the gate3core write-race): the engine
+            // prints its storm line with fprintf(stderr) - unbuffered - while stdout is block-buffered into
+            // the log, and a printf chain that crosses the stdout buffer boundary gets split mid-token by
+            // the interleaved stderr write (gate3core 2026-12-13T12:14Z: the clause-bearing census line was
+            // truncated at batch_memop_nod in BOTH gdns, tail lost). Build each census line as ONE string
+            // and emit it with a single fwrite: the block is never split, so the line is atomic against
+            // cross-thread prints. Values and text are byte-identical to the shipped census print.
+            char buf[512];
+            int n = std::snprintf(buf, sizeof buf,
+                        "[%s graph %s] graph_captures %lld graph_replays %lld graph_eager_fallbacks %lld "
                         "repatch_failures %lld spin_wait_nodes %lld  live_graphs %lld nodes %lld "
                         "wait_nodes(0x07|0x08) %lld batch_memop_nodes(0x0c) %lld other_nodes %lld\n",
                         ar.slug, who, (long long) c.captures, (long long) c.replays,
@@ -6315,9 +6324,18 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                         (long long) c.spin_wait_nodes_at_capture, (long long) c.live_graphs,
                         (long long) c.nodes, (long long) c.wait_nodes, (long long) c.batch_memop_nodes,
                         (long long) c.other_nodes);
-            std::printf("[%s graph %s] node type histogram:", ar.slug, who);
-            for (int t = 0; t < 16; ++t) if (c.type_hist[t]) std::printf(" 0x%02x=%lld", t, (long long) c.type_hist[t]);
-            std::printf("\n");
+            std::string line(buf, (size_t)n);
+            std::fwrite(line.data(), 1, line.size(), stdout);
+            char hb[64];
+            std::string hist;
+            int hn = std::snprintf(hb, sizeof hb, "[%s graph %s] node type histogram:", ar.slug, who);
+            hist.assign(hb, (size_t)hn);
+            for (int t = 0; t < 16; ++t) if (c.type_hist[t]) {
+                int tn = std::snprintf(hb, sizeof hb, " 0x%02x=%lld", t, (long long) c.type_hist[t]);
+                hist.append(hb, (size_t)tn);
+            }
+            hist.push_back('\n');
+            std::fwrite(hist.data(), 1, hist.size(), stdout);
         };
         census_line("A", R.cA);
         if (ar.hooks == 2) census_line("B", R.cB);
