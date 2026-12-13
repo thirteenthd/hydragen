@@ -7055,12 +7055,16 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             const int64_t logical = (int64_t) convs[(size_t) i].size() / P;
             evict_all();
             evicted_logical += logical;
-            clause(kv.census().slots_cached_mapped == 0, "churn eviction left mapped VRAM slots");
+            if (!clause(kv.census().slots_cached_mapped == 0, "churn eviction left mapped VRAM slots"))
+                std::fprintf(stderr, "EVICT census: live %lld cached_mapped %lld cached_unmapped %lld leaks %lld\n",
+                             (long long) kv.census().slots_live, (long long) kv.census().slots_cached_mapped,
+                             (long long) kv.census().slots_cached_unmapped, (long long) kv.census().leaks);
             std::printf("  conv %d: %lld cells spilled, VRAM evicted (cumulative %lld logical pages)\n",
                         i, (long long) convs[(size_t) i].size(), (long long) evicted_logical);
         }
         clause(ok, "g3.3 churn prefills/spills");
         clause(evicted_logical >= 3 * (plen / P), "conversations 0..2 were not evicted from VRAM");
+        const StateIOService::Census pre_churn = sio->census();   // counters reset on reopen: capture now
         sio->close();
         sio.reset(new StateIOService());
         if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
@@ -7073,9 +7077,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         ok = ok && restore_and_run(convs[0], rs, got_toks, got_logits, ref_first);
         clause(ok, "g3.3 restore decode");
         compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.3");
-        clause(sio->census().pages_dedup_host > 0, "the shared prefix never deduped in the host tier");
-        clause(sio->census().checksum_fails == 0, "checksum_fails before the corruption phase");
-        clause(sio->census().leaks == 0, "service leaks before the corruption phase");
+        clause(pre_churn.pages_dedup_host > 0, "the shared prefix never deduped in the host tier");
+        clause(pre_churn.checksum_fails == 0, "checksum_fails before the corruption phase");
+        clause(pre_churn.leaks == 0, "service leaks before the corruption phase");
         dump_census("g3.3");
         conv0_prompt = convs[0];
         conv0_toks = ref_toks;

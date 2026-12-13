@@ -1,0 +1,143 @@
+# §352 M2-A — StateIOService: host-RAM + disk park/spill/restore for VRAM-evicted conversations
+
+Branch `feat/m2a-state-io-service-352`, cut from `hydragen-v2` tip `b68aa22b` (§351 M5-A2 merged).
+Ledger authorization: §352 (dev branch counter 346). Measurement host: ms01
+(`modelserver01.chung.lan`, RTX 3080 Ti, power/clk clamp 260 W / 1650 MHz untouched, boot id
+`aad5bb3d-71bb-45de-ba0b-69bd61707492` 1-strike breaker).
+
+## What was built (authorized 8-file set, zero server.py/legacy edits)
+
+- `engine/include/hydragen/state_io_service.hpp` + `engine/src/hydragen/state_io_service.cpp` (new):
+  `StateIOService` with two tiers — a content-addressed host-RAM `HostPagePool` keyed by the exact
+  `Hash64PageKey` the VRAM `PrefixRadixIndex` uses (inline dedup law: a duplicate key frees the
+  incoming block and counts a dedup, exactly as `seal_page` dedups in VRAM; byte budget with true-LRU
+  eviction; `Held` RAII pins suppress eviction while a caller-driven H2D reads a block) — and, when
+  `--park <dir>` names one, a content-addressed disk v2 tier (`HGSP` page files, `HGCM` checkpoint
+  manifests, `kTierVersion 1`, atomic temp-file + rename writes, strict header + FNV-1a trailer
+  verification on every read; a corrupt artifact increments `checksum_fails`, is unlinked, and is
+  quarantined from the presence set so the next lookup is a clean miss). One background worker thread
+  performs D2H through a 32 MiB pinned bounce ring on a dedicated non-blocking `io_stream_`, behind a
+  `cudaEventRecord` taken on the compute stream, holding a temporary `PagedKvPool::claim()` per page
+  until the D2H event completes — the zero-M-D2 lifetime law. `open()` with `enabled=false` allocates
+  nothing: no stream, no thread, no ring, no pool.
+- `composition.hpp/.cpp`: additive `CompositionHook::save_state_async` — the same field order and
+  bytes as `save_state`, queued on the io stream behind an event fork; the hot lane never waits
+  (`ev_done` alone marks block completion; failure paths drain the io stream so the sync fallback can
+  re-take the save). `save_state` itself is byte-identical.
+- `hydragen_v2.cmake`: registers `src/hydragen/state_io_service.cpp` in the base source list.
+- `hydragen_v2_serve.cpp`: the service wired behind `HYDRAGEN_V2_STATE_IO` (env bool, DEFAULT OFF).
+  `--park/--park-budget/--park-min-tokens` are claimed by the parser ONLY when the env switch is on —
+  with the switch off they fall through to the existing ignored-flag branch unchanged. Spill happens
+  at eviction time (`ck_drop` hands the dying checkpoint's immutable sealed pages + owned host block
+  to the service before releasing pages; the handoff suppresses `ck_retire_block` so the service owns
+  the block). `ck_save` takes the async arm only when `STATE_IO=1 && !pre && blk_pinned` (pageable
+  D2H would serialize on the hot lane); every later reader of an async block goes through
+  `ck_block_ready`. Off-lane adoption (`state_io_adopt`) answers a VRAM-miss prefix lookup from the
+  tiers: `lookup_prefix` rebuilds the page-hash chain from the manifest, `restore_pages` allocates
+  fresh pages and queues H2D under `Held` pins, and every restored page is registered through the
+  untouched `PrefixRadixIndex::seal_key/seal_page` (inline dedup law unchanged, no second index).
+  Teardown drains the service after the checkpoint cache is dropped and before `kv.close()`.
+- Census line printed UNCONDITIONALLY on every serve exit:
+  `v2 serve state_io: on= host_mib= disk= ck_async_saves= ck_save_ms= spills_host= spills_disk=
+  restores_host= restores_disk= pages_spilled= pages_restored= pages_dedup_host= bytes_d2h_mib=
+  bytes_h2d_mib= disk_write_mib= disk_read_mib= checksum_fails= leaks=`
+  (all zeros at `STATE_IO=0`; `ck_save_ms` is the shipped Engine accumulator, which the tele-gated
+  `v2 tele ckpt:` line does not otherwise expose).
+- `hydragen_v2_core_test.cpp`: `[state_io]` unit arm (pool dedup/LRU/pin law, disk artifact
+  write/verify/corrupt, manifest round trip) registered in `unit_tests()`, plus the standalone
+  `--m2a-stateio-probe` (g3.1 RAM round trip bit-exact, g3.2 disk round trip after reopen,
+  g3.3 8×14,080-token churn with forced VRAM eviction + inline dedup + conv-0 bit-exact restore,
+  g3.4 1-byte corruption → `checksum_fails==1`, clean miss fallback, re-prefill bit-exact).
+
+## Knobs
+
+- `HYDRAGEN_V2_STATE_IO` — the ONLY arm (env bool; unset/empty/`0*` → off). Never auto-enabled by
+  `--park`, `--park-budget`, `--park-min-tokens` or `STRATA_PARK_DISK` (premise correction: the
+  proven parity driver sets `STRATA_PARK_DISK` env and passes no `--park`; serve reads neither).
+- `HYDRAGEN_V2_HOST_KV_MIB` (default 2048, clamped ≥0, capped down by `--park-budget`).
+- `--park <dir>` (disk tier root; `pages/` + `ckpt/` created), `--park-budget <bytes>` (0 =
+  unbounded), `--park-min-tokens` (default 1024).
+
+## Gates
+
+(Verdicts, md5 banks and clause tables are appended below as each gate lands; the Gate 4 arms run
+only after the Coordination ARM GO on the banked md5 set.)
+
+### Gate 1 — PASS (two-pass ctest, units, nm, engagement)
+
+Driver `g352_gate1_run.sh` (lock `m2a-gate1`, R1 quiesce OK, boot-id breaker at entry), harness
+`g352_gate1.sh` (351 `g351_gate1.sh` lineage, named changes N1-N6), status
+`/var/tmp/m2a-logs/gate1-status.txt`, sentinel `DONE-M2A-GATE1` + `DONE-M2A-GATE1-RUN 0`.
+
+- `PARTITION: passA=48 passB=291 total=339` — `PARTITION-CLAUSE: PASS` (disjoint -R/-E complement,
+  counts sum to the registered total).
+- `FAILED-SET: 125 - ple_parity (Failed); 338 - cuda_spill_guard (Failed)` — `CTEST-CLAUSE: PASS`
+  (failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by name mapped to registered
+  numbers across both passes).
+- `UNIT-CLAUSE: PASS` — the new `[state_io]` unit arm green (pool dedup/LRU/pin law, disk artifact
+  write/verify/corrupt-unlink, manifest round trip, real-pool spill→lookup→restore byte-exact with
+  zero leaks).
+- `NM-CLAUSE: PASS` — zero forbidden legacy symbols (`strata_core_dflash2`, `generate_verify_mtp`,
+  `strata_engine`) in serve, core_test and the v2 core archive.
+- `ENGAGE-CLAUSE: PASS` — new literals present in the binaries (core_test: `352 M2-A state-io
+  probe`, `m2a-stateio-probe`, `state_io`; serve: `v2 serve state_io arm:`, `v2 serve state_io`).
+
+Gate 1 defect history (disclosed, fixed pre-verdict):
+1. First candidate build failed the `[state_io]` unit arm: `HostPagePool::hold_page` never set
+   `Held::data` (null-block H2D source), and `CkptFileHdr` reconstructed the key count as
+   `n_logical*n_qsa`, rejecting any manifest whose key count is not a multiple of `n_qsa` (and the
+   manifest-only path). Fixed in `376ceaba` (header now stores exact `n_keys`; `lookup_prefix` also
+   takes `disk_mu_` around `page_present_locked`, closing a race with the worker thread).
+2. Harness fix (N6, disclosed): the banked serve engage literal `352 M2-A` is a comment token, not
+   an emitted string, so it never lands in the binary; replaced by the emitted startup-line literal
+   `v2 serve state_io arm:`. `g352_gate1.sh` md5 moved `ee1de7b0...` -> `260c87c8...` before the
+   PASS run.
+
+### Gate 2 — byte-identical default posture (parity)
+
+Driver `g352_parity.py` (byte-clone of the proven `g351_parity.py` lineage with disclosed diffs:
+paths, slugs `g352-*`, POP addition), comparator `g352_buildctl.sh` (fresh build of trunk tip
+`b68aa22b`, comparator purity: zero `352 M2-A` strings), comparator binaries
+serve `c82edaadb889cbb32857310b3d2fd2b0`, core_test `d84eaab3330035972c894002f485f66f`.
+`g352_parity_check.py` adds the 352 census clause: CAND arms carry exactly one
+`v2 serve state_io:` line with all counters zero; CTL arms carry none (that absence is itself the
+opt-in proof). Read-only validation on the banked §351 parity logs: all inherited clauses PASS,
+the new clause fires FAIL on every candidate arm (state-io-line-absent), proving it is live.
+(8-arm run appended below.)
+
+### Gate 3 — standalone probe (`--m2a-stateio-probe`)
+
+Driver `g352_gate3_core.sh` (351 `g351_gate3_core.sh` lineage; named changes N1 paths/sentinels,
+N2 single bf16 `--hits` run scored from the probe's own verdict line plus zero `FAIL:` lines,
+N3 `--m2a-park /var/tmp/m2a-logs/park-g352-probe --m2a-bulk 2048`), env law
+`HYDRAGEN_V2_TIER_MIB=6314 / HYDRAGEN_V2_TIER_RESERVE_MIB=640 / HYDRAGEN_V2_DECODE_TELE=1`;
+`HYDRAGEN_V2_STATE_IO` never exported by the driver (the probe opens the service itself).
+
+Gate 3 defect history (disclosed; every fix is probe-harness code inside the authorized
+`hydragen_v2_core_test.cpp`, zero engine-path edits):
+1. First probe run died with `broadcast_streams: an illegal memory access` (and under
+   `CUDA_LAUNCH_BLOCKING=1`, `iq_embed_rows`). Root cause: `embed_rows_kernel` (iq_kernels.cu)
+   indexes the embedding table by token with NO bounds check, and the probe's `make_tokens`
+   generator spans 2^31, far past vocabulary. The proven decode/coalesce probes take their prompts
+   from real token files, which is why they never hit it. Fixed by vocabulary-clamping probe
+   prompts (`prompt_tokens` helper).
+2. Second run hung at the first decode step (GPU 0 pct, main thread in futex wait): the pathological
+   token ids drove a near-uniform expert working set through the 6,234 MiB tier (thrash). The
+   vocabulary clamp removed it.
+3. Third run: `g3.1 restore decode` and `g3.2 prefill` FAILed. Root cause: `evict_all()` released
+   pages while the hook was still bound to them, leaving dangling page ids in the stream ctx.
+   Fixed: `evict_all()` now calls `hook.unbind_stream(0)` first, and `restore_and_run` binds empty
+   then `update_pages`, matching decode_mode's page law. The probe now prints the failing step and
+   err string on stderr at every harness call site (fail-loud law).
+4. Fourth run: silent hang after the g3.2 re-spill clause (GPU 0 pct, main thread in futex wait).
+   Root cause was a REAL service deadlock, not a harness artifact: `lookup_prefix` took `disk_mu_`
+   around `page_present_locked`, which takes `disk_mu_` itself (non-recursive mutex) - every
+   disk-tier lookup whose RAM tier was empty self-deadlocked. The unit arm never hit it because its
+   warm RAM tier short-circuited before the presence call. Fixed in `894574fd`: caller lock
+   removed, helper renamed `page_present` with a "callers must NOT hold disk_mu_" header note.
+   The service gained a drain watchdog (stderr state line every 10 s past 30 s) and stage prints
+   around stop+join so any future hang names itself.
+5. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
+   logic; renamed to match the ledger's positive phrasing. No logic change.
+
+(Verdict appended below.)
