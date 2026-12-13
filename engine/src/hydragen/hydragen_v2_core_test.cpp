@@ -5619,6 +5619,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     hcfg.ple_gguf = g_ple_gguf;
     hcfg.native_gguf = g_native_gguf;
     hcfg.max_cells = max_cells;
+    // §366 Arm 5 names window_max_t = 4 for BOTH lanes of pp2x4; Arm 3 (pp2x2) names it only for hookB, so
+    // hookA keeps the shipped 16 there.  The rule is deliberately narrow: any set that contains a wider arm
+    // (u8 pushes T=8 through hookA, u4 through T=4) must not shrink hookA, or begin_window's own width gate
+    // would refuse that arm.  Each §366 arm runs as its own process invocation, so this only ever fires for
+    // the pp2x4 invocation.
+    if (arms.size() == 1 && arms[0].pingpong && arms[0].rows == 4) hcfg.window_max_t = 4;
     if (!hookA.open(mc, kv, states, hcfg, err)) { std::printf("HOOK A OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     CompositionHook::Config bcfg = hcfg;
@@ -5870,7 +5876,10 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 const int64_t id = lanes[i].ids[j];
                 const int64_t k = (int64_t) (i * ar.rows + j);
                 const std::vector<int32_t>& src = files[k % files.size()];
-                const int64_t off = (files.size() == 1) ? k * (ar.ctx / 2) : 0;
+                // More streams than prompt files (the 8-stream bonus arms) must not replay the same token
+                // range: an identical prompt is an identical prefix, and the radix dedups it to nothing, so
+                // the arm would measure 8 streams that are really 4.  Repeat passes get their own slice.
+                const int64_t off = (files.size() == 1) ? k * (ar.ctx / 2) : (k / (int64_t) files.size()) * (ar.ctx / 2);
                 if ((int64_t) src.size() < off + ar.ctx + 8) {
                     std::printf("token file %zu holds %zu tokens: stream %lld needs %lld at offset %lld\n",
                                 k % files.size(), src.size(), (long long) id, (int64_t) ar.ctx + 8,
