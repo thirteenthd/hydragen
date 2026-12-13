@@ -6075,6 +6075,19 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     R.exec / per, R.pub / per, R.pool / per, R.upload / per, R.combine / per);
         std::printf("[%s] observed_hit_rate %.4f pct (hit %lld miss %lld)  live_slots %lld\n",
                     ar.slug, R.hit_rate, (long long) R.hit, (long long) R.miss, (long long) R.slots);
+        // The residency anatomy per arm.  Under a static tier this reads epochs 0 swaps 0, which is the
+        // evidence that the tier really was static rather than an assumption; under a residency-enabled
+        // posture it is what lets the 0.5 pp cross-arm hit-rate identity be judged, because the tier that
+        // produced each arm's hit rate is then part of the record instead of an inference.
+        {
+            const ResidencyService::Stats& rA = hookA.residency_stats();
+            const ResidencyService::Stats& rB = hookB.residency_stats();
+            std::printf("[%s] residency A epochs %lld swaps %lld copy_bytes %lld windows %lld  "
+                        "B epochs %lld swaps %lld copy_bytes %lld windows %lld\n",
+                        ar.slug, (long long) rA.epochs, (long long) rA.swaps, (long long) rA.copy_bytes,
+                        (long long) rA.windows_seen, (long long) rB.epochs, (long long) rB.swaps,
+                        (long long) rB.copy_bytes, (long long) rB.windows_seen);
+        }
         // The lane walls are the overlap evidence.  wall_ms is the elapsed step wall; hostA/hostB are what
         // each lane's own window took.  Serial: wall ~= hostA + hostB.  Overlapped: wall ~= max(hostA, hostB).
         std::printf("[%s] lane_wall_ms A_host %.3f A_gpu %.3f  B_host %.3f B_gpu %.3f  (per window: "
