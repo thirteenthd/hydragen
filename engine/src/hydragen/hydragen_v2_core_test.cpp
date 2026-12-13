@@ -7000,9 +7000,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
         StateIOService::Restore rs;
         ok = sio->lookup_prefix(prompt, 4096, rs);
-        clause(ok, "g3.2 disk-tier lookup misses after reopen");
+        clause(ok, "g3.2 disk-tier lookup hits after reopen (RAM tier empty)");
         ok = ok && rs.from_disk_pages == (4096 / P) * Q && rs.from_host_pages == 0;
-        clause(ok, "g3.2 restore plan does not come entirely from disk");
+        clause(ok, "g3.2 restore plan comes entirely from disk (RAM tier empty)");
         std::vector<int32_t> got_toks; std::vector<float> got_logits;
         ok = ok && restore_and_run(prompt, rs, got_toks, got_logits, first);
         clause(ok, "g3.2 restore decode");
