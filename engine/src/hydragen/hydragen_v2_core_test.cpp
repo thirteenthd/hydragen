@@ -1141,8 +1141,74 @@ static void test_m5a_borrow_posture() {
     Hook::Config rb = r;
     rb.residency.enabled = true;
     CHECK(!Hook::posture_for(rb).owns_res, "posture_for inferred residency ownership from the cadence, not the pointer");
-    OK("m5a borrow posture: shipped cap %d, default owns all three + residency, lane-B borrows all three at cap 4, "
-       "shared_res_svc = non-owning residency", shipped);
+    // (g) §351 (351 M5-A2): the streams borrow.  The shipped path owns its map; a Config naming another
+    // hook's map does not.  The map pointer must be a REAL map - the type is private, so the only legal way
+    // to name it is `&some_hook.streams_map()`, which is exactly the surface serve uses.  A bare, never-
+    // opened hook is legal to construct (its dtor's close() is all null-guards), and its empty map is a
+    // perfectly good owner for a posture check that only compares against nullptr.
+    CHECK(d.shared_streams == nullptr, "a default Config no longer defaults shared_streams to null");
+    CHECK(p0.owns_streams && p1.owns_streams && pr.owns_streams,
+          "a default/typical borrower Config moved the streams axis - streams are NOT borrowed by 366 knobs");
+    CompositionHook owner_probe;                       // never opened: an empty but real streams map
+    Hook::Config s = r;
+    s.shared_streams = &owner_probe.streams_map();
+    const Hook::Posture ps = Hook::posture_for(s);
+    CHECK(!ps.owns_streams, "a hook naming Config::shared_streams still claims it owns the streams map");
+    CHECK(!ps.owns_pool && !ps.owns_res && ps.mt_cap == 4, "the streams borrow moved the other axes");
+    // A half-set posture is still a borrow: the streams axis, like pool and PLE, is the pointer alone.
+    Hook::Config s2 = d;
+    s2.shared_streams = &owner_probe.streams_map();
+    CHECK(!Hook::posture_for(s2).owns_streams, "a lone streams borrow was not graded as a borrow");
+    CHECK(Hook::posture_for(s2).owns_pool && Hook::posture_for(s2).owns_res,
+          "a lone streams borrow dragged the pool/residency axes off the owning path");
+    OK("m5a borrow posture: shipped cap %d, default owns all three + residency + streams, lane-B borrows all "
+       "three at cap 4, shared_res_svc = non-owning residency, shared_streams = non-owning streams map", shipped);
+}
+
+// §351 (351 M5-A2): the ping-pong's arithmetic, graded with no model and no CUDA context.  Three laws the
+// serve engage path depends on: the split (C4 -> 2+2 ... C8 -> 4+4, both halves inside the lane cap), the
+// width gate (min_t = 4 never splits C=1..3; nothing wider than two lane caps engages), and the OFF posture
+// (a default Config borrows nothing, and an unopened hook reports no captured graph at any width, so the
+// capture-safety probe cannot claim readiness it does not have).
+static void test_m5a2_pingpong_math() {
+    using Hook = CompositionHook;
+    // (a) split math for every engageable width C=4..8.
+    const int want_a[5] = {2, 3, 3, 4, 4}, want_b[5] = {2, 2, 3, 3, 4};
+    for (int i = 0; i < 5; ++i) {
+        const int n = 4 + i;
+        int a = -1, b = -1;
+        Hook::pingpong_split(n, a, b);
+        CHECK(a == want_a[i] && b == want_b[i], "split(%d) = %d+%d, want %d+%d", n, a, b, want_a[i], want_b[i]);
+        CHECK(a + b == n, "split(%d) lost or invented a row (%d+%d)", n, a, b);
+        CHECK(a >= 1 && b >= 1, "split(%d) left a lane empty", n);
+        CHECK(a <= Hook::window_cap_for(4) && b <= Hook::window_cap_for(4),
+              "split(%d) put a lane over the 351 lane cap of 4", n);
+        CHECK(a >= b && a - b <= 1, "split(%d) is not the ceil/floor law", n);
+    }
+    // (b) the width gate.  min_t = 4 (the shipped default) never splits C=1..3; the lane cap gates the top:
+    // two lanes of 4 engage through C=8, and C=9 must refuse rather than split 5+4 over the cap.
+    for (int n = 1; n <= 3; ++n)
+        CHECK(!Hook::pingpong_engageable(n, 4, 4), "min_t = 4 split C=%d", n);
+    for (int n = 4; n <= 8; ++n)
+        CHECK(Hook::pingpong_engageable(n, 4, 4), "C=%d refused at the shipped min_t/lane cap", n);
+    CHECK(!Hook::pingpong_engageable(9, 4, 4), "C=9 engaged over two lane caps of 4");
+    CHECK(Hook::pingpong_engageable(3, 2, 4), "min_t = 2 refused C=3 - the clamp floor is 2, not 4");
+    CHECK(!Hook::pingpong_engageable(2, 4, 4), "min_t = 4 engaged C=2");
+    // (c) the OFF posture: every 351 borrow knob defaults to the shipped owning path, and an unopened hook
+    // has no captured graph at any width - graph_ready must be false for 0, 1..8 and the out-of-range
+    // probes, so a serve window that asked would run serially rather than claim a replay it cannot make.
+    Hook::Config d;
+    CHECK(d.shared_streams == nullptr && d.window_max_t == 0,
+          "a default Config moved a 351 borrow knob off the shipped posture");
+    CompositionHook bare;
+    CHECK(!bare.graph_ready(0), "graph_ready(0) is true on an unopened hook");
+    for (int t = 1; t <= 8; ++t)
+        CHECK(!bare.graph_ready(t), "graph_ready(%d) is true on an unopened hook", t);
+    CHECK(!bare.graph_ready(9), "graph_ready(9) is true past kGraphMaxT");
+    CHECK(!bare.graph_ready(-1), "graph_ready(-1) is true");
+    CHECK(!bare.residency_async_pending(), "an unopened hook reports a pending async residency batch");
+    OK("m5a2 pingpong math: split C4..C8 = 2+2/3+2/3+3/4+3/4+4, min_t 4 never splits C1..C3, C9 refuses, "
+       "unopened hook graph_ready false at every width");
 }
 
 int unit_tests() {
@@ -1161,6 +1227,7 @@ int unit_tests() {
     test_m3_admit();
     test_m3_batch_auto_guard();
     test_m5a_borrow_posture();
+    test_m5a2_pingpong_math();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -5541,12 +5608,13 @@ static bool m5a_arm_for(const std::string& a, M5aArm& out) {
 }
 
 int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_names, int64_t ctx_ovr,
-                   int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk, bool compare) {
+                   int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk, bool compare,
+                   bool shared_streams_ovr = false) {
     std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
     for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
-    std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s ==\n",
+    std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s shared_streams=%d ==\n",
                 (long long) ctx_ovr, (long long) warmup, (long long) timed, (long long) bulk_rows,
-                (int) hits, (int) gpu_topk, g_gdn_bf16 ? "bf16" : "fp32");
+                (int) hits, (int) gpu_topk, g_gdn_bf16 ? "bf16" : "fp32", (int) shared_streams_ovr);
     std::string err;
     if (!hits) { std::printf("M5-A needs --hits: the ping-pong hides the CPU MISS pool behind the other lane\n"); return 2; }
     std::vector<M5aArm> arms;
@@ -5671,6 +5739,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         bcfg.residency.enabled = false;
         bcfg.shared_res_svc = hookA.residency_service();
     }
+    // §351 (351 M5-A2): the streams borrow.  With --m5a-shared-streams, hookB runs the OWNER's streams map:
+    // every stream is bound once on hookA below, hookB never binds one and its close() never frees one, and
+    // the two lanes read and write the SAME per-stream page tables, QSA staging and state handles - zero
+    // copy, exactly the posture the 351 serve ping-pong runs.  Default off = the §366 probe verbatim (each
+    // lane binds its own streams), so every 350 capture stays reproducible.
+    if (shared_streams_ovr) bcfg.shared_streams = &hookA.streams_map();
     size_t f_before = 0, t_before = 0, f_after = 0, t_after = 0;
     cudaMemGetInfo(&f_before, &t_before);
     const int64_t slots_before = mc.expert_tier_filled();
@@ -5683,11 +5757,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 (long long) slots_before, (long long) mc.expert_tier_filled(),
                 (long long) (slots_before - mc.expert_tier_filled()));
     std::printf("[m5a gate3] hookA cap %d owns(pool %d rope %d ple %d)  hookB cap %d owns(pool %d rope %d ple %d)  "
-                "pool shared %d  rope shared %d\n",
+                "pool shared %d  rope shared %d  streams shared %d\n",
                 hookA.window_cap(), (int) hookA.owns_pool(), (int) hookA.owns_rope(), (int) hookA.owns_ple(),
                 hookB.window_cap(), (int) hookB.owns_pool(), (int) hookB.owns_rope(), (int) hookB.owns_ple(),
                 (int) (hookA.expert_pool() == hookB.expert_pool()),
-                (int) (hookA.rope_cos() == hookB.rope_cos() && hookA.rope_sin() == hookB.rope_sin()));
+                (int) (hookA.rope_cos() == hookB.rope_cos() && hookA.rope_sin() == hookB.rope_sin()),
+                (int) (!hookB.owns_streams() && &hookA.streams_map() == &hookB.streams_map()));
     // §367/§368: the residency posture is part of the tier's identity.  Print which hook owns the service, the
     // policy it runs (the EFFECTIVE cadence, which the shipped adapt_law = 1 law pins to 1 window), and that both
     // hooks point at ONE service - the 75 pct hit floor and the cross-arm identity clauses are only meaningful if
@@ -5951,7 +6026,10 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 r.toks.assign(src.begin() + off, src.begin() + off + ar.ctx);
                 r.prompt_len = ar.ctx;
                 r.pos = 0;
-                if (!lanes[i].h->bind_stream(id, {}, err)) {
+                // §351: with the streams borrow, EVERY stream binds once on the owner (hookA); hookB's rows
+                // run against the same map.  Default: each lane binds on its own hook, the §366 verbatim.
+                CompositionHook* binder = shared_streams_ovr ? &hookA : lanes[i].h;
+                if (!binder->bind_stream(id, {}, err)) {
                     std::printf("bind fail stream %lld: %s\n", (long long) id, err.c_str()); return 2;
                 }
             }
@@ -6261,7 +6339,8 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             for (int64_t id : ln.ids) {
                 M5aStream& r = runs[id];
                 for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
-                ln.h->unbind_stream(id);
+                // §351: the owner unbinds what it bound; a borrowing lane never does.
+                (shared_streams_ovr ? &hookA : ln.h)->unbind_stream(id);
             }
             cudaStreamDestroy(ln.s); cudaStreamDestroy(ln.side);
             cudaEventDestroy(ln.ev_join); cudaEventDestroy(ln.ev_fetch);
@@ -6416,6 +6495,7 @@ int main(int argc, char** argv) {
     int64_t m5a_timed = 256;    // the registered law: 256 timed steady-state decode windows
     int64_t m5a_bulk = 2048;    // prompt cells per bulk_prefill chunk
     bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
+    bool m5a_shared_streams = false;   // §351: hookB borrows hookA's streams_map (351 Gate 3 core_test arm)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -6545,6 +6625,8 @@ int main(int argc, char** argv) {
         } else if (a == "--m5a-gpu-topk") {       // §366 Gate 4 runs gpu_topk = true; =0 restores the CPU row
             if (i + 1 >= argc) { std::printf("--m5a-gpu-topk wants 0 or 1\n"); return 2; }
             m5a_topk = std::atoi(argv[++i]) != 0;
+        } else if (a == "--m5a-shared-streams") { // §351: the streams borrow posture (default off = §366)
+            m5a_shared_streams = true;
         } else {
             mode = a;
         }
@@ -6570,7 +6652,7 @@ int main(int argc, char** argv) {
     if (mode == "--m5a-pingpong-probe") {
         if (m5a_arms.empty()) m5a_arms.push_back("u4");
         return m5a_probe_mode(decode_spec, m5a_arms, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk, hits,
-                              m5a_topk, false);
+                              m5a_topk, false, m5a_shared_streams);
     }
     if (mode == "--m5a-parity") {
         // §366 Gate 2: the two 2xT=2 postures side by side in ONE process, so "identical initial states" is
@@ -6579,7 +6661,7 @@ int main(int argc, char** argv) {
         if (m5a_ctx == 0) m5a_ctx = 4096;
         if (m5a_timed == 256) m5a_timed = 64;
         return m5a_probe_mode(decode_spec, {"s2x2", "pp2x2", "u4"}, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk,
-                              hits, m5a_topk, true);
+                              hits, m5a_topk, true, m5a_shared_streams);
     }
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "

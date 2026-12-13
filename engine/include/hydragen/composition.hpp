@@ -57,6 +57,10 @@
 namespace hydragen {
 
 class CompositionHook : public LayerHook {
+    // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
+    // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
+    // streams_map() address with `auto` but never names the type, which is exactly the borrow's surface.
+    struct StreamCtx;
 public:
     struct Config {
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
@@ -114,6 +118,14 @@ public:
         /// is a correctness failure, not a slowdown, so a borrowing hook must reload its view (refresh_residency)
         /// after every epoch the owner advances.
         ResidencyService* shared_res_svc = nullptr;
+        /// §351 (351 M5-A2): ZERO-COPY STREAMS BORROW.  Non-null: this hook does not own a streams map - it
+        /// reads and runs the OWNER's, the same map bind_stream/unbind_stream/update_pages maintain.  The
+        /// M5-A2 serve ping-pong binds every stream once on hook A and lets hook B run rows of that same map
+        /// on its own lane: one page table, one QSA staging set, one state handle per stream, no second copy
+        /// of any of it.  A borrower never binds, never unbinds and its close() never frees borrowed streams
+        /// (owns_streams()/posture_for report the axis).  Default nullptr = the shipped owning path,
+        /// byte-identical for every existing caller.
+        std::unordered_map<int64_t, StreamCtx>* shared_streams = nullptr;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
@@ -421,6 +433,14 @@ public:
     bool idx_lazy_gather_enabled() const { return idx_lazy_gather_; }
     bool dec_graph_enabled() const { return dec_graph_ && idx_lazy_gather_; }
 
+    /// §351 (351 M5-A2): does this hook already hold a captured (T, layer) key set for width `t`?  The serve
+    /// ping-pong's CAPTURE-SAFETY LAW reads it: cudaStreamBeginCapture for a T-key runs inside execute() at
+    /// layer 0, so a lane whose key is NOT yet captured must run its warmup window serially - two lanes
+    /// capturing on two streams inside one interleaved window is the one shape the capture machinery never
+    /// saw.  True means "a replay or a repatch, never a capture": graph_[t].valid is set only by a successful
+    /// capture_graph_key, and a later sig/shape mismatch costs a repatch or an eager layer, not a recapture.
+    bool graph_ready(int t) const { return t >= 1 && t <= kGraphMaxT && graph_[t].valid; }
+
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
     /// the census its reply is about to route, and waiting for the epoch cadence to notice spends the first
@@ -436,6 +456,12 @@ public:
     /// lanes of a two-hook arm.
     ResidencyService* residency_service() const { return res_svc_p_; }
     bool owns_residency() const { return res_owner_; }
+    /// §351 (351 M5-A2): the streams map this hook actually runs against - its own when it owns one, the
+    /// owner's when Config::shared_streams named one.  Hand `&owner.streams_map()` to the second hook's Config
+    /// to make ONE bind/unbind/update_pages surface cover both lanes (the type stays private: callers bind the
+    /// address with `auto`, which is the whole intended surface).
+    std::unordered_map<int64_t, StreamCtx>& streams_map() { return *streams_p_; }
+    bool owns_streams() const { return owns_streams_; }
     /// §367: reload this hook's residency view from the tier after the OWNER's epoch moved slots.  Cheap
     /// (n_layers x n_expert slot_of lookups, once per epoch, not once per window) and it is what keeps a
     /// borrowing lane's `disp_.host_res` - the pool's own hit test - pointing at the right slots.  Marks the
@@ -597,11 +623,21 @@ public:
         return (requested > 0 && requested <= strata::kernels::kWindowMaxT)
                    ? requested : strata::kernels::kWindowMaxT;
     }
+    /// §351 (351 M5-A2): the ping-pong's split law, pure so the unit suite grades it with no model: a window
+    /// of n rows (n in 4..8) becomes Lane A = ceil(n/2) and Lane B = floor(n/2) - C4 -> 2+2, C5 -> 3+2,
+    /// C6 -> 3+3, C7 -> 4+3, C8 -> 4+4.  Both halves stay inside the lane cap (4) and inside kGraphMaxT (8).
+    static void pingpong_split(int n, int& nA, int& nB) { nA = (n + 1) / 2; nB = n - nA; }
+    /// The engage width law: split only at n >= min_t (never C=1..3 at the shipped min_t = 4) and only while
+    /// both halves fit the borrowing lane's window cap.
+    static bool pingpong_engageable(int n, int min_t, int lane_cap) {
+        return n >= min_t && n <= 2 * lane_cap;
+    }
     /// The ownership posture open() resolves from a Config - pure, so the unit suite can grade the borrow
     /// rules with no model, no CUDA context and no allocation.  A half-set RoPE pair is NOT a borrow: both
     /// halves or neither, and the shipped owning path is what a half-set Config gets.
     struct Posture {
         bool owns_pool = true, owns_rope = true, owns_ple = true, owns_res = true;
+        bool owns_streams = true;
         int mt_cap = strata::kernels::kWindowMaxT;
     };
     static Posture posture_for(const Config& c) {
@@ -613,6 +649,8 @@ public:
         // static so the unit suite can grade the rule with no model and no CUDA context, exactly like the
         // pool/RoPE/PLE rules above.
         p.owns_res = (c.shared_res_svc == nullptr);
+        // §351: same law for the streams map - the predicate is the pointer alone.
+        p.owns_streams = (c.shared_streams == nullptr);
         p.mt_cap = window_cap_for(c.window_max_t);
         return p;
     }
@@ -819,6 +857,14 @@ private:
     std::string err_;
 
     std::unordered_map<int64_t, StreamCtx> streams_;
+    // §351 (351 M5-A2): the map this hook actually consults.  &streams_ on the shipped owning path (the
+    // default member initializer, so an unopened hook and every existing caller are unchanged); open()
+    // rebinds it to Config::shared_streams when one is named, and owns_streams_ goes false.  Every internal
+    // lookup goes through sm() so the borrow is one decision at open(), not nineteen at the use sites.
+    std::unordered_map<int64_t, StreamCtx>* streams_p_ = &streams_;
+    bool owns_streams_ = true;
+    std::unordered_map<int64_t, StreamCtx>& sm() { return *streams_p_; }
+    const std::unordered_map<int64_t, StreamCtx>& sm() const { return *streams_p_; }
     std::vector<WindowRow> rows_;                 ///< the window in flight
     std::vector<int64_t> row_ctx_;                ///< window row -> &streams_ entry (stable pointer order)
     std::vector<int32_t> row_hit_win_;            ///< §331d: window row -> resident entries this layer (per-window scratch)
