@@ -7055,8 +7055,11 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             const int64_t logical = (int64_t) convs[(size_t) i].size() / P;
             evict_all();
             evicted_logical += logical;
-            if (!clause(kv.census().slots_cached_mapped == 0, "churn eviction left mapped VRAM slots"))
-                std::fprintf(stderr, "EVICT census: live %lld cached_mapped %lld cached_unmapped %lld leaks %lld\n",
+            {
+                const auto pc = kv.census();
+                clause(pc.slots_cached_mapped == 0, "churn eviction left mapped VRAM slots");
+                if (pc.slots_cached_mapped != 0)
+                    std::fprintf(stderr, "EVICT census: live %lld cached_mapped %lld cached_unmapped %lld leaks %lld\n",
                              (long long) kv.census().slots_live, (long long) kv.census().slots_cached_mapped,
                              (long long) kv.census().slots_cached_unmapped, (long long) kv.census().leaks);
             std::printf("  conv %d: %lld cells spilled, VRAM evicted (cumulative %lld logical pages)\n",
