@@ -36,6 +36,22 @@
 #include <limits>
 #include <chrono>
 
+// §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
+// (composition.hpp is outside this item's authorized set).  They are declared here, OUTSIDE the anonymous
+// namespace below, exactly as hydragen_v2_serve.cpp declares them: this TU links hydragen_v2_core, which
+// compiles bulk_prefill.cpp, so every CHECK in test_m3_batch_auto_guard grades the arithmetic the shipped
+// fit loop and the shipped per-slot path actually run - not a shadow of it.  (A `namespace hydragen` block
+// placed inside the anonymous namespace would shadow ::hydragen for the whole test body - the first build
+// of this test failed exactly that way at the Dflash2Drafter site.)
+namespace hydragen {
+int64_t v2_bulk_min_free_mib();
+int v2_bulk_open_headroom_action(int64_t free_mib, int64_t min_free_mib, int64_t tried_rows);
+int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
+bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
+int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
+int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+}  // namespace hydragen
+
 namespace {
 
 using namespace hydragen;
@@ -948,6 +964,108 @@ static void test_m3_admit() {
     OK("admission predicate: solo immune, SLA/VRAM trips, unset inert");
 }
 
+// §349 M3-3 (ruling 360): the BCO stdout invariant's two predicates live in hydragen_v2_serve.cpp
+// (v2_line_may_reply / v2_wave_may_announce, just above handle_line).  That TU is its own executable
+// (engine/cmake/hydragen_v2.cmake:68) while this one links hydragen_v2_core, so the shipped predicates cannot
+// be called from here without moving them into bulk_prefill.cpp - outside this item's authorized set.  The
+// table in test_m3_batch_auto_guard (7) grades the decision the shipped code applies against this local copy,
+// which must stay in step; the packet names the duplication and the follow-up that removes it.
+static bool m3_bco_line_may_reply(bool co) { return !co; }
+static bool m3_bco_wave_may_announce(int n_pend, int n_co_hold) { return n_pend > 0 && n_pend > n_co_hold; }
+
+// §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates are declared at the top of
+// this file (outside the anonymous namespace); see the note there for why they live in bulk_prefill.cpp.
+static void test_m3_batch_auto_guard() {
+    std::printf("[m3_batch_auto_guard]\n");
+    using hydragen::v2_auto_admit_min_tier_mib;
+    using hydragen::v2_auto_admit_floor;
+    using hydragen::v2_pf_borrow_want_open;
+    using hydragen::v2_bulk_open_headroom_action;
+    using hydragen::v2_bulk_kv_chunk_trip;
+    const int64_t M = 1ll << 20;
+
+    // (1) the --batch auto floor at the four boot tiers the boards run: 6314 (TIER_MIB 6394), 5914, 4300, 2000.
+    CHECK(v2_auto_admit_min_tier_mib(6314) == 4735, "6314 MiB boot -> 4735 MiB floor, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(6314));
+    CHECK(v2_auto_admit_min_tier_mib(5914) == 4435, "5914 -> 4435, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(5914));
+    CHECK(v2_auto_admit_min_tier_mib(4300) == 3225, "4300 (<= 4864: three quarters, no funds floor) -> 3225, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(4300));
+    CHECK(v2_auto_admit_min_tier_mib(2000) == 1500, "2000 -> 1500, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(2000));
+    // The 4,352 MiB funds floor binds just above the branch, and the boot-512 cap is defensive: with a boot
+    // over 4,864 it can never fall below max(4352, 75%), so it must not move the figure either.
+    CHECK(v2_auto_admit_min_tier_mib(4864) == 3648, "4864 is the <= branch: 3648, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(4864));
+    CHECK(v2_auto_admit_min_tier_mib(4865) == 4352, "4865 takes the funds floor: 4352, got %lld",
+          (long long) v2_auto_admit_min_tier_mib(4865));
+    CHECK(v2_auto_admit_min_tier_mib(0) == 0, "no tier mapped, no floor");
+    CHECK(v2_auto_admit_min_tier_mib(-7) == 0, "a negative boot tier is 0, not a negative floor");
+
+    // (2) precedence: an explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
+    // off).  Only an unset knob lets --batch auto calibrate.
+    CHECK(v2_auto_admit_floor(6314, 5800, true) == 5800, "explicit env wins over the auto figure");
+    CHECK(v2_auto_admit_floor(6314, 0, true) == 0, "an explicit 0 keeps the gate off under --batch auto");
+    CHECK(v2_auto_admit_floor(6314, 0, false) == 4735, "unset env calibrates from the boot tier");
+
+    // (3) the PF_BORROW fit ladder both bulk paths now share: inert at or above a 4,256 MiB tier (every coal
+    // and C4 posture this repo gates), stepping 7168 -> 5120/4096/3584 below it, and never touching an open
+    // that was already narrow.
+    CHECK(v2_pf_borrow_want_open(7168, 6314 * M) == 7168, "a funded tier keeps the shipped 7168-row open");
+    CHECK(v2_pf_borrow_want_open(7168, 4256 * M) == 7168, "the ladder is inert AT the 4256 MiB boundary");
+    CHECK(v2_pf_borrow_want_open(7168, 4150 * M) == 5120, "4150 MiB tier (the 347 draft50 Turn 3) -> 5120");
+    CHECK(v2_pf_borrow_want_open(7168, 3300 * M) == 4096, "3300 MiB tier -> 4096");
+    CHECK(v2_pf_borrow_want_open(7168, 3000 * M) == 3584, "3000 MiB tier -> 3584");
+    CHECK(v2_pf_borrow_want_open(4096, 3000 * M) == 4096, "an open at or under 4096 is never widened or cut");
+    CHECK(v2_pf_borrow_want_open(7168, 0) == 3584, "no mapped tier at all takes the narrowest rung");
+
+    // (4) the open headroom action: below the floor retry narrower, at the 256-row floor the hard 384 MiB
+    // decides, and the unset/0 knob is inert.  505 MiB is the figure the 348 flood arms measured at open.
+    CHECK(v2_bulk_open_headroom_action(505, 512, 7168) == 1, "505 < 512 at 7168 rows: retry narrower");
+    CHECK(v2_bulk_open_headroom_action(505, 512, 3584) == 1, "the 348 fatal shape (3584 rows, 505 MiB) retries");
+    CHECK(v2_bulk_open_headroom_action(505, 512, 256) == 0, "at the 256-row floor, 505 >= 384 runs narrow");
+    CHECK(v2_bulk_open_headroom_action(384, 512, 256) == 0, "the hard floor is inclusive");
+    CHECK(v2_bulk_open_headroom_action(383, 512, 256) == 2, "383 MiB at the narrowest chunk: refuse");
+    CHECK(v2_bulk_open_headroom_action(300, 512, 512) == 1, "above the 256-row floor it keeps retrying");
+    CHECK(v2_bulk_open_headroom_action(600, 512, 7168) == 0, "600 >= 512: take the open");
+    CHECK(v2_bulk_open_headroom_action(10, 0, 7168) == 0, "MIN_FREE_MIB=0 disables the guard");
+
+    // (5) the pre-KV-chunk predicate: solo is NEVER refused (the §348 law), and at >= 2 live streams the chunk
+    // must leave the card its own KV plus the 384 MiB the pass's kernels run in.
+    CHECK(!v2_bulk_kv_chunk_trip(0, 0, 100000), "solo is never refused, whatever the free figure");
+    CHECK(!v2_bulk_kv_chunk_trip(1, 0, 100000), "one live stream is never refused");
+    CHECK(v2_bulk_kv_chunk_trip(2, 400, 94), "400 MiB free cannot pay a 94 MiB chunk plus 384");
+    CHECK(!v2_bulk_kv_chunk_trip(2, 478, 94), "478 = 94 + 384 pays exactly");
+    CHECK(!v2_bulk_kv_chunk_trip(2, 1059, 94), "the coal arm's 1059 MiB open clears it");
+
+    // (6) the knob read itself: default 512, and the env lands.  setenv/unsetenv around it, restored after.
+    {
+        const int64_t shipped = hydragen::v2_bulk_min_free_mib();
+        CHECK(shipped == 512, "the shipped default is 512 MiB, got %lld", (long long) shipped);
+        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "0", 1);
+        CHECK(hydragen::v2_bulk_min_free_mib() == 0, "MIN_FREE_MIB=0 reads as 0 (guard off)");
+        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "768", 1);
+        CHECK(hydragen::v2_bulk_min_free_mib() == 768, "MIN_FREE_MIB=768 reads as 768");
+        unsetenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
+        CHECK(hydragen::v2_bulk_min_free_mib() == 512, "the env is restored: back to the default");
+    }
+    // (7) §349 ruling 360: the BCO stdout invariant.  A BCO line is fire-and-forget (server.py:2526-2528 reads
+    // no reply for it), so it may never put a token on stdout and never moves the refusal counters; a coalesce
+    // wave answers only when at least one pending slot has a reader waiting.  The failure this grades is the
+    // wedged g349-auto-scale arm: its census counted 28 refused_vram + 4 refused_bulk, every ERR token that
+    // landed on a BCO line shifted server.py's _control() reader by one message, a slot was released client-side
+    // while the engine was still decoding it (boot:1124 `done: 1023 tokens` on a max-512 request), and six
+    // threads deadlocked with the card idle at 210 MHz.
+    CHECK(!m3_bco_line_may_reply(true), "a BCO line must never put a token on stdout");
+    CHECK(m3_bco_line_may_reply(false), "a BGEN line keeps its one matched reply");
+    CHECK(!m3_bco_wave_may_announce(0, 0), "an empty wave announces nothing");
+    CHECK(!m3_bco_wave_may_announce(1, 1), "a wave that is one BCO hold has no reader: silent drop");
+    CHECK(!m3_bco_wave_may_announce(3, 3), "an all-BCO-hold wave has no reader: silent drop");
+    CHECK(m3_bco_wave_may_announce(3, 2), "one non-hold slot in the wave restores the reply");
+    CHECK(m3_bco_wave_may_announce(2, 0), "a plain wave with no BCO announces exactly as before");
+    OK("batch auto floor + P3 headroom + BCO stdout invariant: formula, precedence, ladder, floors, solo immune");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -962,6 +1080,7 @@ int unit_tests() {
     test_v2_gpu_topk();
     test_coalesce_plan();
     test_m3_admit();
+    test_m3_batch_auto_guard();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

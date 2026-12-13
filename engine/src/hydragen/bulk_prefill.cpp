@@ -234,6 +234,68 @@ inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
 }
 }  // namespace
 
+// ------------------------------------------------------------------ §349 M3-3 P3: the open headroom law ---------
+//
+// The 348 boards banked the shape of the failure this section closes.  Every `iq_embed_rows: out of memory`
+// death in the flood arms sits directly behind a `bulk: prompt pass open ... free 505 MiB of 12150 MiB,
+// tier_released 1, tier_borrowed 0` line (ms01 /var/tmp/opt348/logs/strata-g348r6-ovl-calib-fix.log: 3 OOMs,
+// 4 `engine started:` lines, 0 `v2 serve admit:` census lines - a dead-before-census arm leaves no census, so
+// the refuse counters of that round are unrecoverable).  The release path's cudaMallocs land the card at
+// ~505 MiB free whatever the boot tier (6394 and 4300 both read 505), the KV page claims and iq_embed_rows
+// then exhaust what is left, and the engine dies mid-pass.  The pass asks for room BEFORE it starts.
+//
+// These are free functions rather than members so the unit test grades the SHIPPED predicate instead of a
+// shadow: bulk_prefill.cpp's fit loop and hydragen_v2_serve.cpp's per-slot path both call them, and
+// hydragen_v2_core_test.cpp links this TU (§348's precedent for V2Admit).
+
+/// The knob: the free MiB the pass requires at open.  0 disables the guard; the shipped default is 512.
+int64_t v2_bulk_min_free_mib() {
+    const char* e = std::getenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
+    return e ? std::atoll(e) : 512;
+}
+
+/// What the fit loop does with a measured free figure: 0 = take this chunk, 1 = retry narrower,
+/// 2 = refuse with a structured OVERLOADED.  The narrowest chunk (256 rows) is bounded by the hard 384 MiB
+/// floor: at or above it the pass runs narrow, below it the card is already spoken for and the request is
+/// refused instead of started.
+int v2_bulk_open_headroom_action(int64_t free_mib, int64_t min_free_mib, int64_t tried_rows) {
+    if (min_free_mib <= 0) return 0;
+    if (free_mib >= min_free_mib) return 0;
+    if (tried_rows > 256) return 1;
+    return free_mib >= 384 ? 0 : 2;
+}
+
+/// The PF_BORROW want_open fit ladder (§347 r6/r7 law, now shared by run_coalesce_wave and
+/// run_bulk_prefill_slot): a wide open is narrowed only while the mapped tier is under 4256 MiB, so a tier
+/// that can fund the pass keeps the shipped 7168-row chunk and the coal C4 arm keeps its shipped shape.
+int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes) {
+    if (want_open <= 4096 || tier_bytes >= (4256ll << 20)) return want_open;
+    if (tier_bytes >= (3600ll << 20)) return 5120;
+    if (tier_bytes >= (3100ll << 20)) return 4096;
+    return 3584;
+}
+
+/// The pre-KV-chunk headroom predicate (§349 P3b): a chunk about to claim its pages must leave the card the
+/// chunk's own KV plus the 384 MiB the pass's kernels run in.  Solo is never refused (the §348 law).
+bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib) {
+    return active_non_hold >= 2 && free_mib < chunk_kv_mib + 384;
+}
+
+/// The --batch auto admission floor: the auto posture has no operator-tuned HYDRAGEN_V2_ADMIT_MIN_TIER_MIB,
+/// so it calibrates from the tier the boot actually mapped - keep three quarters of it, never below the
+/// 4352 MiB the 348 boards showed funds, and never within 512 MiB of the boot figure.
+int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib) {
+    if (boot_tier_mib <= 0) return 0;
+    if (boot_tier_mib <= 4864) return std::max<int64_t>(0, boot_tier_mib * 75 / 100);
+    return std::min(boot_tier_mib - 512, std::max<int64_t>(4352, boot_tier_mib * 75 / 100));
+}
+
+/// The precedence rule the --batch auto boot runs: an explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins
+/// (including an explicit 0, which means "floor off, on purpose"); only an UNSET knob lets auto calibrate.
+int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set) {
+    return env_set ? env_mib : v2_auto_admit_min_tier_mib(boot_tier_mib);
+}
+
 // ------------------------------------------------------------------ open / allocation ------------------------------------------------------
 
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
@@ -487,11 +549,52 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
 
     // Take what is actually free and shrink the chunk until the pass fits: a smaller chunk is slower, never wrong.
     int64_t tried = max_rows;
+    // §349 P3: the guard's engagement proof is a line, not silence (the #4402 pattern).
+    static bool pf_headroom_once = false;
+    const int64_t min_free_mib = v2_bulk_min_free_mib();
+    if (!pf_headroom_once) {
+        pf_headroom_once = true;
+        std::fprintf(stderr, "bulk: open headroom guard (§349 P3): HYDRAGEN_V2_BULK_MIN_FREE_MIB=%lld MiB "
+                             "(0 disables; the 256-row floor holds a hard 384 MiB)\n", (long long) min_free_mib);
+        std::fflush(stderr);
+    }
     for (;;) {
         pf_rows_ = tried;
         if (!env_wave_entries)
             pf_wave_entries_ = std::min<int64_t>(16384, std::max<int64_t>(2048, tried * 4));
-        if (bulk_alloc(err)) break;
+        if (bulk_alloc(err)) {
+            // §349 P3: the alloc SUCCEEDED, but on the tier-released cudaMalloc path it can land the card at
+            // the ~505 MiB the 348 boards measured, which the KV page claims and iq_embed_rows then exhaust
+            // into a fatal OOM mid-pass.  Ask now, while the answer can still be a refusal and not a corpse.
+            // The borrow path allocates no device bytes, so it stays out of this decision - which is what keeps
+            // the coal C4 arm (PF_BORROW=1 on a 6,314 MiB tier) on its shipped shape.
+            int action = 0;
+            size_t f_now = 0;
+            if (tier_released_) {
+                if (cudaMemGetInfo(&f_now, &t_total) == cudaSuccess)
+                    action = v2_bulk_open_headroom_action((int64_t)(f_now >> 20), min_free_mib, tried);
+                if (action) bulk_free_buffers();
+                if (action == 2) {
+                    std::string rerr;
+                    (void) restore_expert_tier(nullptr, rerr);
+                    err = "OVERLOADED bulk headroom (free=" + std::to_string((long long)(f_now >> 20)) + "MiB)";
+                    std::fprintf(stderr, "bulk: %s at %lld rows (min_free %lld MiB) - the pass refuses rather "
+                                         "than dying in iq_embed_rows\n", err.c_str(), (long long) tried,
+                                 (long long) min_free_mib);
+                    std::fflush(stderr);
+                    return false;
+                }
+                if (action == 1) {
+                    tried /= 2;
+                    std::fprintf(stderr, "bulk: %lld rows left %zu MiB free (< %lld MiB); retrying at %lld\n",
+                                 (long long) (tried * 2), f_now >> 20, (long long) min_free_mib,
+                                 (long long) tried);
+                    std::fflush(stderr);
+                    continue;
+                }
+            }
+            break;
+        }
         bulk_free_buffers();
         if (tried < 256) {
             std::string rerr;

@@ -1042,6 +1042,16 @@ def btrace(*a):
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
+def ignore_eos_on(sampling) -> bool:
+    """§349 M3-3: does this request ask the engine to ignore end-of-stream tokens?  The exact truthiness of
+    the §348 forward in sampling_keys (present and truthy only), so a request that does not set ignore_eos,
+    or sets it false/0, keeps the shipped path byte-identical (rule #4402).  60c97a99 forwarded
+    ignore_eos=1 to the C++ engine but server.py's own token loops still stopped on the stop token, which
+    cut a flood request at 503 of 512 tokens while the engine had decoded 505."""
+    ie = (sampling or {}).get("ignore_eos")
+    return (isinstance(ie, bool) and ie) or (isinstance(ie, int) and not isinstance(ie, bool) and ie != 0)
+
+
 # The engine's own words for a verifier that cannot go on (its GPU waits were released, or an earlier window never
 # finished, #267): the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
@@ -1141,6 +1151,38 @@ def parse_stage_in_flight_sample(line: str) -> dict | None:
             any(value > elapsed_us for value in in_flight_us):
         return None
     return {"elapsed_us": elapsed_us, "in_flight_us": in_flight_us}
+
+
+# §349 M3-3: `--batch auto` hands the batch-slot count to the ENGINE (the v2 core sizes the slots and calibrates
+# its admission floor from the tier it actually mapped).  The flag carries no number, so every place the wrapper
+# used to read `int(args[args.index("--batch") + 1])` has to answer the same question the engine answers:
+# kWindowMaxT slots.  The engine's own `INFO batch_slots=N` line stays the authority on what it ran - the
+# wrapper only needs a number for its slot math (groups, per-slot queues, requested_slots).
+BATCH_AUTO = "auto"
+BATCH_AUTO_SLOTS = 16
+
+
+def batch_is_auto(value) -> bool:
+    """Is this `--batch` value the engine-side `auto` form (§349 M3-3)?  Case-insensitive, like the engine."""
+    return isinstance(value, str) and value.strip().lower() == BATCH_AUTO
+
+
+def batch_asked(args: list) -> int:
+    """The batch-slot count the args ask for (0 = none): the first of --batch/--slots/--parallel.
+    `--batch auto` reads as BATCH_AUTO_SLOTS instead of raising on int("auto")."""
+    for k in ("--batch", "--slots", "--parallel"):
+        if k in args:
+            i = args.index(k) + 1
+            v = args[i] if i < len(args) else None
+            if v is None:
+                return 0
+            if batch_is_auto(v):
+                return BATCH_AUTO_SLOTS
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return 0
+    return 0
 
 
 class _RequestOwned:
@@ -1402,7 +1444,7 @@ class StrataEngine:
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
-        asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
+        asked = batch_asked(args)   # §349 M3-3: `--batch auto` reads as the engine's auto slot count, not int("auto")
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -2287,6 +2329,10 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
+        # §349 M3-3: when the request told the engine to ignore end-of-stream tokens, this loop must not end the
+        # generation on an EOS token either - the engine keeps decoding to max_new.  Absent/false ignore_eos leaves
+        # every condition below exactly as shipped.
+        ignore_eos = ignore_eos_on(sampling)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2391,7 +2437,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (not ignore_eos and out and out[-1] in EOS_IDS):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2589,7 +2635,7 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
+                                and (ignore_eos or not (out and out[-1] in EOS_IDS))):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
@@ -4103,6 +4149,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
     if "--batch" in args or "--slots" in args:
+        # §349 M3-3: an args-level --batch - including the engine-side `auto` form - already says how many
+        # slots to ask for, so "parallel" does not add a second --batch.  Nothing here int()s the value.
         return []
     n = cfg.get("parallel")
     if n is None or n is False:
@@ -4525,12 +4573,20 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
 
 
 def parallel_slots(cfg: dict) -> int:
-    """How many batch slots the config asks for (0 = none): the args' own --batch/--slots, else "parallel"."""
+    """How many batch slots the config asks for (0 = none): the args' own --batch/--slots, else "parallel".
+    §349 M3-3: `--batch auto` asks for the engine's auto count (BATCH_AUTO_SLOTS), so nothing downstream of
+    this line sees a non-numeric slot figure."""
     args = list(cfg.get("args") or [])
     for k in ("--batch", "--slots"):
         if k in args:
             try:
-                return int(args[args.index(k) + 1])
+                v = args[args.index(k) + 1]
+            except IndexError:
+                return 0
+            if batch_is_auto(v):
+                return BATCH_AUTO_SLOTS
+            try:
+                return int(v)
             except (IndexError, ValueError):
                 return 0
     n = cfg.get("parallel")
@@ -6346,6 +6402,9 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
+        # §349 M3-3: read after the merge, like the budget.  When the request told the engine to ignore
+        # end-of-stream tokens, the loop below must not break on a stop token either.
+        ignore_eos = ignore_eos_on(sampling)
         budget = self.reasoning_budget(sampling) if thinking else None
         if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
@@ -6558,7 +6617,7 @@ class Service:
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
-                                if t in self.stop_ids:
+                                if not ignore_eos and t in self.stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
@@ -10433,10 +10492,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             args = cfg.get("args", [])
             for flag in ("--batch", "--slots"):
                 if flag in args and args.index(flag) + 1 < len(args):
-                    try:
-                        requested = int(args[args.index(flag) + 1])
-                    except ValueError:
-                        pass
+                    if batch_is_auto(args[args.index(flag) + 1]):
+                        # §349 M3-3: `--batch auto` asks for the engine's auto slot count; the old int() raised
+                        # ValueError here and left requested_slots at 1 for an engine about to run 16.
+                        requested = BATCH_AUTO_SLOTS
+                    else:
+                        try:
+                            requested = int(args[args.index(flag) + 1])
+                        except ValueError:
+                            pass
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
