@@ -6955,7 +6955,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     };
     auto compare_run = [&](const std::vector<int32_t>& ref_toks, const std::vector<float>& ref_logits,
                            const std::vector<int32_t>& got_toks, const std::vector<float>& got_logits,
-                           const char* tag) {
+                           const char* tag, bool bit_exact) {
         int64_t tok_match = 0;
         for (size_t i = 0; i < ref_toks.size() && i < got_toks.size(); ++i)
             if (ref_toks[i] == got_toks[i]) ++tok_match;
@@ -6969,7 +6969,11 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::printf("  %s: tokens %lld/%lld max_abs_diff %.3e nan %lld\n", tag, (long long) tok_match,
                     (long long) ref_toks.size(), max_abs, (long long) nan);
         clause(tok_match == (int64_t) ref_toks.size(), "restored decode tokens differ from the reference");
-        clause(max_abs == 0.0, "restored logits are not bit-exact (max_abs_diff != 0.000e+00)");
+        // §353 (Architect option (b), pre-arm amendment): the 0.000e+00 bar binds to the restore paths
+        // (g3.1/g3.2/g3.3) and to the g3.4 control-vs-fallback pair; the g3.4 fallback-vs-LIVE-reference
+        // comparison is token-exact only - cold-prefill numerics are not bit-reproducible against a live
+        // reference under differing pool/tier state, and §352 3.4 never required it.
+        if (bit_exact) clause(max_abs == 0.0, "restored logits are not bit-exact (max_abs_diff != 0.000e+00)");
         clause(nan == 0, "NaN in the restored logits");
     };
     auto dump_census = [&](const char* tag) {
@@ -7010,7 +7014,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::vector<int32_t> got_toks; std::vector<float> got_logits;
         ok = ok && restore_and_run(prompt, rs, got_toks, got_logits, first);
         clause(ok, "g3.1 restore decode");
-        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.1");
+        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.1", true);
         ref4k_toks = ref_toks; ref4k_logits = ref_logits;
         evict_all();
         dump_census("g3.1");
@@ -7040,7 +7044,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         ok = ok && restore_and_run(prompt, rs, got_toks, got_logits, first);
         clause(ok, "g3.2 restore decode");
         // The g3.1 reference is the binding baseline: same prompt, same model, deterministic decode.
-        compare_run(ref4k_toks, ref4k_logits, got_toks, got_logits, "g3.2");
+        compare_run(ref4k_toks, ref4k_logits, got_toks, got_logits, "g3.2", true);
         evict_all();
         dump_census("g3.2");
     }
@@ -7098,7 +7102,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::vector<int32_t> got_toks; std::vector<float> got_logits;
         ok = ok && restore_and_run(convs[0], rs, got_toks, got_logits, ref_first);
         clause(ok, "g3.3 restore decode");
-        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.3");
+        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.3", true);
         clause(pre_churn.pages_dedup_host > 0, "the shared prefix never deduped in the host tier");
         clause(pre_churn.checksum_fails == 0, "checksum_fails before the corruption phase");
         clause(pre_churn.leaks == 0, "service leaks before the corruption phase");
@@ -7140,12 +7144,22 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         clause(sio->census().checksum_fails == cf_before + 1, "checksum_fails did not count exactly 1");
         StateIOService::Restore rs3;
         clause(!sio->lookup_prefix(conv0_prompt, 14080, rs3), "the second lookup is not a clean miss (unlink failed)");
-        // Fallback law: with the tier a clean miss, the full re-prefill reproduces the reference decode.
+        // §353 amended 3.4: the corrupt-fallback cold re-prefill must decode 16/16 exact tokens against
+        // the g3.3 reference, AND a second clean cold re-prefill control at the same pool/tier state must
+        // match it bit-identically (16/16 exact tokens AND max_abs_diff == 0.000e+00): the rejected corrupt
+        // file must have left zero state contamination in PagedKvPool, PrefixRadixIndex, HostPagePool or
+        // CompositionHook.
         int32_t first = -1;
         std::vector<int32_t> got_toks; std::vector<float> got_logits;
         ok = prefill(conv0_prompt, first) && decode_n(first, 16, got_toks, got_logits);
         clause(ok, "g3.4 fallback re-prefill decode");
-        compare_run(conv0_toks, conv0_ref_logits, got_toks, got_logits, "g3.4");
+        compare_run(conv0_toks, conv0_ref_logits, got_toks, got_logits, "g3.4", false);
+        int32_t first2 = -1;
+        std::vector<int32_t> ctl_toks; std::vector<float> ctl_logits;
+        ok = prefill(conv0_prompt, first2) && decode_n(first2, 16, ctl_toks, ctl_logits);
+        clause(ok, "g3.4 control cold re-prefill decode");
+        clause(first2 == first, "g3.4 control first token differs from the fallback re-prefill");
+        compare_run(got_toks, got_logits, ctl_toks, ctl_logits, "g3.4-control", true);
         evict_all();
         dump_census("g3.4");
     }
