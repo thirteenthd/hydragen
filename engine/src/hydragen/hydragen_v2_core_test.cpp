@@ -6325,7 +6325,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                         (long long) c.nodes, (long long) c.wait_nodes, (long long) c.batch_memop_nodes,
                         (long long) c.other_nodes);
             std::string line(buf, (size_t)n);
+            // fflush pair (ruling msg on the second truncation): a single fwrite into a block-buffered
+            // stdout is NOT one write() - glibc xsputn fills the remaining space, flushes mid-block and
+            // continues, so the line still straddled two write() calls at 784a634e. Flushing first leaves
+            // an empty buffer; the line then fits whole and leaves as one contiguous chunk on the second
+            // flush, so a cross-stream stderr write can only land before or after the full line.
+            std::fflush(stdout);
             std::fwrite(line.data(), 1, line.size(), stdout);
+            std::fflush(stdout);
             char hb[64];
             std::string hist;
             int hn = std::snprintf(hb, sizeof hb, "[%s graph %s] node type histogram:", ar.slug, who);
@@ -6335,7 +6342,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 hist.append(hb, (size_t)tn);
             }
             hist.push_back('\n');
+            std::fflush(stdout);
             std::fwrite(hist.data(), 1, hist.size(), stdout);
+            std::fflush(stdout);
         };
         census_line("A", R.cA);
         if (ar.hooks == 2) census_line("B", R.cB);
