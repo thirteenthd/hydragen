@@ -6841,9 +6841,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
                 if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
                 if (pcell % P == 0 && !claim_page(pcell / P)) return false;
             }
-            if (!push_tables()) return false;
-            if (!hook.bulk_prefill(0, r.toks.data() + at, take, at, ex.stream(), err, 0, bulk_cb, &cb)) return false;
-            if (cb.failed) return false;
+            if (!push_tables()) { std::fprintf(stderr, "PF at %lld: tables %s\n", (long long) at, err.c_str()); return false; }
+            if (!hook.bulk_prefill(0, r.toks.data() + at, take, at, ex.stream(), err, 0, bulk_cb, &cb)) { std::fprintf(stderr, "PF at %lld: bulk_prefill %s\n", (long long) at, err.c_str()); return false; }
+            if (cb.failed) { std::fprintf(stderr, "PF at %lld: cb failed\n", (long long) at); return false; }
             at += take; r.pos += take;
         }
         if (!r.cur.empty()) seal_pages((int64_t) prompt.size() / P - 1);   // prompt ends on a page boundary
@@ -6860,20 +6860,20 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             // Seal only a page this run actually wrote into (r.cur): after a restore the boundary pages
             // are already registered, and re-sealing them would corrupt the key chain.
             if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
-            if (pcell % P == 0 && !claim_page(pcell / P)) return false;
-            if (pcell % P == 0 && !push_tables()) return false;
+            if (pcell % P == 0 && !claim_page(pcell / P)) { std::fprintf(stderr, "DEC %lld: claim\n", (long long) i); return false; }
+            if (pcell % P == 0 && !push_tables()) { std::fprintf(stderr, "DEC %lld: tables %s\n", (long long) i, err.c_str()); return false; }
             CompositionHook::WindowRow w;
             w.stream_id = 0; w.token = tok; w.pos = pcell; w.first = (pcell == 0);
             std::vector<CompositionHook::WindowRow> wrows{w};
             StepRow sr; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = pcell; sr.decode = true;
             StepBatch batch; batch.rows = {sr};
-            if (!hook.begin_window(wrows, ex.stream(), err)) return false;
+            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i, err.c_str()); return false; }
             WideBatchExecutor::Stats st;
-            if (!ex.run(batch, StreamDeviceTable{}, st, err)) return false;
-            if (!hook.finish_window(wrows, ex.stream(), err)) return false;
-            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) return false;
+            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i, err.c_str()); return false; }
+            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i, err.c_str()); return false; }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "DEC %lld: sync\n", (long long) i); return false; }
             const float* lg = hook.logits_row(0);
-            if (!lg) return false;
+            if (!lg) { std::fprintf(stderr, "DEC %lld: no logits\n", (long long) i); return false; }
             std::vector<float> row((size_t) V);
             cudaMemcpy(row.data(), lg, (size_t) V * 4, cudaMemcpyDeviceToHost);
             logits_out.insert(logits_out.end(), row.begin(), row.end());
@@ -6899,6 +6899,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         return ok && pos == (int64_t) r.keys.size() * P;
     };
     auto evict_all = [&]() {
+        // The hook must stop referencing the pages before we release them: decode_mode's law is that a
+        // stream's pages outlive its windows; here the probe frees them, so unbind first (dangling page
+        // ids left in ctx are what killed the g3.2 prefill on the first probe run).
+        hook.unbind_stream(0);
         for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
         r = Run{};
         kv.evict_cached(1 << 20);              // refcount==0 slots only: everything the caller just released
@@ -6908,8 +6912,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
                                std::vector<int32_t>& toks_out, std::vector<float>& logits_out,
                                int32_t first) -> bool {
         std::vector<PageId> fresh;
-        if (!sio->restore_pages(kv, rs, ex.stream(), fresh)) return false;
+        if (!sio->restore_pages(kv, rs, ex.stream(), fresh)) { std::fprintf(stderr, "RST: restore_pages\n"); return false; }
         if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) {
+            std::fprintf(stderr, "RST: sync after restore\n");
             for (PageId p : fresh) kv.release_page(p);
             return false;
         }
@@ -6924,10 +6929,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         for (int64_t k = 0; k < rs.logical_pages; ++k) r.keys.push_back(rs.page_keys[(size_t) (k * Q)]);
         r.sealed = fresh;
         r.pos = rs.pos_next;
-        if (!hook.bind_stream(0, r.sealed, err)) return false;
-        if (!push_tables()) return false;
-        if (!hook.load_state(0, rs.state_block.data(), rs.pos_next, ex.stream())) return false;
-        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) return false;
+        if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "RST: bind %s\n", err.c_str()); return false; }
+        if (!push_tables()) { std::fprintf(stderr, "RST: tables %s\n", err.c_str()); return false; }
+        if (!hook.load_state(0, rs.state_block.data(), rs.pos_next, ex.stream())) { std::fprintf(stderr, "RST: load_state\n"); return false; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "RST: sync after load\n"); return false; }
         return decode_n(first, 16, toks_out, logits_out);
     };
     auto compare_run = [&](const std::vector<int32_t>& ref_toks, const std::vector<float>& ref_logits,
