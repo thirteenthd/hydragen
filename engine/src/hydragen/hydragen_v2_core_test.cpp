@@ -5809,6 +5809,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         bool ok = false;
         double wall_ms = 0, per_step = 0, tok_s = 0;
         double exec = 0, pub = 0, pool = 0, upload = 0, combine = 0;
+        // The window-level walls per lane: begin_window entry -> finish_window exit, host and GPU span.
+        // These, not the phase terms, are what the overlap arithmetic needs: a serial arm's two lane walls
+        // ADD to the elapsed wall, an overlapped arm's two lane walls sit inside it.
+        double hostA = 0, hostB = 0, gpuA = 0, gpuB = 0;
+        int64_t hist_n[9] = {};      // windows observed at T = 1..8 (per lane, summed)
+        double hist_ms[9] = {}, hist_gpu[9] = {}, hist_pool[9] = {};
         int64_t hit = 0, miss = 0, windows = 0, rows = 0;
         double hit_rate = 0;
         int64_t slots = 0;
@@ -6028,6 +6034,18 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         R.pool = (tA.ms_pool - tA0.ms_pool) + (tB.ms_pool - tB0.ms_pool);
         R.upload = (tA.ms_upload - tA0.ms_upload) + (tB.ms_upload - tB0.ms_upload);
         R.combine = (tA.ms_combine - tA0.ms_combine) + (tB.ms_combine - tB0.ms_combine);
+        R.hostA = tA.ms_host - tA0.ms_host;
+        R.gpuA = tA.ms_gpu - tA0.ms_gpu;
+        R.hostB = tB.ms_host - tB0.ms_host;
+        R.gpuB = tB.ms_gpu - tB0.ms_gpu;
+        // The per-T anatomy is a per-hook histogram; the timed phase delta is what matters, and the timed
+        // phase only ever runs the arm's own lane width, so the delta lands in one or two buckets.
+        for (int t = 1; t <= 8; ++t) {
+            R.hist_n[t] = (tA.hist_n[t] - tA0.hist_n[t]) + (tB.hist_n[t] - tB0.hist_n[t]);
+            R.hist_ms[t] = (tA.hist_ms[t] - tA0.hist_ms[t]) + (tB.hist_ms[t] - tB0.hist_ms[t]);
+            R.hist_gpu[t] = (tA.hist_gpu[t] - tA0.hist_gpu[t]) + (tB.hist_gpu[t] - tB0.hist_gpu[t]);
+            R.hist_pool[t] = (tA.hist_pool[t] - tA0.hist_pool[t]) + (tB.hist_pool[t] - tB0.hist_pool[t]);
+        }
         const CompositionHook::Stats& sA = hookA.stats();
         const CompositionHook::Stats& sB = hookB.stats();
         R.hit = (sA.hit_entries - sA0.hit_entries) + (sB.hit_entries - sB0.hit_entries);
@@ -6048,6 +6066,18 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     R.exec / per, R.pub / per, R.pool / per, R.upload / per, R.combine / per);
         std::printf("[%s] observed_hit_rate %.4f pct (hit %lld miss %lld)  live_slots %lld\n",
                     ar.slug, R.hit_rate, (long long) R.hit, (long long) R.miss, (long long) R.slots);
+        // The lane walls are the overlap evidence.  wall_ms is the elapsed step wall; hostA/hostB are what
+        // each lane's own window took.  Serial: wall ~= hostA + hostB.  Overlapped: wall ~= max(hostA, hostB).
+        std::printf("[%s] lane_wall_ms A_host %.3f A_gpu %.3f  B_host %.3f B_gpu %.3f  (per window: "
+                    "A_host %.3f A_gpu %.3f B_host %.3f B_gpu %.3f)  elapsed_per_step %.3f\n",
+                    ar.slug, R.hostA, R.gpuA, R.hostB, R.gpuB,
+                    R.hostA / per, R.gpuA / per, R.hostB / per, R.gpuB / per, R.per_step);
+        for (int t = 1; t <= 8; ++t) {
+            if (!R.hist_n[t]) continue;
+            std::printf("[%s] tele T=%d windows %lld  host %.3f gpu %.3f pool %.3f ms/window\n",
+                        ar.slug, t, (long long) R.hist_n[t], R.hist_ms[t] / (double) R.hist_n[t],
+                        R.hist_gpu[t] / (double) R.hist_n[t], R.hist_pool[t] / (double) R.hist_n[t]);
+        }
         std::printf("[%s] hookB_vram_mib %.2f\n", ar.slug, hookB_vram_mib);
         auto census_line = [&](const char* who, const CompositionHook::Census& c) {
             std::printf("[%s graph %s] graph_captures %lld graph_replays %lld graph_eager_fallbacks %lld "
@@ -6064,12 +6094,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         };
         census_line("A", R.cA);
         if (ar.hooks == 2) census_line("B", R.cB);
-        // overlap_efficiency: the share of the two lanes' summed work wall that did NOT sit on the critical
-        // path.  A fully serial arm lands near 0; two perfectly overlapped equal lanes approach 0.5.
-        const double work_wall = R.exec + R.pub + R.pool + R.upload + R.combine;
-        const double eff = work_wall > 0.0 ? (work_wall - R.wall_ms) / work_wall : 0.0;
-        std::printf("[%s] work_wall_ms %.1f elapsed_ms %.1f overlap_efficiency %.4f\n",
-                    ar.slug, work_wall, R.wall_ms, eff > 0.0 ? eff : 0.0);
+        // overlap_efficiency: the share of the two lanes' summed window wall that did NOT sit on the elapsed
+        // critical path.  Built from the lanes' own begin->finish walls, not the phase terms: a serial arm
+        // (m5a-s2x2 runs the same two windows back to back) lands at ~0 because its two lane walls ADD to the
+        // elapsed wall; two perfectly overlapped equal lanes approach 0.5.  A single-lane arm is 0 by
+        // construction, which is correct - there is nothing there to overlap.
+        const double lane_walls = R.hostA + R.hostB;
+        const double eff = lane_walls > 0.0 ? (lane_walls - R.wall_ms) / lane_walls : 0.0;
+        std::printf("[%s] lane_walls_ms %.1f elapsed_ms %.1f overlap_efficiency %.4f\n",
+                    ar.slug, lane_walls, R.wall_ms, eff > 0.0 ? eff : 0.0);
         if (!hookA.tele().on)
             std::printf("[%s] NOTE: HYDRAGEN_V2_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
                         ar.slug);
