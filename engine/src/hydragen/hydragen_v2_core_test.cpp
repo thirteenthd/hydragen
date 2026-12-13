@@ -5590,7 +5590,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        std::printf("[m5a tier] live_slots %lld  card free %zu MiB  tier_mib_env %lld  reserve_mib %lld\n",
+        std::printf("[m5a tier] live_slots %lld  card free %zu MiB  tier_mib_env %lld  reserve_bytes %lld\n",
                     (long long) mc.expert_tier_filled(), f0 >> 20,
                     (long long) tier_budget_mib(1 << 20), (long long) tier_reserve_mib());
         free_b = f0;
@@ -5809,6 +5809,28 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     };
     std::vector<M5aResult> results;
 
+    // The bulk pass's logits callback, cloned from decode_mode's BulkCb/bulk_cb (hydragen_v2_core_test.cpp
+    // :1715-1738) minus the logits-file writer.  Its one job is the argmax of the LAST prompt cell, which is
+    // the first decode cell of the stream.  The argmax law is the same one decode_mode uses, NaN entries
+    // skipped, so the seeded token is identical across arms.
+    struct M5aBulkCb {
+        int64_t n_vocab = 0; int32_t last_best = -1; int64_t n_nan = 0; int64_t rows = 0; bool failed = false;
+    };
+    auto m5a_bulk_cb = [](void* vctx, int64_t, const float* dev_logits) {
+        M5aBulkCb* b = static_cast<M5aBulkCb*>(vctx);
+        std::vector<float> row((size_t) b->n_vocab);
+        if (cudaMemcpy(row.data(), dev_logits, (size_t) b->n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            b->failed = true; return;
+        }
+        ++b->rows;
+        int64_t best = 0; float bv = row[0];
+        for (int64_t v = 0; v < b->n_vocab; ++v) {
+            if (!(row[(size_t) v] == row[(size_t) v])) { ++b->n_nan; continue; }   // NaN
+            if (v && row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+        }
+        b->last_best = (int32_t) best;
+    };
+
     for (const M5aArm& ar : arms) {
         std::printf("\n---- arm %s: hooks %d, %d rows per lane, %d streams, ctx %d, pingpong %d ----\n",
                     ar.slug, ar.hooks, ar.rows, ar.streams, ar.ctx, (int) ar.pingpong);
@@ -5867,11 +5889,28 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                         if (!page_law(r, pos + k)) { std::printf("POOL REFUSED a page (stream %lld)\n", (long long) id); return 3; }
                     }
                     if (!push_tables(lanes[i], id)) { std::printf("tables: %s\n", err.c_str()); return 2; }
-                    if (!lanes[i].h->bulk_prefill(id, r.toks.data() + pos, take, pos, lanes[i].s, err)) {
+                    // Only the FINAL chunk asks for logits.  That is where the first decode cell comes from, and
+                    // materialising n_vocab floats for every prompt cell would cost more than the prefill itself.
+                    const bool last_chunk = (pos + take >= (int64_t) ar.ctx);
+                    M5aBulkCb cb;
+                    cb.n_vocab = n_vocab;
+                    using LogitsCb = void(*)(void*, int64_t, const float*);
+                    if (!lanes[i].h->bulk_prefill(id, r.toks.data() + pos, take, pos, lanes[i].s, err,
+                                                  0, last_chunk ? LogitsCb(m5a_bulk_cb) : LogitsCb(nullptr),
+                                                  last_chunk ? &cb : nullptr)) {
                         std::printf("bulk_prefill fail stream %lld pos %lld: %s\n", (long long) id,
                                     (long long) pos, err.c_str()); return 2;
                     }
                     pos += take;
+                    if (last_chunk) {
+                        if (cb.failed) { std::printf("bulk: the final-chunk logits readback failed\n"); return 2; }
+                        if (cb.last_best < 0) { std::printf("bulk: no last-prompt prediction stream %lld\n",
+                                                            (long long) id); return 2; }
+                        // decode_mode's law: the first decode cell is the model's OWN prediction from the last
+                        // prompt cell, not the next token in the file.  Without this push the window loop reads
+                        // toks[ctx] out of the end of the prompt vector.
+                        r.toks.push_back(cb.last_best);
+                    }
                 }
                 r.pos = pos;   // the prompt is in: the next cell the window loop writes is ctx
                 const double ms = std::chrono::duration<double, std::milli>(
@@ -5889,18 +5928,27 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         }
 
         // warmup: >= 8 windows, and the first one carries BOTH captures in the serial order the law demands.
-        auto build_rows = [&](M5aLane& ln) {
+        auto build_rows = [&](M5aLane& ln) -> bool {
             ln.rows.clear();
             for (int64_t id : ln.ids) {
                 M5aStream& r = runs[id];
+                // toks holds the prompt, the model's own seeded cell and every generated cell, so pos is
+                // always inside it.  This is a stop, not a fallback: reading toks[ctx] past the end of the
+                // prompt vector is what faulted the first smoke run.
+                if (r.pos < 0 || r.pos >= (int64_t) r.toks.size()) {
+                    std::printf("stream %lld holds %zu tokens but the window asks for cell %lld\n",
+                                (long long) id, r.toks.size(), (long long) r.pos);
+                    return false;
+                }
                 CompositionHook::WindowRow w;
                 w.stream_id = id; w.token = r.toks[(size_t) r.pos]; w.pos = r.pos; w.first = (r.pos == 0);
                 ln.rows.push_back(w);
             }
+            return true;
         };
         auto one_step = [&](bool record, bool last) -> bool {
             for (auto& ln : lanes) {
-                build_rows(ln);
+                if (!build_rows(ln)) return false;
                 for (int64_t id : ln.ids) {
                     if (!page_law(runs[id], runs[id].pos)) { std::printf("POOL REFUSED a decode page\n"); return false; }
                     if (runs[id].pos % geo.page_tokens == 0 && !push_tables(ln, id)) {
@@ -5945,7 +5993,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
 
         // warmup windows (never recorded): the capture law runs here, serially, lane A then lane B.
         for (int64_t w = 0; w < warmup; ++w) {
-            if (!one_step(false, false)) { std::printf("warmup step %lld failed: %s\n", (long long) w, err.c_str()); return 2; }
+            if (!one_step(false, false)) {
+                // Ask the CUDA question at the failure site: a capture refusal or a failed event record is
+                // usually the FIRST call that notices an async fault from further back, and the string is the
+                // whole diagnosis.
+                std::printf("warmup step %lld failed: %s  (cuda: %s)\n", (long long) w, err.c_str(),
+                            cudaGetErrorString(cudaGetLastError()));
+                return 2;
+            }
         }
         // the anatomy snapshot: everything below is the delta across the timed phase only
         const CompositionHook::Tele tA0 = hookA.tele(), tB0 = hookB.tele();

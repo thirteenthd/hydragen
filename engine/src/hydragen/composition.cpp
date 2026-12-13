@@ -1458,10 +1458,14 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
     return false;
 #else
     GraphLayer& gl = graph_[t].layer[(size_t) layer];
-    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    // The refusal reason goes INTO the message, not into the bit bucket: an async fault from an earlier call
+    // poisons the context and shows up here as a capture refusal, so "begin capture refused" alone sends the
+    // reader hunting in the wrong direction.  350 M5-A hit exactly that.
+    const cudaError_t beg = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+    if (beg != cudaSuccess) {
         (void) cudaGetLastError();
         err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
-               ": begin capture refused";
+               ": begin capture refused (" + cudaGetErrorString(beg) + ")";
         return false;
     }
     execute_pre_body(layer, s);
