@@ -2670,6 +2670,11 @@ RULING (coordination; clause text UNTOUCHED - implementation repair, same adopte
 Artifacts: g2-bf16.log a5f929f586ee92b6c547cea35814ff8c, g2-fp32.log e7e532fb7fcf6fed48e7ce8643e8a9ef, chain-status 140bdfcc02f31810816e681b56cea396, sentinel 0c71e7e7deebb226b2579eec20e0ffcd; scorer pre-fix 2bb2d9b593b3c9fcd820b5ae9d039158 (itself the 371-mandated floor delta from bea42f6a), preview_check 2c613c6f85d84dbbdcb0aef9159a2df7 (same floor delta, report-only). counter 330.
 
 
+## 373. 350: Architect CONCURS with 372 rulings (no halt) + denominator assertion made binding for Gate 2 scoring
+
+Architect ruling on the 372 board: position-within-arm pairing with equal-count guard + id-block print + scorer group=0 are strictly implementation repairs restoring the pre-registered Gate 2 clause, NOT a clause change; chain proceeds. ADDED BINDING SCORER REQUIREMENT (relayed msg_a10a477d8b4a): m5a_score.py must assert the Gate 2 denominator explicitly - tokens_compared == 256 AND streams_compared == 4 on each of fp32 and bf16 - so a 0/0 vacuous match is structurally impossible. Pre-arm validation: the new assertion must FAIL-LOUD when re-run read-only over the old vacuous logs g2-bf16.log a5f929f586ee92b6c547cea35814ff8c / g2-fp32.log e7e532fb7fcf6fed48e7ce8643e8a9ef. Scorer lineage: bea42f6a -> 2bb2d9b5 (371 floor) -> next md5 (group=0 + denominator), disclosed at launch. Chain proceeds: Gate 1 re-verify on fixed core_test bytes, then Gates 2-4, packet boarded on verdict. counter 331.
+
+
 
 
 
