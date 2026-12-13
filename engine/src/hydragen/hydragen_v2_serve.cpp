@@ -3896,6 +3896,7 @@ int main(int argc, char** argv) {
         if (host_mib < 0) host_mib = 0;
         int64_t host_bytes = host_mib * (1ll << 20);
         if (o.park_budget > 0 && o.park_budget < host_bytes) host_bytes = o.park_budget;   // capped by --park-budget
+        if (!E.state_io_on) host_bytes = 0;       // inert posture: the echo says 0 B, census stays all-zero
         sc.host_budget_bytes = host_bytes;
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
@@ -4381,7 +4382,6 @@ int main(int argc, char** argv) {
                              "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
                              "checksum_fails=%lld leaks=%lld
 
-",
                      (int) E.state_io_on,
                      (long long) (E.state_io.config().host_budget_bytes >> 20),
                      (int) E.state_io.disk_on(),

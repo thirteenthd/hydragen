@@ -806,7 +806,17 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
             src = h.data;
         } else {
             tmp.resize((size_t) packed);
-            if (!read_page_file(page_file_path(k.hash, k.layer), k.hash, k.layer, tmp.data())) {
+            const std::string ppath = page_file_path(k.hash, k.layer);
+            const int64_t cf_before = census_.checksum_fails;
+            if (!read_page_file(ppath, k.hash, k.layer, tmp.data())) {
+                // Quarantine law: read_page_file already unlinked a checksum-failing artifact; drop
+                // the presence entry too, so the NEXT lookup is a clean miss and the slot falls back
+                // to full re-prefill instead of re-reading a hole. A plain size/ENOENT miss leaves
+                // the set untouched (nothing was proven corrupt).
+                if (census_.checksum_fails > cf_before) {
+                    std::lock_guard<std::mutex> lk(disk_mu_);
+                    disk_pages_.erase(k);
+                }
                 kv.release_page(p);
                 for (PageId q : out_pages) kv.release_page(q);
                 out_pages.clear();
