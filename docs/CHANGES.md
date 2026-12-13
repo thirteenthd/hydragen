@@ -2566,6 +2566,15 @@ GATE 4 board3 PASS 01:46:34Z, FIRST-EVER 4B g349-auto-flood: clauses-m3c-board3.
 MERGED: --no-ff into hydragen-v2 at a946b239 (exactly the 5 authorized files, +2228/-44: report-m3c.md 1723, server.py 84, bulk_prefill.cpp 105, core_test.cpp 119, serve.cpp 241), pushed to origin; origin branch feat/m3-batch-auto-bulk-guard-349 pruned (local branch held by worker worktree m3c, pruned at worker release); ms01 ~/hydragen-sync180 ff-synced to a946b239. Merge message carries disclosures (i) server.py ignore_eos fix, (ii) BCO stdout-protocol desync fix, (iii) S3 #606 clone scorers (unused on final arms), (iv) R1 quiesce gate + power forensics context, (v) timeout harness, (vi) 4C variance-consistent near-miss. M3-3 scoreboard returned to the Architect for M3 certification. counter 322.
 
 
+## 365. 349 post-merge addendum: packet tip 91bdc145 cherry-picked to hydragen-v2 (b8ffec2b); orphan-watchdog hygiene finding banked
+
+PACKET TIP CORRECTION: the final packet tip is 91bdc14519fa255e0f5d71f1c8515275415f7731 (section 7 item 7 added after the merge-window fetch), not 84bd88b9. Coordination merge a946b239 carried the origin tip 84bd88b9; 91bdc145 (docs-only, report-m3c.md +10) was cherry-picked onto hydragen-v2 as b8ffec2b, pushed, and ms01 ~/hydragen-sync180 ff-synced to b8ffec2b. hydragen-v2 TIP is now b8ffec2b.
+
+HYGIENE FINDING (post-chain probe, no scored result affected, no re-run): m3c_run.sh watch_restarts() launches its restart watcher as a background subshell (while :; do sleep 10; done) that breaks only when engine started: exceeds 1, so a HEALTHY arm leaves it orphaned to PID 1 after the runner exits - found pid 613670 alive post-chain from the 4B arm (runner ALL-DONE failed=0 at 01:46:07Z). Earlier survivors were absorbed by board1 ARM STRAY-RUNNER-KILLED. It cannot corrupt a completed arm (only adds RESTART-FAIL lines) but it dirties the no-live-runner precondition that the swap driver and arm() contract rely on. Killed 02:00Z; box clean (runners 0, zero hydragen_v2_ procs, lock absent, ramwatch 4071 alive, boot id unchanged). Named fix if ever armed: break the watcher when the leg bench exits, not only on restart. Banked as harness debt for the next campaign using this rig.
+
+counter 323.
+
+
 
 
 
