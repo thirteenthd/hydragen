@@ -115,7 +115,7 @@ bool HostPagePool::open(const KvPageGeometry& geo, int64_t budget_bytes, std::st
     if (open_) { err = "HostPagePool already open"; return false; }
     if (budget_bytes <= 0) { err = "host budget must be positive"; return false; }
     int64_t packed = 0;
-    for (int c = 0; c < KvPageGeometry::kCompCount; ++c) packed += geo.comp_stride[c];
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
     if (packed <= 0) { err = "degenerate page geometry"; return false; }
     geo_ = geo;
     packed_bytes_ = packed;
@@ -444,7 +444,7 @@ bool StateIOService::process_job(SpillJob& job) {
                 const PageId p = job.pages[base + s];
                 uint8_t* slot = ring_ + (int64_t) s * packed;
                 int64_t off = 0;
-                for (int c = 0; c < KvPageGeometry::kCompCount; ++c) {
+                for (int c = 0; c < kCompCount; ++c) {
                     const void* src = kv.comp_addr(p, c);
                     if (!src || cudaMemcpyAsync(slot + off, src, (size_t) geo_.comp_stride[c],
                                                 cudaMemcpyDeviceToHost, io_stream_) != cudaSuccess) {
@@ -784,10 +784,10 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
     if (!open_ || !cfg_.enabled) return false;
     const int64_t packed = host_.packed_bytes();
     if (packed <= 0 || r.page_keys.empty() || n_qsa_ <= 0) return false;
-    int64_t comp_off[KvPageGeometry::kCompCount];
+    int64_t comp_off[kCompCount];
     {
         int64_t o = 0;
-        for (int c = 0; c < KvPageGeometry::kCompCount; ++c) { comp_off[c] = o; o += geo_.comp_stride[c]; }
+        for (int c = 0; c < kCompCount; ++c) { comp_off[c] = o; o += geo_.comp_stride[c]; }
     }
     std::vector<uint8_t> tmp;                                // disk reads land here, reused per page
     for (size_t i = 0; i < r.page_keys.size(); ++i) {
@@ -826,7 +826,7 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
             census_.disk_read_bytes += packed;
         }
         bool ok = true;
-        for (int c = 0; c < KvPageGeometry::kCompCount && ok; ++c) {
+        for (int c = 0; c < kCompCount && ok; ++c) {
             ok = cudaMemcpyAsync((void*) kv.comp_addr(p, c), src + comp_off[c],
                                  (size_t) geo_.comp_stride[c], cudaMemcpyHostToDevice,
                                  dst_stream) == cudaSuccess;

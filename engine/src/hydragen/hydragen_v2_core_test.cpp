@@ -1225,7 +1225,7 @@ static void test_state_io_service() {
     CHECK(err.empty(), "state_io geometry: %s", err.c_str());
     if (!err.empty()) return;
     int64_t packed = 0;
-    for (int c = 0; c < KvPageGeometry::kCompCount; ++c) packed += geo.comp_stride[c];
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
     CHECK(packed == geo.page_bytes, "packed components %lld != page_bytes %lld",
           (long long) packed, (long long) geo.page_bytes);
     const int64_t Q = geo.n_qsa_layers;
@@ -1362,8 +1362,8 @@ static void test_state_io_service() {
             parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * geo.page_tokens, geo.page_tokens);
             chain.push_back(parent);
         }
-        std::vector<std::vector<uint8_t>> pat((size_t) KvPageGeometry::kCompCount);
-        for (int c = 0; c < KvPageGeometry::kCompCount; ++c) {
+        std::vector<std::vector<uint8_t>> pat((size_t) kCompCount);
+        for (int c = 0; c < kCompCount; ++c) {
             pat[(size_t) c].resize((size_t) geo.comp_stride[c]);
             for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
                 pat[(size_t) c][(size_t) i] = (uint8_t) (c * 101 + i * 17 + 3);
@@ -1375,7 +1375,7 @@ static void test_state_io_service() {
                 const PageId p = kv.alloc_page((int) q);
                 CHECK(p != kNoPage, "alloc_page(%lld)", (long long) q);
                 if (p == kNoPage) return;
-                for (int c = 0; c < KvPageGeometry::kCompCount; ++c)
+                for (int c = 0; c < kCompCount; ++c)
                     CHECK(cudaMemcpy(kv.comp_addr(p, c), pat[(size_t) c].data(),
                                      (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
                           "fill comp %d", c);
@@ -1402,7 +1402,7 @@ static void test_state_io_service() {
         CHECK(sio.restore_pages(kv, rs, nullptr, fresh), "restore_pages");
         CHECK((int64_t) fresh.size() == L * Q, "fresh slots minted: %zu", fresh.size());
         for (size_t i = 0; i < fresh.size(); ++i)
-            for (int c = 0; c < KvPageGeometry::kCompCount; ++c) {
+            for (int c = 0; c < kCompCount; ++c) {
                 std::vector<uint8_t> got((size_t) geo.comp_stride[c], 0);
                 CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], c), (size_t) geo.comp_stride[c],
                                  cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, c);
