@@ -1,0 +1,846 @@
+// engine/src/hydragen/state_io_service.cpp - §352 M2-A StateIOService implementation.  See the header for
+// the law.  Everything here is inert when Config::enabled is false: open() allocates nothing, entry points
+// return false, the census stays zero.
+#include "hydragen/state_io_service.hpp"
+
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace hydragen {
+namespace {
+
+constexpr uint32_t kPageMagic = 0x50534748u;   // 'HGSP'
+constexpr uint32_t kCkptMagic = 0x4D434748u;   // 'HGCM'
+constexpr uint32_t kTierVersion = 1u;
+constexpr int64_t kRingBytes = 32ll * 1024 * 1024;   // the pinned bounce ring, allocated once at open
+
+struct alignas(8) PageFileHdr {
+    uint32_t magic = kPageMagic;
+    uint32_t version = kTierVersion;
+    uint64_t geo_hash = 0;
+    uint64_t hash = 0;
+    int32_t layer = 0;
+    int32_t pad = 0;
+    int64_t bytes = 0;
+};
+
+struct alignas(8) CkptFileHdr {
+    uint32_t magic = kCkptMagic;
+    uint32_t version = kTierVersion;
+    uint32_t pad = 0;
+    uint32_t pad2 = 0;
+    uint64_t geo_hash = 0;
+    uint64_t key = 0;
+    int64_t pos_next = 0;
+    int64_t n_logical = 0;
+    int64_t n_qsa = 0;
+    int64_t state_bytes = 0;
+};
+
+std::string hex16(uint64_t v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) v);
+    return std::string(b);
+}
+
+bool mkdir_one(const std::string& path) {
+    if (path.empty()) return true;
+    struct stat st;
+    if (::stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    return ::mkdir(path.c_str(), 0775) == 0;
+}
+
+bool mkdir_p(std::string path) {
+    if (path.empty()) return false;
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    if (path.empty()) return false;
+    for (size_t i = 1; i < path.size(); ++i) {
+        if (path[i] == '/') {
+            if (!mkdir_one(path.substr(0, i))) return false;
+        }
+    }
+    return mkdir_one(path);
+}
+
+bool file_size(const std::string& path, int64_t& out) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0) return false;
+    out = (int64_t) st.st_size;
+    return true;
+}
+
+/// Write bytes to <path>.tmp then rename() - a torn write can never present as a complete artifact.
+bool write_atomic(const std::string& path, const void* hdr, int64_t hdr_bytes,
+                  const void* body, int64_t body_bytes, const void* tail, int64_t tail_bytes) {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(hdr, 1, (size_t) hdr_bytes, f) == (size_t) hdr_bytes;
+    if (ok && body_bytes > 0)
+        ok = std::fwrite(body, 1, (size_t) body_bytes, f) == (size_t) body_bytes;
+    if (ok && tail_bytes > 0)
+        ok = std::fwrite(tail, 1, (size_t) tail_bytes, f) == (size_t) tail_bytes;
+    if (ok) ok = std::fflush(f) == 0;
+    if (ok) ok = std::fclose(f) == 0; else std::fclose(f);
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+    return true;
+}
+
+}  // namespace
+
+uint64_t StateIOService::fnv64(const void* p, int64_t n, uint64_t h) {
+    const uint8_t* b = (const uint8_t*) p;
+    for (int64_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+uint64_t StateIOService::geometry_hash(const KvPageGeometry& g) {
+    uint64_t h = 1469598103934665603ULL;
+    const int32_t scalars[] = { g.page_tokens, g.n_qsa_layers };
+    h = fnv64(scalars, sizeof scalars, h);
+    h = fnv64(g.comp_stride, sizeof g.comp_stride, h);
+    h = fnv64(g.comp_ppc, sizeof g.comp_ppc, h);
+    return h;
+}
+
+// ------------------------------------------------------------------ HostPagePool
+
+bool HostPagePool::open(const KvPageGeometry& geo, int64_t budget_bytes, std::string& err) {
+    if (open_) { err = "HostPagePool already open"; return false; }
+    if (budget_bytes <= 0) { err = "host budget must be positive"; return false; }
+    int64_t packed = 0;
+    for (int c = 0; c < KvPageGeometry::kCompCount; ++c) packed += geo.comp_stride[c];
+    if (packed <= 0) { err = "degenerate page geometry"; return false; }
+    geo_ = geo;
+    packed_bytes_ = packed;
+    budget_ = budget_bytes;
+    held_ = 0;
+    open_ = true;
+    return true;
+}
+
+void HostPagePool::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t leaked = 0;
+    for (auto& kv : pages_) {
+        if (kv.second.data) ++leaked;
+        std::free(kv.second.data);
+    }
+    pages_.clear();
+    lru_.clear();
+    held_ = 0;
+    open_ = false;
+    (void) leaked;   // counted by the service's census via bytes_held()/pages() before close
+}
+
+bool HostPagePool::has_page(const Hash64PageKey& k) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pages_.find(k) != pages_.end();
+}
+
+void HostPagePool::put_page(const Hash64PageKey& k, uint8_t* packed, bool& deduped) {
+    deduped = false;
+    if (!packed) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_) { std::free(packed); return; }
+    if (pages_.find(k) != pages_.end()) {            // the inline dedup law, host side
+        std::free(packed);
+        ++dedups_;
+        deduped = true;
+        return;
+    }
+    if (packed_bytes_ > budget_) {                   // cannot ever fit: do not hold it
+        std::free(packed);
+        return;
+    }
+    pages_.emplace(k, Entry{ packed, ++seq_ });
+    lru_.push_back(k);
+    held_ += packed_bytes_;
+    evict_to_budget_locked();
+}
+
+bool HostPagePool::copy_out(const Hash64PageKey& k, uint8_t* dst) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = pages_.find(k);
+    if (it == pages_.end()) return false;
+    std::memcpy(dst, it->second.data, (size_t) packed_bytes_);
+    it->second.seq = ++seq_;                          // LRU touch
+    return true;
+}
+
+bool HostPagePool::hold_page(const Hash64PageKey& k, Held& h) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = pages_.find(k);
+    if (it == pages_.end()) return false;
+    it->second.seq = ++seq_;
+    ++guards_;
+    h.pool_ = this;
+    h.key_ = k;
+    return true;
+}
+
+void HostPagePool::release_held(const Hash64PageKey& k) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (guards_ > 0) --guards_;
+    evict_to_budget_locked();
+}
+
+void HostPagePool::evict_to_budget_locked() {
+    while (held_ > budget_ && guards_ == 0) {
+        // True LRU: the victim is the held entry with the OLDEST touch (seq), not the oldest insertion -
+        // copy_out/hold_page move a block to the back of the eviction order without re-queueing it.
+        auto victim = lru_.end();
+        uint64_t best = ~0ull;
+        bool freed = false;
+        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+            auto e = pages_.find(*it);
+            if (e == pages_.end()) { lru_.erase(it); freed = true; break; }   // stale queue entry
+            if (e->second.seq < best) { best = e->second.seq; victim = it; }
+        }
+        if (victim == lru_.end()) { if (!freed) break; continue; }
+        auto e = pages_.find(*victim);
+        std::free(e->second.data);
+        held_ -= packed_bytes_;
+        pages_.erase(e);
+        lru_.erase(victim);
+        ++evictions_;
+    }
+}
+
+int64_t HostPagePool::pages() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return (int64_t) pages_.size();
+}
+
+int64_t HostPagePool::bytes_held() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return held_;
+}
+
+// ------------------------------------------------------------------ StateIOService
+
+bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::string& err) {
+    if (open_) { err = "StateIOService already open"; return false; }
+    cfg_ = cfg;
+    if (!cfg_.enabled) return true;                  // inert: 0 B, no stream, no thread
+    geo_ = geo;
+    geo_hash_ = geometry_hash(geo);
+    n_qsa_ = geo.n_qsa_layers > 0 ? geo.n_qsa_layers : 0;
+    if (n_qsa_ <= 0) { err = "StateIOService: geometry has no QSA layers"; return false; }
+    if (!host_.open(geo, cfg_.host_budget_bytes, err)) return false;
+    if (cudaStreamCreateWithFlags(&io_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        io_stream_ = nullptr;
+        err = "StateIOService: io stream create failed";
+        host_.close();
+        return false;
+    }
+    if (cudaHostAlloc((void**) &ring_, (size_t) kRingBytes, cudaHostAllocDefault) != cudaSuccess) {
+        ring_ = nullptr;
+        err = "StateIOService: bounce ring alloc failed";
+        cudaStreamDestroy(io_stream_);
+        io_stream_ = nullptr;
+        host_.close();
+        return false;
+    }
+    ring_bytes_ = kRingBytes;
+    if (!cfg_.park_dir.empty()) {
+        if (!mkdir_p(cfg_.park_dir) || !mkdir_p(cfg_.park_dir + "/pages") ||
+            !mkdir_p(cfg_.park_dir + "/ckpt")) {
+            err = "StateIOService: cannot create --park tree under " + cfg_.park_dir;
+            cudaFreeHost(ring_); ring_ = nullptr;
+            cudaStreamDestroy(io_stream_); io_stream_ = nullptr;
+            host_.close();
+            return false;
+        }
+        disk_on_ = true;
+    }
+    worker_ = std::thread([this] { worker_main(); });
+    open_ = true;
+    return true;
+}
+
+void StateIOService::close() {
+    if (!open_) return;
+    open_ = false;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        stop_ = true;
+    }
+    q_cv_.notify_all();
+    if (worker_.joinable()) worker_.join();           // drains every queued spill
+    // Anything the worker never saw (a stop raced with a push) is unwound here: claims back, blocks free.
+    for (SpillJob& job : queue_) {
+        for (size_t i = 0; i < job.pages.size(); ++i) {
+            if (job.pool) job.pool->release_page(job.pages[i]);
+            std::free(job.blocks[i]);
+        }
+        outstanding_claims_ -= (int64_t) job.pages.size();
+        if (job.state_block) {
+            if (job.state_pinned) cudaFreeHost(job.state_block); else std::free(job.state_block);
+        }
+        if (job.ev_fork) cudaEventDestroy(job.ev_fork);
+    }
+    queue_.clear();
+    if (ring_) { cudaFreeHost(ring_); ring_ = nullptr; }
+    if (io_stream_) { cudaStreamDestroy(io_stream_); io_stream_ = nullptr; }
+    host_.close();
+    census_.leaks = outstanding_claims_.load();       // must be 0: every temporary claim went back
+    if (census_.leaks < 0) census_.leaks = 0;
+}
+
+std::string StateIOService::page_file_path(uint64_t hash, int32_t layer) const {
+    const std::string h = hex16(hash);
+    return cfg_.park_dir + "/pages/" + h.substr(0, 2) + "/" + h + "_L" + std::to_string(layer) + ".bin";
+}
+
+std::string StateIOService::ckpt_file_path(uint64_t key) const {
+    return cfg_.park_dir + "/ckpt/" + hex16(key) + ".bin";
+}
+
+bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stream,
+                                      const std::vector<PageId>& pages, const std::vector<uint64_t>& keys,
+                                      int64_t logical_tokens,
+                                      char* state_block, int64_t state_bytes, bool state_pinned,
+                                      int64_t pos_next) {
+    if (!open_ || !cfg_.enabled || !io_stream_ || !state_block || state_bytes <= 0) return false;
+    const int64_t Q = n_qsa_;
+    if (Q <= 0 || (int64_t) pages.size() != (int64_t) keys.size() || keys.empty()) return false;
+    if ((int64_t) pages.size() % Q != 0) return false;
+    if (logical_tokens < cfg_.park_min_tokens) return false;      // --park-min-tokens floor
+    const int64_t n_logical = (int64_t) pages.size() / Q;
+
+    SpillJob job;
+    job.pool = &kv;
+    job.ck_key = keys.back();
+    job.n_logical = n_logical;
+    job.n_qsa = Q;
+    job.pos_next = pos_next;
+    job.all_keys = keys;
+    job.state_block = state_block;                    // ownership transfers on the accepted path
+    job.state_bytes = state_bytes;
+    job.state_pinned = state_pinned;
+
+    {
+        std::lock_guard<std::mutex> lk(disk_mu_);
+        for (size_t i = 0; i < pages.size(); ++i) {
+            const Hash64PageKey k{ keys[i], (int32_t) (i % (size_t) Q) };
+            if (pages[i] == kNoPage) continue;                    // a hole: the manifest keeps its key,
+                                                                  // lookup will treat it as a miss
+            if (host_.has_page(k) && (!disk_on_ || disk_pages_.count(k))) {
+                ++census_.pages_dedup_host; continue;             // held in both tiers already
+            }
+            if (disk_on_ && disk_pages_.count(k)) continue;       // already on the disk tier
+            if (!kv.claim(pages[i])) continue;                    // not resident/mappable: skip the page
+            uint8_t* blk = nullptr;
+            const int64_t packed = host_.packed_bytes();
+            if (packed <= 0 || (blk = (uint8_t*) std::malloc((size_t) packed)) == nullptr) {
+                kv.release_page(pages[i]);
+                for (size_t j = 0; j < job.pages.size(); ++j) {
+                    kv.release_page(job.pages[j]);
+                    std::free(job.blocks[j]);
+                }
+                return false;
+            }
+            job.pages.push_back(pages[i]);
+            job.page_keys.push_back(k);
+            job.blocks.push_back(blk);
+        }
+    }
+    if (job.pages.empty()) {
+        // Nothing to copy, but the manifest is still worth filing: the boundary's pages are all already
+        // held somewhere in the tier.  Take the state block and let the worker file the manifest.
+        if (cudaEventCreateWithFlags(&job.ev_fork, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaEventRecord(job.ev_fork, compute_stream) != cudaSuccess) {
+            cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr; return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (stop_) { cudaEventDestroy(job.ev_fork); return false; }
+            queue_.push_back(std::move(job));
+        }
+        q_cv_.notify_one();
+        return true;
+    }
+
+    if (cudaEventCreateWithFlags(&job.ev_fork, cudaEventDisableTiming) != cudaSuccess) {
+        for (size_t j = 0; j < job.pages.size(); ++j) {
+            kv.release_page(job.pages[j]);
+            std::free(job.blocks[j]);
+        }
+        return false;
+    }
+    if (cudaEventRecord(job.ev_fork, compute_stream) != cudaSuccess) {
+        cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr;
+        for (size_t j = 0; j < job.pages.size(); ++j) {
+            kv.release_page(job.pages[j]);
+            std::free(job.blocks[j]);
+        }
+        return false;
+    }
+    outstanding_claims_ += (int64_t) job.pages.size();
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        if (stop_) {
+            outstanding_claims_ -= (int64_t) job.pages.size();
+            cudaEventDestroy(job.ev_fork);
+            for (size_t j = 0; j < job.pages.size(); ++j) {
+                kv.release_page(job.pages[j]);
+                std::free(job.blocks[j]);
+            }
+            return false;
+        }
+        queue_.push_back(std::move(job));
+    }
+    q_cv_.notify_one();
+    return true;
+}
+
+void StateIOService::worker_main() {
+    for (;;) {
+        SpillJob job;
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            q_cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                if (stop_) return;
+                continue;
+            }
+            job = std::move(queue_.front());
+            queue_.pop_front();
+            busy_ = true;
+        }
+        process_job(job);
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            busy_ = false;
+        }
+        q_cv_.notify_all();
+    }
+}
+
+void StateIOService::drain() {
+    if (!open_ || !cfg_.enabled) return;
+    std::unique_lock<std::mutex> lk(q_mu_);
+    q_cv_.wait(lk, [this] { return stop_ || (queue_.empty() && !busy_); });
+}
+
+bool StateIOService::process_job(SpillJob& job) {
+    PagedKvPool& kv = *job.pool;
+    const int64_t packed = host_.packed_bytes();
+    const int64_t batch = ring_bytes_ / (packed > 0 ? packed : 1);
+    bool io_ok = true;
+
+    if (!job.pages.empty()) {
+        if (cudaStreamWaitEvent(io_stream_, job.ev_fork, 0) != cudaSuccess) io_ok = false;
+        for (size_t base = 0; base < job.pages.size() && io_ok; base += (size_t) batch) {
+            const size_t n = std::min<size_t>((size_t) batch, job.pages.size() - base);
+            for (size_t s = 0; s < n; ++s) {
+                const PageId p = job.pages[base + s];
+                uint8_t* slot = ring_ + (int64_t) s * packed;
+                int64_t off = 0;
+                for (int c = 0; c < KvPageGeometry::kCompCount; ++c) {
+                    const void* src = kv.comp_addr(p, c);
+                    if (!src || cudaMemcpyAsync(slot + off, src, (size_t) geo_.comp_stride[c],
+                                                cudaMemcpyDeviceToHost, io_stream_) != cudaSuccess) {
+                        io_ok = false;
+                        break;
+                    }
+                    census_.bytes_d2h += geo_.comp_stride[c];
+                    off += geo_.comp_stride[c];
+                }
+                if (!io_ok) break;
+            }
+            cudaEvent_t ev = nullptr;
+            if (io_ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) io_ok = false;
+            if (io_ok && cudaEventRecord(ev, io_stream_) != cudaSuccess) io_ok = false;
+            if (io_ok && cudaEventSynchronize(ev) != cudaSuccess) io_ok = false;
+            if (ev) cudaEventDestroy(ev);
+            if (!io_ok) break;
+            for (size_t s = 0; s < n; ++s) {
+                uint8_t* slot = ring_ + (int64_t) s * packed;
+                std::memcpy(job.blocks[base + s], slot, (size_t) packed);
+            }
+        }
+    }
+
+    int64_t copied = 0, deduped = 0;
+    if (io_ok) {
+        for (size_t i = 0; i < job.blocks.size(); ++i) {
+            bool d = false;
+            host_.put_page(job.page_keys[i], job.blocks[i], d);   // transfers the block
+            if (d) ++deduped; else ++copied;
+            job.blocks[i] = nullptr;
+        }
+        if (disk_on_) {
+            int64_t wrote = 0;
+            for (size_t i = 0; i < job.page_keys.size(); ++i) {
+                // The block may have been deduped away; re-read it from the RAM tier for the disk write.
+                HostPagePool::Held h;
+                if (!host_.hold_page(job.page_keys[i], h) || !h.data) continue;
+                if (write_page_file(job.page_keys[i], h.data)) ++wrote;
+            }
+            if (wrote > 0) ++census_.spills_disk;
+        }
+    } else {
+        for (size_t i = 0; i < job.blocks.size(); ++i) std::free(job.blocks[i]);
+    }
+    census_.pages_spilled += copied;
+    census_.pages_dedup_host += deduped;
+    if (copied > 0) ++census_.spills_host;
+
+    // The temporary claims go back only now: every D2H that read these slots has completed.
+    for (PageId p : job.pages) kv.release_page(p);
+    outstanding_claims_ -= (int64_t) job.pages.size();
+
+    // The manifest: RAM copy always (when the boundary is adoptable from RAM), disk copy when --park.
+    if (io_ok) {
+        remember_manifest(job.ck_key, job.pos_next, job.all_keys,
+                          (const uint8_t*) job.state_block, job.state_bytes);
+        if (disk_on_) {
+            if (write_manifest_file(job.ck_key, job.pos_next, job.all_keys,
+                                    (const uint8_t*) job.state_block, job.state_bytes))
+                ++census_.spills_disk;
+        }
+    }
+    if (job.state_block) {
+        if (job.state_pinned) cudaFreeHost(job.state_block); else std::free(job.state_block);
+        job.state_block = nullptr;
+    }
+    if (job.ev_fork) { cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr; }
+    return io_ok;
+}
+
+bool StateIOService::write_page_file(const Hash64PageKey& k, const uint8_t* packed) {
+    const int64_t packed_bytes = host_.packed_bytes();
+    PageFileHdr h;
+    h.geo_hash = geo_hash_;
+    h.hash = k.hash;
+    h.layer = k.layer;
+    h.bytes = packed_bytes;
+    const uint64_t sum = fnv64(&h, (int64_t) sizeof h, fnv64(packed, packed_bytes));
+    const std::string path = page_file_path(k.hash, k.layer);
+    mkdir_p(cfg_.park_dir + "/pages/" + hex16(k.hash).substr(0, 2));
+    if (!write_atomic(path, &h, (int64_t) sizeof h, packed, packed_bytes, &sum, (int64_t) sizeof sum))
+        return false;
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    if (!disk_pages_.count(k)) {
+        disk_pages_.insert(k);
+        disk_page_bytes_[k] = (int64_t) sizeof h + packed_bytes + (int64_t) sizeof sum;
+        disk_bytes_held_ += disk_page_bytes_[k];
+        disk_page_lru_.push_back(k);
+    }
+    disk_enforce_budget_locked();
+    return true;
+}
+
+bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
+                                         const std::vector<uint64_t>& page_keys,
+                                         const uint8_t* state, int64_t state_bytes) {
+    CkptFileHdr h;
+    h.geo_hash = geo_hash_;
+    h.key = key;
+    h.pos_next = pos_next;
+    h.n_logical = (int64_t) page_keys.size() / (n_qsa_ > 0 ? n_qsa_ : 1);
+    h.n_qsa = n_qsa_;
+    h.state_bytes = state_bytes;
+    const uint64_t sum = fnv64(&h, (int64_t) sizeof h,
+                               fnv64(page_keys.data(), (int64_t) page_keys.size() * 8,
+                                     fnv64(state, state_bytes)));
+    const std::string path = ckpt_file_path(key);
+    // The body is keys then state: build one buffer so a single atomic write carries it.
+    std::vector<uint8_t> body((size_t) (page_keys.size() * 8 + state_bytes));
+    if (!page_keys.empty())
+        std::memcpy(body.data(), page_keys.data(), (size_t) page_keys.size() * 8);
+    std::memcpy(body.data() + page_keys.size() * 8, state, (size_t) state_bytes);
+    if (!write_atomic(path, &h, (int64_t) sizeof h, body.data(), (int64_t) body.size(),
+                      &sum, (int64_t) sizeof sum))
+        return false;
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    const int64_t sz = (int64_t) sizeof h + (int64_t) body.size() + (int64_t) sizeof sum;
+    if (!disk_ckpt_bytes_.count(key)) {
+        disk_ckpt_bytes_[key] = sz;
+        disk_bytes_held_ += sz;
+        disk_ckpt_lru_.push_back(key);
+    }
+    disk_enforce_budget_locked();
+    return true;
+}
+
+void StateIOService::disk_enforce_budget_locked() {
+    if (cfg_.park_budget_bytes <= 0) return;
+    while (disk_bytes_held_ > cfg_.park_budget_bytes) {
+        if (!disk_page_lru_.empty()) {
+            const Hash64PageKey k = disk_page_lru_.front();
+            disk_page_lru_.pop_front();
+            auto it = disk_page_bytes_.find(k);
+            if (it != disk_page_bytes_.end()) {
+                std::remove(page_file_path(k.hash, k.layer).c_str());
+                disk_bytes_held_ -= it->second;
+                disk_page_bytes_.erase(it);
+                disk_pages_.erase(k);
+            }
+            continue;
+        }
+        if (!disk_ckpt_lru_.empty()) {
+            const uint64_t key = disk_ckpt_lru_.front();
+            disk_ckpt_lru_.pop_front();
+            auto it = disk_ckpt_bytes_.find(key);
+            if (it != disk_ckpt_bytes_.end()) {
+                std::remove(ckpt_file_path(key).c_str());
+                disk_bytes_held_ -= it->second;
+                disk_ckpt_bytes_.erase(it);
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
+                                       const std::vector<uint64_t>& page_keys,
+                                       const uint8_t* state, int64_t state_bytes) {
+    std::lock_guard<std::mutex> lk(manifest_mu_);
+    auto it = manifests_.find(key);
+    if (it != manifests_.end()) {
+        manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
+        it->second.pos_next = pos_next;
+        it->second.page_keys = page_keys;
+        it->second.state.assign(state, state + state_bytes);
+        manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
+        return;
+    }
+    RamManifest m;
+    m.pos_next = pos_next;
+    m.page_keys = page_keys;
+    m.state.assign(state, state + state_bytes);
+    m.seq = ++manifest_seq_;
+    manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
+    manifests_.emplace(key, std::move(m));
+    manifest_lru_.push_back(key);
+    while (manifest_bytes_held_ > cfg_.host_budget_bytes && !manifest_lru_.empty()) {
+        const uint64_t old = manifest_lru_.front();
+        manifest_lru_.pop_front();
+        auto e = manifests_.find(old);
+        if (e != manifests_.end()) {
+            manifest_bytes_held_ -= (int64_t) (e->second.page_keys.size() * 8 + e->second.state.size());
+            manifests_.erase(e);
+        }
+    }
+}
+
+bool StateIOService::read_page_file(const std::string& path, uint64_t hash, int32_t layer, uint8_t* packed) {
+    const int64_t packed_bytes = host_.packed_bytes();
+    int64_t sz = 0;
+    if (!file_size(path, sz) || sz != (int64_t) sizeof(PageFileHdr) + packed_bytes + (int64_t) sizeof(uint64_t))
+        return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    PageFileHdr h;
+    uint64_t sum = 0;
+    bool ok = std::fread(&h, 1, sizeof h, f) == sizeof h;
+    if (ok) ok = std::fread(packed, 1, (size_t) packed_bytes, f) == (size_t) packed_bytes;
+    if (ok) ok = std::fread(&sum, 1, sizeof sum, f) == sizeof sum;
+    std::fclose(f);
+    if (!ok || h.magic != kPageMagic || h.version != kTierVersion || h.geo_hash != geo_hash_ ||
+        h.hash != hash || h.layer != layer || h.bytes != packed_bytes) {
+        ++census_.checksum_fails;
+        std::remove(path.c_str());
+        return false;
+    }
+    const uint64_t want = fnv64(&h, (int64_t) sizeof h, fnv64(packed, packed_bytes));
+    if (want != sum) {
+        ++census_.checksum_fails;
+        std::remove(path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool StateIOService::read_manifest(const std::string& path, uint64_t expect_key,
+                                   int64_t& pos_next, std::vector<uint64_t>& page_keys,
+                                   std::vector<uint8_t>& state) {
+    int64_t sz = 0;
+    if (!file_size(path, sz) || sz <= (int64_t) (sizeof(CkptFileHdr) + sizeof(uint64_t))) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    CkptFileHdr h;
+    bool ok = std::fread(&h, 1, sizeof h, f) == sizeof h;
+    if (ok && h.magic == kCkptMagic && h.version == kTierVersion && h.geo_hash == geo_hash_ &&
+        h.key == expect_key && h.n_qsa == n_qsa_ && h.n_logical > 0 && h.state_bytes >= 0 &&
+        sz == (int64_t) (sizeof(CkptFileHdr) + (size_t) (h.n_logical * h.n_qsa * 8 + h.state_bytes) +
+                         sizeof(uint64_t))) {
+        page_keys.resize((size_t) (h.n_logical * h.n_qsa));
+        state.resize((size_t) h.state_bytes);
+        ok = page_keys.empty() ||
+             std::fread(page_keys.data(), 1, (size_t) page_keys.size() * 8, f) == page_keys.size() * 8;
+        if (ok) ok = state.empty() ||
+                    std::fread(state.data(), 1, (size_t) h.state_bytes, f) == (size_t) h.state_bytes;
+        uint64_t sum = 0;
+        if (ok) ok = std::fread(&sum, 1, sizeof sum, f) == sizeof sum;
+        if (ok) {
+            const uint64_t want = fnv64(&h, (int64_t) sizeof h,
+                                        fnv64(page_keys.data(), (int64_t) page_keys.size() * 8,
+                                              fnv64(state.data(), (int64_t) state.size())));
+            if (want != sum) ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    std::fclose(f);
+    if (!ok) {
+        ++census_.checksum_fails;
+        std::remove(path.c_str());
+        return false;
+    }
+    pos_next = h.pos_next;
+    return true;
+}
+
+bool StateIOService::page_present_locked(const Hash64PageKey& k) {
+    if (host_.has_page(k)) return true;
+    if (!disk_on_) return false;
+    {
+        std::lock_guard<std::mutex> lk(disk_mu_);
+        if (disk_pages_.count(k)) return true;
+    }
+    int64_t sz = 0;
+    return file_size(page_file_path(k.hash, k.layer), sz);
+}
+
+bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t upto, Restore& out) {
+    if (!open_ || !cfg_.enabled) return false;
+    const int64_t P = geo_.page_tokens, Q = n_qsa_;
+    if (P <= 0 || Q <= 0) return false;
+    const int64_t n = upto > (int64_t) tokens.size() ? (int64_t) tokens.size() : upto;
+    const int64_t max_pages = n / P;
+    if (max_pages <= 0) return false;
+
+    // The exact chain the VRAM radix would build for these tokens.
+    std::vector<uint64_t> chain;
+    chain.reserve((size_t) max_pages);
+    uint64_t parent = 0;
+    for (int64_t off = 0; off + P <= n; off += P) {
+        parent = PrefixRadixIndex::page_hash(parent, tokens.data() + off, P);
+        chain.push_back(parent);
+    }
+
+    for (int64_t k = max_pages; k >= 1; --k) {
+        const uint64_t bkey = chain[(size_t) k - 1];
+        int64_t pos_next = 0;
+        std::vector<uint64_t> page_keys;
+        std::vector<uint8_t> state;
+        {
+            std::lock_guard<std::mutex> lk(manifest_mu_);
+            auto it = manifests_.find(bkey);
+            if (it != manifests_.end()) {
+                pos_next = it->second.pos_next;
+                page_keys = it->second.page_keys;
+                state = it->second.state;
+            }
+        }
+        if (page_keys.empty() && disk_on_) {
+            if (!read_manifest(ckpt_file_path(bkey), bkey, pos_next, page_keys, state)) continue;
+        }
+        if (page_keys.empty()) continue;
+        if ((int64_t) page_keys.size() != k * Q) continue;
+        // The manifest must name THIS token chain's pages, not a colliding key from another walk.
+        bool chain_ok = true;
+        for (int64_t i = 0; i < k && chain_ok; ++i)
+            for (int64_t q = 0; q < Q && chain_ok; ++q)
+                if (page_keys[(size_t) (i * Q + q)] != chain[(size_t) i]) chain_ok = false;
+        if (!chain_ok) continue;
+
+        Restore cand;
+        cand.boundary_key = bkey;
+        cand.logical_pages = k;
+        cand.pos_next = pos_next;
+        cand.page_keys = std::move(page_keys);
+        cand.state_block = std::move(state);
+        bool present = true;
+        for (int64_t i = 0; i < k && present; ++i) {
+            for (int64_t q = 0; q < Q && present; ++q) {
+                const Hash64PageKey pk{ cand.page_keys[(size_t) (i * Q + q)], (int32_t) q };
+                if (host_.has_page(pk)) { ++cand.from_host_pages; continue; }
+                if (page_present_locked(pk)) { ++cand.from_disk_pages; continue; }
+                present = false;
+            }
+        }
+        if (!present) continue;
+        out = std::move(cand);
+        return true;
+    }
+    return false;
+}
+
+bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream_t dst_stream,
+                                   std::vector<PageId>& out_pages) {
+    out_pages.clear();
+    if (!open_ || !cfg_.enabled) return false;
+    const int64_t packed = host_.packed_bytes();
+    if (packed <= 0 || r.page_keys.empty() || n_qsa_ <= 0) return false;
+    int64_t comp_off[KvPageGeometry::kCompCount];
+    {
+        int64_t o = 0;
+        for (int c = 0; c < KvPageGeometry::kCompCount; ++c) { comp_off[c] = o; o += geo_.comp_stride[c]; }
+    }
+    std::vector<uint8_t> tmp;                                // disk reads land here, reused per page
+    for (size_t i = 0; i < r.page_keys.size(); ++i) {
+        const int32_t layer = (int32_t) (i % (size_t) n_qsa_);
+        const PageId p = kv.alloc_page(layer);
+        if (p == kNoPage) {                                  // the pool refused: unwind everything
+            for (PageId q : out_pages) kv.release_page(q);
+            out_pages.clear();
+            return false;
+        }
+        const Hash64PageKey k{ r.page_keys[i], layer };
+        HostPagePool::Held h;
+        const uint8_t* src = nullptr;
+        const bool from_host = host_.hold_page(k, h);
+        if (from_host) {
+            src = h.data;
+        } else {
+            tmp.resize((size_t) packed);
+            if (!read_page_file(page_file_path(k.hash, k.layer), k.hash, k.layer, tmp.data())) {
+                kv.release_page(p);
+                for (PageId q : out_pages) kv.release_page(q);
+                out_pages.clear();
+                return false;
+            }
+            src = tmp.data();
+            census_.disk_read_bytes += packed;
+        }
+        bool ok = true;
+        for (int c = 0; c < KvPageGeometry::kCompCount && ok; ++c) {
+            ok = cudaMemcpyAsync((void*) kv.comp_addr(p, c), src + comp_off[c],
+                                 (size_t) geo_.comp_stride[c], cudaMemcpyHostToDevice,
+                                 dst_stream) == cudaSuccess;
+        }
+        if (!ok) {
+            kv.release_page(p);
+            for (PageId q : out_pages) kv.release_page(q);
+            out_pages.clear();
+            return false;
+        }
+        census_.bytes_h2d += packed;
+        ++census_.pages_restored;
+        out_pages.push_back(p);
+    }
+    // The H2D reads the host blocks AFTER the enqueue: land the stream before any block goes away
+    // (the Held guards pin the RAM tier; the temp block is a local).
+    if (cudaStreamSynchronize(dst_stream) != cudaSuccess) {
+        for (PageId q : out_pages) kv.release_page(q);
+        out_pages.clear();
+        return false;
+    }
+    if (r.from_disk_pages > 0 || r.from_host_pages < r.logical_pages * n_qsa_) ++census_.restores_disk;
+    else ++census_.restores_host;
+    return true;
+}
+
+}  // namespace hydragen

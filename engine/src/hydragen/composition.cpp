@@ -3874,6 +3874,67 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     return true;
 }
 
+// §352 M2-A: the async twin, additive and inert until the StateIOService posture calls it.  Same fields,
+// same order, same bytes as save_state; the difference is the ordering mechanism.  save_state's stream
+// path SYNCS the compute stream (the hot lane waits ~ms for the copy); save_state_async FORKS it: an
+// event on compute_stream, a wait on io_stream, and the copies queue on io_stream behind that wait.  The
+// hot lane returns with the copies merely enqueued; the block is complete when ev_done completes, and the
+// checkpoint path (ck_adopt's load_state, the spill's manifest) waits that event before reading it.
+// On any failure the io_stream is drained before returning false, so the caller's sync fallback can
+// re-take the save into the same buffer without racing a half-queued copy.
+bool CompositionHook::save_state_async(int64_t stream_id, void* host_dst, int64_t* pos_out,
+                                       cudaStream_t compute_stream, cudaStream_t io_stream,
+                                       cudaEvent_t ev_fork, cudaEvent_t ev_done) {
+    auto it = sm().find(stream_id);
+    if (it == sm().end() || !states_ || !host_dst) return false;
+    if (!compute_stream || !io_stream || !ev_fork || !ev_done) return false;
+    StreamCtx& c = it->second;
+    const StreamStateBytes& sb = states_->bytes();
+    if (cudaEventRecord(ev_fork, compute_stream) != cudaSuccess) return false;
+    if (cudaStreamWaitEvent(io_stream, ev_fork, 0) != cudaSuccess) return false;
+    auto d2h = [&](void* dst, const void* src, size_t bytes) {
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, io_stream) == cudaSuccess;
+    };
+    auto bail = [&]() {
+        cudaStreamSynchronize(io_stream);   // no half-queued copy may outlive the false return
+        return false;
+    };
+    char* p = (char*) host_dst;
+    if (!d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return bail();
+    p += sb.gdn_bytes;
+    if (!d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return bail();
+    p += sb.ple_bytes;
+    if (n_qsa_ > 0 && sh_.idx_dim > 0) {
+        if ((int64_t) c.qsa.size() != n_qsa_) return bail();
+        const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+        const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+        for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+            const strata::core::QsaState& qs = c.qsa[(size_t) qi];
+            if (!qs.idx_tail || !qs.idx_dead || !qs.idx_block_pos) return bail();
+            if (!d2h(p, qs.idx_tail, (size_t) tb)) return bail();
+            p += tb;
+            if (!d2h(p, qs.idx_dead, (size_t) db)) return bail();
+            p += db;
+            if (!d2h(p, qs.idx_block_pos, sizeof(int32_t))) return bail();
+            p += sizeof(int32_t);
+        }
+    }
+    // The host-side tail fields (ple_prev, pos_next) live at block offsets the queued D2H copies never
+    // touch, so they are written here, on the hot lane, with no wait: the copies are still in flight on
+    // io_stream, and ev_done - recorded after them - completes exactly when the whole block is complete.
+    // A reader of the block (ck_adopt's load_state, the spill manifest) waits that event first.
+    std::memcpy(p, c.ple_prev, sizeof c.ple_prev);
+    p += sizeof c.ple_prev;
+    std::memcpy(p, &c.pos_next, sizeof c.pos_next);
+    p += sizeof c.pos_next;
+    if (cudaEventRecord(ev_done, io_stream) != cudaSuccess) {
+        cudaStreamSynchronize(io_stream);
+        return false;
+    }
+    if (pos_out) *pos_out = c.pos_next;
+    return true;
+}
+
 bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_t pos_next, cudaStream_t s) {
     auto it = sm().find(stream_id);
     if (it == sm().end() || !states_ || !host_src) return false;
