@@ -158,6 +158,17 @@ Gate 3 defect history (disclosed; every fix is probe-harness code inside the aut
    miss fallback, 0 crash/NaN. A clause amendment (g3.4 asserts tokens 16/16 + nan == 0 + no crash;
    bit-exactness stays binding for the g3.1/g3.3 restores) was proposed to Coordination for pre-arm
    banking; the official Gate 3 run is held pending that ruling.
+   RULING (ledger §353, dev tip `f4e4134a`, Architect option (b)): the amended 3.4 keeps
+   `checksum_fails == 1`, clean miss, 0 crash/NaN/leaks, scores the corrupt-fallback cold re-prefill
+   16/16 exact tokens against the g3.3 reference, and adds a second clean cold re-prefill CONTROL
+   at the same pool/tier state that must match the fallback bit-identically (16/16 AND
+   `max_abs_diff == 0.000e+00`) - proving the rejected corrupt file left zero contamination in
+   PagedKvPool, PrefixRadixIndex, HostPagePool or CompositionHook. Implemented at `01819b26`
+   (`compare_run` gains an explicit `bit_exact` flag; g3.1/g3.2/g3.3 stay verbatim). Full rebuild
+   of both binaries at `01819b26`: core_test `272e9cb276c157b93e61141e7093512b`, serve
+   `ee83971776f7c5b641cc907897e470b2`. The amended read-only scorer `g352_g34_check.py`
+   (`fbcbec2132a8c4cb482606cad45cc7c7`) on the pre-amendment log reports C1-C4 PASS, C5-control
+   MISSING (expected: no second re-prefill exists in that log), C6 g3.1-3.3 lines present.
 6. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
    logic; renamed to match the ledger's positive phrasing. No logic change.
 
