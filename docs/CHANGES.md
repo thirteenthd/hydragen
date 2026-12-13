@@ -2631,6 +2631,21 @@ NAMED CLEANUP ITEM (confirmed, out of probe scope; target a future test-infra mi
 REJECTED (for the record): tiering Gate 1 into a fast subset per re-stage - never; the identical full-registered-set property is what makes Gate 1 comparable across artifacts. Deletion stays off the table (bank-don't-delete law; frozen failing-set clause text). counter 327.
 
 
+## 370. 350 fix-stage BANKED: 61470ad8 shipped-law + coherence fix, Gate 1 r3 PASS, resprobe plan_rejects 0 everywhere, posture preview GO issued
+
+CODE (verified at my side): 61470ad8b56843ffe436e043abc4ffef76838854 (parent 317aadfd) on exp/m5a-pingpong-probe-350, ONE file hydragen_v2_core_test.cpp +65/-41 - exactly the file 368 names; 367 single-owner mechanism untouched, still graded by [m5a borrow posture]. Arm phase now arms shipped ResidencyService policy (enabled, adapt_law = 1 cadence-1 policy-331, swaps_per_epoch 400, shipped decay/floor/gain); interval-16/adapt_law = 0 block removed; no RES_ADAPT_LAW/_CADENCE/_SWAPS overrides anywhere; posture line prints EFFECTIVE cadence. Coherence: both hooks refresh_residency() after all bulk prefill (printed post-prefill line), hookB refreshes whenever hookA res_swaps OR res_epochs advanced (not only epoch boundary); anatomy print carries all 368 named fields.
+
+BANKED BINARIES (rig tree at 61470ad8, build-m5a): serve e16476727d545a160e0b63d8c4c4bb66 (unchanged), core_test ff72ca6554d87f325a00a01c8bb8920d (was 0cb4bd44).
+
+GATE 1 RE-VERIFY r3 PASS (07:23:15Z -> 07:44:52Z, bench.lock holder m5a-gate1, R1 quiesce, boot-id breaker): CTEST-RC=8 FAILED-SET exactly {142 ple_parity, 338 cuda_spill_guard}; UNIT-RC=0 with [m5a borrow posture]; NM clean both binaries + archive; ENGAGE incl [366 borrow posture] + [367 residency] lines=1. Captures: gate1-status.txt df907dd44ff03a2f5b9f0aaf5f7b8f55, ctest.log d181c8f9181df5002be3c6c89c7455c4, unit-cand.log 766c8fcd86d0cdbe221cbf778c80dc99 (byte-identical to prior unit run - deterministic), gate1-run-md5.txt ed8f3698a0015a28644b807a90f4a5a1, cand-sha.txt 8864d2e0b4d0831055093712d91d6628.
+
+RESPROBE r2 (non-gated, ctx 512, 61 windows, ff72ca65): posture identical all arms (owner A 1 owner B 0 one_service 1 cadence 1 max_swaps 384 adapt_law 1 async 0); PLAN_REJECTS 0 ON EVERY ARM (was 1241 on 2-lane arms at 317aadfd) - 368 fix proven. u4 hit 63.3333 (swaps 5699), s2x2 = pp2x2 hit 66.4297 (swaps 6034, byte-identical residency anatomy between same-shape arms, spread 0.0000 pp exact); cadence identity 61/60 all arms; leaks 0, no POOL REFUSED, no CUDA error. Fixture-scale throughput orientation: pp2x2 68.0894 vs u4 56.8976 tok/s ratio 1.1967 (above the 1.15 bar at fixture scale); ms_pub_wait u4 688.4 vs pp2x2 117.63. Flagged not assumed: 75.0 pct floor unmet at ctx 512 (63.33-66.43) and |2-lane - u4| = 3.0964 pp > 2.0 pp clause, direction FLIPPED (2-lane now ABOVE u4) = trajectory drift not stale table; judged at scored ctx 8192 posture. Captures: resprobe-u4 f7db6a12ceac9a6cafd2bc55bc7ce1b3, s2x2 f2b575c50505affe36155ec0db3910b4, pp2x2 250cf0e3572bc06bc6d6b76f171c34a3, score 6bfb182eb6d4f1423df61d2129ee93f3, md5-list dd971eab38169551e20ebda9c0520bc5, sentinel 4566f3892436f337a9b04b3a95c29864.
+
+HARNESS MD5 DELTAS (verified): score 71359f61 -> bea42f6aa43789b045289bbffbc99668 (368 clause grading, cadence identity keyed on res_epochs + epoch_window_count since index list caps at 40 under cadence 1); resprobe 6402d7e7 -> 0625931d428c1b2627caad4ded93e446; chain 239752db -> c463a173d99c09458ff267c4729197d5 (wording only, RES_ASYNC=0 export unchanged, Gate 2/3 env verbatim). Unchanged: gate1 987a3661, gate1_run a164d73e, quiesce 3529a0fa, build1 064d674f, prompts 41f5a733.
+
+NEXT (Architect-approved msg_523003ce2905, dispatched msg_5ffc59f3d3b1): non-gated POSTURE PREVIEW - u4 + s2x2 at exact Gate 4 posture (4x8,192 c4, 32+256, shipped law) on ff72ca65 under lock+R1. Decision rule: both >= 75.0 pct + plan_rejects 0 + |s2x2-u4| <= 2.0 pp -> worker proceeds straight into the full gated Gate 2-4 chain without round-trip (this bank IS the ARM GO precondition); any miss -> stop before Gate 2, raw anatomy boarded for pre-arm ruling. Box clean 07:44:52Z: lock free, runners 0, ramwatch 4071, boot id unchanged. counter 328.
+
+
 
 
 
