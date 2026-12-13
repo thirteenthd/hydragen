@@ -103,7 +103,28 @@ serve `c82edaadb889cbb32857310b3d2fd2b0`, core_test `d84eaab3330035972c894002f48
 `v2 serve state_io:` line with all counters zero; CTL arms carry none (that absence is itself the
 opt-in proof). Read-only validation on the banked §351 parity logs: all inherited clauses PASS,
 the new clause fires FAIL on every candidate arm (state-io-line-absent), proving it is live.
-(8-arm run appended below.)
+
+OFFICIAL GATE 2: **PASS** at `01819b26` (2026-12-13T22:53:04Z, binaries core_test
+`272e9cb276c157b93e61141e7093512b` / serve `ee83971776f7c5b641cc907897e470b2`, comparator
+`c82edaad…` at `b68aa22b`, R1 quiesce before every arm, sentinels `DONE-M2A-PARITY` +
+`DONE-M2A-PARITY-LAUNCH 0`): pinned bank `m_ctl_pin==m_cand0_pin==m_cand1_pin` byte-identical
+matching banked `8c14097c925655ef…`; unset bank byte-identical matching banked
+`5994c3dc0af604fc…`; shipped-posture clauses green (captures=1, repatch_failures=0,
+spin_wait_nodes=0, taps/snap/spec_windows 0, both GPU_TOPK banners present on both sides);
+§352 binding census clause PASS on all three CAND arms (`v2 serve state_io: on=0`, every
+counter 0 incl `checksum_fails=0 leaks=0`; `ck_save_ms` 22.1-32.6 ms report-only) with the line
+absent on all three CTL arms (b68aa22b has no state_io print - correct opt-in proof).
+§354 pre-arm amendment (worker hard-stop, Coordination ruling): the §351-cloned checker clause
+`ctl-carries-pingpong-line` (CTL must NOT carry the pingpong census) is false by construction
+against the `b68aa22b` comparator, which IS the §351 merge and ships that census with pingpong
+default OFF; all 8 arms print the line byte-identical, all fields zero. Amended to
+pingpong-line IDENTITY (exactly one line per arm, byte-identical across CTL and CAND, all-zero
+via the unchanged CAND checks). Checker md5 `6dc58265bf5444c656fb43026ba03363` ->
+`ef7334890ed933e8785a2b7217a98962`; re-scored READ-ONLY on the same existing arm logs (no GPU
+re-arm, binaries unchanged): `pingpong-line-identity: arms=8 distinct=1 ok`,
+`CENSUS-VERDICT: PASS`. Failing-input half proven on a tampered log copy (one CTL pingpong
+field flipped -> `distinct=2`, `CENSUS-VERDICT: FAIL pingpong-line-identity`; copy kept at
+`/var/tmp/m2a-logs/tamper/`).
 
 ### Gate 3 — standalone probe (`--m2a-stateio-probe`)
 
