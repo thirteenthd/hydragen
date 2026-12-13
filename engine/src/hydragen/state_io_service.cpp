@@ -37,6 +37,7 @@ struct alignas(8) CkptFileHdr {
     uint64_t geo_hash = 0;
     uint64_t key = 0;
     int64_t pos_next = 0;
+    int64_t n_keys = 0;        // exact page-key count in the body (n_logical*n_qsa for real spills)
     int64_t n_logical = 0;
     int64_t n_qsa = 0;
     int64_t state_bytes = 0;
@@ -178,10 +179,11 @@ bool HostPagePool::hold_page(const Hash64PageKey& k, Held& h) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = pages_.find(k);
     if (it == pages_.end()) return false;
-    it->second.seq = ++seq_;
+    it->second.seq = ++seq_;                          // LRU touch
     ++guards_;
     h.pool_ = this;
     h.key_ = k;
+    h.data = it->second.data;                         // the pinned-for-read pointer
     return true;
 }
 
@@ -546,6 +548,7 @@ bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
     h.geo_hash = geo_hash_;
     h.key = key;
     h.pos_next = pos_next;
+    h.n_keys = (int64_t) page_keys.size();
     h.n_logical = (int64_t) page_keys.size() / (n_qsa_ > 0 ? n_qsa_ : 1);
     h.n_qsa = n_qsa_;
     h.state_bytes = state_bytes;
@@ -672,10 +675,11 @@ bool StateIOService::read_manifest(const std::string& path, uint64_t expect_key,
     CkptFileHdr h;
     bool ok = std::fread(&h, 1, sizeof h, f) == sizeof h;
     if (ok && h.magic == kCkptMagic && h.version == kTierVersion && h.geo_hash == geo_hash_ &&
-        h.key == expect_key && h.n_qsa == n_qsa_ && h.n_logical > 0 && h.state_bytes >= 0 &&
-        sz == (int64_t) (sizeof(CkptFileHdr) + (size_t) (h.n_logical * h.n_qsa * 8 + h.state_bytes) +
+        h.key == expect_key && h.n_qsa == n_qsa_ && h.n_keys > 0 && h.n_logical >= 0 &&
+        h.state_bytes >= 0 &&
+        sz == (int64_t) (sizeof(CkptFileHdr) + (size_t) (h.n_keys * 8 + h.state_bytes) +
                          sizeof(uint64_t))) {
-        page_keys.resize((size_t) (h.n_logical * h.n_qsa));
+        page_keys.resize((size_t) h.n_keys);
         state.resize((size_t) h.state_bytes);
         ok = page_keys.empty() ||
              std::fread(page_keys.data(), 1, (size_t) page_keys.size() * 8, f) == page_keys.size() * 8;
@@ -763,12 +767,15 @@ bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t u
         cand.page_keys = std::move(page_keys);
         cand.state_block = std::move(state);
         bool present = true;
-        for (int64_t i = 0; i < k && present; ++i) {
-            for (int64_t q = 0; q < Q && present; ++q) {
-                const Hash64PageKey pk{ cand.page_keys[(size_t) (i * Q + q)], (int32_t) q };
-                if (host_.has_page(pk)) { ++cand.from_host_pages; continue; }
-                if (page_present_locked(pk)) { ++cand.from_disk_pages; continue; }
-                present = false;
+        {   // page_present_locked requires disk_mu_: the worker mutates disk_pages_ concurrently.
+            std::lock_guard<std::mutex> dlk(disk_mu_);
+            for (int64_t i = 0; i < k && present; ++i) {
+                for (int64_t q = 0; q < Q && present; ++q) {
+                    const Hash64PageKey pk{ cand.page_keys[(size_t) (i * Q + q)], (int32_t) q };
+                    if (host_.has_page(pk)) { ++cand.from_host_pages; continue; }
+                    if (page_present_locked(pk)) { ++cand.from_disk_pages; continue; }
+                    present = false;
+                }
             }
         }
         if (!present) continue;
