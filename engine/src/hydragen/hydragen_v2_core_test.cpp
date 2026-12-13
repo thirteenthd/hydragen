@@ -6782,10 +6782,16 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     struct Run {
         std::vector<int32_t> toks;
         int64_t pos = 0;
-        std::vector<PageId> sealed, cur, held_new;
+        std::vector<PageId> sealed, cur, held_new, dedup_refs;
         std::vector<uint64_t> keys;
     };
     Run r;
+    auto release_current = [&]() {
+        // The probe's complete ownership set: its own claims plus the +1 claims seal_page's dedup took
+        // on surviving owners. Dropping a Run without this is what left 768 slots live forever.
+        for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+        for (PageId p : r.dedup_refs) kv.release_page(p);
+    };
     auto claim_page = [&](int64_t logical) -> bool {
         r.cur.assign((size_t) Q, kNoPage);
         for (int64_t q = 0; q < Q; ++q) {
@@ -6804,8 +6810,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         for (int64_t q = 0; q < Q; ++q) {
             bool deduped = false;
             const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
-            if (deduped) for (auto& p : r.held_new)
-                if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+            // seal_page's dedup claims the SURVIVING owner (+1 ref) and frees the duplicate: the probe owns
+            // that owner claim exactly as serve's checkpoint cache does, so it must be released on eviction.
+            if (deduped) { r.dedup_refs.push_back(owner);
+                           for (auto& p : r.held_new) if (p == r.cur[(size_t) q]) { p = kNoPage; break; } }
             r.sealed.push_back(owner);
         }
         r.cur.clear();
@@ -6828,8 +6836,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         b->last_best = (int32_t) best;
     };
     auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok) -> bool {
+        release_current();                                          // the previous arm's pages are ours until here
         r = Run{};
         r.toks = prompt;
+        hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
         if (!hook.bind_stream(0, {}, err)) return false;
         if (!hook.bulk_open(bulk_rows, err)) return false;
         BulkCb cb;
@@ -6903,7 +6913,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         // stream's pages outlive its windows; here the probe frees them, so unbind first (dangling page
         // ids left in ctx are what killed the g3.2 prefill on the first probe run).
         hook.unbind_stream(0);
-        for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+        release_current();
         r = Run{};
         kv.evict_cached(1 << 20);              // refcount==0 slots only: everything the caller just released
         radix.prune(kv);                       // drop index entries pointing at unmapped slots
@@ -6918,17 +6928,25 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             for (PageId p : fresh) kv.release_page(p);
             return false;
         }
+        release_current();                                          // the previous arm's pages are ours until here
         r = Run{};
         r.toks = prompt;
         for (size_t i = 0; i < fresh.size(); ++i) {
             const int64_t logical = (int64_t) i / Q;
             bool deduped = false;
-            radix.seal_page(kv, (int) (i % Q), rs.page_keys[i], prompt.data() + logical * P, fresh[i], deduped);
+            const PageId owner = radix.seal_page(kv, (int) (i % Q), rs.page_keys[i], prompt.data() + logical * P,
+                                                 fresh[i], deduped);
+            // A dedup frees the restored page and claims the index owner instead: re-claim the fresh page so
+            // the decode keeps valid, holder-backed pages (the tables bind fresh, not the owner), and track the
+            // owner claim so eviction releases it exactly once.
+            if (deduped) { if (!kv.claim(fresh[i])) { std::fprintf(stderr, "RST: re-claim\n"); return false; }
+                           r.dedup_refs.push_back(owner); }
             r.held_new.push_back(fresh[i]);
         }
         for (int64_t k = 0; k < rs.logical_pages; ++k) r.keys.push_back(rs.page_keys[(size_t) (k * Q)]);
         r.sealed = fresh;
         r.pos = rs.pos_next;
+        hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
         if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "RST: bind %s\n", err.c_str()); return false; }
         if (!push_tables()) { std::fprintf(stderr, "RST: tables %s\n", err.c_str()); return false; }
         if (!hook.load_state(0, rs.state_block.data(), rs.pos_next, ex.stream())) { std::fprintf(stderr, "RST: load_state\n"); return false; }
