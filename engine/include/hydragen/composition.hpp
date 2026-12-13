@@ -45,6 +45,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -56,6 +57,10 @@
 namespace hydragen {
 
 class CompositionHook : public LayerHook {
+    // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
+    // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
+    // streams_map() address with `auto` but never names the type, which is exactly the borrow's surface.
+    struct StreamCtx;
 public:
     struct Config {
         int64_t max_cells = 4608;      ///< per-stream context capacity (RoPE table, selection buffers)
@@ -80,8 +85,50 @@ public:
         /// full-row path byte-for-byte.  serve arms it from HYDRAGEN_V2_GPU_TOPK (default ON there, legal only
         /// because the §346 gate 2 proves byte-identical output at ON - the §344 SPEC_GRAPH precedent).
         bool gpu_topk = false;
+        // ---- §366 (350 M5-A): the standalone 2-lane ping-pong probe's BORROW knobs.  Every one defaults to
+        // 0/nullptr, and at those defaults open() takes the shipped OWNING path byte for byte: it constructs
+        // its own ExpertPool, cudaMallocs + fills + registers its own RoPE tables, opens its own PLE shard,
+        // and sizes the window at strata::kernels::kWindowMaxT (16).  Nothing here changes an existing caller.
+        //
+        // WHY BORROWING EXISTS.  The M5-A probe runs two graphed decode lanes (Lane A on stream_A, Lane B on
+        // stream_B) interleaved LAYER BY LAYER on ONE host thread, so Lane A's CPU expert-pool wall hides behind
+        // Lane B's graphed GPU front and the other way round.  Two hooks are needed (each owns its window
+        // buffers, its publish event and its captured graphs), but ONE CPU expert pool and ONE RoPE table: the
+        // ping-pong is single-threaded, so the pool is never entered by two callers at once and needs no mutex,
+        // and a second RoPE table would be duplicated VRAM for identical numbers.  A borrower never frees what
+        // it did not construct - close() releases only what it owns (see owns_pool()/owns_rope()/owns_ple()).
+        strata::kernels::cpu::ExpertPool* shared_pool = nullptr;   ///< non-null: borrow it, never delete it
+        float* shared_rope_cos = nullptr;   ///< BOTH non-null: borrow the tables, skip malloc/copy/rope_table_set
+        float* shared_rope_sin = nullptr;   ///< (one null half = the shipped owning path, both tables built here)
+        strata::kernels::PleTable* shared_ple = nullptr;  ///< non-null: borrow the mapped shard, never close it
+        /// > 0 and <= kWindowMaxT: size MT_ and the hit-path/sink buffers to it, so a narrow lane-B hook costs a
+        /// fraction of a window's VRAM.  0 (or anything above kWindowMaxT) keeps the shipped 16 verbatim.
+        /// A borrower that shares the owner's RoPE table must not ask for more `max_cells` than that table was
+        /// built for; the probe gives both hooks the same capacity.
+        int window_max_t = 0;
+        /// §367 (350 M5-A Gate 4 amendment): SINGLE-OWNER RESIDENCY.  Non-null: this hook does not open or run
+        /// a ResidencyService of its own.  It feeds its routing census into the owner's service - so every lane
+        /// of every arm counts into ONE histogram - and it never fires a swap.  Default nullptr = the shipped
+        /// owning path, byte-identical for every existing caller.
+        /// WHY IT MUST BE ONE OWNER.  Each hook holds a PRIVATE res_ vector (composition.hpp:893, built at
+        /// composition.cpp:286) and hands it to the CPU pool as `disp_.host_res` (:325) plus a device mirror for
+        /// the router (:638).  Two live services over one shared ExpertPool would each move slots in that tier
+        /// while keeping their own map of where the experts are: the second hook's stale res_ then names a slot
+        /// another expert now owns, and the pool computes the WRONG expert for a row it believes is a hit.  That
+        /// is a correctness failure, not a slowdown, so a borrowing hook must reload its view (refresh_residency)
+        /// after every epoch the owner advances.
+        ResidencyService* shared_res_svc = nullptr;
+        /// §351 (351 M5-A2): ZERO-COPY STREAMS BORROW.  Non-null: this hook does not own a streams map - it
+        /// reads and runs the OWNER's, the same map bind_stream/unbind_stream/update_pages maintain.  The
+        /// M5-A2 serve ping-pong binds every stream once on hook A and lets hook B run rows of that same map
+        /// on its own lane: one page table, one QSA staging set, one state handle per stream, no second copy
+        /// of any of it.  A borrower never binds, never unbinds and its close() never frees borrowed streams
+        /// (owns_streams()/posture_for report the axis).  Default nullptr = the shipped owning path,
+        /// byte-identical for every existing caller.
+        std::unordered_map<int64_t, StreamCtx>* shared_streams = nullptr;
         // §308 M1b: the L4 epoch swap over the tier.  Off by default: the parity arms keep the frozen
         // oracle's static tier, and only the speed arms retarget it from the live routing.
+        // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
         ResidencyService::Config residency;
         int pool_threads = 11;         ///< the CPU expert pool's workers
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
@@ -386,6 +433,14 @@ public:
     bool idx_lazy_gather_enabled() const { return idx_lazy_gather_; }
     bool dec_graph_enabled() const { return dec_graph_ && idx_lazy_gather_; }
 
+    /// §351 (351 M5-A2): does this hook already hold a captured (T, layer) key set for width `t`?  The serve
+    /// ping-pong's CAPTURE-SAFETY LAW reads it: cudaStreamBeginCapture for a T-key runs inside execute() at
+    /// layer 0, so a lane whose key is NOT yet captured must run its warmup window serially - two lanes
+    /// capturing on two streams inside one interleaved window is the one shape the capture machinery never
+    /// saw.  True means "a replay or a repatch, never a capture": graph_[t].valid is set only by a successful
+    /// capture_graph_key, and a later sig/shape mismatch costs a repatch or an eager layer, not a recapture.
+    bool graph_ready(int t) const { return t >= 1 && t <= kGraphMaxT && graph_[t].valid; }
+
     /// Retarget the expert tier at the next window end, keyed off the routing counted so far (§308 residency
     /// service).  The serve path calls it when a slot's prompt read finishes: the prompt's routed census is
     /// the census its reply is about to route, and waiting for the epoch cadence to notice spends the first
@@ -394,7 +449,24 @@ public:
 
     /// §328 A2: what the residency policy saw - the two routing histograms it ranks by, and which one the last
     /// epoch read.  The census line prints it so a tier that is cold is attributable, not guessed.
-    const ResidencyService::Stats& residency_stats() const { return res_svc_.stats(); }
+    const ResidencyService::Stats& residency_stats() const { return res_svc_p_->stats(); }
+
+    /// §367 (350 M5-A): the service this hook actually feeds - its own when it owns residency, the owner's when
+    /// Config::shared_res_svc named one.  Hand this to the second hook's Config to make ONE service cover both
+    /// lanes of a two-hook arm.
+    ResidencyService* residency_service() const { return res_svc_p_; }
+    bool owns_residency() const { return res_owner_; }
+    /// §351 (351 M5-A2): the streams map this hook actually runs against - its own when it owns one, the
+    /// owner's when Config::shared_streams named one.  Hand `&owner.streams_map()` to the second hook's Config
+    /// to make ONE bind/unbind/update_pages surface cover both lanes (the type stays private: callers bind the
+    /// address with `auto`, which is the whole intended surface).
+    std::unordered_map<int64_t, StreamCtx>& streams_map() { return *streams_p_; }
+    bool owns_streams() const { return owns_streams_; }
+    /// §367: reload this hook's residency view from the tier after the OWNER's epoch moved slots.  Cheap
+    /// (n_layers x n_expert slot_of lookups, once per epoch, not once per window) and it is what keeps a
+    /// borrowing lane's `disp_.host_res` - the pool's own hit test - pointing at the right slots.  Marks the
+    /// router's device mirror dirty so the next window uploads the new table.
+    void refresh_residency();
 
     /// §336-C2 (3): the async residency batch, published without a host wait.
     /// `commit_residency_async` polls the copy event and publishes the pending (layer, incoming, slot)
@@ -405,7 +477,7 @@ public:
     /// grows the tier, or reads slot bytes back (bulk_open, ensure_vram_headroom, try_grow_expert_tier, a
     /// break_epoch transition refill, close): those would race the in-flight H2D.
     bool drain_residency_async(std::string& err);
-    bool residency_async_pending() const { return res_svc_.async_pending(); }
+    bool residency_async_pending() const { return res_svc_p_->async_pending(); }
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
@@ -531,6 +603,78 @@ public:
     /// §337 (2): how many T-keys (1..4) currently hold a valid capture.  The gate clause is `active_keys <= 4`,
     /// which the fixed 5-slot cache enforces by construction; this reports it rather than asserting it.
     int64_t graph_active_keys() const;
+
+    // ---- §366 (350 M5-A): read-only borrow/census accessors.  Nothing here launches, patches or allocates:
+    // a gate can ask the question AFTER a run instead of trusting only the counters taken at capture time.
+    /// What this hook owns vs borrows.  A borrower's close() leaves these alone; the owner frees them once.
+    strata::kernels::cpu::ExpertPool* expert_pool() const { return pool_; }
+    const float* rope_cos() const { return rope_cos_; }
+    const float* rope_sin() const { return rope_sin_; }
+    bool owns_pool() const { return owns_pool_; }
+    bool owns_rope() const { return owns_rope_; }
+    bool owns_ple() const { return owns_ple_; }
+    /// The PLE table this hook actually reads: its own mapped shard, or the owner's when shared_ple was set.
+    strata::kernels::PleTable* ple_table() { return owns_ple_ ? &ple_table_ : cfg_.shared_ple; }
+    /// The window width this hook's buffers are sized for: strata::kernels::kWindowMaxT unless
+    /// Config::window_max_t asked for less.  begin_window refuses a wider window than this.
+    int window_cap() const { return MT_; }
+    /// The pure predicate open() uses, exposed so the unit suite can grade the arithmetic without a model.
+    static int window_cap_for(int requested) {
+        return (requested > 0 && requested <= strata::kernels::kWindowMaxT)
+                   ? requested : strata::kernels::kWindowMaxT;
+    }
+    /// §351 (351 M5-A2): the ping-pong's split law, pure so the unit suite grades it with no model: a window
+    /// of n rows (n in 4..8) becomes Lane A = ceil(n/2) and Lane B = floor(n/2) - C4 -> 2+2, C5 -> 3+2,
+    /// C6 -> 3+3, C7 -> 4+3, C8 -> 4+4.  Both halves stay inside the lane cap (4) and inside kGraphMaxT (8).
+    static void pingpong_split(int n, int& nA, int& nB) { nA = (n + 1) / 2; nB = n - nA; }
+    /// The engage width law: split only at n >= min_t (never C=1..3 at the shipped min_t = 4) and only while
+    /// both halves fit the borrowing lane's window cap.
+    static bool pingpong_engageable(int n, int min_t, int lane_cap) {
+        return n >= min_t && n <= 2 * lane_cap;
+    }
+    /// The ownership posture open() resolves from a Config - pure, so the unit suite can grade the borrow
+    /// rules with no model, no CUDA context and no allocation.  A half-set RoPE pair is NOT a borrow: both
+    /// halves or neither, and the shipped owning path is what a half-set Config gets.
+    struct Posture {
+        bool owns_pool = true, owns_rope = true, owns_ple = true, owns_res = true;
+        bool owns_streams = true;
+        int mt_cap = strata::kernels::kWindowMaxT;
+    };
+    static Posture posture_for(const Config& c) {
+        Posture p;
+        p.owns_pool = (c.shared_pool == nullptr);
+        p.owns_rope = !(c.shared_rope_cos != nullptr && c.shared_rope_sin != nullptr);
+        p.owns_ple = (c.shared_ple == nullptr);
+        // §367: a hook that names another hook's ResidencyService never runs one of its own.  The predicate is
+        // static so the unit suite can grade the rule with no model and no CUDA context, exactly like the
+        // pool/RoPE/PLE rules above.
+        p.owns_res = (c.shared_res_svc == nullptr);
+        // §351: same law for the streams map - the predicate is the pointer alone.
+        p.owns_streams = (c.shared_streams == nullptr);
+        p.mt_cap = window_cap_for(c.window_max_t);
+        return p;
+    }
+    /// A live walk of every captured graph this hook still holds: cudaGraphGetNodes + cudaGraphNodeGetType over
+    /// each (T, layer) key.  The wait class is event-wait (0x07), stream-wait (0x08) and the batched-memop node
+    /// (CU_GRAPH_NODE_TYPE_BATCH_MEM_OP == 0x0c, the doorbell's spin); v007 §5 binds all three to 0, and
+    /// `batch_memop_nodes` is the 0x0c clause the M5-A gate reads on its own.
+    struct Census {
+        int64_t live_graphs = 0;             ///< (T, layer) graph objects held right now
+        int64_t nodes = 0;                   ///< cudaGraphGetNodes total across them
+        int64_t wait_nodes = 0;              ///< 0x07 | 0x08
+        int64_t batch_memop_nodes = 0;       ///< 0x0c
+        int64_t other_nodes = 0;             ///< not kernel / memcpy / memset
+        int64_t captures = 0;                ///< st_.graph_captures (one per full n_layers pass per key)
+        int64_t replays = 0;                 ///< st_.graph_replays (layer launches via cudaGraphLaunch)
+        int64_t eager_fallbacks = 0;         ///< st_.graph_eager_fallbacks
+        int64_t repatch_failures = 0;        ///< st_.graph_repatch_failures
+        int64_t spin_wait_nodes_at_capture = 0;   ///< st_.graph_spin_wait_nodes
+        /// Raw cudaGraphNodeGetType histogram (index = the enum value as an int).  The classification above is
+        /// the shipped capture census's mapping; the histogram is what a report quotes so the number is
+        /// auditable against the CUDA version the arm actually ran on.
+        int64_t type_hist[16] = {};
+    };
+    Census census() const;
 
     // ---- §342 M4-A: speculative verify, exact commit/rollback, and DFlash2 layer taps ------------------
     //
@@ -713,6 +857,14 @@ private:
     std::string err_;
 
     std::unordered_map<int64_t, StreamCtx> streams_;
+    // §351 (351 M5-A2): the map this hook actually consults.  &streams_ on the shipped owning path (the
+    // default member initializer, so an unopened hook and every existing caller are unchanged); open()
+    // rebinds it to Config::shared_streams when one is named, and owns_streams_ goes false.  Every internal
+    // lookup goes through sm() so the borrow is one decision at open(), not nineteen at the use sites.
+    std::unordered_map<int64_t, StreamCtx>* streams_p_ = &streams_;
+    bool owns_streams_ = true;
+    std::unordered_map<int64_t, StreamCtx>& sm() { return *streams_p_; }
+    const std::unordered_map<int64_t, StreamCtx>& sm() const { return *streams_p_; }
     std::vector<WindowRow> rows_;                 ///< the window in flight
     std::vector<int64_t> row_ctx_;                ///< window row -> &streams_ entry (stable pointer order)
     std::vector<int32_t> row_hit_win_;            ///< §331d: window row -> resident entries this layer (per-window scratch)
@@ -722,6 +874,12 @@ private:
     strata::kernels::PleTable ple_table_;         ///< shared across streams (host mapping)
     strata::core::ExpertDispatch disp_{};         ///< the CPU pool's adapter
     strata::kernels::cpu::ExpertPool* pool_ = nullptr;
+    // §366 (350 M5-A): who owns the three shared objects above.  With the Config borrow knobs at their
+    // defaults all three are true and close() is exactly the shipped teardown; a borrower sets the ones it
+    // borrows to false and its close() skips those frees.  `mt_cap_` is the window width open() sizes for
+    // (window_cap_for(cfg_.window_max_t)); alloc_window copies it into MT_ and the hit-path buffers use it.
+    bool owns_pool_ = true, owns_rope_ = true, owns_ple_ = true;
+    int mt_cap_ = 0;
     strata::kernels::PleConsts ple_consts_{};     ///< the artifact constants, overridden by the model file's
     strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;
@@ -822,6 +980,12 @@ public:
 private:
     strata::core::GpuPlanSink sink_{};         ///< the pool's plan output (host arrays below)
     ResidencyService res_svc_;   // §308 M1b: counts the routing, retargets the tier
+    // §367 (350 M5-A): the service this hook actually drives.  &res_svc_ unless Config::shared_res_svc named
+    // another hook's, in which case res_owner_ is false and this hook never opens, breaks or epoch-fires that
+    // service - it only notes its routing into it.  With the Config knob at its default this is &res_svc_ and
+    // every call below behaves exactly as the shipped single-owner path.
+    ResidencyService* res_svc_p_ = &res_svc_;
+    bool res_owner_ = true;
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout

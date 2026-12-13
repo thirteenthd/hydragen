@@ -514,7 +514,26 @@ struct Engine {
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
     int64_t next_req_id = 1;
+    // §351 (351 M5-A2): the opt-in 2-lane graphed ping-pong.  HYDRAGEN_V2_PINGPONG defaults 0: with it unset
+    // or =0 every field below stays at its initializer, E.hook_b is NEVER opened (0 B allocated for it),
+    // run_window_pingpong is never reached, and the shipped window path is byte-identical (law #4402).
+    bool pingpong = false;
+    int pp_min_t = 4;                       // HYDRAGEN_V2_PINGPONG_MIN_T, clamped >= 2: never splits C=1..3
+    bool hook_b_open = false;
+    CompositionHook hook_b;                 // borrows hook A's pool/RoPE/PLE/residency/streams map
+    cudaStream_t pp_stream_b_ = nullptr;    // lane B's compute stream (non-blocking)
+    cudaStream_t pp_side_a_ = nullptr, pp_side_b_ = nullptr;   // per-lane CPU-miss fetch streams
+    cudaEvent_t pp_ev_join_a_ = nullptr, pp_ev_fetch_a_ = nullptr;
+    cudaEvent_t pp_ev_join_b_ = nullptr, pp_ev_fetch_b_ = nullptr;
+    cudaEvent_t pp_ev_b_done_ = nullptr;    // orders hook A's residency epoch after lane B's last read
+    double hookb_vram_mib = 0.0;            // cudaMemGetInfo delta across hook_b.open()
+    int64_t pp_windows = 0, pp_capture_serial = 0, pp_rows_a = 0, pp_rows_b = 0, pp_res_refreshes = 0;
+    int64_t pp_last_epochs = 0, pp_last_swaps = 0;   // hook A's residency counters at the last refresh check
 };
+
+// §351 (351 M5-A2): tier-mutation refresh for the borrowing lane; defined next to run_window_pingpong,
+// declared here so the admission/coalesce/grow-back sites can call it.
+void pp_refresh_b(Engine& E);
 
 // ------------------------------------------------------------------ sampling
 // The sampled path keeps at most 64 candidates, exactly as the shipped engine's does: one pass over the row
@@ -1446,6 +1465,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
             ck_drain_res(E, "grow-back");
             if (!E.hook.try_grow_expert_tier(512ll << 20, 128ll << 20, E.ex.stream(), gerr))
                 std::fprintf(stderr, "v2 vram grow-back (§336-B2): failed: %s\n", gerr.c_str());
+            pp_refresh_b(E);   // §351 refresh point (c): grow-back moved the owner's residency map
         }
     }
 }
@@ -1637,6 +1657,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         ck_drain_res(E, "admission");   // §336-C2 (3): the guard retires tier segments; a batch writing them lands first
         if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
             std::fprintf(stderr, "v2 vram guard (§336-A): admission shrink failed: %s\n", gerr.c_str());
+        pp_refresh_b(E);   // §351 refresh point (c)
     }
     warn_vram_pressure();
     r.active = true;
@@ -2236,6 +2257,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             std::max<int64_t>(0, total_need * E.geo.bytes_per_token_all_layers() - pool_free);
         if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
             std::fprintf(stderr, "v2 vram guard (coalesce wave): shrink failed: %s\n", gerr.c_str());
+        pp_refresh_b(E);   // §351 refresh point (c)
     }
     {
         // §349 M3-3: the same shared predicate run_bulk_prefill_slot now calls - one arithmetic in one place,
@@ -2932,6 +2954,138 @@ int run_spec_window_multi(Engine& E) {
 }
 
 // ------------------------------------------------------------------ the window
+// §351 (351 M5-A2): the 2-lane graphed ping-pong, the 350 probe's proven lane loop (core_test
+// lanes_pingpong) lifted into serve.  One host thread walks the two lanes layer by layer: lane A on
+// E.ex.stream() through E.hook, lane B on pp_stream_b_ through E.hook_b, each lane's CPU-miss pool forked
+// onto its own side stream with the shipped ev_join/ev_fetch event pair, and a cudaStreamQuery flush after
+// every execute so the queued work is actually IN the driver before the thread walks over to the other
+// lane - that flush is what makes the two lanes overlap instead of the host serializing them.  Reached only
+// when the engage law in run_window says so; with HYDRAGEN_V2_PINGPONG unset this function never runs and
+// the shipped window below is byte-identical (law #4402).
+//
+// Two laws from 350 ride here verbatim:
+//   CAPTURE SAFETY - cudaStreamBeginCapture for a (T, layer) key runs inside execute() at layer 0.  If
+//   either lane lacks its captured key for its width, this ONE window runs serially (lane A whole, sync,
+//   then lane B whole, sync) so no two captures ever overlap across streams; the next window ping-pongs.
+//   RESIDENCY ORDERING - hook A owns the tier's single ResidencyService, and its finish_window is where the
+//   epoch moves expert slots.  Lane B finishes FIRST and its stream records pp_ev_b_done_, and E.ex.stream()
+//   waits on that event BEFORE hook A's finish_window: the epoch cannot move slots while stream B still has
+//   queued kernels reading them.  The reverse order is the race single-owner residency exists to kill.
+bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows,
+                         size_t nA, double& ms_out) {
+    const double t0 = now_ms();
+    const int L = (int) kCompiledGeometry.n_layers;
+    const std::vector<CompositionHook::WindowRow> rowsA(wrows.begin(),
+                                                        wrows.begin() + (std::ptrdiff_t) nA);
+    const std::vector<CompositionHook::WindowRow> rowsB(wrows.begin() + (std::ptrdiff_t) nA,
+                                                        wrows.end());
+    const size_t nB = rowsB.size();
+    const StreamDeviceTable tbl{};   // the paged path reads the per-stream tables, not this one
+    const cudaStream_t sA = E.ex.stream(), sB = E.pp_stream_b_;
+
+    if (!E.hook.graph_ready((int) nA) || !E.hook_b.graph_ready((int) nB)) {
+        // One serial warmup/capture window.  Lane A captures its (nA, layer) keys on stream A, then lane B
+        // captures its (nB, layer) keys on stream B, never at the same time.
+        ++E.pp_capture_serial;
+        if (!E.hook.begin_window(rowsA, sA, E.err)) {
+            std::printf("ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
+        for (int l = 0; l < L; ++l) {
+            E.hook.execute(l, tbl, sA);
+            if (!E.hook.all_resident(l)) {
+                cudaEventRecord(E.pp_ev_join_a_, sA);
+                cudaStreamWaitEvent(E.pp_side_a_, E.pp_ev_join_a_, 0);
+                E.hook.fetch(l, tbl, E.pp_side_a_);
+                cudaEventRecord(E.pp_ev_fetch_a_, E.pp_side_a_);
+                cudaStreamWaitEvent(sA, E.pp_ev_fetch_a_, 0);
+            }
+        }
+        if (!E.hook.finish_window(rowsA, sA, E.err)) {
+            std::printf("ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::printf("ERR pp sync A\n"); return false; }
+        if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
+            std::printf("ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
+        for (int l = 0; l < L; ++l) {
+            E.hook_b.execute(l, tbl, sB);
+            if (!E.hook_b.all_resident(l)) {
+                cudaEventRecord(E.pp_ev_join_b_, sB);
+                cudaStreamWaitEvent(E.pp_side_b_, E.pp_ev_join_b_, 0);
+                E.hook_b.fetch(l, tbl, E.pp_side_b_);
+                cudaEventRecord(E.pp_ev_fetch_b_, E.pp_side_b_);
+                cudaStreamWaitEvent(sB, E.pp_ev_fetch_b_, 0);
+            }
+        }
+        if (!E.hook_b.finish_window(rowsB, sB, E.err)) {
+            std::printf("ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sB) != cudaSuccess) { std::printf("ERR pp sync B\n"); return false; }
+    } else {
+        // The ping-pong itself: both begin_window calls first (they upload per-window state and gather the
+        // indexer on their own streams), then the layer-by-layer interleave.
+        const bool res_published = E.hook.residency_async_pending();
+        if (!E.hook.begin_window(rowsA, sA, E.err)) {
+            std::printf("ERR pp begin_window A: %s\n", E.err.c_str()); return false; }
+        // (b) A's begin_window polls the async publish at its front: if a pending batch went in, the
+        // incoming slots are now in the table and lane B's view must reload before it plans a single layer.
+        if (res_published && !E.hook.residency_async_pending()) {
+            E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
+        }
+        if (!E.hook_b.begin_window(rowsB, sB, E.err)) {
+            std::printf("ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
+        E.hook.execute(0, tbl, sA);
+        E.hook_b.execute(0, tbl, sB);
+        (void) cudaStreamQuery(sA); (void) cudaStreamQuery(sB);   // the capture law in code
+        for (int l = 0; l < L; ++l) {
+            if (!E.hook.all_resident(l)) {
+                cudaEventRecord(E.pp_ev_join_a_, sA);
+                cudaStreamWaitEvent(E.pp_side_a_, E.pp_ev_join_a_, 0);
+                E.hook.fetch(l, tbl, E.pp_side_a_);
+                cudaEventRecord(E.pp_ev_fetch_a_, E.pp_side_a_);
+                cudaStreamWaitEvent(sA, E.pp_ev_fetch_a_, 0);
+            }
+            if (l + 1 < L) { E.hook.execute(l + 1, tbl, sA); (void) cudaStreamQuery(sA); }
+            if (!E.hook_b.all_resident(l)) {
+                cudaEventRecord(E.pp_ev_join_b_, sB);
+                cudaStreamWaitEvent(E.pp_side_b_, E.pp_ev_join_b_, 0);
+                E.hook_b.fetch(l, tbl, E.pp_side_b_);
+                cudaEventRecord(E.pp_ev_fetch_b_, E.pp_side_b_);
+                cudaStreamWaitEvent(sB, E.pp_ev_fetch_b_, 0);
+            }
+            if (l + 1 < L) { E.hook_b.execute(l + 1, tbl, sB); (void) cudaStreamQuery(sB); }
+        }
+        // The epilogue order is the residency law: B first, event, then A's epoch.
+        if (!E.hook_b.finish_window(rowsB, sB, E.err)) {
+            std::printf("ERR pp finish_window B: %s\n", E.err.c_str()); return false; }
+        cudaEventRecord(E.pp_ev_b_done_, sB);
+        cudaStreamWaitEvent(sA, E.pp_ev_b_done_, 0);
+        if (!E.hook.finish_window(rowsA, sA, E.err)) {
+            std::printf("ERR pp finish_window A: %s\n", E.err.c_str()); return false; }
+        if (cudaStreamSynchronize(sA) != cudaSuccess) { std::printf("ERR pp sync A\n"); return false; }
+        // (a) A's finish_window is where the single ResidencyService fires its epoch (or launches a swap
+        // batch): whenever the epoch/swaps counters moved or an async batch is in flight, lane B reloads.
+        const auto& hs = E.hook.stats();
+        if (hs.res_epochs != E.pp_last_epochs || hs.res_swaps != E.pp_last_swaps ||
+            E.hook.residency_async_pending()) {
+            E.hook_b.refresh_residency(); ++E.pp_res_refreshes;
+        }
+        E.pp_last_epochs = hs.res_epochs; E.pp_last_swaps = hs.res_swaps;
+    }
+    if (E.hook.failed() || E.hook_b.failed()) {
+        std::printf("ERR pp hook: %s\n", E.hook.failed() ? E.hook.error().c_str()
+                                                         : E.hook_b.error().c_str());
+        return false;
+    }
+    ++E.pp_windows; E.pp_rows_a += (int64_t) nA; E.pp_rows_b += (int64_t) nB;
+    ms_out = now_ms() - t0;
+    return true;
+}
+
+// §351 (351 M5-A2): refresh point (c).  Anywhere the shipped loop mutates the tier outside a window -
+// bulk_close restoring it, the VRAM guard shrinking it, the elastic grow-back growing it - the owner's
+// residency map moved, and lane B's mirror must reload before it plans another layer.  Inert when the
+// ping-pong is off (law #4402: hook_b_open is false, nothing happens).
+void pp_refresh_b(Engine& E) {
+    if (E.hook_b_open) { E.hook_b.refresh_residency(); ++E.pp_res_refreshes; }
+}
+
 bool run_window(Engine& E) {
     // §343 M4-2: C1 engage / C4 safe fallback, before any row is built.  A pure single-slot decode window
     // drafts; every other window shape runs the standard path, and the first such window after a drafted
@@ -3152,11 +3306,37 @@ bool run_window(Engine& E) {
         std::fflush(stderr);
     }
     if (wrows.empty()) return true;
+    // §351 (351 M5-A2): the ping-pong engage law, evaluated per window.  All of: the knob is on and hook B
+    // opened; NOT the drafted-speculative combination (a drafted run is one whole-run row and its ring state
+    // belongs to one lane - the C1 draft path and the ping-pong are mutually exclusive by construction, and
+    // the spec pins that); wide enough (never C=1..3 at the shipped min_t = 4) and narrow enough for the two
+    // lane caps; a PURE decode window (every row is one fed token of a decoding stream) with distinct stream
+    // ids.  A window that fails any test runs the shipped path below verbatim.
+    bool pp = false;
+    size_t nA = 0;
+    if (E.pingpong && E.hook_b_open && !(E.draft_on && E.specpilot)) {
+        const int n = (int) wrows.size();
+        bool pure = true, distinct = true;
+        for (int a = 0; a < n && pure; ++a) {
+            if (wrows[a].pos < E.slots[(size_t) wrows[a].stream_id].prompt_tokens) pure = false;
+            for (int b = a + 1; b < n; ++b)
+                if (wrows[a].stream_id == wrows[b].stream_id) { distinct = false; break; }
+        }
+        if (pure && distinct &&
+            CompositionHook::pingpong_engageable(n, E.pp_min_t, E.hook_b.window_cap())) {
+            int a_i = 0, b_i = 0;
+            CompositionHook::pingpong_split(n, a_i, b_i);
+            pp = true; nA = (size_t) a_i;
+        }
+    }
+    WideBatchExecutor::Stats st;
+    if (pp) {
+        if (!run_window_pingpong(E, wrows, nA, st.ms_window)) return false;
+    } else {
     StepBatch batch; batch.rows = srows;
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
         std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
     }
-    WideBatchExecutor::Stats st;
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
         std::printf("ERR run: %s\n", E.err.c_str()); return false;
     }
@@ -3164,6 +3344,7 @@ bool run_window(Engine& E) {
         std::printf("ERR finish_window: %s\n", E.err.c_str()); return false;
     }
     if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { std::printf("ERR sync\n"); return false; }
+    }
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
@@ -3269,14 +3450,19 @@ bool run_window(Engine& E) {
         // happens to be right (the block stops at the prompt's last cell) but every other row of the block is
         // the wrong row's distribution.  head_logits_ holds one row per window row; read it by row index, the
         // way the standalone harness does.
-        const float* lg = E.hook.logits_row(wi);
+        // §351 (351 M5-A2): rows nA..n-1 of a ping-pong window were produced by E.hook_b, at row index
+        // wi - nA in ITS window buffers.  With pp false (every shipped window, PINGPONG=0 or not) hk is
+        // E.hook and ri is wi - the shipped reads exactly.
+        CompositionHook* hk = (pp && wi >= nA) ? &E.hook_b : &E.hook;
+        const size_t ri = (pp && wi >= nA) ? wi - nA : wi;
+        const float* lg = hk->logits_row(ri);
         // §346 M4-4A: with the GPU Top-64 lever ON the row's exact top-64 already sits in host memory - the
         // stage-2 kernel wrote it into mapped pinned and the ex sync above drained it - so the 993 KB D2H is
         // gone and the read-back telemetry carries the actual post-sync topk-read + sample time.  With the
         // lever OFF every call, order and measurement below is the shipped one exactly.
-        const bool gtopk = E.hook.gpu_topk_enabled();
-        const float* tv = gtopk ? E.hook.topk_val_row(wi) : nullptr;
-        const int32_t* ti = gtopk ? E.hook.topk_id_row(wi) : nullptr;
+        const bool gtopk = hk->gpu_topk_enabled();
+        const float* tv = gtopk ? hk->topk_val_row(ri) : nullptr;
+        const int32_t* ti = gtopk ? hk->topk_id_row(ri) : nullptr;
         const bool pr_last = prd && fed + 1 == r.prompt_tokens;   // §336-C1 (5): the row that answers token one
         const double pr_h0 = pr_last ? now_ms() : 0.0;
         // §336-C2 (1): a row that emits nothing has no logits to read, no token to sample and no answer to
@@ -3660,6 +3846,51 @@ int main(int argc, char** argv) {
     std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
     if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
 
+    // §351 (351 M5-A2): the opt-in second lane.  HYDRAGEN_V2_PINGPONG defaults 0 (env_bool, so =0 really
+    // turns it off), and with it off NOTHING below allocates: E.hook_b stays closed, no streams or events are
+    // created, hookb_vram_mib stays 0.0, and the census prints on=0 windows=0 - the shipped serve,
+    // byte-identical (law #4402).  With it on, hook B borrows every shared thing from hook A - the CPU expert
+    // pool, the RoPE tables, the PLE table, the single ResidencyService, and the streams map itself, so one
+    // bind_stream/update_pages surface covers both lanes and no per-stream staging is ever duplicated - and
+    // owns only its window buffers, its publish events and its captured graphs, exactly the split the 350
+    // probe certified.
+    E.pingpong = env_bool("HYDRAGEN_V2_PINGPONG", false);
+    E.pp_min_t = (int) std::max<int64_t>(2, env_i64("HYDRAGEN_V2_PINGPONG_MIN_T", 4));
+    if (E.pingpong) {
+        CompositionHook::Config bc = hc;
+        bc.shared_pool = E.hook.expert_pool();
+        bc.shared_rope_cos = const_cast<float*>(E.hook.rope_cos());
+        bc.shared_rope_sin = const_cast<float*>(E.hook.rope_sin());
+        bc.shared_ple = E.hook.ple_table();
+        bc.shared_res_svc = E.hook.residency_service();
+        bc.shared_streams = &E.hook.streams_map();
+        bc.window_max_t = 4;                 // lane cap: C4 -> 2+2 ... C8 -> 4+4, all inside kGraphMaxT
+        bc.residency.enabled = false;        // hook A owns the epoch; hook B only mirrors its view
+        size_t pf0 = 0, pt0 = 0, pf1 = 0, pt1 = 0;
+        cudaMemGetInfo(&pf0, &pt0);
+        if (!E.hook_b.open(E.mc, E.kv, E.states, bc, E.err)) {
+            std::fprintf(stderr, "ERR hook_b open: %s\n", E.err.c_str()); return 3;
+        }
+        cudaMemGetInfo(&pf1, &pt1);
+        E.hookb_vram_mib = (double) (pf0 - pf1) / (1024.0 * 1024.0);
+        E.hook_b_open = true;
+        if (cudaStreamCreateWithFlags(&E.pp_stream_b_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&E.pp_side_a_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&E.pp_side_b_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&E.pp_ev_join_a_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&E.pp_ev_fetch_a_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&E.pp_ev_join_b_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&E.pp_ev_fetch_b_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&E.pp_ev_b_done_, cudaEventDisableTiming) != cudaSuccess) {
+            std::fprintf(stderr, "ERR pingpong lane alloc: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 3;
+        }
+        std::fprintf(stderr, "hydragen v2 serve: 351 M5-A2 ping-pong ON - min_t %d, lane cap %d, "
+                             "hook_b borrows pool/rope/ple/res_svc/streams, hookb_vram_mib %.1f\n",
+                     E.pp_min_t, E.hook_b.window_cap(), E.hookb_vram_mib);
+        std::fflush(stderr);
+    }
+
     // The end-of-reply ids for this tokenizer family (the same set serve/server.py's end_token_ids derives).
     E.eos_ids = {248046, 248044};
     if (!o.eos_ids.empty()) {
@@ -3855,6 +4086,7 @@ int main(int argc, char** argv) {
                 const double tele_c0 = v2_tele() ? now_ms() : 0.0;
                 const double pr_c0 = prime_diag() ? now_ms() : 0.0;
                 const bool okc = E.hook.bulk_close(E.ex.stream(), cerr);
+                pp_refresh_b(E);   // §351 refresh point (c): bulk_close restored the tier, the map moved
                 if (prime_diag()) {
                     // One close serves the whole pass; every slot that bulked in it carries it, because the
                     // prime line is per request.  pr_t_close anchors the tail-window span below.
@@ -3892,6 +4124,7 @@ int main(int argc, char** argv) {
             std::string gerr;
             if (!E.hook.ensure_vram_headroom(512ll << 20, gerr))
                 std::fprintf(stderr, "v2 vram guard (§336-A): window shrink failed: %s\n", gerr.c_str());
+            pp_refresh_b(E);   // §351 refresh point (c)
         }
         if (!run_window(E)) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
@@ -4019,6 +4252,27 @@ int main(int argc, char** argv) {
                      (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
                      (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
                      (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
+        // §351 (351 M5-A2): the ping-pong's own census line, a SIBLING of the graph line above and never
+        // folded into it, so a PINGPONG=0 run's numbers cannot move.  With the knob off every field prints 0
+        // and hookb_vram_mib prints 0.0 - lane B was never opened and allocated nothing.  `windows` counts the
+        // windows that actually ping-ponged; `capture_serial` the windows that ran serially under the
+        // capture-safety law (one per new lane width, then zero); the graph_b_* fields are hook B's own
+        // census - graph_b_spin and graph_b_eager must be 0 on the live-smoke clause; res_refreshes counts
+        // lane B's residency reloads (the coherence law's visible cost).
+        {
+            const CompositionHook::Census bc =
+                E.hook_b_open ? E.hook_b.census() : CompositionHook::Census{};
+            std::fprintf(stderr, "v2 serve pingpong: on=%d min_t=%d windows=%lld capture_serial=%lld "
+                                 "rows_a=%lld rows_b=%lld hookb_vram_mib=%.1f graph_b_captures=%lld "
+                                 "graph_b_replays=%lld graph_b_eager=%lld graph_b_repatch_fail=%lld "
+                                 "graph_b_spin=%lld res_refreshes=%lld\n",
+                         (int) E.pingpong, E.pp_min_t, (long long) E.pp_windows,
+                         (long long) E.pp_capture_serial, (long long) E.pp_rows_a,
+                         (long long) E.pp_rows_b, E.hookb_vram_mib,
+                         (long long) bc.captures, (long long) bc.replays,
+                         (long long) bc.eager_fallbacks, (long long) bc.repatch_failures,
+                         (long long) bc.spin_wait_nodes_at_capture, (long long) E.pp_res_refreshes);
+        }
         // §344 M4-3A: the speculative-window graph's own census, a SIBLING of the line above and never folded
         // into it, so a non-spec window's numbers cannot move.  Every field is 0 with SPEC OFF: no spec window
         // exists, so no spec graph is captured, replayed or patched.  `spec_repatches` counts the LAYERS whose
@@ -4136,6 +4390,22 @@ int main(int argc, char** argv) {
     // in on its own, rather than leaving the next reader to read /proc.
     const bool vtrace = getenv("HYDRAGEN_V2_SERVE_TRACE") != nullptr;
     auto step = [&](const char* what) { if (vtrace) std::fprintf(stderr, "close: %s\n", what); };
+    // §351 (351 M5-A2): lane B goes first and hardest: its close() destroys its captured graphs (which name
+    // pp_stream_b_) and frees only what it owns - its borrowed streams, pool, RoPE, PLE and residency service
+    // stay owned by hook A and go with the shipped closes below.  With the knob off hook_b_open is false and
+    // every handle here is null: the shipped teardown, byte-identical.
+    if (E.hook_b_open) {
+        step("hook_b");  E.hook_b.close();
+        E.hook_b_open = false;
+    }
+    if (E.pp_stream_b_) cudaStreamDestroy(E.pp_stream_b_);
+    if (E.pp_side_a_)   cudaStreamDestroy(E.pp_side_a_);
+    if (E.pp_side_b_)   cudaStreamDestroy(E.pp_side_b_);
+    if (E.pp_ev_join_a_)  cudaEventDestroy(E.pp_ev_join_a_);
+    if (E.pp_ev_fetch_a_) cudaEventDestroy(E.pp_ev_fetch_a_);
+    if (E.pp_ev_join_b_)  cudaEventDestroy(E.pp_ev_join_b_);
+    if (E.pp_ev_fetch_b_) cudaEventDestroy(E.pp_ev_fetch_b_);
+    if (E.pp_ev_b_done_)  cudaEventDestroy(E.pp_ev_b_done_);
     step("executor");   E.ex.close();
     step("hook");       E.hook.close();
     step("kv");         E.kv.close();

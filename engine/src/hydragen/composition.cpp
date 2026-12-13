@@ -134,6 +134,30 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     gpu_topk_ = cfg.gpu_topk;
     std::fprintf(stderr, "hydragen v2 composition: 346 M4-4A - GPU_TOPK %d (0 = the shipped full-row "
                          "D2D + CPU sample_row path)\n", (int) gpu_topk_);
+    // §366 (350 M5-A): the borrow posture, resolved once here.  With every Config borrow knob at its default
+    // (nullptr / 0) this is the shipped owning path exactly: owns_* all true, mt_cap_ = kWindowMaxT = 16, and
+    // every allocation and free below behaves as it did before.  A second hook that passes shared_pool +
+    // shared_rope_cos/sin borrows instead of building, and its close() skips those frees.
+    {   // the same arithmetic, through the one predicate the unit suite grades (posture_for)
+        const Posture p = posture_for(cfg_);
+        mt_cap_ = p.mt_cap; owns_pool_ = p.owns_pool; owns_rope_ = p.owns_rope; owns_ple_ = p.owns_ple;
+        // §351 (351 M5-A2): the streams borrow, resolved here and nowhere else.  Default nullptr keeps
+        // streams_p_ at &streams_ (the shipped map) and owns_streams_ true; naming another hook's map makes
+        // every lookup below - begin_window's bind check, the graph signature, update_pages, save/load_state -
+        // read the OWNER's streams, and close() skips the per-stream frees.
+        owns_streams_ = p.owns_streams;
+        if (!owns_streams_) streams_p_ = cfg_.shared_streams;
+    }
+    std::fprintf(stderr, "hydragen v2 composition: 366 M5-A borrow posture - pool %s rope %s ple %s, "
+                         "window_max_t %d -> MT_ %d (own = built here, borrow = the owner frees it)\n",
+                 owns_pool_ ? "own" : "BORROW", owns_rope_ ? "own" : "BORROW",
+                 owns_ple_ ? "own" : "BORROW", cfg_.window_max_t, mt_cap_);
+    // §351: the streams axis prints on its own line and ONLY when borrowed, so the shipped (PINGPONG=0) serve
+    // log keeps the 366 line byte-for-byte - the parity driver diffs these lines.
+    if (!owns_streams_)
+        std::fprintf(stderr, "hydragen v2 composition: 351 M5-A2 streams borrow - streams BORROW, "
+                             "window_max_t %d -> MT_ %d (the owner binds, unbinds and frees)\n",
+                     cfg_.window_max_t, mt_cap_);
     // §336-C1: the decode-parity switches, read once here (never per layer).  Default-ON, and every one of
     // them restores the 10e9ab46 path exactly at =0 (rule #4402): DEC_FAST off keeps the blocking hit-event
     // wait, the host miss-zeroing and the standalone moe_hit_add; PCIE_STAGED off keeps pcie_mode 1;
@@ -175,7 +199,23 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
-    res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
+    // §367 (350 M5-A): ONE service per tier.  A hook that names Config::shared_res_svc feeds that service with
+    // its routing and never fires a swap of its own; the owner alone retargets the tier, and the borrower
+    // reloads its own residency view with refresh_residency() after each epoch advance.  A borrower that also
+    // asked for its own epoch cadence would be a bug in the caller, not a configuration, so it is refused here
+    // rather than silently downgraded.
+    res_owner_ = (cfg_.shared_res_svc == nullptr);
+    if (!res_owner_ && cfg_.residency.enabled) {
+        err = "CompositionHook: a hook with Config::shared_res_svc must leave Config::residency disabled "
+              "(single-owner residency, 367)";
+        return false;
+    }
+    res_svc_p_ = res_owner_ ? &res_svc_ : cfg_.shared_res_svc;
+    if (res_owner_)
+        res_svc_.open(cfg_.residency, model.geometry().n_layers, model.geometry().n_expert);
+    std::fprintf(stderr, "hydragen v2 composition: 367 residency - owner %d cadence %lld max_swaps %lld\n",
+                 (int) res_owner_, (long long) (res_owner_ ? cfg_.residency.epoch_windows : 0),
+                 (long long) (res_owner_ ? cfg_.residency.max_swaps_per_epoch : 0));
     const sc::ModelGeometry& g = model.geometry();
 
     // The co-paged indexer stores POOLED FP16 rows (§308); the kernels read the flag from the environment at
@@ -252,8 +292,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     topk_ = g.n_expert_used;
 
     // The CPU expert pool: the same adapter the shipped drive uses, minus the tier (parity: no cache, no
-    // residency - every routed expert is computed by the pool).
-    pool_ = new sk::cpu::ExpertPool(cfg.pool_threads);
+    // residency - every routed expert is computed by the pool).  §366: a borrower takes the owner's pool
+    // instead of building its own - the ping-pong probe is single-threaded, so the two lanes enter the pool
+    // one at a time and the shared pool needs no lock.
+    pool_ = owns_pool_ ? new sk::cpu::ExpertPool(cfg.pool_threads) : cfg_.shared_pool;
     disp_.pool = pool_;
     disp_.src = &model.expert_source();
     disp_.n_expert = g.n_expert;
@@ -282,7 +324,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         static const char* const rp_env = std::getenv("STRATA_ROUTE_PRIOR");
         route_prior_ = strata::route_prior_resolve(rp_env, false, false, 0.0);
         res_dirty_ = true;
-        const int64_t cap = (int64_t) sk::kWindowMaxT * topk_;
+        const int64_t cap = (int64_t) mt_cap_ * topk_;
         // The pool writes every plan array unconditionally - start2[fetches] included, even with no PCIe share -
         // so the block carries all of them: counts(4), start(cap+1), dst(cap), tok(cap), ptr(cap)+ptr2(cap) as
         // u64 pairs, start2(cap+1), dst2(64) as u64 pairs.
@@ -362,16 +404,16 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                          (long long) sink_.staging_cap, (long long) pcie_layers, (long long) g.n_layers);
         }
         if (cudaMalloc((void**) &plan_dev_, h_plan_.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void**) &hit_out_, (size_t) sk::kWindowMaxT * topk_ * g.n_embd * 4) != cudaSuccess ||
-            cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) sk::kWindowMaxT * topk_, g.n_ff)) != cudaSuccess ||
-            cudaMalloc(&nat_xq_win_, (size_t) sk::kWindowMaxT * (g.n_embd / 32) * 36) != cudaSuccess ||
+            cudaMalloc((void**) &hit_out_, (size_t) mt_cap_ * topk_ * g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc(&hit_scratch_, sk::native_expert_scratch_bytes((int64_t) mt_cap_ * topk_, g.n_ff)) != cudaSuccess ||
+            cudaMalloc(&nat_xq_win_, (size_t) mt_cap_ * (g.n_embd / 32) * 36) != cudaSuccess ||
             cudaEventCreate(&ev_hit_a_) != cudaSuccess || cudaEventCreate(&ev_hit_b_) != cudaSuccess) {
             err = "CompositionHook: the hit path could not allocate"; close(); return false;
         }
         const auto& lay = sk::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any_ = had_gu_any_ || lay.fmt[l].had_gu;
         if (had_gu_any_) {
-            if (cudaMalloc((void**) &nat_xr_win_, (size_t) sk::kWindowMaxT * g.n_embd * 4) != cudaSuccess) {
+            if (cudaMalloc((void**) &nat_xr_win_, (size_t) mt_cap_ * g.n_embd * 4) != cudaSuccess) {
                 err = "CompositionHook: the Hadamard staging failed"; close(); return false;
             }
             had_sx_ = (const float*) sk::hadamard_device_signs(sk::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
@@ -380,21 +422,38 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         }
     }
 
-    if (!cfg_.ple_gguf.empty()) {
+    if (!owns_ple_) {
+        // §366 (350 M5-A): the borrower maps nothing - the owner's PLE shard is the same read-only table, and
+        // the ping-pong's issue/collect pair is self-contained per row and runs on one host thread, so two
+        // hooks sharing it never interleave inside a row.  close() leaves the borrowed table alone.
+        if (!cfg_.shared_ple->is_open()) {
+            err = "CompositionHook: the borrowed PLE table is not open";
+            if (owns_pool_) delete pool_;
+            pool_ = nullptr;
+            return false;
+        }
+    } else if (!cfg_.ple_gguf.empty()) {
         sk::PleIoOptions pio;   // default: mmap the second shard
         if (!ple_table_.open(cfg_.ple_gguf, err, pio)) {
             err = "CompositionHook: PLE table open: " + err;
-            delete pool_; pool_ = nullptr;
+            if (owns_pool_) delete pool_;
+            pool_ = nullptr;
             return false;
         }
     }
 
     // One RoPE table for the hook's capacity, shared by every stream's QsaStates (float64-built on the host).
-    if (cudaMalloc((void**) &rope_cos_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess ||
-        cudaMalloc((void**) &rope_sin_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess) {
-        err = "CompositionHook: the RoPE tables failed"; close(); return false;
-    }
-    {
+    // §366: with both shared_rope_cos and shared_rope_sin set the hook borrows the owner's tables - same
+    // capacity, same rope config, so the numbers are identical and the VRAM is not paid twice.  The owner
+    // already registered them with sk::rope_table_set (a process-global), so the borrower skips that too.
+    if (!owns_rope_) {
+        rope_cos_ = cfg_.shared_rope_cos;
+        rope_sin_ = cfg_.shared_rope_sin;
+    } else {
+        if (cudaMalloc((void**) &rope_cos_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess ||
+            cudaMalloc((void**) &rope_sin_, (size_t) cfg.max_cells * (sh_.n_rot / 2) * 4) != cudaSuccess) {
+            err = "CompositionHook: the RoPE tables failed"; close(); return false;
+        }
         std::vector<float> hc((size_t) cfg.max_cells * (sh_.n_rot / 2)), hs((size_t) cfg.max_cells * (sh_.n_rot / 2));
         sk::build_rope_table((int) sh_.n_rot, rope_, (int) cfg.max_cells, hc.data(), hs.data());
         cudaMemcpy(rope_cos_, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
@@ -423,7 +482,7 @@ bool CompositionHook::alloc_window(std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
                   HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads,
                   ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
-    MT_ = sk::kWindowMaxT;
+    MT_ = mt_cap_;   // §366: window_cap_for(cfg_.window_max_t); kWindowMaxT unless a lane asked for less
     cap_ = sk::qsa_selection_width(sk::kTopkMaxCells, sh_);
     max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
     attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
@@ -620,7 +679,10 @@ void CompositionHook::close() {
     // §336-C2 (3): a batch still moving bytes lands before anything here is torn down - the events it is
     // tracked by are destroyed at the bottom of this function, and the residency table it publishes into is
     // the one the tier's own close reads.
-    if (open_ && res_svc_.async_pending()) {
+    // §367: only the OWNER drains.  A borrowing hook has no batch of its own (it never fires a swap), and
+    // draining the owner's service through the borrower would publish the owner's pending pairs into the
+    // borrower's private res_ - exactly the stale-map failure single-owner residency exists to prevent.
+    if (open_ && res_owner_ && res_svc_.async_pending()) {
         std::string derr;
         if (!res_svc_.drain_async(model_->experts(), res_, derr))
             std::fprintf(stderr, "hydragen v2 composition: %s\n", derr.c_str());
@@ -649,8 +711,13 @@ void CompositionHook::close() {
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
-    for (auto& e : streams_) free_stream(e.second);
-    streams_.clear();
+    // §351 (351 M5-A2): a borrower never frees what it did not bind.  The owner's streams outlive this hook's
+    // close(); the serve loop unbinds them on the owner.  With owns_streams_ true (the shipped path) this is
+    // the shipped teardown verbatim.
+    if (owns_streams_) {
+        for (auto& e : streams_) free_stream(e.second);
+        streams_.clear();
+    }
     // §342 M4-A: the tap capture buffer belongs to enable_taps, not to open() - with the taps never asked for
     // these are already null and this costs nothing.  The per-stream rollback buffers went with free_stream.
     if (tap_dev_) cudaFree(tap_dev_);
@@ -675,17 +742,24 @@ void CompositionHook::close() {
     // every tier release, and it exists only when pcie_frac > 0 && pcie_staged_.
     if (pcie_staging_) cudaFree(pcie_staging_);
     pcie_staging_ = nullptr; pcie_staging_cap_ = 0;
-    if (rope_cos_) { cudaFree(rope_cos_); rope_cos_ = nullptr; }
-    if (rope_sin_) { cudaFree(rope_sin_); rope_sin_ = nullptr; }
-    if (ple_table_.is_open()) ple_table_.close();
-    delete pool_; pool_ = nullptr;
+    // §366 (350 M5-A): a borrower never frees what it did not build.  The pointers still go null, so a second
+    // close() of the same hook stays as inert as it always was, and the owner's pool / RoPE tables / PLE shard
+    // outlive every borrower's teardown.
+    if (owns_rope_) {
+        if (rope_cos_) cudaFree(rope_cos_);
+        if (rope_sin_) cudaFree(rope_sin_);
+    }
+    rope_cos_ = nullptr; rope_sin_ = nullptr;
+    if (owns_ple_ && ple_table_.is_open()) ple_table_.close();
+    if (owns_pool_) delete pool_;
+    pool_ = nullptr;
     disp_ = sc::ExpertDispatch{};
     open_ = false;
 }
 
 bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err) {
     if (!open_) { err = "CompositionHook::bind_stream: not open"; return false; }
-    if (streams_.count(stream_id)) { err = "CompositionHook::bind_stream: already bound"; return false; }
+    if (sm().count(stream_id)) { err = "CompositionHook::bind_stream: already bound"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
     StreamCtx c{};
     c.id = stream_id;
@@ -812,9 +886,9 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     if (cudaMalloc((void**) &c.logits, (size_t) g.n_vocab * 4) != cudaSuccess) {
         err = "CompositionHook: the logits buffer failed"; free_stream(c); return false;
     }
-    auto [it, ok] = streams_.emplace(stream_id, c);
+    auto [it, ok] = sm().emplace(stream_id, c);
     if (!ok) { free_stream(it->second); err = "CompositionHook::bind_stream: emplace failed"; return false; }
-    if (!update_pages(stream_id, pages, err)) { free_stream(it->second); streams_.erase(it); return false; }
+    if (!update_pages(stream_id, pages, err)) { free_stream(it->second); sm().erase(it); return false; }
     return true;
 }
 
@@ -844,8 +918,8 @@ void CompositionHook::free_stream(StreamCtx& c) {
 }
 
 void CompositionHook::unbind_stream(int64_t stream_id) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return;
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return;
     // §337 (2), Option A: free_stream below cudaFrees the per-stream staging a captured graph names (page_table,
     // the four indexer buffers, the fp32 GDN scratch, the pinned PLE staging).  The graphs are NOT destroyed -
     // they are keyed by T and reused for the hook's lifetime - so what matters is that no replay may run against
@@ -853,7 +927,7 @@ void CompositionHook::unbind_stream(int64_t stream_id) {
     // pointers in before it launches.
     invalidate_graph_sigs();
     free_stream(it->second);
-    streams_.erase(it);
+    sm().erase(it);
 }
 
 // ---- §337 (2), Option A: the per-layer decode graph, captured once per (T, layer) and repatched ----------
@@ -954,9 +1028,50 @@ int64_t CompositionHook::graph_active_keys() const {
     return n;
 }
 
+// §366 (350 M5-A): the live census.  A gate clause that says "spin-wait nodes 0" should be able to ask the
+// graphs that are actually installed at the end of an arm, not only the ones counted at capture time: this
+// walks every (T, layer) graph object the hook still holds, cudaGraphGetNodes over each, cudaGraphNodeGetType
+// over each node, and classifies with the SAME raw values the capture census uses (0x07 event wait, 0x08
+// stream wait, 0x0c the batched-memop/doorbell class), while also keeping the raw histogram so the report can
+// show which enum values this CUDA actually produced.  Read-only: no launch, no patch, no allocation beyond a
+// scratch node list per graph.
+CompositionHook::Census CompositionHook::census() const {
+    Census c;
+    const int64_t n_layers = model_->geometry().n_layers;
+    for (int t = 1; t <= kGraphMaxT; ++t) {
+        if (!graph_[t].valid) continue;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const cudaGraph_t gr = graph_[t].layer[l].graph;
+            if (!gr) continue;
+            ++c.live_graphs;
+            size_t n = 0;
+            if (cudaGraphGetNodes(gr, nullptr, &n) != cudaSuccess) continue;
+            std::vector<cudaGraphNode_t> nodes(n);
+            if (n && cudaGraphGetNodes(gr, nodes.data(), &n) != cudaSuccess) continue;
+            c.nodes += (int64_t) n;
+            for (cudaGraphNode_t nd : nodes) {
+                cudaGraphNodeType ty;
+                if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) { ++c.other_nodes; continue; }
+                const int raw = (int) ty;
+                if (raw >= 0 && raw < 16) ++c.type_hist[raw];
+                if (raw == 0x07 || raw == 0x08) ++c.wait_nodes;
+                else if (raw == 0x0c) ++c.batch_memop_nodes;
+                else if (ty != cudaGraphNodeTypeKernel && ty != cudaGraphNodeTypeMemcpy &&
+                         ty != cudaGraphNodeTypeMemset) ++c.other_nodes;
+            }
+        }
+    }
+    c.captures = st_.graph_captures;
+    c.replays = st_.graph_replays;
+    c.eager_fallbacks = st_.graph_eager_fallbacks;
+    c.repatch_failures = st_.graph_repatch_failures;
+    c.spin_wait_nodes_at_capture = st_.graph_spin_wait_nodes;
+    return c;
+}
+
 void CompositionHook::invalidate_indexer(int64_t stream_id) {
-    auto it = streams_.find(stream_id);
-    if (it != streams_.end()) it->second.idx_dirty = true;
+    auto it = sm().find(stream_id);
+    if (it != sm().end()) it->second.idx_dirty = true;
 }
 
 // ============================================================================ §342 M4-A
@@ -1057,28 +1172,28 @@ void CompositionHook::free_spec_snap(StreamCtx& c) {
 }
 
 bool CompositionHook::spec_pending(int64_t stream_id) const {
-    auto it = streams_.find(stream_id);
-    return it != streams_.end() && it->second.spec_pending;
+    auto it = sm().find(stream_id);
+    return it != sm().end() && it->second.spec_pending;
 }
 
 int CompositionHook::spec_run_len(int64_t stream_id) const {
-    auto it = streams_.find(stream_id);
-    return it != streams_.end() ? (int) it->second.spec_k : 0;
+    auto it = sm().find(stream_id);
+    return it != sm().end() ? (int) it->second.spec_k : 0;
 }
 
 int64_t CompositionHook::spec_first(int64_t stream_id) const {
-    auto it = streams_.find(stream_id);
-    return it != streams_.end() ? it->second.spec_first : -1;
+    auto it = sm().find(stream_id);
+    return it != sm().end() ? it->second.spec_first : -1;
 }
 
 int64_t CompositionHook::spec_snap_bytes(int64_t stream_id) const {
-    auto it = streams_.find(stream_id);
-    return it != streams_.end() ? it->second.spec_snap_bytes : 0;
+    auto it = sm().find(stream_id);
+    return it != sm().end() ? it->second.spec_snap_bytes : 0;
 }
 
 int64_t CompositionHook::spec_snap_bytes_total() const {
     int64_t t = 0;
-    for (const auto& e : streams_) t += e.second.spec_snap_bytes;
+    for (const auto& e : sm()) t += e.second.spec_snap_bytes;
     return t;
 }
 
@@ -1089,8 +1204,8 @@ int64_t CompositionHook::spec_snap_bytes_total() const {
 
 bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStream_t s, std::string& err) {
     if (!open_) { err = "commit_speculative: the hook is not open"; return false; }
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) { err = "commit_speculative: the stream is not bound"; return false; }
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) { err = "commit_speculative: the stream is not bound"; return false; }
     StreamCtx& c = it->second;
     if (!c.spec_pending) { err = "commit_speculative: this stream has no speculative run awaiting a commit"; return false; }
     if (n_keep < 1 || n_keep > c.spec_k) {
@@ -1262,7 +1377,7 @@ bool CompositionHook::graph_eligible(int t) const {
     // Distinct stream ids: the capture bakes row t's per-stream pointers into slot t of every window buffer, so
     // a window that repeats a stream would need a per-row ordering the T key alone does not describe.
     for (int a = 0; a < t; ++a) {
-        if (streams_.find(rows_[(size_t) a].stream_id) == streams_.end()) return false;
+        if (sm().find(rows_[(size_t) a].stream_id) == sm().end()) return false;
         for (int b = a + 1; b < t; ++b)
             if (rows_[(size_t) a].stream_id == rows_[(size_t) b].stream_id) return false;
     }
@@ -1281,8 +1396,8 @@ uint64_t CompositionHook::graph_sig(int t) const {
     mix((uint64_t) t);
     for (int r = 0; r < t; ++r) {
         const WindowRow& w = rows_[(size_t) r];
-        auto it = streams_.find(w.stream_id);
-        if (it == streams_.end()) return 0;
+        auto it = sm().find(w.stream_id);
+        if (it == sm().end()) return 0;
         mix((uint64_t) (uintptr_t) w.stream_id);
         const StreamCtx& c = it->second;
         mix((uint64_t) (uintptr_t) c.ple.hist);
@@ -1316,8 +1431,8 @@ int CompositionHook::graph_shape(int t) const {
     mix(ple_table_.is_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
     for (int r = 0; r < t; ++r) {
-        auto it = streams_.find(rows_[(size_t) r].stream_id);
-        if (it == streams_.end()) return -1;
+        auto it = sm().find(rows_[(size_t) r].stream_id);
+        if (it == sm().end()) return -1;
         const StreamCtx& c = it->second;
         // Only what changes WHICH BRANCHES launch.  The per-stream ADDRESSES are not here (the edit table
         // rewrites them) and neither is `max_cells` (the edit table rewrites that value too): mixing them in
@@ -1379,10 +1494,14 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
     return false;
 #else
     GraphLayer& gl = graph_[t].layer[(size_t) layer];
-    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    // The refusal reason goes INTO the message, not into the bit bucket: an async fault from an earlier call
+    // poisons the context and shows up here as a capture refusal, so "begin capture refused" alone sends the
+    // reader hunting in the wrong direction.  350 M5-A hit exactly that.
+    const cudaError_t beg = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+    if (beg != cudaSuccess) {
         (void) cudaGetLastError();
         err_ = "graph capture T=" + std::to_string(t) + " layer " + std::to_string(layer) +
-               ": begin capture refused";
+               ": begin capture refused (" + cudaGetErrorString(beg) + ")";
         return false;
     }
     execute_pre_body(layer, s);
@@ -1431,8 +1550,8 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
     // write one row's pointer over another's.
     std::vector<void*> dyn((size_t) t * kDynSlots, nullptr);
     for (int r = 0; r < t; ++r) {
-        auto it = streams_.find(rows_[(size_t) r].stream_id);
-        if (it == streams_.end()) { drop(); err_ = "graph capture: a row is unbound"; return false; }
+        auto it = sm().find(rows_[(size_t) r].stream_id);
+        if (it == sm().end()) { drop(); err_ = "graph capture: a row is unbound"; return false; }
         void* s_[kDynSlots];
         dyn_slots(dyn_for(layer, it->second), s_);
         for (int k = 0; k < kDynSlots; ++k) {
@@ -1551,8 +1670,8 @@ bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
     void* dyn[(size_t) kGraphMaxT * kDynSlots];
     for (size_t i = 0; i < (size_t) t * kDynSlots; ++i) dyn[i] = nullptr;
     for (int r = 0; r < t; ++r) {
-        auto it = streams_.find(rows_[(size_t) r].stream_id);
-        if (it == streams_.end()) return false;
+        auto it = sm().find(rows_[(size_t) r].stream_id);
+        if (it == sm().end()) return false;
         void* s_[kDynSlots];
         dyn_slots(dyn_for(layer, it->second), s_);
         for (int k = 0; k < kDynSlots; ++k) dyn[(size_t) r * kDynSlots + (size_t) k] = s_[k];
@@ -1680,7 +1799,7 @@ bool CompositionHook::spec_graph_eligible(int t) const {
 #endif
     // Every row must name a bound stream: the patch table reads each distinct stream's state slices.
     for (const WindowRow& r : rows_)
-        if (streams_.find(r.stream_id) == streams_.end()) return false;
+        if (sm().find(r.stream_id) == sm().end()) return false;
     return true;
 }
 
@@ -1760,8 +1879,8 @@ bool CompositionHook::spec_graph_dyn(int layer, std::vector<void*>& dyn) const {
     if (C < 1 || C > kSpecGraphMaxC) return false;
     dyn.assign((size_t) C * kDynSlots, nullptr);
     for (int g = 0; g < C; ++g) {
-        auto it = streams_.find(win_group_stream_[(size_t) g]);
-        if (it == streams_.end()) return false;
+        auto it = sm().find(win_group_stream_[(size_t) g]);
+        if (it == sm().end()) return false;
         void* s_[kDynSlots];
         dyn_slots(dyn_for(layer, it->second), s_);
         for (int k = 0; k < kDynSlots; ++k) dyn[(size_t) g * kDynSlots + (size_t) k] = s_[k];
@@ -2042,16 +2161,16 @@ void CompositionHook::destroy_spec_graphs() {
 /// §331d: read one stream's own tier counters.  bind_stream builds a fresh StreamCtx and refuses a double bind, and
 /// unbind_stream erases it, so these are per-request by construction - the caller reads them before unbinding.
 bool CompositionHook::stream_expert_stats(int64_t stream_id, int64_t& hit, int64_t& look) const {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return false;
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return false;
     hit = it->second.exp_hit;
     look = it->second.exp_look;
     return true;
 }
 
 bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) { err = "update_pages: unknown stream"; return false; }
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) { err = "update_pages: unknown stream"; return false; }
     StreamCtx& c = it->second;
     const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
     if (n_logical > c.slot_slots) { err = "update_pages: the slot table overflowed"; return false; }
@@ -2108,16 +2227,16 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // before any layer plans a pool.  A poll, never a wait: if the copies retired, the pairs enter the
     // residency table and this window can hit them; if they did not, they stay misses for one more window and
     // the census counts a deferral.  Either way the host did not stop.
-    if (res_async_ && res_svc_.async_pending() &&
-        res_svc_.commit_async(model_->experts(), res_))
+    if (res_owner_ && res_async_ && res_svc_p_->async_pending() &&
+        res_svc_p_->commit_async(model_->experts(), res_))
         res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
     rows_ = rows;
     row_ctx_.clear();
     const sc::ModelGeometry& g = model_->geometry();
     if ((int64_t) rows_.size() > MT_) { err = "begin_window: the window is wider than kWindowMaxT"; return false; }
     for (const auto& r : rows) {
-        auto it = streams_.find(r.stream_id);
-        if (it == streams_.end()) { err = "begin_window: stream is not bound"; return false; }
+        auto it = sm().find(r.stream_id);
+        if (it == sm().end()) { err = "begin_window: stream is not bound"; return false; }
         row_ctx_.push_back(r.stream_id);
     }
     const int64_t NH = g.n_head, NKV = g.n_head_kv, IQ = g.idx_q_heads;
@@ -2144,7 +2263,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                       std::to_string(kSpecMaxK) + ")";
                 return false;
             }
-            StreamCtx& c = streams_.at(sid);
+            StreamCtx& c = sm().at(sid);
             if (c.spec_pending) {
                 err = "begin_window: stream " + std::to_string(sid) +
                       " carries a speculative run that was never committed";
@@ -2213,7 +2332,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     for (size_t t = 0; t < rows_.size(); ++t) {
         const WindowRow& r = rows_[t];
-        StreamCtx& c = streams_.at(r.stream_id);
+        StreamCtx& c = sm().at(r.stream_id);
         if (r.pos != c.pos_next) {
             err = "begin_window: stream " + std::to_string(r.stream_id) + " is at cell " +
                   std::to_string(c.pos_next) + ", the window asked for " + std::to_string(r.pos);
@@ -2299,7 +2418,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             return false;
         }
         for (size_t t = 0; t < rows_.size(); ++t) {
-            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            StreamCtx& c = sm().at(rows_[t].stream_id);
             if (!c.idx_dirty) continue;
             for (int64_t qi = 0; qi < n_qsa_; ++qi) {
                 if (!gather_indexer(c, qi, rows_[t].pos, s)) {
@@ -2515,7 +2634,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     };
     // The window's rows must all be bound; row t owns index t of every window buffer.
     for (size_t r = 0; r < rows_.size(); ++r) {
-        StreamCtx& c = streams_.at(rows_[r].stream_id);
+        StreamCtx& c = sm().at(rows_[r].stream_id);
         if (qsa) {
             // §337 (1): with the lazy gather on, begin_window already pulled this stream's sealed blocks into the
             // dense copy (once, when it was dirty).  With it off this is the 811df2e1 site, unchanged.
@@ -2596,7 +2715,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     // pending ffn write before the PLE block reads R.
     if (layer == 1 && ple_table_.is_open()) {
         bool perr_ok = true;
-        const sk::PleWeights& pw0 = streams_.at(rows_[0].stream_id).ple.w;
+        const sk::PleWeights& pw0 = sm().at(rows_[0].stream_id).ple.w;
         const bool multi_write = n > 1;   // dec_batch on, STRATA_NO_MULTI_GR off, ple_post off (STRATA_DF_PLE default)
         if (multi_write) sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, HC, g.hc_lr}, R_, n, (void*) s);
         static const bool ple_batch = [] {
@@ -2623,7 +2742,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.value_bf16, ple_val_win_, N, N, N, n, (void*) s);
         }
         for (int t = 0; t < n && perr_ok; ++t) {
-            StreamCtx& c = streams_.at(rows_[t].stream_id);
+            StreamCtx& c = sm().at(rows_[t].stream_id);
             sk::PleWeights pw = c.ple.w;
             if (batched) {
                 pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
@@ -2690,7 +2809,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // and h[t] is the causal conv over [history | qkv_0..qkv_t] for every row of the run.
         for (int t = 0; t < n; ) {
             if (!rows_[t].speculative) {
-                StreamCtx& c = streams_.at(rows_[t].stream_id);
+                StreamCtx& c = sm().at(rows_[t].stream_id);
                 const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
                 sk::gdn_conv_l2_multi(cx, qkv + (size_t) t * C, (const float*) wc->data, hb + (size_t) t * C, (int) C,
                                       (int) (2 * HK), EPS, 1, (void*) s, 0, true);
@@ -2699,7 +2818,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             }
             const int t0 = t;
             while (t < n && rows_[t].speculative && rows_[t].stream_id == rows_[t0].stream_id) ++t;
-            StreamCtx& c = streams_.at(rows_[t0].stream_id);
+            StreamCtx& c = sm().at(rows_[t0].stream_id);
             const float* cx = (float*) c.handle.gdn_conv + (size_t) gdn_i * sb.conv_floats_per_layer;
             sk::gdn_conv_l2_multi(cx, qkv + (size_t) t0 * C, (const float*) wc->data, hb + (size_t) t0 * C, (int) C,
                                   (int) (2 * HK), EPS, t - t0, (void*) s, 0, false);
@@ -2721,7 +2840,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // state exactly as it found it (verify_kernels.hpp:53-65).
         for (int t = 0; t < n; ) {
             if (!rows_[t].speculative) {
-                StreamCtx& c = streams_.at(rows_[t].stream_id);
+                StreamCtx& c = sm().at(rows_[t].stream_id);
                 float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
                 sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
                                         beta + (size_t) t * HV, z_ + (size_t) t * ZV, (const float*) wnm->data, EPS,
@@ -2731,7 +2850,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             }
             const int t0 = t;
             while (t < n && rows_[t].speculative && rows_[t].stream_id == rows_[t0].stream_id) ++t;
-            StreamCtx& c = streams_.at(rows_[t0].stream_id);
+            StreamCtx& c = sm().at(rows_[t0].stream_id);
             float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
             sk::gdn_step_norm_multi(stx, hb + (size_t) t0 * C, (int) C, gate + (size_t) t0 * HV,
                                     beta + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, (const float*) wnm->data, EPS,
@@ -2741,7 +2860,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         mm(wout, bo_, (int) ZV, (int) N);
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
-            StreamCtx& c = streams_.at(rows_[r].stream_id);
+            StreamCtx& c = sm().at(rows_[r].stream_id);
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
     } else {
@@ -2759,7 +2878,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return;
         if (!native_of(wq, "attn_q.weight") || !native_of(wk, "attn_k.weight") || !native_of(wv, "attn_v.weight") ||
             !native_of(wo, "attn_output.weight")) return;
-        sc::QsaState& st0 = streams_.at(rows_[0].stream_id).qsa[(size_t) qsa_i];
+        sc::QsaState& st0 = sm().at(rows_[0].stream_id).qsa[(size_t) qsa_i];
         auto norm_rope_on = [&](float* data, const sc::WeightRef* norm, int rows, int cols, const int32_t* pos) {
             if (sk::native_qsa_enabled())
                 sk::native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, (void*) s);
@@ -2862,7 +2981,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             return p;
         };
         for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = streams_.at(rows_[t].stream_id).qsa[(size_t) qsa_i];
+            sc::QsaState& sx = sm().at(rows_[t].stream_id).qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
             // §342 M4-A: the KV append and the indexer append live INSIDE this loop, immediately before the row
             // that consumes them.  The shipped order (append every row, then attend every row) is equivalent
@@ -3145,7 +3264,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_.note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3199,8 +3318,8 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 ++row_hit_win_[(size_t) i / (size_t) K];
             }
             for (int row = 0; row < n; ++row) {
-                auto it = streams_.find(row_ctx_[(size_t) row]);
-                if (it == streams_.end()) continue;
+                auto it = sm().find(row_ctx_[(size_t) row]);
+                if (it == sm().end()) continue;
                 it->second.exp_hit += row_hit_win_[(size_t) row];
                 it->second.exp_look += (int64_t) K;
             }
@@ -3348,7 +3467,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative) continue;   // §342 M4-A: a proposal's sealed block goes to the arena at
                                                   // commit, for the kept prefix only (commit_speculative)
-            StreamCtx& c = streams_.at(rows_[r].stream_id);
+            StreamCtx& c = sm().at(rows_[r].stream_id);
             if (!scatter_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "scatter_indexer failed"; return; }
         }
     }
@@ -3463,7 +3582,7 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
         }
     } else {
         for (int k = 0; k < ne; ++k) {
-            StreamCtx& c = streams_.at(rows[emit_[k]].stream_id);
+            StreamCtx& c = sm().at(rows[emit_[k]].stream_id);
             if (cudaMemcpyAsync(c.logits, head_logits_ + (size_t) k * g.n_vocab, (size_t) g.n_vocab * 4,
                                 cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                 err = "finish_window: the logits copy-out failed"; return false;
@@ -3476,20 +3595,25 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     // serve loop's stream sync then drains them too, and that is the term §336-C2 (3) moves off the token path.
     // ASYNC: the copies go to the hook's copy stream behind the last-layer event taken above, the victims leave
     // the residency table at once, and the incoming pairs publish when the copies retire (see begin_window).
-    if (!res_.empty()) {
+    // §367: the epoch boundary belongs to the tier's ONE owner.  A borrowing hook never fires it - its own res_
+    // would move while the owner's map stayed put, and the two would then disagree about who owns which slot.
+    // The borrower's view is reloaded by refresh_residency(), which the caller runs after any window where the
+    // owner's epoch count advanced.  The stats below still read the shared service, so a borrowing lane's census
+    // line reports the tier's real epoch and swap counts rather than a zero of its own.
+    if (!res_.empty() && res_owner_) {
         const bool use_async = res_async_ && res_copy_stream_ && ev_res_start_ && ev_res_done_;
         const bool ok = use_async
-            ? res_svc_.epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
-                                              (void*) res_copy_stream_, (void*) ev_res_start_,
-                                              (void*) ev_res_done_, err, &model_->expert_ranking())
-            : res_svc_.epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
-                                        &model_->expert_ranking());
+            ? res_svc_p_->epoch_window_end_async(model_->experts(), model_->expert_source(), res_, (void*) s,
+                                                 (void*) res_copy_stream_, (void*) ev_res_start_,
+                                                 (void*) ev_res_done_, err, &model_->expert_ranking())
+            : res_svc_p_->epoch_window_end(model_->experts(), model_->expert_source(), res_, (void*) s, err,
+                                           &model_->expert_ranking());
         if (!ok) { failed_ = true; err_ = err; return false; }
     }
     if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
-    st_.res_epochs = res_svc_.stats().epochs;
-    st_.res_swaps = res_svc_.stats().swaps;
-    st_.res_copy_bytes = res_svc_.stats().copy_bytes;
+    st_.res_epochs = res_svc_p_->stats().epochs;
+    st_.res_swaps = res_svc_p_->stats().swaps;
+    st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;
     if (tele_.on) tele_window_end(s);   // §328 A1: close the window's split
     return true;
 }
@@ -3577,8 +3701,8 @@ void CompositionHook::tele_dump(int64_t windows) const {
 }
 
 const float* CompositionHook::logits_dev(int64_t stream_id) const {
-    auto it = streams_.find(stream_id);
-    return it == streams_.end() ? nullptr : it->second.logits;
+    auto it = sm().find(stream_id);
+    return it == sm().end() ? nullptr : it->second.logits;
 }
 
 const float* CompositionHook::logits_row(size_t row) const {
@@ -3615,15 +3739,17 @@ const int32_t* CompositionHook::topk_id_row(size_t row) const {
 // `drain_residency_async` is the barrier - it waits once, and the serve loop calls it before anything that
 // moves tier slots or reads slot bytes from the host (bulk_open, the headroom guard, a tier grow, close).
 bool CompositionHook::commit_residency_async() {
-    if (!open_ || !res_svc_.async_pending()) return false;
-    const bool got = res_svc_.commit_async(model_->experts(), res_);
+    if (!open_ || !res_owner_ || !res_svc_p_->async_pending()) return false;
+    const bool got = res_svc_p_->commit_async(model_->experts(), res_);
     if (got) res_dirty_ = true;   // §331f: the publish retargeted slots the router's mirror reads
     return got;
 }
 
 bool CompositionHook::drain_residency_async(std::string& err) {
-    if (!open_ || !res_svc_.async_pending()) return true;
-    if (!res_svc_.drain_async(model_->experts(), res_, err)) return false;
+    // §367: a borrowing hook has no batch of its own to drain, and draining the owner's here would publish the
+    // owner's pending pairs into this hook's private res_.  The owner drains; the borrower refreshes.
+    if (!open_ || !res_owner_ || !res_svc_p_->async_pending()) return true;
+    if (!res_svc_p_->drain_async(model_->experts(), res_, err)) return false;
     res_dirty_ = true;
     return true;
 }
@@ -3632,7 +3758,26 @@ void CompositionHook::residency_break(int64_t min_swaps) {
     // The service decides at its own epoch boundary; this only says "the census you have been counting is the
     // one that matters now".  A caller with hits off (res_ empty) gets nothing: epoch_window_end returns at
     // once, which is the same answer the cadence would have given.
-    res_svc_.break_epoch(min_swaps);
+    // §367: the policy belongs to the tier's one owner.  A borrower asking for a break is a caller bug, and
+    // silently advancing the shared epoch from a lane that never fires it would make the cadence untraceable.
+    if (!res_owner_) return;
+    res_svc_p_->break_epoch(min_swaps);
+}
+
+// §367 (350 M5-A): reload this hook's residency view from the tier.  The tier's ONE owner moves slots at its
+// epoch boundary; every other hook over that tier must re-read where its experts live before it next plans a
+// pool, or its `disp_.host_res` hit test names slots another expert now owns and the pool computes the wrong
+// expert for a row it believes is resident.  Same lookup the hook already ran once at open() (composition.cpp
+// res_ build), so the only new thing is that it now runs once per epoch instead of once per process.
+void CompositionHook::refresh_residency() {
+    if (!open_ || res_.empty() || model_ == nullptr) return;
+    const sc::ModelGeometry& g = model_->geometry();
+    sc::ExpertCache& xc = model_->experts();
+    if (!xc.valid()) return;   // the tier is released (a bulk pass holds it); the next refresh re-reads it
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t e = 0; e < g.n_expert; ++e)
+            res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
+    res_dirty_ = true;   // the router's device mirror must follow the new table
 }
 
 // §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).
@@ -3649,7 +3794,7 @@ void CompositionHook::residency_break(int64_t min_swaps) {
 // (idx_block-1)*idx_dim*4 + idx_dim*4 + 4 bytes, about 2 KiB, ~24 KiB for the whole stream against a
 // 66 MB block.  They are serialized here.
 int64_t CompositionHook::state_bytes(int64_t stream_id) const {
-    if (streams_.find(stream_id) == streams_.end() || !states_) return 0;
+    if (sm().find(stream_id) == sm().end() || !states_) return 0;
     const StreamStateBytes& sb = states_->bytes();
     return sb.gdn_bytes + sb.ple_bytes + state_idx_bytes() + 3 * (int64_t) sizeof(int64_t);
 }
@@ -3674,8 +3819,8 @@ int64_t CompositionHook::state_idx_bytes() const {
 }
 
 bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos_out, cudaStream_t s) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end() || !states_ || !host_dst) return false;
+    auto it = sm().find(stream_id);
+    if (it == sm().end() || !states_ || !host_dst) return false;
     StreamCtx& c = it->second;
     const StreamStateBytes& sb = states_->bytes();
     // §334-B3 defect 2, the save half: the window kernels run on E.ex.stream(), a cudaStreamNonBlocking stream,
@@ -3730,8 +3875,8 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
 }
 
 bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_t pos_next, cudaStream_t s) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end() || !states_ || !host_src) return false;
+    auto it = sm().find(stream_id);
+    if (it == sm().end() || !states_ || !host_src) return false;
     StreamCtx& c = it->second;
     const StreamStateBytes& sb = states_->bytes();
     const char* p = (const char*) host_src;
