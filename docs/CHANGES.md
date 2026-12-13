@@ -2686,6 +2686,18 @@ PAIR-COUNT SHORTFALL (disclosed by worker, coordination confirmed): 366 pre-regi
 HARNESS GAP (disclosed): m5a_chain.sh:126-127 appends the gate4 scorer table without asserting its exit code, so the binding FAIL did not abort the chain; nothing binding ran after it (both later arms report-only, both refused). Worker offered an rc-assertion patch; coordination GOed harness-only patch with md5 disclosure, NO re-arm pending the Architect ruling on: (1) disposition of the binding identity FAIL given the u4-variance evidence, (2) whether the pre-registered 3-pair requirement must be satisfied (pairs 2-3 would also directly measure u4 run-to-run spread), (3) bonus-arm capacity refusal disposition (report-only). No merge either way per 350 law; GO-to-M5-A2 vs KILL-and-bank is the Architect's call. counter 332.
 
 
+## 375. 350: Architect verdict rulings banked PRE-ARM (pairs 2-3 ordered; Gate 4 identity clause re-specified with binding pool-adjusted speedup; bonus ctx 2048 x 8 pair) - PAIRS GO
+
+RULING 2 (pair-count): Option (a) APPROVED - run pairs 2 and 3 under R1 with the patched m5a_chain.sh rc-assertion fix (harness md5 disclosed before arming). Pair 1 stands as recorded; pairs 2-3 complete the pre-registered n=3 paired set. (Coordination correction to the ruling text: pair 1 ran on core_test fa1cba6181b120da37f1e69ffc1fed32 from 9083af3b, NOT ff72ca65 which was superseded at the probe fix; pairs 2-3 must run on the identical fa1cba61 bytes.) Scorer prints per-pair ratios (pp2x2/u4, pp2x2/s2x2), per-pair spreads, per-pair ms_pool / ms_pub_wait, and per-pair pool-adjusted ratio.
+RULING 1 (binding identity clause): final GO verdict HELD until pairs 2-3 land. Pre-registered adjudication amendment, VERBATIM clause replacement for Gate 4 cross-arm identity + kill/GO across n=3 pairs:
+  * HARD BINDING on every arm of every pair: plan_rejects == 0, adapt_law == 1, live_slots equal, cadence identity equal, observed_hit_rate >= 55.0 pct, and |hit(pp2x2) - hit(s2x2)| <= 0.5 pp.
+  * |hit(2-lane) - hit(u4)| becomes REPORT-ONLY (printed per pair alongside ms_pool delta), replaced as the anti-confounder rail by the binding pool-adjusted speedup check: per pair, u4_pool_adj_ms = u4_wall_ms - max(0.0, u4_ms_pool_per_win - pp2x2_ms_pool_per_win); pool_adj_ratio = u4_pool_adj_ms / pp2x2_wall_ms.
+  * BINDING GO BAR (n=3 pairs): raw pp2x2_tok_s / u4_tok_s >= 1.15 on median AND on all 3 pairs, AND pool_adj_ratio >= 1.15 on median AND on all 3 pairs. (Mathematically prevents any u4 hit-rate tailwind from creating a false GO.)
+Rationale banked: u4 drifted 58.0556 -> 56.3251 (-1.73 pp) on identical bytes with live_slots/cadence/plan_rejects proving zero posture mismatch; subtracting the entire 1.995 ms/win ms_pool advantage from u4 (78.894 -> 76.899 ms, matching pv-u4 76.902) still yields pool_adj_ratio 1.1962 for pair 1 (+19.62 pct > +15.0).
+RULING 3 (bonus): bank the ctx 4096 x 8 POOL REFUSED result verbatim in report-m5a.md as a 12 GB capacity fact, AND run one report-only ctx 2048 x 8 pair (u8 vs pp2x4, n=1, non-binding) after pairs 2-3 for the 2xT=4 vs T=8 M5-A2 design data point.
+PRE-ARM SCORER VALIDATION (coordination requirement): the amended scorer must reproduce pair 1's numbers read-only on the existing g4 logs INCLUDING pool_adj_ratio = 1.1962 for pair 1 (the Architect's worked value) before pairs 2-3 launch. No auto-merge into hydragen-v2 either way. Board the completed n=3 Gate 1-4 packet + docs/reports/report-m5a.md on verdict for the final M5-A GO -> M5-A2 launch decision. counter 333.
+
+
 
 
 
