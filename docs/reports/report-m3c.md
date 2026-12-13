@@ -903,7 +903,9 @@ unspent, no posture change, no scorer swap, nothing merged, pruned or ff-synced.
 `aad5bb3d-71bb-45de-ba0b-69bd61707492`, GPU `9 MiB / 0 %`, `bench.lock` absent, zero runners, ramwatch
 pid 4071 live.
 
-### 5l-2. Ruling 360: the wedge is a BCO stdout-protocol desync — fix implemented, both trees rebuilt, re-gate set staged (stage only, no GPU arms)
+## 5m. Ruling 360: the wedge is a BCO stdout-protocol desync — fix implemented, both trees rebuilt, re-gate set staged (stage only, no GPU arms)
+
+Coordination `msg_e3376b8913d6` names this work packet 5m; it continues the s3b finding in 5l above.
 
 Coordination ruling 360 (`msg_0f36bd31055b`, ledger 360, counter 318) supersedes the §336-A
 shrink/grow reading above: the C=8 wedge is a **stdout protocol desync**. `hydragen_v2_serve.cpp:1568-1594`
@@ -1002,6 +1004,10 @@ clone349_s3b_r3.py    b4bd421d87badccd4b68df99956299de
 **Not claimed**: the fix is compiled and unit-graded, never run on a GPU. Whether the BCO invariant alone
 clears the C=8 wedge, and whether `gate4a wave-C6` then passes on its `errs == 0 and fill == 1.0` branch,
 are measurements the re-gate has to produce — the s3b census hunk alone does not flip C6 (§5l above).
+Architect sequence-first ruling (`msg_e3376b8913d6`, banked ledger 362): **no predicate bar change, s3b
+stays exactly as ratified**. Only if `g349r2-auto-scale` on the fixed binary *still* shows fill < 1.0 with
+`errs == 0` and census refusals > 0 do we hard-stop and board the raw bench wave output for a read-only
+rescore ruling; any predicate text change then needs an explicit GO naming it.
 
 ## 6. Gates
 
@@ -1013,7 +1019,7 @@ are measurements the re-gate has to produce — the s3b census hunk alone does n
 | Gate 4 | **FAIL, hard-stopped; re-gate ordered on the rebuilt binary** | `clauses-m3c-board1.txt` `f533740cc766ccd4f50c55b1eae49e7e`, 86 lines, 4 failing: `gate4a wave-C6` (fill 0.90, `refused_bulk 4` + `refused_vram 28`), `gate4a wave-C8` (no WAVE line — engine wedged at C=8 with the GPU idle at 210 MHz for 26 min), `gate4c C4-wall` (117.2 vs ≤ 116.0), `gate4c C4-fleet` (69.9 vs ≥ 70.5); 4B `g349-auto-flood` never armed. Ruling 360: the wedge is the BCO stdout desync, fix landed at `e3fa4e6d`; re-gate arms `g349r2-coal`, `g349r2-auto-scale`, `g349-auto-flood` under s3b |
 
 §7 defects and §8 what is left wait on the Gate 4 ruling. The re-gate set is staged in
-`/var/tmp/m3c-logs/r1/` (§5l-2) and nothing is armed: no GPU arm runs before the coordination bank.
+`/var/tmp/m3c-logs/r1/` (§5m) and nothing is armed: no GPU arm runs before the coordination bank.
 
 ## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, ms01 identical)
 
