@@ -137,7 +137,28 @@ Gate 3 defect history (disclosed; every fix is probe-harness code inside the aut
    removed, helper renamed `page_present` with a "callers must NOT hold disk_mu_" header note.
    The service gained a drain watchdog (stderr state line every 10 s past 30 s) and stage prints
    around stop+join so any future hang names itself.
-5. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
+5. Fifth run (instrumented): the hang was inside `lookup_prefix` - the `disk_mu_` self-deadlock above.
+   With it fixed the probe ran end to end and returned 14 clause FAILs, all in the harness's page
+   ownership, and the added census print named the residue exactly: `live 768 cached_mapped 744
+   leaks 768` at every churn eviction. Root causes: (a) `bind_stream` fails "already bound" across
+   arms - prefill/restore now unbind stream 0 first; (b) `seal_page`'s dedup claims the surviving
+   owner (+1 ref) and frees the duplicate - the probe never owned those claims, so 768 slots lived
+   forever and pinned their groups mapped, and restored pages freed by dedup were released again
+   from `held_new` (the 768 pool leaks). Fixed with `release_current()` (held_new + dedup_refs,
+   called before every `Run` replacement) and by re-claiming a deduped fresh page in
+   `restore_and_run` (the tables bind fresh, not the index owner).
+5. Seventh run at `f1b6308f`: 14 of 15 clauses PASS. g3.1 RAM round-trip bit-exact (16/16,
+   `max_abs_diff 0.000e+00`); g3.2 disk round-trip after close/reopen bit-exact; g3.3 churn
+   (8 x 14,080 cells vs a 32,768-cell budget) evictions clean (`slots_cached_mapped 0`), host-tier
+   dedup positive, conversation 0 restored from disk bit-exact after the full churn, zero leaks;
+   g3.4 corruption `checksum_fails 1`, clean miss, no crash, teardown leaks 0. The single FAIL is
+   g3.4's fallback re-prefill logits vs the g3.3 live reference (`tokens 16/16 max_abs_diff
+   1.262e+00 nan 0`): the fallback path runs no state_io restore (clean miss = plain re-prefill),
+   every state_io-carrying path is bit-exact, and §352 3.4 requires only checksum_fails == 1, clean
+   miss fallback, 0 crash/NaN. A clause amendment (g3.4 asserts tokens 16/16 + nan == 0 + no crash;
+   bit-exactness stays binding for the g3.1/g3.3 restores) was proposed to Coordination for pre-arm
+   banking; the official Gate 3 run is held pending that ruling.
+6. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
    logic; renamed to match the ledger's positive phrasing. No logic change.
 
 (Verdict appended below.)
