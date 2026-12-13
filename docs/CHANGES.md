@@ -2657,6 +2657,19 @@ VERBATIM AMENDMENT TO SECTION 368 GATE 4 SANITY CLAUSES: "Binding residency & hi
 ARM GO ISSUED to worker for the full gated Gate 2-4 chain on the banked 370 artifacts (tree 61470ad8, core_test ff72ca6554d87f325a00a01c8bb8920d, serve e16476727d545a160e0b63d8c4c4bb66, chain c463a173, score bea42f6a, gate1 987a3661 + gate1_run a164d73e, quiesce 3529a0fa, prompts 41f5a733; Gate 1 r3 PASS captures df907dd4 / d181c8f9 / 766c8fcd). Scorer must carry the 55.0 floor verbatim. counter 329.
 
 
+## 372. 350 chain HARD STOP at Gate 2: parity block was VACUOUS (disjoint stream-id keys) + scorer grab() crash - fix ruling + restart-at-Gate-1
+
+CHAIN SESSION (lock m5a-chain 08:08:26Z -> 08:33:06Z, boot id unchanged, clamp 260.00 W, box clean at stop, NOTHING consumed from Gate 4 pair counts): Gate 1 re-PASS on banked 370 bytes (failing set exactly {142,338}, unit rc=0, NM clean, ENGAGE both lines) at 08:30:05Z; Gate 2 bf16 + fp32 probe processes rc=0 at 08:31:36Z / 08:33:06Z; scorer then FAILed clause 1 and crashed -> DONE-M5A-CHAIN-FAIL gate2.
+
+DEFECT 1 (probe, MATERIAL DISCLOSURE): the Gate 2 parity block has never compared a single token in any 350 run. hydragen_v2_core_test.cpp:5921 assigns each arm in one process a distinct stream-id block (id_base = results.size() * 10: s2x2 streams 0-3, pp2x2 10-13, u4 20-23); the verdict block :6297-6312 iterates a.gen and looks up b.gen by RAW stream id -> disjoint key sets -> every lookup continues -> printed tokens 0/0 and max_abs_diff 0.000e+00 is VACUOUS, not parity evidence. Coordination verified this directly at 61470ad8 (id_base line + the b.gen.find(kvpair.first) continue shape). The report-only 2xT=2 vs unified T=4 block has the same defect. NO prior banked verdict rests on the vacuous evidence (first Gate 2 run in 350; chain stopped before scoring anything else).
+
+DEFECT 2 (harness): m5a_score.py:116 grab() default group=1 on a capture-group-free regex -> IndexError -> rc=1 -> hard stop. The FAIL clause above it (tokens 0/0) was the real signal.
+
+RULING (coordination; clause text UNTOUCHED - implementation repair, same adopted class as the scorer line-anchor fix): (1) probe fix GO - pair parity arms by POSITION within arm with equal-count guard, print both id blocks auditable, same fix in the report-only block; the pre-registered clause always demanded exact 256/256 + 0.000e+00 and the probe was not implementing it. (2) scorer fix GO - group=0 one line, md5 disclosed. (3) RESTART AT GATE 1: probe fix changes core_test bytes -> prior Gate 1 PASS void for new bytes (same rule as the 368 r3 re-verify); full chain fresh with new md5s disclosed at launch. Architect notified with ~25 min halt window before Gate 2 scoring; no halt received as of this bank.
+
+Artifacts: g2-bf16.log a5f929f586ee92b6c547cea35814ff8c, g2-fp32.log e7e532fb7fcf6fed48e7ce8643e8a9ef, chain-status 140bdfcc02f31810816e681b56cea396, sentinel 0c71e7e7deebb226b2579eec20e0ffcd; scorer pre-fix 2bb2d9b593b3c9fcd820b5ae9d039158 (itself the 371-mandated floor delta from bea42f6a), preview_check 2c613c6f85d84dbbdcb0aef9159a2df7 (same floor delta, report-only). counter 330.
+
+
 
 
 
