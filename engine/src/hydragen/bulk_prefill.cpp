@@ -1493,8 +1493,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     int64_t n = 0;
     for (PfSeg& sg : segs) {
         if (sg.n <= 0) { err = "bulk_prefill: n is out of range"; return false; }
-        auto it = streams_.find(sg.stream_id);
-        if (it == streams_.end()) { err = "bulk_prefill: the stream is not bound"; return false; }
+        auto it = sm().find(sg.stream_id);
+        if (it == sm().end()) { err = "bulk_prefill: the stream is not bound"; return false; }
         sg.c = &it->second;
         if (sg.c->pos_next != sg.pos0) {
             err = "bulk_prefill: stream " + std::to_string(sg.stream_id) + " is at cell " +
