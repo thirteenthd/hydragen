@@ -6289,19 +6289,41 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     }
 
     // ---- Gate 2: the parity table (only when this process ran the arms side by side) ------------------
+    // §372: each arm in this process runs its own stream-id block (id_base = results.size() * 10 at :5921),
+    // so arm A's map keys (0..rows-1) and arm B's keys (10..10+rows-1) NEVER intersect. Pairing the two arms
+    // by raw stream id therefore compared nothing: the loop body always hit `continue`, tok_total stayed 0 and
+    // the logit comparison never ran, which printed the vacuous "tokens 0/0  max_abs_diff 0.000e+00". Pair by
+    // POSITION within the arm instead - the arms are the same shape and the same stream order - with an
+    // equal-count guard, and print both id blocks so the pairing is auditable straight from the log.
     if (compare && results.size() >= 2) {
         const M5aResult& a = results[0];      // serial 2xT=2
         const M5aResult& b = results[1];      // ping-pong 2xT=2
+        auto pos_ids = [](const M5aResult& R) {
+            std::vector<int64_t> v;
+            for (auto& kv : R.gen) v.push_back(kv.first);
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        std::vector<int64_t> ia = pos_ids(a), ib = pos_ids(b);
+        std::printf("[m5a parity ids] arm A %s ids", a.arm.slug);
+        for (int64_t x : ia) std::printf(" %lld", (long long) x);
+        std::printf("  arm B %s ids", b.arm.slug);
+        for (int64_t x : ib) std::printf(" %lld", (long long) x);
+        std::printf("  paired_by_position 1  counts %zu/%zu\n", ia.size(), ib.size());
         int64_t tok_total = 0, tok_same = 0;
         double max_abs = 0.0;
-        for (auto& kvpair : a.gen) {
-            const std::vector<int32_t>& ta = kvpair.second;
-            auto it = b.gen.find(kvpair.first);
-            if (it == b.gen.end()) continue;
-            const std::vector<int32_t>& tb = it->second;
+        const size_t npair = (ia.size() == ib.size()) ? ia.size() : 0;
+        if (npair == 0)
+            std::printf("[m5a parity] ID-COUNT MISMATCH %zu vs %zu - parity cannot be evaluated\n",
+                        ia.size(), ib.size());
+        for (size_t k = 0; k < npair; ++k) {
+            auto ka = a.gen.find(ia[k]), kb = b.gen.find(ib[k]);
+            if (ka == a.gen.end() || kb == b.gen.end()) continue;
+            const std::vector<int32_t>& ta = ka->second;
+            const std::vector<int32_t>& tb = kb->second;
             tok_total += (int64_t) std::min(ta.size(), tb.size());
             for (size_t i = 0; i < std::min(ta.size(), tb.size()); ++i) if (ta[i] == tb[i]) ++tok_same;
-            auto fa = a.final_rows.find(kvpair.first), fb = b.final_rows.find(kvpair.first);
+            auto fa = a.final_rows.find(ia[k]), fb = b.final_rows.find(ib[k]);
             if (fa == a.final_rows.end() || fb == b.final_rows.end()) continue;
             for (size_t i = 0; i < std::min(fa->second.size(), fb->second.size()); ++i) {
                 const double d = std::fabs((double) fa->second[i] - (double) fb->second[i]);
@@ -6312,16 +6334,26 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     (long long) tok_same, (long long) tok_total, max_abs);
         if (results.size() >= 3) {
             const M5aResult& u = results[2];  // unified T=4
+            std::vector<int64_t> iu = pos_ids(u);
+            std::printf("[m5a report-only ids] arm B %s ids", b.arm.slug);
+            for (int64_t x : ib) std::printf(" %lld", (long long) x);
+            std::printf("  arm U %s ids", u.arm.slug);
+            for (int64_t x : iu) std::printf(" %lld", (long long) x);
+            std::printf("  paired_by_position 1  counts %zu/%zu\n", ib.size(), iu.size());
             int64_t n = 0, same = 0;
             double num = 0.0, da = 0.0, db = 0.0;
-            for (auto& kvpair : b.gen) {
-                const std::vector<int32_t>& tb = kvpair.second;
-                auto it = u.gen.find(kvpair.first);
-                if (it == u.gen.end()) continue;
-                const std::vector<int32_t>& tu = it->second;
+            const size_t nmu = (ib.size() == iu.size()) ? ib.size() : 0;
+            if (nmu == 0)
+                std::printf("[m5a report-only] ID-COUNT MISMATCH %zu vs %zu - not evaluated\n",
+                            ib.size(), iu.size());
+            for (size_t k = 0; k < nmu; ++k) {
+                auto kb = b.gen.find(ib[k]), ku = u.gen.find(iu[k]);
+                if (kb == b.gen.end() || ku == u.gen.end()) continue;
+                const std::vector<int32_t>& tb = kb->second;
+                const std::vector<int32_t>& tu = ku->second;
                 n += (int64_t) std::min(tb.size(), tu.size());
                 for (size_t i = 0; i < std::min(tb.size(), tu.size()); ++i) if (tb[i] == tu[i]) ++same;
-                auto fb = b.final_rows.find(kvpair.first), fu = u.final_rows.find(kvpair.first);
+                auto fb = b.final_rows.find(ib[k]), fu = u.final_rows.find(iu[k]);
                 if (fb == b.final_rows.end() || fu == u.final_rows.end()) continue;
                 for (size_t i = 0; i < std::min(fb->second.size(), fu->second.size()); ++i) {
                     const double x = fb->second[i], y = fu->second[i];
