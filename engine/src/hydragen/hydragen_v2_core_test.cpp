@@ -5644,23 +5644,17 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // would refuse that arm.  Each §366 arm runs as its own process invocation, so this only ever fires for
     // the pp2x4 invocation.
     if (arms.size() == 1 && arms[0].pingpong && arms[0].rows == 4) hcfg.window_max_t = 4;
-    // §367 (Gate 4 amendment, Architect-approved): the amended posture runs a LIVE single-owner
-    // ResidencyService over the tier - cadence 16 windows, 1024 swaps per epoch, async publish off (the chain
-    // exports HYDRAGEN_V2_RES_ASYNC=0) - identical for u4, s2x2, pp2x2 and the two bonus arms.  The parity
-    // invocation (compare) stays on the STATIC tier verbatim: Gate 2 scores bit-exact arithmetic, and a tier
-    // that moves between the two postures would score the swap schedule instead of the numbers.
-    if (!compare) {
-        hcfg.residency.enabled = true;
-        hcfg.residency.epoch_windows = 16;
-        hcfg.residency.max_swaps_per_epoch = 1024;
-        // §331d shipped `adapt_law = 1`, and that law ENFORCES cadence 1 - it decides every window and reads
-        // `epoch_windows` not at all (residency_service.cpp:190, :276: `adapt_law > 0 ? 1 : epoch_windows`).
-        // The amended posture names an interval of 16 windows and the res83 evidence it cites is the
-        // "epoch 16 x 1024" climb line, which is the pre-flip epoch rule.  So the law is put down here to make
-        // the stated interval real; HYDRAGEN_V2_RES_ADAPT_LAW=0 is the same switch, and the value is printed in
-        // the posture line so the board reads the policy, not an inference.
-        hcfg.residency.adapt_law = 0;
-    }
+    // §368 (pre-arm amendment 2, Architect ruling) replaces the §367 posture: the arm phase runs the SHIPPED
+    // ResidencyService policy - enabled = true, adapt_law = 1 (the policy-331 cadence-1 law, swaps_per_epoch 400,
+    // decay 0.970 / floor 2.00 / gain 1.50), async publish off (the chain exports HYDRAGEN_V2_RES_ASYNC=0) -
+    // identical for u4, s2x2, pp2x2 and the two bonus arms.  My §367 adapt_law = 0 / interval 16 setting is the
+    // obsolete pre-331d rule (residency_service.hpp:123, restored only via HYDRAGEN_V2_RES_ADAPT_LAW=0) and is
+    // what stalled the 317aadfd resprobe at 58.6 pct with 3-4 epochs in 61 windows; the shipped law reaches
+    // 85-92 pct in serving (g349-auto-flood 91.82, g349r2-p3-calib 92.59).  Every other field stays at its
+    // shipped default so the board reads the policy the server actually runs.
+    // The parity invocation (compare) stays on the STATIC tier verbatim: Gate 2 scores bit-exact arithmetic, and
+    // a tier that moves between the two postures would score the swap schedule instead of the numbers.
+    if (!compare) hcfg.residency.enabled = true;
     if (!hookA.open(mc, kv, states, hcfg, err)) { std::printf("HOOK A OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     CompositionHook::Config bcfg = hcfg;
@@ -5694,14 +5688,16 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 hookB.window_cap(), (int) hookB.owns_pool(), (int) hookB.owns_rope(), (int) hookB.owns_ple(),
                 (int) (hookA.expert_pool() == hookB.expert_pool()),
                 (int) (hookA.rope_cos() == hookB.rope_cos() && hookA.rope_sin() == hookB.rope_sin()));
-    // §367: the residency posture is part of the tier's identity.  Print which hook owns the service, the
-    // cadence it runs, and that both hooks point at ONE service - the 75 pct hit floor and the 0.5 pp cross-arm
-    // identity are only meaningful if the tier behind them is the same tier.
+    // §367/§368: the residency posture is part of the tier's identity.  Print which hook owns the service, the
+    // policy it runs (the EFFECTIVE cadence, which the shipped adapt_law = 1 law pins to 1 window), and that both
+    // hooks point at ONE service - the 75 pct hit floor and the cross-arm identity clauses are only meaningful if
+    // the tier behind them is the same tier.
     std::printf("[m5a gate3] residency: owner A %d owner B %d  one_service %d  cadence %lld max_swaps %lld  "
                 "adapt_law %lld  async %d\n",
                 (int) hookA.owns_residency(), (int) hookB.owns_residency(),
                 (int) (hookA.residency_service() == hookB.residency_service()),
-                (long long) (hookA.owns_residency() ? hcfg.residency.epoch_windows : 0),
+                (long long) (hookA.owns_residency()
+                    ? (hcfg.residency.adapt_law > 0 ? 1 : hcfg.residency.epoch_windows) : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.max_swaps_per_epoch : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.adapt_law : -1),
                 (int) (getenv("HYDRAGEN_V2_RES_ASYNC") && strcmp(getenv("HYDRAGEN_V2_RES_ASYNC"), "0") == 0 ? 0 : 1));
@@ -6015,6 +6011,22 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             std::printf("[m5a tier] %s after prefill: live_slots %lld  card free %zu MiB\n", ar.slug,
                         (long long) mc.expert_tier_filled(), f0 >> 20);
         }
+        // §368 mandatory fix (1), the stale-res_ coherence bug the 317aadfd resprobe exposed.  Each lane ran its
+        // own bulk_open/bulk_prefill/bulk_close, and the bulk pass borrows and refills tier slots: lane B's pass
+        // moved the SAME tail slots lane A had just claimed, and only lane B's `res_` came back current.  The
+        // owner's table stayed stale on all 1,131 tail slots, so residency_service.cpp:465 rejected every planned
+        // Swap whose victim no longer owned the named slot (resprobe-s2x2: plan_rejects 1241, 941 swaps dropped,
+        // hookA 40.71 pct vs hookB 44.90 pct in the same arm) - the entire -8.57 pp u4-vs-2-lane gap.  Both views
+        // are reloaded from ExpertCache verbatim here, after ALL bulk work completes and before warmup window 0.
+        if (!compare) {
+            hookA.refresh_residency();
+            if (ar.hooks == 2) hookB.refresh_residency();
+            std::printf("[m5a residency] %s post-prefill refresh: A res_epochs %lld res_swaps %lld  "
+                        "B res_epochs %lld res_swaps %lld  one_service %d\n", ar.slug,
+                        (long long) hookA.residency_stats().epochs, (long long) hookA.residency_stats().swaps,
+                        (long long) hookB.residency_stats().epochs, (long long) hookB.residency_stats().swaps,
+                        (int) (hookA.residency_service() == hookB.residency_service()));
+        }
 
         // warmup: >= 8 windows, and the first one carries BOTH captures in the serial order the law demands.
         auto build_rows = [&](M5aLane& ln) -> bool {
@@ -6035,21 +6047,23 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             }
             return true;
         };
-        // §367: the epoch-advance check.  hookA's finish_window is where the tier's ONE ResidencyService fires,
-        // so whenever its epoch count moves, every OTHER hook over that tier must reload its residency view
-        // before it next plans a pool - otherwise its `disp_.host_res` hit test names slots another expert now
-        // owns and the pool computes the wrong expert for a row it believes is resident.  The window index of
-        // each advance is recorded so the arm's log carries swap_window_indices: that is what lets the cross-arm
-        // cadence identity behind the 0.5 pp hit-rate clause be read from the logs instead of assumed.
-        int64_t res_win_index = 0, res_last_epochs = hookA.stats().res_epochs;
+        // §367/§368: the residency-view coherence check.  hookA's finish_window is where the tier's ONE
+        // ResidencyService fires, so whenever ITS table moves, every other hook over that tier must reload its
+        // view before it next plans a pool - otherwise its `disp_.host_res` hit test names slots another expert
+        // now owns and the pool computes the wrong expert for a row it believes is resident.  §368 widens the
+        // trigger from "epoch count advanced" to "res_swaps OR res_epochs advanced": under the shipped
+        // adapt_law = 1 law the epoch count moves every window anyway, and a window that published swaps without
+        // taking a new epoch boundary is exactly the case that left hookA's view stale in the 317aadfd probe.
+        // The window index of each advance is recorded so the arm's log carries swap_window_indices.
+        int64_t res_win_index = 0, res_last_epochs = hookA.residency_stats().epochs;
+        int64_t res_last_swaps = hookA.residency_stats().swaps;
         std::vector<int64_t> res_swap_windows;
         auto res_epoch_check = [&]() {
-            const int64_t ep = hookA.stats().res_epochs;
-            if (ep != res_last_epochs) {
-                res_last_epochs = ep;
-                res_swap_windows.push_back(res_win_index);
-                if (ar.hooks == 2) hookB.refresh_residency();
-            }
+            const int64_t ep = hookA.residency_stats().epochs, sw = hookA.residency_stats().swaps;
+            if (ep != res_last_epochs) res_swap_windows.push_back(res_win_index);
+            if ((ep != res_last_epochs || sw != res_last_swaps) && ar.hooks == 2) hookB.refresh_residency();
+            res_last_epochs = ep;
+            res_last_swaps = sw;
             ++res_win_index;
         };
         auto one_step = [&](bool record, bool last) -> bool {
@@ -6173,18 +6187,28 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         {
             const ResidencyService::Stats& rA = hookA.residency_stats();
             const ResidencyService::Stats& rB = hookB.residency_stats();
-            // §367 names the fields the board reads: res_epochs, res_swaps, res_copy_mib, swap_window_indices.
-            // swap_window_indices is derived here from the per-window epoch delta the probe already watches (the
-            // ResidencyService's own Stats carries no index list), so the cadence identity across u4 / s2x2 /
-            // pp2x2 is checkable line by line in the logs.
+            // §368 names the fields every arm must print: adapt_law, res_epochs, res_swaps, plan_rejects,
+            // res_copy_mib, seated, evicted, observed_hit_rate (the hit rate is its own line above).  plan_rejects
+            // == 0 on every arm is the binding proof that no hook ever planned a Swap against a stale table;
+            // seated/evicted are the service's own split of the same swaps (free-slot seats vs resident
+            // evictions), and swap_window_indices is derived from the per-window delta the probe watches (the
+            // ResidencyService's Stats carries no index list).  Under the shipped cadence-1 law that list is one
+            // entry per window, so it is printed compactly past 40 entries.
             std::string swap_idx;
-            for (size_t i = 0; i < res_swap_windows.size(); ++i) {
+            const size_t shown = res_swap_windows.size() <= 40 ? res_swap_windows.size() : 40;
+            for (size_t i = 0; i < shown; ++i) {
                 if (i) swap_idx += ",";
                 swap_idx += std::to_string((long long) res_swap_windows[i]);
             }
-            std::printf("[%s] res_epochs %lld res_swaps %lld res_copy_mib %.1f  swap_window_indices %s\n",
+            if (res_swap_windows.size() > shown) swap_idx += ",...";
+            std::printf("[%s] res_epochs %lld res_swaps %lld res_copy_mib %.1f  plan_rejects %lld seated %lld "
+                        "evicted %lld  adapt_law %lld  epoch_window_count %lld  swap_window_indices %s\n",
                         ar.slug, (long long) rA.epochs, (long long) rA.swaps,
-                        (double) rA.copy_bytes / (1024.0 * 1024.0), swap_idx.empty() ? "-" : swap_idx.c_str());
+                        (double) rA.copy_bytes / (1024.0 * 1024.0), (long long) rA.plan_rejects,
+                        (long long) rA.seat_swaps, (long long) rA.evict_swaps,
+                        (long long) (hookA.owns_residency() ? hcfg.residency.adapt_law : -1),
+                        (long long) res_swap_windows.size(),
+                        swap_idx.empty() ? "-" : swap_idx.c_str());
             std::printf("[%s] residency A epochs %lld swaps %lld copy_bytes %lld windows %lld  "
                         "B epochs %lld swaps %lld copy_bytes %lld windows %lld\n",
                         ar.slug, (long long) rA.epochs, (long long) rA.swaps, (long long) rA.copy_bytes,
