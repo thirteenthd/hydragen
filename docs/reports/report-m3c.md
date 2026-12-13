@@ -1009,17 +1009,172 @@ stays exactly as ratified**. Only if `g349r2-auto-scale` on the fixed binary *st
 `errs == 0` and census refusals > 0 do we hard-stop and board the raw bench wave output for a read-only
 rescore ruling; any predicate text change then needs an explicit GO naming it.
 
+## 5n. ARM GO: the full R1 re-gate on the rebuilt binaries — Gate 1, 2, 3 and 4 all PASS
+
+Coordination ARM GO `msg_095e2e4c8cc9` (bank of §5m at ledger 363, counter 321) ordered the full
+re-gate under R1 and approved the per-arm timeout budgets exactly as disclosed (900 s calib/q429/coal,
+1800 s auto-scale, 3600 s flood payload). Nothing below ran before that message.
+
+**The swap (00:35:48Z).** `m3c_swap_r2.sh` (local == ms01 `bdce9dea73841f64e0c9eb539a977c16`) aborts
+before any write if the boot id moved, any `hydragen_v2_*` process or runner is live, `bench.lock` is
+held, ramwatch is dead, or a staged md5 differs from the banked disclosure. It then copies every live
+artifact to `.pre-r3` (bank-don't-delete; nothing deleted) and installs the staged set. Live md5s
+after the swap, identical to the banked staged set: `m3c_run.sh 531fd353…`, `m3c_board1.sh 80c7b177…`,
+`m3c_board2.sh 4909e856…`, `m3c_board3.sh 58736ad4…`, `m3c_clauses_s3b.py d4606fa7…`,
+`m3c_clauses_s3b_r3.py af46ca95…`, plus the new chain driver. Banked originals untouched and still in
+place: `m3c_clauses.py be5ed239…`, `m3c_clauses_s3.py e0ca3742…`, `m3c_gate1.sh 68dfa128…`,
+`m3c_parity2.py 58e76e3f…`, `m3c_flood.py 6edc8fa6…`.
+
+**Chain driver `m3c_chain_r2.sh` `b595c6b8098e643876080f408067f0f6`** = `m3c_chain_r1.sh e96ede49…`
+with exactly two hunks: (A) Gate 1 is *run*, not stood, because the scored binaries moved — the
+byte-unchanged `m3c_gate1.sh` plus the `GATE1-VERDICT != PASS` fail branch, verbatim from
+`m3c_chain.sh`; (B) the two chain-level clause calls use `m3c_clauses_s3b_r3.py`. Quiesce gate,
+ramwatch, 1-strike breaker, sentinels, board calls and order are unmoved. Launched detached
+00:35:58Z, `DONE-M3C-CHAIN 2026-12-13T01:46:34Z`.
+
+**Gate 1 (re-run on the rebuilt binaries) — `GATE1-VERDICT: PASS`, `00:36:18Z → 01:07:40Z`.**
+`CTEST-CLAUSE: PASS (failing set exactly {#142, #338})`, `UNIT-CLAUSE: PASS` (the extended
+`[m3_batch_auto_guard]` including section (7), `[coalesce_plan]`, `[m3_admit_graph8 admit]`),
+`NM-CLAUSE: PASS`, `ENGAGE-CLAUSE: PASS`, `503TEST-CLAUSE: PASS`, `AUTO503-CLAUSE: PASS` (14 units),
+`[m3_admit_graph8 graph8] PASS (captures 4 replays 104448 repatch_fail 0 spin 0)` with the
+`DEC_GRAPH=0` comparator at 2176 eager windows and `GRAPH8-CLAUSE: PASS (bit-exact)`.
+`gate1-status.txt 26d63b31c67dac0cca14ef2e10f365bf`.
+
+**Gate 2 — `VERDICT: PASS`, 8/8 legs, `01:08:11Z → 01:18:14Z`.** Pinned `sha256_T`
+`8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and
+`5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` byte-identical across the pinned
+families; every candidate leg ran `hydragen_v2_serve d2cc5fb4aced9a18b5feea7c14eb5b2b`, every
+comparator leg `97f8e66980b29d2ce0a01042702bc49e`; `refused 0` ×8 and `refused_bulk 0` ×4 candidate
+legs; 0 errored, 0 NaN. `parity-m3c.out 998f41607bc147a5cb6000767b22df27`.
+
+**Gate 3 — `DONE-M3C-BOARD2` (no FAIL) at 01:25:48Z, `clauses-m3c-board2.txt 8d19c6a05fee019fb1c1b70c17cd07c2`,
+52 clause lines, 0 failing.** `g349r3-p3-calib` (C=8, 6 rounds, `TIER_MIB=6394`, `BENCH_TIMEOUT_S=900`):
+`{200: 6, 503: 42}`, **`fill_200 1.0` on the strict branch** — 6 of 6 exact at `max_tokens 512`,
+`short 200s []`, `#606 guard lines 0`, so the S3 carve-out was not needed this time; 42 refusals all
+structured (`Retry-After: 1` 42, `code overloaded` 42), `refused_bulk 42`, `refused_vram 0`,
+0 OOM, `engine-starts 1`, 0 leaks, 0 400, 0 conn errors, wall 120.5 s.
+`g349r3-p3-q429` (C=12, `--max-queue 0`, `PREFIX_CACHE_TOKENS=0`): `{200: 6, 503: 42, 429: 24}`,
+`fill_200 1.0`, all 24 429 `code admission_full`, `refused_bulk 42`, 0 OOM, starts 1, 0 leaks,
+wall 127.6 s. Chain-level rescore with the same scorer: `clauses-m3c-chain-gate3.txt 8d19c6a0…`,
+`GATE3-CLAUSES rc=0`.
+
+**Gate 4 board1 — `DONE-M3C-BOARD1` at 01:42:23Z, `clauses-m3c-board1.txt 598f6afd4a06d8f3398e6f8fa2dfd745`,
+86 clause lines, 0 failing.**
+
+*4C `g349r2-coal`* (re-measure on the rebuilt binary, `BENCH_TIMEOUT_S=900`, `ARM-ALL-DONE after 300s`):
+`WAVE C=1 wall=45.8s fill=1.00 errs=0`, `WAVE C=4 wall=115.7s fleet=70.8 dec=75.2 fill=1.00 errs=0`;
+`PRIME prompt_tokens=16763 ttft_ms=8336.0 prefill_tps=2010.9 err=None`; `CANARY 5/5 cross_leaks=0`;
+census `windows 4190 rows 11197 requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`;
+admit `refused_sla 0 refused_vram 0 refused_bulk 0`; `coalesce_passes 3`; `live_slots_min 3311`;
+`residency verify MISMATCH 0`; `plan_rejects 0`. Every 4C bar now PASSes: wall 115.7 ≤ 116.0,
+fleet 70.8 ≥ 70.5, dec 75.2 ≥ 72.0, PRIME 2010.9 ≥ 2000. The two bars that failed at 117.2 / 69.9 in
+§5j are gone on the rebuilt binary — one run each side, so this is consistent with run-to-run
+variance, not a measured effect of the fix.
+
+*4A `g349r2-auto-scale`* (`PARALLEL_ARM=16 BATCH_ARG=auto`, waves `1,2,4,6,8`, `BENCH_TIMEOUT_S=1800`,
+`ARM-ALL-DONE after 630s`): **all five waves complete, every one `fill=1.00 errs=0`** —
+C=1 45.9 s fleet 44.7, C=2 57.6 s fleet 53.4, C=4 118.7 s fleet 69.0, C=6 86.3 s fleet 53.4,
+**C=8 wall=119.8s comp=7168 prompt=266520 new=152061 reuse=42.9% fleet=59.8 dec=47.9 fill=1.00 errs=0**.
+Boot banner `v2 serve batch=auto -> slots=16 auto_admit_min_tier_mib=4735 (boot_tier=6314 MiB)`,
+geometry `batch_slots=16 expert_slots=3792 expert_cache_mib=6314 tier_mib=6394`, auto-floor clause
+4735 ≥ 4352. Census `windows 10419 rows 26651 requests 61 refused 35 spin_wait_nodes 0
+split_violations 0 leaks 0`; admit `refused_sla 0 refused_vram 29 dec_ewma_ms 15.64 refused_bulk 6`;
+0 OOM, `engine-starts 1`, 0 IMA, 0 NaN, 0 boot errors. The `s3b` census clause reads
+`census-structured-refusals 35 (refused_vram 29 + refused_bulk 6)` on both C6 and C8 and passes on
+the strict `fill 1.0 errs 0` branch — the Architect's sequence-first question (fill < 1.0 with
+`errs == 0` and census refusals > 0) did **not** recur on the fixed binary, so no predicate change
+was needed and none was written.
+
+**This is the decisive confirmation of ruling 360's mechanism.** The same arm that deadlocked at
+C=8 on the pre-fix binary (`§5j`: engine log frozen 26 min, two requests stuck at 0.0 tok/s, GPU
+0 pct at 210 MHz) now runs C=8 to completion. During the arm the engine took 35 admission refusals
+and emitted **zero** stdout refusals (`grep -ac "ERR OVERLOADED" = 0` in the arm log), the
+`co_chunk` stderr fallback `unsolicited reply suppressed, ruling 360` fired **0** times (so no real
+memory-safety fault occurred under the invariant), and `server.py`'s `_control()` reader never
+desynced. The silent-skip path emits no log line by design, so the engagement evidence is the
+combination — 35 refusals, 0 stdout emissions, 0 protocol desync, C=8 complete — not a log line.
+
+**Gate 4 board3 — 4B `g349-auto-flood`, first arm ever, `DONE-M3C-BOARD3` at 01:46:34Z,
+`clauses-m3c-board3.txt 358f802901a347d11e6a69cb4b305441`, 97 clause lines, 0 failing.**
+`--batch auto` + `PARALLEL_ARM=16`, `FLOOD_C=12`, 6 rounds, `TIER_MIB=6394`, `PAYLOAD_TIMEOUT_S=3600`:
+`{200: 6, 503: 66}`, **`fill_200 1.0`** with 6 of 6 exact at 512 and `short 200s []` /
+`#606 guard lines 0` (carve-out not needed), 66 refusals all structured (`Retry-After: 1` 66,
+`code overloaded` 66), `n400 0`, `n5xx_other 0`, `nconn_error 0`, `refused_bulk 66`,
+census `requests 74 refused 66 leaks 0`, 0 OOM, `engine-starts 1`, wall 126.6 s. Same boot banner and
+geometry as 4A.
+
+**Posture through the whole re-gate.** boot id `aad5bb3d-71bb-45de-ba0b-69bd61707492` unchanged — the
+1-strike breaker never tripped, zero power-offs; `m3c_ramwatch.sh` pid 4071 alive throughout; every
+quiesce gate crossed (`pre-gate1`, `gate1-graph`, `gate1-ctl`, `pre-gate2`, `pre-gate3`, three arms,
+`pre-gate4`, four arms); zero `BENCH-TIMEOUT` / `PAYLOAD-TIMEOUT` lines in any board status (the only
+`HARD-STOP` string in `status-m3c-board1.txt` is the pre-r3 line from the 2026-12-12T23:42:14Z
+hard-stop, kept by the `.pre-r3` rotation and the append-mode status file). Box after the chain:
+GPU `9 MiB, 0 %, 34.88 W`, `MemAvailable 60512 MiB`, `bench.lock` ABSENT, zero runners.
+
+**Artifact md5s (ms01).** `m3c-chain-status.txt cc360c765dad5c904ae15b793e8e54af`,
+`clauses-m3c-chain-final.txt 358f802901a347d11e6a69cb4b305441` (97 lines, 0 failing),
+`g349r2-coal-agfix.out e5e2f5d906501c7cdd3bc44faefea3c0`,
+`g349r2-auto-scale-agfix.out 35c79a09a867b9abe8f5978d2880269b`,
+`flood-g349r3-p3-calib.json 125f714df7544307e852f8636cccf8f6`,
+`flood-g349r3-p3-q429.json 79c2ab66904928bdebdd4ccbbfb05084`,
+`flood-g349-auto-flood.json 2e74ed5eda1c35a6552e9d26948700cd`,
+engine logs `strata-g349r2-coal-fix.log 25abc254a668bc1c0989bdc51ea11c74`,
+`strata-g349r2-auto-scale-fix.log ee7ca7d21d252a3e290081884d92de85`,
+`strata-g349-auto-flood-fix.log 969a49636b9f167d442410a853574025`,
+`strata-g349r3-p3-calib-fix.log 9ef14601a5c888e09b96fd906b4fa9c9`,
+`strata-g349r3-p3-q429-fix.log e77ca2b37d9e29e40e8ab80216b45b85`,
+`status-349.txt a59952bf92763416e3e0ef69fbb4f66f`. Scored binaries unchanged since §5m: cand
+`d2cc5fb4…` / `753519f2…`, comparator `97f8e669…` / `8c3f4b5c…`.
+
+**Not claimed.** The 4C bar movement is one run per side; the BCO invariant's runtime engagement is
+inferred from the refusal/stdout/wave evidence above, not from a log line of its own; the #606 repeat
+guard fired 0 times in all five re-gate arms, which supports but does not prove its
+payload-conditionality hypothesis.
+
 ## 6. Gates
 
 | gate | status | evidence |
 |---|---|---|
-| Gate 1 | **PASS on the pre-fix binaries; superseded by ruling 360 — must be re-run on the rebuilt ones** | `15:52:50Z → 16:23:38Z` run on the unchanged binaries; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, py_compile + `503TEST-RC=0` + `GRAPH8-CLAUSE: PASS`; Architect ruling `msg_e08e958e7a39`; the `server.py` parts re-ran after the fix (`AUTO503TEST-RC=0`, 14 units). Ruling 360 orders a new Gate 1 C++ (updated guard + graph8 probe) because the scored binaries moved to `d2cc5fb4…` / `753519f2…`; the unit suite and `test_batch_auto_349` already re-pass on them (`FULL-UNIT-RC=0`, `AUTO503TEST-RC=0`) |
-| Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs at `21:10-21:20Z` under R1; both pinned shas byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; rescore table `clauses-m3c-rescore1.txt`. Ruling 360 re-runs it on the rebuilt binaries as part of the full re-gate |
-| Gate 3 | **PASS under the S3 named change (closed); re-runs as `g349r3-p3-*` under s3b** | `clauses-m3c-board2-s3.txt` v2 `360dfa16922aec026364fec55c5de168`, 52 clause lines, 0 failing, RC=0; the one short fill is the shipped #606 repeat guard, excused 1-to-1 by its own guard+done pair plus its tele; q429 6/6 exact; ruling `fe3260b7` ledger 355, banked ledger 356 / counter 314 |
-| Gate 4 | **FAIL, hard-stopped; re-gate ordered on the rebuilt binary** | `clauses-m3c-board1.txt` `f533740cc766ccd4f50c55b1eae49e7e`, 86 lines, 4 failing: `gate4a wave-C6` (fill 0.90, `refused_bulk 4` + `refused_vram 28`), `gate4a wave-C8` (no WAVE line — engine wedged at C=8 with the GPU idle at 210 MHz for 26 min), `gate4c C4-wall` (117.2 vs ≤ 116.0), `gate4c C4-fleet` (69.9 vs ≥ 70.5); 4B `g349-auto-flood` never armed. Ruling 360: the wedge is the BCO stdout desync, fix landed at `e3fa4e6d`; re-gate arms `g349r2-coal`, `g349r2-auto-scale`, `g349-auto-flood` under s3b |
+| Gate 1 (C++, re-run on the rebuilt binaries) | **PASS** | `00:36:18Z → 01:07:40Z`, `GATE1-VERDICT: PASS` / `DONE-M3C-GATE1 PASS` on cand serve `d2cc5fb4…` + core_test `753519f2…`; ctest failing set exactly `{#142, #338}`, `[m3_batch_auto_guard]` (with the new BCO section (7)) / `[coalesce_plan]` / `[m3_admit_graph8 admit]` PASS, nm clean-sheet 0, engagement literals present, `503TEST-RC=0`, `AUTO503-CLAUSE: PASS` (14 units), `GRAPH8-CLAUSE: PASS (bit-exact, captures 4 replays 104448 repatch_fail 0 spin 0)`; `gate1-status.txt 26d63b31…` |
+| Gate 2 | **PASS** | `VERDICT: PASS` 8/8 legs `01:08:11Z → 01:18:14Z` under R1 on the rebuilt binaries; pinned shas `8c14097c…` / `5994c3dc…` byte-identical; `refused 0` ×8, `refused_bulk 0` ×4 candidate legs; `parity-m3c.out 998f4160…` |
+| Gate 3 | **PASS** | `g349r3-p3-calib` + `g349r3-p3-q429` under `m3c_clauses_s3b_r3.py af46ca95…`; `clauses-m3c-board2.txt 8d19c6a0…`, 52 lines, **0 failing**, `DONE-M3C-BOARD2` 01:25:48Z; both arms `fill_200 1.0` on the strict branch (0 guard lines, short 200s `[]`), 42 structured 503 each, q429 24 429 all `admission_full`, 0 OOM, starts 1, 0 leaks |
+| Gate 4 | **PASS** | board1 `clauses-m3c-board1.txt 598f6afd…` 86 lines **0 failing** (`DONE-M3C-BOARD1` 01:42:23Z); board3 `clauses-m3c-board3.txt 358f8029…` 97 lines **0 failing** (`DONE-M3C-BOARD3` 01:46:34Z); chain `DONE-M3C-CHAIN 01:46:34Z`, `clauses-m3c-chain-final.txt 358f8029…` 97 lines 0 failing. 4C `g349r2-coal`: wall 115.7 ≤ 116.0, fleet 70.8 ≥ 70.5, dec 75.2 ≥ 72.0, PRIME 2010.9, coalesce_passes 3, live_slots_min 3311, canary 5/5, MISMATCH 0, refused 0, refused_bulk 0. 4A `g349r2-auto-scale`: C=1,2,4,6,8 all `fill=1.00 errs=0` (C=8 wall 119.8 s), census refused 35 = `refused_vram 29` + `refused_bulk 6`, 0 OOM, starts 1, 0 leaks. 4B `g349-auto-flood`: 6×200 `fill_200 1.0`, 66 structured 503, 0 400, 0 conn errors, 0 OOM, starts 1, 0 leaks |
 
-§7 defects and §8 what is left wait on the Gate 4 ruling. The re-gate set is staged in
-`/var/tmp/m3c-logs/r1/` (§5m) and nothing is armed: no GPU arm runs before the coordination bank.
+## 7. Defects found in this campaign, and where each landed
+
+1. **`server.py` broke on a mid-stream stop token despite `ignore_eos=1`** (`:6603` and its two
+   siblings). Fixed at `62b520c9` (helper `ignore_eos_on`, three gated sites, `:2672` left alone as a
+   named follow-up). Proven: no `finish stop` in any later arm, and Gate 3/4 `fill_200 1.0` on the
+   strict branch.
+2. **BCO stdout-protocol desync at C=8** — the engine answered a fire-and-forget line, shifting
+   `server.py`'s `_control()` reader by one message until two requests collided and six threads
+   deadlocked. Fixed at `e3fa4e6d` per ruling 360 (two pure predicates, seven gated `handle_line`
+   emissions, `co_chunk`/`run_coalesce_wave` announce gate with a stderr fallback, unit section (7)).
+   Proven by the 4A re-run: C=8 completes, 35 refusals with zero stdout emissions.
+3. **The `gate4a` C6/C8 clause counted refusals by grepping a string that never reaches the engine
+   log.** Landed as the named change `m3c_clauses_s3b.py d4606fa7…` (census `refused_vram +
+   refused_bulk`), armed through the slug-only `m3c_clauses_s3b_r3.py af46ca95…`. On the fixed binary
+   the census-excuse branch was never needed.
+4. **No per-arm watchdog in the harness**: a wedged arm held the box indefinitely
+   (`bench_agentic_v002_ts.py:517 urlopen timeout=900` cannot fire when the engine never answers).
+   Fixed at `m3c_run.sh 531fd353…` (`timeout -k 60`, per-arm budgets, rc-124 names the arm and fails
+   it). Never fired in the re-gate.
+5. **Harness scorer path bug of mine**: `m3c_clauses.py` looked for `parity-m3c.json` in `O/` while
+   the driver writes `O/logs/`. Fixed in the `b857dae3 → 6d22ec43 → be5ed239` lineage.
+6. **Two ms01 instant power-offs** during the campaign (16:24:27Z and 19:49:21Z, no NVRM/Xid, no
+   journal `-p err`, no pstore). Boarded and accepted as electrical instant power removal with the
+   349 code path cleared; the R1 quiesce gate (`m3c_quiesce.sh e24bf31b…`) plus ramwatch plus the
+   boot-id 1-strike breaker is the adopted mitigation. R2 (`-pl` cap) REJECTED and not applied; R3
+   (owner hardware pass) remains the owner's call.
+
+## 8. What is left
+
+Nothing open on the 349 implementation: all four gates PASS on the pushed branch tip and the packet is
+final. Awaiting the coordination bank of this closure and the **merge GO**, after which: `--no-ff`
+merge into `hydragen-v2`, prune `feat/m3-batch-auto-bulk-guard-349` local + origin, ff-sync ms01
+`~/hydragen-sync180`. Named follow-ups carried in §7 (the `server.py:2672` `EOS_IDS` site, hoisting
+the two BCO predicates into `hydragen_v2_core` so the unit guard tests the shipped code rather than a
+copy, and the #606 repeat-guard payload conditionality) are separate issues, not 349 scope.
 
 ## Appendix A. `/var/tmp/opt349/test_batch_auto_349.py` (source; local md5 b3d7e716509dfab311bcb65b4cca39c7, ms01 identical)
 
