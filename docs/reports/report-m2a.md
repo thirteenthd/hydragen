@@ -169,6 +169,21 @@ Gate 3 defect history (disclosed; every fix is probe-harness code inside the aut
    `ee83971776f7c5b641cc907897e470b2`. The amended read-only scorer `g352_g34_check.py`
    (`fbcbec2132a8c4cb482606cad45cc7c7`) on the pre-amendment log reports C1-C4 PASS, C5-control
    MISSING (expected: no second re-prefill exists in that log), C6 g3.1-3.3 lines present.
+   OFFICIAL GATE 3: **PASS** at `01819b26` (2026-12-13T22:39:10Z, `gate3-probe.log`, binary
+   `272e9cb276c157b93e61141e7093512b`): probe rc=0, clause-fail lines 0, verdict
+   `M2A STATEIO PROBE PASS (clause failures 0)`, sentinel `DONE-M2A-GATE3CORE 0`, R1 quiesce OK,
+   boot-id breaker armed, runners_left=0. All §353 clauses green: g3.1/g3.2/g3.3 bit-exact
+   (16/16, 0.000e+00, nan 0); g3.4 `checksum_fails == 1` with clean-miss fallback, 0 crash /
+   0 NaN / 0 leaks; fallback cold re-prefill 16/16 exact tokens vs the g3.3 reference; control
+   cold re-prefill `g3.4-control: tokens 16/16 max_abs_diff 0.000e+00 nan 0` - zero state
+   contamination. Scorer pair check (old repro log vs official log): g3.1/g3.2/g3.3 numeric
+   lines byte-identical, control present only in the new log. Two disclosures: (a) in the
+   official run the g3.4 fallback-vs-live-reference line also printed 0.000e+00 (the earlier
+   1.262e+00 was pool-state drift, exactly why the amended control is the right bar); (b) the
+   `census[g3.4]` line in `gate3-probe.log` is split by an interleaved stderr write from
+   `close()` - the tail `... checksum_fails 1 leaks 0` lands three lines later; a cosmetic
+   stdout/stderr interleaving in the probe's unflushed `dump_census`, values and clauses
+   unaffected, an `fflush` fix deliberately deferred to keep the gated binaries frozen.
 6. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
    logic; renamed to match the ledger's positive phrasing. No logic change.
 
