@@ -1096,7 +1096,7 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     // to the shipped sync save_state, so a posture that cannot fork still saves correctly.  At STATE_IO=0 the
     // branch below collapses to exactly the 10e9ab46 line it was.
     cudaEvent_t ck_done = nullptr;
-    if (!pre && E.state_io_on) {
+    if (!pre && E.state_io_on && blk_pinned) {   // spec: async only into a PINNED block (pageable D2H would serialize on the hot lane)
         cudaEvent_t fork_ev = nullptr, done_ev = nullptr;
         bool armed = cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming) == cudaSuccess;
         if (armed) armed = cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) == cudaSuccess;
@@ -4380,8 +4380,7 @@ int main(int argc, char** argv) {
                              "ck_save_ms=%.1f spills_host=%lld spills_disk=%lld restores_host=%lld "
                              "restores_disk=%lld pages_spilled=%lld pages_restored=%lld pages_dedup_host=%lld "
                              "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
-                             "checksum_fails=%lld leaks=%lld
-
+                             "checksum_fails=%lld leaks=%lld\n",
                      (int) E.state_io_on,
                      (long long) (E.state_io.config().host_budget_bytes >> 20),
                      (int) E.state_io.disk_on(),

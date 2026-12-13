@@ -6757,7 +6757,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
         CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
     }
-    const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers();
+    const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers;
     const int64_t V = kCompiledGeometry.n_vocab;
 
     // unique_ptr: the service holds mutexes and a worker thread, so it is not move-assignable; the
