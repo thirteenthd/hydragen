@@ -718,7 +718,7 @@ bool StateIOService::read_manifest(const std::string& path, uint64_t expect_key,
     return true;
 }
 
-bool StateIOService::page_present_locked(const Hash64PageKey& k) {
+bool StateIOService::page_present(const Hash64PageKey& k) {
     if (host_.has_page(k)) return true;
     if (!disk_on_) return false;
     {
@@ -779,13 +779,13 @@ bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t u
         cand.page_keys = std::move(page_keys);
         cand.state_block = std::move(state);
         bool present = true;
-        {   // page_present_locked requires disk_mu_: the worker mutates disk_pages_ concurrently.
-            std::lock_guard<std::mutex> dlk(disk_mu_);
+        {   // page_present takes disk_mu_ itself; taking it here too self-deadlocked every
+            // disk-tier lookup whose RAM tier was empty (the g3.2 reopen hang).
             for (int64_t i = 0; i < k && present; ++i) {
                 for (int64_t q = 0; q < Q && present; ++q) {
                     const Hash64PageKey pk{ cand.page_keys[(size_t) (i * Q + q)], (int32_t) q };
                     if (host_.has_page(pk)) { ++cand.from_host_pages; continue; }
-                    if (page_present_locked(pk)) { ++cand.from_disk_pages; continue; }
+                    if (page_present(pk)) { ++cand.from_disk_pages; continue; }
                     present = false;
                 }
             }

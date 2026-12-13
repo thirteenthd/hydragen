@@ -196,7 +196,7 @@ private:
     void worker_main();
     bool process_job(SpillJob& job);                  // D2H through the ring, file, release claims
     void disk_enforce_budget_locked();
-    bool page_present_locked(const Hash64PageKey& k);   // RAM or disk file (no read)
+    bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,
                            const uint8_t* state, int64_t state_bytes);
 
