@@ -5575,17 +5575,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::printf("[m5a vram] card free %zu MiB of %zu MiB before any allocation\n", free_b >> 20, total_b >> 20);
-    VramPool pool;
-    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
-    PagedKvPool kv;
-    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
-    StreamStatePool states;
-    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
-    PrefixRadixIndex radix;
+    std::printf("[m5a vram] card free %zu MiB of %zu MiB after the model load, before any pool or tier\n",
+                free_b >> 20, total_b >> 20);
 
-    // The static, profile-filled tier: identical for every arm in the process, residency off (interval 0),
-    // so the hit rate is a property of the profile and the prompts, not of an epoch that moved slots.
+    // The static, profile-filled tier FIRST, and only then the KV pool's budget.  §366 binds every arm to the
+    // same static tier (target 6,314 MiB, never below 5,800 MiB) with residency off, so the hit rate is a
+    // property of the profile and the prompts and not of an epoch that moved slots.  The order matters: the
+    // ExpertCache allocates outside VramPool, so a pool budget measured before the tier exists would promise
+    // the KV arena VRAM the tier is about to take, and the AdmissionGate would refuse pages for the wrong
+    // reason - the §312 note about a four-stream run being starved by "take everything but 640 MiB".
     if (!mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
         { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
     if (!mc.fill_expert_tier(err)) { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
@@ -5595,7 +5593,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         std::printf("[m5a tier] live_slots %lld  card free %zu MiB  tier_mib_env %lld  reserve_mib %lld\n",
                     (long long) mc.expert_tier_filled(), f0 >> 20,
                     (long long) tier_budget_mib(1 << 20), (long long) tier_reserve_mib());
+        free_b = f0;
     }
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
 
     // ---- the two hooks -------------------------------------------------------------------------------
     // hookA is the SHIPPED posture: default Config, so it owns its ExpertPool(11), builds and registers its
@@ -6228,6 +6234,14 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--m3-admit-probe wants a token file\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--m3-admit-probe";
+        } else if (a == "--m5a-pingpong-probe") { // §366 350 M5-A: the 2-lane ping-pong arms (one arm per process)
+            if (i + 1 >= argc) { std::printf("--m5a-pingpong-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--m5a-pingpong-probe";
+        } else if (a == "--m5a-parity") {         // §366 Gate 2: s2x2 vs pp2x2 vs u4 in ONE process
+            if (i + 1 >= argc) { std::printf("--m5a-parity wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--m5a-parity";
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
             co_phase = std::atoi(argv[++i]);
