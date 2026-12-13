@@ -1166,6 +1166,16 @@ payload-conditionality hypothesis.
    349 code path cleared; the R1 quiesce gate (`m3c_quiesce.sh e24bf31b…`) plus ramwatch plus the
    boot-id 1-strike breaker is the adopted mitigation. R2 (`-pl` cap) REJECTED and not applied; R3
    (owner hardware pass) remains the owner's call.
+7. **Harness hygiene, found after the chain (no effect on any scored result)**: `m3c_run.sh`
+   `watch_restarts()` starts `while :; do sleep 10; …; done` as a background subshell that only
+   breaks when `engine started:` exceeds 1, so a healthy arm orphans it (reparented to PID 1) and it
+   outlives its runner. The post-chain probe found one such survivor of the 4B arm
+   (`bash /var/tmp/m3c-logs/m3c_run.sh`, pid 613670, started 01:43Z, its runner printed `ALL-DONE
+   failed=0` at 01:46:07Z); earlier survivors were absorbed by board1's own
+   `ARM STRAY-RUNNER-KILLED` guard. It cannot corrupt a completed arm — it only ever *adds* a
+   `RESTART-FAIL` line — but it does make a "no live runner" precondition read dirty. Killed at
+   02:00Z; box verified clean (`runners=0`, ramwatch pid 4071 alive). The fix, if it is ever worth a
+   named change, is to break the watcher when the leg's bench exits rather than only on a restart.
 
 ## 8. What is left
 
