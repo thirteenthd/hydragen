@@ -2620,6 +2620,17 @@ VERBATIM AMENDMENT 2 TO SECTION 367 GATE 4 (replaces posture + sanity clauses; a
 Stage at this point: 317aadfd residency wiring (Gate 1 re-verify PASS, gate1-status d8eedc6b, binaries serve e1647672 / core_test 0cb4bd44 - SUPERSEDED by the fix re-stage), harness chain 239752db score 71359f61 gate1 987a3661 resprobe 6402d7e7 gate1_run a164d73e. Worker FIX GO issued: post-prefill refresh + per-epoch refresh + adapt_law = 1 + resprobe quick check plan_rejects == 0 + Gate 1 re-verify + new md5s; ARM GO follows my bank. counter 326.
 
 
+## 369. Gate 1 ctest wall-time: two-pass harness practice APPROVED (Architect) + test-family-collapse named cleanup item
+
+MEASURED MOTIVE (live 350 Gate 1 r3, started 07:23:15Z): ctest -j 1 serial over 339 registered tests costs 20+ min wall; GPU families dominate - gemm_w16_parity 126 s, prefill_fused_iq_test x16 variants at 76-100 s each (~20 min), pool_determinism 69 s; the remaining ~300 tests are mostly sub-second CPU-only.
+
+APPROVED STANDARD HARNESS PRACTICE (opportunistic for any further 350 Gate 1 re-verify; standard for the next campaign; the in-flight serial r3 completes untouched): two passes replace one serial pass. Pass A runs the explicit GPU-touching regex (-R <gpu_regex> -j 1) under R1 quiesce; Pass B runs the complement (-E <gpu_regex> -j 8). Scorer MUST assert partition completeness (count(Pass A) + count(Pass B) == total_registered, disjoint) and evaluate the frozen failing-set clause ({142 ple_parity, 338 cuda_spill_guard} by test number/name) across both logs combined. The regex list and harness md5 are banked verbatim before arming; a GPU test missed into Pass B fails loud and gets PROMOTED to Pass A, never silently retried. RESOURCE_LOCK via set_tests_properties in engine/CMakeLists.txt rejected for now (upstream-lineage code, outside probe scopes); blind -j N over GPU tests rejected (VRAM-contention false-fail risk on 12 GB cards - what the -j 1 law protects).
+
+NAMED CLEANUP ITEM (confirmed, out of probe scope; target a future test-infra milestone): collapse the parameterized ctest families (prefill_fused_iq_test x16, native_expert_parity format matrix) into loop-over-variant binaries - each variant process currently re-pays model-load setup; ~half the suite wall time. CAUTION for the executing milestone: collapsing variants shifts numeric ctest indices, so bank a test-name mapping alongside the {142, 338} index reference to keep Gate 1 comparability unbroken.
+
+REJECTED (for the record): tiering Gate 1 into a fast subset per re-stage - never; the identical full-registered-set property is what makes Gate 1 comparable across artifacts. Deletion stays off the table (bank-don't-delete law; frozen failing-set clause text). counter 327.
+
+
 
 
 
