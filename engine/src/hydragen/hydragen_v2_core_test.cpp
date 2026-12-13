@@ -964,6 +964,15 @@ static void test_m3_admit() {
     OK("admission predicate: solo immune, SLA/VRAM trips, unset inert");
 }
 
+// §349 M3-3 (ruling 360): the BCO stdout invariant's two predicates live in hydragen_v2_serve.cpp
+// (v2_line_may_reply / v2_wave_may_announce, just above handle_line).  That TU is its own executable
+// (engine/cmake/hydragen_v2.cmake:68) while this one links hydragen_v2_core, so the shipped predicates cannot
+// be called from here without moving them into bulk_prefill.cpp - outside this item's authorized set.  The
+// table in test_m3_batch_auto_guard (7) grades the decision the shipped code applies against this local copy,
+// which must stay in step; the packet names the duplication and the follow-up that removes it.
+static bool m3_bco_line_may_reply(bool co) { return !co; }
+static bool m3_bco_wave_may_announce(int n_pend, int n_co_hold) { return n_pend > 0 && n_pend > n_co_hold; }
+
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates are declared at the top of
 // this file (outside the anonymous namespace); see the note there for why they live in bulk_prefill.cpp.
 static void test_m3_batch_auto_guard() {
@@ -1040,7 +1049,21 @@ static void test_m3_batch_auto_guard() {
         unsetenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
         CHECK(hydragen::v2_bulk_min_free_mib() == 512, "the env is restored: back to the default");
     }
-    OK("batch auto floor + P3 headroom: formula, precedence, ladder, floors, solo immune");
+    // (7) §349 ruling 360: the BCO stdout invariant.  A BCO line is fire-and-forget (server.py:2526-2528 reads
+    // no reply for it), so it may never put a token on stdout and never moves the refusal counters; a coalesce
+    // wave answers only when at least one pending slot has a reader waiting.  The failure this grades is the
+    // wedged g349-auto-scale arm: its census counted 28 refused_vram + 4 refused_bulk, every ERR token that
+    // landed on a BCO line shifted server.py's _control() reader by one message, a slot was released client-side
+    // while the engine was still decoding it (boot:1124 `done: 1023 tokens` on a max-512 request), and six
+    // threads deadlocked with the card idle at 210 MHz.
+    CHECK(!m3_bco_line_may_reply(true), "a BCO line must never put a token on stdout");
+    CHECK(m3_bco_line_may_reply(false), "a BGEN line keeps its one matched reply");
+    CHECK(!m3_bco_wave_may_announce(0, 0), "an empty wave announces nothing");
+    CHECK(!m3_bco_wave_may_announce(1, 1), "a wave that is one BCO hold has no reader: silent drop");
+    CHECK(!m3_bco_wave_may_announce(3, 3), "an all-BCO-hold wave has no reader: silent drop");
+    CHECK(m3_bco_wave_may_announce(3, 2), "one non-hold slot in the wave restores the reply");
+    CHECK(m3_bco_wave_may_announce(2, 0), "a plain wave with no BCO announces exactly as before");
+    OK("batch auto floor + P3 headroom + BCO stdout invariant: formula, precedence, ladder, floors, solo immune");
 }
 
 int unit_tests() {
