@@ -7008,11 +7008,13 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         ok = ok && spill_boundary();
         sio->drain();
         clause(ok, "g3.2 re-spill (manifest refresh)");
-        sio->close();
+        std::fprintf(stderr, "G32: close begin\n"); sio->close(); std::fprintf(stderr, "G32: close end\n");
         sio.reset(new StateIOService());
         if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        std::fprintf(stderr, "G32: reopened\n");
         StateIOService::Restore rs;
         ok = sio->lookup_prefix(prompt, 4096, rs);
+        std::fprintf(stderr, "G32: lookup ok=%d keys=%lld\n", (int) ok, (long long) rs.page_keys.size());
         clause(ok, "g3.2 disk-tier lookup hits after reopen (RAM tier empty)");
         ok = ok && rs.from_disk_pages == (4096 / P) * Q && rs.from_host_pages == 0;
         clause(ok, "g3.2 restore plan comes entirely from disk (RAM tier empty)");

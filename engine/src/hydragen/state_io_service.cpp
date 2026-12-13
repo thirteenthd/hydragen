@@ -270,12 +270,14 @@ bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::str
 void StateIOService::close() {
     if (!open_) return;
     open_ = false;
+    std::fprintf(stderr, "state_io close: stop+join begin\n");
     {
         std::lock_guard<std::mutex> lk(q_mu_);
         stop_ = true;
     }
     q_cv_.notify_all();
     if (worker_.joinable()) worker_.join();           // drains every queued spill
+    std::fprintf(stderr, "state_io close: joined\n");
     // Anything the worker never saw (a stop raced with a push) is unwound here: claims back, blocks free.
     for (SpillJob& job : queue_) {
         for (size_t i = 0; i < job.pages.size(); ++i) {
@@ -429,7 +431,17 @@ void StateIOService::worker_main() {
 void StateIOService::drain() {
     if (!open_ || !cfg_.enabled) return;
     std::unique_lock<std::mutex> lk(q_mu_);
-    q_cv_.wait(lk, [this] { return stop_ || (queue_.empty() && !busy_); });
+    // Watchdog: a drain that outlives 30 s is a stuck worker, not a slow disk; say so on stderr
+    // every 10 s with the queue state, so a hang names itself instead of eating the arm.
+    int waited = 0;
+    while (!stop_ && (!queue_.empty() || busy_)) {
+        if (q_cv_.wait_for(lk, std::chrono::seconds(5),
+                           [this] { return stop_ || (queue_.empty() && !busy_); })) break;
+        waited += 5;
+        if (waited >= 30 && waited % 10 == 0)
+            std::fprintf(stderr, "state_io drain-watch: waited_s=%d queue=%zu busy=%d\n",
+                         waited, queue_.size(), (int) busy_);
+    }
 }
 
 bool StateIOService::process_job(SpillJob& job) {
