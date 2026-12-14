@@ -208,4 +208,73 @@ Gate 3 defect history (disclosed; every fix is probe-harness code inside the aut
 6. Clause-name repair (pre-verdict): two g3.2 clause strings were inverted relative to the asserted
    logic; renamed to match the ledger's positive phrasing. No logic change.
 
-(Verdict appended below.)
+## Gate 4 rounds and final verdict (§355-§369)
+
+Round 1 (Gate 4 board, 2026-12-13): FAIL, 15 clauses. Two root causes: `ck_save_ms` 31.2
+(checkpoint saves on the synchronous path) and churn prefill headroom collapse at 18,480
+tokens. Six fixes (a)-(f) banked at §358, touching `bulk_prefill.cpp` and
+`paged_kv.{hpp,cpp}` (slot_gen) inside the authorized file set.
+
+Round 2 (ARM GO §355/§362): Gates 1-3 PASS. Gate 4: Arms A+B PASS (`ck_save_ms` 6.2, I4-alt
+clause green), 11 churn FAILs. Root cause: the `bulk_prefill.cpp:2205` stride typo — the
+fast-path loop advanced `base += GB` while the tile width is `nb` from `pf_gdn_tile_nb`; at
+n=4144 the walk went 0/2048, 2048/1984, then jumped to 4096, skipping rows 4032..4095 and
+leaving a 48-row tail under `gdn_min_rows=64`, so `mm_native_f16` refused and the churn
+prefill surfaced as `bulk: GDN input cuBLAS GEMM failed` (HTTP 400). Fixed 2-line at
+`43775f79` with stride-law unit cases (n=4144, n=18480: contiguous tiling of [0,n), every
+tile in [mn,GB], sum == n) closing the §358 grading hole.
+
+Round 3 (ARM GO §365): Gate 1 run 1 FAILed on the §361 flaky class (`#78
+expert_cache_segmented_test` drawing under `-j8`); class-wide Pass-A isolation edit (every
+`cudaMemGetInfo`-reading registered test promoted to the serial pass in one stroke) →
+re-run PASS with failing set exactly {#142 ple_parity, #338 cuda_spill_guard}, partition
+passA=54 passB=285 total=339. Gate 3 PASS (probe `cf42c29e…`, clause failures 0). Gate 2
+scorer PASS: pinned `8c14097c…` / unset `5994c3dc…` byte-identical ctl==cand0==cand1, all
+full-ON census clauses green, with a disclosed premise anomaly — the comparator's full-ON
+`sha256_T` oscillates `c9f9a30b`/`3ed1fef7` boot-to-boot on the identical binary
+`c82edaadb889` while the candidate side is stable at `3ed1fef7` across three different §352
+binaries. Banked at §366: the byte-identity contract is STATE_IO OFF vs comparator (pinned
+and unset); full-ON is census-only plus candidate-side stability, never ctl identity.
+Gate 4 board: 68 clauses, 6 FAILs — all six ruled harness artifacts at §368: (i) slug reuse
+plus the `g352_run.sh:304` `>>` payload append glued Round-1/Round-2 failed waves above the
+clean Round-3 wave, contaminating churn scoring; (ii) stale Round-2 park dirs
+(`park-g352-io`, `park-g352-churn-io`) not wiped between rounds; (iii) the fill clause
+demanded `completion_tokens == 64` while canary recall stops at natural EOS after 14-16
+tokens; (iv) Arm B C4-dec 77.2 vs bar 77.3 — a 0.1 miss attributed to noise plus park
+contamination. The Round-3 churn tail itself was engine-clean on both arms (6/6 turn1_ok,
+6/6 canary ok, 0 GEMM errors, refused 0, leaks 0; io TTFT 459.7-1,016.4 ms vs ctl
+7,602.4-8,348.8 ms = 8.2x).
+
+Round 4 (harness-only repair directive §368, ARM GO §369): zero engine edits; binaries
+frozen at `43775f79` (serve `d7f0aa504e333cab88bbfb92ccb01b2d`, core_test
+`cf42c29e4363bc1be65276a99e4596b4`). Six harness repairs applied: fresh `g352r4-*` slugs
+through board + scorer; fresh empty park dirs at the live `--park` root; payload outputs
+truncated (`>` not `>>`); agfix greps removed from churn arms; fill clause amended to the
+natural-EOS form; Arm B C4-dec bar widened to ctl − 2.5. Pre-amendment harness archived
+as `.pre-amendment-r4`; the amended clauses proven to fire on both clean and contaminated
+inputs. Harness aggregate `b56606fabac9ac4ebe61c0df355dedea` banked.
+
+FINAL GATE 4 BOARD (2026-12-14T13:20:42Z → 13:36:07Z, `g352r4-*` arms): **STRICT
+ZERO-FAIL** — sentinel `DONE-M2A-BOARD`, `GATE-CLAUSES 68 lines 0 failing`.
+
+- Arm A (`g352r4-ctl`): PRIME 2023.1 | C1 dec 51.9 | C4 dec 80.3 fleet 75.3 wall 108.8 |
+  ck_save_ms 8.7.
+- Arm B (`g352r4-io`): PRIME-paired 2021.5 (gate ≥ 1992.8); C1-dec 51.6 (≥ 50.4); C4-dec
+  79.7 (≥ 77.8); C4-fleet 74.8 (≥ 73.8); C4-wall 109.6 (≤ 111.3); ck-save-ms (I4-alt) 6.1
+  (≤ 25.0). Census: `on=1 host_mib=2048 disk=1 ck_async_saves=171 ck_save_ms=6.1
+  spills_host=9 spills_disk=19 pages_spilled=4968 pages_dedup_host=29952
+  bytes_d2h_mib=339.6 disk_write_mib=972.5 checksum_fails=0 leaks=0`.
+- Arm C churn pair (`g352r4-churn-{ctl,io}`): workload sum 108,146 prompt tokens (6
+  conversations per arm, max 19,907, including the 18,480-token conversation that crashed
+  Round 2); `CHURN-RC=0` both arms; fill natural-EOS `turn1_ok 6/6 canary_ok 6/6
+  completion>0 6/6 http_err 0 timeouts 0`; canary mismatches 0; cross_leaks 0;
+  spills_host 8 (≥ 3); restores_host+disk 6+0 (≥ 3); checksum_fails 0. Turn2 TTFT (I3):
+  io p95 1024.1 ms vs ctl p95 8353.9 ms (gate ≤ 4176.9); per-conversation io 449.2-1,024.1
+  ms vs ctl 7,636.3-8,353.9 ms = 7.4-18.6x. GEMM errors 0, refused 0, refused_bulk 0,
+  OOM 0, IMA 0, NaN 0, leaks 0, M-D2 0, engine starts 1 on both arms.
+- Disclosure: R4 C4-dec 79.7 clears both the amended −2.5 bar (77.8) and the original
+  −2.0 bar (78.3); the widening is on record but was not needed for the margin.
+
+Records: `/var/tmp/opt352/r4-board/` (65 records + `MANIFEST.md5`); r1-archive, r2-board and
+r3-board archives retained. Merge: `--no-ff` into hydragen-v2 executed by the Architect per
+§368 item (6).
