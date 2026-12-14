@@ -1472,8 +1472,10 @@ static void test_basin_kv() {
         const long long a3 = b.alloc();
         CHECK(a3 == a1, "a released slot is handed back (%lld vs %lld)", a3, a1);
         // (d) The leak figure is the slots a stream forgot to give back, counted before the arenas go away.
-        CHECK(b.close() == 1, "close reports the one slot still held");
-        CHECK(b.census().leaks == 1, "and the census carries it: %lld", (long long) b.census().leaks);
+        // Three are still held here: a0, a2, and a1 re-acquired as a3 by the free-list clause above.
+        const int64_t leaks_at_close = b.close();
+        CHECK(leaks_at_close == 3, "close reports the three slots still held: %lld", (long long) leaks_at_close);
+        CHECK(b.census().leaks == 3, "and the census carries it: %lld", (long long) b.census().leaks);
     }
 
     // (e) The offset law.  The arena is COMPONENT-MAJOR, exactly like the VRAM arena it mirrors: each component
@@ -1502,8 +1504,8 @@ static void test_basin_kv() {
                             geo.comp_stride[kCompVS]),
                   "layer %lld: the Idx block closes the layer", (long long) q);
             if (q + 1 < Q)
-                CHECK((uint8_t*) b.dev_k_q((int) (q + 1)) - (uint8_t*) b.dev_k_q((int) q) == MP * bpp,
-                      "layer %lld -> %lld advances one whole layer block (MP * bytes_per_page)",
+                CHECK((uint8_t*) b.dev_k_q((int) (q + 1)) - (uint8_t*) b.dev_k_q((int) q) == MP * geo.page_bytes,
+                      "layer %lld -> %lld advances one whole layer block (MP * page_bytes)",
                       (long long) q, (long long) (q + 1));
         }
         CHECK(b.dev_base(-1, kCompK) == nullptr && b.dev_k_q((int) Q) == nullptr,
@@ -1525,15 +1527,19 @@ static void test_basin_kv() {
         CHECK(b.open(geo, 2 * bpp, err), "copy-law open: %s", err.c_str());
 
         std::vector<PageId> pages((size_t) Q, kNoPage);
-        std::vector<std::vector<uint8_t>> pat((size_t) kCompCount);
+        // One pattern per (layer, component): the fill loop below overwrites per layer, so a single
+        // flat pattern table would leave the fidelity check comparing every layer against the LAST
+        // layer's bytes.
+        std::vector<std::vector<std::vector<uint8_t>>> pat(
+            (size_t) Q, std::vector<std::vector<uint8_t>>((size_t) kCompCount));
         for (int64_t q = 0; q < Q; ++q) {
             pages[(size_t) q] = kv.alloc_page((int) q);
             CHECK(pages[(size_t) q] != kNoPage, "alloc_page layer %lld", (long long) q);
             for (int c = 0; c < kCompCount; ++c) {
-                pat[(size_t) c].resize((size_t) geo.comp_stride[c]);
+                pat[(size_t) q][(size_t) c].resize((size_t) geo.comp_stride[c]);
                 for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
-                    pat[(size_t) c][(size_t) i] = (uint8_t) (q * 7 + c * 101 + i * 13);
-                CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) q], c), pat[(size_t) c].data(),
+                    pat[(size_t) q][(size_t) c][(size_t) i] = (uint8_t) (q * 7 + c * 101 + i * 13);
+                CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) q], c), pat[(size_t) q][(size_t) c].data(),
                                  (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
                       "fill layer %lld comp %d", (long long) q, c);
             }
@@ -1549,7 +1555,7 @@ static void test_basin_kv() {
                 const uint8_t* at = base + (int64_t) h * geo.comp_stride[c];
                 bool same = true;
                 for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
-                    if (at[(size_t) i] != pat[(size_t) c][(size_t) i]) { same = false; break; }
+                    if (at[(size_t) i] != pat[(size_t) q][(size_t) c][(size_t) i]) { same = false; break; }
                 CHECK(same, "layer %lld comp %d landed byte-exact in host slot %lld", (long long) q, c, h);
             }
         const auto c2 = b.census();
