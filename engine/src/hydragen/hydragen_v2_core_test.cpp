@@ -6909,7 +6909,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             radix.release(kv, (int) (i % (size_t) Q), entry, r.sealed[i]);
         }
         for (PageId p : r.cur) if (p != kNoPage) kv.release_page(p);
-        for (PageId p : r.dedup_refs) kv.release_page(p);
+        // r.dedup_refs is bookkeeping, NOT an extra claim: seal_page's dedup transferred this run's
+        // claim from the freed duplicate onto the surviving owner, and that owner claim is exactly the
+        // one carried by the owner's r.sealed entry - which the radix.release loop above already dropped.
+        // Releasing dedup_refs again double-frees the owner (pool leaks_++ and free-list corruption).
     };
     auto reap = [&]() {
         // §358 (c) on the probe side: the service queues retired claims/blocks for the POOL OWNER
