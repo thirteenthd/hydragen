@@ -2272,17 +2272,25 @@ bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<Pa
     return true;
 }
 
-// §353 M2-B BasinKV: the attention pools' host fields.  Null arena (or a closed arena) leaves them null, and
-// so does a stream with no spilled page and any pool format other than the INT8 one the v2 core spills - in
-// every one of those cases the kernels take their shipped instantiation and read the shipped pools.
-void CompositionHook::basin_pools(int64_t qsa_i, const StreamCtx& c, sk::QsaAttnPools& p) const {
+// §353 M2-B BasinKV: the attention pools' host fields.  A null arena (or a closed arena) leaves them null, as
+// does any pool format other than the INT8 one the v2 core spills.  `require_spilled` is the §374 (A) split: the
+// decode site passes false so the one T=1..8 graph is captured HOST=true for the hook's whole lifetime (the graph
+// never re-captures on a spill - graph_shape/graph_sig do not carry basin_spilled and the edit-table patch only
+// rewrites page_table), while the bulk prompt site passes true so an un-spilled prompt stays on the cp.async
+// i8v3 instantiation.  In both cases a page-table entry >= 0 still reads the VRAM arena through the same
+// expressions the shipped kernels use, so the math is bit-exact and an un-spilled stream issues zero PCIe reads.
+// With the arena closed (HYDRAGEN_V2_BASINKV=0) every site keeps null fields and the shipped HOST=false
+// instantiations, byte for byte.
+void CompositionHook::basin_pools(int64_t qsa_i, const StreamCtx& c, sk::QsaAttnPools& p,
+                                  bool require_spilled) const {
     if (basin_ == nullptr || !basin_->on()) return;
-    if (c.basin_spilled == 0) return;
+    if (require_spilled && c.basin_spilled == 0) return;
     if (!p.k_q || !p.v_q || !p.k_scale || !p.v_scale) return;
     p.host_k_q = basin_->dev_k_q((int) qsa_i);
     p.host_v_q = basin_->dev_v_q((int) qsa_i);
     p.host_k_scale = basin_->dev_k_scale((int) qsa_i);
     p.host_v_scale = basin_->dev_v_scale((int) qsa_i);
+    p.host_reads = basin_reads_;   // §374 (A): null unless the probe registered a counter
 }
 
 bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
@@ -3059,7 +3067,14 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             // §353 M2-B BasinKV: the spilled pages' host arenas, when this hook has any AND this stream has a
             // spilled page.  With neither, the four fields stay null and the pools are exactly the pools this
             // lambda always returned.
-            basin_pools(qsa_i, c, p);
+            // §374 (A): require_spilled = false on the DECODE site.  The T=1..8 decode graph is captured once
+            // and a spill never re-captures it (graph_shape/graph_sig carry no basin_spilled; the edit-table
+            // patch rewrites only page_table), so a stream that captured the graph before its first spill would
+            // replay HOST=false forever and its `<= -2` entries would be masked to weight 0.  The arena bases
+            // are hook-lifetime constants, so wiring them whenever the arena is on makes that single capture
+            // HOST=true; every entry >= 0 still reads the VRAM arena with the shipped expressions, and a stream
+            // with no spilled page issues zero PCIe reads.
+            basin_pools(qsa_i, c, p, false);
             return p;
         };
         for (int t = 0; t < n; ++t) {

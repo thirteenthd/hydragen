@@ -223,8 +223,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     // index into this layer's mapped-pinned host arena (CompositionHook::update_pages_basin
                     // encodes -((h_page * gpp + g) + 2)); the spill copied the page's comp_stride bytes
                     // verbatim, so the row law is the VRAM row law with a different base plus the host tag.
-                    if (page <= -2)
+                    if (page <= -2) {
+                        // §374 (A): the prompt-side half of the host-read proof (the probe asserts this counter
+                        // moved on the between-chunk-spill leg).  nullptr in serve, so the shipped prompt path
+                        // pays one null check inside a branch it already takes only when HOST is compiled in.
+                        if (p.host_reads != nullptr) atomicAdd(p.host_reads, 1ULL);
                         r = (((-(page + 2)) * n_kv_heads + kvh) * page_size + (cell % page_size)) | kHostRowBit;
+                    }
                 }
             }
             S.row[t] = r;

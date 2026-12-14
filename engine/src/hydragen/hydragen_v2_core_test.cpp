@@ -7719,6 +7719,28 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
                 (long long) basin.max_pages(), basin.bytes_per_page() / (1024.0 * 1024.0),
                 basin.max_pages() * basin.bytes_per_page() / (1024.0 * 1024.0),
                 (long long) geo.page_bytes, (long long) geo.n_qsa_layers);
+    // §374 (A): the host-read proof counter.  A spilled page whose attention never reached the host arena fails
+    // SILENTLY: the HOST=false kernel sees `page <= -2`, leaves r = -1, and the page is masked to weight 0 - a
+    // wrong answer with no crash and no census line.  So every leg of this probe proves the host path actually
+    // ran: the counter is zeroed before a phase and read after it.  serve never registers one, so the field stays
+    // null there and the kernels' increment is a null check that never fires.
+    unsigned long long* basin_reads_dev = nullptr;
+    if (cudaMalloc(&basin_reads_dev, sizeof(unsigned long long)) != cudaSuccess) {
+        std::printf("BASINKV PROBE: host_reads counter alloc failed\n");
+        return 2;
+    }
+    hook.set_basin_reads(basin_reads_dev);
+    auto reads_reset = [&]() {
+        if (cudaMemset(basin_reads_dev, 0, sizeof(unsigned long long)) != cudaSuccess)
+            std::printf("  host_reads RESET FAIL\n");
+    };
+    auto reads_get = [&]() -> unsigned long long {
+        cudaDeviceSynchronize();   // the probe is single-lane; a device sync is the whole ordering it needs
+        unsigned long long v = 0;
+        if (cudaMemcpy(&v, basin_reads_dev, sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess)
+            std::printf("  host_reads READ FAIL\n");
+        return v;
+    };
     WideBatchExecutor ex;
     {
         std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
@@ -7838,10 +7860,14 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
     };
     // serve's policy, same law: a stream at or under spill_after keeps every page in VRAM; past it, everything
     // but the newest hot_tokens tokens is spillable, oldest first.
-    auto spill_policy = [&]() -> int64_t {
+    // §374 (B): the thresholds are PARAMETERS, not the leg's own knobs.  g3.2's 12,288-token prefill sits under
+    // the leg's spill_after (24,576), so with the thresholds hard-wired its between-chunk spill never fired and
+    // the leg graded a spilled arm against itself - a vacuous pass.  The leg now asks for an effective
+    // spill_after/hot pair that its own length crosses.
+    auto spill_policy = [&](int64_t sa, int64_t ht) -> int64_t {
         const int64_t n_logical = (int64_t) r.keys.size();
-        if (n_logical * P <= spill_after) return 0;
-        const int64_t hot = std::max<int64_t>(1, hot_tokens / P);
+        if (n_logical * P <= sa) return 0;
+        const int64_t hot = std::max<int64_t>(1, ht / P);
         if (n_logical <= hot) return 0;
         const int64_t pre = kv_mib();
         if (pre > pre_mib) pre_mib = pre;
@@ -7861,7 +7887,8 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         for (int64_t v = 1; v < (int64_t) row.size(); ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
         b->last_best = (int32_t) best;
     };
-    auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok, bool spill_between) -> bool {
+    auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok, bool spill_between,
+                       int64_t eff_spill_after, int64_t eff_hot_tokens) -> bool {
         release_current();
         r = Run{};
         r.toks = prompt;
@@ -7887,8 +7914,11 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
             if (spill_between) {
                 // The between-chunk spill point, same place serve takes it: the chunk's pages are sealed, the
                 // open page is still in r.cur, and the NEXT chunk's attention is what reads the host arena.
+                // §374 (B) order: spill FIRST, then push the tables.  Pushing first published the pre-spill
+                // (all-VRAM) tables and then moved pages without re-publishing, so the next chunk's attention
+                // never saw a `<= -2` entry - the spill was invisible and the leg was vacuous.
+                spill_policy(eff_spill_after, eff_hot_tokens);
                 if (!push_tables()) { std::fprintf(stderr, "PF at %lld: tables after spill %s\n", (long long) at, err.c_str()); return false; }
-                spill_policy();
             }
         }
         if (!r.cur.empty()) seal_pages((int64_t) prompt.size() / P - 1);   // prompt ends on a page boundary
@@ -7904,7 +7934,7 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         for (int64_t i = 0; i < n; ++i) {
             const int64_t pcell = r.pos;
             if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
-            if (spill_at_seals && pcell % P == 0) spill_policy();
+            if (spill_at_seals && pcell % P == 0) spill_policy(spill_after, hot_tokens);
             if (pcell % P == 0 && !claim_page(pcell / P)) { std::fprintf(stderr, "DEC %lld: claim\n", (long long) i); return false; }
             if (pcell % P == 0 && !push_tables()) { std::fprintf(stderr, "DEC %lld: tables %s\n", (long long) i, err.c_str()); return false; }
             CompositionHook::WindowRow w;
@@ -7960,19 +7990,39 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         int32_t first = -1, first2 = -1;
         std::vector<int32_t> ref_t, got_t;
         std::vector<float> ref_l, got_l;
-        bool ok = prefill(prompt, first, false);
+        bool ok = prefill(prompt, first, false, spill_after, hot_tokens);
+        reads_reset();
         if (ok) ok = decode_n(first, 32, ref_t, ref_l, false);
+        const unsigned long long ref_reads = reads_get();
         clause(ok, "g3.1 reference prefill+decode (all pages in VRAM)");
+        // §374 (A): the reference leg must read the host arena ZERO times - it has no spilled page, so a non-zero
+        // count here would mean the host arm is firing for VRAM-resident streams.
+        clause(ref_reads == 0, "g3.1 reference decode made ZERO host-arena reads");
         const int64_t ref_pages = (int64_t) r.keys.size();
         clause(ref_pages == 192, "g3.1 reference sealed 192 logical pages");
         const int64_t ref_kv = kv_mib();
-        ok = prefill(prompt, first2, false);
+        ok = prefill(prompt, first2, false, spill_after, hot_tokens);
         clause(ok, "g3.1 spill-arm prefill");
         clause(first2 == first, "g3.1 spill-arm prefill reproduced the reference's first token");
         const int64_t moved = spill_pages(0, 128);
         clause(moved == 128, "g3.1 spilled exactly 128 logical pages (8,192 tokens)");
-        ok = decode_n(first, 32, got_t, got_l, false);
+        // §374 (B): the spill moved pages AFTER the last push_tables, so publish the host encodings before the
+        // first spilled decode step.  (The decode graph itself is now captured HOST=true unconditionally - §374 (A)
+        // - but the tables are still what names the host slot, and this leg spills by hand rather than by policy.)
+        ok = ok && push_tables();
+        clause(ok, "g3.1 spill-arm published the host page tables");
+        reads_reset();
+        ok = ok && decode_n(first, 32, got_t, got_l, false);
+        const unsigned long long got_reads = reads_get();
         clause(ok, "g3.1 spill-arm decode");
+        // §374 (A): the two clauses that make a silent mask impossible.  The host arena must have been READ, and
+        // the decode must have run on the graph (an eager fallback would mean the graph refused the batch, which
+        // is exactly how a spilled stream used to end up on a HOST=false body).
+        clause(got_reads > 0, "g3.1 spilled decode READ the host arena");
+        const int64_t eager = hook.census().eager_fallbacks;
+        clause(eager == 0, "g3.1 spilled decode ran on the graph (graph eager_fallbacks == 0)");
+        std::printf("  host reads: reference %llu, spilled decode %llu; graph eager_fallbacks %lld\n",
+                    (unsigned long long) ref_reads, (unsigned long long) got_reads, (long long) eager);
         std::printf("  kv mib: all-VRAM %lld -> after spilling 128 pages %lld (arena holds %lld pages)\n",
                     (long long) ref_kv, (long long) kv_mib(), (long long) basin.census().in_use);
         compare_run(ref_t, ref_l, got_t, got_l, "g3.1 spilled-vs-VRAM", true, 0.0);
@@ -7987,15 +8037,27 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         int32_t first = -1, first2 = -1;
         std::vector<int32_t> ref_t, got_t;
         std::vector<float> ref_l, got_l;
-        bool ok = prefill(prompt, first, false);
+        bool ok = prefill(prompt, first, false, spill_after, hot_tokens);
         if (ok) ok = decode_n(first, 32, ref_t, ref_l, false);
         clause(ok, "g3.2 reference prefill+decode (same chunking, no spill)");
-        ok = prefill(prompt, first2, true);          // spill between every chunk
+        // §374 (B): effective thresholds this leg's own length crosses.  At the leg's 24,576-token spill_after a
+        // 12,288-token prefill never spills, so the arm under test never ran and the comparison was vacuous.
+        // 3,072 / 2,048 means: from the second chunk on, everything but the newest 2,048 tokens is host-resident.
+        const int64_t g32_spill_after = 3072, g32_hot = 2048;
+        reads_reset();
+        ok = prefill(prompt, first2, true, g32_spill_after, g32_hot);   // spill between every chunk
+        const unsigned long long pf_reads = reads_get();
         clause(ok, "g3.2 spilled prefill");
         clause(first2 == first, "g3.2 spilled prefill reproduced the reference's first token");
         clause(basin.census().pages_spilled > 128, "g3.2 the between-chunk spill moved pages (host attention ran)");
-        ok = decode_n(first, 32, got_t, got_l, false);
+        clause(pf_reads > 0, "g3.2 the spilled PREFILL chunks READ the host arena");
+        reads_reset();
+        ok = ok && decode_n(first, 32, got_t, got_l, false);
+        const unsigned long long dec_reads = reads_get();
         clause(ok, "g3.2 spill-arm decode");
+        clause(dec_reads > 0, "g3.2 the decode over the spilled context READ the host arena");
+        std::printf("  host reads: prefill %llu, decode %llu\n",
+                    (unsigned long long) pf_reads, (unsigned long long) dec_reads);
         // rel_L2 <= 1e-3, not bit-exact: the host arm is the prompt kernel's v1 register-load instantiation,
         // and the sm_80+ tensor-core arm it replaces stages K/V with cp.async (which cannot read host memory).
         compare_run(ref_t, ref_l, got_t, got_l, "g3.2 spilled-vs-VRAM", false, 1e-3);
@@ -8009,17 +8071,26 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         int32_t first = -1;
         std::vector<int32_t> got_t;
         std::vector<float> got_l;
-        const bool ok = prefill(prompt, first, true);
+        reads_reset();
+        const bool ok = prefill(prompt, first, true, spill_after, hot_tokens);
+        const unsigned long long pf_reads = reads_get();
         clause(ok, "g3.3 the long prefill completed (0 pool refusals, 0 OOM)");
         clause(pool_refusals == 0, "g3.3 the pool refused no page");
         clause(r.keys.size() == (size_t) (ctx_tokens / P), "g3.3 every prompt page sealed");
         const int64_t spilled = (int64_t) basin.census().pages_spilled;
         clause(spilled > 0, "g3.3 pages spilled");
+        // §374 (A): the flagship leg proves the host path ran on the prefill chunks; the decode figure is printed
+        // for the report (this leg's decode bar stays the 16-token/no-NaN/leak-0 law it shipped with).
+        clause(pf_reads > 0, "g3.3 the spilled prefill chunks READ the host arena");
         std::printf("  kv mib: all-in-VRAM counterfactual %lld, post-spill high-water %lld (bar 450)\n",
                     (long long) pre_mib, (long long) peak_post_mib);
         clause(peak_post_mib <= 450, "g3.3 the post-spill KV working set is under 450 MiB");
+        reads_reset();
         bool dok = ok && decode_n(first, 16, got_t, got_l, true);
+        const unsigned long long dec_reads = reads_get();
         clause(dok, "g3.3 16 decode tokens over the spilled context");
+        std::printf("  host reads: prefill %llu, decode %llu\n",
+                    (unsigned long long) pf_reads, (unsigned long long) dec_reads);
         int64_t nan = 0;
         for (float x : got_l) if (std::isnan(x)) ++nan;
         clause(nan == 0, "g3.3 no NaN in the spilled decode logits");

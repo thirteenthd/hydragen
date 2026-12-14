@@ -39,6 +39,11 @@ struct QsaAttnPools {
     const int8_t* host_v_q = nullptr;
     const uint16_t* host_k_scale = nullptr;
     const uint16_t* host_v_scale = nullptr;
+    // §374 (A): the host-read proof counter.  A spilled page must be PROVEN to be read through the host arena,
+    // not silently masked: the probe wires a device counter here and asserts it moved (decode and prompt legs
+    // separately).  serve passes nullptr, and a null counter costs the shipped kernels nothing - the increment
+    // lives only in the HOST=true instantiation's page <= -2 branch.
+    unsigned long long* host_reads = nullptr;
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.

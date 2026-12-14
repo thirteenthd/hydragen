@@ -1893,7 +1893,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         else if (st.kv_q4) { q.k_q4 = st.k_q4; q.v_q4 = st.v_q4; }
         else if (st.kv_int8) { q.k_q = st.k_q; q.v_q = st.v_q; q.k_scale = st.k_scale; q.v_scale = st.v_scale; }
         else { q.k_pool = st.k_pool; q.v_pool = st.v_pool; }
-        basin_pools(qsa_i, c, q);
+        basin_pools(qsa_i, c, q, true);   // §374 (A): the BULK PROMPT site requires an actual spilled page, so
+                                          // an un-spilled prompt stays on the SM80+ cp.async i8v3 instantiation
         return q;
     };
 

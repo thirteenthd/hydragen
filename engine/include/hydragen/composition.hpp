@@ -170,6 +170,9 @@ public:
     /// hook allocates nothing, its pools' host fields stay null, and `update_pages_basin` is never called.
     void set_basin_kv(BasinKvHostArena* arena) { basin_ = arena; }
     BasinKvHostArena* basin_kv() const { return basin_; }
+    /// §374 (A): register the probe's host-read proof counter (a device unsigned long long).  serve never calls
+    /// this, so the field stays null and the kernels' increment is a null check that never fires.
+    void set_basin_reads(unsigned long long* dev_counter) { basin_reads_ = dev_counter; }
 
     /// One row of the window: the stream, the token to embed, and its absolute position in the sequence.
     struct WindowRow {
@@ -881,13 +884,21 @@ private:
     bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     /// §353 M2-B BasinKV: fill the attention pools' four host-arena fields for one QSA ordinal.  A no-op - the
-    /// fields stay null - when no arena is wired, when the stream has no spilled page, or when the pools are not
-    /// the INT8 format BasinKV spills.  The per-stream test is what keeps an un-spilled stream on the shipped
-    /// kernels: a stream that never spilled never has a `<= -2` entry in its page table, so wiring host arenas
-    /// into its pools would only move it to another kernel instantiation.  With the fields null both
-    /// `attn_pools` sites (composition.cpp's decode path, bulk_prefill.cpp's prompt path) keep the shipped
-    /// posture and the shipped kernels are the kernels that run.
-    void basin_pools(int64_t qsa_i, const StreamCtx& c, strata::kernels::QsaAttnPools& p) const;
+    /// fields stay null - when no arena is wired or when the pools are not the INT8 format BasinKV spills.
+    /// §374 (A) splits the two call sites by `require_spilled`, because the CUDA graph is the law here:
+    ///   DECODE (composition.cpp's attn_pools -> qsa_decode_attn_batch) passes require_spilled = false.  The T=1..8
+    ///     decode graph is captured once, and neither graph_shape() nor graph_sig() carries basin_spilled (the
+    ///     edit-table patch only rewrites page_table), so a stream that captured the graph before its first spill
+    ///     would replay a HOST=false kernel forever: its `<= -2` entries would fall through to r = -1 and be
+    ///     masked to weight 0 - wrong answers, silently.  dev_* bases are hook-lifetime constants, so wiring them
+    ///     whenever the arena is on makes the single capture HOST=true; an un-spilled stream still takes the VRAM
+    ///     load for every cell (zero PCIe reads, bit-exact), and a spilled or mixed batch needs no break.
+    ///   BULK PROMPT (bulk_prefill.cpp) passes require_spilled = true.  Bulk is never graphed, and the un-spilled
+    ///     prompt must stay on the SM80+ cp.async i8v3 instantiation - it switches to the v1 register-load host
+    ///     arm only when the stream actually has spilled pages.
+    /// With no arena wired (HYDRAGEN_V2_BASINKV=0) every site keeps the shipped posture and HOST=false kernels.
+    void basin_pools(int64_t qsa_i, const StreamCtx& c, strata::kernels::QsaAttnPools& p,
+                     bool require_spilled) const;
     bool gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s);    ///< bf16 block -> fp32 scratch
     bool gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s);   ///< fp32 scratch -> bf16 block
 
@@ -895,6 +906,7 @@ private:
     PagedKvPool* kv_ = nullptr;
     StreamStatePool* states_ = nullptr;
     BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
+    unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
     Config cfg_{};
     bool open_ = false;
     bool failed_ = false;

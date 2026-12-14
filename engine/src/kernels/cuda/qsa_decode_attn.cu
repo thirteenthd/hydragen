@@ -244,6 +244,11 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
                 // the row law below is the VRAM row law with a different base - the same bytes, the same order.
                 if (page <= -2) {
                     const long long h = -(page + 2);
+                    // §374 (A): proof of life.  Without this counter a spilled page that the graph never wired
+                    // to the host arena falls through as r = -1 and is masked to weight 0 - a wrong answer with
+                    // no crash and no census line.  serve passes host_reads = nullptr, so this branch is a null
+                    // check and nothing else there.
+                    if (p.host_reads != nullptr) atomicAdd(p.host_reads, 1ULL);
                     r = (h * n_kv_heads + kvh) * page_size + (cell % page_size);
                 }
             }
