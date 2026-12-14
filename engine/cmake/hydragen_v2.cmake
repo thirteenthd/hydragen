@@ -22,6 +22,7 @@ if(STRATA_ENABLE_CUDA)
   # cache/model primitive; NONE is the generation, verification or drafting pipeline - `layer.cpp`, `session.cpp`,
   # `verify.cpp`, `mtp.cpp` and `dflash2.cpp` stay out, and `strata_engine` stays out of the link line entirely.
   set(HYDRAGEN_V2_SOURCES src/core/vmm.cpp src/hydragen/vram_pool.cpp src/hydragen/paged_kv.cpp
+      src/hydragen/state_io_service.cpp
       src/core/expert_cache.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
       src/core/remote_expert_opt.cu src/core/peer_experts.cpp src/core/conversation_memory.cpp
       src/core/native_dense.cpp src/core/native_head.cpp)

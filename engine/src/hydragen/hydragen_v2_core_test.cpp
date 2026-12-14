@@ -8,6 +8,7 @@
 //
 // GPU runs are taken by hand under ~/g9/bench.lock (§306 build law); only --unit is registered with ctest.
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/state_io_service.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
@@ -28,6 +29,7 @@
 #include <execinfo.h>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -50,6 +52,7 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 }  // namespace hydragen
 
 namespace {
@@ -1211,6 +1214,335 @@ static void test_m5a2_pingpong_math() {
        "unopened hook graph_ready false at every width");
 }
 
+// §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
+// directly: HostPagePool inline dedup + true-LRU eviction + guard pinning; the disk v2 tier's atomic
+// write/read with strict 1-byte-corruption rejection and unlink; HYDRAGEN_V2_STATE_IO=0 inertness; and a
+// real-pool spill/drain/restore round trip that must be byte-exact and return every temporary claim
+// (the zero refcount/M-D2 leak law) with the pool census still clean.
+static void test_state_io_service() {
+    std::printf("[state_io] start\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "state_io geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    int64_t packed = 0;
+    for (int c = 0; c < kCompCount; ++c) packed += geo.comp_stride[c];
+    CHECK(packed == geo.page_bytes, "packed components %lld != page_bytes %lld",
+          (long long) packed, (long long) geo.page_bytes);
+    const int64_t Q = geo.n_qsa_layers;
+
+    // (a) HostPagePool: dedup law, true-LRU victim, copy_out fidelity, guard pinning.
+    {
+        HostPagePool hp;
+        CHECK(hp.open(geo, 3 * packed, err), "host pool open: %s", err.c_str());
+        CHECK(hp.packed_bytes() == packed, "packed_bytes %lld", (long long) hp.packed_bytes());
+        auto mk = [&](int v) {
+            uint8_t* b = (uint8_t*) std::malloc((size_t) packed);
+            for (int64_t i = 0; i < packed; ++i) b[(size_t) i] = (uint8_t) (v * 31 + i * 7);
+            return b;
+        };
+        bool d = false;
+        hp.put_page({1, 0}, mk(1), d); CHECK(!d, "first put of {1,0} reported dedup");
+        hp.put_page({2, 0}, mk(2), d); CHECK(!d, "first put of {2,0} reported dedup");
+        hp.put_page({3, 0}, mk(3), d); CHECK(!d, "first put of {3,0} reported dedup");
+        CHECK(hp.pages() == 3 && hp.bytes_held() == 3 * packed, "holding 3: pages %lld bytes %lld",
+              (long long) hp.pages(), (long long) hp.bytes_held());
+        hp.put_page({1, 0}, mk(9), d);
+        CHECK(d && hp.dedups() == 1 && hp.pages() == 3, "inline dedup: dedups %lld pages %lld",
+              (long long) hp.dedups(), (long long) hp.pages());
+        std::vector<uint8_t> dst((size_t) packed, 0);
+        CHECK(hp.copy_out({1, 0}, dst.data()), "copy_out {1,0}");
+        CHECK(dst[0] == (uint8_t) 31 && dst[10] == (uint8_t) 101, "copy_out fidelity");
+        // {1,0} was just touched, so the LRU victim of the overflow is {2,0}, not the oldest insertion.
+        hp.put_page({4, 0}, mk(4), d); CHECK(!d, "first put of {4,0} reported dedup");
+        CHECK(!hp.has_page({2, 0}) && hp.has_page({1, 0}) && hp.has_page({3, 0}) && hp.has_page({4, 0}),
+              "LRU victim is the oldest touch {2,0}");
+        CHECK(hp.evictions() == 1, "evictions %lld", (long long) hp.evictions());
+        {
+            HostPagePool::Held h;
+            CHECK(hp.hold_page({3, 0}, h), "hold {3,0}");
+            hp.put_page({5, 0}, mk(5), d);
+            CHECK(hp.bytes_held() == 4 * packed, "guard suppresses eviction while held: bytes %lld",
+                  (long long) hp.bytes_held());
+        }
+        CHECK(hp.bytes_held() == 3 * packed, "eviction re-armed after the guard: bytes %lld",
+              (long long) hp.bytes_held());
+        hp.close();
+        CHECK(hp.pages() == 0 && hp.bytes_held() == 0, "close frees the tier");
+    }
+
+    // (b) Disk v2 tier: atomic write, strict read-side verification, 1-byte corruption rejection + unlink,
+    // manifest round trip, and the disabled posture's inertness.
+    {
+        StateIOService off;
+        StateIOService::Config c0;   // enabled == false: the shipped posture
+        CHECK(off.open(geo, c0, err), "disabled open");
+        CHECK(!off.enabled() && off.io_stream() == nullptr, "disabled: no io stream, 0 B");
+        StateIOService::Restore rs0;
+        CHECK(!off.lookup_prefix({1, 2, 3, 4}, 4, rs0), "disabled lookup is a clean miss");
+        off.close();
+
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = "/tmp/m2a-unit-park";
+        c.host_budget_bytes = 16 * packed;
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "enabled open: %s", err.c_str());
+        CHECK(sio.enabled() && sio.disk_on() && sio.io_stream() != nullptr, "enabled posture");
+        const Hash64PageKey k{0x0123456789abcdefull, 3};
+        std::vector<uint8_t> blk((size_t) packed);
+        for (int64_t i = 0; i < packed; ++i) blk[(size_t) i] = (uint8_t) (i * 13 + 5);
+        CHECK(sio.write_page_file(k, blk.data()), "write_page_file");
+        const std::string path = sio.page_file_path(k.hash, k.layer);
+        { std::ifstream f(path, std::ios::binary); CHECK(f.good(), "page artifact exists: %s", path.c_str()); }
+        std::vector<uint8_t> rd((size_t) packed, 0);
+        CHECK(sio.read_page_file(path, k.hash, k.layer, rd.data()), "read_page_file");
+        CHECK(rd == blk, "page artifact round-trip byte-exact");
+        {   // flip one payload byte: the checksum must reject it and unlink the artifact.
+            std::FILE* f = std::fopen(path.c_str(), "r+b");
+            CHECK(f != nullptr, "reopen the artifact for corruption");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::fseek(f, sz - 3, SEEK_SET);
+                const int byte = std::fgetc(f);
+                std::fseek(f, sz - 3, SEEK_SET);
+                std::fputc((byte ^ 0x5A) & 0xFF, f);
+                std::fclose(f);
+            }
+        }
+        const int64_t cf = sio.census().checksum_fails;
+        CHECK(!sio.read_page_file(path, k.hash, k.layer, rd.data()), "1-byte corruption rejected");
+        CHECK(sio.census().checksum_fails == cf + 1, "checksum_fails counted (%lld)",
+              (long long) sio.census().checksum_fails);
+        { std::ifstream f(path, std::ios::binary); CHECK(!f.good(), "corrupt artifact unlinked"); }
+        const std::vector<uint64_t> mkeys = {0x1111111111111111ull, 0x2222222222222222ull, 0x3333333333333333ull};
+        std::vector<uint8_t> state(1024);
+        for (int64_t i = 0; i < 1024; ++i) state[(size_t) i] = (uint8_t) (i * 3 + 1);
+        CHECK(sio.write_manifest_file(0xAAAAull, 4096, mkeys, state.data(), 1024), "manifest write");
+        int64_t pos = 0;
+        std::vector<uint64_t> pk;
+        std::vector<uint8_t> st;
+        CHECK(sio.read_manifest(sio.ckpt_file_path(0xAAAAull), 0xAAAAull, pos, pk, st), "manifest read");
+        CHECK(pos == 4096 && pk == mkeys && st == state, "manifest round-trip exact");
+        sio.close();
+        CHECK(sio.census().leaks == 0, "closed with zero leaks");
+        std::system("rm -rf /tmp/m2a-unit-park");
+    }
+
+    // (c) Real-pool round trip through the service: fill sealed pages with known bytes, spill, drain,
+    // give the caller pins back, look the boundary up from the token chain, restore into FRESH slots,
+    // read every component back byte-exact, and prove every temporary claim went back.
+    {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        CHECK(pool.open((int64_t) free_b - 640 * (1 << 20), 0, err), "pool open: %s", err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+
+        StateIOService off2;
+        CHECK(off2.open(geo, StateIOService::Config{}, err), "disabled open (pool side)");
+        CHECK(!off2.spill_checkpoint(kv, nullptr, {}, {}, 4096, nullptr, 0, false, 4096),
+              "disabled spill is inert");
+        off2.close();
+
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true; c.park_dir = ""; c.host_budget_bytes = 64 * packed; c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "service open: %s", err.c_str());
+        CHECK(!sio.disk_on(), "no park dir: RAM tier only");
+
+        const int64_t L = 2;                                   // two logical pages, the full QSA fan
+        std::vector<int32_t> toks = make_tokens((int64_t) L * geo.page_tokens, 0x5EEDull);
+        std::vector<uint64_t> chain;
+        uint64_t parent = 0;
+        for (int64_t i = 0; i < L; ++i) {
+            parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * geo.page_tokens, geo.page_tokens);
+            chain.push_back(parent);
+        }
+        std::vector<std::vector<uint8_t>> pat((size_t) kCompCount);
+        for (int c = 0; c < kCompCount; ++c) {
+            pat[(size_t) c].resize((size_t) geo.comp_stride[c]);
+            for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
+                pat[(size_t) c][(size_t) i] = (uint8_t) (c * 101 + i * 17 + 3);
+        }
+        std::vector<PageId> pages;
+        std::vector<uint64_t> keys;
+        for (int64_t i = 0; i < L; ++i)
+            for (int64_t q = 0; q < Q; ++q) {
+                const PageId p = kv.alloc_page((int) q);
+                CHECK(p != kNoPage, "alloc_page(%lld)", (long long) q);
+                if (p == kNoPage) return;
+                for (int c = 0; c < kCompCount; ++c)
+                    CHECK(cudaMemcpy(kv.comp_addr(p, c), pat[(size_t) c].data(),
+                                     (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
+                          "fill comp %d", c);
+                pages.push_back(p);
+                keys.push_back(chain[(size_t) i]);
+            }
+        char* sblk = (char*) std::malloc(256);
+        CHECK(sblk != nullptr, "state block alloc");
+        if (!sblk) return;
+        std::memset(sblk, 0x5C, 256);
+        CHECK(sio.spill_checkpoint(kv, nullptr, pages, keys, L * geo.page_tokens, sblk, 256, false,
+                                   L * geo.page_tokens), "spill accepted");
+        sio.drain();
+        CHECK(sio.census().spills_host == 1, "one host spill (%lld)", (long long) sio.census().spills_host);
+        CHECK(sio.census().pages_spilled == L * Q, "pages_spilled %lld",
+              (long long) sio.census().pages_spilled);
+        for (PageId p : pages) kv.release_page(p);           // the caller's pins go back as usual
+        StateIOService::Restore rs;
+        CHECK(sio.lookup_prefix(toks, L * geo.page_tokens, rs), "lookup hits the spilled boundary");
+        CHECK(rs.logical_pages == L && rs.pos_next == L * geo.page_tokens && rs.from_host_pages == L * Q,
+              "restore plan: pages %lld pos %lld from_host %lld",
+              (long long) rs.logical_pages, (long long) rs.pos_next, (long long) rs.from_host_pages);
+        std::vector<PageId> fresh;
+        CHECK(sio.restore_pages(kv, rs, nullptr, fresh), "restore_pages");
+        CHECK((int64_t) fresh.size() == L * Q, "fresh slots minted: %zu", fresh.size());
+        for (size_t i = 0; i < fresh.size(); ++i)
+            for (int c = 0; c < kCompCount; ++c) {
+                std::vector<uint8_t> got((size_t) geo.comp_stride[c], 0);
+                CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], c), (size_t) geo.comp_stride[c],
+                                 cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, c);
+                CHECK(got == pat[(size_t) c], "restored slot %zu comp %d byte-exact", i, c);
+            }
+        for (PageId p : fresh) kv.release_page(p);
+        sio.close();
+        CHECK(sio.census().leaks == 0, "service closed with zero leaks");
+        const auto kc = kv.census();
+        CHECK(kc.leaks == 0, "pool census leaks %lld", (long long) kc.leaks);
+        kv.close();
+        pool.close();
+    }
+    std::printf("[state_io] done\n");
+}
+
+// §358 (a): Gate 1 arm for the gdn_fast tile plan.  pf_gdn_tile_nb lives in bulk_prefill.cpp and the shipped
+// gdn_fast loop calls it per tile, so these CHECKs grade the SHIPPED decision function, not a copy of it.
+// The 352 Gate 4 boot error was a 48-row final tile (18,480 = 9*2048 + 48) refused by mm_native_f16.
+static void test_pf_gdn_tiling() {
+    std::printf("[pf_gdn tiling]\n");
+    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HYDRAGEN_V2_PF_WMMA_MIN
+    auto plan = [&](int64_t n, std::vector<int64_t>& t) {
+        t.clear();
+        int64_t sum = 0;
+        for (int64_t base = 0; base < n; ) {
+            const int64_t nb = pf_gdn_tile_nb(n, base, GB, mn);
+            CHECK(nb >= mn && nb <= GB, "n=%lld base=%lld: tile %lld outside [%lld,%lld]",
+                  (long long) n, (long long) base, (long long) nb, (long long) mn, (long long) GB);
+            t.push_back(nb); sum += nb; base += nb;
+        }
+        CHECK(sum == n, "n=%lld: tiles sum %lld", (long long) n, (long long) sum);
+    };
+    std::vector<int64_t> t;
+    plan(2096, t);    // the pre-registered case: 2048+48 traps; balanced it is 1984+112
+    CHECK(t.size() == 2 && t[0] == 1984 && t[1] == 112, "n=2096 plan wrong (%zu tiles)", t.size());
+    plan(4144, t);    // the pre-registered case: 2048 + 1984 + 112
+    CHECK(t.size() == 3 && t[0] == 2048 && t[1] == 1984 && t[2] == 112, "n=4144 plan wrong (%zu tiles)", t.size());
+    plan(18480, t);   // the Gate 4 boot-error length: 8x2048 + 1984 + 112, never a 48-row tail
+    CHECK(t.size() == 10 && t[8] == 1984 && t[9] == 112, "n=18480 plan wrong (%zu tiles)", t.size());
+    for (int64_t n = mn; n <= 8192; ++n) plan(n, t);   // no tile under the floor anywhere in the band
+    // 352 R3 stride law: the CONSUMER walk in bulk_prefill.cpp gdn_fast must advance by the tile
+    // width nb, not by GB.  The Gate 4 churn failure was exactly that: at n=4144 the shipped walk
+    // went 0/2048 then 2048/1984 then jumped base to 4096, SKIPPING rows 4032..4095 and leaving a
+    // 48-row tail under mn that mm_native_f16 refuses - surfacing as "GDN input cuBLAS GEMM failed".
+    // The plan() cases above grade pf_gdn_tile_nb in isolation; these pin the consumer contract:
+    // walking base += nb tiles [0,n) contiguously, every tile within [mn,GB], and the sum is n.
+    auto stride_law = [&](int64_t n) {
+        int64_t base = 0, sum = 0;
+        while (base < n) {
+            const int64_t nb = pf_gdn_tile_nb(n, base, GB, mn);
+            CHECK(nb >= mn && nb <= GB, "stride n=%lld base=%lld: tile %lld outside [%lld,%lld]",
+                  (long long) n, (long long) base, (long long) nb, (long long) mn, (long long) GB);
+            sum += nb; base += nb;
+        }
+        CHECK(sum == n && base == n, "n=%lld: stride walk covers %lld of %lld rows",
+              (long long) n, (long long) sum, (long long) n);
+    };
+    stride_law(4144);    // 18,480 - 14,336: the churn tail chunk, balanced 2048 + 1984 + 112
+    stride_law(18480);   // the full Gate 4 prompt length: 8x2048 + 1984 + 112
+}
+
+// §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
+// This walks the exact 352 Gate 4 sequence: seal, BARE release (the shipped end_slot bug leaves the key filed
+// against a mapped cached slot), alloc_page recycles the slot for another conversation, and every read site
+// must then treat the entry as stale.  The fixed end_slot law (release through the radix) is asserted too.
+static void test_paged_kv_slot_gen() {
+    sync_check("[paged_kv slot_gen]");
+    std::printf("[paged_kv slot_gen]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    VramPool pool;
+    CHECK(pool.open(256 * MiB, 0, err), "open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 4096, err), "kv open: %s", err.c_str());
+    const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers;
+    PrefixRadixIndex idx;
+    const std::vector<int32_t> toksA = make_tokens(P, 11111);
+    const std::vector<int32_t> toksB = make_tokens(P, 22222);
+
+    // Conversation A seals one logical page across every QSA layer.
+    std::vector<PageId> heldA;
+    for (int64_t l = 0; l < Q; ++l) {
+        PageId pa = kv.alloc_page((int) l);
+        CHECK(pa != kNoPage, "alloc layer %lld", (long long) l);
+        bool dd = false;
+        idx.seal_page(kv, (int) l, 0, toksA.data(), pa, dd);
+        CHECK(!dd, "first seal of A deduped");
+        heldA.push_back(pa);
+    }
+    const uint64_t genA = kv.slot_gen(heldA[0]);
+    CHECK(genA >= 1, "alloc_page did not bump the generation (got %llu)", (unsigned long long) genA);
+
+    // The shipped end_slot bug: bare release_page.  The slot stays mapped+cached and A's key stays filed.
+    for (PageId pa : heldA) kv.release_page(pa);
+    CHECK(kv.is_mapped(heldA[0]) && kv.refcount(heldA[0]) == 0, "a bare-released slot stays cached and mapped");
+
+    // Conversation B allocates: the recycler hands out exactly A's slots, and the generation moves.
+    std::vector<PageId> heldB;
+    for (int64_t l = 0; l < Q; ++l) {
+        PageId pb = kv.alloc_page((int) l);
+        CHECK(pb == heldA[(size_t) l], "layer %lld: the cached slot was not recycled", (long long) l);
+        CHECK(kv.slot_gen(pb) == genA + 1, "the recycle did not bump the generation");
+        bool dd = false;
+        idx.seal_page(kv, (int) l, 0, toksB.data(), pb, dd);
+        CHECK(!dd, "B's seal deduped onto A's stale key (the aliasing defect)");
+        heldB.push_back(pb);
+    }
+
+    // A's filed key must be a MISS everywhere now, never a hit on B's bytes.
+    std::vector<PageId> pg; std::vector<uint64_t> kk;
+    CHECK(idx.lookup_prefix(kv, toksA, P, pg, kk) == 0, "lookup_prefix still hits A's stale key");
+    auto ar = idx.attach_prefix(kv, toksA, P, pg, kk);
+    CHECK(ar.pages_hit == 0 && ar.pages_new == Q, "attach_prefix reused A's stale entries (hit %lld)",
+          (long long) ar.pages_hit);
+    for (PageId pp : pg) kv.release_page(pp);          // unwind the attach's fresh claims
+
+    // prune must drop a gen-stale entry even while the slot stays mapped (a separate key, layer 0 only).
+    const std::vector<int32_t> toksC = make_tokens(P, 33333);
+    PageId pc = kv.alloc_page(0);
+    bool dd2 = false;
+    idx.seal_page(kv, 0, 0, toksC.data(), pc, dd2);
+    CHECK(!dd2, "first seal of C deduped");
+    kv.release_page(pc);                               // bare: key filed, slot cached
+    PageId pd = kv.alloc_page(0);                      // the recycler hands the same slot to new content
+    CHECK(pd == pc, "the recycler did not hand back the cached slot");
+    CHECK(idx.prune(kv) >= 1, "prune kept a gen-stale entry");
+
+    // The FIXED end_slot law: release through the radix erases the key with the last holder.
+    const uint64_t keyB = PrefixRadixIndex::seal_key(0, toksB.data(), P);
+    for (int64_t l = 0; l < Q; ++l) idx.release(kv, (int) l, keyB, heldB[(size_t) l]);
+    std::vector<PageId> pg2; std::vector<uint64_t> kk2;
+    CHECK(idx.lookup_prefix(kv, toksB, P, pg2, kk2) == 0, "radix release left B's key filed after the last holder");
+    CHECK(kv.census().leaks == 0, "pool census leaks %lld", (long long) kv.census().leaks);
+    kv.close();
+    pool.close();
+    std::printf("[paged_kv slot_gen] done\n");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1228,6 +1560,9 @@ int unit_tests() {
     test_m3_batch_auto_guard();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
+    test_state_io_service();
+    test_paged_kv_slot_gen();
+    test_pf_gdn_tiling();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -6484,6 +6819,627 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     return g_failures || leaks ? 1 : 0;
 }
 
+
+// ------------------------------------------------- §352 M2-A: the Gate 3 state-io probe (g3)
+//
+// Standalone StateIOService proof on the real model, one stream, four phases (ledger §352 3.1-3.4):
+//   g3.1 RAM round trip: prefill 4,096 cells, save+spill the sealed boundary into the host RAM tier,
+//        decode 16 reference tokens on the live stream, then release every page, unmap every cached
+//        group and prune the radix (VRAM fully evicted), restore from RAM into FRESH slots, re-register
+//        through PrefixRadixIndex::seal_page, load the state block and decode 16 again: 16/16 exact
+//        tokens and max_abs_diff == 0.000e+00 against the reference logits.
+//   g3.2 disk round trip: the same boundary after a service close/reopen (RAM tier empty, --park files
+//        kept): the restore must come entirely from disk and stay bit-exact.
+//   g3.3 capacity + inline dedup: 8 conversations x 14,080 cells (112,640 total) sharing a 2,048-cell
+//        prefix; every conversation is spilled at its boundary and fully evicted from VRAM before the
+//        next starts (the 32,768-cell VRAM prefix budget is enforced by that explicit eviction, so
+//        conversations 0..2 are provably gone from VRAM long before the restore): pages_dedup_host > 0
+//        and conversation 0 - the first one VRAM dropped - restores bit-exact from the disk tier.
+//   g3.4 corrupt-file safety: flip 1 byte in one parked page file: the restore attempt counts exactly
+//        checksum_fails == 1, fails as a clean miss with no crash, and the full re-prefill fallback
+//        reproduces the reference tokens.
+int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool hits) {
+    std::printf("== 352 M2-A state-io probe (park=%s bulk=%lld %s) ==\n", park_dir.c_str(),
+                (long long) bulk_rows, g_gdn_bf16 ? "bf16" : "fp32");
+    if (bulk_rows <= 0 || bulk_rows % 64) { std::printf("--m2a-bulk wants a positive multiple of 64\n"); return 2; }
+    int64_t fails = 0;
+    auto clause = [&](bool ok, const char* what) {
+        if (!ok) { ++fails; std::printf("  FAIL: %s\n", what); }
+        else std::printf("  ok: %s\n", what);
+    };
+    std::system(("rm -rf '" + park_dir + "'").c_str());
+    std::string err;
+    ModelCore mc;
+    ModelCore::Config mcfg;
+    mcfg.pack_dir = g_pack_dir;
+    mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+    mcfg.expert_profile = g_expert_profile;
+    if (!mc.open(mcfg, err)) { std::printf("MODEL LOAD FAIL: %s\n", err.c_str()); return 2; }
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    if (!err.empty()) { std::printf("geometry: %s\n", err.c_str()); return 2; }
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * MiB, 0, err), "pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "kv open: %s", err.c_str());
+    StreamStatePool states;
+    CHECK(states.open(kCompiledGeometry, pool, err, g_gdn_bf16), "states open: %s", err.c_str());
+    PrefixRadixIndex radix;
+    CompositionHook hook;
+    CompositionHook::Config hcfg;
+    hcfg.gdn_bf16 = g_gdn_bf16;
+    hcfg.use_hits = hits;
+    hcfg.ple_gguf = g_ple_gguf;
+    hcfg.native_gguf = g_native_gguf;
+    hcfg.max_cells = (14080 + 64 + 128 + 63) / 64 * 64;
+    if (hits && !mc.open_expert_tier((int64_t) tier_budget_mib(1 << 20) * MiB, tier_reserve_mib(), err))
+        { std::printf("EXPERT TIER FAIL: %s\n", err.c_str()); return 3; }
+    if (hits && !mc.fill_expert_tier(err))
+        { std::printf("EXPERT TIER FILL FAIL: %s\n", err.c_str()); return 3; }
+    if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
+    WideBatchExecutor ex;
+    {
+        std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+        CHECK(ex.open((int) kCompiledGeometry.n_layers, hs, err), "executor open: %s", err.c_str());
+    }
+    const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers;
+    const int64_t V = kCompiledGeometry.n_vocab;
+    // embed_rows_kernel indexes the embedding table by token with NO bounds check (iq_kernels.cu), so
+    // probe prompts must be real vocabulary ids: make_tokens spans 2^31, which is what killed the
+    // first probe run in iq_embed_rows. Decode samples come from argmax over logits, always < V.
+    auto prompt_tokens = [&](int64_t n, uint64_t seed) {
+        std::vector<int32_t> t = make_tokens(n, seed);
+        for (auto& x : t) x %= (int32_t) V;
+        return t;
+    };
+
+    // unique_ptr: the service holds mutexes and a worker thread, so it is not move-assignable; the
+    // close/reopen cycle of g3.2/g3.3 rebuilds the instance (RAM tier empty, --park files kept).
+    StateIOService::Config sc;
+    sc.enabled = true;
+    sc.park_dir = park_dir;
+    sc.host_budget_bytes = 3ll << 30;          // 3 GiB: the 8x14,080 churn (1.32 GiB unique) fits in RAM
+    sc.park_budget_bytes = 0;                  // unbounded --park tree
+    sc.park_min_tokens = 1;
+    std::unique_ptr<StateIOService> sio(new StateIOService());
+    if (!sio->open(geo, sc, err)) { std::printf("STATE IO OPEN FAIL: %s\n", err.c_str()); return 2; }
+
+    struct Run {
+        std::vector<int32_t> toks;
+        int64_t pos = 0;
+        std::vector<PageId> sealed, cur, held_new, dedup_refs;
+        std::vector<uint64_t> keys;
+    };
+    Run r;
+    int64_t alias_dedups = 0;   // §358 (b): seal_page dedups at restore re-seal - the g3.5 aliasing detector
+    auto release_current = [&]() {
+        // The probe's complete ownership set: its own claims plus the +1 claims seal_page's dedup took
+        // on surviving owners. Dropping a Run without this is what left 768 slots live forever.
+        // §358 (b): mirror the FIXED end_slot law - sealed pages go back THROUGH the radix (this probe seals
+        // under page_hash(own key, tokens), so that is the entry key release must name), and only the
+        // unsealed r.cur tail gets a bare release.  The probe must exercise the shipped release path or
+        // g3.5 cannot detect the aliasing it guards.
+        for (size_t i = 0; i < r.sealed.size(); ++i) {
+            if (r.sealed[i] == kNoPage) continue;
+            const size_t logical = i / (size_t) Q;
+            const uint64_t entry = PrefixRadixIndex::page_hash(r.keys[logical],
+                                                               r.toks.data() + (int64_t) logical * P, P);
+            radix.release(kv, (int) (i % (size_t) Q), entry, r.sealed[i]);
+        }
+        for (PageId p : r.cur) if (p != kNoPage) kv.release_page(p);
+        // r.dedup_refs is bookkeeping, NOT an extra claim: seal_page's dedup transferred this run's
+        // claim from the freed duplicate onto the surviving owner, and that owner claim is exactly the
+        // one carried by the owner's r.sealed entry - which the radix.release loop above already dropped.
+        // Releasing dedup_refs again double-frees the owner (pool leaks_++ and free-list corruption).
+    };
+    auto reap = [&]() {
+        // §358 (c) on the probe side: the service queues retired claims/blocks for the POOL OWNER
+        // to drain on the main thread - serve does this at its pool sites via state_io_reap; here the probe
+        // IS the pool owner, so it reaps at every pool-mutation site.  Without this the service's +1 claim
+        // keeps spilled pages LIVE: evict_cached unmaps nothing, the churn phase starves the pool, and the
+        // teardown drain double-releases pages the run already dropped.
+        std::vector<PageId> pages;
+        std::vector<StateIOService::RetiredBlock> blocks;
+        sio->take_retired(pages, blocks);
+        for (PageId p : pages) if (p != kNoPage) kv.release_page(p);
+        for (const auto& b : blocks) if (b.p) cudaFreeHost(b.p);   // probe blocks are always cudaHostAlloc
+    };
+    auto claim_page = [&](int64_t logical) -> bool {
+        r.cur.assign((size_t) Q, kNoPage);
+        for (int64_t q = 0; q < Q; ++q) {
+            r.cur[(size_t) q] = kv.alloc_page((int) q);
+            if (r.cur[(size_t) q] == kNoPage) return false;
+            r.held_new.push_back(r.cur[(size_t) q]);
+        }
+        (void) logical;
+        return true;
+    };
+    auto seal_pages = [&](int64_t logical) {
+        const int32_t* toks = r.toks.data() + logical * P;
+        const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, P);
+        r.keys.push_back(key);
+        for (int64_t q = 0; q < Q; ++q) {
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+            // seal_page's dedup claims the SURVIVING owner (+1 ref) and frees the duplicate: the probe owns
+            // that owner claim exactly as serve's checkpoint cache does, so it must be released on eviction.
+            if (deduped) { r.dedup_refs.push_back(owner);
+                           for (auto& p : r.held_new) if (p == r.cur[(size_t) q]) { p = kNoPage; break; } }
+            r.sealed.push_back(owner);
+        }
+        r.cur.clear();
+    };
+    auto push_tables = [&]() -> bool {
+        std::vector<PageId> all = r.sealed;
+        for (PageId p : r.cur) all.push_back(p);
+        return hook.update_pages(0, all, err);
+    };
+    struct BulkCb { int32_t last_best = -1; bool failed = false; };
+    auto bulk_cb = [](void* vctx, int64_t, const float* dev_logits) {
+        BulkCb* b = static_cast<BulkCb*>(vctx);
+        static std::vector<float> row;
+        if (row.size() != (size_t) kCompiledGeometry.n_vocab) row.resize((size_t) kCompiledGeometry.n_vocab);
+        if (cudaMemcpy(row.data(), dev_logits, row.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            b->failed = true; return;
+        }
+        int64_t best = 0; float bv = row[0];
+        for (int64_t v = 1; v < (int64_t) row.size(); ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+        b->last_best = (int32_t) best;
+    };
+    auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok) -> bool {
+        release_current();                                          // the previous arm's pages are ours until here
+        reap();                                                     // §358 (c): drop the service's claims before allocating
+        r = Run{};
+        r.toks = prompt;
+        hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
+        if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "PF: bind %s\n", err.c_str()); return false; }
+        // §352 probe VRAM law: every cold prefill starts from a clean PHYSICAL slate. Cached-MAPPED
+        // pages from the previous arm (or from an unwound restore) keep their chunks mapped, and
+        // release_free hands the parked ones to the driver - without this the bulk workspace and the
+        // fresh claims starve (smoke9: g3.4 fallback bulk_open hit cublasCreate at free=1MiB because
+        // the rejected restore left 176 chunks cached-MAPPED, 352 MiB held).
+        kv.evict_cached(1 << 20);
+        radix.prune(kv);
+        pool.release_free(INT64_MAX);
+        { size_t mf = 0, mt = 0;
+          if (cudaMemGetInfo(&mf, &mt) == cudaSuccess)
+              std::fprintf(stderr, "PFMEM: free=%zuMiB total=%zuMiB live=%lld cm=%lld cu=%lld "
+                           "vmm minted=%lld free=%lld kv=%lld cache=%lld takes=%lld gives=%lld dgive=%lld leak=%lld\n",
+                           mf >> 20, mt >> 20, (long long) kv.census().slots_live,
+                           (long long) kv.census().slots_cached_mapped,
+                           (long long) kv.census().slots_cached_unmapped,
+                           (long long) pool.stats().minted_chunks, (long long) pool.stats().free_chunks,
+                           (long long) pool.stats().kv_chunks, (long long) pool.stats().cache_chunks,
+                           (long long) pool.stats().takes, (long long) pool.stats().gives,
+                           (long long) pool.stats().double_gives, (long long) pool.leak_count());
+          else std::fprintf(stderr, "PFMEM: cudaMemGetInfo failed\n"); }
+        if (!hook.bulk_open(bulk_rows, err)) { std::fprintf(stderr, "PF: open %s\n", err.c_str()); return false; }
+        BulkCb cb;
+        int64_t at = 0;
+        while (at < (int64_t) prompt.size()) {
+            const int64_t take = std::min(bulk_rows, (int64_t) prompt.size() - at);
+            for (int64_t k = 0; k < take; ++k) {
+                const int64_t pcell = at + k;
+                if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
+                if (pcell % P == 0 && !claim_page(pcell / P)) { std::fprintf(stderr, "PF at %lld: claim page %lld\n", (long long) pcell, (long long) (pcell / P)); return false; }
+            }
+            if (!push_tables()) { std::fprintf(stderr, "PF at %lld: tables %s\n", (long long) at, err.c_str()); return false; }
+            if (!hook.bulk_prefill(0, r.toks.data() + at, take, at, ex.stream(), err, 0, bulk_cb, &cb)) { std::fprintf(stderr, "PF at %lld: bulk_prefill %s\n", (long long) at, err.c_str()); return false; }
+            if (cb.failed) { std::fprintf(stderr, "PF at %lld: cb failed\n", (long long) at); return false; }
+            at += take; r.pos += take;
+        }
+        if (!r.cur.empty()) seal_pages((int64_t) prompt.size() / P - 1);   // prompt ends on a page boundary
+        if (!hook.bulk_close(ex.stream(), err)) { std::fprintf(stderr, "PF: close %s\n", err.c_str()); return false; }
+        first_tok = cb.last_best;
+        if (first_tok < 0) std::fprintf(stderr, "PF: no first token (cb failed=%d)\n", (int) cb.failed);
+        return first_tok >= 0;
+    };
+    auto decode_n = [&](int32_t first, int64_t n, std::vector<int32_t>& toks_out,
+                        std::vector<float>& logits_out) -> bool {
+        toks_out.clear(); logits_out.clear();
+        int32_t tok = first;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t pcell = r.pos;
+            // Seal only a page this run actually wrote into (r.cur): after a restore the boundary pages
+            // are already registered, and re-sealing them would corrupt the key chain.
+            if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
+            if (pcell % P == 0 && !claim_page(pcell / P)) { std::fprintf(stderr, "DEC %lld: claim\n", (long long) i); return false; }
+            if (pcell % P == 0 && !push_tables()) { std::fprintf(stderr, "DEC %lld: tables %s\n", (long long) i, err.c_str()); return false; }
+            CompositionHook::WindowRow w;
+            w.stream_id = 0; w.token = tok; w.pos = pcell; w.first = (pcell == 0);
+            std::vector<CompositionHook::WindowRow> wrows{w};
+            StepRow sr; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = pcell; sr.decode = true;
+            StepBatch batch; batch.rows = {sr};
+            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i, err.c_str()); return false; }
+            WideBatchExecutor::Stats st;
+            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i, err.c_str()); return false; }
+            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i, err.c_str()); return false; }
+            if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "DEC %lld: sync\n", (long long) i); return false; }
+            const float* lg = hook.logits_row(0);
+            if (!lg) { std::fprintf(stderr, "DEC %lld: no logits\n", (long long) i); return false; }
+            std::vector<float> row((size_t) V);
+            cudaMemcpy(row.data(), lg, (size_t) V * 4, cudaMemcpyDeviceToHost);
+            logits_out.insert(logits_out.end(), row.begin(), row.end());
+            int64_t best = 0; float bv = row[0];
+            for (int64_t v = 1; v < V; ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+            toks_out.push_back((int32_t) best);
+            tok = (int32_t) best;
+            ++r.pos;
+        }
+        return true;
+    };
+    auto spill_boundary = [&]() -> bool {
+        const int64_t need = hook.state_bytes(0);
+        char* blk = nullptr;
+        if (cudaHostAlloc((void**) &blk, (size_t) need, cudaHostAllocDefault) != cudaSuccess) return false;
+        int64_t pos = -1;
+        if (!hook.save_state(0, blk, &pos, ex.stream())) { cudaFreeHost(blk); return false; }
+        std::vector<uint64_t> ikeys;
+        for (uint64_t k : r.keys) for (int64_t q = 0; q < Q; ++q) ikeys.push_back(k);
+        const bool ok = sio->spill_checkpoint(kv, ex.stream(), r.sealed, ikeys,
+                                              (int64_t) r.keys.size() * P, blk, need, true, pos);
+        if (!ok) cudaFreeHost(blk);            // on TRUE the service owns the block
+        return ok && pos == (int64_t) r.keys.size() * P;
+    };
+    auto evict_all = [&]() {
+        // The hook must stop referencing the pages before we release them: decode_mode's law is that a
+        // stream's pages outlive its windows; here the probe frees them, so unbind first (dangling page
+        // ids left in ctx are what killed the g3.2 prefill on the first probe run).
+        hook.unbind_stream(0);
+        release_current();
+        reap();                                                     // §358 (c): service claims drop BEFORE eviction
+        r = Run{};
+        kv.evict_cached(1 << 20);              // refcount==0 slots only: everything the caller just released
+        radix.prune(kv);                       // drop index entries pointing at unmapped slots
+        // §336-B2 fidelity: parked chunks are invisible to cudaMemGetInfo but still hold PHYSICAL VRAM.
+        // serve hands them to the driver at slot end (hydragen_v2_serve.cpp:1680 release_free); the probe
+        // must do the same at every full-eviction boundary or the pool's parked list starves the expert
+        // tier and the bulk prefill (smoke7: minted 208 / free_ 176 = 352 MiB parked while device free hit
+        // 1 MiB and cublasCreate failed at every bulk_open from g3.4 on).
+        pool.release_free(INT64_MAX);
+    };
+    auto restore_and_run = [&](const std::vector<int32_t>& prompt, const StateIOService::Restore& rs,
+                               std::vector<int32_t>& toks_out, std::vector<float>& logits_out,
+                               int32_t first) -> bool {
+        std::vector<PageId> fresh;
+        if (!sio->restore_pages(kv, rs, ex.stream(), fresh)) { std::fprintf(stderr, "RST: restore_pages\n"); return false; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) {
+            std::fprintf(stderr, "RST: sync after restore\n");
+            for (PageId p : fresh) kv.release_page(p);
+            return false;
+        }
+        release_current();                                          // the previous arm's pages are ours until here
+        reap();                                                     // §358 (c): drop the service's claims before allocating
+        r = Run{};
+        r.toks = prompt;
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            const int64_t logical = (int64_t) i / Q;
+            bool deduped = false;
+            const PageId owner = radix.seal_page(kv, (int) (i % Q), rs.page_keys[i], prompt.data() + logical * P,
+                                                 fresh[i], deduped);
+            // A dedup frees the restored page and claims the index owner instead: re-claim the fresh page so
+            // the decode keeps valid, holder-backed pages (the tables bind fresh, not the owner), and track the
+            // owner claim so eviction releases it exactly once.
+            if (deduped) { ++alias_dedups;   // §358 (b): a dedup here means the index handed us a foreign page
+                           if (!kv.claim(fresh[i])) { std::fprintf(stderr, "RST: re-claim\n"); return false; }
+                           r.dedup_refs.push_back(owner); }
+            r.held_new.push_back(fresh[i]);
+        }
+        for (int64_t k = 0; k < rs.logical_pages; ++k) r.keys.push_back(rs.page_keys[(size_t) (k * Q)]);
+        r.sealed = fresh;
+        r.pos = rs.pos_next;
+        hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
+        if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "RST: bind %s\n", err.c_str()); return false; }
+        if (!push_tables()) { std::fprintf(stderr, "RST: tables %s\n", err.c_str()); return false; }
+        if (!hook.load_state(0, rs.state_block.data(), rs.pos_next, ex.stream())) { std::fprintf(stderr, "RST: load_state\n"); return false; }
+        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "RST: sync after load\n"); return false; }
+        return decode_n(first, 16, toks_out, logits_out);
+    };
+    auto compare_run = [&](const std::vector<int32_t>& ref_toks, const std::vector<float>& ref_logits,
+                           const std::vector<int32_t>& got_toks, const std::vector<float>& got_logits,
+                           const char* tag, bool bit_exact) {
+        int64_t tok_match = 0;
+        for (size_t i = 0; i < ref_toks.size() && i < got_toks.size(); ++i)
+            if (ref_toks[i] == got_toks[i]) ++tok_match;
+        double max_abs = 0.0;
+        int64_t nan = 0;
+        for (size_t i = 0; i < ref_logits.size() && i < got_logits.size(); ++i) {
+            if (std::isnan(got_logits[i])) ++nan;
+            const double d = std::fabs((double) got_logits[i] - (double) ref_logits[i]);
+            if (d > max_abs) max_abs = d;
+        }
+        std::printf("  %s: tokens %lld/%lld max_abs_diff %.3e nan %lld\n", tag, (long long) tok_match,
+                    (long long) ref_toks.size(), max_abs, (long long) nan);
+        clause(tok_match == (int64_t) ref_toks.size(), "restored decode tokens differ from the reference");
+        // §353 (Architect option (b), pre-arm amendment): the 0.000e+00 bar binds to the restore paths
+        // (g3.1/g3.2/g3.3) and to the g3.4 control-vs-fallback pair; the g3.4 fallback-vs-LIVE-reference
+        // comparison is token-exact only - cold-prefill numerics are not bit-reproducible against a live
+        // reference under differing pool/tier state, and §352 3.4 never required it.
+        if (bit_exact) clause(max_abs == 0.0, "restored logits are not bit-exact (max_abs_diff != 0.000e+00)");
+        clause(nan == 0, "NaN in the restored logits");
+    };
+    auto dump_census = [&](const char* tag) {
+        const auto& c = sio->census();
+        std::printf("  census[%s]: spills_host %lld spills_disk %lld restores_host %lld restores_disk %lld "
+                    "pages_spilled %lld pages_restored %lld pages_dedup_host %lld checksum_fails %lld leaks %lld\n",
+                    tag, (long long) c.spills_host, (long long) c.spills_disk, (long long) c.restores_host,
+                    (long long) c.restores_disk, (long long) c.pages_spilled, (long long) c.pages_restored,
+                    (long long) c.pages_dedup_host, (long long) c.checksum_fails, (long long) c.leaks);
+    };
+
+    std::vector<int32_t> ref4k_toks, conv0_prompt, conv0_toks;
+    std::vector<float> ref4k_logits, conv0_ref_logits;
+
+    // ---------------------------------------------------------------- g3.1: RAM round trip, bit-exact
+    {
+        std::printf("g3.1 ram round trip (4,096 cells, 16 decode tokens)\n");
+        const std::vector<int32_t> prompt = prompt_tokens(4096, 0xA11CEull);
+        int32_t first = -1;
+        bool ok = prefill(prompt, first);
+        clause(ok, "g3.1 prefill");
+        ok = ok && spill_boundary();
+        sio->drain();
+        clause(ok, "g3.1 spill+drain");
+        std::vector<int32_t> ref_toks; std::vector<float> ref_logits;
+        ok = ok && decode_n(first, 16, ref_toks, ref_logits);
+        clause(ok, "g3.1 reference decode");
+        const int64_t mapped_before = kv.census().slots_cached_mapped;
+        evict_all();
+        clause(kv.census().slots_cached_mapped == 0, "g3.1 VRAM eviction left mapped slots");
+        std::printf("  evicted %lld mapped slots\n", (long long) mapped_before);
+        StateIOService::Restore rs;
+        ok = sio->lookup_prefix(prompt, 4096, rs);
+        clause(ok, "g3.1 host-tier lookup misses");
+        ok = ok && rs.logical_pages == 4096 / P && rs.pos_next == 4096
+                 && rs.from_host_pages == (4096 / P) * Q && rs.from_disk_pages == 0;
+        clause(ok, "g3.1 restore plan is not the full host-tier boundary");
+        std::vector<int32_t> got_toks; std::vector<float> got_logits;
+        ok = ok && restore_and_run(prompt, rs, got_toks, got_logits, first);
+        clause(ok, "g3.1 restore decode");
+        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.1", true);
+        ref4k_toks = ref_toks; ref4k_logits = ref_logits;
+        evict_all();
+        dump_census("g3.1");
+    }
+
+    // ---------------------------------------------------------------- g3.2: disk round trip after reopen
+    {
+        std::printf("g3.2 disk round trip (service reopen: RAM tier empty, --park kept)\n");
+        const std::vector<int32_t> prompt = prompt_tokens(4096, 0xA11CEull);   // same prompt as g3.1
+        int32_t first = -1;
+        bool ok = prefill(prompt, first);
+        clause(ok, "g3.2 prefill");
+        ok = ok && spill_boundary();
+        sio->drain();
+        clause(ok, "g3.2 re-spill (manifest refresh)");
+        std::fprintf(stderr, "G32: close begin\n"); sio->close(); std::fprintf(stderr, "G32: close end\n");
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        std::fprintf(stderr, "G32: reopened\n");
+        StateIOService::Restore rs;
+        ok = sio->lookup_prefix(prompt, 4096, rs);
+        std::fprintf(stderr, "G32: lookup ok=%d keys=%lld\n", (int) ok, (long long) rs.page_keys.size());
+        clause(ok, "g3.2 disk-tier lookup hits after reopen (RAM tier empty)");
+        ok = ok && rs.from_disk_pages == (4096 / P) * Q && rs.from_host_pages == 0;
+        clause(ok, "g3.2 restore plan comes entirely from disk (RAM tier empty)");
+        std::vector<int32_t> got_toks; std::vector<float> got_logits;
+        ok = ok && restore_and_run(prompt, rs, got_toks, got_logits, first);
+        clause(ok, "g3.2 restore decode");
+        // The g3.1 reference is the binding baseline: same prompt, same model, deterministic decode.
+        compare_run(ref4k_toks, ref4k_logits, got_toks, got_logits, "g3.2", true);
+        evict_all();
+        dump_census("g3.2");
+    }
+
+    // ---------------------------------------------------------------- g3.3: 8x14,080 churn + inline dedup
+    {
+        std::printf("g3.3 churn: 8 conversations x 14,080 cells, 2,048-cell shared prefix, 32,768-cell VRAM budget\n");
+        const int64_t plen = 14080, shared = 2048;
+        std::vector<std::vector<int32_t>> convs(8);
+        const std::vector<int32_t> prefix = prompt_tokens(shared, 0x51E0ull);
+        for (int i = 0; i < 8; ++i) {
+            std::vector<int32_t> t = prefix;
+            const std::vector<int32_t> tail = prompt_tokens(plen - shared, 0xBEEF01ull + (uint64_t) i);
+            t.insert(t.end(), tail.begin(), tail.end());
+            convs[(size_t) i] = std::move(t);
+        }
+        std::vector<int32_t> ref_toks; std::vector<float> ref_logits;
+        int32_t ref_first = -1;
+        int64_t evicted_logical = 0;
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            int32_t first = -1;
+            ok = ok && prefill(convs[(size_t) i], first);
+            ok = ok && spill_boundary();
+            sio->drain();
+            if (i == 0) {
+                ref_first = first;
+                ok = ok && decode_n(first, 16, ref_toks, ref_logits);
+            }
+            const int64_t logical = (int64_t) convs[(size_t) i].size() / P;
+            evict_all();
+            evicted_logical += logical;
+            {
+                const auto pc = kv.census();
+                clause(pc.slots_cached_mapped == 0, "churn eviction left mapped VRAM slots");
+                if (pc.slots_cached_mapped != 0)
+                    std::fprintf(stderr, "EVICT census: live %lld cached_mapped %lld cached_unmapped %lld leaks %lld\n",
+                             (long long) kv.census().slots_live, (long long) kv.census().slots_cached_mapped,
+                             (long long) kv.census().slots_cached_unmapped, (long long) kv.census().leaks);
+            }
+            std::printf("  conv %d: %lld cells spilled, VRAM evicted (cumulative %lld logical pages)\n",
+                        i, (long long) convs[(size_t) i].size(), (long long) evicted_logical);
+        }
+        clause(ok, "g3.3 churn prefills/spills");
+        clause(evicted_logical >= 3 * (plen / P), "conversations 0..2 were not evicted from VRAM");
+        const StateIOService::Census pre_churn = sio->census();   // counters reset on reopen: capture now
+        sio->close();
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        StateIOService::Restore rs;
+        ok = sio->lookup_prefix(convs[0], plen, rs);
+        clause(ok, "g3.3 conversation 0 lookup misses after full churn");
+        ok = ok && rs.logical_pages == plen / P && rs.pos_next == plen;
+        clause(ok, "g3.3 restore plan is not the full 14,080-cell boundary");
+        std::vector<int32_t> got_toks; std::vector<float> got_logits;
+        ok = ok && restore_and_run(convs[0], rs, got_toks, got_logits, ref_first);
+        clause(ok, "g3.3 restore decode");
+        compare_run(ref_toks, ref_logits, got_toks, got_logits, "g3.3", true);
+        clause(pre_churn.pages_dedup_host > 0, "the shared prefix never deduped in the host tier");
+        clause(pre_churn.checksum_fails == 0, "checksum_fails before the corruption phase");
+        clause(pre_churn.leaks == 0, "service leaks before the corruption phase");
+        dump_census("g3.3");
+        conv0_prompt = convs[0];
+        conv0_toks = ref_toks;
+        conv0_ref_logits = ref_logits;
+    }
+
+    // ---------------------------------------------------------------- g3.4: corrupt parked file -> clean miss
+    {
+        std::printf("g3.4 corrupt-file safety (1-byte flip in one parked page file)\n");
+        evict_all();    // the g3.3 run must be off-VRAM before the restore re-claims 2640 pages:
+                        // 5280 concurrent slots exceed the probe's physical posture (smoke9:
+                        // SIO RESTORE FAIL branch=alloc i=4, cuMemCreate at free=1MiB)
+        StateIOService::Restore rs;
+        bool ok = sio->lookup_prefix(conv0_prompt, 14080, rs);
+        clause(ok, "g3.4 lookup before corruption");
+        const uint64_t victim_hash = rs.page_keys[(size_t) (3 * Q)];    // logical page 3, layer 0
+        const std::string path = sio->page_file_path(victim_hash, 0);
+        std::FILE* f = std::fopen(path.c_str(), "r+b");
+        clause(f != nullptr, "cannot reopen the parked page file for corruption");
+        if (f) {
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, sz - 7, SEEK_SET);
+            const int b = std::fgetc(f);
+            std::fseek(f, sz - 7, SEEK_SET);
+            std::fputc((b ^ 0xA5) & 0xFF, f);
+            std::fclose(f);
+        }
+        const int64_t cf_before = sio->census().checksum_fails;
+        StateIOService::Restore rs2;
+        ok = sio->lookup_prefix(conv0_prompt, 14080, rs2);
+        bool restored = false;
+        if (ok) {
+            std::vector<PageId> fresh;
+            restored = sio->restore_pages(kv, rs2, ex.stream(), fresh);   // must fail on the corrupt read
+            for (PageId p : fresh) kv.release_page(p);
+        }
+        clause(!restored, "a corrupt parked page was restored anyway");
+        { size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
+          std::fprintf(stderr, "G34 MEM: free=%zuMiB total=%zuMiB vmm minted=%lld free=%lld kv=%lld "
+                       "takes=%lld gives=%lld dgive=%lld leak=%lld\n", mf >> 20, mt >> 20,
+                       (long long) pool.stats().minted_chunks, (long long) pool.stats().free_chunks,
+                       (long long) pool.stats().kv_chunks, (long long) pool.stats().takes,
+                       (long long) pool.stats().gives, (long long) pool.stats().double_gives,
+                       (long long) pool.leak_count()); }
+        std::fprintf(stderr, "G34 DIAG: cuda=%s keys=%zu host=%lld disk=%lld cf=%lld pool live=%lld cm=%lld cu=%lld leaks=%lld\n",
+            cudaGetErrorString(cudaPeekAtLastError()), rs2.page_keys.size(),
+            (long long) rs2.from_host_pages, (long long) rs2.from_disk_pages,
+            (long long) sio->census().checksum_fails, (long long) kv.census().slots_live,
+            (long long) kv.census().slots_cached_mapped, (long long) kv.census().slots_cached_unmapped,
+            (long long) kv.census().leaks);
+        clause(sio->census().checksum_fails == cf_before + 1, "checksum_fails did not count exactly 1");
+        StateIOService::Restore rs3;
+        clause(!sio->lookup_prefix(conv0_prompt, 14080, rs3), "the second lookup is not a clean miss (unlink failed)");
+        // §353 amended 3.4: the corrupt-fallback cold re-prefill must decode 16/16 exact tokens against
+        // the g3.3 reference, AND a second clean cold re-prefill control at the same pool/tier state must
+        // match it bit-identically (16/16 exact tokens AND max_abs_diff == 0.000e+00): the rejected corrupt
+        // file must have left zero state contamination in PagedKvPool, PrefixRadixIndex, HostPagePool or
+        // CompositionHook.
+        int32_t first = -1;
+        std::vector<int32_t> got_toks; std::vector<float> got_logits;
+        ok = prefill(conv0_prompt, first) && decode_n(first, 16, got_toks, got_logits);
+        clause(ok, "g3.4 fallback re-prefill decode");
+        compare_run(conv0_toks, conv0_ref_logits, got_toks, got_logits, "g3.4", false);
+        int32_t first2 = -1;
+        std::vector<int32_t> ctl_toks; std::vector<float> ctl_logits;
+        ok = prefill(conv0_prompt, first2) && decode_n(first2, 16, ctl_toks, ctl_logits);
+        clause(ok, "g3.4 control cold re-prefill decode");
+        clause(first2 == first, "g3.4 control first token differs from the fallback re-prefill");
+        compare_run(got_toks, got_logits, ctl_toks, ctl_logits, "g3.4-control", true);
+        evict_all();
+        dump_census("g3.4");
+    }
+
+    // ---------------------------------------------------------------- g3.5: cross-boot anti-aliasing (§358 (b))
+    // The 352 Gate 4 defect, as a standing regression: c0's boundary is parked; c0 turn1 ADOPTS it (zero
+    // intermediate ck_save) and ends; c1 then prefills and alloc_page recycles exactly the slots c0's end
+    // released; after a service reopen (the cross-boot edge) c0 turn2 adopts again.  With the shipped bare
+    // release, c0's stale keys still name those live recycled slots and seal_page "dedups" onto foreign
+    // bytes (alias_dedups > 0, decode not bit-exact).  With the slot_gen law + end_slot radix release, the
+    // restore re-seals its own fresh pages: zero aliasing, 16/16 tokens, 0.000e+00.
+    {
+        std::printf("g3.5 cross-boot anti-aliasing (c0 adopt/end -> c1 recycle -> reopen -> c0 turn2)\n");
+        const std::vector<int32_t> p0 = prompt_tokens(4096, 0xC0FFEE01ull);
+        const std::vector<int32_t> p1 = prompt_tokens(4096, 0xC0FFEE02ull);
+        // Boot A phase 1: park c0's boundary (the boot-1 ck_save the serve had on disk) + live reference.
+        int32_t first0 = -1;
+        bool ok = prefill(p0, first0);
+        ok = ok && spill_boundary();
+        sio->drain();
+        std::vector<int32_t> ref_toks; std::vector<float> ref_logits;
+        ok = ok && decode_n(first0, 16, ref_toks, ref_logits);
+        clause(ok, "g3.5 boot-A c0 prefill/spill/reference decode");
+        std::fprintf(stderr, "G35A DIAG: ok=%d first0=%d cuda=%s pool live=%lld cm=%lld cu=%lld leaks=%lld\n",
+            (int) ok, first0, cudaGetErrorString(cudaPeekAtLastError()), (long long) kv.census().slots_live,
+            (long long) kv.census().slots_cached_mapped, (long long) kv.census().slots_cached_unmapped,
+            (long long) kv.census().leaks);
+        evict_all();
+        sio->close();
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        // Boot A phase 2: c0 turn1 = adopt from disk, ZERO intermediate ck_save, then the end_slot release.
+        StateIOService::Restore rs0;
+        ok = sio->lookup_prefix(p0, 4096, rs0);
+        clause(ok, "g3.5 boot-A c0 turn1 adopt lookup misses");
+        alias_dedups = 0;
+        std::vector<int32_t> t1; std::vector<float> l1;
+        ok = ok && restore_and_run(p0, rs0, t1, l1, first0);
+        clause(ok, "g3.5 boot-A c0 turn1 adopt decode");
+        clause(alias_dedups == 0, "g3.5 c0 turn1 adopt deduped against stale radix entries");
+        release_current();                       // end_slot: sealed pages back through the radix (§358 (b))
+        r = Run{};
+        // c1 turn1: fresh prefill; alloc_page recycles exactly c0's just-released cached slots.  c1's pages
+        // stay claimed (the serve reality: its checkpoint pins hold them) so c0 turn2 mints DIFFERENT slots
+        // and the stale-key dedup, if any, lands on foreign live pages.
+        int32_t first1 = -1;
+        ok = prefill(p1, first1) && spill_boundary();
+        sio->drain();
+        clause(ok, "g3.5 boot-A c1 prefill/spill (slot recycle through c0's released slots)");
+        // Boot B: c0 turn2 adopts again across the reopen.
+        sio->close();
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        StateIOService::Restore rs1;
+        ok = sio->lookup_prefix(p0, 4096, rs1);
+        clause(ok, "g3.5 boot-B c0 turn2 lookup misses");
+        alias_dedups = 0;
+        std::vector<int32_t> t2; std::vector<float> l2;
+        ok = ok && restore_and_run(p0, rs1, t2, l2, first0);
+        clause(ok, "g3.5 boot-B c0 turn2 restore decode");
+        clause(alias_dedups == 0, "g3.5 cross-boot aliasing: c0 turn2 re-sealed against foreign pages");
+        compare_run(ref_toks, ref_logits, t2, l2, "g3.5", true);
+        evict_all();
+        dump_census("g3.5");
+    }
+
+    reap();
+    sio->close();
+    clause(sio->census().leaks == 0, "service closed with outstanding claims");
+    clause(kv.census().leaks == 0, "pool census leaks after teardown");
+    hook.close();
+    ex.close();
+    kv.close();
+    states.close();
+    pool.close();
+    std::printf("M2A STATEIO PROBE %s (clause failures %lld)\n", fails ? "FAIL" : "PASS", (long long) fails);
+    std::fflush(stdout);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -6523,6 +7479,9 @@ int main(int argc, char** argv) {
     int64_t m5a_bulk = 2048;    // prompt cells per bulk_prefill chunk
     bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
     bool m5a_shared_streams = false;   // §351: hookB borrows hookA's streams_map (351 Gate 3 core_test arm)
+    // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
+    std::string m2a_park = "/tmp/m2a-probe-park";
+    int64_t m2a_bulk = 64;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -6654,6 +7613,14 @@ int main(int argc, char** argv) {
             m5a_topk = std::atoi(argv[++i]) != 0;
         } else if (a == "--m5a-shared-streams") { // §351: the streams borrow posture (default off = §366)
             m5a_shared_streams = true;
+        } else if (a == "--m2a-stateio-probe") { // §352 M2-A: the state-io Gate 3 proofs (g3.1-g3.4)
+            mode = "--m2a-stateio-probe";
+        } else if (a == "--m2a-park") {
+            if (i + 1 >= argc) { std::printf("--m2a-park wants a directory\n"); return 2; }
+            m2a_park = argv[++i];
+        } else if (a == "--m2a-bulk") {
+            if (i + 1 >= argc) { std::printf("--m2a-bulk wants a row count\n"); return 2; }
+            m2a_bulk = std::atoll(argv[++i]);
         } else {
             mode = a;
         }
@@ -6681,6 +7648,7 @@ int main(int argc, char** argv) {
         return m5a_probe_mode(decode_spec, m5a_arms, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk, hits,
                               m5a_topk, false, m5a_shared_streams);
     }
+    if (mode == "--m2a-stateio-probe") return m2a_stateio_probe_mode(m2a_park, m2a_bulk, hits);
     if (mode == "--m5a-parity") {
         // §366 Gate 2: the two 2xT=2 postures side by side in ONE process, so "identical initial states" is
         // the same prompts, the same static tier and the same prefill, and the third arm (unified T=4) is the
@@ -6697,7 +7665,8 @@ int main(int argc, char** argv) {
                 "[--spec-score c2a|c2b4|c2b8] | --tap-probe FILES "
                 "[--tap-layers 5,15,...] | --m5a-pingpong-probe FILES [--m5a-arm u4|s2x2|pp2x2|u8|pp2x4] "
                 "[--m5a-ctx N] [--m5a-warmup N] [--m5a-timed N] [--m5a-bulk N] [--m5a-gpu-topk 0|1] | "
-                "--m5a-parity FILES [--m5a-ctx 4096] [--m5a-timed 64]\n");
+                "--m5a-parity FILES [--m5a-ctx 4096] [--m5a-timed 64] | "
+                "--m2a-stateio-probe [--m2a-park DIR] [--m2a-bulk N]\n");
     return 2;
 }
 

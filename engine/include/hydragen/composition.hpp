@@ -514,6 +514,16 @@ public:
     /// `s == nullptr`, or the switch off, is exactly the 10e9ab46 path (device sync + blocking cudaMemcpy).
     bool save_state(int64_t stream_id, void* host_dst, int64_t* pos_out, cudaStream_t s = nullptr);
     bool load_state(int64_t stream_id, const void* host_src, int64_t pos_next, cudaStream_t s = nullptr);
+    /// §352 M2-A (additive, inert when never called): the async twin of save_state for the StateIOService.
+    /// Instead of syncing the caller's stream, it records `ev_fork` on `compute_stream`, makes `io_stream`
+    /// wait for it, and queues the same block - same fields, same order, same bytes - on `io_stream`.
+    /// `ev_done` is recorded on `io_stream` at the tail: the block is complete exactly when that event
+    /// completes, and the caller (the checkpoint path) must wait it before reading the block.  Returns false
+    /// without touching the block if any step fails, after draining `io_stream` so a sync fallback can
+    /// safely re-take the save into the same buffer.
+    bool save_state_async(int64_t stream_id, void* host_dst, int64_t* pos_out,
+                          cudaStream_t compute_stream, cudaStream_t io_stream,
+                          cudaEvent_t ev_fork, cudaEvent_t ev_done);
 
     /// LayerHook.  `execute` runs the block front through the router and the publish (and the GPU hits when
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.

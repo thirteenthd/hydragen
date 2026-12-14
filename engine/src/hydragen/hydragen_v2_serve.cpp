@@ -32,6 +32,7 @@
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/state_io_service.hpp"
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 
@@ -139,11 +140,25 @@ struct Options {
     std::string draft, draft_model, draft_vocab;
     int spec = 6;
     float draft_conf = 0.0f;
+    // §352 M2-A: the StateIOService posture.  HYDRAGEN_V2_STATE_IO (default OFF) is the ONLY thing that
+    // arms it: --park / --park-budget / --park-min-tokens are read ONLY when the env switch is on, and
+    // with the switch off they stay exactly what they were before - ignored flags, reported, no effect.
+    std::string park_dir;
+    int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
+    int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
     std::vector<std::string> ignored;
 };
 
 // The flags a canonical serve config carries that the v2 core has no answer for.  They are reported, never
 // silently accepted: a gate that reads "spec 4" off a config and gets no drafter must not be able to miss it.
+// §352: the StateIOService switch, read ahead of parse_args (env_bool is defined further down; these are
+// its exact semantics: set, non-empty, and not starting with '0').  This is the ONLY arm for the posture -
+// --park, --park-budget and --park-min-tokens never enable it by themselves.
+bool state_io_env_on() {
+    const char* e = getenv("HYDRAGEN_V2_STATE_IO");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
 bool takes_value(const std::string& f) {
     static const char* kv[] = {"--max-context", "--batch", "--expert-cache", "--kv", "--spec", "--prefill",
         "--prefill-until", "--pcie-frac", "--adapt-swaps", "--expert-cache-cpu-order", "--mtp-gguf",
@@ -234,6 +249,18 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
+        // §352 M2-A: --park is claimed ONLY under HYDRAGEN_V2_STATE_IO=1.  With the switch unset or =0 the
+        // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
+        // posture never reads these values and the census stays zero (law #4402).
+        else if (a == "--park" && state_io_env_on()) {
+            if (!take("--park")) return false; o.park_dir = v; i += 1;
+        }
+        else if (a == "--park-budget" && state_io_env_on()) {
+            if (!take("--park-budget")) return false; o.park_budget = atoll(v.c_str()); i += 1;
+        }
+        else if (a == "--park-min-tokens" && state_io_env_on()) {
+            if (!take("--park-min-tokens")) return false; o.park_min_tokens = atoll(v.c_str()); i += 1;
+        }
         else if (a.rfind("--", 0) == 0) {
             o.ignored.push_back(a);
             if (takes_value(a) && !v.empty() && v.rfind("--", 0) != 0) i += 1;
@@ -482,6 +509,11 @@ struct Engine {
         char* block = nullptr;             // pinned host: the stream state at `pos_next`
         int64_t block_bytes = 0;           // §334-B3: what that block was cut at (the indexer section grows with depth)
         bool block_pinned = false;         // §334-B3: cudaHostAlloc or ::free - the two frees are not interchangeable
+        // §352 M2-A: with the StateIOService posture the save is queued on the io stream instead of synced on
+        // the compute stream, so the block is complete only when this event completes.  Every reader of the
+        // block (ck_adopt's load_state, the spill manifest, the dump, the retire) waits it first.  Null =
+        // the block is already complete (the shipped sync path), which is also the only state at STATE_IO=0.
+        cudaEvent_t ck_done = nullptr;
         int64_t pos_next = 0;
         int64_t owner = -1;                // the slot id whose conversation this boundary belongs to
         std::vector<PageId> pages;         // interleaved per QSA layer, exactly as update_pages wants them
@@ -529,6 +561,13 @@ struct Engine {
     double hookb_vram_mib = 0.0;            // cudaMemGetInfo delta across hook_b.open()
     int64_t pp_windows = 0, pp_capture_serial = 0, pp_rows_a = 0, pp_rows_b = 0, pp_res_refreshes = 0;
     int64_t pp_last_epochs = 0, pp_last_swaps = 0;   // hook A's residency counters at the last refresh check
+    // §352 M2-A: the opt-in StateIOService tier.  HYDRAGEN_V2_STATE_IO defaults 0: with it unset or =0 the
+    // service is never opened (0 B for the ring, no stream, no worker thread), every hook below is skipped,
+    // and the shipped checkpoint path - sync save_state, ck_drop release, radix-only ck_adopt - is
+    // byte-identical (law #4402).  ck_async_saves counts the saves that rode the io stream.
+    bool state_io_on = false;
+    StateIOService state_io;
+    int64_t ck_async_saves = 0;
 };
 
 // §351 (351 M5-A2): tier-mutation refresh for the borrowing lane; defined next to run_window_pingpong,
@@ -731,6 +770,16 @@ void ck_release_pages(Engine& E, Engine::CkEntry& e) {
     e.keys.clear();
 }
 
+// §352 M2-A: an async ck_save (STATE_IO posture) leaves the block being filled on the io stream; this is the
+// one place that waits for it.  Every site that reads, recycles or frees a block calls this first, so the
+// event's lifetime is exactly the block's uncertainty window.  Null event = the shipped sync path, no wait.
+void ck_block_ready(Engine&, Engine::CkEntry& e) {
+    if (!e.ck_done) return;
+    cudaEventSynchronize(e.ck_done);
+    cudaEventDestroy(e.ck_done);
+    e.ck_done = nullptr;
+}
+
 // Hand a superseded state block to the recycle list, keeping that list short.  A deepening conversation replaces
 // its own boundary at every save, so a retired block is one the same conversation will never ask for again; the
 // §334-B2 amendment caps the cache at ~4 blocks (HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS) and hands the rest straight
@@ -755,11 +804,61 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
     }
 }
 
-void ck_drop(Engine& E, uint64_t key) {
+// §358 (c): the StateIOService worker thread never touches PagedKvPool or the block recycle list - the pool
+// is not thread-safe and main mutates it concurrently (the 352 Gate 4 race: process_job's kv.release_page
+// against main's alloc/claim/release).  The worker ENQUEUES retired claims and handed-off state blocks; this
+// is the only drain, called from the main thread at every pool site: ck_save, ck_drop, ck_adopt, end_slot,
+// state_io_adopt and the close path.  Reaped blocks go through ck_retire_block, so the recycle list and its
+// census (state_free_blocks / state_blocks_freed) finally see the handed-off blocks (the 352 io-arm 0/0/0).
+void state_io_reap(Engine& E) {
+    if (!E.state_io_on) return;
+    std::vector<PageId> pages;
+    std::vector<StateIOService::RetiredBlock> blocks;
+    if (!E.state_io.take_retired(pages, blocks)) return;
+    for (PageId p : pages) if (p != kNoPage) E.kv.release_page(p);
+    for (const auto& b : blocks) ck_retire_block(E, b.p, b.bytes, b.pinned);
+}
+
+// §358 (d): `spill` marks an EVICTIVE drop - the conversation is gone and a later request may adopt its
+// state.  Depth-trim calls with spill=false: a trimmed boundary is one this still-running conversation
+// replaced on its own, and paying a D2H for it inside the save path is what put 133 spills and 703 MiB of
+// eviction traffic on the live C4 waves (ck_save_ms 31.2 vs ctl 8.6).  Whole-conversation eviction spills
+// ONLY the deepest boundary of the evicted owner - the one its next turn's chain walk reaches first; the
+// shallower ones of the same owner are dead weight the adopt path never asks for.
+void ck_drop(Engine& E, uint64_t key, bool spill = false) {
+    state_io_reap(E);                                   // §358 (c)
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
+    // §352 M2-A: the eviction site.  BEFORE the checkpoint's page pins go away, hand the sealed page list and
+    // the owned state block to the StateIOService.  The service takes its own temporary claim on every page
+    // it copies and releases it only when the io-stream D2H lands, so ck_release_pages below cannot pull a
+    // slot out from under a copy in flight (the zero-M-D2 law).  When the spill is accepted the block moves
+    // to the service and must NOT be retired here.  At STATE_IO=0 this whole branch is skipped and ck_drop is
+    // the shipped path byte for byte.
+    bool handed_off = false;
+    if (E.state_io_on && spill) {
+        // §358 (d): deepest-of-remaining-owner guard.  ck_drop_owner and the flush loops walk the LRU, so the
+        // owner's deepest entry is the LAST one dropped and is the only one that sees no deeper sibling.
+        bool deepest = true;
+        const int64_t my_depth = (int64_t) it->second.keys.size();
+        for (const uint64_t k2 : E.ckpt_lru) {
+            if (k2 == key) continue;
+            auto o = E.ckpt.find(k2);
+            if (o != E.ckpt.end() && o->second.owner == it->second.owner
+                    && (int64_t) o->second.keys.size() > my_depth) { deepest = false; break; }
+        }
+        if (deepest) {
+            ck_block_ready(E, it->second);
+            const int64_t logical = (int64_t) it->second.keys.size() / std::max<int64_t>(1, E.n_qsa);
+            handed_off = E.state_io.spill_checkpoint(
+                E.kv, E.ex.stream(), it->second.pages, it->second.keys,
+                logical * E.geo.page_tokens,
+                it->second.block, it->second.block_bytes, it->second.block_pinned,
+                it->second.pos_next);
+        }
+    }
     ck_release_pages(E, it->second);
-    if (it->second.block)
+    if (it->second.block && !handed_off)
         ck_retire_block(E, it->second.block, it->second.block_bytes, it->second.block_pinned);
     E.ckpt.erase(it);
     for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end(); ++q)
@@ -786,7 +885,7 @@ void ck_drop_owner(Engine& E, int64_t owner) {
         auto it = E.ckpt.find(k);
         if (it != E.ckpt.end() && it->second.owner == owner) keys.push_back(k);
     }
-    for (uint64_t k : keys) ck_drop(E, k);
+    for (uint64_t k : keys) ck_drop(E, k, true);   // §358 (d): whole-conversation eviction; deepest guard inside
     // A slot whose protected boundary just went must stop protecting it, or its depth trim would keep trying to
     // hold a key that no longer exists and the next save would drop nothing.
     for (auto& s : E.slots) {
@@ -837,7 +936,7 @@ void ck_trim(Engine& E) {
         for (const auto& kv : E.ckpt) if (kv.second.owner == owner) ++owned;
         if (owner < 0 || owned >= (int64_t) E.ckpt.size()) {
             E.ckpt_lru.pop_front();
-            ck_drop(E, k);                   // one release path, so slot chains are pruned on all of them
+            ck_drop(E, k, true);             // §358 (d): evictive; one release path, chains pruned on all of them
             ++E.prefix_evicts;
             continue;
         }
@@ -976,7 +1075,10 @@ struct CkWall {
     ~CkWall() { acc += now_ms() - t0; ++n; }
 };
 
-void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
+// §358 (d): the timed save body.  CkWall covers exactly this function now - the depth trim and ck_trim that
+// used to run inside the timer are eviction policy, not checkpoint cost (352 Gate 4 Arm B: 133 in-timer
+// depth-trim spills, 10,092 mallocs, 703 MiB D2H, ck_save_ms 31.2 vs ctl 8.6).  Callers call ck_save below.
+void ck_save_body(Engine& E, Slot& r, const char* site, char* pre, int64_t pre_bytes) {
     CkWall ck_wall(E, E.ck_save_ms, E.ck_save_n);
     // §336-C2 (2): `pre` is a state block the CALLER already filled at this boundary - the bulk pass's mid-chunk
     // snapshot, captured inside the chunk that sealed it.  ck_save takes ownership either way: every path below
@@ -1024,7 +1126,27 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     // that stream, and §334-B3 defect 1 caps a prompt block at the page edge so a boundary arrives only at
     // k == 0 of a window, after the previous window's cudaStreamSynchronize.  The block is therefore complete
     // when ck_dump_block hashes it below: save_state closes its own copies with one stream sync.
-    if (!pre && !E.hook.save_state(r.id, blk, &pos, E.ex.stream())) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
+    // §352 M2-A: under the StateIOService posture the save is QUEUED, not synced: save_state_async forks
+    // E.ex.stream() with an event, waits it on the io stream, and enqueues the same block bytes there.
+    // The hot lane returns with the copies merely enqueued and the entry carries ck_done; every later reader
+    // (ck_adopt, the spill manifest, the retire) waits that event via ck_block_ready.  Any failure falls back
+    // to the shipped sync save_state, so a posture that cannot fork still saves correctly.  At STATE_IO=0 the
+    // branch below collapses to exactly the 10e9ab46 line it was.
+    cudaEvent_t ck_done = nullptr;
+    if (!pre && E.state_io_on && blk_pinned) {   // spec: async only into a PINNED block (pageable D2H would serialize on the hot lane)
+        cudaEvent_t fork_ev = nullptr, done_ev = nullptr;
+        bool armed = cudaEventCreateWithFlags(&fork_ev, cudaEventDisableTiming) == cudaSuccess;
+        if (armed) armed = cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) == cudaSuccess;
+        if (armed && E.hook.save_state_async(r.id, blk, &pos, E.ex.stream(),
+                                             E.state_io.io_stream(), fork_ev, done_ev)) {
+            ck_done = done_ev;
+            ++E.ck_async_saves;
+        } else {
+            if (done_ev) cudaEventDestroy(done_ev);
+        }
+        if (fork_ev) cudaEventDestroy(fork_ev);   // the io stream's wait already holds its own reference
+    }
+    if (!pre && !ck_done && !E.hook.save_state(r.id, blk, &pos, E.ex.stream())) { ck_retire_block(E, blk, blk_bytes, blk_pinned); return; }
     // A block the caller filled carries its own pos_next in the tail field save_state writes (composition.cpp's
     // state layout), which is the boundary the snapshot was taken at.
     if (pre) std::memcpy(&pos, pre + need - (int64_t) sizeof(int64_t), sizeof pos);
@@ -1032,12 +1154,14 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
     // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
     // whether the two paths agree on the bytes; 0 hashes every boundary.
+    if (ck_done && std::getenv("HYDRAGEN_V2_STATE_DUMP")) cudaEventSynchronize(ck_done);  // the dump hashes bytes
     ck_dump_block("dump", site, E, r.id, blk, need, pos);
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
     e.block = blk;
     e.block_bytes = blk_bytes;
     e.block_pinned = blk_pinned;
+    e.ck_done = ck_done;
     e.pos_next = pos;
     // The budget is priced per conversation (see ck_trim / ck_drop_owner).  §336-A bug 2: with the fix ON the
     // key is the request's monotonic id, not the slot id - slot 0 running PRIME, then C1, then C4 Agent a3
@@ -1054,6 +1178,7 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     auto it = E.ckpt.find(key);
     if (it != E.ckpt.end()) {
         const int64_t prev_owner = it->second.owner;
+        ck_block_ready(E, it->second);   // §352: the superseded block may still be filling on the io stream
         ck_release_pages(E, it->second);
         if (it->second.block && it->second.block != blk)
             ck_retire_block(E, it->second.block, it->second.block_bytes, it->second.block_pinned);
@@ -1071,6 +1196,15 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     // of this conversation will look for, so it must not be the one the depth trim throws away.
     if (r.produced == 0 && ((int64_t) r.keys.size() + 1) * E.geo.page_tokens > r.prompt_tokens)
         r.ckpt_keep = key;
+    ++E.prefix_saves;
+}
+
+// §358 (d): ck_save = reap, then the timed save, then the policy work OUTSIDE the timer: this slot's depth
+// trim and the global budget trim.  Their spills are eviction, not checkpoint cost, and the depth trim never
+// spills at all - a trimmed boundary is one the running conversation replaced, not one it lost.
+void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
+    state_io_reap(E);                                   // §358 (c)
+    ck_save_body(E, r, site, pre, pre_bytes);
     // §333-B: retiring THIS slot's reference to a boundary is not the same act as destroying the boundary.  At C4
     // four streams adopt the same 16,763-token prime, and the shipped trim called ck_drop on it the moment any one
     // of them saved deeper than --prefix-cache-depth: the page pins went and the entry went for all four.  332-P0
@@ -1087,7 +1221,7 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
             if (ck_held_by_other(E, r.id, k)) {
                 ++E.prefix_trim_unlinks;        // another stream still needs it: keep it pinned and adoptable
             } else {
-                ck_drop(E, k);
+                ck_drop(E, k);                  // §358 (d): depth-trim NEVER spills (spill defaults to false)
                 ++E.prefix_trim_drops;
             }
             retired = true;
@@ -1095,7 +1229,6 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
         }
         if (!retired) break;              // everything still held is protected
     }
-    ++E.prefix_saves;
     ck_trim(E);
 }
 
@@ -1222,14 +1355,82 @@ void ck_drain_res(Engine& E, const char* site) {
 }
 
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
+// §352 M2-A: the off-lane adoption path.  The VRAM radix found nothing adoptable - the conversation's pages
+// were evicted and/or its checkpoint spilled - but the StateIOService's host RAM tier (or --park disk tier)
+// still holds the boundary.  Restore its pages into fresh VRAM slots, register every one through
+// PrefixRadixIndex::seal_page (the inline dedup law, unchanged: a page whose content is already mapped
+// rebinds to the shared slot and the duplicate goes straight back), then load the boundary's state block.
+// The slot ends with exactly the fields the VRAM adoption path would have set; there is no E.ckpt entry, so
+// nothing is entered in the chain - the manifest lives in the service and the pages live in the radix.
+bool state_io_adopt(Engine& E, Slot& r) {
+    state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
+    StateIOService::Restore rs;
+    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) return false;
+    const int64_t Q = E.n_qsa, P = E.geo.page_tokens;
+    if (Q <= 0 || P <= 0 || rs.logical_pages <= 0) return false;
+    const int64_t cap = (r.prompt_tokens - 1) / P;   // never adopt the whole prompt (the answer-token law)
+    if (rs.logical_pages > cap) return false;        // a manifest deeper than the cap is not this boundary
+    if (rs.pos_next != rs.logical_pages * P) return false;
+    std::vector<PageId> fresh;
+    if (!E.state_io.restore_pages(E.kv, rs, E.ex.stream(), fresh)) return false;
+    if ((int64_t) fresh.size() != rs.logical_pages * Q) {
+        for (PageId pg : fresh) E.kv.release_page(pg);
+        return false;
+    }
+    std::vector<PageId> pages(fresh.size(), kNoPage);
+    std::vector<uint64_t> keys(fresh.size(), 0);
+    uint64_t parent = 0;
+    int64_t sealed_n = 0;
+    auto unwind = [&](int64_t upto_n) {
+        for (int64_t idx = 0; idx < upto_n; ++idx)
+            if (pages[(size_t) idx] != kNoPage)
+                E.radix.release(E.kv, (int) (idx % Q), keys[(size_t) idx], pages[(size_t) idx]);
+    };
+    for (int64_t i = 0; i < rs.logical_pages; ++i) {
+        const int32_t* toks = r.toks.data() + (size_t) i * (size_t) P;
+        const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, P);
+        for (int64_t q = 0; q < Q; ++q) {
+            bool deduped = false;
+            const PageId owner = E.radix.seal_page(E.kv, (int) q, parent, toks,
+                                                   fresh[(size_t) (i * Q + q)], deduped);
+            const size_t idx = (size_t) (i * Q + q);
+            keys[idx] = key;
+            if (owner == kNoPage) { unwind(sealed_n); return false; }
+            pages[idx] = owner;
+            ++sealed_n;
+        }
+        parent = key;
+    }
+    if (!E.hook.load_state(r.id, rs.state_block.data(), rs.pos_next, E.ex.stream())) {
+        unwind(sealed_n);
+        return false;
+    }
+    r.sealed = std::move(pages);
+    for (int64_t i = 0; i < rs.logical_pages; ++i) r.keys.push_back(keys[(size_t) i * (size_t) Q]);
+    r.held_new = r.sealed;            // end_slot releases every holder this request took, restored ones included
+    r.pos = rs.pos_next;
+    r.adopted_cells = r.pos;
+    if (prefix_fix()) r.adopted_key = 0;   // no VRAM ckpt entry backs this boundary; the LRU has nothing to price
+    r.ckpt_keep = 0;
+    ++E.prefix_hits;
+    E.prefix_cells += r.pos;
+    if (prefix_trace())
+        std::fprintf(stderr, "prefix state_io hit: slot %lld prompt %lld adopted_pages %lld adopted_cells %lld "
+                     "from_host %lld from_disk %lld\n",
+                     (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
+                     (long long) r.pos, (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+    return true;
+}
+
 bool ck_adopt(Engine& E, Slot& r) {
+    state_io_reap(E);                                   // §358 (c)
     CkWall ck_wall(E, E.ck_load_ms, E.ck_load_n);
     if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
     const int64_t Q = E.n_qsa;
     std::vector<PageId> pages;
     std::vector<uint64_t> keys;
     const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys);
-    if (cells <= 0) return false;
+    if (cells <= 0 && !E.state_io_on) return false;   // §352: the off-lane tier gets its chance below
     // The pages run to the deepest boundary the conversation that grew this prefix reached; a saved state exists
     // only at the boundaries this engine actually saved.  Walk back from the page hit to the deepest one with a
     // state and adopt exactly that far - the cells between that boundary and the page hit are re-read.
@@ -1265,7 +1466,11 @@ bool ck_adopt(Engine& E, Slot& r) {
                          (long long) (cells / E.geo.page_tokens), (long long) cap, (long long) walked,
                          (long long) present, (long long) pos_mismatch,
                          (long long) E.ckpt.size(), (long long) E.ck_pages);
-        give_back(0); return false;
+        give_back(0);
+        // §352 M2-A: the VRAM tier has nothing adoptable.  Under the StateIOService posture the off-lane tier
+        // may still hold this conversation's boundary - ask it before falling back to a full re-prefill.
+        if (E.state_io_on) return state_io_adopt(E, r);
+        return false;
     }
     if (prefix_trace())
         std::fprintf(stderr, "prefix hit: slot %lld prompt %lld radix_pages %lld adopted_pages %lld adopted_cells "
@@ -1300,6 +1505,7 @@ bool ck_adopt(Engine& E, Slot& r) {
     // conversation.  Leaving the original owner holds the shared boundary until it is genuinely the LRU front.
     if (!prefix_no_reown()) E.ckpt[use_key].owner = prefix_fix() ? r.req_id : r.id;   // this conversation owns this boundary
     const Engine::CkEntry& e = E.ckpt[use_key];
+    ck_block_ready(E, E.ckpt[use_key]);   // §352: an async save may still be filling this block on the io stream
     // §336-C1 (4): the H2D rides the stream this slot's next window will run on, so the state cannot be
     // overwritten by that window before the copies land, and the drain save_state needs is that stream's tail
     // rather than the whole device.
@@ -1438,7 +1644,19 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
         }
     }
     E.hook.unbind_stream(r.id);
-    for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
+    // §358 (b): sealed pages go back THROUGH the radix, never via bare release_page.  The bare release left
+    // every sealed key filed against a slot that was still mapped (refcount 0, cached) - and the next
+    // conversation's alloc_page recycled exactly those slots for its own bytes.  The previous conversation's
+    // next turn then sealed against its own stale keys, seal_page "deduped" onto the foreign live pages, and
+    // the request answered from another conversation's KV (the 352 Gate 4 cross-boot canary crossing,
+    // reproduced 2/2 in g352-rc-c0d).  radix.release drops the key exactly when the last holder lets go; a
+    // page still pinned by a checkpoint keeps its key.  The unsealed r.cur tail was never keyed: bare.
+    for (size_t i = 0; i < r.sealed.size(); ++i) {
+        if (r.sealed[i] == kNoPage) continue;
+        E.radix.release(E.kv, (int) (i % (size_t) E.n_qsa), r.keys[i / (size_t) E.n_qsa], r.sealed[i]);
+    }
+    for (PageId p : r.cur) if (p != kNoPage) E.kv.release_page(p);   // the unsealed tail: no key to retire
+    r.held_new.clear();   // held_new == sealed + cur, and both loops above released every entry exactly once
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
@@ -1860,7 +2078,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             size_t f_k = 0, t_k = 0;
             if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
             if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                 E.ckpt.clear();
                 ++E.prefix_pressure;
                 if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
@@ -1894,7 +2112,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
                 if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     pg = E.kv.alloc_page((int) q);
@@ -2106,7 +2324,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
                 if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     pg = E.kv.alloc_page((int) q);
@@ -2498,7 +2716,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         }
         bool got = claim_page(E, r);
         if (!got && !E.ckpt.empty()) {
-            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
             E.ckpt.clear();
             ++E.prefix_pressure;
             got = claim_page(E, r);
@@ -2800,7 +3018,7 @@ int run_spec_window_multi(Engine& E) {
             }
             bool got = claim_page(E, r);
             if (!got && !E.ckpt.empty()) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                 E.ckpt.clear();
                 ++E.prefix_pressure;
                 got = claim_page(E, r);
@@ -3262,7 +3480,7 @@ bool run_window(Engine& E) {
                     // back and try once before declaring the pool full: a conversation cache that starves the
                     // streams actually running is worse than no cache, and the alternative is the whole window
                     // erroring out.
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     got = claim_page(E, r);
@@ -3722,6 +3940,33 @@ int main(int argc, char** argv) {
     if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
         { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
 
+    // §352 M2-A: the StateIOService tier, gated STRICTLY by HYDRAGEN_V2_STATE_IO (default OFF).  --park,
+    // --park-budget and --park-min-tokens are honored only under the switch (they stay parsed-and-ignored
+    // otherwise, exactly as b68aa22b ships them), and STRATA_PARK_DISK is not read at all.  With the switch
+    // off open() allocates 0 B - no ring, no stream, no worker - and every entry point is inert, so the
+    // shipped posture is byte-identical (Gate 2 pins 8c14097c / 5994c3dc against it).
+    E.state_io_on = state_io_env_on();
+    {
+        StateIOService::Config sc;
+        sc.enabled = E.state_io_on;
+        sc.park_dir = o.park_dir;
+        int64_t host_mib = 2048;                                   // HYDRAGEN_V2_HOST_KV_MIB default
+        if (const char* m = std::getenv("HYDRAGEN_V2_HOST_KV_MIB")) host_mib = atoll(m);
+        if (host_mib < 0) host_mib = 0;
+        int64_t host_bytes = host_mib * (1ll << 20);
+        if (o.park_budget > 0 && o.park_budget < host_bytes) host_bytes = o.park_budget;   // capped by --park-budget
+        if (!E.state_io_on) host_bytes = 0;       // inert posture: the echo says 0 B, census stays all-zero
+        sc.host_budget_bytes = host_bytes;
+        sc.park_budget_bytes = o.park_budget;
+        sc.park_min_tokens = o.park_min_tokens;
+        if (!E.state_io.open(E.geo, sc, E.err))
+            { std::fprintf(stderr, "ERR state_io open: %s\n", E.err.c_str()); return 3; }
+        std::fprintf(stderr, "v2 serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
+                     (int) E.state_io_on, (long long) (host_bytes >> 20),
+                     (int) E.state_io.disk_on(), (long long) o.park_min_tokens);
+        std::fflush(stderr);
+    }
+
     CompositionHook::Config hc;
     hc.max_cells = (o.max_context + 63) / 64 * 64;
     hc.gdn_bf16 = o.gdn_state != "fp32";
@@ -4138,8 +4383,13 @@ int main(int argc, char** argv) {
     // cache was holding at close, so snapshot it on the way out.
     const int64_t ck_entries_at_close = (int64_t) E.ckpt.size();
     const int64_t ck_pins_at_close = E.ck_pages;
-    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());   // shutdown drain: no future reader, no spill
     E.ckpt.clear();
+    // §352 M2-A: the drop-all above may have handed every last boundary to the off-lane tier;
+    // drain the worker BEFORE the census prints (the counters must be final) and before
+    // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
+    E.state_io.close();
+    state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
     const auto& c = E.ex.census();
     const auto kc = E.kv.census();
     std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
@@ -4180,6 +4430,31 @@ int main(int argc, char** argv) {
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
                 (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
                 (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed);
+    // §352 M2-A: the StateIOService's own line, printed UNCONDITIONALLY - all zeros when on=0, which is the
+    // shipped posture (Gate 2 pins this line's zeros against the b68aa22b comparator run).  `ck_save_ms` is
+    // the same hot-lane wall the `v2 tele ckpt:` line prices: under the async posture it measures only the
+    // enqueue, because the copy itself runs off-lane on the io stream.
+    {
+        const auto sio = E.state_io.census();
+        std::fprintf(stderr, "v2 serve state_io: on=%d host_mib=%lld disk=%d ck_async_saves=%lld "
+                             "ck_save_ms=%.1f spills_host=%lld spills_disk=%lld restores_host=%lld "
+                             "restores_disk=%lld pages_spilled=%lld pages_restored=%lld pages_dedup_host=%lld "
+                             "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
+                             "checksum_fails=%lld leaks=%lld\n",
+                     (int) E.state_io_on,
+                     (long long) (E.state_io.config().host_budget_bytes >> 20),
+                     (int) E.state_io.disk_on(),
+                     (long long) E.ck_async_saves,
+                     E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
+                     (long long) sio.spills_host, (long long) sio.spills_disk,
+                     (long long) sio.restores_host, (long long) sio.restores_disk,
+                     (long long) sio.pages_spilled, (long long) sio.pages_restored,
+                     (long long) sio.pages_dedup_host,
+                     sio.bytes_d2h / (1024.0 * 1024.0), sio.bytes_h2d / (1024.0 * 1024.0),
+                     sio.disk_write_bytes / (1024.0 * 1024.0), sio.disk_read_bytes / (1024.0 * 1024.0),
+                     (long long) sio.checksum_fails, (long long) sio.leaks);
+    }
+
     // §347 M3-1: the coalesce census.  Every figure is zero unless a BCO line arrived, so the COALESCE=0
     // parity arm proves its own posture from this line.
     std::fprintf(stderr, "v2 serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "

@@ -73,6 +73,11 @@ public:
     bool claim(PageId id);                        ///< an extra holder for an existing slot (re-backs it if evicted)
     void release_page(PageId id);                 ///< refcount==0 path: cached, LRU-eligible, address kept
     bool is_mapped(PageId id) const;              ///< its chunk is backed by physical VRAM
+    /// §358 (b): the slot's allocation generation.  Bumped ONLY when alloc_page mints/recycles the slot, so a
+    /// radix entry that names {slot, gen} cannot alias a later incarnation of the same physical slot.
+    uint64_t slot_gen(PageId id) const {
+        return id >= 0 && id < (int64_t) slot_gen_.size() ? slot_gen_[(size_t) id] : 0ull;
+    }
     uint8_t* comp_addr(PageId id, int comp) const;  ///< stable device address in one component arena
     uint8_t* page_addr(PageId id) const { return comp_addr(id, kCompK); }  ///< the K component (M0's slot address)
     int64_t slots_total() const { return (int64_t) slot_state_.size(); }
@@ -125,6 +130,7 @@ private:
     // One reserved VA range per (QSA layer, component); slot L sits at L * comp_stride inside its component.
     std::vector<std::unique_ptr<strata::core::VmmRange>> comp_ranges_;  ///< [layer * kCompCount + comp]
     std::vector<int8_t> slot_state_;      ///< slot: 0 never allocated, 1 mapped+claimed, 2 mapped+cached, 3 cached+unmapped
+    std::vector<uint64_t> slot_gen_;      ///< §358 (b): slot -> allocation generation (bumped by alloc_page only)
     std::vector<int32_t> refs_;           ///< slot -> refcount
     std::vector<int32_t> group_live_;     ///< global group ordinal -> slots with refcount>0
     std::vector<uint8_t> group_mapped_;   ///< global group ordinal -> K/V chunks backed
@@ -194,7 +200,11 @@ public:
     int64_t prune(PagedKvPool& pool);
 
 private:
-    std::unordered_map<Hash64PageKey, PageId, Hash64PageKeyHash> by_key_;
+    /// §358 (b): an entry names a slot INCARNATION, not just a slot id.  A bare release_page leaves a cached
+    /// slot mapped with its key still filed; alloc_page then recycles that slot for different content and the
+    /// stale entry would hand the old key's readers the new owner's bytes (the 352 Gate 4 cross-boot aliasing).
+    struct RadixEntry { PageId id; uint64_t gen; };
+    std::unordered_map<Hash64PageKey, RadixEntry, Hash64PageKeyHash> by_key_;
     int64_t hits_ = 0, dedups_ = 0;
 };
 
