@@ -1445,6 +1445,25 @@ static void test_pf_gdn_tiling() {
     plan(18480, t);   // the Gate 4 boot-error length: 8x2048 + 1984 + 112, never a 48-row tail
     CHECK(t.size() == 10 && t[8] == 1984 && t[9] == 112, "n=18480 plan wrong (%zu tiles)", t.size());
     for (int64_t n = mn; n <= 8192; ++n) plan(n, t);   // no tile under the floor anywhere in the band
+    // 352 R3 stride law: the CONSUMER walk in bulk_prefill.cpp gdn_fast must advance by the tile
+    // width nb, not by GB.  The Gate 4 churn failure was exactly that: at n=4144 the shipped walk
+    // went 0/2048 then 2048/1984 then jumped base to 4096, SKIPPING rows 4032..4095 and leaving a
+    // 48-row tail under mn that mm_native_f16 refuses - surfacing as "GDN input cuBLAS GEMM failed".
+    // The plan() cases above grade pf_gdn_tile_nb in isolation; these pin the consumer contract:
+    // walking base += nb tiles [0,n) contiguously, every tile within [mn,GB], and the sum is n.
+    auto stride_law = [&](int64_t n) {
+        int64_t base = 0, sum = 0;
+        while (base < n) {
+            const int64_t nb = pf_gdn_tile_nb(n, base, GB, mn);
+            CHECK(nb >= mn && nb <= GB, "stride n=%lld base=%lld: tile %lld outside [%lld,%lld]",
+                  (long long) n, (long long) base, (long long) nb, (long long) mn, (long long) GB);
+            sum += nb; base += nb;
+        }
+        CHECK(sum == n && base == n, "n=%lld: stride walk covers %lld of %lld rows",
+              (long long) n, (long long) sum, (long long) n);
+    };
+    stride_law(4144);    // 18,480 - 14,336: the churn tail chunk, balanced 2048 + 1984 + 112
+    stride_law(18480);   // the full Gate 4 prompt length: 8x2048 + 1984 + 112
 }
 
 // §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.

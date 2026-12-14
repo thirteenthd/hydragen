@@ -2202,7 +2202,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                   pf_dequant_f16_ok(wout->native_type, ZV);
             if (pf_probe_) { if (gdn_fast) ++p.a_gdn_fast; else ++p.a_gdn_slow; }
             if (gdn_fast) {
-                for (int64_t base = 0; base < n; base += GB) {
+                for (int64_t base = 0; base < n; ) {
                     // §358 (a): balanced plan - no tile ever lands under gdn_min_rows (see pf_gdn_tile_nb).
                     const int64_t nb = pf_gdn_tile_nb(n, base, GB, gdn_min_rows);
                     const float* xblk = p.mixed + (size_t) base * N;
@@ -2265,6 +2265,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
                     }
+                    base += nb;
                 }
                 invalidate_act_cache();
             } else {
