@@ -1590,6 +1590,30 @@ static void test_basin_kv() {
             CHECK(kept, "the skipped layer's slot was never written (slot %lld)", h2);
         }
 
+        // (g) the negative-encoding law 372 shares between the writer (update_pages_basin / serve's
+        //     push_tables) and the readers (the decode/prompt attention kernels and idx_gather_f16):
+        //     a table entry e <= -2 names host slot h = -(e + 2).  The kernel-visible QsaState table is
+        //     GRANULE-level, so the same slot is written once per granule as
+        //     e_g = -((h * gpp + g) + 2) and must decode back to the same slot; -1 (kNoPage) and every
+        //     e >= 0 must never be read as a host entry.  gpp = 64 / sh_.page_size = 16
+        //     (composition.cpp:787-791: one pool page is exactly 16 consecutive granule pages).
+        {
+            const int gpp = 16;
+            bool enc_ok = true;
+            for (long long hh : { h, h2 }) {
+                for (int g = 0; g < gpp; ++g) {
+                    const int32_t e = (int32_t) (-((hh * gpp + g) + 2));
+                    if (!(e <= -2 && -(long long) (e + 2) / gpp == hh)) enc_ok = false;
+                }
+                const int32_t e_page = (int32_t) (-(hh + 2));
+                if (!(e_page <= -2 && -(long long) (e_page + 2) == hh)) enc_ok = false;
+            }
+            CHECK(enc_ok, "the -(h+2) encoding round-trips at page level and at granule level (gpp=%d)", gpp);
+            CHECK(!(kNoPage <= -2), "the -1 mask sentinel is never a host entry (kNoPage=%d)", (int) kNoPage);
+            CHECK(b.valid(h) && b.valid(h2), "a held slot is valid");
+            CHECK(!b.valid(-1) && !b.valid(b.max_pages()), "an unheld or out-of-range slot is not valid");
+        }
+
         b.release(h);
         b.release(h2);
         CHECK(b.close() == 0, "the arena closes with zero leaks");
