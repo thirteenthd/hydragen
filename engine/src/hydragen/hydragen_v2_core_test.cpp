@@ -7066,6 +7066,12 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         r = Run{};
         kv.evict_cached(1 << 20);              // refcount==0 slots only: everything the caller just released
         radix.prune(kv);                       // drop index entries pointing at unmapped slots
+        // §336-B2 fidelity: parked chunks are invisible to cudaMemGetInfo but still hold PHYSICAL VRAM.
+        // serve hands them to the driver at slot end (hydragen_v2_serve.cpp:1680 release_free); the probe
+        // must do the same at every full-eviction boundary or the pool's parked list starves the expert
+        // tier and the bulk prefill (smoke7: minted 208 / free_ 176 = 352 MiB parked while device free hit
+        // 1 MiB and cublasCreate failed at every bulk_open from g3.4 on).
+        pool.release_free(INT64_MAX);
     };
     auto restore_and_run = [&](const std::vector<int32_t>& prompt, const StateIOService::Restore& rs,
                                std::vector<int32_t>& toks_out, std::vector<float>& logits_out,
