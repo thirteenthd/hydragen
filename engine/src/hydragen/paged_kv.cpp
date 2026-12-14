@@ -119,6 +119,7 @@ bool PagedKvPool::open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pa
     const int64_t slots = max_slots_per_layer_ * geo_.n_qsa_layers;
     slot_state_.assign((size_t) slots, 0);
     refs_.assign((size_t) slots, 0);
+    slot_gen_.assign((size_t) slots, 0);
     group_live_.assign((size_t) n_groups_ * geo_.n_qsa_layers, 0);
     group_mapped_.assign((size_t) n_groups_ * geo_.n_qsa_layers, 0);
     // Fractional-chunk refcounts cover the scale and indexer components (K/V chunks are whole-group and tracked
@@ -235,7 +236,7 @@ PageId PagedKvPool::alloc_page(int layer) {
     for (int64_t local = 0; local < nl; ++local) {
         const int64_t id = layer * max_slots_per_layer_ + local;
         if (slot_state_[id] == 2) {                       // mapped + cached (refcount 0)
-            slot_state_[id] = 1; refs_[id] = 1; --free_cached_;
+            slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id]; --free_cached_;   // §358 (b): new incarnation
             const int64_t ggroup = layer * n_groups_ + local / group_slots_;
             ++group_live_[ggroup];
             in_lru_.erase(ggroup);
@@ -248,7 +249,7 @@ PageId PagedKvPool::alloc_page(int layer) {
     const int64_t group = local / group_slots_;
     if (!ensure_group_backed(layer, group)) { --nl; return kNoPage; }
     const int64_t id = layer * max_slots_per_layer_ + local;
-    slot_state_[id] = 1; refs_[id] = 1;
+    slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id];   // §358 (b): a fresh slot is still an incarnation
     ++group_live_[layer * n_groups_ + group];
     return (PageId) id;
 }
@@ -360,15 +361,17 @@ PrefixRadixIndex::AttachResult PrefixRadixIndex::attach_prefix(PagedKvPool& pool
             Hash64PageKey k{key, (int32_t) l};
             auto it = by_key_.find(k);
             PageId page;
-            if (it != by_key_.end() && pool.is_mapped(it->second)) {
-                page = it->second;
+            // §358 (b): the entry is only live while it still names THIS incarnation of the slot.
+            if (it != by_key_.end() && pool.is_mapped(it->second.id)
+                    && pool.slot_gen(it->second.id) == it->second.gen) {
+                page = it->second.id;
                 pool.claim(page);                       // a second holder for the same content
                 ++r.pages_hit;
             } else {
-                if (it != by_key_.end()) by_key_.erase(it);            // its slot was evicted under us
+                if (it != by_key_.end()) by_key_.erase(it);            // evicted or recycled under us: stale
                 page = pool.alloc_page((int) l);
                 if (page == kNoPage) return r;                          // the pool refused: the caller unwinds
-                by_key_[k] = page;
+                by_key_[k] = {page, pool.slot_gen(page)};
                 ++r.pages_new;
             }
             out_pages.push_back(page);
@@ -399,12 +402,14 @@ int64_t PrefixRadixIndex::lookup_prefix(PagedKvPool& pool, const std::vector<int
         for (int64_t l = 0; l < Q; ++l) {
             Hash64PageKey k{key, (int32_t) l};
             auto it = by_key_.find(k);
-            if (it == by_key_.end() || !pool.is_mapped(it->second)) {
-                if (it != by_key_.end()) by_key_.erase(it);          // its slot was evicted under us
+            // §358 (b): a filed key whose slot was recycled (gen moved) is a miss, not a hit.
+            if (it == by_key_.end() || !pool.is_mapped(it->second.id)
+                    || pool.slot_gen(it->second.id) != it->second.gen) {
+                if (it != by_key_.end()) by_key_.erase(it);          // evicted or recycled under us: stale
                 ok = false;
                 break;
             }
-            hit[l] = it->second;
+            hit[l] = it->second.id;
         }
         if (!ok) break;
         for (int64_t l = 0; l < Q; ++l) {
@@ -424,17 +429,21 @@ PageId PrefixRadixIndex::seal_page(PagedKvPool& pool, int layer, uint64_t parent
     const uint64_t key = page_hash(parent, tokens, pool.geometry().page_tokens);
     Hash64PageKey k{key, layer};
     auto it = by_key_.find(k);
-    if (it != by_key_.end() && it->second != mine && pool.is_mapped(it->second)) {
+    // §358 (b): dedup only against a LIVE incarnation.  The 352 Gate 4 failure was exactly this line trusting a
+    // filed key whose slot had been released and recycled by another conversation: the "owner" was that other
+    // conversation's bytes, and the sealed page was handed to the wrong prefix.
+    if (it != by_key_.end() && it->second.id != mine && pool.is_mapped(it->second.id)
+            && pool.slot_gen(it->second.id) == it->second.gen) {
         // The content already exists: claim the shared page and hand the duplicate back.  This is the seal-time
         // dedup - two streams that grew the same tokens independently end on one physical page.
-        pool.claim(it->second);
+        pool.claim(it->second.id);
         pool.release_page(mine);
         ++dedups_;
         deduped = true;
-        return it->second;
+        return it->second.id;
     }
-    if (it != by_key_.end()) by_key_.erase(it);                        // stale (evicted slot)
-    by_key_[k] = mine;
+    if (it != by_key_.end()) by_key_.erase(it);                        // stale (evicted or recycled slot)
+    by_key_[k] = {mine, pool.slot_gen(mine)};
     return mine;
 }
 
@@ -442,13 +451,17 @@ void PrefixRadixIndex::release(PagedKvPool& pool, int layer, uint64_t key, PageI
     pool.release_page(id);
     if (pool.refcount(id) != 0) return;                                // other holders keep it alive
     const auto it = by_key_.find(Hash64PageKey{key, layer});
-    if (it != by_key_.end() && it->second == id) by_key_.erase(it);    // the key stops naming a dead page
+    if (it != by_key_.end() && it->second.id == id) by_key_.erase(it); // the key stops naming a dead page
 }
 
 int64_t PrefixRadixIndex::prune(PagedKvPool& pool) {
     int64_t dropped = 0;
     for (auto it = by_key_.begin(); it != by_key_.end();) {
-        if (!pool.is_mapped(it->second) && pool.refcount(it->second) <= 0) { it = by_key_.erase(it); ++dropped; }
+        // §358 (b): a gen mismatch means the slot was recycled under the entry - stale even if still mapped.
+        if (pool.slot_gen(it->second.id) != it->second.gen
+                || (!pool.is_mapped(it->second.id) && pool.refcount(it->second.id) <= 0)) {
+            it = by_key_.erase(it); ++dropped;
+        }
         else ++it;
     }
     return dropped;

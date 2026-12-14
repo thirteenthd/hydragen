@@ -168,6 +168,13 @@ public:
     /// every manifest filed).  The Gate 3 probe drains between spill and eviction so the tier state is
     /// deterministic at the eviction point.
     void drain();
+    /// §358 (c): the worker thread NEVER touches PagedKvPool or the caller's block recycle list - the pool is
+    /// not thread-safe and the main thread mutates it concurrently (the 352 Gate 4 race was process_job's
+    /// kv.release_page at state_io_service.cpp:512 against main's alloc/claim/release).  process_job instead
+    /// ENQUEUES the released claims and the handed-off state blocks; the MAIN thread drains them via this call
+    /// at its own pool sites (serve: ck_save / ck_drop / ck_adopt / end_slot / close).  False = both empty.
+    struct RetiredBlock { char* p; int64_t bytes; bool pinned; };
+    bool take_retired(std::vector<PageId>& pages, std::vector<RetiredBlock>& blocks);
     /// Read + strictly verify one page file into `packed` (packed_bytes() long).  False = miss or corrupt
     /// (corrupt increments checksum_fails and unlinks the file).
     bool read_page_file(const std::string& path, uint64_t hash, int32_t layer, uint8_t* packed);
@@ -242,6 +249,13 @@ private:
     std::thread worker_;
     bool stop_ = false;
     std::atomic<int64_t> outstanding_claims_{0};
+
+    // §358 (c): resources handed off by the worker thread, drained ONLY on the main thread (take_retired;
+    // close() also reaps, since it runs on the main thread while the pool outlives the service).
+    std::mutex retire_mu_;
+    std::vector<PageId> retired_pages_;
+    std::vector<RetiredBlock> retired_blocks_;
+    PagedKvPool* retire_pool_ = nullptr;      // the pool the claims belong to (set at spill enqueue)
 
     Census census_{};
     bool open_ = false;

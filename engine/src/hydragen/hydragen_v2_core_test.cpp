@@ -52,6 +52,7 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 }  // namespace hydragen
 
 namespace {
@@ -1419,6 +1420,110 @@ static void test_state_io_service() {
     std::printf("[state_io] done\n");
 }
 
+// §358 (a): Gate 1 arm for the gdn_fast tile plan.  pf_gdn_tile_nb lives in bulk_prefill.cpp and the shipped
+// gdn_fast loop calls it per tile, so these CHECKs grade the SHIPPED decision function, not a copy of it.
+// The 352 Gate 4 boot error was a 48-row final tile (18,480 = 9*2048 + 48) refused by mm_native_f16.
+static void test_pf_gdn_tiling() {
+    std::printf("[pf_gdn tiling]\n");
+    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HYDRAGEN_V2_PF_WMMA_MIN
+    auto plan = [&](int64_t n, std::vector<int64_t>& t) {
+        t.clear();
+        int64_t sum = 0;
+        for (int64_t base = 0; base < n; ) {
+            const int64_t nb = pf_gdn_tile_nb(n, base, GB, mn);
+            CHECK(nb >= mn && nb <= GB, "n=%lld base=%lld: tile %lld outside [%lld,%lld]",
+                  (long long) n, (long long) base, (long long) nb, (long long) mn, (long long) GB);
+            t.push_back(nb); sum += nb; base += nb;
+        }
+        CHECK(sum == n, "n=%lld: tiles sum %lld", (long long) n, (long long) sum);
+    };
+    std::vector<int64_t> t;
+    plan(2096, t);    // the pre-registered case: 2048+48 traps; balanced it is 1984+112
+    CHECK(t.size() == 2 && t[0] == 1984 && t[1] == 112, "n=2096 plan wrong (%zu tiles)", t.size());
+    plan(4144, t);    // the pre-registered case: 2048 + 1984 + 112
+    CHECK(t.size() == 3 && t[0] == 2048 && t[1] == 1984 && t[2] == 112, "n=4144 plan wrong (%zu tiles)", t.size());
+    plan(18480, t);   // the Gate 4 boot-error length: 8x2048 + 1984 + 112, never a 48-row tail
+    CHECK(t.size() == 10 && t[8] == 1984 && t[9] == 112, "n=18480 plan wrong (%zu tiles)", t.size());
+    for (int64_t n = mn; n <= 8192; ++n) plan(n, t);   // no tile under the floor anywhere in the band
+}
+
+// §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
+// This walks the exact 352 Gate 4 sequence: seal, BARE release (the shipped end_slot bug leaves the key filed
+// against a mapped cached slot), alloc_page recycles the slot for another conversation, and every read site
+// must then treat the entry as stale.  The fixed end_slot law (release through the radix) is asserted too.
+static void test_paged_kv_slot_gen() {
+    sync_check("[paged_kv slot_gen]");
+    std::printf("[paged_kv slot_gen]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    VramPool pool;
+    CHECK(pool.open(256 * MiB, 0, err), "open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 4096, err), "kv open: %s", err.c_str());
+    const int64_t P = geo.page_tokens, Q = geo.n_qsa_layers;
+    PrefixRadixIndex idx;
+    const std::vector<int32_t> toksA = make_tokens(P, 11111);
+    const std::vector<int32_t> toksB = make_tokens(P, 22222);
+
+    // Conversation A seals one logical page across every QSA layer.
+    std::vector<PageId> heldA;
+    for (int64_t l = 0; l < Q; ++l) {
+        PageId pa = kv.alloc_page((int) l);
+        CHECK(pa != kNoPage, "alloc layer %lld", (long long) l);
+        bool dd = false;
+        idx.seal_page(kv, (int) l, 0, toksA.data(), pa, dd);
+        CHECK(!dd, "first seal of A deduped");
+        heldA.push_back(pa);
+    }
+    const uint64_t genA = kv.slot_gen(heldA[0]);
+    CHECK(genA >= 1, "alloc_page did not bump the generation (got %llu)", (unsigned long long) genA);
+
+    // The shipped end_slot bug: bare release_page.  The slot stays mapped+cached and A's key stays filed.
+    for (PageId pa : heldA) kv.release_page(pa);
+    CHECK(kv.is_mapped(heldA[0]) && kv.refcount(heldA[0]) == 0, "a bare-released slot stays cached and mapped");
+
+    // Conversation B allocates: the recycler hands out exactly A's slots, and the generation moves.
+    std::vector<PageId> heldB;
+    for (int64_t l = 0; l < Q; ++l) {
+        PageId pb = kv.alloc_page((int) l);
+        CHECK(pb == heldA[(size_t) l], "layer %lld: the cached slot was not recycled", (long long) l);
+        CHECK(kv.slot_gen(pb) == genA + 1, "the recycle did not bump the generation");
+        bool dd = false;
+        idx.seal_page(kv, (int) l, 0, toksB.data(), pb, dd);
+        CHECK(!dd, "B's seal deduped onto A's stale key (the aliasing defect)");
+        heldB.push_back(pb);
+    }
+
+    // A's filed key must be a MISS everywhere now, never a hit on B's bytes.
+    std::vector<PageId> pg; std::vector<uint64_t> kk;
+    CHECK(idx.lookup_prefix(kv, toksA, P, pg, kk) == 0, "lookup_prefix still hits A's stale key");
+    auto ar = idx.attach_prefix(kv, toksA, P, pg, kk);
+    CHECK(ar.pages_hit == 0 && ar.pages_new == Q, "attach_prefix reused A's stale entries (hit %lld)",
+          (long long) ar.pages_hit);
+    for (PageId pp : pg) kv.release_page(pp);          // unwind the attach's fresh claims
+
+    // prune must drop a gen-stale entry even while the slot stays mapped (a separate key, layer 0 only).
+    const std::vector<int32_t> toksC = make_tokens(P, 33333);
+    PageId pc = kv.alloc_page(0);
+    bool dd2 = false;
+    idx.seal_page(kv, 0, 0, toksC.data(), pc, dd2);
+    CHECK(!dd2, "first seal of C deduped");
+    kv.release_page(pc);                               // bare: key filed, slot cached
+    PageId pd = kv.alloc_page(0);                      // the recycler hands the same slot to new content
+    CHECK(pd == pc, "the recycler did not hand back the cached slot");
+    CHECK(idx.prune(kv) >= 1, "prune kept a gen-stale entry");
+
+    // The FIXED end_slot law: release through the radix erases the key with the last holder.
+    const uint64_t keyB = PrefixRadixIndex::seal_key(0, toksB.data(), P);
+    for (int64_t l = 0; l < Q; ++l) idx.release(kv, (int) l, keyB, heldB[(size_t) l]);
+    std::vector<PageId> pg2; std::vector<uint64_t> kk2;
+    CHECK(idx.lookup_prefix(kv, toksB, P, pg2, kk2) == 0, "radix release left B's key filed after the last holder");
+    CHECK(kv.census().leaks == 0, "pool census leaks %lld", (long long) kv.census().leaks);
+    kv.close();
+    pool.close();
+    std::printf("[paged_kv slot_gen] done\n");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1437,6 +1542,8 @@ int unit_tests() {
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
     test_state_io_service();
+    test_paged_kv_slot_gen();
+    test_pf_gdn_tiling();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -6786,10 +6893,22 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::vector<uint64_t> keys;
     };
     Run r;
+    int64_t alias_dedups = 0;   // §358 (b): seal_page dedups at restore re-seal - the g3.5 aliasing detector
     auto release_current = [&]() {
         // The probe's complete ownership set: its own claims plus the +1 claims seal_page's dedup took
         // on surviving owners. Dropping a Run without this is what left 768 slots live forever.
-        for (PageId p : r.held_new) if (p != kNoPage) kv.release_page(p);
+        // §358 (b): mirror the FIXED end_slot law - sealed pages go back THROUGH the radix (this probe seals
+        // under page_hash(own key, tokens), so that is the entry key release must name), and only the
+        // unsealed r.cur tail gets a bare release.  The probe must exercise the shipped release path or
+        // g3.5 cannot detect the aliasing it guards.
+        for (size_t i = 0; i < r.sealed.size(); ++i) {
+            if (r.sealed[i] == kNoPage) continue;
+            const size_t logical = i / (size_t) Q;
+            const uint64_t entry = PrefixRadixIndex::page_hash(r.keys[logical],
+                                                               r.toks.data() + (int64_t) logical * P, P);
+            radix.release(kv, (int) (i % (size_t) Q), entry, r.sealed[i]);
+        }
+        for (PageId p : r.cur) if (p != kNoPage) kv.release_page(p);
         for (PageId p : r.dedup_refs) kv.release_page(p);
     };
     auto claim_page = [&](int64_t logical) -> bool {
@@ -6939,7 +7058,8 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             // A dedup frees the restored page and claims the index owner instead: re-claim the fresh page so
             // the decode keeps valid, holder-backed pages (the tables bind fresh, not the owner), and track the
             // owner claim so eviction releases it exactly once.
-            if (deduped) { if (!kv.claim(fresh[i])) { std::fprintf(stderr, "RST: re-claim\n"); return false; }
+            if (deduped) { ++alias_dedups;   // §358 (b): a dedup here means the index handed us a foreign page
+                           if (!kv.claim(fresh[i])) { std::fprintf(stderr, "RST: re-claim\n"); return false; }
                            r.dedup_refs.push_back(owner); }
             r.held_new.push_back(fresh[i]);
         }
@@ -7162,6 +7282,64 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         compare_run(got_toks, got_logits, ctl_toks, ctl_logits, "g3.4-control", true);
         evict_all();
         dump_census("g3.4");
+    }
+
+    // ---------------------------------------------------------------- g3.5: cross-boot anti-aliasing (§358 (b))
+    // The 352 Gate 4 defect, as a standing regression: c0's boundary is parked; c0 turn1 ADOPTS it (zero
+    // intermediate ck_save) and ends; c1 then prefills and alloc_page recycles exactly the slots c0's end
+    // released; after a service reopen (the cross-boot edge) c0 turn2 adopts again.  With the shipped bare
+    // release, c0's stale keys still name those live recycled slots and seal_page "dedups" onto foreign
+    // bytes (alias_dedups > 0, decode not bit-exact).  With the slot_gen law + end_slot radix release, the
+    // restore re-seals its own fresh pages: zero aliasing, 16/16 tokens, 0.000e+00.
+    {
+        std::printf("g3.5 cross-boot anti-aliasing (c0 adopt/end -> c1 recycle -> reopen -> c0 turn2)\n");
+        const std::vector<int32_t> p0 = prompt_tokens(4096, 0xC0FFEE01ull);
+        const std::vector<int32_t> p1 = prompt_tokens(4096, 0xC0FFEE02ull);
+        // Boot A phase 1: park c0's boundary (the boot-1 ck_save the serve had on disk) + live reference.
+        int32_t first0 = -1;
+        bool ok = prefill(p0, first0);
+        ok = ok && spill_boundary();
+        sio->drain();
+        std::vector<int32_t> ref_toks; std::vector<float> ref_logits;
+        ok = ok && decode_n(first0, 16, ref_toks, ref_logits);
+        clause(ok, "g3.5 boot-A c0 prefill/spill/reference decode");
+        evict_all();
+        sio->close();
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        // Boot A phase 2: c0 turn1 = adopt from disk, ZERO intermediate ck_save, then the end_slot release.
+        StateIOService::Restore rs0;
+        ok = sio->lookup_prefix(p0, 4096, rs0);
+        clause(ok, "g3.5 boot-A c0 turn1 adopt lookup misses");
+        alias_dedups = 0;
+        std::vector<int32_t> t1; std::vector<float> l1;
+        ok = ok && restore_and_run(p0, rs0, t1, l1, first0);
+        clause(ok, "g3.5 boot-A c0 turn1 adopt decode");
+        clause(alias_dedups == 0, "g3.5 c0 turn1 adopt deduped against stale radix entries");
+        release_current();                       // end_slot: sealed pages back through the radix (§358 (b))
+        r = Run{};
+        // c1 turn1: fresh prefill; alloc_page recycles exactly c0's just-released cached slots.  c1's pages
+        // stay claimed (the serve reality: its checkpoint pins hold them) so c0 turn2 mints DIFFERENT slots
+        // and the stale-key dedup, if any, lands on foreign live pages.
+        int32_t first1 = -1;
+        ok = prefill(p1, first1) && spill_boundary();
+        sio->drain();
+        clause(ok, "g3.5 boot-A c1 prefill/spill (slot recycle through c0's released slots)");
+        // Boot B: c0 turn2 adopts again across the reopen.
+        sio->close();
+        sio.reset(new StateIOService());
+        if (!sio->open(geo, sc, err)) { std::printf("STATE IO REOPEN FAIL: %s\n", err.c_str()); return 2; }
+        StateIOService::Restore rs1;
+        ok = sio->lookup_prefix(p0, 4096, rs1);
+        clause(ok, "g3.5 boot-B c0 turn2 lookup misses");
+        alias_dedups = 0;
+        std::vector<int32_t> t2; std::vector<float> l2;
+        ok = ok && restore_and_run(p0, rs1, t2, l2, first0);
+        clause(ok, "g3.5 boot-B c0 turn2 restore decode");
+        clause(alias_dedups == 0, "g3.5 cross-boot aliasing: c0 turn2 re-sealed against foreign pages");
+        compare_run(ref_toks, ref_logits, t2, l2, "g3.5", true);
+        evict_all();
+        dump_census("g3.5");
     }
 
     sio->close();

@@ -291,6 +291,18 @@ void StateIOService::close() {
         if (job.ev_fork) cudaEventDestroy(job.ev_fork);
     }
     queue_.clear();
+    // §358 (c): claims retired by drained jobs go back HERE - main thread, pool still open (the serve closes
+    // the kv pool only after state_io.close()).  Blocks are freed here too: a handed-off block left in the
+    // queue after close() has no future reader, and freeing it keeps the census leak law exact.
+    {
+        std::lock_guard<std::mutex> lk(retire_mu_);
+        if (retire_pool_) for (PageId p : retired_pages_) retire_pool_->release_page(p);
+        retired_pages_.clear();
+        for (const RetiredBlock& b : retired_blocks_) {
+            if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+        }
+        retired_blocks_.clear();
+    }
     if (ring_) { cudaFreeHost(ring_); ring_ = nullptr; }
     if (io_stream_) { cudaStreamDestroy(io_stream_); io_stream_ = nullptr; }
     host_.close();
@@ -388,6 +400,7 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
         return false;
     }
     outstanding_claims_ += (int64_t) job.pages.size();
+    retire_pool_ = job.pool;      // §358 (c): close() reaps any claims still queued when the service stops
     {
         std::lock_guard<std::mutex> lk(q_mu_);
         if (stop_) {
@@ -426,6 +439,14 @@ void StateIOService::worker_main() {
         }
         q_cv_.notify_all();
     }
+}
+
+bool StateIOService::take_retired(std::vector<PageId>& pages, std::vector<RetiredBlock>& blocks) {
+    std::lock_guard<std::mutex> lk(retire_mu_);
+    if (retired_pages_.empty() && retired_blocks_.empty()) return false;
+    pages.swap(retired_pages_);
+    blocks.swap(retired_blocks_);
+    return true;
 }
 
 void StateIOService::drain() {
@@ -508,8 +529,18 @@ bool StateIOService::process_job(SpillJob& job) {
     census_.pages_dedup_host += deduped;
     if (copied > 0) ++census_.spills_host;
 
-    // The temporary claims go back only now: every D2H that read these slots has completed.
-    for (PageId p : job.pages) kv.release_page(p);
+    // §358 (c): every D2H that read these slots has completed, but PagedKvPool is NOT thread-safe and the main
+    // thread mutates it concurrently - the shipped line released on THIS thread and raced the pool.  Hand the
+    // claims (and the handed-off state block) to the retired queues; the main thread reaps them at its own
+    // pool sites via take_retired().
+    {
+        std::lock_guard<std::mutex> lk(retire_mu_);
+        for (PageId p : job.pages) retired_pages_.push_back(p);
+        if (job.state_block) {
+            retired_blocks_.push_back({job.state_block, job.state_bytes, job.state_pinned});
+            job.state_block = nullptr;
+        }
+    }
     outstanding_claims_ -= (int64_t) job.pages.size();
 
     // The manifest: RAM copy always (when the boundary is adoptable from RAM), disk copy when --park.
@@ -542,6 +573,7 @@ bool StateIOService::write_page_file(const Hash64PageKey& k, const uint8_t* pack
     mkdir_p(cfg_.park_dir + "/pages/" + hex16(k.hash).substr(0, 2));
     if (!write_atomic(path, &h, (int64_t) sizeof h, packed, packed_bytes, &sum, (int64_t) sizeof sum))
         return false;
+    census_.disk_write_bytes += (int64_t) sizeof h + packed_bytes + (int64_t) sizeof sum;   // §358 (c)
     std::lock_guard<std::mutex> lk(disk_mu_);
     if (!disk_pages_.count(k)) {
         disk_pages_.insert(k);
@@ -576,6 +608,7 @@ bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
     if (!write_atomic(path, &h, (int64_t) sizeof h, body.data(), (int64_t) body.size(),
                       &sum, (int64_t) sizeof sum))
         return false;
+    census_.disk_write_bytes += (int64_t) sizeof h + (int64_t) body.size() + (int64_t) sizeof sum;   // §358 (c)
     std::lock_guard<std::mutex> lk(disk_mu_);
     const int64_t sz = (int64_t) sizeof h + (int64_t) body.size() + (int64_t) sizeof sum;
     if (!disk_ckpt_bytes_.count(key)) {

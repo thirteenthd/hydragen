@@ -804,7 +804,29 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
     }
 }
 
-void ck_drop(Engine& E, uint64_t key) {
+// §358 (c): the StateIOService worker thread never touches PagedKvPool or the block recycle list - the pool
+// is not thread-safe and main mutates it concurrently (the 352 Gate 4 race: process_job's kv.release_page
+// against main's alloc/claim/release).  The worker ENQUEUES retired claims and handed-off state blocks; this
+// is the only drain, called from the main thread at every pool site: ck_save, ck_drop, ck_adopt, end_slot,
+// state_io_adopt and the close path.  Reaped blocks go through ck_retire_block, so the recycle list and its
+// census (state_free_blocks / state_blocks_freed) finally see the handed-off blocks (the 352 io-arm 0/0/0).
+void state_io_reap(Engine& E) {
+    if (!E.state_io_on) return;
+    std::vector<PageId> pages;
+    std::vector<StateIOService::RetiredBlock> blocks;
+    if (!E.state_io.take_retired(pages, blocks)) return;
+    for (PageId p : pages) if (p != kNoPage) E.kv.release_page(p);
+    for (const auto& b : blocks) ck_retire_block(E, b.p, b.bytes, b.pinned);
+}
+
+// §358 (d): `spill` marks an EVICTIVE drop - the conversation is gone and a later request may adopt its
+// state.  Depth-trim calls with spill=false: a trimmed boundary is one this still-running conversation
+// replaced on its own, and paying a D2H for it inside the save path is what put 133 spills and 703 MiB of
+// eviction traffic on the live C4 waves (ck_save_ms 31.2 vs ctl 8.6).  Whole-conversation eviction spills
+// ONLY the deepest boundary of the evicted owner - the one its next turn's chain walk reaches first; the
+// shallower ones of the same owner are dead weight the adopt path never asks for.
+void ck_drop(Engine& E, uint64_t key, bool spill = false) {
+    state_io_reap(E);                                   // §358 (c)
     auto it = E.ckpt.find(key);
     if (it == E.ckpt.end()) return;
     // §352 M2-A: the eviction site.  BEFORE the checkpoint's page pins go away, hand the sealed page list and
@@ -814,14 +836,26 @@ void ck_drop(Engine& E, uint64_t key) {
     // to the service and must NOT be retired here.  At STATE_IO=0 this whole branch is skipped and ck_drop is
     // the shipped path byte for byte.
     bool handed_off = false;
-    if (E.state_io_on) {
-        ck_block_ready(E, it->second);
-        const int64_t logical = (int64_t) it->second.keys.size() / std::max<int64_t>(1, E.n_qsa);
-        handed_off = E.state_io.spill_checkpoint(
-            E.kv, E.ex.stream(), it->second.pages, it->second.keys,
-            logical * E.geo.page_tokens,
-            it->second.block, it->second.block_bytes, it->second.block_pinned,
-            it->second.pos_next);
+    if (E.state_io_on && spill) {
+        // §358 (d): deepest-of-remaining-owner guard.  ck_drop_owner and the flush loops walk the LRU, so the
+        // owner's deepest entry is the LAST one dropped and is the only one that sees no deeper sibling.
+        bool deepest = true;
+        const int64_t my_depth = (int64_t) it->second.keys.size();
+        for (const uint64_t k2 : E.ckpt_lru) {
+            if (k2 == key) continue;
+            auto o = E.ckpt.find(k2);
+            if (o != E.ckpt.end() && o->second.owner == it->second.owner
+                    && (int64_t) o->second.keys.size() > my_depth) { deepest = false; break; }
+        }
+        if (deepest) {
+            ck_block_ready(E, it->second);
+            const int64_t logical = (int64_t) it->second.keys.size() / std::max<int64_t>(1, E.n_qsa);
+            handed_off = E.state_io.spill_checkpoint(
+                E.kv, E.ex.stream(), it->second.pages, it->second.keys,
+                logical * E.geo.page_tokens,
+                it->second.block, it->second.block_bytes, it->second.block_pinned,
+                it->second.pos_next);
+        }
     }
     ck_release_pages(E, it->second);
     if (it->second.block && !handed_off)
@@ -851,7 +885,7 @@ void ck_drop_owner(Engine& E, int64_t owner) {
         auto it = E.ckpt.find(k);
         if (it != E.ckpt.end() && it->second.owner == owner) keys.push_back(k);
     }
-    for (uint64_t k : keys) ck_drop(E, k);
+    for (uint64_t k : keys) ck_drop(E, k, true);   // §358 (d): whole-conversation eviction; deepest guard inside
     // A slot whose protected boundary just went must stop protecting it, or its depth trim would keep trying to
     // hold a key that no longer exists and the next save would drop nothing.
     for (auto& s : E.slots) {
@@ -902,7 +936,7 @@ void ck_trim(Engine& E) {
         for (const auto& kv : E.ckpt) if (kv.second.owner == owner) ++owned;
         if (owner < 0 || owned >= (int64_t) E.ckpt.size()) {
             E.ckpt_lru.pop_front();
-            ck_drop(E, k);                   // one release path, so slot chains are pruned on all of them
+            ck_drop(E, k, true);             // §358 (d): evictive; one release path, chains pruned on all of them
             ++E.prefix_evicts;
             continue;
         }
@@ -1041,7 +1075,10 @@ struct CkWall {
     ~CkWall() { acc += now_ms() - t0; ++n; }
 };
 
-void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
+// §358 (d): the timed save body.  CkWall covers exactly this function now - the depth trim and ck_trim that
+// used to run inside the timer are eviction policy, not checkpoint cost (352 Gate 4 Arm B: 133 in-timer
+// depth-trim spills, 10,092 mallocs, 703 MiB D2H, ck_save_ms 31.2 vs ctl 8.6).  Callers call ck_save below.
+void ck_save_body(Engine& E, Slot& r, const char* site, char* pre, int64_t pre_bytes) {
     CkWall ck_wall(E, E.ck_save_ms, E.ck_save_n);
     // §336-C2 (2): `pre` is a state block the CALLER already filled at this boundary - the bulk pass's mid-chunk
     // snapshot, captured inside the chunk that sealed it.  ck_save takes ownership either way: every path below
@@ -1159,6 +1196,15 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
     // of this conversation will look for, so it must not be the one the depth trim throws away.
     if (r.produced == 0 && ((int64_t) r.keys.size() + 1) * E.geo.page_tokens > r.prompt_tokens)
         r.ckpt_keep = key;
+    ++E.prefix_saves;
+}
+
+// §358 (d): ck_save = reap, then the timed save, then the policy work OUTSIDE the timer: this slot's depth
+// trim and the global budget trim.  Their spills are eviction, not checkpoint cost, and the depth trim never
+// spills at all - a trimmed boundary is one the running conversation replaced, not one it lost.
+void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
+    state_io_reap(E);                                   // §358 (c)
+    ck_save_body(E, r, site, pre, pre_bytes);
     // §333-B: retiring THIS slot's reference to a boundary is not the same act as destroying the boundary.  At C4
     // four streams adopt the same 16,763-token prime, and the shipped trim called ck_drop on it the moment any one
     // of them saved deeper than --prefix-cache-depth: the page pins went and the entry went for all four.  332-P0
@@ -1175,7 +1221,7 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
             if (ck_held_by_other(E, r.id, k)) {
                 ++E.prefix_trim_unlinks;        // another stream still needs it: keep it pinned and adoptable
             } else {
-                ck_drop(E, k);
+                ck_drop(E, k);                  // §358 (d): depth-trim NEVER spills (spill defaults to false)
                 ++E.prefix_trim_drops;
             }
             retired = true;
@@ -1183,7 +1229,6 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
         }
         if (!retired) break;              // everything still held is protected
     }
-    ++E.prefix_saves;
     ck_trim(E);
 }
 
@@ -1318,6 +1363,7 @@ void ck_drain_res(Engine& E, const char* site) {
 // The slot ends with exactly the fields the VRAM adoption path would have set; there is no E.ckpt entry, so
 // nothing is entered in the chain - the manifest lives in the service and the pages live in the radix.
 bool state_io_adopt(Engine& E, Slot& r) {
+    state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
     if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) return false;
     const int64_t Q = E.n_qsa, P = E.geo.page_tokens;
@@ -1377,6 +1423,7 @@ bool state_io_adopt(Engine& E, Slot& r) {
 }
 
 bool ck_adopt(Engine& E, Slot& r) {
+    state_io_reap(E);                                   // §358 (c)
     CkWall ck_wall(E, E.ck_load_ms, E.ck_load_n);
     if (!E.o.prefix_cache || r.prompt_tokens < E.geo.page_tokens) return false;
     const int64_t Q = E.n_qsa;
@@ -1597,7 +1644,19 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
         }
     }
     E.hook.unbind_stream(r.id);
-    for (PageId p : r.held_new) if (p != kNoPage) E.kv.release_page(p);
+    // §358 (b): sealed pages go back THROUGH the radix, never via bare release_page.  The bare release left
+    // every sealed key filed against a slot that was still mapped (refcount 0, cached) - and the next
+    // conversation's alloc_page recycled exactly those slots for its own bytes.  The previous conversation's
+    // next turn then sealed against its own stale keys, seal_page "deduped" onto the foreign live pages, and
+    // the request answered from another conversation's KV (the 352 Gate 4 cross-boot canary crossing,
+    // reproduced 2/2 in g352-rc-c0d).  radix.release drops the key exactly when the last holder lets go; a
+    // page still pinned by a checkpoint keeps its key.  The unsealed r.cur tail was never keyed: bare.
+    for (size_t i = 0; i < r.sealed.size(); ++i) {
+        if (r.sealed[i] == kNoPage) continue;
+        E.radix.release(E.kv, (int) (i % (size_t) E.n_qsa), r.keys[i / (size_t) E.n_qsa], r.sealed[i]);
+    }
+    for (PageId p : r.cur) if (p != kNoPage) E.kv.release_page(p);   // the unsealed tail: no key to retire
+    r.held_new.clear();   // held_new == sealed + cur, and both loops above released every entry exactly once
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
@@ -2019,7 +2078,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             size_t f_k = 0, t_k = 0;
             if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
             if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                 E.ckpt.clear();
                 ++E.prefix_pressure;
                 if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
@@ -2053,7 +2112,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
                 if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     pg = E.kv.alloc_page((int) q);
@@ -2265,7 +2324,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             for (int64_t q = 0; q < E.n_qsa; ++q) {
                 PageId pg = E.kv.alloc_page((int) q);
                 if (pg == kNoPage && !E.ckpt.empty()) {
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     pg = E.kv.alloc_page((int) q);
@@ -2657,7 +2716,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         }
         bool got = claim_page(E, r);
         if (!got && !E.ckpt.empty()) {
-            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+            while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
             E.ckpt.clear();
             ++E.prefix_pressure;
             got = claim_page(E, r);
@@ -2959,7 +3018,7 @@ int run_spec_window_multi(Engine& E) {
             }
             bool got = claim_page(E, r);
             if (!got && !E.ckpt.empty()) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                 E.ckpt.clear();
                 ++E.prefix_pressure;
                 got = claim_page(E, r);
@@ -3421,7 +3480,7 @@ bool run_window(Engine& E) {
                     // back and try once before declaring the pool full: a conversation cache that starves the
                     // streams actually running is worse than no cache, and the alternative is the whole window
                     // erroring out.
-                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                     E.ckpt.clear();
                     ++E.prefix_pressure;
                     got = claim_page(E, r);
@@ -4324,12 +4383,13 @@ int main(int argc, char** argv) {
     // cache was holding at close, so snapshot it on the way out.
     const int64_t ck_entries_at_close = (int64_t) E.ckpt.size();
     const int64_t ck_pins_at_close = E.ck_pages;
-    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());
+    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());   // shutdown drain: no future reader, no spill
     E.ckpt.clear();
     // §352 M2-A: the drop-all above may have handed every last boundary to the off-lane tier;
     // drain the worker BEFORE the census prints (the counters must be final) and before
     // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
     E.state_io.close();
+    state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
     const auto& c = E.ex.census();
     const auto kc = E.kv.census();
     std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "

@@ -81,6 +81,18 @@
 
 namespace hydragen {
 
+// §358 (a): the gdn_fast tile plan.  Every tile it returns is in [gdn_min_rows, GB]: when the FINAL tile would
+// land in 1..gdn_min_rows-1 rows, the PENULTIMATE tile gives back gdn_min_rows rows so the tail clears the
+// mm_native_f16 floor.  The 352 Gate 4 boot error was exactly a 48-row final tile (18,480 = 9*2048 + 48 with
+// GB=2048, gdn_min_rows=64) surfacing mid-board as "bulk: GDN input cuBLAS GEMM failed": mm_native_f16 refuses
+// n_rows < pf_wmma_min_, and the refusal unwinds the whole prefill.  Exposed (not static) so the Gate 1 unit
+// arm asserts the plan for the two pre-registered cases n=2,096 and n=4,144 against the SHIPPED function.
+int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows) {
+    const int64_t left = n - base;
+    if (left > GB && left < GB + gdn_min_rows) return GB - gdn_min_rows;   // balance the penultimate tile
+    return std::min<int64_t>(GB, left);
+}
+
 namespace sk = strata::kernels;
 namespace sc = strata::core;
 
@@ -2191,7 +2203,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (pf_probe_) { if (gdn_fast) ++p.a_gdn_fast; else ++p.a_gdn_slow; }
             if (gdn_fast) {
                 for (int64_t base = 0; base < n; base += GB) {
-                    const int64_t nb = std::min<int64_t>(GB, n - base);
+                    // §358 (a): balanced plan - no tile ever lands under gdn_min_rows (see pf_gdn_tile_nb).
+                    const int64_t nb = pf_gdn_tile_nb(n, base, GB, gdn_min_rows);
                     const float* xblk = p.mixed + (size_t) base * N;
                     sk::f32_to_f16_bulk(xblk, (uint16_t*) p.xh, nb * N, (void*) s);
                     sk::f32_to_bf16_bulk(xblk, p.xbf, nb * N, (void*) s);
