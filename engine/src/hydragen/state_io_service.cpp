@@ -847,6 +847,8 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
         const int32_t layer = (int32_t) (i % (size_t) n_qsa_);
         const PageId p = kv.alloc_page(layer);
         if (p == kNoPage) {                                  // the pool refused: unwind everything
+            std::fprintf(stderr, "SIO RESTORE FAIL: branch=alloc i=%zu key=%llx layer=%d\n",
+                         i, (unsigned long long) r.page_keys[i], layer);
             for (PageId q : out_pages) kv.release_page(q);
             out_pages.clear();
             return false;
@@ -870,6 +872,9 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
                     std::lock_guard<std::mutex> lk(disk_mu_);
                     disk_pages_.erase(k);
                 }
+                std::fprintf(stderr, "SIO RESTORE FAIL: branch=read i=%zu key=%llx layer=%d cf_delta=%lld path=%s\n",
+                             i, (unsigned long long) k.hash, k.layer,
+                             (long long) (census_.checksum_fails - cf_before), ppath.c_str());
                 kv.release_page(p);
                 for (PageId q : out_pages) kv.release_page(q);
                 out_pages.clear();
@@ -885,6 +890,8 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
                                  dst_stream) == cudaSuccess;
         }
         if (!ok) {
+            std::fprintf(stderr, "SIO RESTORE FAIL: branch=memcpy i=%zu key=%llx layer=%d cuda=%s\n",
+                         i, (unsigned long long) r.page_keys[i], layer, cudaGetErrorString(cudaGetLastError()));
             kv.release_page(p);
             for (PageId q : out_pages) kv.release_page(q);
             out_pages.clear();
@@ -897,6 +904,7 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
     // The H2D reads the host blocks AFTER the enqueue: land the stream before any block goes away
     // (the Held guards pin the RAM tier; the temp block is a local).
     if (cudaStreamSynchronize(dst_stream) != cudaSuccess) {
+        std::fprintf(stderr, "SIO RESTORE FAIL: branch=sync cuda=%s\n", cudaGetErrorString(cudaGetLastError()));
         for (PageId q : out_pages) kv.release_page(q);
         out_pages.clear();
         return false;
