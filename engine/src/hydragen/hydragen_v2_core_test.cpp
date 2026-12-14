@@ -6911,6 +6911,18 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         for (PageId p : r.cur) if (p != kNoPage) kv.release_page(p);
         for (PageId p : r.dedup_refs) kv.release_page(p);
     };
+    auto reap = [&]() {
+        // §358 (c) on the probe side: the service queues retired claims/blocks for the POOL OWNER
+        // to drain on the main thread - serve does this at its pool sites via state_io_reap; here the probe
+        // IS the pool owner, so it reaps at every pool-mutation site.  Without this the service's +1 claim
+        // keeps spilled pages LIVE: evict_cached unmaps nothing, the churn phase starves the pool, and the
+        // teardown drain double-releases pages the run already dropped.
+        std::vector<PageId> pages;
+        std::vector<StateIOService::RetiredBlock> blocks;
+        sio->take_retired(pages, blocks);
+        for (PageId p : pages) if (p != kNoPage) kv.release_page(p);
+        for (const auto& b : blocks) if (b.p) cudaFreeHost(b.p);   // probe blocks are always cudaHostAlloc
+    };
     auto claim_page = [&](int64_t logical) -> bool {
         r.cur.assign((size_t) Q, kNoPage);
         for (int64_t q = 0; q < Q; ++q) {
@@ -6956,6 +6968,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     };
     auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok) -> bool {
         release_current();                                          // the previous arm's pages are ours until here
+        reap();                                                     // §358 (c): drop the service's claims before allocating
         r = Run{};
         r.toks = prompt;
         hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
@@ -7033,6 +7046,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         // ids left in ctx are what killed the g3.2 prefill on the first probe run).
         hook.unbind_stream(0);
         release_current();
+        reap();                                                     // §358 (c): service claims drop BEFORE eviction
         r = Run{};
         kv.evict_cached(1 << 20);              // refcount==0 slots only: everything the caller just released
         radix.prune(kv);                       // drop index entries pointing at unmapped slots
@@ -7048,6 +7062,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             return false;
         }
         release_current();                                          // the previous arm's pages are ours until here
+        reap();                                                     // §358 (c): drop the service's claims before allocating
         r = Run{};
         r.toks = prompt;
         for (size_t i = 0; i < fresh.size(); ++i) {
@@ -7342,6 +7357,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         dump_census("g3.5");
     }
 
+    reap();
     sio->close();
     clause(sio->census().leaks == 0, "service closed with outstanding claims");
     clause(kv.census().leaks == 0, "pool census leaks after teardown");
