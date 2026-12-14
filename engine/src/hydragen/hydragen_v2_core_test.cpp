@@ -7741,6 +7741,27 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
             std::printf("  host_reads READ FAIL\n");
         return v;
     };
+    // §375 discriminator (2): the SAME proof for the indexer refill.  gather_indexer refills the dense
+    // idx_pooled window from the VRAM Idx arena or, for a <= -2 slot_tab entry, from basin_->dev_idx; if that
+    // host leg never ran, the block scores for spilled pages read freed VRAM and the selection is wrong while
+    // the attention rows stay perfect.  A separate counter keeps the two paths distinguishable.
+    unsigned long long* basin_idx_dev = nullptr;
+    if (cudaMalloc(&basin_idx_dev, sizeof(unsigned long long)) != cudaSuccess) {
+        std::printf("BASINKV PROBE: idx_reads counter alloc failed\n");
+        return 2;
+    }
+    hook.set_basin_idx_reads(basin_idx_dev);
+    auto idx_reads_reset = [&]() {
+        if (cudaMemset(basin_idx_dev, 0, sizeof(unsigned long long)) != cudaSuccess)
+            std::printf("  idx_reads RESET FAIL\n");
+    };
+    auto idx_reads_get = [&]() -> unsigned long long {
+        cudaDeviceSynchronize();
+        unsigned long long v = 0;
+        if (cudaMemcpy(&v, basin_idx_dev, sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess)
+            std::printf("  idx_reads READ FAIL\n");
+        return v;
+    };
     WideBatchExecutor ex;
     {
         std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
@@ -7875,7 +7896,7 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         if (moved) { const int64_t post = kv_mib(); if (post > peak_post_mib) peak_post_mib = post; }
         return moved;
     };
-    struct BulkCb { int32_t last_best = -1; bool failed = false; };
+    struct BulkCb { int32_t last_best = -1; bool failed = false; std::vector<float> last_row; };
     auto bulk_cb = [](void* vctx, int64_t, const float* dev_logits) {
         BulkCb* b = static_cast<BulkCb*>(vctx);
         static std::vector<float> row;
@@ -7886,6 +7907,34 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         int64_t best = 0; float bv = row[0];
         for (int64_t v = 1; v < (int64_t) row.size(); ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
         b->last_best = (int32_t) best;
+        // §375 discriminator (1): keep the LAST chunk's whole logits row.  Comparing only its argmax (the
+        // first-token clause) hides a wrong attention sum that happens to keep the same winner; the full row
+        // says whether the divergence is already in the prefill or only shows up at decode.
+        b->last_row = row;
+    };
+    std::vector<float> pf_last_row;      // the last prefill arm's final-chunk logits row (§375 (1))
+    auto logsig = [](const std::vector<float>& row) -> unsigned long long {
+        // A digest of one logits row, so two probe processes can be compared (the STRATA_PROMPT_ATTN_V1=1
+        // control leg runs as its own process).  Bit-exact rows share a digest; any differing bit changes it.
+        unsigned long long x = 0;
+        for (size_t i = 0; i < row.size(); ++i) {
+            unsigned int bits = 0;
+            std::memcpy(&bits, &row[i], 4);
+            x ^= (unsigned long long) bits * 0x9E3779B97F4A7C15ull;
+        }
+        return x;
+    };
+    auto row_diff = [](const std::vector<float>& a, const std::vector<float>& b, double& max_abs,
+                       double& rel_l2) {
+        max_abs = 0.0; rel_l2 = 0.0;
+        if (a.size() != b.size() || a.empty()) { max_abs = -1.0; rel_l2 = -1.0; return; }
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (double) a[i] - (double) b[i];
+            if (std::fabs(d) > max_abs) max_abs = std::fabs(d);
+            num += d * d; den += (double) b[i] * (double) b[i];
+        }
+        rel_l2 = den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? 1e30 : 0.0);
     };
     auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok, bool spill_between,
                        int64_t eff_spill_after, int64_t eff_hot_tokens) -> bool {
@@ -7925,6 +7974,7 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         if (!push_tables()) { std::fprintf(stderr, "PF: final tables %s\n", err.c_str()); return false; }
         if (!hook.bulk_close(ex.stream(), err)) { std::fprintf(stderr, "PF: close %s\n", err.c_str()); return false; }
         first_tok = cb.last_best;
+        pf_last_row = std::move(cb.last_row);   // §375 (1): the final chunk's full logits row for this arm
         return first_tok >= 0;
     };
     auto decode_n = [&](int32_t first, int64_t n, std::vector<int32_t>& toks_out,
@@ -8044,20 +8094,72 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         // 12,288-token prefill never spills, so the arm under test never ran and the comparison was vacuous.
         // 3,072 / 2,048 means: from the second chunk on, everything but the newest 2,048 tokens is host-resident.
         const int64_t g32_spill_after = 3072, g32_hot = 2048;
+        idx_reads_reset();
+        ok = prefill(prompt, first, false, spill_after, hot_tokens);
+        const std::vector<float> ref_pf_row = pf_last_row;      // §375 (1): the reference's final-chunk row
+        const unsigned long long ref_idx_reads = idx_reads_get();
+        if (ok) ok = decode_n(first, 32, ref_t, ref_l, false);
+        clause(ok, "g3.2 reference prefill+decode (same chunking, no spill)");
         reads_reset();
+        idx_reads_reset();
         ok = prefill(prompt, first2, true, g32_spill_after, g32_hot);   // spill between every chunk
+        const std::vector<float> sp_pf_row = pf_last_row;
         const unsigned long long pf_reads = reads_get();
+        const unsigned long long pf_idx_reads = idx_reads_get();
         clause(ok, "g3.2 spilled prefill");
         clause(first2 == first, "g3.2 spilled prefill reproduced the reference's first token");
         clause(basin.census().pages_spilled > 128, "g3.2 the between-chunk spill moved pages (host attention ran)");
         clause(pf_reads > 0, "g3.2 the spilled PREFILL chunks READ the host arena");
+        // §375 discriminator (1): compare the WHOLE final-chunk logits row, not just its winner.  A wrong
+        // attention sum can still argmax to the reference's token; the row says whether the divergence is
+        // already in the prefill or only appears at decode.  The digest lets the STRATA_PROMPT_ATTN_V1=1
+        // control process be compared against this one.
+        double pf_max = 0.0, pf_rel = 0.0;
+        row_diff(sp_pf_row, ref_pf_row, pf_max, pf_rel);
+        std::printf("  g3.2 last-chunk prefill logits: max_abs_diff %.3e rel_L2 %.3e\n", pf_max, pf_rel);
+        std::printf("  g3.2 pf-logsig: reference %016llx spilled %016llx (unspilled indexer host hits %llu)\n",
+                    (unsigned long long) logsig(ref_pf_row), (unsigned long long) logsig(sp_pf_row),
+                    (unsigned long long) ref_idx_reads);
+        // §375 discriminators (2)+(3): the indexer refill, proven the same way the attention path was.  A
+        // spilled page's Idx component left the VRAM arena with it, so the block scores QSA selects from come
+        // out of basin_->dev_idx; if that leg never ran, or ran with the wrong row law, the selection is wrong
+        // while every attention row stays perfect - which is exactly the g3.1-green / g3.2-red split.
+        clause(pf_idx_reads > 0, "g3.2 the spilled chunks' INDEXER gather READ the host arena");
+        int64_t idx_checked = 0, idx_bad = 0;
+        {
+            const uint16_t* dr = nullptr; int32_t sl = 0; int64_t dim = 0, rpp = 0;
+            if (hook.idx_row_view(0, 0, 0, &dr, &sl, &dim, &rpp) && rpp > 0) {
+                const int64_t idx_block = P / rpp;                    // rows_per_page = page_tokens / idx_block
+                const int64_t nblk = r.pos / std::max<int64_t>(1, idx_block);
+                for (int64_t qi = 0; qi < Q; ++qi) {
+                    const uint16_t* hi = basin.dev_idx((int) qi);     // mapped pinned: host and device alias it
+                    if (hi == nullptr) continue;
+                    for (int64_t b = 0; b < nblk; ++b) {
+                        const uint16_t* dense_row = nullptr; int32_t slot = 0; int64_t d2 = 0, r2 = 0;
+                        if (!hook.idx_row_view(0, qi, b, &dense_row, &slot, &d2, &r2)) continue;
+                        if (slot > -2) continue;                      // a VRAM row is not under test here
+                        ++idx_checked;
+                        const int64_t h = -(slot + 2);
+                        const uint16_t* host_row = hi + ((h * r2) + (b % r2)) * d2;
+                        if (std::memcmp(dense_row, host_row, (size_t) d2 * 2) != 0) ++idx_bad;
+                    }
+                }
+            }
+        }
+        std::printf("  g3.2 indexer host rows: %lld gathered rows over host pages, %lld byte-mismatched\n",
+                    (long long) idx_checked, (long long) idx_bad);
+        clause(idx_checked > 0, "g3.2 the spilled pages' indexer rows were gathered from the host arena");
+        clause(idx_bad == 0, "g3.2 the gathered indexer rows are byte-identical to the host arena");
         reads_reset();
+        idx_reads_reset();
         ok = ok && decode_n(first, 32, got_t, got_l, false);
         const unsigned long long dec_reads = reads_get();
+        const unsigned long long dec_idx_reads = idx_reads_get();
         clause(ok, "g3.2 spill-arm decode");
         clause(dec_reads > 0, "g3.2 the decode over the spilled context READ the host arena");
-        std::printf("  host reads: prefill %llu, decode %llu\n",
-                    (unsigned long long) pf_reads, (unsigned long long) dec_reads);
+        std::printf("  host reads: prefill %llu, decode %llu; indexer host hits: prefill %llu, decode %llu\n",
+                    (unsigned long long) pf_reads, (unsigned long long) dec_reads,
+                    (unsigned long long) pf_idx_reads, (unsigned long long) dec_idx_reads);
         // rel_L2 <= 1e-3, not bit-exact: the host arm is the prompt kernel's v1 register-load instantiation,
         // and the sm_80+ tensor-core arm it replaces stages K/V with cp.async (which cannot read host memory).
         compare_run(ref_t, ref_l, got_t, got_l, "g3.2 spilled-vs-VRAM", false, 1e-3);
@@ -8072,8 +8174,10 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         std::vector<int32_t> got_t;
         std::vector<float> got_l;
         reads_reset();
+        idx_reads_reset();
         const bool ok = prefill(prompt, first, true, spill_after, hot_tokens);
         const unsigned long long pf_reads = reads_get();
+        const unsigned long long pf_idx_reads = idx_reads_get();
         clause(ok, "g3.3 the long prefill completed (0 pool refusals, 0 OOM)");
         clause(pool_refusals == 0, "g3.3 the pool refused no page");
         clause(r.keys.size() == (size_t) (ctx_tokens / P), "g3.3 every prompt page sealed");
@@ -8082,15 +8186,20 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         // §374 (A): the flagship leg proves the host path ran on the prefill chunks; the decode figure is printed
         // for the report (this leg's decode bar stays the 16-token/no-NaN/leak-0 law it shipped with).
         clause(pf_reads > 0, "g3.3 the spilled prefill chunks READ the host arena");
+        // §375 (2): the same proof for the indexer refill at flagship scale.
+        clause(pf_idx_reads > 0, "g3.3 the spilled chunks' INDEXER gather READ the host arena");
         std::printf("  kv mib: all-in-VRAM counterfactual %lld, post-spill high-water %lld (bar 450)\n",
                     (long long) pre_mib, (long long) peak_post_mib);
         clause(peak_post_mib <= 450, "g3.3 the post-spill KV working set is under 450 MiB");
         reads_reset();
+        idx_reads_reset();
         bool dok = ok && decode_n(first, 16, got_t, got_l, true);
         const unsigned long long dec_reads = reads_get();
+        const unsigned long long dec_idx_reads = idx_reads_get();
         clause(dok, "g3.3 16 decode tokens over the spilled context");
-        std::printf("  host reads: prefill %llu, decode %llu\n",
-                    (unsigned long long) pf_reads, (unsigned long long) dec_reads);
+        std::printf("  host reads: prefill %llu, decode %llu; indexer host hits: prefill %llu, decode %llu\n",
+                    (unsigned long long) pf_reads, (unsigned long long) dec_reads,
+                    (unsigned long long) pf_idx_reads, (unsigned long long) dec_idx_reads);
         int64_t nan = 0;
         for (float x : got_l) if (std::isnan(x)) ++nan;
         clause(nan == 0, "g3.3 no NaN in the spilled decode logits");

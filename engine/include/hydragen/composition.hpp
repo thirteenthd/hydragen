@@ -173,6 +173,13 @@ public:
     /// §374 (A): register the probe's host-read proof counter (a device unsigned long long).  serve never calls
     /// this, so the field stays null and the kernels' increment is a null check that never fires.
     void set_basin_reads(unsigned long long* dev_counter) { basin_reads_ = dev_counter; }
+    /// §375 discriminator (2): the probe's indexer host-hit counter (a device unsigned long long), passed to
+    /// idx_gather_f16.  serve never calls this, so the shipped gather keeps its null counter.
+    void set_basin_idx_reads(unsigned long long* dev_counter) { basin_idx_reads_ = dev_counter; }
+    /// §375 discriminator (3): read-only view of one gathered indexer row plus the addressing law the probe
+    /// needs to compare it against basin_->dev_idx.  Test-only: it reads state and changes none.
+    bool idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t block, const uint16_t** dense_row,
+                      int32_t* slot, int64_t* idx_dim, int64_t* rows_per_page) const;
 
     /// One row of the window: the stream, the token to embed, and its absolute position in the sequence.
     struct WindowRow {
@@ -907,6 +914,7 @@ private:
     StreamStatePool* states_ = nullptr;
     BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
     unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
+    unsigned long long* basin_idx_reads_ = nullptr;  // §375 (2): probe-only indexer host-hit counter
     Config cfg_{};
     bool open_ = false;
     bool failed_ = false;

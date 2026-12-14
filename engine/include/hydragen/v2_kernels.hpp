@@ -22,7 +22,8 @@ namespace v2k {
 /// `host_arena + h * rows_per_page * idx_dim + (b % rows_per_page) * idx_dim`.
 bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* dense,
                     int n_bid, int idx_dim, int rows_per_page, cudaStream_t s,
-                    const uint16_t* host_arena = nullptr);
+                    const uint16_t* host_arena = nullptr,
+                    unsigned long long* host_hits = nullptr);
 
 /// Scatter the one newly sealed indexer row (index `b`) from the dense window back to its paged slot.
 bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,

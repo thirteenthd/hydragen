@@ -2563,7 +2563,25 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
     const uint16_t* host_idx = (basin_ && basin_->on() && c.basin_spilled > 0)
                                    ? basin_->dev_idx((int) qsa_i) : nullptr;
     return v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim, (int) rows_per_page, s,
-                               host_idx);
+                               host_idx, basin_idx_reads_);
+}
+
+// §375 discriminator (3): the probe needs the row the gather actually produced, plus the same law the gather
+// used, to byte-compare it against this layer's mapped-pinned host arena.  Read-only; no shipped path calls it.
+bool CompositionHook::idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t block,
+                                   const uint16_t** dense_row, int32_t* slot,
+                                   int64_t* idx_dim, int64_t* rows_per_page) const {
+    auto it = sm().find(stream_id);
+    if (it == sm().end() || qsa_i < 0 || qsa_i >= n_qsa_) return false;
+    const StreamCtx& c = it->second;
+    if (c.qsa.empty() || c.qsa[(size_t) qsa_i].idx_pooled == nullptr || c.slot_tab.empty()) return false;
+    const int64_t rpp = kv_->geometry().page_tokens / sh_.idx_block;
+    if (block < 0 || block / rpp >= c.slot_slots) return false;   // the block's page must be inside the table
+    *dense_row = (const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled + (int64_t) block * sh_.idx_dim;
+    *slot = c.slot_tab[(size_t) qsa_i][block / rpp];
+    *idx_dim = sh_.idx_dim;
+    *rows_per_page = rpp;
+    return true;
 }
 
 bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
