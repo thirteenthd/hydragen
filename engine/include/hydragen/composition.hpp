@@ -54,7 +54,14 @@
 #include <unordered_map>
 #include <vector>
 
+// §353 M2-B BasinKV: forward declarations only.  CompositionHook carries a BasinKvHostArena* (it is null on
+// every shipped path) and one helper whose parameter is the attention pool struct; the definitions stay in
+// their own headers, so nothing here grows the include graph.
+namespace strata { namespace kernels { struct QsaAttnPools; } }
+
 namespace hydragen {
+
+class BasinKvHostArena;
 
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
@@ -150,6 +157,19 @@ public:
     bool bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err);
     void unbind_stream(int64_t stream_id);
     bool update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err);
+    /// §353 M2-B BasinKV: the spilled-page form of `update_pages`.  `pages` is the same per-QSA-layer
+    /// interleaved logical list, carrying `kNoPage` where a page has moved to the host arena; `host_slots[i]`
+    /// >= 0 says logical page i lives in BasinKV host slot `host_slots[i]`, whose table entries are encoded
+    /// `-(h + 2)` page-level (`slot_tab`, the indexer gather) and `-((h * gpp + g) + 2)` granule-level
+    /// (`QsaState::page_table`, the attention kernels).  With every host slot -1 it does exactly what
+    /// `update_pages` does; it is only ever called when an arena is wired, and the spill rewrites these
+    /// tables OUTSIDE the captured graph, so no graph is re-captured and no spin node enters it.
+    bool update_pages_basin(int64_t stream_id, const std::vector<PageId>& pages,
+                            const std::vector<int32_t>& host_slots, std::string& err);
+    /// §353 M2-B BasinKV: wire (or unwire) the mapped-pinned host arenas.  Null is the shipped posture: the
+    /// hook allocates nothing, its pools' host fields stay null, and `update_pages_basin` is never called.
+    void set_basin_kv(BasinKvHostArena* arena) { basin_ = arena; }
+    BasinKvHostArena* basin_kv() const { return basin_; }
 
     /// One row of the window: the stream, the token to embed, and its absolute position in the sequence.
     struct WindowRow {
@@ -800,6 +820,11 @@ private:
         std::vector<int64_t> qsa_layers;        ///< the layer index behind each QsaState
         std::vector<int32_t*> slot_tab;         ///< per QSA ordinal: 64-cell page -> SLOT id (-1: absent)
         int64_t slot_slots = 0;
+        /// §353 M2-B BasinKV: how many of this stream's logical pages currently live in the host arena.  Set by
+        /// `update_pages_basin` and cleared by `update_pages`, so it is exactly the count of `<= -2` entries the
+        /// stream's page tables carry.  A stream with 0 here never sees a host-arena pointer in its attention
+        /// pools, which is what keeps an un-spilled stream on the shipped kernel instantiations.
+        int64_t basin_spilled = 0;
 
         // per-stream device staging the kernels read at fixed addresses
         float* gdn_state_f32 = nullptr;         ///< fp32 scratch the GDN kernels run on (bf16 mode)
@@ -855,12 +880,21 @@ private:
     void free_stream(StreamCtx& c);
     bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
+    /// §353 M2-B BasinKV: fill the attention pools' four host-arena fields for one QSA ordinal.  A no-op - the
+    /// fields stay null - when no arena is wired, when the stream has no spilled page, or when the pools are not
+    /// the INT8 format BasinKV spills.  The per-stream test is what keeps an un-spilled stream on the shipped
+    /// kernels: a stream that never spilled never has a `<= -2` entry in its page table, so wiring host arenas
+    /// into its pools would only move it to another kernel instantiation.  With the fields null both
+    /// `attn_pools` sites (composition.cpp's decode path, bulk_prefill.cpp's prompt path) keep the shipped
+    /// posture and the shipped kernels are the kernels that run.
+    void basin_pools(int64_t qsa_i, const StreamCtx& c, strata::kernels::QsaAttnPools& p) const;
     bool gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s);    ///< bf16 block -> fp32 scratch
     bool gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s);   ///< fp32 scratch -> bf16 block
 
     ModelCore* model_ = nullptr;
     PagedKvPool* kv_ = nullptr;
     StreamStatePool* states_ = nullptr;
+    BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
     Config cfg_{};
     bool open_ = false;
     bool failed_ = false;

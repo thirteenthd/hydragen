@@ -89,6 +89,32 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
+// §353 M2-B BasinKV: the same INT8 load against the mapped-pinned HOST arena.  `row` is the row the caller
+// computed from the decoded host slot, so the arena's inside-page layout is the VRAM arena's byte for byte
+// (the spill copies comp_stride bytes verbatim).  The arithmetic is load8_q8's, bit for bit: codes as exact
+// int8, one fp16 scale per 64 values, applied in FP32.  Only the base pointers differ.
+__device__ __forceinline__ void load8_q8_host(const QsaAttnPools& p, bool value, long long row, int d0,
+                                              float* out) {
+    const int8_t* codes = (value ? p.host_v_q : p.host_k_q) + row * HD + d0;
+    const uint16_t sbits = (value ? p.host_v_scale : p.host_k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
+    const float sc = __half2float(__ushort_as_half(sbits));
+    const uint2 raw = *reinterpret_cast<const uint2*>(codes);
+    const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out[j] = (float) c[j] * sc;
+}
+// The §372 host dispatcher: a spilled cell reads the host arena, every other cell reads the VRAM pool.
+// Only ever instantiated with KV_MODE 1 (the v2 pool format, and the only format BasinKV spills); the other
+// modes fall through to the unchanged load8 so a host instantiation of another mode still compiles.
+template <int KV_MODE>
+__device__ __forceinline__ void load8_host(const QsaAttnPools& p, bool host_row, bool value, long long row,
+                                           int d0, float* out) {
+    if constexpr (KV_MODE == 1) {
+        if (host_row) load8_q8_host(p, value, row, d0, out);
+        else load8_q8(p, value, row, d0, out);
+    } else load8<KV_MODE>(p, value, row, d0, out);
+}
+
 // One cell's G probabilities (G/4 broadcast float4 loads) into the G accumulators: every accumulator takes one fmaf,
 // so the sums are the per-head loop's, bit for bit, for any G.
 template <int GG> __device__ __forceinline__ void fold_cell(float (&acc)[GG], const float* w, float v) {
@@ -163,7 +189,11 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // The chunk kernel's body; `p` is the query's KV pools (the call's one set, or blockIdx.z's slot's set).
 // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
 // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12>
+// §353 M2-B: `HOST` is the BasinKV instantiation - a cell whose page-table entry is <= -2 reads the
+// mapped-pinned host arena instead of the VRAM pool.  Every other instantiation (all the shipped ones)
+// compiles the HOST arms away: `HOST` is a template parameter, not a runtime test, so the shipped kernels
+// carry no extra instruction and no extra shared byte.
+template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool HOST = false>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                 int n_kv_heads, int page_size, float scale,
@@ -207,6 +237,16 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            else if constexpr (HOST) {
+                // §353 M2-B BasinKV: page <= -2 is a SPILLED page.  h = -(page + 2) is the granule-level index
+                // into this layer's mapped-pinned host arena (CompositionHook::update_pages_basin encodes
+                // -((h_page * gpp + g) + 2)), and the spill copied the page's comp_stride bytes verbatim, so
+                // the row law below is the VRAM row law with a different base - the same bytes, the same order.
+                if (page <= -2) {
+                    const long long h = -(page + 2);
+                    r = (h * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+            }
         }
         srow[t] = r;
     }
@@ -222,11 +262,12 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
         } else {
+            const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
             float a[HPT][32];
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+                load8_host<KV_MODE>(p, ch, false, srow[c], l * 8, k8);
 #pragma unroll
                 for (int j = 0; j < HPT; ++j) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
@@ -252,9 +293,10 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
+        const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
         if constexpr (REDUCE12) {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8_host<KV_MODE>(p, ch, false, srow[c], lane * 8, k8);
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -272,7 +314,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8_host<KV_MODE>(p, ch, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
@@ -304,12 +346,19 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
+        const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
         float v;
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * sc;
+            if (ch) {   // §353 M2-B BasinKV: the same dequant against the mapped-pinned host arena
+                const float sc = __half2float(
+                    __ushort_as_half(p.host_v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+                v = (float) p.host_v_q[srow[c] * HD + t] * sc;
+            } else {
+                const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+                v = (float) p.v_q[srow[c] * HD + t] * sc;
+            }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -328,16 +377,20 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
+// §353 M2-B: `HOST` is the BasinKV instantiation (a cell whose page-table entry is <= -2 reads the
+// mapped-pinned host arena).  It defaults false, so every existing instantiation - and every shipped launch
+// site below - names exactly the kernel it named before.
+template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false,
+          bool HOST = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
-                                                                 part_acc, part_m, part_l, n_chunks, cap,
-                                                                 scratch_stride);
+    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, HOST>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                                                       part_acc, part_m, part_l, n_chunks, cap,
+                                                                       scratch_stride);
 }
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
@@ -987,6 +1040,19 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    // §353 M2-B BasinKV: a call whose pools carry a host arena has spilled pages, and its chunk pass runs the
+    // HOST instantiation of the shipped default kernel - same template family, same launch shape, same math,
+    // one different base pointer per spilled cell.  This takes precedence over a NAMED kernel on purpose: the
+    // named arms (the parity harness's 0 and 1) have no host instantiation, so a spilled stream routed through
+    // one would decode a `<= -2` entry as a VRAM row and read before the arena.  With the host fields null -
+    // every path that has not spilled, and every Gate 2 run, where the arena is closed - this arm cannot fire at
+    // all and the selection below is exactly the shipped selection.
+    if (kv_mode == 1 && pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale) {
+        attn_chunk_kernel<1, false, false, false, true><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l,
+            n_chunks, (int) cap, stride);
+        return;
+    }
 #if defined(STRATA_ATTN_PRE75_BUILT)
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif

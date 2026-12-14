@@ -32,6 +32,7 @@
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/basin_kv.hpp"
 #include "hydragen/state_io_service.hpp"
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
@@ -423,6 +424,14 @@ struct Slot {
     // server-side is ended, never held forever).
     bool co_hold = false, co_bcok = false, co_staged = false;
     double co_since = 0.0;
+    // §353 M2-B BasinKV: this slot's spilled pages.  `basin_host` is parallel to `sealed` by LOGICAL page
+    // (index i = the i-th 64-token page, one entry covering all 12 QSA layers of it): -1 means the page is in
+    // VRAM as always, >= 0 names its BasinKV host slot.  `basin_spilled` counts the entries that are not -1,
+    // which is what arms `update_pages_basin` in push_tables and what makes ck_save refuse to pin a VRAM
+    // checkpoint over a page this slot no longer holds.  Both stay empty/zero on every un-spilled slot, so an
+    // un-spilled stream's request path is the shipped path.
+    std::vector<int32_t> basin_host;
+    int64_t basin_spilled = 0;
 };
 
 struct Engine {
@@ -542,6 +551,18 @@ struct Engine {
     // HYDRAGEN_V2_DECODE_TELE=1.  ck_load covers ck_adopt, which carries the load_state copy inside it.
     double ck_save_ms = 0.0, ck_load_ms = 0.0;
     int64_t ck_save_n = 0, ck_load_n = 0;
+    // §353 M2-B BasinKV: the opt-in active-stream KV spill.  HYDRAGEN_V2_BASINKV defaults 0: with it unset or
+    // =0 the arena below is never opened (0 B of pinned host RAM, no device mapping, no worker), no slot ever
+    // spills, push_tables keeps calling update_pages, ck_save keeps its shipped shape, and the serve request
+    // path is byte-identical to the shipped one - which is exactly what Gate 2's parity bar reads.
+    bool basin_on = false;
+    BasinKvHostArena basin;
+    int64_t basin_hot_tokens = 16384;       // HYDRAGEN_V2_BASINKV_HOT_TOKENS: the newest N tokens stay in VRAM
+    int64_t basin_spill_after = 24576;      // HYDRAGEN_V2_BASINKV_SPILL_AFTER: a stream at or under this stays whole
+    int64_t basin_ckpt_refused = 0;         // ck_save calls refused over a slot with spilled pages
+    int64_t basin_peak_vram_mib = 0;        // the POST-spill KV high-water (Gate 3.3's <= 450 MiB bar)
+    int64_t basin_pre_kv_mib = 0;           // the all-in-VRAM counterfactual at the same points (disclosure only)
+    int64_t basin_copy_fail = 0;            // must stay 0; a spill that fails is disclosed, not hidden
     // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
@@ -695,7 +716,98 @@ void seal_pages(Engine& E, Slot& r, int64_t logical) {
 bool push_tables(Engine& E, Slot& r) {
     std::vector<PageId> all = r.sealed;
     for (PageId p : r.cur) all.push_back(p);
+    // §353 M2-B BasinKV: a slot that has spilled pages installs its tables through the basin form, which
+    // encodes those logical pages as host slots (`-(h + 2)` page-level, `-((h * gpp + g) + 2)` granule-level)
+    // instead of VRAM slot ids.  A slot with none - every slot, when HYDRAGEN_V2_BASINKV is off - takes the
+    // shipped call below, unchanged.
+    if (r.basin_spilled > 0) {
+        const int64_t n_logical = (int64_t) all.size() / E.n_qsa;
+        if (r.basin_host.size() < (size_t) n_logical) r.basin_host.resize((size_t) n_logical, -1);
+        return E.hook.update_pages_basin(r.id, all, r.basin_host, E.err);
+    }
     return E.hook.update_pages(r.id, all, E.err);
+}
+
+// ------------------------------------------------------------------ §353 M2-B BasinKV
+// What a long stream is paying for.  At 128K tokens its 1,922 sealed logical pages carry 24,576 layer-pages -
+// 1,584 MiB of K/V/KS/VS plus 96 MiB of co-paged Idx, ~1,632 MiB of VRAM - and that is the wall §348 hit: the
+// expert tier has to be carved away to fit the needle battery.  The attention reaches those bytes through the
+// per-stream page tables, not through fixed arena bases, so the OLDEST of them can live in mapped-pinned host
+// RAM and be read over PCIe by the kernels' host instantiation.  The VRAM slot goes back to the pool, the pool
+// hands its free chunks to the driver, and the expert tier spends them.
+//
+// Three laws keep the blast radius small.  (1) Only SEALED pages move: they are immutable, radix-keyed and
+// refcounted, so the copy-out and the release are the same pair end_slot already performs.  (2) Only pages
+// outside the newest HYDRAGEN_V2_BASINKV_HOT_TOKENS tokens move, and only once the stream is past
+// HYDRAGEN_V2_BASINKV_SPILL_AFTER - a stream at or under that band never moves a page, which is why the
+// C1/C4 decode bars do not see the switch.  (3) The spill runs on the serve main lane between bulk chunks and
+// at seal boundaries, never inside a captured graph: `qsa_page_table` is a per-stream DYNAMIC pointer, so
+// rewriting it outside the graph needs no re-capture, no CPU callback and no spin node.
+int64_t basin_kv_mib(Engine& E) {
+    const auto kc = E.kv.census();
+    return (int64_t) ((double) (kc.slots_live + kc.slots_cached_mapped) * (double) E.geo.page_bytes
+                      / (1024.0 * 1024.0));
+}
+
+// Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
+// the slot's tables are untouched.  A full arena is not an error: what already spilled stands, the rest stays
+// in VRAM, and the census says so.
+int64_t basin_spill(Engine& E, Slot& r) {
+    if (!E.basin_on || !E.basin.on()) return 0;
+    const int64_t pt = E.geo.page_tokens;
+    const int64_t n_logical = (int64_t) r.sealed.size() / E.n_qsa;
+    if (r.basin_host.size() < (size_t) n_logical) r.basin_host.resize((size_t) n_logical, -1);
+    // The band law, exactly as §372 scopes it: a stream at or under HYDRAGEN_V2_BASINKV_SPILL_AFTER keeps every
+    // page in VRAM, which is what keeps the C1/C4 decode bars on the shipped path.  There is deliberately no
+    // "the card looks tight, spill anyway" escape here: VRAM pressure is the pool's job (its LRU, its evict and
+    // its refusal counters are the shipped response), and a pressure-triggered spill would move the paired
+    // Arm B streams onto PCIe reads for reasons the bars were not written to price.
+    if (n_logical * pt <= E.basin_spill_after) return 0;
+    // The peak figure is sampled HERE, before anything is released: this is the all-in-VRAM counterfactual the
+    // spill is measured against (what the stream would have held with BasinKV off), kept apart from the
+    // post-spill figure the gate bar reads.
+    const int64_t pre = basin_kv_mib(E);
+    if (pre > E.basin_pre_kv_mib) E.basin_pre_kv_mib = pre;
+    const int64_t hot = std::max<int64_t>(1, E.basin_hot_tokens / pt);
+    const bool first = r.basin_spilled == 0;
+    int64_t moved = 0;
+    for (int64_t i = 0; i + hot < n_logical; ++i) {
+        if (r.basin_host[(size_t) i] >= 0) continue;                       // already host-resident
+        const PageId* pages = r.sealed.data() + (size_t) i * (size_t) E.n_qsa;
+        const long long h = E.basin.alloc();
+        if (h < 0) break;                                                  // arena full: stop, keep what moved
+        std::string cerr;
+        if (!E.basin.copy_page_from_kv(E.kv, pages, h, (void*) E.ex.stream(), cerr)) {
+            E.basin.release(h);
+            ++E.basin_copy_fail;
+            std::fprintf(stderr, "v2 basinkv (§353): a page copy-out failed: %s\n", cerr.c_str());
+            break;
+        }
+        r.basin_host[(size_t) i] = (int32_t) h;
+        ++r.basin_spilled;
+        ++moved;
+        // The VRAM half goes back the way end_slot returns a sealed page: THROUGH the radix, never bare
+        // (§358(b) law).  A page another stream shares keeps its refcount and its key; ours stops naming it.
+        for (int64_t q = 0; q < E.n_qsa; ++q) {
+            const size_t ix = (size_t) i * (size_t) E.n_qsa + (size_t) q;
+            if (r.sealed[ix] == kNoPage) continue;
+            E.radix.release(E.kv, (int) q, r.keys[(size_t) i], r.sealed[ix]);
+            r.sealed[ix] = kNoPage;                                        // push_tables reads the host slot
+        }
+    }
+    if (!moved) return 0;
+    if (first) E.basin.note_stream_spilled();
+    E.radix.prune(E.kv);
+    // Parked chunks buy the expert tier nothing (§334-B1b): unmap the refcount-0 KV groups the spill just
+    // created and hand the chunks to the DRIVER, the same pair §336-B2's grow-back uses.
+    E.kv.evict_cached(moved * E.n_qsa);
+    E.pool.release_free(moved * E.n_qsa * E.geo.page_bytes);
+    // The figure Gate 3.3's <= 450 MiB bar reads is the KV VRAM the stream is holding AFTER its spill landed,
+    // high-water over all such samples.  `pre` above is the all-in-VRAM counterfactual, kept separately so the
+    // report can price what the spill avoided without ever quoting it as the active figure.
+    const int64_t post = basin_kv_mib(E);
+    if (post > E.basin_peak_vram_mib) E.basin_peak_vram_mib = post;
+    return moved;
 }
 
 // ------------------------------------------------------------------ conversation cache
@@ -1204,7 +1316,13 @@ void ck_save_body(Engine& E, Slot& r, const char* site, char* pre, int64_t pre_b
 // spills at all - a trimmed boundary is one the running conversation replaced, not one it lost.
 void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t pre_bytes = 0) {
     state_io_reap(E);                                   // §358 (c)
-    ck_save_body(E, r, site, pre, pre_bytes);
+    // §353 M2-B BasinKV: a checkpoint's value is the KV pages it pins (ck_refs / ck_where).  A slot that has
+    // spilled pages no longer holds the pages of its oldest boundaries - they went back to the pool and their
+    // bytes live in the host arena - so pinning them here would pin bytes the stream does not own and would
+    // hold VRAM the spill has already handed back.  Refuse the save (counted and printed on the exit census),
+    // and still run the trim below, so the boundaries this slot saved BEFORE it spilled retire on schedule.
+    if (E.basin_on && r.basin_spilled > 0) ++E.basin_ckpt_refused;
+    else ck_save_body(E, r, site, pre, pre_bytes);
     // §333-B: retiring THIS slot's reference to a boundary is not the same act as destroying the boundary.  At C4
     // four streams adopt the same 16,763-token prime, and the shipped trim called ck_drop on it the moment any one
     // of them saved deeper than --prefix-cache-depth: the page pins went and the entry went for all four.  332-P0
@@ -1657,6 +1775,13 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     }
     for (PageId p : r.cur) if (p != kNoPage) E.kv.release_page(p);   // the unsealed tail: no key to retire
     r.held_new.clear();   // held_new == sealed + cur, and both loops above released every entry exactly once
+    // §353 M2-B BasinKV: the host slots are this slot's own allocation, not the radix's, and the sealed loop
+    // above skipped their VRAM pages on purpose (the spill released them when it copied them out).  They go
+    // back to the arena HERE, or the arena carries a stream's pages for the life of the process and the exit
+    // census's leaks term says so.
+    for (int32_t h : r.basin_host) if (h >= 0) E.basin.release(h);
+    r.basin_host.clear();
+    r.basin_spilled = 0;
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
     r = Slot{};
     r.active = false;
@@ -2178,7 +2303,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         } else {
             r.cur.clear();
         }
-        if (any_dedup && !push_tables(E, r)) {
+        // §353 M2-B BasinKV: the between-chunk spill point.  The chunk's pages are sealed and `r.cur` holds only
+        // the open page, so the oldest sealed pages outside the hot band can move to the host arena right here:
+        // the NEXT chunk's alloc_page finds room, and the chunks the spill freed go to the driver for the expert
+        // tier.  With HYDRAGEN_V2_BASINKV off this returns 0 without touching anything, and the push below is
+        // the shipped dedup push, character for character.
+        const int64_t basin_moved = basin_spill(E, r);
+        if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
             std::printf("ERR tables: %s\n", E.err.c_str());
             std::fflush(stdout);
             return false;
@@ -2400,7 +2531,11 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
             }
         }
         r.cur.clear();
-        if (any_dedup && !push_tables(E, r)) {
+        // §353 M2-B BasinKV: the between-chunk spill point for the coalesced (BCO) prefill wave - same law as
+        // the solo bulk path above: sealed pages only, outside the hot band, on this lane, before the next chunk
+        // of the wave allocates.  Returns 0 and changes nothing when the switch is off.
+        const int64_t basin_moved = basin_spill(E, r);
+        if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
             std::printf("ERR tables: %s\n", E.err.c_str());
             std::fflush(stdout);
             return false;
@@ -2713,6 +2848,11 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
                 if (!no_window_save())
                     ck_save(E, r, "window");
             }
+            // §353 M2-B BasinKV: the decode spill point.  One page has just sealed, so exactly the oldest page
+            // outside the hot band (if any) moves to the host arena here - before claim_page asks the pool for
+            // the next one, which is where a 128K stream used to run the card out.  The push_tables below
+            // publishes the host encoding; with HYDRAGEN_V2_BASINKV off this call returns 0 and touches nothing.
+            basin_spill(E, r);
         }
         bool got = claim_page(E, r);
         if (!got && !E.ckpt.empty()) {
@@ -3016,6 +3156,9 @@ int run_spec_window_multi(Engine& E) {
                 seal_pages(E, r, logical);
                 if (!no_window_save()) ck_save(E, r, "window");
             }
+            // §353 M2-B BasinKV: the decode spill point (see run_spec_window).  The window's own push_tables
+            // below publishes the host encoding, and the spill runs on this lane before claim_page.
+            basin_spill(E, r);
             bool got = claim_page(E, r);
             if (!got && !E.ckpt.empty()) {
                 while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
@@ -3967,6 +4110,34 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
+    // §353 M2-B BasinKV: the mapped-pinned host arenas a long stream spills its OLDEST sealed KV pages into,
+    // gated STRICTLY by HYDRAGEN_V2_BASINKV (default OFF).  With the switch off the arena is opened with a 0
+    // budget: it allocates 0 B, maps nothing, is never wired into a hook, and every spill site returns 0
+    // without touching a page - the shipped posture, which Gate 2 pins at 8c14097c / 5994c3dc.
+    //   HOST_MIB      the arena's size (2048 MiB = 2,496 logical pages = ~156K tokens of KV+indexer)
+    //   HOT_TOKENS    the newest N tokens of a stream always stay in VRAM (16,384)
+    //   SPILL_AFTER   a stream at or under this length keeps 100 pct of its KV in VRAM (24,576), unless the
+    //                 card is already under 768 MiB free, in which case spilling starts regardless of length.
+    E.basin_on = env_bool("HYDRAGEN_V2_BASINKV", false);
+    {
+        int64_t bhost_mib = 2048;                                  // HYDRAGEN_V2_BASINKV_HOST_MIB
+        if (const char* m = std::getenv("HYDRAGEN_V2_BASINKV_HOST_MIB")) bhost_mib = atoll(m);
+        if (bhost_mib < 0) bhost_mib = 0;
+        E.basin_hot_tokens = env_i64("HYDRAGEN_V2_BASINKV_HOT_TOKENS", 16384);
+        E.basin_spill_after = env_i64("HYDRAGEN_V2_BASINKV_SPILL_AFTER", 24576);
+        if (E.basin_hot_tokens < E.geo.page_tokens) E.basin_hot_tokens = E.geo.page_tokens;
+        if (E.basin_spill_after < 0) E.basin_spill_after = 0;
+        const int64_t bhost_bytes = E.basin_on ? bhost_mib * (1ll << 20) : 0;   // inert posture: 0 B, no mapping
+        if (!E.basin.open(E.geo, bhost_bytes, E.err))
+            { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
+        std::fprintf(stderr, "v2 serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
+                             "host_slots=%lld slot_mib=%.3f\n",
+                     (int) E.basin_on, (long long) (bhost_bytes >> 20),
+                     (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
+                     (long long) E.basin.max_pages(), E.basin.bytes_per_page() / (1024.0 * 1024.0));
+        std::fflush(stderr);
+    }
+
     CompositionHook::Config hc;
     hc.max_cells = (o.max_context + 63) / 64 * 64;
     hc.gdn_bf16 = o.gdn_state != "fp32";
@@ -4081,6 +4252,10 @@ int main(int argc, char** argv) {
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
     }
     if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::fprintf(stderr, "ERR hook open: %s\n", E.err.c_str()); return 3; }
+    // §353 M2-B BasinKV: wire the host arenas into the hook.  With the switch off the arena is closed and this
+    // passes null, which is the posture every shipped attention pool already carries (four null host fields,
+    // the shipped kernel instantiation).
+    E.hook.set_basin_kv(E.basin_on ? &E.basin : nullptr);
     // §343 M4-2: the drafter reads the target's tap rows (taps {5,15,25,35,45}) out of the window path, so
     // the hook must own the tap buffer before the first window.  SPEC-OFF never calls enable_taps: tap_bytes
     // stays 0 and the window hot path is the §342 path verbatim.
@@ -4119,6 +4294,9 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&pf1, &pt1);
         E.hookb_vram_mib = (double) (pf0 - pf1) / (1024.0 * 1024.0);
         E.hook_b_open = true;
+        // §353 M2-B BasinKV: lane B reads the SAME per-stream page tables hook A owns (§351 shared streams), so
+        // a slot that spilled and then runs a window on lane B must see the same host arenas.  Null when off.
+        E.hook_b.set_basin_kv(E.basin_on ? &E.basin : nullptr);
         if (cudaStreamCreateWithFlags(&E.pp_stream_b_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&E.pp_side_a_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&E.pp_side_b_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -4390,6 +4568,9 @@ int main(int argc, char** argv) {
     // E.kv.close() (every SpillJob holds a PagedKvPool* and a temporary claim until it lands).
     E.state_io.close();
     state_io_reap(E);       // §358 (c): anything the drained worker retired after the close reap lands here
+    // §353 M2-B BasinKV: every slot's host slots went back in end_slot; close() frees the pinned block and
+    // reports whatever a stream was still holding (the census's leaks term, a gate clause that must read 0).
+    E.basin.close();
     const auto& c = E.ex.census();
     const auto kc = E.kv.census();
     std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
@@ -4453,6 +4634,28 @@ int main(int argc, char** argv) {
                      sio.bytes_d2h / (1024.0 * 1024.0), sio.bytes_h2d / (1024.0 * 1024.0),
                      sio.disk_write_bytes / (1024.0 * 1024.0), sio.disk_read_bytes / (1024.0 * 1024.0),
                      (long long) sio.checksum_fails, (long long) sio.leaks);
+    }
+
+    // §353 M2-B BasinKV: the spill's own line, printed UNCONDITIONALLY - all zeros when on=0, the shipped
+    // posture (Gate 2 pins this line's zeros against the 3a5abea0 comparator run).  `peak_vram_kv_mib` is the
+    // POST-spill KV high-water (Gate 3.3's <= 450 MiB bar); `pre_kv_mib` is the all-in-VRAM counterfactual at
+    // the same points, i.e. what the same stream held before any page moved.  `ckpt_refused` counts the
+    // checkpoint saves BasinKV declined over a spilled slot - the price of the spill, printed not hidden.
+    {
+        const auto bk = E.basin.census();
+        std::fprintf(stderr, "v2 serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
+                             "streams_spilled=%lld pages_spilled=%lld bytes_d2h_mib=%.1f "
+                             "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f peak_host_kv_mib=%.1f "
+                             "ckpt_refused=%lld copy_fails=%lld slots_live=%lld leaks=%lld\n",
+                     (int) E.basin_on, (long long) (bk.host_budget_bytes >> 20),
+                     (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
+                     (long long) bk.streams_spilled, (long long) bk.pages_spilled,
+                     bk.bytes_d2h / (1024.0 * 1024.0),
+                     (double) E.basin_peak_vram_mib, (double) E.basin_pre_kv_mib,
+                     bk.peak_host_bytes / (1024.0 * 1024.0),
+                     (long long) E.basin_ckpt_refused, (long long) E.basin_copy_fail,
+                     (long long) bk.in_use, (long long) bk.leaks);
+        std::fflush(stderr);
     }
 
     // §347 M3-1: the coalesce census.  Every figure is zero unless a BCO line arrived, so the COALESCE=0

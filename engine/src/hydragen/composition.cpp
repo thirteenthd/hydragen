@@ -62,6 +62,7 @@
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "hydragen/basin_kv.hpp"      // §353 M2-B BasinKV (the host arenas a wired hook spills into)
 #include "hydragen/v2_kernels.hpp"
 
 #include <algorithm>
@@ -2188,6 +2189,7 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
             if (c.pages_seen[i] != pages[i]) { c.idx_dirty = true; break; }
     }
     c.pages_seen = pages;
+    c.basin_spilled = 0;      // §353: the shipped table form has no host page, so this stream's pools stay pure
     const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
@@ -2212,6 +2214,75 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
         }
     }
     return true;
+}
+
+// §353 M2-B BasinKV: the spilled-page form of `update_pages`.  One logical page at a time is either a VRAM
+// page (exactly `update_pages`' law) or a host page: its VRAM slot was copied out and released back to the
+// pool, its entry in `pages` is kNoPage, and its table entries carry the §372 encoding - `-(h + 2)` in
+// `slot_tab` (the indexer gather's page-level table) and `-((h * gpp + g) + 2)` in `QsaState::page_table`
+// (the attention kernels' granule-level table), where `h` is the host slot and `gpp` the granules per pool
+// page.  The §337(1) dirty law and the §334-B3 defect-2 synchronous-upload law are the same laws, so this
+// body is deliberately a near-copy rather than a shared helper: the shipped `update_pages` keeps its exact
+// instruction stream, which is what Gate 2's byte-identity bar reads.
+bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<PageId>& pages,
+                                         const std::vector<int32_t>& host_slots, std::string& err) {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) { err = "update_pages_basin: unknown stream"; return false; }
+    if (basin_ == nullptr || !basin_->on()) { err = "update_pages_basin: no host arena is wired"; return false; }
+    StreamCtx& c = it->second;
+    const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
+    if (n_logical > c.slot_slots) { err = "update_pages_basin: the slot table overflowed"; return false; }
+    {
+        const size_t common = std::min(c.pages_seen.size(), pages.size());
+        if (common != pages.size() || common != c.pages_seen.size()) c.idx_dirty = true;
+        for (size_t i = 0; i < common && c.idx_dirty == false; ++i)
+            if (c.pages_seen[i] != pages[i]) { c.idx_dirty = true; break; }
+    }
+    c.pages_seen = pages;
+    int64_t n_host = 0;
+    for (int32_t h : host_slots) if (h >= 0) ++n_host;
+    c.basin_spilled = n_host;      // §353: the per-stream test basin_pools reads; 0 keeps the shipped kernels
+    const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
+    for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+        std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
+        std::vector<int32_t> st_tab((size_t) c.slot_slots, -1);
+        for (int64_t i = 0; i < n_logical; ++i) {
+            const int32_t h = i < (int64_t) host_slots.size() ? host_slots[(size_t) i] : -1;
+            if (h >= 0) {                                      // spilled: the host encoding, both tables
+                st_tab[(size_t) i] = -(h + 2);
+                for (int64_t g = 0; g < gpp; ++g)
+                    gt[(size_t) i * (size_t) gpp + (size_t) g] = -((h * (int32_t) gpp + (int32_t) g) + 2);
+                continue;
+            }
+            const PageId pg = pages[(size_t) i * (size_t) n_qsa_ + (size_t) qi];
+            if (pg == kNoPage) continue;                       // a hole keeps the -1 mask it was staged with
+            const int32_t slot = (int32_t) kv_->slot_local(pg);
+            st_tab[(size_t) i] = slot;
+            for (int64_t g = 0; g < gpp; ++g) gt[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
+        }
+        // §334-B3 defect 2 (see update_pages): upload synchronously, so the table is provably in place before
+        // the caller launches the window that reads it.
+        if (cudaMemcpy(c.qsa[(size_t) qi].page_table, gt.data(), (size_t) c.qsa[(size_t) qi].n_pages * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(c.slot_tab[(size_t) qi], st_tab.data(), (size_t) c.slot_slots * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "update_pages_basin: a table upload failed"; return false;
+        }
+    }
+    return true;
+}
+
+// §353 M2-B BasinKV: the attention pools' host fields.  Null arena (or a closed arena) leaves them null, and
+// so does a stream with no spilled page and any pool format other than the INT8 one the v2 core spills - in
+// every one of those cases the kernels take their shipped instantiation and read the shipped pools.
+void CompositionHook::basin_pools(int64_t qsa_i, const StreamCtx& c, sk::QsaAttnPools& p) const {
+    if (basin_ == nullptr || !basin_->on()) return;
+    if (c.basin_spilled == 0) return;
+    if (!p.k_q || !p.v_q || !p.k_scale || !p.v_scale) return;
+    p.host_k_q = basin_->dev_k_q((int) qsa_i);
+    p.host_v_q = basin_->dev_v_q((int) qsa_i);
+    p.host_k_scale = basin_->dev_k_scale((int) qsa_i);
+    p.host_v_scale = basin_->dev_v_scale((int) qsa_i);
 }
 
 bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err) {
@@ -2477,7 +2548,14 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
     const int32_t* pt = c.slot_tab[(size_t) qsa_i];     // slot-granular (one entry per 64-cell pool page)
     const uint16_t* arena = (const uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx);
     uint16_t* dense = (uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled;
-    return v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim, (int) rows_per_page, s);
+    // §353 M2-B BasinKV: a SPILLED page's indexer row lives in this layer's mapped-pinned host arena,
+    // and idx_gather_kernel decodes the <= -2 entries against it.  With no arena wired (the shipped
+    // posture), or with no spilled page in this stream, the argument is null and the gather is the
+    // shipped gather.
+    const uint16_t* host_idx = (basin_ && basin_->on() && c.basin_spilled > 0)
+                                   ? basin_->dev_idx((int) qsa_i) : nullptr;
+    return v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim, (int) rows_per_page, s,
+                               host_idx);
 }
 
 bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
@@ -2971,17 +3049,22 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // (core/layer.hpp:408-409), off the keep-list; their bodies are transcribed here.  The resolve is a
         // no-op unless the state streams KV (kv_mode 1); the v2 pool maps every admitted page resident, so the
         // shipped `if (st.kv_mode != 1) return;` guard is the whole arm.
-        auto attn_pools = [](const sc::QsaState& st) {
+        auto attn_pools = [this, qsa_i](const sc::QsaState& st, const StreamCtx& c) {
             sk::QsaAttnPools p{};
             p.page_table = st.page_table;
             if (st.kv_hybrid) { p.k_q = st.k_q; p.k_scale = st.k_scale; p.v_q4 = st.v_q4; }
             else if (st.kv_q4) { p.k_q4 = st.k_q4; p.v_q4 = st.v_q4; }
             else if (st.kv_int8) { p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale; }
             else { p.k_pool = st.k_pool; p.v_pool = st.v_pool; }
+            // §353 M2-B BasinKV: the spilled pages' host arenas, when this hook has any AND this stream has a
+            // spilled page.  With neither, the four fields stay null and the pools are exactly the pools this
+            // lambda always returned.
+            basin_pools(qsa_i, c, p);
             return p;
         };
         for (int t = 0; t < n; ++t) {
-            sc::QsaState& sx = sm().at(rows_[t].stream_id).qsa[(size_t) qsa_i];
+            StreamCtx& cx = sm().at(rows_[t].stream_id);
+            sc::QsaState& sx = cx.qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
             // §342 M4-A: the KV append and the indexer append live INSIDE this loop, immediately before the row
             // that consumes them.  The shipped order (append every row, then attend every row) is equivalent
@@ -3000,7 +3083,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                  1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
             sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
                                sh_, sel_ + (size_t) t * cap_, (void*) s);
-            sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx), sel_ + (size_t) t * cap_,
+            sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx, cx), sel_ + (size_t) t * cap_,
                                       step_dev_ + t * sk::kStepCount, cap_, sh_,
                                       attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
                                       (void*) s);

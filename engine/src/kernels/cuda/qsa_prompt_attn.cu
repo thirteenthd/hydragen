@@ -117,7 +117,15 @@ struct Smem {
     long long row[CH];
 };
 
-template <int KV_MODE, bool PF = false>
+// §353 M2-B BasinKV: the v1 kernel's row table (`S.row`) carries one entry per cell, and every gather below
+// tests `r >= 0` - a masked cell (page -1) lands negative and is skipped.  A SPILLED cell needs a third
+// state, so the HOST instantiation tags its row with this bit: the low bits stay the row the VRAM arena would
+// have used (the spill copies the page's bytes verbatim, so the inside-page layout is identical) and the bit
+// says which base to read.  Row indices stay far below 2^40 (a 65,536-page VRAM arena tops out near 5e5), and
+// in every non-HOST instantiation the tag is never set and the tests fold away at compile time.
+constexpr long long kHostRowBit = 1ll << 40;
+
+template <int KV_MODE, bool PF = false, bool HOST = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
@@ -210,6 +218,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
                 r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if constexpr (HOST) {
+                    // §353 M2-B BasinKV: page <= -2 is a SPILLED page.  h = -(page + 2) is the granule-level
+                    // index into this layer's mapped-pinned host arena (CompositionHook::update_pages_basin
+                    // encodes -((h_page * gpp + g) + 2)); the spill copied the page's comp_stride bytes
+                    // verbatim, so the row law is the VRAM row law with a different base plus the host tag.
+                    if (page <= -2)
+                        r = (((-(page + 2)) * n_kv_heads + kvh) * page_size + (cell % page_size)) | kHostRowBit;
+                }
             }
             S.row[t] = r;
         }
@@ -255,10 +271,16 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 uint4 kx = make_uint4(0, 0, 0, 0);
                 if (r >= 0) {
+                    const long long rv = HOST ? (r & ~kHostRowBit) : r;   // the tag never appears when !HOST
                     if constexpr (KV_MODE == 0)
-                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD) + pc);
-                    else   // modes 1 and 3: the K side is INT8
-                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc);
+                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + rv * HD) + pc);
+                    else if constexpr (HOST) {   // §353 M2-B BasinKV: spilled cells read the host arena
+                        if (r & kHostRowBit)
+                            kx = __ldg(reinterpret_cast<const uint4*>(p.host_k_q + rv * HD) + pc);
+                        else
+                            kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
+                    } else   // modes 1 and 3: the K side is INT8
+                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = kx;
             }
@@ -288,10 +310,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const long long r = S.row[c];
                     uint4 vx = make_uint4(0, 0, 0, 0);
                     if (r >= 0) {
-                        if constexpr (KV_MODE == 1)
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc);
-                        else
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + pc);
+                        const long long rv = HOST ? (r & ~kHostRowBit) : r;
+                        if constexpr (KV_MODE == 1) {
+                            if (HOST && (r & kHostRowBit))   // §353 M2-B BasinKV: the spilled cells
+                                vx = __ldg(reinterpret_cast<const uint4*>(p.host_v_q + rv * HD) + pc);
+                            else
+                                vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + rv * HD) + pc);
+                        } else
+                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + rv * HD) + pc);
                     }
                     *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.v[c][0]) + pc * 16) = vx;
                 }
@@ -301,11 +327,17 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
+                    const long long rv = HOST ? (r & ~kHostRowBit) : r;
                     if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        if (HOST && (r & kHostRowBit)) {   // §353 M2-B BasinKV: the spilled cells
+                            a = __half2float(__ushort_as_half(p.host_k_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                            b = __half2float(__ushort_as_half(p.host_v_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                        } else {
+                            a = __half2float(__ushort_as_half(p.k_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                            b = __half2float(__ushort_as_half(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                        }
                     } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = __half2float(__ushort_as_half(p.k_scale[rv * (HD / KV_Q8_GROUP) + g]));
                         b = 1.0f;
                     } else {
                         a = b = 1.0f;
@@ -1431,7 +1463,10 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
-template <int KV_MODE, bool PF = false>
+// §353 M2-B: `HOST` selects the BasinKV instantiation of the same kernel.  The shared-memory footprint is
+// `Smem<KV_MODE, PF>` either way - the host tag rides in the row value, not in a new shared array - so the
+// cudaFuncSetAttribute figure and the launch shape are identical to the shipped call.
+template <int KV_MODE, bool PF = false, bool HOST = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
             const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};   // per device, as above
@@ -1440,8 +1475,8 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const int bytes = (int) sizeof(Smem<KV_MODE, PF>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF, HOST>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -1450,7 +1485,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE, PF><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_kernel<KV_MODE, PF, HOST><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -2536,6 +2571,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        // §353 M2-B BasinKV: a call whose pools carry a host arena has SPILLED pages, and the sm_80+ INT8
+        // tensor-core kernels below stage K/V with cp.async, which cannot read PCIe-mapped host memory on SM86
+        // (it faults IMA).  Those calls go to the v1 register-load kernel - the same template family, which
+        // already gathers K/V/scales with plain __ldg global loads - in its HOST instantiation.  When the four
+        // host fields are null (every path that has not spilled) this arm is not taken and the selection below
+        // is the shipped one, instruction for instruction.
+        if (pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale)
+            return launch<1, false, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
         // STRATA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
         // for how far the model amplifies an FP32-level change.  Turing always takes it: v2's cp.async does not
         // exist before sm_80.
