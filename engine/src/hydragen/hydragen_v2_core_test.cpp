@@ -6976,6 +6976,14 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         r.toks = prompt;
         hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
         if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "PF: bind %s\n", err.c_str()); return false; }
+        // §352 probe VRAM law: every cold prefill starts from a clean PHYSICAL slate. Cached-MAPPED
+        // pages from the previous arm (or from an unwound restore) keep their chunks mapped, and
+        // release_free hands the parked ones to the driver - without this the bulk workspace and the
+        // fresh claims starve (smoke9: g3.4 fallback bulk_open hit cublasCreate at free=1MiB because
+        // the rejected restore left 176 chunks cached-MAPPED, 352 MiB held).
+        kv.evict_cached(1 << 20);
+        radix.prune(kv);
+        pool.release_free(INT64_MAX);
         { size_t mf = 0, mt = 0;
           if (cudaMemGetInfo(&mf, &mt) == cudaSuccess)
               std::fprintf(stderr, "PFMEM: free=%zuMiB total=%zuMiB live=%lld cm=%lld cu=%lld "
@@ -7272,6 +7280,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
     // ---------------------------------------------------------------- g3.4: corrupt parked file -> clean miss
     {
         std::printf("g3.4 corrupt-file safety (1-byte flip in one parked page file)\n");
+        evict_all();    // the g3.3 run must be off-VRAM before the restore re-claims 2640 pages:
+                        // 5280 concurrent slots exceed the probe's physical posture (smoke9:
+                        // SIO RESTORE FAIL branch=alloc i=4, cuMemCreate at free=1MiB)
         StateIOService::Restore rs;
         bool ok = sio->lookup_prefix(conv0_prompt, 14080, rs);
         clause(ok, "g3.4 lookup before corruption");
