@@ -6975,8 +6975,8 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         r = Run{};
         r.toks = prompt;
         hook.unbind_stream(0);                                      // a previous arm may still hold stream 0
-        if (!hook.bind_stream(0, {}, err)) return false;
-        if (!hook.bulk_open(bulk_rows, err)) return false;
+        if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "PF: bind %s\n", err.c_str()); return false; }
+        if (!hook.bulk_open(bulk_rows, err)) { std::fprintf(stderr, "PF: open %s\n", err.c_str()); return false; }
         BulkCb cb;
         int64_t at = 0;
         while (at < (int64_t) prompt.size()) {
@@ -6984,7 +6984,7 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             for (int64_t k = 0; k < take; ++k) {
                 const int64_t pcell = at + k;
                 if (pcell > 0 && pcell % P == 0 && !r.cur.empty()) seal_pages(pcell / P - 1);
-                if (pcell % P == 0 && !claim_page(pcell / P)) return false;
+                if (pcell % P == 0 && !claim_page(pcell / P)) { std::fprintf(stderr, "PF at %lld: claim page %lld\n", (long long) pcell, (long long) (pcell / P)); return false; }
             }
             if (!push_tables()) { std::fprintf(stderr, "PF at %lld: tables %s\n", (long long) at, err.c_str()); return false; }
             if (!hook.bulk_prefill(0, r.toks.data() + at, take, at, ex.stream(), err, 0, bulk_cb, &cb)) { std::fprintf(stderr, "PF at %lld: bulk_prefill %s\n", (long long) at, err.c_str()); return false; }
@@ -6992,8 +6992,9 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             at += take; r.pos += take;
         }
         if (!r.cur.empty()) seal_pages((int64_t) prompt.size() / P - 1);   // prompt ends on a page boundary
-        if (!hook.bulk_close(ex.stream(), err)) return false;
+        if (!hook.bulk_close(ex.stream(), err)) { std::fprintf(stderr, "PF: close %s\n", err.c_str()); return false; }
         first_tok = cb.last_best;
+        if (first_tok < 0) std::fprintf(stderr, "PF: no first token (cb failed=%d)\n", (int) cb.failed);
         return first_tok >= 0;
     };
     auto decode_n = [&](int32_t first, int64_t n, std::vector<int32_t>& toks_out,
@@ -7279,6 +7280,12 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
             for (PageId p : fresh) kv.release_page(p);
         }
         clause(!restored, "a corrupt parked page was restored anyway");
+        std::fprintf(stderr, "G34 DIAG: cuda=%s keys=%zu host=%lld disk=%lld cf=%lld pool live=%lld cm=%lld cu=%lld leaks=%lld\n",
+            cudaGetErrorString(cudaPeekAtLastError()), rs2.page_keys.size(),
+            (long long) rs2.from_host_pages, (long long) rs2.from_disk_pages,
+            (long long) sio->census().checksum_fails, (long long) kv.census().slots_live,
+            (long long) kv.census().slots_cached_mapped, (long long) kv.census().slots_cached_unmapped,
+            (long long) kv.census().leaks);
         clause(sio->census().checksum_fails == cf_before + 1, "checksum_fails did not count exactly 1");
         StateIOService::Restore rs3;
         clause(!sio->lookup_prefix(conv0_prompt, 14080, rs3), "the second lookup is not a clean miss (unlink failed)");
@@ -7321,6 +7328,10 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         std::vector<int32_t> ref_toks; std::vector<float> ref_logits;
         ok = ok && decode_n(first0, 16, ref_toks, ref_logits);
         clause(ok, "g3.5 boot-A c0 prefill/spill/reference decode");
+        std::fprintf(stderr, "G35A DIAG: ok=%d first0=%d cuda=%s pool live=%lld cm=%lld cu=%lld leaks=%lld\n",
+            (int) ok, first0, cudaGetErrorString(cudaPeekAtLastError()), (long long) kv.census().slots_live,
+            (long long) kv.census().slots_cached_mapped, (long long) kv.census().slots_cached_unmapped,
+            (long long) kv.census().leaks);
         evict_all();
         sio->close();
         sio.reset(new StateIOService());
