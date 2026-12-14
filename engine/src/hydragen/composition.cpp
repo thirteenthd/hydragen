@@ -2568,17 +2568,32 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
 
 // §375 discriminator (3): the probe needs the row the gather actually produced, plus the same law the gather
 // used, to byte-compare it against this layer's mapped-pinned host arena.  Read-only; no shipped path calls it.
+// Both the dense window (`idx_pooled`) and the slot table (`slot_tab`) are cudaMalloc'd, so this helper is the
+// only place allowed to touch them: it copies the slot entry and the row out through CUDA.  The first cut
+// returned the raw device row and indexed `slot_tab` on the host, which faulted the probe (SIGSEGV at the
+// first host-page row, PC inside this function).
 bool CompositionHook::idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t block,
-                                   const uint16_t** dense_row, int32_t* slot,
-                                   int64_t* idx_dim, int64_t* rows_per_page) const {
+                                   uint16_t* host_row, int64_t host_row_cap,
+                                   int32_t* slot, int64_t* idx_dim, int64_t* rows_per_page) const {
     auto it = sm().find(stream_id);
     if (it == sm().end() || qsa_i < 0 || qsa_i >= n_qsa_) return false;
     const StreamCtx& c = it->second;
-    if (c.qsa.empty() || c.qsa[(size_t) qsa_i].idx_pooled == nullptr || c.slot_tab.empty()) return false;
-    const int64_t rpp = kv_->geometry().page_tokens / sh_.idx_block;
-    if (block < 0 || block / rpp >= c.slot_slots) return false;   // the block's page must be inside the table
-    *dense_row = (const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled + (int64_t) block * sh_.idx_dim;
-    *slot = c.slot_tab[(size_t) qsa_i][block / rpp];
+    if (qsa_i >= (int64_t) c.qsa.size() || qsa_i >= (int64_t) c.slot_tab.size()) return false;
+    if (c.qsa[(size_t) qsa_i].idx_pooled == nullptr || c.slot_tab[(size_t) qsa_i] == nullptr) return false;
+    if (block < 0 || sh_.idx_block <= 0 || sh_.idx_dim <= 0) return false;
+    const int64_t rpp = kv_->geometry().page_tokens / sh_.idx_block;   // the gather's own law
+    if (rpp <= 0) return false;
+    const int64_t page = block / rpp;
+    if (page >= c.slot_slots) return false;      // slot_tab holds exactly slot_slots entries
+    if (slot == nullptr || idx_dim == nullptr || rows_per_page == nullptr) return false;
+    if (cudaMemcpy(slot, c.slot_tab[(size_t) qsa_i] + page, sizeof(int32_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    const uint16_t* dense = (const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled + block * sh_.idx_dim;
+    if (host_row != nullptr) {
+        if (host_row_cap < sh_.idx_dim) return false;
+        if (cudaMemcpy(host_row, dense, (size_t) sh_.idx_dim * sizeof(uint16_t),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    }
     *idx_dim = sh_.idx_dim;
     *rows_per_page = rpp;
     return true;

@@ -7916,12 +7916,20 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
     auto logsig = [](const std::vector<float>& row) -> unsigned long long {
         // A digest of one logits row, so two probe processes can be compared (the STRATA_PROMPT_ATTN_V1=1
         // control leg runs as its own process).  Bit-exact rows share a digest; any differing bit changes it.
-        unsigned long long x = 0;
+        // FNV-1a over the value bits, so the digest is ORDER-sensitive: a permuted row is a different digest.
+        unsigned long long x = 1469598103934665603ull;
         for (size_t i = 0; i < row.size(); ++i) {
             unsigned int bits = 0;
             std::memcpy(&bits, &row[i], 4);
-            x ^= (unsigned long long) bits * 0x9E3779B97F4A7C15ull;
+            x ^= (unsigned long long) bits;
+            x *= 1099511628211ull;
         }
+        return x;
+    };
+    auto tok_sig = [](const std::vector<int32_t>& t) -> unsigned long long {
+        // The same digest law over a token run, for the decode half of the cross-process split.
+        unsigned long long x = 1469598103934665603ull;
+        for (int32_t v : t) { x ^= (unsigned long long) (unsigned int) v; x *= 1099511628211ull; }
         return x;
     };
     auto row_diff = [](const std::vector<float>& a, const std::vector<float>& b, double& max_abs,
@@ -7935,6 +7943,20 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
             num += d * d; den += (double) b[i] * (double) b[i];
         }
         rel_l2 = den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? 1e30 : 0.0);
+    };
+    // §375 cross-process quantifier: a digest says two rows differ; it cannot say by HOW MUCH.  With
+    // BASINKV_ROW_DUMP=<dir> set, each arm's rows are also written raw (little-endian float32, one file per
+    // arm), so the default leg and the STRATA_PROMPT_ATTN_V1=1 control leg - separate processes - can be
+    // differenced exactly afterwards.  Unset (every other run, including the gates) writes nothing.
+    auto dump_row = [&](const std::vector<float>& row, const std::string& tag) {
+        const char* dir = std::getenv("BASINKV_ROW_DUMP");
+        if (dir == nullptr || row.empty()) return;
+        const std::string path = std::string(dir) + "/row-" + tag + ".f32";
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) { std::printf("  row dump FAIL %s\n", path.c_str()); return; }
+        std::fwrite(row.data(), sizeof(float), row.size(), f);
+        std::fclose(f);
+        std::printf("  row dump: %s (%zu floats)\n", path.c_str(), row.size());
     };
     auto prefill = [&](const std::vector<int32_t>& prompt, int32_t& first_tok, bool spill_between,
                        int64_t eff_spill_after, int64_t eff_hot_tokens) -> bool {
@@ -8087,23 +8109,23 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         int32_t first = -1, first2 = -1;
         std::vector<int32_t> ref_t, got_t;
         std::vector<float> ref_l, got_l;
-        bool ok = prefill(prompt, first, false, spill_after, hot_tokens);
-        if (ok) ok = decode_n(first, 32, ref_t, ref_l, false);
-        clause(ok, "g3.2 reference prefill+decode (same chunking, no spill)");
         // §374 (B): effective thresholds this leg's own length crosses.  At the leg's 24,576-token spill_after a
         // 12,288-token prefill never spills, so the arm under test never ran and the comparison was vacuous.
         // 3,072 / 2,048 means: from the second chunk on, everything but the newest 2,048 tokens is host-resident.
         const int64_t g32_spill_after = 3072, g32_hot = 2048;
         idx_reads_reset();
-        ok = prefill(prompt, first, false, spill_after, hot_tokens);
+        bool ok = prefill(prompt, first, false, spill_after, hot_tokens);
         const std::vector<float> ref_pf_row = pf_last_row;      // §375 (1): the reference's final-chunk row
+        dump_row(ref_pf_row, "g32-ref-prefill");
         const unsigned long long ref_idx_reads = idx_reads_get();
         if (ok) ok = decode_n(first, 32, ref_t, ref_l, false);
+        dump_row(ref_l, "g32-ref-decode");
         clause(ok, "g3.2 reference prefill+decode (same chunking, no spill)");
         reads_reset();
         idx_reads_reset();
         ok = prefill(prompt, first2, true, g32_spill_after, g32_hot);   // spill between every chunk
         const std::vector<float> sp_pf_row = pf_last_row;
+        dump_row(sp_pf_row, "g32-spill-prefill");
         const unsigned long long pf_reads = reads_get();
         const unsigned long long pf_idx_reads = idx_reads_get();
         clause(ok, "g3.2 spilled prefill");
@@ -8125,34 +8147,40 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         // out of basin_->dev_idx; if that leg never ran, or ran with the wrong row law, the selection is wrong
         // while every attention row stays perfect - which is exactly the g3.1-green / g3.2-red split.
         clause(pf_idx_reads > 0, "g3.2 the spilled chunks' INDEXER gather READ the host arena");
-        int64_t idx_checked = 0, idx_bad = 0;
+        int64_t idx_checked = 0, idx_bad = 0, idx_rows = 0;
         {
-            const uint16_t* dr = nullptr; int32_t sl = 0; int64_t dim = 0, rpp = 0;
-            if (hook.idx_row_view(0, 0, 0, &dr, &sl, &dim, &rpp) && rpp > 0) {
+            int32_t sl = 0; int64_t dim = 0, rpp = 0;
+            // host_row = nullptr asks only for the law, so the row buffer is sized before any row is copied.
+            // idx_pooled and slot_tab are device allocations: the helper copies both out, this loop never
+            // dereferences a device pointer.
+            if (hook.idx_row_view(0, 0, 0, nullptr, 0, &sl, &dim, &rpp) && rpp > 0 && dim > 0) {
                 const int64_t idx_block = P / rpp;                    // rows_per_page = page_tokens / idx_block
                 const int64_t nblk = r.pos / std::max<int64_t>(1, idx_block);
+                std::vector<uint16_t> rowbuf((size_t) dim);
                 for (int64_t qi = 0; qi < Q; ++qi) {
                     const uint16_t* hi = basin.dev_idx((int) qi);     // mapped pinned: host and device alias it
                     if (hi == nullptr) continue;
                     for (int64_t b = 0; b < nblk; ++b) {
-                        const uint16_t* dense_row = nullptr; int32_t slot = 0; int64_t d2 = 0, r2 = 0;
-                        if (!hook.idx_row_view(0, qi, b, &dense_row, &slot, &d2, &r2)) continue;
+                        int32_t slot = 0; int64_t d2 = 0, r2 = 0;
+                        if (!hook.idx_row_view(0, qi, b, rowbuf.data(), dim, &slot, &d2, &r2)) continue;
+                        ++idx_rows;
                         if (slot > -2) continue;                      // a VRAM row is not under test here
                         ++idx_checked;
                         const int64_t h = -(slot + 2);
                         const uint16_t* host_row = hi + ((h * r2) + (b % r2)) * d2;
-                        if (std::memcmp(dense_row, host_row, (size_t) d2 * 2) != 0) ++idx_bad;
+                        if (std::memcmp(rowbuf.data(), host_row, (size_t) d2 * 2) != 0) ++idx_bad;
                     }
                 }
             }
         }
-        std::printf("  g3.2 indexer host rows: %lld gathered rows over host pages, %lld byte-mismatched\n",
-                    (long long) idx_checked, (long long) idx_bad);
+        std::printf("  g3.2 indexer rows: %lld gathered rows read back, %lld over host pages, %lld byte-mismatched\n",
+                    (long long) idx_rows, (long long) idx_checked, (long long) idx_bad);
         clause(idx_checked > 0, "g3.2 the spilled pages' indexer rows were gathered from the host arena");
         clause(idx_bad == 0, "g3.2 the gathered indexer rows are byte-identical to the host arena");
         reads_reset();
         idx_reads_reset();
         ok = ok && decode_n(first, 32, got_t, got_l, false);
+        dump_row(got_l, "g32-spill-decode");
         const unsigned long long dec_reads = reads_get();
         const unsigned long long dec_idx_reads = idx_reads_get();
         clause(ok, "g3.2 spill-arm decode");
@@ -8160,6 +8188,12 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
         std::printf("  host reads: prefill %llu, decode %llu; indexer host hits: prefill %llu, decode %llu\n",
                     (unsigned long long) pf_reads, (unsigned long long) dec_reads,
                     (unsigned long long) pf_idx_reads, (unsigned long long) dec_idx_reads);
+        // §375 cross-process control: the STRATA_PROMPT_ATTN_V1=1 leg runs in its OWN process, so the two runs
+        // can only be compared by digest.  These four figures are the decode half of that split (the prefill
+        // half is the pf-logsig line above): equal digests mean equal bits across the two prompt kernels.
+        std::printf("  g3.2 dec-sig: reference toks %016llx logits %016llx | spilled toks %016llx logits %016llx\n",
+                    (unsigned long long) tok_sig(ref_t), (unsigned long long) logsig(ref_l),
+                    (unsigned long long) tok_sig(got_t), (unsigned long long) logsig(got_l));
         // rel_L2 <= 1e-3, not bit-exact: the host arm is the prompt kernel's v1 register-load instantiation,
         // and the sm_80+ tensor-core arm it replaces stages K/V with cp.async (which cannot read host memory).
         compare_run(ref_t, ref_l, got_t, got_l, "g3.2 spilled-vs-VRAM", false, 1e-3);

@@ -176,9 +176,12 @@ public:
     /// §375 discriminator (2): the probe's indexer host-hit counter (a device unsigned long long), passed to
     /// idx_gather_f16.  serve never calls this, so the shipped gather keeps its null counter.
     void set_basin_idx_reads(unsigned long long* dev_counter) { basin_idx_reads_ = dev_counter; }
-    /// §375 discriminator (3): read-only view of one gathered indexer row plus the addressing law the probe
-    /// needs to compare it against basin_->dev_idx.  Test-only: it reads state and changes none.
-    bool idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t block, const uint16_t** dense_row,
+    /// §375 discriminator (3): one gathered indexer row plus the addressing law the probe needs to compare it
+    /// against basin_->dev_idx.  Test-only: it reads state and changes none.  The dense window (idx_pooled) and
+    /// the slot table (slot_tab) are DEVICE allocations, so the row and the slot come back through CUDA copies -
+    /// a caller must never dereference either pointer.  Pass host_row = nullptr to ask only for the law (slot,
+    /// idx_dim, rows_per_page) before sizing a buffer.  False on any out-of-range or unbound argument.
+    bool idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t block, uint16_t* host_row, int64_t host_row_cap,
                       int32_t* slot, int64_t* idx_dim, int64_t* rows_per_page) const;
 
     /// One row of the window: the stream, the token to embed, and its absolute position in the sequence.
