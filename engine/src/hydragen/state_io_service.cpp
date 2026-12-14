@@ -528,19 +528,6 @@ bool StateIOService::process_job(SpillJob& job) {
     census_.pages_spilled += copied;
     census_.pages_dedup_host += deduped;
     if (copied > 0) ++census_.spills_host;
-
-    // §358 (c): every D2H that read these slots has completed, but PagedKvPool is NOT thread-safe and the main
-    // thread mutates it concurrently - the shipped line released on THIS thread and raced the pool.  Hand the
-    // claims (and the handed-off state block) to the retired queues; the main thread reaps them at its own
-    // pool sites via take_retired().
-    {
-        std::lock_guard<std::mutex> lk(retire_mu_);
-        for (PageId p : job.pages) retired_pages_.push_back(p);
-        if (job.state_block) {
-            retired_blocks_.push_back({job.state_block, job.state_bytes, job.state_pinned});
-            job.state_block = nullptr;
-        }
-    }
     outstanding_claims_ -= (int64_t) job.pages.size();
 
     // The manifest: RAM copy always (when the boundary is adoptable from RAM), disk copy when --park.
@@ -551,6 +538,20 @@ bool StateIOService::process_job(SpillJob& job) {
             if (write_manifest_file(job.ck_key, job.pos_next, job.all_keys,
                                     (const uint8_t*) job.state_block, job.state_bytes))
                 ++census_.spills_disk;
+        }
+    }
+
+    // §358 (c): every D2H that read these slots has completed, but PagedKvPool is NOT thread-safe and the main
+    // thread mutates it concurrently - the shipped line released on THIS thread and raced the pool.  Hand the
+    // claims (and the handed-off state block) to the retired queues; the main thread reaps them at its own
+    // pool sites via take_retired().  This runs AFTER the manifest read: the block is still owned here until
+    // the last reader is done.
+    {
+        std::lock_guard<std::mutex> lk(retire_mu_);
+        for (PageId p : job.pages) retired_pages_.push_back(p);
+        if (job.state_block) {
+            retired_blocks_.push_back({job.state_block, job.state_bytes, job.state_pinned});
+            job.state_block = nullptr;
         }
     }
     if (job.state_block) {
