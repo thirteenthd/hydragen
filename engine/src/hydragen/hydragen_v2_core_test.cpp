@@ -1476,24 +1476,35 @@ static void test_basin_kv() {
         CHECK(b.census().leaks == 1, "and the census carries it: %lld", (long long) b.census().leaks);
     }
 
-    // (e) The offset law.  The kernels address a host row as (h * n_kv_heads + kvh) * page_size + cell, i.e. the
-    // same layout the VRAM arena uses, so slot h of layer q must sit exactly h * comp_stride past the layer's
-    // component base, and layer q+1's base exactly one logical page past layer q's.
+    // (e) The offset law.  The arena is COMPONENT-MAJOR, exactly like the VRAM arena it mirrors: each component
+    // of each QSA layer is one contiguous block of max_pages slots, laid out in the KvComp enum order
+    // (K, V, KS, VS, Idx - paged_kv.hpp:37), and slot h sits h * comp_stride inside its block.  That is what the
+    // kernels' row arithmetic assumes: a spilled granule h*gpp+g addresses (h * n_kv_heads + kvh) * page_size +
+    // cell inside the component block, the same arithmetic the VRAM arena serves.
     {
         BasinKvHostArena b;
         CHECK(b.open(geo, 2 * bpp, err), "offset-law open: %s", err.c_str());
+        const int64_t MP = b.max_pages();
         for (int64_t q = 0; q < Q; ++q) {
             CHECK(b.dev_k_q((int) q) && b.dev_v_q((int) q) && b.dev_k_scale((int) q) &&
                       b.dev_v_scale((int) q) && b.dev_idx((int) q),
                   "layer %lld exposes all five views", (long long) q);
-            CHECK((uint8_t*) b.dev_k_scale((int) q) - (uint8_t*) b.dev_k_q((int) q) == geo.comp_stride[kCompK],
-                  "layer %lld: the K-scale arena sits comp_stride[K] past the K arena", (long long) q);
-            CHECK((uint8_t*) b.dev_v_q((int) q) - (uint8_t*) b.dev_k_q((int) q) ==
-                      geo.comp_stride[kCompK] + geo.comp_stride[kCompKS],
-                  "layer %lld: the V arena follows K and K-scale", (long long) q);
+            CHECK((uint8_t*) b.dev_v_q((int) q) - (uint8_t*) b.dev_k_q((int) q) == MP * geo.comp_stride[kCompK],
+                  "layer %lld: the V block follows the K block (MP * comp_stride[K])", (long long) q);
+            CHECK((uint8_t*) b.dev_k_scale((int) q) - (uint8_t*) b.dev_k_q((int) q) ==
+                      MP * (geo.comp_stride[kCompK] + geo.comp_stride[kCompV]),
+                  "layer %lld: the K-scale block follows K and V", (long long) q);
+            CHECK((uint8_t*) b.dev_v_scale((int) q) - (uint8_t*) b.dev_k_q((int) q) ==
+                      MP * (geo.comp_stride[kCompK] + geo.comp_stride[kCompV] + geo.comp_stride[kCompKS]),
+                  "layer %lld: the V-scale block follows K, V and K-scale", (long long) q);
+            CHECK((uint8_t*) b.dev_idx((int) q) - (uint8_t*) b.dev_k_q((int) q) ==
+                      MP * (geo.comp_stride[kCompK] + geo.comp_stride[kCompV] + geo.comp_stride[kCompKS] +
+                            geo.comp_stride[kCompVS]),
+                  "layer %lld: the Idx block closes the layer", (long long) q);
             if (q + 1 < Q)
-                CHECK((uint8_t*) b.dev_k_q((int) (q + 1)) - (uint8_t*) b.dev_k_q((int) q) == bpp,
-                      "layer %lld -> %lld advances exactly one logical page", (long long) q, (long long) (q + 1));
+                CHECK((uint8_t*) b.dev_k_q((int) (q + 1)) - (uint8_t*) b.dev_k_q((int) q) == MP * bpp,
+                      "layer %lld -> %lld advances one whole layer block (MP * bytes_per_page)",
+                      (long long) q, (long long) (q + 1));
         }
         CHECK(b.dev_base(-1, kCompK) == nullptr && b.dev_k_q((int) Q) == nullptr,
               "an out-of-range layer is null, never a wild address");
