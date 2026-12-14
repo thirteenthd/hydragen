@@ -6978,10 +6978,15 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         if (!hook.bind_stream(0, {}, err)) { std::fprintf(stderr, "PF: bind %s\n", err.c_str()); return false; }
         { size_t mf = 0, mt = 0;
           if (cudaMemGetInfo(&mf, &mt) == cudaSuccess)
-              std::fprintf(stderr, "PFMEM: free=%zuMiB total=%zuMiB live=%lld cm=%lld cu=%lld\n",
+              std::fprintf(stderr, "PFMEM: free=%zuMiB total=%zuMiB live=%lld cm=%lld cu=%lld "
+                           "vmm minted=%lld free=%lld kv=%lld cache=%lld takes=%lld gives=%lld dgive=%lld leak=%lld\n",
                            mf >> 20, mt >> 20, (long long) kv.census().slots_live,
                            (long long) kv.census().slots_cached_mapped,
-                           (long long) kv.census().slots_cached_unmapped);
+                           (long long) kv.census().slots_cached_unmapped,
+                           (long long) pool.stats().minted_chunks, (long long) pool.stats().free_chunks,
+                           (long long) pool.stats().kv_chunks, (long long) pool.stats().cache_chunks,
+                           (long long) pool.stats().takes, (long long) pool.stats().gives,
+                           (long long) pool.stats().double_gives, (long long) pool.leak_count());
           else std::fprintf(stderr, "PFMEM: cudaMemGetInfo failed\n"); }
         if (!hook.bulk_open(bulk_rows, err)) { std::fprintf(stderr, "PF: open %s\n", err.c_str()); return false; }
         BulkCb cb;
@@ -7288,7 +7293,12 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         }
         clause(!restored, "a corrupt parked page was restored anyway");
         { size_t mf = 0, mt = 0; cudaMemGetInfo(&mf, &mt);
-          std::fprintf(stderr, "G34 MEM: free=%zuMiB total=%zuMiB\n", mf >> 20, mt >> 20); }
+          std::fprintf(stderr, "G34 MEM: free=%zuMiB total=%zuMiB vmm minted=%lld free=%lld kv=%lld "
+                       "takes=%lld gives=%lld dgive=%lld leak=%lld\n", mf >> 20, mt >> 20,
+                       (long long) pool.stats().minted_chunks, (long long) pool.stats().free_chunks,
+                       (long long) pool.stats().kv_chunks, (long long) pool.stats().takes,
+                       (long long) pool.stats().gives, (long long) pool.stats().double_gives,
+                       (long long) pool.leak_count()); }
         std::fprintf(stderr, "G34 DIAG: cuda=%s keys=%zu host=%lld disk=%lld cf=%lld pool live=%lld cm=%lld cu=%lld leaks=%lld\n",
             cudaGetErrorString(cudaPeekAtLastError()), rs2.page_keys.size(),
             (long long) rs2.from_host_pages, (long long) rs2.from_disk_pages,
