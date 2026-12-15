@@ -342,7 +342,10 @@ macro(strata_cuda_prompt_tests)
       # #136: the same for the native packs' formats (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL)
       add_executable(prefill_fused_iq_test tests/cuda/prefill_fused_iq_test.cpp)
       target_link_libraries(prefill_fused_iq_test PRIVATE ${_strata_pf_tests_lib} ggml-base ${_strata_gpu_runtime_target})
-      add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
+      # §354 T1 (§390): --no-timing.  The Part-2 micro-benchmark sweep (three chunk sizes x four pairs) is the bulk of
+      # this entry's wall time and measures speed, not correctness; the parity part still covers every default pair.
+      # An entry that wants the micro-benchmarks asks for them with --timing.
+      add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test --no-timing)
       set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       # one prompt layer of experts timed on every path the engine can take (MMQ where it is built, the dequantize + FP16 GEMM path with and without
       # the few-row experts, the grouped kernels, the fused kernels where the card has them), hash and error of each against a CPU reference; runs on
@@ -363,7 +366,7 @@ macro(strata_cuda_prompt_tests)
       # Q8_0 file's pairs against the reference, the int8 model and MMQ (77 below sm_80)
       add_executable(prefill_fused_q36_test tests/cuda/prefill_fused_q36_test.cpp)
       target_link_libraries(prefill_fused_q36_test PRIVATE ${_strata_pf_tests_lib} ggml-base ${_strata_gpu_runtime_target})
-      add_test(NAME prefill_fused_q36_test COMMAND prefill_fused_q36_test)
+      add_test(NAME prefill_fused_q36_test COMMAND prefill_fused_q36_test --no-timing)   # (§354 T1: the micro-benchmark sweep is opt-in by --timing; the hostblobs entry below still runs the timing part)
       set_tests_properties(prefill_fused_q36_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
       # a launch whose expert blobs are not in device memory takes the unstaged kernel instead of ending the process (a staged K-quant down: timing part only, one layer of 2,048 tokens)
       add_test(NAME prefill_fused_q36_test_hostblobs COMMAND prefill_fused_q36_test "--only=Q4_K / Q5_K" --no-ref --chunks=2048 --host-blobs=1 --expect-fallback)
@@ -378,52 +381,52 @@ macro(strata_cuda_prompt_tests)
       set_tests_properties(prefill_fused_iq_test_sm75 PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_SM75=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
       # the opt-in STRATA_PF_FUSED_NT=256 kernels (256 threads, two blocks a multiprocessor, two-pass weight loads) against the
       # same references; the batches of the test reach them through the Batch overload of experts_native (77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_nt256 COMMAND prefill_fused_iq_test)
+      # (§354 T1: the micro-benchmark sweep is opt-in by --timing)
+      add_test(NAME prefill_fused_iq_test_nt256 COMMAND prefill_fused_iq_test --no-timing)
       set_tests_properties(prefill_fused_iq_test_nt256 PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_NT=256" SKIP_RETURN_CODE 77 TIMEOUT 600)
       # the opt-in STRATA_PF_FUSED_F16=1 (f16 mma, rounding level) and STRATA_PF_FUSED_WS=1 (warp-specialized, the same F16 products;
       # about 101 KB of shared memory at its defaults, more than an sm_86 / sm_89 / sm_120 card's 99 KB, so it is set up on
       # sm_80 and sm_90 cards and the test skips (77) elsewhere)
-      add_test(NAME prefill_fused_iq_test_f16 COMMAND prefill_fused_iq_test)
+      # (§354 T1: the micro-benchmark sweep is opt-in by --timing)
+      add_test(NAME prefill_fused_iq_test_f16 COMMAND prefill_fused_iq_test --no-timing)
       set_tests_properties(prefill_fused_iq_test_f16 PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_F16=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
       add_test(NAME prefill_fused_iq_test_ws COMMAND prefill_fused_iq_test)
       set_tests_properties(prefill_fused_iq_test_ws PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_WS=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
-      # the opt-in STRATA_PF_FUSED_Q50=1 (phase 4 step 1): UD-IQ4_XS v31's Q5_0 down layers on the native kernels, against the reference
-      # (this build has no Q5_0 MMQ), with the tails and tile boundaries the test adds for every Q5_0 pair (77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_q50 COMMAND prefill_fused_iq_test "--only=Q5_0" --no-timing)
-      set_tests_properties(prefill_fused_iq_test_q50 PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_Q50=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+      # the opt-in STRATA_PF_FUSED_Q50=1 (phase 4 step 1): UD-IQ4_XS v31's Q5_0 down layers on the native kernels, against the
+      # reference (this build has no Q5_0 MMQ), with the tails and tile boundaries the test adds for every Q5_0 pair (77 below sm_80).
+      # §354 T1 (§390): folded into prefill_fused_iq_test_formats below with the other disjoint format-pair opt-ins.
       # a launch whose expert blobs are not in device memory takes the unstaged kernel instead of ending the process (timing part only: one layer of 2,048 tokens, S20_NOMMQ because MMQ does not read host blobs)
       add_test(NAME prefill_fused_iq_test_hostblobs COMMAND prefill_fused_iq_test "--only=IQ3_S / IQ4_NL" --no-ref --chunks=2048 --host-blobs=1 --expect-fallback)
       set_tests_properties(prefill_fused_iq_test_hostblobs PROPERTIES ENVIRONMENT "S20_NOMMQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
       # the opt-in STRATA_PF_FUSED_KQ=1 (phase 4): UD-Q4_K_XL's Q4_K / Q5_K gate/up with Q5_1 / Q8_0 down on the native kernels, against the
-      # reference and the int8 model at every shape (--edge), MMQ's K-quant library alongside (STRATA_MMQ_KQ=1; 77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_kq COMMAND prefill_fused_iq_test "--only=K / Q" --edge --no-timing)
-      set_tests_properties(prefill_fused_iq_test_kq PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_KQ=1;STRATA_MMQ_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
+      # reference and the int8 model at every shape (--edge), MMQ's K-quant library alongside (STRATA_MMQ_KQ=1; 77 below sm_80).
+      # §354 T1 (§390): folded into prefill_fused_iq_test_formats below.
       # the weight-staging kernels of UD-Q4_K_XL's pairs (Q5_1 and Q8_0 downs) against the unstaged kernel: the same experts and routing run with device blobs (staged)
       # and host-mapped blobs (the unstaged fallback), every output bit equal (tails, a tile boundary and a 2,048-token chunk; 77 below sm_80)
       add_test(NAME prefill_fused_iq_test_kqbits COMMAND prefill_fused_iq_test "--only=K / Q" --bits-staged)
       set_tests_properties(prefill_fused_iq_test_kqbits PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
-      # the opt-in STRATA_PF_FUSED_Q8D=1 (phase 4): the pinned UD-IQ4_XS's IQ3_S / Q8_0 and IQ4_XS / Q8_0 layers on the native kernels, against the
-      # reference, the int8 model and MMQ at every shape (--edge; 77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_q8d COMMAND prefill_fused_iq_test "--only=S / Q8_0" --edge --no-timing)
-      set_tests_properties(prefill_fused_iq_test_q8d PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_Q8D=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
-      # the opt-in STRATA_PF_FUSED_Q8GU=1 (phase 4): the Q8_0 set's Q8_0 / Q8_0 layers on the native kernels, against the reference, the int8
-      # model and MMQ at every shape (--edge; 77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_q8gu COMMAND prefill_fused_iq_test "--only=Q8_0 / Q8_0" --edge --no-timing)
-      set_tests_properties(prefill_fused_iq_test_q8gu PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_Q8GU=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
-      # the opt-in STRATA_PF_FUSED_Q6K=1 (phase 4): UD-Q6_K_XL's Q6_K gate/up with a Q8_0 down on the native kernels, against the reference, the
-      # int8 model and MMQ's K-quant library (STRATA_MMQ_KQ=1) at every shape (--edge; 77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_q6k COMMAND prefill_fused_iq_test "--only=Q6_K + Q8_0" --edge --no-timing)
-      set_tests_properties(prefill_fused_iq_test_q6k PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_Q6K=1;STRATA_MMQ_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 600)
-      # the opt-in STRATA_PF_FUSED_TQ=1 (phase 4): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T layers on the native kernels, against a reference
-      # from the format definition (fp16 codebook), the int8 model (the int8 codebook) and the overlay's trellis MMQ at every shape (--edge; 77 below sm_80)
-      add_test(NAME prefill_fused_iq_test_tq COMMAND prefill_fused_iq_test "--only=+ T" --edge --no-timing)
-      set_tests_properties(prefill_fused_iq_test_tq PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_TQ=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
+      # §354 T1 (§390): the six disjoint format-pair opt-ins run as ONE sweep.  Each switch gates a different format
+      # pair - Q5_0 down, IQ3_S+IQ4_XS / Q8_0, Q8_0 / Q8_0, Q6_K / Q8_0, the K-quant gate-ups, the trellis pairs - and
+      # moe_fused_iq.cu caches each STRATA_PF_FUSED_* in its own static const read once per process, so one process
+      # with all six set runs exactly the pairs the six entries ran, each under the switch it ran under.  --only is
+      # repeated per group (a pair runs when ANY filter names it); --edge is the widest posture of the six, so the
+      # pair group that did not carry it (q50) now also runs the edge shapes - a superset, never a dropped pair.
+      # The mutually exclusive switches stay separate entries: default, _nt256, _f16, _ws, _sm75, _tqh (--folded),
+      # _kqbits (--bits-staged), _hostblobs, _nvfp4, and _q2n, which runs with STRATA_PF_FUSED itself unset - a
+      # different value of a different static const, so it cannot share a process with the rest.
+      # (the folded entries' TIMEOUT is the sum of the six it replaces: 600+600+600+600+600+900)
+      add_test(NAME prefill_fused_iq_test_formats COMMAND prefill_fused_iq_test
+               "--only=Q5_0" "--only=K / Q" "--only=S / Q8_0" "--only=Q8_0 / Q8_0"
+               "--only=Q6_K + Q8_0" "--only=+ T" --edge --no-timing)
+      set_tests_properties(prefill_fused_iq_test_formats PROPERTIES
+        ENVIRONMENT "STRATA_PF_FUSED_Q50=1;STRATA_PF_FUSED_KQ=1;STRATA_MMQ_KQ=1;STRATA_PF_FUSED_Q8D=1;STRATA_PF_FUSED_Q8GU=1;STRATA_PF_FUSED_Q6K=1;STRATA_PF_FUSED_TQ=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 3900)
       # the same pairs as Hadamard-folded experts (the Gyro packs' form): the gate/up input and H rotated per 128 values with random signs; the
       # fused path's H rotation (set_down_rotation) against the host-side rotation of the reference and MMQ with its H rotated on the device
       add_test(NAME prefill_fused_iq_test_tqh COMMAND prefill_fused_iq_test "--only=+ T" --folded --edge --no-timing)
       set_tests_properties(prefill_fused_iq_test_tqh PROPERTIES ENVIRONMENT "STRATA_PF_FUSED_TQ=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
       # NVFP4 / NVFP4 (ModelOpt packs) on the native kernels: weights decoded from the 36-byte blocks, the blob's tail scales on the FP32 products; edge shapes too
-      add_test(NAME prefill_fused_iq_test_nvfp4 COMMAND prefill_fused_iq_test "--only=NVFP4" --edge)
+      add_test(NAME prefill_fused_iq_test_nvfp4 COMMAND prefill_fused_iq_test "--only=NVFP4" --edge --no-timing)   # (§354 T1: micro-benchmarks opt-in by --timing)
       set_tests_properties(prefill_fused_iq_test_nvfp4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     endif()
     if(STRATA_BUILD_TESTS AND STRATA_MMQ)   # (P4-SPLIT: MMQ's own tests, below too)

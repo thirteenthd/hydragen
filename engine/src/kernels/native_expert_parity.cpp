@@ -910,7 +910,9 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("Q4KQ_PARITY_FF")) FF = std::atoll(e);
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
-                             "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
+                             "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1; several\n"
+                             "                             pairs in one run: space-separated, one comma-separated list, or the\n"
+                             "                             flag repeated - each pair is checked and named on its own)\n"
                              "       native_expert_parity --synthetic-hadamard GU/DOWN ...   (the same, Hadamard-folded: APR)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --bf16-embd\n"
@@ -951,9 +953,34 @@ int main(int argc, char** argv) {
         for (auto& v : sh) v = (srng() & 1) ? 1.f : -1.f;
         bool bench = false;   // --bench: a decode micro-number per pair, after its checks
         for (int i = 2; i < argc; ++i) bench = bench || std::string(argv[i]) == "--bench";
+        // §354 T1: one process takes the whole family.  A pair spec is one argument, several arguments, or one
+        // comma-separated argument (`--synthetic iq1_m/q2_0,iq1_m/iq4_nl`), and the mode flag may be repeated
+        // between them (`--synthetic a/b --synthetic-hadamard c/d` runs each under the mode that introduced it).
+        // Every pair keeps the seed the single-pair ctest entries used: their pair sat at argv index 2, so
+        // synthetic_blob/check_blob saw seed 2 - a sweep with the same seed runs the same random blob and the
+        // same routing as the separate run it replaces, which is what makes the fold coverage-neutral.
+        std::vector<std::pair<std::string, bool>> specs;   // (GU/DOWN, hadamard-folded)
+        bool mode_had = had;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--bench") continue;
+            if (arg == "--synthetic") { mode_had = false; continue; }
+            if (arg == "--synthetic-hadamard") { mode_had = true; continue; }
+            size_t at = 0;
+            while (at <= arg.size()) {
+                const size_t comma = arg.find(',', at);
+                const std::string spec = arg.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                if (!spec.empty()) specs.emplace_back(spec, mode_had);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
+        int pair_failures = 0;
+        std::string failed_pairs;
+        for (size_t k = 0; k < specs.size(); ++k) {
+            const std::string arg = specs[k].first;
+            const bool had_pair = specs[k].second;
+            const int seed = 2;   // (the seed every single-pair entry passed: its pair was argv[2])
             const size_t slash = arg.find('/');
             const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
             const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
@@ -974,16 +1001,28 @@ int main(int argc, char** argv) {
                 ++failures;
                 continue;
             }
-            if (had) {
+            if (had_pair) {
                 f.had_block = 128;
                 f.had_gu = f.had_d = true;
                 f.gu_signs = sx.data();
                 f.d_signs = sh.data();
             }
-            const std::vector<uint8_t> blob = synthetic_blob(f, i);
-            failures += check_blob(f, blob, i, had ? "hadamard" : "synthetic", s);
+            const std::vector<uint8_t> blob = synthetic_blob(f, seed);
+            const int pf = check_blob(f, blob, seed, had_pair ? "hadamard" : "synthetic", s);
+            failures += pf;
+            // §354 T1: a sweep names the pair it lost, so a folded entry never hides which format went bad.
+            std::printf("pair %s%s: %s\n", arg.c_str(), had_pair ? " (hadamard)" : "", pf ? "FAIL" : "ok");
+            if (pf) {
+                ++pair_failures;
+                failed_pairs += (failed_pairs.empty() ? "" : ", ") + arg + (had_pair ? " (hadamard)" : "");
+            }
             if (bench) bench_decode(f, blob, arg, s);
         }
+        if (pair_failures)
+            std::printf("native_expert_parity: %d of %zu pairs failed: %s\n",
+                        pair_failures, specs.size(), failed_pairs.c_str());
+        else if (!specs.empty())
+            std::printf("native_expert_parity: all %zu pairs passed\n", specs.size());
     } else {
         const strata::GgufModel model(strata::gguf_split_paths(argv[1]));
         std::vector<int> layers;
