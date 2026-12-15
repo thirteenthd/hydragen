@@ -126,6 +126,9 @@ public:
         int64_t rss_anon_mib = -1;
         int64_t rss_file_mib = -1;
         int64_t vm_lck_mib = -1;
+        // §401: MiB of page-cache duplicates released right after the complement was built
+        // (drop_cached_pages with keep = not pinned). 0 on the arena path and off Linux.
+        int64_t pages_released_mib = 0;
     };
     HostExpertCensus host_expert_census() const;
 
@@ -148,6 +151,7 @@ private:
     strata::core::ExpertSource* src_ = nullptr;
     HostExpertMode host_mode_ = HostExpertMode::kArena;   // set from Config at open()
     int64_t host_expert_pin_bytes_ = 0;
+    int64_t host_pages_released_bytes_ = 0;  // §401: bytes drop_cached_pages gave back at boot
     int64_t host_expert_headroom_bytes_ = 8ll << 30;
     strata::core::NativeHead head_;
     strata::core::NativeEmbed embed_;

@@ -386,6 +386,16 @@ bool ModelCore::pin_host_expert_tier(std::string& err) {
                                    : strata::core::FileExpertSource::kResidentWhatFits,
         ranked_.empty() ? nullptr : &ranked_);
     if (!pinned_ok) return false;
+    // §401: right after pin_cache_complement copied the hot prefix into anonymous pinned RAM, the
+    // identical bytes still sit in the OS page cache behind the mapping, and complement_ready_ will
+    // never read them from the mapping again - one release is free.  keep() is true for every expert
+    // the complement did NOT pin: the cold tail and the lend-tail stay warm, because discarding cold
+    // pages per read would throw away free page-cache hits in multi-turn serving.  NOT a bar-relief
+    // instrument - the §400 bars stand verbatim; this is a genuine duplicate-page win.
+    host_pages_released_bytes_ = (int64_t) file_src_->drop_cached_pages(
+        [this](int64_t layer, int64_t expert) { return !file_src_->pinned(layer, expert); });
+    std::fprintf(stderr, "hydragen v2 host tier: released %lld MiB of page-cache duplicates behind the pinned complement\n",
+                 (long long) (host_pages_released_bytes_ >> 20));
     // #577, mirrored from the shipped path (generate.cpp:11358): the buffered/unbuffered choice was made before
     // the complement existed; decide again from the RAM it really holds and the expert bytes outside it.  On a
     // 64 GiB rig this keeps the file cache (the decision prints why); on a small-RAM box it switches the tier to
@@ -401,6 +411,7 @@ ModelCore::HostExpertCensus ModelCore::host_expert_census() const {
     HostExpertCensus c;
     c.mode = host_mode_;
     c.pin_budget_bytes = host_expert_pin_bytes_;
+    c.pages_released_mib = host_pages_released_bytes_ >> 20;
     if (file_src_) {
         c.pinned_bytes = (int64_t) file_src_->pinned_bytes();
         c.resident_bytes = (int64_t) file_src_->resident_bytes();

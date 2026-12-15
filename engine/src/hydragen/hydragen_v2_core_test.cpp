@@ -8567,13 +8567,14 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
         mc.close();
         std::printf("  arm %s: pinned_mib=%lld complement_pinned=%d gguf_mode=%d ram_reads=%lld file_reads=%lld "
                     "file_read_mib=%.1f peak_rss_mib=%lld rss_anon_mib=%lld rss_file_mib=%lld "
-                    "vm_lck_mib=%lld vm_swap_mib=%lld leaks=%lld eager=%lld refusals=%lld\n",
+                    "vm_lck_mib=%lld vm_swap_mib=%lld pages_released_mib=%lld leaks=%lld eager=%lld refusals=%lld\n",
                     host_expert_mode_name(mode), (long long) (out.cen.pinned_bytes >> 20),
                     (int) out.cen.complement_pinned, (int) out.cen.gguf_mode,
                     (long long) out.cen.ram_reads, (long long) out.cen.file_reads,
                     out.cen.file_read_bytes / (1024.0 * 1024.0), (long long) out.peak_rss_mib,
                     (long long) out.cen.rss_anon_mib, (long long) out.cen.rss_file_mib,
                     (long long) out.cen.vm_lck_mib, (long long) out.vm_swap_mib,
+                    (long long) out.cen.pages_released_mib,
                     (long long) out.leaks, (long long) out.eager, (long long) out.pool_refusals);
         if (residency)
             std::printf("  arm %s residency: epochs=%lld swaps=%lld verify_checked=%lld verify_bad=%lld "

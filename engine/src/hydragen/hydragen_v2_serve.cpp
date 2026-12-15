@@ -4731,14 +4731,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "v2 serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
                              "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
                              "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld "
-                             "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld\n",
+                             "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld pages_released_mib=%lld\n",
                      host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
                      (long long) (hc2.pinned_bytes >> 20),
                      (int) hc2.complement_pinned, (int) hc2.gguf_mode,
                      (long long) hc2.ram_reads, (long long) hc2.file_reads,
                      hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib(),
                      (long long) hc2.rss_anon_mib, (long long) hc2.rss_file_mib,
-                     (long long) hc2.vm_lck_mib);
+                     (long long) hc2.vm_lck_mib, (long long) hc2.pages_released_mib);
         std::fflush(stderr);
     }
 
