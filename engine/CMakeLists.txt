@@ -660,7 +660,7 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-      # §354 T1 (§390, §391 ruling 3): the pair groups run as several balanced sweeps rather than one ctest entry per
+    # §354 T1 (§390, §391 ruling 3): the pair groups run as several balanced sweeps rather than one ctest entry per
     # pair and rather than one sweep per group.  native_expert_parity takes the pairs comma-separated, keeps each
     # pair's own seed (the seed a single-pair entry passed at argv[2], so the blob and the routing are byte-for-byte
     # the ones the folded entry ran) and prints a verdict per pair, so every pair still executes and a lost format
@@ -696,7 +696,6 @@ if(STRATA_NATIVE_EXPERTS)
       endwhile()
     endmacro()
     unset(_strata_parity_sweeps)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
