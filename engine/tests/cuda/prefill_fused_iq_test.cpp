@@ -1112,14 +1112,24 @@ int main(int argc, char** argv) {
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
-        const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
+        // §354 T1 (§390): --only may be repeated, and a pair runs when ANY filter names it.  That is what lets the
+        // disjoint format-pair entries (q50, q8d, q8gu, q6k, kq, tq) share one process: each pair still runs under
+        // the same STRATA_PF_FUSED_* posture it had in its own entry, and the fold drops no pair.
+        std::vector<std::string> only;
+        auto only_selects = [&](const char* name) {
+            for (const auto& f : only) {
+                if (std::strstr(name, f.c_str()) != nullptr) return true;
+            }
+            return false;
+        };
         for (int i = 1; i < argc; ++i)
-            if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
-        bool timing = true, ref = true;   // --no-timing, --no-ref: skip a part
+            if (std::strncmp(argv[i], "--only=", 7) == 0) only.push_back(argv[i] + 7);
+        bool timing = true, ref = true;   // --no-timing, --no-ref: skip a part (--timing asks for it back by name)
         bool edge = false;                // --edge: the tails and tile boundaries (a handful of tokens, one token, 130 / 517 / 640) of the Q5_0 pairs, for every pair
         std::vector<int> chunks = {2048, 3584, 8192};   // --chunks=A,B: the timing part's chunk sizes
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--no-timing") == 0) timing = false;
+            if (std::strcmp(argv[i], "--timing") == 0) timing = true;   // (§354 T1: the ctest entries carry --no-timing; an entry that wants the micro-benchmarks asks for it)
             if (std::strcmp(argv[i], "--no-ref") == 0) ref = false;
             if (std::strcmp(argv[i], "--edge") == 0) edge = true;
             if (std::strncmp(argv[i], "--blob-shift=", 13) == 0) g_blob_shift = std::atoi(argv[i] + 13);
@@ -1143,10 +1153,10 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i)
             if (std::strcmp(argv[i], "--bits-staged") == 0) bits = true;
         if (bits) {   // see bits_staged: tails (1, 33, 130, 517 tokens), a tile boundary and a real chunk
-            if (!only) throw std::runtime_error("--bits-staged needs --only=NAME");
+            if (only.empty()) throw std::runtime_error("--bits-staged needs --only=NAME");
             std::vector<Pair> sel;
             for (const Pair& p : pairs) {
-                if (std::string(p.name).find(only) == std::string::npos) continue;
+                if (!only_selects(p.name)) continue;
                 if (!fused::native_supported((int) p.gu, (int) p.d)) throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
                 sel.push_back(p);
             }
@@ -1157,10 +1167,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         for (const Pair& p : pairs) {
-            if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
+            if (only.empty() ? (p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) : !only_selects(p.name)) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && ((p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (only.empty() && ((p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
@@ -1169,7 +1179,7 @@ int main(int argc, char** argv) {
                 int major = 0;
                 (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
                 major = strata::cc_major_of(major);   // (STRATA_EMULATE_CC=75 on a bigger card: the pairs Turing has no kernels for are skipped as on the real card)
-                if ((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                if ((major < 8 || turing_pair || q50_pair) && (only.empty() || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             ++pairs_run;
@@ -1186,8 +1196,8 @@ int main(int argc, char** argv) {
         if (turing_only && pairs_run == 0) throw std::runtime_error("--turing: no pair has kernels on this device (the Turing set was not set up)");
         if (timing) {
             // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
-            for (const Pair& p : only ? pairs : std::vector<Pair>{pairs[0], pairs[1], pairs[4], pairs[3]}) {
-                if (only && std::string(p.name).find(only) == std::string::npos) continue;
+            for (const Pair& p : only.empty() ? pairs : std::vector<Pair>{pairs[0], pairs[1], pairs[4], pairs[3]}) {
+                if (!only.empty() && !only_selects(p.name)) continue;
                 if (!fused::native_supported((int) p.gu, (int) p.d)) continue;   // (Turing: the Q2_0 pair and the i-quant pairs the Turing set takes)
                 for (int T : chunks) timing_part(p, T, s);
             }
