@@ -758,6 +758,15 @@ int64_t basin_kv_mib(Engine& E) {
 // read pre == post == 852 MiB while the spilling stream itself held about 302 MiB (210 MiB hot window + 92 MiB
 // bulk chunk) on top of about 550 MiB of idle pinned checkpoints.  The pool figure is still measured and printed,
 // as pool_kv_mib: disclosed, just no longer the bar.
+int64_t basin_active_kv_mib(Engine& E) {
+    int64_t pages = 0;
+    for (const auto& r : E.slots) {
+        if (!r.active) continue;
+        for (const PageId p : r.sealed) if (p != kNoPage) ++pages;
+        for (const PageId p : r.cur) if (p != kNoPage) ++pages;
+    }
+    return (int64_t) ((double) pages * (double) E.geo.page_bytes / (1024.0 * 1024.0));
+}
 
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
 // the slot's tables are untouched.  A full arena is not an error: what already spilled stands, the rest stays
