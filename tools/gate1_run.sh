@@ -51,7 +51,7 @@ done
 [ -n "$BUILD_DIR" ] || { echo "gate1_run: --build-dir is required" >&2; exit 2; }
 [ -d "$BUILD_DIR" ] || { echo "gate1_run: no such build dir: $BUILD_DIR" >&2; exit 2; }
 command -v "$CTEST" >/dev/null || { echo "gate1_run: ctest not found (set CTEST=/path/to/ctest)" >&2; exit 2; }
-REPO="${REPO:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || cd "$(dirname "$0")/.." && pwd)}"
+REPO="${REPO:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))}"
 
 # ---- teardown: one process group per ctest, killed and reaped on every exit path -----------------------------
 CHILD_PGIDS=""
@@ -163,8 +163,12 @@ fi
 # measure the kernels; changing one changes no kernel, so it does not turn the families on.
 TRIGGER=""
 if [ -n "$BASE_REF" ]; then
-  CHANGED=$(git -C "$REPO" diff --name-only "$BASE_REF"..HEAD 2>/dev/null)
-  [ -z "$CHANGED" ] && CHANGED=$(git -C "$REPO" diff --name-only "$BASE_REF" HEAD 2>/dev/null)
+  # A diff that cannot run is a hard stop, not a silent "no trigger": an empty CHANGED from a failed git would
+  # otherwise skip the slow families on exactly the diffs that need them.
+  if ! CHANGED=$(git -C "$REPO" diff --name-only "$BASE_REF"..HEAD 2>/dev/null); then
+    CHANGED=$(git -C "$REPO" diff --name-only "$BASE_REF" HEAD 2>/dev/null) \
+      || { echo "GATE1 FAIL: cannot diff $BASE_REF..HEAD in $REPO (pass --base-ref a ref this checkout has, or REPO=<toplevel>)"; exit 1; }
+  fi
   TRIGGER=$(printf '%s\n' "$CHANGED" | grep -E "$PROD_RE" | grep -Ev "$HARNESS_RE" | tr '\n' ' ')
   echo "GATE1 diff: $(printf '%s\n' "$CHANGED" | grep -c .) file(s) changed vs $BASE_REF; production trigger: ${TRIGGER:-none}"
 fi
