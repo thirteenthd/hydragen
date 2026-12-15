@@ -1,17 +1,19 @@
 # T1 (§354, contract §390) — native CTest labels, parameterized-test folding, Gate 1 runner
 
-Branch `chore/test-infra-fold-354`, tip `caaac16fac833472a20ef0207a0a529ef006e065`, base `32c615110cac9168deb2b0104323ade6595b8d43`
-(§389 M2-B BasinKV certified). Measurement rig: `modelserver01.chung.lan`, tree `/var/tmp/hydragen-t1`, build
+Branch `chore/test-infra-fold-354`, base `32c615110cac9168deb2b0104323ade6595b8d43` (§389 M2-B BasinKV certified); the
+tip this packet describes is the head of the branch as pushed, mirrored on ms01 into `/var/tmp/t1-logs/banked-tip.txt`
+and checked out at `/var/tmp/hydragen-t1`. Measurement rig: `modelserver01.chung.lan`, tree `/var/tmp/hydragen-t1`, build
 `/var/tmp/hydragen-t1/build-t1`, logs `/var/tmp/t1-logs`. Boot id `42ceeb65-c248-4412-81f3-1ccde6dea3b6` — unchanged
 since dispatch, no reboot. Toolchain: `~/hydragen-experimental/.venv-build/bin` (cmake/ctest 4.4.3, ninja 1.13.2) +
 `/usr/local/cuda-13.1/bin/nvcc` (V13.1.115), `-DCMAKE_CUDA_ARCHITECTURES=86-real`, configure flags identical to the
 §389 `build-m2b` cache.
 
-## 1. Authorized file set — 5 of the 10 used
+## 1. Authorized file set — 6 of the 10 used
 
 `git diff --name-only 32c61511..HEAD`:
 
 ```
+docs/reports/report-t1.md
 engine/CMakeLists.txt
 engine/cmake/backends/cuda.cmake
 engine/src/kernels/native_expert_parity.cpp
@@ -124,28 +126,39 @@ built artifact), baseline `32c61511` vs tip `caaac16f`, all identical:
 printed nothing — 22 objects, every `.text` and `.rodata` byte-identical, in `ar t` order. Capture script
 `/var/tmp/t1-logs/t1_sections.sh`, md5 `b1f1c152ee847248c808ce92716b8b82`.
 
+Re-run at the banked tip (`/var/tmp/t1-logs/t1_tip3.sh`, md5 in `md5-drivers.txt`; zero GPU; it checks out the tip,
+prints the `32c61511..HEAD` scope, re-captures every section and re-runs both dry-runs): scope 6 files (all inside the
+authorized 10), the same four section md5s `IDENTICAL`, `G1 core manifest: 22 objects byte-identical at the tip`, and
+the three whole-artifact md5s unchanged (`f766e4587f214da98dc1148429241bfb`,
+`566593257a4676267f13cfb1075cfced`, `51375b2f42f4e01d7d32c2f3b53f6cc4`).
+
 ### G2 FULL / G3 FAST — STAGED, NOT ARMED (bank-then-arm law)
 
 Drivers staged on ms01, `bash -n` clean, md5 recorded:
 
-| driver | md5 |
+| arm driver | md5 |
 |---|---|
-| `/var/tmp/t1-logs/t1_g2_full.sh` | `46ad671768ab96f82b44b93ddb8ba92c` |
-| `/var/tmp/t1-logs/t1_g3_fast.sh` | `cdad3841a94041e76a405295c0b97f29` |
-| `/var/tmp/t1-logs/t1_stage2_build.sh` (already run) | `779f89c91528456e7cb2ae4d2cf8efcf` |
-| `/var/tmp/t1-logs/t1_setup_baseline.sh` (already run) | `1aab4c04c87fc92215ac3cb9cb3bf28e` |
+| `/var/tmp/t1-logs/t1_g2_full.sh` | `6a564c3ebe2d3c95aeae9cb4c505a1ad` |
+| `/var/tmp/t1-logs/t1_g3_fast.sh` | `25d5e31de316bae292ae35ae9fb3d264` |
+
+The supporting scripts already run (`t1_setup_baseline.sh`, `t1_stage2_build.sh`, `t1_sections.sh`, `t1_tip3.sh`) have
+their md5s listed in `/var/tmp/t1-logs/md5-drivers.txt` on the rig rather than in this packet, because that file is the
+one place their names and hashes are kept together and it is regenerated after every staging edit.
+
+Both arm drivers read the tip they must run against from `/var/tmp/t1-logs/banked-tip.txt` rather than hard-coding it,
+so their md5s stay valid across the last documentation commits; that file holds the tip coordination arms against.
 
 Quiesce pre-checks at staging time (16:12Z): no `hydragen_v2_*` process, GPU 9 MiB used / 0 % util, MemAvailable
 58 GiB, `~/g9/bench.lock` absent. Both drivers re-check all four thresholds, settle 20 s, re-check, take the bench
 lock with noclobber and a `t1-g2`/`t1-g3` holder tag, assert the tree is at the banked tip, and write a `DONE` line
 into the single status file `/var/tmp/t1-logs/g23.status` on the pass branch and on every fail branch.
 
-`tools/gate1_run.sh` (committed file md5 `27e87fbfaf022a9334c2cd68a27fe1a0`) enforces, in order: R1 quiesce; the
-partition invariant `count(-L gpu) + count(-L cpu) == count(all)` with an empty intersection; the diff-trigger law;
-Pass A `-L gpu [-LE slow_kernel] -j 1`; Pass B `-L cpu -j 8`; the failing-name set resolved through `ctest -N` of the
-same selection and asserted equal to `{ple_parity, cuda_spill_guard}` filtered to the selection; and process-group
-teardown (`setsid` per pass, TERM-then-KILL on the group, plus a scan for any surviving `watch_restarts` watcher) that
-fails the run if anything it started is alive at exit.
+`tools/gate1_run.sh` (committed blob md5 `b8870375f0cbcb8216d7369cb8105455` at tip `50f621a5`) enforces, in order:
+R1 quiesce; the partition invariant `count(-L gpu) + count(-L cpu) == count(all)` with an empty intersection; the
+diff-trigger law; Pass A `-L gpu [-LE slow_kernel] -j 1`; Pass B `-L cpu -j 8`; the failing-name set resolved through
+`ctest -N` of the same selection and asserted equal to `{ple_parity, cuda_spill_guard}` filtered to the selection; and
+process-group teardown (`setsid` per pass, TERM-then-KILL on the group, plus a scan for any surviving `watch_restarts`
+watcher) that fails the run if anything it started is alive at exit.
 
 ### Diff-trigger dry-runs — measured, zero GPU, zero tests (2026-12-15T16:2xZ, `/var/tmp/t1-logs/dry-off.out`, `dry-on.out`)
 
