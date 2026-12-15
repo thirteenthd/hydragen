@@ -8640,7 +8640,7 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
         if (ok) {
             clause(mm.cen.pinned_bytes == 0 && !mm.cen.complement_pinned, "g3.2 the mmap arm pinned a complement");
             clause(mm.cen.rss_anon_mib <= 6000, "g3.2 mmap rss_anon_mib exceeds 6,000");
-            clause(mm.cen.file_reads > 0, "g3.2 the file tier served no blobs (file_reads==0)");
+            clause(mm.cen.file_read_bytes > 0, "g3.2 the file tier served no blobs (file_read_bytes==0)");  // §403 re-anchor
             clause(mm.cen.gguf_mode, "g3.2 the pack is not reading the GGUF shards in place");
             clause(mm.leaks == 0, "g3.2 a kv leak");
             clause(mm.pool_refusals == 0, "g3.2 a pool refusal");
