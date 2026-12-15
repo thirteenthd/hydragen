@@ -233,8 +233,11 @@ echo "GATE1 selected: passA=$(count "$SELECTED") passB=$(count "$PARALLEL_TESTS"
 echo "GATE1 failing names: $(printf '%s ' $FAILED_NAMES)"
 
 # ---- the failing-name set must equal the known set, filtered to what this run selected ------------------------
+# "what this run selected" is BOTH passes: pass A ($SELECTED) and pass B ($PARALLEL_TESTS). Filtering against pass A
+# plus the cpu-labeled list instead drops any gpu;parallel known failure (measured at the 17:26:44Z G2 arm: ple_parity,
+# labeled gpu;parallel, was reported as "outside the known set" and failed an arm whose wall bar it had met).
 EXPECTED_SEL=$(printf '%s\n' $KNOWN_FAIL | sort -u | while read -r n; do
-                 if printf '%s\n' "$SELECTED" "$CPU_TESTS" | grep -qx -- "$n"; then printf '%s\n' "$n"; fi
+                 if printf '%s\n' "$SELECTED" "$PARALLEL_TESTS" | grep -qx -- "$n"; then printf '%s\n' "$n"; fi
                done | sort -u)
 UNEXPECTED=$(comm -23 <(printf '%s\n' "$FAILED_NAMES") <(printf '%s\n' "$EXPECTED_SEL") | grep . || true)
 MISSING=$(comm -13 <(printf '%s\n' "$FAILED_NAMES") <(printf '%s\n' "$EXPECTED_SEL") | grep . || true)
