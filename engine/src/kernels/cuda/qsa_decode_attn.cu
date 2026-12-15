@@ -193,6 +193,13 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
 // mapped-pinned host arena instead of the VRAM pool.  Every other instantiation (all the shipped ones)
 // compiles the HOST arms away: `HOST` is a template parameter, not a runtime test, so the shipped kernels
 // carry no extra instruction and no extra shared byte.
+// §380 (c): the host-row tag bit, the same law qsa_prompt_attn.cu:126 uses.  A row index never approaches
+// 2^40 (a 65,536-page arena tops out near 5e5), so bit 40 marks "this cell's KV lives in the mapped-pinned host
+// arena" without disturbing the index.  It is set once, when the row is built, and read by bit-test in the K and
+// V loops; in the HOST=false instantiation it is never set and every test folds away at compile time, so the
+// shipped kernels keep the instructions they had.
+constexpr long long kHostRowBit = 1ll << 40;
+
 template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool HOST = false>
 __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
@@ -249,7 +256,13 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
                     // no crash and no census line.  serve passes host_reads = nullptr, so this branch is a null
                     // check and nothing else there.
                     if (p.host_reads != nullptr) atomicAdd(p.host_reads, 1ULL);
-                    r = (h * n_kv_heads + kvh) * page_size + (cell % page_size);
+                    // §380 (c): tag the row HERE, once.  The three loops below used to re-derive host-residency
+                    // by re-reading p.page_table[ids[c0 + c] / page_size] from GLOBAL memory for every cell in
+                    // both the K loop and the V loop - 256 threads x 64 cells x 2 loops = 32,768 redundant
+                    // global loads per block per QSA layer, and they kept ids/page_table/page_size/c0 live.  That
+                    // is the tax measured on the C4 arm, where not one page was spilled: T=1 gpu 18.63 -> 18.93
+                    // ms and T=2 Lane B 38.39 -> 40.79 ms.
+                    r = ((h * n_kv_heads + kvh) * page_size + (cell % page_size)) | kHostRowBit;
                 }
             }
         }
@@ -267,12 +280,14 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
         } else {
-            const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
+            const long long raw = srow[c];
+            const bool ch = HOST && ((raw & kHostRowBit) != 0);
+            const long long rv = HOST ? (raw & ~kHostRowBit) : raw;
             float a[HPT][32];
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
-                load8_host<KV_MODE>(p, ch, false, srow[c], l * 8, k8);
+                load8_host<KV_MODE>(p, ch, false, rv, l * 8, k8);
 #pragma unroll
                 for (int j = 0; j < HPT; ++j) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
@@ -298,10 +313,12 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
-        const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
+        const long long raw = srow[c];
+        const bool ch = HOST && ((raw & kHostRowBit) != 0);
+        const long long rv = HOST ? (raw & ~kHostRowBit) : raw;
         if constexpr (REDUCE12) {
         float k8[8];
-        load8_host<KV_MODE>(p, ch, false, srow[c], lane * 8, k8);
+        load8_host<KV_MODE>(p, ch, false, rv, lane * 8, k8);
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -319,7 +336,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
-        load8_host<KV_MODE>(p, ch, false, srow[c], lane * 8, k8);
+        load8_host<KV_MODE>(p, ch, false, rv, lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
@@ -351,24 +368,26 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
-        const bool ch = HOST && (long long) p.page_table[ids[c0 + c] / page_size] <= -2;
+        const long long raw = srow[c];
+        const bool ch = HOST && ((raw & kHostRowBit) != 0);
+        const long long rv = HOST ? (raw & ~kHostRowBit) : raw;
         float v;
         if constexpr (KV_MODE == 0) {
-            v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
+            v = __half2float(__ushort_as_half(p.v_pool[rv * HD + t]));
         } else if constexpr (KV_MODE == 1) {
             if (ch) {   // §353 M2-B BasinKV: the same dequant against the mapped-pinned host arena
                 const float sc = __half2float(
-                    __ushort_as_half(p.host_v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-                v = (float) p.host_v_q[srow[c] * HD + t] * sc;
+                    __ushort_as_half(p.host_v_scale[rv * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+                v = (float) p.host_v_q[rv * HD + t] * sc;
             } else {
-                const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-                v = (float) p.v_q[srow[c] * HD + t] * sc;
+                const float sc = __half2float(__ushort_as_half(p.v_scale[rv * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+                v = (float) p.v_q[rv * HD + t] * sc;
             }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
-            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
+            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + rv * bytes_per_head) + b;
             const float d = __half2float(__ushort_as_half(blk->d));
             const int j = rem < 16 ? rem : (rem - 16);
             const uint8_t byte = blk->qs[j];

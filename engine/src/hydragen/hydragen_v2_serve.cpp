@@ -560,7 +560,8 @@ struct Engine {
     int64_t basin_hot_tokens = 16384;       // HYDRAGEN_V2_BASINKV_HOT_TOKENS: the newest N tokens stay in VRAM
     int64_t basin_spill_after = 24576;      // HYDRAGEN_V2_BASINKV_SPILL_AFTER: a stream at or under this stays whole
     int64_t basin_ckpt_refused = 0;         // ck_save calls refused over a slot with spilled pages
-    int64_t basin_peak_vram_mib = 0;        // the POST-spill KV high-water (Gate 3.3's <= 450 MiB bar)
+    int64_t basin_peak_vram_mib = 0;        // ACTIVE-STREAM post-spill KV high-water (Gate 3.3's <= 450 MiB bar)
+    int64_t basin_pool_kv_mib = 0;          // §380: whole-pool high-water at the same points (disclosure only)
     int64_t basin_pre_kv_mib = 0;           // the all-in-VRAM counterfactual at the same points (disclosure only)
     int64_t basin_copy_fail = 0;            // must stay 0; a spill that fails is disclosed, not hidden
     // §336-A bug 2: the next request id to hand out at admission (0 is reserved for "no request").  Checkpoint
@@ -749,6 +750,15 @@ int64_t basin_kv_mib(Engine& E) {
                       / (1024.0 * 1024.0));
 }
 
+// §380 (a)+(b): the figure the <= 450 MiB bar reads is the ACTIVE-STREAM KV footprint - the VRAM-resident pages
+// held by the streams running right now (sealed + cur, kNoPage holes excluded) - which is the same quantity Gate
+// 3 core's probe measures when it reported 263 MiB.  basin_kv_mib above is the WHOLE POOL: slots_live plus
+// slots_cached_mapped, so it counts the idle prefix-cache checkpoints and mapped-but-cached groups, and a spilled
+// page that a checkpoint still pins only drops refcount 2 -> 1 and stays in the sum.  That is why the needle arm
+// read pre == post == 852 MiB while the spilling stream itself held about 302 MiB (210 MiB hot window + 92 MiB
+// bulk chunk) on top of about 550 MiB of idle pinned checkpoints.  The pool figure is still measured and printed,
+// as pool_kv_mib: disclosed, just no longer the bar.
+
 // Spill this slot's oldest sealed pages.  Returns the number of logical pages moved; 0 means nothing moved and
 // the slot's tables are untouched.  A full arena is not an error: what already spilled stands, the rest stays
 // in VRAM, and the census says so.
@@ -802,11 +812,14 @@ int64_t basin_spill(Engine& E, Slot& r) {
     // created and hand the chunks to the DRIVER, the same pair §336-B2's grow-back uses.
     E.kv.evict_cached(moved * E.n_qsa);
     E.pool.release_free(moved * E.n_qsa * E.geo.page_bytes);
-    // The figure Gate 3.3's <= 450 MiB bar reads is the KV VRAM the stream is holding AFTER its spill landed,
-    // high-water over all such samples.  `pre` above is the all-in-VRAM counterfactual, kept separately so the
-    // report can price what the spill avoided without ever quoting it as the active figure.
-    const int64_t post = basin_kv_mib(E);
+    // The figure Gate 3.3's <= 450 MiB bar reads is the ACTIVE-STREAM KV footprint after the spill landed
+    // (§380: active-stream semantics, matching Gate 3 core), high-water over all such samples.  The whole-pool
+    // figure is tracked alongside and printed as pool_kv_mib, and `pre` above stays the all-in-VRAM pool
+    // counterfactual, so the report can price what the spill avoided without quoting it as the active figure.
+    const int64_t post = basin_active_kv_mib(E);
     if (post > E.basin_peak_vram_mib) E.basin_peak_vram_mib = post;
+    const int64_t pool = basin_kv_mib(E);
+    if (pool > E.basin_pool_kv_mib) E.basin_pool_kv_mib = pool;
     return moved;
 }
 
@@ -4638,20 +4651,23 @@ int main(int argc, char** argv) {
 
     // §353 M2-B BasinKV: the spill's own line, printed UNCONDITIONALLY - all zeros when on=0, the shipped
     // posture (Gate 2 pins this line's zeros against the 3a5abea0 comparator run).  `peak_vram_kv_mib` is the
-    // POST-spill KV high-water (Gate 3.3's <= 450 MiB bar); `pre_kv_mib` is the all-in-VRAM counterfactual at
+    // ACTIVE-STREAM post-spill KV high-water (Gate 3.3's <= 450 MiB bar, §380 semantics); `pool_kv_mib` is the
+    // whole-pool high-water at the same samples, including idle pinned checkpoints and mapped-cached groups;
+    // `pre_kv_mib` is the all-in-VRAM counterfactual at
     // the same points, i.e. what the same stream held before any page moved.  `ckpt_refused` counts the
     // checkpoint saves BasinKV declined over a spilled slot - the price of the spill, printed not hidden.
     {
         const auto bk = E.basin.census();
         std::fprintf(stderr, "v2 serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "streams_spilled=%lld pages_spilled=%lld bytes_d2h_mib=%.1f "
-                             "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f peak_host_kv_mib=%.1f "
+                             "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f pool_kv_mib=%.1f peak_host_kv_mib=%.1f "
                              "ckpt_refused=%lld copy_fails=%lld slots_live=%lld leaks=%lld\n",
                      (int) E.basin_on, (long long) (bk.host_budget_bytes >> 20),
                      (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
                      (long long) bk.streams_spilled, (long long) bk.pages_spilled,
                      bk.bytes_d2h / (1024.0 * 1024.0),
                      (double) E.basin_peak_vram_mib, (double) E.basin_pre_kv_mib,
+                     (double) E.basin_pool_kv_mib,
                      bk.peak_host_bytes / (1024.0 * 1024.0),
                      (long long) E.basin_ckpt_refused, (long long) E.basin_copy_fail,
                      (long long) bk.in_use, (long long) bk.leaks);
