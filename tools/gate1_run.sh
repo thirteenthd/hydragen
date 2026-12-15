@@ -156,7 +156,7 @@ RUN_SLOW=0
 [ $FULL_SLOW -eq 1 ] && RUN_SLOW=1
 [ -n "$TRIGGER" ] && RUN_SLOW=1
 if [ $RUN_SLOW -eq 1 ]; then
-  echo "GATE1 pass A: ctest -L gpu -j 1 (slow_kernel INCLUDED: $([ $FULL_SLOW -eq 1 ] && echo --full-slow-kernel)${TRIGGER:+, changed: $TRIGGER})"
+  echo "GATE1 pass A: ctest -L gpu -j 1 (slow_kernel INCLUDED$([ $FULL_SLOW -eq 1 ] && echo ' via --full-slow-kernel')${TRIGGER:+, changed: $TRIGGER})"
 else
   echo "GATE1 pass A: ctest -L gpu -LE slow_kernel -j 1 (fast path: no production kernel/prefill change since ${BASE_REF:-<no base-ref>})"
 fi
