@@ -4721,19 +4721,24 @@ int main(int argc, char** argv) {
 
     // §355 M2-C: the host expert tier's own line, printed UNCONDITIONALLY - mode=arena with all-zero tier
     // fields is the shipped posture (the FileExpertSource does not exist there), and Gate 2 pins that shape
-    // against the 5afb601e comparator.  `pinned_mib` is the kHybrid complement's registered prefix;
-    // `peak_rss_mib` is VmHWM - the process's own peak resident set, the number that separates the ~44 GiB
-    // pinned arena from the capped hybrid complement, and it is printed in every mode.
+    // against the 5afb601e comparator.  `pinned_mib` is the kHybrid complement's registered prefix.
+    // §400: `peak_rss_mib` stays disclosed (VmHWM is a process-lifetime latch), and the line adds the
+    // LIVE fields - rss_anon (the pinned complement and the arena are anonymous pages), rss_file (the
+    // mapped expert files' touched pages), vm_lck (the page-locked footprint).  This block runs after
+    // the serving work and strictly before E.mc.close(): the sampling law.
     {
         const auto hc2 = E.mc.host_expert_census();
         std::fprintf(stderr, "v2 serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
                              "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
-                             "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld\n",
+                             "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld "
+                             "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld\n",
                      host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
                      (long long) (hc2.pinned_bytes >> 20),
                      (int) hc2.complement_pinned, (int) hc2.gguf_mode,
                      (long long) hc2.ram_reads, (long long) hc2.file_reads,
-                     hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib());
+                     hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib(),
+                     (long long) hc2.rss_anon_mib, (long long) hc2.rss_file_mib,
+                     (long long) hc2.vm_lck_mib);
         std::fflush(stderr);
     }
 

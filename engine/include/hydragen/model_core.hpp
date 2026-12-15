@@ -119,6 +119,13 @@ public:
         int64_t ram_reads = 0;             ///< blobs served from the pinned complement
         int64_t file_reads = 0;            ///< blobs read from the mapped files
         uint64_t file_read_bytes = 0;      ///< bytes those reads (and the prompt path's copies) moved
+        // §400 (M2-C ruling): the live process-memory fields, sampled at the census call - which
+        // the sampling law puts while the tier is open, after serving work, before close().  The
+        // pinned complement and the arena live in rss_anon; the gguf_mode cold tail's touched pages
+        // live in rss_file; the page-locked footprint is vm_lck.  -1 where unreadable.
+        int64_t rss_anon_mib = -1;
+        int64_t rss_file_mib = -1;
+        int64_t vm_lck_mib = -1;
     };
     HostExpertCensus host_expert_census() const;
 
@@ -163,5 +170,22 @@ bool parse_host_expert_mode(const std::string& s, ModelCore::HostExpertMode& out
 /// peak working set on Windows, -1 where neither is readable.  This is the number the host-tier
 /// census line reports: the pinned arena and the pinned complement both live in it.
 int64_t process_peak_rss_mib();
+
+/// §400 (M2-C ruling, Option (a) upgraded): the process's live memory accounting from
+/// /proc/self/status.  VmHWM is a process-lifetime latch - one process that has already run an
+/// arena leg reports the arena's peak on every later leg - so the host-tier bars bind the LIVE
+/// fields instead: rss_anon (the pinned complement and the arena are anonymous pages), rss_file
+/// (the mapped expert files' touched pages), vm_lck (the page-locked footprint), vm_swap.
+/// Sampled while the tier is open, after serving work, strictly before close().  -1 where a
+/// field is unreadable; on Windows vm_hwm is the peak working set and rss_anon the current one,
+/// the rest 0 (the gates instrument Linux builds).
+struct ProcessMemMiB {
+    int64_t vm_hwm = -1;
+    int64_t rss_anon = -1;
+    int64_t rss_file = -1;
+    int64_t vm_lck = -1;
+    int64_t vm_swap = -1;
+};
+ProcessMemMiB process_mem_mib();
 
 }  // namespace hydragen

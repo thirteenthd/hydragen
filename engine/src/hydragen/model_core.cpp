@@ -410,6 +410,12 @@ ModelCore::HostExpertCensus ModelCore::host_expert_census() const {
         c.file_reads = file_src_->file_reads();
         c.file_read_bytes = file_src_->file_read_bytes();
     }
+    // §400: the live process-memory fields, sampled here - the sampling law is the caller's, and
+    // both the serve census and the probe legs call this while the tier is still open.
+    const ProcessMemMiB pm = process_mem_mib();
+    c.rss_anon_mib = pm.rss_anon;
+    c.rss_file_mib = pm.rss_file;
+    c.vm_lck_mib = pm.vm_lck;
     return c;
 }
 
@@ -429,27 +435,47 @@ bool parse_host_expert_mode(const std::string& s, ModelCore::HostExpertMode& out
     return false;
 }
 
-int64_t process_peak_rss_mib() {
+ProcessMemMiB process_mem_mib() {
+    ProcessMemMiB m;
 #if defined(__linux__)
-    // VmHWM: the peak resident set the KERNEL accounted for this process - anonymous pinned pages AND
-    // the mapped expert files' resident pages.  That is the number the host-tier bars are written against.
+    // One pass over /proc/self/status.  VmHWM is the peak the kernel latched for the whole process
+    // lifetime; RssAnon/RssFile/VmLck/VmSwap are the live values at this instant - which is why the
+    // §400 sampling law puts the census (and the probe legs) while the tier is open, after serving
+    // work, strictly before close(): a post-close sample would report the torn-down tier.
     std::FILE* f = std::fopen("/proc/self/status", "r");
-    if (f == nullptr) return -1;
+    if (f == nullptr) return m;
     char line[256];
-    int64_t kb = -1;
     while (std::fgets(line, sizeof line, f)) {
-        if (std::strncmp(line, "VmHWM:", 6) == 0) { kb = std::atoll(line + 6); break; }
+        int64_t* out = nullptr;
+        if      (std::strncmp(line, "VmHWM:",    6) == 0) out = &m.vm_hwm;
+        else if (std::strncmp(line, "RssAnon:",  8) == 0) out = &m.rss_anon;
+        else if (std::strncmp(line, "RssFile:",  8) == 0) out = &m.rss_file;
+        else if (std::strncmp(line, "VmLck:",    6) == 0) out = &m.vm_lck;
+        else if (std::strncmp(line, "VmSwap:",   7) == 0) out = &m.vm_swap;
+        if (out != nullptr) *out = std::atoll(line + std::strcspn(line, "0123456789")) / 1024;
     }
     std::fclose(f);
-    return kb < 0 ? -1 : kb / 1024;
+    return m;
 #elif defined(_WIN32)
-    // K32GetProcessMemoryInfo lives in kernel32 - no psapi import library needed.
+    // K32GetProcessMemoryInfo lives in kernel32 - no psapi import library needed.  The gates
+    // instrument Linux builds; Windows reports the working-set pair and zeroes the rest.
     PROCESS_MEMORY_COUNTERS pmc{};
-    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return -1;
-    return (int64_t) (pmc.PeakWorkingSetSize >> 20);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return m;
+    m.vm_hwm   = (int64_t) (pmc.PeakWorkingSetSize >> 20);
+    m.rss_anon = (int64_t) (pmc.WorkingSetSize >> 20);
+    m.rss_file = 0;
+    m.vm_lck   = 0;
+    m.vm_swap  = 0;
+    return m;
 #else
-    return -1;
+    return m;
 #endif
+}
+
+int64_t process_peak_rss_mib() {
+    // VmHWM: the peak resident set the KERNEL accounted for this process - anonymous pinned pages AND
+    // the mapped expert files' resident pages.  That is the number the host-tier census line reports.
+    return process_mem_mib().vm_hwm;
 }
 
 std::string ModelCore::describe_census() const {

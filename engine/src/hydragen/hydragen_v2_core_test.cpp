@@ -1707,6 +1707,11 @@ static void test_m2c_host_experts() {
     CHECK(err.empty(), "the no-op pin left an error string");
     const int64_t rss = process_peak_rss_mib();
     CHECK(rss > 0, "process_peak_rss_mib returned %lld", (long long) rss);
+    // §400: the live fields the gate bars bind.  A loaded test process always has anonymous pages.
+    const ProcessMemMiB pm = process_mem_mib();
+    CHECK(pm.rss_anon > 0, "process_mem_mib rss_anon returned %lld", (long long) pm.rss_anon);
+    CHECK(pm.vm_hwm >= pm.rss_anon, "process_mem_mib vm_hwm %lld below rss_anon %lld",
+          (long long) pm.vm_hwm, (long long) pm.rss_anon);
     OK("m2c host_experts: default arena/0/8GiB, parser accepts exactly arena|hybrid|mmap and refuses the "
        "rest, unloaded census all-zero with a no-op pin, VmHWM readable");
 }
@@ -8314,13 +8319,15 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
 // g3.1  the hybrid host tier (FileExpertSource + a pinned-hot complement of `pin_mib`) against the shipped
 //       arena, same 2,048-token prefill + 32 decode tokens in ONE process: 32/32 tokens, logits bit-exact
 //       (max_abs_diff 0.000e+00), ram_reads>0 AND file_reads>0 (both host tiers genuinely read),
-//       pinned_mib<=16,448, peak_rss_mib<=26,000 (the arena arm's own VmHWM is reported beside it), 0 leaks.
+//       pinned_mib<=16,448, rss_anon_mib<=22,000 and vm_swap_mib==0 (§400: the LIVE fields, sampled
+//       while the arm's stack is open - VmHWM is a process-lifetime latch, so peak_rss and rss_file
+//       are disclosed, not bound; the arena arm's live rss_anon is printed beside them), 0 leaks.
 // g3.2  the pure-mmap posture: no complement is pinned (pinned_mib==0) and the cold tail is genuinely read
 //       (file_reads>0) - the bulk pass's bounce ring and the residency staging against an UNPINDED source in
-//       gguf_mode - 0 leaks.
+//       gguf_mode - rss_anon_mib<=6,000 (§400), 0 leaks.
 // g3.3  hybrid + the §331d adaptation law at cadence 1 + the RES_ASYNC publish path: 64 decode windows,
 //       verify_bad==0 (the read-backs say the bytes in the slots ARE the source bytes), plan_rejects==0,
-//       leaks==0, pinned_mib<=16,448.
+//       leaks==0, pinned_mib<=16,448, rss_anon_mib<=22,000 (§400).
 //
 // The arms rebuild the whole stack (ModelCore, pool, kv, states, hook, executor): the host tier is the thing
 // under test, so it is the thing that gets torn down and opened again.  In g3.1 the hybrid arm runs FIRST -
@@ -8346,7 +8353,7 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
         std::vector<float> logits;
         ModelCore::HostExpertCensus cen;
         ResidencyService::Stats res{};
-        int64_t peak_rss_mib = 0, leaks = 0, eager = 0, pool_refusals = 0;
+        int64_t peak_rss_mib = 0, vm_swap_mib = 0, leaks = 0, eager = 0, pool_refusals = 0;
     };
 
     auto run_arm = [&](ModelCore::HostExpertMode mode, int64_t pin_bytes, bool residency,
@@ -8534,12 +8541,18 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
                         ++r.pos;
                     }
                 }
-                // The arm's own numbers, read while its stack is still open.
+                // The arm's own numbers, read while its stack is still open (§400 sampling law:
+                // after serving work, strictly before mc.close() below - VmHWM is a process-lifetime
+                // latch, so the LIVE fields from the census and the live VmSwap are the instruments).
                 out.cen = mc.host_expert_census();
                 out.res = hook.residency_stats();
                 out.eager = hook.census().eager_fallbacks;
                 out.leaks = kv.census().leaks;
-                out.peak_rss_mib = process_peak_rss_mib();
+                {
+                    const ProcessMemMiB pm = process_mem_mib();
+                    out.peak_rss_mib = pm.vm_hwm;
+                    out.vm_swap_mib = pm.vm_swap;
+                }
                 out.ok = ok;
                 release_current();
                 hook.unbind_stream(0);
@@ -8553,11 +8566,14 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
         pool.close();
         mc.close();
         std::printf("  arm %s: pinned_mib=%lld complement_pinned=%d gguf_mode=%d ram_reads=%lld file_reads=%lld "
-                    "file_read_mib=%.1f peak_rss_mib=%lld leaks=%lld eager=%lld refusals=%lld\n",
+                    "file_read_mib=%.1f peak_rss_mib=%lld rss_anon_mib=%lld rss_file_mib=%lld "
+                    "vm_lck_mib=%lld vm_swap_mib=%lld leaks=%lld eager=%lld refusals=%lld\n",
                     host_expert_mode_name(mode), (long long) (out.cen.pinned_bytes >> 20),
                     (int) out.cen.complement_pinned, (int) out.cen.gguf_mode,
                     (long long) out.cen.ram_reads, (long long) out.cen.file_reads,
                     out.cen.file_read_bytes / (1024.0 * 1024.0), (long long) out.peak_rss_mib,
+                    (long long) out.cen.rss_anon_mib, (long long) out.cen.rss_file_mib,
+                    (long long) out.cen.vm_lck_mib, (long long) out.vm_swap_mib,
                     (long long) out.leaks, (long long) out.eager, (long long) out.pool_refusals);
         if (residency)
             std::printf("  arm %s residency: epochs=%lld swaps=%lld verify_checked=%lld verify_bad=%lld "
@@ -8598,11 +8614,18 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
             clause(hyb.cen.file_reads > 0, "g3.1 the mmap cold tail served no blobs (file_reads==0)");
             clause(hyb.cen.complement_pinned, "g3.1 the hybrid arm carries no pinned complement");
             clause(hyb.cen.pinned_bytes <= 16448ll * MiB, "g3.1 pinned complement exceeds 16,448 MiB");
-            clause(hyb.peak_rss_mib <= 26000, "g3.1 hybrid peak_rss_mib exceeds 26,000");
+            // §400 bars: the LIVE fields, sampled while the arm's stack is open.  peak_rss (VmHWM)
+            // and rss_file stay disclosed below - the mapped cold tail's pages are kernel-reclaimable
+            // page cache, the arena's footprint is not; rss_anon is the number that separates them.
+            clause(hyb.cen.rss_anon_mib <= 22000, "g3.1 hybrid rss_anon_mib exceeds 22,000");
+            clause(hyb.vm_swap_mib == 0, "g3.1 hybrid vm_swap_mib is not zero");
             clause(hyb.leaks == 0 && arena.leaks == 0, "g3.1 a kv leak");
             clause(hyb.pool_refusals == 0 && arena.pool_refusals == 0, "g3.1 a pool refusal");
-            std::printf("  reference: arena arm peak_rss_mib=%lld (the ~44,000 the bar is written against)\n",
-                        (long long) arena.peak_rss_mib);
+            std::printf("  reference: arena arm live rss_anon_mib=%lld peak_rss_mib=%lld (the ~44,000 the bars are written against)\n",
+                        (long long) arena.cen.rss_anon_mib, (long long) arena.peak_rss_mib);
+            std::printf("  disclosed: hybrid peak_rss_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld\n",
+                        (long long) hyb.peak_rss_mib, (long long) hyb.cen.rss_file_mib,
+                        (long long) hyb.cen.vm_lck_mib);
         }
     }
 
@@ -8615,6 +8638,7 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
         clause(ok, "g3.2 the mmap arm did not complete");
         if (ok) {
             clause(mm.cen.pinned_bytes == 0 && !mm.cen.complement_pinned, "g3.2 the mmap arm pinned a complement");
+            clause(mm.cen.rss_anon_mib <= 6000, "g3.2 mmap rss_anon_mib exceeds 6,000");
             clause(mm.cen.file_reads > 0, "g3.2 the file tier served no blobs (file_reads==0)");
             clause(mm.cen.gguf_mode, "g3.2 the pack is not reading the GGUF shards in place");
             clause(mm.leaks == 0, "g3.2 a kv leak");
@@ -8635,6 +8659,7 @@ int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int
             clause(hyb.res.plan_rejects == 0, "g3.3 the residency planner rejected a swap");
             clause(hyb.leaks == 0, "g3.3 a kv leak");
             clause(hyb.cen.pinned_bytes <= 16448ll * MiB, "g3.3 pinned complement exceeds 16,448 MiB");
+            clause(hyb.cen.rss_anon_mib <= 22000, "g3.3 hybrid rss_anon_mib exceeds 22,000");
             clause(hyb.cen.complement_pinned, "g3.3 the hybrid arm carries no pinned complement");
             clause(hyb.pool_refusals == 0, "g3.3 a pool refusal");
         }
