@@ -4000,6 +4000,31 @@ int main(int argc, char** argv) {
     mc.native_shards = {o.native_gguf};
     if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
     mc.expert_profile = o.expert_profile;
+    // §355 M2-C: the host expert tier posture.  HYDRAGEN_V2_HOST_EXPERT_MODE defaults to `arena` - the
+    // shipped posture, where the FileExpertSource is never even constructed.  An unknown value REFUSES the
+    // boot loudly instead of silently downgrading: a board that believes it is running hybrid while it is
+    // running arena is the class of error this ledger keeps paying for.  PIN_MIB bounds the kHybrid
+    // pinned-hot complement (0 = pin what fits the free RAM minus HEADROOM_MIB); both knobs are inert at
+    // mode=arena, and the boot prints the arm it is taking.
+    {
+        const char* hv = std::getenv("HYDRAGEN_V2_HOST_EXPERT_MODE");
+        const std::string want = (hv && *hv) ? hv : "arena";
+        ModelCore::HostExpertMode hm;
+        if (!parse_host_expert_mode(want, hm)) {
+            std::fprintf(stderr, "ERR host_expert_mode: HYDRAGEN_V2_HOST_EXPERT_MODE='%s' is not one of "
+                                 "arena|hybrid|mmap\n", want.c_str());
+            return 3;
+        }
+        mc.host_expert_mode = hm;
+        mc.host_expert_pin_bytes = env_i64("HYDRAGEN_V2_HOST_EXPERT_PIN_MIB", 0) * (1ll << 20);
+        if (mc.host_expert_pin_bytes < 0) mc.host_expert_pin_bytes = 0;
+        mc.host_expert_headroom_bytes = env_i64("HYDRAGEN_V2_HOST_EXPERT_HEADROOM_MIB", 8192) * (1ll << 20);
+        if (mc.host_expert_headroom_bytes < 0) mc.host_expert_headroom_bytes = 0;
+        std::fprintf(stderr, "v2 serve host_experts arm: mode=%s pin_mib=%lld headroom_mib=%lld\n",
+                     host_expert_mode_name(hm), (long long) (mc.host_expert_pin_bytes >> 20),
+                     (long long) (mc.host_expert_headroom_bytes >> 20));
+        std::fflush(stderr);
+    }
     // §336-C1 (1): the sm_86 exact-switch table.  engine/src/core/nv_defaults.cpp:39-44 is the source of truth
     // for the shipped path, where generate.cpp:4118 calls apply_nv_defaults before the model opens; the v2
     // serve never called it, so the v2 core has been running decode with six exact switches off.  These six
@@ -4272,6 +4297,12 @@ int main(int argc, char** argv) {
             { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
         if (!E.mc.fill_expert_tier(E.err))
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
+        // §355 M2-C: the profile-ranked pinned-hot host complement, immediately after the fill -
+        // pin_cache_complement defines the complement as the experts NO VRAM slot holds and refuses until
+        // the tier is fully filled (expert_source.cpp:3583).  kArena and kMmap no-op and return true, so
+        // the shipped path pays one virtual-free branch and prints nothing new.
+        if (!E.mc.pin_host_expert_tier(E.err))
+            { std::fprintf(stderr, "ERR host expert pin: %s\n", E.err.c_str()); return 3; }
     }
     if (!E.hook.open(E.mc, E.kv, E.states, hc, E.err)) { std::fprintf(stderr, "ERR hook open: %s\n", E.err.c_str()); return 3; }
     // §353 M2-B BasinKV: wire the host arenas into the hook.  With the switch off the arena is closed and this
@@ -4680,6 +4711,24 @@ int main(int argc, char** argv) {
                      bk.peak_host_bytes / (1024.0 * 1024.0),
                      (long long) E.basin_ckpt_refused, (long long) E.basin_copy_fail,
                      (long long) bk.in_use, (long long) bk.leaks);
+        std::fflush(stderr);
+    }
+
+    // §355 M2-C: the host expert tier's own line, printed UNCONDITIONALLY - mode=arena with all-zero tier
+    // fields is the shipped posture (the FileExpertSource does not exist there), and Gate 2 pins that shape
+    // against the 5afb601e comparator.  `pinned_mib` is the kHybrid complement's registered prefix;
+    // `peak_rss_mib` is VmHWM - the process's own peak resident set, the number that separates the ~44 GiB
+    // pinned arena from the capped hybrid complement, and it is printed in every mode.
+    {
+        const auto hc2 = E.mc.host_expert_census();
+        std::fprintf(stderr, "v2 serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
+                             "resident_mib=%lld complement_pinned=%d gguf_mode=%d ram_reads=%lld "
+                             "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld\n",
+                     host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
+                     (long long) (hc2.pinned_bytes >> 20), (long long) (hc2.resident_bytes >> 20),
+                     (int) hc2.complement_pinned, (int) hc2.gguf_mode,
+                     (long long) hc2.ram_reads, (long long) hc2.file_reads,
+                     hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib());
         std::fflush(stderr);
     }
 

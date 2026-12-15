@@ -1670,6 +1670,47 @@ static void test_pf_gdn_tiling() {
     stride_law(18480);   // the full Gate 4 prompt length: 8x2048 + 1984 + 112
 }
 
+// §355 M2-C: the host expert tier's opt-in law, CPU side.  The default is the shipped posture in every
+// field; the parser accepts exactly the three names and refuses everything else (a serve boot that
+// silently downgraded `hybrid` to `arena` would run a 40 GiB arena on a board that asked for 24); an
+// unloaded ModelCore's census is all zeros with mode=arena, and its pin call is the no-op the serve
+// call site relies on.  The VmHWM instrument must read a positive number on every supported host.
+static void test_m2c_host_experts() {
+    std::printf("[m2c host_experts]\n");
+    ModelCore::Config d;
+    CHECK(d.host_expert_mode == ModelCore::HostExpertMode::kArena,
+          "the default host expert mode is not arena");
+    CHECK(d.host_expert_pin_bytes == 0, "the default host expert pin budget is not 0 (what-fits)");
+    CHECK(d.host_expert_headroom_bytes == (8ll << 30), "the default host expert headroom is not 8 GiB");
+    ModelCore::HostExpertMode m = ModelCore::HostExpertMode::kMmap;
+    CHECK(parse_host_expert_mode("arena", m) && m == ModelCore::HostExpertMode::kArena, "\"arena\" did not parse");
+    CHECK(parse_host_expert_mode("hybrid", m) && m == ModelCore::HostExpertMode::kHybrid, "\"hybrid\" did not parse");
+    CHECK(parse_host_expert_mode("mmap", m) && m == ModelCore::HostExpertMode::kMmap, "\"mmap\" did not parse");
+    const char* bad[] = {"", "Arena", "HYBRID", "hyb", "mmaps", "arena ", "0", "1", "hybrid mode"};
+    for (const char* s : bad) {
+        ModelCore::HostExpertMode t = ModelCore::HostExpertMode::kArena;
+        CHECK(!parse_host_expert_mode(s, t), "\"%s\" parsed as a host expert mode", s);
+        CHECK(t == ModelCore::HostExpertMode::kArena, "\"%s\" moved the out-param", s);
+    }
+    CHECK(std::strcmp(host_expert_mode_name(ModelCore::HostExpertMode::kArena), "arena") == 0, "arena's name");
+    CHECK(std::strcmp(host_expert_mode_name(ModelCore::HostExpertMode::kHybrid), "hybrid") == 0, "hybrid's name");
+    CHECK(std::strcmp(host_expert_mode_name(ModelCore::HostExpertMode::kMmap), "mmap") == 0, "mmap's name");
+    ModelCore mc;
+    const auto c = mc.host_expert_census();
+    CHECK(c.mode == ModelCore::HostExpertMode::kArena, "an unloaded ModelCore's census is not arena");
+    CHECK(c.pin_budget_bytes == 0 && c.pinned_bytes == 0 && c.resident_bytes == 0,
+          "an unloaded ModelCore's census carries pin bytes");
+    CHECK(!c.complement_pinned && !c.gguf_mode, "an unloaded ModelCore reports a complement or gguf_mode");
+    CHECK(c.ram_reads == 0 && c.file_reads == 0 && c.file_read_bytes == 0, "an unloaded census carries reads");
+    std::string err;
+    CHECK(mc.pin_host_expert_tier(err), "pin_host_expert_tier on an unloaded arena core must no-op true");
+    CHECK(err.empty(), "the no-op pin left an error string");
+    const int64_t rss = process_peak_rss_mib();
+    CHECK(rss > 0, "process_peak_rss_mib returned %lld", (long long) rss);
+    OK("m2c host_experts: default arena/0/8GiB, parser accepts exactly arena|hybrid|mmap and refuses the "
+       "rest, unloaded census all-zero with a no-op pin, VmHWM readable");
+}
+
 // §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
 // This walks the exact 352 Gate 4 sequence: seal, BARE release (the shipped end_slot bug leaves the key filed
 // against a mapped cached slot), alloc_page recycles the slot for another conversation, and every read site
@@ -1766,6 +1807,7 @@ int unit_tests() {
     test_m5a2_pingpong_math();
     test_state_io_service();
     test_basin_kv();
+    test_m2c_host_experts();
     test_paged_kv_slot_gen();
     test_pf_gdn_tiling();
     sync_check("the end of the unit suite");
@@ -8267,6 +8309,341 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
     return fails ? 1 : 0;
 }
 
+// ------------------------------------------ §355 M2-C: the host expert tier probe (gate 3 g3.1/g3.2/g3.3)
+//
+// g3.1  the hybrid host tier (FileExpertSource + a pinned-hot complement of `pin_mib`) against the shipped
+//       arena, same 2,048-token prefill + 32 decode tokens in ONE process: 32/32 tokens, logits bit-exact
+//       (max_abs_diff 0.000e+00), ram_reads>0 AND file_reads>0 (both host tiers genuinely read),
+//       pinned_mib<=16,448, peak_rss_mib<=26,000 (the arena arm's own VmHWM is reported beside it), 0 leaks.
+// g3.2  the pure-mmap posture: no complement is pinned (pinned_mib==0) and the cold tail is genuinely read
+//       (file_reads>0) - the bulk pass's bounce ring and the residency staging against an UNPINDED source in
+//       gguf_mode - 0 leaks.
+// g3.3  hybrid + the §331d adaptation law at cadence 1 + the RES_ASYNC publish path: 64 decode windows,
+//       verify_bad==0 (the read-backs say the bytes in the slots ARE the source bytes), plan_rejects==0,
+//       leaks==0, pinned_mib<=16,448.
+//
+// The arms rebuild the whole stack (ModelCore, pool, kv, states, hook, executor): the host tier is the thing
+// under test, so it is the thing that gets torn down and opened again.  In g3.1 the hybrid arm runs FIRST -
+// VmHWM is the high-water mark of the process lifetime, so the hybrid arm's reading is the hybrid arm's
+// number, taken before the arena arm's 40 GiB raises the peak.
+int m2c_host_tier_probe_mode(int phase, int64_t pin_mib, int64_t prompt_len, int64_t decode_tok,
+                             int64_t windows) {
+    std::printf("== 355 M2-C host-tier probe (phase=%d pin_mib=%lld prompt=%lld decode=%lld windows=%lld) ==\n",
+                phase, (long long) pin_mib, (long long) prompt_len, (long long) decode_tok,
+                (long long) windows);
+    if (prompt_len < 64 || prompt_len % 64) { std::printf("--m2c-prompt wants a positive multiple of 64\n"); return 2; }
+    if (decode_tok < 1 || windows < 1) { std::printf("--m2c-decode/--m2c-windows want positive counts\n"); return 2; }
+    int64_t fails = 0;
+    auto clause = [&](bool ok, const char* what) {
+        if (!ok) { ++fails; std::printf("  FAIL: %s\n", what); }
+        else std::printf("  ok: %s\n", what);
+    };
+    const int64_t P64 = 64;   // the probe's own page law: prompts are page multiples (the m2b probe's P)
+
+    struct ArmResult {
+        bool ok = false;
+        std::vector<int32_t> toks;
+        std::vector<float> logits;
+        ModelCore::HostExpertCensus cen;
+        ResidencyService::Stats res{};
+        int64_t peak_rss_mib = 0, leaks = 0, eager = 0, pool_refusals = 0;
+    };
+
+    auto run_arm = [&](ModelCore::HostExpertMode mode, int64_t pin_bytes, bool residency,
+                       int64_t n_decode, ArmResult& out) -> bool {
+        std::string err;
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.pack_dir = g_pack_dir;
+        mcfg.native_shards = {g_native_gguf, g_ple_gguf};
+        mcfg.expert_profile = g_expert_profile;
+        mcfg.host_expert_mode = mode;
+        mcfg.host_expert_pin_bytes = pin_bytes;
+        if (!mc.open(mcfg, err)) {
+            std::printf("  ARM %s MODEL LOAD FAIL: %s\n", host_expert_mode_name(mode), err.c_str());
+            return false;
+        }
+        const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+        if (!err.empty()) { std::printf("  ARM %s geometry: %s\n", host_expert_mode_name(mode), err.c_str()); mc.close(); return false; }
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        VramPool pool;
+        if (!pool.open((int64_t) free_b - 640 * MiB, 0, err)) {
+            std::printf("  ARM %s pool open: %s\n", host_expert_mode_name(mode), err.c_str()); mc.close(); return false;
+        }
+        PagedKvPool kv;
+        bool ok = kv.open(geo, pool, 65536, err);
+        StreamStatePool states;
+        if (ok) ok = states.open(kCompiledGeometry, pool, err, g_gdn_bf16);
+        PrefixRadixIndex radix;
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.gdn_bf16 = g_gdn_bf16;
+        hcfg.use_hits = true;
+        hcfg.ple_gguf = g_ple_gguf;
+        hcfg.native_gguf = g_native_gguf;
+        const int64_t ctx_tokens = prompt_len + n_decode + 128;
+        hcfg.max_cells = (ctx_tokens + 64 + 128 + 63) / 64 * 64;
+        hcfg.residency.enabled = residency;
+        if (residency) {
+            // §331d's law is the shipped default (adapt_law=1, cadence 1 enforced inside it); arm the §331
+            // integrity sampler on every epoch so g3.3's mismatch clause reads verify_bad, and leave
+            // RES_ASYNC on (the composition default) so the publish path under test is the async one.
+            hcfg.residency.verify_per_epoch = 2;
+        }
+        if (ok && !mc.open_expert_tier((int64_t) tier_budget_mib(6314) * MiB, tier_reserve_mib(), err)) {
+            std::printf("  ARM %s EXPERT TIER FAIL: %s\n", host_expert_mode_name(mode), err.c_str()); ok = false;
+        }
+        if (ok && !mc.fill_expert_tier(err)) {
+            std::printf("  ARM %s EXPERT TIER FILL FAIL: %s\n", host_expert_mode_name(mode), err.c_str()); ok = false;
+        }
+        // The §396 ordering law: the complement is defined against the FILLED tier, so it arrives here,
+        // after the fill and before the hook (serve calls it at the same point).
+        if (ok && !mc.pin_host_expert_tier(err)) {
+            std::printf("  ARM %s HOST EXPERT PIN FAIL: %s\n", host_expert_mode_name(mode), err.c_str()); ok = false;
+        }
+        if (ok) ok = hook.open(mc, kv, states, hcfg, err);
+        if (ok) {
+            std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &hook);
+            WideBatchExecutor ex;
+            if (!ex.open((int) kCompiledGeometry.n_layers, hs, err)) {
+                std::printf("  ARM %s executor open: %s\n", host_expert_mode_name(mode), err.c_str());
+                ok = false;
+            } else {
+                const int64_t Q = geo.n_qsa_layers;
+                const int64_t V = kCompiledGeometry.n_vocab;
+                std::vector<int32_t> prompt = make_tokens(prompt_len, 0x4CC11CEull);
+                for (auto& x : prompt) x %= (int32_t) V;   // embed_rows_kernel has NO bounds check
+
+                struct Run {
+                    std::vector<int32_t> toks;
+                    int64_t pos = 0;
+                    std::vector<PageId> sealed, cur, held_new, dedup_refs;
+                    std::vector<uint64_t> keys;
+                };
+                Run r;
+                auto release_current = [&]() {
+                    for (size_t i = 0; i < r.sealed.size(); ++i) {
+                        if (r.sealed[i] == kNoPage) continue;
+                        radix.release(kv, (int) (i % (size_t) Q), r.keys[i / (size_t) Q], r.sealed[i]);
+                    }
+                    for (PageId p : r.cur) if (p != kNoPage) kv.release_page(p);
+                    for (PageId p : r.dedup_refs) { (void) p; }   // bookkeeping only; the owner releases these
+                };
+                auto claim_page = [&](int64_t logical) -> bool {
+                    r.cur.assign((size_t) Q, kNoPage);
+                    for (int64_t q = 0; q < Q; ++q) {
+                        r.cur[(size_t) q] = kv.alloc_page((int) q);
+                        if (r.cur[(size_t) q] == kNoPage) { ++out.pool_refusals; return false; }
+                        r.held_new.push_back(r.cur[(size_t) q]);
+                    }
+                    (void) logical;
+                    return true;
+                };
+                auto seal_pages = [&](int64_t logical) {
+                    const int32_t* toks = r.toks.data() + logical * P64;
+                    const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+                    const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, P64);
+                    r.keys.push_back(key);
+                    for (int64_t q = 0; q < Q; ++q) {
+                        bool deduped = false;
+                        const PageId owner = radix.seal_page(kv, (int) q, key, toks, r.cur[(size_t) q], deduped);
+                        if (deduped) {
+                            r.dedup_refs.push_back(owner);
+                            for (auto& p : r.held_new) if (p == r.cur[(size_t) q]) { p = kNoPage; break; }
+                        }
+                        r.sealed.push_back(owner);
+                    }
+                    r.cur.clear();
+                };
+                auto push_tables = [&]() -> bool {
+                    std::vector<PageId> all = r.sealed;
+                    for (PageId p : r.cur) all.push_back(p);
+                    return hook.update_pages(0, all, err);
+                };
+                struct BulkCb { int32_t last_best = -1; bool failed = false; };
+                auto bulk_cb = [](void* vctx, int64_t, const float* dev_logits) {
+                    BulkCb* b = static_cast<BulkCb*>(vctx);
+                    static std::vector<float> row;
+                    if (row.size() != (size_t) kCompiledGeometry.n_vocab) row.resize((size_t) kCompiledGeometry.n_vocab);
+                    if (cudaMemcpy(row.data(), dev_logits, row.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        b->failed = true; return;
+                    }
+                    int64_t best = 0; float bv = row[0];
+                    for (int64_t v = 1; v < (int64_t) row.size(); ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+                    b->last_best = (int32_t) best;
+                };
+                const int64_t bulk_rows = 2048;
+                int32_t first_tok = -1;
+                if (hook.bulk_open(bulk_rows, err)) {
+                    r.toks = prompt;
+                    if (hook.bind_stream(0, {}, err)) {
+                        BulkCb cb;
+                        int64_t at = 0;
+                        while (ok && at < (int64_t) prompt.size()) {
+                            const int64_t take = std::min(bulk_rows, (int64_t) prompt.size() - at);
+                            for (int64_t k = 0; k < take; ++k) {
+                                const int64_t pcell = at + k;
+                                if (pcell > 0 && pcell % P64 == 0 && !r.cur.empty()) seal_pages(pcell / P64 - 1);
+                                if (pcell % P64 == 0 && !claim_page(pcell / P64)) { ok = false; break; }
+                            }
+                            if (ok && !push_tables()) { ok = false; std::printf("  ARM %s PF tables: %s\n", host_expert_mode_name(mode), err.c_str()); }
+                            if (ok && !hook.bulk_prefill(0, r.toks.data() + at, take, at, ex.stream(), err, 0, bulk_cb, &cb)) {
+                                ok = false; std::printf("  ARM %s PF: %s\n", host_expert_mode_name(mode), err.c_str());
+                            }
+                            if (cb.failed) { ok = false; }
+                            at += take; r.pos += take;
+                        }
+                        if (ok && !r.cur.empty()) seal_pages((int64_t) prompt.size() / P64 - 1);
+                        if (ok) ok = push_tables();
+                        if (ok) ok = hook.bulk_close(ex.stream(), err);
+                        first_tok = cb.last_best;
+                    }
+                }
+                if (!ok) {
+                    release_current();
+                    hook.unbind_stream(0);
+                    hook.bulk_close(ex.stream(), err);
+                }
+                if (ok && first_tok >= 0) {
+                    int32_t tok = first_tok;
+                    for (int64_t i = 0; i < n_decode && ok; ++i) {
+                        const int64_t pcell = r.pos;
+                        if (pcell > 0 && pcell % P64 == 0 && !r.cur.empty()) seal_pages(pcell / P64 - 1);
+                        if (pcell % P64 == 0 && !claim_page(pcell / P64)) { ok = false; break; }
+                        if (pcell % P64 == 0 && !push_tables()) { ok = false; break; }
+                        CompositionHook::WindowRow w;
+                        w.stream_id = 0; w.token = tok; w.pos = pcell; w.first = (pcell == 0);
+                        std::vector<CompositionHook::WindowRow> wrows{w};
+                        StepRow sr; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = pcell; sr.decode = true;
+                        StepBatch batch; batch.rows = {sr};
+                        if (!hook.begin_window(wrows, ex.stream(), err)) { ok = false; break; }
+                        WideBatchExecutor::Stats st;
+                        if (!ex.run(batch, StreamDeviceTable{}, st, err)) { ok = false; break; }
+                        if (!hook.finish_window(wrows, ex.stream(), err)) { ok = false; break; }
+                        if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { ok = false; break; }
+                        const float* lg = hook.logits_row(0);
+                        if (!lg) { ok = false; break; }
+                        std::vector<float> row((size_t) V);
+                        cudaMemcpy(row.data(), lg, (size_t) V * 4, cudaMemcpyDeviceToHost);
+                        out.logits.insert(out.logits.end(), row.begin(), row.end());
+                        int64_t best = 0; float bv = row[0];
+                        for (int64_t v = 1; v < V; ++v) if (row[(size_t) v] > bv) { bv = row[(size_t) v]; best = v; }
+                        tok = (int32_t) best;
+                        out.toks.push_back(tok);
+                        ++r.pos;
+                    }
+                }
+                // The arm's own numbers, read while its stack is still open.
+                out.cen = mc.host_expert_census();
+                out.res = hook.residency_stats();
+                out.eager = hook.census().eager_fallbacks;
+                out.leaks = kv.census().leaks;
+                out.peak_rss_mib = process_peak_rss_mib();
+                out.ok = ok;
+                release_current();
+                hook.unbind_stream(0);
+                ex.close();
+            }
+        }
+        // Teardown, unconditional: close on an object this arm never opened is a no-op (the m2b probe's law).
+        hook.close();
+        kv.close();
+        states.close();
+        pool.close();
+        mc.close();
+        std::printf("  arm %s: pinned_mib=%lld complement_pinned=%d gguf_mode=%d ram_reads=%lld file_reads=%lld "
+                    "file_read_mib=%.1f peak_rss_mib=%lld leaks=%lld eager=%lld refusals=%lld\n",
+                    host_expert_mode_name(mode), (long long) (out.cen.pinned_bytes >> 20),
+                    (int) out.cen.complement_pinned, (int) out.cen.gguf_mode,
+                    (long long) out.cen.ram_reads, (long long) out.cen.file_reads,
+                    out.cen.file_read_bytes / (1024.0 * 1024.0), (long long) out.peak_rss_mib,
+                    (long long) out.leaks, (long long) out.eager, (long long) out.pool_refusals);
+        if (residency)
+            std::printf("  arm %s residency: epochs=%lld swaps=%lld verify_checked=%lld verify_bad=%lld "
+                        "plan_rejects=%lld async_commits=%lld async_deferred=%lld\n",
+                        host_expert_mode_name(mode), (long long) out.res.epochs, (long long) out.res.swaps,
+                        (long long) out.res.verify_checked, (long long) out.res.verify_bad,
+                        (long long) out.res.plan_rejects, (long long) out.res.async_commits,
+                        (long long) out.res.async_deferred);
+        return ok;
+    };
+
+    // ------------------------------------------------------------------ g3.1: hybrid vs arena, bit-exact
+    if (phase == 0 || phase == 1) {
+        std::printf("g3.1 hybrid host tier (pin %lld MiB) vs the shipped arena, %lld-token prefill + %lld decode\n",
+                    (long long) pin_mib, (long long) prompt_len, (long long) decode_tok);
+        ArmResult hyb, arena;
+        bool ok = run_arm(ModelCore::HostExpertMode::kHybrid, pin_mib * MiB, false, decode_tok, hyb);
+        ok = run_arm(ModelCore::HostExpertMode::kArena, 0, false, decode_tok, arena) && ok;
+        clause(ok, "g3.1 an arm did not complete");
+        if (ok) {
+            int64_t tok_match = 0;
+            for (size_t i = 0; i < arena.toks.size() && i < hyb.toks.size(); ++i)
+                if (arena.toks[i] == hyb.toks[i]) ++tok_match;
+            double max_abs = 0.0;
+            int64_t nan = 0;
+            for (size_t i = 0; i < arena.logits.size() && i < hyb.logits.size(); ++i) {
+                if (std::isnan(hyb.logits[i])) ++nan;
+                const double d = (double) hyb.logits[i] - (double) arena.logits[i];
+                if (std::fabs(d) > max_abs) max_abs = std::fabs(d);
+            }
+            std::printf("  hybrid vs arena: tokens %lld/%lld max_abs_diff %.3e nan %lld\n",
+                        (long long) tok_match, (long long) arena.toks.size(), max_abs, (long long) nan);
+            clause(tok_match == (int64_t) arena.toks.size() && tok_match == decode_tok,
+                   "g3.1 hybrid decode tokens differ from the arena reference");
+            clause(max_abs == 0.0, "g3.1 hybrid decode logits are not bit-exact (max_abs_diff != 0.000e+00)");
+            clause(nan == 0, "g3.1 NaN in the hybrid decode logits");
+            clause(hyb.cen.ram_reads > 0, "g3.1 the pinned-hot complement served no blobs (ram_reads==0)");
+            clause(hyb.cen.file_reads > 0, "g3.1 the mmap cold tail served no blobs (file_reads==0)");
+            clause(hyb.cen.complement_pinned, "g3.1 the hybrid arm carries no pinned complement");
+            clause(hyb.cen.pinned_bytes <= 16448ll * MiB, "g3.1 pinned complement exceeds 16,448 MiB");
+            clause(hyb.peak_rss_mib <= 26000, "g3.1 hybrid peak_rss_mib exceeds 26,000");
+            clause(hyb.leaks == 0 && arena.leaks == 0, "g3.1 a kv leak");
+            clause(hyb.pool_refusals == 0 && arena.pool_refusals == 0, "g3.1 a pool refusal");
+            std::printf("  reference: arena arm peak_rss_mib=%lld (the ~44,000 the bar is written against)\n",
+                        (long long) arena.peak_rss_mib);
+        }
+    }
+
+    // ------------------------------------------------------------------ g3.2: pure mmap, cold tail only
+    if (phase == 0 || phase == 2) {
+        std::printf("g3.2 pure mmap (no pinned complement), %lld-token prefill + %lld decode\n",
+                    (long long) prompt_len, (long long) decode_tok);
+        ArmResult mm;
+        bool ok = run_arm(ModelCore::HostExpertMode::kMmap, 0, false, decode_tok, mm);
+        clause(ok, "g3.2 the mmap arm did not complete");
+        if (ok) {
+            clause(mm.cen.pinned_bytes == 0 && !mm.cen.complement_pinned, "g3.2 the mmap arm pinned a complement");
+            clause(mm.cen.file_reads > 0, "g3.2 the file tier served no blobs (file_reads==0)");
+            clause(mm.cen.gguf_mode, "g3.2 the pack is not reading the GGUF shards in place");
+            clause(mm.leaks == 0, "g3.2 a kv leak");
+            clause(mm.pool_refusals == 0, "g3.2 a pool refusal");
+        }
+    }
+
+    // ------------------------------------------------------------------ g3.3: hybrid + the adaptation law
+    if (phase == 0 || phase == 3) {
+        std::printf("g3.3 hybrid (pin %lld MiB) + adapt_law cadence 1 + RES_ASYNC, %lld decode windows\n",
+                    (long long) pin_mib, (long long) windows);
+        ArmResult hyb;
+        bool ok = run_arm(ModelCore::HostExpertMode::kHybrid, pin_mib * MiB, true, windows, hyb);
+        clause(ok, "g3.3 the hybrid residency arm did not complete");
+        if (ok) {
+            clause(hyb.res.verify_checked > 0, "g3.3 the integrity sampler never ran (verify_checked==0)");
+            clause(hyb.res.verify_bad == 0, "g3.3 a published device slot did not hold its source bytes");
+            clause(hyb.res.plan_rejects == 0, "g3.3 the residency planner rejected a swap");
+            clause(hyb.leaks == 0, "g3.3 a kv leak");
+            clause(hyb.cen.pinned_bytes <= 16448ll * MiB, "g3.3 pinned complement exceeds 16,448 MiB");
+            clause(hyb.cen.complement_pinned, "g3.3 the hybrid arm carries no pinned complement");
+            clause(hyb.pool_refusals == 0, "g3.3 a pool refusal");
+        }
+    }
+
+    std::printf("M2C HOST TIER PROBE %s (clause failures %lld)\n", fails ? "FAIL" : "PASS", (long long) fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
@@ -8312,6 +8689,10 @@ int main(int argc, char** argv) {
     // §353 M2-B BasinKV probe (Gate 3) knobs: inert unless --m2b-basinkv-probe is on the command line. The
     // harness pins them so the arms are reproducible; g3.3's ctx is the long stream the 450 MiB bar is about.
     int64_t m2b_bulk = 4096, m2b_ctx = 123008, m2b_hot = 16384, m2b_spill_after = 24576, m2b_host_mib = 2048;
+    // §355 M2-C host-tier probe (Gate 3) knobs: inert unless --m2c-host-tier-probe is on the command line.
+    // phase 0 runs g3.1+g3.2+g3.3; 1/2/3 run one clause group (the driver arms them separately for logs).
+    int m2c_phase = 0;
+    int64_t m2c_pin = 16384, m2c_prompt = 2048, m2c_decode = 32, m2c_windows = 64;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gdn-state") {                       // §308: bf16 default, fp32 = the oracle/debug mode
@@ -8468,6 +8849,24 @@ int main(int argc, char** argv) {
         } else if (a == "--m2b-host-mib") {
             if (i + 1 >= argc) { std::printf("--m2b-host-mib wants a MiB count\n"); return 2; }
             m2b_host_mib = std::atoll(argv[++i]);
+        } else if (a == "--m2c-host-tier-probe") {  // §355 M2-C: the host expert tier proofs (g3.1-g3.3)
+            mode = "--m2c-host-tier-probe";
+        } else if (a == "--m2c-phase") {
+            if (i + 1 >= argc) { std::printf("--m2c-phase wants 0, 1, 2 or 3\n"); return 2; }
+            m2c_phase = std::atoi(argv[++i]);
+            if (m2c_phase < 0 || m2c_phase > 3) { std::printf("--m2c-phase wants 0, 1, 2 or 3\n"); return 2; }
+        } else if (a == "--m2c-pin-mib") {
+            if (i + 1 >= argc) { std::printf("--m2c-pin-mib wants a MiB count\n"); return 2; }
+            m2c_pin = std::atoll(argv[++i]);
+        } else if (a == "--m2c-prompt") {
+            if (i + 1 >= argc) { std::printf("--m2c-prompt wants a token count\n"); return 2; }
+            m2c_prompt = std::atoll(argv[++i]);
+        } else if (a == "--m2c-decode") {
+            if (i + 1 >= argc) { std::printf("--m2c-decode wants a token count\n"); return 2; }
+            m2c_decode = std::atoll(argv[++i]);
+        } else if (a == "--m2c-windows") {
+            if (i + 1 >= argc) { std::printf("--m2c-windows wants a window count\n"); return 2; }
+            m2c_windows = std::atoll(argv[++i]);
         } else {
             mode = a;
         }
@@ -8498,6 +8897,8 @@ int main(int argc, char** argv) {
     if (mode == "--m2a-stateio-probe") return m2a_stateio_probe_mode(m2a_park, m2a_bulk, hits);
     if (mode == "--m2b-basinkv-probe")
         return m2b_basinkv_probe_mode(m2b_bulk, m2b_ctx, m2b_hot, m2b_spill_after, m2b_host_mib, hits);
+    if (mode == "--m2c-host-tier-probe")
+        return m2c_host_tier_probe_mode(m2c_phase, m2c_pin, m2c_prompt, m2c_decode, m2c_windows);
     if (mode == "--m5a-parity") {
         // §366 Gate 2: the two 2xT=2 postures side by side in ONE process, so "identical initial states" is
         // the same prompts, the same static tier and the same prefill, and the third arm (unified T=4) is the
@@ -8517,7 +8918,9 @@ int main(int argc, char** argv) {
                 "--m5a-parity FILES [--m5a-ctx 4096] [--m5a-timed 64] | "
                 "--m2a-stateio-probe [--m2a-park DIR] [--m2a-bulk N] | "
                 "--m2b-basinkv-probe [--m2b-bulk N] [--m2b-ctx N] [--m2b-hot N] "
-                "[--m2b-spill-after N] [--m2b-host-mib N]\n");
+                "[--m2b-spill-after N] [--m2b-host-mib N] | "
+                "--m2c-host-tier-probe [--m2c-phase 0|1|2|3] [--m2c-pin-mib N] [--m2c-prompt N] "
+                "[--m2c-decode N] [--m2c-windows N]\n");
     return 2;
 }
 

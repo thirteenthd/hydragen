@@ -117,7 +117,7 @@ void ResidencyService::free_staging() {
 // cost and keeps every leak counter at zero - which is exactly what the §330 async arm showed (hit 58.61 -> 87.56%,
 // C1 31.9 -> 54.6, canary 0/5 with cross_leaks 0).  "A copy ran" is not the claim; "the bytes in the slot are the
 // arena bytes of the expert the table names" is.
-void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ExpertSource& src,
                                            std::string& err) {
     if (verify_pending_.empty()) return;
     // Ordering proof first.  The publish pass enqueued these copies on the caller's stream; verify_slot reads
@@ -236,7 +236,7 @@ void ResidencyService::close() {
     async_copy_ = async_ev_start_ = async_ev_done_ = async_compute_ = nullptr;
 }
 
-bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource& src,
                                         std::vector<int32_t>& res, void* stream, std::string& err,
                                         const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking) {
     if (!cfg_.enabled || res.empty()) return true;
@@ -669,7 +669,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
 // kernel launch: `commit_async` polls at the next window's front and publishes if the event retired (zero
 // wait), or leaves the pairs as misses for one more window (the deferred census).
 
-bool ResidencyService::epoch_window_end_async(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+bool ResidencyService::epoch_window_end_async(sc::ExpertCache& cache, sc::ExpertSource& src,
                                               std::vector<int32_t>& res, void* compute_stream,
                                               void* copy_stream, void* ev_start, void* ev_done,
                                               std::string& err,
