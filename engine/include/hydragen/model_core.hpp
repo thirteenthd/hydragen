@@ -131,6 +131,9 @@ public:
         int64_t pages_released_mib = 0;
     };
     HostExpertCensus host_expert_census() const;
+    // §406(d): bulk_prefill prices the fused ring's pinned staging twin off the host tier's shape - only a
+    // non-arena tier has unpinned blobs to stage, so only that posture pre-allocates the twin at bulk_open.
+    HostExpertMode host_expert_mode() const { return host_mode_; }
 
     /// Live census: slots the tier actually has backed now, and the (layer, expert) pairs it can hold.
     int64_t expert_slots_live() const { return cache_.slots(); }
