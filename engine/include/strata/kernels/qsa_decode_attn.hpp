@@ -30,6 +30,20 @@ struct QsaAttnPools {
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+    // §353 M2-B BasinKV: the mapped-pinned HOST arena of the SPILLED pages, one arena per QSA layer with the
+    // layout of the four fields above.  A page-table entry <= -2 names host slot h = -(page + 2); entries
+    // >= 0 and the -1 mask mean exactly what they meant.  All four stay null on every path that has no
+    // spilled pages, and a null posture costs nothing at the load: the host loads are compiled into a
+    // separate kernel instantiation, not into a branch the shipped kernels pay.
+    const int8_t* host_k_q = nullptr;
+    const int8_t* host_v_q = nullptr;
+    const uint16_t* host_k_scale = nullptr;
+    const uint16_t* host_v_scale = nullptr;
+    // §374 (A): the host-read proof counter.  A spilled page must be PROVEN to be read through the host arena,
+    // not silently masked: the probe wires a device counter here and asserts it moved (decode and prompt legs
+    // separately).  serve passes nullptr, and a null counter costs the shipped kernels nothing - the increment
+    // lives only in the HOST=true instantiation's page <= -2 branch.
+    unsigned long long* host_reads = nullptr;
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.

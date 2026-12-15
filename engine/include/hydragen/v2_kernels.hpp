@@ -17,8 +17,13 @@ namespace v2k {
 /// Gather `n_bid` sealed indexer rows from one layer's paged indexer arena into the dense per-stream window.
 /// Row b lives in page `page_table[b / rows_per_page]` (slot id; -1: absent -> the row stays zero), at
 /// `arena + slot * rows_per_page * idx_dim + (b % rows_per_page) * idx_dim` (FP16 halves).
+/// §353 M2-B BasinKV: `host_arena` (null by default, i.e. every shipped call) is that layer's mapped-pinned
+/// Idx arena; an entry <= -2 names host slot h = -(entry + 2) and reads
+/// `host_arena + h * rows_per_page * idx_dim + (b % rows_per_page) * idx_dim`.
 bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* dense,
-                    int n_bid, int idx_dim, int rows_per_page, cudaStream_t s);
+                    int n_bid, int idx_dim, int rows_per_page, cudaStream_t s,
+                    const uint16_t* host_arena = nullptr,
+                    unsigned long long* host_hits = nullptr);
 
 /// Scatter the one newly sealed indexer row (index `b`) from the dense window back to its paged slot.
 bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,

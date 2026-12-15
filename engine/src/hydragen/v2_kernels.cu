@@ -7,17 +7,30 @@ namespace v2k {
 
 namespace {
 
+// §353 M2-B BasinKV: `host_arena` (null on every shipped call) is the mapped-pinned Idx arena of the SPILLED
+// pages.  A page-table entry <= -2 names host slot h = -(slot + 2); the spill copied the page's kCompIdx
+// bytes verbatim, so the row law below is the VRAM row law with a different base.  Entries >= 0 and the -1
+// mask mean exactly what they meant, and with a null host arena a <= -2 entry reads as zeros like an absent
+// page - the safe direction, never a wild address.
 __global__ void idx_gather_kernel(const uint16_t* __restrict__ arena, const int32_t* __restrict__ page_table,
-                                  uint16_t* __restrict__ dense, int n_bid, int idx_dim, int rows_per_page) {
+                                  uint16_t* __restrict__ dense, int n_bid, int idx_dim, int rows_per_page,
+                                  const uint16_t* __restrict__ host_arena,
+                                  unsigned long long* __restrict__ host_hits) {
     const int b = blockIdx.x;
     if (b >= n_bid) return;
     const int32_t slot = page_table[b / rows_per_page];
     uint16_t* dst = dense + (int64_t) b * idx_dim;
-    if (slot < 0) {                                  // an absent page reads as zeros, like the KV path
+    const uint16_t* src = nullptr;
+    if (slot >= 0) src = arena + ((int64_t) slot * rows_per_page + (b % rows_per_page)) * idx_dim;
+    else if (slot <= -2 && host_arena != nullptr) {
+        src = host_arena + ((int64_t)(-(slot + 2)) * rows_per_page + (b % rows_per_page)) * idx_dim;
+        // §375 discriminator (2): prove the indexer's host refill actually ran.  Null on every shipped call.
+        if (host_hits != nullptr && threadIdx.x == 0) atomicAdd(host_hits, 1ULL);
+    }
+    if (src == nullptr) {                            // an absent page reads as zeros, like the KV path
         for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) dst[i] = 0;
         return;
     }
-    const uint16_t* src = arena + ((int64_t) slot * rows_per_page + (b % rows_per_page)) * idx_dim;
     for (int i = threadIdx.x; i < idx_dim; i += blockDim.x) dst[i] = src[i];
 }
 
@@ -197,9 +210,11 @@ bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab, float* scr
 }
 
 bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* dense,
-                    int n_bid, int idx_dim, int rows_per_page, cudaStream_t s) {
+                    int n_bid, int idx_dim, int rows_per_page, cudaStream_t s,
+                    const uint16_t* host_arena, unsigned long long* host_hits) {
     if (n_bid <= 0) return true;
-    idx_gather_kernel<<<n_bid, 128, 0, s>>>(arena, page_table, dense, n_bid, idx_dim, rows_per_page);
+    idx_gather_kernel<<<n_bid, 128, 0, s>>>(arena, page_table, dense, n_bid, idx_dim, rows_per_page,
+                                            host_arena, host_hits);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -1881,13 +1881,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 sk::rope_neox_apply(d, d, nb, cols, (int) sh_.n_rot, cos_tab, sin_tab, pp, (void*) s);
         }
     };
-    auto attn_pools = [](const sc::QsaState& st) {
+    // §353 M2-B BasinKV: the lambda gained the QSA ordinal and the stream context (the three call sites below
+    // pass the `qsa_i` and the `PfSeg::c` that are already in scope there) so it can hand the attention pools
+    // this layer's mapped-pinned host arenas - and only to a stream that actually has a spilled page.  With no
+    // arena wired, or no spilled page, basin_pools() leaves the four fields null and these are the exact pools
+    // this lambda always returned: the shipped prompt-attention path, the shipped kernels.
+    auto attn_pools = [this](const sc::QsaState& st, const StreamCtx& c, int64_t qsa_i) {
         sk::QsaAttnPools q{};
         q.page_table = st.page_table;
         if (st.kv_hybrid) { q.k_q = st.k_q; q.k_scale = st.k_scale; q.v_q4 = st.v_q4; }
         else if (st.kv_q4) { q.k_q4 = st.k_q4; q.v_q4 = st.v_q4; }
         else if (st.kv_int8) { q.k_q = st.k_q; q.v_q = st.v_q; q.k_scale = st.k_scale; q.v_scale = st.v_scale; }
         else { q.k_pool = st.k_pool; q.v_pool = st.v_pool; }
+        basin_pools(qsa_i, c, q, true);   // §374 (A): the BULK PROMPT site requires an actual spilled page, so
+                                          // an un-spilled prompt stays on the SM80+ cp.async i8v3 instantiation
         return q;
     };
 
@@ -2430,12 +2437,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 if (pf_env_on("HYDRAGEN_V2_PF_ATTN_OLD", false)) {
                     for (int64_t t0 = 0; t0 < n; t0 += 32) {
                         const int nb = (int) std::min<int64_t>(32, n - t0);
-                        sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx0),
+                        sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx0, *segs[0].c, qsa_i),
                                                       p.sel + (size_t) t0 * cap_, p.step + t0 * sk::kStepCount,
                                                       (int) cap_, sh_, attn_scratch_, p.attn + (size_t) t0 * NH * HD, nb,
                                                       (void*) s);
                     }
-                } else if (!sk::qsa_prompt_attn_batch(p.qcur, attn_pools(sx0), p.sel, p.step, (int) cap_, sh_, p.attn,
+                } else if (!sk::qsa_prompt_attn_batch(p.qcur, attn_pools(sx0, *segs[0].c, qsa_i), p.sel, p.step, (int) cap_, sh_, p.attn,
                                                       (int) n, (void*) s)) {
                     err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
                 }
@@ -2446,7 +2453,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 // the coalesced parity bar is rel_L2, not bits.
                 for (PfSeg& sg : segs) {
                     sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
-                    if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, attn_pools(sx),
+                    if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, attn_pools(sx, *sg.c, qsa_i),
                                                    p.sel + (size_t) sg.off * cap_, p.step + sg.off * sk::kStepCount,
                                                    (int) cap_, sh_, p.attn + (size_t) sg.off * NH * HD,
                                                    (int) sg.n, (void*) s)) {

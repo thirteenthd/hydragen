@@ -117,7 +117,15 @@ struct Smem {
     long long row[CH];
 };
 
-template <int KV_MODE, bool PF = false>
+// §353 M2-B BasinKV: the v1 kernel's row table (`S.row`) carries one entry per cell, and every gather below
+// tests `r >= 0` - a masked cell (page -1) lands negative and is skipped.  A SPILLED cell needs a third
+// state, so the HOST instantiation tags its row with this bit: the low bits stay the row the VRAM arena would
+// have used (the spill copies the page's bytes verbatim, so the inside-page layout is identical) and the bit
+// says which base to read.  Row indices stay far below 2^40 (a 65,536-page VRAM arena tops out near 5e5), and
+// in every non-HOST instantiation the tag is never set and the tests fold away at compile time.
+constexpr long long kHostRowBit = 1ll << 40;
+
+template <int KV_MODE, bool PF = false, bool HOST = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
@@ -210,6 +218,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
                 r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if constexpr (HOST) {
+                    // §353 M2-B BasinKV: page <= -2 is a SPILLED page.  h = -(page + 2) is the granule-level
+                    // index into this layer's mapped-pinned host arena (CompositionHook::update_pages_basin
+                    // encodes -((h_page * gpp + g) + 2)); the spill copied the page's comp_stride bytes
+                    // verbatim, so the row law is the VRAM row law with a different base plus the host tag.
+                    if (page <= -2) {
+                        // §374 (A): the prompt-side half of the host-read proof (the probe asserts this counter
+                        // moved on the between-chunk-spill leg).  nullptr in serve, so the shipped prompt path
+                        // pays one null check inside a branch it already takes only when HOST is compiled in.
+                        if (p.host_reads != nullptr) atomicAdd(p.host_reads, 1ULL);
+                        r = (((-(page + 2)) * n_kv_heads + kvh) * page_size + (cell % page_size)) | kHostRowBit;
+                    }
+                }
             }
             S.row[t] = r;
         }
@@ -255,10 +276,16 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 uint4 kx = make_uint4(0, 0, 0, 0);
                 if (r >= 0) {
+                    const long long rv = HOST ? (r & ~kHostRowBit) : r;   // the tag never appears when !HOST
                     if constexpr (KV_MODE == 0)
-                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD) + pc);
-                    else   // modes 1 and 3: the K side is INT8
-                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc);
+                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + rv * HD) + pc);
+                    else if constexpr (HOST) {   // §353 M2-B BasinKV: spilled cells read the host arena
+                        if (r & kHostRowBit)
+                            kx = __ldg(reinterpret_cast<const uint4*>(p.host_k_q + rv * HD) + pc);
+                        else
+                            kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
+                    } else   // modes 1 and 3: the K side is INT8
+                        kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + rv * HD) + pc);
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.k[c][0]) + pc * 16) = kx;
             }
@@ -288,10 +315,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const long long r = S.row[c];
                     uint4 vx = make_uint4(0, 0, 0, 0);
                     if (r >= 0) {
-                        if constexpr (KV_MODE == 1)
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc);
-                        else
-                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + pc);
+                        const long long rv = HOST ? (r & ~kHostRowBit) : r;
+                        if constexpr (KV_MODE == 1) {
+                            if (HOST && (r & kHostRowBit))   // §353 M2-B BasinKV: the spilled cells
+                                vx = __ldg(reinterpret_cast<const uint4*>(p.host_v_q + rv * HD) + pc);
+                            else
+                                vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + rv * HD) + pc);
+                        } else
+                            vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + rv * HD) + pc);
                     }
                     *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.kv.v[c][0]) + pc * 16) = vx;
                 }
@@ -301,11 +332,17 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
+                    const long long rv = HOST ? (r & ~kHostRowBit) : r;
                     if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        if (HOST && (r & kHostRowBit)) {   // §353 M2-B BasinKV: the spilled cells
+                            a = __half2float(__ushort_as_half(p.host_k_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                            b = __half2float(__ushort_as_half(p.host_v_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                        } else {
+                            a = __half2float(__ushort_as_half(p.k_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                            b = __half2float(__ushort_as_half(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]));
+                        }
                     } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = __half2float(__ushort_as_half(p.k_scale[rv * (HD / KV_Q8_GROUP) + g]));
                         b = 1.0f;
                     } else {
                         a = b = 1.0f;
@@ -1151,6 +1188,14 @@ struct Smem3 {
     float mrow[16];
 };
 
+// §353 M2-B BasinKV (§376): `HOST` is this kernel's BasinKV instantiation - the same MMAs, the same shared-memory
+// layout and the same launch shape, with the spilled cells' 16-byte pieces read from the mapped-pinned host arena
+// instead of the VRAM pool.  cp.async cannot read PCIe-mapped host memory on SM86 (it faults IMA), so a
+// host-tagged row is staged with a plain __ldg load stored into the same swizzled slot.  The bytes that reach
+// shared memory are identical either way, and that is the point: a stream that spills mid-prefill must not change
+// the kernel family it computes with (§375: the v1 fallback diverged from this kernel by rel_L2 8.76e-02 on the
+// last-chunk logits row of a 12,288-token prompt with no spill involved at all).
+template <bool HOST = false>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1216,7 +1261,19 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        if constexpr (!HOST) return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        // page <= -2 is a SPILLED granule: h = -(page + 2) indexes this layer's mapped-pinned host arena
+        // (CompositionHook::update_pages_basin encodes -((h_page * gpp + g) + 2)), and the row carries
+        // kHostRowBit so issue() reads it from the host base.  The spill copied the granule's bytes verbatim, so
+        // the row law is the VRAM row law with a different base plus the tag - the same law the v1 kernel and
+        // qsa_decode_attn use, which is why g3.1 was already bit-exact before this instantiation existed.
+        if (page <= -2) {
+            // §374 (B): the host-read proof for this arm.  p.host_reads is null in serve, so the shipped path
+            // pays one null check inside a branch it only reaches when HOST is compiled in.
+            if (p.host_reads != nullptr) atomicAdd(p.host_reads, 1ULL);
+            return (((-(page + 2)) * n_kv_heads + kvh) * page_size + (cell % page_size)) | kHostRowBit;
+        }
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     // this warp's 64-dim slice of K (kv = 0) or V (1) of the chunk whose rows the lanes hold, and the cells' scales
     auto issue = [&](long long r, int kv) {
@@ -1225,11 +1282,38 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         for (int j = 0; j < 4; ++j) {
             const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
             const long long rr = __shfl_sync(0xffffffffu, r, cell);
+            if constexpr (HOST) {
+                if (rr >= 0 && (rr & kHostRowBit)) {
+                    // A spilled cell: cp.async cannot take a PCIe-mapped host address on SM86, so this piece
+                    // comes in through a plain __ldg and is stored into the same swizzled slot (16-byte aligned:
+                    // swz() keeps a piece's 16-byte alignment).  Barrier-safe exactly like the plain smem stores
+                    // this kernel already makes for the scales: every warp reads only its own S.kv[warp] slice,
+                    // both issue() calls of an iteration run after a __syncwarp(), and the consumer side is
+                    // cp_async_wait1() + __syncwarp() - which orders a same-warp store the way the group wait
+                    // orders an async one.  The `rr >= 0` half of that test is NOT redundant: an invalid cell's
+                    // row is -1, whose bit 40 IS set, so testing the tag first would send a masked cell to the
+                    // host base with a stripped row of -2^40 (the §376 first-cut IMA: Xid 13, and the launcher's
+                    // own post-launch check under CUDA_LAUNCH_BLOCKING=1 naming qsa_prompt_attn_batch (v3)).
+                    // Zero-fill for rr < 0 stays exactly the shipped arm below.
+                    const int8_t* hpool = kv == 0 ? p.host_k_q : p.host_v_q;
+                    *reinterpret_cast<uint4*>(&S.kv[warp][kv][0][0] + swz(cell, pc * 16)) =
+                        __ldg(reinterpret_cast<const uint4*>(hpool + (size_t) (rr & ~kHostRowBit) * HD + dim0 + pc * 16));
+                    continue;
+                }
+            }
             const bool ok = rr >= 0;
             const size_t off = ok ? (size_t) rr * HD + dim0 + pc * 16 : 0;
             cp_async16(&S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
         }
         const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
+        if constexpr (HOST) {
+            if (r >= 0 && (r & kHostRowBit)) {   // the row's four scale groups ride in the arena's scale component
+                const uint16_t* hsc = kv == 0 ? p.host_k_scale : p.host_v_scale;
+                S.sc[warp][kv][lane] =
+                    __half2float(__ushort_as_half(__ldg(hsc + (r & ~kHostRowBit) * (HD / KV_Q8_GROUP) + warp)));
+                return;
+            }
+        }
         S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
     };
     long long r_nxt = row_of(cell_of(lane));   // chunk 0
@@ -1398,6 +1482,11 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     }
 }
 
+// §353 M2-B (§376): `HOST` selects the BasinKV instantiation of the same kernel.  The shared-memory footprint is
+// Smem3 either way - the host tag rides in the row value, not in a new shared array - so the attribute figure and
+// the launch shape are identical to the shipped call, and `attr` being a function-local static of a template
+// means each instantiation sets its own attribute on each device exactly once.
+template <bool HOST = false>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};
@@ -1406,20 +1495,20 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const int bytes = (int) sizeof(Smem3);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<HOST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<HOST>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<HOST><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1431,7 +1520,10 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
-template <int KV_MODE, bool PF = false>
+// §353 M2-B: `HOST` selects the BasinKV instantiation of the same kernel.  The shared-memory footprint is
+// `Smem<KV_MODE, PF>` either way - the host tag rides in the row value, not in a new shared array - so the
+// cudaFuncSetAttribute figure and the launch shape are identical to the shipped call.
+template <int KV_MODE, bool PF = false, bool HOST = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
             const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};   // per device, as above
@@ -1440,8 +1532,8 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const int bytes = (int) sizeof(Smem<KV_MODE, PF>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF, HOST>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -1450,7 +1542,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE, PF><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_kernel<KV_MODE, PF, HOST><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -2536,14 +2628,34 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        // §353 M2-B BasinKV (§376): a call whose pools carry a host arena has SPILLED pages, and it keeps the
+        // kernel family the same stream would use unspilled - on sm_80+ that is the INT8 tensor-core v3 kernel,
+        // in its HOST instantiation.  Switching families mid-stream is a NUMERICS change, not only a memory-path
+        // change: the §375 discriminator measured i8v3 against the v1 fallback at rel_L2 8.76e-02 on a
+        // 12,288-token prompt's last-chunk logits row (max_abs 0.34, every element different) with no spill
+        // involved at all - enough to flip the first decode token and diverge the whole 32-token run.  cp.async
+        // cannot read PCIe-mapped host memory on SM86 (it faults IMA), which is why that instantiation stages
+        // the spilled cells' pieces with plain __ldg loads instead.  Where the shipped selection already runs
+        // the v1 family (STRATA_PROMPT_ATTN_V1=1, and the cards before sm_80 that are not Volta) the call takes
+        // v1's HOST instantiation.  When the four host fields are null - every path that has not spilled -
+        // none of this is consulted and the selection below is the shipped one, instruction for instruction.
+        const bool basin = pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale;
         // STRATA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
         // for how far the model amplifies an FP32-level change.  Turing always takes it: v2's cp.async does not
         // exist before sm_80.
         static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
-        if (volta) return launch70<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (volta) {
+            // sm_70 has no mma.sync m16n8k8, and launch70 has no HOST instantiation: a spilled stream cannot be
+            // served on Volta.  Refuse (the caller reports it) rather than run a kernel that would mask every
+            // spilled granule to weight 0 and answer quietly wrong.
+            if (basin) return false;
+            return launch70<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        }
         // Turing: v2 with register staging instead of cp.async, opt-in (STRATA_PA_V2T=1) until measured
         static const bool v2t = [] { const char* e = std::getenv("STRATA_PA_V2T"); return e != nullptr && e[0] == '1'; }();
         if (v1 || (turing && !v2t)) {
+            // the family this card already runs, with the mapped-pinned arena as a second base
+            if (basin) return launch<1, false, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
             // #1821 (xrip): v1 with the next chunk's rows prefetched in registers and K/V sharing one buffer (two blocks an
             // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
             // STRATA_SM75_PERF=1.
@@ -2560,7 +2672,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
             g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);   // 2: the default (on where the kernel can run)
         }
-        if (!turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())))) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (!turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026()))))
+            return basin ? launch_i8v3<true>(q, pools, ids, steps, cap, s, attn, n_q, st)
+                         : launch_i8v3<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        // STRATA_PROMPT_ATTN_IMMA=0 keeps the v2 i8 kernel, which also stages K/V with cp.async: a spilled call
+        // on that debug posture takes v1's HOST instantiation, the only cp.async-free INT8 path in this family.
+        if (basin) return launch<1, false, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
