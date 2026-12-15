@@ -4020,10 +4020,15 @@ int main(int argc, char** argv) {
         if (mc.host_expert_pin_bytes < 0) mc.host_expert_pin_bytes = 0;
         mc.host_expert_headroom_bytes = env_i64("HYDRAGEN_V2_HOST_EXPERT_HEADROOM_MIB", 8192) * (1ll << 20);
         if (mc.host_expert_headroom_bytes < 0) mc.host_expert_headroom_bytes = 0;
-        std::fprintf(stderr, "v2 serve host_experts arm: mode=%s pin_mib=%lld headroom_mib=%lld\n",
-                     host_expert_mode_name(hm), (long long) (mc.host_expert_pin_bytes >> 20),
-                     (long long) (mc.host_expert_headroom_bytes >> 20));
-        std::fflush(stderr);
+        // The posture line prints only when the operator opted in: the shipped arena boot stays
+        // line-for-line what the 5afb601e comparator prints (Gate 2's purity anchor), and the arm is
+        // still provable from the unconditional census line at exit, which prints mode=arena there.
+        if (hm != ModelCore::HostExpertMode::kArena) {
+            std::fprintf(stderr, "v2 serve host_experts arm: mode=%s pin_mib=%lld headroom_mib=%lld\n",
+                         host_expert_mode_name(hm), (long long) (mc.host_expert_pin_bytes >> 20),
+                         (long long) (mc.host_expert_headroom_bytes >> 20));
+            std::fflush(stderr);
+        }
     }
     // §336-C1 (1): the sm_86 exact-switch table.  engine/src/core/nv_defaults.cpp:39-44 is the source of truth
     // for the shipped path, where generate.cpp:4118 calls apply_nv_defaults before the model opens; the v2
@@ -4722,10 +4727,10 @@ int main(int argc, char** argv) {
     {
         const auto hc2 = E.mc.host_expert_census();
         std::fprintf(stderr, "v2 serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
-                             "resident_mib=%lld complement_pinned=%d gguf_mode=%d ram_reads=%lld "
+                             "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
                              "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld\n",
                      host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
-                     (long long) (hc2.pinned_bytes >> 20), (long long) (hc2.resident_bytes >> 20),
+                     (long long) (hc2.pinned_bytes >> 20),
                      (int) hc2.complement_pinned, (int) hc2.gguf_mode,
                      (long long) hc2.ram_reads, (long long) hc2.file_reads,
                      hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib());
