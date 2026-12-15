@@ -66,6 +66,10 @@ public:
     int64_t max_pages() const { return max_pages_; }
     int64_t bytes_per_page() const { return bytes_per_page_; }
     Census census() const { return census_; }
+    /// §385 (Option D): has this arena spilled even one page in its lifetime?  Process-scope and monotonic - the
+    /// census is not zeroed between windows - so a hook that sees true here never goes back to the HOST=false
+    /// graph posture.  That is the whole point: the graph upgrade below happens at most once per hook lifetime.
+    bool ever_spilled() const { return census_.pages_spilled > 0; }
 
     /// One host slot for one logical page.  -1 when the arena is full: the caller stops spilling and the
     /// page stays in VRAM, which is the safe direction (a spill that cannot be served is never an error).

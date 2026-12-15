@@ -709,6 +709,7 @@ void CompositionHook::close() {
     // §344 M4-3A: same law for the spec-window graphs - their edit tables name this hook's window buffers and
     // the streams' state slices, so they go before both.
     destroy_spec_graphs();
+    basin_graph_host_ = false;   // §385: the graphs are gone, so the next open starts HOST=false and re-upgrades
     bulk_free_buffers();
     tier_released_ = false;
     tier_target_bytes_ = 0;
@@ -2273,18 +2274,22 @@ bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<Pa
 }
 
 // §353 M2-B BasinKV: the attention pools' host fields.  A null arena (or a closed arena) leaves them null, as
-// does any pool format other than the INT8 one the v2 core spills.  `require_spilled` is the §374 (A) split: the
-// decode site passes false so the one T=1..8 graph is captured HOST=true for the hook's whole lifetime (the graph
-// never re-captures on a spill - graph_shape/graph_sig do not carry basin_spilled and the edit-table patch only
-// rewrites page_table), while the bulk prompt site passes true so an un-spilled prompt stays on the cp.async
-// i8v3 instantiation.  In both cases a page-table entry >= 0 still reads the VRAM arena through the same
-// expressions the shipped kernels use, so the math is bit-exact and an un-spilled stream issues zero PCIe reads.
+// does any pool format other than the INT8 one the v2 core spills.  `require_spilled` is the §374 (A) split,
+// re-scoped by §385 (Option D): the bulk prompt site passes true, so an un-spilled prompt stays on the cp.async
+// i8v3 instantiation; the decode site passes false and is gated on the arena's process-lifetime ever_spilled()
+// rather than the per-stream flag, because its one T=1..8 graph is captured once and graph_shape/graph_sig do not
+// carry basin_spilled - begin_window destroys and re-captures those graphs exactly once, on the first page that
+// ever spills, so a graph never replays a posture its page tables do not carry.  Before that first spill every
+// decode call keeps null host fields and runs the shipped HOST=false instantiation byte for byte, which is the
+// whole point: a bench that never spills pays nothing.  In both postures a page-table entry >= 0 still reads the
+// VRAM arena through the same expressions the shipped kernels use, so the math is bit-exact and an un-spilled
+// stream issues zero PCIe reads.
 // With the arena closed (HYDRAGEN_V2_BASINKV=0) every site keeps null fields and the shipped HOST=false
 // instantiations, byte for byte.
 void CompositionHook::basin_pools(int64_t qsa_i, const StreamCtx& c, sk::QsaAttnPools& p,
                                   bool require_spilled) const {
     if (basin_ == nullptr || !basin_->on()) return;
-    if (require_spilled && c.basin_spilled == 0) return;
+    if (require_spilled) { if (c.basin_spilled == 0) return; } else { if (!basin_->ever_spilled()) return; }
     if (!p.k_q || !p.v_q || !p.k_scale || !p.v_scale) return;
     p.host_k_q = basin_->dev_k_q((int) qsa_i);
     p.host_v_q = basin_->dev_v_q((int) qsa_i);
@@ -2518,6 +2523,17 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
     sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    // §385 (Option D): the one-time graph upgrade, decided at process scope before this window's posture is
+    // computed.  A BasinKV hook now starts HOST=false, so a stream that never spills pays the shipped kernel
+    // exactly.  The first page that has ever spilled in this process destroys the HOST=false graphs WITHOUT
+    // marking graph_dead_ - the slots go invalid, so graph_window_state below re-captures them HOST=true, and
+    // basin_pools wires the host fields from then on.  At most one destroy/re-capture per hook lifetime, never
+    // per stream, and a stream that spills after the upgrade still replays a graph that names its arena.
+    if (basin_ != nullptr && basin_->on() && basin_->ever_spilled() && !basin_graph_host_) {
+        destroy_graphs();
+        destroy_spec_graphs();
+        basin_graph_host_ = true;
+    }
     // §337 (2), Option A: the graph posture for this window, computed ONCE here.  A per-layer replay then costs a
     // signature compare, not a scan: the edit table was built at capture, and a window whose row identity matches
     // what the graphs already name patches nothing at all.

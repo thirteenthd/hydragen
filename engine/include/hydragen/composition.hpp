@@ -918,6 +918,9 @@ private:
     BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
     unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
     unsigned long long* basin_idx_reads_ = nullptr;  // §375 (2): probe-only indexer host-hit counter
+    /// §385 (Option D): this hook's decode graphs have already been rebuilt HOST=true.  False until the arena's
+    /// first ever spilled page; reset by close(), because close() destroys the graphs anyway.
+    bool basin_graph_host_ = false;
     Config cfg_{};
     bool open_ = false;
     bool failed_ = false;
