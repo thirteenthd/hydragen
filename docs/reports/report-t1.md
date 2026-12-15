@@ -1,4 +1,4 @@
-# T1 (§354, contract §390 as amended by §391) — native CTest labels, parameterized-test folding, Gate 1 runner
+# T1 (§354, contract §390 as amended by §391, §393 and §394) — native CTest labels, parameterized-test folding, Gate 1 runner
 
 Branch `chore/test-infra-fold-354`, base `32c615110cac9168deb2b0104323ade6595b8d43` (§389 M2-B BasinKV certified); the
 tip this packet describes is the head of the branch as pushed, mirrored on ms01 into `/var/tmp/t1-logs/banked-tip.txt`
@@ -13,6 +13,10 @@ four: the G2 wall bar is restated to 850 s before the arm; the G3 bar stays 180 
 parity tests move into the parallel pass under a clarified two-axis partition law; the 61 `native_expert_parity` pairs
 are sharded into 6-8 balanced sweeps; and `native_expert_parity` stays in the parallel pass with the reason stated
 honestly — it is `-j 8`-safe, not CUDA-free.
+
+§393 and §394 (coordination's ruling and bank after a live G2 arm recorded rc=1 for a reason that was in the runner and
+not in the suite) add one line of substance to this branch: the failing-name filter must span both passes. Everything
+else in that round was a read-only re-score of a byte-frozen arm, recorded in §4 below.
 
 ## 1. Authorized file set — 6 of the 10 used
 
@@ -162,9 +166,10 @@ fetches the tip, reconfigures, rebuilds, re-censuses both axes and re-captures t
 `/var/tmp/t1-logs/stage3.status` carries the lines `CORE MANIFEST: 22 objects byte-identical`, four
 `SECTION … IDENTICAL` lines and three `ARTIFACT … baseline=<md5> stage3=<md5>` lines with the pairs equal.
 
-### G2 FULL / G3 FAST — STAGED, NOT ARMED (bank-then-arm law)
+### G2 FULL / G3 FAST — ARMED, RUN, BOTH CLOSED PASS
 
-Drivers staged on ms01, `bash -n` clean, md5 recorded in `/var/tmp/t1-logs/md5-drivers.txt`:
+Arm drivers staged on ms01, `bash -n` clean, md5 recorded in `/var/tmp/t1-logs/md5-drivers.txt`; neither driver was
+edited after its arm, and both md5s below are the md5s coordination banked before the arm:
 
 | arm driver | md5 | bar |
 |---|---|---|
@@ -177,18 +182,117 @@ Both re-check the four quiesce thresholds, settle 20 s, take `~/g9/bench.lock` w
 holder tag, assert the tree is at the banked tip, and write a `DONE` line into the single status file
 `/var/tmp/t1-logs/g23.status` on the pass branch and on every fail branch. `G3` additionally runs both diff-trigger
 dry-runs before taking the lock and fails if the branch does not select the fast path or if a production kernel/prefill
-diff does not flip the trigger ON.
+diff does not flip the trigger ON. Each arm was launched detached on the rig (`nohup setsid bash driver.sh` inside a
+scp'd launcher) so an ssh teardown cannot kill an armed run.
 
-Quiesce pre-checks at staging time (16:55Z): no `hydragen_v2_*` process, GPU 9 MiB used / 0 % util, MemAvailable
-58 GiB, `~/g9/bench.lock` absent, boot id unchanged.
+`tools/gate1_run.sh` (committed blob md5 `b7d32323dfd3642d793e2a2f7101cca2` at the final tip `b41d08a2`) enforces, in
+order: R1 quiesce; the census partition invariant `count(-L gpu) + count(-L cpu) == count(all)` with an empty
+intersection; the schedule partition invariant `count(-L serial) + count(-L parallel) == count(all)` with an empty
+intersection; the diff-trigger law; Pass A `-L serial [-LE slow_kernel] -j 1`; Pass B `-L parallel -j 8`; the
+failing-name set resolved through `ctest -N` of the same selection and asserted equal to `{ple_parity, cuda_spill_guard}`
+filtered to the selection; and process-group teardown (`setsid` per pass, TERM-then-KILL on the group, plus a scan for
+any surviving `watch_restarts` watcher) that fails the run if anything it started is alive at exit.
 
-`tools/gate1_run.sh` (committed blob md5 `ee6298d0b5f73e961d8705b5c264da11` at tip `5f0a9e55`) enforces, in order:
-R1 quiesce; the census partition invariant `count(-L gpu) + count(-L cpu) == count(all)` with an empty intersection;
-the schedule partition invariant `count(-L serial) + count(-L parallel) == count(all)` with an empty intersection; the
-diff-trigger law; Pass A `-L serial [-LE slow_kernel] -j 1`; Pass B `-L parallel -j 8`; the failing-name set resolved
-through `ctest -N` of the same selection and asserted equal to `{ple_parity, cuda_spill_guard}` filtered to the
-selection; and process-group teardown (`setsid` per pass, TERM-then-KILL on the group, plus a scan for any surviving
-`watch_restarts` watcher) that fails the run if anything it started is alive at exit.
+### G2 — full slow-kernel arm: PASS at wall 843 s against the 850 s bar
+
+`/var/tmp/t1-logs/g23.status`, verbatim (armed by coordination's §392 GO, driver md5 `971068e3…`):
+
+```
+2026-12-15T17:12:21Z G2 START (armed by coordination GO; driver md5 971068e3a40f9e6d9a17a221a7601db7)
+2026-12-15T17:12:21Z G2 pre-check: procs=0 gpu_used_MiB=9 gpu_util_pct=0 MemAvailable_kib=61279020
+2026-12-15T17:12:41Z G2 bench lock taken: /home/thirteenthd/g9/bench.lock
+2026-12-15T17:26:44Z G2 wall=843s vs bar 850 rc=1
+2026-12-15T17:26:44Z G2 DONE rc=1 wall=843s
+2026-12-15T17:26:44Z G2 bench lock released
+```
+
+and the runner's own lines from the same arm (`/var/tmp/t1-logs/g2-full.out`):
+
+```
+GATE1 labels: registered=280 gpu=118 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0
+GATE1 schedule: serial=44 parallel=236 serial_and_parallel=0 unscheduled=0
+GATE1 selected: passA=44 passB=236
+GATE1 pass A: rc=8 wall=746s   GATE1 pass B: rc=8 wall=88s
+GATE1 failing names: cuda_spill_guard ple_parity
+GATE1 wall: passA=746s passB=88s total=834s
+```
+
+ctest's own summaries for that arm: `98% tests passed, 1 tests failed out of 44` in Pass A and
+`99% tests passed, 1 tests failed out of 236` in Pass B, the two failures being `279 cuda_spill_guard (Failed) gpu
+serial` and `142 ple_parity (Failed) gpu parallel`. Skips were 2 + 10, all `SKIP_RETURN_CODE` postures. Label time
+summaries: Pass A `gpu 744.96 sec*proc (44 tests)`, of which `slow_kernel 699.66 (16 tests)` and `hydragen_v2 0.35 (1)`;
+Pass B `parallel 382.92 sec*proc (236 tests)` = `cpu 254.36 (162)` + `gpu 128.56 (74)` at `-j 8`.
+
+**The rc=1 was a defect in the runner, not in the suite, and it was not re-interpreted locally.** The arm printed
+`GATE1 FAIL: failing tests outside the known set:` followed by `ple_parity`. `EXPECTED_SEL` filtered `KNOWN_FAIL`
+against `$SELECTED` (the Pass A selection) plus `$CPU_TESTS` (the cpu-labeled list); `ple_parity` carries
+`gpu;parallel`, so it is in neither list, dropped out of the expected set, and `comm -23` reported an expected failure
+as unexpected. The selection is *both* passes. Stopped, boarded, ruled Option A (§393), fixed at
+`tools/gate1_run.sh:237` (`$CPU_TESTS` → `$PARALLEL_TESTS`, plus comment lines recording why). No CMake or C++ file was
+touched by that commit and nothing was rebuilt, so the G1 section md5s above still describe the build the arms ran on.
+
+**Read-only re-score of the frozen arm (§394).** `/var/tmp/t1-logs/t1_rescore.sh` re-scores the byte-frozen logs
+through the fixed runner itself: the function definitions, the partition-audit block and the verdict block are `awk`-
+extracted from `tools/gate1_run.sh` at run time and sourced, so the re-score cannot drift from the code the live arms
+run, and nothing is retyped. It first verifies the frozen inputs against `g2-freeze-manifest.txt` (sha256 of
+`g23.status 21434ae2…`, `gate1-passA.log 9b0803e1…`, `gate1-passB.log e8a18b25…`) and re-reads the same hashes after,
+unchanged; the only `ctest` calls are `-N` listings, GPU stayed 9 MiB / 0 %, no bench lock was taken. Record
+`/var/tmp/t1-logs/rescore-g2.out` (md5 `e3e64017dd8d6c13b30a4416d9bd50fc`), verbatim:
+
+```
+GATE1 selected: passA=44 passB=236
+GATE1 failing names: cuda_spill_guard ple_parity
+GATE1 wall: passA=746s passB=88s total=834s
+GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }
+RESCORE_RC=0
+```
+
+### G3 — fast-path arm: PASS at wall 126 s against the 180 s bar
+
+`/var/tmp/t1-logs/g23.status`, verbatim (armed by coordination's §394 GO, driver md5 `25d5e31d…`):
+
+```
+2026-12-15T17:43:51Z G3 START (armed by coordination GO; driver md5 25d5e31de316bae292ae35ae9fb3d264)
+G3 GATE1 diff: 6 file(s) changed vs 32c61511; production trigger: none
+G3 GATE1 pass A: ctest -L serial -LE slow_kernel -j 1 (fast path: no production kernel/prefill change since 32c61511)
+G3 GATE1 DRY-RUN: slow_kernel=OFF - nothing was run
+G3 GATE1 diff: 19 file(s) changed vs 32c61511^1; production trigger: engine/src/kernels/cuda/qsa_decode_attn.cu engine/src/kernels/cuda/qsa_prompt_attn.cu
+G3 GATE1 pass A: ctest -L serial -j 1 (slow_kernel INCLUDED, changed: …)
+G3 GATE1 DRY-RUN: slow_kernel=ON - nothing was run
+2026-12-15T17:43:52Z G3 trigger dry-runs: fast-path rc=0, production-diff ON rc=0
+2026-12-15T17:43:52Z G3 pre-check: procs=0 gpu_used_MiB=9 gpu_util_pct=0 MemAvailable_kib=61237196
+2026-12-15T17:43:52Z G3 settle 20s
+2026-12-15T17:44:12Z G3 bench lock taken: /home/thirteenthd/g9/bench.lock
+2026-12-15T17:46:18Z G3 gate1 rc=0 wall=126s
+G3 GATE1 labels: registered=280 gpu=118 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0
+G3 GATE1 schedule: serial=44 parallel=236 serial_and_parallel=0 unscheduled=0
+G3 GATE1 selected: passA=28 passB=236
+G3 GATE1 failing names: cuda_spill_guard ple_parity
+G3 GATE1 wall: passA=44s passB=73s total=117s
+G3 GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }
+G3 GATE1 RC=0
+G3 24/28 Test #164: hydragen_v2_core_unit ............   Passed    0.34 sec
+2026-12-15T17:46:19Z G3 PASS wall=126s (bar 180)
+2026-12-15T17:46:19Z G3 DONE rc=0 wall=126s
+2026-12-15T17:46:19Z G3 bench lock released
+```
+
+Acceptance, item by item: live `rc=0`; wall 126 s ≤ 180 s; failing-name set resolved through `ctest -N` exactly
+`{cuda_spill_guard, ple_parity}` — ctest's own blocks are `1 tests failed out of 28` (`279 cuda_spill_guard`, gpu
+serial) and `1 tests failed out of 236` (`142 ple_parity`, gpu parallel); `hydragen_v2_core_unit` Passed 0.34 s inside
+the serial Pass A selection; the `slow_kernel=OFF` token is present in the fast-path capture above and the driver fails
+the arm if it is absent; zero orphans — the driver's survivor scan printed nothing, `pgrep` for
+`gate1_run.sh|ctest|prefill_fused|native_expert|hydragen_v2` after exit returned nothing, and the lock was released.
+Label time summaries for this arm: Pass A `gpu 44.07 sec*proc (28 tests)`, `serial 44.07 (28)`, `hydragen_v2 0.34 (1)`;
+Pass B `parallel 361.23 sec*proc (236 tests)` = `cpu 256.07 (162)` + `gpu 105.16 (74)` at `-j 8`, wall 73 s. Pass A
+selected 28 tests = the 44 serial minus the 16 `slow_kernel`, which settles the arithmetic question raised during
+staging.
+
+One record-keeping note: the G3 arm reused the runner's default log names `gate1-passA.log` / `gate1-passB.log`, so the
+G2-era bytes now exist only as the sha256s in `g2-freeze-manifest.txt` plus the `rescore-g2.out` record; the G3-era
+logs are snapshotted alongside them as `g3-passA.log` (md5 `88d078f4cd965f7ca655f5633b955783`) and `g3-passB.log`
+(md5 `0d33f92a445407e5b6dd39359a9a452f`), and the status file as `g23.status.final`
+(md5 `3ac025ab10576a59eeb60a439578213c`).
 
 ### Diff-trigger dry-runs — measured, zero GPU, zero tests (2026-12-15T17:0xZ, tip `5f0a9e55`)
 
@@ -258,6 +362,17 @@ Pass B adds 70-90 s. Projected total ≈ **770-850 s**, with a worst case near 9
 format entries turns out to be small. The 850 s bar is therefore reachable but not assured, and the arm is the only
 honest way to settle it. Stated before the arm, not after it.
 
+**Measured at the arms (the projection, kept as written above, and what actually happened).** G3 came in at **126 s**
+against the 180 s bar — below my own 130-150 s projection, above the Architect's 85-110 s target, exactly as the
+binding terms predicted: serial Pass A 44.07 s (projected 45.0 s) and Pass B wall 73 s (projected 70-90 s), with
+`pool_determinism` still the longest single test. G2 came in at **843 s** against the restated 850 s bar, inside the
+projected 770-850 s central band: Pass A 746 s (projected 700-760 s) and Pass B 88 s (projected 70-90 s). The term that
+decided G2 is the one the projection could not settle: `slow_kernel` measured **699.66 s** over its 16 serial entries,
+against the 851.5 s the §389 logs implied for the same coverage, so the fold plus `--no-timing` removed 151.8 s of
+serial wall. The format fold itself bought nothing measurable — the single `prefill_fused_iq_test_formats` entry cost
+239.31 s against the 229.8 s the six entries it replaces cost in §389, because it now runs in the `--edge` posture. The
+bar was carried by the micro-benchmark time removed from the other iq entries, not by the fold.
+
 ## 6. Rig hygiene finding (static analysis, no mutation)
 
 `~/g9/opt298/opt298_v0v3_run.sh:67-80` starts `watch_restarts()` as a background subshell that loops every 10 s and
@@ -270,12 +385,23 @@ were not modified; md5s for reference: `opt298_v0v3_run.sh` `22b736a0179d05cc6dc
 `tools/gate1_run.sh` does not inherit the flaw: every pass runs in its own process group, the trap kills and reaps the
 group on every exit path, and any survivor — including a `watch_restarts` loop — makes the gate fail.
 
-## 7. Left open
+## 7. Gate table and what is still open
 
-- G2 and G3 arms: staged, md5-banked, awaiting coordination's ARM GO. §391's 850 s makes G2 reachable; the projection
-  straddles it (§5) and the arm decides. G3 projects inside 180 s but above the 85-110 s target.
-- Two §390 premises the code contradicted are now ruled: `native_expert_parity` stays parallel with an honest reason
-  (ruling 4), and the full-run bar is restated (ruling 1). The remaining wording question is the harness-exclusion
-  regex in §4 — whether "a production file under `engine/src/kernels/`" should include `*_parity.cpp`.
-- The closure ledger entry (§390 counter 240, §391) is coordination's to bank; this branch does not touch
-  `docs/CHANGES.md`.
+| gate | bar | measured | verdict |
+|---|---|---|---|
+| G1 purity | byte-identity vs `32c61511` | 22/22 core objects identical; four `.text`/`.rodata` md5s equal; three whole-artifact md5s equal | PASS (zero GPU load, re-verified at every tip; the §393 commit touched only the shell runner, so no rebuild was needed) |
+| G2 full `-L serial` + `-L parallel` | wall ≤ 850 s (§391 ruling 1) | wall 843 s (Pass A 746 s, Pass B 88 s) | PASS, closed by read-only re-score after the §393 runner fix; the live arm's own record stands unedited at rc=1 |
+| G3 fast `-L serial -LE slow_kernel` + `-L parallel` | wall ≤ 180 s, rc=0, exact failing set, core_unit PASS, zero orphans | wall 126 s (Pass A 44 s, Pass B 73 s), rc=0, `{cuda_spill_guard, ple_parity}`, core_unit 0.34 s, no survivors | PASS |
+| diff trigger | OFF on this branch, ON on a production kernel diff | OFF: 6 files, none, `-LE slow_kernel`; ON vs `32c61511^1`: 19 files, `qsa_decode_attn.cu` + `qsa_prompt_attn.cu`, slow included | PASS (measured pre-arm and again inside the live G3 arm) |
+
+Open items handed to coordination:
+
+- The merge, branch prune, ff-sync and the closure ledger entry (§390 counter 240 through §394) are coordination's;
+  this branch does not touch `docs/CHANGES.md`, and its ledger is CRLF so it is never edited with patch tools.
+- One wording question is still unanswered and did not block any gate: `engine/src/kernels/native_expert_parity.cpp`
+  sits under `engine/src/kernels/` yet matches the contract's own harness exclusion `_(test|parity)[^/]*\.(cpp|cu)$`,
+  so editing it never flips the slow arm. That is the contract applied literally; if the intent was "anything physically
+  inside `src/kernels/`", one regex in `tools/gate1_run.sh` changes it.
+- Non-blocking follow-up debt worth a later ticket: the format fold is coverage-neutral and wall-neutral, so its only
+  benefit is a smaller registration census; if wall ever matters more than census, splitting `--edge` out of that entry
+  is the first place to look.
