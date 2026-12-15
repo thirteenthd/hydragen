@@ -7,13 +7,16 @@
 # What it enforces, in order:
 #   1. R1 quiesce before anything touches the device (unless --no-quiesce): no hydragen_v2_* process, the card
 #      idle and nearly empty, enough free RAM, then a settle pause and a re-check.
-#   2. The label partition invariant: count(-L gpu) + count(-L cpu) == count(all) and the two sets do not
-#      intersect.  An unlabeled or dual-labeled registered test is a hard FAIL here, whatever CMake said.
-#   3. The diff-trigger law: the slow_kernel families (ctest -L gpu -j 1) run only when --full-slow-kernel is
-#      given or the branch changed a production file under engine/src/kernels/ or engine/src/prefill/.
-#      Standalone test/parity sources (a basename matching _(test|parity)[^/]*\.(cpp|cu)$) do not count: they
-#      are the harness, not the code those families measure.  Otherwise Pass A runs -L gpu -LE slow_kernel -j 1.
-#   4. Pass B always: ctest -L cpu -j 8.
+#   2. Two label partitions, both checked (§391 ruling 2).  Census axis: count(-L gpu) + count(-L cpu) ==
+#      count(all), empty intersection - what each test process touches.  Schedule axis: count(-L serial) +
+#      count(-L parallel) == count(all), empty intersection - how the gate runs it.  An unlabeled or
+#      dual-labeled registered test on either axis is a hard FAIL here, whatever CMake said.
+#   3. The diff-trigger law: the slow_kernel families run only when --full-slow-kernel is given or the branch
+#      changed a production file under engine/src/kernels/ or engine/src/prefill/.  Standalone test/parity
+#      sources (a basename matching _(test|parity)[^/]*\.(cpp|cu)$) do not count: they are the harness, not the
+#      code those families measure.  Otherwise Pass A runs -L serial -LE slow_kernel -j 1.
+#   4. Pass A is the serial-exclusive set (cudaMemGetInfo callers, real-model loaders, large-VRAM allocators,
+#      hydragen_v2_core_unit, slow_kernel) at -j 1; Pass B is everything else at -j 8: ctest -L parallel -j 8.
 #   5. The failing-name set: every failing test is resolved to its NAME through the ctest -N listing of the same
 #      selection (never an index, never a pre-filter), and the set must equal {ple_parity, cuda_spill_guard}
 #      filtered to what this run selected.  Anything else - including one of those two going green - is a FAIL.
@@ -128,8 +131,11 @@ ALL_TESTS=$(list_tests)
 GPU_TESTS=$(list_tests -L gpu)
 CPU_TESTS=$(list_tests -L cpu)
 SLOW_TESTS=$(list_tests -L slow_kernel)
+SERIAL_TESTS=$(list_tests -L serial)
+PARALLEL_TESTS=$(list_tests -L parallel)
 count() { printf '%s\n' "$1" | grep -c . || true; }
 n_all=$(count "$ALL_TESTS"); n_gpu=$(count "$GPU_TESTS"); n_cpu=$(count "$CPU_TESTS"); n_slow=$(count "$SLOW_TESTS")
+n_serial=$(count "$SERIAL_TESTS"); n_parallel=$(count "$PARALLEL_TESTS")
 BOTH=$(comm -12 <(printf '%s\n' "$GPU_TESTS" | sort) <(printf '%s\n' "$CPU_TESTS" | sort) | grep -c . || true)
 UNLABELED_LIST=$(comm -23 <(printf '%s\n' "$ALL_TESTS" | sort) <(printf '%s\n%s\n' "$GPU_TESTS" "$CPU_TESTS" | sort -u) | grep . || true)
 UNLABELED=$(printf '%s\n' "$UNLABELED_LIST" | grep -c . || true)
@@ -138,6 +144,16 @@ if [ "$BOTH" -ne 0 ] || [ "$UNLABELED" -ne 0 ] || [ $((n_gpu + n_cpu)) -ne "$n_a
   echo "GATE1 FAIL: gpu/cpu is not a partition (gpu+cpu=$((n_gpu + n_cpu)) vs all=$n_all, dual=$BOTH, unlabeled=$UNLABELED)"
   [ -n "$UNLABELED_LIST" ] && printf '    unlabeled: %s\n' $UNLABELED_LIST
   comm -12 <(printf '%s\n' "$GPU_TESTS" | sort) <(printf '%s\n' "$CPU_TESTS" | sort) | sed 's/^/    both: /'
+  exit 1
+fi
+SCHED_BOTH=$(comm -12 <(printf '%s\n' "$SERIAL_TESTS" | sort) <(printf '%s\n' "$PARALLEL_TESTS" | sort) | grep -c . || true)
+SCHED_UNLABELED_LIST=$(comm -23 <(printf '%s\n' "$ALL_TESTS" | sort) <(printf '%s\n%s\n' "$SERIAL_TESTS" "$PARALLEL_TESTS" | sort -u) | grep . || true)
+SCHED_UNLABELED=$(printf '%s\n' "$SCHED_UNLABELED_LIST" | grep -c . || true)
+echo "GATE1 schedule: serial=$n_serial parallel=$n_parallel serial_and_parallel=$SCHED_BOTH unscheduled=$SCHED_UNLABELED"
+if [ "$SCHED_BOTH" -ne 0 ] || [ "$SCHED_UNLABELED" -ne 0 ] || [ $((n_serial + n_parallel)) -ne "$n_all" ]; then
+  echo "GATE1 FAIL: serial/parallel is not a partition (serial+parallel=$((n_serial + n_parallel)) vs all=$n_all, dual=$SCHED_BOTH, unscheduled=$SCHED_UNLABELED)"
+  [ -n "$SCHED_UNLABELED_LIST" ] && printf '    unscheduled: %s\n' $SCHED_UNLABELED_LIST
+  comm -12 <(printf '%s\n' "$SERIAL_TESTS" | sort) <(printf '%s\n' "$PARALLEL_TESTS" | sort) | sed 's/^/    both: /'
   exit 1
 fi
 
@@ -156,11 +172,11 @@ RUN_SLOW=0
 [ $FULL_SLOW -eq 1 ] && RUN_SLOW=1
 [ -n "$TRIGGER" ] && RUN_SLOW=1
 if [ $RUN_SLOW -eq 1 ]; then
-  echo "GATE1 pass A: ctest -L gpu -j 1 (slow_kernel INCLUDED$([ $FULL_SLOW -eq 1 ] && echo ' via --full-slow-kernel')${TRIGGER:+, changed: $TRIGGER})"
+  echo "GATE1 pass A: ctest -L serial -j 1 (slow_kernel INCLUDED$([ $FULL_SLOW -eq 1 ] && echo ' via --full-slow-kernel')${TRIGGER:+, changed: $TRIGGER})"
 else
-  echo "GATE1 pass A: ctest -L gpu -LE slow_kernel -j 1 (fast path: no production kernel/prefill change since ${BASE_REF:-<no base-ref>})"
+  echo "GATE1 pass A: ctest -L serial -LE slow_kernel -j 1 (fast path: no production kernel/prefill change since ${BASE_REF:-<no base-ref>})"
 fi
-echo "GATE1 pass B: ctest -L cpu -j 8"
+echo "GATE1 pass B: ctest -L parallel -j 8"
 if [ $DRY_RUN -eq 1 ]; then
   echo "GATE1 DRY-RUN: slow_kernel=$([ $RUN_SLOW -eq 1 ] && echo ON || echo OFF) - nothing was run"
   exit 0
@@ -197,19 +213,19 @@ failures_of() {   # (log, ctest args of that pass) -> failing test NAMES, resolv
 A_LOG="${GATE1_LOG_DIR:-.}/gate1-passA.log"
 B_LOG="${GATE1_LOG_DIR:-.}/gate1-passB.log"
 if [ $RUN_SLOW -eq 1 ]; then
-  run_pass A "$A_LOG" -L gpu -j 1
-  SELECTED=$(list_tests -L gpu)
-  FAIL_A=$(failures_of "$A_LOG" -L gpu -j 1)
+  run_pass A "$A_LOG" -L serial -j 1
+  SELECTED=$(list_tests -L serial)
+  FAIL_A=$(failures_of "$A_LOG" -L serial -j 1)
 else
-  run_pass A "$A_LOG" -L gpu -LE slow_kernel -j 1
-  SELECTED=$(list_tests -L gpu -LE slow_kernel)
-  FAIL_A=$(failures_of "$A_LOG" -L gpu -LE slow_kernel -j 1)
+  run_pass A "$A_LOG" -L serial -LE slow_kernel -j 1
+  SELECTED=$(list_tests -L serial -LE slow_kernel)
+  FAIL_A=$(failures_of "$A_LOG" -L serial -LE slow_kernel -j 1)
 fi
-run_pass B "$B_LOG" -L cpu -j 8
-FAIL_B=$(failures_of "$B_LOG" -L cpu -j 8)
+run_pass B "$B_LOG" -L parallel -j 8
+FAIL_B=$(failures_of "$B_LOG" -L parallel -j 8)
 
 FAILED_NAMES=$(printf '%s\n%s\n' "$FAIL_A" "$FAIL_B" | grep . | sort -u)
-echo "GATE1 selected: passA=$(count "$SELECTED") passB=$(count "$CPU_TESTS")"
+echo "GATE1 selected: passA=$(count "$SELECTED") passB=$(count "$PARALLEL_TESTS")"
 echo "GATE1 failing names: $(printf '%s ' $FAILED_NAMES)"
 
 # ---- the failing-name set must equal the known set, filtered to what this run selected ------------------------

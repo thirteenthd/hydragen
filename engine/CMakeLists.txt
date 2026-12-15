@@ -660,6 +660,43 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+      # §354 T1 (§390, §391 ruling 3): the pair groups run as several balanced sweeps rather than one ctest entry per
+    # pair and rather than one sweep per group.  native_expert_parity takes the pairs comma-separated, keeps each
+    # pair's own seed (the seed a single-pair entry passed at argv[2], so the blob and the routing are byte-for-byte
+    # the ones the folded entry ran) and prints a verdict per pair, so every pair still executes and a lost format
+    # names itself instead of hiding in a process count.  A sweep's TIMEOUT is the sum of the per-pair allowances its
+    # entries carried: no pair gets a tighter budget than it had.  The chunk size is a scheduling choice, not a
+    # coverage one: ~8-10 pairs per sweep keeps each sweep near 25-30 s so the parallel pass at -j 8 finishes in the
+    # time of one sweep instead of waiting on a 60-100 s straggler.
+    macro(_strata_parity_sweeps _pfx _pairs _chunk _per_pair)
+      list(LENGTH ${_pairs} _sp_n)
+      set(_sp_i 0)
+      set(_sp_k 0)
+      while(_sp_i LESS _sp_n)
+        math(EXPR _sp_left "${_sp_n} - ${_sp_i}")
+        if(_sp_left GREATER _chunk)
+          set(_sp_cnt ${_chunk})
+        else()
+          set(_sp_cnt ${_sp_left})
+        endif()
+        list(SUBLIST ${_pairs} ${_sp_i} ${_sp_cnt} _sp_sub)
+        string(REPLACE ";" "," _sp_join "${_sp_sub}")
+        if(_sp_n GREATER _chunk)
+          string(SUBSTRING "abcdefgh" ${_sp_k} 1 _sp_l)
+          set(_sp_name "${_pfx}_${_sp_l}")
+        else()
+          set(_sp_name "${_pfx}")
+        endif()
+        math(EXPR _sp_to "${_sp_cnt} * ${_per_pair}")
+        add_test(NAME ${_sp_name} COMMAND native_expert_parity --synthetic ${_sp_join})
+        set_tests_properties(${_sp_name} PROPERTIES TIMEOUT ${_sp_to})
+        list(APPEND _strata_parity_sweeps ${_sp_name})
+        math(EXPR _sp_i "${_sp_i} + ${_sp_cnt}")
+        math(EXPR _sp_k "${_sp_k} + 1")
+      endwhile()
+    endmacro()
+    unset(_strata_parity_sweeps)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
@@ -708,16 +745,7 @@ if(STRATA_NATIVE_EXPERTS)
         add_test(NAME native_expert_parity_refuses_q6_K COMMAND native_expert_parity --synthetic q6_K/q8_0)
         set_tests_properties(native_expert_parity_refuses_q6_K PROPERTIES WILL_FAIL TRUE)
       endif()
-      # §354 T1 (§390): one sweep per group instead of one ctest entry per pair.  native_expert_parity takes the
-      # pairs comma-separated, keeps each pair's own seed (the seed a single-pair entry passed at argv[2], so the
-      # blob and the routing are byte-for-byte the ones the folded entry ran) and prints a verdict per pair, so
-      # every pair still executes and a lost format names itself instead of hiding in a process count.  A sweep's
-      # TIMEOUT is the sum of the per-pair allowances its entries carried: no pair gets a tighter budget than it had.
-      string(REPLACE ";" "," _strata_parity_sweep "${_strata_parity_pairs}")
-      list(LENGTH _strata_parity_pairs _strata_parity_n)
-      math(EXPR _strata_parity_to "${_strata_parity_n} * 120")
-      add_test(NAME native_expert_parity_base COMMAND native_expert_parity --synthetic ${_strata_parity_sweep})
-      set_tests_properties(native_expert_parity_base PROPERTIES TIMEOUT ${_strata_parity_to})
+      _strata_parity_sweeps(native_expert_parity_base _strata_parity_pairs 10 120)
       add_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
       # Unsloth v3.1 Qwen3.8-Flash-Next sets (UD-IQ1_M .. UD-IQ4_XS, round 0214): every gate/up x down pair their layers use,
       # at the real shapes (hidden 2560, FF 640): gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ4_XS (+ IQ1_M, the GSQ-RCO packs'),
@@ -728,11 +756,7 @@ if(STRATA_NATIVE_EXPERTS)
           list(APPEND _strata_v31_pairs ${_gu}/${_dn})
         endforeach()
       endforeach()
-      string(REPLACE ";" "," _strata_v31_sweep "${_strata_v31_pairs}")
-      list(LENGTH _strata_v31_pairs _strata_v31_n)
-      math(EXPR _strata_v31_to "${_strata_v31_n} * 180")
-      add_test(NAME native_expert_parity_v31 COMMAND native_expert_parity --synthetic ${_strata_v31_sweep})
-      set_tests_properties(native_expert_parity_v31 PROPERTIES TIMEOUT ${_strata_v31_to})
+      _strata_parity_sweeps(native_expert_parity_v31 _strata_v31_pairs 8 180)
       # the dense projections (Q5_0, Q6_K, Q5_K, Q4_K, Q8_0, IQ4_XS, IQ4_NL ...): decode MMVQ and the prompt's dequantizers
       add_executable(native_dense_parity src/kernels/native_dense_parity.cpp)
       target_include_directories(native_dense_parity PRIVATE ${_strata_gpu_include_directories})
@@ -772,11 +796,7 @@ if(STRATA_NATIVE_EXPERTS)
         list(APPEND _strata_new_pairs ${_g}/${_d})
       endforeach()
     endforeach()
-    string(REPLACE ";" "," _strata_new_sweep "${_strata_new_pairs}")
-    list(LENGTH _strata_new_pairs _strata_new_n)
-    math(EXPR _strata_new_to "${_strata_new_n} * 300")
-    add_test(NAME native_expert_parity_new COMMAND native_expert_parity --synthetic ${_strata_new_sweep})
-    set_tests_properties(native_expert_parity_new PROPERTIES TIMEOUT ${_strata_new_to})
+    _strata_parity_sweeps(native_expert_parity_new _strata_new_pairs 10 300)
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -851,16 +871,25 @@ else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
 endif()
 if(STRATA_BUILD_TESTS)
-  # ---- strata test labels (§354 T1, §390): every registered test is gpu XOR cpu --------------------------------
-  # The audit of the registered add_test() census, in the two name lists below.  gpu = the test process drives the
-  # device: its own source calls CUDA/HIP APIs, it pins host memory through PinnedArena, or it runs the CUDA
-  # toolkit (cuobjdump) over device code.  cpu = everything else, so Pass B runs it with -j 8 instead of queueing
-  # it behind the serial GPU pass - pool_determinism (68.9 s), ple_reader_stress (33.8 s) and quant_parity (14.2 s)
-  # were CPU work sitting in the serial pass, and the native_expert_parity sweeps (63 entries, 185.5 s summed in
-  # the §389 run) belong to the parallel pass the same way.  Names a given configure never registers (the HIP
-  # entries on a CUDA build, the trellis sweeps without -DSTRATA_GGML_DIR) are listed anyway and guarded by
-  # if(TEST), so the audit also holds there.  The invariant check below keeps the audit honest: an unlabeled or
-  # dual-labeled test is printed at configure time, and tools/gate1_run.sh refuses the gate on it.
+  # ---- strata test labels (§354 T1, §390 as amended by §391): two axes, each a strict partition ----------------
+  # AXIS 1, what the test process touches: gpu when it drives the device (its own source calls CUDA/HIP APIs, it
+  # reaches the runtime through a linked .cu such as src/core/pinned.cu, or it runs the CUDA toolkit over device
+  # code), cpu otherwise.  Every registered test carries exactly one of them.  This axis is a census, not a
+  # schedule: native_expert_parity is gpu-adjacent work that is labelled cpu on the schedule axis below, and the
+  # reason is stated there rather than implied by its label.
+  # AXIS 2, how the gate schedules it (§391 ruling 2): serial is the Pass A exclusive set - direct cudaMemGetInfo
+  # callers, the real-model loaders and large-VRAM allocators, hydragen_v2_core_unit, and everything tagged
+  # slow_kernel.  parallel is everything else, and it is derived, so the partition cannot drift.  The two sets are
+  # what tools/gate1_run.sh runs: Pass A ctest -L serial -j 1 (fast path adds -LE slow_kernel), Pass B ctest -L
+  # parallel -j 8.  A test is serial because running it next to another GPU process is unsafe or unmeasured, not
+  # because of which API it calls: the 75 tests the §389 rig ran in its parallel pass at -j 8 (101.2 s summed, zero
+  # contention failures) are parallel even though they run CUDA kernels, and the native_expert_parity sweeps join
+  # them because each pair allocates a few expert slots and a blob, never a model - the same 63 entries ran
+  # concurrently in that pass.  The 42 tests the §389 rig ran serially stay serial, and so does every HIP entry,
+  # which has no §389 evidence on this card.
+  # Names a configure never registers (the HIP entries on a CUDA build, the trellis sweeps without
+  # -DSTRATA_GGML_DIR) are listed anyway and applied under if(TEST), so the audit holds there too.  Both audits
+  # below print any drift at configure time and tools/gate1_run.sh turns it into a gate failure.
   set(_strata_test_gpu
     batch_rows_parity bf16_gemv_parity conversation_copy_streams_test cuda_device_selftest
     cuda_spill_guard cvec_parity decode_cluster_parity dequant_s2_parity
@@ -916,42 +945,59 @@ if(STRATA_BUILD_TESTS)
     lookup_default_test memory_guard_test message_boundary_test mmq_ids_margin_test
     model_family_test native_arithmetic_parity native_arithmetic_parity_avx native_arithmetic_parity_ggml
     native_arithmetic_parity_kq256 native_arithmetic_parity_mt1 native_arithmetic_parity_no512 native_arithmetic_parity_nvfp4_avx2
-    native_arithmetic_parity_nvfp4_ggml native_dense_hc_default_test native_expert_parity_base native_expert_parity_bf16_embd
-    native_expert_parity_hadamard native_expert_parity_new native_expert_parity_q5_1_min native_expert_parity_refuses_q6_K
-    native_expert_parity_v31 native_hadamard_test numa_pool_test nv_defaults_test
-    nvfp4_cpu_parity nvfp4_decode_model_test own_only_line_test own_only_switches_test
-    page_cache_drop_test pcie_share_rule_test penalty_window_test plain_floor_rule_test
-    platform_memory_test ple_reader_selftest ple_reader_stress ple_residency_test
-    pool_affinity_test pool_cores_test pool_determinism pool_plan_test
-    pool_stress pool_tasks_test pool_test prefill_plan_test
-    q2_bitplane_parity q36_context_fit_test q36_prompt_route_test q8k_quant_parity
-    q8k_quant_parity_avx qsa_two_pass_status_test qsa_two_pass_test quant_golden_regen
-    quant_parity quant_selftest qwen35_sampling_test reader_room_test
-    reply_branch_test residency_trim_test resident_ram_copy_test routed_stream_test
-    router_dot_parity router_dot_parity_avx run_manifest_test serve_stop_bound_test
-    share_own_rule_test share_rules_test slot_history_test spec_admission_default
-    spec_admission_exact_top_only spec_admission_pick spec_admission_top spec_prob_test
-    spec_start_test split_part_price_test split_ring_test split_rules_test
-    split_walk_test stage_reserve_test staged_fo_rule_test staged_group_rule_test
-    stream_floor_rule_test stream_watch_test suffix_drafter_test switch_point_rule_test
-    timer_marks_test tq_cpu_parity tq_cpu_parity_avx2 tqp_cpu_test
-    tqp_cpu_test_avx2 tuning_header_arch_family_test type_geometry_oracle uma_cache_test
-    warm_policy_test window_evict_test window_limits_test window_rule_test
+    native_arithmetic_parity_nvfp4_ggml native_dense_hc_default_test native_hadamard_test numa_pool_test
+    nv_defaults_test nvfp4_cpu_parity nvfp4_decode_model_test own_only_line_test
+    own_only_switches_test page_cache_drop_test pcie_share_rule_test penalty_window_test
+    plain_floor_rule_test platform_memory_test ple_reader_selftest ple_reader_stress
+    ple_residency_test pool_affinity_test pool_cores_test pool_determinism
+    pool_plan_test pool_stress pool_tasks_test pool_test
+    prefill_plan_test q2_bitplane_parity q36_context_fit_test q36_prompt_route_test
+    q8k_quant_parity q8k_quant_parity_avx qsa_two_pass_status_test qsa_two_pass_test
+    quant_golden_regen quant_parity quant_selftest qwen35_sampling_test
+    reader_room_test reply_branch_test residency_trim_test resident_ram_copy_test
+    routed_stream_test router_dot_parity router_dot_parity_avx run_manifest_test
+    serve_stop_bound_test share_own_rule_test share_rules_test slot_history_test
+    spec_admission_default spec_admission_exact_top_only spec_admission_pick spec_admission_top
+    spec_prob_test spec_start_test split_part_price_test split_ring_test
+    split_rules_test split_walk_test stage_reserve_test staged_fo_rule_test
+    staged_group_rule_test stream_floor_rule_test stream_watch_test suffix_drafter_test
+    switch_point_rule_test timer_marks_test tq_cpu_parity tq_cpu_parity_avx2
+    tqp_cpu_test tqp_cpu_test_avx2 tuning_header_arch_family_test type_geometry_oracle
+    uma_cache_test warm_policy_test window_evict_test window_limits_test
+    window_rule_test
+      ${_strata_parity_sweeps} native_expert_parity_q5_1_min native_expert_parity_bf16_embd native_expert_parity_refuses_q6_K native_expert_parity_hadamard
   )
   # slow_kernel: the five pure low-level CUDA kernel families (prefill_fused_iq_test*, prefill_fused_q36_test*,
-  # gemm_w16_parity, native_i8_parity, pf_wmma_parity) and their HIP twins - 621.7 s of the §389 serial pass.  None
+  # gemm_w16_parity, native_i8_parity, pf_wmma_parity) and their HIP twins - 851.5 s of the §389 serial pass.  None
   # of them links libhydragen_v2_core.a or hydragen_v2_serve: they link strata_kernels / strata_prefill / the
   # prefill test library, so a diff that touches neither engine/src/kernels/ nor engine/src/prefill/ cannot change
   # what they measure, which is what lets tools/gate1_run.sh skip them on that diff.
   set(_strata_test_slow_kernel
-    gemm_w16_parity hip_prefill_decode_golden hip_prefill_expert_paths_bench
-    hip_prefill_fused_iq hip_prefill_fused_iq_f16 hip_prefill_fused_iq_q6k hip_prefill_fused_iq_q8d
-    hip_prefill_fused_iq_q8gu hip_prefill_fused_iq_tq hip_prefill_fused_iq_tqh hip_prefill_fused_moe
-    hip_prefill_fused_q36 hip_prefill_mmq_parity native_i8_parity pf_wmma_parity
-    prefill_fused_iq_test prefill_fused_iq_test_f16 prefill_fused_iq_test_formats prefill_fused_iq_test_hostblobs
-    prefill_fused_iq_test_kqbits prefill_fused_iq_test_nt256 prefill_fused_iq_test_nvfp4 prefill_fused_iq_test_q2n
-    prefill_fused_iq_test_sm75 prefill_fused_iq_test_tqh prefill_fused_iq_test_ws prefill_fused_q36_test
-    prefill_fused_q36_test_hostblobs
+    gemm_w16_parity hip_prefill_decode_golden hip_prefill_expert_paths_bench hip_prefill_fused_iq
+    hip_prefill_fused_iq_f16 hip_prefill_fused_iq_q6k hip_prefill_fused_iq_q8d hip_prefill_fused_iq_q8gu
+    hip_prefill_fused_iq_tq hip_prefill_fused_iq_tqh hip_prefill_fused_moe hip_prefill_fused_q36
+    hip_prefill_mmq_parity native_i8_parity pf_wmma_parity prefill_fused_iq_test
+    prefill_fused_iq_test_f16 prefill_fused_iq_test_formats prefill_fused_iq_test_hostblobs prefill_fused_iq_test_kqbits
+    prefill_fused_iq_test_nt256 prefill_fused_iq_test_nvfp4 prefill_fused_iq_test_q2n prefill_fused_iq_test_sm75
+    prefill_fused_iq_test_tqh prefill_fused_iq_test_ws prefill_fused_q36_test prefill_fused_q36_test_hostblobs
+  )
+  # serial: the Pass A exclusive set (§391 ruling 2).  Everything registered and not listed here is parallel.
+  set(_strata_test_serial
+    bf16_gemv_parity conversation_copy_streams_test cuda_device_selftest cuda_spill_guard
+    device_free_error_test expert_cache_segmented_test gdn_chunk_parity gemm_bf16_parity
+    gemm_dequant_side_parity gemm_w16_parity hip_gr_upmix_parity hip_prefill_decode_golden
+    hip_prefill_expert_paths_bench hip_prefill_fused_iq hip_prefill_fused_iq_f16 hip_prefill_fused_iq_q6k
+    hip_prefill_fused_iq_q8d hip_prefill_fused_iq_q8gu hip_prefill_fused_iq_tq hip_prefill_fused_iq_tqh
+    hip_prefill_fused_moe hip_prefill_fused_q36 hip_prefill_mmq_parity hydragen_v2_core_unit
+    kv_grow_refused_test kv_stream_parity kv_window_parity native_i8_parity
+    pf_wmma_parity prefill_decode_golden prefill_expert_paths_bench prefill_fused_iq_test
+    prefill_fused_iq_test_f16 prefill_fused_iq_test_formats prefill_fused_iq_test_hostblobs prefill_fused_iq_test_kqbits
+    prefill_fused_iq_test_nt256 prefill_fused_iq_test_nvfp4 prefill_fused_iq_test_q2n prefill_fused_iq_test_sm75
+    prefill_fused_iq_test_tqh prefill_fused_iq_test_ws prefill_fused_moe_test prefill_fused_q36_test
+    prefill_fused_q36_test_hostblobs qsa_select_bench qsa_select_bench_fp32_tiled qsa_slots_parity
+    qsa_slots_parity_lanecell s2_gemv_parity s2_gemv_q8_parity s_gemv_parity
+    s_gemv_q8k_parity sampler_parity_old split_lend_complement_test tq_pascal_bench
+    vmm_test
   )
   foreach(_strata_lt IN LISTS _strata_test_gpu)
     if(TEST ${_strata_lt})
@@ -968,8 +1014,19 @@ if(STRATA_BUILD_TESTS)
       set_property(TEST ${_strata_lt} APPEND PROPERTY LABELS slow_kernel)
     endif()
   endforeach()
-  # hydragen_v2: the engine's own suites, selectable on their own (gpu;hydragen_v2 - hydragen_v2_core_test links
-  # the CUDA kernels and the same binary carries the --unit suites).
+  get_property(_strata_registered_tests DIRECTORY PROPERTY TESTS)
+  set(_strata_test_parallel "")
+  foreach(_strata_lt IN LISTS _strata_registered_tests)
+    list(FIND _strata_test_serial ${_strata_lt} _strata_is_serial)
+    if(_strata_is_serial LESS 0)
+      list(APPEND _strata_test_parallel ${_strata_lt})
+      set_property(TEST ${_strata_lt} APPEND PROPERTY LABELS parallel)
+    else()
+      set_property(TEST ${_strata_lt} APPEND PROPERTY LABELS serial)
+    endif()
+  endforeach()
+  # hydragen_v2: the engine's own suites, selectable on their own (serial;gpu;hydragen_v2 - hydragen_v2_core_test
+  # links the CUDA kernels and the same binary carries the --unit suites).
   set(_strata_test_hydragen_v2
       hydragen_v2_core_unit
   )
@@ -978,9 +1035,10 @@ if(STRATA_BUILD_TESTS)
       set_property(TEST ${_strata_lt} APPEND PROPERTY LABELS hydragen_v2)
     endif()
   endforeach()
-  get_property(_strata_registered_tests DIRECTORY PROPERTY TESTS)
   set(_strata_unlabeled "")
   set(_strata_dual_labeled "")
+  set(_strata_sched_unlabeled "")
+  set(_strata_sched_dual "")
   foreach(_strata_lt IN LISTS _strata_registered_tests)
     get_property(_strata_ll TEST ${_strata_lt} PROPERTY LABELS)
     list(FIND _strata_ll gpu _strata_has_gpu)
@@ -990,18 +1048,29 @@ if(STRATA_BUILD_TESTS)
     elseif(NOT _strata_has_gpu LESS 0 AND NOT _strata_has_cpu LESS 0)
       list(APPEND _strata_dual_labeled ${_strata_lt})
     endif()
+    list(FIND _strata_ll serial _strata_has_serial)
+    list(FIND _strata_ll parallel _strata_has_parallel)
+    if(_strata_has_serial LESS 0 AND _strata_has_parallel LESS 0)
+      list(APPEND _strata_sched_unlabeled ${_strata_lt})
+    elseif(NOT _strata_has_serial LESS 0 AND NOT _strata_has_parallel LESS 0)
+      list(APPEND _strata_sched_dual ${_strata_lt})
+    endif()
   endforeach()
   list(LENGTH _strata_registered_tests _strata_n_registered)
-  if(_strata_unlabeled OR _strata_dual_labeled)
+  list(LENGTH _strata_test_serial _strata_n_serial_names)
+  list(LENGTH _strata_test_parallel _strata_n_parallel)
+  if(_strata_unlabeled OR _strata_dual_labeled OR _strata_sched_unlabeled OR _strata_sched_dual)
     # A configure this census has not been extended for still configures; the gap is stated here and the gate
     # (tools/gate1_run.sh) refuses to run on it, so an unclassified test can never pass a Gate 1 quietly.
     message(WARNING "strata test labels: ${_strata_n_registered} registered - UNLABELED: ${_strata_unlabeled}; "
-                    "BOTH gpu AND cpu: ${_strata_dual_labeled}")
+                    "BOTH gpu AND cpu: ${_strata_dual_labeled}; NO serial/parallel: ${_strata_sched_unlabeled}; "
+                    "BOTH serial AND parallel: ${_strata_sched_dual}")
   else()
     list(LENGTH _strata_test_gpu _strata_n_gpu)
     list(LENGTH _strata_test_cpu _strata_n_cpu)
     list(LENGTH _strata_test_slow_kernel _strata_n_slow)
-    message(STATUS "strata test labels: ${_strata_n_registered} registered, every one gpu XOR cpu "
-                   "(${_strata_n_gpu} gpu names, ${_strata_n_cpu} cpu names, ${_strata_n_slow} slow_kernel)")
+    message(STATUS "strata test labels: ${_strata_n_registered} registered - gpu XOR cpu ${_strata_n_gpu}/${_strata_n_cpu} names, "
+                   "${_strata_n_slow} slow_kernel; Pass A serial ${_strata_n_serial_names} names -> ${_strata_n_parallel} parallel "
+                   "(serial + parallel = ${_strata_n_registered})")
   endif()
 endif()
