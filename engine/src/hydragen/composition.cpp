@@ -3215,6 +3215,24 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                               ids_dev_, w_dev_, n, (void*) s);
     }
 
+    // §422 M5-B trace-pinned routing: when a replay pin is armed, overwrite this layer's routed ids + router
+    // weights on the device with the captured base-posture routing BEFORE the publish, so the residency lookup,
+    // pool plan, GPU grouped launch, combine and census all consume the identical routing sequence.  The router
+    // above still ran (its cost is identical across arms, so the kill-bar ratio is unaffected); its output is
+    // discarded.  pin_ids_ == nullptr on every shipped path => this block never executes => byte-identical.
+    if (pin_ids_ != nullptr) {
+        const int64_t need = (int64_t) n * (int64_t) K;
+        if (pin_pos_ + need <= pin_total_) {
+            if (cudaMemcpyAsync(ids_dev_, pin_ids_ + pin_pos_, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaMemcpyAsync(w_dev_,  pin_w_  + pin_pos_, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                failed_ = true; err_ = "execute: the trace-pin ids/w copy failed"; return;
+            }
+            pin_pos_ += need; pin_matched_ += need;
+        } else {
+            pin_over_ += need;   // shape mismatch: the harness hard-stops on pin_over() > 0
+        }
+    }
+
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
@@ -3423,6 +3441,11 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (hits_on)
         res_svc_p_->note_layer_hits((int32_t) layer, n_hit_rows, (int64_t) n * K - n_hit_rows);
     if (l3_fn_) l3_prefetch_next((int32_t) layer + 1);
+    // §422 M5-B: the oracle trace capture tap.  Hands this layer's routed ids AND router weights to the harness
+    // so a later fresh-process replay can pin the identical routing.  Called once per fetch(), in fetch() order
+    // (lane A then lane B per layer), which is exactly the order execute() consumes the pin, so the flat buffers
+    // align by construction.  cap_fn_ == nullptr on every shipped path => inert.
+    if (cap_fn_) cap_fn_(cap_ctx_, (int32_t) layer, h_ids_, h_w_, n * (int) K);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3965,6 +3988,13 @@ std::condition_variable CompositionHook::l3_cv_;
 std::thread CompositionHook::l3_thr_;
 bool CompositionHook::l3_stop_ = false;
 std::atomic<int64_t> CompositionHook::l3_blobs_{0}, CompositionHook::l3_bytes_{0}, CompositionHook::l3_skipped_{0};
+// §422 trace-pinned routing state.  All start inert: null capture callback, null pin buffer, zero counters.
+CompositionHook::RouteCaptureFn CompositionHook::cap_fn_ = nullptr;
+void* CompositionHook::cap_ctx_ = nullptr;
+const int32_t* CompositionHook::pin_ids_ = nullptr;
+const float* CompositionHook::pin_w_ = nullptr;
+int64_t CompositionHook::pin_total_ = 0, CompositionHook::pin_pos_ = 0,
+        CompositionHook::pin_matched_ = 0, CompositionHook::pin_over_ = 0;
 
 void CompositionHook::set_l3_prefetch(L3PredictFn fn, void* ctx) {
     if (!fn) {
@@ -4061,6 +4091,26 @@ CompositionHook::L3PrefetchStats CompositionHook::l3_prefetch_stats() const {
     s.bytes_mib = l3_bytes_.load(std::memory_order_relaxed) >> 20;
     s.skipped = l3_skipped_.load(std::memory_order_relaxed);
     return s;
+}
+
+// §422 M5-B Phase-1: trace-pinned routing setters.  Process-static (see the header block): arming one hook arms
+// the process, which is correct because the probe runs ONE ARM PER PROCESS and the two lanes share the same
+// captured trace.  set_route_pin resets the cursor + counters so a re-arm never carries a prior arm's position.
+void CompositionHook::set_route_capture(RouteCaptureFn fn, void* ctx) {
+    cap_fn_ = fn;
+    cap_ctx_ = ctx;
+}
+void CompositionHook::set_route_pin(const int32_t* ids, const float* w, int64_t total_entries) {
+    pin_ids_ = ids;
+    pin_w_ = w;
+    pin_total_ = total_entries;
+    pin_pos_ = pin_matched_ = pin_over_ = 0;
+}
+double CompositionHook::oracle_route_match() const {
+    // 1.0 when every routed pair the pin was asked to serve came from the captured buffer.  pin_over_ > 0 means
+    // the replay asked for more pairs than the capture recorded (a shape mismatch) - the harness hard-stops on it.
+    if (pin_total_ <= 0) return 0.0;
+    return (double) pin_matched_ / (double) pin_total_;
 }
 
 // §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).

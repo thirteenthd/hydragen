@@ -532,6 +532,24 @@ public:
     struct L3PrefetchStats { int64_t blobs = 0, bytes_mib = 0, skipped = 0; };
     L3PrefetchStats l3_prefetch_stats() const;
 
+    // §422 M5-B Phase-1: trace-pinned routing.  A 100 %-accurate oracle replay must make every timed arm
+    // execute the IDENTICAL routed-expert sequence (ids + router weights) captured on the base posture, so the
+    // only thing that differs between arms is the residency placement + L3 prefetch (the treatment), not the
+    // routing.  Two process-static hooks, both default-null => the shipped path is byte-identical (static data
+    // members change neither sizeof(CompositionHook) nor the inline ctor, so serve.cpp's .text is untouched).
+    //   capture: fetch() hands this layer's routed ids + weights to a harness callback (the oracle trace).
+    //   pin:     execute() overwrites ids_dev_/w_dev_ from a captured flat buffer before the publish, so the
+    //            residency lookup, pool plan, GPU grouped launch, combine and census all see the pinned routing.
+    typedef void (*RouteCaptureFn)(void* ctx, int32_t layer, const int32_t* ids, const float* w, int n);
+    void set_route_capture(RouteCaptureFn fn, void* ctx);
+    /// Arm the replay pin from a captured flat (ids,weights) buffer of total_entries routed pairs, laid out in
+    /// fetch()/execute() order across every window/layer/lane.  The buffers must stay valid until
+    /// set_route_pin(nullptr,nullptr,0).  execute() consumes rows*K per call and counts matches for
+    /// oracle_route_match(); a pin that runs past the buffer is counted in over() and never reads OOB.
+    void set_route_pin(const int32_t* ids, const float* w, int64_t total_entries);
+    double oracle_route_match() const;   ///< pinned entries / expected entries (1.0 when the pin consumed all)
+    int64_t pin_over() const;            ///< entries the pin was asked for past the captured buffer (must be 0)
+
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
     /// predecessor ids, and the cell the stream has reached.  The sealed pages carry the KV and the pooled indexer
@@ -1101,6 +1119,12 @@ private:
     static std::atomic<int64_t> l3_blobs_, l3_bytes_, l3_skipped_;
     void l3_prefetch_next(int32_t layer);    ///< producer side, runs on the window thread at the census tap
     void l3_helper();                        ///< the aux_cpus helper thread body
+    // §422 trace-pinned routing state (process-static; see the public block).  Null => inert shipped path.
+    static RouteCaptureFn cap_fn_;
+    static void* cap_ctx_;
+    static const int32_t* pin_ids_;
+    static const float* pin_w_;
+    static int64_t pin_total_, pin_pos_, pin_matched_, pin_over_;
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout

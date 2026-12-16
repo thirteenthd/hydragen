@@ -6311,6 +6311,7 @@ static bool m5a_arm_for(const std::string& a, M5aArm& out) {
 // and the stage is killed at Phase 1 with zero MLP training spend.
 struct M5bTrace {
     std::vector<std::vector<std::vector<int32_t>>> win;   // [window][layer] = routed ids (duplicates kept)
+    std::vector<std::vector<std::vector<float>>>    win_w; // [window][layer] = router weights, same order as win
     int cur = -1;                                          // window being recorded (-1 = observer inert)
 };
 static void m5b_route_observer(void* ctx, int32_t layer, const int32_t* ids, int64_t n) {
@@ -6318,6 +6319,16 @@ static void m5b_route_observer(void* ctx, int32_t layer, const int32_t* ids, int
     if (t->cur < 0 || layer < 0 || layer >= (int32_t) t->win[0].size()) return;
     std::vector<int32_t>& v = t->win[(size_t) t->cur][(size_t) layer];
     v.insert(v.end(), ids, ids + n);
+}
+// §422: the composition-level capture tap records ids AND router weights, so a fresh-process replay can pin
+// the identical routing (ids + weights) rather than re-deriving it from a router that drifted with the hidden state.
+static void m5b_route_capture(void* ctx, int32_t layer, const int32_t* ids, const float* w, int n) {
+    M5bTrace* t = static_cast<M5bTrace*>(ctx);
+    if (t->cur < 0 || layer < 0 || layer >= (int32_t) t->win[0].size()) return;
+    std::vector<int32_t>& v = t->win[(size_t) t->cur][(size_t) layer];
+    std::vector<float>& vw = t->win_w[(size_t) t->cur][(size_t) layer];
+    v.insert(v.end(), ids, ids + n);
+    vw.insert(vw.end(), w, w + n);
 }
 struct M5bL3Ctx { const M5bTrace* tr = nullptr; int win = -1; };
 static bool m5b_l3_predict(void* ctx, int32_t layer, const int32_t** ids, int64_t* n) {
@@ -6363,17 +6374,22 @@ static bool m5b_dump_trace(const std::string& path, const M5bTrace& tr,
                            const std::map<int64_t, std::vector<int32_t>>& toks) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) { std::printf("m5b dump: cannot open %s\n", path.c_str()); return false; }
-    std::fprintf(f, "M5BDUMP 1\nS %zu\n", toks.size());
+    std::fprintf(f, "M5BDUMP 2\nS %zu\n", toks.size());
     for (auto& kv : toks) {
         std::fprintf(f, "%lld %zu", (long long) kv.first, kv.second.size());
         for (int32_t t : kv.second) std::fprintf(f, " %d", t);
         std::fprintf(f, "\n");
     }
     std::fprintf(f, "T %zu %zu\n", tr.win.size(), tr.win.empty() ? (size_t) 0 : tr.win[0].size());
-    for (auto& wl : tr.win)
-        for (auto& v : wl) {
+    for (size_t w = 0; w < tr.win.size(); ++w)
+        for (size_t L = 0; L < tr.win[w].size(); ++L) {
+            const std::vector<int32_t>& v = tr.win[w][L];
+            std::vector<float> empty_w;
+            const std::vector<float>& vw = (L < tr.win_w[w].size()) ? tr.win_w[w][L] : empty_w;
             std::fprintf(f, "%zu", v.size());
             for (int32_t id : v) std::fprintf(f, " %d", id);
+            std::fprintf(f, "\n");
+            for (size_t q = 0; q < v.size(); ++q) std::fprintf(f, "%.9g ", q < vw.size() ? (double) vw[q] : 0.0);
             std::fprintf(f, "\n");
         }
     std::fclose(f);
@@ -6384,7 +6400,7 @@ static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { std::printf("m5b replay-only: cannot open %s\n", path.c_str()); return false; }
     char magic[16]; int ver = 0;
-    if (std::fscanf(f, "%15s %d", magic, &ver) != 2 || std::string(magic) != "M5BDUMP") {
+    if (std::fscanf(f, "%15s %d", magic, &ver) != 2 || std::string(magic) != "M5BDUMP" || ver < 2) {
         std::printf("m5b replay-only: bad magic in %s\n", path.c_str()); std::fclose(f); return false;
     }
     size_t ns = 0;
@@ -6399,6 +6415,7 @@ static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
     size_t tw = 0, nl = 0;
     if (std::fscanf(f, " T %zu %zu", &tw, &nl) != 2) { std::fclose(f); return false; }
     tr.win.assign(tw, std::vector<std::vector<int32_t>>(nl));
+    tr.win_w.assign(tw, std::vector<std::vector<float>>(nl));
     tr.cur = -1;
     for (size_t w = 0; w < tw; ++w)
         for (size_t L = 0; L < nl; ++L) {
@@ -6406,6 +6423,8 @@ static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
             if (std::fscanf(f, "%zu", &cnt) != 1) { std::fclose(f); return false; }
             std::vector<int32_t>& v = tr.win[w][L]; v.resize(cnt);
             for (size_t q = 0; q < cnt; ++q) if (std::fscanf(f, "%d", &v[q]) != 1) { std::fclose(f); return false; }
+            std::vector<float>& vw = tr.win_w[w][L]; vw.resize(cnt);
+            for (size_t q = 0; q < cnt; ++q) if (std::fscanf(f, "%f", &vw[q]) != 1) { std::fclose(f); return false; }
         }
     std::fclose(f);
     return true;
@@ -6738,6 +6757,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // had never run ('stream 0 is at cell 513, the window asked for 514').  The logits readback is also keyed
     // on `last` rather than on which sampler ran: Gate 2 compares FINAL LOGITS, and a gpu_topk arm still has
     // to hand them over.
+    // §422: the fresh-process replay pins the routing AND teacher-forces the input tokens from the captured
+    // trace, so every timed arm walks the identical token sequence and the ONLY cross-arm difference is the
+    // treatment (residency placement + L3 prefetch).  cap_toks holds the capture's decode tokens (loaded from
+    // the trace file in replay); tf_active gates the forcing to the replay phase only.  flat_ids/flat_w hold
+    // the flattened (ids,weights) the process-static pin reads during execute(), so they must outlive it.
+    std::map<int64_t, std::vector<int32_t>> cap_toks;
+    bool tf_active = false;
+    std::vector<int32_t> flat_ids;
+    std::vector<float> flat_w;
     auto sample_lane = [&](M5aLane& ln, std::map<int64_t, std::vector<int32_t>>* gen,
                            std::map<int64_t, std::vector<float>>* final_rows) -> bool {
         for (size_t i = 0; i < ln.ids.size(); ++i) {
@@ -6776,9 +6804,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             // yet.  During the prompt phase pos+1 already holds the next prompt cell, so appending there
             // would corrupt the stream; past the prompt, this is what keeps toks[pos] in range for the next
             // window row.
-            if (r.pos + 1 >= (int64_t) r.toks.size()) r.toks.push_back(best);
+            int32_t tok = best;
+            if (tf_active) {   // §422 teacher-forcing: feed the captured token, not this arm's greedy pick
+                const std::vector<int32_t>& cap = cap_toks[id];
+                const size_t k = (size_t) ((ptrdiff_t) r.toks.size() - (ptrdiff_t) r.prompt_len);
+                if (k < cap.size()) tok = cap[k];
+            }
+            if (r.pos + 1 >= (int64_t) r.toks.size()) r.toks.push_back(tok);
             ++r.pos;
-            if (gen) (*gen)[id].push_back(best);
+            if (gen) (*gen)[id].push_back(tok);
         }
         return true;
     };
@@ -7053,7 +7087,6 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         // §416 determinism clause: the capture pass's decode tokens per stream, so the base-arm replay can be
         // compared against them.  Declared here (not inside if(m5b)) because the comparison runs after the timed
         // replay phase, outside the capture block.
-        std::map<int64_t, std::vector<int32_t>> cap_toks;
         const bool replay_only = m5b && !m5b_replay_file.empty();
         if (m5b) {
             const int64_t total = warmup + timed;
@@ -7084,6 +7117,19 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     hookA.set_l3_prefetch(m5b_l3_predict, &l3ctx);
                     if (ar.hooks == 2) hookB.set_l3_prefetch(m5b_l3_predict, &l3ctx);
                 }
+                // §422: pin the routing.  Flatten the captured (ids,weights) in (window,layer) order - the exact
+                // order execute() consumes them - and arm the process-static pin for the whole replay (warmup +
+                // timed), matching the capture which recorded warmup + timed.  Teacher-forcing is armed too, so the
+                // token sequence is identical across arms and the pinned ids/weights line up with the hidden state.
+                flat_ids.clear(); flat_w.clear();
+                for (auto& wl : trace.win) for (auto& v : wl) flat_ids.insert(flat_ids.end(), v.begin(), v.end());
+                for (auto& wl : trace.win_w) for (auto& v : wl) flat_w.insert(flat_w.end(), v.begin(), v.end());
+                if (flat_ids.size() != flat_w.size()) {
+                    std::printf("[%s] m5b pin: ids %zu != weights %zu (trace malformed)\n", ar.slug,
+                                flat_ids.size(), flat_w.size()); return 2;
+                }
+                hookA.set_route_pin(flat_ids.data(), flat_w.data(), (int64_t) flat_ids.size());
+                tf_active = true;
             } else {
             // The prompt-boundary snapshot the replay restores (see the rewind note below).
             std::map<int64_t, std::vector<PageId>> snap_sealed, snap_cur;
@@ -7114,9 +7160,10 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     }
                 }
             trace.win.assign((size_t) total, std::vector<std::vector<int32_t>>((size_t) n_layers));
+            trace.win_w.assign((size_t) total, std::vector<std::vector<float>>((size_t) n_layers));
             ResidencyService* svc = hookA.residency_service();
             svc->enable_layer_hits();
-            svc->set_route_observer(m5b_route_observer, &trace);
+            hookA.set_route_capture(m5b_route_capture, &trace);   // §422: ids+weights, process-static
             for (int64_t w = 0; w < total; ++w) {
                 trace.cur = (int) w;
                 if (!one_step(false, false)) {
@@ -7125,7 +7172,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 }
             }
             trace.cur = -1;
-            svc->set_route_observer(nullptr, nullptr);
+            hookA.set_route_capture(nullptr, nullptr);
             // §416 determinism clause: record the capture pass's decode tokens (the tail past the prompt) so the
             // base-arm replay - every mechanism OFF in both passes - can be compared against them.
             for (auto& ln : lanes)
@@ -7145,6 +7192,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     std::printf("m5b dump failed: %s\n", m5b_dump_file.c_str()); return 2;
                 }
                 std::printf("[%s] m5b dump wrote %s\n", ar.slug, m5b_dump_file.c_str());
+                return 0;   // §422(a): the capture process never runs a timed arm in the same process
             }
             if (ar.hint_hi >= 0) {
                 hints.resize((size_t) total);
@@ -7383,6 +7431,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             std::printf("[%s] layer_hit overall %.4f pct (hit %lld miss %lld)  tail_L42_47 %.4f pct "
                         "(hit %lld miss %lld)\n", ar.slug, pct_all, (long long) h_all, (long long) m_all,
                         pct_tail, (long long) h_tail, (long long) m_tail);
+            // §422: the oracle pin integrity.  oracle_route_match == 1.0000 by construction (every routed
+            // pair the replay asked for came from the captured buffer); pin_over == 0 proves the replay shape
+            // matched the capture exactly.  A pin that ran past the buffer is a shape bug, not a measurement.
+            std::printf("[%s] oracle_route_match %.4f pin_over %lld\n",
+                        ar.slug, hookA.oracle_route_match(), (long long) hookA.pin_over());
+            hookA.set_route_pin(nullptr, nullptr, 0);   // §422: disarm before teardown / next arm opens
         }
         // The lane walls are the overlap evidence.  wall_ms is the elapsed step wall; hostA/hostB are what
         // each lane's own window took.  Serial: wall ~= hostA + hostB.  Overlapped: wall ~= max(hostA, hostB).
