@@ -6992,6 +6992,10 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         std::vector<M5bHintBuf> hints;
         M5bL3Ctx l3ctx;
         std::vector<int64_t> lh0, lm0;
+        // §416 determinism clause: the capture pass's decode tokens per stream, so the base-arm replay can be
+        // compared against them.  Declared here (not inside if(m5b)) because the comparison runs after the timed
+        // replay phase, outside the capture block.
+        std::map<int64_t, std::vector<int32_t>> cap_toks;
         if (m5b) {
             const int64_t total = warmup + timed;
             // The prompt-boundary snapshot the replay restores (see the rewind note below).
@@ -7003,6 +7007,24 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     snap_sealed[id] = r.sealed;
                     snap_cur[id] = r.cur;
                     snap_keys[id] = r.keys;
+                }
+            // §416: snapshot the HOOK's per-stream state (pos_next + the gdn/ple/indexer running state) at the
+            // prompt boundary.  The capture pass advances c.pos_next and mutates the recurrent state; the replay
+            // must restore that too, not just the harness-side page table - begin_window validates the window row
+            // against the hook's c.pos_next (composition.cpp:2425), which update_pages never writes.  save_state/
+            // load_state is the shipped checkpoint/restore pair (precedent core_test:2947-2952).
+            std::map<int64_t, std::vector<char>> snap_state;
+            for (auto& ln : lanes)
+                for (int64_t id : ln.ids) {
+                    snap_state[id].resize((size_t) ln.h->state_bytes(id));
+                    int64_t spos = -1;
+                    if (!ln.h->save_state(id, snap_state[id].data(), &spos, ln.s)) {
+                        std::printf("m5b capture save_state failed stream %lld\n", (long long) id); return 2;
+                    }
+                    if (spos != runs[id].prompt_len) {
+                        std::printf("m5b capture save_state pos %lld != prompt_len %lld stream %lld\n",
+                                    (long long) spos, (long long) runs[id].prompt_len, (long long) id); return 2;
+                    }
                 }
             trace.win.assign((size_t) total, std::vector<std::vector<int32_t>>((size_t) n_layers));
             ResidencyService* svc = hookA.residency_service();
@@ -7017,6 +7039,13 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             }
             trace.cur = -1;
             svc->set_route_observer(nullptr, nullptr);
+            // §416 determinism clause: record the capture pass's decode tokens (the tail past the prompt) so the
+            // base-arm replay - every mechanism OFF in both passes - can be compared against them.
+            for (auto& ln : lanes)
+                for (int64_t id : ln.ids) {
+                    const M5aStream& r = runs[id];
+                    cap_toks[id].assign(r.toks.begin() + (ptrdiff_t) r.prompt_len, r.toks.end());
+                }
             int64_t traced = 0;
             for (auto& wl : trace.win) for (auto& v : wl) traced += (int64_t) v.size();
             std::printf("[%s] m5b capture windows %lld routed_entries %lld\n", ar.slug,
@@ -7040,6 +7069,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     r.sealed = snap_sealed[id];
                     r.cur = snap_cur[id];
                     r.keys = snap_keys[id];
+                    // Restore the hook's stream state (pos_next + gdn/ple/indexer running state) to the prompt
+                    // boundary, THEN the page table.  load_state writes c.pos_next (composition.cpp:4265);
+                    // update_pages never does, so without this begin_window sees the capture's stale 8264.
+                    if (!ln.h->load_state(id, snap_state[id].data(), r.prompt_len, ln.s)) {
+                        std::printf("m5b replay load_state failed stream %lld\n", (long long) id); return 2;
+                    }
                     if (!push_tables(ln, id)) { std::printf("m5b replay push_tables failed\n"); return 2; }
                 }
             hookA.refresh_residency();
@@ -7092,6 +7127,28 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             }
         }
         R.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clock0).count();
+        // §416 hard determinism clause (ARM GO condition 4): on the base arm every mechanism is OFF in BOTH
+        // passes, so the replay pass must reproduce the capture pass's decode tokens EXACTLY.  A mismatch means
+        // the rewind is still broken and every downstream ratio is garbage -> HARD STOP.
+        if (m5b && ar.hint_hi < 0 && !ar.l3) {
+            int64_t tok_total = 0, tok_mismatch = 0;
+            for (auto& ln : lanes)
+                for (int64_t id : ln.ids) {
+                    const M5aStream& r = runs[id];
+                    const std::vector<int32_t>& cap = cap_toks[id];
+                    const ptrdiff_t n = (ptrdiff_t) r.toks.size() - (ptrdiff_t) r.prompt_len;
+                    tok_total += (int64_t) cap.size();
+                    if (n != (ptrdiff_t) cap.size()) { tok_mismatch += (int64_t) cap.size(); continue; }
+                    for (size_t q = 0; q < cap.size(); ++q)
+                        if (r.toks[(size_t) r.prompt_len + q] != cap[q]) ++tok_mismatch;
+                }
+            std::printf("[%s] m5b determinism replay_vs_capture tokens %lld mismatch %lld -> %s\n", ar.slug,
+                        (long long) tok_total, (long long) tok_mismatch, tok_mismatch ? "MISMATCH" : "EXACT");
+            if (tok_mismatch != 0) {
+                std::printf("m5b HARD STOP: base replay tokens != capture tokens - the rewind is broken\n");
+                return 2;
+            }
+        }
         // §416: stop the oracle before the anatomy is read - the hint is cleared and the prefetch helper is
         // joined, so no mechanism is live while the arm tears down or the next arm opens.
         if (m5b) {
