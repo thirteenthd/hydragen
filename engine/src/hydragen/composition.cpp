@@ -4112,6 +4112,7 @@ double CompositionHook::oracle_route_match() const {
     if (pin_total_ <= 0) return 0.0;
     return (double) pin_matched_ / (double) pin_total_;
 }
+int64_t CompositionHook::pin_over() const { return pin_over_; }
 
 // §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).
 // The pooled indexer block keys are NOT part of the checkpoint and must not be: they live in the pool's
