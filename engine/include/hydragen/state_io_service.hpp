@@ -13,7 +13,7 @@
 // spill succeeds.  Its outputs are fresh VRAM slots the CALLER fills via H2D and registers via
 // PrefixRadixIndex::seal_page - the dedup law stays in the radix, never duplicated here.
 //
-// GATE LAW: everything in this file is inert when HYDRAGEN_V2_STATE_IO=0: open() allocates 0 B (no ring, no
+// GATE LAW: everything in this file is inert when HG_STATE_IO=0: open() allocates 0 B (no ring, no
 // stream, no thread), every entry point returns false, and the census prints all zeros.  The default-off
 // posture is the shipped serve, byte-identical.
 #pragma once
@@ -95,9 +95,9 @@ private:
 class StateIOService {
 public:
     struct Config {
-        bool enabled = false;              // HYDRAGEN_V2_STATE_IO (default OFF; never auto-enabled)
+        bool enabled = false;              // HG_STATE_IO (default OFF; never auto-enabled)
         std::string park_dir;              // --park <dir>; empty = RAM tier only
-        int64_t host_budget_bytes = 0;     // HYDRAGEN_V2_HOST_KV_MIB (default 2048 MiB when enabled)
+        int64_t host_budget_bytes = 0;     // HG_HOST_KV_MIB (default 2048 MiB when enabled)
         int64_t park_budget_bytes = 0;     // --park-budget (disk bytes, LRU file eviction); 0 = unbounded
         int64_t park_min_tokens = 1024;    // --park-min-tokens: skip spilling boundaries below this
     };

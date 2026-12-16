@@ -19,6 +19,7 @@
 // parity runs route every routed expert through the same CPU pool and compare sums.  `use_hits` exists for the
 // speed runs; it changes residency, not arithmetic.
 #include "hydragen/composition.hpp"
+#include "hydragen/hg_env.hpp"      // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include "strata/core/layout.hpp"
 #include "strata/core/sm120_series.hpp"   // §331f: strata::route_prior_resolve (STRATA_ROUTE_PRIOR)
@@ -92,8 +93,11 @@ static bool host_pin(void** p, size_t bytes, const char* what, std::string& err)
 
 // The Verifier's env switches, read the same way (verify.cpp:110-184, 415-473).  The names and defaults are
 // the shipped ones; the parity runs never set them, so both sides resolve to the same arms.
+// M6 (§357): hg_env - HG_* first, HYDRAGEN_V2_* / STRATA_* still resolve (one-time deprecation warning);
+// a name outside the HG_ family resolves to itself exactly as std::getenv did.  The shipped resolution
+// rule (atoi != 0) is kept verbatim.
 static bool env_on(const char* name, bool def) {
-    const char* e = std::getenv(name);
+    const char* e = hg_env(name);
     return e == nullptr ? def : std::atoi(e) != 0;
 }
 
@@ -130,7 +134,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                            std::string& err) {
     if (open_) { err = "CompositionHook::open: already open"; return false; }
     model_ = &model; kv_ = &kv; states_ = &states; cfg_ = cfg;
-    // §346 M4-4A: the GPU Top-64 lever comes from Config (serve arms it from HYDRAGEN_V2_GPU_TOPK; the
+    // §346 M4-4A: the GPU Top-64 lever comes from Config (serve arms it from HG_GPU_TOPK; the
     // core_test arms leave it false and keep the shipped full-row read-back byte-for-byte).
     gpu_topk_ = cfg.gpu_topk;
     std::fprintf(stderr, "hydragen v2 composition: 346 M4-4A - GPU_TOPK %d (0 = the shipped full-row "
@@ -162,12 +166,12 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // §336-C1: the decode-parity switches, read once here (never per layer).  Default-ON, and every one of
     // them restores the 10e9ab46 path exactly at =0 (rule #4402): DEC_FAST off keeps the blocking hit-event
     // wait, the host miss-zeroing and the standalone moe_hit_add; PCIE_STAGED off keeps pcie_mode 1;
-    // CKPT_STREAM off keeps the two device-wide syncs around the checkpoint copies.  HYDRAGEN_V2_HIT_TIMING=1
+    // CKPT_STREAM off keeps the two device-wide syncs around the checkpoint copies.  HG_HIT_TIMING=1
     // asks for the blocking hit-event wait back on its own, so the =0 posture's ms_hit census still reads.
-    dec_fast_ = env_on("HYDRAGEN_V2_DEC_FAST", true);
-    hit_timing_ = env_on("HYDRAGEN_V2_HIT_TIMING", false);
-    pcie_staged_ = env_on("HYDRAGEN_V2_PCIE_STAGED", true);
-    ckpt_stream_ = env_on("HYDRAGEN_V2_CKPT_STREAM", true);
+    dec_fast_ = env_on("HG_DEC_FAST", true);
+    hit_timing_ = env_on("HG_HIT_TIMING", false);
+    pcie_staged_ = env_on("HG_PCIE_STAGED", true);
+    ckpt_stream_ = env_on("HG_CKPT_STREAM", true);
     std::fprintf(stderr, "hydragen v2 composition: 336-C1 switches - DEC_FAST %d HIT_TIMING %d PCIE_STAGED %d "
                          "CKPT_STREAM %d (0 = the 10e9ab46 path)\n",
                  (int) dec_fast_, (int) hit_timing_, (int) pcie_staged_, (int) ckpt_stream_);
@@ -175,9 +179,9 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // SKIP_PROMPT_LOGITS drops the head work of rows that answer nothing; BULK_TAIL lets the prompt's last
     // cells ride the last bulk chunk with a mid-chunk state snapshot at the sealed boundary; RES_ASYNC moves
     // the epoch swap's H2D onto its own stream behind the window's last-layer event.
-    skip_prompt_logits_ = env_on("HYDRAGEN_V2_SKIP_PROMPT_LOGITS", true);
-    bulk_tail_ = env_on("HYDRAGEN_V2_BULK_TAIL", true);
-    res_async_ = env_on("HYDRAGEN_V2_RES_ASYNC", true);
+    skip_prompt_logits_ = env_on("HG_SKIP_PROMPT_LOGITS", true);
+    bulk_tail_ = env_on("HG_BULK_TAIL", true);
+    res_async_ = env_on("HG_RES_ASYNC", true);
     std::fprintf(stderr, "hydragen v2 composition: 336-C2 switches - SKIP_PROMPT_LOGITS %d BULK_TAIL %d "
                          "RES_ASYNC %d (0 = the dc5b2a0e path)\n",
                  (int) skip_prompt_logits_, (int) bulk_tail_, (int) res_async_);
@@ -185,8 +189,8 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // indexer gather and the residency mirror to the window's front; DEC_GRAPH captures the block front per
     // layer for T=1..4 and replays it.  DEC_GRAPH is inert unless IDX_LAZY_GATHER is also on (the gather's
     // block count is a pos-derived value a capture would bake), and both at =0 is the 811df2e1 path exactly.
-    idx_lazy_gather_ = env_on("HYDRAGEN_V2_IDX_LAZY_GATHER", true);
-    dec_graph_ = env_on("HYDRAGEN_V2_DEC_GRAPH", true);
+    idx_lazy_gather_ = env_on("HG_IDX_LAZY_GATHER", true);
+    dec_graph_ = env_on("HG_DEC_GRAPH", true);
     std::fprintf(stderr, "hydragen v2 composition: 337 switches - IDX_LAZY_GATHER %d DEC_GRAPH %d "
                          "(0 = the 811df2e1 path)\n",
                  (int) idx_lazy_gather_, (int) dec_graph_);
@@ -322,7 +326,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // read once, any set value is the user's own, unset resolves through route_prior_default, which has been
         // 0 on every card since the owner decision of 2026-10-29 (#4402).  Unset therefore means this hook never
         // calls the kernel and the v2 path stays byte-identical (owner rule).  The frozen v0a-v3 arms pass 0.8.
-        static const char* const rp_env = std::getenv("STRATA_ROUTE_PRIOR");
+        static const char* const rp_env = hg_env("HG_ROUTE_PRIOR");   // M6 (§357): legacy STRATA_ROUTE_PRIOR still resolves
         route_prior_ = strata::route_prior_resolve(rp_env, false, false, 0.0);
         res_dirty_ = true;
         const int64_t cap = (int64_t) mt_cap_ * topk_;
@@ -375,10 +379,10 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             // blobs into a VRAM buffer with `fetch_blobs` and points the plan at the staging with
             // `rebase_ptrs`, both stream-ordered on the publish stream beside the CPU pool, so the grouped
             // launch reads VRAM.  The pool gates each layer's fetches at `staging_cap` (expert_source.cpp:5113),
-            // so the cap is the arm's real share limit and HYDRAGEN_V2_PCIE_CAP moves it for BOTH modes - the
+            // so the cap is the arm's real share limit and HG_PCIE_CAP moves it for BOTH modes - the
             // mode-1-vs-mode-2 parity check needs the same cap on both sides.
             int64_t cap = 64;   // 10e9ab46: mode 1 asks for the pool's own hard limit, with no buffer behind it
-            const char* cap_env = std::getenv("HYDRAGEN_V2_PCIE_CAP");
+            const char* cap_env = hg_env("HG_PCIE_CAP");
             const int64_t cap_set = cap_env ? std::atoll(cap_env) : 0;
             if (cap_set > 0) cap = cap_set;
             if (pcie_staged_) {
@@ -464,12 +468,12 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     if (!alloc_window(err)) { close(); return false; }
     // §328 A1 probe: the per-window wall split.  Off unless asked for, so a gate arm runs without it.
     tele_ = Tele{};
-    tele_.on = env_on("HYDRAGEN_V2_DECODE_TELE", false);
+    tele_.on = env_on("HG_DECODE_TELE", false);
     if (tele_.on && (cudaEventCreate(&ev_win_a_) != cudaSuccess || cudaEventCreate(&ev_win_b_) != cudaSuccess)) {
         err = "CompositionHook: the anatomy probe could not create its events"; close(); return false;
     }
     if (tele_.on)
-        std::fprintf(stderr, "v2 tele: anatomy probe ON (HYDRAGEN_V2_DECODE_TELE): per-window split bucketed by "
+        std::fprintf(stderr, "v2 tele: anatomy probe ON (HG_DECODE_TELE): per-window split bucketed by "
                              "rows, per-layer hit counts, tier release/restore walls\n");
     open_ = true;
     return true;
@@ -1779,7 +1783,7 @@ bool CompositionHook::launch_graph_layer(int t, int layer, cudaStream_t s) {
 void CompositionHook::set_spec_graph_locked() {
     // open() only: the switch is resolved ONCE here, never per layer (rule #4402), and it can never be on
     // unless both §337 switches it depends on are on.
-    spec_graph_ = dec_graph_ && idx_lazy_gather_ && env_on("HYDRAGEN_V2_SPEC_GRAPH", true);
+    spec_graph_ = dec_graph_ && idx_lazy_gather_ && env_on("HG_SPEC_GRAPH", true);
 }
 
 void CompositionHook::set_spec_graph(bool on) {
@@ -2284,7 +2288,7 @@ bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<Pa
 // whole point: a bench that never spills pays nothing.  In both postures a page-table entry >= 0 still reads the
 // VRAM arena through the same expressions the shipped kernels use, so the math is bit-exact and an un-spilled
 // stream issues zero PCIe reads.
-// With the arena closed (HYDRAGEN_V2_BASINKV=0) every site keeps null fields and the shipped HOST=false
+// With the arena closed (HG_BASINKV=0) every site keeps null fields and the shipped HOST=false
 // instantiations, byte for byte.
 void CompositionHook::basin_pools(int64_t qsa_i, const StreamCtx& c, sk::QsaAttnPools& p,
                                   bool require_spilled) const {
@@ -3432,9 +3436,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         st_.pcie_entries += pcie_now;
         st_.pcie_groups += sink_.counts[2];
     }
-    {   // HYDRAGEN_V2_TRACE=<path>: the routed pairs of every layer of every window, for the residency
+    {   // HG_TRACE=<path>: the routed pairs of every layer of every window, for the residency
         // study (which hot set a slot budget must hold).  Diagnostic tap: stripped before gate runs.
-        static const char* trp = getenv("HYDRAGEN_V2_TRACE");
+        static const char* trp = hg_env("HG_TRACE");
         static FILE* tf = nullptr;
         if (trp && *trp) {
             if (!tf) tf = std::fopen(trp, "wb");
@@ -3531,7 +3535,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             // the stream orders them.  The events stay recorded either way, so the non-blocking
             // cudaEventQuery census (overlapped_layers / hit_started_layers) still reads, and ms_hit keeps
             // filling whenever the span has closed.  DEC_FAST=0 puts the blocking wait back (the 10e9ab46
-            // posture); HYDRAGEN_V2_HIT_TIMING=1 asks for it back on the fast path, where it is the only way
+            // posture); HG_HIT_TIMING=1 asks for it back on the fast path, where it is the only way
             // ms_hit sees the whole span.
             const bool hit_wait = hit_timing_ || !dec_fast_;
             if (hit_wait) {
@@ -3974,7 +3978,7 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     // and cudaMemcpy is ordered only against the legacy default stream.  A checkpoint taken while a window is
     // still in flight therefore copies a half-updated GDN/PLE block - which is what a ck_save issued inside the
     // prompt-window loop produced.  Order the save against the device before reading any of it.
-    // §336-C1 (4): with HYDRAGEN_V2_CKPT_STREAM=1 and a caller-supplied stream, that ordering is the STREAM's
+    // §336-C1 (4): with HG_CKPT_STREAM=1 and a caller-supplied stream, that ordering is the STREAM's
     // own - the serve saves at a boundary its window on `s` just wrote, so every kernel that touched this
     // handle is already ahead of these copies in `s`'s queue.  The device-wide sync (which drains the CPU
     // expert pool's peers, the residency swaps and every other stream in the process: 1,830 ms of ck_save on

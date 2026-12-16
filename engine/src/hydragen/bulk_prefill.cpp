@@ -20,7 +20,7 @@
 // batched projections, and the grouped GPU experts the M1-G3 hit path already runs.  The one place the pass
 // changes arithmetic is the tensor-core prompt attention (qsa_prompt_attn.hpp: "NOT bitwise equal to
 // qsa_decode_attn_batch") - the frozen arm's own prime path, which is the yardstick §317's arm law measures
-// against.  HYDRAGEN_V2_PF_ATTN_OLD=1 puts the window's attention kernel back for a parity run.
+// against.  HG_PF_ATTN_OLD=1 puts the window's attention kernel back for a parity run.
 //
 // The expert tier is the pass's bandwidth question, and it sets the chunk size.  A prompt chunk routes
 // rows x topk entries over the 512 experts of every layer, so each layer reads its touched experts ONCE for the
@@ -31,6 +31,7 @@
 // into a small ring (two halves, so the next wave's copies run beside the current wave's compute).
 
 #include "hydragen/composition.hpp"
+#include "hydragen/hg_env.hpp"      // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include <algorithm>
 #include <atomic>
@@ -106,23 +107,25 @@ constexpr float EPS = 1e-6f;   // composition.cpp:752 (verify.cpp:111)
 constexpr int64_t kPfGdnBlock = 2048;
 constexpr int64_t kPfGrBlock = 2048;
 constexpr int64_t kPfDeqElems = 32ll * 1024 * 1024;   // 64 MiB FP16 weight dequant scratch (fits attn_q un-sliced)
+// M6 (§357): the lookups route through hydragen::hg_env - HG_* first, HYDRAGEN_V2_* / STRATA_* still
+// resolve with a one-time deprecation warning.  The resolution rules are the shipped ones exactly.
 inline bool pf_env_on(const char* n, bool d) {
-    const char* v = std::getenv(n);
+    const char* v = hg_env(n);
     return v ? (v[0] != '0') : d;
 }
 inline int64_t pf_env_i64(const char* n, int64_t d) {
-    const char* v = std::getenv(n);
+    const char* v = hg_env(n);
     return v ? std::atoll(v) : d;
 }
 // §334-C1: Strata's own fused prompt expert kernels (strata_pf_own: src/prefill/moe_fused_iq.cu, #136).  Default ON
-// since the Step 3b merge ruling (Architect, ledger da2d58bd): HYDRAGEN_V2_PF_FUSED=0 is the clean revert and sets no
+// since the Step 3b merge ruling (Architect, ledger da2d58bd): HG_PF_FUSED=0 is the clean revert and sets no
 // override, so every fused reader falls back to the environment and the shipped path is the f16 grouped GEMM again -
 // proven byte-identical to the pre-fused tree (md5 ed2b909505fa25799c8ed143885a8160 on the deterministic temp=0
 // harness).  With the override set, an unset STRATA_PF_FUSED reads as kPfFusedKernelsOnly and all 48 layers take the
 // fused int8 path without a second variable.
 inline bool pf_fused_on() {
     static const bool on = [] {
-        if (!pf_env_on("HYDRAGEN_V2_PF_FUSED", true)) return false;
+        if (!pf_env_on("HG_PF_FUSED", true)) return false;
         strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
         return true;
     }();
@@ -148,17 +151,17 @@ int64_t pf_fused_waves_ = 0;        // waves that ran experts_native (probe coun
 int64_t pf_fused_layers_ = 0;       // layers that took the fused path (probe counter)
 // §334-C1 Step 3: the zero-host-sync fused arm (prefill.cpp:5429-5499 ported).  The wave loop's per-layer plan is
 // replaced by a cross-layer blob stream on p.copy_stream plus fused::group() on the GPU, so the router readback,
-// the host counting sort and the plan upload leave the 48-layer loop entirely.  HYDRAGEN_V2_PF_FUSED_WAVE=1 keeps
+// the host counting sort and the plan upload leave the 48-layer loop entirely.  HG_PF_FUSED_WAVE=1 keeps
 // the Step 2 arm (fused launches inside the wave loop) for A/B against it.
 bool pf_fused_ring_ = false;        // this pass takes the Step 3 arm
-int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HYDRAGEN_V2_PF_FRING, default 512)
+int pf_fring_slots_ = 0;            // the cross-layer ring's slots (HG_PF_FRING, default 512)
 // §334-C1 Step 3b lever (c) (Architect ruling, ledger 8e5830b6): the ring streams the whole 48 x 512 blob set per
 // chunk whatever the row count, so its H2D per token is (48 x 512 x blob) / rows - 8 MB/tok at 7,168 rows but 38
 // MB/tok at 1,024, and a short prompt measured SLOWER than the OFF path (33.5 s vs 30.6 s on the temp=0 harness).
 // Below this row count a pass dispatches to the Step 2 routed-only fused wave arm instead, which streams only the
 // experts a wave actually routes.  The threshold is the crossover the Step 3b sweep measures; 0 keeps the ring on
 // every pass so the sweep can price it.
-int64_t pf_fused_min_rows_ = 0;     // HYDRAGEN_V2_PF_FUSED_MIN_ROWS
+int64_t pf_fused_min_rows_ = 0;     // HG_PF_FUSED_MIN_ROWS
 void* pf_fused_slot = nullptr;      // [pf_rows_ * K] int32: fused::group's pair -> dm row map
 void* pf_fused_src = nullptr;       // [pf_rows_ * K] int32: fused::group's dm row -> token map
 void* pf_fring = nullptr;           // pf_fring_slots_ x pf_slot_bytes_: the cross-layer blob ring
@@ -173,9 +176,9 @@ std::vector<int32_t> pf_f_seq_start;    // [n_layers + 1]: seq index where each 
 int64_t pf_f_streamed_ = 0, pf_f_launches_ = 0, pf_f_resident_ = 0, pf_f_staged_ = 0;   // probe counters
 // (staged = the blob's source range is not registered, so it was memcpy'd into the pinned host ring first)
 // §335-P2A: launch-storm batching (Architect ruling, dev ledger).  Strictly opt-in per #4402: with
-// HYDRAGEN_V2_PF_BATCH unset the pass runs the per-block scatter loop and the per-token PLE block exactly
+// HG_PF_BATCH unset the pass runs the per-block scatter loop and the per-token PLE block exactly
 // as they ran at e50b770a.  The one buffer the ON path adds is the batched PLE block's gate scalars.
-bool pf_batch_ = false;             // HYDRAGEN_V2_PF_BATCH, read at bulk_open
+bool pf_batch_ = false;             // HG_PF_BATCH, read at bulk_open
 bool pf_batch_scatter_ = false;     // PF_BATCH and the scatter family's sub-flag (default on within ON)
 bool pf_batch_ple_ = false;         // PF_BATCH and the PLE family's sub-flag (default on within ON)
 float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + c] for the batched PLE block
@@ -185,9 +188,9 @@ float* pf_ple_gate = nullptr;       // [pf_rows_ * NG_HC] floats: gate[t * hc + 
 // host churn over the 20 pairs of the f335m1 board, at the 2.31 GB/s cudaMallocHost rate this box measures
 // (516.7 ms for one 1,192.8 MB call) - 2.85-3.36 s of the 12.355 s open+close total.  The geometry is constant
 // across turns, so the buffer is pinned once at the largest size any open asks for and reused.  Host RAM only:
-// nothing about the card's footprint changes.  Default ON since the §335-P2B-1 gates - HYDRAGEN_V2_PF_PINRING=0
+// nothing about the card's footprint changes.  Default ON since the §335-P2B-1 gates - HG_PF_PINRING=0
 // keeps the shipped per-open allocation byte-identical to a2a14431.
-bool pf_pinring_ = false;              // HYDRAGEN_V2_PF_PINRING (default 1, resolved at every bulk_open)
+bool pf_pinring_ = false;              // HG_PF_PINRING (default 1, resolved at every bulk_open)
 bool pf_pinring_banner_ = false;       // the resolved value is printed once, stderr only
 uint8_t* pf_pin_ring_ = nullptr;       // the shared pinned buffer
 size_t pf_pin_ring_bytes_ = 0;         // what it currently holds
@@ -339,7 +342,7 @@ inline bool pf_dequant_f16_ok(int ty, int64_t cols) {
 
 /// The knob: the free MiB the pass requires at open.  0 disables the guard; the shipped default is 512.
 int64_t v2_bulk_min_free_mib() {
-    const char* e = std::getenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
+    const char* e = hg_env("HG_BULK_MIN_FREE_MIB");
     return e ? std::atoll(e) : 512;
 }
 
@@ -370,7 +373,7 @@ bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t ch
     return active_non_hold >= 2 && free_mib < chunk_kv_mib + 384;
 }
 
-/// The --batch auto admission floor: the auto posture has no operator-tuned HYDRAGEN_V2_ADMIT_MIN_TIER_MIB,
+/// The --batch auto admission floor: the auto posture has no operator-tuned HG_ADMIT_MIN_TIER_MIB,
 /// so it calibrates from the tier the boot actually mapped - keep three quarters of it, never below the
 /// 4352 MiB the 348 boards showed funds, and never within 512 MiB of the boot figure.
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib) {
@@ -379,7 +382,7 @@ int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib) {
     return std::min(boot_tier_mib - 512, std::max<int64_t>(4352, boot_tier_mib * 75 / 100));
 }
 
-/// The precedence rule the --batch auto boot runs: an explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins
+/// The precedence rule the --batch auto boot runs: an explicit HG_ADMIT_MIN_TIER_MIB always wins
 /// (including an explicit 0, which means "floor off, on purpose"); only an UNSET knob lets auto calibrate.
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set) {
     return env_set ? env_mib : v2_auto_admit_min_tier_mib(boot_tier_mib);
@@ -389,46 +392,46 @@ int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set
 
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     if (!open_) { err = "bulk_open: the hook is not open"; return false; }
-    pf_dbg_ = pf_env_on("HYDRAGEN_V2_PF_DEBUG", false);
-    pf_probe_ = pf_env_on("HYDRAGEN_V2_PF_PROBE", false);
-    pf_stage_ = pf_env_on("HYDRAGEN_V2_PF_STAGE", false);   // §328 B3: record-only stage spans
-    pf_alloc_census_ = pf_env_on("HYDRAGEN_V2_PF_ALLOC", false);   // §329: per-buffer footprint census
-    pf_skip_h2d_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_H2D", false);
-    pf_skip_ffn_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_FFN", false);
-    pf_skip_wave_ = pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_SKIP_WAVE", false);
-    pf_i8_ = pf_env_on("HYDRAGEN_V2_PF_I8", false);
-    pf_wmma_ = pf_env_on("HYDRAGEN_V2_PF_WMMA", true);
+    pf_dbg_ = pf_env_on("HG_PF_DEBUG", false);
+    pf_probe_ = pf_env_on("HG_PF_PROBE", false);
+    pf_stage_ = pf_env_on("HG_PF_STAGE", false);   // §328 B3: record-only stage spans
+    pf_alloc_census_ = pf_env_on("HG_PF_ALLOC", false);   // §329: per-buffer footprint census
+    pf_skip_h2d_ = pf_probe_ && pf_env_on("HG_PF_SKIP_H2D", false);
+    pf_skip_ffn_ = pf_probe_ && pf_env_on("HG_PF_SKIP_FFN", false);
+    pf_skip_wave_ = pf_probe_ && pf_env_on("HG_PF_SKIP_WAVE", false);
+    pf_i8_ = pf_env_on("HG_PF_I8", false);
+    pf_wmma_ = pf_env_on("HG_PF_WMMA", true);
     pf_wmma_hits_ = pf_wmma_misses_ = 0;
-    pf_f16ffn_ = pf_env_on("HYDRAGEN_V2_PF_F16FFN", true);
+    pf_f16ffn_ = pf_env_on("HG_PF_F16FFN", true);
     pf_f16_hits_ = pf_f16_misses_ = 0;
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WMMA_MIN")) pf_wmma_min_ = std::atoll(v);
+    if (const char* v = hg_env("HG_PF_WMMA_MIN")) pf_wmma_min_ = std::atoll(v);
     bool env_wave_entries = false;
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_WAVE_ENTRIES")) {
+    if (const char* v = hg_env("HG_PF_WAVE")) { const long long q = std::atoll(v); if (q > 0) pf_wave_ = q; }
+    if (const char* v = hg_env("HG_PF_WAVE_ENTRIES")) {
         const long long q = std::atoll(v);
         if (q > 0) { pf_wave_entries_ = q; env_wave_entries = true; }
     }
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_PLAN_DEPTH")) {
+    if (const char* v = hg_env("HG_PF_RING")) { const long long q = std::atoll(v); if (q > 0) pf_ring_slots_ = q; }
+    if (const char* v = hg_env("HG_PF_PLAN_DEPTH")) {
         const long long q = std::atoll(v);
         if (q >= 1 && q <= 16) pf_plan_depth_ = (int) q;
     }
-    if (const char* v = std::getenv("HYDRAGEN_V2_PF_RING_DEPTH")) {
+    if (const char* v = hg_env("HG_PF_RING_DEPTH")) {
         const long long q = std::atoll(v);
         if (q >= 1 && q <= 16) pf_ring_depth_ = (int) q;
     }
     // §335-P2B(a): the shared pinned host ring.  Default ON since the §335-P2B-1 gates (10/10 paired board at
-    // f15e0af1, parity both shapes); HYDRAGEN_V2_PF_PINRING=0 restores the per-open allocation byte-identically to
+    // f15e0af1, parity both shapes); HG_PF_PINRING=0 restores the per-open allocation byte-identically to
     // a2a14431.  The resolved value is printed once, stderr only.
-    pf_pinring_ = pf_env_on("HYDRAGEN_V2_PF_PINRING", true);
+    pf_pinring_ = pf_env_on("HG_PF_PINRING", true);
     if (pf_pinring_ && !pf_pinring_banner_) {
         pf_pinring_banner_ = true;
-        std::fprintf(stderr, "bulk: pinned host ring (§335-P2B): HYDRAGEN_V2_PF_PINRING=1 (pinned once, reused every pass)\n");
+        std::fprintf(stderr, "bulk: pinned host ring (§335-P2B): HG_PF_PINRING=1 (pinned once, reused every pass)\n");
     }
     if (pf_ring_slots_ < pf_ring_depth_) pf_ring_slots_ = pf_ring_depth_;
     if (pf_wave_ > pf_ring_slots_ / pf_ring_depth_) pf_wave_ = pf_ring_slots_ / pf_ring_depth_;
     if (max_rows <= 0) {
-        const char* v = std::getenv("HYDRAGEN_V2_PF_ROWS");
+        const char* v = hg_env("HG_PF_ROWS");
         max_rows = v ? std::atoll(v) : 7168;
     }
     if (pf_) {
@@ -451,13 +454,13 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
 
     // §335-P2A: the launch-storm batching flag, opt-in per #4402.  The banner prints the resolved value on
     // stderr every open, so a parity run can prove which arm produced the token stream it is hashing.
-    pf_batch_ = pf_env_on("HYDRAGEN_V2_PF_BATCH", true);
+    pf_batch_ = pf_env_on("HG_PF_BATCH", true);
     // §335-P2A diagnostic: the two families can be switched independently WITHIN the ON arm (both
     // default to the PF_BATCH value, so the shipped ON posture is unchanged).  A parity run that
     // enables one family alone localizes a divergence without any further code change.
-    pf_batch_scatter_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_SCATTER", true);
-    pf_batch_ple_ = pf_batch_ && pf_env_on("HYDRAGEN_V2_PF_BATCH_PLE", true);
-    fprintf(stderr, "pf batch launch storm (§335-P2A): HYDRAGEN_V2_PF_BATCH=%d scatter=%d ple=%d\n",
+    pf_batch_scatter_ = pf_batch_ && pf_env_on("HG_PF_BATCH_SCATTER", true);
+    pf_batch_ple_ = pf_batch_ && pf_env_on("HG_PF_BATCH_PLE", true);
+    fprintf(stderr, "pf batch launch storm (§335-P2A): HG_PF_BATCH=%d scatter=%d ple=%d\n",
             pf_batch_ ? 1 : 0, pf_batch_scatter_ ? 1 : 0, pf_batch_ple_ ? 1 : 0);
 
     // §334-C1 Step 3: price the zero-host-sync fused arm's buffers BEFORE the tier release below decides how much
@@ -474,16 +477,16 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // fused ring competed with ~45 cudaMallocs for the tier's room; with the §336-B1 zero-copy tail borrow funding
     // the pass, the 3-arm board made the ring arm strictly dominant at every width (PRIME 1,859.4 tok/s, C4 wall
     // 138.0 s, gaps 12.82 pct, expert_rate 83.44), so chunks below 4,096 now take the ring too.
-    pf_fused_min_rows_ = pf_env_i64("HYDRAGEN_V2_PF_FUSED_MIN_ROWS", 1024);
-    pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HYDRAGEN_V2_PF_FUSED_WAVE", false)
+    pf_fused_min_rows_ = pf_env_i64("HG_PF_FUSED_MIN_ROWS", 1024);
+    pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HG_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)
         fprintf(stderr, "pf fused arm: rows %lld below min_rows %lld - this pass takes the Step 2 wave arm\n",
                 (long long) max_rows, (long long) pf_fused_min_rows_);
     pf_fring_slots_ = pf_fused_ring_
-        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 512)))
+        ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HG_PF_FRING", 512)))
         : 0;
-    pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
+    pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HG_PF_FREECOPY", false);
     // §406(d): a non-arena host tier stages unpinned blobs through the fused ring's pinned twin; taking the
     // one-time cudaMallocHost here (grow-on-demand shared ring, 2 x ring x slot bytes) keeps it out of the
     // PRIME TTFT, where the lazy first-blob arm used to pay it.  An arena tier never stages: 0 B here.
@@ -515,27 +518,27 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // tail instead: one device sync plus arithmetic at open, and at close no grow, no map, and a refill bounded
     // by the slots actually overwritten.  It needs the plan, so the plan is priced here at the requested width,
     // with the same wave-entry law the fit loop uses - the borrow line and the allocation agree to the byte.
-    // HYDRAGEN_V2_PF_BORROW=0 restores the shipped release + cudaMalloc path exactly.
-    pf_borrow_ = pf_env_on("HYDRAGEN_V2_PF_BORROW", true);
+    // HG_PF_BORROW=0 restores the shipped release + cudaMalloc path exactly.
+    pf_borrow_ = pf_env_on("HG_PF_BORROW", true);
     if (!pf_borrow_banner_) {
         pf_borrow_banner_ = true;
-        std::fprintf(stderr, "pf borrow tier tail (§336-B1): HYDRAGEN_V2_PF_BORROW=%d "
+        std::fprintf(stderr, "pf borrow tier tail (§336-B1): HG_PF_BORROW=%d "
                              "(scratch aliasing + zero-copy expert-tier tail + lazy pinned rings)\n",
                      pf_borrow_ ? 1 : 0);
         std::fflush(stderr);
     }
     // §325/§329 arithmetic, hoisted above the §336-B1 borrow decision so both fundings read one copy of the free
     // bytes, the §329 estimate and the keep ask.  The borrow does NOT reuse the release's keep line (amendment 1
-    // below): it prices the tier against its own aliased plan.  Under HYDRAGEN_V2_PF_BORROW=0 nothing between
+    // below): it prices the tier against its own aliased plan.  Under HG_PF_BORROW=0 nothing between
     // here and the §329 block allocates anything, so the hoist cannot move a byte of the shipped path.
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
-    const int64_t keep_ask_mib = pf_env_i64("HYDRAGEN_V2_PF_TIER_KEEP_MIB", 4086);
-    std::fprintf(stderr, "bulk: tier keep ask (§329): HYDRAGEN_V2_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
+    const int64_t keep_ask_mib = pf_env_i64("HG_PF_TIER_KEEP_MIB", 4086);
+    std::fprintf(stderr, "bulk: tier keep ask (§329): HG_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
                  (long long) keep_ask_mib);
     const bool tier_release_arm =
-        pf_env_on("HYDRAGEN_V2_PF_TIER_RELEASE", true) && cfg_.use_hits &&
+        pf_env_on("HG_PF_TIER_RELEASE", true) && cfg_.use_hits &&
         model_->experts().valid() && model_->experts().segmented() &&
         model_->experts().mapped_bytes() > 0 &&
         (max_rows >= 2048 || (int64_t) f_before < est_need + (512ll << 20));
@@ -552,7 +555,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         // 506 warm slots it threw away are exactly the aliasing gain this item exists to buy - it also left no
         // room for FRING=512 on the ring arm.  keep_ask_mib == 0 is the §325 full release: keep_slots = 0, which
         // borrow_expert_tail() answers with clear_residency().  Parity is judged at a PINNED keep
-        // (HYDRAGEN_V2_PF_TIER_KEEP_MIB=1200), where both arms land on the same keep_slots; at the shipped ask the
+        // (HG_PF_TIER_KEEP_MIB=1200), where both arms land on the same keep_slots; at the shipped ask the
         // keep line reads live free VRAM, so the two postures differ by a slot or two, which the ruling accepts
         // as noise rather than a reason to cripple the borrow's VRAM win.
         if (!pf_plan_buffers(perr)) {
@@ -591,14 +594,14 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // stays reserved, and `bulk_close` (or `begin_window` at the prompt->decode transition) restores and refills
     // it via the 07f76352 residency-break mechanism.  Small chunks that already fit beside the tier keep it warm.
     // §336-B1: f_before / t_total / est_need moved above the borrow decision (one copy of the numbers).
-    // §329 arm (a): HYDRAGEN_V2_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
+    // §329 arm (a): HG_PF_TIER_KEEP_MIB keeps that much of the tier's LEADING segments mapped across the
     // pass instead of releasing the whole thing.  The slice is trimmed to what actually fits beside the pass
     // (kept + est_need + headroom <= free) and rounded DOWN to a segment boundary, so a keep request can never
     // starve the KV page pool the way §328 B2's unconditional keep did.  The kept slots keep their bytes AND their
     // residency entries, so they stay warm through the prefill (D2D reuse) and the transition refill covers only
     // the slots the shrink released.  keep 0 = §325 exactly: shrink(0), clear_residency(), full refill.
     // Default 4,086 MiB since the §335-P2B-2 gates: keeping the tier's leading segments mapped across the pass is
-    // what holds the transition refill cheap.  HYDRAGEN_V2_PF_TIER_KEEP_MIB=0 restores the §325 full release.
+    // what holds the transition refill cheap.  HG_PF_TIER_KEEP_MIB=0 restores the §325 full release.
     // §336-B1: keep_ask_mib and its banner moved above the borrow decision (one copy of the numbers).
     if (!tier_released_ && !tier_borrowed_ && tier_release_arm) {
         const auto t_rel = std::chrono::steady_clock::now();
@@ -652,7 +655,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     const int64_t min_free_mib = v2_bulk_min_free_mib();
     if (!pf_headroom_once) {
         pf_headroom_once = true;
-        std::fprintf(stderr, "bulk: open headroom guard (§349 P3): HYDRAGEN_V2_BULK_MIN_FREE_MIB=%lld MiB "
+        std::fprintf(stderr, "bulk: open headroom guard (§349 P3): HG_BULK_MIN_FREE_MIB=%lld MiB "
                              "(0 disables; the 256-row floor holds a hard 384 MiB)\n", (long long) min_free_mib);
         std::fflush(stderr);
     }
@@ -885,7 +888,7 @@ bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_d
             st_.res_swaps = res_svc_.stats().swaps;
             st_.res_copy_bytes = res_svc_.stats().copy_bytes;
         } else {
-            // Residency off (standalone --hits without HYDRAGEN_V2_RESIDENCY): refill from the profile, the
+            // Residency off (standalone --hits without HG_RESIDENCY): refill from the profile, the
             // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
             if (!model_->fill_expert_tier(err)) return false;
             const sc::ModelGeometry& g = model_->geometry();
@@ -930,7 +933,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                 st_.res_swaps = res_svc_.stats().swaps;
                 st_.res_copy_bytes = res_svc_.stats().copy_bytes;
             } else {
-                // Residency off (standalone --hits without HYDRAGEN_V2_RESIDENCY): refill from the profile, the
+                // Residency off (standalone --hits without HG_RESIDENCY): refill from the profile, the
                 // shipped fallback.  The kept slice's entries are intact, so only the empty slots are written.
                 if (!model_->fill_expert_tier(err)) return false;
                 const sc::ModelGeometry& g = model_->geometry();
@@ -984,7 +987,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
 
     // Refill the restored slots at the prompt->decode transition via the 07f76352 residency-break mechanism
     // (hottest prompt-routed experts first, profile fallback for any remaining empty slots so fill == 1.000).
-    // When the residency service is off (standalone --hits without HYDRAGEN_V2_RESIDENCY), refill from profile.
+    // When the residency service is off (standalone --hits without HG_RESIDENCY), refill from profile.
     const bool partial_keep = tier_kept_slots_ > 0 && tier_kept_slots_ < xc.slots();
     if (partial_keep) xc.rewind_admission_cursors(tier_kept_slots_);   // the regrown range must be fillable
     if (!res_.empty()) {
@@ -1731,7 +1734,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     const auto t_wall = std::chrono::steady_clock::now();
     cudaEventRecord(p.ev_expert_a, s);
 
-    // Stage timers (HYDRAGEN_V2_PF_DEBUG=1): disjoint per-stage GPU timings (each tend syncs, diagnostic only).
+    // Stage timers (HG_PF_DEBUG=1): disjoint per-stage GPU timings (each tend syncs, diagnostic only).
     double t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_rtr_sh = 0, t_exp = 0, t_head = 0;
     double t_q1 = 0, t_q2 = 0, t_q3 = 0, t_q4 = 0, t_q5 = 0;   // the QSA arm's five sub-stages
     auto pf_ck = [&](const char* tag) {
@@ -1989,7 +1992,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     active_e.reserve((size_t) NE);
     const int64_t slot_cap = pf_ring_slots_ / pf_ring_depth_;
     int64_t global_wave = 0;
-    const bool pf_dbg_verbose = [] { const char* v = std::getenv("HYDRAGEN_V2_PF_DEBUG"); return v && v[0] >= '2'; }();
+    const bool pf_dbg_verbose = [] { const char* v = hg_env("HG_PF_DEBUG"); return v && v[0] >= '2'; }();
     // Give all rotating ring and plan slots an initial event snapshot so every wave's wait is well-defined.
     for (int i = 0; i < pf_ring_depth_; ++i) {
         if (cudaEventRecord(p.ev_calc[i], s) != cudaSuccess ||
@@ -2003,9 +2006,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         err = "bulk: the copy span event failed"; return false;   // §328 B1: the copy stream's span, read at chunk end
     }
 
-    // A NaN census: where in the layer the first NaN appears.  Off unless HYDRAGEN_V2_PF_NANSCAN=1; it syncs, so
+    // A NaN census: where in the layer the first NaN appears.  Off unless HG_PF_NANSCAN=1; it syncs, so
     // it is a diagnostic, never a measurement.
-    const bool pf_nanscan_ = pf_env_on("HYDRAGEN_V2_PF_NANSCAN", false);
+    const bool pf_nanscan_ = pf_env_on("HG_PF_NANSCAN", false);
     std::vector<float> nh;
     auto nan_scan = [&](int64_t layer, const char* what, const float* dev, size_t nfloats) {
         if (!pf_nanscan_) return;
@@ -2562,7 +2565,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             if (pf_dbg_) { tend(&t_q4, "q4"); cudaEventRecord(p.te0, s); }
             if (segs.size() == 1) {
-                if (pf_env_on("HYDRAGEN_V2_PF_ATTN_OLD", false)) {
+                if (pf_env_on("HG_PF_ATTN_OLD", false)) {
                     for (int64_t t0 = 0; t0 < n; t0 += 32) {
                         const int nb = (int) std::min<int64_t>(32, n - t0);
                         sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx0, *segs[0].c, qsa_i),

@@ -1006,7 +1006,7 @@ static void test_m3_batch_auto_guard() {
     CHECK(v2_auto_admit_min_tier_mib(0) == 0, "no tier mapped, no floor");
     CHECK(v2_auto_admit_min_tier_mib(-7) == 0, "a negative boot tier is 0, not a negative floor");
 
-    // (2) precedence: an explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
+    // (2) precedence: an explicit HG_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
     // off).  Only an unset knob lets --batch auto calibrate.
     CHECK(v2_auto_admit_floor(6314, 5800, true) == 5800, "explicit env wins over the auto figure");
     CHECK(v2_auto_admit_floor(6314, 0, true) == 0, "an explicit 0 keeps the gate off under --batch auto");
@@ -1046,11 +1046,11 @@ static void test_m3_batch_auto_guard() {
     {
         const int64_t shipped = hydragen::v2_bulk_min_free_mib();
         CHECK(shipped == 512, "the shipped default is 512 MiB, got %lld", (long long) shipped);
-        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "0", 1);
+        setenv("HG_BULK_MIN_FREE_MIB", "0", 1);
         CHECK(hydragen::v2_bulk_min_free_mib() == 0, "MIN_FREE_MIB=0 reads as 0 (guard off)");
-        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "768", 1);
+        setenv("HG_BULK_MIN_FREE_MIB", "768", 1);
         CHECK(hydragen::v2_bulk_min_free_mib() == 768, "MIN_FREE_MIB=768 reads as 768");
-        unsetenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
+        unsetenv("HG_BULK_MIN_FREE_MIB");
         CHECK(hydragen::v2_bulk_min_free_mib() == 512, "the env is restored: back to the default");
     }
     // (7) §349 ruling 360: the BCO stdout invariant.  A BCO line is fire-and-forget (server.py:2526-2528 reads
@@ -1217,7 +1217,7 @@ static void test_m5a2_pingpong_math() {
 
 // §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
 // directly: HostPagePool inline dedup + true-LRU eviction + guard pinning; the disk v2 tier's atomic
-// write/read with strict 1-byte-corruption rejection and unlink; HYDRAGEN_V2_STATE_IO=0 inertness; and a
+// write/read with strict 1-byte-corruption rejection and unlink; HG_STATE_IO=0 inertness; and a
 // real-pool spill/drain/restore round trip that must be byte-exact and return every temporary claim
 // (the zero refcount/M-D2 leak law) with the pool census still clean.
 static void test_state_io_service() {
@@ -1629,7 +1629,7 @@ static void test_basin_kv() {
 // The 352 Gate 4 boot error was a 48-row final tile (18,480 = 9*2048 + 48) refused by mm_native_f16.
 static void test_pf_gdn_tiling() {
     std::printf("[pf_gdn tiling]\n");
-    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HYDRAGEN_V2_PF_WMMA_MIN
+    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HG_PF_WMMA_MIN
     auto plan = [&](int64_t n, std::vector<int64_t>& t) {
         t.clear();
         int64_t sum = 0;
@@ -2225,16 +2225,16 @@ int gate_model() {
 // --decode: the M1-G2/G3 harness. One token file per stream; every window is ONE wide batch (one row per
 // stream, one token per row - the token path the frozen oracle runs with --prefill-until 1). Logits are
 // dumped in the oracle's LOGS record format (verify.cpp:3658) so the same comparator reads both sides.
-// The expert tier's VRAM budget. HYDRAGEN_V2_TIER_MIB caps it; HYDRAGEN_V2_TIER_RESERVE_MIB is what the
+// The expert tier's VRAM budget. HG_TIER_MIB caps it; HG_TIER_RESERVE_MIB is what the
 // tier must leave for the pools (KV pages, stream state, window buffers). The default "take everything
 // but 640 MiB" starves a four-stream run: the AdmissionGate then refuses a KV page, which is the pool
 // correctly saying no rather than a hit-path fault.
 static int64_t tier_budget_mib(int64_t default_mib) {
-    const char* e = getenv("HYDRAGEN_V2_TIER_MIB");
+    const char* e = hg_env("HG_TIER_MIB");
     return e ? (int64_t) atoll(e) : default_mib;
 }
 static int64_t tier_reserve_mib() {
-    const char* e = getenv("HYDRAGEN_V2_TIER_RESERVE_MIB");
+    const char* e = hg_env("HG_TIER_RESERVE_MIB");
     return (e ? (int64_t) atoll(e) : 640) * MiB;
 }
 
@@ -2289,15 +2289,15 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     // §308 M1b: the epoch swap is opt-in per run, and only ever beside the hit path.  The parity arms
     // never set it, so the frozen oracle's static tier stays exactly as §312-§317 measured it.
     {
-        const char* e = getenv("HYDRAGEN_V2_RESIDENCY");
+        const char* e = hg_env("HG_RESIDENCY");
         hcfg.residency.enabled = hits && e != nullptr && atoi(e) > 0;
-        const char* p = getenv("HYDRAGEN_V2_RESIDENCY_EPOCH");
+        const char* p = hg_env("HG_RESIDENCY_EPOCH");
         if (p != nullptr && atoi(p) > 0) hcfg.residency.epoch_windows = atoi(p);
-        const char* q = getenv("HYDRAGEN_V2_RESIDENCY_SWAPS");
+        const char* q = hg_env("HG_RESIDENCY_SWAPS");
         if (q != nullptr && atoi(q) > 0) hcfg.residency.max_swaps_per_epoch = atoi(q);
         // §331 integrity: device-slot read-backs against the arena source, K per epoch.  The smoke fixture is the
         // cheapest place to see a mismatch, so the knob lives here as well as in the serve path.
-        const char* vv = getenv("HYDRAGEN_V2_RES_VERIFY");
+        const char* vv = hg_env("HG_RES_VERIFY");
         if (vv != nullptr && atoll(vv) > 0)
             hcfg.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
     }
@@ -4069,8 +4069,8 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
             std::printf("ENABLE TAPS FAIL: %s\n", err.c_str()); return 2;
         }
         if (!hook.dec_graph_enabled() || !hook.spec_graph_enabled()) {
-            std::printf("this probe needs DEC_GRAPH and SPEC_GRAPH both on (HYDRAGEN_V2_DEC_GRAPH / "
-                        "HYDRAGEN_V2_SPEC_GRAPH unset or 1); got dec_graph=%d spec_graph=%d\n",
+            std::printf("this probe needs DEC_GRAPH and SPEC_GRAPH both on (HG_DEC_GRAPH / "
+                        "HG_SPEC_GRAPH unset or 1); got dec_graph=%d spec_graph=%d\n",
                         (int) hook.dec_graph_enabled(), (int) hook.spec_graph_enabled());
             return 2;
         }
@@ -5929,7 +5929,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
 // only the decode windows have it (prefill rows repeat a stream and stay eager, exactly as shipped).
 int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int64_t prefill_chunk) {
     std::printf("== M3-2 graph8 probe (%s, dec_graph=%d) ==\n", g_gdn_bf16 ? "bf16" : "fp32",
-                (int) (std::getenv("HYDRAGEN_V2_DEC_GRAPH") ? std::atoi(std::getenv("HYDRAGEN_V2_DEC_GRAPH")) : 1));
+                (int) (hg_env("HG_DEC_GRAPH") ? std::atoi(hg_env("HG_DEC_GRAPH")) : 1));
     std::string err;
     std::FILE* f = std::fopen(spec.c_str(), "rb");
     if (!f) { std::printf("cannot open %s\n", spec.c_str()); return 2; }
@@ -6301,9 +6301,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     if (arms.size() == 1 && arms[0].pingpong && arms[0].rows == 4) hcfg.window_max_t = 4;
     // §368 (pre-arm amendment 2, Architect ruling) replaces the §367 posture: the arm phase runs the SHIPPED
     // ResidencyService policy - enabled = true, adapt_law = 1 (the policy-331 cadence-1 law, swaps_per_epoch 400,
-    // decay 0.970 / floor 2.00 / gain 1.50), async publish off (the chain exports HYDRAGEN_V2_RES_ASYNC=0) -
+    // decay 0.970 / floor 2.00 / gain 1.50), async publish off (the chain exports HG_RES_ASYNC=0) -
     // identical for u4, s2x2, pp2x2 and the two bonus arms.  My §367 adapt_law = 0 / interval 16 setting is the
-    // obsolete pre-331d rule (residency_service.hpp:123, restored only via HYDRAGEN_V2_RES_ADAPT_LAW=0) and is
+    // obsolete pre-331d rule (residency_service.hpp:123, restored only via HG_RES_ADAPT_LAW=0) and is
     // what stalled the 317aadfd resprobe at 58.6 pct with 3-4 epochs in 61 windows; the shipped law reaches
     // 85-92 pct in serving (g349-auto-flood 91.82, g349r2-p3-calib 92.59).  Every other field stays at its
     // shipped default so the board reads the policy the server actually runs.
@@ -6362,7 +6362,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     ? (hcfg.residency.adapt_law > 0 ? 1 : hcfg.residency.epoch_windows) : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.max_swaps_per_epoch : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.adapt_law : -1),
-                (int) (getenv("HYDRAGEN_V2_RES_ASYNC") && strcmp(getenv("HYDRAGEN_V2_RES_ASYNC"), "0") == 0 ? 0 : 1));
+                (int) (hg_env("HG_RES_ASYNC") && strcmp(hg_env("HG_RES_ASYNC"), "0") == 0 ? 0 : 1));
 
     // ---- the lane plumbing ---------------------------------------------------------------------------
     struct M5aStream {
@@ -6945,7 +6945,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         std::printf("[%s] lane_walls_ms %.1f elapsed_ms %.1f overlap_efficiency %.4f\n",
                     ar.slug, lane_walls, R.wall_ms, eff > 0.0 ? eff : 0.0);
         if (!hookA.tele().on)
-            std::printf("[%s] NOTE: HYDRAGEN_V2_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
+            std::printf("[%s] NOTE: HG_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
                         ar.slug);
 
         // tear this arm's streams down, leaving the pools and the tier for the next arm
@@ -7758,7 +7758,7 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
     if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
     // The §353 gate law in the probe's own terms: an arena opened with a 0 budget allocates nothing and every
     // entry point refuses.  The probe always opens one (that IS the arm under test) and wires it into the hook,
-    // which is the one call serve makes when HYDRAGEN_V2_BASINKV is on and passes null when it is off.
+    // which is the one call serve makes when HG_BASINKV is on and passes null when it is off.
     BasinKvHostArena basin;
     if (!basin.open(geo, host_mib * MiB, err)) { std::printf("BASINKV OPEN FAIL: %s\n", err.c_str()); return 2; }
     hook.set_basin_kv(&basin);

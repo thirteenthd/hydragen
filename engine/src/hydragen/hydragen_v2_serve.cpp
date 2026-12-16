@@ -29,6 +29,7 @@
 // replaces that), and there is no drafter, no session save/restore, no prompt-cache and no vision path.  A
 // config that asks for those gets a note at start-up, not a silent ignore.
 #include "hydragen/composition.hpp"
+#include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup + v0.1.0 default-posture predicates
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
@@ -95,8 +96,12 @@ struct Options {
     std::string pack_dir, native_gguf, ple_gguf, expert_profile;
     std::string gdn_state = "bf16";
     int64_t max_context = 16384;
-    int batch = 4;
-    bool batch_auto = false;           // §349 M3-3: --batch auto (the engine sizes the slots and the floor)
+    // M6 (§436): --batch defaults to `auto` - the engine sizes the slots (kWindowMaxT) and calibrates the
+    // admission floor from the tier the boot maps (§349 M3-3).  An explicit numeric --batch N (the pre-M6
+    // shipped form, and the explicit-OFF contract's --batch 4) clears batch_auto and runs exactly the
+    // pre-M6 arm.
+    int batch = (int) strata::kernels::kWindowMaxT;
+    bool batch_auto = true;            // §349 M3-3: --batch auto (the engine sizes the slots and the floor)
     bool hits = true;
     int64_t tier_mib = 0;            // 0: everything the pools leave, minus the reserve
     int64_t reserve_mib = 640;
@@ -126,7 +131,7 @@ struct Options {
     // ~192 MiB of pinned KV: enough to hold three 20K conversations at once.
     // §335-P2B-2: 12 conversations is the shipped budget since the P2B-2 gates - with the §332-P0 prefix levers
     // (touch / chunk-save / no-reown / touch-owner) armed, the wider cache converts reuse into hits instead of
-    // thrash.  --prefix-cache-entries or HYDRAGEN_V2_PREFIX_ENTRIES=4 restores the pre-flip budget exactly.
+    // thrash.  --prefix-cache-entries or HG_PREFIX_ENTRIES=4 restores the pre-flip budget exactly.
     int64_t prefix_cache_entries = 12, prefix_cache_tokens = 65536;
     // How many page boundaries of ONE conversation stay cached.  The next turn's prompt is the conversation so
     // far, and adoption may not adopt the prompt's last page (the answer token is that page's logits), so the
@@ -141,9 +146,11 @@ struct Options {
     std::string draft, draft_model, draft_vocab;
     int spec = 6;
     float draft_conf = 0.0f;
-    // §352 M2-A: the StateIOService posture.  HYDRAGEN_V2_STATE_IO (default OFF) is the ONLY thing that
-    // arms it: --park / --park-budget / --park-min-tokens are read ONLY when the env switch is on, and
-    // with the switch off they stay exactly what they were before - ignored flags, reported, no effect.
+    // §352 M2-A: the StateIOService posture. HG_STATE_IO is the ONLY thing that arms it: --park /
+    // --park-budget / --park-min-tokens are read ONLY when the switch is on, and with the switch off they stay
+    // exactly what they were before - ignored flags, reported, no effect.  M6 (§436) flips the DEFAULT ON
+    // (host tier 2,048 MiB); an explicit HG_STATE_IO=0 restores the pre-M6 inert posture exactly (hg_env
+    // still honors the legacy HYDRAGEN_V2_STATE_IO spelling, with a one-time deprecation warning).
     std::string park_dir;
     int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
     int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
@@ -152,12 +159,12 @@ struct Options {
 
 // The flags a canonical serve config carries that the v2 core has no answer for.  They are reported, never
 // silently accepted: a gate that reads "spec 4" off a config and gets no drafter must not be able to miss it.
-// §352: the StateIOService switch, read ahead of parse_args (env_bool is defined further down; these are
-// its exact semantics: set, non-empty, and not starting with '0').  This is the ONLY arm for the posture -
-// --park, --park-budget and --park-min-tokens never enable it by themselves.
+// §352: the StateIOService switch, read ahead of parse_args.  M6 (§436): the switch defaults ON; the
+// shipped arm rule (set, non-empty, and not starting with '0') and the default live in hg_state_io_on().
+// This is the ONLY arm for the posture - --park, --park-budget and --park-min-tokens never enable it by
+// themselves, and the disk spill stays gated on --park / HG_PARK_DISK.
 bool state_io_env_on() {
-    const char* e = getenv("HYDRAGEN_V2_STATE_IO");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
+    return hg_state_io_on();
 }
 
 bool takes_value(const std::string& f) {
@@ -191,14 +198,16 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--max-context") { if (!take("--max-context")) return false; o.max_context = atoll(v.c_str()); i += 1; }
         else if (a == "--batch") {
             if (!take("--batch")) return false;
-            // §349 M3-3: `--batch auto` hands the slot count to the engine.  The shipped numeric form is
-            // untouched; the auto form takes the window ceiling (kWindowMaxT slots) and calibrates the
-            // admission floor from the tier the boot actually maps (main(), next to the geometry banner).
-            // Case-insensitive, because server.py and hand-postures both write it.
+            // §349 M3-3: `--batch auto` hands the slot count to the engine.  M6 (§436): `auto` is now the
+            // DEFAULT (Options above), so it is the explicit numeric form that changes the posture - it
+            // clears batch_auto and runs the pre-M6 fixed-slot arm.  The auto form takes the window ceiling
+            // (kWindowMaxT slots) and calibrates the admission floor from the tier the boot actually maps
+            // (main(), next to the geometry banner).  Case-insensitive, because server.py and hand-postures
+            // both write it.
             std::string lv = v;
             for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
             if (lv == "auto") { o.batch_auto = true; o.batch = (int) strata::kernels::kWindowMaxT; }
-            else o.batch = atoi(v.c_str());
+            else { o.batch = atoi(v.c_str()); o.batch_auto = false; }
             i += 1;
         }
         else if (a == "--expert-cache") { if (!take("--expert-cache")) return false; i += 1; }   // the tier is sized in MiB here
@@ -250,7 +259,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
-        // §352 M2-A: --park is claimed ONLY under HYDRAGEN_V2_STATE_IO=1.  With the switch unset or =0 the
+        // §352 M2-A: --park is claimed ONLY under HG_STATE_IO=1.  With the switch unset or =0 the
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
         else if (a == "--park" && state_io_env_on()) {
@@ -379,11 +388,11 @@ struct Slot {
     // part of ckpt_chain - the chain tracks only the checkpoints THIS request saved - so the per-slot depth
     // trim can never retire it; its eviction belongs to the LRU ck_trim alone.  ck_held_by_other counts it.
     uint64_t adopted_key = 0;
-    // §336-A bug 2: monotonic request id assigned at admission (0 = unset).  With HYDRAGEN_V2_PREFIX_FIX on,
+    // §336-A bug 2: monotonic request id assigned at admission (0 = unset).  With HG_PREFIX_FIX on,
     // ck_save keys CkEntry::owner by this id instead of the slot id, so the conversation a slot runs NEXT
     // never inherits - or gets wiped by - the checkpoint ownership of the conversation it ran before.
     int64_t req_id = 0;
-    // §336-C1 (5): the prime breakdown, diagnostic only (printed when HYDRAGEN_V2_TELE or HYDRAGEN_V2_PF_STAGE
+    // §336-C1 (5): the prime breakdown, diagnostic only (printed when HG_TELE or HG_PF_STAGE
     // is set, one line per bulk-prefilled request at admission completion).  A prompt's wall splits into:
     // `open` (bulk_open: the pass's buffers and the tier release), `chunks` (the pass itself plus the seal and
     // checkpoint work inside it), `close` (bulk_close: map back and tier restore), `tail_win` (the wall from
@@ -463,7 +472,7 @@ struct Engine {
     int64_t df_rounds = 0, df_proposed = 0, df_accepted = 0;
     double df_ms = 0.0;
     // §345 M4-3B: SpecPilot, the shared-budget adaptive scheduler.  specpilot is draft_on AND
-    // HYDRAGEN_V2_SPECPILOT (default OFF per the 345 close-out msg_dc51837582ec; =1 opts in for
+    // HG_SPECPILOT (default OFF per the 345 close-out msg_dc51837582ec; =1 opts in for
     // M4-4 work; the OFF default IS the M4-3A posture in the same binary, for the paired A/B).
     // sp_multi mirrors the drafter's pool
     // mode.  ROUND 2 (msg_3d21f0c07720): the window-cost EWMA splits by concurrency class -
@@ -498,8 +507,8 @@ struct Engine {
     // byte-identical).  The EWMA folds every EXECUTED window's ms at alpha 0.25 and resets at admission
     // whenever no non-hold slot is live: the first request of an idle engine never rides a stale estimate.
     double dec_ewma_ms = 0.0;
-    double sla_max_ms = 0.0;             // HYDRAGEN_V2_SLA_MAX_MS (0: inert)
-    int64_t admit_min_tier_mib = 0;      // HYDRAGEN_V2_ADMIT_MIN_TIER_MIB (0: inert)
+    double sla_max_ms = 0.0;             // HG_SLA_MAX_MS (0: inert)
+    int64_t admit_min_tier_mib = 0;      // HG_ADMIT_MIN_TIER_MIB (0: inert)
     int64_t refused_sla = 0, refused_vram = 0;
     // §349 M3-3 P3: refusals the BULK PASS itself raises, because the card has no room for the pass's buffers
     // or for the KV its next chunk claims.  The 348 boards could only count these as engine deaths (an
@@ -548,17 +557,17 @@ struct Engine {
     int64_t prefix_trim_unlinks = 0, prefix_trim_drops = 0;
     // §336-B2 diagnostic (336-C scoping, Architect ruling msg_cd41707be5fb): the checkpoint path's wall, priced
     // before anyone proposes stream-ordering it.  Counters only; printed on one close line under
-    // HYDRAGEN_V2_DECODE_TELE=1.  ck_load covers ck_adopt, which carries the load_state copy inside it.
+    // HG_DECODE_TELE=1.  ck_load covers ck_adopt, which carries the load_state copy inside it.
     double ck_save_ms = 0.0, ck_load_ms = 0.0;
     int64_t ck_save_n = 0, ck_load_n = 0;
-    // §353 M2-B BasinKV: the opt-in active-stream KV spill.  HYDRAGEN_V2_BASINKV defaults 0: with it unset or
+    // §353 M2-B BasinKV: the opt-in active-stream KV spill.  HG_BASINKV defaults 0: with it unset or
     // =0 the arena below is never opened (0 B of pinned host RAM, no device mapping, no worker), no slot ever
     // spills, push_tables keeps calling update_pages, ck_save keeps its shipped shape, and the serve request
     // path is byte-identical to the shipped one - which is exactly what Gate 2's parity bar reads.
     bool basin_on = false;
     BasinKvHostArena basin;
-    int64_t basin_hot_tokens = 16384;       // HYDRAGEN_V2_BASINKV_HOT_TOKENS: the newest N tokens stay in VRAM
-    int64_t basin_spill_after = 24576;      // HYDRAGEN_V2_BASINKV_SPILL_AFTER: a stream at or under this stays whole
+    int64_t basin_hot_tokens = 16384;       // HG_BASINKV_HOT_TOKENS: the newest N tokens stay in VRAM
+    int64_t basin_spill_after = 24576;      // HG_BASINKV_SPILL_AFTER: a stream at or under this stays whole
     int64_t basin_ckpt_refused = 0;         // ck_save calls refused over a slot with spilled pages
     int64_t basin_peak_vram_mib = 0;        // ACTIVE-STREAM post-spill KV high-water (Gate 3.3's <= 450 MiB bar)
     int64_t basin_pool_kv_mib = 0;          // §380: whole-pool high-water at the same points (disclosure only)
@@ -568,11 +577,11 @@ struct Engine {
     // ownership keyed by this id instead of the slot id is what stops ck_trim from wiping a slot's fresh
     // checkpoint because an OLD conversation that happened to run on the same slot sat at the LRU front.
     int64_t next_req_id = 1;
-    // §351 (351 M5-A2): the opt-in 2-lane graphed ping-pong.  HYDRAGEN_V2_PINGPONG defaults 0: with it unset
+    // §351 (351 M5-A2): the opt-in 2-lane graphed ping-pong.  HG_PINGPONG defaults 0: with it unset
     // or =0 every field below stays at its initializer, E.hook_b is NEVER opened (0 B allocated for it),
     // run_window_pingpong is never reached, and the shipped window path is byte-identical (law #4402).
     bool pingpong = false;
-    int pp_min_t = 4;                       // HYDRAGEN_V2_PINGPONG_MIN_T, clamped >= 2: never splits C=1..3
+    int pp_min_t = 4;                       // HG_PINGPONG_MIN_T, clamped >= 2: never splits C=1..3
     bool hook_b_open = false;
     CompositionHook hook_b;                 // borrows hook A's pool/RoPE/PLE/residency/streams map
     cudaStream_t pp_stream_b_ = nullptr;    // lane B's compute stream (non-blocking)
@@ -583,7 +592,7 @@ struct Engine {
     double hookb_vram_mib = 0.0;            // cudaMemGetInfo delta across hook_b.open()
     int64_t pp_windows = 0, pp_capture_serial = 0, pp_rows_a = 0, pp_rows_b = 0, pp_res_refreshes = 0;
     int64_t pp_last_epochs = 0, pp_last_swaps = 0;   // hook A's residency counters at the last refresh check
-    // §352 M2-A: the opt-in StateIOService tier.  HYDRAGEN_V2_STATE_IO defaults 0: with it unset or =0 the
+    // §352 M2-A: the opt-in StateIOService tier.  HG_STATE_IO defaults 0: with it unset or =0 the
     // service is never opened (0 B for the ring, no stream, no worker thread), every hook below is skipped,
     // and the shipped checkpoint path - sync save_state, ck_drop release, radix-only ck_adopt - is
     // byte-identical (law #4402).  ck_async_saves counts the saves that rode the io stream.
@@ -719,7 +728,7 @@ bool push_tables(Engine& E, Slot& r) {
     for (PageId p : r.cur) all.push_back(p);
     // §353 M2-B BasinKV: a slot that has spilled pages installs its tables through the basin form, which
     // encodes those logical pages as host slots (`-(h + 2)` page-level, `-((h * gpp + g) + 2)` granule-level)
-    // instead of VRAM slot ids.  A slot with none - every slot, when HYDRAGEN_V2_BASINKV is off - takes the
+    // instead of VRAM slot ids.  A slot with none - every slot, when HG_BASINKV is off - takes the
     // shipped call below, unchanged.
     if (r.basin_spilled > 0) {
         const int64_t n_logical = (int64_t) all.size() / E.n_qsa;
@@ -739,8 +748,8 @@ bool push_tables(Engine& E, Slot& r) {
 //
 // Three laws keep the blast radius small.  (1) Only SEALED pages move: they are immutable, radix-keyed and
 // refcounted, so the copy-out and the release are the same pair end_slot already performs.  (2) Only pages
-// outside the newest HYDRAGEN_V2_BASINKV_HOT_TOKENS tokens move, and only once the stream is past
-// HYDRAGEN_V2_BASINKV_SPILL_AFTER - a stream at or under that band never moves a page, which is why the
+// outside the newest HG_BASINKV_HOT_TOKENS tokens move, and only once the stream is past
+// HG_BASINKV_SPILL_AFTER - a stream at or under that band never moves a page, which is why the
 // C1/C4 decode bars do not see the switch.  (3) The spill runs on the serve main lane between bulk chunks and
 // at seal boundaries, never inside a captured graph: `qsa_page_table` is a per-stream DYNAMIC pointer, so
 // rewriting it outside the graph needs no re-capture, no CPU callback and no spin node.
@@ -776,7 +785,7 @@ int64_t basin_spill(Engine& E, Slot& r) {
     const int64_t pt = E.geo.page_tokens;
     const int64_t n_logical = (int64_t) r.sealed.size() / E.n_qsa;
     if (r.basin_host.size() < (size_t) n_logical) r.basin_host.resize((size_t) n_logical, -1);
-    // The band law, exactly as §372 scopes it: a stream at or under HYDRAGEN_V2_BASINKV_SPILL_AFTER keeps every
+    // The band law, exactly as §372 scopes it: a stream at or under HG_BASINKV_SPILL_AFTER keeps every
     // page in VRAM, which is what keeps the C1/C4 decode bars on the shipped path.  There is deliberately no
     // "the card looks tight, spill anyway" escape here: VRAM pressure is the pool's job (its LRU, its evict and
     // its refusal counters are the shipped response), and a pressure-triggered spill would move the paired
@@ -846,31 +855,31 @@ int64_t basin_spill(Engine& E, Slot& r) {
 // counted per page: the first entry claims, the last one lets go.  Counted, because evicting a conversation's
 // shallower boundary must not unmap pages its deeper boundary is still using.
 // §336-A: the two prefix-cache defect fixes below (adopted-ancestor protection + per-request checkpoint
-// ownership), default ON; HYDRAGEN_V2_PREFIX_FIX=0 restores the f9fad7b1 behavior byte-identically, so the
+// ownership), default ON; HG_PREFIX_FIX=0 restores the f9fad7b1 behavior byte-identically, so the
 // flip-identity check can prove it.  env_bool is defined with the other prefix levers further down.
 bool env_bool(const char* k, bool dflt);
 bool prefix_no_reown();   // defined with the §332-P0 levers below; ck_save's owner-preserve rule reads it
 bool prefix_fix() {
-    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_FIX", true);
+    static const bool on = env_bool("HG_PREFIX_FIX", true);
     return on;
 }
 // §336-A amendment: the VRAM headroom guard (CompositionHook::ensure_vram_headroom), default ON;
-// HYDRAGEN_V2_VRAM_GUARD=0 restores the pre-guard posture byte-identically.
+// HG_VRAM_GUARD=0 restores the pre-guard posture byte-identically.
 bool vram_guard() {
-    static const bool on = env_bool("HYDRAGEN_V2_VRAM_GUARD", true);
+    static const bool on = env_bool("HG_VRAM_GUARD", true);
     return on;
 }
 // §336-B2: bidirectional expert-tier elasticity (VramPool::release_free + CompositionHook::try_grow_expert_tier
-// wired at end_slot), default ON; HYDRAGEN_V2_VRAM_ELASTIC=0 restores the bae1d34d posture byte-identically.
+// wired at end_slot), default ON; HG_VRAM_ELASTIC=0 restores the bae1d34d posture byte-identically.
 bool vram_elastic() {
-    static const bool on = env_bool("HYDRAGEN_V2_VRAM_ELASTIC", true);
+    static const bool on = env_bool("HG_VRAM_ELASTIC", true);
     return on;
 }
 // §336-B2: the run_window prefill-share fix (the old share divided kWindowMaxT by EVERY feeding stream, so
 // decode streams silently ate the prompt budget: 3 decoding + 1 prefilling gave share 4, not 13).
-// HYDRAGEN_V2_SCHED_PREFILL_SHARE=0 restores the bae1d34d share byte-identically.
+// HG_SCHED_PREFILL_SHARE=0 restores the bae1d34d share byte-identically.
 bool sched_prefill_share() {
-    static const bool on = env_bool("HYDRAGEN_V2_SCHED_PREFILL_SHARE", true);
+    static const bool on = env_bool("HG_SCHED_PREFILL_SHARE", true);
     return on;
 }
 
@@ -916,7 +925,7 @@ void ck_block_ready(Engine&, Engine::CkEntry& e) {
 
 // Hand a superseded state block to the recycle list, keeping that list short.  A deepening conversation replaces
 // its own boundary at every save, so a retired block is one the same conversation will never ask for again; the
-// §334-B2 amendment caps the cache at ~4 blocks (HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS) and hands the rest straight
+// §334-B2 amendment caps the cache at ~4 blocks (HG_PREFIX_STATE_FREE_BLOCKS) and hands the rest straight
 // back to the allocator, because a pinned 22 MiB block held for the life of the process is host memory the expert
 // tier and the KV pool cannot use.  Oldest first: the newest block is the one the next save of the same stream
 // reuses.  0 disables recycling, so every retired block is freed on the spot.
@@ -925,7 +934,7 @@ void ck_retire_block(Engine& E, char* blk, int64_t bytes, bool pinned) {
     E.ckpt_free.push_back({blk, bytes, pinned});
     E.ckpt_free_bytes += bytes;
     static const int64_t cap = [] {
-        const char* v = std::getenv("HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS");
+        const char* v = hg_env("HG_PREFIX_STATE_FREE_BLOCKS");
         const int64_t n = v ? std::atoll(v) : 4;
         return n > 0 ? n : 0;
     }();
@@ -1106,11 +1115,11 @@ bool ck_held_by_other(const Engine& E, int64_t self, uint64_t key) {
 // concurrently, and without it a cross-run join can only compare multisets, never one stream.  `verb` is "dump"
 // at a save site and "load" at an adoption, so one run can say whether the bytes that went into a block are the
 // bytes that came out of it - the question the same-path parity FAIL leaves open.  Reached only when
-// HYDRAGEN_V2_STATE_DUMP is set; the shipped path never calls it (#4402).
+// HG_STATE_DUMP is set; the shipped path never calls it (#4402).
 void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, const char* blk,
                    int64_t need, int64_t pos) {
     static const int64_t dump_at = [] {
-        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP");
+        const char* v = hg_env("HG_STATE_DUMP");
         return v ? std::atoll(v) : -1;
     }();
     if (dump_at < 0 || (dump_at != 0 && pos != dump_at) || !blk || need <= 0) return;
@@ -1125,9 +1134,9 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
     // §336-C2 gate (c): the raw bytes, on disk, so the mid-chunk snapshot and the shipped end-of-chunk
     // save_state at the SAME boundary can be compared with `cmp` and hashed with sha256sum - a 64-bit digest
     // matching is strong evidence, a byte compare is the proof the gate asks for.  One file per (site, slot,
-    // pos_next); HYDRAGEN_V2_STATE_DUMP_DIR is unset in every board arm, so this never runs there.
+    // pos_next); HG_STATE_DUMP_DIR is unset in every board arm, so this never runs there.
     static const char* dump_dir = [] {
-        const char* v = std::getenv("HYDRAGEN_V2_STATE_DUMP_DIR");
+        const char* v = hg_env("HG_STATE_DUMP_DIR");
         return (v && *v) ? v : nullptr;
     }();
     if (dump_dir && std::strcmp(verb, "dump") == 0) {
@@ -1285,10 +1294,10 @@ void ck_save_body(Engine& E, Slot& r, const char* site, char* pre, int64_t pre_b
     // state layout), which is the boundary the snapshot was taken at.
     if (pre) std::memcpy(&pos, pre + need - (int64_t) sizeof(int64_t), sizeof pos);
     // §334-B3 discriminator: the same page boundary can be filed from the bulk-prefill pass or from the prompt
-    // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HYDRAGEN_V2_STATE_DUMP
+    // window, and the board showed the two postures behave differently (fill 0.97 vs 0.27).  HG_STATE_DUMP
     // =<boundary> hashes the saved section at that boundary from whichever site files it, so one run can say
     // whether the two paths agree on the bytes; 0 hashes every boundary.
-    if (ck_done && std::getenv("HYDRAGEN_V2_STATE_DUMP")) cudaEventSynchronize(ck_done);  // the dump hashes bytes
+    if (ck_done && hg_env("HG_STATE_DUMP")) cudaEventSynchronize(ck_done);  // the dump hashes bytes
     ck_dump_block("dump", site, E, r.id, blk, need, pos);
     const uint64_t key = r.keys.back();
     Engine::CkEntry e;
@@ -1377,33 +1386,34 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
 // 11`, reuse 70.2%, 301,504 bulk rows and ttftT1 40-53 s at C4 - says the pages are in the radix but the state
 // the next turn needs is not at the boundary it reaches.  Three prices can cause that: the LRU order, the
 // per-conversation entry cap, and the pinned-token budget.  One board per lever says which binds.
+// M6 (§357): hg_env - HG_* first, HYDRAGEN_V2_* / STRATA_* still resolve (one-time deprecation warning).
 int64_t env_i64(const char* k, int64_t dflt) {
-    const char* v = std::getenv(k);
+    const char* v = hg_env(k);
     return v && *v ? (int64_t) atoll(v) : dflt;
 }
 // §335-P2B-2: a bool knob whose DEFAULT can be ON.  The `getenv(k) != nullptr` pattern above treats "0" as true,
 // so a flipped default could not be reverted with =0.  env_bool resolves an unset or empty value to the default
 // and an explicit value to on unless it starts with '0' - the same rule bulk_prefill.cpp's pf_env_on uses.
 bool env_bool(const char* k, bool dflt) {
-    const char* v = std::getenv(k);
+    const char* v = hg_env(k);
     return v ? (v[0] != '0') : dflt;
 }
-bool prefix_trace() { static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_TRACE") != nullptr; return on; }
+bool prefix_trace() { static const bool on = hg_env("HG_PREFIX_TRACE") != nullptr; return on; }
 // The four §332-P0 levers below are default ON since the §335-P2B-2 gates; each honors an explicit =0.
 bool prefix_touch_on_adopt() {
-    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_TOUCH", true);
+    static const bool on = env_bool("HG_PREFIX_TOUCH", true);
     return on;
 }
 bool prefix_chunk_save() {
-    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_CHUNK_SAVE", true);
+    static const bool on = env_bool("HG_PREFIX_CHUNK_SAVE", true);
     return on;
 }
 bool prefix_no_reown() {
-    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_NO_REOWN", true);
+    static const bool on = env_bool("HG_PREFIX_NO_REOWN", true);
     return on;
 }
 bool prefix_touch_owner() {
-    static const bool on = env_bool("HYDRAGEN_V2_PREFIX_TOUCH_OWNER", true);
+    static const bool on = env_bool("HG_PREFIX_TOUCH_OWNER", true);
     return on;
 }
 
@@ -1420,27 +1430,27 @@ void log_eos_stop(const Slot& r, int32_t tok, int64_t fed) {
 
 // §334-B3 parity instruments, all default OFF (rule #4402: unset, the shipped path is byte-identical).
 //
-// HYDRAGEN_V2_TEMP0=1 forces the argmax path on every slot.  The adoption parity test has to compare the same
+// HG_TEMP0=1 forces the argmax path on every slot.  The adoption parity test has to compare the same
 // prompt's token stream with adoption off and on; the bench asks for temperature 0.2, where any divergence can
 // always be a sampling draw.  sample_row with temperature <= 0 is a pure argmax over the vocab, so with this
 // set a difference between the cold arm and the adopted arm is a state difference and nothing else.
 bool force_temp0() {
-    static const bool on = std::getenv("HYDRAGEN_V2_TEMP0") != nullptr;
+    static const bool on = hg_env("HG_TEMP0") != nullptr;
     return on;
 }
-// HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE=1 keeps the seal (the radix index still owns those pages) but files no
+// HG_PREFIX_NO_WINDOW_SAVE=1 keeps the seal (the radix index still owns those pages) but files no
 // state checkpoint from the prompt-window path, so the only boundaries available to adopt are the bulk-prefill
 // ones.  The ruling's evidence separates those two sources (16,704 clean, 17,344+ truncated); this knob is how
 // an arm isolates one of them instead of taking whichever is deepest.
 bool no_window_save() {
-    static const bool on = std::getenv("HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE") != nullptr;
+    static const bool on = hg_env("HG_PREFIX_NO_WINDOW_SAVE") != nullptr;
     return on;
 }
-// HYDRAGEN_V2_LOGIT_TOPK=<k> prints the k largest logits of the row that produced each reply's FIRST answer
+// HG_LOGIT_TOPK=<k> prints the k largest logits of the row that produced each reply's FIRST answer
 // token.  Token equality says the argmax agreed; this says how far it agreed, which is what separates a
 // batch-order rounding difference from a corrupted state that moved the distribution.
 void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t chosen) {
-    static const int64_t k = env_i64("HYDRAGEN_V2_LOGIT_TOPK", 0);
+    static const int64_t k = env_i64("HG_LOGIT_TOPK", 0);
     if (k <= 0 || !logits) return;
     std::vector<std::pair<float, int>> top;
     top.reserve((size_t) k);
@@ -1474,7 +1484,7 @@ void log_logit_topk(const Slot& r, const float* logits, int64_t n_vocab, int32_t
 // the CPU scan would print (descending value, ties by smaller id), so the dump prints the first min(k,
 // k_avail) with zero full-row work.
 void log_logit_topk(const Slot& r, const float* top_val, const int32_t* top_id, int k_avail, int32_t chosen) {
-    static const int64_t k = env_i64("HYDRAGEN_V2_LOGIT_TOPK", 0);
+    static const int64_t k = env_i64("HG_LOGIT_TOPK", 0);
     if (k <= 0 || !top_val) return;
     const int64_t kk = std::min<int64_t>(k, k_avail);
     std::fprintf(stderr, "logitdump: slot=%d pos=%lld prompt=%lld adopted=%lld chosen=%d top:", r.id,
@@ -1622,7 +1632,7 @@ bool ck_adopt(Engine& E, Slot& r) {
         // The shared prime is the most-adopted boundary in the process and, being saved first, the first entry
         // in the LRU: the shipped order evicts it while conversations nobody will ask again stay pinned.  Moving
         // the adopted key to the back makes the LRU mean what its name says.
-        // HYDRAGEN_V2_PREFIX_TOUCH_OWNER widens the touch to the whole owning conversation.  ck_trim evicts by
+        // HG_PREFIX_TOUCH_OWNER widens the touch to the whole owning conversation.  ck_trim evicts by
         // OWNER (ck_drop_owner), so a single-key touch leaves the rest of that group at the front and the first
         // trim that lands on the group takes the adopted boundary down with it: the 332b tc2t board printed
         // `evicts 1` and then four C4 Turn-1 requests walked 261 radix pages with `present 0` - the prime's pages
@@ -1680,17 +1690,17 @@ bool ck_adopt(Engine& E, Slot& r) {
 }
 
 // ------------------------------------------------------------------ slot end
-// HYDRAGEN_V2_SERVE_TRACE=1 mirrors the protocol to the log: what arrived, what was parsed, what was
+// HG_SERVE_TRACE=1 mirrors the protocol to the log: what arrived, what was parsed, what was
 // answered.  Diagnostics only; a gate run never sets it, and it never changes what the engine sends.
-static bool v2_trace() { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_SERVE_TRACE") ? 1 : 0; return t == 1; }
-static bool v2_tele()  { static int t = -1; if (t < 0) t = getenv("HYDRAGEN_V2_DECODE_TELE") ? 1 : 0; return t == 1; }
+static bool v2_trace() { static int t = -1; if (t < 0) t = hg_env("HG_SERVE_TRACE") ? 1 : 0; return t == 1; }
+static bool v2_tele()  { static int t = -1; if (t < 0) t = hg_env("HG_DECODE_TELE") ? 1 : 0; return t == 1; }
 // §336-C1 (5): the prime-breakdown line is armed by the diagnostic switches the board already sets -
-// HYDRAGEN_V2_PF_STAGE (the bulk pass's stage probes) or HYDRAGEN_V2_TELE (the name the §336-C1 spec asks for;
-// HYDRAGEN_V2_DECODE_TELE, which arms the T=4 split, counts as well).  Diagnostic only: it costs a handful of
+// HG_PF_STAGE (the bulk pass's stage probes) or HG_TELE (the name the §336-C1 spec asks for;
+// HG_DECODE_TELE, which arms the T=4 split, counts as well).  Diagnostic only: it costs a handful of
 // steady_clock reads per bulk pass and one stderr line per bulk-prefilled request.
 static bool prime_diag() {
     static int d = -1;
-    if (d < 0) d = (v2_tele() || std::getenv("HYDRAGEN_V2_PF_STAGE") || std::getenv("HYDRAGEN_V2_TELE")) ? 1 : 0;
+    if (d < 0) d = (v2_tele() || hg_env("HG_PF_STAGE") || hg_env("HG_TELE")) ? 1 : 0;
     return d == 1;
 }
 static void trace_in(const char* what, const std::string& s) {
@@ -1813,7 +1823,7 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // to `ExpertCache::grow`, which mints driver-direct; the §334-B1b lesson), and the hook grows the tier back
     // toward `full_bytes()` under its 512+128 MiB hysteresis.  With zero active streams (idle between waves) the
     // unpinned cached KV chunks are evicted first: `evict_cached` only ever takes refcount==0 slots, so pinned
-    // prefix checkpoints are never touched.  HYDRAGEN_V2_VRAM_ELASTIC=0: this block never runs.
+    // prefix checkpoints are never touched.  HG_VRAM_ELASTIC=0: this block never runs.
     if (vram_elastic()) {
         int64_t active_count = 0;
         for (const auto& s2 : E.slots) if (s2.active) ++active_count;
@@ -2328,7 +2338,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // §353 M2-B BasinKV: the between-chunk spill point.  The chunk's pages are sealed and `r.cur` holds only
         // the open page, so the oldest sealed pages outside the hot band can move to the host arena right here:
         // the NEXT chunk's alloc_page finds room, and the chunks the spill freed go to the driver for the expert
-        // tier.  With HYDRAGEN_V2_BASINKV off this returns 0 without touching anything, and the push below is
+        // tier.  With HG_BASINKV off this returns 0 without touching anything, and the push below is
         // the shipped dedup push, character for character.
         const int64_t basin_moved = basin_spill(E, r);
         if ((any_dedup || basin_moved > 0) && !push_tables(E, r)) {
@@ -2396,19 +2406,19 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
 // and the open freezes the still-decoding peers ~2.4 s; each frozen peer's next turn then freezes the
 // next, leaving every stream staggered ~2.3 s for the whole run, so server.py's wait_lens is always
 // empty at BGEN arrival and no BCO ever coalesces.  While any active DECODING peer is within
-// HYDRAGEN_V2_COALESCE_DEFER_TOKS (default 32, round 5) of its budget, EVERY slot that owes a bulk pass
+// HG_COALESCE_DEFER_TOKS (default 32, round 5) of its budget, EVERY slot that owes a bulk pass
 // waits at its page boundary — no bulk open, no window drip — until the peers finish, bounded by
-// HYDRAGEN_V2_COALESCE_DEFER_MS (default 1500, round 5) from admission measured across ALL bulk-ready
+// HG_COALESCE_DEFER_MS (default 1500, round 5) from admission measured across ALL bulk-ready
 // slots, so a never-finishing peer can never livelock the request and no slot is ever held alone while
-// its peers ride a pass (the round-4 wave split).  Gated by default on STRATA_COALESCE_PREFILL > 1 (the
-// same env server.py reads, exported into the engine env by the board): with coalesce off the predicate
-// is constant false and the engine stays byte-identical (Arm A, Gate 2, the shipped default).
+// its peers ride a pass (the round-4 wave split).  Gated on HG_COALESCE_PREFILL > 1 (the same key server.py
+// reads; M6 §436 flips the shipped default to the validated wave posture 4, so the guard is ON by default
+// and an explicit =0 restores the pre-M6 arm): with coalesce off the predicate is constant false and the
+// engine stays byte-identical (Arm A, Gate 2, the pre-M6 shipped default).
 bool co_defer_on() {
     static const bool on = [] {
-        const char* o = getenv("HYDRAGEN_V2_COALESCE_DEFER");
-        if (o && *o) return env_bool("HYDRAGEN_V2_COALESCE_DEFER", true);
-        const char* cp = getenv("STRATA_COALESCE_PREFILL");
-        return cp != nullptr && atoll(cp) > 1;
+        const char* o = hg_env("HG_COALESCE_DEFER");
+        if (o && *o) return o[0] != '0';
+        return hg_coalesce_prefill_n() > 1;
     }();
     return on;
 }
@@ -2424,8 +2434,8 @@ bool co_deferred(const Engine& E, const Slot& r) {
     // bulk-ready slot hits DEFER_MS, all of them release into the same pass together.  The r.co_hold
     // early return is gone: a staged slot is a bulk-ready slot like any other, and holding it separately
     // is exactly the split this fix removes.
-    const int64_t budget = env_i64("HYDRAGEN_V2_COALESCE_DEFER_TOKS", 32);
-    const int64_t ms = env_i64("HYDRAGEN_V2_COALESCE_DEFER_MS", 1500);
+    const int64_t budget = env_i64("HG_COALESCE_DEFER_TOKS", 32);
+    const int64_t ms = env_i64("HG_COALESCE_DEFER_MS", 1500);
     bool any_near_done = false, all_within = true;
     for (const auto& p : E.slots) {
         if (!p.active) continue;
@@ -2873,7 +2883,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             // §353 M2-B BasinKV: the decode spill point.  One page has just sealed, so exactly the oldest page
             // outside the hot band (if any) moves to the host arena here - before claim_page asks the pool for
             // the next one, which is where a 128K stream used to run the card out.  The push_tables below
-            // publishes the host encoding; with HYDRAGEN_V2_BASINKV off this call returns 0 and touches nothing.
+            // publishes the host encoding; with HG_BASINKV off this call returns 0 and touches nothing.
             basin_spill(E, r);
         }
         bool got = claim_page(E, r);
@@ -3343,7 +3353,7 @@ int run_spec_window_multi(Engine& E) {
 // onto its own side stream with the shipped ev_join/ev_fetch event pair, and a cudaStreamQuery flush after
 // every execute so the queued work is actually IN the driver before the thread walks over to the other
 // lane - that flush is what makes the two lanes overlap instead of the host serializing them.  Reached only
-// when the engage law in run_window says so; with HYDRAGEN_V2_PINGPONG unset this function never runs and
+// when the engage law in run_window says so; with HG_PINGPONG unset this function never runs and
 // the shipped window below is byte-identical (law #4402).
 //
 // Two laws from 350 ride here verbatim:
@@ -3587,7 +3597,7 @@ bool run_window(Engine& E) {
     // sixteen slots went begging - 134 such windows on the 336-B1 board, 11.56 s.  The fix charges the window
     // for what the decode streams actually take (one row each) and divides the REST among the prefilling
     // streams: 3dec+1prefill now claims 3 + 13 = 16 rows.  The conc_max/n_feeding recording above is a
-    // measurement fact about window width and stays exactly as it was.  HYDRAGEN_V2_SCHED_PREFILL_SHARE=0
+    // measurement fact about window width and stays exactly as it was.  HG_SCHED_PREFILL_SHARE=0
     // restores the bae1d34d share byte-identically.
     int64_t n_prefill = 0, n_decode = 0;
     if (sched_prefill_share())
@@ -3970,9 +3980,9 @@ int main(int argc, char** argv) {
     // --prefix-cache-tokens, so the entry cap (4 conversations x 3 boundaries) and the pinned-token budget both
     // ride their defaults.  These keys price a change without moving a shipped default (rule #4402); the config
     // echo below prints the effective values, so a board cannot be misread as a default board.
-    o.prefix_cache_entries = env_i64("HYDRAGEN_V2_PREFIX_ENTRIES", o.prefix_cache_entries);
-    o.prefix_cache_depth = env_i64("HYDRAGEN_V2_PREFIX_DEPTH", o.prefix_cache_depth);
-    o.prefix_cache_tokens = env_i64("HYDRAGEN_V2_PREFIX_TOKENS", o.prefix_cache_tokens);
+    o.prefix_cache_entries = env_i64("HG_PREFIX_ENTRIES", o.prefix_cache_entries);
+    o.prefix_cache_depth = env_i64("HG_PREFIX_DEPTH", o.prefix_cache_depth);
+    o.prefix_cache_tokens = env_i64("HG_PREFIX_TOKENS", o.prefix_cache_tokens);
     Engine E;
     E.o = o;
     E.slots.resize((size_t) o.batch);
@@ -3980,15 +3990,15 @@ int main(int argc, char** argv) {
     // §348 M3-2: the admission knobs, read ONCE at boot (rule #4402).  Both default 0: unset, the
     // predicates never fire and the shipped path stays byte-identical.  The stderr banner is the knob-
     // engagement proof the 4B arms read: an arm whose knob did not land shows no banner, not a silent miss.
-    { const char* v = std::getenv("HYDRAGEN_V2_SLA_MAX_MS"); if (v && *v) E.sla_max_ms = std::atof(v); }
+    { const char* v = hg_env("HG_SLA_MAX_MS"); if (v && *v) E.sla_max_ms = std::atof(v); }
     bool admit_floor_from_env = false;   // §349 M3-3: did the operator name the floor?
-    E.admit_min_tier_mib = env_i64("HYDRAGEN_V2_ADMIT_MIN_TIER_MIB", 0);
+    E.admit_min_tier_mib = env_i64("HG_ADMIT_MIN_TIER_MIB", 0);
     // §349 M3-3: whether the operator named the floor.  --batch auto calibrates it from the boot tier ONLY
     // when they did not - an explicit env always wins, including an explicit 0 (floor off).
-    { const char* v = std::getenv("HYDRAGEN_V2_ADMIT_MIN_TIER_MIB");
+    { const char* v = hg_env("HG_ADMIT_MIN_TIER_MIB");
       admit_floor_from_env = v && *v; }
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)
-        std::fprintf(stderr, "v2 serve admit armed: HYDRAGEN_V2_SLA_MAX_MS=%.1f HYDRAGEN_V2_ADMIT_MIN_TIER_MIB=%lld\n",
+        std::fprintf(stderr, "v2 serve admit armed: HG_SLA_MAX_MS=%.1f HG_ADMIT_MIN_TIER_MIB=%lld\n",
                      E.sla_max_ms, (long long) E.admit_min_tier_mib);
 
     std::fprintf(stderr, "hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
@@ -4000,25 +4010,25 @@ int main(int argc, char** argv) {
     mc.native_shards = {o.native_gguf};
     if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
     mc.expert_profile = o.expert_profile;
-    // §355 M2-C: the host expert tier posture.  HYDRAGEN_V2_HOST_EXPERT_MODE defaults to `arena` - the
+    // §355 M2-C: the host expert tier posture.  HG_HOST_EXPERT_MODE defaults to `arena` - the
     // shipped posture, where the FileExpertSource is never even constructed.  An unknown value REFUSES the
     // boot loudly instead of silently downgrading: a board that believes it is running hybrid while it is
     // running arena is the class of error this ledger keeps paying for.  PIN_MIB bounds the kHybrid
     // pinned-hot complement (0 = pin what fits the free RAM minus HEADROOM_MIB); both knobs are inert at
     // mode=arena, and the boot prints the arm it is taking.
     {
-        const char* hv = std::getenv("HYDRAGEN_V2_HOST_EXPERT_MODE");
+        const char* hv = hg_env("HG_HOST_EXPERT_MODE");
         const std::string want = (hv && *hv) ? hv : "arena";
         ModelCore::HostExpertMode hm;
         if (!parse_host_expert_mode(want, hm)) {
-            std::fprintf(stderr, "ERR host_expert_mode: HYDRAGEN_V2_HOST_EXPERT_MODE='%s' is not one of "
+            std::fprintf(stderr, "ERR host_expert_mode: HG_HOST_EXPERT_MODE='%s' is not one of "
                                  "arena|hybrid|mmap\n", want.c_str());
             return 3;
         }
         mc.host_expert_mode = hm;
-        mc.host_expert_pin_bytes = env_i64("HYDRAGEN_V2_HOST_EXPERT_PIN_MIB", 0) * (1ll << 20);
+        mc.host_expert_pin_bytes = env_i64("HG_HOST_EXPERT_PIN_MIB", 0) * (1ll << 20);
         if (mc.host_expert_pin_bytes < 0) mc.host_expert_pin_bytes = 0;
-        mc.host_expert_headroom_bytes = env_i64("HYDRAGEN_V2_HOST_EXPERT_HEADROOM_MIB", 8192) * (1ll << 20);
+        mc.host_expert_headroom_bytes = env_i64("HG_HOST_EXPERT_HEADROOM_MIB", 8192) * (1ll << 20);
         if (mc.host_expert_headroom_bytes < 0) mc.host_expert_headroom_bytes = 0;
         // The posture line prints only when the operator opted in: the shipped arena boot stays
         // line-for-line what the 5afb601e comparator prints (Gate 2's purity anchor), and the arm is
@@ -4038,7 +4048,7 @@ int main(int argc, char** argv) {
     // write is non-overwriting, exactly like apply_nv_defaults: an operator who set a key by hand keeps their
     // value.  It must run BEFORE the model opens, because the table is read at load and at the first decode.
     // nv_defaults.cpp itself is a read-only reference for this TU: the table is not edited, only applied.
-    if (env_bool("HYDRAGEN_V2_SM86_PERF", true)) {
+    if (env_bool("HG_SM86_PERF", true)) {
         const char* perf_off = std::getenv("STRATA_SM86_PERF");
         if (perf_off && perf_off[0] == '0') {
             std::fprintf(stderr, "hydragen v2 serve: STRATA_SM86_PERF=0 - the sm_86 exact-switch table is skipped\n");
@@ -4106,8 +4116,8 @@ int main(int argc, char** argv) {
         // §345 M4-3B close-out (disposition msg_dc51837582ec): SpecPilot is OFF by default — the
         // shipped --draft dflash2 posture is the proven M4-3A one; SPECPILOT=1 opts in for M4-4.
         // =0 keeps the exact M4-3A posture in the SAME binary (paired same-binary control clause).
-        E.specpilot = env_bool("HYDRAGEN_V2_SPECPILOT", false);
-        E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HYDRAGEN_V2_SPECPILOT_MAX_T", 8)));
+        E.specpilot = hg_specpilot_on();   // §436: stays default OFF (M4-3B 12 GB ruling); HG_SPECPILOT=1 opts in
+        E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HG_SPECPILOT_MAX_T", 8)));
         // The multi-mode graphs must exist before the first multi round; capture them once here, at
         // startup, exactly like the solo set.  (=0 never captures them: the M4-3A posture spends nothing.)
         if (E.specpilot && !E.drafter.prepare_multi(E.err)) {
@@ -4135,18 +4145,19 @@ int main(int argc, char** argv) {
     if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
         { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
 
-    // §352 M2-A: the StateIOService tier, gated STRICTLY by HYDRAGEN_V2_STATE_IO (default OFF).  --park,
+    // §352 M2-A: the StateIOService tier, gated STRICTLY by HG_STATE_IO (default ON since the M6 §436 cut;
+    // HG_STATE_IO=0 restores the inert arm exactly).  --park,
     // --park-budget and --park-min-tokens are honored only under the switch (they stay parsed-and-ignored
     // otherwise, exactly as b68aa22b ships them), and STRATA_PARK_DISK is not read at all.  With the switch
     // off open() allocates 0 B - no ring, no stream, no worker - and every entry point is inert, so the
-    // shipped posture is byte-identical (Gate 2 pins 8c14097c / 5994c3dc against it).
+    // pre-M6 shipped posture is byte-identical (Gate 2 pins 8c14097c / 5994c3dc against it).
     E.state_io_on = state_io_env_on();
     {
         StateIOService::Config sc;
         sc.enabled = E.state_io_on;
         sc.park_dir = o.park_dir;
-        int64_t host_mib = 2048;                                   // HYDRAGEN_V2_HOST_KV_MIB default
-        if (const char* m = std::getenv("HYDRAGEN_V2_HOST_KV_MIB")) host_mib = atoll(m);
+        int64_t host_mib = 2048;                                   // HG_HOST_KV_MIB default
+        if (const char* m = hg_env("HG_HOST_KV_MIB")) host_mib = atoll(m);
         if (host_mib < 0) host_mib = 0;
         int64_t host_bytes = host_mib * (1ll << 20);
         if (o.park_budget > 0 && o.park_budget < host_bytes) host_bytes = o.park_budget;   // capped by --park-budget
@@ -4162,21 +4173,22 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
-    // §353 M2-B BasinKV: the mapped-pinned host arenas a long stream spills its OLDEST sealed KV pages into,
-    // gated STRICTLY by HYDRAGEN_V2_BASINKV (default OFF).  With the switch off the arena is opened with a 0
+    // §353 M2-B BasinKV: the mapped-pinned host arenas a long stream spills its OLDEST sealed KV pages into.
+    // M6 (§436) flips HG_BASINKV to default ON (the g353 validated posture: host 2,048 MiB, hot 16,384,
+    // spill_after 24,576); an explicit HG_BASINKV=0 restores the arm exactly - the arena is opened with a 0
     // budget: it allocates 0 B, maps nothing, is never wired into a hook, and every spill site returns 0
-    // without touching a page - the shipped posture, which Gate 2 pins at 8c14097c / 5994c3dc.
+    // without touching a page - the pre-M6 shipped posture, which Gate 2 pins at 8c14097c / 5994c3dc.
     //   HOST_MIB      the arena's size (2048 MiB = 2,496 logical pages = ~156K tokens of KV+indexer)
     //   HOT_TOKENS    the newest N tokens of a stream always stay in VRAM (16,384)
     //   SPILL_AFTER   a stream at or under this length keeps 100 pct of its KV in VRAM (24,576), unless the
     //                 card is already under 768 MiB free, in which case spilling starts regardless of length.
-    E.basin_on = env_bool("HYDRAGEN_V2_BASINKV", false);
+    E.basin_on = hg_basinkv_on();
     {
-        int64_t bhost_mib = 2048;                                  // HYDRAGEN_V2_BASINKV_HOST_MIB
-        if (const char* m = std::getenv("HYDRAGEN_V2_BASINKV_HOST_MIB")) bhost_mib = atoll(m);
+        int64_t bhost_mib = 2048;                                  // HG_BASINKV_HOST_MIB
+        if (const char* m = hg_env("HG_BASINKV_HOST_MIB")) bhost_mib = atoll(m);
         if (bhost_mib < 0) bhost_mib = 0;
-        E.basin_hot_tokens = env_i64("HYDRAGEN_V2_BASINKV_HOT_TOKENS", 16384);
-        E.basin_spill_after = env_i64("HYDRAGEN_V2_BASINKV_SPILL_AFTER", 24576);
+        E.basin_hot_tokens = env_i64("HG_BASINKV_HOT_TOKENS", 16384);
+        E.basin_spill_after = env_i64("HG_BASINKV_SPILL_AFTER", 24576);
         if (E.basin_hot_tokens < E.geo.page_tokens) E.basin_hot_tokens = E.geo.page_tokens;
         if (E.basin_spill_after < 0) E.basin_spill_after = 0;
         const int64_t bhost_bytes = E.basin_on ? bhost_mib * (1ll << 20) : 0;   // inert posture: 0 B, no mapping
@@ -4197,7 +4209,7 @@ int main(int argc, char** argv) {
     // §346 M4-4A: GPU Top-64/argmax sampling, SHIPPED DEFAULT ON.  Legal only because the §346 gate 2 proves
     // byte-identical transcripts at ON (the §344 SPEC_GRAPH precedent); =0 cleanly reverts to the shipped
     // full-row D2D + pageable D2H + CPU sample_row path in the same binary.
-    hc.gpu_topk = env_bool("HYDRAGEN_V2_GPU_TOPK", true);
+    hc.gpu_topk = env_bool("HG_GPU_TOPK", true);
     hc.ple_gguf = o.ple_gguf;
     hc.native_gguf = o.native_gguf;
     // §308 M1b: the tier starts from the learned profile and the epoch swap retargets it at the traffic this
@@ -4208,19 +4220,19 @@ int main(int argc, char** argv) {
     hc.residency.epoch_windows = o.res_epoch;
     hc.residency.max_swaps_per_epoch = o.res_swaps;
     // §328 A2: the tier answers window traffic only (a bulk pass runs with the tier released), so the epoch
-    // ranks by the window histogram.  HYDRAGEN_V2_RES_COMBINED_RANK=1 restores the §308 single histogram.
-    hc.residency.window_ranking = !std::getenv("HYDRAGEN_V2_RES_COMBINED_RANK");
-    if (const char* m = std::getenv("HYDRAGEN_V2_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
+    // ranks by the window histogram.  HG_RES_COMBINED_RANK=1 restores the §308 single histogram.
+    hc.residency.window_ranking = !hg_env("HG_RES_COMBINED_RANK");
+    if (const char* m = hg_env("HG_RES_MARGIN_SHIFT")) hc.residency.swap_margin_shift = atoi(m);
     // §331 integrity instrument (kept from §330c): read back K published device slots per epoch and compare each
     // against the arena source blob the residency table claims it holds.  Off by default; the read-back is a
     // blocking D2H, so it belongs on an integrity arm, never on a timing arm.
-    if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY"))
+    if (const char* vv = hg_env("HG_RES_VERIFY"))
         hc.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
     // §331e: that warning is exactly what §331d learned the hard way.  The cadence-1 arm ran the instrument at
     // budget 2 per DECISION, which at cadence 1 is 2 blocking D2H read-backs inside every timed window: 7,868 of
     // them on one board, against 289 on the cadence-32 arm.  Stride the sampler so its cost tracks the decision
     // rate, not the window rate: budget 2 every 32nd decision reproduces g2's coverage (~260) at cadence 1.
-    if (const char* vv = std::getenv("HYDRAGEN_V2_RES_VERIFY_STRIDE"))
+    if (const char* vv = hg_env("HG_RES_VERIFY_STRIDE"))
         hc.residency.verify_stride = std::max<int64_t>(1, atoll(vv));
     // §331 hit-rate levers, all default 0 (the shipped decision, byte-identical): let a transition refill seat
     // the tier it actually has, rank by a per-window decayed score, and order victims by oldest sighting.  The
@@ -4230,38 +4242,38 @@ int main(int argc, char** argv) {
     // layers whose range fell outside the live prefix were seated into other layers' slots with no size class,
     // and layers 33-47 went to 0.14% hit against 68.72% on the same bytes with the lever off.  What replaces it
     // is the global tier below, which places by size class instead of borrowing across ranges.
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_REFILL_FULL")) hc.residency.refill_full = atoll(e);
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_EWMA")) hc.residency.ewma_permille = atoll(e);
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_LRU")) hc.residency.lru_victim = atoll(e);
+    if (const char* e = hg_env("HG_RES_REFILL_FULL")) hc.residency.refill_full = atoll(e);
+    if (const char* e = hg_env("HG_RES_EWMA")) hc.residency.ewma_permille = atoll(e);
+    if (const char* e = hg_env("HG_RES_LRU")) hc.residency.lru_victim = atoll(e);
     // §331c Track A: one global slot pool placed by size class, and the learned profile kept as a standing
     // claim on capacity across restores.  Both default 0 = the shipped per-layer rule, byte-identical.
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_GLOBAL")) hc.residency.global_slots = atoll(e);
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_PRIOR")) hc.residency.profile_prior = atoll(e);
+    if (const char* e = hg_env("HG_RES_GLOBAL")) hc.residency.global_slots = atoll(e);
+    if (const char* e = hg_env("HG_RES_PRIOR")) hc.residency.profile_prior = atoll(e);
     // §331d: the frozen comparator's exact adaptive law (generate.cpp:14366-14392) - float usage, +1.0f per routed
     // entry, decayed after EVERY window, a candidate floor of 2.0, an absolute gain of 1.5 over the victim, pairs
     // sorted globally by gain, capped at max_swaps_per_epoch.  The Architect measured that rule on this model and
     // this workload at 85.6/83.7/76.2 percent (C1 Turns 2-4) and 76.1 at C4 on 2,344 slots, against §331c's 63.55
     // on 3,792, and ruled it the law to adopt.  Arming it forces the decision cadence to 1 inside the service, and
     // it takes no profile prior: the traffic decides.  Default 0 = the shipped rule, byte-identical.
-    if (const char* e = std::getenv("HYDRAGEN_V2_RES_ADAPT_LAW")) {
+    if (const char* e = hg_env("HG_RES_ADAPT_LAW")) {
         hc.residency.adapt_law = atoll(e);
         if (hc.residency.adapt_law > 0) {
-            if (const char* d = std::getenv("HYDRAGEN_V2_RES_ADAPT_DECAY")) hc.residency.adapt_decay = (float) atof(d);
-            if (const char* f = std::getenv("HYDRAGEN_V2_RES_ADAPT_FLOOR")) hc.residency.adapt_floor = (float) atof(f);
-            if (const char* g = std::getenv("HYDRAGEN_V2_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
+            if (const char* d = hg_env("HG_RES_ADAPT_DECAY")) hc.residency.adapt_decay = (float) atof(d);
+            if (const char* f = hg_env("HG_RES_ADAPT_FLOOR")) hc.residency.adapt_floor = (float) atof(f);
+            if (const char* g = hg_env("HG_RES_ADAPT_GAIN")) hc.residency.adapt_gain = (float) atof(g);
         }
     }
     // §329 bank ruling: the static tier rebalance and the SYNCHRONOUS PCIe expert share measured net-negative on
     // this card (§328f board: C1 decode 35.3 -> 33.1, C4 19.2 -> 19.8, T=4 window 73.08 -> 88.88 ms, and 25 s of
     // CPU-pool saving bought with 69 s of upload).  The code stays in the tree because the start2 plan-block fix
     // (ae255af) only has meaning with the PCIe CSR present, but both levers are HELD OFF in the banked build: a
-    // flag that asks for one is reported and ignored unless the operator sets HYDRAGEN_V2_LEVERS=1, which is the
+    // flag that asks for one is reported and ignored unless the operator sets HG_LEVERS=1, which is the
     // door the §329B diagnosis arms walk through.  Default path unchanged.
     // §336-C1 (3): that ruling measured mode 1 - the grouped kernel reading the blob straight out of the arena's
     // device alias, uncached, inside the launch.  The staged transport (pcie_mode 2, the shipped engine's graph
     // arm: fetch_blobs + rebase_ptrs beside the CPU pool) is a different mechanism, so it is armed by its own
-    // switch, HYDRAGEN_V2_PCIE_STAGED (default ON), and --tier-rebalance stays held off behind HYDRAGEN_V2_LEVERS
-    // either way.  HYDRAGEN_V2_PCIE_FRAC is the board's arm knob: a board must be able to move the share without
+    // switch, HG_PCIE_STAGED (default ON), and --tier-rebalance stays held off behind HG_LEVERS
+    // either way.  HG_PCIE_FRAC is the board's arm knob: a board must be able to move the share without
     // editing the serve line.  The SHIPPED DEFAULT stays 0.0 - asking for a share is still an operator act.
     //
     // §336-C2, CRITICAL FINDING I (the Architect's ruling on the 336-C2 packet): §336-C1's condition
@@ -4270,27 +4282,27 @@ int main(int argc, char** argv) {
     // 128/256, 407,896 fetch_blobs in the banner) - which is the dc5b2a0e parity-family shift (0da7cce7 is exactly
     // c1-a3's frac-0.5 hash), c2ctl's regression against c1-a1, and the reason RES_ASYNC won at C1 (PCIe idle)
     // and lost at T=4 (res_copy_stream_ colliding with 386K unintended fetch_blobs).  A CLI flag is not an opt-in
-    // to a lever the bank ruled net-negative: the opt-in is HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or
-    // HYDRAGEN_V2_LEVERS=1.  PCIE_STAGED then chooses the transport for whatever share IS opted in.
-    const char* pcie_frac_env = std::getenv("HYDRAGEN_V2_PCIE_FRAC");
+    // to a lever the bank ruled net-negative: the opt-in is HG_PCIE_FRAC=f with f > 0, or
+    // HG_LEVERS=1.  PCIE_STAGED then chooses the transport for whatever share IS opted in.
+    const char* pcie_frac_env = hg_env("HG_PCIE_FRAC");
     const double pcie_frac_ask = pcie_frac_env ? std::atof(pcie_frac_env) : -1.0;
-    const bool pcie_opt_in = (pcie_frac_ask > 0.0) || std::getenv("HYDRAGEN_V2_LEVERS") != nullptr;
+    const bool pcie_opt_in = (pcie_frac_ask > 0.0) || hg_env("HG_LEVERS") != nullptr;
     if (o.pcie_frac > 0.0 && !pcie_opt_in) {
         std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f is HELD OFF by the §329 bank ruling "
-                             "(net-negative in §328f); set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or "
-                             "HYDRAGEN_V2_LEVERS=1, to arm\n", o.pcie_frac);
+                             "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
+                             "HG_LEVERS=1, to arm\n", o.pcie_frac);
         o.pcie_frac = 0.0;
     }
     if (pcie_frac_ask >= 0.0) o.pcie_frac = pcie_frac_ask;   // =0 is an explicit OFF either way
     if (o.tier_rebalance && !pcie_opt_in) {
         std::fprintf(stderr, "hydragen v2 serve: --tier-rebalance is HELD OFF by the §329 bank ruling "
-                             "(net-negative in §328f); set HYDRAGEN_V2_PCIE_FRAC=f with f > 0, or "
-                             "HYDRAGEN_V2_LEVERS=1, to arm\n");
+                             "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
+                             "HG_LEVERS=1, to arm\n");
         o.tier_rebalance = false;
     }
-    if (o.pcie_frac > 0.0 && !env_bool("HYDRAGEN_V2_PCIE_STAGED", true)) {
+    if (o.pcie_frac > 0.0 && !env_bool("HG_PCIE_STAGED", true)) {
         std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f runs mode 1 (uncached arena reads); "
-                             "HYDRAGEN_V2_PCIE_STAGED=1 (the default) runs the staged transport\n", o.pcie_frac);
+                             "HG_PCIE_STAGED=1 (the default) runs the staged transport\n", o.pcie_frac);
     }
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
     // not device-addressable, so asking costs nothing when the pin is missing.
@@ -4324,16 +4336,17 @@ int main(int argc, char** argv) {
     std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
     if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
 
-    // §351 (351 M5-A2): the opt-in second lane.  HYDRAGEN_V2_PINGPONG defaults 0 (env_bool, so =0 really
-    // turns it off), and with it off NOTHING below allocates: E.hook_b stays closed, no streams or events are
-    // created, hookb_vram_mib stays 0.0, and the census prints on=0 windows=0 - the shipped serve,
+    // §351 (351 M5-A2): the second lane.  M6 (§436) flips HG_PINGPONG to default ON (min_t 4, the g351
+    // validated posture); an explicit HG_PINGPONG=0 (env_bool, so =0 really turns it off) restores the arm
+    // exactly: with it off NOTHING below allocates - E.hook_b stays closed, no streams or events are
+    // created, hookb_vram_mib stays 0.0, and the census prints on=0 windows=0 - the pre-M6 shipped serve,
     // byte-identical (law #4402).  With it on, hook B borrows every shared thing from hook A - the CPU expert
     // pool, the RoPE tables, the PLE table, the single ResidencyService, and the streams map itself, so one
     // bind_stream/update_pages surface covers both lanes and no per-stream staging is ever duplicated - and
     // owns only its window buffers, its publish events and its captured graphs, exactly the split the 350
     // probe certified.
-    E.pingpong = env_bool("HYDRAGEN_V2_PINGPONG", false);
-    E.pp_min_t = (int) std::max<int64_t>(2, env_i64("HYDRAGEN_V2_PINGPONG_MIN_T", 4));
+    E.pingpong = hg_pingpong_on();
+    E.pp_min_t = (int) std::max<int64_t>(2, hg_pingpong_min_t());
     if (E.pingpong) {
         CompositionHook::Config bc = hc;
         bc.shared_pool = E.hook.expert_pool();
@@ -4447,7 +4460,7 @@ int main(int argc, char** argv) {
     // number an operator typed.  The auto posture's law is that the engine keeps enough of the expert tier
     // standing for the decode path while a bulk pass runs: three quarters of the boot tier, never below the
     // 4,352 MiB the 348 boards showed funds, and never within 512 MiB of the boot figure (a floor that high
-    // refuses everything).  An explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins.  The banner is the
+    // refuses everything).  An explicit HG_ADMIT_MIN_TIER_MIB always wins.  The banner is the
     // engagement proof the 4A arm reads - a posture that did not land shows no line, not a silent miss.
     if (o.batch_auto) {
         const int64_t boot_tier_mib = (int64_t) (E.mc.expert_tier_bytes() >> 20);
@@ -4456,15 +4469,37 @@ int main(int argc, char** argv) {
         E.admit_min_tier_mib = v2_auto_admit_floor(boot_tier_mib, E.admit_min_tier_mib, admit_floor_from_env);
         std::fprintf(stderr, "v2 serve batch=auto -> slots=%d auto_admit_min_tier_mib=%lld (boot_tier=%lld MiB%s)\n",
                      o.batch, (long long) E.admit_min_tier_mib, (long long) boot_tier_mib,
-                     admit_floor_from_env ? ", HYDRAGEN_V2_ADMIT_MIN_TIER_MIB explicit" : "");
+                     admit_floor_from_env ? ", HG_ADMIT_MIN_TIER_MIB explicit" : "");
         std::fflush(stderr);
     }
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        std::printf("INFO context=%lld kv=pages batch_slots=%d expert_slots=%lld expert_cache_mib=%lld free_mib=%zu\n",
+        // M6 (§436) deliverable 1: the v0.1.0 version cut.  HYDRAGEN_VERSION comes from engine/CMakeLists.txt
+        // (add_compile_definitions); the fallback keeps a hand-compiled TU honest to the same figure.  The
+        // INFO line is the protocol surface server.py parses (INFO key=value -> self.info, engine= wins for
+        // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
+        // wrapper and the Monitor without a second census read.
+#ifndef HYDRAGEN_VERSION
+#define HYDRAGEN_VERSION "0.1.0"
+#endif
+        const char* draft_mode = o.draft.empty() ? "none" : o.draft.c_str();
+        const long long co_n = hg_coalesce_prefill_n();
+        std::fprintf(stderr, "hydragen v2 serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
+                             "state_io=%d basinkv=%d host_experts=%s coalesce_prefill=%lld draft_mode=%s "
+                             "spec_pilot=%d\n",
+                     HYDRAGEN_VERSION, (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on,
+                     (int) E.basin_on, host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode,
+                     (int) E.specpilot);
+        std::fflush(stderr);
+        std::printf("INFO engine=%s context=%lld kv=pages batch_slots=%d expert_slots=%lld "
+                    "expert_cache_mib=%lld free_mib=%zu batch_auto=%d pingpong=%d state_io=%d basinkv=%d "
+                    "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d\n",
+                    HYDRAGEN_VERSION,
                     (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
-                    (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20);
+                    (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
+                    (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on, (int) E.basin_on,
+                    host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode, (int) E.specpilot);
         // the same numbers for the log: INFO goes to the protocol pipe, and the runner's boot gates -
         // and every later reader of this arm's geometry - read the log file.
         std::fprintf(stderr,
@@ -4948,9 +4983,9 @@ int main(int argc, char** argv) {
                      bs.rows > 0 ? (double) bs.h2d_bytes / (1000.0 * 1000.0 * (double) bs.rows) : 0.0);
     }
     std::fflush(stdout);
-    // Staged, and only under HYDRAGEN_V2_SERVE_TRACE: a teardown that stalls should name the close it stalled
+    // Staged, and only under HG_SERVE_TRACE: a teardown that stalls should name the close it stalled
     // in on its own, rather than leaving the next reader to read /proc.
-    const bool vtrace = getenv("HYDRAGEN_V2_SERVE_TRACE") != nullptr;
+    const bool vtrace = hg_env("HG_SERVE_TRACE") != nullptr;
     auto step = [&](const char* what) { if (vtrace) std::fprintf(stderr, "close: %s\n", what); };
     // §351 (351 M5-A2): lane B goes first and hardest: its close() destroys its captured graphs (which name
     // pp_stream_b_) and frees only what it owns - its borrowed streams, pool, RoPE, PLE and residency service

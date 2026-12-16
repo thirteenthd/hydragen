@@ -10,6 +10,7 @@
 //
 // Step 3 therefore measures the card, not a plan.  `expert_slots_live()` is what M1-G1 reads.
 #include "hydragen/model_core.hpp"
+#include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include <cuda_runtime.h>
 
@@ -150,15 +151,17 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
             std::fprintf(stderr, "hydragen v2 host tier: the file tier reads %s (%s)\n",
                          ub ? "unbuffered" : "through the file cache", why.c_str());
         }
-        // §406(a): io prefetch is OFF unless STRATA_IO_PREFETCH=1 says otherwise.  v2 never calls prefetch(),
-        // so the io_pf_ path only ever taxed the read that was already in hand: three mincore() probes per cold
-        // blob (~1.24M mmap_lock syscalls per board) AND blob_parts() returning 0 (expert_source.cpp:4694),
-        // which forces every staging copy through blob()'s pageable stage_buf_.  The Linux file-tier default
-        // stays available to operators verbatim; it is simply no longer the engine's default.
-        const char* io_env = std::getenv("STRATA_IO_PREFETCH");
+        // §406(a): io prefetch is OFF unless HG_IO_PREFETCH=1 says otherwise (M6 §357: the legacy
+        // STRATA_IO_PREFETCH spelling still resolves through hg_env with a one-time deprecation warning).
+        // v2 never calls prefetch(), so the io_pf_ path only ever taxed the read that was already in hand:
+        // three mincore() probes per cold blob (~1.24M mmap_lock syscalls per board) AND blob_parts()
+        // returning 0 (expert_source.cpp:4694), which forces every staging copy through blob()'s pageable
+        // stage_buf_.  The Linux file-tier default stays available to operators verbatim; it is simply no
+        // longer the engine's default.
+        const char* io_env = hg_env("HG_IO_PREFETCH");
         const bool io_on = io_env != nullptr && io_env[0] != '\0' && std::atoi(io_env) != 0;
         if (io_on) {
-            const char* th = std::getenv("STRATA_IO_PF_THREADS");
+            const char* th = hg_env("HG_IO_PF_THREADS");
             file_src_->set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
             std::fprintf(stderr, "hydragen v2 host tier: io prefetch %s (the Linux file-tier default)\n",
                          file_src_->io_prefetch() ? "on" : "unavailable");
