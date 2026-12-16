@@ -837,6 +837,8 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    V2PREFIX = re.compile(r"v2 serve prefix cache: (\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
+                          r"saves (?P<saves>\d+) evicts (?P<evicts>\d+) entries (?P<entries>\d+)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -845,8 +847,8 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None}
+        self.state: dict[str, object] = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0,
+                                         "last_event": None, "last_tokens": None, "last_at": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -875,7 +877,17 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "conversation cache:" not in line:
+            if "conversation cache:" not in line and "v2 serve prefix cache:" not in line:
+                continue
+            m = self.V2PREFIX.search(line)
+            if m:
+                # M6 (§436) 4b: the hydragen v2 engine's conversation cache is its prefix cache; its census
+                # line ("v2 serve prefix cache: on hits H cells C saves S evicts E entries N ...") feeds the
+                # same card.  Census figures are cumulative for the run, so the newest line wins.
+                st = self.state
+                st["parked"], st["evictions"] = int(m.group("entries")), int(m.group("evicts"))
+                st["parks"], st["restores"] = int(m.group("saves")), int(m.group("hits"))
+                st["last_tokens"], st["last_event"], st["last_at"] = int(m.group("cells")), "prefix census", now
                 continue
             m = self.EVENT.search(line)
             if m:
@@ -910,6 +922,10 @@ class ParkDiskLog:
     REFUSE = re.compile(r"park disk: (?:index )?refuse ")
     FAIL = re.compile(r"park disk: spill failed")
     V2 = re.compile(r"park disk: v2 dedup tier active \(store (\d+) chunks, ([\d.]+) GiB\)")
+    V2STATE = re.compile(r"v2 serve state_io: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) disk=(?P<disk>\d+).*?"
+                         r"spills_host=(?P<spills_host>\d+) spills_disk=(?P<spills_disk>\d+) "
+                         r"restores_host=(?P<restores_host>\d+) restores_disk=(?P<restores_disk>\d+).*?"
+                         r"disk_write_mib=(?P<dw>[\d.]+) disk_read_mib=(?P<dr>[\d.]+)")
     DEDUP = re.compile(r"park disk: dedup: ([\d.]+) GiB skipped as existing chunks \(store (\d+) chunks, ([\d.]+) GiB\)")
     SWEPT = re.compile(r"park disk: swept (\d+) orphan chunk file")
     READ_MAX = 1 << 20
@@ -920,7 +936,7 @@ class ParkDiskLog:
         self.reset()
 
     def reset(self):
-        self.state = {"enabled": False, "dir": None, "entries": 0, "bytes": 0, "budget_mib": None,
+        self.state: dict[str, object] = {"enabled": False, "dir": None, "entries": 0, "bytes": 0, "budget_mib": None,
                       "min_free_mib": None, "refused": 0, "spills": 0, "restores": 0, "drops": 0,
                       "skips": 0, "refuses": 0, "fails": 0, "last_event": None, "last_tokens": None,
                       "v2": False, "chunks": 0, "chunk_bytes": 0, "saved_mib": 0, "swept": 0,
@@ -951,9 +967,19 @@ class ParkDiskLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "park disk:" not in line:
+            if "park disk:" not in line and "v2 serve state_io:" not in line:
                 continue
             st = self.state
+            m = self.V2STATE.search(line)
+            if m:
+                # M6 (§436) 4b: the v2 engine's disk tier is the StateIOService one; its census line feeds this
+                # card (cumulative for the run: the newest line wins).  The host tier rides in the census block.
+                st["enabled"] = m.group("on") == "1"
+                st["v2"] = True
+                st["spills"], st["restores"] = int(m.group("spills_disk")), int(m.group("restores_disk"))
+                st["bytes"] = round(float(m.group("dw")) * (1 << 20))
+                st["last_mib"], st["last_at"] = float(m.group("dw")), now
+                continue
             m = self.ON.search(line)
             if m:
                 st["enabled"], st["dir"] = True, m.group(1)
@@ -1004,6 +1030,71 @@ class ParkDiskLog:
             elif self.FAIL.search(line):
                 st["fails"] += 1
         return dict(self.state)
+
+
+class V2CensusLog:
+    """M6 (§436) 4c: the hydragen v2 engine's own census lines - "v2 serve basinkv:", "v2 serve pingpong:",
+    "v2 serve coalesce:", "v2 serve admit:", "v2 serve host_experts:" and "v2 serve state_io:" - written to
+    stderr, which is the log.  They carry the five M-series telemetry blocks (BasinKV, 2-Lane Ping-Pong,
+    Prefill Coalescing BCO, Host Expert Tier, Admission Control); the engine prints them with the same
+    `key value`/`key=value` shape, so one tokenizer reads them all: numbers become int/float, anything else
+    (mode=arena) stays a string.  A block appears only once its line has been seen; the OFF posture is on=0
+    inside the line, not a missing block, so an arm proves its own posture."""
+    LINE = re.compile(r"v2 serve (basinkv|pingpong|coalesce|admit|host_experts|state_io)( arm)?: (.*)$")
+    KV = re.compile(r"([a-z_][a-z0-9_]*)[= ](\S+)")
+    READ_MAX = 1 << 20
+
+    def __init__(self):
+        self.key, self.pos = None, 0
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.state: dict[str, dict] = {}
+
+    def poll(self, path, start) -> dict:
+        with self.lock:
+            return self._poll(path, start)
+
+    @staticmethod
+    def _value(text: str):
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
+    def _poll(self, path, start) -> dict:
+        if not path or start is None:
+            return {b: dict(v) for b, v in self.state.items()}
+        if self.key != (path, start):                   # another start of the engine: its census starts empty
+            self.key, self.pos = (path, start), start
+            self.reset()
+        try:
+            size = os.path.getsize(path)
+            if size < self.pos:
+                self.pos = 0
+            if size - self.pos > self.READ_MAX:
+                self.pos = size - self.READ_MAX
+            with open(path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read(size - self.pos)
+        except OSError:
+            return {b: dict(v) for b, v in self.state.items()}
+        end = data.rfind(b"\n") + 1
+        self.pos += end
+        for line in data[:end].decode("utf-8", "replace").splitlines():
+            m = self.LINE.search(line)
+            if not m:
+                continue
+            vals = {}
+            for k, v in self.KV.findall(m.group(3)):
+                vals[k] = self._value(v)
+            self.state[m.group(1)] = vals               # census lines are cumulative: the newest wins
+        return {b: dict(v) for b, v in self.state.items()}
 
 
 def conversation_slots(engine) -> int | None:
@@ -1438,6 +1529,11 @@ class StrataEngine:
             self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
+        # M6 (§436) 4e: the v2 engine names its drafter natively (INFO draft_mode=dflash2|none, spec_pilot=0/1):
+        # the engine's own line wins over the launcher's reading of the arguments, and SpecPilot rides beside
+        # it, so drafting.engine_info and the INFO parse agree on what the running engine actually drafts.
+        if self.info.get("draft_mode") is not None:
+            self.info["drafting"] = "off" if str(self.info["draft_mode"]) in ("none", "off") else str(self.info["draft_mode"])
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
@@ -5058,6 +5154,8 @@ class Service:
         self.effort_end = False
         self.conv_log = ConvCacheLog()
         self.pd_log = ParkDiskLog()                  # #596: the parked conversations, from the engine's log
+        self.v2_census = V2CensusLog()               # M6 (§436) 4c: the v2 engine's census blocks, from its log
+        self.http_refusals = {"429": 0, "503": 0}    # M6 (§436) 4c: the HTTP layer's admission refusals, counted in _json
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
@@ -5957,9 +6055,21 @@ class Service:
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         disk = self.pd_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        # M6 (§436) 4c: the five M-series telemetry blocks.  The engine's census lines are the source (they
+        # print at the end of a run, and the state_io arm line at its start); the posture keys ride in from
+        # the INFO line; the HTTP refusal counts are this server's own admission answers.  A v2 engine that
+        # has not printed a block yet shows it empty - the OFF posture is on=0 inside the line, not absence.
+        census = self.v2_census.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        with self.status_lock:
+            refusals = dict(self.http_refusals)
+        hydragen = {"version": engine.get("engine") or engine.get("version"),
+                    "posture": {k: engine[k] for k in ("batch_auto", "pingpong", "state_io", "basinkv",
+                                                       "host_experts", "coalesce_prefill", "draft_mode",
+                                                       "spec_pilot") if k in engine},
+                    "census": census, "http_refusals": refusals}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
-                "park_disk": disk,
+                "park_disk": disk, "hydragen": hydragen,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
@@ -7957,6 +8067,9 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _json(self, code, obj, headers=None, retry_after=None):
+            if code in (429, 503):                    # M6 (§436) 4c: the Admission Control block counts the refusals
+                with svc.status_lock:                 #     the HTTP layer answered (queue full, SLA, VRAM floor)
+                    svc.http_refusals[str(code)] = svc.http_refusals.get(str(code), 0) + 1
             if self.record is not None:
                 with svc.status_lock:
                     self.record["http_status"] = code
@@ -8307,7 +8420,12 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata",
+                                 # M6 (§436) 1: the v0.1.0 version cut - the engine's own INFO engine= figure,
+                                 # the manifest version as fallback (older engines report no INFO version).
+                                 "engine": str((getattr(svc.engine, "info", None) or {}).get("engine")
+                                               or (getattr(svc.engine, "info", None) or {}).get("version")
+                                               or "")})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None

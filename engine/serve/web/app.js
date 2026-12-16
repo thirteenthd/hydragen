@@ -1,4 +1,4 @@
-// serve/web/app.js - the Strata web app: Chat, Monitor, About. No framework, no network beyond this server.
+// serve/web/app.js - the HydraGen web app: Chat, Monitor, About. No framework, no network beyond this server.
 // The Monitor tab rebuilds PR #22's dashboard idea (code-martin) on the server's own /metrics.
 "use strict";
 
@@ -369,6 +369,7 @@ function render(m) {
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderParkDisk(m.park_disk);
+  if (tab === "monitor") renderHydraGen(m.hydragen);
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -434,6 +435,54 @@ function renderParkDisk(d) {
   $("pd-note").textContent = d.enabled
     ? "When the RAM cache has no room, a parked conversation is written whole to disk before its memory goes; a request returning to it reads the image back in a second instead of re-reading its whole prompt. The oldest files go first."
     : "Off: a conversation that leaves the RAM cache is rebuilt from its prompt next time. To keep it on disk instead, add \"STRATA_PARK_DISK\": \"<folder>\" to the run config's env (docs/DETAILS.md).";
+}
+
+// M6 (§436) 4c: the five M-series telemetry blocks.  The v2 engine prints its census lines to the log
+// ("v2 serve basinkv: ...", "v2 serve pingpong: ...", "v2 serve coalesce: ...", "v2 serve host_experts: ...",
+// "v2 serve admit: ..."), serve parses them into m.hydragen.census, and the posture keys ride in from the
+// engine's INFO line.  A block shows once its line has been seen; on=0 inside a line is the OFF posture.
+function renderHydraGen(hg) {
+  const grid = $("hg-grid");
+  if (!grid) return;
+  const census = (hg && hg.census) || {}, posture = (hg && hg.posture) || {}, refusals = (hg && hg.http_refusals) || {};
+  const any = Object.keys(census).length || Object.keys(posture).length;
+  grid.hidden = !any;
+  if (!any) return;
+  const on = (v) => v === 1 || v === "1" || v === true;
+  const card = (block, rows, sum) => {
+    const c = census[block];
+    const el = $(`hg-${block}-card`);
+    if (el) el.hidden = c == null;
+    if (c == null) return;
+    facts($(`hg-${block}-facts`), rows(c));
+    const s = $(`hg-${block}-sum`);
+    if (s) s.textContent = sum ? sum(c) : "";
+  };
+  card("basinkv", (c) => [
+    ["Posture", `${on(c.on) ? "on" : "off"} · host ${fmt(c.host_mib)} MiB · hot ${fmt(c.hot_tok)} tok · spill after ${fmt(c.spill_after)}`],
+    ["Spilled", `${fmt(c.streams_spilled)} streams · ${fmt(c.pages_spilled)} pages`],
+    ["Peaks", `${fmt(c.peak_vram_kv_mib)} MiB VRAM KV · ${fmt(c.peak_host_kv_mib)} MiB host KV`],
+  ], (c) => on(c.on) ? "on" : "off");
+  card("pingpong", (c) => [
+    ["Posture", `${on(c.on) ? "on" : "off"} · min_t ${fmt(c.min_t)}`],
+    ["Windows", `${fmt(c.windows)} (${fmt(c.capture_serial)} captured serially)`],
+    ["Hook-B lane", `${fmt(c.hookb_vram_mib)} MiB held`],
+  ], (c) => on(c.on) ? "on" : "off");
+  card("coalesce", (c) => [
+    ["BCO commands", `${fmt(c.bco_cmds)} (${fmt(c.bco_adopted_full)} adopted whole)`],
+    ["Coalesced passes", `${fmt(c.coalesce_passes)} passes · ${fmt(c.coalesce_segs)} segments`],
+    ["Rows", `${fmt(c.coalesce_rows)} rows · ${fmt(c.coprefill_dedup_tokens)} tokens deduplicated`],
+  ]);
+  card("host_experts", (c) => [
+    ["Mode", `${c.mode} · pin budget ${fmt(c.pin_budget_mib)} MiB`],
+    ["Pinned", `${fmt(c.pinned_mib)} MiB pinned · ${fmt(c.rss_anon_mib)} MiB RssAnon`],
+    ["Reads", `${fmt(c.ram_reads)} RAM · ${fmt(c.file_reads)} file (${fmt(c.file_read_mib)} MiB)`],
+  ], (c) => c.mode);
+  card("admit", (c) => [
+    ["Refused", `${fmt(c.refused_sla)} SLA · ${fmt(c.refused_vram)} VRAM · ${fmt(c.refused_bulk)} bulk headroom`],
+    ["HTTP refusals", `${fmt(refusals["429"] || 0)} × 429 · ${fmt(refusals["503"] || 0)} × 503`],
+    ["Decode EWMA", `${fmt(c.dec_ewma_ms, 1)} ms`],
+  ]);
 }
 
 function renderTotals(t) {
@@ -617,7 +666,12 @@ function renderConcurrency(live, eng, hw) {
   }
   const activeBadge = $("slots-active-badge");
   if (activeBadge) {
-    activeBadge.textContent = `${curConcurrency} / ${maxSlots} Active`;
+    // M6 (§436) 4d: with --batch auto the slot count is a ceiling, not a fixed reservation: the badge shows
+    // the dynamic active-stream count, the cap, and the headroom the bulk guard reads. Fixed --batch N keeps
+    // the N-tile view exactly as before.
+    activeBadge.textContent = eng && eng.batch_auto
+      ? `${curConcurrency} active · auto (cap ${maxSlots})` + (eng.free_mib != null ? ` · ${fmt(eng.free_mib)} MiB headroom` : "")
+      : `${curConcurrency} / ${maxSlots} Active`;
     activeBadge.className = curConcurrency > 0 ? "st-badge st-badge--generating" : "st-badge";
   }
 }

@@ -261,5 +261,86 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertIn(f'"{el}"', js)
 
 
+class M6Telemetry(unittest.TestCase):
+    """M6 (§436) 4: the five census blocks, the v2 lines in the two cache cards, the batch_auto view and the
+    v0.1.0 rebrand - parser level here, render level in test_prometheus, markup level right here."""
+
+    CENSUS = (
+        "v2 serve basinkv: on=1 host_mib=2048 hot_tok=16384 spill_after=24576 streams_spilled=3 "
+        "pages_spilled=41 bytes_d2h_mib=12.5 peak_vram_kv_mib=3010 pre_kv_mib=2890 pool_kv_mib=2048 "
+        "peak_host_kv_mib=1900 ckpt_refused=0 copy_fails=0 slots_live=2 leaks=0\n"
+        "v2 serve pingpong: on=1 min_t=4 windows=9 capture_serial=2 hookb_vram_mib=640\n"
+        "v2 serve coalesce: bco_cmds 17 bco_adopted_full 11 coprefill_dedup_tokens 4096 "
+        "coalesce_passes 6 coalesce_segs 23 coalesce_rows 44\n"
+        "v2 serve admit: refused_sla 2 refused_vram 1 dec_ewma_ms 41.25 refused_bulk 3\n"
+        "v2 serve host_experts: mode=arena pin_budget_mib=0 pinned_mib=0 complement_pinned=0 gguf_mode=0 "
+        "ram_reads=0 file_reads=9 file_read_mib=112.0 peak_rss_mib=18000 rss_anon_mib=17500 rss_file_mib=300 "
+        "vm_lck_mib=0 pages_released_mib=0\n"
+        "v2 serve state_io arm: on=1 host_mib=2048 disk=0 park_min_tokens=1024\n"
+        "v2 serve state_io: on=1 host_mib=2048 disk=1 ck_async_saves=4 spills_host=2 spills_disk=1 "
+        "restores_host=1 restores_disk=1 pages_spilled=7 disk_write_mib=12.0 disk_read_mib=6.0\n")
+
+    def test_census_blocks(self):
+        from serve.server import V2CensusLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "v2.log"
+            log.write_text("an earlier run\n", encoding="utf-8")
+            start = log.stat().st_size
+            c = V2CensusLog()
+            self.assertEqual(c.poll(str(log), start), {})
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(self.CENSUS)
+            st = c.poll(str(log), start)
+            self.assertEqual(set(st), {"basinkv", "pingpong", "coalesce", "admit", "host_experts", "state_io"})
+            self.assertEqual(st["basinkv"]["pages_spilled"], 41)          # numbers arrive typed
+            self.assertEqual(st["basinkv"]["on"], 1)
+            self.assertEqual(st["pingpong"]["min_t"], 4)
+            self.assertEqual(st["coalesce"]["bco_cmds"], 17)              # space-separated census too
+            self.assertEqual(st["admit"]["dec_ewma_ms"], 41.25)
+            self.assertEqual(st["host_experts"]["mode"], "arena")         # strings stay strings
+            self.assertEqual(st["state_io"]["restores_disk"], 1)          # the census line supersedes the arm line
+            self.assertEqual(c.poll(str(log), log.stat().st_size), {})    # a new engine start: census starts empty
+
+    def test_cache_cards_read_the_v2_lines_too(self):
+        from serve.server import ConvCacheLog, ParkDiskLog
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "v2.log"
+            log.write_text("", encoding="utf-8")
+            start = 0
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("v2 serve prefix cache: on hits 7 cells 5120 saves 9 evicts 2 entries 4 "
+                        "pressure_flushes 0 pinned_kv_tokens 3000\n")
+                f.write("v2 serve state_io: on=1 host_mib=2048 disk=1 ck_async_saves=4 spills_host=2 "
+                        "spills_disk=1 restores_host=1 restores_disk=1 pages_spilled=7 disk_write_mib=12.0 "
+                        "disk_read_mib=6.0\n")
+            cc = ConvCacheLog().poll(str(log), start)
+            self.assertEqual((cc["parked"], cc["parks"], cc["restores"], cc["evictions"]), (4, 9, 7, 2))
+            pd = ParkDiskLog().poll(str(log), start)
+            self.assertTrue(pd["enabled"])
+            self.assertEqual((pd["spills"], pd["restores"]), (1, 1))      # the disk arm's counters
+            self.assertGreater(pd["bytes"], 0)
+
+    def test_the_blocks_are_on_the_pages(self):
+        web = Path(__file__).parent / "web"
+        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
+        for el in ("hg-grid", "hg-basinkv-card", "hg-pingpong-card", "hg-coalesce-card", "hg-host_experts-card",
+                   "hg-admit-card"):
+            self.assertIn(f'id="{el}"', html)
+        self.assertIn("renderHydraGen", js)
+        self.assertIn("m.hydragen", js)
+        mhtml, mjs = (web / "monitor.html").read_text(encoding="utf-8"), (web / "monitor.js").read_text(encoding="utf-8")
+        for el in ("engine-panel", "engine-version", "engine-posture", "engine-facts"):
+            self.assertIn(f'id="{el}"', mhtml)
+        self.assertIn("renderEngine", mjs)
+        self.assertIn("/metrics", mjs)
+        self.assertIn("batch_auto", mjs)                                  # the dynamic slot view
+        # 4a: the rebrand - no bare "Strata" brand left on the monitor surfaces
+        self.assertIn("HydraGen API Monitor", mhtml)
+        self.assertIn('class="brand">HydraGen', mhtml)
+        self.assertNotIn("Strata <span>Local inference", mhtml)
+
+
 if __name__ == "__main__":
     unittest.main()

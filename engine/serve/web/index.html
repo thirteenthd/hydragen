@@ -191,6 +191,31 @@
         <p class="muted small cc-note" id="pd-note"></p>
       </div>
       </div>
+        <!-- M6 (§436) 4c: the five M-series telemetry blocks, fed by the v2 engine's census lines through
+         /metrics' "hydragen" block.  A card appears once its census line has been seen; on=0 inside a line
+         is the OFF posture, not a missing card. -->
+        <div class="cache-pair" id="hg-grid" hidden>
+        <section class="st-card" id="hg-basinkv-card" hidden>
+        <div class="st-card__head"><span class="card-title">BasinKV host KV</span><span class="muted small" id="hg-basinkv-sum"></span></div>
+        <dl class="facts" id="hg-basinkv-facts"></dl>
+        </section>
+        <section class="st-card" id="hg-pingpong-card" hidden>
+        <div class="st-card__head"><span class="card-title">2-Lane Ping-Pong</span><span class="muted small" id="hg-pingpong-sum"></span></div>
+        <dl class="facts" id="hg-pingpong-facts"></dl>
+        </section>
+        <section class="st-card" id="hg-coalesce-card" hidden>
+        <div class="st-card__head"><span class="card-title">Prefill Coalescing (BCO)</span><span class="muted small" id="hg-coalesce-sum"></span></div>
+        <dl class="facts" id="hg-coalesce-facts"></dl>
+        </section>
+        <section class="st-card" id="hg-host_experts-card" hidden>
+        <div class="st-card__head"><span class="card-title">Host Expert Tier</span><span class="muted small" id="hg-host_experts-sum"></span></div>
+        <dl class="facts" id="hg-host_experts-facts"></dl>
+        </section>
+        <section class="st-card" id="hg-admit-card" hidden>
+        <div class="st-card__head"><span class="card-title">Admission Control</span><span class="muted small" id="hg-admit-sum"></span></div>
+        <dl class="facts" id="hg-admit-facts"></dl>
+        </section>
+        </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>
         <div class="req-head"><span class="card-title">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
@@ -231,12 +256,12 @@
         <div class="toggle-row"><span>Dark theme</span>
           <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme"></button></div>
         <p class="muted small">Chats, settings and the key are kept in this browser only.
-          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata on GitHub</a></p>
+          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">HydraGen on GitHub</a></p>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
         <p class="muted small">Kept in the model's run config for every client. An empty field is the default. They
-          take effect the next time the model starts (close Strata's window and start it again).</p>
+          take effect the next time the model starts (close HydraGen's window and start it again).</p>
         <form class="cfg-form" id="cfg-form"></form>
         <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Save</button>
           <span class="muted small" id="cfg-msg" role="status"></span></div>

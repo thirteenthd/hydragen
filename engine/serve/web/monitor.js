@@ -85,9 +85,10 @@ async function showDetail() {
 }
 async function refresh() {
   try {
-    const [status, history] = await Promise.all([api("/v1/status"), api("/api/requests")]);
+    const [status, history, metrics] = await Promise.all([api("/v1/status"), api("/api/requests"), api("/metrics").catch(() => null)]);
     state = status; records = history.requests;
     status.loaded = history.loaded; status.auto_load = history.auto_load;
+    renderEngine(metrics);
     if (selected && !records.some(r => r.id === selected)) {
       selected = detail = null; $("selection").hidden = true; $("no-selection").hidden = false;
     }
@@ -104,6 +105,47 @@ async function refresh() {
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
     if (!operating) notice(actionError);
   } catch (error) { notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = true; }
+}
+// M6 (§436) 4a/4c/4d: the engine card.  The v0.1.0 version cut rides in the header; the posture keys come
+// from the engine's INFO line; the five census blocks from the engine's census lines (parsed by serve);
+// and the batch view: batch_auto=1 shows the dynamic active-stream count with headroom and capacity, a
+// fixed --batch N keeps the N tiles.
+function renderEngine(m) {
+  const hg = (m && m.hydragen) || {}, eng = (m && m.engine) || {}, live = (m && m.live) || {};
+  const census = hg.census || {}, posture = hg.posture || {}, refusals = hg.http_refusals || {};
+  text("engine-version", hg.version ? ` · v${hg.version}` : "");
+  const keys = ["batch_auto", "pingpong", "state_io", "basinkv", "host_experts", "coalesce_prefill", "draft_mode", "spec_pilot"];
+  text("engine-posture", keys.filter(k => posture[k] !== undefined).map(k => `${k}=${posture[k]}`).join(" · "));
+  const rows = [];
+  const auto = posture.batch_auto === 1 || eng.batch_auto === 1;
+  const slots = Array.isArray(live.slots) ? live.slots : [];
+  const activeStreams = slots.filter(s => s && s.state && s.state !== "idle").length || (live.running || 0);
+  if (auto) rows.push(["Batch", `auto · ${activeStreams} active stream${activeStreams === 1 ? "" : "s"} (cap ${eng.batch_slots ?? "—"})`]);
+  else if (eng.batch_slots != null) rows.push(["Batch", `${eng.batch_slots} fixed slots · ${slots.map(s => s && s.state === "idle" ? "·" : "▮").join("") || "—"}`]);
+  if (eng.free_mib != null) rows.push(["Headroom", `${eng.free_mib} MiB free`]);
+  if (eng.expert_cache_mib != null) rows.push(["Expert cache", `${eng.expert_cache_mib} MiB · ${eng.expert_slots ?? "—"} slots`]);
+  const c = census.basinkv;
+  if (c) rows.push(["BasinKV", `${c.on ? "on" : "off"} · ${c.streams_spilled ?? 0} streams / ${c.pages_spilled ?? 0} pages spilled · peaks ${c.peak_vram_kv_mib ?? 0} VRAM / ${c.peak_host_kv_mib ?? 0} host MiB`]);
+  const p = census.pingpong;
+  if (p) rows.push(["Ping-Pong", `${p.on ? "on" : "off"} (min_t ${p.min_t ?? "—"}) · ${p.windows ?? 0} windows · hook-B ${p.hookb_vram_mib ?? 0} MiB`]);
+  const b = census.coalesce;
+  if (b) rows.push(["Coalescing", `${b.bco_cmds ?? 0} BCO · ${b.coalesce_passes ?? 0} passes · ${b.coalesce_rows ?? 0} rows`]);
+  const h = census.host_experts;
+  if (h) rows.push(["Host experts", `${h.mode ?? "—"} · pinned ${h.pinned_mib ?? 0} MiB · RssAnon ${h.rss_anon_mib ?? 0} MiB · reads ${h.ram_reads ?? 0} RAM / ${h.file_reads ?? 0} file`]);
+  const a = census.admit;
+  if (a) rows.push(["Admission", `refused ${a.refused_sla ?? 0} SLA / ${a.refused_vram ?? 0} VRAM / ${a.refused_bulk ?? 0} bulk · HTTP ${refusals["429"] ?? 0} × 429, ${refusals["503"] ?? 0} × 503`]);
+  $("engine-panel").hidden = !rows.length && !Object.keys(posture).length;
+  const box = $("engine-facts");
+  const next = JSON.stringify(rows);
+  if (box.dataset.stamp !== next) {
+    box.dataset.stamp = next;
+    box.replaceChildren(...rows.map(([label, value]) => {
+      const d = document.createElement("div"); d.className = "fact";
+      const s = document.createElement("span"); s.textContent = label;
+      const b2 = document.createElement("b"); b2.textContent = value;
+      d.append(s, b2); return d;
+    }));
+  }
 }
 async function control(load) {
   actionError = "";
