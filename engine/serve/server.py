@@ -4475,9 +4475,8 @@ def engine_nice(env: dict | None = None, archs: dict[int, str] | None = None, pl
     spelling still resolves through hg_env).  Not on Windows / macOS."""
     if not (platform or sys.platform).startswith("linux"):
         return 0
-    asked = (env or os.environ).get("HG_ENGINE_NICE")
-    if asked is None:
-        asked = hg_env.env("HG_ENGINE_NICE")   # M6 (§357): HG_* > HYDRAGEN_V2_* > STRATA_*
+    asked = hg_env.env("HG_ENGINE_NICE", None, env)   # M6 (§357): HG_* > HYDRAGEN_V2_* > STRATA_*, in the
+    # injected mapping when one is given (the tests inject one), else os.environ.
     if asked is not None and str(asked).strip() != "":
         try:
             return max(0, min(19, int(str(asked).strip())))
