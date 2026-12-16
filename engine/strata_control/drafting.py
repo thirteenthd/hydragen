@@ -893,10 +893,12 @@ def mtp_line(reason: str) -> str:
 FORM_FILE = "vocab-file"         # --mtp-draft-vocab FILE is enough (rc1 and later)
 FORM_DIR = "mtp-dir"             # --mtp DIR, for DIR/draft_vocab.bin; the MTP layer is still not loaded (--draft-fallback none)
 FORM_NONE = "unsupported"        # no --draft-fallback in the engine: it cannot run DFlash2 without the MTP layer at all
+FORM_HYDRAGEN = "hydragen-v2"    # M6-Win2 (§443): HydraGen v2 serve takes --draft dflash2 --draft-model ... natively and has no --draft-fallback at all
 #: Text the engine program carries, read from the file (it is never started for this): the start message of --draft dflash2 names what it needs.
 _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
+_MARK_HYDRAGEN = b"hydragen v2 serve"   # the v2 serve binary's own banner prefix (its log lines all carry it)
 _forms: dict[tuple[str, int, int], str | None] = {}
 
 
@@ -919,6 +921,8 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
 def _read_form(path: Path) -> str | None:
     try:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data.find(_MARK_HYDRAGEN) >= 0:
+                return FORM_HYDRAGEN            # M6-Win2 (§443): checked FIRST - the v2 binary carries --mtp-draft-vocab as an alias, and reading it as FORM_FILE/FORM_NONE would inject flags it does not take
             if data.find(_MARK_FILE) >= 0:
                 return FORM_FILE
             if data.find(_MARK_DIR) >= 0:
@@ -1536,6 +1540,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     args = [str(a) for a in cfg.get("args") or []]
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
+    form = engine_form(engine)
+    if form == FORM_HYDRAGEN:
+        # M6-Win2 (§443): a HydraGen v2 serve binary takes the DFlash2 flags natively (`--draft dflash2
+        # --draft-model PACK --draft-vocab FILE --spec N --draft-conf C`) and does NOT accept the legacy
+        # `--draft-fallback` as a valued flag. Its drafting is its own business: the arguments pass through
+        # untouched - never strip --draft/--draft-model/--draft-vocab/--spec/--draft-conf, never inject
+        # --draft-fallback - and the engine's own INFO draft_mode= line (serve/server.py) says what runs.
+        asked = normalize(cfg.get("drafting"))
+        if _flag_value(args, "--draft") == "dflash2" or asked == "dflash2":
+            return Decision(asked, "dflash2")
+        return Decision(asked, "off")
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):
@@ -1558,7 +1573,6 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision(asked, "mtp")
     mtp_here = mtp_ready(args)
     vocab = vocab_path(args, data_dir)
-    form = engine_form(engine)
     if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
         vocab = None                                          # `--mtp DIR` can only name DIR/draft_vocab.bin
     mode = cfg.get("drafting")

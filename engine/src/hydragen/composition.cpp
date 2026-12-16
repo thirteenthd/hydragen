@@ -954,6 +954,7 @@ void CompositionHook::unbind_stream(int64_t stream_id) {
 // handful of memcpys plus one driver call per edited node.  The table is built by matching the captured pointer
 // VALUE inside each node's parameter storage (parameter sizes from cuFuncGetParamInfo), so no kernel signature is
 // duplicated here and no launch site carries a patch hook.
+#if defined(__linux__) || defined(_WIN32)
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <cuda.h>   // the driver types only: the entry points below are resolved by dlopen, never linked
@@ -978,6 +979,41 @@ struct CgDriver {
     }
     bool ok() const { return get && set && info; }
 };
+#elif defined(_WIN32)
+// M6-Win2 (§443): the same three driver entry points on Windows, resolved from nvcuda.dll - the same
+// never-linked law as the Linux branch.  WIN32_LEAN_AND_MEAN + NOMINMAX keep windows.h's min/max macros
+// out of this TU (the C2589 class M6-Win hit in model_core.cpp).  CUDAAPI (__cdecl) on the typedefs:
+// these are the driver's C entry points, and a mismatched calling convention would corrupt the struct
+// arguments the edit table passes.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cuda.h>   // the same driver types: resolved by GetProcAddress, never linked
+namespace {
+typedef CUresult (CUDAAPI *cg_get_params_fn)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (CUDAAPI *cg_set_exec_params_fn)(CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS*);
+typedef CUresult (CUDAAPI *cg_param_info_fn)(CUfunction, size_t, size_t*, size_t*);
+struct CgDriver {
+    HMODULE h = nullptr;
+    cg_get_params_fn get = nullptr;
+    cg_set_exec_params_fn set = nullptr;
+    cg_param_info_fn info = nullptr;
+    CgDriver() {
+        h = LoadLibraryA("nvcuda.dll");
+        if (!h) return;
+        // The _v2 names, not the plain ones - the same ABI law as the Linux branch above: the plain
+        // symbols are the v1 ABI and a v2 CUDA_KERNEL_NODE_PARAMS would walk off the end of them.
+        get = (cg_get_params_fn) GetProcAddress(h, "cuGraphKernelNodeGetParams_v2");
+        set = (cg_set_exec_params_fn) GetProcAddress(h, "cuGraphExecKernelNodeSetParams_v2");
+        info = (cg_param_info_fn) GetProcAddress(h, "cuFuncGetParamInfo");
+    }
+    bool ok() const { return get && set && info; }
+};
+#endif
 const CgDriver& cgdrv() { static CgDriver d; return d; }
 }   // namespace
 #endif
@@ -1379,7 +1415,7 @@ bool CompositionHook::graph_eligible(int t) const {
     // the committing ones, no state write, no indexer scatter), so a spec window runs the eager body.  Normal
     // T=1..4 windows never enter this loop's body and keep riding the graphs exactly as §337 shipped them.
     for (const WindowRow& r : rows_) if (r.speculative) return false;
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     return false;                       // the driver entry points the edit table needs are Linux-only here
 #else
     if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
@@ -1499,7 +1535,7 @@ bool CompositionHook::capture_graph_key(int t, cudaStream_t s) {
 }
 
 bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     (void) t; (void) layer; (void) s;
     return false;
 #else
@@ -1671,7 +1707,7 @@ bool CompositionHook::capture_graph_layer(int t, int layer, cudaStream_t s) {
 // Rewrite the per-stream pointers of one layer graph.  Only nodes whose stored bytes actually moved get a driver
 // call, so a window that changed one row out of four costs the nodes that name that row.
 bool CompositionHook::patch_graph_layer(GraphLayer& gl, int t, int layer) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     (void) gl; (void) t; (void) layer;
     return false;
 #else
@@ -1802,7 +1838,7 @@ bool CompositionHook::spec_graph_eligible(int t) const {
     if (!spec_graph_ || !dec_graph_ || !idx_lazy_gather_) return false;
     if (t < 2 || t > kSpecGraphMaxT || t > MT_) return false;
     if (win_spec_c_ < 1 || win_spec_c_ > kSpecGraphMaxC) return false;
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     return false;                       // the driver entry points the edit table needs are Linux-only here
 #else
     if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
@@ -1926,7 +1962,7 @@ bool CompositionHook::capture_spec_graph_key(int ki, cudaStream_t s) {
 }
 
 bool CompositionHook::capture_spec_graph_layer(int ki, int layer, cudaStream_t s) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     (void) ki; (void) layer; (void) s;
     return false;
 #else
@@ -2071,7 +2107,7 @@ bool CompositionHook::capture_spec_graph_layer(int ki, int layer, cudaStream_t s
 // same streams in the same pattern - therefore costs ZERO cuGraphExecKernelNodeSetParams calls, and a
 // stream-rebind cohort costs one per node whose values moved.
 bool CompositionHook::patch_spec_graph_layer(SpecGraphKey& k, GraphLayer& gl, int layer, int t) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     (void) k; (void) gl; (void) layer; (void) t;
     return false;
 #else

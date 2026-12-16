@@ -1533,7 +1533,12 @@ class StrataEngine:
         # the engine's own line wins over the launcher's reading of the arguments, and SpecPilot rides beside
         # it, so drafting.engine_info and the INFO parse agree on what the running engine actually drafts.
         if self.info.get("draft_mode") is not None:
-            self.info["drafting"] = "off" if str(self.info["draft_mode"]) in ("none", "off") else str(self.info["draft_mode"])
+            _dm = str(self.info["draft_mode"])
+            self.info["drafting"] = "off" if _dm in ("none", "off") else _dm
+            # M6-Win2 (§443): the note rides the same authority. A stale launcher note ("Drafting: MTP
+            # (DFlash2 didn't fit)" from an earlier attempt or another engine family) must never leak
+            # into /metrics once the engine itself has said what it drafts.
+            self.info["drafting_note"] = "Drafting: off" if _dm in ("none", "off") else ("Drafting: DFlash2" if _dm == "dflash2" else f"Drafting: {_dm}")
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so

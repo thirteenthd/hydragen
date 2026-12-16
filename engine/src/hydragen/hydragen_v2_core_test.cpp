@@ -48,6 +48,10 @@
 // [m6 hg_env] / [m3 batch_auto_guard] bodies below stay byte-identical on both platforms.
 static inline int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
 static inline int unsetenv(const char* n) { return _putenv_s(n, ""); }
+// M6-Win2 (§443): the --unit park dir has no /tmp on Windows - it lives under the OS temp folder,
+// and std::filesystem::remove_all replaces the `rm -rf` the POSIX branch runs.  Guarded include:
+// the Linux token stream is untouched.
+#include <filesystem>
 #endif
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
@@ -1352,7 +1356,11 @@ static void test_state_io_service() {
         StateIOService sio;
         StateIOService::Config c;
         c.enabled = true;
+#ifdef _WIN32
+        c.park_dir = (std::filesystem::temp_directory_path() / "m2a-unit-park").string();
+#else
         c.park_dir = "/tmp/m2a-unit-park";
+#endif
         c.host_budget_bytes = 16 * packed;
         c.park_budget_bytes = 0;
         c.park_min_tokens = 1;
@@ -1396,7 +1404,15 @@ static void test_state_io_service() {
         CHECK(pos == 4096 && pk == mkeys && st == state, "manifest round-trip exact");
         sio.close();
         CHECK(sio.census().leaks == 0, "closed with zero leaks");
+#ifdef _WIN32
+        {   // M6-Win2 (§443): no rm on Windows - remove_all with an error_code, so a missing park dir
+            // is a clean no-op and never an exception out of the unit suite.
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::temp_directory_path() / "m2a-unit-park", ec);
+        }
+#else
         std::system("rm -rf /tmp/m2a-unit-park");
+#endif
     }
 
     // (c) Real-pool round trip through the service: fill sealed pages with known bytes, spill, drain,
@@ -7166,7 +7182,13 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         if (!ok) { ++fails; std::printf("  FAIL: %s\n", what); }
         else std::printf("  ok: %s\n", what);
     };
+#ifdef _WIN32
+    // M6-Win2 (§443): the probe's park dir is cleared with remove_all on Windows (no rm there); the
+    // POSIX branch is untouched.
+    { std::error_code ec; std::filesystem::remove_all(std::filesystem::path(park_dir), ec); }
+#else
     std::system(("rm -rf '" + park_dir + "'").c_str());
+#endif
     std::string err;
     ModelCore mc;
     ModelCore::Config mcfg;
@@ -8782,7 +8804,11 @@ int main(int argc, char** argv) {
     bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
     bool m5a_shared_streams = false;   // §351: hookB borrows hookA's streams_map (351 Gate 3 core_test arm)
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
+#ifdef _WIN32
+    std::string m2a_park = (std::filesystem::temp_directory_path() / "m2a-probe-park").string();   // M6-Win2 (§443): no /tmp on Windows
+#else
     std::string m2a_park = "/tmp/m2a-probe-park";
+#endif
     int64_t m2a_bulk = 64;
     // §353 M2-B BasinKV probe (Gate 3) knobs: inert unless --m2b-basinkv-probe is on the command line. The
     // harness pins them so the arms are reproducible; g3.3's ctx is the long stream the 450 MiB bar is about.
