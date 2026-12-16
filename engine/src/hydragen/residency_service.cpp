@@ -450,7 +450,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
             // entries per layer per epoch and adjacent counts are the same temperature.  shift=30 collapses
             // the band to one count, which is the pre-A2b rule.
             while (vi < held.size() &&
-                   held[vi].first + std::max<uint32_t>(1u, held[vi].first >> cfg_.swap_margin_shift) > w.first) ++vi;
+                   held[vi].first + std::max<uint32_t>(1u, (uint32_t) (held[vi].first >> cfg_.swap_margin_shift)) > w.first) ++vi;   // M6-Win: explicit (uint32_t) - the count is non-negative and fits (MSVC C4244)
             if (vi >= held.size()) break;
             const int32_t victim = held[vi].second;
             const int32_t slot = r[victim];

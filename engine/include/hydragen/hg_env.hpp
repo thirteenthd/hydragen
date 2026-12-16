@@ -44,7 +44,9 @@ inline std::unordered_set<std::string>& warned_names() {
 }
 
 // One warning per legacy variable name, ever (per process). Returns true when this call is the first.
-inline bool warn_once(const std::string& legacy, const char* modern) {
+// M6-Win (§358): [[maybe_unused]] on the documentation-only 'modern' parameter - warning-only, zero
+// codegen change on either platform (MSVC C4100 / GCC -Wunused-parameter under -Wextra).
+inline bool warn_once(const std::string& legacy, [[maybe_unused]] const char* modern) {
     std::lock_guard<std::mutex> lk(warn_mtx());
     return warned_names().insert(legacy).second;
 }

@@ -385,23 +385,23 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             // launch reads VRAM.  The pool gates each layer's fetches at `staging_cap` (expert_source.cpp:5113),
             // so the cap is the arm's real share limit and HG_PCIE_CAP moves it for BOTH modes - the
             // mode-1-vs-mode-2 parity check needs the same cap on both sides.
-            int64_t cap = 64;   // 10e9ab46: mode 1 asks for the pool's own hard limit, with no buffer behind it
+            int64_t pcie_cap = 64;   // M6-Win: renamed from 'cap' - it shadowed an outer local (MSVC C4456)   // 10e9ab46: mode 1 asks for the pool's own hard limit, with no buffer behind it
             const char* cap_env = hg_env("HG_PCIE_CAP");
             const int64_t cap_set = cap_env ? std::atoll(cap_env) : 0;
-            if (cap_set > 0) cap = cap_set;
+            if (cap_set > 0) pcie_cap = cap_set;
             if (pcie_staged_) {
-                if (cap_set <= 0) cap = kPcieStagingBlobs;
+                if (cap_set <= 0) pcie_cap = kPcieStagingBlobs;
                 const int64_t bb = (int64_t) sk::cpu::expert_layout().max_blob;
-                if (cudaMalloc((void**) &pcie_staging_, (size_t) cap * (size_t) bb) != cudaSuccess) {
+                if (cudaMalloc((void**) &pcie_staging_, (size_t) pcie_cap * (size_t) bb) != cudaSuccess) {
                     err = "CompositionHook: the PCIe staging buffer could not be allocated";
                     close(); return false;
                 }
-                pcie_staging_cap_ = cap;
+                pcie_staging_cap_ = pcie_cap;
                 sink_.pcie_mode = 2;
-                sink_.staging_cap = cap;
+                sink_.staging_cap = pcie_cap;
             } else {
                 sink_.pcie_mode = 1;
-                sink_.staging_cap = cap;
+                sink_.staging_cap = pcie_cap;
             }
             int64_t pcie_layers = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -1383,7 +1383,6 @@ bool CompositionHook::graph_eligible(int t) const {
     return false;                       // the driver entry points the edit table needs are Linux-only here
 #else
     if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
-#endif
     // Distinct stream ids: the capture bakes row t's per-stream pointers into slot t of every window buffer, so
     // a window that repeats a stream would need a per-row ordering the T key alone does not describe.
     for (int a = 0; a < t; ++a) {
@@ -1392,6 +1391,7 @@ bool CompositionHook::graph_eligible(int t) const {
             if (rows_[(size_t) a].stream_id == rows_[(size_t) b].stream_id) return false;
     }
     return true;
+#endif   // M6-Win: the Linux-only tail folded into #else - identical Linux tokens, no unreachable code on MSVC (C4702)
 }
 
 // FNV-1a over the row identity a capture of this window would bake: the stream ids and the ten per-stream
@@ -1806,11 +1806,11 @@ bool CompositionHook::spec_graph_eligible(int t) const {
     return false;                       // the driver entry points the edit table needs are Linux-only here
 #else
     if (!cgdrv().ok()) return false;    // a driver without the v2 node-param ABI: every layer stays eager
-#endif
     // Every row must name a bound stream: the patch table reads each distinct stream's state slices.
     for (const WindowRow& r : rows_)
         if (sm().find(r.stream_id) == sm().end()) return false;
     return true;
+#endif   // M6-Win: the Linux-only tail folded into #else - identical Linux tokens, no unreachable code on MSVC (C4702)
 }
 
 // The window's spec-graph posture, computed ONCE at its front, exactly like graph_window_state for T-keys.
@@ -2530,7 +2530,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         return false;
     }
     model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
-    sk::broadcast_streams(emb_, R_, g.n_embd, g.hc, n, (void*) s);
+    sk::broadcast_streams(emb_, R_, g.n_embd, (int) g.hc, (int) n, (void*) s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
     // §385 (Option D): the one-time graph upgrade, decided at process scope before this window's posture is
     // computed.  A BasinKV hook now starts HOST=false, so a stream that never spills pays the shipped kernel
     // exactly.  The first page that has ever spilled in this process destroys the HOST=false graphs WITHOUT
@@ -2748,6 +2748,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
                   HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv,
                   IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
+    (void) NFF;   // M6-Win: unused in this arm (MSVC C4189); the declaration stays so the geometry list reads whole
     constexpr float EPS = 1e-6f;   // verify.cpp:111
     const bool qsa = sc::is_qsa_layer(g, layer);
     int64_t qsa_i = -1, gdn_i = -1;
@@ -3075,7 +3076,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
             if (fuse_nr)
-                sk::native_qsa_rms_norm_rope(qfull_, 2 * HD, (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
+                sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
                                              (int) sh_.n_rot, EPS, rope_, pos_dev_, (void*) s);
             else {
                 sk::copy_rows_strided(qcur_, qfull_, (int64_t) n * NH, HD, 2 * HD, (void*) s);
@@ -3085,7 +3086,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         } else {
             for (int t = 0; t < n; ++t) {
                 if (fuse_nr)
-                    sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, 2 * HD, (const float*) wqn->data,
+                    sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
                                                  qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD, (int) sh_.n_rot, EPS,
                                                  rope_, pos_dev_ + t * NH, (void*) s);
                 else {
@@ -3814,7 +3815,7 @@ void CompositionHook::tele_restore(double ms, std::string& err) {
                      100.0 * (double) tele_.hit_since_restore / (double) std::max<int64_t>(1, tele_.look_since_restore));
     ++tele_.tier_restores;
     tele_.ms_tier_restore += ms;
-    tele_.windows_since_restore = tele_.ms_since_restore = 0;
+    tele_.ms_since_restore = 0; tele_.windows_since_restore = 0;   // M6-Win: split the chained assignment (MSVC C4244 double->int64 through the shared '='); both fields still become zero, same order
     tele_.hit_since_restore = tele_.look_since_restore = 0;
     std::fflush(stderr);
 }

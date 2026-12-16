@@ -1720,7 +1720,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         err = "bulk: the chunk's inputs failed to upload"; return false;
     }
     model_->embed().gather_dev(p.tok, n, p.emb, s);
-    sk::broadcast_streams(p.emb, p.R, N, HC, n, s);
+    sk::broadcast_streams(p.emb, p.R, N, (int) HC, (int) n, s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
 
     // §328 B1: per-chunk probe state.  seen_blob spans the whole pass (it is what makes a re-stream visible);
     // the counters below are per chunk.
@@ -2122,6 +2122,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 err = "bulk: the fused ring wait failed"; return false;
             }
             const int64_t nb = (int64_t) sk::cpu::expert_layout().blob_bytes((size_t) l);
+            (void) nb;   // M6-Win: unused in this arm (MSVC C4189); the layout call stays - it is the arm's own probe
             const bool unpinned = !pf_skip_h2d_ && !ES.pinned((int) l, (int) e);
             // §336-B1 (3): the staging ring is pinned on the first blob that actually needs it.  Every banked
             // board reports host_staged == 0 - ArenaExpertSource registers 100 pct of the source ranges - so
@@ -2531,7 +2532,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (fuse_nr) {
                 for (int64_t r0 = 0; r0 < n * NH; r0 += kNrMaxRows) {
                     const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
-                    sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, 2 * HD, (const float*) wqn->data,
+                    sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, (int) (2 * HD), (const float*) wqn->data,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
                                                  p.qcur + r0 * HD, nb, (int) HD, (int) sh_.n_rot, EPS, rope_,
                                                  p.pos + r0, (void*) s);
                 }
@@ -3162,7 +3163,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 const int64_t lo = std::max<int64_t>(sg.pos0, tap_cap->first_pos);
                 const int64_t hi = std::min<int64_t>(sg.pos0 + sg.n, tap_cap->first_pos + tap_cap->n_rows);
                 if (slot >= 0 && hi > lo) {
-                    const int64_t HC = g.hc, nt = (int64_t) tap_layers_.size();
+                    const int64_t tap_hc = g.hc, nt = (int64_t) tap_layers_.size();   // M6-Win: renamed from 'HC' - it shadowed the pass-level HC (MSVC C4456)
                     if (!p.tap_scratch &&
                         cudaMalloc((void**) &p.tap_scratch, (size_t) 64 * (size_t) N * sizeof(float)) != cudaSuccess) {
                         p.tap_scratch = nullptr;
@@ -3172,8 +3173,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     for (int64_t r0 = lo - sg.pos0; r0 < hi - sg.pos0; r0 += 64) {
                         const int tr = (int) std::min<int64_t>(64, hi - sg.pos0 - r0);
                         const int64_t r = sg.off + r0;
-                        sk::df2_tap_gr(p.R + (size_t) r * HC * N, HC * N, p.bo + (size_t) r * N, N,
-                                       p.inj2 + (size_t) r * HC, HC, p.tap_scratch, N, tr, N, (int) HC, (void*) s);
+                        sk::df2_tap_gr(p.R + (size_t) r * tap_hc * N, tap_hc * N, p.bo + (size_t) r * N, N,
+                                       p.inj2 + (size_t) r * tap_hc, tap_hc, p.tap_scratch, N, tr, N, (int) tap_hc, (void*) s);
                         const int64_t abs_row = sg.pos0 + r0;
                         float* dst = tap_cap->host + ((abs_row - tap_cap->first_pos) * nt + (int64_t) slot) * N;
                         if (cudaMemcpyAsync(dst, p.tap_scratch, (size_t) tr * N * sizeof(float),

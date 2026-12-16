@@ -1431,10 +1431,10 @@ static void test_state_io_service() {
             chain.push_back(parent);
         }
         std::vector<std::vector<uint8_t>> pat((size_t) kCompCount);
-        for (int c = 0; c < kCompCount; ++c) {
-            pat[(size_t) c].resize((size_t) geo.comp_stride[c]);
-            for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
-                pat[(size_t) c][(size_t) i] = (uint8_t) (c * 101 + i * 17 + 3);
+        for (int cc = 0; cc < kCompCount; ++cc) {
+            pat[(size_t) cc].resize((size_t) geo.comp_stride[cc]);
+            for (int64_t i = 0; i < geo.comp_stride[cc]; ++i)
+                pat[(size_t) cc][(size_t) i] = (uint8_t) (cc * 101 + i * 17 + 3);
         }
         std::vector<PageId> pages;
         std::vector<uint64_t> keys;
@@ -1443,10 +1443,10 @@ static void test_state_io_service() {
                 const PageId p = kv.alloc_page((int) q);
                 CHECK(p != kNoPage, "alloc_page(%lld)", (long long) q);
                 if (p == kNoPage) return;
-                for (int c = 0; c < kCompCount; ++c)
-                    CHECK(cudaMemcpy(kv.comp_addr(p, c), pat[(size_t) c].data(),
-                                     (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
-                          "fill comp %d", c);
+                for (int cc = 0; cc < kCompCount; ++cc)
+                    CHECK(cudaMemcpy(kv.comp_addr(p, cc), pat[(size_t) cc].data(),
+                                     (size_t) geo.comp_stride[cc], cudaMemcpyHostToDevice) == cudaSuccess,
+                          "fill comp %d", cc);
                 pages.push_back(p);
                 keys.push_back(chain[(size_t) i]);
             }
@@ -1470,11 +1470,11 @@ static void test_state_io_service() {
         CHECK(sio.restore_pages(kv, rs, nullptr, fresh), "restore_pages");
         CHECK((int64_t) fresh.size() == L * Q, "fresh slots minted: %zu", fresh.size());
         for (size_t i = 0; i < fresh.size(); ++i)
-            for (int c = 0; c < kCompCount; ++c) {
-                std::vector<uint8_t> got((size_t) geo.comp_stride[c], 0);
-                CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], c), (size_t) geo.comp_stride[c],
-                                 cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, c);
-                CHECK(got == pat[(size_t) c], "restored slot %zu comp %d byte-exact", i, c);
+            for (int cc = 0; cc < kCompCount; ++cc) {   // M6-Win: renamed from 'c' - it shadowed an outer local (MSVC C4456)
+                std::vector<uint8_t> got((size_t) geo.comp_stride[cc], 0);
+                CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], cc), (size_t) geo.comp_stride[cc],
+                                 cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, cc);
+                CHECK(got == pat[(size_t) cc], "restored slot %zu comp %d byte-exact", i, cc);
             }
         for (PageId p : fresh) kv.release_page(p);
         sio.close();
@@ -1675,7 +1675,8 @@ static void test_basin_kv() {
                 if (!(e_page <= -2 && -(long long) (e_page + 2) == hh)) enc_ok = false;
             }
             CHECK(enc_ok, "the -(h+2) encoding round-trips at page level and at granule level (gpp=%d)", gpp);
-            CHECK(!(kNoPage <= -2), "the -1 mask sentinel is never a host entry (kNoPage=%d)", (int) kNoPage);
+            int32_t sentinel = (int32_t) kNoPage;   // M6-Win: same value; deliberately non-const so MSVC does not constant-fold the compare below (C4127)
+            CHECK(!(sentinel <= -2), "the -1 mask sentinel is never a host entry (kNoPage=%d)", (int) kNoPage);
             CHECK(b.valid(h) && b.valid(h2), "a held slot is valid");
             CHECK(!b.valid(-1) && !b.valid(b.max_pages()), "an unheld or out-of-range slot is not valid");
         }
@@ -2950,7 +2951,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             // token.  The bonus cell must stay inside the generation budget, so k shrinks at the tail.
             const int k = pos0 + 1 < r.prompt_len
                               ? 1
-                              : std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);
+                              : (int) std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);   // M6-Win: explicit (int) - the run length fits int (MSVC C4244)
 
             if (k < 2) {
                 // The tail: one ordinary row, exactly the shipped path, so the last cells match the baseline.
@@ -3038,7 +3039,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             const int64_t pos0 = wrows[wi].pos;
             const int k = hook.spec_run_len(s);
             if (k <= 0) { std::printf("B: stream %lld has no pending run\n", (long long) s); return 2; }
-            if ((int64_t) k > (int64_t) wrows.size() - wi) {
+            if ((int64_t) k > (int64_t) wrows.size() - (int64_t) wi) {   // M6-Win: keep the compare signed (MSVC C4018); wi < wrows.size()
                 std::printf("B: a run of %d rows walks past the window\n", k); return 2;
             }
             std::vector<int64_t> g((size_t) k);
@@ -4501,10 +4502,10 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                             const auto& ps = pool.stats();
                             size_t f2 = 0, t2 = 0;
                             cudaMemGetInfo(&f2, &t2);
-                            std::printf("POOL REFUSED (page): stream %d pos %lld layer %d | pool budget %lld "
+                            std::printf("POOL REFUSED (page): stream %lld pos %lld layer %d | pool budget %lld "
                                         "minted %lld free %lld kv %lld state %lld cache %lld floor %lld outstanding %lld "
                                         "refused_floor %lld refused_budget %lld | device free %zu MiB\n",
-                                        m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
+                                        (long long) m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
                                         (long long) ps.minted_chunks, (long long) ps.free_chunks,
                                         (long long) ps.kv_chunks, (long long) ps.state_chunks,
                                         (long long) ps.cache_chunks, (long long) ps.floor_chunks,
@@ -5334,7 +5335,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             kv_leaks = (int64_t) kv.census().leaks;
             pool_leaks = (int64_t) pool.leak_count();
             spec_keys_at_teardown = hook.spec_graph_active_keys();
-            size_t f0 = 0, t0 = 0;
+            size_t f0 = 0;   // M6-Win: t0 was never read (MSVC C4189); cudaMemGetInfo below fills total_b
             cudaMemGetInfo(&f0, &total_b);
             std::printf("before teardown: device free %zu MiB | pool minted %lld kv %lld state %lld outstanding %lld\n",
                         f0 / MiB, (long long) ps.minted_chunks, (long long) ps.kv_chunks,
@@ -5742,7 +5743,6 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             CoDiff d = co_compare(C[(size_t) i], A[(size_t) i]);
             CHECK(d.pos_mismatch == 0 && d.tok_n == 257, "co1 C seg %d: %lld head rows, %lld pos mismatches",
                   i, (long long) d.tok_n, (long long) d.pos_mismatch);
-            double cross = 0.0;
             for (int j = 0; j < 4; ++j) {
                 if (j == i) continue;
                 CoDiff x = co_compare(C[(size_t) i], A[(size_t) j]);
@@ -5962,11 +5962,11 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             if (g_gdn_bf16) {
                 CHECK(d.norm_ratio <= 1.25, "co2 bf16 seg %d: norm ratio %.4f over 1.25", i, d.norm_ratio);
                 CHECK(d.tok_n == 0 || (double) d.tok_match / (double) d.tok_n >= 0.98,
-                      "co2 bf16 seg %d: token match %lld/%lld under 98 pct", (long long) d.tok_match, (long long) d.tok_n);
+                      "co2 bf16 seg %d: token match %lld/%lld under 98 pct", i, (long long) d.tok_match, (long long) d.tok_n);   // M6-Win: the seg index was missing for 'seg %d' (MSVC C4473)
             } else {
                 CHECK(d.rel_l2 < 2e-3, "co2 fp32 seg %d: rel_L2 %.3e over 2e-3", i, d.rel_l2);
                 CHECK(d.tok_match == d.tok_n, "co2 fp32 seg %d: token match %lld/%lld must be exact",
-                      (long long) d.tok_match, (long long) d.tok_n);
+                      i, (long long) d.tok_match, (long long) d.tok_n);   // M6-Win: the seg index was missing for 'seg %d' (MSVC C4473)
             }
             if (d.rel_l2 > worst_rel) worst_rel = d.rel_l2;
             if (d.norm_ratio > worst_ratio) worst_ratio = d.norm_ratio;
@@ -8128,10 +8128,10 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
             std::vector<CompositionHook::WindowRow> wrows{w};
             StepRow sr; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = pcell; sr.decode = true;
             StepBatch batch; batch.rows = {sr};
-            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i); return false; }
+            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i, err.c_str()); return false; }
             WideBatchExecutor::Stats st;
-            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i); return false; }
-            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i); return false; }
+            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i, err.c_str()); return false; }
+            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i, err.c_str()); return false; }
             if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "DEC %lld: sync\n", (long long) i); return false; }
             const float* lg = hook.logits_row(0);
             if (!lg) { std::fprintf(stderr, "DEC %lld: no logits\n", (long long) i); return false; }

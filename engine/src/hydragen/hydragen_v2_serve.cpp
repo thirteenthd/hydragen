@@ -1230,7 +1230,7 @@ void ck_dump_block(const char* verb, const char* site, Engine& E, int64_t slot, 
 // line).  Two chrono calls per save/adopt; nothing else moves.  ck_adopt carries load_state inside it.
 struct CkWall {
     double& acc; int64_t& n; const double t0;
-    CkWall(Engine& E, double& a, int64_t& c) : acc(a), n(c), t0(now_ms()) {}
+    CkWall(Engine& E, double& a, int64_t& c) : acc(a), n(c), t0(now_ms()) { (void) E; }   // M6-Win: E unused (MSVC C4100)
     ~CkWall() { acc += now_ms() - t0; ++n; }
 };
 
@@ -1657,12 +1657,12 @@ bool ck_adopt(Engine& E, Slot& r) {
         const bool group = prefix_touch_owner() && ow >= 0;
         std::vector<uint64_t> moved;
         for (auto q = E.ckpt_lru.begin(); q != E.ckpt_lru.end();) {
-            bool take = *q == use_key;
-            if (!take && group) {
+            bool take_lru = *q == use_key;   // M6-Win: renamed from 'take' - it shadowed the adopt count (MSVC C4456)
+            if (!take_lru && group) {
                 auto it = E.ckpt.find(*q);
-                take = (it != E.ckpt.end() && it->second.owner == ow);
+                take_lru = (it != E.ckpt.end() && it->second.owner == ow);
             }
-            if (take) { moved.push_back(*q); q = E.ckpt_lru.erase(q); } else { ++q; }
+            if (take_lru) { moved.push_back(*q); q = E.ckpt_lru.erase(q); } else { ++q; }
         }
         for (uint64_t k : moved) E.ckpt_lru.push_back(k);
     }
@@ -3825,7 +3825,7 @@ bool run_window(Engine& E) {
                         std::fprintf(stderr, "v2 draft: window feed failed: %s\n", E.err.c_str());
                     std::vector<int32_t> ftok;
                     ftok.reserve(fj - fi);
-                    for (size_t q = fi; q < fj; ++q) ftok.push_back(wrows[q].token);
+                    for (size_t q = fi; q < fj; ++q) ftok.push_back((int32_t) wrows[q].token);   // M6-Win: explicit (int32_t) - vocab ids fit int32 (MSVC C4244)
                     E.drafter.note_tokens(ftok.data(), (int64_t) (fj - fi), wrows[fi].pos, ring);
                 }
                 fi = fj;
@@ -3844,7 +3844,7 @@ bool run_window(Engine& E) {
             // decode cells are the ones this adds.
             std::vector<int32_t> ftok;
             ftok.reserve(wrows.size());
-            for (const auto& fw : wrows) ftok.push_back(fw.token);
+            for (const auto& fw : wrows) ftok.push_back((int32_t) fw.token);   // M6-Win: explicit (int32_t) - vocab ids fit int32 (MSVC C4244)
             E.drafter.note_tokens(ftok.data(), (int64_t) ftok.size(), wrows[0].pos);
         }
         }
@@ -4832,20 +4832,20 @@ int main(int argc, char** argv) {
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
     {
-        const auto& hs = E.hook.stats();
-        const long long look = (long long) (hs.hit_entries + hs.miss_entries);
+        const auto& hstats = E.hook.stats();   // M6-Win: renamed from 'hs' - it shadowed an outer local (MSVC C4456)
+        const long long look = (long long) (hstats.hit_entries + hstats.miss_entries);
         std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
                              "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "
                              "async %lld/%lld "
                              "| pcie entries %lld groups %lld\n",
-                     (long long) hs.hit_entries, look,
-                     look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0,
-                     (long long) hs.hit_layers, (long long) hs.hit_started_layers,
-                     (long long) hs.overlapped_layers, hs.ms_pool, (long long) hs.pool_calls,
-                     hs.pool_calls ? hs.ms_pool / (double) hs.pool_calls : 0.0, hs.ms_hit,
-                     (long long) hs.res_epochs, (long long) hs.res_swaps,
-                     (double) hs.res_copy_bytes / (1024.0 * 1024.0),
+                     (long long) hstats.hit_entries, look,
+                     look ? 100.0 * (double) hstats.hit_entries / (double) look : 0.0,
+                     (long long) hstats.hit_layers, (long long) hstats.hit_started_layers,
+                     (long long) hstats.overlapped_layers, hstats.ms_pool, (long long) hstats.pool_calls,
+                     hstats.pool_calls ? hstats.ms_pool / (double) hstats.pool_calls : 0.0, hstats.ms_hit,
+                     (long long) hstats.res_epochs, (long long) hstats.res_swaps,
+                     (double) hstats.res_copy_bytes / (1024.0 * 1024.0),
                      (long long) E.hook.residency_stats().mass_window,
                      (long long) E.hook.residency_stats().mass_bulk,
                      E.hook.residency_stats().ranking_is_window ? "window" : "combined",
@@ -4854,7 +4854,7 @@ int main(int argc, char** argv) {
                      // (deferred).  Both are ZERO host wait; a deferral costs a window of misses, not a stall.
                      (long long) E.hook.residency_stats().async_commits,
                      (long long) E.hook.residency_stats().async_deferred,
-                     (long long) hs.pcie_entries, (long long) hs.pcie_groups);
+                     (long long) hstats.pcie_entries, (long long) hstats.pcie_groups);
         // §331d: the per-wave hit rate the frozen gate's C1 clause and the reference's C4 figure are actually
         // talking about.  `solo` counts only requests that never shared a decode window with another stream;
         // `concurrent` counts those that rode a window of two or more.  The `sum` tail is the self-check: the
@@ -4868,8 +4868,8 @@ int main(int argc, char** argv) {
                      E.wave_multi.look ? 100.0 * (double) E.wave_multi.hit / (double) E.wave_multi.look : 0.0,
                      (long long) E.wave_all.hit, (long long) E.wave_all.look,
                      E.wave_all.look ? 100.0 * (double) E.wave_all.hit / (double) E.wave_all.look : 0.0,
-                     (long long) hs.hit_entries, look,
-                     look ? 100.0 * (double) hs.hit_entries / (double) look : 0.0);
+                     (long long) hstats.hit_entries, look,
+                     look ? 100.0 * (double) hstats.hit_entries / (double) look : 0.0);
         // §337: the decode graph's own line.  `captures` counts FULL n_layers passes (one per T-key rebuild),
         // `replays` counts layer launches that went out as cudaGraphLaunch, `eager_fallbacks` counts the eligible
         // layers that still ran the eager body.  `spin_wait_nodes` is the wait-class node census across every
@@ -4884,10 +4884,10 @@ int main(int argc, char** argv) {
                              "repatches=%lld repatch_failures=%lld eager_fallbacks=%lld nodes=%lld "
                              "spin_wait_nodes=%lld idx_gathers=%lld\n",
                      (int) E.hook.dec_graph_enabled(), (long long) E.hook.graph_active_keys(),
-                     (long long) hs.graph_captures, (long long) hs.graph_replays,
-                     (long long) hs.graph_repatches, (long long) hs.graph_repatch_failures,
-                     (long long) hs.graph_eager_fallbacks, (long long) hs.graph_nodes,
-                     (long long) hs.graph_spin_wait_nodes, (long long) hs.idx_gathers);
+                     (long long) hstats.graph_captures, (long long) hstats.graph_replays,
+                     (long long) hstats.graph_repatches, (long long) hstats.graph_repatch_failures,
+                     (long long) hstats.graph_eager_fallbacks, (long long) hstats.graph_nodes,
+                     (long long) hstats.graph_spin_wait_nodes, (long long) hstats.idx_gathers);
         // §351 (351 M5-A2): the ping-pong's own census line, a SIBLING of the graph line above and never
         // folded into it, so a PINGPONG=0 run's numbers cannot move.  With the knob off every field prints 0
         // and hookb_vram_mib prints 0.0 - lane B was never opened and allocated nothing.  `windows` counts the
@@ -4922,9 +4922,9 @@ int main(int argc, char** argv) {
                              "spec_replays=%lld spec_repatches=%lld spec_repatch_failures=%lld "
                              "spec_eager_fallbacks=%lld spec_spin_wait_nodes=%lld\n",
                      (int) E.hook.spec_graph_enabled(), (long long) E.hook.spec_graph_active_keys(),
-                     (long long) hs.spec_graph_captures, (long long) hs.spec_graph_replays,
-                     (long long) hs.spec_graph_repatches, (long long) hs.spec_graph_repatch_failures,
-                     (long long) hs.spec_graph_eager_fallbacks, (long long) hs.spec_graph_spin_wait_nodes);
+                     (long long) hstats.spec_graph_captures, (long long) hstats.spec_graph_replays,
+                     (long long) hstats.spec_graph_repatches, (long long) hstats.spec_graph_repatch_failures,
+                     (long long) hstats.spec_graph_eager_fallbacks, (long long) hstats.spec_graph_spin_wait_nodes);
         // §342 M4-A: the speculative-verify census.  Every field here is zero unless a caller asked for taps or
         // put a WindowRow::speculative row in a window, and the serve path does neither - this line is the census
         // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps
@@ -4934,9 +4934,9 @@ int main(int argc, char** argv) {
                              "spec_commits=%lld spec_rollbacks=%lld spec_replay_rows=%lld tap_launches=%lld "
                              "spec_snap_bytes=%lld\n",
                      (int) E.hook.taps_enabled(), (long long) E.hook.tap_bytes(),
-                     (long long) hs.spec_windows, (long long) hs.spec_rows,
-                     (long long) hs.spec_commits, (long long) hs.spec_rollbacks,
-                     (long long) hs.spec_replay_rows, (long long) hs.tap_launches,
+                     (long long) hstats.spec_windows, (long long) hstats.spec_rows,
+                     (long long) hstats.spec_commits, (long long) hstats.spec_rollbacks,
+                     (long long) hstats.spec_replay_rows, (long long) hstats.tap_launches,
                      (long long) E.hook.spec_snap_bytes_total());
         // §343 M4-2: the draft census.  `accepted` counts the tokens each spec step advanced (the accepted
         // drafts plus the bonus token), so mean_acc = accepted / rounds is tokens per draft step.  With no
@@ -4953,7 +4953,7 @@ int main(int argc, char** argv) {
                      E.df_rounds ? (double) E.df_accepted / (double) E.df_rounds : 0.0,
                      E.df_ms, E.df_rounds ? E.df_ms / (double) E.df_rounds : 0.0,
                      E.drafter.ms_ctx,
-                     (long long) hs.spec_windows, (long long) hs.spec_rollbacks,
+                     (long long) hstats.spec_windows, (long long) hstats.spec_rollbacks,
                      (long long) E.df_launches,
                      E.df_launches ? E.df_ms / (double) E.df_launches : 0.0);
         // §343 M4-2 ring continuity, supplementary (the pre-registered draft line above is unchanged):

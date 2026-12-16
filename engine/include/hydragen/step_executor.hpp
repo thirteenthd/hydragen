@@ -100,7 +100,7 @@ public:
     virtual void fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) { (void) layer; (void) table; (void) s; }
     /// True when this layer's experts are all GPU-resident: nothing to overlap.  False means the executor must
     /// issue the CPU-miss fetch on the side stream and join it with an event.
-    virtual bool all_resident(int layer) const { return true; }
+    virtual bool all_resident(int layer) const { (void) layer; return true; }   // M6-Win: (void) layer - MSVC C4100
     /// True when `fetch` runs HOST work (the CPU expert pool): it cannot be captured into a graph, so the
     /// executor runs the window EAGER on two streams with the same event fork/join.  The shipped engine put a
     /// `doorbell_wait` kernel in the graph to solve this - a GPU spin-wait node, banned by the §308 gate - so

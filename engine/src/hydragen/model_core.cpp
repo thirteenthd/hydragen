@@ -19,6 +19,10 @@
 #include <cstring>
 
 #ifdef _WIN32
+// M6-Win (§358): NOMINMAX keeps windows.h's min/max macros from breaking the std::min call below
+// (C2589). Guarded: the non-Windows branch is untouched.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <psapi.h>   // PROCESS_MEMORY_COUNTERS; K32GetProcessMemoryInfo itself lives in kernel32
 #endif
