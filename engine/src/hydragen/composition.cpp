@@ -227,7 +227,11 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // first use, so it must be set before any QSA shape is asked for.  (The shipped `qsa_set_kv_int8` global
     // steers only the legacy session's KV-mode selection - layer.cpp, off the keep-list; this core wires the
     // int8 pools explicitly in bind_stream, so it is not called.)
+#ifdef _WIN32
+    _putenv_s("STRATA_IDX_POOL_F16", "1");   // MSVC: _putenv_s is the setenv(..., ..., 1) form
+#else
     setenv("STRATA_IDX_POOL_F16", "1", 1);
+#endif
 
     // Parity contract with the build-303 oracle: the oracle runs the native pack, and `--native` pins the whole
     // arithmetic toggle set (generate.cpp:4782-4783 applied at 5693-5711/5730).  The v2 core must run the SAME

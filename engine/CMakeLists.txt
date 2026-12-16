@@ -300,6 +300,14 @@ if(STRATA_WERROR)
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Werror>
     $<$<COMPILE_LANGUAGE:HIP>:-Werror>)
 endif()
+# M6-Win (§358): MSVC deprecates every plain POSIX C name the engine uses (getenv/fopen/sscanf:
+# C4996), and /WX would fail the build on it in sources the Windows bring-up must not edit.
+# The definition lands on the same INTERFACE target as the warnings, MSVC-only: it removes the
+# deprecation at the source, so /WX stays green with ZERO source edits. Linux and every other
+# compiler get no extra flag (byte-identical).
+if(MSVC)
+  target_compile_definitions(strata_warnings INTERFACE _CRT_SECURE_NO_WARNINGS)
+endif()
 
 # ---- strata_artifact -------------------------------------------------------
 # Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the

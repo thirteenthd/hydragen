@@ -43,9 +43,19 @@
 
 #include <cuda_runtime_api.h>
 
+#ifdef _WIN32
+// M6-Win (§358): MSVC has no poll.h/unistd.h.  NOMINMAX/WIN32_LEAN_AND_MEAN keep windows.h from
+// poisoning std::min/std::max across this TU; the reader_loop's _WIN32 branch uses the stdin
+// handle primitives (PeekNamedPipe / WaitForSingleObject) and the CRT _read in place of poll/read.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <io.h>
+#else
 #include <poll.h>
-#include <errno.h>
 #include <unistd.h>
+#endif
+#include <errno.h>
 
 #include <algorithm>
 #include <atomic>
@@ -65,6 +75,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+// M6-Win (§358): MSVC has no POSIX ssize_t; SSIZE_T (basetsd.h, via windows.h) is the same signed
+// size type the reader loop below uses.  Guarded: the Linux build keeps the libc typedef.
+typedef SSIZE_T ssize_t;
+#endif
 
 // §349 M3-3: the P3 bulk-open predicates and the --batch auto floor live in bulk_prefill.cpp (composition.hpp
 // is outside this item's authorized set), so this TU declares them the way hydragen_v2_core_test.cpp does.
@@ -1860,6 +1876,28 @@ void reader_loop(LineSource& src) {
     std::string acc;
     char buf[8192];
     for (;;) {
+#ifdef _WIN32
+        // M6-Win (§358): no poll() on a CRT fd.  stdin here is the pipe server.py writes to:
+        // PeekNamedPipe gives the same 200 ms poll semantics (and reports the closed-pipe EOF the
+        // POSIX read()==0 break names); a non-pipe handle (console, redirected file) falls back to
+        // WaitForSingleObject with the same timeout, and _read returns 0 at its EOF.
+        const HANDLE sh = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD avail = 0;
+        if (!PeekNamedPipe(sh, nullptr, 0, nullptr, &avail, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) break;      // the driver closed stdin
+            if (WaitForSingleObject(sh, 200) == WAIT_TIMEOUT) {
+                if (g_stop_run.load()) break;
+                continue;
+            }
+        } else if (avail == 0) {
+            if (g_stop_run.load()) break;
+            Sleep(200);
+            continue;
+        }
+        const ssize_t n = _read(0, buf, (unsigned) sizeof buf);
+        if (n == 0) break;                                  // the driver closed stdin
+        if (n < 0) break;
+#else
         struct pollfd pf; pf.fd = 0; pf.events = POLLIN; pf.revents = 0;
         const int pr = ::poll(&pf, 1, 200);
         if (pr < 0) { if (errno == EINTR) continue; break; }
@@ -1867,6 +1905,7 @@ void reader_loop(LineSource& src) {
         const ssize_t n = ::read(0, buf, sizeof buf);
         if (n == 0) break;                                  // the driver closed stdin
         if (n < 0) { if (errno == EINTR) continue; break; }
+#endif
         for (ssize_t i = 0; i < n; ++i) {
             if (buf[i] != '\n') { acc.push_back(buf[i]); continue; }
             std::string line;

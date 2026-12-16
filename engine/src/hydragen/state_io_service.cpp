@@ -5,6 +5,11 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+// M6-Win (§358): MSVC's <sys/stat.h> has no two-arg mkdir and defines S_ISDIR as the mode BIT, not
+// the POSIX test macro; _mkdir/_stat64 with an explicit _S_IFMT test stand in below.
+#include <direct.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -51,9 +56,15 @@ std::string hex16(uint64_t v) {
 
 bool mkdir_one(const std::string& path) {
     if (path.empty()) return true;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path.c_str(), &st) == 0) return (st.st_mode & _S_IFMT) == _S_IFDIR;
+    return _mkdir(path.c_str()) == 0;   // MSVC _mkdir: no mode argument
+#else
     struct stat st;
     if (::stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
     return ::mkdir(path.c_str(), 0775) == 0;
+#endif
 }
 
 bool mkdir_p(std::string path) {
@@ -69,8 +80,13 @@ bool mkdir_p(std::string path) {
 }
 
 bool file_size(const std::string& path, int64_t& out) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path.c_str(), &st) != 0) return false;
+#else
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) return false;
+#endif
     out = (int64_t) st.st_size;
     return true;
 }

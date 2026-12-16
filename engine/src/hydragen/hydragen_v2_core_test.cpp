@@ -28,7 +28,9 @@
 #include <cmath>
 #include <cstring>
 #include <csignal>
-#include <execinfo.h>
+#ifndef _WIN32
+#include <execinfo.h>   // M6-Win (§358): glibc-only crash backtrace; the _WIN32 build skips it below
+#endif
 #include <fstream>
 #include <map>
 #include <memory>
@@ -39,6 +41,14 @@
 #include <random>
 #include <limits>
 #include <chrono>
+
+#ifdef _WIN32
+// M6-Win (§358): MSVC has no setenv/unsetenv.  _putenv_s(name, value) is the setenv(..., ..., 1)
+// form, and _putenv_s(name, "") REMOVES the variable - unsetenv's contract.  Shims only: the
+// [m6 hg_env] / [m3 batch_auto_guard] bodies below stay byte-identical on both platforms.
+static inline int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
+static inline int unsetenv(const char* n) { return _putenv_s(n, ""); }
+#endif
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
 // (composition.hpp is outside this item's authorized set).  They are declared here, OUTSIDE the anonymous
@@ -8731,11 +8741,16 @@ int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
         auto crash = [](int sig) {
+#ifdef _WIN32
+            // M6-Win (§358): execinfo.h is glibc-only; the exit code stays the diagnostic.
+            (void) sig;
+#else
             void* bt[64];
             int n = backtrace(bt, 64);
             std::fprintf(stderr, "\n*** signal %d; backtrace:\n", sig);
             backtrace_symbols_fd(bt, n, 2);
             std::fflush(stderr);
+#endif
             _exit(139);
         };
         signal(SIGFPE, crash);
