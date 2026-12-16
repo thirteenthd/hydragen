@@ -6353,6 +6353,63 @@ static void m5b_build_hint(M5bHintBuf& hb, const std::vector<std::vector<int32_t
     hb.h.off = hb.off.data();
     hb.h.ids = hb.ids.data();
 }
+// ---- §416 discriminator dump/load -------------------------------------------------------
+// The ARM GO (msg_7a4a073b2da7) discriminator: write the oracle trace + capture decode tokens to a file in
+// one process (--m5b-dump), then in a FRESH process load them and replay with NO capture pass in-process
+// (--m5b-replay-only).  A fresh engine/residency/hook state is the only difference from the in-process replay,
+// so it isolates "the rewind carries over residency / mis-restores idx_pooled" (=> fresh replay EXACT) from
+// "the engine itself is not token-deterministic run-to-run on this workload" (=> fresh replay MISMATCH).
+static bool m5b_dump_trace(const std::string& path, const M5bTrace& tr,
+                           const std::map<int64_t, std::vector<int32_t>>& toks) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { std::printf("m5b dump: cannot open %s\n", path.c_str()); return false; }
+    std::fprintf(f, "M5BDUMP 1\nS %zu\n", toks.size());
+    for (auto& kv : toks) {
+        std::fprintf(f, "%lld %zu", (long long) kv.first, kv.second.size());
+        for (int32_t t : kv.second) std::fprintf(f, " %d", t);
+        std::fprintf(f, "\n");
+    }
+    std::fprintf(f, "T %zu %zu\n", tr.win.size(), tr.win.empty() ? (size_t) 0 : tr.win[0].size());
+    for (auto& wl : tr.win)
+        for (auto& v : wl) {
+            std::fprintf(f, "%zu", v.size());
+            for (int32_t id : v) std::fprintf(f, " %d", id);
+            std::fprintf(f, "\n");
+        }
+    std::fclose(f);
+    return true;
+}
+static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
+                           std::map<int64_t, std::vector<int32_t>>& toks) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::printf("m5b replay-only: cannot open %s\n", path.c_str()); return false; }
+    char magic[16]; int ver = 0;
+    if (std::fscanf(f, "%15s %d", magic, &ver) != 2 || std::string(magic) != "M5BDUMP") {
+        std::printf("m5b replay-only: bad magic in %s\n", path.c_str()); std::fclose(f); return false;
+    }
+    size_t ns = 0;
+    if (std::fscanf(f, "S %zu", &ns) != 1) { std::fclose(f); return false; }
+    for (size_t i = 0; i < ns; ++i) {
+        long long id = 0; size_t nt = 0;
+        if (std::fscanf(f, "%lld %zu", &id, &nt) != 2) { std::fclose(f); return false; }
+        std::vector<int32_t> v(nt);
+        for (size_t q = 0; q < nt; ++q) if (std::fscanf(f, "%d", &v[q]) != 1) { std::fclose(f); return false; }
+        toks[(int64_t) id] = std::move(v);
+    }
+    size_t tw = 0, nl = 0;
+    if (std::fscanf(f, "T %zu %zu", &tw, &nl) != 2) { std::fclose(f); return false; }
+    tr.win.assign(tw, std::vector<std::vector<int32_t>>(nl));
+    tr.cur = -1;
+    for (size_t w = 0; w < tw; ++w)
+        for (size_t L = 0; L < nl; ++L) {
+            size_t cnt = 0;
+            if (std::fscanf(f, "%zu", &cnt) != 1) { std::fclose(f); return false; }
+            std::vector<int32_t>& v = tr.win[w][L]; v.resize(cnt);
+            for (size_t q = 0; q < cnt; ++q) if (std::fscanf(f, "%d", &v[q]) != 1) { std::fclose(f); return false; }
+        }
+    std::fclose(f);
+    return true;
+}
 // The §416 arm table.  Shape is the exact §350/§366 pp2x2 workload (2 hooks x T=2 x 4 streams, ctx 8192)
 // plus the u4 diagnostic; only the mechanism columns differ.  res-all uses an open-ended hi so the range
 // never hardcodes the layer count.
@@ -6372,7 +6429,8 @@ static bool m5b_arm_for(const std::string& a, M5aArm& out) {
 int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_names, int64_t ctx_ovr,
                    int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk,
                    bool compare, bool shared_streams_ovr = false,
-                   bool m5b = false, bool same_ids = false) {
+                   bool m5b = false, bool same_ids = false,
+                   const std::string& m5b_dump_file = "", const std::string& m5b_replay_file = "") {
     std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
     for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
     std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s shared_streams=%d ==\n",
@@ -6996,8 +7054,37 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         // compared against them.  Declared here (not inside if(m5b)) because the comparison runs after the timed
         // replay phase, outside the capture block.
         std::map<int64_t, std::vector<int32_t>> cap_toks;
+        const bool replay_only = m5b && !m5b_replay_file.empty();
         if (m5b) {
             const int64_t total = warmup + timed;
+            if (replay_only) {
+                // §416 discriminator (ARM GO msg_7a4a073b2da7): NO capture pass in-process.  Load the trace +
+                // capture decode tokens written by a prior --m5b-dump run and replay from the fresh prompt-
+                // boundary state (post-bulk-prefill engine/residency/hook state, never advanced by a capture).
+                // EXACT here => the in-process rewind is the culprit; MISMATCH => the engine is not token-
+                // deterministic run-to-run on this workload (campaign-level finding for the Architect).
+                if (!m5b_load_trace(m5b_replay_file, trace, cap_toks)) {
+                    std::printf("m5b replay-only load failed: %s\n", m5b_replay_file.c_str()); return 2;
+                }
+                if ((int64_t) trace.win.size() != total) {
+                    std::printf("m5b replay-only trace windows %zu != total %lld\n",
+                                trace.win.size(), (long long) total); return 2;
+                }
+                int64_t traced = 0;
+                for (auto& wl : trace.win) for (auto& v : wl) traced += (int64_t) v.size();
+                std::printf("[%s] m5b replay-only loaded windows %lld routed_entries %lld\n", ar.slug,
+                            (long long) total, (long long) traced);
+                if (ar.hint_hi >= 0) {
+                    hints.resize((size_t) total);
+                    for (int64_t w = 0; w < total; ++w)
+                        m5b_build_hint(hints[(size_t) w], trace.win[(size_t) w], ar.hint_lo, ar.hint_hi, n_layers);
+                }
+                if (ar.l3) {
+                    l3ctx.tr = &trace;
+                    hookA.set_l3_prefetch(m5b_l3_predict, &l3ctx);
+                    if (ar.hooks == 2) hookB.set_l3_prefetch(m5b_l3_predict, &l3ctx);
+                }
+            } else {
             // The prompt-boundary snapshot the replay restores (see the rewind note below).
             std::map<int64_t, std::vector<PageId>> snap_sealed, snap_cur;
             std::map<int64_t, std::vector<uint64_t>> snap_keys;
@@ -7050,6 +7137,15 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             for (auto& wl : trace.win) for (auto& v : wl) traced += (int64_t) v.size();
             std::printf("[%s] m5b capture windows %lld routed_entries %lld\n", ar.slug,
                         (long long) total, (long long) traced);
+            // §416: --m5b-dump writes the oracle trace + capture decode tokens for a later fresh-process
+            // --m5b-replay-only run (the discriminator).  Written after the capture and before the in-process
+            // replay, so it is valid even when the base-arm in-process determinism check then HARD STOPs.
+            if (!m5b_dump_file.empty()) {
+                if (!m5b_dump_trace(m5b_dump_file, trace, cap_toks)) {
+                    std::printf("m5b dump failed: %s\n", m5b_dump_file.c_str()); return 2;
+                }
+                std::printf("[%s] m5b dump wrote %s\n", ar.slug, m5b_dump_file.c_str());
+            }
             if (ar.hint_hi >= 0) {
                 hints.resize((size_t) total);
                 for (int64_t w = 0; w < total; ++w)
@@ -7084,6 +7180,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 hookA.set_l3_prefetch(m5b_l3_predict, &l3ctx);
                 if (ar.hooks == 2) hookB.set_l3_prefetch(m5b_l3_predict, &l3ctx);
             }
+            }   // end else: in-process capture pass + rewind
         }
         // Arm the oracle for replay window g: the residency decision at the END of window g consumes the
         // hint for window g+1 (the swaps it plans serve that window), and the L3 prefetch consumes the
@@ -7131,19 +7228,39 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         // passes, so the replay pass must reproduce the capture pass's decode tokens EXACTLY.  A mismatch means
         // the rewind is still broken and every downstream ratio is garbage -> HARD STOP.
         if (m5b && ar.hint_hi < 0 && !ar.l3) {
-            int64_t tok_total = 0, tok_mismatch = 0;
+            int64_t tok_total = 0, tok_mismatch = 0, win_mismatch = 0;
             for (auto& ln : lanes)
                 for (int64_t id : ln.ids) {
                     const M5aStream& r = runs[id];
                     const std::vector<int32_t>& cap = cap_toks[id];
                     const ptrdiff_t n = (ptrdiff_t) r.toks.size() - (ptrdiff_t) r.prompt_len;
                     tok_total += (int64_t) cap.size();
-                    if (n != (ptrdiff_t) cap.size()) { tok_mismatch += (int64_t) cap.size(); continue; }
+                    int64_t first_mm = -1, mm = 0;
+                    if (n != (ptrdiff_t) cap.size()) {
+                        mm = (int64_t) cap.size(); first_mm = (n < 0 ? 0 : n);
+                        tok_mismatch += mm; win_mismatch += mm;
+                        std::printf("[%s] stream %lld LEN mismatch replay %lld capture %lld first_window %lld\n",
+                                    ar.slug, (long long) id, (long long) n, (long long) cap.size(),
+                                    (long long) first_mm);
+                        continue;
+                    }
                     for (size_t q = 0; q < cap.size(); ++q)
-                        if (r.toks[(size_t) r.prompt_len + q] != cap[q]) ++tok_mismatch;
+                        if (r.toks[(size_t) r.prompt_len + q] != cap[q]) {
+                            if (first_mm < 0) first_mm = (int64_t) q;
+                            ++mm;
+                        }
+                    tok_mismatch += mm; win_mismatch += mm;
+                    if (mm) {
+                        const size_t q = (size_t) first_mm;
+                        std::printf("[%s] stream %lld windows %zu mismatch %lld first_window %lld "
+                                    "capture_tok %d replay_tok %d\n", ar.slug, (long long) id, cap.size(),
+                                    (long long) mm, (long long) first_mm, cap[q],
+                                    r.toks[(size_t) r.prompt_len + q]);
+                    }
                 }
-            std::printf("[%s] m5b determinism replay_vs_capture tokens %lld mismatch %lld -> %s\n", ar.slug,
-                        (long long) tok_total, (long long) tok_mismatch, tok_mismatch ? "MISMATCH" : "EXACT");
+            std::printf("[%s] m5b determinism replay_vs_capture tokens %lld mismatch %lld mismatched_windows %lld -> %s\n",
+                        ar.slug, (long long) tok_total, (long long) tok_mismatch, (long long) win_mismatch,
+                        tok_mismatch ? "MISMATCH" : "EXACT");
             if (tok_mismatch != 0) {
                 std::printf("m5b HARD STOP: base replay tokens != capture tokens - the rewind is broken\n");
                 return 2;
@@ -9163,6 +9280,7 @@ int main(int argc, char** argv) {
     // warmup/bulk/topk ride the m5a knobs above.
     std::vector<std::string> m5b_arms;
     int64_t m5b_timed = 288;
+    std::string m5b_dump_file, m5b_replay_file;   // §416 discriminator: --m5b-dump FILE / --m5b-replay-only FILE
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
     std::string m2a_park = "/tmp/m2a-probe-park";
     int64_t m2a_bulk = 64;
@@ -9286,6 +9404,12 @@ int main(int argc, char** argv) {
         } else if (a == "--m5b-timed") {
             if (i + 1 >= argc) { std::printf("--m5b-timed wants a window count\n"); return 2; }
             m5b_timed = std::atoll(argv[++i]);
+        } else if (a == "--m5b-dump") {            // §416 discriminator: write trace + capture tokens to FILE
+            if (i + 1 >= argc) { std::printf("--m5b-dump wants a file path\n"); return 2; }
+            m5b_dump_file = argv[++i];
+        } else if (a == "--m5b-replay-only") {     // §416 discriminator: fresh-process replay from a dumped FILE
+            if (i + 1 >= argc) { std::printf("--m5b-replay-only wants a file path\n"); return 2; }
+            m5b_replay_file = argv[++i];
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
             co_phase = std::atoi(argv[++i]);
@@ -9406,7 +9530,8 @@ int main(int argc, char** argv) {
         // §416 Step 3a: the oracle ceiling arms on the exact §350 workload, one arm per process.
         if (m5b_arms.empty()) m5b_arms.push_back("both");
         return m5a_probe_mode(decode_spec, m5b_arms, m5a_ctx, m5a_warmup, m5b_timed, m5a_bulk,
-                              hits, m5a_topk, false, m5a_shared_streams, true, false);
+                              hits, m5a_topk, false, m5a_shared_streams, true, false,
+                              m5b_dump_file, m5b_replay_file);
     }
     if (mode == "--m5b-parity") {
         // §416 Gate 2: base plus every oracle arm in ONE process, all on the same stream-id block and the
@@ -9429,7 +9554,8 @@ int main(int argc, char** argv) {
                 "--m2c-host-tier-probe [--m2c-phase 0|1|2|3] [--m2c-pin-mib N] [--m2c-prompt N] "
                 "[--m2c-decode N] [--m2c-windows N] | "
                 "--m5b-lookahead-probe FILES [--m5b-arm base|l3|res-tail|res-all|both|u4|u4-both] "
-                "[--m5b-timed 288] [--m5a-warmup N] [--m5a-bulk N] [--m5a-gpu-topk 0|1] | "
+                "[--m5b-timed 288] [--m5a-warmup N] [--m5a-bulk N] [--m5a-gpu-topk 0|1] "
+                "[--m5b-dump FILE | --m5b-replay-only FILE] | "
                 "--m5b-parity FILES [--m5a-warmup N] [--m5a-bulk N]\n");
     return 2;
 }
