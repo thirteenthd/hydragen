@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace strata { namespace core { class ArenaExpertSource; class ExpertCache; } }
+namespace strata { namespace core { class ExpertSource; class ExpertCache; } }
 
 namespace hydragen {
 
@@ -233,7 +233,7 @@ public:
     /// them: no wait node, no host sync, and the swap overlaps the window that follows.  `res` is the hook's
     /// residency table (layer*n_expert -> slot, or kNotResident); it is updated in place and ExpertCache's own
     /// table follows through `replace`/`assign_slot`, so the pool and the hook keep agreeing on who is resident.
-    bool epoch_window_end(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+    bool epoch_window_end(strata::core::ExpertCache& cache, strata::core::ExpertSource& src,
                           std::vector<int32_t>& res, void* stream, std::string& err,
                           const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
 
@@ -244,7 +244,7 @@ public:
     /// and the incoming pairs are stashed: `commit_async` publishes them once the copies retire.  The
     /// transition refill (break_epoch) and any batch still in flight fall back to the shipped synchronous
     /// publish inside this call, so a caller can arm the async path unconditionally.
-    bool epoch_window_end_async(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+    bool epoch_window_end_async(strata::core::ExpertCache& cache, strata::core::ExpertSource& src,
                                 std::vector<int32_t>& res, void* compute_stream, void* copy_stream,
                                 void* ev_start, void* ev_done, std::string& err,
                                 const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking = nullptr);
@@ -289,7 +289,7 @@ private:
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
     /// arena source blob for the pair the residency table still names in it.  A slot that changed hands in the
     /// meantime is skipped, not failed.
-    void verify_recheckpoint(strata::core::ExpertCache& cache, strata::core::ArenaExpertSource& src,
+    void verify_recheckpoint(strata::core::ExpertCache& cache, strata::core::ExpertSource& src,
                              std::string& err);
     Config cfg_;
     Stats st_{};

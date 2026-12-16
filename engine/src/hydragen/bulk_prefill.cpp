@@ -35,9 +35,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -210,6 +213,80 @@ struct PfPinRingExit {
     ~PfPinRingExit() { if (pf_pin_ring_) { cudaFreeHost(pf_pin_ring_); pf_pin_ring_ = nullptr; pf_pin_ring_bytes_ = 0; } }
 };
 PfPinRingExit pf_pin_ring_exit_;
+// §406(d): a lazy persistent pool for the DISJOINT unpinned host copies of the fused ring's issue pass.  A run
+// of consecutive unpinned entries copies into its own pf_hring slot (slot = k % 2*ring, so a run shorter than
+// the ring is pairwise disjoint), and each entry's ev_calc give-back wait has already run before its copy is
+// submitted - the same ordering the shipped serial loop imposes per iteration.  An arena source pins every
+// blob, so arena never submits: it spawns 0 threads and allocates 0 B.  blob_parts() is a const read of the
+// mapping (thread-safe); its np==0 fallback goes through blob_stable(), which takes its own mutex.
+struct PfCopyPool {
+    struct Job { sc::ExpertSource* src; int64_t l, e; uint8_t* dst; uint64_t nb; };
+    static constexpr int kMaxT = 8, kMaxJobs = 8;
+    std::thread th[kMaxT];
+    int nt = 0;
+    std::mutex mu;
+    std::condition_variable work_cv, done_cv;
+    Job jobs[kMaxJobs];
+    int njobs = 0, next = 0, ndone = 0;
+    bool busy = false, quit = false;
+    int capacity() { ensure(); return nt; }
+    void ensure() {
+        if (nt > 0 || quit) return;
+        unsigned hc = std::thread::hardware_concurrency();
+        nt = std::max(4, std::min(kMaxT, hc > 0 ? (int) hc / 2 : 4));   // 4-8 threads on any serving box
+        for (int i = 0; i < nt; ++i) th[i] = std::thread([this] { worker(); });
+    }
+    void worker() {
+        for (;;) {
+            int j = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                work_cv.wait(lk, [this] { return quit || (busy && next < njobs); });
+                if (quit) return;
+                if (busy && next < njobs) j = next++;
+            }
+            if (j < 0) continue;
+            const Job& jb = jobs[j];
+            sc::BlobPart parts[3];
+            const int np = jb.src->blob_parts(jb.l, jb.e, parts);
+            if (np > 0) {
+                for (int i = 0; i < np; ++i) std::memcpy(jb.dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
+            } else {
+                const uint8_t* b = jb.src->blob_stable(jb.l, jb.e);
+                if (b != nullptr) std::memcpy(jb.dst, b, (size_t) jb.nb);
+            }
+            { std::lock_guard<std::mutex> lk(mu); ++ndone; }
+            done_cv.notify_all();
+        }
+    }
+    bool add(const Job& jb) {
+        if (njobs >= kMaxJobs) return false;
+        jobs[njobs++] = jb;
+        return true;
+    }
+    // Submit the collected run and wait for every copy.  The wait is the fork-join point: the H2D issue for
+    // the run's entries follows immediately, ordered on the copy stream exactly as the serial loop ordered it.
+    void join() {
+        if (njobs == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            busy = true; next = 0; ndone = 0;
+        }
+        work_cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [this] { return ndone >= njobs; });
+            busy = false;
+        }
+        njobs = 0;
+    }
+    ~PfCopyPool() {
+        { std::lock_guard<std::mutex> lk(mu); quit = true; }
+        work_cv.notify_all();
+        for (int i = 0; i < nt; ++i) if (th[i].joinable()) th[i].join();
+    }
+};
+PfCopyPool pf_copy_pool_;
 // The fused coverage test, factored out of bulk_alloc so bulk_open can price the arm's buffers before it decides
 // how much of the expert tier to release (the dispatch: "bulk_open() dynamic tier release must budget p.dm + ring").
 inline bool pf_fused_covered_all() {
@@ -407,6 +484,15 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
         ? (int) std::min<int64_t>(1024, std::max<int64_t>(32, pf_env_i64("HYDRAGEN_V2_PF_FRING", 512)))
         : 0;
     pf_f_free_copy_ = pf_fring_slots_ > 0 && pf_probe_ && pf_env_on("HYDRAGEN_V2_PF_FREECOPY", false);
+    // §406(d): a non-arena host tier stages unpinned blobs through the fused ring's pinned twin; taking the
+    // one-time cudaMallocHost here (grow-on-demand shared ring, 2 x ring x slot bytes) keeps it out of the
+    // PRIME TTFT, where the lazy first-blob arm used to pay it.  An arena tier never stages: 0 B here.
+    if (pf_fring_slots_ > 0 && pf_borrow_ && pf_hring == nullptr &&
+        model_->host_expert_mode() != ModelCore::HostExpertMode::kArena) {
+        std::string rerr;
+        pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, rerr);
+        if (pf_hring == nullptr) (void) cudaGetLastError();
+    }
     int64_t pf_fused_extra = 0;
     if (pf_fring_slots_ > 0) {
         // A delta over the §329 census, which already prices the wave loop's dm/ha at wave-entry scale and the wave
@@ -1986,52 +2072,26 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // waits on the GPU event its consuming batch records - never on the host - so the copy stream runs as far ahead
     // of the compute as the ring allows and the host never blocks inside the layer loop.
     auto pf_issue = [&](size_t upto) -> bool {
-        for (; pf_k_issued < upto; ++pf_k_issued) {
-            const int32_t le = pf_f_seq[pf_k_issued];
-            const int64_t l = le / NE, e = le % NE;
-            const size_t slot = pf_k_issued % (size_t) pf_fring_slots_;
-            // Diagnostic arm for the Step 3b attribution: with the ring's give-back wait in place, the copies-only and
-            // compute-only and full walls all land within 13% of each other (3,012 / 2,887 / 3,273 ms), which means the
-            // copy stream is being paced by the compute stream through ev_calc rather than by the link.  Dropping the
-            // wait measures the raw H2D rate in the real blob shape against the real source pages.  The copies then
-            // race the batches that read the same slots, so this arm is for timing only and never leaves PROBE.
-            if (!pf_f_free_copy_ && cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot], 0) != cudaSuccess) {
-                err = "bulk: the fused ring wait failed"; return false;
-            }
-            const uint8_t* src = model_->expert_source().blob_stable((int) l, (int) e);
-            if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+        // §406(d): unpinned entries are copied into their own pf_hring slot via blob_parts() - the shipped
+        // route ran blob_stable() (stage_mu_, the 257-slot scan, three memcpys into a pageable stage_buf_)
+        // and then a second memcpy into the ring, so every PRIME blob moved twice through host memory.  Runs
+        // of consecutive unpinned entries are copied in parallel by the lazy pool into disjoint slots; the
+        // per-entry ev_calc give-back wait still runs before its copy is submitted, exactly as the serial
+        // loop ordered it, and upto - pf_k_issued < 2 * pf_fring_slots_ bounds the run inside the ring.
+        sc::ExpertSource& ES = model_->expert_source();
+        auto pf_hring_slot = [&](size_t k) {
+            return pf_hring + (k % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
+        };
+        auto pf_issue_one = [&](size_t k, const uint8_t* hsrc) -> bool {
+            const size_t slot = k % (size_t) pf_fring_slots_;
             uint8_t* dst = (uint8_t*) pf_fring + slot * pf_slot_bytes_;
+            const int32_t le = pf_f_seq[k];
+            const int64_t l = le / NE, e = le % NE;
             const int64_t nb = (int64_t) sk::cpu::expert_layout().blob_bytes((size_t) l);
-            // Per entry, exactly as the frozen engine's walk decides (prefill.cpp:4406): a blob whose source range the
-            // arena registered goes straight over the link; the rest sit on pageable file pages, and a pageable DMA
-            // runs at a fraction of the link's rate, so those are copied into the pinned staging ring on the host
-            // first.  The staging ring is twice as deep as the device ring: at issue time k <= consumed + ring, so the
-            // slot's previous occupant is index k - 2*ring <= consumed - ring, whose copy the compute stream has
-            // already waited on and therefore completed - so reusing it needs no host sync.
-            const uint8_t* hsrc = src;
-            if (!pf_skip_h2d_) {   // Step 3b diagnostic arm: the compute stage with no blobs over the link
-            if (!model_->expert_source().pinned((int) l, (int) e)) {
-                // §336-B1 (3): the staging ring is pinned on the first blob that actually needs it.  Every banked
-                // board reports host_staged == 0 - ArenaExpertSource registers 100 pct of the source ranges - so
-                // the eager pin bought 1,137 MiB of cudaMallocHost (517 ms on the PRIME open) for a buffer no pass
-                // ever read.  A pin failure is not fatal: the DMA reads the source pageable, exactly as it did
-                // when the eager pin failed under PF_PINRING=0.  PF_BORROW=0 pinned it in bulk_alloc and never
-                // comes here.
-                if (pf_hring == nullptr && pf_borrow_) {
-                    std::string rerr;
-                    pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, rerr);
-                    if (pf_hring == nullptr) (void) cudaGetLastError();
+            if (!pf_skip_h2d_) {   // Step 3b diagnostic arm: the ring keeps whatever the last pass left in it
+                if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
+                    err = "bulk: the fused expert pull failed"; return false;
                 }
-                if (pf_hring != nullptr) {
-                    uint8_t* hs = pf_hring + (pf_k_issued % (size_t) (2 * pf_fring_slots_)) * pf_slot_bytes_;
-                    std::memcpy(hs, src, (size_t) nb);
-                    hsrc = hs;
-                    ++pf_f_staged_;
-                }
-            }
-            if (cudaMemcpyAsync(dst, hsrc, (size_t) nb, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
-                err = "bulk: the fused expert pull failed"; return false;
-            }
             }
             if (cudaEventRecord(pf_f_ev_copy[slot], p.copy_stream) != cudaSuccess) {
                 err = "bulk: the fused ring copy event failed"; return false;
@@ -2043,6 +2103,74 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 uint8_t& seen = p.seen_blob[(size_t) l * (size_t) NE + (size_t) e];
                 if (seen) ++p.probe_refetch; else { seen = 1; ++p.probe_distinct; }
             }
+            return true;
+        };
+        while (pf_k_issued < upto) {
+            const size_t k = pf_k_issued;
+            const int32_t le = pf_f_seq[k];
+            const int64_t l = le / NE, e = le % NE;
+            const size_t slot = k % (size_t) pf_fring_slots_;
+            // Diagnostic arm for the Step 3b attribution: with the ring's give-back wait in place, the copies-only and
+            // compute-only and full walls all land within 13% of each other (3,012 / 2,887 / 3,273 ms), which means the
+            // copy stream is being paced by the compute stream through ev_calc rather than by the link.  Dropping the
+            // wait measures the raw H2D rate in the real blob shape against the real source pages.  The copies then
+            // race the batches that read the same slots, so this arm is for timing only and never leaves PROBE.
+            if (!pf_f_free_copy_ && cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot], 0) != cudaSuccess) {
+                err = "bulk: the fused ring wait failed"; return false;
+            }
+            const int64_t nb = (int64_t) sk::cpu::expert_layout().blob_bytes((size_t) l);
+            const bool unpinned = !pf_skip_h2d_ && !ES.pinned((int) l, (int) e);
+            // §336-B1 (3): the staging ring is pinned on the first blob that actually needs it.  Every banked
+            // board reports host_staged == 0 - ArenaExpertSource registers 100 pct of the source ranges - so
+            // the eager pin bought 1,137 MiB of cudaMallocHost (517 ms on the PRIME open) for a buffer no pass
+            // ever read.  A pin failure is not fatal: the DMA reads the source pageable, exactly as it did
+            // when the eager pin failed under PF_PINRING=0.  PF_BORROW=0 pinned it in bulk_alloc and never
+            // comes here.  (§406(d) pre-allocates it at bulk_open for a non-arena host tier, so the one-time
+            // cudaMallocHost leaves the PRIME TTFT; this lazy arm stays for the arena-failure fallback.)
+            if (unpinned && pf_hring == nullptr && pf_borrow_) {
+                std::string rerr;
+                pf_hring = pf_pin_ring_get((size_t) (2 * pf_fring_slots_) * pf_slot_bytes_, rerr);
+                if (pf_hring == nullptr) (void) cudaGetLastError();
+            }
+            if (unpinned && pf_hring != nullptr) {
+                // Collect the run of consecutive unpinned entries starting at k (bounded by the pool and by
+                // half the hring so the slots stay disjoint), do each entry's give-back wait in order, then
+                // fork-join the copies and issue the run's H2D in the shipped order.
+                const int cap = pf_copy_pool_.capacity();
+                size_t run = 0;
+                while (pf_k_issued + run < upto && (int) run < cap) {
+                    const size_t kk = pf_k_issued + run;
+                    const int32_t le2 = pf_f_seq[kk];
+                    const int64_t l2 = le2 / NE, e2 = le2 % NE;
+                    if (!pf_skip_h2d_ && ES.pinned((int) l2, (int) e2)) break;
+                    const size_t slot2 = kk % (size_t) pf_fring_slots_;
+                    if (run > 0 && !pf_f_free_copy_ &&
+                        cudaStreamWaitEvent(p.copy_stream, pf_f_ev_calc[slot2], 0) != cudaSuccess) {
+                        err = "bulk: the fused ring wait failed"; return false;
+                    }
+                    const uint64_t nb2 = (uint64_t) sk::cpu::expert_layout().blob_bytes((size_t) l2);
+                    if (!pf_copy_pool_.add({&ES, l2, e2, pf_hring_slot(kk), nb2})) break;   // cap <= kMaxJobs
+                    ++run;
+                }
+                if (run == 0) return false;   // unreachable: entry k entered this branch unpinned
+                pf_copy_pool_.join();
+                for (size_t i = 0; i < run; ++i) {
+                    if (!pf_issue_one(k + i, pf_hring_slot(k + i))) return false;
+                    ++pf_f_staged_;
+                }
+                pf_k_issued += run;
+                continue;
+            }
+            // Pinned entries (and unpinned ones with no ring available) keep the shipped single-entry route.
+            // pf_skip_h2d_ is the Step 3b timing arm; it never stages, so it never needs a source pointer.
+            const uint8_t* hsrc = nullptr;
+            if (!pf_skip_h2d_) {
+                const uint8_t* src = ES.blob_stable((int) l, (int) e);
+                if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                hsrc = src;
+            }
+            if (!pf_issue_one(k, hsrc)) return false;
+            ++pf_k_issued;
         }
         return true;
     };
@@ -2750,9 +2878,18 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     err = "bulk: the ring host event failed"; return false;
                 }
                 for (int gg = 0; gg < n_groups; ++gg) {
-                    const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
-                    if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
-                    std::memcpy(h_run + (size_t) gg * (size_t) layer_stride, src, (size_t) blob_bytes);
+                    // §406(d): blob_parts() straight into the pinned run slot; blob_stable()'s pageable
+                    // stage_buf_ is only the fallback for sources it cannot slice.
+                    uint8_t* h_dst = h_run + (size_t) gg * (size_t) layer_stride;
+                    sc::BlobPart parts[3];
+                    const int np = model_->expert_source().blob_parts((int) layer, wave_exp[(size_t) gg], parts);
+                    if (np > 0) {
+                        for (int i = 0; i < np; ++i) std::memcpy(h_dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
+                    } else {
+                        const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                        if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                        std::memcpy(h_dst, src, (size_t) blob_bytes);
+                    }
                     p.h_grp_ptr[gg] = (unsigned long long) (d_run + (size_t) gg * (size_t) layer_stride);
                 }
                 const size_t xfer_bytes = (size_t) (n_groups - 1) * (size_t) layer_stride + (size_t) blob_bytes;
@@ -2781,24 +2918,35 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                             err = "bulk: the expert D2D copy failed"; return false;
                         }
                     } else {
-                        const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
-                        if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
-                        const void* copy_src = src;
+                        const bool notpinned = !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg]);
                         // §336-B1 (3): the wave arm's staging ring is pinned on the first blob that needs it, for
                         // the same reason as the fused arm's (see pf_issue): host_staged has been 0 on every
                         // banked board, and the eager 298.2 MiB pin was paid at every open anyway.  A pin failure
                         // leaves h_run null and the copy reads the source pageable, as under PF_PINRING=0.
-                        if (pf_borrow_ && h_run == nullptr &&
-                            !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg])) {
+                        if (pf_borrow_ && h_run == nullptr && notpinned) {
                             std::string rerr;
                             p.h_ring = pf_pin_ring_get((size_t) pf_ring_slots_ * (size_t) pf_slot_bytes_, rerr);
                             if (p.h_ring == nullptr) (void) cudaGetLastError();
                             else h_run = p.h_ring + (size_t) rslot * (size_t) slot_cap * (size_t) pf_slot_bytes_;
                         }
-                        if (h_run != nullptr && !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg])) {
+                        const void* copy_src = nullptr;
+                        if (h_run != nullptr && notpinned) {
+                            // §406(d): blob_parts() straight into the pinned slot; blob_stable() only as fallback.
                             uint8_t* h_dst = h_run + (size_t) rpos * (size_t) layer_stride;
-                            std::memcpy(h_dst, src, (size_t) blob_bytes);
+                            sc::BlobPart parts[3];
+                            const int np = model_->expert_source().blob_parts((int) layer, wave_exp[(size_t) gg], parts);
+                            if (np > 0) {
+                                for (int i = 0; i < np; ++i) std::memcpy(h_dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
+                            } else {
+                                const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                                if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                                std::memcpy(h_dst, src, (size_t) blob_bytes);
+                            }
                             copy_src = h_dst;
+                        } else {
+                            const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                            if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
+                            copy_src = src;
                         }
                         if (cudaMemcpyAsync(d_dst, copy_src, (size_t) blob_bytes, cudaMemcpyHostToDevice, p.copy_stream) != cudaSuccess) {
                             err = "bulk: the expert pull failed"; return false;

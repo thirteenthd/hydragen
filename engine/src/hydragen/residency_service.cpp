@@ -50,6 +50,7 @@ void* res_stage_ev_[kResStageMax] = {};
 int res_stage_slots_ = 0;
 size_t res_stage_bytes_ = 0;
 int64_t res_direct_n_ = 0, res_staged_n_ = 0;   // which half an epoch took (printed only with the flag on)
+bool res_amode_pending_ = false;   // §406(c): the async arm's staging ring has copies in flight on async_copy_
 void free_res_stage() {
     for (int i = 0; i < res_stage_slots_; ++i) {
         if (res_stage_ev_[i]) {
@@ -63,8 +64,15 @@ void free_res_stage() {
     res_stage_bytes_ = 0;
 }
 // Allocate (or re-allocate larger) the deep ring.  False leaves the caller on the shipped 2-deep path.
+bool alloc_res_stage_n(size_t blob_bytes, int want, std::string& err);
 bool alloc_res_stage(size_t blob_bytes, std::string& err) {
     static const int want = std::max(2, std::min(kResStageMax, res_env_i("HYDRAGEN_V2_RES_STAGE_SLOTS", 8)));
+    return alloc_res_stage_n(blob_bytes, want, err);
+}
+// §406(c): the async arm's staging ring takes an explicit depth (16-32 slots, ~35-70 MiB at blob size)
+// instead of the deep path's env default; arena plans never reach it (no unpinned pair, so 0 B allocated).
+bool alloc_res_stage_n(size_t blob_bytes, int want, std::string& err) {
+    want = std::max(2, std::min(kResStageMax, want));
     if (res_stage_slots_ == want && res_stage_bytes_ >= blob_bytes) return true;
     free_res_stage();
     int got = 0;
@@ -117,7 +125,7 @@ void ResidencyService::free_staging() {
 // cost and keeps every leak counter at zero - which is exactly what the §330 async arm showed (hit 58.61 -> 87.56%,
 // C1 31.9 -> 54.6, canary 0/5 with cross_leaks 0).  "A copy ran" is not the claim; "the bytes in the slot are the
 // arena bytes of the expert the table names" is.
-void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+void ResidencyService::verify_recheckpoint(sc::ExpertCache& cache, sc::ExpertSource& src,
                                            std::string& err) {
     if (verify_pending_.empty()) return;
     // Ordering proof first.  The publish pass enqueued these copies on the caller's stream; verify_slot reads
@@ -236,7 +244,7 @@ void ResidencyService::close() {
     async_copy_ = async_ev_start_ = async_ev_done_ = async_compute_ = nullptr;
 }
 
-bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource& src,
                                         std::vector<int32_t>& res, void* stream, std::string& err,
                                         const std::vector<std::pair<int32_t, int32_t>>* fallback_ranking) {
     if (!cfg_.enabled || res.empty()) return true;
@@ -479,10 +487,18 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // Pass 2: warm the host pages first.  The arena is one mmap of the pack; a pair this epoch never touched
     // faults during its copy, and a fault inside a queued copy is the one thing that would put the swap on the
     // token path's critical line.  advise_pairs is the same block-warm the startup fill uses.
+    // §406(b): only pairs the source does NOT already pin need warming - a MADV_WILLNEED on a page that is
+    // already resident and pinned is pure syscall tax (189,156 of them per board on the hot experts) and it
+    // re-inflates the file-cache footprint behind the complement.  An empty list skips the call entirely.
     advise.reserve(plan.size());
-    for (const auto& s : plan) advise.emplace_back(s.layer, s.incoming);
+    bool any_unpinned = false;
+    for (const auto& s : plan) {
+        if (src.pinned(s.layer, s.incoming)) continue;
+        any_unpinned = true;
+        advise.emplace_back(s.layer, s.incoming);
+    }
     auto t_warm = std::chrono::steady_clock::now();
-    src.advise_pairs(advise.data(), (int64_t) advise.size());
+    if (!advise.empty()) src.advise_pairs(advise.data(), (int64_t) advise.size());
     st_.warm_ns += ns_since(t_warm);
 
     // §336-C2 (3): the async arm.  The copies ride the residency service's own stream, gated behind the event
@@ -505,12 +521,25 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // go straight from the arena's host pages, which is the shipped small-plan path (the driver pipelines its
     // own bounce buffer for a pageable H2D, and §335 measured the pinned ring to be net-negative below the
     // bulk-refill sizes anyway).
-    bool use_pin = plan.size() >= 64 && lay.max_blob > 0 && !amode;
+    bool use_pin = plan.size() >= 64 && lay.max_blob > 0;
     // §335-P2B(b): with HYDRAGEN_V2_RES_DIRECT the epoch DMAs pinned source ranges straight into the slot and stages
     // only the unpinned remainder, through a deeper ring.  A failed deep-ring allocation leaves the shipped path.
     bool deep = false;
-    if (use_pin && res_direct_on()) deep = alloc_res_stage((size_t) lay.max_blob, err);
-    if (use_pin && !deep && (pin_buf_[0] == nullptr || pin_bytes_ < lay.max_blob)) {
+    bool amode_pin = false;
+    if (use_pin && !amode && res_direct_on()) deep = alloc_res_stage((size_t) lay.max_blob, err);
+    // §406(c): the async arm stages too.  Feeding pageable stage_buf_ to cudaMemcpyAsync forces the driver's
+    // synchronous bounce (issue 2,736.6 ms vs 632.3), so the async arm gets its own lazily allocated pinned
+    // staging ring (32 slots x max_blob ~ 70 MiB; an arena plan has no unpinned pair and allocates 0 B).  The
+    // ring's slots are reused only under the in-loop event sync below; across epochs the prior batch's done
+    // event is retired once, before the first write into a slot that batch read.
+    if (use_pin && amode && any_unpinned) {
+        if (res_amode_pending_) {
+            cudaEventSynchronize(static_cast<cudaEvent_t>(async_ev_done_));
+            res_amode_pending_ = false;
+        }
+        amode_pin = alloc_res_stage_n((size_t) lay.max_blob, 32, err);
+    }
+    if (use_pin && !amode && !deep && (pin_buf_[0] == nullptr || pin_bytes_ < lay.max_blob)) {
         free_staging();
         bool pok = true;
         for (int i = 0; i < 2; ++i) {
@@ -532,31 +561,51 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
     // grouped launch because both sit on this stream.
     cudaStream_t cu_s = static_cast<cudaStream_t>(stream);
     int64_t staged = 0;
+    const bool ring_deep = deep || amode_pin;   // which pinned ring the staging copies land in
     for (const auto& s : plan) {
         auto t_stage = std::chrono::steady_clock::now();
-        const uint8_t* b = src.blob_stable(s.layer, s.incoming);
-        if (b == nullptr) { ++st_.refused_no_source; st_.stage_ns += ns_since(t_stage); continue; }
         const int64_t nb = (int64_t) lay.blob_bytes(s.layer);
-        const uint8_t* copy_src = b;
+        const uint8_t* copy_src = nullptr;
+        const bool direct = deep && src.pinned(s.layer, s.incoming);
+        // The async arm already DMAs a pinned source range in place (no driver bounce); it needs the ring
+        // only for the unpinned remainder.
+        const bool apin_ok = amode && !direct && src.pinned(s.layer, s.incoming);
+        const int depth = ring_deep ? res_stage_slots_ : 2;
+        const int h = use_pin ? (int) (staged % depth) : 0;
+        cudaEvent_t stage_ev = nullptr;
         // §335-P2B(b): a pinned source range needs no staging at all - the DMA reads it where it lies.  The rest
         // keep the memcpy, into a ring 8 deep instead of 2 so eight copies are in flight, not two.
-        const bool direct = deep && src.pinned(s.layer, s.incoming);
-        const int depth = deep ? res_stage_slots_ : 2;
-        const int h = use_pin ? (int) (staged % depth) : 0;
-        if (use_pin && !direct) {
-            cudaEvent_t ev = static_cast<cudaEvent_t>(deep ? res_stage_ev_[h] : pin_ev_[h]);
+        // §406(c): an unpinned blob is copied straight into the pinned ring slot via blob_parts() - going
+        // through blob_stable() first was a double copy (its pageable stage_buf_ took three memcpys of its own).
+        // blob_parts() reports 0 for sources it cannot slice (a RAM-copy complement hit, unbuffered reads, an
+        // exchange override, the I/O prefetch, a closed mapping); those keep the shipped blob_stable() route.
+        if (use_pin && !direct && !apin_ok) {
+            stage_ev = static_cast<cudaEvent_t>(ring_deep ? res_stage_ev_[h] : pin_ev_[h]);
             if (staged >= depth) {
                 st_.stage_ns += ns_since(t_stage);
                 auto t_sync = std::chrono::steady_clock::now();
-                if (cudaEventSynchronize(ev) != cudaSuccess) {
+                if (cudaEventSynchronize(stage_ev) != cudaSuccess) {
                     err = "residency epoch: pinned staging event failed";
                     return false;
                 }
                 st_.sync_ns += ns_since(t_sync);
                 t_stage = std::chrono::steady_clock::now();
             }
-            std::memcpy(deep ? res_stage_[h] : pin_buf_[h], b, (size_t) nb);
-            copy_src = deep ? res_stage_[h] : pin_buf_[h];
+            uint8_t* dst = ring_deep ? res_stage_[h] : pin_buf_[h];
+            sc::BlobPart parts[3];
+            const int np = src.blob_parts(s.layer, s.incoming, parts);
+            if (np > 0) {
+                for (int i = 0; i < np; ++i) std::memcpy(dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
+            } else {
+                const uint8_t* b = src.blob_stable(s.layer, s.incoming);
+                if (b == nullptr) { ++st_.refused_no_source; st_.stage_ns += ns_since(t_stage); continue; }
+                std::memcpy(dst, b, (size_t) nb);
+            }
+            copy_src = dst;
+        } else {
+            const uint8_t* b = src.blob_stable(s.layer, s.incoming);
+            if (b == nullptr) { ++st_.refused_no_source; st_.stage_ns += ns_since(t_stage); continue; }
+            copy_src = b;
         }
         st_.stage_ns += ns_since(t_stage);
         auto t_issue = std::chrono::steady_clock::now();
@@ -572,10 +621,12 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
             // the window's.
             src.note_async_read(copy_src, amode ? async_copy_ : stream);
             ++res_direct_n_;
-        } else if (use_pin) {
-            cudaEventRecord(static_cast<cudaEvent_t>(deep ? res_stage_ev_[h] : pin_ev_[h]), cu_s);
+        } else if (use_pin && !apin_ok) {
+            // §406(c): the staging event watches the stream the copy actually ran on - in the async arm that
+            // is the residency stream, not the window's (the in-loop reuse sync below waits on this event).
+            cudaEventRecord(stage_ev, amode ? static_cast<cudaStream_t>(async_copy_) : cu_s);
             ++staged;
-            if (deep) ++res_staged_n_;
+            if (ring_deep) ++res_staged_n_;
         }
         int32_t* r = &res[(size_t) s.layer * (size_t) n_expert_];
         if (amode) {
@@ -622,8 +673,12 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
         }
         async_compute_ = stream;   // the verify sampler reads back against this stream (expert_cache.hpp:239-244)
         st_.async_pending_swaps = (int64_t) pending_.size();
+        // §406(c): the async arm does NOT host-wait its staging ring at epoch end (that wait is exactly what
+        // this arm exists to remove); the next staging epoch retires this batch's event once, before writing
+        // into a ring slot that batch read.
+        if (amode_pin && staged > 0) res_amode_pending_ = true;
     }
-    if (use_pin && staged > 0) {
+    if (use_pin && !amode && staged > 0) {
         // Ensure the last two pinned buffers have finished DMA before returning (caller may call again immediately).
         // §335-P2B(b): a deep ring has that many slots in flight, and only the ones this epoch actually wrote carry
         // an event.  With every blob direct there is nothing to wait on: the copies sit on the caller's stream and
@@ -669,7 +724,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ArenaExpertS
 // kernel launch: `commit_async` polls at the next window's front and publishes if the event retired (zero
 // wait), or leaves the pairs as misses for one more window (the deferred census).
 
-bool ResidencyService::epoch_window_end_async(sc::ExpertCache& cache, sc::ArenaExpertSource& src,
+bool ResidencyService::epoch_window_end_async(sc::ExpertCache& cache, sc::ExpertSource& src,
                                               std::vector<int32_t>& res, void* compute_stream,
                                               void* copy_stream, void* ev_start, void* ev_done,
                                               std::string& err,

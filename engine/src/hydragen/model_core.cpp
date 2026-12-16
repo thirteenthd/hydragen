@@ -14,6 +14,13 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>   // PROCESS_MEMORY_COUNTERS; K32GetProcessMemoryInfo itself lives in kernel32
+#endif
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -104,12 +111,60 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
         return false;
     }
 
-    // ---- 2. the CPU expert arena -----------------------------------------------------------
-    // Host memory, not VRAM: the 39.97 GiB IQ3 arena the CPU pool reads for the experts VRAM does not hold.
-    src_.set_gguf(cfg.native_shards[0]);
-    if (!src_.open(cfg.pack_dir, g_.n_layers, g_.n_expert, cfg.threads, err)) {
-        err = "ModelCore: expert arena: " + err;
-        return false;
+    // ---- 2. the host expert source -----------------------------------------------------------
+    // Host memory, not VRAM.  kArena (the shipped posture): the 39.97 GiB IQ3 arena the CPU pool reads
+    // for the experts VRAM does not hold.  kHybrid/kMmap (§355 M2-C): the FileExpertSource instead -
+    // experts.bin mapped read-only, or (native packs, set_gguf) the GGUF shards in place - which costs
+    // 0 B of anonymous pinned RAM at open; kHybrid's pinned-hot complement arrives in
+    // pin_host_expert_tier, after the VRAM tier has filled.
+    host_mode_ = cfg.host_expert_mode;
+    host_expert_pin_bytes_ = cfg.host_expert_pin_bytes;
+    host_expert_headroom_bytes_ = cfg.host_expert_headroom_bytes;
+    if (host_mode_ == HostExpertMode::kArena) {
+        arena_src_.reset(new strata::core::ArenaExpertSource());
+        arena_src_->set_gguf(cfg.native_shards[0]);
+        if (!arena_src_->open(cfg.pack_dir, g_.n_layers, g_.n_expert, cfg.threads, err)) {
+            arena_src_.reset();
+            err = "ModelCore: expert arena: " + err;
+            return false;
+        }
+        src_ = arena_src_.get();
+    } else {
+        file_src_.reset(new strata::core::FileExpertSource());
+        file_src_->set_gguf(cfg.native_shards[0]);
+        if (!file_src_->open(cfg.pack_dir, g_.n_layers, g_.n_expert, err)) {
+            file_src_.reset();
+            err = "ModelCore: expert file source: " + err;
+            return false;
+        }
+        src_ = file_src_.get();
+        // The shipped Linux file-tier posture, mirrored (generate.cpp:8092, :8119-8128): with the GGUF in place the
+        // tier reads whole blobs with pread on I/O threads instead of faulting the mapping, and a RAM budget first
+        // asks whether the file cache could keep the experts beside it at all (#286).  ModelCore has to make these
+        // calls because the v2 core never opened a FileExpertSource before: without them the VRAM fill and the
+        // complement copy would fault ~22 GiB of shard pages into THIS process, and VmHWM - the number the host-tier
+        // bars are written against - would read the file cache as if it were a second pinned arena.
+        if (host_mode_ == HostExpertMode::kHybrid && host_expert_pin_bytes_ > 0) {
+            std::string why;
+            const bool ub = file_src_->set_unbuffered((uint64_t) host_expert_pin_bytes_, why);
+            std::fprintf(stderr, "hydragen v2 host tier: the file tier reads %s (%s)\n",
+                         ub ? "unbuffered" : "through the file cache", why.c_str());
+        }
+        // §406(a): io prefetch is OFF unless STRATA_IO_PREFETCH=1 says otherwise.  v2 never calls prefetch(),
+        // so the io_pf_ path only ever taxed the read that was already in hand: three mincore() probes per cold
+        // blob (~1.24M mmap_lock syscalls per board) AND blob_parts() returning 0 (expert_source.cpp:4694),
+        // which forces every staging copy through blob()'s pageable stage_buf_.  The Linux file-tier default
+        // stays available to operators verbatim; it is simply no longer the engine's default.
+        const char* io_env = std::getenv("STRATA_IO_PREFETCH");
+        const bool io_on = io_env != nullptr && io_env[0] != '\0' && std::atoi(io_env) != 0;
+        if (io_on) {
+            const char* th = std::getenv("STRATA_IO_PF_THREADS");
+            file_src_->set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
+            std::fprintf(stderr, "hydragen v2 host tier: io prefetch %s (the Linux file-tier default)\n",
+                         file_src_->io_prefetch() ? "on" : "unavailable");
+        }
+        std::fprintf(stderr, "hydragen v2 host tier: %s source, gguf_mode=%d (0 B pinned at open)\n",
+                     host_expert_mode_name(host_mode_), (int) file_src_->gguf_mode());
     }
 
     // ---- 3. embed + head --------------------------------------------------------------------
@@ -273,11 +328,11 @@ bool ModelCore::fill_expert_tier(std::string& err) {
         const int32_t slot = cache_.admit(pr.first, pr.second);
         if (slot == strata::core::kNotResident) continue;   // this layer's quota is full; other layers still have slots
         if ((int64_t) block.size() >= 256) {
-            src_.advise_pairs(block.data(), (int64_t) block.size());
+            src_->advise_pairs(block.data(), (int64_t) block.size());
             block.clear();
         }
         block.push_back(pr);
-        const uint8_t* b = src_.blob_stable(pr.first, pr.second);
+        const uint8_t* b = src_->blob_stable(pr.first, pr.second);
         if (b == nullptr) { err = "ModelCore::fill_expert_tier: the source has no blob for (" +
                                   std::to_string(pr.first) + ", " + std::to_string(pr.second) + ")"; return false; }
         if (!cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
@@ -287,7 +342,7 @@ bool ModelCore::fill_expert_tier(std::string& err) {
         ++filled;
         if (probe_pair.first < 0) probe_pair = pr;
     }
-    if (!block.empty()) src_.advise_pairs(block.data(), (int64_t) block.size());
+    if (!block.empty()) src_->advise_pairs(block.data(), (int64_t) block.size());
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "ModelCore::fill_expert_tier: the fills did not land"; return false; }
     // One slot read back and compared (the shipped law): a residency table right about indices and wrong about
     // bytes produces a plausible token, the most expensive failure mode this project keeps paying for.
@@ -302,7 +357,7 @@ bool ModelCore::fill_expert_tier(std::string& err) {
         if (slot < 0 || cudaMemcpy(back.data(), cache_.device_slot(slot), (size_t) nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
             err = "ModelCore::fill_expert_tier: the slot read-back failed"; return false;
         }
-        const uint8_t* b = src_.blob_stable(pr.first, pr.second);
+        const uint8_t* b = src_->blob_stable(pr.first, pr.second);
         if (b == nullptr || std::memcmp(back.data(), b, (size_t) nb) != 0) {
             err = "ModelCore::fill_expert_tier: the read-back slot does not match its blob"; return false;
         }
@@ -313,6 +368,129 @@ bool ModelCore::fill_expert_tier(std::string& err) {
     std::fprintf(stderr, "expert tier fill: %lld slots claimed, %lld MiB of blobs, live %lld\n",
                  (long long) filled, (long long) (bytes >> 20), (long long) cache_.resident());
     return true;
+}
+
+bool ModelCore::pin_host_expert_tier(std::string& err) {
+    // kArena keeps every expert in the arena already; kMmap is the pure-mmap posture with no pinned
+    // complement.  Both are no-ops that report success, so the serve call site stays unconditional.
+    if (host_mode_ != HostExpertMode::kHybrid) { err.clear(); return true; }
+    if (!loaded_) { err = "ModelCore::pin_host_expert_tier: the model is not loaded"; return false; }
+    if (!file_src_) { err = "ModelCore::pin_host_expert_tier: the host tier is not a FileExpertSource"; return false; }
+    if (!cache_.valid()) { err = "ModelCore::pin_host_expert_tier: the expert tier is not open"; return false; }
+    // The complement is the experts NO VRAM slot holds, so pin_cache_complement requires the tier fully
+    // filled (expert_source.cpp:3583) - hence the strict ordering after fill_expert_tier.  The budget is
+    // the operator's PIN_MIB (0 = what fits available RAM minus headroom), the rank is the profile's, so
+    // the pinned prefix is the hottest experts the VRAM tier could not seat and the cold tail stays in
+    // the mmap.  `pin = true`: page-locked, so the residency service's H2D and the prompt path's copies
+    // go by DMA and `pinned()` answers true for exactly this prefix.
+    const bool pinned_ok = file_src_->pin_cache_complement(
+        cache_, err, /*pin=*/true, /*additional_gpu_pairs=*/{}, /*lend_from_slot=*/-1,
+        (uint64_t) host_expert_headroom_bytes_,
+        host_expert_pin_bytes_ > 0 ? (uint64_t) host_expert_pin_bytes_
+                                   : strata::core::FileExpertSource::kResidentWhatFits,
+        ranked_.empty() ? nullptr : &ranked_);
+    if (!pinned_ok) return false;
+    // §401: right after pin_cache_complement copied the hot prefix into anonymous pinned RAM, the
+    // identical bytes still sit in the OS page cache behind the mapping, and complement_ready_ will
+    // never read them from the mapping again - one release is free.  keep() is true for every expert
+    // the complement did NOT pin: the cold tail and the lend-tail stay warm, because discarding cold
+    // pages per read would throw away free page-cache hits in multi-turn serving.  NOT a bar-relief
+    // instrument - the §400 bars stand verbatim; this is a genuine duplicate-page win.
+    host_pages_released_bytes_ = (int64_t) file_src_->drop_cached_pages(
+        [this](int64_t layer, int64_t expert) { return !file_src_->pinned(layer, expert); });
+    std::fprintf(stderr, "hydragen v2 host tier: released %lld MiB of page-cache duplicates behind the pinned complement\n",
+                 (long long) (host_pages_released_bytes_ >> 20));
+    // #577, mirrored from the shipped path (generate.cpp:11358): the buffered/unbuffered choice was made before
+    // the complement existed; decide again from the RAM it really holds and the expert bytes outside it.  On a
+    // 64 GiB rig this keeps the file cache (the decision prints why); on a small-RAM box it switches the tier to
+    // unbuffered reads so the cold tail never re-enters the working set beside the pinned copy.
+    std::string ub_why;
+    const bool ub = file_src_->recheck_unbuffered(ub_why);
+    std::fprintf(stderr, "hydragen v2 host tier: with the complement built, the file tier reads %s (%s)\n",
+                 ub ? "unbuffered" : "through the file cache", ub_why.c_str());
+    return true;
+}
+
+ModelCore::HostExpertCensus ModelCore::host_expert_census() const {
+    HostExpertCensus c;
+    c.mode = host_mode_;
+    c.pin_budget_bytes = host_expert_pin_bytes_;
+    c.pages_released_mib = host_pages_released_bytes_ >> 20;
+    if (file_src_) {
+        c.pinned_bytes = (int64_t) file_src_->pinned_bytes();
+        c.resident_bytes = (int64_t) file_src_->resident_bytes();
+        c.complement_pinned = file_src_->complement_pinned();
+        c.gguf_mode = file_src_->gguf_mode();
+        c.ram_reads = file_src_->ram_reads();
+        c.file_reads = file_src_->file_reads();
+        c.file_read_bytes = file_src_->file_read_bytes();
+    }
+    // §400: the live process-memory fields, sampled here - the sampling law is the caller's, and
+    // both the serve census and the probe legs call this while the tier is still open.
+    const ProcessMemMiB pm = process_mem_mib();
+    c.rss_anon_mib = pm.rss_anon;
+    c.rss_file_mib = pm.rss_file;
+    c.vm_lck_mib = pm.vm_lck;
+    return c;
+}
+
+const char* host_expert_mode_name(ModelCore::HostExpertMode m) {
+    switch (m) {
+        case ModelCore::HostExpertMode::kHybrid: return "hybrid";
+        case ModelCore::HostExpertMode::kMmap:   return "mmap";
+        case ModelCore::HostExpertMode::kArena:  break;
+    }
+    return "arena";
+}
+
+bool parse_host_expert_mode(const std::string& s, ModelCore::HostExpertMode& out) {
+    if (s == "arena")  { out = ModelCore::HostExpertMode::kArena;  return true; }
+    if (s == "hybrid") { out = ModelCore::HostExpertMode::kHybrid; return true; }
+    if (s == "mmap")   { out = ModelCore::HostExpertMode::kMmap;   return true; }
+    return false;
+}
+
+ProcessMemMiB process_mem_mib() {
+    ProcessMemMiB m;
+#if defined(__linux__)
+    // One pass over /proc/self/status.  VmHWM is the peak the kernel latched for the whole process
+    // lifetime; RssAnon/RssFile/VmLck/VmSwap are the live values at this instant - which is why the
+    // §400 sampling law puts the census (and the probe legs) while the tier is open, after serving
+    // work, strictly before close(): a post-close sample would report the torn-down tier.
+    std::FILE* f = std::fopen("/proc/self/status", "r");
+    if (f == nullptr) return m;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        int64_t* out = nullptr;
+        if      (std::strncmp(line, "VmHWM:",    6) == 0) out = &m.vm_hwm;
+        else if (std::strncmp(line, "RssAnon:",  8) == 0) out = &m.rss_anon;
+        else if (std::strncmp(line, "RssFile:",  8) == 0) out = &m.rss_file;
+        else if (std::strncmp(line, "VmLck:",    6) == 0) out = &m.vm_lck;
+        else if (std::strncmp(line, "VmSwap:",   7) == 0) out = &m.vm_swap;
+        if (out != nullptr) *out = std::atoll(line + std::strcspn(line, "0123456789")) / 1024;
+    }
+    std::fclose(f);
+    return m;
+#elif defined(_WIN32)
+    // K32GetProcessMemoryInfo lives in kernel32 - no psapi import library needed.  The gates
+    // instrument Linux builds; Windows reports the working-set pair and zeroes the rest.
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return m;
+    m.vm_hwm   = (int64_t) (pmc.PeakWorkingSetSize >> 20);
+    m.rss_anon = (int64_t) (pmc.WorkingSetSize >> 20);
+    m.rss_file = 0;
+    m.vm_lck   = 0;
+    m.vm_swap  = 0;
+    return m;
+#else
+    return m;
+#endif
+}
+
+int64_t process_peak_rss_mib() {
+    // VmHWM: the peak resident set the KERNEL accounted for this process - anonymous pinned pages AND
+    // the mapped expert files' resident pages.  That is the number the host-tier census line reports.
+    return process_mem_mib().vm_hwm;
 }
 
 std::string ModelCore::describe_census() const {
@@ -336,7 +514,11 @@ void ModelCore::close() {
     cache_.close();
     head_.unload();
     strata::core::set_native_embed(nullptr);
-    src_.close();
+    // §355 M2-C: exactly one source is open; close the one that is and drop it, so a re-open on the
+    // same object (the core_test probe arms) builds the tier the Config asks for, not the last one.
+    if (arena_src_) { arena_src_->close(); arena_src_.reset(); }
+    if (file_src_) { file_src_->close(); file_src_.reset(); }
+    src_ = nullptr;
     dense_.release();
     if (weight_arena_) { cudaFree(weight_arena_); weight_arena_ = nullptr; }
     weight_arena_bytes_ = 0;
