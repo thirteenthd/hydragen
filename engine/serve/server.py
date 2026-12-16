@@ -65,7 +65,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, parser
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
-from serve import runconfig  # noqa: E402
+from serve import hg_env, runconfig  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -143,7 +143,7 @@ def end_leftover_engines(exe: str) -> None:
     10 s this used to wait): a 40 GiB arena loaded beside 50 GiB the old engine had not returned put a 60 GiB PC into
     memory reclaim for good.  One still there after LEFTOVER_SETTLE_S is said in plain words, and the start goes on
     (the engine waits for the RAM itself and warns; nothing is refused)."""
-    if os.environ.get("STRATA_KEEP_LEFTOVERS") == "1":
+    if hg_env.env("HG_KEEP_LEFTOVERS") == "1":
         return
     try:
         from strata_control import procs
@@ -324,7 +324,7 @@ ENGINE_SILENCE_S = 300.0
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
-STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
+STREAM_WRITE_TIMEOUT_S = float(hg_env.env("HG_STREAM_WRITE_TIMEOUT_S", "60") or 0)
 # Disk sessions: the longest allowance an engine may announce (`SWAIT <phase> <s>`) for one step that blocks in a
 # single call (a file flush, the host->device transfer); the engine's own bound is the same (session_phase_limit_s).
 SESSION_WAIT_MAX_S = 3600
@@ -339,12 +339,13 @@ PP_SLACK = 3.0
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
 # load, a slow disk or a slow CPU encode is not a hang.  Only a process that says nothing at all for this long is
 # ended; the next request starts it again.
-# STRATA_ENGINE_READY_S / STRATA_VISION_READY_S / STRATA_VISION_ENCODE_S override them (0 = wait for ever, as before).
+# HG_ENGINE_READY_S / HG_VISION_READY_S / HG_VISION_ENCODE_S override them (0 = wait for ever, as before;
+# M6 §357: the legacy STRATA_* spellings still resolve through serve.hg_env, with a one-time warning).
 
 
 def _timeout_env(name: str, default: float) -> float | None:
     try:
-        v = float(os.environ.get(name, default))
+        v = float(hg_env.env(name, default))
     except ValueError:
         v = default
     return None if v <= 0 else v
@@ -356,30 +357,30 @@ def _timeout_env(name: str, default: float) -> float | None:
 # step), and waiting longer cannot help: it is ended, and the next request starts it again.  An engine that is silent but
 # still working is never ended by this, only reported once (the recommendation: engine_silence_s, or this variable).
 # STRATA_ENGINE_STALL_S overrides it (0 = off).  Needs psutil (setup installs it); without it nothing is ended.
-ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
-PAR_COUNTERS = os.environ.get("STRATA_PAR_COUNTERS") == "1"   # research counters (queue wait for a slot), shown in /v1/status
+ENGINE_STALL_S = _timeout_env("HG_ENGINE_STALL_S", 90.0)
+PAR_COUNTERS = hg_env.env("HG_PAR_COUNTERS") == "1"   # research counters (queue wait for a slot), shown in /v1/status
 # --batch: new requests take the control lines (one prompt read at a time) short prompts first: a prompt of at most
 # STRATA_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a
 # longer one that waited STRATA_ADMIT_MAX_WAIT_S (default 30) counts as short.  A chat question then waits for the one
 # read in progress, not for every agent read that came before it.
 try:
-    ADMIT_SHORT_FIRST = max(0, int(os.environ.get("STRATA_ADMIT_SHORT_FIRST") or 0))
+    ADMIT_SHORT_FIRST = max(0, hg_env.env_int("HG_ADMIT_SHORT_FIRST", 0))
 except ValueError:
     ADMIT_SHORT_FIRST = 0
-ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+ADMIT_MAX_WAIT_S = _timeout_env("HG_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 # STRATA_COALESCE_PREFILL=N (research, PAR-H; needs the engine's BCO / BCOK lines): a request that takes the control lines
 # for its admission also sends the prompts of up to N-1 requests still waiting for them (BCO <slot> <ids>, into free slots
 # it reserves for them); the engine reads all the prompts in ONE layer-major pass, so the experts a layer streams are
 # read once for all of them, and each waiting request then finds its prompt in its slot.  0 / unset: off.
-COALESCE_PREFILL = max(0, int(os.environ.get("STRATA_COALESCE_PREFILL") or 0))
-COALESCE_TOKENS = max(256, int(os.environ.get("STRATA_COALESCE_TOKENS") or 16384))   # prompt tokens read together at most
-COALESCE_WAIT_MS = max(0, int(os.environ.get("STRATA_COALESCE_WAIT_MS") or 0))       # a burst's later requests register within this long
+COALESCE_PREFILL = max(0, hg_env.env_int("HG_COALESCE_PREFILL", 4))   # M6 (§436): default 0 -> 4, the §347-§353 validated wave posture; =0 restores the pre-M6 arm
+COALESCE_TOKENS = max(256, hg_env.env_int("HG_COALESCE_TOKENS", 16384))   # prompt tokens read together at most
+COALESCE_WAIT_MS = max(0, hg_env.env_int("HG_COALESCE_WAIT_MS", 0))       # a burst's later requests register within this long
 # Adaptive: a read is shared (and the leader waits for its followers) only when this engine has seen at least
 # COALESCE_MIN_REQS requests arrive within COALESCE_BURST_MS (the leader's own included).  Fewer than that - one or two
 # requests per engine, as 8 requests on 4 replicas - read plainly, with no wait: nothing to share, and the wait and the
 # longer pass only cost (measured 4 x 1 replicas at 8 requests: 168 against 196 tok/s with an unconditional wait).
-COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
-COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+COALESCE_MIN_REQS = max(2, hg_env.env_int("HG_COALESCE_MIN_REQS", 3))
+COALESCE_BURST_MS = max(10, hg_env.env_int("HG_COALESCE_BURST_MS", 250))
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
 
@@ -389,9 +390,9 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
     return (now[0] - base[0]) <= STALL_CPU_EPS_S and (now[1] - base[1]) <= STALL_IO_EPS_B
 
 
-VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
-VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
-ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
+VISION_READY_S = _timeout_env("HG_VISION_READY_S", 300.0)
+VISION_ENCODE_S = _timeout_env("HG_VISION_ENCODE_S", 300.0)
+ENGINE_READY_S = _timeout_env("HG_ENGINE_READY_S", 900.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -702,7 +703,7 @@ def start_log_marks(log: str | None, offset: int) -> list:
 # still being torn down ("terminate called after throwing an instance of 'rocr::AMD::hsa_exception'", or an exit with
 # nothing in the log).  Such a start is tried again after a short wait (STRATA_START_RETRIES, default 3; 0: never).
 TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
-START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
+START_RETRIES = max(0, int(hg_env.env("HG_START_RETRIES", "3") or 0))
 
 
 def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
@@ -1031,7 +1032,7 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
             "last_prompt": last.get("prompt_tokens") if last else None}
 
 
-_BTRACE = bool(os.environ.get("STRATA_BATCH_TRACE"))
+_BTRACE = bool(hg_env.env("HG_BATCH_TRACE"))
 
 
 def btrace(*a):
@@ -1298,7 +1299,7 @@ class StrataEngine:
             threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
                              daemon=True).start()
             # once per log: the follower keeps reading the same (appended) log across restarts and reloads
-            if os.environ.get("STRATA_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
+            if hg_env.env("HG_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
                 _echoing.add(os.path.abspath(log))
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
@@ -2304,7 +2305,7 @@ class StrataEngine:
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
+                not (self.info or {}).get("slot_cache") or hg_env.env("HG_PARALLEL_SOLO") == "0"):
             return False
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
@@ -3449,7 +3450,7 @@ class Vision:
         args, log, _env = self.spawn
         retries = 0
         first = time.monotonic()                      # the first spawn's start: a new spawn may start only within vision_reader.CONTEXT_RETRY_BUDGET_S of it
-        prof = bool(os.environ.get("STRATA_VIT_PROF"))
+        prof = bool(hg_env.env("HG_VIT_PROF"))
         while True:
             since = vision_log_size(log)
             try:
@@ -3866,7 +3867,7 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
     in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
     p = Path(exe)
     if p.name == "strata-sycl.sh":
-        rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
+        rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or hg_env.env("HG_SYCL_BIN") \
             or "build-sycl-aot/strata"
         b = p.resolve().parents[2] / rel
         if b.is_file():
@@ -4163,7 +4164,7 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     # (on a layer split the pipelined groups each hold up to 8 slots - 16 in a HIP engine with wide windows - so more than 8 is
     # not a limit there: the engine says how many slots it runs, INFO batch_slots)
-    if (n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    if (n > PARALLEL_MAX and "--batch-mtp" not in args and hg_env.env("HG_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
@@ -4269,7 +4270,7 @@ def draft_costs_dir() -> Path:
     """Where the learned draft cost tables live: beside the saved tunings (strata_control/presets.py), in the user's Strata settings folder
     (%APPDATA%\\Strata\\draft-costs, ~/.config/strata/draft-costs), which the Windows uninstaller's "remove my data" deletes with them.
     STRATA_DRAFT_COSTS_DIR: another folder (tests and test jobs, which never write into a real settings folder)."""
-    explicit = os.environ.get("STRATA_DRAFT_COSTS_DIR")
+    explicit = hg_env.env("HG_DRAFT_COSTS_DIR")
     if explicit:
         return Path(explicit).expanduser()
     from strata_control import profiles
@@ -4374,10 +4375,13 @@ def engine_nice(env: dict | None = None, archs: dict[int, str] | None = None, pl
     """Linux only: the nice value the engine starts with.  The engine's CPU pool spins at 100% on every physical core but one and its host
     thread on another; with the desktop drawn by a built-in Radeon (HIP_IGPU_ARCHS: Strix Halo and the other APUs) the compositor then
     competes with them for the CPU, which reads as a frozen screen.  +5 gives the desktop its share and costs nothing when nothing else
-    runs.  STRATA_ENGINE_NICE=N sets it (0 = off, also for any PC without such a chip).  Not on Windows / macOS."""
+    runs.  HG_ENGINE_NICE=N sets it (0 = off, also for any PC without such a chip; the legacy STRATA_ENGINE_NICE
+    spelling still resolves through hg_env).  Not on Windows / macOS."""
     if not (platform or sys.platform).startswith("linux"):
         return 0
-    asked = (env or os.environ).get("STRATA_ENGINE_NICE")
+    asked = (env or os.environ).get("HG_ENGINE_NICE")
+    if asked is None:
+        asked = hg_env.env("HG_ENGINE_NICE")   # M6 (§357): HG_* > HYDRAGEN_V2_* > STRATA_*
     if asked is not None and str(asked).strip() != "":
         try:
             return max(0, min(19, int(str(asked).strip())))
@@ -6902,7 +6906,7 @@ class Service:
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
-                            if os.environ.get("STRATA_DEBUG") and raw_ids:
+                            if hg_env.env("HG_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
                         st["busy"] = False
@@ -7065,7 +7069,7 @@ def request_stats(segments: list[dict]) -> dict:
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     """One compact line per request while diagnosing blank/empty turns. Set STRATA_DEBUG=1 to enable."""
-    if not os.environ.get("STRATA_DEBUG"):
+    if not hg_env.env("HG_DEBUG"):
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
@@ -7707,7 +7711,7 @@ def body_limit() -> int:
     with room to spare; STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
     answered 413 before it is read (a Content-Length of 10 TB used to be read until the client gave up)."""
     try:
-        mib = int(os.environ.get("STRATA_MAX_BODY_MIB", "0"))
+        mib = int(hg_env.env("HG_MAX_BODY_MIB", "0"))
     except ValueError:
         mib = 0
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
@@ -9159,7 +9163,7 @@ class Server(ThreadingHTTPServer):
     # socketserver listens with a backlog of 5: a burst of 30-40 clients at once got "connection reset by peer" on the
     # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
     # (STRATA_HTTP_BACKLOG overrides it)
-    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    request_queue_size = max(5, hg_env.env_int("HG_HTTP_BACKLOG", 256))
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         if ":" in server_address[0]:
@@ -9598,7 +9602,7 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
     Every start path runs this (the Terminal, `runtime start`, the app's load, a restart of the app, an unload and a load), so the
     tuning is applied every time and never re-measured. A tune's own worker sets STRATA_NO_PRESET so that it measures the
     configuration it was given. Never fails a start: a store that cannot be read means the configuration as it is."""
-    if os.environ.get("STRATA_NO_PRESET"):
+    if hg_env.env("HG_NO_PRESET"):
         return cfg
     say = say or (lambda line: print(line, flush=True))
     try:
@@ -9765,7 +9769,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
     warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
-    if os.environ.get("STRATA_REPLICA_START", "") == "serial":
+    if hg_env.env("HG_REPLICA_START", "") == "serial":
         for i in range(n):
             one(i)
     else:
@@ -10072,8 +10076,8 @@ def undeclared_tool_calls_setting(cfg: dict) -> str:
     did not declare as the text the model wrote, with strata_rejected_tool_calls beside it; "call" returns it as a tool call, for a client that has
     its own policy for unknown names (it answers the model with the tool names it has).  Anything else stops the start."""
     mode = cfg.get("undeclared_tool_calls")
-    if mode is None:                                  # the environment names it too (STRATA_UNDECLARED_TOOL_CALLS); the config wins
-        mode = os.environ.get("STRATA_UNDECLARED_TOOL_CALLS") or "text"
+    if mode is None:                                  # the environment names it too (HG_UNDECLARED_TOOL_CALLS); the config wins
+        mode = hg_env.env("HG_UNDECLARED_TOOL_CALLS") or "text"
     if mode not in ("text", "call"):
         raise SystemExit(f"[strata] config \"undeclared_tool_calls\" must be \"text\" or \"call\", not {mode!r}")
     return mode
@@ -10104,7 +10108,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     except Exception:                                  # noqa: BLE001 - serving never depends on the lease
         lease = None
     try:
-        if os.environ.get("STRATA_BLOCKING_CONSOLE") == "1":
+        if hg_env.env("HG_BLOCKING_CONSOLE") == "1":
             return _main(argv, lifecycle_event=lifecycle_event, interrupt_exit_code=interrupt_exit_code)
         from serve.nonblocking_out import decoupled_console
         with decoupled_console():
@@ -10181,7 +10185,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--no-fit-max-tokens", action="store_true",
                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
+    ap.add_argument("--api-key", default=hg_env.env("HG_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
     ap.add_argument("--no-api-key", action="store_true",
@@ -10254,7 +10258,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     if a.config and a.engine == "strata":
         cfg = apply_saved_tuning(cfg)
-    attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
+    # M6 (§357): HG_OWNER_ATTEST_KEY is the modern name; the legacy spelling is still honored and still
+    # removed from the child environment either way - a secret never rides into the engine uninvited.
+    attestation_key = os.environ.pop("HG_OWNER_ATTEST_KEY", None)
+    if attestation_key is None:
+        attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
         if attestation_key is None or not re.fullmatch(r"[0-9a-f]{64}", attestation_key):
@@ -10304,7 +10312,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
-    if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
+    _env_api_key = hg_env.env("HG_API_KEY")   # M6 (§357): HG_API_KEY, legacy STRATA_API_KEY still resolves
+    if (_env_api_key is not None and not _env_api_key.strip()) or \
             any((x == "--api-key" and i + 1 < len(supplied_args) and not supplied_args[i + 1].strip()) or
                 x.strip() == "--api-key=" for i, x in enumerate(supplied_args)):
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
@@ -10548,7 +10557,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     svc.api_key = preflight_api_key
     try:
-        svc.telemetry_key = api_key_of(os.environ.get("STRATA_TELEMETRY_KEY") or cfg.get("telemetry_read_key", ""))
+        svc.telemetry_key = api_key_of(hg_env.env("HG_TELEMETRY_KEY") or cfg.get("telemetry_read_key", ""))
     except ValueError as e:
         print(f"[strata] invalid telemetry_read_key: {e}", file=sys.stderr)
         return 2
@@ -10561,7 +10570,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     try:
-        svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), os.environ.get("STRATA_ALLOWED_HOSTS", ""))
+        svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), hg_env.env("HG_ALLOWED_HOSTS", ""))
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     if svc.allowed_hosts:
