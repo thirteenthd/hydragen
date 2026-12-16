@@ -6450,7 +6450,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                    bool compare, bool shared_streams_ovr = false,
                    bool m5b = false, bool same_ids = false,
                    const std::string& m5b_dump_file = "", const std::string& m5b_replay_file = "",
-                   const std::string& m5b_logits_file = "") {
+                   const std::string& m5b_logits_file = "", bool m5b_no_pin = false) {
     std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
     for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
     std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s shared_streams=%d ==\n",
@@ -7129,8 +7129,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     std::printf("[%s] m5b pin: ids %zu != weights %zu (trace malformed)\n", ar.slug,
                                 flat_ids.size(), flat_w.size()); return 2;
                 }
-                hookA.set_route_pin(flat_ids.data(), flat_w.data(), (int64_t) flat_ids.size());
-                tf_active = true;
+                if (m5b_no_pin) {
+                    std::printf("[%s] m5b no-pin: genuine unpinned replay, routing NOT pinned (Gate 2A clause)\n", ar.slug);
+                } else {
+                    hookA.set_route_pin(flat_ids.data(), flat_w.data(), (int64_t) flat_ids.size());
+                    tf_active = true;
+                }
             } else {
             // The prompt-boundary snapshot the replay restores (see the rewind note below).
             std::map<int64_t, std::vector<PageId>> snap_sealed, snap_cur;
@@ -9350,6 +9354,7 @@ int main(int argc, char** argv) {
     int64_t m5b_timed = 288;
     std::string m5b_dump_file, m5b_replay_file;   // §416 discriminator: --m5b-dump FILE / --m5b-replay-only FILE
     std::string m5b_logits_file;               // §422 Gate 2: --m5b-logits-dump FILE (final logits for cross-process compare)
+    bool m5b_no_pin = false;                 // §422 Gate 2A: genuine unpinned replay (no routing pin, no teacher-forcing)
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
     std::string m2a_park = "/tmp/m2a-probe-park";
     int64_t m2a_bulk = 64;
@@ -9481,6 +9486,8 @@ int main(int argc, char** argv) {
         } else if (a == "--m5b-logits-dump") {     // §422 Gate 2: dump final logits for cross-process compare
             if (i + 1 >= argc) { std::printf("--m5b-logits-dump wants a file path\n"); return 2; }
             m5b_logits_file = argv[++i];
+        } else if (a == "--m5b-no-pin") {          // §422 Gate 2A: genuine unpinned replay
+            m5b_no_pin = true;
             m5b_replay_file = argv[++i];
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
@@ -9603,7 +9610,7 @@ int main(int argc, char** argv) {
         if (m5b_arms.empty()) m5b_arms.push_back("both");
         return m5a_probe_mode(decode_spec, m5b_arms, m5a_ctx, m5a_warmup, m5b_timed, m5a_bulk,
                               hits, m5a_topk, false, m5a_shared_streams, true, false,
-                              m5b_dump_file, m5b_replay_file, m5b_logits_file);
+                              m5b_dump_file, m5b_replay_file, m5b_logits_file, m5b_no_pin);
     }
     if (mode == "--m5b-parity") {
         // §416 Gate 2: base plus every oracle arm in ONE process, all on the same stream-id block and the
