@@ -232,13 +232,28 @@ Semantics: `STRATA_X` still drives BOTH the legacy binary and (via the fallback 
   outside hg_env.py) -> CLEAN after the replicas.py fix.
 
 ### M6-A2 python -m unittest (Windows, scratch venv, Python 3.14.9)
-- Baseline at clean `af06395f` (worktree + venv): `Ran 1527 tests ... FAILED (failures=5, skipped=24)`.
-  The 5 pre-existing failures: test_keepawake.test_service_holds_for_the_whole_request_including_early_close;
+- Baseline at clean `af06395f` (worktree + venv): `Ran 1527 tests ... FAILED (failures=5, skipped=24)`
+  (log `m6-baseline-af06395f.log`). The 5 pre-existing failures:
+  test_keepawake.test_service_holds_for_the_whole_request_including_early_close;
   test_web_load_unload.WebLoadUnloadMarkup.test_header_button_and_monitor_badge;
   test_yield_accounting x3 (admission_yield / cancel_after_two_yields / solo_yield).
-- Branch suite: `Ran 1538 tests ... FAILED (failures=5, skipped=24)` (log `m6-branch-suite2.log`; the
-  first branch run showed a 6th failure, `test_server.GpuChoice.test_kfd_archs_and_engine_nice`, which
-  was a real regression from the env migration - fixed in the `engine_nice` commit, see Deviations).
+- Branch suite (log `m6-branch-suite2.log`): `Ran 1538 tests ... FAILED (failures=4, errors=1, skipped=24)`
+  - 11 new tests, all passing. Deterministic failures, identical to the baseline set:
+    test_web_load_unload + test_yield_accounting x3.
+  - Flaky, seen on BOTH sides of the A/B: test_keepawake failed at baseline and in the first branch run
+    (`m6-branch-suite.log`), passed in suite2; green standalone on the branch.
+  - The one ERROR in suite2, test_vision_cpu_fallback.test_the_card_is_unknown_when_the_reader_saw_no_such_card,
+    is a Windows temp-dir cleanup race, not a code failure: `PermissionError: [WinError 32] ...
+    engine.log` inside `TemporaryDirectory.cleanup` (the fake engine still held the log). It passed in
+    the first branch run and 4/4 standalone on the branch.
+  - The first branch run showed a 6th failure, `test_server.GpuChoice.test_kfd_archs_and_engine_nice`
+    (5 != 0) - a real regression from the env migration, fixed in the `engine_nice` commit (Deviations 2);
+    gone in suite2.
+  - Verdict: zero regressions attributable to M6 after the two audit fixes; the two flaky names are
+    disclosed rather than hidden.
+- Earlier targeted runs: test_hg_env 6/6, test_monitor (incl. M6Telemetry 3) + test_prometheus 27/27,
+  test_replicas 30/30 (2 skips), test_parallel 38/38, test_server 383/383 (3 skips),
+  test_vision_cpu_fallback + test_keepawake 22/22.
 - Skips identical baseline vs branch (24): 5 'no pack tokenizer here', 3 'signals', 3 'reads /proc and
   /sys', 2 'the portable watcher is the POSIX path', 2 '.cmd wrapper keeps the pipe open...', 2 'set
   WEBTEST_MODULES ...', 2 'Linux memfd', 1 each: 'symlinks need privileges on Windows',
