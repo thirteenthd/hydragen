@@ -38,6 +38,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/residency_service.hpp"
 #include "hydragen/vram_pool.hpp"
+#include <map>
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
@@ -532,23 +533,30 @@ public:
     struct L3PrefetchStats { int64_t blobs = 0, bytes_mib = 0, skipped = 0; };
     L3PrefetchStats l3_prefetch_stats() const;
 
-    // §422 M5-B Phase-1: trace-pinned routing.  A 100 %-accurate oracle replay must make every timed arm
-    // execute the IDENTICAL routed-expert sequence (ids + router weights) captured on the base posture, so the
-    // only thing that differs between arms is the residency placement + L3 prefetch (the treatment), not the
-    // routing.  Two process-static hooks, both default-null => the shipped path is byte-identical (static data
-    // members change neither sizeof(CompositionHook) nor the inline ctor, so serve.cpp's .text is untouched).
-    //   capture: fetch() hands this layer's routed ids + weights to a harness callback (the oracle trace).
-    //   pin:     execute() overwrites ids_dev_/w_dev_ from a captured flat buffer before the publish, so the
-    //            residency lookup, pool plan, GPU grouped launch, combine and census all see the pinned routing.
+    // §422/§427 M5-B Phase-1: trace-pinned routing (Option 2, graph-replay-safe).  A 100 %-accurate oracle
+    // replay must make every timed arm execute the IDENTICAL routed-expert sequence (ids + router weights)
+    // captured on the base posture, so the only cross-arm difference is the treatment (residency placement +
+    // L3 prefetch), not the routing.  The §422 host-cursor pin failed under the §337 CUDA-graph path: execute()
+    // returns after launch_graph_layer, skipping execute_pre_body, so a host cursor advanced only at capture
+    // (1920/138240 = 0.0139).  §427 Option 2 fixes that: each hook owns a FIXED pinned host staging buffer
+    // holding ONE window's routing; the graph-captured memcpy reads hook staging + layer*(n*K) (a fixed address
+    // baked once at capture) and the harness refills that buffer's CONTENTS before each window's launches, so a
+    // replayed graph carries the right per-window routing.  fetch() then verifies the GPU-published h_ids_
+    // against the staging slice, so oracle_route_match is NON-VACUOUS.  The staging map is process-static (a
+    // per-hook instance member would grow sizeof(CompositionHook) and move serve.cpp's .text - the §422(c)
+    // trap); the buffers are per-hook, so there is no shared cursor.  All default-null/inert: shipped paths
+    // allocate nothing and run one branch on a false static bool.
     typedef void (*RouteCaptureFn)(void* ctx, int32_t layer, const int32_t* ids, const float* w, int n);
     void set_route_capture(RouteCaptureFn fn, void* ctx);
-    /// Arm the replay pin from a captured flat (ids,weights) buffer of total_entries routed pairs, laid out in
-    /// fetch()/execute() order across every window/layer/lane.  The buffers must stay valid until
-    /// set_route_pin(nullptr,nullptr,0).  execute() consumes rows*K per call and counts matches for
-    /// oracle_route_match(); a pin that runs past the buffer is counted in over() and never reads OOB.
-    void set_route_pin(const int32_t* ids, const float* w, int64_t total_entries);
-    double oracle_route_match() const;   ///< pinned entries / expected entries (1.0 when the pin consumed all)
-    int64_t pin_over() const;            ///< entries the pin was asked for past the captured buffer (must be 0)
+    /// Arm this hook's replay pin: allocate its fixed staging buffer (n_layers * MT_ * topk_ pairs) and set the
+    /// process-wide expected-pair total (first arm only).  Call on every hook that will execute a pinned window;
+    /// disarm with set_route_pin(0) (frees the buffer).  The harness refills the buffer via pin_stage_ids()/
+    /// pin_stage_w() before each window; execute() copies it to the device and fetch() verifies the publish.
+    void set_route_pin(int64_t total_entries);
+    int32_t* pin_stage_ids();   ///< this hook's staging ids (nullptr if unarmed) - harness refills per window
+    float*   pin_stage_w();     ///< this hook's staging router weights (nullptr if unarmed)
+    double oracle_route_match() const;   ///< verified published pairs / expected pairs (1.0 when every pin landed)
+    int64_t pin_over() const;            ///< pairs published that did NOT match the staging slice (must be 0)
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
@@ -1119,12 +1127,16 @@ private:
     static std::atomic<int64_t> l3_blobs_, l3_bytes_, l3_skipped_;
     void l3_prefetch_next(int32_t layer);    ///< producer side, runs on the window thread at the census tap
     void l3_helper();                        ///< the aux_cpus helper thread body
-    // §422 trace-pinned routing state (process-static; see the public block).  Null => inert shipped path.
+    // §422/§427 trace-pinned routing state.  The staging buffers are PER-HOOK (keyed by the hook instance) so
+    // each hook's graph memcpy reads its own fixed address and there is no shared cursor; the MAP itself is
+    // process-static so sizeof(CompositionHook) and the inline ctor stay unchanged (serve.o byte-identity,
+    // §422(c)).  All start inert: null callback, empty map, false armed flag, zero counters.
+    struct PinStaging { int32_t* ids = nullptr; float* w = nullptr; };
+    static std::map<const CompositionHook*, PinStaging> pin_stage_;
+    static bool pin_armed_any_;
     static RouteCaptureFn cap_fn_;
     static void* cap_ctx_;
-    static const int32_t* pin_ids_;
-    static const float* pin_w_;
-    static int64_t pin_total_, pin_pos_, pin_matched_, pin_over_;
+    static int64_t pin_total_, pin_matched_, pin_over_;
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout

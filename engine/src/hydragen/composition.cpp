@@ -3219,17 +3219,21 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     // weights on the device with the captured base-posture routing BEFORE the publish, so the residency lookup,
     // pool plan, GPU grouped launch, combine and census all consume the identical routing sequence.  The router
     // above still ran (its cost is identical across arms, so the kill-bar ratio is unaffected); its output is
-    // discarded.  pin_ids_ == nullptr on every shipped path => this block never executes => byte-identical.
-    if (pin_ids_ != nullptr) {
-        const int64_t need = (int64_t) n * (int64_t) K;
-        if (pin_pos_ + need <= pin_total_) {
-            if (cudaMemcpyAsync(ids_dev_, pin_ids_ + pin_pos_, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-                cudaMemcpyAsync(w_dev_,  pin_w_  + pin_pos_, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
-                failed_ = true; err_ = "execute: the trace-pin ids/w copy failed"; return;
+    // discarded.  pin_armed_any_ is false on every shipped path => this block never executes => byte-identical.
+    if (pin_armed_any_) {
+        auto pit = pin_stage_.find(this);
+        if (pit != pin_stage_.end()) {
+            const int64_t need = (int64_t) n * (int64_t) K;
+            const int64_t off = (int64_t) layer * need;   // this window's slice for this layer (fixed address)
+            const int64_t cap = (int64_t) model_->geometry().n_layers * (int64_t) MT_ * (int64_t) topk_;
+            if (off + need <= cap) {
+                if (cudaMemcpyAsync(ids_dev_, pit->second.ids + off, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                    cudaMemcpyAsync(w_dev_,  pit->second.w  + off, (size_t) need * 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                    failed_ = true; err_ = "execute: the trace-pin ids/w copy failed"; return;
+                }
+            } else {
+                pin_over_ += need;   // staging too small for this (layer,n): harness hard-stops on pin_over()>0
             }
-            pin_pos_ += need; pin_matched_ += need;
-        } else {
-            pin_over_ += need;   // shape mismatch: the harness hard-stops on pin_over() > 0
         }
     }
 
@@ -3446,6 +3450,25 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // (lane A then lane B per layer), which is exactly the order execute() consumes the pin, so the flat buffers
     // align by construction.  cap_fn_ == nullptr on every shipped path => inert.
     if (cap_fn_) cap_fn_(cap_ctx_, (int32_t) layer, h_ids_, h_w_, n * (int) K);
+    // §427 Option 2: NON-VACUOUS pin verification.  The graph-captured memcpy wrote this hook's staging slice
+    // into ids_dev_ and the publish D2H'd it back into h_ids_; compare them so oracle_route_match proves the pin
+    // actually landed on-device.  A pin that never ran leaves h_ids_ = the router's real output => mismatch.
+    if (pin_armed_any_) {
+        auto pit = pin_stage_.find(this);
+        if (pit != pin_stage_.end()) {
+            const int64_t need = (int64_t) n * (int64_t) K;
+            const int64_t off = (int64_t) layer * need;
+            const int64_t cap = (int64_t) model_->geometry().n_layers * (int64_t) MT_ * (int64_t) topk_;
+            if (off + need <= cap) {
+                const int32_t* want = pit->second.ids + off;
+                bool ok = true;
+                for (int64_t i = 0; i < need; ++i) if (h_ids_[i] != want[i]) { ok = false; break; }
+                if (ok) pin_matched_ += need; else pin_over_ += need;
+            } else {
+                pin_over_ += need;
+            }
+        }
+    }
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3988,13 +4011,14 @@ std::condition_variable CompositionHook::l3_cv_;
 std::thread CompositionHook::l3_thr_;
 bool CompositionHook::l3_stop_ = false;
 std::atomic<int64_t> CompositionHook::l3_blobs_{0}, CompositionHook::l3_bytes_{0}, CompositionHook::l3_skipped_{0};
-// §422 trace-pinned routing state.  All start inert: null capture callback, null pin buffer, zero counters.
+// §422/§427 trace-pinned routing state.  All start inert: null capture callback, empty staging map, false armed
+// flag, zero counters.  The staging buffers are per-hook (the map value); the map is process-static so sizeof and
+// the inline ctor are unchanged (serve.o byte-identity, §422(c)).
 CompositionHook::RouteCaptureFn CompositionHook::cap_fn_ = nullptr;
 void* CompositionHook::cap_ctx_ = nullptr;
-const int32_t* CompositionHook::pin_ids_ = nullptr;
-const float* CompositionHook::pin_w_ = nullptr;
-int64_t CompositionHook::pin_total_ = 0, CompositionHook::pin_pos_ = 0,
-        CompositionHook::pin_matched_ = 0, CompositionHook::pin_over_ = 0;
+std::map<const CompositionHook*, CompositionHook::PinStaging> CompositionHook::pin_stage_;
+bool CompositionHook::pin_armed_any_ = false;
+int64_t CompositionHook::pin_total_ = 0, CompositionHook::pin_matched_ = 0, CompositionHook::pin_over_ = 0;
 
 void CompositionHook::set_l3_prefetch(L3PredictFn fn, void* ctx) {
     if (!fn) {
@@ -4100,11 +4124,35 @@ void CompositionHook::set_route_capture(RouteCaptureFn fn, void* ctx) {
     cap_fn_ = fn;
     cap_ctx_ = ctx;
 }
-void CompositionHook::set_route_pin(const int32_t* ids, const float* w, int64_t total_entries) {
-    pin_ids_ = ids;
-    pin_w_ = w;
-    pin_total_ = total_entries;
-    pin_pos_ = pin_matched_ = pin_over_ = 0;
+void CompositionHook::set_route_pin(int64_t total_entries) {
+    auto it = pin_stage_.find(this);
+    if (total_entries <= 0) {                        // disarm this hook: free its staging, drop it from the map
+        if (it != pin_stage_.end()) {
+            cudaFreeHost(it->second.ids); cudaFreeHost(it->second.w);
+            pin_stage_.erase(it);
+        }
+        if (pin_stage_.empty()) pin_armed_any_ = false;
+        return;
+    }
+    if (!open_ || failed_ || model_ == nullptr) return;   // arm only against a live hook
+    if (it == pin_stage_.end()) {
+        const sc::ModelGeometry& g = model_->geometry();
+        const int64_t cap = (int64_t) g.n_layers * (int64_t) MT_ * (int64_t) topk_;
+        PinStaging ps;
+        if (cudaMallocHost((void**) &ps.ids, (size_t) cap * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost((void**) &ps.w,   (size_t) cap * sizeof(float))  != cudaSuccess) {
+            cudaFreeHost(ps.ids); cudaFreeHost(ps.w); ps.ids = nullptr; ps.w = nullptr;
+            failed_ = true; err_ = "set_route_pin: pinned staging allocation failed"; return;
+        }
+        pin_stage_[this] = ps;
+    }
+    if (!pin_armed_any_) { pin_total_ = total_entries; pin_matched_ = pin_over_ = 0; pin_armed_any_ = true; }
+}
+int32_t* CompositionHook::pin_stage_ids() {
+    auto it = pin_stage_.find(this); return it == pin_stage_.end() ? nullptr : it->second.ids;
+}
+float* CompositionHook::pin_stage_w() {
+    auto it = pin_stage_.find(this); return it == pin_stage_.end() ? nullptr : it->second.w;
 }
 double CompositionHook::oracle_route_match() const {
     // 1.0 when every routed pair the pin was asked to serve came from the captured buffer.  pin_over_ > 0 means

@@ -7132,7 +7132,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 if (m5b_no_pin) {
                     std::printf("[%s] m5b no-pin: genuine unpinned replay, routing NOT pinned (Gate 2A clause)\n", ar.slug);
                 } else {
-                    hookA.set_route_pin(flat_ids.data(), flat_w.data(), (int64_t) flat_ids.size());
+                    hookA.set_route_pin((int64_t) flat_ids.size());
+                    if (ar.hooks == 2) hookB.set_route_pin((int64_t) flat_ids.size());
+                    tf_active = true;
                     tf_active = true;
                 }
             } else {
@@ -7247,6 +7249,34 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                 else svc->set_lookahead_hint(nullptr);
             }
             if (ar.l3) l3ctx.win = (m5b_win < (int64_t) trace.win.size()) ? (int) m5b_win : -1;
+            // §427 Option 2: refill each hook's fixed staging buffer with THIS window's captured routing before
+            // the window's launches.  The graph memcpy reads a fixed address (staging + layer*(n*K)); only the
+            // contents move per window, so a replayed graph carries the right per-window routing.  Lane A occupies
+            // trace.win[w][L][0,nkA), lane B [nkA,nkA+nkB) (the capture tap's fetch order).
+            if (tf_active && m5b_win < (int64_t) trace.win.size()) {
+                const int64_t Kk = kCompiledGeometry.n_expert_used;
+                const int64_t nkA = (int64_t) lanes[0].ids.size() * Kk;
+                int32_t* sa = hookA.pin_stage_ids(); float* swa = hookA.pin_stage_w();
+                if (sa && swa) {
+                    for (int64_t L2 = 0; L2 < n_layers; ++L2) {
+                        const std::vector<int32_t>& ids = trace.win[(size_t) m5b_win][(size_t) L2];
+                        const std::vector<float>& ws = trace.win_w[(size_t) m5b_win][(size_t) L2];
+                        const int64_t base = L2 * nkA;
+                        for (int64_t i = 0; i < nkA && i < (int64_t) ids.size(); ++i) { sa[base + i] = ids[(size_t) i]; swa[base + i] = ws[(size_t) i]; }
+                    }
+                }
+                if (ar.hooks == 2) {
+                    const int64_t nkB = (int64_t) lanes[1].ids.size() * Kk;
+                    int32_t* sb = hookB.pin_stage_ids(); float* swb = hookB.pin_stage_w();
+                    if (sb && swb) {
+                        for (int64_t L2 = 0; L2 < n_layers; ++L2) {
+                            const std::vector<int32_t>& ids = trace.win[(size_t) m5b_win][(size_t) L2];
+                            const std::vector<float>& ws = trace.win_w[(size_t) m5b_win][(size_t) L2];
+                            for (int64_t i = 0; i < nkB && nkA + i < (int64_t) ids.size(); ++i) { sb[L2 * nkB + i] = ids[(size_t) (nkA + i)]; swb[L2 * nkB + i] = ws[(size_t) (nkA + i)]; }
+                        }
+                    }
+                }
+            }
             ++m5b_win;
         };
         // warmup windows (never recorded): the capture law runs here, serially, lane A then lane B.
@@ -7441,7 +7471,8 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             // matched the capture exactly.  A pin that ran past the buffer is a shape bug, not a measurement.
             std::printf("[%s] oracle_route_match %.4f pin_over %lld\n",
                         ar.slug, hookA.oracle_route_match(), (long long) hookA.pin_over());
-            hookA.set_route_pin(nullptr, nullptr, 0);   // §422: disarm before teardown / next arm opens
+            hookA.set_route_pin(0);   // §427: free this hook's staging before teardown / next arm opens
+            if (ar.hooks == 2) hookB.set_route_pin(0);
             if (!m5b_logits_file.empty()) {
                 FILE* lf = std::fopen(m5b_logits_file.c_str(), "wb");
                 if (!lf) { std::printf("[%s] m5b logits dump open failed: %s\n", ar.slug, m5b_logits_file.c_str()); return 2; }
