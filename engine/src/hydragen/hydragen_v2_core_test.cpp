@@ -9483,12 +9483,12 @@ int main(int argc, char** argv) {
             m5b_dump_file = argv[++i];
         } else if (a == "--m5b-replay-only") {     // §416 discriminator: fresh-process replay from a dumped FILE
             if (i + 1 >= argc) { std::printf("--m5b-replay-only wants a file path\n"); return 2; }
+            m5b_replay_file = argv[++i];
         } else if (a == "--m5b-logits-dump") {     // §422 Gate 2: dump final logits for cross-process compare
             if (i + 1 >= argc) { std::printf("--m5b-logits-dump wants a file path\n"); return 2; }
             m5b_logits_file = argv[++i];
         } else if (a == "--m5b-no-pin") {          // §422 Gate 2A: genuine unpinned replay
             m5b_no_pin = true;
-            m5b_replay_file = argv[++i];
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
             co_phase = std::atoi(argv[++i]);
