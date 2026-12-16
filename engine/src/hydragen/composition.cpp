@@ -2067,15 +2067,18 @@ bool CompositionHook::capture_spec_graph_layer(int ki, int layer, cudaStream_t s
                 void* v = nullptr;
                 std::memcpy(&v, b.data() + o, 8);
                 if (!v) continue;
-                for (size_t k = 0; k < dyn.size(); ++k) {
-                    if (!dyn[k]) continue;
-                    if (dyn_slot_is_value((int) k)) {
+                // M6-Win2: the loop variable is named `di`, not `k` - MSVC /W4 C4456: `k` would hide the
+                // SpecGraphKey reference of this function.  Warning-only rename, values identical on both
+                // platforms (the §440 law).
+                for (size_t di = 0; di < dyn.size(); ++di) {
+                    if (!dyn[di]) continue;
+                    if (dyn_slot_is_value((int) di)) {
                         if (sz != 8) continue;
-                        if ((uintptr_t) dyn[k] >= 0x100000ull) continue;
+                        if ((uintptr_t) dyn[di] >= 0x100000ull) continue;
                     }
-                    if (v == dyn[k]) {
+                    if (v == dyn[di]) {
                         GraphNode::Edit e;
-                        e.param = (int) i; e.off = o; e.slot = (int) k;   // slot = group*kDynSlots + field
+                        e.param = (int) i; e.off = o; e.slot = (int) di;   // slot = group*kDynSlots + field
                         cn.edit.push_back(e);
                         break;
                     }
