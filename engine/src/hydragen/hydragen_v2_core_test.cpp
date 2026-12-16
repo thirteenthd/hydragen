@@ -6388,7 +6388,7 @@ static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
         std::printf("m5b replay-only: bad magic in %s\n", path.c_str()); std::fclose(f); return false;
     }
     size_t ns = 0;
-    if (std::fscanf(f, "S %zu", &ns) != 1) { std::fclose(f); return false; }
+    if (std::fscanf(f, " S %zu", &ns) != 1) { std::fclose(f); return false; }
     for (size_t i = 0; i < ns; ++i) {
         long long id = 0; size_t nt = 0;
         if (std::fscanf(f, "%lld %zu", &id, &nt) != 2) { std::fclose(f); return false; }
@@ -6397,7 +6397,7 @@ static bool m5b_load_trace(const std::string& path, M5bTrace& tr,
         toks[(int64_t) id] = std::move(v);
     }
     size_t tw = 0, nl = 0;
-    if (std::fscanf(f, "T %zu %zu", &tw, &nl) != 2) { std::fclose(f); return false; }
+    if (std::fscanf(f, " T %zu %zu", &tw, &nl) != 2) { std::fclose(f); return false; }
     tr.win.assign(tw, std::vector<std::vector<int32_t>>(nl));
     tr.cur = -1;
     for (size_t w = 0; w < tw; ++w)
