@@ -8,6 +8,7 @@
 //
 // GPU runs are taken by hand under ~/g9/bench.lock (§306 build law); only --unit is registered with ctest.
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/hg_env.hpp"   // §357 M6: the unified env surface graded by [m6 hg_env]
 #include "hydragen/basin_kv.hpp"
 #include "hydragen/state_io_service.hpp"
 #include "hydragen/model_core.hpp"
@@ -979,6 +980,61 @@ static bool m3_bco_wave_may_announce(int n_pend, int n_co_hold) { return n_pend 
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates are declared at the top of
 // this file (outside the anonymous namespace); see the note there for why they live in bulk_prefill.cpp.
+// §357 M6: the unified env surface.  This unit grades the shipped hg_env.hpp predicates: the
+// HG_* > HYDRAGEN_V2_* > STRATA_* precedence, the one-warning-per-legacy-name rule (through the internal
+// warn_once state and the reset hook), the explicit =0 override of every default-ON knob of the v0.1.0
+// cut, and the HYDRAGEN_VERSION figure the serve INFO line prints.  setenv/unsetenv around each read,
+// restored after - the same hygiene as test_m3_batch_auto_guard (6).
+static void test_m6_hg_env() {
+    std::printf("[m6 hg_env]\n");
+    // (1) precedence: HG_ wins over both legacy spellings; HYDRAGEN_V2_ wins over STRATA_; unset is nullptr.
+    setenv("HG_M6_SAMPLE", "modern", 1);
+    setenv("HYDRAGEN_V2_M6_SAMPLE", "v2", 1);
+    setenv("STRATA_M6_SAMPLE", "legacy", 1);
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "modern", "HG_ wins over both legacy names");
+    unsetenv("HG_M6_SAMPLE");
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "v2", "the HYDRAGEN_V2_ fallback lands");
+    unsetenv("HYDRAGEN_V2_M6_SAMPLE");
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "legacy", "the STRATA_ fallback lands");
+    unsetenv("STRATA_M6_SAMPLE");
+    CHECK(hydragen::hg_env("HG_M6_SAMPLE") == nullptr, "unset resolves to nullptr");
+    CHECK(hydragen::hg_env("M6_NOT_AN_HG_NAME") == nullptr, "a name outside the HG_ family takes no fallback");
+    // (2) one deprecation per legacy name, and the test hook re-arms it.  warn_once is the state the lookup
+    // consults: first true, second false, true again after hg_env_reset_warnings().
+    CHECK(hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the first resolution warns");
+    CHECK(!hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the second stays quiet");
+    hydragen::hg_env_reset_warnings();
+    CHECK(hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the reset hook re-arms the notice");
+    hydragen::hg_env_reset_warnings();
+    // (3) the v0.1.0 default posture and its explicit =0 arms - deliverable 3's contract, graded on the
+    // shipped predicates the serve path calls.
+    CHECK(hydragen::hg_pingpong_on(), "pingpong defaults ON");
+    CHECK(hydragen::hg_pingpong_min_t() == 4, "pingpong min_t defaults to 4");
+    CHECK(hydragen::hg_state_io_on(), "state_io defaults ON");
+    CHECK(hydragen::hg_basinkv_on(), "basinkv defaults ON");
+    CHECK(hydragen::hg_coalesce_prefill_n() == 4, "coalesce prefill defaults to the validated wave of 4");
+    CHECK(hydragen::hg_host_expert_mode() == "arena", "the host expert tier stays arena");
+    CHECK(!hydragen::hg_specpilot_on(), "spec pilot stays default OFF (the M4-3B 12 GB ruling)");
+    setenv("HG_PINGPONG", "0", 1);
+    setenv("HG_STATE_IO", "0", 1);
+    setenv("HG_BASINKV", "0", 1);
+    setenv("HG_COALESCE_PREFILL", "0", 1);
+    CHECK(!hydragen::hg_pingpong_on(), "HG_PINGPONG=0 restores the pre-M6 arm");
+    CHECK(!hydragen::hg_state_io_on(), "HG_STATE_IO=0 restores the inert arm");
+    CHECK(!hydragen::hg_basinkv_on(), "HG_BASINKV=0 restores the pre-M6 arm");
+    CHECK(hydragen::hg_coalesce_prefill_n() == 0, "HG_COALESCE_PREFILL=0 restores the pre-M6 arm");
+    unsetenv("HG_PINGPONG"); unsetenv("HG_STATE_IO"); unsetenv("HG_BASINKV"); unsetenv("HG_COALESCE_PREFILL");
+    CHECK(hydragen::hg_pingpong_on() && hydragen::hg_state_io_on() && hydragen::hg_basinkv_on() &&
+          hydragen::hg_coalesce_prefill_n() == 4, "the env is restored: defaults back to the v0.1.0 cut");
+    // (4) the version cut the serve INFO line prints (engine=0.1.0): the CMake figure reaches this TU.
+#ifdef HYDRAGEN_VERSION
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.0", "HYDRAGEN_VERSION is the v0.1.0 cut, got %s",
+          std::string(HYDRAGEN_VERSION).c_str());
+#else
+    CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
+#endif
+}
+
 static void test_m3_batch_auto_guard() {
     std::printf("[m3_batch_auto_guard]\n");
     using hydragen::v2_auto_admit_min_tier_mib;
@@ -1808,6 +1864,7 @@ int unit_tests() {
     test_coalesce_plan();
     test_m3_admit();
     test_m3_batch_auto_guard();
+    test_m6_hg_env();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
     test_state_io_service();

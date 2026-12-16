@@ -161,6 +161,12 @@ class RouteChoice(unittest.TestCase):
 class ReplicaService(unittest.TestCase):
     def start(self, slots=4, n=2):
         import serve.server as server
+        # M6 (§436): the shipped default of COALESCE_PREFILL moved 0 -> 4, and FAKE_BATCH predates the BCO /
+        # BCOK protocol (it answers one BGEN per request).  This harness pins the pre-M6 arm; the coalescing
+        # path itself is graded by the engine's C++ units (§347-§353) and the census tests in test_monitor.
+        self._coalesce = server.COALESCE_PREFILL
+        server.COALESCE_PREFILL = 0
+        self.addCleanup(setattr, server, "COALESCE_PREFILL", self._coalesce)
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")

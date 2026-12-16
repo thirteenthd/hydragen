@@ -36,19 +36,21 @@ def _warn_once(legacy: str, modern: str) -> None:
         print(f"hydragen: {legacy} is deprecated, set {modern} instead", file=sys.stderr)
 
 
-def env(name: str, default=None):
+def env(name: str, default=None, environ=None):
     """The raw lookup. `name` is the modern HG_* spelling; when it is unset the legacy spellings
     HYDRAGEN_V2_<rest> and STRATA_<rest> are tried in order and the first hit wins (with its one-time
     deprecation warning). Returns `default` when nothing is set. A name outside the HG_* family resolves
-    to itself only - the fallback chain is derived from the HG_ prefix and nothing else."""
-    v = os.environ.get(name)
+    to itself only - the fallback chain is derived from the HG_ prefix and nothing else. `environ` is an
+    optional mapping to read instead of os.environ (replicas.py injects one for its tests)."""
+    src = os.environ if environ is None else environ
+    v = src.get(name)
     if v is not None:
         return v
     if isinstance(name, str) and name.startswith("HG_"):
         rest = name[3:]
         for pfx in ("HYDRAGEN_V2_", "STRATA_"):
             legacy = pfx + rest
-            v = os.environ.get(legacy)
+            v = src.get(legacy)
             if v is not None:
                 _warn_once(legacy, name)
                 return v
