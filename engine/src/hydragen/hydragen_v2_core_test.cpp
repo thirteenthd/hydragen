@@ -6449,7 +6449,8 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                    int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk,
                    bool compare, bool shared_streams_ovr = false,
                    bool m5b = false, bool same_ids = false,
-                   const std::string& m5b_dump_file = "", const std::string& m5b_replay_file = "") {
+                   const std::string& m5b_dump_file = "", const std::string& m5b_replay_file = "",
+                   const std::string& m5b_logits_file = "") {
     std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
     for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
     std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s shared_streams=%d ==\n",
@@ -7437,6 +7438,19 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             std::printf("[%s] oracle_route_match %.4f pin_over %lld\n",
                         ar.slug, hookA.oracle_route_match(), (long long) hookA.pin_over());
             hookA.set_route_pin(nullptr, nullptr, 0);   // §422: disarm before teardown / next arm opens
+            if (!m5b_logits_file.empty()) {
+                FILE* lf = std::fopen(m5b_logits_file.c_str(), "wb");
+                if (!lf) { std::printf("[%s] m5b logits dump open failed: %s\n", ar.slug, m5b_logits_file.c_str()); return 2; }
+                std::fprintf(lf, "M5BLOGITS 1\n%zu\n", (size_t) n_vocab);
+                for (auto& kv : R.final_rows) {
+                    std::fprintf(lf, "%lld %zu", (long long) kv.first, kv.second.size());
+                    for (float f : kv.second) std::fprintf(lf, " %.9g", (double) f);
+                    std::fprintf(lf, "\n");
+                }
+                std::fclose(lf);
+                std::printf("[%s] m5b logits dump wrote %s streams %zu vocab %lld\n", ar.slug,
+                            m5b_logits_file.c_str(), R.final_rows.size(), (long long) n_vocab);
+            }
         }
         // The lane walls are the overlap evidence.  wall_ms is the elapsed step wall; hostA/hostB are what
         // each lane's own window took.  Serial: wall ~= hostA + hostB.  Overlapped: wall ~= max(hostA, hostB).
@@ -9335,6 +9349,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> m5b_arms;
     int64_t m5b_timed = 288;
     std::string m5b_dump_file, m5b_replay_file;   // §416 discriminator: --m5b-dump FILE / --m5b-replay-only FILE
+    std::string m5b_logits_file;               // §422 Gate 2: --m5b-logits-dump FILE (final logits for cross-process compare)
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
     std::string m2a_park = "/tmp/m2a-probe-park";
     int64_t m2a_bulk = 64;
@@ -9463,6 +9478,9 @@ int main(int argc, char** argv) {
             m5b_dump_file = argv[++i];
         } else if (a == "--m5b-replay-only") {     // §416 discriminator: fresh-process replay from a dumped FILE
             if (i + 1 >= argc) { std::printf("--m5b-replay-only wants a file path\n"); return 2; }
+        } else if (a == "--m5b-logits-dump") {     // §422 Gate 2: dump final logits for cross-process compare
+            if (i + 1 >= argc) { std::printf("--m5b-logits-dump wants a file path\n"); return 2; }
+            m5b_logits_file = argv[++i];
             m5b_replay_file = argv[++i];
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
@@ -9585,7 +9603,7 @@ int main(int argc, char** argv) {
         if (m5b_arms.empty()) m5b_arms.push_back("both");
         return m5a_probe_mode(decode_spec, m5b_arms, m5a_ctx, m5a_warmup, m5b_timed, m5a_bulk,
                               hits, m5a_topk, false, m5a_shared_streams, true, false,
-                              m5b_dump_file, m5b_replay_file);
+                              m5b_dump_file, m5b_replay_file, m5b_logits_file);
     }
     if (mode == "--m5b-parity") {
         // §416 Gate 2: base plus every oracle arm in ONE process, all on the same stream-id block and the
