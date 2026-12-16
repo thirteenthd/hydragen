@@ -119,7 +119,7 @@ uint64_t StateIOService::fnv64(const void* p, int64_t n, uint64_t h) {
 
 uint64_t StateIOService::geometry_hash(const KvPageGeometry& g) {
     uint64_t h = 1469598103934665603ULL;
-    const int32_t scalars[] = { g.page_tokens, g.n_qsa_layers };
+    const int32_t scalars[] = { (int32_t) g.page_tokens, (int32_t) g.n_qsa_layers };   // M6-Win: explicit (int32_t) - both are small geometry dims; the hashed bytes are unchanged (MSVC C4838/C4244, GCC -Wnarrowing)
     h = fnv64(scalars, sizeof scalars, h);
     h = fnv64(g.comp_stride, sizeof g.comp_stride, h);
     h = fnv64(g.comp_ppc, sizeof g.comp_ppc, h);
@@ -204,6 +204,7 @@ bool HostPagePool::hold_page(const Hash64PageKey& k, Held& h) {
 }
 
 void HostPagePool::release_held(const Hash64PageKey& k) {
+    (void) k;   // M6-Win: the key is not needed to balance the guard count (MSVC C4100)
     std::lock_guard<std::mutex> lk(mu_);
     if (guards_ > 0) --guards_;
     evict_to_budget_locked();
