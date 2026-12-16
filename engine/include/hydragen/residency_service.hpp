@@ -173,6 +173,10 @@ public:
         int64_t async_commits = 0;
         int64_t async_deferred = 0;
         int64_t async_pending_swaps = 0;
+        // §416: the lookahead census counters are NOT here.  Stats is a member of ResidencyService, which
+        // CompositionHook embeds by value, so growing Stats would grow sizeof(CompositionHook) and move
+        // hydragen_v2_serve's .text (G1 forbids that).  The three counters live in the process-static
+        // LookaheadCounters below instead - same zero-on-the-shipped-path guarantee, no size change.
     };
 
     ResidencyService() = default;
@@ -186,9 +190,59 @@ public:
     const Config& config() const { return cfg_; }
     const Stats& stats() const { return st_; }
 
+    // ---- §416 M5-B Phase-1 (a): the lookahead hint hook -------------------------------------------
+    // A 100 %-accurate oracle probe of the CEILING a next-window predictor could buy: the caller hands
+    // the upcoming window's routed ids to the service before the epoch decision runs, and plan_adapt_law
+    // (a) refuses to offer a predicted resident as a victim and (b) adds a bounded boost
+    // (adapt_gain + adapt_floor) to a predicted non-resident's score so it can win a slot it would not
+    // win on trailing usage alone.  The boost is bounded and the plan stays inside max_swaps_per_epoch
+    // and the law's size-class legality (the slot is still the victim's own), so plan_rejects cannot
+    // move.  DEFAULT-NULL: la_ == nullptr leaves the shipped decision exactly as it is, with zero extra
+    // allocation and one never-taken branch per expert.  The caller owns the storage; it must outlive
+    // the decision.  ids must be sorted ascending and unique per layer.
+    struct LookaheadHint {
+        int32_t lo = -1, hi = -1;      ///< inclusive layer range the hint covers (-1 = inert)
+        const int32_t* off = nullptr;  ///< n_layers_+1 offsets into ids
+        const int32_t* ids = nullptr;  ///< per-layer predicted expert ids, sorted, unique
+    };
+    // §416: the lookahead census.  All three stay zero while the hint hook is default-null, which is the
+    // shipped path.  `hints_received` counts hints handed to set_lookahead_hint; `victims_protected` counts
+    // residents the adapt law skipped as victims because the hint predicted them for the upcoming window;
+    // `bonus_promoted` counts planned Swaps whose incoming expert cleared the floor/margin ONLY because of
+    // the hint's bounded boost.  PROCESS-STATIC (see the la_ note below): the probe runs one arm per
+    // process, and keeping them out of Stats keeps sizeof(ResidencyService) - and so serve's .text - fixed.
+    struct LookaheadCounters { int64_t hints_received = 0, victims_protected = 0, bonus_promoted = 0; };
+    static LookaheadCounters la_st_;
+    static LookaheadCounters lookahead_counters() { return la_st_; }
+    static void reset_lookahead_counters() { la_st_ = LookaheadCounters{}; }
+    void set_lookahead_hint(const LookaheadHint* h) { la_ = h; if (h) ++la_st_.hints_received; }
+    const LookaheadHint* lookahead_hint() const { return la_; }
+
+    /// §416: the routed ids note() just saw, mirrored to a probe observer.  Default-null: one
+    /// never-taken branch inside note(); the shipped path never sets it.
+    typedef void (*RouteObserver)(void* ctx, int32_t layer, const int32_t* ids, int64_t n);
+    void set_route_observer(RouteObserver fn, void* ctx) { ro_fn_ = fn; ro_ctx_ = ctx; }
+
+    /// §416: per-layer hit-rate accounting for the probe's census.  OFF by default: the vectors stay
+    /// empty, note_layer_hits early-exits, and the shipped path allocates nothing.  The probe enables
+    /// this after open() and reads the arrays at the arm verdict.
+    void enable_layer_hits();
+    void note_layer_hits(int32_t layer, int64_t hits, int64_t misses);
+    const std::vector<int64_t>& layer_hits() const { return layer_hit_; }
+    const std::vector<int64_t>& layer_misses() const { return layer_miss_; }
+
+    /// §416 unit seam: the adapt-law decision core over a caller-owned residency table, with no
+    /// ExpertCache (the cache is read only for the empty-slot stat, which the seam skips).  This is
+    /// EXACTLY the code epoch_window_end runs when adapt_law > 0 - plan_adapt_law calls this same
+    /// core - so the unit can prove protection, bounded promotion and victim/slot consistency
+    /// (the invariant that keeps plan_rejects at zero) without a tier or a GPU.
+    struct PlanRow { int32_t layer, victim, incoming, slot; };
+    bool plan_adapt_law_probe(std::vector<int32_t>& res, int64_t budget, std::vector<PlanRow>& out);
+
     /// One layer-window's routed ids (`n` rows x topk).  Cheap: a u32 histogram the swap decision reads.
     void note(int layer, const int32_t* ids, int64_t n, Origin o = Origin::Bulk) {
         if (!cfg_.enabled || layer < 0) return;
+        if (ro_fn_) ro_fn_(ro_ctx_, layer, ids, n);   // §416: default-null probe observer; one branch
         const bool win = (o == Origin::Window) && cfg_.window_ranking;
         uint32_t* c = &(win ? count_w_ : count_b_)[(size_t) layer * (size_t) n_expert_];
         for (int64_t i = 0; i < n; ++i) ++c[(size_t) ids[i]];
@@ -284,6 +338,10 @@ private:
     /// layer (the §316 spill law), so this pass needs no size-class index.
     bool plan_adapt_law(strata::core::ExpertCache& cache, std::vector<int32_t>& res,
                         int64_t budget, std::vector<Swap>& plan);
+    /// §416: the cache-free half of plan_adapt_law - the ranking, protection/boost and pairing over `res`
+    /// and usage_.  plan_adapt_law takes the empty-slot stat and then calls this; plan_adapt_law_probe
+    /// calls the same core, so the unit seam and the epoch cannot drift apart.
+    bool plan_adapt_law_core(std::vector<int32_t>& res, int64_t budget, std::vector<Swap>& plan);
     /// §331c: seed `prior_` once from the profile ranking (rank WITHIN each layer), never again.
     void seed_prior(const std::vector<std::pair<int32_t, int32_t>>& ranking);
     /// §331 integrity: re-read the device slots published at the PREVIOUS boundary and compare each against the
@@ -308,6 +366,16 @@ private:
     // nothing.  This is the comparator's `drive.d.usage`, and it is the whole difference: at cadence 32 the
     // §331c fixed-point score averages a turn, at cadence 1 this one tracks a token window.
     std::vector<float> usage_;
+    // §416 M5-B Phase-1: the lookahead hook state.  All inert by default - la_ null means plan_adapt_law
+    // runs the shipped ranking untouched; ro_fn_ null means note() does what it always did; the hit-rate
+    // vectors stay empty until a probe calls enable_layer_hits().  Nothing here allocates on the shipped path.
+    // PROCESS-STATIC for the same reason as the L3 state and the counters: CompositionHook embeds this service
+    // by value, so an instance member here would grow sizeof(CompositionHook) and move serve's .text.  The
+    // probe runs one arm per process, so process-global scope is the right lifetime; serve never arms these.
+    static const LookaheadHint* la_;   ///< non-owning; the caller keeps the arrays alive
+    static RouteObserver ro_fn_;
+    static void* ro_ctx_;
+    static std::vector<int64_t> layer_hit_, layer_miss_;   ///< [layer] routed-entry hit/miss census
     int64_t windows_ = 0;
     bool force_epoch_ = false;      ///< break_epoch: decide at the next window end
     int64_t force_swaps_ = 0;       ///< and raise that epoch's swap budget to at least this

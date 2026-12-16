@@ -1793,6 +1793,108 @@ static void test_paged_kv_slot_gen() {
     std::printf("[paged_kv slot_gen] done\n");
 }
 
+// §416 M5-B Phase-1 (c): the lookahead unit.  No tier, no GPU: the plan_adapt_law_probe seam runs the
+// EXACT epoch decision core (plan_adapt_law calls the same core) over a caller-owned residency table, so
+// protection, bounded promotion, the plan_rejects invariant (every planned victim still owns its slot)
+// and the default-OFF identity are all provable on the CPU.  Numbers below use the shipped defaults
+// (floor 2.0, gain 1.5, boost = gain + floor = 3.5).
+static void test_m5b_lookahead() {
+    std::printf("[m5b lookahead]\n");
+    // The lookahead counters are process-static (see residency_service.hpp); start from a clean slate so the
+    // checks below read only this test's activity even if another test touched the service.
+    ResidencyService::reset_lookahead_counters();
+    ResidencyService svc;
+    ResidencyService::Config c;
+    c.enabled = true;
+    svc.open(c, 2, 16);
+    // Layer 0: experts 0..7 resident in slots 0..7; layer 1: experts 8..15 in slots 8..15.
+    std::vector<int32_t> res(2 * 16, -1);
+    for (int e = 0; e < 8; ++e) res[(size_t) e] = e;
+    for (int e = 8; e < 16; ++e) res[(size_t) 16 + (size_t) e] = 8 + (e - 8);
+    auto sightings = [&](int layer, int32_t e, int n) {
+        std::vector<int32_t> v((size_t) n, e);
+        svc.note(layer, v.data(), (int64_t) n, ResidencyService::Origin::Window);
+    };
+    // Layer 0 usage: residents e0=4 e1=3 e2=2 e3=6 e4=7 e5=8 e6=9 e7=10; non-residents e9=5, e10=1.
+    sightings(0, 0, 4); sightings(0, 1, 3); sightings(0, 2, 2);
+    sightings(0, 3, 6); sightings(0, 4, 7); sightings(0, 5, 8); sightings(0, 6, 9); sightings(0, 7, 10);
+    sightings(0, 9, 5); sightings(0, 10, 1);
+    // (1) default-OFF: cand {e9:5.0}; victims ascending e2:2.0 e1:3.0 e0:4.0 ...; the one pair e9>=e2+1.5
+    //     promotes e9 into e2's slot.  No hint was ever set, so every lookahead counter stays zero.
+    std::vector<ResidencyService::PlanRow> p0;
+    {
+        std::vector<int32_t> r = res;
+        CHECK(svc.plan_adapt_law_probe(r, 400, p0), "m5b: default plan_adapt_law_probe failed");
+        CHECK(p0.size() == 1, "m5b: default plan is not the single shipped pair");
+        if (!p0.empty()) {
+            CHECK(p0[0].layer == 0 && p0[0].victim == 2 && p0[0].incoming == 9,
+                  "m5b: default pair is not e9 -> e2");
+            CHECK(r[(size_t) p0[0].layer * 16 + (size_t) p0[0].victim] == p0[0].slot,
+                  "m5b: planned victim no longer owns its slot (plan_rejects invariant)");
+        }
+        const ResidencyService::LookaheadCounters s = svc.lookahead_counters();
+        CHECK(s.hints_received == 0 && s.victims_protected == 0 && s.bonus_promoted == 0,
+              "m5b: lookahead counters moved with no hint armed");
+    }
+    // (2) hint {e0 (resident), e10 (non-resident, raw 1.0 < floor)} on layer 0 only:
+    //     e0 is protected (never a victim); e10 scores 1.0 + 3.5 = 4.5 and pairs with e1:3.0 (4.5 >= 4.5)
+    //     as a BONUS promotion; e9 still pairs with e2.  Two rows, both slot-consistent.
+    std::vector<int32_t> hids = {0, 10};
+    std::vector<int32_t> off = {0, 2, 2};
+    ResidencyService::LookaheadHint hint;
+    hint.lo = 0; hint.hi = 0; hint.off = off.data(); hint.ids = hids.data();
+    std::vector<ResidencyService::PlanRow> p1;
+    {
+        const int64_t vp0 = svc.lookahead_counters().victims_protected, bp0 = svc.lookahead_counters().bonus_promoted;
+        svc.set_lookahead_hint(&hint);
+        CHECK(svc.lookahead_counters().hints_received == 1, "m5b: hints_received did not count the set");
+        std::vector<int32_t> r = res;
+        CHECK(svc.plan_adapt_law_probe(r, 400, p1), "m5b: hinted plan_adapt_law_probe failed");
+        svc.set_lookahead_hint(nullptr);
+        CHECK(svc.lookahead_counters().victims_protected - vp0 == 1, "m5b: e0 was not protected exactly once");
+        CHECK(svc.lookahead_counters().bonus_promoted - bp0 == 1, "m5b: e10 was not counted as one bonus promotion");
+        CHECK(p1.size() == 2, "m5b: hinted plan is not the expected two pairs");
+        bool saw_e9 = false, saw_e10 = false;
+        for (auto& row : p1) {
+            CHECK(r[(size_t) row.layer * 16 + (size_t) row.victim] == row.slot,
+                  "m5b: hinted plan broke the victim/slot invariant");
+            if (row.incoming == 9) { saw_e9 = true; CHECK(row.victim == 2, "m5b: e9 left e2's slot"); }
+            if (row.incoming == 10) { saw_e10 = true; CHECK(row.victim == 1, "m5b: e10 did not take e1's slot"); }
+        }
+        CHECK(saw_e9 && saw_e10, "m5b: hinted plan lost a predicted pair");
+    }
+    // (3) bounded: budget 1 keeps the highest-GAIN pair only (e9 gain 3.0 over e10 gain 1.5) - the hint
+    //     never grows the plan past max_swaps_per_epoch.
+    std::vector<ResidencyService::PlanRow> p2;
+    {
+        svc.set_lookahead_hint(&hint);
+        std::vector<int32_t> r = res;
+        CHECK(svc.plan_adapt_law_probe(r, 1, p2), "m5b: capped plan_adapt_law_probe failed");
+        svc.set_lookahead_hint(nullptr);
+        CHECK(p2.size() == 1 && p2[0].incoming == 9, "m5b: the swap budget did not bound the hinted plan");
+    }
+    // (4) default-OFF identity: with the hint cleared, the plan is row-for-row the shipped plan again.
+    std::vector<ResidencyService::PlanRow> p3;
+    {
+        std::vector<int32_t> r = res;
+        CHECK(svc.plan_adapt_law_probe(r, 400, p3), "m5b: re-armed default probe failed");
+        CHECK(p3.size() == p0.size(), "m5b: the disarmed plan diverged from the shipped plan");
+        for (size_t i = 0; i < p3.size() && i < p0.size(); ++i) {
+            CHECK(p3[i].layer == p0[i].layer && p3[i].victim == p0[i].victim &&
+                  p3[i].incoming == p0[i].incoming && p3[i].slot == p0[i].slot,
+                  "m5b: the disarmed plan is not byte-identical to the shipped plan");
+        }
+    }
+    // (5) the per-layer hit census is inert until enabled, and counts once it is.
+    CHECK(svc.layer_hits().empty(), "m5b: layer hit census allocated while OFF");
+    svc.enable_layer_hits();
+    svc.note_layer_hits(0, 1, 1);
+    CHECK(svc.layer_hits().size() == 2 && svc.layer_hits()[0] == 1 && svc.layer_misses()[0] == 1,
+          "m5b: layer hit census did not record");
+    CHECK(svc.layer_hits()[1] == 0, "m5b: layer hit census leaked across layers");
+    svc.close();
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1810,6 +1912,7 @@ int unit_tests() {
     test_m3_batch_auto_guard();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
+    test_m5b_lookahead();
     test_state_io_service();
     test_basin_kv();
     test_m2c_host_experts();
@@ -6182,6 +6285,10 @@ struct M5aArm {
     int streams = 4;      // total active streams
     int ctx = 8192;       // prompt cells per stream, read through bulk_prefill
     bool pingpong = false;
+    // §416 M5-B: the oracle arm's mechanism settings.  Defaults keep every §366/§367/§368 m5a arm exactly
+    // as it was: no hint range, no L3 prefetch.
+    int hint_lo = -1, hint_hi = -1;   // residency-hint layer range (-1 = hint never armed)
+    bool l3 = false;                  // arm the L3 prefetch callback
 };
 static bool m5a_arm_for(const std::string& a, M5aArm& out) {
     const std::string k = (a.compare(0, 5, "m5a-") == 0) ? a.substr(5) : a;   // accept the slug or the short name
@@ -6194,9 +6301,78 @@ static bool m5a_arm_for(const std::string& a, M5aArm& out) {
     return true;
 }
 
+// ---- §416 M5-B Phase-1: the oracle-ceiling probe on the §366 ping-pong body ------------------------------
+// The oracle is a 100 %-accurate, zero-compute UPPER bound: the probe first REPLAYS the exact timed
+// workload once with every mechanism OFF (the capture pass), recording the routed ids the shipped census
+// tap actually saw - window by window, layer by layer.  Arithmetic is residency-independent (the frozen
+// oracle config makes GPU hits and CPU-pool experts bit-identical, composition.hpp header law), so the
+// replay produces the same routing, and the recorded trace can be handed back as the hint/prefetch input
+// with zero predictor cost.  If the oracle cannot beat the shipped tier by the bar, no real predictor can,
+// and the stage is killed at Phase 1 with zero MLP training spend.
+struct M5bTrace {
+    std::vector<std::vector<std::vector<int32_t>>> win;   // [window][layer] = routed ids (duplicates kept)
+    int cur = -1;                                          // window being recorded (-1 = observer inert)
+};
+static void m5b_route_observer(void* ctx, int32_t layer, const int32_t* ids, int64_t n) {
+    M5bTrace* t = static_cast<M5bTrace*>(ctx);
+    if (t->cur < 0 || layer < 0 || layer >= (int32_t) t->win[0].size()) return;
+    std::vector<int32_t>& v = t->win[(size_t) t->cur][(size_t) layer];
+    v.insert(v.end(), ids, ids + n);
+}
+struct M5bL3Ctx { const M5bTrace* tr = nullptr; int win = -1; };
+static bool m5b_l3_predict(void* ctx, int32_t layer, const int32_t** ids, int64_t* n) {
+    const M5bL3Ctx* c = static_cast<const M5bL3Ctx*>(ctx);
+    if (!c->tr || c->win < 0 || layer < 0 || layer >= (int32_t) c->tr->win[0].size()) return false;
+    const std::vector<int32_t>& v = c->tr->win[(size_t) c->win][(size_t) layer];
+    if (v.empty()) return false;
+    *ids = v.data();
+    *n = (int64_t) v.size();
+    return true;
+}
+struct M5bHintBuf {
+    std::vector<int32_t> off;   // n_layers+1 offsets into ids
+    std::vector<int32_t> ids;   // per-layer sorted unique predicted ids
+    ResidencyService::LookaheadHint h;
+};
+static void m5b_build_hint(M5bHintBuf& hb, const std::vector<std::vector<int32_t>>& win,
+                           int lo, int hi, int64_t n_layers) {
+    hb.off.assign((size_t) n_layers + 1, 0);
+    hb.ids.clear();
+    for (int64_t L = 0; L < n_layers; ++L) {
+        if (L >= lo && L <= hi) {
+            const std::vector<int32_t>& v = win[(size_t) L];
+            const ptrdiff_t b = (ptrdiff_t) hb.ids.size();
+            hb.ids.insert(hb.ids.end(), v.begin(), v.end());
+            std::sort(hb.ids.begin() + b, hb.ids.end());
+            hb.ids.erase(std::unique(hb.ids.begin() + b, hb.ids.end()), hb.ids.end());
+        }
+        hb.off[(size_t) L + 1] = (int32_t) hb.ids.size();
+    }
+    hb.h.lo = lo;
+    hb.h.hi = hi;
+    hb.h.off = hb.off.data();
+    hb.h.ids = hb.ids.data();
+}
+// The §416 arm table.  Shape is the exact §350/§366 pp2x2 workload (2 hooks x T=2 x 4 streams, ctx 8192)
+// plus the u4 diagnostic; only the mechanism columns differ.  res-all uses an open-ended hi so the range
+// never hardcodes the layer count.
+static bool m5b_arm_for(const std::string& a, M5aArm& out) {
+    const std::string k = (a.compare(0, 5, "g356-") == 0) ? a.substr(5) : a;
+    if (k == "base")      out = {"g356-base",     2, 2, 4, 8192, true,  -1, -1,       false};
+    else if (k == "l3")   out = {"g356-l3",       2, 2, 4, 8192, true,  -1, -1,       true};
+    else if (k == "res-tail") out = {"g356-res-tail", 2, 2, 4, 8192, true, 42, 47,    false};
+    else if (k == "res-all")  out = {"g356-res-all",  2, 2, 4, 8192, true, 0, 1 << 30, false};
+    else if (k == "both")     out = {"g356-both",     2, 2, 4, 8192, true, 42, 47,    true};
+    else if (k == "u4")       out = {"g356-u4",       1, 4, 4, 8192, false, -1, -1,   false};
+    else if (k == "u4-both")  out = {"g356-u4-both",  1, 4, 4, 8192, false, 42, 47,   true};
+    else return false;
+    return true;
+}
+
 int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_names, int64_t ctx_ovr,
-                   int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk, bool compare,
-                   bool shared_streams_ovr = false) {
+                   int64_t warmup, int64_t timed, int64_t bulk_rows, bool hits, bool gpu_topk,
+                   bool compare, bool shared_streams_ovr = false,
+                   bool m5b = false, bool same_ids = false) {
     std::printf("== 350 M5-A ping-pong probe: phase=%s arms=[", compare ? "parity" : "arm");
     for (size_t i = 0; i < arm_names.size(); ++i) std::printf("%s%s", i ? "," : "", arm_names[i].c_str());
     std::printf("] ctx=%lld warmup=%lld timed=%lld bulk=%lld hits=%d gpu_topk=%d gdn=%s shared_streams=%d ==\n",
@@ -6207,7 +6383,14 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     std::vector<M5aArm> arms;
     for (auto& a : arm_names) {
         M5aArm ar;
-        if (!m5a_arm_for(a, ar)) { std::printf("unknown arm %s (u4 | s2x2 | pp2x2 | u8 | pp2x4)\n", a.c_str()); return 2; }
+        // §416: the m5b arms carry mechanism columns (hint range, l3), so they parse through their own table.
+        const bool known = m5b ? m5b_arm_for(a, ar) : m5a_arm_for(a, ar);
+        if (!known) {
+            std::printf("unknown arm %s (%s)\n", a.c_str(),
+                        m5b ? "base | l3 | res-tail | res-all | both | u4 | u4-both"
+                            : "u4 | s2x2 | pp2x2 | u8 | pp2x4");
+            return 2;
+        }
         if (ctx_ovr > 0) ar.ctx = (int) ctx_ovr;
         arms.push_back(ar);
     }
@@ -6282,7 +6465,11 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // own RoPE tables, opens its own PLE shard and sizes its window at kWindowMaxT = 16.  hookB is the
     // borrower: the same pool, the same RoPE tables, the same PLE shard, and a 4-row window.
     int64_t max_cells = 0;
-    for (auto& ar : arms) max_cells = std::max(max_cells, (int64_t) ar.ctx + timed + warmup + 128);
+    // §416: the m5b probe runs a capture pass (warmup+timed windows) BEFORE the replay, and the capture's
+    // claimed decode pages stay in held_new until arm teardown, so the pool must fund TWO decode passes.
+    // Without this the replay's claim_page would run the pool dry at the 288-window probe size.
+    const int64_t m5b_extra = m5b ? (warmup + timed) : 0;
+    for (auto& ar : arms) max_cells = std::max(max_cells, (int64_t) ar.ctx + timed + warmup + m5b_extra + 128);
     max_cells = (max_cells + 63) / 64 * 64;
 
     CompositionHook hookA, hookB;
@@ -6309,7 +6496,12 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // shipped default so the board reads the policy the server actually runs.
     // The parity invocation (compare) stays on the STATIC tier verbatim: Gate 2 scores bit-exact arithmetic, and
     // a tier that moves between the two postures would score the swap schedule instead of the numbers.
-    if (!compare) hcfg.residency.enabled = true;
+    // §416 exception: the m5b parity arms run the SHIPPED law (residency ON, budget 400 per the contract) on
+    // every arm - the oracle arms differ ONLY in the residency schedule, and the parity question is precisely
+    // whether that schedule can move arithmetic.  It must not (the frozen oracle config makes the GPU hit path
+    // and the CPU pool path bit-identical), so residency ON is the strongest form of the test.
+    if (!compare || m5b) hcfg.residency.enabled = true;
+    if (m5b) hcfg.residency.max_swaps_per_epoch = 400;
     if (!hookA.open(mc, kv, states, hcfg, err)) { std::printf("HOOK A OPEN FAIL: %s\n", err.c_str()); return 2; }
 
     CompositionHook::Config bcfg = hcfg;
@@ -6321,8 +6513,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // §367: ONE ResidencyService per tier.  hookB feeds hookA's histogram (so all 4 or 8 streams of every arm
     // count into the same census) and never fires a swap of its own; the probe reloads hookB's residency view
     // whenever hookA's epoch count advances.  Left untouched for the parity invocation, where residency is off
-    // on both hooks and the static tier stays verbatim.
-    if (!compare) {
+    // on both hooks and the static tier stays verbatim.  §416: the m5b parity keeps the single-owner posture
+    // with residency ON (see above) - hookB still never fires a swap.
+    if (!compare || m5b) {
         bcfg.residency.enabled = false;
         bcfg.shared_res_svc = hookA.residency_service();
     }
@@ -6578,9 +6771,16 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     for (const M5aArm& ar : arms) {
         std::printf("\n---- arm %s: hooks %d, %d rows per lane, %d streams, ctx %d, pingpong %d ----\n",
                     ar.slug, ar.hooks, ar.rows, ar.streams, ar.ctx, (int) ar.pingpong);
+        // §416: the lookahead counters are process-static, so --m5b-parity (five arms in one process) must
+        // zero them per arm or arm 2 would report arm 1's activity too.  The probe runs one arm per process,
+        // where this is a no-op.  The layer-hit census is scored as a delta (lh0/lm0), so it needs no reset.
+        if (m5b) ResidencyService::reset_lookahead_counters();
         M5aResult R;
         R.arm = ar;
-        const int64_t id_base = (int64_t) results.size() * 10;   // distinct ids per arm in one process
+        // §416: the m5b parity runs every arm on the SAME stream-id block (each arm unbinds its streams
+        // before the next arm binds them), so the parity pairing is literally same-keys, not just
+        // same-position.  The m5a multi-arm posture keeps its distinct per-arm blocks untouched.
+        const int64_t id_base = same_ids ? 0 : (int64_t) results.size() * 10;   // distinct ids per arm in one process
         std::vector<M5aLane> lanes;
         for (int h = 0; h < ar.hooks; ++h) {
             M5aLane ln;
@@ -6683,7 +6883,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         // Swap whose victim no longer owned the named slot (resprobe-s2x2: plan_rejects 1241, 941 swaps dropped,
         // hookA 40.71 pct vs hookB 44.90 pct in the same arm) - the entire -8.57 pp u4-vs-2-lane gap.  Both views
         // are reloaded from ExpertCache verbatim here, after ALL bulk work completes and before warmup window 0.
-        if (!compare) {
+        // §416: the m5b parity runs residency ON (the oracle arms differ only in schedule), so it needs this
+        // refresh too - hookB's borrowed view must be current before warmup or the stale-res_ bug returns.
+        if (!compare || m5b) {
             hookA.refresh_residency();
             if (ar.hooks == 2) hookB.refresh_residency();
             std::printf("[m5a residency] %s post-prefill refresh: A res_epochs %lld res_swaps %lld  "
@@ -6780,8 +6982,91 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             return true;
         };
 
+        // ---- §416: the oracle capture pass + replay reset -------------------------------------------------
+        // Run the exact warmup+timed window sequence ONCE with every mechanism OFF, recording the routed
+        // ids the shipped census tap actually saw, then rewind the streams to the prompt boundary and
+        // replay the same sequence with the arm's oracle mechanisms armed.  The replay's routing equals
+        // the capture's routing by construction (arithmetic is residency-independent; G2's bit-exact parity
+        // is the empirical proof), so the trace is a 100 %-accurate, zero-compute prediction.
+        M5bTrace trace;
+        std::vector<M5bHintBuf> hints;
+        M5bL3Ctx l3ctx;
+        std::vector<int64_t> lh0, lm0;
+        if (m5b) {
+            const int64_t total = warmup + timed;
+            // The prompt-boundary snapshot the replay restores (see the rewind note below).
+            std::map<int64_t, std::vector<PageId>> snap_sealed, snap_cur;
+            std::map<int64_t, std::vector<uint64_t>> snap_keys;
+            for (auto& ln : lanes)
+                for (int64_t id : ln.ids) {
+                    const M5aStream& r = runs[id];
+                    snap_sealed[id] = r.sealed;
+                    snap_cur[id] = r.cur;
+                    snap_keys[id] = r.keys;
+                }
+            trace.win.assign((size_t) total, std::vector<std::vector<int32_t>>((size_t) n_layers));
+            ResidencyService* svc = hookA.residency_service();
+            svc->enable_layer_hits();
+            svc->set_route_observer(m5b_route_observer, &trace);
+            for (int64_t w = 0; w < total; ++w) {
+                trace.cur = (int) w;
+                if (!one_step(false, false)) {
+                    std::printf("capture step %lld failed: %s\n", (long long) w, err.c_str());
+                    return 2;
+                }
+            }
+            trace.cur = -1;
+            svc->set_route_observer(nullptr, nullptr);
+            int64_t traced = 0;
+            for (auto& wl : trace.win) for (auto& v : wl) traced += (int64_t) v.size();
+            std::printf("[%s] m5b capture windows %lld routed_entries %lld\n", ar.slug,
+                        (long long) total, (long long) traced);
+            if (ar.hint_hi >= 0) {
+                hints.resize((size_t) total);
+                for (int64_t w = 0; w < total; ++w)
+                    m5b_build_hint(hints[(size_t) w], trace.win[(size_t) w], ar.hint_lo, ar.hint_hi, n_layers);
+            }
+            // Rewind to the prompt boundary for the replay.  The capture pass advanced pos and claimed+sealed
+            // decode pages; a replay that only reset pos/toks would push a page table holding BOTH the capture's
+            // decode pages and the replay's, corrupting the logical-page -> PageId mapping.  So the prompt-boundary
+            // state (sealed/cur/keys/toks/pos) is snapshotted before capture and restored verbatim here.  The
+            // capture's claimed pages stay in held_new (arm teardown releases them); the replay re-claims fresh
+            // pages and re-seals against the SAME keys, so it walks a clean table.
+            for (auto& ln : lanes)
+                for (int64_t id : ln.ids) {
+                    M5aStream& r = runs[id];
+                    r.pos = r.prompt_len;
+                    r.toks.resize((size_t) r.prompt_len + 1);
+                    r.sealed = snap_sealed[id];
+                    r.cur = snap_cur[id];
+                    r.keys = snap_keys[id];
+                    if (!push_tables(ln, id)) { std::printf("m5b replay push_tables failed\n"); return 2; }
+                }
+            hookA.refresh_residency();
+            if (ar.hooks == 2) hookB.refresh_residency();
+            if (ar.l3) {
+                l3ctx.tr = &trace;
+                hookA.set_l3_prefetch(m5b_l3_predict, &l3ctx);
+                if (ar.hooks == 2) hookB.set_l3_prefetch(m5b_l3_predict, &l3ctx);
+            }
+        }
+        // Arm the oracle for replay window g: the residency decision at the END of window g consumes the
+        // hint for window g+1 (the swaps it plans serve that window), and the L3 prefetch consumes the
+        // trace for window g itself (the pool reads those blobs later in the SAME window).
+        int64_t m5b_win = 0;
+        auto arm_m5b_window = [&]() {
+            if (!m5b) return;
+            if (ar.hint_hi >= 0) {
+                ResidencyService* svc = hookA.residency_service();
+                if (m5b_win + 1 < (int64_t) hints.size()) svc->set_lookahead_hint(&hints[(size_t) m5b_win + 1].h);
+                else svc->set_lookahead_hint(nullptr);
+            }
+            if (ar.l3) l3ctx.win = (m5b_win < (int64_t) trace.win.size()) ? (int) m5b_win : -1;
+            ++m5b_win;
+        };
         // warmup windows (never recorded): the capture law runs here, serially, lane A then lane B.
         for (int64_t w = 0; w < warmup; ++w) {
+            arm_m5b_window();
             if (!one_step(false, false)) {
                 // Ask the CUDA question at the failure site: a capture refusal or a failed event record is
                 // usually the FIRST call that notices an async fault from further back, and the string is the
@@ -6794,14 +7079,28 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         // the anatomy snapshot: everything below is the delta across the timed phase only
         const CompositionHook::Tele tA0 = hookA.tele(), tB0 = hookB.tele();
         const CompositionHook::Stats sA0 = hookA.stats(), sB0 = hookB.stats();
+        if (m5b) {   // §416: the per-layer hit census is scored across the TIMED phase only
+            lh0 = hookA.residency_service()->layer_hits();
+            lm0 = hookA.residency_service()->layer_misses();
+        }
         const auto clock0 = std::chrono::steady_clock::now();
         for (int64_t w = 0; w < timed; ++w) {
+            arm_m5b_window();
             if (!one_step(true, w + 1 == timed)) {
                 std::printf("timed step %lld failed: %s\n", (long long) w, err.c_str());
                 return 2;
             }
         }
         R.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clock0).count();
+        // §416: stop the oracle before the anatomy is read - the hint is cleared and the prefetch helper is
+        // joined, so no mechanism is live while the arm tears down or the next arm opens.
+        if (m5b) {
+            hookA.residency_service()->set_lookahead_hint(nullptr);
+            if (ar.l3) {
+                hookA.set_l3_prefetch(nullptr, nullptr);
+                if (ar.hooks == 2) hookB.set_l3_prefetch(nullptr, nullptr);
+            }
+        }
         R.windows = timed;
         R.rows = timed * ar.streams;
         R.per_step = R.wall_ms / (double) timed;
@@ -6879,6 +7178,37 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                         ar.slug, (long long) rA.epochs, (long long) rA.swaps, (long long) rA.copy_bytes,
                         (long long) rA.windows_seen, (long long) rB.epochs, (long long) rB.swaps,
                         (long long) rB.copy_bytes, (long long) rB.windows_seen);
+        }
+        // §416: the oracle mechanism census.  hints_received/victims_protected/bonus_promoted are the
+        // ResidencyService's own counters (zero on base/l3 by construction); the l3_* line is the hook's
+        // prefetch counters summed over both lanes; the layer_hit line is the per-layer routed-entry hit
+        // census delta across the timed phase, overall and over the L42-47 tail the res-tail arm covers.
+        if (m5b) {
+            const ResidencyService& svc = *hookA.residency_service();
+            const ResidencyService::LookaheadCounters lc = ResidencyService::lookahead_counters();
+            std::printf("[%s] lookahead hints_received %lld victims_protected %lld bonus_promoted %lld\n",
+                        ar.slug, (long long) lc.hints_received,
+                        (long long) lc.victims_protected, (long long) lc.bonus_promoted);
+            // The L3 counters are process-static (shared by both lanes), so read them ONCE - summing
+            // hookA + hookB would double-count the same atomics.
+            const CompositionHook::L3PrefetchStats l3a = hookA.l3_prefetch_stats();
+            std::printf("[%s] l3_prefetched_blobs %lld l3_prefetch_bytes_mib %lld l3_prefetch_skipped %lld\n",
+                        ar.slug, (long long) l3a.blobs,
+                        (long long) l3a.bytes_mib, (long long) l3a.skipped);
+            const std::vector<int64_t>& lh = svc.layer_hits();
+            const std::vector<int64_t>& lm = svc.layer_misses();
+            int64_t h_all = 0, m_all = 0, h_tail = 0, m_tail = 0;
+            for (size_t L = 0; L < lh.size() && L < lm.size(); ++L) {
+                const int64_t dh = lh[L] - (L < lh0.size() ? lh0[L] : 0);
+                const int64_t dm = lm[L] - (L < lm0.size() ? lm0[L] : 0);
+                h_all += dh; m_all += dm;
+                if (L >= 42 && L <= 47) { h_tail += dh; m_tail += dm; }
+            }
+            const double pct_all = (h_all + m_all) ? 100.0 * (double) h_all / (double) (h_all + m_all) : 0.0;
+            const double pct_tail = (h_tail + m_tail) ? 100.0 * (double) h_tail / (double) (h_tail + m_tail) : 0.0;
+            std::printf("[%s] layer_hit overall %.4f pct (hit %lld miss %lld)  tail_L42_47 %.4f pct "
+                        "(hit %lld miss %lld)\n", ar.slug, pct_all, (long long) h_all, (long long) m_all,
+                        pct_tail, (long long) h_tail, (long long) m_tail);
         }
         // The lane walls are the overlap evidence.  wall_ms is the elapsed step wall; hostA/hostB are what
         // each lane's own window took.  Serial: wall ~= hostA + hostB.  Overlapped: wall ~= max(hostA, hostB).
@@ -6988,7 +7318,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     // the logit comparison never ran, which printed the vacuous "tokens 0/0  max_abs_diff 0.000e+00". Pair by
     // POSITION within the arm instead - the arms are the same shape and the same stream order - with an
     // equal-count guard, and print both id blocks so the pairing is auditable straight from the log.
-    if (compare && results.size() >= 2) {
+    if (compare && !m5b && results.size() >= 2) {
         const M5aResult& a = results[0];      // serial 2xT=2
         const M5aResult& b = results[1];      // ping-pong 2xT=2
         auto pos_ids = [](const M5aResult& R) {
@@ -7057,6 +7387,67 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
             std::printf("[m5a report-only] 2xT=2 vs unified T=4: tokens %lld/%lld (%.2f pct)  final-logits "
                         "rel_L2 %.3e  (report-only: the nt=2 vs nt=4 Default pool arithmetic differs)\n",
                         (long long) same, (long long) n, n ? 100.0 * (double) same / (double) n : 0.0, rel);
+        }
+    }
+
+    // ---- §416 Gate 2: the m5b parity table --------------------------------------------------------------
+    // base vs every oracle arm, paired by POSITION over identical stream-id blocks (same_ids=true puts all
+    // arms on ids 0..rows-1, so the pairing is same-keys as well as same-position).  The oracle arms move
+    // ONLY the residency schedule and the L3 cache state; tokens must match 256/256 and final logits must
+    // read 0.000e+00.  An ID-COUNT MISMATCH line means the parity could not be evaluated - never a pass.
+    if (m5b && compare && results.size() >= 2) {
+        auto pos_ids = [](const M5aResult& R) {
+            std::vector<int64_t> v;
+            for (auto& kv : R.gen) v.push_back(kv.first);
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        const M5aResult& a = results[0];
+        const std::vector<int64_t> ia = pos_ids(a);
+        std::printf("[m5b parity ids] arm base %s ids", a.arm.slug);
+        for (int64_t x : ia) std::printf(" %lld", (long long) x);
+        std::printf("  paired_by_position 1  counts %zu\n", ia.size());
+        for (size_t j = 1; j < results.size(); ++j) {
+            const M5aResult& b = results[j];
+            const std::vector<int64_t> ib = pos_ids(b);
+            int64_t tok_total = 0, tok_same = 0;
+            double max_abs = 0.0;
+            const size_t npair = (ia.size() == ib.size()) ? ia.size() : 0;
+            if (npair == 0) {
+                std::printf("[m5b parity] ID-COUNT MISMATCH %zu vs %zu - parity cannot be evaluated\n",
+                            ia.size(), ib.size());
+                continue;
+            }
+            for (size_t k = 0; k < npair; ++k) {
+                auto ka = a.gen.find(ia[k]), kb = b.gen.find(ib[k]);
+                if (ka == a.gen.end() || kb == b.gen.end()) continue;
+                const std::vector<int32_t>& ta = ka->second;
+                const std::vector<int32_t>& tb = kb->second;
+                tok_total += (int64_t) std::min(ta.size(), tb.size());
+                for (size_t i = 0; i < std::min(ta.size(), tb.size()); ++i) if (ta[i] == tb[i]) ++tok_same;
+                auto fa = a.final_rows.find(ia[k]), fb = b.final_rows.find(ib[k]);
+                if (fa == a.final_rows.end() || fb == b.final_rows.end()) continue;
+                for (size_t i = 0; i < std::min(fa->second.size(), fb->second.size()); ++i) {
+                    const double d = std::fabs((double) fa->second[i] - (double) fb->second[i]);
+                    if (d > max_abs) max_abs = d;
+                }
+            }
+            std::printf("[m5b parity] %s vs base: tokens %lld/%lld exact  final-logits max_abs_diff %.3e\n",
+                        b.arm.slug, (long long) tok_same, (long long) tok_total, max_abs);
+        }
+    }
+
+    // ---- §416 Step 3a: the oracle ratio line (only when base and an oracle arm share a process) --------
+    // The board law is one arm per process, so the harness computes ratios across logs; this line fires for
+    // any multi-arm invocation and keeps the ratio arithmetic inside the engine, not in a scorer guess.
+    if (m5b && !compare) {
+        const M5aResult* base = nullptr;
+        for (auto& R : results) if (std::string(R.arm.slug) == "g356-base") base = &R;
+        if (base) for (auto& R : results) {
+            if (std::string(R.arm.slug) == "g356-base") continue;
+            const double ratio = R.tok_s / base->tok_s;
+            std::printf("[g356 verdict] %s_tok_s %.4f base_tok_s %.4f ratio_vs_base %.4f\n",
+                        R.arm.slug, R.tok_s, base->tok_s, ratio);
         }
     }
 
@@ -8709,6 +9100,12 @@ int main(int argc, char** argv) {
     int64_t m5a_bulk = 2048;    // prompt cells per bulk_prefill chunk
     bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
     bool m5a_shared_streams = false;   // §351: hookB borrows hookA's streams_map (351 Gate 3 core_test arm)
+    // §416 (356 M5-B) oracle probe knobs: inert unless --m5b-lookahead-probe / --m5b-parity is on the
+    // command line.  The workload law is the exact §350 one: 4 streams, ctx 8192 (the arm's own, so
+    // m5a_ctx stays 0), 288 timed windows, adapt_law = 1 (forced inside the service), gpu_topk = 1;
+    // warmup/bulk/topk ride the m5a knobs above.
+    std::vector<std::string> m5b_arms;
+    int64_t m5b_timed = 288;
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
     std::string m2a_park = "/tmp/m2a-probe-park";
     int64_t m2a_bulk = 64;
@@ -8818,6 +9215,20 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::printf("--m5a-parity wants comma-separated token files\n"); return 2; }
             decode_spec = argv[++i];
             mode = "--m5a-parity";
+        } else if (a == "--m5b-lookahead-probe") { // §416 356 M5-B: the oracle ceiling arms (one arm per process)
+            if (i + 1 >= argc) { std::printf("--m5b-lookahead-probe wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--m5b-lookahead-probe";
+        } else if (a == "--m5b-parity") {          // §416 Gate 2: base vs every oracle arm in ONE process
+            if (i + 1 >= argc) { std::printf("--m5b-parity wants comma-separated token files\n"); return 2; }
+            decode_spec = argv[++i];
+            mode = "--m5b-parity";
+        } else if (a == "--m5b-arm") {             // §416: base|l3|res-tail|res-all|both|u4|u4-both (repeatable)
+            if (i + 1 >= argc) { std::printf("--m5b-arm wants base|l3|res-tail|res-all|both|u4|u4-both\n"); return 2; }
+            m5b_arms.push_back(argv[++i]);
+        } else if (a == "--m5b-timed") {
+            if (i + 1 >= argc) { std::printf("--m5b-timed wants a window count\n"); return 2; }
+            m5b_timed = std::atoll(argv[++i]);
         } else if (a == "--co") {                 // which M3-1 probe: 1 or 2
             if (i + 1 >= argc) { std::printf("--co wants 1 or 2\n"); return 2; }
             co_phase = std::atoi(argv[++i]);
@@ -8934,6 +9345,19 @@ int main(int argc, char** argv) {
         return m5a_probe_mode(decode_spec, {"s2x2", "pp2x2", "u4"}, m5a_ctx, m5a_warmup, m5a_timed, m5a_bulk,
                               hits, m5a_topk, true, m5a_shared_streams);
     }
+    if (mode == "--m5b-lookahead-probe") {
+        // §416 Step 3a: the oracle ceiling arms on the exact §350 workload, one arm per process.
+        if (m5b_arms.empty()) m5b_arms.push_back("both");
+        return m5a_probe_mode(decode_spec, m5b_arms, m5a_ctx, m5a_warmup, m5b_timed, m5a_bulk,
+                              hits, m5a_topk, false, m5a_shared_streams, true, false);
+    }
+    if (mode == "--m5b-parity") {
+        // §416 Gate 2: base plus every oracle arm in ONE process, all on the same stream-id block and the
+        // same shipped residency law; 4 streams x 64 timed windows = the registered 256 tokens.
+        return m5a_probe_mode(decode_spec, {"base", "l3", "res-tail", "res-all", "both"}, m5a_ctx,
+                              m5a_warmup, 64, m5a_bulk, hits, m5a_topk, true, m5a_shared_streams,
+                              true, true);
+    }
     std::printf("usage: hydragen_v2_core_test [--gdn-state bf16|fp32] [--pack DIR] [--native GGUF] [--ple GGUF] "
                 "[--expert-profile FILE] --unit | --gate1 | --gate2 | --gate4 | --model-gates | "
                 "--decode FILES [--max-new N] [--logits-out PATH] [--hits] [--prefill-chunk N] [--bulk-prefill N] | "
@@ -8946,7 +9370,10 @@ int main(int argc, char** argv) {
                 "--m2b-basinkv-probe [--m2b-bulk N] [--m2b-ctx N] [--m2b-hot N] "
                 "[--m2b-spill-after N] [--m2b-host-mib N] | "
                 "--m2c-host-tier-probe [--m2c-phase 0|1|2|3] [--m2c-pin-mib N] [--m2c-prompt N] "
-                "[--m2c-decode N] [--m2c-windows N]\n");
+                "[--m2c-decode N] [--m2c-windows N] | "
+                "--m5b-lookahead-probe FILES [--m5b-arm base|l3|res-tail|res-all|both|u4|u4-both] "
+                "[--m5b-timed 288] [--m5a-warmup N] [--m5a-bulk N] [--m5a-gpu-topk 0|1] | "
+                "--m5b-parity FILES [--m5a-warmup N] [--m5a-bulk N]\n");
     return 2;
 }
 

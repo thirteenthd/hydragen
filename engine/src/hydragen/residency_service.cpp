@@ -18,6 +18,15 @@ namespace hydragen {
 
 namespace sc = strata::core;
 
+// §416 M5-B Phase-1 (a): the process-static lookahead hook state (see residency_service.hpp for why static -
+// CompositionHook embeds ResidencyService by value, so an instance member would move serve's .text).  All
+// start inert: null hint, null observer, empty hit census, zero counters.  Defined once here.
+const ResidencyService::LookaheadHint* ResidencyService::la_ = nullptr;
+ResidencyService::RouteObserver ResidencyService::ro_fn_ = nullptr;
+void* ResidencyService::ro_ctx_ = nullptr;
+std::vector<int64_t> ResidencyService::layer_hit_, ResidencyService::layer_miss_;
+ResidencyService::LookaheadCounters ResidencyService::la_st_{};
+
 namespace {
 // §330 P0: host-phase clock for the epoch pass.  Cheap (two clock reads per phase) and only ever summed, so it
 // can sit inside the per-swap loop without moving the number it measures.
@@ -188,6 +197,9 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     usage_.clear();
     if (cfg_.enabled && cfg_.adapt_law > 0)
         usage_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0f);
+    // §416: a re-open starts the lookahead instruments inert again (the probe re-arms them itself).
+    layer_hit_.clear();
+    layer_miss_.clear();
 }
 
 void ResidencyService::close() {
@@ -1081,31 +1093,65 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
     // worst case instead, so an underfill shows up on the pass line instead of being inferred from the census.
     const int64_t empties = cache.slots() - cache.resident();
     if (empties > st_.law_empty_slots) st_.law_empty_slots = empties;
+    return plan_adapt_law_core(res, budget, plan);
+}
 
-    struct Pair { float gain; int32_t layer, victim, incoming, slot; };
+/// §416: the same law with the optional lookahead hint folded into the two places the law reads a score.
+/// With la_ null (the shipped path) every `pred` below is false, every Cand carries eff == raw == u[e],
+/// every bonus is 0, and the produced plan is exactly what the shipped law produced - same candidates, same
+/// victims, same gains, same cap.  With a hint armed:
+///   * a RESIDENT the hint predicts for the upcoming window is never offered as a victim (victims_protected);
+///   * a NON-RESIDENT the hint predicts gets eff = u[e] + (adapt_gain + adapt_floor), the bounded boost: it
+///     clears the floor and beats any victim the raw score could not beat, but never by more than the law's
+///     own margin constants, and the pairing, the per-layer break law, the global gain ranking and the
+///     max_swaps_per_epoch cap are untouched, so the plan cannot grow past the shipped budget and every slot
+///     is still the victim's own (size-safe, plan_rejects cannot move).
+bool ResidencyService::plan_adapt_law_core(std::vector<int32_t>& res, int64_t budget,
+                                           std::vector<Swap>& plan) {
+    if (budget <= 0 || usage_.empty()) return true;
+    struct Cand { float eff, raw; int32_t e, pred; };
+    struct Pair { float gain; int32_t layer, victim, incoming, slot, bonus; };
     std::vector<Pair> pairs;
-    std::vector<std::pair<float, int32_t>> cand, vict;
+    std::vector<Cand> cand;
+    std::vector<std::pair<float, int32_t>> vict;
+    const LookaheadHint* la = la_;
+    const bool la_on = la && la->ids && la->off && la->lo >= 0 && la->hi >= la->lo;
+    const float boost = cfg_.adapt_gain + cfg_.adapt_floor;   // §416: the bounded promotion bonus
     for (int64_t L = 0; L < n_layers_; ++L) {
         const float* u = usage_.data() + (size_t) L * (size_t) n_expert_;
         const int32_t* r = res.data() + (size_t) L * (size_t) n_expert_;
+        const bool la_L = la_on && L >= la->lo && L <= la->hi;
+        const int32_t* h0 = la_L ? la->ids + la->off[L] : nullptr;
+        const int32_t* h1 = la_L ? la->ids + la->off[L + 1] : nullptr;
         cand.clear();
         vict.clear();
         for (int32_t e = 0; e < n_expert_; ++e) {
-            if (r[e] == sc::kNotResident) { if (u[e] >= cfg_.adapt_floor) cand.emplace_back(u[e], e); }
-            else vict.emplace_back(u[e], e);
+            const bool pred = la_L && std::binary_search(h0, h1, e);
+            if (r[e] == sc::kNotResident) {
+                float eff = u[e];
+                if (pred) eff += boost;
+                if (eff >= cfg_.adapt_floor) cand.push_back({eff, u[e], e, pred ? 1 : 0});
+            } else {
+                if (pred) { ++la_st_.victims_protected; continue; }   // §416: no-evict for predicted residents
+                vict.emplace_back(u[e], e);
+            }
         }
         if (cand.empty() || vict.empty()) continue;
-        std::sort(cand.begin(), cand.end(),
-                  [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first > b.first; });
+        std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.eff > b.eff; });
         const size_t nc = std::min(cand.size(), vict.size());
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
             // generate.cpp:14387 - the round stops at the first pair that does not clear the margin.  The lists are
             // sorted, so every later pair is worse on both sides; `break`, not `continue`.
-            if (cand[i].first < vict[i].first + cfg_.adapt_gain) break;
-            pairs.push_back({cand[i].first - vict[i].first, (int32_t) L, vict[i].second, cand[i].second,
-                             r[vict[i].second]});
+            if (cand[i].eff < vict[i].first + cfg_.adapt_gain) break;
+            // §416: a pair is a BONUS promotion when the incoming was predicted and its RAW usage alone would
+            // not have produced this pair - either it never reached the floor, or it would not have cleared the
+            // margin against this victim.
+            const int32_t bonus = cand[i].pred &&
+                (cand[i].raw < cfg_.adapt_floor || cand[i].raw < vict[i].first + cfg_.adapt_gain) ? 1 : 0;
+            pairs.push_back({cand[i].eff - vict[i].first, (int32_t) L, vict[i].second, cand[i].e,
+                             r[vict[i].second], bonus});
         }
     }
     st_.law_pairs += (int64_t) pairs.size();
@@ -1114,9 +1160,38 @@ bool ResidencyService::plan_adapt_law(sc::ExpertCache& cache, std::vector<int32_
     std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.gain > b.gain; });
     const size_t take = std::min<size_t>(pairs.size(), (size_t) budget);
     st_.law_capped += (int64_t) (pairs.size() - take);
-    for (size_t i = 0; i < take; ++i)
+    for (size_t i = 0; i < take; ++i) {
         plan.push_back({pairs[i].layer, pairs[i].victim, pairs[i].incoming, pairs[i].slot});
+        la_st_.bonus_promoted += pairs[i].bonus;   // §416: only promotions that survived the cap count
+    }
     return true;
+}
+
+/// §416 unit seam: the epoch's adapt law over a caller-owned residency table, no ExpertCache.  The unit
+/// asserts the plan's victim/slot consistency (res[layer*n_expert + victim] == slot) - the invariant the
+/// epoch publish checks and the source of every plan_rejects - plus protection, bounded promotion and the
+/// default-OFF identity.
+bool ResidencyService::plan_adapt_law_probe(std::vector<int32_t>& res, int64_t budget,
+                                            std::vector<PlanRow>& out) {
+    if (budget <= 0 || usage_.empty() || (int64_t) res.size() != n_layers_ * n_expert_) return false;
+    std::vector<Swap> plan;
+    if (!plan_adapt_law_core(res, budget, plan)) return false;
+    for (const Swap& s : plan) out.push_back({s.layer, s.victim, s.incoming, s.slot});
+    return true;
+}
+
+/// §416: allocate the per-layer hit census.  Called by the probe only; open() clears it, so a re-open
+/// starts inert again and the shipped path never allocates these vectors.
+void ResidencyService::enable_layer_hits() {
+    if (n_layers_ <= 0) return;
+    layer_hit_.assign((size_t) n_layers_, 0);
+    layer_miss_.assign((size_t) n_layers_, 0);
+}
+
+void ResidencyService::note_layer_hits(int32_t layer, int64_t hits, int64_t misses) {
+    if (layer_hit_.empty() || layer < 0 || layer >= (int32_t) n_layers_) return;
+    layer_hit_[(size_t) layer] += hits;
+    layer_miss_[(size_t) layer] += misses;
 }
 
 /// §331c: the profile's standing claim on capacity, in the same 1024-per-sighting fixed point as `score_`.

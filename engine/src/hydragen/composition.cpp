@@ -37,6 +37,8 @@
                                               // include pulls no verify.cpp linkage into the v2 core.
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/platform/aux_cpus.hpp"      // §416: pin_current_thread for the L3 prefetch helper
+#include "strata/platform/thread_name.hpp"   // §416: name the helper (ps -L / Process Explorer evidence)
 #include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/dflash2.hpp"    // §342 M4-A: df2_tap_gr, the shipped DFlash2 layer tap.  A standalone
@@ -677,6 +679,9 @@ bool CompositionHook::sync_res_dev(cudaStream_t s, std::string& err) {
 }
 
 void CompositionHook::close() {
+    // §416: the L3 prefetch helper reads blob_stable addresses - join it before anything is torn down.
+    // Unarmed hooks pay one branch.
+    if (l3_fn_ || l3_thr_.joinable()) set_l3_prefetch(nullptr, nullptr);
     // §336-C2 (3): a batch still moving bytes lands before anything here is torn down - the events it is
     // tracked by are destroyed at the bottom of this function, and the residency table it publishes into is
     // the one the tier's own close reads.
@@ -3412,6 +3417,12 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
     res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    // §416 M5-B Phase-1: the census tap is the complete per-layer trace point (all_resident is always false
+    // for this hook, so fetch runs for every layer of every window).  Both hooks are default-off: the hit
+    // census early-exits while the per-layer vectors are empty, and l3_fn_ is null on every shipped path.
+    if (hits_on)
+        res_svc_p_->note_layer_hits((int32_t) layer, n_hit_rows, (int64_t) n * K - n_hit_rows);
+    if (l3_fn_) l3_prefetch_next((int32_t) layer + 1);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3925,6 +3936,131 @@ void CompositionHook::refresh_residency() {
         for (int64_t e = 0; e < g.n_expert; ++e)
             res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
     res_dirty_ = true;   // the router's device mirror must follow the new table
+}
+
+// ---- §416 M5-B Phase-1 (b): the optional L3 prefetch of predicted next-layer CPU-miss blobs ----------------
+// Everything here is inert until set_l3_prefetch arms it: no thread exists, the ring is empty, and fetch()
+// pays one never-taken branch.  The producer runs on the window thread at the census tap; the consumer is a
+// DEDICATED thread named m5b-l3, pinned via strata::aux_cpus (never the GPU launch thread, never one of the
+// MoE pool threads).  The blobs pulled are exactly the ones the pool will READ this window: predicted ids
+// that are not resident (the same res_ >= 0 test the pool's host_res hit test makes at :3385) and that
+// resolve through ExpertSource::blob_stable, whose pointer stays valid while the source is open.  close()
+// joins the helper before any teardown, so no prefetch can outlive the arena.
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <xmmintrin.h>
+#define HG_L3_PF(p, hint) _mm_prefetch((const char*) (p), (hint))
+#else
+#define HG_L3_PF(p, hint) do { } while (0)   // non-x86: the probe arm degrades to counted no-ops
+#endif
+
+// §416 M5-B Phase-1 (b): the process-static L3 prefetch state (see composition.hpp for why static).  Defined
+// here, once, so composition.hpp stays free of any instance-size change and hydragen_v2_serve's .text is
+// untouched.  All start inert: null callback, empty ring, zero counters, no thread.
+CompositionHook::L3PredictFn CompositionHook::l3_fn_ = nullptr;
+void* CompositionHook::l3_ctx_ = nullptr;
+std::vector<CompositionHook::L3Blob> CompositionHook::l3_ring_;
+size_t CompositionHook::l3_head_ = 0, CompositionHook::l3_tail_ = 0;
+std::mutex CompositionHook::l3_mx_;
+std::condition_variable CompositionHook::l3_cv_;
+std::thread CompositionHook::l3_thr_;
+bool CompositionHook::l3_stop_ = false;
+std::atomic<int64_t> CompositionHook::l3_blobs_{0}, CompositionHook::l3_bytes_{0}, CompositionHook::l3_skipped_{0};
+
+void CompositionHook::set_l3_prefetch(L3PredictFn fn, void* ctx) {
+    if (!fn) {
+        // Disarm and join.  Idempotent: an unarmed hook has no thread and an empty ring, and a second
+        // close() of the same hook stays as inert as it always was.
+        {
+            std::lock_guard<std::mutex> lk(l3_mx_);
+            l3_stop_ = true;
+        }
+        l3_cv_.notify_all();
+        if (l3_thr_.joinable()) l3_thr_.join();
+        l3_thr_ = std::thread();
+        l3_ring_.clear();
+        l3_head_ = l3_tail_ = 0;
+        l3_fn_ = nullptr;
+        l3_ctx_ = nullptr;
+        return;
+    }
+    if (!open_ || failed_ || model_ == nullptr) return;   // arm only against a live hook
+    if (!l3_ring_.empty()) { l3_fn_ = fn; l3_ctx_ = ctx; return; }   // already armed: re-point the callback
+    l3_ring_.assign(16384, L3Blob{});
+    l3_head_ = l3_tail_ = 0;
+    l3_stop_ = false;
+    // §416: the counters are process-static, so a fresh arm zeroes them - in --m5b-parity (five arms in one
+    // process) each arm's l3_prefetch_stats() then reports ONLY that arm's prefetch, not a running total.
+    l3_blobs_.store(0, std::memory_order_relaxed);
+    l3_bytes_.store(0, std::memory_order_relaxed);
+    l3_skipped_.store(0, std::memory_order_relaxed);
+    l3_fn_ = fn;
+    l3_ctx_ = ctx;
+    l3_thr_ = std::thread([this] { l3_helper(); });
+}
+
+void CompositionHook::l3_prefetch_next(int32_t layer) {
+    const sc::ModelGeometry& g = model_->geometry();
+    if (layer < 0 || layer >= (int32_t) g.n_layers) return;
+    const int32_t* ids = nullptr;
+    int64_t n = 0;
+    if (!l3_fn_(l3_ctx_, layer, &ids, &n) || !ids || n <= 0) { ++l3_skipped_; return; }
+    // Dedupe the routed ids: the same expert is routed by several rows of one window, and one blob is one
+    // prefetch.  n is rows x topk (tens), so a small linear set beats sorting.
+    int32_t uniq[128];
+    int nu = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= (int32_t) g.n_expert) continue;
+        bool seen = false;
+        for (int j = 0; j < nu; ++j) if (uniq[j] == e) { seen = true; break; }
+        if (!seen && nu < 128) uniq[nu++] = e;
+    }
+    const uint32_t nb = (uint32_t) sk::cpu::expert_layout().blob_bytes(layer);
+    if (nb == 0) return;
+    for (int j = 0; j < nu; ++j) {
+        const int32_t e = uniq[j];
+        if (!res_.empty() && res_[(size_t) layer * (size_t) g.n_expert + (size_t) e] >= 0) { ++l3_skipped_; continue; }
+        const uint8_t* p = model_->expert_source().blob_stable(layer, e);
+        if (!p) { ++l3_skipped_; continue; }
+        std::lock_guard<std::mutex> lk(l3_mx_);
+        if (l3_stop_) return;
+        const size_t next = (l3_head_ + 1) % l3_ring_.size();
+        if (next == l3_tail_) { ++l3_skipped_; continue; }   // ring full: drop the prefetch, counted
+        l3_ring_[l3_head_] = L3Blob{p, nb};
+        l3_head_ = next;
+    }
+    l3_cv_.notify_one();
+}
+
+void CompositionHook::l3_helper() {
+    strata::platform::name_this_thread("m5b-l3");
+    strata::aux_cpus::pin_current_thread();   // the aux set: never a pool worker's CPU, never the host's
+    for (;;) {
+        L3Blob b;
+        {
+            std::unique_lock<std::mutex> lk(l3_mx_);
+            l3_cv_.wait(lk, [this] { return l3_stop_ || l3_tail_ != l3_head_; });
+            if (l3_stop_) return;
+            b = l3_ring_[l3_tail_];
+            l3_tail_ = (l3_tail_ + 1) % l3_ring_.size();
+        }
+        // T0 for the first 4 KiB (the pool reads the blob's head within the same window), T1 for the rest:
+        // pull into L3 without displacing the L2 lines the pool workers are actively using.
+        const char* p = (const char*) b.p;
+        uint64_t o = 0;
+        for (; o + 64 <= 4096 && o + 64 <= (uint64_t) b.n; o += 64) HG_L3_PF(p + o, _MM_HINT_T0);
+        for (; o + 64 <= (uint64_t) b.n; o += 64) HG_L3_PF(p + o, _MM_HINT_T1);
+        l3_blobs_.fetch_add(1, std::memory_order_relaxed);
+        l3_bytes_.fetch_add((int64_t) b.n, std::memory_order_relaxed);
+    }
+}
+
+CompositionHook::L3PrefetchStats CompositionHook::l3_prefetch_stats() const {
+    L3PrefetchStats s;
+    s.blobs = l3_blobs_.load(std::memory_order_relaxed);
+    s.bytes_mib = l3_bytes_.load(std::memory_order_relaxed) >> 20;
+    s.skipped = l3_skipped_.load(std::memory_order_relaxed);
+    return s;
 }
 
 // §334-B2 amendment (Architect audit), CORRECTED by the §334-B3 root-cause audit (msg_1705c439e7dc).

@@ -49,8 +49,12 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -511,6 +515,22 @@ public:
     /// break_epoch transition refill, close): those would race the in-flight H2D.
     bool drain_residency_async(std::string& err);
     bool residency_async_pending() const { return res_svc_p_->async_pending(); }
+
+    // ---- §416 M5-B Phase-1 (b): the optional L3 prefetch of predicted next-layer CPU-miss blobs ---------
+    // The oracle-ceiling probe for the CPU expert pool: a callback is asked at each layer's census tap for
+    // the NEXT layer's predicted routed ids; the hook filters them against its own residency table (only
+    // blobs the pool would READ this window - host_res < 0 - are worth pulling), resolves each blob through
+    // ExpertSource::blob_stable (stable while the source is open), and hands the addresses to a DEDICATED
+    // helper thread pinned to strata::aux_cpus, which pulls them into L3 with _mm_prefetch.  Never the GPU
+    // launch thread, never one of the MoE pool threads: the prefetch costs the window nothing but a few
+    // lookups and a ring push.  DEFAULT-nullptr: no thread is created, no ring is allocated, fetch() runs
+    // one never-taken branch, and the shipped path is untouched.
+    typedef bool (*L3PredictFn)(void* ctx, int32_t layer, const int32_t** ids, int64_t* n);
+    /// Arm (fn != nullptr) or disarm + join (fn == nullptr).  Arm only on a live hook; the callback and its
+    /// ctx must stay valid until the disarm.  Idempotent either way; close() disarms.
+    void set_l3_prefetch(L3PredictFn fn, void* ctx);
+    struct L3PrefetchStats { int64_t blobs = 0, bytes_mib = 0, skipped = 0; };
+    L3PrefetchStats l3_prefetch_stats() const;
 
     /// The stream's running state, out to a caller-owned host block and back: the GDN recurrence + conv, the PLE
     /// history, the per-QSA-layer indexer running state (idx_tail, idx_dead, idx_block_pos), the two PLE
@@ -1056,6 +1076,31 @@ private:
     // every call below behaves exactly as the shipped single-owner path.
     ResidencyService* res_svc_p_ = &res_svc_;
     bool res_owner_ = true;
+    // §416 M5-B Phase-1 (b): the L3 prefetch plumbing.  Every piece is PROCESS-STATIC on purpose, and the
+    // reason is a hard gate, not taste: hydragen_v2_serve.cpp embeds TWO CompositionHook BY VALUE in its
+    // Engine struct (serve.cpp:445, :577), so any new INSTANCE member here would grow sizeof(CompositionHook),
+    // shift the offsets of every Engine field that follows `hook`/`hook_b`, and change hydragen_v2_serve's
+    // .text - which G1 requires byte-identical to af06395f.  A verified local compile of serve.cpp at
+    // af06395f vs this tip proved exactly that: the inline CompositionHook ctor grew from 0x9c0 to 0xa50 bytes
+    // once the members were instance members.  Static data members change neither sizeof nor the implicit
+    // ctor/dtor, and the probe runs ONE ARM PER PROCESS, so process-global scope is the correct lifetime.
+    // Inert until set_l3_prefetch arms it: no thread, no ring, and fetch() pays one never-taken branch.  The
+    // ring is a fixed-size SPSC queue (window thread pushes, helper thread pops) under a mutex - tens of
+    // entries per window, so the lock is noise; correctness first.  The helper only ever reads blob_stable
+    // addresses, which stay valid while the source is open, and close() joins it before any teardown that
+    // could invalidate them.
+    struct L3Blob { const uint8_t* p; uint32_t n; };
+    static L3PredictFn l3_fn_;
+    static void* l3_ctx_;
+    static std::vector<L3Blob> l3_ring_;
+    static size_t l3_head_, l3_tail_;
+    static std::mutex l3_mx_;
+    static std::condition_variable l3_cv_;
+    static std::thread l3_thr_;
+    static bool l3_stop_;
+    static std::atomic<int64_t> l3_blobs_, l3_bytes_, l3_skipped_;
+    void l3_prefetch_next(int32_t layer);    ///< producer side, runs on the window thread at the census tap
+    void l3_helper();                        ///< the aux_cpus helper thread body
     std::vector<int32_t> h_plan_;              ///< one host block: counts|start|dst|tok, then the u64 ptr array
     unsigned long long* h_ptr_ = nullptr;      ///< &h_plan_[ptr_off]
     int64_t plan_i32_ = 0, ptr_off_ = 0;       ///< the block's int32 layout
