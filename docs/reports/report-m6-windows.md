@@ -225,3 +225,160 @@ box where the backend is idle.
    were fixed as part of the C4473 cleanup — test-only output text, no logic change.
 8. `vcvars64.bat` prints a benign `'vswhere.exe' is not recognized` line when invoked from a bash-spawned
    cmd context; the environment still initializes (all builds used it).
+
+---
+
+# M6-Win2 — Windows nvcuda.dll CUDA Graphs + drafting.py DFlash2 passthrough (§443)
+
+Date: 2026-12-16 (UTC-7), same host/toolchain as above. Branch `feat/m6-v010-release-357`, worktree
+`C:/DevOps/HydraGen/m6`, base `13cf4f4a`. Contract: `docs/CHANGES.md` §443 (counter 293).
+Commits: `c00e3bce` (engine + Python + tests) → `1cd0d47d` (C4456 rename) → this report.
+Safety laws honored: zero ms01 contact; ZERO GPU load — no serve launch, no `--unit`, no captures, no
+benchmarks; Strata on 127.0.0.1:8080 untouched (netstat verified before and during).
+
+## 9. Changes (per §443)
+
+(a) `engine/src/hydragen/composition.cpp`: the CgDriver gate widens to
+`#if defined(__linux__) || defined(_WIN32)`; the Linux `dlopen("libcuda.so.1")`/`dlsym` branch stays
+verbatim; a new `#elif defined(_WIN32)` branch resolves the same three `_v2` entry points from
+`nvcuda.dll` (`LoadLibraryA` + `GetProcAddress`, `CUDAAPI` function-pointer typedefs,
+`WIN32_LEAN_AND_MEAN` + `NOMINMAX` per the `model_core.cpp` precedent). The six
+`#if !defined(__linux__)` graph guards — `graph_eligible`, `capture_graph_layer`, `patch_graph_layer`,
+`spec_graph_eligible`, `capture_spec_graph_layer`, `patch_spec_graph_layer` — flip to
+`#if !defined(__linux__) && !defined(_WIN32)`, so DEC_GRAPH / SPEC_GRAPH / dual-lane PINGPONG compile
+and run on Windows. One warning-only rename inside the spec capture (`k` → `di`, C4456, §440 law).
+(b) `engine/strata_control/drafting.py`: `FORM_HYDRAGEN = "hydragen-v2"` +
+`_MARK_HYDRAGEN = b"hydragen v2 serve"`, checked FIRST in `_read_form` (the v2 binary carries
+`--mtp-draft-vocab` as an alias, so the legacy marks would misread it). `apply()` passes a HydraGen v2
+binary's arguments through untouched: never strips `--draft dflash2` / `--draft-model` / `--draft-vocab`
+/ `--spec` / `--draft-conf`, never injects the legacy `--draft-fallback none`. Legacy strata-engine
+behavior unchanged: the `engine_form()` call is hoisted (pure, memoized) and every non-HYDRAGEN path
+flows exactly as before.
+(c) `engine/serve/server.py`: the INFO `draft_mode` sync (§436 4e) now also rewrites
+`drafting_note` from the engine's own word — `"Drafting: DFlash2"` / `"Drafting: off"` — so a stale
+launcher note never leaks into /metrics.
+(d) `engine/src/hydragen/hydragen_v2_core_test.cpp`: the `--unit` park dir and the M2-A probe park dir
+move to `std::filesystem::temp_directory_path() / "m2a-unit-park"` (resp. `"m2a-probe-park"`) under
+`#ifdef _WIN32`, cleared with `remove_all(ec)` instead of `std::system("rm -rf ...")` — zero `'rm' is
+not recognized` from `--unit` on Windows. The `<filesystem>` include sits inside the existing `_WIN32`
+block; the POSIX branches are byte-identical.
+(e) This section.
+
+## 10. W1-Rel — PASS
+
+Clean configure into `C:/DevOps/HydraGen/build-m6-win-rel` (dir wiped first; after
+`call "...\vcvars64.bat"`):
+
+```
+"C:\DevOps\toolchains\mingw64\bin\cmake.exe" -S "C:\DevOps\HydraGen\m6\engine" -B "C:\DevOps\HydraGen\build-m6-win-rel" -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON ^
+  -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF ^
+  -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86 ^
+  -DCMAKE_MAKE_PROGRAM=C:/DevOps/toolchains/mingw64/bin/ninja.exe
+```
+
+Build (then a second pass after the C4456 fix: `ninja -t clean` + the same line — the final log is the
+clean-rebuild one): `[150/150] Linking CXX executable hydragen_v2_serve.exe` /
+`hydragen_v2_core_test.exe`, zero FAILED.
+
+Zero-warning proof, grep over the final clean-build log (`m6win2_w1rel_final.log`):
+
+```
+$ grep -cE "engine[/\\](src|include)[/\\]hydragen[/\\][^ ]+ ?(\([0-9]+(,[0-9]+)?\))? ?: warning" m6win2_w1rel_final.log
+0
+$ grep -cE "engine[/\\](src|include)[/\\]hydragen[/\\][^ ]+ ?(\([0-9]+(,[0-9]+)?\))? ?: error" m6win2_w1rel_final.log
+0
+$ grep -c "warning C" m6win2_w1rel_final.log     # total, all out of scope (same 433 as §440 inventory)
+433
+$ grep -c ": error" m6win2_w1rel_final.log
+0
+```
+
+Zero `strata_engine` dependency — `dumpbin /dependents` on both exes lists only
+`cublas64_13.dll KERNEL32.dll ADVAPI32.dll MSVCP140.dll VCRUNTIME140.dll VCRUNTIME140_1.dll
+api-ms-win-crt-*` (Release CRT; CUDA runtime statically linked). No `nvcuda.dll` import either — the
+driver is resolved at runtime by `LoadLibraryA`, never linked, same law as the Linux branch.
+
+Artifacts (built 2026-12-16 15:25 local):
+
+```
+C:\DevOps\HydraGen\build-m6-win-rel\hydragen_v2_serve.exe      54,369,792 B
+  SHA256 6da87316579cabcf2c384623d79099233fda0fbecd7a7c7a70a51bdb9a701dce
+C:\DevOps\HydraGen\build-m6-win-rel\hydragen_v2_core_test.exe  54,720,512 B
+  SHA256 2b9b0cda759bb892a4799650458782f9a9e47939acfc932ab8ff0852770188e3
+```
+
+Marker scan (static file read, no launch): `b"hydragen v2 serve"` occurs 10× in
+`hydragen_v2_serve.exe` (first at offset 4150744), and the real code path confirms
+`drafting.engine_form(<that exe>) == "hydragen-v2"`.
+
+## 11. W2-Py — PASS (zero regressions vs the 13cf4f4a control on this box)
+
+Interpreter `C:/Users/thirt/AppData/Local/Programs/Python/Python312/python.exe` (3.12.10), run from
+`engine/`. New tests: `tests/terminal/test_drafting.py::TheHydraGenV2EnginePassesItsOwnFlags` 4/4 OK
+(v2 form read; `--draft dflash2 --draft-model --draft-vocab --spec 4 --draft-conf` preserved with no
+`--draft-fallback` injected on a fake binary containing `b"hydragen v2 serve"`; config-choice
+passthrough; legacy no-`--draft-fallback` binary still FORM_NONE) and
+`serve/test_drafting_retry.py::TheEngineDraftModeClearsStaleNotes` 2/2 OK (INFO
+`draft_mode=dflash2`/`none` clears a stale launcher `drafting_note`); the suite total went 7 → 9 OK.
+
+Drafting suites (branch): test_drafting Ran 67 errors=1; auto_mtp 9 OK; card_window 9 OK; file_fit 16
+OK; hardware Ran 23 errors=4; selector_q4 Ran 5 errors=1; single 22 OK; slot_default 18 OK;
+streaming_class 15 OK; switch Ran 6 errors=1; tuned 103 OK; vocab_language 23 OK (skipped=1);
+app_first_load_drafter_0214 1 OK; feed_model_plan_drafter 2 OK. Every error is a pre-existing
+`ModuleNotFoundError: numpy` / `rich` on this interpreter — the same counts at the 13cf4f4a control
+worktree (test_drafting 63→67 = exactly my 4 new tests, errors 1/4/1/1 identical before and after).
+Phase-A trio re-run: `serve.test_hg_env` Ran 6 OK; `serve.test_monitor` Ran 13 OK;
+`serve.test_prometheus` Ran 8 OK — matches §7.
+
+Full serve suite (`python -m unittest discover -s serve -t . -p "test_*.py"`), like-for-like on this
+Windows box: branch `1cd0d47d` **Ran 1540 failures=4 errors=6 skipped=39** vs control `13cf4f4a`
+**Ran 1538 failures=4 errors=6 skipped=39** — +2 tests (my two new serve tests), identical
+failure/error/skip sets (same leading `AssertionError: 512 != 3`), i.e. zero regressions. The Linux
+branch reference (§437 M6-A2) was Ran 1538 failures=4 errors=1 skipped=24; the errors 6-vs-1 and
+skipped 39-vs-24 deltas are this box's environment (numpy/rich imports, platform skips), present
+identically at the control tip.
+
+## 12. W3 Linux-parity audit
+
+`git diff --name-only 13cf4f4a..HEAD` = exactly `engine/serve/server.py`,
+`engine/serve/test_drafting_retry.py`, `engine/src/hydragen/composition.cpp`,
+`engine/src/hydragen/hydragen_v2_core_test.cpp`, `engine/strata_control/drafting.py`,
+`engine/tests/terminal/test_drafting.py` (+ this report) — forbidden-path grep 0 hits.
+
+- `composition.cpp`: the outer `#if defined(__linux__) || defined(_WIN32)` is true on Linux and the
+  inner `#if defined(__linux__)` selects the same branch as before — the Linux token stream is
+  unchanged. The `#elif defined(_WIN32)` block never preprocesses on Linux. Each guard flip
+  `#if !defined(__linux__)` → `#if !defined(__linux__) && !defined(_WIN32)`: on Linux the first
+  operand is false and `&&` short-circuits — identical value, identical branch. The `k`→`di` rename is
+  warning-only with identical values on both platforms (§440 law).
+- `hydragen_v2_core_test.cpp`: the `<filesystem>` include sits inside the existing `#ifdef _WIN32`
+  block; all four park-dir sites are `#ifdef _WIN32` / `#else` with the POSIX branch byte-identical.
+- `drafting.py` / `server.py`: platform-neutral Python; the legacy engine path is unchanged by
+  construction (hoisted pure `engine_form`, early return only for `FORM_HYDRAGEN`), and the control
+  suite comparison above shows the same deterministic outcome set.
+
+## 13. Deviations & disclosures (M6-Win2)
+
+1. CUDA arch flag: the contract's `-DCUDA_ARCHITECTURES=86` is not a name this repo honors —
+   `engine/cmake/backends/cuda.cmake:19-33` reads `CMAKE_CUDA_ARCHITECTURES` (default 120 when unset).
+   The gate ran with `-DCMAKE_CUDA_ARCHITECTURES=86` (same value; the name M6-Win §2 used).
+2. `STRATA_BUILD_TESTS=OFF` per contract: `hydragen_v2_core_test` is still BUILT — its
+   `add_executable` lives outside the test-registration guard (`engine/cmake/hydragen_v2.cmake:76-79`);
+   only the ctest registration `hydragen_v2_core_unit` (:80-83) is skipped. Both gate targets were
+   produced under OFF, so no pre-choice mail was needed; the Architect runs `--unit` directly against
+   the exe.
+3. `-DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON` carried from M6-Win §2 (without them the CUDA
+   kernel libraries are silently skipped and the failure surfaces only at link).
+4. One C4456 (`k` hides the `SpecGraphKey` reference at composition.cpp:2070) was exposed by the newly
+   Windows-compiled spec-capture block; fixed by the §440 warning-only rename (`k`→`di`, commit
+   `1cd0d47d`). The first clean build (before the fix) showed exactly that one hydragen-TU warning;
+   the final clean rebuild shows 0.
+5. `hydragen_v2_core_test.cpp`: two more `rm` sites beyond the contract's :1355/:1399 — the M2-A probe
+   park cleanup (:7169) and the probe default park dir (:8785) — got the same `_WIN32` guard. Same
+   defect class (`rm` does not exist on Windows); probe-only paths, zero Linux delta.
+6. First build attempt no-oped: `cmd //c '...'` from git-bash does not pass the command on this host
+   (MSYS conversion disabled) — cmd went interactive and the log held only its banner. Re-launched via
+   a `.bat` under `cmd /c`; all numbers above come from the `.bat` runs.
+7. Out-of-scope warning total is 433 in this Release build — the same count as the §440 Debug-build
+   inventory; none in HydraGen-owned files.
