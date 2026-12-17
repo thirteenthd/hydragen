@@ -1,0 +1,117 @@
+# HydraGen `v0.1.0` Tuning & Configuration Reference
+
+## 1. Environment Variable Precedence (`hg_env`)
+
+All HydraGen `v0.1.0` knobs share one lookup rule in both C++ (`engine/include/hydragen/hg_env.hpp`) and Python (`engine/serve/hg_env.py`):
+
+```text
+CLI flag  >  HG_<NAME>  >  HYDRAGEN_V2_<NAME>  >  STRATA_<NAME>  >  shipped default
+```
+
+- When a legacy `HYDRAGEN_V2_*` or `STRATA_*` spelling resolves, HydraGen prints **one** deprecation warning per variable name to `stderr` (`hydragen: <OLD> is deprecated, set <NEW> instead`) and continues working.
+- Boolean knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an explicit `=0` always disables a default-ON feature.
+
+---
+
+## 2. Shipped `v0.1.0` Default Posture
+
+| Knob | Default (`v0.1.0`) | Effect |
+|---|---|---|
+| `--batch` | `auto` | Dynamic slot admission up to `kWindowMaxT=16`, calibrated admission floor, 512 MiB bulk headroom guard, HTTP `429`/`503` backpressure on overload. Pass a numeric `--batch N` to fix slot count. |
+| `HG_PINGPONG` | `1` (`HG_PINGPONG_MIN_T=4`) | 2-lane CUDA-graphed ping-pong decode for windows with width ≥ 4 (never splits `C=1..3`). |
+| `HG_COALESCE_PREFILL` | `4` | Coalesces up to 4 concurrent prompt prefills into a shared wave (read by both `server.py` and `hydragen_v2_serve`). Set `0` or `1` to disable. |
+| `HG_STATE_IO` | `1` | Enables `StateIOService` host parking tier (2,048 MiB default). Disk spilling activates only when `--park <dir>` (or `HG_PARK_DISK`) is also configured. |
+| `HG_BASINKV` | `1` | Enables active-stream KV spill to host RAM (`HG_BASINKV_HOST_MIB=2048`, `HG_BASINKV_HOT_TOKENS=16384`, `HG_BASINKV_SPILL_AFTER=24576`). |
+| `HG_HOST_EXPERT_MODE` | `arena` | Full host-RAM expert arena. Set `hybrid` to cap pinned RAM via `HG_HOST_EXPERT_PIN_MIB` and stream cold experts via mmap. |
+| `HG_SPECPILOT` | `0` | Opt-in SpecPilot controller stays OFF by default (12 GB ruling). |
+| `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th–14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). |
+| `--threads` / `HG_POOL_THREADS` | `auto` (`0`) | Resolves to `max(1, p_cores - 1)` on hybrid CPUs under `auto`/`p-cores`, or `11` on uniform CPUs. |
+| `HG_PF_TIER_KEEP_MIB` | `auto` | Keeps `4086` MiB on ≤ 8 GiB expert tiers (12 GB cards); on > 8 GiB tiers (24 GB+ cards) borrows only the exact pass footprint so warm expert slots stay resident. |
+
+### Explicit-OFF Diagnostic Posture
+
+To compare against the pre-M6 fixed-slot baseline (disabling all `v0.1.0` default-ON flips):
+
+```bash
+HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 \
+  .venv/bin/python engine/serve/server.py --engine hydragen --config <cfg.json>
+```
+(with `"--batch", "4"` in `args`).
+
+---
+
+## 3. Recommended Hardware Profiles
+
+### Profile A — 12 GB NVIDIA GPU + 64 GB+ Host RAM (Reference: RTX 3080 Ti)
+
+Use the shipped `v0.1.0` defaults directly:
+- `--max-context 131072 --batch auto --vram-reserve-mib 512`
+- `HG_HOST_EXPERT_MODE=arena` (default)
+- Optional disk parking for deep fleets: `--park ./park-disk --park-budget 68719476736` (64 GiB)
+
+### Profile B — 24 GB NVIDIA GPU + Hybrid Desktop CPU (Reference: RTX 3090 + i7-14700K)
+
+All major optimizations engage automatically in `v0.1.0`:
+- Demand-aware `HG_PF_TIER_KEEP_MIB` automatically retains warm expert slots during chunked prefills instead of unmapping the entire tier tail.
+- `--pool-affinity auto` + `--threads` auto-sizing automatically pins CPU fallback workers to pure physical P-cores (`7` workers on an 8P+12E CPU). Check stderr at startup for:
+  `hydragen v2 pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)`
+- Add DFlash2 speculative decoding for interactive single-stream and low-concurrency speed:
+  `--draft dflash2 --draft-model <path-to-dflash2-pack> --spec 4`
+
+### Profile C — Constrained Host RAM (32 GB–48 GB) or Multi-Service Host
+
+Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement + mmap-cold file reads):
+
+```json
+"env": {
+  "HG_HOST_EXPERT_MODE": "hybrid",
+  "HG_HOST_EXPERT_PIN_MIB": "24576"
+}
+```
+
+- Cuts anonymous host RAM usage per serve process dramatically (~15–16 GiB non-reclaimable savings vs full arena on IQ3_XXS) while keeping bit-exact outputs (`0.000e+00` max diff).
+- Tune `HG_HOST_EXPERT_PIN_MIB` to leave comfortable headroom for OS page cache, `StateIOService`, and `BasinKV`.
+
+---
+
+## 4. Key `hydragen_v2_serve` CLI Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--pack <dir>` | *(required)* | Built model pack directory (dense weights + tokenizer). |
+| `--native <gguf>` | *(required)* | Native routed-expert GGUF shard (`00001-of-00002`). |
+| `--ple-gguf <gguf>` (`--ple`) | — | PLE / n-gram GGUF shard (`00002-of-00002`, streamed from disk). |
+| `--expert-profile <bin>` | — | Initial expert routing heat profile (`engine/data/expert-profile.bin`). |
+| `--max-context <N>` | `131072` | Maximum per-stream context length (tokens, floor 512). |
+| `--batch <auto\|N>` | `auto` | Dynamic admission (`auto`, up to 16 slots) or fixed slot count `1..16`. |
+| `--vram-reserve-mib <MiB>` | `512` | VRAM headroom reserved outside the expert/KV pools (aliases: `--reserve`, `--reserve-vram-mib`). |
+| `--tier-mib <MiB>` | auto | Override VRAM expert cache size in MiB. |
+| `--pool-affinity <mode>` | `auto` | CPU expert pool placement: `auto`, `p-cores` (`pcores`), or `all`. |
+| `--threads <N>` | auto | Explicit CPU expert pool worker count (`>= 1`). |
+| `--draft <mode>` | off | Speculative drafter mode (`dflash2`). |
+| `--draft-model <path>` | — | DFlash2 draft model pack (alias: `--dflash2-gguf`). |
+| `--draft-vocab <path>` | — | Optional draft vocabulary table (alias: `--mtp-draft-vocab`). |
+| `--spec <K>` | `6` | Speculative verify window cap (`1..8`; commonly `4`). |
+| `--draft-conf <P>` | `0.0` | Cumulative confidence cutoff for draft truncation. |
+| `--park <dir>` | — | Cross-boot disk parking directory (active when `HG_STATE_IO=1`). |
+| `--park-budget <bytes>` | `0` | Disk parking budget in bytes (`0` = unbounded). |
+| `--park-min-tokens <N>` | `1024` | Minimum prefix boundary depth eligible for disk spill. |
+| `--prefix-cache-depth <N>` | `3` | Cached page boundaries retained per conversation (`--no-prefix-cache` disables). |
+| `--pcie-frac <f>` | — | Opt-in PCIe expert share fraction during decode. |
+| `--no-residency` | off | Disable async adaptive VRAM expert residency swaps. |
+
+---
+
+## 5. Key `HG_*` Environment Variables
+
+### Engine (`hydragen_v2_serve`)
+- **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
+- **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
+- **CPU Pool & Speculation:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_DEC_GRAPH`.
+- **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
+
+### HTTP Server (`engine/serve/server.py`)
+- **Admission & Coalescing:** `HG_COALESCE_PREFILL`, `HG_COALESCE_WAIT_MS`, `HG_COALESCE_BURST_MS`, `HG_COALESCE_TOKENS`, `HG_ADMIT_SHORT_FIRST`, `HG_ADMIT_MAX_WAIT_S`.
+- **Operations & Security:** `HG_API_KEY`, `HG_ALLOWED_HOSTS`, `HG_ENGINE_NICE`, `HG_HTTP_BACKLOG`, `HG_MAX_BODY_MIB`, `HG_STREAM_WRITE_TIMEOUT_S`, `HG_ENGINE_READY_S`, `HG_ENGINE_STALL_S`, `HG_REPLICA_SHARED_ARENA`.
+
+For the complete 114-variable migration audit from legacy `HYDRAGEN_V2_*` and `STRATA_*` names, see [reports/report-m6-phaseA.md](reports/report-m6-phaseA.md).
