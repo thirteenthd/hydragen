@@ -1,6 +1,8 @@
-"""client.py - the HydraGen server client: OpenAI-compatible chat completions with SSE
+"""client.py - the OpenAI-compatible server client: chat completions with SSE
 streaming, measured at the client wall clock (the repo bench convention: docs/BENCHMARKS.md
-- "client-side timing only ... engine-side timers are never quoted").
+- "client-side timing only ... engine-side timers are never quoted"). The same client
+targets the in-repo engine, the Strata product server and any third-party engine that
+speaks the surface in PORTING.md - there is no per-engine client code.
 
 Per request the client records:
   ttft_s          first streamed delta carrying model output - content, reasoning_content
@@ -53,7 +55,7 @@ class Outcome:
 
 
 class Client:
-    """Minimal stdlib client for the HydraGen OpenAI-compatible server."""
+    """Minimal stdlib client for any OpenAI-compatible server (see PORTING.md)."""
 
     def __init__(self, base_url: str, api_key: str = "", model: str = "",
                  timeout_s: float = 1800.0, enable_thinking: bool = False):
