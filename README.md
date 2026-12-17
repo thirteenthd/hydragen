@@ -11,15 +11,15 @@ HydraGen `v0.1.0` is a clean-sheet C++/CUDA serving engine (`hydragen_v2_serve`)
 Running a 100B-class MoE model on a 12 GB–24 GB GPU has two bottlenecks:
 
 1. **Weights don't fit in VRAM.** Routed experts live in host RAM or on NVMe and stream into a dynamic VRAM expert cache on demand.
-2. **Concurrent long-context conversations blow out both VRAM and scheduling.** Multiple deep sessions compete for KV cache, expert cache slots, PCIe bandwidth, and CPU fallback threads.
+2. **Concurrent long-context conversations blow out both VRAM and scheduling.** Manually tuning fixed batch sizes for long contexts either leaves the GPU underutilized or crashes with OOM as sessions grow.
 
-HydraGen solves this with a clean-sheet C++ execution core (`engine/src/hydragen/`, zero link dependency on legacy `strata_engine`) paired with Strata's low-level quantized kernels, pack loader, and OpenAI-compatible HTTP front end:
+HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_v2_serve`) built for automatic, memory-aware concurrency:
 
-- **Elastic VRAM & Paged KV (`VramPool` + `PagedKV` + `BasinKV`):** 131k-token contexts per stream with active-stream host KV spill (`HG_BASINKV=1`), automatic demand-aware prefill tier borrow (`HG_PF_TIER_KEEP_MIB`), and host/disk conversation parking (`HG_STATE_IO=1`).
-- **High-Concurrency Pipeline:** 2-lane CUDA-graphed ping-pong decode (`HG_PINGPONG=1`), coalesced multi-slot prefill (`HG_COALESCE_PREFILL=4`), dynamic slot admission (`--batch auto` with calibrated admission floor, 512 MiB bulk headroom guard, and HTTP `429`/`503` backpressure), and async adaptive expert residency.
+- **Automatic Concurrency Batching — Just Set Your Context Window:** With `--batch auto` enabled by default, the **only sizing parameter you need to pick is `--max-context`** (e.g., `131072`). HydraGen automatically derives safe concurrency up to 16 active slots from your GPU's available VRAM, calibrates an admission floor, guards bulk-prefill headroom, coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches into 2-lane CUDA-graphed ping-pong decode when 4+ streams run concurrently (`HG_PINGPONG=1`), and applies clean HTTP `429`/`503` backpressure when saturated — no manual batch-size tuning required.
+- **Elastic VRAM & Paged KV (`VramPool` + `PagedKV` + `BasinKV`):** Full 131k-token contexts per stream with active-stream host KV spill (`HG_BASINKV=1`), automatic demand-aware prefill tier borrowing, and host/disk conversation parking (`HG_STATE_IO=1`).
 - **Speculative Decoding:** Native DFlash2 drafter integration (`--draft dflash2 --draft-model <pack>`) with graphed verification.
-- **Cross-Platform & Hybrid-CPU Aware:** Full CUDA-graph decode/verify support on both Linux (`libcuda.so.1`) and Windows (`nvcuda.dll`), automatic P-core affinity and worker sizing on hybrid CPUs (`--pool-affinity auto`, `--threads` / `HG_POOL_THREADS`), and an opt-in hybrid pinned-hot + mmap-cold host expert tier (`HG_HOST_EXPERT_MODE=hybrid`) for memory-constrained hosts.
-- **Unified Configuration & Live Telemetry:** Single `HG_*` environment namespace (with automatic `HYDRAGEN_V2_*` and `STRATA_*` fallback + one-time deprecation warnings), live Monitor dashboard (`/`), `/metrics` JSON, `/health`, and Prometheus export.
+- **Cross-Platform & Hybrid-CPU Aware:** Full CUDA-graph decode/verify support on both Linux and Windows, automatic P-core affinity and worker sizing on hybrid CPUs (`--pool-affinity auto`, `--threads` / `HG_POOL_THREADS`), and an opt-in hybrid pinned-hot + mmap-cold host expert tier (`HG_HOST_EXPERT_MODE=hybrid`) for memory-constrained hosts.
+- **Configuration & Live Telemetry:** Clean `HG_*` environment controls, OpenAI-compatible HTTP API, live Monitor dashboard (`/`), `/metrics` JSON, `/health`, and Prometheus export.
 
 ---
 
@@ -152,7 +152,7 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 
 ## Roadmap
 
-- **`v0.1.0` (current cut):** Clean-sheet `hydragen_v2_serve` engine, default-ON concurrency stack (`--batch auto`, ping-pong decode, coalesced prefill, `StateIOService`, `BasinKV`), hybrid host expert tier, unified `HG_*` namespace, Windows + Linux CUDA graphs, and live Monitor telemetry.
+- **`v0.1.0` (current):** Clean-sheet `hydragen_v2_serve` engine, automatic context-driven concurrency batching (`--batch auto`, ping-pong decode, coalesced prefill, `StateIOService`, `BasinKV`), hybrid host expert tier, Windows + Linux CUDA graphs, and live Monitor telemetry.
 - **`v0.2.0` (planned):** Decode and residency throughput optimizations (in-place expert hot-swap, GPU-side hit-plan building inside CUDA graphs, multi-stream prefill/decode overlap).
 - **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families, pluggable drafter adapters, and modular looping / recurrent execution).
 

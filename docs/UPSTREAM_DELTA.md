@@ -22,11 +22,10 @@ HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/
 - **Elastic VRAM & Paged KV (`vram_pool`, `paged_kv`, `basin_kv`):** Unified VMM pool, 131k paged KV tables, and active-stream host KV spill (`HG_BASINKV=1`).
 - **Coalesced Bulk Prefill (`bulk_prefill`, `pf_ffn`, `pf_ple_batch`):** Multi-slot wave coalescing (`HG_COALESCE_PREFILL=4`), chunk-wide PLE batching, and demand-aware VRAM expert-tier borrow (`HG_PF_TIER_KEEP_MIB`).
 - **2-Lane CUDA-Graphed Ping-Pong Decode (`composition`, `step_executor`, `v2_kernels`):** Direct kernel composition with runtime CUDA driver patching (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows) and overlapping dual-lane decode (`HG_PINGPONG=1`).
-- **Dynamic Admission (`--batch auto`):** Calibrated admission floor, 512 MiB bulk headroom guard, and explicit HTTP `429`/`503` backpressure telemetry.
+- **Automatic Concurrency Batching (`--batch auto`):** Systematic slot management driven only by `--max-context`, with a calibrated VRAM admission floor, 512 MiB bulk headroom guard, and explicit HTTP `429`/`503` backpressure telemetry.
 - **StateIOService (`state_io_service`):** Host-tier (2,048 MiB default) and optional disk-backed (`--park`) conversation state parking and prefix-cache restore.
 - **Hybrid Host Expert Tier (`model_core`):** Opt-in bounded pinned-hot + mmap-cold host expert mode (`HG_HOST_EXPERT_MODE=hybrid`, `HG_HOST_EXPERT_PIN_MIB`) for lower anonymous RAM footprint.
 - **Hybrid CPU Pool Placement & Sizing (`composition`, `hydragen_v2_serve`):** Automatic P-core affinity (`--pool-affinity auto`) and pure P-core worker sizing (`--threads` / `HG_POOL_THREADS`) on hybrid CPUs while preserving uniform-CPU defaults.
-- **Unified `HG_*` Surface (`hg_env.hpp`, `hg_env.py`):** Consolidated environment lookup (`HG_*` > `HYDRAGEN_V2_*` > `STRATA_*`) with one-time deprecation warnings.
 
 ---
 

@@ -32,7 +32,7 @@ flowchart TD
 
 | Component | Source Files | Responsibility |
 |---|---|---|
-| **Environment & Defaults** | `include/hydragen/hg_env.hpp`, `serve/hg_env.py` | Unified `HG_*` > `HYDRAGEN_V2_*` > `STRATA_*` lookup with mutex-guarded one-time deprecation warnings and centralized `v0.1.0` default predicates. |
+| **Configuration & Defaults** | `include/hydragen/hg_env.hpp`, `serve/hg_env.py` | Centralized `HG_*` environment lookup and `v0.1.0` default-posture predicates across C++ and Python. |
 | **Model & Host Expert Tiers** | `model_core.hpp`, `model_core.cpp` | Loads dense packs, native GGUF routed experts, PLE tables, and expert-routing profiles. Supports `arena` (default full host RAM arena) and opt-in `hybrid` (bounded pinned-hot complement + mmap-cold file tier via `HG_HOST_EXPERT_MODE=hybrid`, releasing duplicate page-cache pages post-pin). |
 | **Elastic VRAM Pool** | `vram_pool.hpp`, `vram_pool.cpp` | Manages CUDA VMM ranges, VRAM reserve headroom (`--vram-reserve-mib`), and elastic borrowing between the VRAM expert cache and bulk-prefill scratch. |
 | **Paged KV & BasinKV** | `paged_kv.hpp/.cpp`, `basin_kv.hpp/.cpp` | Paged KV-cache allocation per stream up to 131k context (`--max-context 131072`) plus **BasinKV** (`HG_BASINKV=1`), which spills cold KV pages of active long-context streams to host RAM (default 2,048 MiB budget, hot window 16,384 tokens, spill threshold 24,576 tokens) without dropping the stream. |
@@ -41,8 +41,8 @@ flowchart TD
 | **CPU Expert Pool & Hybrid Affinity** | `composition.cpp` + `strata/kernels/cpu/pool.hpp` | Runs GPU-miss experts on the CPU worker pool. Automatically detects hybrid P/E-core topologies (`--pool-affinity auto`, `v2_resolve_pool_threads()`), sizing to `max(1, p_cores - 1)` P-cores on hybrid CPUs and 11 workers on uniform CPUs unless overridden by `--threads` / `HG_POOL_THREADS`. |
 | **Async Residency Service** | `residency_service.hpp/.cpp` | Tracks live expert routing hotness and asynchronously swaps cold VRAM expert slots with hot experts from host memory between decode windows. |
 | **StateIO & Prefix Cache** | `state_io_service.hpp/.cpp` | Saves and restores multi-turn conversation state (KV pages + GDN/recurrent state) across an in-memory host tier (2,048 MiB default when `HG_STATE_IO=1`) and optional cross-boot disk directory (`--park <dir>`). |
-| **DFlash2 Speculative Decoding** | `dflash2_drafter.hpp/.cpp` | Optional opt-in speculative drafter (`--draft dflash2 --draft-model <pack> --spec K`) with confidence truncation (`--draft-conf`) and graphed verification (`SPEC_GRAPH`). `HG_SPECPILOT` stays OFF by default on 12 GB cards. |
-| **Serve Loop & Telemetry** | `hydragen_v2_serve.cpp`, `engine/serve/server.py`, `engine/serve/prometheus.py`, `engine/serve/web/` | Manages `--batch auto` dynamic admission (`kWindowMaxT=16` cap, calibrated admission floor, 512 MiB bulk headroom guard, HTTP `429`/`503` backpressure) and surfaces posture + five census blocks (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`) to `/metrics`, Prometheus, and the Monitor web UI. |
+| **DFlash2 Speculative Decoding** | `dflash2_drafter.hpp/.cpp` | Optional opt-in speculative drafter (`--draft dflash2 --draft-model <pack> --spec K`) with confidence truncation (`--draft-conf`) and graphed verification (`SPEC_GRAPH`). |
+| **Serve Loop, Auto-Batching & Telemetry** | `hydragen_v2_serve.cpp`, `engine/serve/server.py`, `engine/serve/prometheus.py`, `engine/serve/web/` | Systematic automatic concurrency batching (`--batch auto`): given only `--max-context`, dynamically manages up to 16 concurrent slots using a calibrated VRAM admission floor, 512 MiB bulk-prefill headroom guard, and HTTP `429`/`503` backpressure, while streaming posture and live census metrics (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`) to `/metrics`, Prometheus, and the Monitor web UI. |
 
 ## 4. Memory Hierarchy
 
