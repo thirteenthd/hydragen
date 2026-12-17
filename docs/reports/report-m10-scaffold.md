@@ -188,16 +188,137 @@ table). `feat/m6-v010-release-357 = fe0012dc` frozen as specified.
 
 ## 3. Deliverables — design record
 
-(filled as the code lands)
+Commits: `02a23aa6` (report) → `7371ae3b` (scaffold) → `eabab623` (compile fixes + probe PASS) on
+`feat/m10-arch-adapter-v030-364`.
 
-## 4. W1-Rel — clean Release+AVX2 build in build-m10-win-rel
+1. **arch_adapter.hpp** — `ArchFamily {kUnknown,kQwen4Exp,kQwen35Moe}`; `LayerAttnKind {kGdn,kQsa,kGqa}`;
+   `ResidualKind {kPreNorm,kHyperConnPle}`; `RuntimeGeometry` with the full §456 field list,
+   `layer_attn`/`layer_attn_kind(l)` (3:1 pattern from `is_qsa_layer`), and a **lossless**
+   `from_model_geometry`/`to_model_geometry` round-trip (the unit compares all 27 ModelGeometry fields after a
+   round-trip). `KvPageSpec` (`bytes_per_token_all_layers()` = `n_kv_layers*page_bytes/page_tokens`,
+   `vmm_2mib_aligned()` grading the paged_kv.cpp:57-77 per-component stride law against the constant 2 MiB
+   `VmmChunk` instead of the driver query). `StreamStateSpec` (`has_recurrent_state()`; `total_bytes==0` for
+   pure-attention). `IModelArchAdapter` exactly as §456 names them. `ArchAdapterRegistry::create_for_arch/
+   create` declared here, **defined in qwen4_exp_adapter.cpp** — the authorized set has no arch_adapter.cpp and
+   header-inline definitions created an include-order dependency (deviation 4).
+2. **Qwen4ExpAdapter** — arch strings `qwen4exp|qwen3_8_flash_next|qwen4_moe`; KvPageSpec/StreamStateSpec
+   arithmetic transcribed line-for-line from paged_kv.cpp:29-48/472-490 with the source line cited at every
+   term; `required_dense_tensors` = 5 MoE rows + 8 hc_* rows + 9 GDN rows (22) or +10 QSA rows incl. 4
+   `indexer.*` (23), names from bulk_prefill.cpp:2353-2518/2677-2699; routed `ffn_*_exps` deliberately absent
+   (ExpertSource storage, not dense rows). Qwen4-35B-A3B (q4_lite shape) derives on the same compiled class.
+3. **Qwen35MoeAdapter** — arch strings `qwen35moe|qwen3_6_moe|qwen3moe`; `derive_geometry` enforces the
+   family_layout.hpp:65-66 invariants (hc=hc_lr=0, idx_q_heads=idx_key_dim=0) and refuses a GGUF that carries
+   them; `kPreNorm`, `has_ple=false` (PLE exists exactly when HC runs), full-attention layers are `kGqa`;
+   `idx_key_bytes=0`, `ple_bytes=0`; `qsa_interval==1` -> `n_gdn_layers=0` -> `total_bytes=0`; dense names from
+   family_layout.hpp:131-210 + q36_engine.cu:1044-1068 (16 GDN / 13 GQA rows, pre-norm `attn_norm.weight`
+   instead of `hc_*`, no `indexer.*`).
+4. **drafter_adapter.hpp** (M11, interface only) — `TapSpec` (empty `layers` == token-only drafter),
+   `SpecCensus`, `IDrafterAdapter` (open / bind_stream / unbind_stream / on_prefill_taps / draft_launch /
+   draft_finish / on_commit_rollback / census — device handles are opaque `void*`, zero CUDA types in the
+   header), `ISpecScheduler` + `SpecLatencyTelemetry` (admission + draft width from per-T latency telemetry).
+   Lifecycle names follow the design doc §2 (Dflash2Drafter's existing launch/finish/commit/census shape).
+5. **layer_schedule.hpp** (M12, header-only) — `ILayerSchedule` (n_visits / n_phys_layers / weight_layer /
+   visit_count / validate); `LinearLayerSchedule` identity default; `LoopedCoreSchedule` arbitrary repeat
+   segments, **pass-major** within a segment (each loop pass runs contiguously so the pass-p recurrent state
+   advances in one run); `validate()` rejects n_phys<=0, empty/out-of-range segments, repeats<1, and any
+   physical layer no segment visits. Out-of-range queries return -1/0, never a wrong layer.
+6. **hydragen_v2.cmake** — both adapter .cpp appended to the `_hg_extra` list of the hydragen core target only.
+7. **hydragen_v2_core_test.cpp** — `[m10 arch_adapter]` + `[m12 layer_schedule]` registered in `unit_tests()`
+   (pure CPU; the shipped `--unit` binary is NOT run per the zero-GPU law — the probe below runs the verbatim
+   extraction instead).
 
-(pending)
+## 4. W1-Rel — clean Release+AVX2 build in build-m10-win-rel — PASS
 
-## 5. Zero-CUDA pure-CPU probe
+Recipe (§452, verbatim; vcvars64 MSVC 14.44.35207 + CUDA 13.5 nvcc + CMake 4.4.3 + Ninja 1.13.2, matching the
+frozen build-m6-win-rel cache):
 
-(pending)
+```
+cmake -S C:/DevOps/HydraGen/m10/engine -B C:/DevOps/HydraGen/build-m10-win-rel -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build ... --target hydragen_v2_serve hydragen_v2_core_test
+```
+
+Results (logs: scratch m10_w1rel_configure.log / m10_w1rel_build.log):
+
+- 152/152 edges, both exes linked; `: error|fatal error` grep: **0**.
+- Zero warnings across HydraGen-owned sources — the M6-Win4 gate grep verbatim:
+  `grep -cE "engine[/\\](src|include)[/\\]hydragen[/\\][^ ]+ ?(\([0-9]+(,[0-9]+)?\))? ?: warning" m10_w1rel_build.log`
+  -> **0** (covers the two new adapter TUs at edges [119/152] and [120/152] and the test TU at [140/152]).
+- Total `warning C` lines: **433** — identical to M6-Win4's 433, all out of scope (nvcc cudafe stubs +
+  strata/kernels headers + strata core/prefill sources; the §440 inventory class is unchanged).
+- `dumpbin /dependents`, both exes: zero `strata_engine`, zero `nvcuda` (grep -ci -> 0/0). Dependent list is
+  cublas64_13.dll + KERNEL32/ADVAPI32/MSVCP140/VCRUNTIME140(_1) + api-ms-win-crt-* — same shape as the frozen
+  M6 exes.
+- Artifacts (build-m10-win-rel, 2026-12-17 03:03 local):
+  - `hydragen_v2_serve.exe` 54,377,984 B SHA256 `724c0e0441415a1e48ff221026594660ea2a9e03df40ae8b9f4581bf845e5af8`
+  - `hydragen_v2_core_test.exe` 54,779,904 B SHA256 `091e60f5f7bd181143788886d0657d0738fe3f4b1f7869a472cb59e8b43a9e25`
+- The built binaries were NOT executed (zero-GPU law); verification is the §5 probe.
+
+## 5. Zero-CUDA pure-CPU probe — PASS (0 failures)
+
+Method (§447/§450 verbatim-extraction precedent): `m10_probe.cpp` = the `[m10 arch_adapter]` +
+`[m12 layer_schedule]` bodies extracted **unedited** from `hydragen_v2_core_test.cpp` (lines 1950-2246 at
+`eabab623`) + CHECK/OK macros + main. Compiled with plain MSVC (`cl /W4 /EHsc /std:c++17`, vcvars64,
+MSVC 14.44.35207) against the **shipped** headers and the **shipped** `qwen4_exp_adapter.cpp` /
+`qwen35_moe_adapter.cpp` TUs compiled and linked as-is. Zero CUDA: no `cuda_runtime` include, no CUDA library
+on the link line, no GPU touched, no ms01/:8080 contact. The reference formulas inside the bodies are the
+verbatim paged_kv.cpp:29-48/472-490 transcriptions (the shipped `KvPageGeometry::for_model` is not *called* —
+its `VramPool::granularity()` query reaches the CUDA driver, vram_pool.cpp:12).
+
+Verbatim output:
+
+```
+== m10 zero-CUDA probe (verbatim extraction, plain MSVC /W4) ==
+[m10 arch_adapter]
+  ok  Flash-Next: kv_page_spec == KvPageGeometry::for_model and stream_state_spec == StreamStateBytes::for_model byte-for-byte (pages 32/64/128, bf16+fp32); round-trip lossless
+  ok  Qwen4-35B-A3B (40 = 30 + 10) derives cleanly on the same compiled Qwen4ExpAdapter
+  ok  qwen35moe: pre-norm + dense GQA (idx_key_bytes 0, ple 0), pure-attention total 0, shipped tensor names
+  ok  registry: 6 known arch strings + 2 families resolve; unknown name/family -> nullptr
+[m12 layer_schedule]
+  ok  linear identity + looped 0..5,(6..17)x3,18..23 -> 48 visits/24 layers, pass-major table, invalid segments rejected
+probe: PASS (0 failures)
+```
+
+Gate numbers asserted by the probe (all from the §2.2/§2.3 derivations, not from memory):
+Flash-Next page 65,536/2,048/4,096 = 71,680 B, 13,440 B/token, 2 MiB stride law holds; BF16 stream state
+56,623,104 + 4,423,680 = 61,046,784 + 5,242,880 = 66,289,664 B; Qwen4-35B-A3B 71,680 B/page over 10 layers
+(11,200 B/token), 38,600,704 B state; Qwen3.6-35B-A3B idx 0 / 67,584 B / 10 layers / 10,560 B/token,
+ple 0 / 30 GDN / 50,872,320 B; pure-attention total 0; looped schedule 48 visits / 24 phys,
+visit_count(6..17)==3, pass-major table, 5 invalid-segment classes rejected.
+
+Probe compile history (deviation 5, self-caught): first build failed MSVC with the header-inline registry
+(include-order) and `vmm_2mib_aligned()` refusing `idx_key_bytes==0` pages; fixed in `eabab623` — the indexer
+component is graded only when the family has one (the shipped for_model always grades kCompIdx because the
+shipped pool is qwen4exp-only; qwen35moe has no such component to address). K/V/scale stride law unchanged.
 
 ## 6. W2-Audit
 
-(pending)
+- `git ls-remote` (after all pushes): `feat/m6-v010-release-357 = fe0012dc...` frozen,
+  `feat/m7-decode-v020-362 = 4e00dafc...` untouched (see deviation 3 re the task text's 587544f5).
+- `git diff --name-only fe0012dc..HEAD`: exactly the 10 authorized files (report, cmake, 5 headers, 2 adapter
+  .cpp, test .cpp). Forbidden-path grep (composition|bulk_prefill|hydragen_v2_serve.cpp|model_core|paged_kv|
+  vram_pool|state_io|basin_kv|kernels/|server.py|drafting.py|CHANGES.md): **0** hits.
+- Zero-tax posture: the adapters are linked into hydragen_v2_core but called only from the two new units and
+  the registry; no shipped serve/composition/kernels path references them.
+- (W1-Rel log grep + dumpbin + SHA256s appended after §4 completes.)
+
+## 7. Deviations from the task text (all disclosed)
+
+1. **Registry definitions live in qwen4_exp_adapter.cpp**, not header-inline: the authorized file set has no
+   arch_adapter.cpp, and inline definitions at the tail of arch_adapter.hpp created an include-order
+   dependency that MSVC rejected when a TU included an adapter header first. The registry is *declared* in
+   arch_adapter.hpp exactly as §456 names it; hydragen_v2.cmake always links both adapter TUs into the same
+   target, so no consumer can miss the symbols.
+2. **`vmm_2mib_aligned()` skips the indexer component when `has_indexer == false`**: the shipped
+   `KvPageGeometry::for_model` grades `kCompIdx` unconditionally (paged_kv.cpp:64-72) because the shipped pool
+   is qwen4exp-only; a qwen35moe page has no indexer component (idx_key_bytes 0), and grading a 0-byte stride
+   would refuse every qwen35moe page — contradicting §456's own "idx_key_bytes==0" requirement. K/V/scale
+   stride grading is byte-identical to the shipped law.
+3. **`feat/m7-decode-v020-362` remote tip is `4e00dafc`, not the task text's `587544f5`** (§457 banked the
+   M7-B push already; task text one ledger entry stale). Branch untouched either way — §2.6 + §6 ls-remote.
+4. **Qwen3.6-35B-A3B shape is representative, not published**: the repo carries no constants for it (the q36
+   engine reads every dimension from the GGUF). The probe asserts structure (idx 0, ple 0, GDN split), never
+   claims published numbers (§2.5).
+5. **Probe extraction range is lines 1950-2246 at `eabab623`** (the two unit bodies verbatim); the shipped
+   `--unit` binary was NOT run (zero-GPU law) — the probe is its pure-CPU section, compiled standalone.
