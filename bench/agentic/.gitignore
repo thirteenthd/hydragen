@@ -1,0 +1,4 @@
+# run output never enters git (manifests, JSONL, reports are regenerable)
+results/
+__pycache__/
+*.pyc
