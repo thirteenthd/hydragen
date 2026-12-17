@@ -549,3 +549,159 @@ the exe above; the new test body is pure CPU (no model, no allocation) and safe 
 6. Probe PASS is a standalone verification of the pure helpers only; the full `--unit` suite and the
    live RTX 3090 re-benchmark remain with the Architect per §446.
 
+# M6-Win4 (§449) — Hybrid 7-P-core auto pool sizing + `--threads` / `HG_POOL_THREADS`
+
+Engine commit `9eea55cb` on `feat/m6-v010-release-357` (parent `69204c61`). Offline, zero ms01, zero
+GPU: the worker built and audited; the Architect runs the live `--unit` + Tier-1 RTX 3090
+re-benchmark (§449).
+
+## 20. What changed
+
+(a) Pool worker-count resolution (`composition.hpp`, `composition.cpp`):
+- New pure helper `int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
+  sk::cpu::PoolAffinity affinity, int default_non_hybrid = 11)` — declared `composition.hpp`
+  (beside `parse_pool_affinity`), defined `composition.cpp:98-103`:
+  `explicit > 0` → VERBATIM; else `is_hybrid && affinity != All` → `0` (the ExpertPool then takes
+  `pool.cpp:798` → `max(1, p_cores - 1)` = 7 pure physical P-cores on the 8P+12E i7-14700K);
+  else → `default_non_hybrid` (11).
+- `CompositionHook::Config::pool_threads` default `11` → `0` (AUTO). Any caller setting `> 0` keeps
+  its exact count verbatim (`pool.cpp:793` short-circuit).
+- `composition.cpp` owns_pool_ construction: `detect_cpu_topology(true, cfg_.pool_affinity)` →
+  `nw = v2_resolve_pool_threads(cfg.pool_threads, topo.is_hybrid, cfg_.pool_affinity)` →
+  `new sk::cpu::ExpertPool(nw, true, true, cfg_.pool_affinity)`. The topology read is the same pure
+  call the ExpertPool ctor performs internally (`pool.cpp:734`); a borrower never runs it. The
+  startup line `hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)` is unchanged and
+  still prints `pool_->workers()` — on this i7-14700K the default must now log
+  `workers=7 affinity=auto hybrid=1 (p=8 e=12)` (verified live by the Architect; see §24.5).
+
+(b) `hydragen_v2_serve.cpp`:
+- `Options` gains `int threads = 0`; `--threads N` parsed in `parse_args()` (was an ignored flag in
+  `takes_value()` at :195): `strtol`, full-string numeric, `1 <= N <= INT_MAX`, else clean error
+  `--threads wants a positive integer >= 1, got '<v>'`.
+- `hc.pool_threads` precedence resolved at the hook-A Config: **CLI `--threads` (>0) > env
+  `HG_POOL_THREADS` (`hg_env` raw check + `hg_env_i64`) > default 0 = AUTO**. An env value set
+  non-empty but `<= 0` (or non-numeric) warns `HG_POOL_THREADS '<v>' is not a positive integer;
+  using auto` and falls back to auto (boot-preserving, same posture as `HG_POOL_AFFINITY` §19.2);
+  the CLI form errors cleanly at `parse_args`. Hook B copies hc but never reads the field.
+
+(c) `hydragen_v2_core_test.cpp`: `test_m6win4_pool_threads()` (`[m6win4 pool_threads]`) registered
+in `unit_tests()` after `test_m6win3_tier_keep_affinity()`. Grades the shipped helper:
+`(0,true,Auto)==0`, `(0,true,PCores)==0`, `(0,true,All)==11`, `(0,false,Auto/PCores/All)==11`,
+`(7,hybrid|non-hybrid,any affinity)==7`, `(16,false,Auto)==16`. Compile + registration only — NOT
+run here (safety law; `main()` calls `cudaSetDevice(0)` before `unit_tests()`, §17).
+
+## 21. W1-Rel — PASS
+
+Clean configure into `C:/DevOps/HydraGen/build-m6-win-rel` (dir wiped first; after
+`call "...\vcvars64.bat"`), same recipe as §10/§16:
+
+```
+[149/150] Linking CXX executable hydragen_v2_serve.exe
+[150/150] Linking CXX executable hydragen_v2_core_test.exe
+W1REL_BUILD_OK
+```
+
+Zero-warning proof, grep over the full clean-build log (`m6win4_w1rel.log`, scratch copy):
+
+```
+$ grep -cE "engine[/\\\\](src|include)[/\\\\]hydragen[/\\\\][^ ]+ ?(\\([0-9]+(,[0-9]+)?\\))? ?: warning" m6win4_w1rel.log
+0
+$ grep -cE "engine[/\\\\](src|include)[/\\\\]hydragen[/\\\\][^ ]+ ?(\\([0-9]+(,[0-9]+)?\\))? ?: error" m6win4_w1rel.log
+0
+$ grep -c "warning C" m6win4_w1rel.log     # total, all out of scope (same 433 as §440 inventory)
+433
+$ grep -c ": error" m6win4_w1rel.log
+0
+$ grep -c "FAILED" m6win4_w1rel.log
+0
+```
+
+The three edited TUs compiled in that run: `[143/150] ... composition.cpp.obj`,
+`[145/150] ... hydragen_v2_serve.cpp.obj`, `[146/150] ... hydragen_v2_core_test.cpp.obj`.
+
+Zero `strata_engine` dependency — `dumpbin /dependents` on both exes lists only
+`cublas64_13.dll KERNEL32.dll ADVAPI32.dll MSVCP140.dll VCRUNTIME140.dll VCRUNTIME140_1.dll
+api-ms-win-crt-*` (Release CRT; CUDA runtime statically linked; no Strata DLLs, no `nvcuda.dll`).
+
+Artifacts (built 2026-12-17 00:32 local):
+
+```
+C:\DevOps\HydraGen\build-m6-win-rel\hydragen_v2_serve.exe      54,372,864 B
+  SHA256 276949fb1d382e1c17dfe070c8b7a7dac5a40e8f86822ee6f608af8e5136b227
+C:\DevOps\HydraGen\build-m6-win-rel\hydragen_v2_core_test.exe  54,725,632 B
+  SHA256 362bc5fcd5a0020fa58cd25a3a796bdc1b9975bcd50394d2fd750068176a1dbd
+```
+
+## 22. Pure-function probe (zero GPU)
+
+§447/§17 precedent, extended: `m6win4_probe.cpp` (scratch) contains the `PoolAffinity` enum
+verbatim from `pool.hpp:73-77`, the `v2_resolve_pool_threads` DECLARATION verbatim from
+`composition.hpp` (default argument included), the function DEFINITION verbatim from
+`composition.cpp`, the `CHECK`/`OK` macros verbatim from `hydragen_v2_core_test.cpp`, and the WHOLE
+`test_m6win4_pool_threads` body verbatim — only the namespace scaffolding and `main()` are
+probe-side. Compiled with plain MSVC (`/W4 /EHsc /std:c++17`, no CUDA) and run:
+
+```
+[m6win4 pool_threads]
+  ok  pool worker-count resolution: hybrid auto -> 0 (pool.cpp:798 sizes 7 P-cores), non-hybrid -> 11 verbatim, explicit counts verbatim
+probe: PASS (0 failures)
+```
+
+`main()` adds five default-argument/override checks beyond the registered table (default arg → 11;
+`default_non_hybrid=5` honored on non-hybrid and hybrid+All; hybrid auto stays 0 regardless of the
+override; explicit 3 beats the override) — all pass.
+
+The `--unit` binary itself was NOT run (`main()` calls `cudaSetDevice(0)` before `unit_tests()` —
+would create a CUDA context beside the live STRATA-:8080 backend). The Architect runs `--unit`
+against the exe above; the new test body is pure CPU and safe there.
+
+## 23. W2-Parity-Audit — PASS
+
+(i) NON-HYBRID CPUs still resolve 11 VERBATIM. The chain, with the `pool.cpp` branch quoted (file
+    UNEDITED — `git diff --name-only 69204c61..HEAD` contains no `pool.cpp`):
+    - serve default: `hc.pool_threads = 0` (auto).
+    - `composition.cpp`: `v2_resolve_pool_threads(0, false, affinity)` — the helper's second line is
+      gated on `is_hybrid`, so any non-hybrid CPU (ms01's Ryzen 9 7950X) takes
+      `default_non_hybrid` = **11** under Auto, PCores or All (probe-graded).
+    - `ExpertPool(11, ...)` then hits `pool.cpp:793` FIRST and returns it verbatim:
+      ```
+      793:        if (n_workers > 0) return n_workers;
+      ...
+      798:        if (topo_.is_hybrid && affinity_ != PoolAffinity::All) return (std::max)(1, topo_.p_cores - 1);
+      ```
+      Even the `:798` branch cannot fire on a non-hybrid CPU (gated on `topo_.is_hybrid`), and the
+      Auto==All topology equivalence on non-hybrid CPUs (`pool.cpp:337` Windows / `:517` Linux,
+      `affinity == All || !is_hybrid`) was proven in §18(iii) — `pool.cpp` bytes unchanged since.
+    - Net: ms01 builds the exact `ExpertPool(11, true, true, ...)` every certified stage §331-§358
+      built — same count, same pin/host_works, same topology branch.
+(ii) Scope: `git diff --name-only 69204c61..HEAD` = exactly the five authorized files
+    (`composition.hpp`, `composition.cpp`, `hydragen_v2_serve.cpp`, `hydragen_v2_core_test.cpp`,
+    `docs/reports/report-m6-windows.md`); grep of the diff list against
+    `kernels/(cuda|sycl)|kernels/cpu/pool.cpp|bulk_prefill|expert_source|vram_pool|paged_kv|state_io|basin_kv|server.py|drafting.py|engine/src/core/|engine/src/prefill/`
+    → 0 hits.
+(iii) Zero-CUDA verbatim probe: PASS (§22), including the full registered test body.
+(iv) `--threads`/`HG_POOL_THREADS` precedence and the `workers=7` default log are compile-verified
+    here; live exercise belongs to the Architect's Tier-1 re-bench (§24.5).
+
+## 24. Deviations & disclosures (M6-Win4)
+
+1. `Config::pool_threads` default `11` → `0` per contract: on a HYBRID CPU every v2 boot's default
+   posture changes 11 → 7 (the point of the stage); on non-hybrid the resolved count is 11 verbatim
+   (§23 i). No other caller in the tree sets `pool_threads` (grep: only `composition.hpp:155` and
+   `composition.cpp` construction).
+2. `--threads` stays in `takes_value()` (:195): harmless — the explicit `parse_args` branch consumes
+   the flag before the ignored-flag fallback can see it, and the §446 `--pool-affinity` precedent
+   keeps the same shape.
+3. `HG_POOL_THREADS` edges: unset or empty → auto; set non-empty but `<= 0` or non-numeric
+   (`atoll` → 0) → warn + auto (boot-preserving, §19.2 posture). CLI `--threads` always validated
+   at parse.
+4. `--threads` upper bound: values above `INT_MAX` are a clean parse error (int-range guard; the
+   contract only specified `>= 1`).
+5. The `workers=7 affinity=auto hybrid=1 (p=8 e=12)` startup log on this i7-14700K is NOT printed
+   by the worker (no serve launch, no `--unit` — safety law); it follows from the probe table +
+   `pool.cpp:798` + the box's banked topology (`hybrid=1 (p=8 e=12)`, §449 context / M6-Win3 live
+   log). The Architect verifies it live.
+6. `composition.cpp` now performs one `detect_cpu_topology(true, affinity)` per owning-pool
+   construction — the same pure read `pool.cpp:734` performs inside the ctor; borrowers skip it.
+7. Build-dir note carried from §19.5: all builds run through a `.bat` under `cmd` (git-bash
+   `cmd //c '...'` no-ops on this host); `-S` is `...\m6\engine`.
