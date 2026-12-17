@@ -1914,6 +1914,35 @@ static void test_m6win3_tier_keep_affinity() {
     OK("tier-keep auto-sizing table + pool-affinity words: formula, verbatim env, 8192 boundary, clean rejects");
 }
 
+// §449 (M6-Win4): the owning pool's worker-count resolution, pure so the suite grades it with no model,
+// no CUDA context and no topology call - is_hybrid/affinity are exactly what composition.cpp feeds
+// v2_resolve_pool_threads, and the 0 arm is what pool.cpp:793/798 then resolves inside ExpertPool
+// (max(1, p_cores - 1) = 7 pure physical P-cores on the 8P+12E i7-14700K).
+static void test_m6win4_pool_threads() {
+    std::printf("[m6win4 pool_threads]\n");
+    using PA = strata::kernels::cpu::PoolAffinity;
+    // Hybrid CPU (this bench box), auto posture: 0 = AUTO, the pool sizes itself to the P-cores.
+    CHECK(v2_resolve_pool_threads(0, true, PA::Auto) == 0, "(0,hybrid,Auto) -> want 0 (auto)");
+    CHECK(v2_resolve_pool_threads(0, true, PA::PCores) == 0, "(0,hybrid,PCores) -> want 0 (auto)");
+    // Hybrid CPU but affinity All: the pool's :798 branch is gated on affinity != All, so the default
+    // count stands.
+    CHECK(v2_resolve_pool_threads(0, true, PA::All) == 11, "(0,hybrid,All) -> want 11");
+    // NON-hybrid CPUs (ms01's Ryzen 9 7950X): 11 VERBATIM under every affinity - the posture every
+    // certified ms01 stage §331-§358 ran with, unchanged by this stage.
+    CHECK(v2_resolve_pool_threads(0, false, PA::Auto) == 11, "(0,non-hybrid,Auto) -> want 11 verbatim");
+    CHECK(v2_resolve_pool_threads(0, false, PA::PCores) == 11, "(0,non-hybrid,PCores) -> want 11 verbatim");
+    CHECK(v2_resolve_pool_threads(0, false, PA::All) == 11, "(0,non-hybrid,All) -> want 11 verbatim");
+    // An explicit count wins VERBATIM on both CPU shapes and every affinity (pool.cpp:793 short-circuit).
+    const PA affs[] = {PA::Auto, PA::PCores, PA::All};
+    for (PA pa : affs) {
+        CHECK(v2_resolve_pool_threads(7, true, pa) == 7, "(7,hybrid) -> want 7 verbatim");
+        CHECK(v2_resolve_pool_threads(7, false, pa) == 7, "(7,non-hybrid) -> want 7 verbatim");
+    }
+    CHECK(v2_resolve_pool_threads(16, false, PA::Auto) == 16, "(16,non-hybrid,Auto) -> want 16 verbatim");
+    OK("pool worker-count resolution: hybrid auto -> 0 (pool.cpp:798 sizes 7 P-cores), non-hybrid -> 11 "
+       "verbatim, explicit counts verbatim");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1938,6 +1967,7 @@ int unit_tests() {
     test_paged_kv_slot_gen();
     test_pf_gdn_tiling();
     test_m6win3_tier_keep_affinity();
+    test_m6win4_pool_threads();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

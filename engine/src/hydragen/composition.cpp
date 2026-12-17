@@ -90,6 +90,18 @@ bool parse_pool_affinity(const std::string& s, sk::cpu::PoolAffinity& out) {
     return false;
 }
 
+/// §449 (M6-Win4): the owning pool's worker count (declared composition.hpp; the unit suite grades the
+/// whole table).  Explicit >0 wins VERBATIM; a hybrid CPU with a hybrid-aware affinity answers 0 and
+/// lets the pool's own rule (pool.cpp:798) size the workers to max(1, p_cores - 1) pure physical
+/// P-cores; everything else takes default_non_hybrid - the count every certified ms01 stage §331-§358
+/// ran with.  Pure: no topology call here, the caller passes what detect_cpu_topology saw.
+int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
+                            sk::cpu::PoolAffinity affinity, int default_non_hybrid) {
+    if (explicit_threads > 0) return explicit_threads;
+    if (is_hybrid && affinity != sk::cpu::PoolAffinity::All) return 0;
+    return default_non_hybrid;
+}
+
 /// §446 (M6-Win3): the affinity name for the startup line (same words parse_pool_affinity takes).
 static const char* pool_affinity_name(sk::cpu::PoolAffinity a) {
     switch (a) {
@@ -326,8 +338,20 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // same branch for Auto as for All (pool.cpp:337 Windows, :517 Linux: `affinity == All || !is_hybrid`,
     // and the hybrid worker-count rule at pool.cpp:798 is gated on is_hybrid too), so the 12 GB / Ryzen
     // fleet's pool - pin, host_works, worker cores, count - is byte-identical to ExpertPool(n) before.
-    pool_ = owns_pool_ ? new sk::cpu::ExpertPool(cfg.pool_threads, true, true, cfg_.pool_affinity)
-                       : cfg_.shared_pool;
+    // §449 (M6-Win4): the worker COUNT is resolved, not hardcoded.  The default pool_threads 0 on a
+    // hybrid CPU with Auto/PCores affinity hands the count to pool.cpp:798 -> max(1, p_cores - 1) = 7
+    // pure physical P-cores on the 8P+12E i7-14700K (the §449 audit: the hardcoded 11 spilled 4 workers
+    // onto SMT siblings / E-cores).  On a NON-hybrid CPU the helper returns 11 VERBATIM, so the Ryzen
+    // fleet builds the exact ExpertPool(11) it built before.  An explicit pool_threads > 0 still wins
+    // verbatim through pool.cpp:793.  detect_cpu_topology(true, affinity) is the same pure read the
+    // ExpertPool ctor performs internally (pool.cpp:734); a borrower never runs it.
+    if (owns_pool_) {
+        const sk::cpu::CpuTopology topo = sk::cpu::detect_cpu_topology(true, cfg_.pool_affinity);
+        const int nw = v2_resolve_pool_threads(cfg.pool_threads, topo.is_hybrid, cfg_.pool_affinity);
+        pool_ = new sk::cpu::ExpertPool(nw, true, true, cfg_.pool_affinity);
+    } else {
+        pool_ = cfg_.shared_pool;
+    }
     if (owns_pool_)
         std::fprintf(stderr, "hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
                      pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),

@@ -114,6 +114,11 @@ struct Options {
     /// §446 (M6-Win3): --pool-affinity (auto|p-cores|pcores|all), validated at parse.  Empty = unset:
     /// the resolved posture is CLI --pool-affinity > env HG_POOL_AFFINITY (hg_env_str) > default auto.
     std::string pool_affinity;
+    /// §449 (M6-Win4): --threads N, the CPU expert pool's worker count, validated at parse (N >= 1).
+    /// 0 = unset: the resolved posture is CLI --threads > env HG_POOL_THREADS > 0 = AUTO
+    /// (composition's v2_resolve_pool_threads: 7 pure physical P-cores on a hybrid CPU with
+    /// Auto/PCores affinity, 11 on every non-hybrid CPU).
+    int threads = 0;
     int64_t max_context = 16384;
     // M6 (§436): --batch defaults to `auto` - the engine sizes the slots (kWindowMaxT) and calibrates the
     // admission floor from the tier the boot maps (§349 M3-3).  An explicit numeric --batch N (the pre-M6
@@ -245,6 +250,19 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
                 return false;
             }
             o.pool_affinity = v; i += 1;
+        }
+        // §449 (M6-Win4): the CPU expert pool's worker count.  Positive integer >= 1, clean error
+        // otherwise (the flag used to sit in takes_value() unread).  Precedence CLI > env
+        // HG_POOL_THREADS > auto is resolved where the owning hook-A Config is built.
+        else if (a == "--threads") {
+            if (!take("--threads")) return false;
+            char* end = nullptr;
+            const long t = std::strtol(v.c_str(), &end, 10);
+            if (*end != '\0' || t < 1 || t > 0x7fffffffL) {
+                err = "--threads wants a positive integer >= 1, got '" + v + "'";
+                return false;
+            }
+            o.threads = (int) t; i += 1;
         }
         // §343 M4-2: the drafter flags.  --draft-model keeps the legacy --dflash2-gguf alias; --draft-vocab
         // keeps --mtp-draft-vocab.  None of them is in the ignored list once parsed.
@@ -4280,6 +4298,29 @@ int main(int argc, char** argv) {
             pa = strata::kernels::cpu::PoolAffinity::Auto;
         }
         hc.pool_affinity = pa;
+    }
+    // §449 (M6-Win4): the owning pool's worker count.  Precedence CLI --threads (validated at parse) >
+    // env HG_POOL_THREADS > default 0 = AUTO (composition's v2_resolve_pool_threads: 7 pure physical
+    // P-cores on a hybrid CPU with Auto/PCores affinity, 11 on every non-hybrid CPU - the §331-§358
+    // ms01 posture verbatim).  An env value set non-empty but <= 0 warns and falls back to auto rather
+    // than killing the boot (same posture as HG_POOL_AFFINITY just above); the CLI form errors cleanly
+    // at parse_args.  Hook B copies hc but never reads this: it takes the owner's pool through
+    // shared_pool.
+    {
+        int pt = o.threads;
+        if (pt <= 0) {
+            const char* raw = hg_env("HG_POOL_THREADS");
+            if (raw && raw[0] != '\0') {
+                const long long t = hg_env_i64("HG_POOL_THREADS", 0);
+                if (t > 0) pt = (int) t;
+                else {
+                    std::fprintf(stderr, "hydragen v2: HG_POOL_THREADS '%s' is not a positive "
+                                         "integer; using auto\n", raw);
+                    std::fflush(stderr);
+                }
+            }
+        }
+        hc.pool_threads = pt;
     }
     // §308 M1b: the tier starts from the learned profile and the epoch swap retargets it at the traffic this
     // server is actually serving.  The trace on the standalone arm says the profile's ranking is the limit,

@@ -68,6 +68,18 @@ class BasinKvHostArena;
 /// error instead of guessing.
 bool parse_pool_affinity(const std::string& s, strata::kernels::cpu::PoolAffinity& out);
 
+/// §449 (M6-Win4): resolve the OWNING pool's worker count.  An explicit count (>0) wins VERBATIM -
+/// every caller that pins a count keeps its exact posture (pool.cpp:793 short-circuits the pool's own
+/// sizing).  Otherwise: a hybrid CPU with a hybrid-aware affinity (Auto or PCores, i.e. != All)
+/// answers 0, and the ExpertPool's own rule at pool.cpp:798 (`topo_.is_hybrid && affinity_ != All`)
+/// sizes it to max(1, p_cores - 1) pure physical P-cores (7 on the 8P+12E i7-14700K).  Everything
+/// else - every non-hybrid CPU (the ms01 Ryzen fleet), affinity All - takes `default_non_hybrid`
+/// (11), the count every certified ms01 stage §331-§358 ran with.  Pure: the caller passes what
+/// detect_cpu_topology saw; the unit suite grades the whole table with no topology and no CUDA.
+int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
+                            strata::kernels::cpu::PoolAffinity affinity,
+                            int default_non_hybrid = 11);
+
 /// §446 (M6-Win3): the demand-aware tier-keep ask, pure so the unit suite grades it with no model and
 /// no CUDA context.  An explicit HG_PF_TIER_KEEP_MIB (env_set) wins VERBATIM - 0, 1200, 4086, whatever
 /// the operator wrote (Gate 2 pinned parity rides 1200, the §325 full release rides 0).  Otherwise a
@@ -152,7 +164,11 @@ public:
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
         ResidencyService::Config residency;
-        int pool_threads = 11;         ///< the CPU expert pool's workers
+        /// §449 (M6-Win4): the CPU expert pool's workers.  0 = AUTO (the new default): the owning pool's
+        /// count goes through v2_resolve_pool_threads - 7 pure physical P-cores on a hybrid CPU with
+        /// Auto/PCores affinity, 11 on every non-hybrid CPU (the count every certified ms01 stage
+        /// §331-§358 ran, verbatim).  Any explicit >0 still wins VERBATIM (pool.cpp:793 short-circuit).
+        int pool_threads = 0;
         /// §446 (M6-Win3): hybrid-CPU worker placement for the OWNING pool (a borrower takes the owner's
         /// pool and never reads this).  Auto on a NON-hybrid CPU takes the exact same topology branch as
         /// All (pool.cpp:337 Windows, :517 Linux: `affinity == All || !is_hybrid`), so the Ryzen fleet's
