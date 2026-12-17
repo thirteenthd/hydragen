@@ -20,6 +20,7 @@
 // speed runs; it changes residency, not arithmetic.
 #include "hydragen/composition.hpp"
 #include "hydragen/hg_env.hpp"      // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
+#include "hydragen/dev_hit_plan.hpp"   // §455 M7-B (§363): build_dev_hit_plan_cuda, called from the block front
 
 #include "strata/core/layout.hpp"
 #include "strata/core/sm120_series.hpp"   // §331f: strata::route_prior_resolve (STRATA_ROUTE_PRIOR)
@@ -146,6 +147,23 @@ bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t p
 }
 bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K) {
     return m7a_on && fused_hits && pub_entries == (int64_t) n * K;
+}
+
+// §455 M7-B (roadmap §2 D2, §363): the device hit-plan's activation rules, declared in composition.hpp
+// and evaluated VERBATIM by execute_pre_body / post_publish / fetch() below, so the
+// [m7b integration_invariants] unit grades the shipped gates.  The hook-level gate is latched once in
+// open() (rule #4402): the knob AND the warm hit path AND sink_.pcie_mode 0 (a PCIe offload arm keeps
+// the pool's plan walk - the device plan carries no PCIe share, cnt[2]=cnt[3]=0) AND both device
+// mirrors allocated (res_dev_ by alloc_window, slot_off_dev_ by the §452 scaffold block).  The width
+// gate is the dev_hit_plan kernel's own contract (dev_hit_plan.hpp:51, dev_hit_plan.cu: n_tok*K <= 80
+// entries AND <= the plan cap AND >= 1): a window wider than the kernel's ceiling falls through
+// cleanly to the shipped CPU-plan path.
+bool m7b_dev_plan_hook_active(bool dev_hit_plan, bool hits_on, int pcie_mode,
+                              bool have_res_dev, bool have_slot_off) {
+    return dev_hit_plan && hits_on && pcie_mode == 0 && have_res_dev && have_slot_off;
+}
+bool m7b_dev_plan_width_ok(int64_t entries, int64_t cap) {
+    return entries >= 1 && entries <= 80 && entries <= cap;
 }
 
 // §328 A1 probe: one host-wall sample that fires on EVERY return path, so an early `return` inside a phase
@@ -585,6 +603,17 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     if (tele_.on)
         std::fprintf(stderr, "v2 tele: anatomy probe ON (HG_DECODE_TELE): per-window split bucketed by "
                              "rows, per-layer hit counts, tier release/restore walls\n");
+    /// §455 M7-B (§363): latch the hook-level device-plan gate once, after every allocation it reads
+    /// (res_dev_ from alloc_window, slot_off_dev_ from the §452 scaffold block, sink_.pcie_mode from the
+    /// hits block).  The per-window width gate (m7b_dev_plan_width_ok) is evaluated at the call sites.
+    dev_plan_hook_ = m7b_dev_plan_hook_active(dev_hit_plan_, cfg_.use_hits && !res_.empty(),
+                                              sink_.pcie_mode, res_dev_ != nullptr,
+                                              slot_off_dev_ != nullptr);
+    if (dev_plan_hook_)
+        std::fprintf(stderr, "hydragen v2 composition: 455 M7-B device hit-plan ACTIVE - plan kernel in "
+                             "the block front, grouped launch eager after the replay, pool skipped on "
+                             "all-hit layers (windows wider than the 80-entry kernel ceiling run the "
+                             "shipped CPU-plan path)\n");
     open_ = true;
     return true;
 }
@@ -667,7 +696,10 @@ bool CompositionHook::alloc_window(std::string& err) {
     // §331f: the route prior's device residency mirror.  Allocated ONLY when the prior is on, so an arm with
     // STRATA_ROUTE_PRIOR unset moves neither the VRAM budget nor the launch sequence by a byte.  48 x 512 int32
     // = 96 KiB, plus the same pinned on the host for a non-stalling upload.
-    if (route_prior_ > 0.0f && !res_.empty()) {
+    // §455 M7-B (§363): the gate widens with HG_DEV_HIT_PLAN - the device hit-plan reads the SAME mirror the
+    // prior reads, so the knob alone allocates it (still 96 KiB + pinned, still zero change with the knob off:
+    // `dev_hit_plan_` is false and the condition is exactly the shipped one).
+    if ((route_prior_ > 0.0f || dev_hit_plan_) && !res_.empty()) {
         if (!alloc((void**) &res_dev_, (size_t) g.n_layers * (size_t) g.n_expert, 4, "res_dev")) return false;
         if (!host_pin((void**) &h_res_dev_, res_.size() * sizeof(int32_t), "h_res_dev", err)) return false;
         res_dirty_ = true;
@@ -1586,6 +1618,10 @@ int CompositionHook::graph_shape(int t) const {
     mix(cfg_.gdn_bf16 ? 1ull : 0ull);
     mix(ple_table_.is_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    // §455 M7-B (§363): the device hit-plan adds three launches INSIDE the captured block front, so a
+    // dev-plan graph is a different shape and must never be replayed by a non-dev-plan window (or the
+    // reverse).  Mixed only when active: with the knob off this hash is byte-identical to 587544f5's.
+    if (dev_plan_hook_) mix(1ull);
     for (int r = 0; r < t; ++r) {
         auto it = sm().find(rows_[(size_t) r].stream_id);
         if (it == sm().end()) return -1;
@@ -2464,6 +2500,14 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         // §328 A1: the tier rebuild inside the window's front (only when a rebuild actually happened).
         if (tele_.on && tele_was_released) tele_restore(tele_now_ms() - tele_r0, err);
     }
+    // §455 M7-B (§363): with the device hit-plan latched, the residency mirror re-uploads EVERY window.
+    // The tier-transition sites in bulk_prefill.cpp (tier release 657-665, segment shrink 861-864, regrow
+    // 907-926, refill 952-971, restore_expert_tier 1019-1040, borrow_expert_tail 1423-1431, and the bulk
+    // pass's own epoch swap at 3266-3271, which never sets the flag at all) retarget res_ but raise
+    // res_dirty_ only when route_prior_ > 0.0f - and bulk_prefill.cpp is FORBIDDEN to this contract.  The
+    // window front therefore forces the flag when the knob is on, and the sync_res_dev below re-uploads:
+    // 96 KiB through pinned staging, once per window, zero cost with the knob off (the default posture).
+    if (dev_hit_plan_ && !res_.empty()) res_dirty_ = true;
     // §336-C2 (3): publish the residency batch the PREVIOUS window queued, here at the window's front and
     // before any layer plans a pool.  A poll, never a wait: if the copies retired, the pairs enter the
     // residency table and this window can hit them; if they did not, they stay misses for one more window and
@@ -2654,7 +2698,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     // stream that only decoded since its last gather is not dirty and gathers nothing.  With the switch off this
     // block does nothing and gather_indexer stays at its per-layer site in execute_pre_body.
     if (idx_lazy_gather_) {
-        if (route_prior_ > 0.0f && res_dirty_ && res_dev_ != nullptr && !sync_res_dev(s, err)) {
+        if ((route_prior_ > 0.0f || dev_hit_plan_) && res_dirty_ && res_dev_ != nullptr &&
+            !sync_res_dev(s, err)) {
             err = "begin_window: the residency mirror upload failed";
             return false;
         }
@@ -3378,6 +3423,50 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         cudaMemcpyAsync(h_w_, w_dev_, (size_t) n * K * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
+
+    // §455 M7-B (§363): the device hit-plan.  The HIT subset of the per-layer plan block is built ON
+    // DEVICE from ids_dev_ (the router's own output, right above), res_dev_ (the residency mirror the
+    // window front uploaded) and slot_off_dev_ (the slot-to-arena-offset mirror, §452 scaffold),
+    // replacing the CPU plan walk's publish_hit_plan H2D on this path.  The three launches are pure
+    // stream-ordered kernels - zero wait nodes, zero event records - so they ride the §337 DEC_GRAPH
+    // and §344 SPEC_GRAPH captures (capture_graph_layer's node census admits kernel/memcpy/memset,
+    // and these are kernels; the [m7b] capture clause grades zero wait nodes).  The hadamard/quantize
+    // pair is the SAME pair fetch() used to issue eagerly, moved here so the grouped launch post_publish
+    // issues right after the replay finds nat_xq_win_ ready without waiting for the host to wake;
+    // fetch() skips its copy when this arm ran.  The eager fallback (idx_lazy_gather_ off, so no graph
+    // and this body runs per layer eagerly) syncs the mirror here when dirty - the route-prior site's
+    // shape above, inert during capture because a captured memcpy's host fill would replay stale bytes.
+    const bool dev_plan = dev_plan_hook_ &&
+                          m7b_dev_plan_width_ok((int64_t) n * (int64_t) K, sink_.cap);
+    if (dev_plan) {
+        if (!idx_lazy_gather_ && res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
+        const auto& lay = sk::cpu::expert_layout();
+        const auto& f = lay.fmt[(size_t) layer];
+        const float* xsrc = mixed_;
+        if (f.had_gu && had_gu_any_) {
+            sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
+            xsrc = nat_xr_win_;
+        }
+        sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
+        hydragen::DevHitPlanParams dp;
+        dp.ids_dev = ids_dev_;
+        dp.res_layer_dev = res_dev_ + (size_t) layer * (size_t) NE;
+        dp.cache_base_addr = (uint64_t) (uintptr_t) disp_.cache_base;
+        dp.slot_off_dev = slot_off_dev_;
+        dp.n_tok = n;
+        dp.K = (int) K;
+        dp.n_expert = (int) NE;
+        dp.cap = (int) sink_.cap;
+        dp.plan_dev = plan_dev_;
+        dp.ptr_off = (int) ptr_off_;
+        dp.all_hit_flag_dev = all_hit_flag_dev_;
+        dp.stream = (void*) s;
+        try { hydragen::build_dev_hit_plan_cuda(dp); }
+        catch (const std::exception& e) {
+            failed_ = true; err_ = "execute dev-plan layer " + std::to_string(layer) + ": " + e.what();
+            return;
+        }
+    }
 }
 
 // §337: the eager half of the layer, run after the block front whether that front was issued eagerly or replayed
@@ -3436,6 +3525,40 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
     }
     if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) {
         failed_ = true; err_ = "execute: the shared-expert join could not be recorded"; return;
+    }
+
+    // §455 M7-B (§363): the eager grouped launch on the ALREADY-BUILT plan_dev_.  The plan block was
+    // written INSIDE the block front (captured or eager, above), so this launch does not wait for the
+    // host to wake in fetch(): it queues on `s` right after the replay/fork and runs beside the CPU
+    // pool.  Same layout, same kernel entry, same stream as publish_hit_plan's VRAM arm (the pointer
+    // arithmetic is that function's, verbatim); the PCIe arm cannot exist here - dev_plan_hook_
+    // requires sink_.pcie_mode 0.  A zero-entry plan (no resident expert this layer) is NOT skipped on
+    // the host: the grouped kernels read cnt[0] ON DEVICE and retire with zero work - iq_kernels.cu
+    // 1951-1952 / 1982-1983 / 2218 / 2247-2248 (`const int ng = *n_groups;` then the group loop or an
+    // immediate `if (blockIdx.y >= ng) return;`), quoted in report-m7b-integration.md.  The events are
+    // the same census pair fetch() reads (overlapped_layers, ms_hit); the eventQuery is the shipped
+    // one-entry WDDM flush, not a wait.
+    const bool dev_plan = dev_plan_hook_ &&
+                          m7b_dev_plan_width_ok((int64_t) n * topk_, sink_.cap);
+    if (dev_plan) {
+        const auto& lay = sk::cpu::expert_layout();
+        const auto& f = lay.fmt[(size_t) layer];
+        sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, g.n_embd, g.n_ff);
+        if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }
+        int32_t* cnt = plan_dev_;
+        int32_t* gs = plan_dev_ + 4;
+        int32_t* dst = plan_dev_ + 4 + (sink_.cap + 1);
+        int32_t* tok = dst + sink_.cap;
+        unsigned long long* gp = (unsigned long long*) (plan_dev_ + ptr_off_);
+        if (cudaEventRecord(ev_hit_a_, s) != cudaSuccess) {
+            failed_ = true; err_ = "post_publish dev-plan: event a"; return;
+        }
+        sk::native_expert_grouped(L, gp, gs, cnt, dst, tok, sink_.cap, sink_.cap, nat_xq_win_,
+                                  hit_scratch_, hit_out_, (void*) s, 0);
+        if (cudaEventRecord(ev_hit_b_, s) != cudaSuccess) {
+            failed_ = true; err_ = "post_publish dev-plan: event b"; return;
+        }
+        (void) cudaEventQuery(ev_hit_b_);   // one driver entry: let the queued work start beside the pool
     }
 }
 
@@ -3525,16 +3648,25 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // dispatch - whose plan block decides residency and calls publish_hit_plan, launching the GPU's experts on
     // THIS stream before the pool's own jobs start.  The residency table is static, so the decision is exact.
     const bool hits_on = cfg_.use_hits && !res_.empty();
+    // §455 M7-B (§363): the device-plan arm, evaluated with the SAME predicate execute_pre_body and
+    // post_publish used for this window (same n, same cap - the three sites cannot disagree).  When it
+    // is on, the quantize/hadamard pair already ran inside the block front and the plan block is
+    // already on device, so the block below keeps only the host-side hit count - the same residency
+    // lookup the pool's walk makes, over the same res_ and the same published ids.
+    const bool dev_plan = dev_plan_hook_ &&
+                          m7b_dev_plan_width_ok((int64_t) n * K, sink_.cap);
     int n_hit_rows = 0;
     if (hits_on) {
-        const auto& lay = sk::cpu::expert_layout();
-        const auto& f = lay.fmt[(size_t) layer];
-        const float* xsrc = mixed_;
-        if (f.had_gu && had_gu_any_) {
-            sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
-            xsrc = nat_xr_win_;
+        if (!dev_plan) {
+            const auto& lay = sk::cpu::expert_layout();
+            const auto& f = lay.fmt[(size_t) layer];
+            const float* xsrc = mixed_;
+            if (f.had_gu && had_gu_any_) {
+                sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
+                xsrc = nat_xr_win_;
+            }
+            sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
         }
-        sk::quantize_q8_1_rows(xsrc, n, N, nat_xq_win_, (void*) s);
         // §336-C1 (2b): with DEC_FAST the parts upload is `copy_rows_from_mapped`, which writes +0.0 into every
         // row the plan lists (the pool's own device-side zeroing, expert_source.cpp:5331) - so the host does not
         // zero the resident rows first.  The count still runs: it is the same residency lookup the pool makes,
@@ -3563,11 +3695,37 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // on every speculative window only costs the AVX2 multi-token expert weight sharing (native_gu_mt_min=2;
     // the CPU pool scales ~4.9x from T=1 5.66 ms to T=6 27.85 ms).  bf16 spec windows take Default arithmetic.
     const bool invariant_pool = (win_spec_ && !cfg_.gdn_bf16) || cfg_.spec_invariant_pool;
-    sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
-                                   invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
-                                                  : sk::cpu::NativeArithmetic::Default);
-    st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-    st_.pool_calls += n;
+    // §455 M7-B (§363): the device-plan arms of the dispatch.  The pool's plan walk still decides the
+    // CPU share, but the plan block and the grouped launch are already on the device (block front +
+    // post_publish), so the publish callback must not rebuild or re-launch them:
+    //  * ALL-HIT (the device plan covers every routed row, n_hit_rows == n*K): the dispatch is skipped
+    //    COMPLETELY - zero pool wake-up, zero thread barrier, zero plan walk.  The census counts the
+    //    layer under dev_plan_all_hit_skips; pool_calls/ms_pool stay untouched because the pool never
+    //    ran (the hit rate, routed_entries and the residency note below keep their exact shipped meaning).
+    //  * PARTIAL / ZERO: the walk runs with sink_.publish suppressed for its duration.  Verified at
+    //    expert_source.cpp:5202 (`if (P.publish) P.publish(P.ctx);`): the pool null-checks the callback,
+    //    still skips the resident rows through host_res (its walk marks them kind 0 and issues no CPU
+    //    job for them), runs ONLY the CPU misses, and never touches plan_dev_.  pub_entries_ then
+    //    carries the device plan's entry count - identical to the walk's counts[1], because both read
+    //    the same res_ mirror and the same published ids (pcie_mode 0, no peer/remote/fs in this hook).
+    const bool dev_all_hit = dev_plan && hits_on && n_hit_rows == n * (int) K;
+    if (dev_plan) ++st_.dev_plan_layers;
+    if (dev_all_hit) {
+        ++st_.dev_plan_all_hit_skips;
+        pub_entries_ = n_hit_rows;
+    } else {
+        void (*saved_publish)(void*) = nullptr;
+        if (dev_plan) { saved_publish = sink_.publish; sink_.publish = nullptr; }
+        sc::expert_pool_dispatch_multi(disp_, h_x_, h_ids_, n, (int) K, h_ymiss_,
+                                       invariant_pool ? sk::cpu::NativeArithmetic::WindowInvariant
+                                                      : sk::cpu::NativeArithmetic::Default);
+        if (dev_plan) {
+            sink_.publish = saved_publish;
+            pub_entries_ = n_hit_rows;
+        }
+        st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        st_.pool_calls += n;
+    }
     st_.routed_entries += (int64_t) n * K;
     res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
@@ -3616,11 +3774,18 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // each row belongs to (begin_window fills it for this window).
         if ((int) row_ctx_.size() == n) {
             row_hit_win_.assign((size_t) n, 0);
-            const int32_t vend = sink_.counts[2] > 0 ? sink_.start2[0] : sink_.counts[1];
-            for (int32_t j = 0; j < vend; ++j) {
-                const int32_t i = sink_.dst[j];
-                if (i < 0 || i >= n * (int) K) continue;
-                ++row_hit_win_[(size_t) i / (size_t) K];
+            if (dev_all_hit) {
+                // §455 M7-B: the pool never walked this layer, so sink_.dst still names the PREVIOUS
+                // layer's plan.  The device plan covered every routed row, so every row owes exactly K
+                // hits - attributed directly, summing to pub_entries_ == n*K like the shipped loop.
+                for (int row = 0; row < n; ++row) row_hit_win_[(size_t) row] = (int) K;
+            } else {
+                const int32_t vend = sink_.counts[2] > 0 ? sink_.start2[0] : sink_.counts[1];
+                for (int32_t j = 0; j < vend; ++j) {
+                    const int32_t i = sink_.dst[j];
+                    if (i < 0 || i >= n * (int) K) continue;
+                    ++row_hit_win_[(size_t) i / (size_t) K];
+                }
             }
             for (int row = 0; row < n; ++row) {
                 auto it = sm().find(row_ctx_[(size_t) row]);
@@ -3952,7 +4117,9 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                                            &model_->expert_ranking());
         if (!ok) { failed_ = true; err_ = err; return false; }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads
+    if (route_prior_ > 0.0f || dev_hit_plan_)
+        res_dirty_ = true;   // §331f: the publish may have retargeted slots the router reads.  §455 M7-B:
+                             // the device hit-plan reads the same mirror, so the knob raises the flag too.
     st_.res_epochs = res_svc_p_->stats().epochs;
     st_.res_swaps = res_svc_p_->stats().swaps;
     st_.res_copy_bytes = res_svc_p_->stats().copy_bytes;

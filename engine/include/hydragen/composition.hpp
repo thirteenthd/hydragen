@@ -104,6 +104,18 @@ bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t p
                              bool dec_batch_c, int n);
 bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K);
 
+/// §455 M7-B (roadmap §2 D2, §363): the device hit-plan's activation rules, pure so the unit suite
+/// ([m7b integration_invariants]) grades exactly what execute_pre_body / post_publish / fetch()
+/// evaluate, with no device pointer and no kernel probe.  `m7b_dev_plan_hook_active` is the hook-level
+/// gate latched once in open(): the HG_DEV_HIT_PLAN knob AND the warm hit path AND no PCIe share
+/// (sink_.pcie_mode 0 - an offload arm falls through cleanly to the shipped CPU-plan path) AND both
+/// device mirrors present (res_dev_, slot_off_dev_).  `m7b_dev_plan_width_ok` is the per-window gate:
+/// the dev_hit_plan kernel's own contract (dev_hit_plan.hpp: n_tok*K <= 80 entries, <= the plan cap,
+/// at least 1) - a window wider than the kernel's ceiling runs the shipped path.
+bool m7b_dev_plan_hook_active(bool dev_hit_plan, bool hits_on, int pcie_mode,
+                              bool have_res_dev, bool have_slot_off);
+bool m7b_dev_plan_width_ok(int64_t entries, int64_t cap);
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -518,6 +530,7 @@ public:
     bool dec_graph_enabled() const { return dec_graph_ && idx_lazy_gather_; }
     /// §452 M7: the same read-back for the M7 pair, for the serve `v2 serve m7:` census line.
     bool m7a_fast_combine_enabled() const { return m7a_fast_combine_; }
+    bool dev_plan_hook_active() const { return dev_plan_hook_; }   // §455 M7-B: the latched hook-level gate
     bool dev_hit_plan_enabled() const { return dev_hit_plan_; }
 
     /// §351 (351 M5-A2): does this hook already hold a captured (T, layer) key set for width `t`?  The serve
@@ -688,6 +701,13 @@ public:
         /// newly fuses (the v0.1.0 guard needed n > 1).  Both stay 0 with HG_M7A_FAST_COMBINE=0.
         int64_t all_hit_combine_layers = 0;
         int64_t fused_t1_combine_layers = 0;
+        /// §455 M7-B: the device hit-plan's own census.  `dev_plan_layers` counts layer-windows that ran
+        /// the device-built plan (the plan kernel rode the block front inside the graph, the grouped
+        /// launch rode the publish stream); `dev_plan_all_hit_skips` counts the layer-windows that skipped
+        /// the CPU pool dispatch COMPLETELY because the device plan covered every routed row.  Both stay
+        /// 0 with HG_DEV_HIT_PLAN unset (the default-off law).
+        int64_t dev_plan_layers = 0;
+        int64_t dev_plan_all_hit_skips = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -1157,6 +1177,10 @@ private:
     bool dev_hit_plan_ = false;
     uint64_t* slot_off_dev_ = nullptr;     ///< device mirror of xc.slot_offsets() (dev_hit_plan_ only)
     int32_t* all_hit_flag_dev_ = nullptr;  ///< device flag: 1 when a layer's plan covers every row
+    /// §455 M7-B (§363): the hook-level device-plan gate, latched once in open() from
+    /// m7b_dev_plan_hook_active (knob AND hits AND pcie_mode 0 AND both mirrors).  Unset posture:
+    /// false, every dev-plan branch below is inert and the shipped CPU-plan path runs byte for byte.
+    bool dev_plan_hook_ = false;
     uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
     static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
     int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HG_PCIE_CAP overrides)

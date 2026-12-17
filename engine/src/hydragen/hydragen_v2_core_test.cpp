@@ -2363,6 +2363,82 @@ static void test_m7b_dev_hit_plan() {
        "T=8 max), all_hit_flag rule, CUDA graph capture with 0 wait nodes and identical replays");
 }
 
+// §455 (M7-B integration, §363): the INTEGRATION invariants, pure CPU so the worker can run this one
+// (the GPU clauses stay with [m7b dev_hit_plan]).  It grades the two free predicates exactly as
+// execute_pre_body / post_publish / fetch() evaluate them - the hook-level gate matrix (knob x hits x
+// pcie_mode 0/1/2 x mirror presence) and the per-window width gate (the kernel's 1..80-entry contract
+// against the plan cap) - plus the two host-reference facts the integration leans on: a fully
+// non-resident layer yields cnt[0] == cnt[1] == 0 with all_hit_flag 0 (the grouped kernels then retire
+// on their device-side `*n_groups` guard, iq_kernels.cu 1951/1982/2218/2247, quoted in the report),
+// and a fully resident layer yields cnt[1] == n*K with all_hit_flag 1 - the exact condition fetch()
+// uses to skip the CPU pool dispatch, so the skip can never fire on a plan that missed a row.
+static void test_m7b_integration_invariants() {
+    std::printf("[m7b integration_invariants]\n");
+    // (i) the hook-level gate matrix: active ONLY when knob AND hits AND pcie_mode 0 AND both mirrors.
+    for (int knob = 0; knob <= 1; ++knob)
+        for (int hits = 0; hits <= 1; ++hits)
+            for (int mode = 0; mode <= 2; ++mode)
+                for (int mirrors = 0; mirrors <= 1; ++mirrors) {
+                    const bool want = knob && hits && mode == 0 && mirrors;
+                    const bool got = m7b_dev_plan_hook_active(knob != 0, hits != 0, mode,
+                                                              mirrors != 0, mirrors != 0);
+                    CHECK(want == got, "the hook gate must be active iff knob AND hits AND pcie_mode 0 "
+                                       "AND both mirrors");
+                }
+    // (ii) the width gate: 1..80 entries AND <= cap.  K = 10 serving: T=8 (80 entries) is the ceiling;
+    // a kWindowMaxT = 16 window (160 entries) falls through to the shipped CPU-plan path.
+    CHECK(m7b_dev_plan_width_ok(10, 160), "T=1 must pass the width gate");
+    CHECK(m7b_dev_plan_width_ok(80, 160), "T=8 (the kernel ceiling) must pass");
+    CHECK(m7b_dev_plan_width_ok(80, 80), "entries == cap must pass (the kernel contract is <=)");
+    CHECK(!m7b_dev_plan_width_ok(0, 160), "an empty window must NOT run the device plan");
+    CHECK(!m7b_dev_plan_width_ok(81, 160), "81 entries exceed the kernel's 80-entry arrays");
+    CHECK(!m7b_dev_plan_width_ok(160, 160), "a T=16 window must fall through to the shipped path");
+    CHECK(!m7b_dev_plan_width_ok(90, 80), "entries above the plan cap must be refused");
+    // (iii) zero-residency layer: the host reference writes an EMPTY plan (cnt[0] = cnt[1] = 0,
+    // all_hit_flag 0).  post_publish still issues the grouped launch - the kernels read cnt[0] on the
+    // device and retire with zero work - and fetch() sees pub_entries_ 0, taking the plain combine.
+    {
+        const int K = 10, cap = 80, n_expert = 32, n_tok = 4;
+        const int plan_i32 = 4 + (cap + 1) + 2 * cap;
+        const int ptr_off = (plan_i32 + 1) & ~1;
+        std::vector<int32_t> ids((size_t) n_tok * K), res((size_t) n_expert, -1);
+        std::vector<uint64_t> soff((size_t) n_expert);
+        for (int i = 0; i < n_tok * K; ++i) ids[(size_t) i] = i % n_expert;
+        for (int e = 0; e < n_expert; ++e) soff[(size_t) e] = 4096ull + 0x20000ull * (uint64_t) e;
+        std::vector<int32_t> plan((size_t) plan_i32, 0x5A5A5A5A);
+        int32_t flag = -1;
+        build_host_hit_plan_ref(ids.data(), res.data(), 0x700000000ull, soff.data(), n_tok, K, n_expert,
+                                cap, plan.data(), ptr_off, &flag);
+        CHECK(plan[0] == 0 && plan[1] == 0, "a zero-residency layer must plan 0 groups and 0 entries");
+        CHECK(plan[2] == 0 && plan[3] == 0, "the PCIe counts stay 0 (the device plan carries no PCIe share)");
+        CHECK(flag == 0, "all_hit_flag must be 0 when nothing is resident - the pool skip may never fire here");
+        // (iv) fully resident layer: cnt[1] == n*K and flag 1 - the exact all-hit condition fetch()
+        // matches (n_hit_rows == n*K) before skipping the dispatch.  The host count loop and the plan
+        // agree by construction: same res_, same ids.
+        std::fill(res.begin(), res.end(), 0);
+        for (int e = 0; e < n_expert; ++e) res[(size_t) e] = e;   // distinct slots
+        std::fill(plan.begin(), plan.end(), 0x5A5A5A5A);
+        flag = -1;
+        build_host_hit_plan_ref(ids.data(), res.data(), 0x700000000ull, soff.data(), n_tok, K, n_expert,
+                                cap, plan.data(), ptr_off, &flag);
+        CHECK(plan[1] == n_tok * K, "a fully resident layer must plan every routed row");
+        CHECK(plan[0] >= 1 && plan[0] <= n_tok * K, "the group count must be a first-appearance count");
+        CHECK(flag == 1, "all_hit_flag must be 1 exactly when the plan covers every row");
+        // The dst list must be a permutation of 0..n*K-1: every row planned exactly once, so the
+        // combine reads one hit row per routed entry and the skip leaves no row stale.
+        std::vector<int> seen((size_t) n_tok * K, 0);
+        const int32_t* dst = plan.data() + 4 + (cap + 1);
+        for (int j = 0; j < n_tok * K; ++j) {
+            const int32_t i = dst[j];
+            CHECK(i >= 0 && i < n_tok * K, "every dst row must be a routed row of this window");
+            if (i >= 0 && i < n_tok * K) ++seen[(size_t) i];
+        }
+        for (int i = 0; i < n_tok * K; ++i) CHECK(seen[(size_t) i] == 1, "dst must cover each row exactly once");
+    }
+    OK("dev-plan hook gate (knob x hits x pcie_mode x mirrors), width gate (1..80, <= cap), zero-group "
+       "empty plan + flag 0, all-hit full plan + flag 1 with dst a row permutation");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -2393,6 +2469,7 @@ int unit_tests() {
     test_m6win4_pool_threads();
     test_m7a_combine_guard();
     test_m7b_dev_hit_plan();
+    test_m7b_integration_invariants();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

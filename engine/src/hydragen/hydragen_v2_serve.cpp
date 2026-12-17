@@ -5140,12 +5140,21 @@ int main(int argc, char** argv) {
         // §452 M7: the decode quick-win's own line, a SIBLING of the graph line above and never folded
         // into it, printed ONLY when it has something to say (a new counter non-zero, or the dev knob
         // latched ON) - an unset-posture run's log keeps every existing serve-log regex untouched.
-        if (hstats.all_hit_combine_layers || hstats.fused_t1_combine_layers || E.hook.dev_hit_plan_enabled())
+        // §455 M7-B: the device hit-plan's two counters join this line (dev_plan_layers counts
+        // layer-windows that ran the device-built plan, dev_plan_all_hit_skips the layer-windows whose
+        // CPU pool dispatch was skipped COMPLETELY); the print condition widens the same way, so an
+        // unset run's log still carries no m7 line at all.
+        if (hstats.all_hit_combine_layers || hstats.fused_t1_combine_layers ||
+            hstats.dev_plan_layers || hstats.dev_plan_all_hit_skips || E.hook.dev_hit_plan_enabled())
             std::fprintf(stderr, "v2 serve m7: fast_combine=%d dev_hit_plan=%d all_hit_layers=%lld "
-                                 "fused_t1_layers=%lld\n",
+                                 "fused_t1_layers=%lld dev_plan_layers=%lld dev_plan_all_hit_skips=%lld "
+                                 "dev_plan_active=%d\n",
                          (int) E.hook.m7a_fast_combine_enabled(), (int) E.hook.dev_hit_plan_enabled(),
                          (long long) hstats.all_hit_combine_layers,
-                         (long long) hstats.fused_t1_combine_layers);
+                         (long long) hstats.fused_t1_combine_layers,
+                         (long long) hstats.dev_plan_layers,
+                         (long long) hstats.dev_plan_all_hit_skips,
+                         (int) E.hook.dev_plan_hook_active());
         // §351 (351 M5-A2): the ping-pong's own census line, a SIBLING of the graph line above and never
         // folded into it, so a PINGPONG=0 run's numbers cannot move.  With the knob off every field prints 0
         // and hookb_vram_mib prints 0.0 - lane B was never opened and allocated nothing.  `windows` counts the
