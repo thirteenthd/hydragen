@@ -1,7 +1,8 @@
 # Agentic concurrency bench — build & smoke report
 
-Date: 2026-12-17 · Branch: `thirteenthd/agentic-bench` (base `main` @ d5f968e9)
-Suite: `bench/agentic/` (see `README.md` for usage and design)
+Date: 2026-12-17 · Branch: `feat/agentic-bench` (base `hydragen-v2` @ af06395f; round 0
+was `thirteenthd/agentic-bench` @ `main` d5f968e9, PR #3 — retargeted per the owner's
+decision) · Suite: `bench/agentic/` (see `README.md` for usage and design)
 
 ## What was built
 
@@ -110,6 +111,55 @@ behavior.
 - `_gate_monitor` documented "set stop" but only broke (contract now enforced + tested);
 - `median_of_summaries` could crash on all-None keys / `rate: None` medians;
 - worker seeds used process-salted `hash(tag)` — now crc32, reproducible across runs.
+
+## Review round 1 — fixes and re-evidence (2026-12-17)
+
+The Architect's round 1 review found 7 blockers + the `engine/` path alignment item;
+all are fixed on `feat/agentic-bench`, each with a unit test:
+
+1. **wall span** — `summarize()` now spans `max(t_start + wall_s) - min(t_start)`; the
+   old `max(t_start) + max(wall_s) - min(t_start)` overstated the span (under-reported
+   throughput) whenever the slowest request did not start last.
+2. **SSE delta timing** — TTFT/TPOT are driven by ANY model output (content OR
+   `reasoning_content` OR tool calls): tool-call-only streams are no longer timed out of
+   existence or flagged empty; `reasoning_content` is captured; `detect_degeneracy`
+   treats tool calls / reasoning as output and never calls a tool-call answer premature.
+3. **canaries under load** — the battery runs on `c` worker lanes (real concurrency, not
+   a label), results MERGE per `(size, C)` instead of clobbering, and `canary_compare`
+   is keyed by (size, C) in the run and the report.
+4. **invariance concurrency** — the load side runs `invariance_c` lanes even with fewer
+   prompts (each lane runs the full list); the report now shows `workers` and the
+   measured `max_inflight`, so the reported C is what actually executed.
+5. **open loop** — every request thread is joined before the JSONL writer closes (the
+   writer also guards post-close writes, counted in `jsonl_dropped`); probes are labelled
+   `sizing: "unsized"` in records, summary and report instead of silently ignoring size.
+6. **queue depth** — sums whichever of `live.queued` / `live.waiting` the server exposes
+   (v2 carries `queued` always, `waiting` only in batch mode); no more TypeError→None.
+7. **`--base-url`** — defaults to None: it no longer clobbers a `--config` base_url.
+8. **paths** — `STRATA_TOOLS_DIR` searches `engine/tools` first (the hydragen-v2 tree),
+   `terminal/tools` kept as legacy fallback; doc/comment references updated.
+
+Non-blocking items also addressed: `summarize()` counts 429/503 refusals separately from
+crashes/timeouts (SLO table + cells.csv columns — v0.1.0 refuses under overload by
+design); a context headroom guard stops session turns before a prompt would exceed the
+engine's `context_length` (the fixed-128k cell fills the window on turn 0), counted as
+`context_guard_stops`; ResourceWarning hygiene (`with open`) across run_suite, tests and
+the strata pack loader.
+
+### Re-evidence on the retargeted branch
+
+```
+python -m unittest discover -s bench/agentic/tests        ->  Ran 118 tests ... OK
+python bench/agentic/run_suite.py --mock --smoke --label smoke-r1 --warm-cold
+```
+
+Run `20261217-132655_smoke-r1` (15s, mock numbers): closed cell 10 records (2 warmup +
+8 steady), 0 errors, 0 refusals, SLO PASS; 240.2 tok/s, TTFT p95 0.099s, TPOT p95
+1.6ms; realized fixed size p50 4096.5 (+0.5 vs planned); `wall_span_s` 4.87s under the
+new formula; cache hit 80.0%, warm-vs-cold 78.7% -> 100%; canaries 5/5 at C=1;
+invariance 0/4 divergent (workers=1, max_inflight=1 under the smoke preset);
+`context_guard_stops` 0 with the guard armed at ctx=131072. 118 tests pass on the
+hydragen-v2 tree (97 round-0 + 21 new, one per fix).
 
 ## What the full matrix needs
 
