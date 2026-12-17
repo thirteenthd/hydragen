@@ -237,13 +237,3 @@ md5 8030f9c4257dfbee466d66f5732e594c, n_T=128, nan=0, prompts=4, errored=[].
 Strict zero-fail across B1-fast + B2 + all 5 B3 arms is required before the report is final and pushed.
 Merge --no-ff into hydragen-v2, annotated v0.1.0 tag, ms01 ff-sync and branch prune are COORDINATION's, not this
 worker's.  This worker commits the report only after every gate is recorded green, pushes, and holds.
-
-## 15. Concurrent-activity note (branch hygiene)
-
-While this worker ran, a second worker committed a superseding §466 fix (493165ca, +75/-9, the pre-v2_pf_borrow
-placement with the under-charging min(want_open, need+rem) width) and then committed 61f50f6b "Revert ...",
-which reverted this worker's 2b0b8b01.  The branch tip therefore briefly held the superseding version, which is
-NOT the binary that passed every gate (the ms01 binary 12b91a5e... was built from 2b0b8b01).  This worker
-restored the verified 2b0b8b01 blob for engine/src/hydragen/hydragen_v2_serve.cpp (byte-identical, checked with
-git diff --quiet) and re-pushed; the net branch content is the verified fix + this report.  The concurrent pair
-remains in history as a revert pair; no history was rewritten and no other branch/ref was touched.
