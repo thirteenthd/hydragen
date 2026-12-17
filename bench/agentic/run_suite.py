@@ -36,7 +36,9 @@ from agentic_bench.tokenizer_bridge import (HeuristicCounter, ServerCountCounter
 
 def build_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--base-url", default="http://127.0.0.1:8181")
+    ap.add_argument("--base-url", default=None,
+                    help="server base URL (overrides the config file's base_url; "
+                         "no flag = whatever --config / the defaults say)")
     ap.add_argument("--api-key", default=os.environ.get("HG_API_KEY", ""))
     ap.add_argument("--model", default="", help="model id; empty = take the server's")
     ap.add_argument("--config", default="", help="JSON config file (BenchConfig.to_dict shape)")
@@ -173,6 +175,9 @@ def main(argv=None) -> int:
     paths = RunPaths(cfg.run.results_dir if os.path.isabs(cfg.run.results_dir)
                      else os.path.join(HERE, cfg.run.results_dir), run_id)
     orch = Orchestrator(cfg, client, counter, paths)
+    # Context headroom guard: sessions stop planning turns before a prompt would exceed
+    # the engine's context length (the fixed-128k cell fills the window on turn 0).
+    orch.context_limit = probe.get("context_length") or 0
     orch.write_manifest({"plan": [list(p) for p in plan]})
 
     t0 = time.time()
@@ -231,7 +236,9 @@ def main(argv=None) -> int:
                       f"{inv['divergent']}/{inv['prompts']} "
                       f"(mean similarity {_f(inv.get('mean_similarity'), 3)})", flush=True)
 
-        # ---- canary degradation comparison vs baseline
+        # ---- canary degradation comparison vs baseline, keyed by (size, C): the
+        # battery runs under each cell's REAL concurrency, so a size's pass rate at
+        # C=4 and C=16 are different measurements and must not share a key.
         canary_compare = {}
         if cfg.capability.canaries and canary_baseline:
             for med in closed_summaries:
@@ -241,8 +248,10 @@ def main(argv=None) -> int:
                 cur = orch.canary_results.get(str(c), {})
                 size_key = next((k for k in cur if int(k) == med["size"]), None)
                 if size_key is not None:
-                    canary_compare[med["size"]] = orch.compare_canaries(
-                        canary_baseline, {str(size_key): cur[size_key]}).get(med["size"], {})
+                    entry = orch.compare_canaries(canary_baseline,
+                                                  {str(size_key): cur[size_key]}).get(med["size"])
+                    if entry:
+                        canary_compare[f"{med['size']}x{c}"] = entry
 
         # ---- persist the capability-check results next to the report
         paths.write("canaries.json", orch.canary_results)
@@ -251,8 +260,9 @@ def main(argv=None) -> int:
         # ---- report
         extra = {"open_loop": open_results, "burst": burst_results, "soak": soak_results,
                  "warm_cold": warmcold_results, "canary_compare": canary_compare}
-        rep = report_mod.generate_report(os.path.join(paths.dir, "report"),
-                                         json.loads(open(os.path.join(paths.dir, "manifest.json")).read()),
+        with open(os.path.join(paths.dir, "manifest.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        rep = report_mod.generate_report(os.path.join(paths.dir, "report"), manifest,
                                          orch.results, orch.canary_results, orch.invariance_results,
                                          extra=extra, slo=cfg.slo)
         elapsed = time.time() - t0

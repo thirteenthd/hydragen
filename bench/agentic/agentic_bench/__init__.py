@@ -2,7 +2,7 @@
 
 Workload model: multi-turn agent sessions (system prompt + growing history +
 tool-call rounds) against HydraGen's OpenAI-compatible server
-(terminal/serve/server.py), with fixed-size and growth context modes, a shared
+(engine/serve/server.py), with fixed-size and growth context modes, a shared
 prefix scenario, canary/degeneracy/batch-invariance capability checks under
 load, a configurable SLO template, and a report generator.
 

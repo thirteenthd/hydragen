@@ -75,6 +75,31 @@ class Summarize(unittest.TestCase):
         self.assertEqual(s["needle"]["ok"], 1)
         self.assertEqual(s["degeneracy"]["repetition"], 1)
 
+    def test_wall_span_covers_the_slowest_finish(self):
+        # Blocker 1: the span is max(t_start + wall_s) - min(t_start). The slow request
+        # started FIRST and the last starter was fast: the old formula
+        # max(t_start) + max(wall_s) - min(t_start) = 9 + 10 - 0 = 19 overstated the span
+        # (under-reporting throughput); the true span is 10 - 0 = 10.
+        recs = [self._rec(t_start=0.0, wall_s=10.0, completion_tokens=100),
+                self._rec(t_start=9.0, wall_s=1.0, completion_tokens=50)]
+        s = summarize(recs, {"cell": "x"})
+        self.assertAlmostEqual(s["wall_span_s"], 10.0)
+        self.assertAlmostEqual(s["throughput_tok_s"], 150 / 10.0)
+
+    def test_refusals_counted_separately_from_crashes(self):
+        # 429/503 are the engine's designed overload answers: counted apart from
+        # crashes/timeouts, while still counting toward the error rate.
+        recs = [self._rec(),
+                self._rec(status="error:429", prompt_tokens=None, cached_tokens=None),
+                self._rec(status="error:503", prompt_tokens=None, cached_tokens=None),
+                self._rec(status="timeout", prompt_tokens=None, cached_tokens=None)]
+        s = summarize(recs, {"cell": "x"})
+        self.assertEqual(s["errors"], 3)
+        self.assertEqual(s["refusals"], 2)
+        self.assertEqual(s["refusals_429"], 1)
+        self.assertEqual(s["refusals_503"], 1)
+        self.assertAlmostEqual(s["error_rate"], 3 / 4)
+
 
 class MedianOfRepeats(unittest.TestCase):
     def test_median_numeric_keys(self):
@@ -171,6 +196,17 @@ class KneeAndSlo(unittest.TestCase):
 
 class SamplerDegradation(unittest.TestCase):
     """The sampler must record what the server exposes and None what it does not."""
+
+    def test_queue_depth_tolerates_partial_counters(self):
+        # Blocker 6: v2's /metrics always carries live.queued but only batch-mode builds
+        # carry live.waiting. One counter alone must still report a depth, not raise
+        # TypeError (which the sampler would have swallowed into a silent None).
+        qd = MetricsSampler.FIELDS["queue_depth"]
+        self.assertEqual(qd({"live": {"queued": 3}}), 3)
+        self.assertEqual(qd({"live": {"waiting": 2}}), 2)
+        self.assertEqual(qd({"live": {"queued": 1, "waiting": 2}}), 3)
+        self.assertIsNone(qd({"live": {}}))
+        self.assertIsNone(qd({}))
 
     def test_samples_and_missing_fields(self):
         handle, base = make_server(port=0)

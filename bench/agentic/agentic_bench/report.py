@@ -116,6 +116,7 @@ def _fmt(v: float) -> str:
 def write_cells_csv(path: str, cells: list):
     """One row per cell (median across repeats)."""
     cols = ["cell", "size", "C", "style", "mode", "repeats", "requests", "errors", "error_rate",
+            "refusals", "refusals_429", "refusals_503",
             "throughput_tok_s", "requests_per_s", "prefill_tok_s", "decode_tok_s", "split_source",
             "ttft_p50_s", "ttft_p95_s", "ttft_p99_s", "tpot_p50_ms", "tpot_p95_ms", "tpot_p99_ms",
             "wall_p50_s", "wall_p95_s", "cache_hit_rate", "output_tokens", "input_tokens",
@@ -295,12 +296,17 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
             continue
         rows.append([c.get("cell"), _f(c.get("ttft_p95_s")), _f(c.get("tpot_p95_ms"), 1),
                      _f((c.get("error_rate") or 0) * 100, 3, "%"),
+                     _f(c.get("refusals")),
                      "PASS" if c.get("slo_pass") else "FAIL",
                      "; ".join(c.get("slo_violations") or []) or "-"])
     if rows:
-        md.append(_md_table(["cell", "TTFT p95 (s)", "TPOT p95 (ms)", "err %", "result", "violations"], rows))
+        md.append(_md_table(["cell", "TTFT p95 (s)", "TPOT p95 (ms)", "err %", "refusals (429/503)",
+                             "result", "violations"], rows))
     else:
         md.append("No cells to evaluate.")
+    md.append("")
+    md.append("Refusals are the engine's designed overload answers (HTTP 429/503), counted "
+              "separately from crashes/timeouts; they still count toward the error rate.")
     md.append("")
 
     # canaries
@@ -318,13 +324,21 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
             md.append("")
         compare = (extra or {}).get("canary_compare") or {}
         if compare:
-            rows = [[k // 1024, _f((v.get("baseline_pass_rate") or 0) * 100, 1, "%"),
-                     _f((v.get("pass_rate") or 0) * 100, 1, "%"), _f(v.get("drop"), 3),
-                     "OK" if v.get("pass") else "DEGRADED"]
-                    for k, v in sorted(compare.items())]
-            md.append("Degradation vs the C=1 baseline:")
+            rows = []
+            for k, v in sorted(compare.items(), key=lambda kv: str(kv[0])):
+                ks = str(k)
+                if "x" in ks:                       # "4096x4": size AND concurrency
+                    size_s, c_s = ks.split("x", 1)
+                    size_k, c_disp = int(size_s) // 1024, int(c_s)
+                else:                               # legacy: size-only key
+                    size_k, c_disp = int(ks) // 1024, "-"
+                rows.append([size_k, c_disp, _f((v.get("baseline_pass_rate") or 0) * 100, 1, "%"),
+                             _f((v.get("pass_rate") or 0) * 100, 1, "%"), _f(v.get("drop"), 3),
+                             "OK" if v.get("pass") else "DEGRADED"])
+            md.append("Degradation vs the C=1 baseline, per size AND concurrency (the battery "
+                      "runs under each cell's real C):")
             md.append("")
-            md.append(_md_table(["size (k)", "baseline %", "this cell %", "drop", "verdict"], rows))
+            md.append(_md_table(["size (k)", "C", "baseline %", "this cell %", "drop", "verdict"], rows))
             md.append("")
 
     # degeneracy
@@ -347,10 +361,16 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
     if invariance:
         md.append("## Batch-invariance drift (greedy + fixed seed, C=1 vs loaded)")
         md.append("")
-        rows = [[int(k) // 1024, v.get("c"), v.get("prompts"), v.get("divergent"),
+        rows = [[int(k) // 1024, v.get("c"), _f(v.get("workers")), _f(v.get("max_inflight")),
+                 v.get("prompts"), v.get("divergent"),
                  _f((v.get("divergence_rate") or 0) * 100, 1, "%"), _f(v.get("mean_similarity"), 3)]
                 for k, v in sorted(invariance.items(), key=lambda kv: int(kv[0]))]
-        md.append(_md_table(["size (k)", "load C", "prompts", "divergent", "divergence %", "mean similarity"], rows))
+        md.append(_md_table(["size (k)", "load C", "workers", "max inflight", "comparisons",
+                             "divergent", "divergence %", "mean similarity"], rows))
+        md.append("")
+        md.append("Every lane executes the full prompt list, so `workers` is the load "
+                  "concurrency actually executed (`max inflight` is the measured peak); "
+                  "`comparisons` = workers x prompts.")
         md.append("")
 
     # special runs
@@ -364,6 +384,10 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
                          _f(o.get("max_rps"), 2),
                          "; ".join(f"r={r['rate']:.2f}:{'P' if r['slo_pass'] else 'F'}" for r in o.get("rates", []))])
         md.append(_md_table(["size (k)", "mode", "max RPS", "ramp (P=pass F=fail)"], rows))
+        md.append("")
+        md.append("Open-loop probes are short, unsized prompts (`sizing: unsized`): the open "
+                  "loop answers what arrival rate the engine sustains, not how a padded "
+                  "context behaves - that is the closed matrix's job.")
         md.append("")
     if extra.get("burst"):
         md.append("## Burst (C spikes)")

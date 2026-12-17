@@ -16,7 +16,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agentic_bench import report as report_mod
-from agentic_bench.client import Client
+from agentic_bench import workload as wl
+from agentic_bench.client import Client, Outcome
 from agentic_bench.config import BenchConfig, smoke_preset
 from agentic_bench.metrics import RecordStore
 from agentic_bench.mock_server import make_server
@@ -118,7 +119,8 @@ class SmokeAgainstMock(unittest.TestCase):
         # ---- the JSONL on disk matches the summary's world
         jsonl = self.paths.cell_jsonl("fixed-4k-C1-closed", 0)
         self.assertTrue(os.path.isfile(jsonl))
-        rows = [json.loads(ln) for ln in open(jsonl, encoding="utf-8") if ln.strip()]
+        with open(jsonl, encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
         self.assertGreaterEqual(len(rows), summary["requests_total"] if "requests_total" in summary
                                 else summary["requests"])
         steady = [r for r in rows if r.get("phase") == "steady"]
@@ -146,7 +148,8 @@ class SmokeAgainstMock(unittest.TestCase):
         # ---- per-repeat summary file on disk
         summ_path = self.paths.cell_summary("fixed-4k-C1-closed", 0)
         self.assertTrue(os.path.isfile(summ_path))
-        on_disk = json.load(open(summ_path))
+        with open(summ_path, encoding="utf-8") as f:
+            on_disk = json.load(f)
         self.assertEqual(on_disk["cell"], "fixed-4k-C1-closed")
         self.assertTrue(on_disk["slo_pass"])
 
@@ -182,7 +185,8 @@ class SmokeAgainstMock(unittest.TestCase):
                                          self.orch.invariance_results, extra=extra,
                                          slo=self.cfg.slo)
         self.assertTrue(os.path.isfile(rep["report_md"]))
-        md = open(rep["report_md"], encoding="utf-8").read()
+        with open(rep["report_md"], encoding="utf-8") as f:
+            md = f.read()
         self.assertIn("Capability curves", md)
         self.assertIn("PASS", md)
         self.assertIn("Canaries", md)
@@ -190,6 +194,136 @@ class SmokeAgainstMock(unittest.TestCase):
         self.assertIn("Open loop", md)
         self.assertTrue(os.path.isfile(os.path.join(self.paths.dir, "report", "cells.csv")))
         self.assertTrue(os.path.isfile(os.path.join(self.paths.dir, "report", "capability.csv")))
+
+    def test_canary_battery_merges_and_runs_under_load(self):
+        # Blocker 3: (a) two batteries at the same C MERGE - the old code replaced the
+        # whole per-c dict, so the second size erased the first; (b) the battery runs
+        # UNDER C: c lanes, each executing the full battery.
+        a = self.orch.run_canary_battery([4096], c=2)
+        self.orch.run_canary_battery([8192], c=2)
+        self.assertIn(4096, self.orch.canary_results["2"])
+        self.assertIn(8192, self.orch.canary_results["2"])
+        rows = a[4096]["rows"]
+        self.assertEqual(len(rows), 10)                      # 2 lanes x 5 checks
+        self.assertEqual(len({r["lane"] for r in rows}), 2)  # both lanes ran
+        self.assertTrue(all(r["pass"] for r in rows), rows)
+        self.assertEqual(a[4096]["pass_rate"], 1.0)
+
+    def test_invariance_workers_reach_invariance_c(self):
+        # Blocker 4: fewer prompts than lanes must NOT cap the workers - every lane runs
+        # the full prompt list, so the reported C is what actually executes.
+        cap = self.orch.cfg.capability
+        old_p, old_c = cap.invariance_prompts, cap.invariance_c
+        try:
+            cap.invariance_prompts = 2
+            cap.invariance_c = 4
+            inv = self.orch.run_invariance(4096)
+        finally:
+            cap.invariance_prompts, cap.invariance_c = old_p, old_c
+        self.assertEqual(inv["workers"], 4)          # the old code capped at the prompt count
+        self.assertEqual(inv["prompts"], 8)          # 4 lanes x 2 prompts: every lane ran
+        self.assertGreaterEqual(inv["max_inflight"], 1)
+        self.assertEqual(inv["divergent"], 0)        # the mock is deterministic: no drift
+        self.assertEqual(inv["mean_similarity"], 1.0)
+
+
+class OpenLoopHygiene(unittest.TestCase):
+    """Blocker 5: every launched request must land in the JSONL before the writer
+    closes (the old code closed the writer under in-flight daemon threads), and the
+    probes must be labelled unsized rather than silently pretending to be sized."""
+
+    def test_open_cell_drains_and_labels_probes(self):
+        with tempfile.TemporaryDirectory() as d:
+            # jitter makes requests overlap the stop boundary: the race the old code lost
+            handle, base = make_server(port=0, tok_delay_ms=2.0, prefill_ms_per_1k=2.0,
+                                       jitter_ms=30.0)
+            try:
+                cfg = smoke_preset(BenchConfig())
+                cfg.base_url = base
+                client = Client(base, timeout_s=60.0)
+                paths = RunPaths(d, "open")
+                orch = Orchestrator(cfg, client, HeuristicCounter(4.0), paths)
+                s = orch.run_open_cell("open-hygiene", 4096, "growth", rate=20.0,
+                                       window_s=1.0, min_requests=5)
+                self.assertEqual(s["errors"], 0)
+                self.assertEqual(s.get("jsonl_dropped", 0), 0)   # nothing wrote into a closed file
+                self.assertEqual(s["sizing"], "unsized")          # probes are labelled, not padded
+                with open(paths.cell_jsonl("open-hygiene", 0), encoding="utf-8") as f:
+                    rows = [json.loads(ln) for ln in f if ln.strip()]
+                self.assertEqual(len(rows), s["requests"])        # the drain landed every record
+                self.assertTrue(all(r.get("sizing") == "unsized" for r in rows))
+            finally:
+                handle.stop()
+
+
+class ContextHeadroomGuard(unittest.TestCase):
+    """Non-blocking fix: sessions stop planning turns before a prompt would exceed the
+    engine's context length (the fixed-128k cell fills the window on turn 0)."""
+
+    def _orch(self, d: str, limit: int) -> Orchestrator:
+        cfg = smoke_preset(BenchConfig())
+        orch = Orchestrator(cfg, Client("http://127.0.0.1:1"), HeuristicCounter(4.0),
+                            RunPaths(d, "ctx"))
+        orch.context_limit = limit
+        return orch
+
+    def test_fits_logic(self):
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d, 1000)
+            big = [{"role": "user", "content": "x" * 40_000}]     # ~10k heuristic tokens
+            self.assertFalse(orch._context_fits(big))
+            self.assertTrue(orch._context_fits([{"role": "user", "content": "hi"}]))
+            off = self._orch(d, 0)
+            self.assertTrue(off._context_fits(big))               # guard off: nothing checked
+
+    def test_guard_stops_sessions_before_oversized_turns(self):
+        with tempfile.TemporaryDirectory() as d:
+            handle, base = make_server(port=0, tok_delay_ms=0.0, prefill_ms_per_1k=0.0)
+            try:
+                cfg = smoke_preset(BenchConfig())
+                cfg.base_url = base
+                cfg.run.min_steady_requests = 10_000_000
+                cfg.run.min_steady_s = 0.4
+                cfg.run.warmup_requests = 0
+                client = Client(base, timeout_s=60.0)
+                paths = RunPaths(d, "ctx-guard")
+                orch = Orchestrator(cfg, client, HeuristicCounter(4.0), paths)
+                orch.context_limit = 8            # every prompt (even turn 0) exceeds this
+                s = orch.run_closed_cell("ctx-4k-C1-closed", 4096, 1, "growth", 0)
+                self.assertEqual(s["requests"], 0)               # no oversized turn was sent
+                self.assertGreater(s.get("context_guard_stops"), 0)
+            finally:
+                handle.stop()
+
+
+class RecordDegeneracyShape(unittest.TestCase):
+    """Blocker 2 at the record level: a tool-call-only or reasoning-only response is
+    model output, not an empty completion."""
+
+    def _orch(self, d: str) -> Orchestrator:
+        cfg = smoke_preset(BenchConfig())
+        return Orchestrator(cfg, Client("http://127.0.0.1:1"), HeuristicCounter(4.0),
+                            RunPaths(d, "rec"))
+
+    def _rec(self, orch: Orchestrator, outcome: Outcome) -> dict:
+        turn = wl.TurnSpec("reason", 400, "think step by step")
+        return orch._record("c", 4096, 1, "growth", 0, 0, 0, turn, outcome, time.time(), None)
+
+    def test_tool_call_only_not_flagged_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d)
+            outcome = Outcome(status="ok", finish_reason="tool_calls", completion_tokens=30,
+                              tool_calls=[{"name": "report_status", "arguments": "{}"}])
+            deg = self._rec(orch, outcome)["degeneracy"]
+            self.assertFalse(deg["empty"])
+            self.assertFalse(deg["premature_eos"])   # a tool call is complete in itself
+
+    def test_truly_empty_still_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d)
+            outcome = Outcome(status="ok", finish_reason="stop", completion_tokens=0)
+            deg = self._rec(orch, outcome)["degeneracy"]
+            self.assertTrue(deg["empty"])
 
 
 class DegenerateAndErrorPaths(unittest.TestCase):
@@ -231,8 +365,8 @@ class DegenerateAndErrorPaths(unittest.TestCase):
                 self.assertGreater(s["errors"], 0)
                 self.assertGreater(s["error_rate"], 0)
                 self.assertFalse(s["slo_pass"])            # error rate over 0.1% fails the SLO
-                rows = [json.loads(ln) for ln in
-                        open(paths.cell_jsonl("err-4k-C1-closed", 0), encoding="utf-8") if ln.strip()]
+                with open(paths.cell_jsonl("err-4k-C1-closed", 0), encoding="utf-8") as f:
+                    rows = [json.loads(ln) for ln in f if ln.strip()]
                 self.assertTrue(any(r["status"].startswith("error") for r in rows))
             finally:
                 handle.stop()

@@ -31,6 +31,7 @@ from .config import BenchConfig
 from .metrics import (MetricsSampler, RecordStore, capability_curve, client_side_split,
                       evaluate_slo, find_knee, median_of_summaries, prefill_decode_split,
                       summarize)
+from .tokenizer_bridge import messages_token_count
 
 _seq = itertools.count(1)
 
@@ -62,20 +63,34 @@ class RunPaths:
 
 
 class JsonlWriter:
-    """Append-only JSONL with a lock (workers add records as requests finish)."""
+    """Append-only JSONL with a lock (workers add records as requests finish).
+
+    close() is idempotent and write() after close is a guarded no-op (counted in
+    `dropped`): a late in-flight worker can never crash the run with a write to a
+    closed file. Callers drain their workers before closing - this is the second line
+    of defense, and `dropped` stays 0 when the drain works.
+    """
 
     def __init__(self, path: str):
         self._f = open(path, "a", encoding="utf-8")
         self._lock = threading.Lock()
+        self._closed = False
+        self.dropped = 0
 
     def write(self, obj: dict):
         line = json.dumps(obj, default=str, ensure_ascii=False)
         with self._lock:
+            if self._closed:
+                self.dropped += 1
+                return
             self._f.write(line + "\n")
             self._f.flush()
 
     def close(self):
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._f.close()
 
 
@@ -89,6 +104,13 @@ class Orchestrator:
         self.canary_results: dict = {}
         self.invariance_results: dict = {}
         self._stop = threading.Event()
+        # Context headroom guard (run_suite sets this from the server probe): a session
+        # stops planning turns once the next prompt would exceed the engine's context
+        # length - the fixed-128k cell fills the whole window on turn 0, and growth
+        # turns past it would only earn refusals. 0 = unknown / guard off.
+        self.context_limit: int = 0
+        self._ctx_guard_stops = 0
+        self._ctx_guard_lock = threading.Lock()
 
     # ================================================================== manifest
     def write_manifest(self, extra: dict | None = None):
@@ -114,6 +136,8 @@ class Orchestrator:
         cell = {"cell": tag, "size": size, "C": C, "style": style, "mode": mode,
                 "repeat": repeat, "jsonl": jsonl_path}
         t_cell0 = time.time()
+        with self._ctx_guard_lock:
+            guard0 = self._ctx_guard_stops
         sampler.start()
         stop = threading.Event()
         try:
@@ -136,6 +160,8 @@ class Orchestrator:
         summary["cell"] = tag
         summary["records_total"] = len(records)
         summary["records_warmup"] = len(records) - len(steady)
+        with self._ctx_guard_lock:
+            summary["context_guard_stops"] = self._ctx_guard_stops - guard0
         # Workload-correctness facts (needle QC, degeneracy, realized fixed size) read EVERY
         # record, warmup included: turn-0 prompts - the only needle carriers and the only
         # realized-size samples - usually land in warmup, and a degenerate output is a
@@ -213,6 +239,23 @@ class Orchestrator:
             if hi > 0:
                 stop.wait(rnd.uniform(lo, hi))
 
+    def _context_fits(self, msgs: list) -> bool:
+        """True when the message list fits the engine's context (guard off -
+        context_limit == 0 or no counter - everything fits). The count is the
+        configured counter's: ServerCountCounter counts the rendered conversation
+        exactly (a cheap probe that does not run the model); the local counters
+        estimate. A counting failure must never stall the bench: it fits."""
+        limit = self.context_limit
+        if not limit or self.counter is None:
+            return True
+        sys_text = next((m.get("content") for m in msgs if m.get("role") == "system"), "")
+        body = [m for m in msgs if m.get("role") != "system"]
+        try:
+            est = messages_token_count(self.counter, body, sys_text or "")
+        except Exception:
+            return True
+        return est <= limit
+
     def _play_session(self, tag, size, C, mode, wid, sess_idx, plan, store, writer, stop, prefix):
         cfg = self.cfg
         rnd = random.Random(plan.seed ^ 0x5eed)
@@ -222,6 +265,14 @@ class Orchestrator:
                 break
             history.append({"role": "user", "content": turn.user_text})
             msgs = plan.messages(history)
+            if not self._context_fits(msgs):
+                # Context headroom guard: this turn's prompt would exceed the engine's
+                # context length (e.g. a fixed-128k cell whose turn 0 already fills the
+                # window). Stop the session's turns HERE instead of feeding the engine
+                # prompts it would have to refuse.
+                with self._ctx_guard_lock:
+                    self._ctx_guard_stops += 1
+                break
             t_start = time.time()
             outcome = self.client.chat(msgs, turn.max_tokens)
             rec = self._record(tag, size, C, mode, wid, sess_idx, t, turn, outcome, t_start, prefix)
@@ -232,6 +283,8 @@ class Orchestrator:
             content = outcome.content
             if outcome.tool_calls and not content:
                 content = json.dumps(outcome.tool_calls)
+            if not content and outcome.reasoning_content:
+                content = outcome.reasoning_content
             history.append({"role": "assistant", "content": content or "(empty)"})
             lo, hi = cfg.workload.turn_gap_s
             if hi > 0 and not stop.is_set():
@@ -259,7 +312,9 @@ class Orchestrator:
         if cfg.capability.degeneracy and outcome.status == "ok":
             min_exp = turn.max_tokens if turn.kind == "reason" else None
             rec["degeneracy"] = can.detect_degeneracy(outcome.content, outcome.finish_reason,
-                                                      outcome.completion_tokens, min_exp)
+                                                      outcome.completion_tokens, min_exp,
+                                                      reasoning=outcome.reasoning_content,
+                                                      tool_calls=outcome.tool_calls)
         if turn.needle and outcome.status == "ok":
             rec["needle"] = turn.needle
             rec["needle_ok"] = turn.needle in (outcome.content or "")
@@ -286,18 +341,33 @@ class Orchestrator:
     def run_open_cell(self, tag: str, size: int, mode: str, rate: float, window_s: float,
                       min_requests: int, repeat: int = 0) -> dict:
         """One open-loop Poisson arrival run at `rate` requests/second (single-turn
-        requests: the RPS question is about arrival handling, not session depth)."""
+        requests: the RPS question is about arrival handling, not session depth).
+
+        The probes are SHORT, unsized prompts, labelled `sizing: "unsized"` in every
+        record and in the summary: padding each arrival to the cell's size would cost
+        a count probe per request at exactly the rates this style stresses, and the
+        open loop answers "what arrival rate can the engine sustain", not "how does a
+        padded context behave" (that is the closed matrix's job).
+
+        Every launched request thread is tracked and JOINED before the JSONL writer
+        closes - the old code closed the writer under in-flight daemon threads. The
+        writer also guards writes after close (`dropped`), but the drain is what keeps
+        the JSONL complete.
+        """
         cfg = self.cfg
         jsonl_path = self.paths.cell_jsonl(tag, repeat)
         writer = JsonlWriter(jsonl_path)
         store = RecordStore()
         sampler = MetricsSampler(self.client, cfg.run.metrics_poll_s)
         cell = {"cell": tag, "size": size, "C": None, "style": "open", "mode": mode,
-                "repeat": repeat, "jsonl": jsonl_path, "offered_rps": rate}
+                "repeat": repeat, "jsonl": jsonl_path, "offered_rps": rate,
+                "sizing": "unsized"}
         stop = threading.Event()
         inflight = {"n": 0}
         inflight_lock = threading.Lock()
         offered = {"n": 0}
+        req_threads: list = []
+        req_lock = threading.Lock()
         t0 = time.time()
         sampler.start()
 
@@ -313,6 +383,7 @@ class Orchestrator:
                                        max_tokens=32)
                 rec = {"run_id": self.paths.run_id, "cell": tag, "size": size, "C": None,
                        "style": "open", "mode": mode, "repeat": repeat, "kind": "open",
+                       "sizing": "unsized",
                        "worker": None, "session": i, "turn": 0, "turn_kind": "reason",
                        "offered_ts": t0 + (i / max(rate, 1e-9)),
                        "ts": t_start, "t_start": t_start,
@@ -337,7 +408,10 @@ class Orchestrator:
                     stop.wait(min(0.05, next_t - now))
                     continue
                 offered["n"] += 1
-                threading.Thread(target=one_request, args=(i,), daemon=True).start()
+                t = threading.Thread(target=one_request, args=(i,), daemon=True)
+                with req_lock:
+                    req_threads.append(t)
+                t.start()
                 i += 1
                 next_t += rnd.expovariate(rate)
 
@@ -352,19 +426,31 @@ class Orchestrator:
             time.sleep(0.25)
         stop.set()
         at.join(timeout=5)
-        time.sleep(0.5)                        # let stragglers land in the JSONL
+        # DRAIN: every launched request must finish before the writer closes, or a late
+        # worker would write to a closed file (and the JSONL would lose records the run
+        # counted). The timeout matches the closed-cell worker join; a hung request is
+        # daemon-threaded, so the run still ends.
+        with req_lock:
+            pending = list(req_threads)
+        for t in pending:
+            t.join(timeout=cfg.run.request_timeout_s + 30.0)
         sampler.stop()
         writer.close()
 
         records = store.snapshot()
         span = max(1e-9, time.time() - t0)
         ok = [r for r in records if r.get("status") == "ok"]
+        refused = [r for r in records if r.get("status") in ("error:429", "error:503")]
         summary = dict(cell)
         summary.update({
             "requests": len(records), "requests_ok": len(ok),
             "errors": len(records) - len(ok),
+            "refusals": len(refused),
+            "refusals_429": sum(1 for r in refused if r.get("status") == "error:429"),
+            "refusals_503": sum(1 for r in refused if r.get("status") == "error:503"),
             "error_rate": ((len(records) - len(ok)) / len(records)) if records else None,
             "offered": offered["n"], "completed": len(records),
+            "jsonl_dropped": writer.dropped,
             "completions_per_s": len(records) / span,
             "output_tokens": sum(r.get("completion_tokens") or 0 for r in records),
             "throughput_tok_s": sum(r.get("completion_tokens") or 0 for r in records) / span,
@@ -401,7 +487,8 @@ class Orchestrator:
             else:
                 break
             rate *= cfg.open_loop.ramp_factor
-        return {"size": size, "mode": mode, "max_rps": best, "rates": rates}
+        return {"size": size, "mode": mode, "max_rps": best, "rates": rates,
+                "sizing": "unsized"}
 
     # ================================================================== burst
     def run_burst(self, size: int, mode: str) -> dict:
@@ -437,31 +524,52 @@ class Orchestrator:
 
     # ================================================================== canaries
     def run_canary_battery(self, sizes: list, c: int = 1) -> dict:
-        """Known-answer prompts at each size, run at concurrency `c` (the C=1 pass is the
-        baseline the matrix compares against)."""
+        """Known-answer prompts at each size, run UNDER concurrency `c`: `c` worker
+        lanes each execute the full battery, so up to `c` canary requests are in flight
+        at once (the C=1 pass is the baseline the matrix compares against).
+
+        Results MERGE into canary_results[str(c)]: a later battery at the same c adds
+        its sizes instead of clobbering the earlier ones (the old code replaced the
+        whole per-c dict, so the second size at a given C erased the first)."""
         cfg = self.cfg
         out = {}
         for size in sizes:
-            rows = []
-            prompt, code, realized = can.needle_canary(size, cfg.seed + size, self.counter)
-            msgs = [{"role": "user", "content": prompt}]
-            o = self.client.chat(msgs, max_tokens=64)
-            ok = o.status == "ok" and can.check_canary_answer(o.content, code)
-            rows.append({"family": "needle", "size": size, "expected": code,
-                         "status": o.status, "pass": bool(ok),
-                         "content_head": (o.content or "")[:80],
-                         "planned_tokens": size, "realized_tokens": realized,
-                         "prompt_tokens": o.prompt_tokens})
-            for q, expected in can.QA_CANARIES:
-                o = self.client.chat([{"role": "user", "content": q}], max_tokens=96)
-                ok = o.status == "ok" and can.check_canary_answer(o.content, expected)
-                rows.append({"family": "qa", "size": size, "question": q[:60],
-                             "expected": expected, "status": o.status, "pass": bool(ok),
-                             "content_head": (o.content or "")[:80]})
+            rows = self._canary_lanes(size, c)
             out[size] = {"c": c, "rows": rows,
                          "pass_rate": sum(1 for r in rows if r["pass"]) / len(rows) if rows else None}
-        self.canary_results[str(c)] = out
+        self.canary_results.setdefault(str(c), {}).update(out)
         return out
+
+    def _canary_lanes(self, size: int, c: int) -> list:
+        """The battery (needle + QA canaries) executed on max(1, c) concurrent lanes."""
+        cfg = self.cfg
+        prompt, code, realized = can.needle_canary(size, cfg.seed + size, self.counter)
+        jobs = [("needle", [{"role": "user", "content": prompt}], 64, code, size, realized)]
+        for q, expected in can.QA_CANARIES:
+            jobs.append(("qa", [{"role": "user", "content": q}], 96, expected, size, None))
+        lanes = max(1, int(c))
+        rows_by_lane: list = [[] for _ in range(lanes)]
+        lock = threading.Lock()
+
+        def lane(lid: int):
+            for family, msgs, mt, expected, sz, realized in jobs:
+                o = self.client.chat(msgs, max_tokens=mt)
+                ok = o.status == "ok" and can.check_canary_answer(o.content, expected)
+                row = {"family": family, "size": sz, "expected": expected, "lane": lid,
+                       "status": o.status, "pass": bool(ok),
+                       "content_head": (o.content or "")[:80]}
+                if family == "needle":
+                    row.update({"planned_tokens": sz, "realized_tokens": realized,
+                                "prompt_tokens": o.prompt_tokens})
+                with lock:
+                    rows_by_lane[lid].append(row)
+
+        ts = [threading.Thread(target=lane, args=(lid,), daemon=True) for lid in range(lanes)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=cfg.run.request_timeout_s + 30)
+        return [row for lane_rows in rows_by_lane for row in lane_rows]
 
     def compare_canaries(self, baseline: dict, current: dict) -> dict:
         """Canary pass-rate degradation vs the C=1 baseline (per size)."""
@@ -480,7 +588,13 @@ class Orchestrator:
     # ================================================================== invariance
     def run_invariance(self, size: int, mode: str = "growth") -> dict:
         """Greedy + fixed seed: the same prompts alone (C=1) vs under load (C=invariance_c).
-        Divergence is the finding; the check exists to see batch-invariance drift."""
+        Divergence is the finding; the check exists to see batch-invariance drift.
+
+        The load side runs `invariance_c` worker lanes EVEN WHEN there are fewer prompts
+        than lanes: every lane executes the full prompt list, so the reported C is the
+        concurrency actually executed (the old code capped workers at min(invariance_c,
+        prompt count) while still reporting C=invariance_c). `max_inflight` records the
+        true measured peak; `prompts` counts the (lane, prompt) comparisons."""
         cfg = self.cfg
         comparisons = []
         prompts = []
@@ -494,34 +608,40 @@ class Orchestrator:
             o = self.client.chat([{"role": "user", "content": q}], max_tokens=96,
                                  temperature=0.0, seed=cfg.seed)
             base_texts.append(o.content or "")
-        # under load: the same prompts, executed by invariance_c concurrent workers
-        # (invariance_c is the pool size / concurrency, NOT the prompt count)
-        loaded_texts = [""] * len(prompts)
+        # under load: every lane runs the full prompt list, so invariance_c lanes are
+        # always in flight (invariance_c is the pool size / concurrency, NOT the prompt
+        # count; fewer prompts than lanes saturate by replication, not by capping).
+        n_workers = max(1, int(cfg.capability.invariance_c))
+        loaded = [[""] * len(prompts) for _ in range(n_workers)]
         lock = threading.Lock()
-        queue = list(range(len(prompts)))
-        qlock = threading.Lock()
+        inflight = {"n": 0, "max": 0}
+        inflight_lock = threading.Lock()
 
-        def worker():
-            while True:
-                with qlock:
-                    if not queue:
-                        return
-                    i = queue.pop(0)
-                q, _code = prompts[i]
-                o = self.client.chat([{"role": "user", "content": q}], max_tokens=96,
-                                     temperature=0.0, seed=cfg.seed)
+        def worker(wid: int):
+            for i, (q, _code) in enumerate(prompts):
+                with inflight_lock:
+                    inflight["n"] += 1
+                    inflight["max"] = max(inflight["max"], inflight["n"])
+                try:
+                    o = self.client.chat([{"role": "user", "content": q}], max_tokens=96,
+                                         temperature=0.0, seed=cfg.seed)
+                finally:
+                    with inflight_lock:
+                        inflight["n"] -= 1
                 with lock:
-                    loaded_texts[i] = o.content or ""
+                    loaded[wid][i] = o.content or ""
 
-        n_workers = max(1, min(cfg.capability.invariance_c, len(prompts)))
-        ts = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+        ts = [threading.Thread(target=worker, args=(wid,), daemon=True)
+              for wid in range(n_workers)]
         for t in ts:
             t.start()
         for t in ts:
             t.join(timeout=cfg.run.request_timeout_s + 30)
-        for i in range(len(prompts)):
-            comparisons.append(can.compare_invariance(base_texts[i], loaded_texts[i]))
-        out = {"size": size, "c": cfg.capability.invariance_c,
+        for wid in range(n_workers):
+            for i in range(len(prompts)):
+                comparisons.append(can.compare_invariance(base_texts[i], loaded[wid][i]))
+        out = {"size": size, "c": cfg.capability.invariance_c, "workers": n_workers,
+               "max_inflight": inflight["max"],
                **can.invariance_summary(comparisons)}
         self.invariance_results[str(size)] = out
         return out

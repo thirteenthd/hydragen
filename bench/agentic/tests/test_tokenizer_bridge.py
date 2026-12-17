@@ -22,6 +22,19 @@ class Heuristic(unittest.TestCase):
         self.assertTrue(tb.HeuristicCounter().is_estimate)
         self.assertFalse(tb.ServerCountCounter("http://x").is_estimate)
 
+    def test_strata_tools_dir_prefers_engine_over_terminal(self):
+        # Item 8: the suite targets the v2 engine tree - engine/tools is searched first,
+        # the legacy terminal/tools (v0.1.0) is the fallback, and the v2 path is the
+        # canonical answer when neither exists.
+        engine = os.path.join(tb.REPO_ROOT, "engine", "tools")
+        terminal = os.path.join(tb.REPO_ROOT, "terminal", "tools")
+        if os.path.isdir(engine):
+            self.assertEqual(tb.STRATA_TOOLS_DIR, engine)
+        elif os.path.isdir(terminal):
+            self.assertEqual(tb.STRATA_TOOLS_DIR, terminal)
+        else:
+            self.assertEqual(tb.STRATA_TOOLS_DIR, engine)
+
 
 class Filler(unittest.TestCase):
     def test_filler_is_deterministic_and_cacheable(self):

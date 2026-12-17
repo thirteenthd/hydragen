@@ -69,13 +69,20 @@ def summarize(records: list, cell: dict) -> dict:
     """
     ok = [r for r in records if r.get("status") == "ok"]
     errs = [r for r in records if r.get("status") not in ("ok", None)]
+    # 429/503 are the engine's DESIGNED overload behaviour (v0.1.0 refuses under load
+    # instead of crashing): counted separately from crashes/timeouts so the report can
+    # tell "turned away on purpose" from "broke".
+    refused = [r for r in records if r.get("status") in ("error:429", "error:503")]
     n = len(records)
     out_tokens = sum(r.get("completion_tokens") or 0 for r in records)
     in_tokens = sum(r.get("prompt_tokens") or 0 for r in records)
     cached = sum(r.get("cached_tokens") or 0 for r in records)
     walls = [r.get("wall_s") for r in records if r.get("wall_s") is not None]
-    span = (max(r.get("t_start", 0) for r in records) + max(r.get("wall_s") or 0 for r in records)
-            - min(r.get("t_start", 1e18) for r in records)) if records else 0.0
+    # Span = first start to last FINISH: max(t_start + wall_s) - min(t_start). Adding
+    # max(wall_s) to max(t_start) overstates the span whenever the slowest request did
+    # not start last - which under-reports throughput.
+    span = (max((r.get("t_start") or 0.0) + (r.get("wall_s") or 0.0) for r in records)
+            - min(r.get("t_start") or 0.0 for r in records)) if records else 0.0
     span = max(span, 1e-9)
     ttfts = [r.get("ttft_s") for r in ok if r.get("ttft_s") is not None]
     tpots = [r.get("tpot_s") for r in ok if r.get("tpot_s") is not None]
@@ -84,6 +91,9 @@ def summarize(records: list, cell: dict) -> dict:
         "requests": n,
         "requests_ok": len(ok),
         "errors": len(errs),
+        "refusals": len(refused),
+        "refusals_429": sum(1 for r in refused if r.get("status") == "error:429"),
+        "refusals_503": sum(1 for r in refused if r.get("status") == "error:503"),
         "error_rate": (len(errs) / n) if n else None,
         "output_tokens": out_tokens,
         "input_tokens": in_tokens,
@@ -277,7 +287,11 @@ class MetricsSampler:
     report marks them unavailable. Never raises."""
 
     FIELDS = {
-        "queue_depth": lambda m: _num(_dig(m, "live", "queued")) + _num(_dig(m, "live", "waiting")),
+        # queue_depth sums whichever counters the server exposes: v2's /metrics always
+        # carries live.queued but only batch-mode builds carry live.waiting - one of the
+        # two alone must still report a depth, not raise TypeError (-> None).
+        "queue_depth": lambda m: _sum_nums(_num(_dig(m, "live", "queued")),
+                                           _num(_dig(m, "live", "waiting"))),
         "running": lambda m: _num(_dig(m, "live", "running")),
         "kv_usage": lambda m: _kv_usage(m),
         "gpu_util": lambda m: _gpu_util(m),
@@ -371,6 +385,13 @@ def _dig(m, *keys):
 
 def _num(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def _sum_nums(*xs):
+    """Sum the non-None args; None when none are present (a server exposing only one
+    queue counter still reports a depth)."""
+    vals = [x for x in xs if x is not None]
+    return sum(vals) if vals else None
 
 
 def _kv_usage(m):

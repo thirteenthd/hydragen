@@ -1,7 +1,7 @@
 """mock_server.py - a stdlib mock of the HydraGen OpenAI-compatible server, for dry runs
 when no engine/GPU/model is available (and for the suite's own unit tests).
 
-It implements the parts of terminal/serve/server.py's surface the suite talks to:
+It implements the parts of engine/serve/server.py's surface the suite talks to:
 
   GET  /health                     {"status": "ok"}
   GET  /v1/models                  {"data": [{"id": ..., "context_length": ...}]}

@@ -129,7 +129,9 @@ class CapabilityConfig:
     canaries: bool = True                    # known-answer prompts at each size vs the C=1 baseline
     canary_tolerance: float = 0.0            # allowed absolute pass-rate drop vs baseline
     invariance: bool = True                  # greedy + fixed seed: C=1 vs C=16 batch-invariance drift
-    invariance_c: int = 16
+    invariance_c: int = 16                   # load-side concurrency: this many worker lanes run
+                                             # the prompt list (replicated when prompts < lanes),
+                                             # so the reported C is what actually executes
     invariance_prompts: int = 4
     degeneracy: bool = True                  # repetition loops / truncation / empty / premature EOS
 
@@ -140,7 +142,7 @@ class BenchConfig:
     base_url: str = "http://127.0.0.1:8181"
     api_key: str = ""
     model: str = ""                          # "" = ask the server (/v1/models)
-    tokenizer_dir: str = ""                  # HydraGen tokenizer pack (terminal/tools/strata_tokenizer.py)
+    tokenizer_dir: str = ""                  # HydraGen tokenizer pack (engine/tools/strata_tokenizer.py)
     server_count: bool = True                # count tokens with the server's own tokenizer (count_tokens endpoint)
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     run: RunConfig = field(default_factory=RunConfig)

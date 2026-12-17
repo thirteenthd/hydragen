@@ -105,5 +105,36 @@ class CellTag(unittest.TestCase):
         self.assertEqual(cfg.cell_tag(131072, 16, "closed", "growth"), "growth-128k-C16-closed")
 
 
+class BaseUrlOverride(unittest.TestCase):
+    """Blocker 7: --base-url defaults to None so it can never clobber a config file's
+    base_url; the flag still wins when given, and the built-in default survives when
+    neither is present."""
+
+    def _cfg_file(self, d: str) -> str:
+        p = os.path.join(d, "cfg.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"base_url": "http://cfg-host:9999"}, f)
+        return p
+
+    def test_config_base_url_survives_without_cli_flag(self):
+        import run_suite
+        with tempfile.TemporaryDirectory() as d:
+            cfg = run_suite.build_config(run_suite.build_args(["--config", self._cfg_file(d)]))
+        self.assertEqual(cfg.base_url, "http://cfg-host:9999")
+
+    def test_cli_flag_still_wins(self):
+        import run_suite
+        with tempfile.TemporaryDirectory() as d:
+            cfg = run_suite.build_config(
+                run_suite.build_args(["--config", self._cfg_file(d),
+                                      "--base-url", "http://cli:1"]))
+        self.assertEqual(cfg.base_url, "http://cli:1")
+
+    def test_no_config_no_flag_keeps_default(self):
+        import run_suite
+        cfg = run_suite.build_config(run_suite.build_args([]))
+        self.assertEqual(cfg.base_url, "http://127.0.0.1:8181")
+
+
 if __name__ == "__main__":
     unittest.main()

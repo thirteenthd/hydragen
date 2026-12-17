@@ -3,12 +3,15 @@ streaming, measured at the client wall clock (the repo bench convention: docs/BE
 - "client-side timing only ... engine-side timers are never quoted").
 
 Per request the client records:
-  ttft_s          first non-empty streamed delta (content OR tool call) after the request
-  tpot_s          mean inter-token latency = (last delta - first delta) / (n_tokens - 1),
+  ttft_s          first streamed delta carrying model output - content, reasoning_content
+                  OR a tool call - after the request (a tool-call-only turn still gets
+                  a TTFT/TPOT and is never miscounted as an empty completion)
+  tpot_s          mean inter-delta latency = (last delta - first delta) / (n_tokens - 1),
                   using usage.completion_tokens when the server reports it
   wall_s          total request wall time
   prompt_tokens / completion_tokens / cached_tokens   from usage (stream_options.include_usage)
-  finish_reason, status ("ok" | "error:<n>" | "timeout" | "unreachable"), content, tool_calls
+  finish_reason, status ("ok" | "error:<n>" | "timeout" | "unreachable"), content,
+  reasoning_content, tool_calls
 
 Nothing here raises on server-side failure: a benchmark run must record errors as data,
 not die on them.
@@ -38,6 +41,7 @@ class Outcome:
     cached_tokens: int | None = None
     finish_reason: str | None = None
     content: str = ""
+    reasoning_content: str = ""               # thinking-model deltas (reasoning_content)
     tool_calls: list = field(default_factory=list)
     streamed: bool = True
     gaps: list = field(default_factory=list)      # inter-delta arrival gaps (s), for TPOT p95
@@ -144,8 +148,10 @@ class Client:
     def _read_sse(self, r, t0: float) -> Outcome:
         o = Outcome(t_start=t0, streamed=True)
         first_t = None
-        last_t = None
-        pieces = []
+        pieces = []                    # (arrival, content piece) - joined into o.content
+        arrivals = []                  # EVERY delta carrying model output (content OR
+                                       # reasoning OR tool call): the timing series
+        reasoning_parts = []
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -172,33 +178,42 @@ class Client:
                 o.finish_reason = ch["finish_reason"]
             delta = ch.get("delta") or {}
             piece = delta.get("content")
-            if delta.get("tool_calls"):
-                for tc in delta["tool_calls"]:
+            reasoning = delta.get("reasoning_content")
+            tool_delta = delta.get("tool_calls")
+            if reasoning:
+                reasoning_parts.append(reasoning)
+            if tool_delta:
+                for tc in tool_delta:
                     fn = (tc.get("function") or {})
                     o.tool_calls.append({"name": fn.get("name"), "arguments": fn.get("arguments")})
-                piece = piece or ""
-            if piece:
+            # Timing is driven by ANY model output. A tool-call-only delta (the agent
+            # workload's short replies) and a reasoning delta are output: they must set
+            # TTFT/TPOT and must not fall through to the "empty completion" path.
+            if piece or reasoning or tool_delta:
                 now = time.time()
                 if first_t is None:
                     first_t = now
-                last_t = now
                 o.n_deltas += 1
-                pieces.append((now, piece))
+                arrivals.append(now)
+                if piece:
+                    pieces.append((now, piece))
         o.wall_s = time.time() - t0
+        if reasoning_parts:
+            o.reasoning_content = "".join(reasoning_parts)
         if first_t is not None:
             o.ttft_s = first_t - t0
-            if len(pieces) > 1:
-                span = pieces[-1][0] - pieces[0][0]
-                o.gaps = [b[0] - a[0] for a, b in zip(pieces, pieces[1:])]
+            if len(arrivals) > 1:
+                span = arrivals[-1] - arrivals[0]
+                o.gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
                 o.max_gap_s = max(o.gaps) if o.gaps else None
-                ntok = o.completion_tokens or len(pieces)
+                ntok = o.completion_tokens or len(arrivals)
                 if ntok and ntok > 1 and span > 0:
                     o.tpot_s = span / (ntok - 1)
                 elif span > 0:
-                    o.tpot_s = span / max(1, len(pieces) - 1)
+                    o.tpot_s = span / max(1, len(arrivals) - 1)
             o.content = "".join(p for _, p in pieces)
         else:
-            # Streamed but no content ever arrived: count it as an empty completion.
+            # Streamed but no model output ever arrived: count it as an empty completion.
             o.finish_reason = o.finish_reason or "empty"
         return o
 
@@ -216,6 +231,7 @@ class Client:
         o.finish_reason = ch.get("finish_reason")
         msg = ch.get("message") or {}
         o.content = msg.get("content") or ""
+        o.reasoning_content = msg.get("reasoning_content") or ""
         o.tool_calls = msg.get("tool_calls") or []
         if o.completion_tokens and o.completion_tokens > 1:
             o.tpot_s = o.wall_s / o.completion_tokens      # no stream: wall per token, marked

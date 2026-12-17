@@ -73,25 +73,34 @@ _NGRAM_REPEATS = 3  # the same 6-gram this many times = a loop
 
 
 def detect_degeneracy(content: str, finish_reason: str | None,
-                      completion_tokens: int | None, min_expected_tokens: int | None = None) -> dict:
-    """Flags for one response. Any True is a defect the cell summary counts."""
+                      completion_tokens: int | None, min_expected_tokens: int | None = None,
+                      reasoning: str = "", tool_calls: list | None = None) -> dict:
+    """Flags for one response. Any True is a defect the cell summary counts.
+
+    content, reasoning_content AND tool_calls all count as model output: a response
+    that streamed only a tool call (the agent workload's short replies) or only
+    reasoning is NOT empty, and a tool-call answer is complete in itself - never a
+    "premature EOS" against the turn's reasoning budget.
+    """
     flags = {"repetition": False, "empty": False, "truncated": False, "premature_eos": False}
     text = (content or "").strip()
-    if not text:
+    if not text and not (reasoning or "").strip() and not tool_calls:
         flags["empty"] = True
         return flags
     flags["truncated"] = finish_reason == "length"
-    words = re.findall(r"\S+", text.lower())
-    if len(words) >= _NGRAM * _NGRAM_REPEATS:
-        grams = {}
-        for i in range(len(words) - _NGRAM + 1):
-            g = " ".join(words[i:i + _NGRAM])
-            grams[g] = grams.get(g, 0) + 1
-            if grams[g] >= _NGRAM_REPEATS:
-                flags["repetition"] = True
-                break
+    if text:
+        words = re.findall(r"\S+", text.lower())
+        if len(words) >= _NGRAM * _NGRAM_REPEATS:
+            grams = {}
+            for i in range(len(words) - _NGRAM + 1):
+                g = " ".join(words[i:i + _NGRAM])
+                grams[g] = grams.get(g, 0) + 1
+                if grams[g] >= _NGRAM_REPEATS:
+                    flags["repetition"] = True
+                    break
     if (min_expected_tokens is not None and completion_tokens is not None
-            and finish_reason == "stop" and completion_tokens < min_expected_tokens):
+            and finish_reason == "stop" and completion_tokens < min_expected_tokens
+            and not tool_calls):
         # Ended "naturally" far below what the turn asked for: premature EOS suspect.
         flags["premature_eos"] = completion_tokens < min_expected_tokens * 0.25
     return flags

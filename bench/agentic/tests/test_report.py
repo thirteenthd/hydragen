@@ -98,7 +98,8 @@ class ReportGeneration(unittest.TestCase):
 
     def test_markdown_has_pass_fail_and_unavailable_notes(self):
         R.generate_report(self.dir, self.manifest, synthetic_cells(), slo=BenchConfig().slo)
-        md = open(os.path.join(self.dir, "report.md"), encoding="utf-8").read()
+        with open(os.path.join(self.dir, "report.md"), encoding="utf-8") as f:
+            md = f.read()
         self.assertIn("SLO pass/fail", md)
         self.assertIn("PASS", md)
         self.assertIn("FAIL", md)
@@ -106,6 +107,26 @@ class ReportGeneration(unittest.TestCase):
         self.assertTrue("unavailable" in md.lower() or "n/a" in md)
         self.assertIn("KV-cache usage", md)
         self.assertIn("GPU utilization", md)
+
+    def test_canary_compare_renders_size_and_c(self):
+        # Blocker 3: canary_compare is keyed by (size, C) - "4096x2", "8192x16" - because
+        # the battery runs under each cell's real concurrency. The table must show both.
+        R.generate_report(self.dir, self.manifest, synthetic_cells(),
+                          canaries={"1": {4096: {"pass_rate": 1.0, "rows": [{"pass": True}]}},
+                                    "2": {4096: {"pass_rate": 0.8, "rows": [{"pass": False}]}},
+                                    "16": {8192: {"pass_rate": 0.6, "rows": []}}},
+                          extra={"canary_compare": {
+                              "4096x2": {"baseline_pass_rate": 1.0, "pass_rate": 0.8,
+                                          "drop": 0.2, "pass": False},
+                              "8192x16": {"baseline_pass_rate": 1.0, "pass_rate": 0.6,
+                                          "drop": 0.4, "pass": False}}},
+                          slo=BenchConfig().slo)
+        with open(os.path.join(self.dir, "report.md"), encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("DEGRADED", md)
+        self.assertIn("| 4 | 2 |", md)            # size 4k at C=2
+        self.assertIn("| 8 | 16 |", md)           # size 8k at C=16
+        self.assertIn("### concurrency C=16", md)
 
     def test_no_data_chart_still_written(self):
         p = os.path.join(self.dir, "empty.svg")
@@ -115,7 +136,8 @@ class ReportGeneration(unittest.TestCase):
     def test_empty_run_report(self):
         res = R.generate_report(self.dir, self.manifest, [], slo=BenchConfig().slo)
         self.assertTrue(os.path.isfile(res["report_md"]))
-        md = open(res["report_md"], encoding="utf-8").read()
+        with open(res["report_md"], encoding="utf-8") as f:
+            md = f.read()
         self.assertIn("No closed-loop cells", md)
 
 

@@ -6,7 +6,7 @@ Three counters, in the order the suite prefers them:
      template and tokenizes with the engine's tokenizer and returns input_tokens; the
      model does not run (server.py `_count_tokens`). This is the ground truth for what
      the engine will read, template overhead included.
-  2. StrataTokenizerCounter - terminal/tools/strata_tokenizer.py (the repo's tokenizer of
+  2. StrataTokenizerCounter - engine/tools/strata_tokenizer.py (the repo's tokenizer of
      record) loaded from a tokenizer pack directory. Exact for raw text, but it does not
      include chat-template overhead, so it is used with a one-shot template-offset
      calibration against the server counter when both are available.
@@ -25,7 +25,22 @@ import sys
 import urllib.request
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-STRATA_TOOLS_DIR = os.path.join(REPO_ROOT, "terminal", "tools")
+
+
+def _strata_tools_dir() -> str:
+    """Where strata_tokenizer.py lives: engine/tools first (the hydragen-v2 tree), the
+    legacy terminal/tools (v0.1.0 layout) as fallback. When neither exists, the v2 path
+    is the canonical answer (the suite targets the v2 engine tree)."""
+    engine_dir = os.path.join(REPO_ROOT, "engine", "tools")
+    terminal_dir = os.path.join(REPO_ROOT, "terminal", "tools")
+    if os.path.isdir(engine_dir):
+        return engine_dir
+    if os.path.isdir(terminal_dir):
+        return terminal_dir
+    return engine_dir
+
+
+STRATA_TOOLS_DIR = _strata_tools_dir()
 
 
 class TokenCounter:
@@ -50,9 +65,9 @@ class HeuristicCounter(TokenCounter):
 
 
 class StrataTokenizerCounter(TokenCounter):
-    """The repo's own tokenizer (terminal/tools/strata_tokenizer.py) from a pack directory.
+    """The repo's own tokenizer (engine/tools/strata_tokenizer.py) from a pack directory.
 
-    The pack is what terminal/serve/server.py loads: a directory with vocab.json +
+    The pack is what engine/serve/server.py loads: a directory with vocab.json +
     merges.txt (+ tokenizer.json for special tokens). `is_estimate` is False for raw text,
     but the chat-template overhead is NOT included - pair with ServerCountCounter's
     `calibrate_offset` or use the server counter for exact padded sizes.
@@ -71,16 +86,18 @@ class StrataTokenizerCounter(TokenCounter):
         merges_path = os.path.join(tokenizer_dir, "merges.txt")
         if not (os.path.isfile(vocab_path) and os.path.isfile(merges_path)):
             raise RuntimeError(f"no tokenizer pack at {tokenizer_dir} (want vocab.json + merges.txt)")
-        tokens = json.loads(open(vocab_path, encoding="utf-8").read())
+        with open(vocab_path, encoding="utf-8") as f:
+            tokens = json.loads(f.read())
         if isinstance(tokens, dict):                   # some packs store {"vocab": {...}} or token->id
             tokens = [k for k, _ in sorted(tokens.items(), key=lambda kv: kv[1])]
-        merges = [ln.rstrip("\n") for ln in open(merges_path, encoding="utf-8")
-                  if ln.strip() and not ln.startswith("#")]
+        with open(merges_path, encoding="utf-8") as f:
+            merges = [ln.rstrip("\n") for ln in f if ln.strip() and not ln.startswith("#")]
         special = None
         tj = os.path.join(tokenizer_dir, "tokenizer.json")
         if os.path.isfile(tj):
             try:
-                meta = json.loads(open(tj, encoding="utf-8").read())
+                with open(tj, encoding="utf-8") as f:
+                    meta = json.loads(f.read())
                 ids = {k: int(v) for k, v in (meta.get("added_tokens_index") or {}).items()}
                 special = ids or None
             except Exception:

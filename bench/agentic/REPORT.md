@@ -6,7 +6,7 @@ Suite: `bench/agentic/` (see `README.md` for usage and design)
 ## What was built
 
 A client-side agentic concurrency test suite for HydraGen's OpenAI-compatible API. It
-never touches the engine: it talks to `terminal/serve/server.py` through the public HTTP
+never touches the engine: it talks to `engine/serve/server.py` through the public HTTP
 surface only (`/v1/chat/completions` SSE, `/metrics`, `/v1/models`,
 `/v1/messages/count_tokens`), exactly like the repo's existing `bench/` scripts.
 
@@ -118,7 +118,7 @@ none of which exists on this machine:
 
 | need | detail |
 |---|---|
-| a running HydraGen server | `terminal/serve/server.py --engine hydragen --config <cfg>` (owner's box, canonical preset; default port 8181, `Authorization: Bearer <api_key>`) |
+| a running HydraGen server | `engine/serve/server.py --engine hydragen --config <cfg>` (owner's box, canonical preset; default port 8181, `Authorization: Bearer <api_key>`) |
 | the model pack | owner's GGUF + exported tokenizer per `docs/MODELS.md` |
 | GPU with headroom | canonical 12GB 3080 Ti + 64GB RAM per the preset; **a quiet machine** — no other GPU load during runs |
 | tokenizer | the server's `count_tokens` endpoint is preferred (suite uses it automatically); else the strata pack + `regex` on the bench machine |

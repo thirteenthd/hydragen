@@ -1,7 +1,10 @@
 """Client tests against the mock server: SSE streaming metrics (TTFT, TPOT, usage,
-cached tokens), non-stream fallback, and error/timeout status recording."""
+cached tokens), non-stream fallback, error/timeout status recording, and the SSE
+delta shapes (tool-call-only / reasoning-only streams) that must still be timed."""
+import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -73,6 +76,62 @@ class StreamingAgainstMock(unittest.TestCase):
         o = self.client.chat([{"role": "user", "content": "x " * 200}], max_tokens=8,
                              temperature=0.0, seed=42)
         self.assertEqual(o.status, "ok")
+
+
+class SseDeltaShapes(unittest.TestCase):
+    """Blocker 2: timing is driven by ANY model output. A tool-call-only stream (the
+    agent workload's short replies) and a reasoning_content stream must set TTFT/TPOT
+    and must not fall through to the 'empty completion' path."""
+
+    @staticmethod
+    def _chunk(delta, finish=None, usage=None):
+        c = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage:
+            c["usage"] = usage
+        return c
+
+    def _read(self, *chunks):
+        def stream():
+            for c in chunks:
+                yield ("data: " + json.dumps(c) + "\n\n").encode()
+            yield b"data: [DONE]\n\n"
+        return Client("http://127.0.0.1:1")._read_sse(stream(), time.time())
+
+    def test_tool_call_only_stream_is_timed_and_not_empty(self):
+        o = self._read(
+            self._chunk({"tool_calls": [{"index": 0,
+                                         "function": {"name": "report_status",
+                                                      "arguments": "{\"state\":"}}]}),
+            self._chunk({"tool_calls": [{"index": 0,
+                                         "function": {"arguments": " ok\"}"}}]}),
+            self._chunk({}, finish="tool_calls",
+                        usage={"prompt_tokens": 100, "completion_tokens": 12}),
+        )
+        self.assertIsNotNone(o.ttft_s)              # the old code left TTFT None here
+        self.assertEqual(o.n_deltas, 2)
+        self.assertEqual(len(o.tool_calls), 2)
+        self.assertEqual(o.content, "")
+        self.assertNotEqual(o.finish_reason, "empty")
+        self.assertEqual(o.completion_tokens, 12)
+
+    def test_reasoning_content_is_captured_and_counts_as_output(self):
+        o = self._read(
+            self._chunk({"reasoning_content": "thinking about the runbook... "}),
+            self._chunk({"content": "The code is on record."}),
+            self._chunk({}, finish="stop",
+                        usage={"prompt_tokens": 50, "completion_tokens": 9}),
+        )
+        self.assertIn("thinking", o.reasoning_content)
+        self.assertEqual(o.content, "The code is on record.")
+        self.assertIsNotNone(o.ttft_s)              # the reasoning delta set the clock
+        self.assertEqual(o.n_deltas, 2)
+        self.assertNotEqual(o.finish_reason, "empty")
+
+    def test_truly_silent_stream_is_still_empty(self):
+        o = self._read(self._chunk({}))            # no output deltas, no finish reason
+        self.assertEqual(o.finish_reason, "empty")
+        self.assertIsNone(o.ttft_s)
+        self.assertEqual(o.content, "")
 
 
 class ErrorPaths(unittest.TestCase):

@@ -68,6 +68,25 @@ class DegeneracyDetectors(unittest.TestCase):
         flags = can.detect_degeneracy("ok", "stop", 2, min_expected_tokens=None)
         self.assertFalse(flags["premature_eos"])
 
+    def test_reasoning_only_output_is_not_empty(self):
+        # a reasoning_content-only response is model output, not an empty completion
+        flags = can.detect_degeneracy("", "stop", 12, min_expected_tokens=None,
+                                      reasoning="let me work through the runbook step by step")
+        self.assertFalse(flags["empty"])
+
+    def test_tool_call_only_output_is_not_empty_and_not_premature(self):
+        # the agent workload's short replies arrive as tool calls: not empty, and a
+        # tool-call answer is complete in itself - never "premature" against a
+        # reasoning turn's token budget
+        flags = can.detect_degeneracy("", "tool_calls", 30, min_expected_tokens=400,
+                                      tool_calls=[{"name": "report_status", "arguments": "{}"}])
+        self.assertFalse(flags["empty"])
+        self.assertFalse(flags["premature_eos"])
+
+    def test_no_output_at_all_is_still_empty(self):
+        flags = can.detect_degeneracy("", "stop", 0, reasoning="", tool_calls=[])
+        self.assertTrue(flags["empty"])
+
     def test_any_degeneracy(self):
         self.assertTrue(can.any_degeneracy({"repetition": True, "empty": False,
                                             "truncated": False, "premature_eos": False}))
