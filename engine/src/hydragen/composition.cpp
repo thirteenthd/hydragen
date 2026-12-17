@@ -81,6 +81,24 @@ namespace hydragen {
 namespace sk = strata::kernels;
 namespace sc = strata::core;
 
+/// §446 (M6-Win3): the --pool-affinity / HG_POOL_AFFINITY word.  'auto', 'p-cores'/'pcores', 'all';
+/// anything else is false with `out` untouched (the serve path prints one clean error).
+bool parse_pool_affinity(const std::string& s, sk::cpu::PoolAffinity& out) {
+    if (s == "auto") { out = sk::cpu::PoolAffinity::Auto; return true; }
+    if (s == "p-cores" || s == "pcores") { out = sk::cpu::PoolAffinity::PCores; return true; }
+    if (s == "all") { out = sk::cpu::PoolAffinity::All; return true; }
+    return false;
+}
+
+/// §446 (M6-Win3): the affinity name for the startup line (same words parse_pool_affinity takes).
+static const char* pool_affinity_name(sk::cpu::PoolAffinity a) {
+    switch (a) {
+        case sk::cpu::PoolAffinity::Auto: return "auto";
+        case sk::cpu::PoolAffinity::PCores: return "p-cores";
+        default: return "all";
+    }
+}
+
 // The publish staging and the parts staging are pinned at FIXED addresses; the copies cross at those
 // addresses, exactly like the shipped token graph's mapped copies.
 static bool host_pin(void** p, size_t bytes, const char* what, std::string& err) {
@@ -303,8 +321,17 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     // The CPU expert pool: the same adapter the shipped drive uses, minus the tier (parity: no cache, no
     // residency - every routed expert is computed by the pool).  §366: a borrower takes the owner's pool
     // instead of building its own - the ping-pong probe is single-threaded, so the two lanes enter the pool
-    // one at a time and the shared pool needs no lock.
-    pool_ = owns_pool_ ? new sk::cpu::ExpertPool(cfg.pool_threads) : cfg_.shared_pool;
+    // one at a time and the shared pool needs no lock.  §446 (M6-Win3): the owning pool takes
+    // cfg.pool_affinity (default Auto).  Parity: on a NON-hybrid CPU detect_cpu_topology takes the exact
+    // same branch for Auto as for All (pool.cpp:337 Windows, :517 Linux: `affinity == All || !is_hybrid`,
+    // and the hybrid worker-count rule at pool.cpp:798 is gated on is_hybrid too), so the 12 GB / Ryzen
+    // fleet's pool - pin, host_works, worker cores, count - is byte-identical to ExpertPool(n) before.
+    pool_ = owns_pool_ ? new sk::cpu::ExpertPool(cfg.pool_threads, true, true, cfg_.pool_affinity)
+                       : cfg_.shared_pool;
+    if (owns_pool_)
+        std::fprintf(stderr, "hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
+                     pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
+                     pool_->p_cores(), pool_->e_cores());
     disp_.pool = pool_;
     disp_.src = &model.expert_source();
     disp_.n_expert = g.n_expert;

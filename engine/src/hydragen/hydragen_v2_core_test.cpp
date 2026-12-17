@@ -1876,6 +1876,44 @@ static void test_paged_kv_slot_gen() {
     std::printf("[paged_kv slot_gen] done\n");
 }
 
+// §446 (M6-Win3): the demand-aware tier-keep table and the --pool-affinity word, both pure functions the
+// shipped serve path actually calls (bulk_prefill.cpp:537 and hydragen_v2_serve.cpp's hook-A Config).
+// No model, no CUDA context, no allocation - the whole decision surface grades here.
+static void test_m6win3_tier_keep_affinity() {
+    std::printf("[m6win3 tier_keep+pool_affinity]\n");
+    const int64_t mib = 1ll << 20;
+    // The 12 GB fleet, unset: the shipped §335-P2B-2 default VERBATIM - ms01's 6,394 MiB tier and the
+    // 8,192 MiB boundary both answer 4086 (the Phase B parity invariant).
+    CHECK(v2_auto_pf_tier_keep_mib(6394ll * mib, 0, false) == 4086,
+          "6394 MiB tier unset -> %lld, want 4086",
+          (long long) v2_auto_pf_tier_keep_mib(6394ll * mib, 0, false));
+    CHECK(v2_auto_pf_tier_keep_mib(8192ll * mib, 0, false) == 4086, "8192 MiB tier unset -> want 4086");
+    // The 24 GB card, unset: the tier's own MiB (16,299 on the RTX 3090), so the §336-B1 borrow line
+    // min(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20) lands on xc.bytes() - pf_need_bytes_ and the
+    // borrow takes only the pass's footprint instead of the 6,064 slots the fixed 4,086 ask left it take.
+    CHECK(v2_auto_pf_tier_keep_mib(16299ll * mib, 0, false) == 16299, "16299 MiB tier unset -> want 16299");
+    // An explicit env always wins VERBATIM, on BOTH tiers: 0 (the §325 full release), 1200 (Gate 2
+    // pinned parity), 4086 (the shipped ask spelled out).
+    const int64_t tiers[] = {6394ll, 16299ll}, vals[] = {0ll, 1200ll, 4086ll};
+    for (int64_t t : tiers)
+        for (int64_t v : vals)
+            CHECK(v2_auto_pf_tier_keep_mib(t * mib, v, true) == v,
+                  "env %lld on a %lld MiB tier must win verbatim, got %lld",
+                  (long long) v, (long long) t,
+                  (long long) v2_auto_pf_tier_keep_mib(t * mib, v, true));
+    // parse_pool_affinity: the four accepted words, and a clean false on everything else, `out` untouched.
+    strata::kernels::cpu::PoolAffinity pa = strata::kernels::cpu::PoolAffinity::All;
+    CHECK(parse_pool_affinity("auto", pa) && pa == strata::kernels::cpu::PoolAffinity::Auto, "'auto'");
+    CHECK(parse_pool_affinity("p-cores", pa) && pa == strata::kernels::cpu::PoolAffinity::PCores, "'p-cores'");
+    CHECK(parse_pool_affinity("pcores", pa) && pa == strata::kernels::cpu::PoolAffinity::PCores, "'pcores'");
+    CHECK(parse_pool_affinity("all", pa) && pa == strata::kernels::cpu::PoolAffinity::All, "'all'");
+    pa = strata::kernels::cpu::PoolAffinity::All;
+    CHECK(!parse_pool_affinity("e-cores", pa), "'e-cores' must fail clean");
+    CHECK(!parse_pool_affinity("", pa), "the empty word must fail clean");
+    CHECK(pa == strata::kernels::cpu::PoolAffinity::All, "a failed parse must leave `out` untouched");
+    OK("tier-keep auto-sizing table + pool-affinity words: formula, verbatim env, 8192 boundary, clean rejects");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1899,6 +1937,7 @@ int unit_tests() {
     test_m2c_host_experts();
     test_paged_kv_slot_gen();
     test_pf_gdn_tiling();
+    test_m6win3_tier_keep_affinity();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

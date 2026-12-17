@@ -534,9 +534,23 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     size_t f_before = 0, t_total = 0;
     cudaMemGetInfo(&f_before, &t_total);
     const int64_t est_need = max_rows * 450000ll + pf_ring_slots_ * pf_slot_bytes_ + (450ll << 20) + pf_fused_extra;
-    const int64_t keep_ask_mib = pf_env_i64("HG_PF_TIER_KEEP_MIB", 4086);
-    std::fprintf(stderr, "bulk: tier keep ask (§329): HG_PF_TIER_KEEP_MIB %lld MiB (0 = the §325 full release)\n",
-                 (long long) keep_ask_mib);
+    // §446 (M6-Win3): demand-aware tier-keep.  hg_env keeps the legacy HYDRAGEN_V2_/STRATA_ alias and its
+    // one-time deprecation warning.  An explicit value (non-null, non-empty) wins VERBATIM - 0, 1200,
+    // 4086, whatever the operator wrote (Gate 2 pinned parity rides 1200, the §325 full release rides 0).
+    // Unset resolves through v2_auto_pf_tier_keep_mib: 4,086 MiB verbatim at or below an 8,192 MiB tier
+    // (the 12 GB fleet, ms01's 6,394 MiB: byte-identical to the shipped pf_env_i64 default), and the
+    // tier's own MiB above it (24 GB+ cards: the §336-B1 borrow then takes only the pass's footprint).
+    // The one shipped edge this moves by ruling: HG_PF_TIER_KEEP_MIB="" read 0 (atoll of the empty
+    // string) and now reads as unset - an empty value is the auto arm, the §446 rule.
+    const char* keep_raw = hg_env("HG_PF_TIER_KEEP_MIB");
+    const bool keep_env_set = keep_raw != nullptr && keep_raw[0] != '\0';
+    const int64_t tier_bytes = (model_ && model_->experts().valid()) ? model_->experts().bytes() : 0;
+    const int64_t keep_ask_mib =
+        v2_auto_pf_tier_keep_mib(tier_bytes, keep_raw ? std::atoll(keep_raw) : 0, keep_env_set);
+    std::fprintf(stderr, "bulk: tier keep ask (§329/§446): %lld MiB (%s; HG_PF_TIER_KEEP_MIB %s; tier %lld MiB) "
+                         "(0 = the §325 full release)\n",
+                 (long long) keep_ask_mib, keep_env_set ? "env verbatim" : "auto",
+                 keep_raw ? keep_raw : "unset", (long long) (tier_bytes >> 20));
     const bool tier_release_arm =
         pf_env_on("HG_PF_TIER_RELEASE", true) && cfg_.use_hits &&
         model_->experts().valid() && model_->experts().segmented() &&
@@ -568,6 +582,18 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             if (keep_ask_mib > 0)
                 keep_slots = xc.slots_within(std::max<int64_t>(
                     0, std::min<int64_t>(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20)));
+            // §446: the auto ask lands keep_slots just below xc.slots(), so the avail line inside
+            // borrow_expert_tail() (xc.bytes() - xc.slot_offset(keep_slots) >= pf_need_bytes_) is the one
+            // thing that could still bounce a fundable pass to the VMM release path.  It cannot fail as
+            // the arithmetic stands: slots_within() counts the slots WHOLLY inside its argument, and the
+            // argument is capped at xc.bytes() - pf_need_bytes_, so slot_offset(keep_slots) <= that cap
+            // and avail >= pf_need_bytes_ by construction (uniform slots: keep_slots*blob_ <= the cap;
+            // sized slots: off_[keep_slots] <= the cap, expert_cache.cpp:495-501).  The walk-down is the
+            // guard that keeps it that way if the two functions' rounding ever diverges: step keep_slots
+            // down one at a time until the tail funds the pass - never a spurious release fallback.
+            while (keep_slots > 0 &&
+                   xc.bytes() - (int64_t) xc.slot_offset(keep_slots) < pf_need_bytes_)
+                --keep_slots;
             if (xc.bytes() < pf_need_bytes_ || keep_slots >= xc.slots()) {
                 std::fprintf(stderr, "bulk: no tier borrow (tier %lld MiB, need %lld MiB, %lld of %lld slots kept); "
                                      "taking the shipped release path\n",
@@ -1358,6 +1384,15 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
                  (long long) (pf_need_bytes_ / (pf_rows_ > 0 ? pf_rows_ : 1)));
     std::fflush(stderr);
     return true;
+}
+
+// §446 (M6-Win3): the demand-aware tier-keep ask, declared in composition.hpp.  Pure - no env, no model,
+// no CUDA - so the --unit suite grades the whole table with zero VRAM (the bulk_open site feeds it
+// hg_env's raw value and the live tier bytes).
+int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set) {
+    if (env_set) return env_mib;                                  // explicit env always wins verbatim
+    if (tier_bytes > (8192ll << 20)) return tier_bytes >> 20;     // 24 GB+ cards: the tier's own MiB
+    return 4086;                                                  // 12 GB fleet: the shipped §335-P2B-2 default
 }
 
 // §336-B1 (2): zero-copy borrow of the expert tier's tail.  The §329 release pays a device sync plus a VMM unmap

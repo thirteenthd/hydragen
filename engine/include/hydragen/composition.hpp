@@ -63,6 +63,21 @@ namespace hydragen {
 
 class BasinKvHostArena;
 
+/// §446 (M6-Win3): parse a --pool-affinity / HG_POOL_AFFINITY word: 'auto', 'p-cores' (or 'pcores'),
+/// 'all'.  False on anything else, `out` untouched on failure, so the serve path can print one clean
+/// error instead of guessing.
+bool parse_pool_affinity(const std::string& s, strata::kernels::cpu::PoolAffinity& out);
+
+/// §446 (M6-Win3): the demand-aware tier-keep ask, pure so the unit suite grades it with no model and
+/// no CUDA context.  An explicit HG_PF_TIER_KEEP_MIB (env_set) wins VERBATIM - 0, 1200, 4086, whatever
+/// the operator wrote (Gate 2 pinned parity rides 1200, the §325 full release rides 0).  Otherwise a
+/// tier above 8,192 MiB (the 24 GB+ cards) asks for its own size in MiB: the §336-B1 borrow line
+/// min(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20) then lands on xc.bytes() - pf_need_bytes_, so
+/// borrow_expert_tail() borrows ONLY the pass's exact footprint instead of the 6,064 slots the fixed
+/// 4,086 ask left it taking.  At or below 8,192 MiB (the 12 GB fleet - ms01's 6,394 MiB tier) the
+/// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
+int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -138,6 +153,12 @@ public:
         // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
         ResidencyService::Config residency;
         int pool_threads = 11;         ///< the CPU expert pool's workers
+        /// §446 (M6-Win3): hybrid-CPU worker placement for the OWNING pool (a borrower takes the owner's
+        /// pool and never reads this).  Auto on a NON-hybrid CPU takes the exact same topology branch as
+        /// All (pool.cpp:337 Windows, :517 Linux: `affinity == All || !is_hybrid`), so the Ryzen fleet's
+        /// pool is unchanged; on a hybrid CPU (the i7-14700K bench box) Auto keeps the workers on the
+        /// physical P-cores, off the E-core straggler barrier.
+        strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
         std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
     };

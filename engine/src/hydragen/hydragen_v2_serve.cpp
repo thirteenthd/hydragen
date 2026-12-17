@@ -111,6 +111,9 @@ double now_ms() {
 struct Options {
     std::string pack_dir, native_gguf, ple_gguf, expert_profile;
     std::string gdn_state = "bf16";
+    /// §446 (M6-Win3): --pool-affinity (auto|p-cores|pcores|all), validated at parse.  Empty = unset:
+    /// the resolved posture is CLI --pool-affinity > env HG_POOL_AFFINITY (hg_env_str) > default auto.
+    std::string pool_affinity;
     int64_t max_context = 16384;
     // M6 (§436): --batch defaults to `auto` - the engine sizes the slots (kWindowMaxT) and calibrates the
     // admission floor from the tier the boot maps (§349 M3-3).  An explicit numeric --batch N (the pre-M6
@@ -195,7 +198,7 @@ bool takes_value(const std::string& f) {
         "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
-        "--kv-resident"};
+        "--kv-resident", "--pool-affinity"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -232,6 +235,17 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--tier-mib") { if (!take("--tier-mib")) return false; o.tier_mib = atoll(v.c_str()); i += 1; }
         else if (a == "--no-residency") o.residency = false;
         else if (a == "--prefill-chunk") { if (!take("--prefill-chunk")) return false; o.prefill_chunk = atoll(v.c_str()); i += 1; }
+        // §446 (M6-Win3): the CPU expert pool's hybrid-core placement.  Clean error on an unknown word;
+        // precedence CLI > env HG_POOL_AFFINITY > auto is resolved where the owning hook Config is built.
+        else if (a == "--pool-affinity") {
+            if (!take("--pool-affinity")) return false;
+            strata::kernels::cpu::PoolAffinity pa;
+            if (!parse_pool_affinity(v, pa)) {
+                err = "--pool-affinity wants auto|p-cores|pcores|all, got '" + v + "'";
+                return false;
+            }
+            o.pool_affinity = v; i += 1;
+        }
         // §343 M4-2: the drafter flags.  --draft-model keeps the legacy --dflash2-gguf alias; --draft-vocab
         // keeps --mtp-draft-vocab.  None of them is in the ignored list once parsed.
         else if (a == "--draft") { if (!take("--draft")) return false; o.draft = v; i += 1; }
@@ -4251,6 +4265,22 @@ int main(int argc, char** argv) {
     hc.gpu_topk = env_bool("HG_GPU_TOPK", true);
     hc.ple_gguf = o.ple_gguf;
     hc.native_gguf = o.native_gguf;
+    // §446 (M6-Win3): the owning pool's hybrid-core placement.  Precedence CLI --pool-affinity (validated
+    // at parse) > env HG_POOL_AFFINITY > default auto.  An unparseable ENV value warns and falls back to
+    // auto rather than killing the boot; the CLI form errors cleanly at parse_args.  Hook B (the ping-pong
+    // borrower below) copies hc but never reads this: it takes the owner's pool through shared_pool.
+    {
+        const std::string aff = !o.pool_affinity.empty()
+                                    ? o.pool_affinity : hg_env_str("HG_POOL_AFFINITY", "auto");
+        strata::kernels::cpu::PoolAffinity pa = strata::kernels::cpu::PoolAffinity::Auto;
+        if (!parse_pool_affinity(aff, pa)) {
+            std::fprintf(stderr, "hydragen v2: HG_POOL_AFFINITY '%s' is not auto|p-cores|pcores|all; "
+                                 "using auto\n", aff.c_str());
+            std::fflush(stderr);
+            pa = strata::kernels::cpu::PoolAffinity::Auto;
+        }
+        hc.pool_affinity = pa;
+    }
     // §308 M1b: the tier starts from the learned profile and the epoch swap retargets it at the traffic this
     // server is actually serving.  The trace on the standalone arm says the profile's ranking is the limit,
     // not the slots: 672 of 3,936 pairs overlap the C4 run's own hot set, and a per-layer LRU on the same
