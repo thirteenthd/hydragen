@@ -598,6 +598,11 @@ struct Engine {
     int64_t ckpt_bytes = 0, ck_pages = 0;
     int64_t ckpt_free_bytes = 0, ck_blocks_freed = 0;   // the free list's footprint, and what the bound released
     int64_t prefix_hits = 0, prefix_cells = 0, prefix_saves = 0, prefix_evicts = 0, prefix_pressure = 0;
+    // §466 Fix 2 telemetry (coord-accepted addition, same file): the two-stage chunk-trip reclaim's stage
+    // counts - Stage 1 non-destructive (checkpoints kept), Stage 2 checkpoint-dropping.  Printed on one
+    // close line ONLY when a reclaim fired, so a run that never trips stays byte-identical on the log
+    // surface; the line carries refused_bulk beside the stages for the §466 before/after census.
+    int64_t bulk_reclaim_stage1 = 0, bulk_reclaim_stage2 = 0;
     // §333-B: the per-slot depth trim used to ck_drop whatever it retired, so a boundary the running streams
     // share - the 16,763-token prime at C4 - vanished for all of them as soon as one saved deeper than
     // --prefix-cache-depth.  These two counters separate the fixed path (unlink: this slot stops holding it while
@@ -2206,6 +2211,29 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // that lands the card at ~505 MiB free and dies in iq_embed_rows under a concurrent flood.  Inert while the
     // mapped tier is >= 4256 MiB, which is every coal/C4 posture this repo gates, so the shipped arm is
     // untouched; it fires on the cold-wave tiers (4150/4426/4738 MiB) the 347 boards named.
+    // §466 fix 1 (ruling msg_6c7ba77d6cfd): the coalesce wave pays its KV headroom BEFORE bulk_open borrows
+    // the tier's tail (the vram_guard block in run_bulk_prefill_coalesce); the per-slot path never did, so
+    // an all-ON C4 wave opened bulk with the expert tier at full ratchet and the §349 admission check
+    // refused 9/23 requests at 394 MiB free (§465).  ensure_vram_headroom is a no-op once bulk_open holds
+    // the tier (tier_borrowed_, §336-B1), so this is the last moment the tier can still shrink.  The
+    // payment comes BEFORE v2_pf_borrow_want_open so the open is fitted inside the PF_BORROW envelope of
+    // the LIVE (post-shrink) tier bytes - the §347 round-7 order, matching the coalesce block.  Solo
+    // waves (active_non_hold < 2) keep the shipped path byte for byte: a solo C1 prompt is never shrunk
+    // or refused by a concurrent-stream guard.
+    if (vram_guard()) {
+        int active_non_hold = 0;
+        for (const auto& s : E.slots) if (s.active && !s.co_hold) ++active_non_hold;
+        if (active_non_hold >= 2) {
+            std::string gerr;
+            const auto ps = E.pool.stats();
+            const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+            const int64_t kv_need = std::max<int64_t>(0,
+                std::min<int64_t>(want_open, need + rem) * E.geo.bytes_per_token_all_layers() - pool_free);
+            if (!E.hook.ensure_vram_headroom((512ll << 20) + kv_need, gerr))
+                std::fprintf(stderr, "v2 vram guard (bulk slot wave): shrink failed: %s\n", gerr.c_str());
+            pp_refresh_b(E);   // §351 refresh point (c)
+        }
+    }
     want_open = v2_pf_borrow_want_open(want_open, E.mc.experts().bytes());
     // §336-C2 (3): bulk_open releases the expert tier to fit its buffers, so a residency batch still writing
     // tier slots has to land before it.  This is also where a bulk pass stops the async pipeline for its own
@@ -2306,17 +2334,48 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             size_t f_k = 0, t_k = 0;
             if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
             if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
-                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
-                E.ckpt.clear();
-                ++E.prefix_pressure;
+                // §466 fix 2 (ruling msg_6c7ba77d6cfd): the old one-shot reclaim dropped every checkpoint
+                // and re-queried cudaMemGetInfo WITHOUT handing parked pool chunks back to the driver -
+                // parked bytes are invisible there until release_free unmaps them (vram_pool.hpp:84-92),
+                // so the board measured 394->394 MiB and refused 3/4 C4 streams with the prefill cache
+                // destroyed for nothing (§465).  Stage 1 is non-destructive: land retired state-io work,
+                // prune the radix, unmap refcount-0 cached KV (evict_cached only ever takes refcount==0
+                // slots, so pinned checkpoints are never touched), hand parked chunks to the DRIVER,
+                // re-query.  Stage 2 runs ONLY if the trip still holds: the §358 (d) checkpoint flush,
+                // drain+reap the state-io lane, then the same unmap chain, re-query.  ERR OVERLOADED and
+                // refused/refused_bulk fire ONLY if Stage 2 still trips, so the flood's structured-503
+                // protection stays a last resort and never fires on reclaimable headroom.
+                state_io_reap(E);                                   // §358 (c): land retired claims first
+                E.radix.prune(E.kv);
+                E.kv.evict_cached(E.kv.slots_free_cached());
+                {
+                    const auto ps = E.pool.stats();
+                    E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+                }
+                ++E.bulk_reclaim_stage1;
                 if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
                 if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
-                    trace_in("out ERR OVERLOADED bulk headroom (kv chunk)", "");
-                    std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
-                                f_k >> 20, (long long) (chunk_kv_mib + 384));
-                    std::fflush(stdout);
-                    ++E.refused; ++E.refused_bulk;
-                    return false;
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
+                    E.ckpt.clear();
+                    ++E.prefix_pressure;
+                    if (E.state_io_on) E.state_io.drain();
+                    state_io_reap(E);
+                    E.radix.prune(E.kv);
+                    E.kv.evict_cached(E.kv.slots_free_cached());
+                    {
+                        const auto ps = E.pool.stats();
+                        E.pool.release_free(ps.free_chunks * ps.chunk_bytes);
+                    }
+                    ++E.bulk_reclaim_stage2;
+                    if (cudaMemGetInfo(&f_k, &t_k) != cudaSuccess) f_k = 0;
+                    if (v2_bulk_kv_chunk_trip(active_non_hold, (int64_t)(f_k >> 20), chunk_kv_mib)) {
+                        trace_in("out ERR OVERLOADED bulk headroom (kv chunk)", "");
+                        std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
+                                    f_k >> 20, (long long) (chunk_kv_mib + 384));
+                        std::fflush(stdout);
+                        ++E.refused; ++E.refused_bulk;
+                        return false;
+                    }
                 }
             }
         }
@@ -4814,6 +4873,13 @@ int main(int argc, char** argv) {
                 (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
                 (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
                 (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed);
+    // §466 fix 2 telemetry (coord-accepted): printed ONLY when a reclaim fired, so a run that never trips
+    // the chunk guard leaves the shipped close surface byte-identical.  stage1/stage2 beside refused_bulk
+    // is the before/after census the §466 report requires.
+    if (E.bulk_reclaim_stage1 || E.bulk_reclaim_stage2)
+        std::fprintf(stderr, "v2 serve bulk reclaim: stage1 %lld stage2 %lld refused_bulk %lld\n",
+                     (long long) E.bulk_reclaim_stage1, (long long) E.bulk_reclaim_stage2,
+                     (long long) E.refused_bulk);
     // §352 M2-A: the StateIOService's own line, printed UNCONDITIONALLY - all zeros when on=0, which is the
     // shipped posture (Gate 2 pins this line's zeros against the b68aa22b comparator run).  `ck_save_ms` is
     // the same hot-lane wall the `v2 tele ckpt:` line prices: under the async posture it measures only the
