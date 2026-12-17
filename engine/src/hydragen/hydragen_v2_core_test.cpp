@@ -15,6 +15,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
+#include "hydragen/dev_hit_plan.hpp"   // §452 M7-B: the device hit-plan scaffold graded by [m7b dev_hit_plan]
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
 
@@ -2122,6 +2123,246 @@ static void test_m6win4_pool_threads() {
        "verbatim, explicit counts verbatim");
 }
 
+// §452 (M7-A, §362): the fused-combine eligibility guard, pure so the suite grades the shipped
+// predicates (composition.cpp's m7a_fused_hits_eligible / m7a_all_hit_combine_eligible, evaluated
+// VERBATIM by fetch()) with no model, no CUDA context and no kernel probe.  The kernel-side ANDs
+// (native_moe_combine_enabled / native_moe_combine_hits_supported) stay at the call site.
+static void test_m7a_combine_guard() {
+    std::printf("[m7a combine_guard]\n");
+    // The decode fast path's shipped ANDs: dec_fast, hits_on and dec_batch_c true, a plan with rows.
+    // M7-A ON: fused_hits at every width n = 1..8 - the v0.1.0 `n > 1` floor relaxes to `n >= 1`
+    // (native_moe.cu:182 accepts n_tok >= 1) - and false at n = 9, the ceiling unchanged.
+    for (int n = 1; n <= 8; ++n)
+        CHECK(m7a_fused_hits_eligible(true, true, true, 1, true, n), "M7A ON: n=%d must fuse", n);
+    CHECK(!m7a_fused_hits_eligible(true, true, true, 1, true, 9), "M7A ON: n=9 must NOT fuse (ceiling 8)");
+    CHECK(!m7a_fused_hits_eligible(true, true, true, 0, true, 4), "no publish this layer must NOT fuse");
+    CHECK(!m7a_fused_hits_eligible(true, false, true, 1, true, 4), "DEC_FAST=0 must NOT fuse");
+    CHECK(!m7a_fused_hits_eligible(true, true, false, 1, true, 4), "hits off must NOT fuse");
+    CHECK(!m7a_fused_hits_eligible(true, true, true, 1, false, 4), "STRATA_DEC_BATCH=0 must NOT fuse");
+    // HG_M7A_FAST_COMBINE=0: the exact v0.1.0 guard `n > 1 && n <= 8` - n=1 falls back to the shipped
+    // upload + add + per-token combine pair, every other width unchanged (the A/B control arm).
+    CHECK(!m7a_fused_hits_eligible(false, true, true, 1, true, 1), "M7A OFF: n=1 must NOT fuse (v0.1.0 guard)");
+    for (int n = 2; n <= 8; ++n)
+        CHECK(m7a_fused_hits_eligible(false, true, true, 1, true, n), "M7A OFF: n=%d must fuse (v0.1.0)", n);
+    CHECK(!m7a_fused_hits_eligible(false, true, true, 1, true, 9), "M7A OFF: n=9 must NOT fuse");
+    // The all-hit arm: the M7-A knob AND a fused-hits layer AND a plan that covers EVERY routed row
+    // (pub_entries == n*K). One row short, no fused_hits, or the knob off keeps the fused/shipped path.
+    const int K = 10;
+    for (int n = 1; n <= 8; ++n) {
+        CHECK(m7a_all_hit_combine_eligible(true, true, (int64_t) n * K, n, K),
+              "M7A ON: n=%d with a full plan must take the all-hit arm", n);
+        CHECK(!m7a_all_hit_combine_eligible(true, true, (int64_t) n * K - 1, n, K),
+              "M7A ON: n=%d one row short must NOT take it", n);
+        CHECK(!m7a_all_hit_combine_eligible(true, false, (int64_t) n * K, n, K),
+              "M7A ON: n=%d without fused_hits must NOT take it", n);
+        CHECK(!m7a_all_hit_combine_eligible(false, true, (int64_t) n * K, n, K),
+              "M7A OFF: the all-hit arm never runs (v0.1.0 path verbatim), n=%d", n);
+    }
+    OK("fused-hits + all-hit-combine eligibility: ON n=1..8 / OFF n=2..8 verbatim v0.1.0 guard, "
+       "full-plan coverage rule, every shipped AND respected");
+}
+
+// §452 (M7-B scaffold, §362 D2): the device hit-plan kernel against build_host_hit_plan_ref, the
+// whole plan block byte-for-byte, plus the CUDA-graph capture clause (0 capture errors, identical
+// replay output).  REGISTERED here; per the local-GPU law the worker compiles it but never runs it -
+// the Architect runs --unit (this test included) on the 3090 at handoff.
+static void test_m7b_dev_hit_plan() {
+    std::printf("[m7b dev_hit_plan]\n");
+    const int K = 10, cap = 80, n_expert = 32, n_slots = 64;
+    // The shipped plan block layout (composition.cpp:391-400 at the cut): counts(4), start(cap+1),
+    // dst(cap), tok(cap), then the u64 ptr array at an even int32 index, ptr2 after it.
+    const int plan_i32 = 4 + (cap + 1) + 2 * cap;
+    const int ptr_off = (plan_i32 + 1) & ~1;
+    const size_t plan_words = (size_t) ptr_off + 4 * (size_t) cap;
+    const uint64_t cache_base = 0x700000000ull;   // never dereferenced: the kernel only does address math
+    int32_t* d_ids = nullptr; int32_t* d_res = nullptr; uint64_t* d_soff = nullptr;
+    int32_t* d_plan = nullptr; int32_t* d_flag = nullptr;
+    bool alloc_ok = true;
+    alloc_ok = alloc_ok && cudaMalloc((void**) &d_ids, (size_t) 8 * K * sizeof(int32_t)) == cudaSuccess;
+    alloc_ok = alloc_ok && cudaMalloc((void**) &d_res, (size_t) n_expert * sizeof(int32_t)) == cudaSuccess;
+    alloc_ok = alloc_ok && cudaMalloc((void**) &d_soff, (size_t) n_slots * sizeof(uint64_t)) == cudaSuccess;
+    alloc_ok = alloc_ok && cudaMalloc((void**) &d_plan, plan_words * sizeof(int32_t)) == cudaSuccess;
+    alloc_ok = alloc_ok && cudaMalloc((void**) &d_flag, sizeof(int32_t)) == cudaSuccess;
+    CHECK(alloc_ok, "the [m7b] device fixtures must allocate");
+    if (!alloc_ok) return;
+    std::vector<uint64_t> h_soff((size_t) n_slots);
+    for (int s = 0; s < n_slots; ++s) h_soff[(size_t) s] = 4096ull + 0x20000ull * (uint64_t) s;
+    CHECK(cudaMemcpy(d_soff, h_soff.data(), (size_t) n_slots * sizeof(uint64_t), cudaMemcpyHostToDevice)
+              == cudaSuccess, "slot offsets up");
+    // One case: upload ids/res, run the kernel over a pre-poisoned plan block, and diff the WHOLE
+    // block (device read-back vs the host reference over the same poison) byte-for-byte, plus the
+    // all-hit flag.  The poison matters: the kernel and the reference both write only the used
+    // prefix, so equality past it proves neither stomped the block's tail.
+    auto run_case = [&](const char* name, int n_tok, const int32_t* ids, const int32_t* res,
+                        int expect_flag, std::vector<int32_t>* out_dev) {
+        const int n = n_tok * K;
+        CHECK(cudaMemcpy(d_ids, ids, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+              "%s: ids up", name);
+        CHECK(cudaMemcpy(d_res, res, (size_t) n_expert * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+              "%s: res up", name);
+        CHECK(cudaMemset(d_plan, 0x5A, plan_words * sizeof(int32_t)) == cudaSuccess, "%s: poison plan", name);
+        CHECK(cudaMemset(d_flag, 0x5A, sizeof(int32_t)) == cudaSuccess, "%s: poison flag", name);
+        DevHitPlanParams p;
+        p.ids_dev = d_ids; p.res_layer_dev = d_res; p.cache_base_addr = cache_base; p.slot_off_dev = d_soff;
+        p.n_tok = n_tok; p.K = K; p.n_expert = n_expert; p.cap = cap;
+        p.plan_dev = d_plan; p.ptr_off = ptr_off; p.all_hit_flag_dev = d_flag; p.stream = nullptr;
+        bool threw = false;
+        try { build_dev_hit_plan_cuda(p); } catch (const std::exception& e) {
+            threw = true; std::printf("  FAIL %s: build_dev_hit_plan_cuda threw: %s\n", name, e.what());
+        }
+        CHECK(!threw, "%s: the launch must not throw", name);
+        std::vector<int32_t> d_plan_h(plan_words);
+        int32_t d_flag_h = 0;
+        CHECK(cudaMemcpy(d_plan_h.data(), d_plan, plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost)
+                  == cudaSuccess, "%s: plan back", name);
+        CHECK(cudaMemcpy(&d_flag_h, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "%s: flag back", name);
+        std::vector<int32_t> h_plan(plan_words, 0x5A5A5A5A);
+        int32_t h_flag = 0;
+        build_host_hit_plan_ref(ids, res, cache_base, h_soff.data(), n_tok, K, n_expert, cap,
+                                h_plan.data(), ptr_off, &h_flag);
+        CHECK(std::memcmp(h_plan.data(), d_plan_h.data(), plan_words * sizeof(int32_t)) == 0,
+              "%s: the device plan block must be byte-identical to build_host_hit_plan_ref", name);
+        CHECK(d_flag_h == expect_flag, "%s: all_hit_flag %d, want %d", name, (int) d_flag_h, expect_flag);
+        if (out_dev) *out_dev = d_plan_h;
+    };
+    // (i) T=1, 0 pct hit: no group, no entry, flag 0.
+    {
+        int32_t ids[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<int32_t> res((size_t) n_expert, -1);
+        run_case("(i) T=1 0pct", 1, ids, res.data(), 0, nullptr);
+    }
+    // (ii) T=1, partial hit: two resident experts of the ten routed.
+    {
+        int32_t ids[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<int32_t> res((size_t) n_expert, -1);
+        res[3] = 5; res[7] = 2;
+        run_case("(ii) T=1 partial", 1, ids, res.data(), 0, nullptr);
+    }
+    // (iii) T=1, 100 pct hit: every routed row in the plan -> all_hit_flag == 1.
+    {
+        int32_t ids[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<int32_t> res((size_t) n_expert);
+        for (int e = 0; e < n_expert; ++e) res[(size_t) e] = e;
+        run_case("(iii) T=1 100pct", 1, ids, res.data(), 1, nullptr);
+    }
+    // (iv) T=4, duplicate experts SHARED across tokens: expert 1 at r=0 (tok0) and r=31 (tok3),
+        // expert 5 at r=4 and r=35, expert 12 at r=11 - one CSR group each, entries in ascending r,
+        // groups in first-appearance order (expert_source.cpp:5008-5018/5130-5135's own order).
+    {
+        int32_t ids[40];
+        for (int r = 0; r < 40; ++r) ids[r] = (r % 31) + 1;
+        std::vector<int32_t> res((size_t) n_expert, -1);
+        res[1] = 3; res[5] = 17; res[12] = 8;
+        std::vector<int32_t> block;
+        run_case("(iv) T=4 shared", 4, ids, res.data(), 0, &block);
+        // Grade the CSR explicitly on top of the byte diff: gs = {0,2,4,5}, dst = {0,31,4,35,11},
+        // tok = {0,3,0,3,1}, gp = base + soff[slot] in group order (1, 5, 12).
+        if (block.size() == plan_words) {
+            const int32_t* cnt = block.data();
+            const int32_t* gs = block.data() + 4;
+            const int32_t* dst = block.data() + 4 + (cap + 1);
+            const int32_t* tok = dst + cap;
+            const unsigned long long* gp = (const unsigned long long*) (block.data() + ptr_off);
+            CHECK(cnt[0] == 3 && cnt[1] == 5 && cnt[2] == 0 && cnt[3] == 0,
+                  "(iv) counts %d/%d/%d/%d, want 3/5/0/0", (int) cnt[0], (int) cnt[1], (int) cnt[2], (int) cnt[3]);
+            const int32_t want_gs[4] = {0, 2, 4, 5};
+            const int32_t want_dst[5] = {0, 31, 4, 35, 11};
+            const int32_t want_tok[5] = {0, 3, 0, 3, 1};
+            bool csr_ok = true;
+            for (int q = 0; q <= 3; ++q) csr_ok = csr_ok && gs[q] == want_gs[q];
+            for (int j = 0; j < 5; ++j) csr_ok = csr_ok && dst[j] == want_dst[j] && tok[j] == want_tok[j];
+            CHECK(csr_ok, "(iv) the CSR gs/dst/tok must match the first-appearance grouping exactly");
+            const unsigned long long want_gp[3] = { cache_base + h_soff[3], cache_base + h_soff[17],
+                                                    cache_base + h_soff[8] };
+            bool gp_ok = true;
+            for (int q = 0; q < 3; ++q) gp_ok = gp_ok && gp[q] == want_gp[q];
+            CHECK(gp_ok, "(iv) gp must be cache_base + slot_off[res_slot] in group order");
+        }
+    }
+    // (v) T=8, the max width: 80 entries, 16 experts each routed by every token, all resident ->
+    // every row in the plan, flag 1.
+    {
+        int32_t ids[80];
+        for (int r = 0; r < 80; ++r) ids[r] = r % 16;
+        std::vector<int32_t> res((size_t) n_expert, -1);
+        for (int e = 0; e < 16; ++e) res[(size_t) e] = e + 1;
+        run_case("(v) T=8 max", 8, ids, res.data(), 1, nullptr);
+    }
+    // (vi) CUDA graph capture + replay: the kernel is capturable (0 capture errors, no wait nodes -
+    // it is one plain launch), and two replays over the same fixtures produce identical blocks.
+    {
+        int32_t ids[80];
+        for (int r = 0; r < 80; ++r) ids[r] = (r * 7) % n_expert;
+        std::vector<int32_t> res((size_t) n_expert);
+        for (int e = 0; e < n_expert; ++e) res[(size_t) e] = (e % 3 == 0) ? (e / 3) : -1;
+        CHECK(cudaMemcpy(d_ids, ids, 80 * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "(vi) ids up");
+        CHECK(cudaMemcpy(d_res, res.data(), (size_t) n_expert * sizeof(int32_t), cudaMemcpyHostToDevice)
+                  == cudaSuccess, "(vi) res up");
+        CHECK(cudaMemset(d_plan, 0x5A, plan_words * sizeof(int32_t)) == cudaSuccess, "(vi) poison plan");
+        DevHitPlanParams p;
+        p.ids_dev = d_ids; p.res_layer_dev = d_res; p.cache_base_addr = cache_base; p.slot_off_dev = d_soff;
+        p.n_tok = 8; p.K = K; p.n_expert = n_expert; p.cap = cap;
+        p.plan_dev = d_plan; p.ptr_off = ptr_off; p.all_hit_flag_dev = d_flag;
+        cudaStream_t cs = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) == cudaSuccess, "(vi) capture stream");
+        p.stream = (void*) cs;
+        cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+        CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "(vi) begin capture");
+        bool threw = false;
+        try { build_dev_hit_plan_cuda(p); } catch (const std::exception& e) {
+            threw = true; std::printf("  FAIL (vi): launch inside capture threw: %s\n", e.what());
+        }
+        CHECK(!threw, "(vi) the launch inside capture must not throw");
+        CHECK(cudaStreamEndCapture(cs, &graph) == cudaSuccess && graph != nullptr, "(vi) end capture");
+        if (graph) {
+            // No wait-class node may exist in the captured graph (v007 §5 law, same census the
+            // decode-graph gate reads): count nodes and reject any cudaGraphNodeTypeWaitClass.
+            size_t n_nodes = 0;
+            CHECK(cudaGraphGetNodes(graph, nullptr, &n_nodes) == cudaSuccess, "(vi) node count");
+            std::vector<cudaGraphNode_t> nodes(n_nodes);
+            if (n_nodes && n_nodes <= 64) {
+                CHECK(cudaGraphGetNodes(graph, nodes.data(), &n_nodes) == cudaSuccess, "(vi) nodes");
+                int waits = 0;
+                for (size_t i = 0; i < n_nodes; ++i) {
+                    cudaGraphNodeType t = cudaGraphNodeTypeKernel;
+                    if (cudaGraphNodeGetType(nodes[i], &t) == cudaSuccess &&
+                        (t == cudaGraphNodeTypeWaitEvent || t == cudaGraphNodeTypeExtSemaphoreWait ||
+                         t == cudaGraphNodeTypeConditional)) ++waits;
+                }
+                CHECK(waits == 0, "(vi) the captured graph holds %d wait/conditional nodes, want 0", waits);
+            }
+            CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr,
+                  "(vi) instantiate");
+            if (exec) {
+                CHECK(cudaGraphLaunch(exec, cs) == cudaSuccess, "(vi) replay 1");
+                CHECK(cudaStreamSynchronize(cs) == cudaSuccess, "(vi) sync 1");
+                std::vector<int32_t> first(plan_words);
+                CHECK(cudaMemcpy(first.data(), d_plan, plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost)
+                          == cudaSuccess, "(vi) block back 1");
+                CHECK(cudaGraphLaunch(exec, cs) == cudaSuccess, "(vi) replay 2");
+                CHECK(cudaStreamSynchronize(cs) == cudaSuccess, "(vi) sync 2");
+                std::vector<int32_t> second(plan_words);
+                CHECK(cudaMemcpy(second.data(), d_plan, plan_words * sizeof(int32_t), cudaMemcpyDeviceToHost)
+                          == cudaSuccess, "(vi) block back 2");
+                CHECK(first == second, "(vi) two replays must produce identical blocks");
+                std::vector<int32_t> h_plan(plan_words, 0x5A5A5A5A);
+                int32_t h_flag = 0;
+                build_host_hit_plan_ref(ids, res.data(), cache_base, h_soff.data(), 8, K, n_expert, cap,
+                                        h_plan.data(), ptr_off, &h_flag);
+                CHECK(std::memcmp(h_plan.data(), second.data(), plan_words * sizeof(int32_t)) == 0,
+                      "(vi) the replayed block must match build_host_hit_plan_ref byte-for-byte");
+                cudaGraphExecDestroy(exec);
+            }
+            cudaGraphDestroy(graph);
+        }
+        cudaStreamDestroy(cs);
+    }
+    CHECK(cudaGetLastError() == cudaSuccess, "(m7b) no sticky CUDA error after the suite");
+    OK("device hit-plan kernel == host reference byte-for-byte (0/partial/100 pct, shared experts, "
+       "T=8 max), all_hit_flag rule, CUDA graph capture with 0 wait nodes and identical replays");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -2150,6 +2391,8 @@ int unit_tests() {
         test_pf_gdn_tiling();
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
+    test_m7a_combine_guard();
+    test_m7b_dev_hit_plan();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

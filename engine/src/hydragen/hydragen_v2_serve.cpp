@@ -5137,6 +5137,15 @@ int main(int argc, char** argv) {
                      (long long) hstats.graph_repatches, (long long) hstats.graph_repatch_failures,
                      (long long) hstats.graph_eager_fallbacks, (long long) hstats.graph_nodes,
                      (long long) hstats.graph_spin_wait_nodes, (long long) hstats.idx_gathers);
+        // §452 M7: the decode quick-win's own line, a SIBLING of the graph line above and never folded
+        // into it, printed ONLY when it has something to say (a new counter non-zero, or the dev knob
+        // latched ON) - an unset-posture run's log keeps every existing serve-log regex untouched.
+        if (hstats.all_hit_combine_layers || hstats.fused_t1_combine_layers || E.hook.dev_hit_plan_enabled())
+            std::fprintf(stderr, "v2 serve m7: fast_combine=%d dev_hit_plan=%d all_hit_layers=%lld "
+                                 "fused_t1_layers=%lld\n",
+                         (int) E.hook.m7a_fast_combine_enabled(), (int) E.hook.dev_hit_plan_enabled(),
+                         (long long) hstats.all_hit_combine_layers,
+                         (long long) hstats.fused_t1_combine_layers);
         // §351 (351 M5-A2): the ping-pong's own census line, a SIBLING of the graph line above and never
         // folded into it, so a PINGPONG=0 run's numbers cannot move.  With the knob off every field prints 0
         // and hookb_vram_mib prints 0.0 - lane B was never opened and allocated nothing.  `windows` counts the

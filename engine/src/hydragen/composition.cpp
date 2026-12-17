@@ -131,6 +131,23 @@ static bool env_on(const char* name, bool def) {
     return e == nullptr ? def : std::atoi(e) != 0;
 }
 
+// §452 M7-A (roadmap §1 D1): the fused-combine eligibility rules, declared in composition.hpp and
+// evaluated VERBATIM by fetch() below, so the [m7a combine_guard] unit grades the shipped guard.
+// The v0.1.0 fused_hits arm (composition.cpp:3597 at the cut) required `n > 1 && n <= 8`; the M7-A
+// knob relaxes the floor to `n >= 1` - native_moe.cu:182 (`native_moe_combine_hits_supported`)
+// already accepts n_tok >= 1, and combine_k10_vec4_hits grid.y = n_tok covers a single row exactly.
+// The all-hit arm adds the plan-covers-every-row test: pub_entries_ == n*K means every routed row
+// sits in hit_out_ (the grouped launch wrote each entry at dst[e]*N, iq_kernels.cu:2226), so the
+// parts upload and the hit add are pure overhead and the combine reads hit_out_ directly.
+bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t pub_entries,
+                             bool dec_batch_c, int n) {
+    return dec_fast && hits_on && pub_entries > 0 && dec_batch_c &&
+           (m7a_on ? n >= 1 : n > 1) && n <= 8;
+}
+bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K) {
+    return m7a_on && fused_hits && pub_entries == (int64_t) n * K;
+}
+
 // §328 A1 probe: one host-wall sample that fires on EVERY return path, so an early `return` inside a phase
 // cannot hide a wait.  Inert when the probe is off (no clock read, no accumulation).
 static double tele_clock_ms() {
@@ -231,6 +248,16 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     set_spec_graph_locked();
     std::fprintf(stderr, "hydragen v2 composition: 344 switch - SPEC_GRAPH %d "
                          "(0 = the eager spec verify of 342)\n", (int) spec_graph_);
+    // §452 M7 (§362): the v0.2.0 decode pair, read once here like every other switch (rule #4402).
+    // HG_M7A_FAST_COMBINE defaults ON on this branch (the m7 scaffold); =0 restores the exact v0.1.0
+    // fused_hits guard and the shipped copy_rows_from_mapped / moe_hit_add path VERBATIM for the A/B.
+    // HG_DEV_HIT_PLAN defaults OFF: unset, dev_hit_plan.cu compiles but nothing calls it and the
+    // scaffold allocates zero VRAM (the allocations below are gated on the latch).
+    m7a_fast_combine_ = hg_m7a_fast_combine_on();
+    dev_hit_plan_ = hg_dev_hit_plan_on();
+    std::fprintf(stderr, "hydragen v2 composition: 452 M7 switches - M7A_FAST_COMBINE %d DEV_HIT_PLAN %d "
+                         "(M7A_FAST_COMBINE=0 = the v0.1.0 combine path)\n",
+                 (int) m7a_fast_combine_, (int) dev_hit_plan_);
     // §308 M1b: the residency service counts the routing from the first window and, at each epoch
     // boundary, retargets the tier's slots toward the live hot set.  It only ever runs when the hit
     // path is on, because the table it updates (res_) is the hit path's residency view.
@@ -470,6 +497,34 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             cudaEventCreate(&ev_hit_a_) != cudaSuccess || cudaEventCreate(&ev_hit_b_) != cudaSuccess) {
             err = "CompositionHook: the hit path could not allocate"; close(); return false;
         }
+        /// §452 M7-B scaffold: the device hit-plan's ONLY two allocations, gated on the latch so the
+        /// default posture (HG_DEV_HIT_PLAN unset) costs ZERO VRAM and zero behavior change - the kernel
+        /// is compiled and nothing calls it.  slot_off_dev_ mirrors xc.slot_offsets()
+        /// (expert_cache.hpp:102, element type uint64_t); a uniform tier reports null offsets and the
+        /// mirror synthesizes slot * max_blob - the same arithmetic the pool's plan builder applies at
+        /// expert_source.cpp:5103-5104.  The kernel's cache_base is the pool's own disp_.cache_base =
+        /// xc.device_slot(0) (composition.cpp:414 at the cut).  Nothing reads these buffers yet: the
+        /// execute_pre_body integration is the next M7-B stage (roadmap §2 D2).
+        if (dev_hit_plan_) {
+            const int64_t n_slots = xc.full_slots();
+            const uint64_t* soff = xc.slot_offsets();
+            std::vector<uint64_t> h_off((size_t) n_slots);
+            if (soff) {
+                for (int64_t i = 0; i < n_slots; ++i) h_off[(size_t) i] = soff[(size_t) i];
+            } else {
+                const int64_t blob = (int64_t) sk::cpu::expert_layout().max_blob;
+                for (int64_t i = 0; i < n_slots; ++i) h_off[(size_t) i] = (uint64_t) (i * blob);
+            }
+            if (n_slots > 0 &&
+                (cudaMalloc((void**) &slot_off_dev_, (size_t) n_slots * sizeof(uint64_t)) != cudaSuccess ||
+                 cudaMemcpy(slot_off_dev_, h_off.data(), (size_t) n_slots * sizeof(uint64_t),
+                            cudaMemcpyHostToDevice) != cudaSuccess)) {
+                err = "CompositionHook: the M7-B hit-plan scaffold could not allocate"; close(); return false;
+            }
+            if (cudaMalloc((void**) &all_hit_flag_dev_, sizeof(int32_t)) != cudaSuccess) {
+                err = "CompositionHook: the M7-B hit-plan scaffold could not allocate"; close(); return false;
+            }
+        }
         const auto& lay = sk::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any_ = had_gu_any_ || lay.fmt[l].had_gu;
         if (had_gu_any_) {
@@ -701,11 +756,15 @@ void CompositionHook::free_window() {
     if (hit_scratch_) cudaFree(hit_scratch_);
     if (nat_xq_win_) cudaFree(nat_xq_win_);
     if (nat_xr_win_) cudaFree(nat_xr_win_);
+    if (slot_off_dev_) cudaFree(slot_off_dev_);        // §452 M7-B scaffold (null unless HG_DEV_HIT_PLAN)
+    if (all_hit_flag_dev_) cudaFree(all_hit_flag_dev_);
     plan_dev_ = nullptr;
     hit_scratch_ = nullptr;
     nat_xq_win_ = nullptr;
     hit_out_ = nullptr;
     nat_xr_win_ = nullptr;
+    slot_off_dev_ = nullptr;
+    all_hit_flag_dev_ = nullptr;
     if (ev_hit_a_) { cudaEventDestroy(ev_hit_a_); ev_hit_a_ = nullptr; }
     if (ev_hit_b_) { cudaEventDestroy(ev_hit_b_); ev_hit_b_ = nullptr; }
     res_.clear(); h_plan_.clear(); h_ptr_ = nullptr; sink_ = strata::core::GpuPlanSink{};
@@ -3593,10 +3652,34 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // with `moe_hit_add` folded into the same launch (native_moe.hpp:19-25): for the rows the plan lists the
     // part it reads is parts + hits, bitwise what the add-then-combine pair produced.  It takes the k = 10 vec4
     // shape only, so the support probe decides, and everything else runs the 10e9ab46 pair exactly.
+    // §452 M7-A (roadmap §1 D1): the eligibility guard moved into m7a_fused_hits_eligible (graded verbatim by
+    // the [m7a combine_guard] unit).  With HG_M7A_FAST_COMBINE=1 the n floor relaxes from n > 1 to n >= 1 -
+    // native_moe.cu:182 `native_moe_combine_hits_supported` already answers true for n_tok >= 1, and the
+    // combine_k10_vec4_hits grid (native_moe.cu:191, dim3(..., n_tok)) covers a single-row window exactly.
+    // =0 keeps the v0.1.0 guard `n > 1 && n <= 8` VERBATIM, and all_hit_combine below is then never true:
+    // the whole block is the shipped path byte for byte (zero-tax law, A/B control arm).
     static const bool dec_batch_c = env_on("STRATA_DEC_BATCH", true);
-    const bool fused_hits = dec_fast_ && hits_on && pub_entries_ > 0 && dec_batch_c && n > 1 && n <= 8 &&
+    const bool fused_hits = m7a_fused_hits_eligible(m7a_fast_combine_, dec_fast_, hits_on, pub_entries_,
+                                                    dec_batch_c, n) &&
                             sk::native_moe_combine_enabled() &&
                             sk::native_moe_combine_hits_supported(parts_dev_, shared_, bo_, N, K, (int) n);
+    /// §452 M7-A: the ALL-HIT combine.  pub_entries_ == n*K means the plan lists EVERY routed row this
+    /// window - each one computed by publish_hit_plan's grouped launch into hit_out_ on THIS stream
+    /// (pub_stream_ == s, set above), each written at row dst[e]*N (iq_kernels.cu:2226
+    /// `out[(size_t) ent_dst[e] * L.n_embd + r]`, dst[e] = tok*K + slot_in_tok from
+    /// expert_source.cpp:5132-5133).  The shipped fused arm would still copy n*K rows of host parts over
+    /// mapped PCIe, zero the planned rows on device, and add hit_out_ onto those zeros
+    /// (`0.0f + x`); with every part already in hit_out_ the upload and the add are pure overhead, so this
+    /// arm skips BOTH and hands the combine hit_out_ as the parts directly.  Bit-exactness: the fused arm
+    /// computes (0.0f + hit) * w and this arm hit * w, and 0.0f + x == x for every float (the roadmap §1 D1
+    /// coherence note; the -0.0f -> +0.0f fold is the only theoretical difference and the A/B gate grades
+    /// 0.000e+00 on the live path).  Preconditions, all verified: hit_out_ is a 256B-aligned cudaMalloc
+    /// device allocation (composition.cpp:467 at the cut, `mt_cap_ * topk_ * n_embd * 4` bytes - every
+    /// row_idx < MT*K row this window can address), n >= 1 (the relaxed guard), k == 10 / shared_ !=
+    /// nullptr / (N & 3) == 0 (the hits_supported probe above), and native_moe_combine_multi re-probes
+    /// hit_out_ | shared_ | bo_ 16B alignment itself (native_moe.cu:201-202) before its vec4 shape.
+    const bool all_hit_combine = m7a_all_hit_combine_eligible(m7a_fast_combine_, fused_hits,
+                                                              pub_entries_, n, (int) K);
     {   // §328 A1: the parts upload - the mapped copy, the hit add, and the wait on the hit kernel's end event.
         TeleSpan tele_up(tele_.on, tele_.ms_upload);
         // The parts ride to the device at fixed addresses (the mapped-copy law), then the combine runs on the side
@@ -3611,7 +3694,13 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // publish_hit_plan copied it on THIS stream before its launches - so the row list is stream-ordered
         // ahead of this kernel.  No publish this layer (pub_entries_ == 0) means no resident row this layer, so
         // the plain full copy has nothing to zero and stays exactly as it was.
-        if (hits_on && pub_entries_ > 0 && dec_fast_)
+        if (all_hit_combine) {
+            // §452 M7-A: the whole upload is skipped - zero mapped PCIe copy, zero parts_dev_ traffic.
+            // Every part the combine reads is already a row of hit_out_, written by the grouped launch on
+            // THIS stream (stream order, not an event, puts them ahead of the combine below).  parts_dev_
+            // keeps its stale bytes: nothing reads them this layer, and the next layer's upload rewrites
+            // every row it needs exactly as before.
+        } else if (hits_on && pub_entries_ > 0 && dec_fast_)
             sk::copy_rows_from_mapped(parts_dev_, y_dev, (int64_t) n * K, N,
                                       plan_dev_ + 4 + (sink_.cap + 1), plan_dev_ + 1, (void*) s);
         else
@@ -3648,7 +3737,14 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (cudaStreamWaitEvent(s, ev_sh_join_, 0) != cudaSuccess) {
         failed_ = true; err_ = "fetch: the shared expert could not join"; return;
     }
-    if (fused_hits)
+    if (fused_hits && n == 1) ++st_.fused_t1_combine_layers;   // §452 M7-A census (printed only when non-zero)
+    if (all_hit_combine) ++st_.all_hit_combine_layers;
+    if (all_hit_combine)
+        // §452 M7-A: the combine reads hit_out_ AS the parts - all n*K rows are there, the shared-expert
+        // join above is waited as usual, and the weights/shared/output are the shipped buffers.  The
+        // ev_sh_join_ wait and the stream order are the only synchronisation this arm needs.
+        sk::native_moe_combine_multi(hit_out_, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
+    else if (fused_hits)
         sk::native_moe_combine_multi_hits_added(parts_dev_, hit_out_, plan_dev_ + 4 + (sink_.cap + 1),
                                                 plan_dev_ + 1, w_dev_, shared_, bo_, N, K, (int) n, (void*) s);
     else if (dec_batch_c && n > 1 && sk::native_moe_combine_enabled())

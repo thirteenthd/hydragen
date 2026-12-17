@@ -132,4 +132,17 @@ inline bool hg_basinkv_on() { return hg_env_bool("HG_BASINKV", true); }
 inline std::string hg_host_expert_mode() { return hg_env_str("HG_HOST_EXPERT_MODE", "arena"); }
 inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 
+// ------------------------------------------------------------------ the v0.2.0 M7 knobs (§362, §452)
+// §452 M7-A (roadmap §1 D1, the undrafted-decode quick-win): the relaxed fused-hits guard and the
+// all-hit combine that skips the parts upload entirely on a 100 pct GPU-hit layer. Default ON on the
+// feat/m7-decode-v020-362 branch; HG_M7A_FAST_COMBINE=0 restores the exact v0.1.0 fused_hits guard
+// and the shipped copy_rows_from_mapped / moe_hit_add path VERBATIM for the A/B (zero-tax law: the
+// =0 arm is the v0.1.0 path, byte for byte).
+inline bool hg_m7a_fast_combine_on() { return hg_env_bool("HG_M7A_FAST_COMBINE", true); }
+
+// §452 M7-B (roadmap §2 D2, the device hit-plan scaffold): default OFF. With the knob unset the
+// dev_hit_plan kernel compiles but NOTHING calls it and it allocates zero VRAM - zero behavior
+// change. The scaffold lands before the execute_pre_body graph integration + ms01 parity work.
+inline bool hg_dev_hit_plan_on() { return hg_env_bool("HG_DEV_HIT_PLAN", false); }
+
 }  // namespace hydragen

@@ -90,6 +90,20 @@ int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
 /// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
 int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
 
+/// §452 M7-A (roadmap §1 D1): the fused-combine eligibility rules, pure so the unit suite
+/// ([m7a combine_guard]) grades exactly what fetch() evaluates, with no device pointer and no kernel
+/// probe.  `m7a_fused_hits_eligible` is the shipped fused_hits guard (composition.cpp:3597): v0.1.0
+/// required n > 1; with the M7-A knob ON the floor relaxes to n >= 1 (native_moe.cu:182
+/// `native_moe_combine_hits_supported` already accepts n_tok >= 1), the n <= 8 ceiling unchanged.
+/// `m7a_all_hit_combine_eligible` is the new all-hit arm: a fused-hits layer whose plan lists EVERY
+/// routed row (pub_entries_ == n*K), so every part the combine reads already sits in hit_out_ and the
+/// parts upload plus the hit add are skipped entirely.  The kernel-side probes
+/// (native_moe_combine_enabled / native_moe_combine_hits_supported) are ANDed at the call site, so
+/// they stay out of these predicates.
+bool m7a_fused_hits_eligible(bool m7a_on, bool dec_fast, bool hits_on, int64_t pub_entries,
+                             bool dec_batch_c, int n);
+bool m7a_all_hit_combine_eligible(bool m7a_on, bool fused_hits, int64_t pub_entries, int n, int K);
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -502,6 +516,9 @@ public:
     /// §337: the switch banner the gate arm reads back (the engine's own posture, not the environment's guess).
     bool idx_lazy_gather_enabled() const { return idx_lazy_gather_; }
     bool dec_graph_enabled() const { return dec_graph_ && idx_lazy_gather_; }
+    /// §452 M7: the same read-back for the M7 pair, for the serve `v2 serve m7:` census line.
+    bool m7a_fast_combine_enabled() const { return m7a_fast_combine_; }
+    bool dev_hit_plan_enabled() const { return dev_hit_plan_; }
 
     /// §351 (351 M5-A2): does this hook already hold a captured (T, layer) key set for width `t`?  The serve
     /// ping-pong's CAPTURE-SAFETY LAW reads it: cudaStreamBeginCapture for a T-key runs inside execute() at
@@ -665,6 +682,12 @@ public:
         int64_t spec_graph_nodes = 0;
         int64_t spec_graph_spin_wait_nodes = 0;
         int64_t spec_graph_active_keys_at_close = 0;
+        /// §452 M7-A: the decode quick-win's own census.  `all_hit_combine_layers` counts layer-windows that
+        /// ran the all-hit combine (every routed row already in hit_out_: zero mapped PCIe copy, zero
+        /// parts_dev_ traffic); `fused_t1_combine_layers` counts the T=1 windows the relaxed fused_hits guard
+        /// newly fuses (the v0.1.0 guard needed n > 1).  Both stay 0 with HG_M7A_FAST_COMBINE=0.
+        int64_t all_hit_combine_layers = 0;
+        int64_t fused_t1_combine_layers = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -1125,6 +1148,15 @@ private:
     bool hit_timing_ = false;      ///< HG_HIT_TIMING (default OFF: the blocking hit-event wait)
     bool pcie_staged_ = false;     ///< HG_PCIE_STAGED (default ON, only meaningful with pcie_frac > 0)
     bool ckpt_stream_ = false;     ///< HG_CKPT_STREAM (default ON)
+    /// §452 M7 (§362): the v0.2.0 decode pair, latched once in open() like every other switch (rule #4402).
+    /// m7a_fast_combine_ (HG_M7A_FAST_COMBINE, default ON on this branch) gates the relaxed fused_hits
+    /// guard and the all-hit combine; =0 is the v0.1.0 path verbatim. dev_hit_plan_ (HG_DEV_HIT_PLAN,
+    /// default OFF) gates the M7-B scaffold's ONLY allocations - unset, dev_hit_plan.cu is dead code and
+    /// slot_off_dev_/all_hit_flag_dev_ stay null (zero VRAM, zero behavior change).
+    bool m7a_fast_combine_ = false;
+    bool dev_hit_plan_ = false;
+    uint64_t* slot_off_dev_ = nullptr;     ///< device mirror of xc.slot_offsets() (dev_hit_plan_ only)
+    int32_t* all_hit_flag_dev_ = nullptr;  ///< device flag: 1 when a layer's plan covers every row
     uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
     static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
     int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HG_PCIE_CAP overrides)
