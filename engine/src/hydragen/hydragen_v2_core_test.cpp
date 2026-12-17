@@ -18,6 +18,8 @@
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
 #include "hydragen/arch_adapter.hpp"    // §364 M10-A: the arch-adapter scaffold ([m10 arch_adapter])
+#include "hydragen/qwen4_exp_adapter.hpp"
+#include "hydragen/qwen35_moe_adapter.hpp"
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 
 #include "strata/core/geometry.hpp"

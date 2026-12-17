@@ -10,6 +10,8 @@
 // registry + tests; the shipped serve path does not call it in this scaffold stage.
 #include "hydragen/qwen4_exp_adapter.hpp"
 
+#include "hydragen/qwen35_moe_adapter.hpp"  // for the registry definitions below (see arch_adapter.hpp note)
+
 namespace hydragen {
 
 bool Qwen4ExpAdapter::arch_matches(const std::string& arch) {
@@ -158,6 +160,26 @@ std::vector<std::string> Qwen4ExpAdapter::required_dense_tensors(const RuntimeGe
         break;
     }
     return t;
+}
+
+// ---------------------------------------------------------------- the registry (declared in arch_adapter.hpp)
+//
+// Defined here because this TU includes both adapter headers, so the concrete classes are complete without
+// any include-order assumption.  hydragen_v2.cmake always links both adapter TUs into the same target, so
+// every consumer of ArchAdapterRegistry gets these symbols.
+
+std::unique_ptr<IModelArchAdapter> ArchAdapterRegistry::create_for_arch(const std::string& general_arch) {
+    if (Qwen4ExpAdapter::arch_matches(general_arch)) return std::make_unique<Qwen4ExpAdapter>();
+    if (Qwen35MoeAdapter::arch_matches(general_arch)) return std::make_unique<Qwen35MoeAdapter>();
+    return nullptr;
+}
+
+std::unique_ptr<IModelArchAdapter> ArchAdapterRegistry::create(ArchFamily f) {
+    switch (f) {
+    case ArchFamily::kQwen4Exp:  return std::make_unique<Qwen4ExpAdapter>();
+    case ArchFamily::kQwen35Moe: return std::make_unique<Qwen35MoeAdapter>();
+    default:                     return nullptr;
+    }
 }
 
 }  // namespace hydragen

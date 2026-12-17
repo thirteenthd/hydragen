@@ -218,8 +218,14 @@ struct KvPageSpec {
     /// idx_key_bytes) divides the chunk exactly, so a component arena carries no unaddressable slack.
     bool vmm_2mib_aligned() const {
         if (page_bytes <= 0 || page_bytes > kVmmChunkBytes) return false;
-        const int64_t strides[3] = { kv_codes_bytes / 2, kv_scale_bytes / 2, has_indexer ? idx_key_bytes : 0 };
-        for (const int64_t s : strides) {
+        // paged_kv.cpp:57-77 per-component strides: K/V INT8 codes (kv_codes_bytes/2 each), FP16 scales
+        // (kv_scale_bytes/2 each), pooled indexer rows.  The shipped pool is qwen4exp-only so it always
+        // grades the indexer component; a family WITHOUT an indexer has no such component to address, so
+        // it is skipped here (the deviation is documented in report-m10-scaffold.md section 2.5).
+        const int64_t strides[3] = { kv_codes_bytes / 2, kv_scale_bytes / 2, idx_key_bytes };
+        for (int c = 0; c < 3; ++c) {
+            if (c == 2 && !has_indexer) continue;
+            const int64_t s = strides[c];
             if (s <= 0 || kVmmChunkBytes % s != 0) return false;
         }
         return true;
@@ -273,36 +279,16 @@ public:
 };
 
 /// The registry (§456): arch string or family -> adapter; null for anything unknown (the caller refuses the
-/// model with its own message, exactly as check_architecture does today).
+/// model with its own message, exactly as check_architecture does today).  Declared here, defined in
+/// qwen4_exp_adapter.cpp - the one TU that sees both concrete adapter classes without an include-order
+/// dependency (the authorized file set has no arch_adapter.cpp; both adapter TUs are always linked together
+/// by hydragen_v2.cmake, so the definitions are never missing from a target that sees this header).
+class Qwen4ExpAdapter;
+class Qwen35MoeAdapter;
 class ArchAdapterRegistry {
 public:
     static std::unique_ptr<IModelArchAdapter> create_for_arch(const std::string& general_arch);
     static std::unique_ptr<IModelArchAdapter> create(ArchFamily f);
 };
-
-}  // namespace hydragen
-
-// The registry is header-only (the authorized file set has no arch_adapter.cpp), so it sees the concrete
-// adapters here.  The adapter headers include this one first; with #pragma once the include cycle resolves in
-// either order: this file's interface above is complete before the adapter headers are read, and the adapter
-// classes are complete before the inline registry below is instantiated.
-#include "hydragen/qwen35_moe_adapter.hpp"
-#include "hydragen/qwen4_exp_adapter.hpp"
-
-namespace hydragen {
-
-inline std::unique_ptr<IModelArchAdapter> ArchAdapterRegistry::create_for_arch(const std::string& general_arch) {
-    if (Qwen4ExpAdapter().matches_gguf_arch(general_arch)) return std::make_unique<Qwen4ExpAdapter>();
-    if (Qwen35MoeAdapter().matches_gguf_arch(general_arch)) return std::make_unique<Qwen35MoeAdapter>();
-    return nullptr;
-}
-
-inline std::unique_ptr<IModelArchAdapter> ArchAdapterRegistry::create(ArchFamily f) {
-    switch (f) {
-    case ArchFamily::kQwen4Exp:  return std::make_unique<Qwen4ExpAdapter>();
-    case ArchFamily::kQwen35Moe: return std::make_unique<Qwen35MoeAdapter>();
-    default:                     return nullptr;
-    }
-}
 
 }  // namespace hydragen
