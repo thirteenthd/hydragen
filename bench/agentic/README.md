@@ -5,7 +5,7 @@ against the server's OpenAI-compatible API, across a prompt-size x concurrency m
 with capability checks under load, a configurable SLO template, and a report generator.
 
 It is **client-side only** - it never modifies the engine, and it talks to
-`terminal/serve/server.py` through its public HTTP API (the same API the repo's own
+`engine/serve/server.py` through its public HTTP API (the same API the repo's own
 `bench/` scripts use: `POST /v1/chat/completions` with SSE streaming, `GET /metrics`,
 `GET /v1/models`, `POST /v1/messages/count_tokens`).
 
@@ -54,7 +54,7 @@ python -m unittest discover -s bench/agentic/tests -v
 ```powershell
 # 1. start the engine (owner's box, canonical preset):
 $env:CUDA_MODULE_LOADING = "LAZY"; $env:STRATA_ADMIT_SHORT_FIRST = "8192"
-.venv\Scripts\python.exe terminal\serve\server.py --engine hydragen --config hydragen-local.json
+.venv\Scripts\python.exe engine\serve\server.py --engine hydragen --config hydragen-local.json
 
 # 2. run the suite (4k..128k x C1..16, closed loop, 3 repeats, median reported):
 python bench/agentic/run_suite.py --base-url http://127.0.0.1:8181 --api-key "$HG_KEY" `
@@ -71,7 +71,7 @@ What the full matrix needs (none of it is in this repo):
 
 | need | why |
 |---|---|
-| a running HydraGen server (`terminal/serve/server.py --engine hydragen --config <cfg>`) | the suite is a client; it never loads the engine |
+| a running HydraGen server (`engine/serve/server.py --engine hydragen --config <cfg>`) | the suite is a client; it never loads the engine |
 | the owner's model pack (~40 GB `Qwen3.8-Flash-Next IQ3_XXS` GGUF + exported tokenizer) per `docs/MODELS.md` | the engine to serve |
 | an NVIDIA GPU with enough VRAM+RAM for the preset (canonical: 12 GB RTX 3080 Ti + 64 GB RAM) | KV streaming, expert cache |
 | `regex` + the tokenizer pack on the machine running the suite (only for client-side counting; without it the suite uses the server's `count_tokens` endpoint, which is preferred anyway) | exact fixed-size padding |

@@ -186,3 +186,101 @@ Recommended execution order once a server is available:
 
 SLO defaults encode the owner-approved targets; adjust via `--config` if the engine's
 hardware differs from the canonical preset.
+
+## Review round 2 — Strata adaptation + portability (2026-12-17)
+
+Two owner items on the same branch: adapt the suite for Strata (item 9), then make it
+portable to third-party engines (item 10) — plus the README add-on (the three stale
+`terminal/` references became `engine/` paths).
+
+### What Strata is, and what the adapter actually had to do
+
+Strata is the owner's other inference engine, and a live one was running on this
+machine during development (port 8080, engine 0.1.67, model
+`qwen3.8-flash-next-iq3_s`, 200k native context, a 148k-token request in flight —
+`/slots`). Read-only probes (no model runs; the owner's work was not disturbed)
+established:
+
+- The live server is the same `engine/serve/server.py` handler family the suite
+  already targets: `/v1/status` reports `service: "strata"` (the same marker the
+  in-repo server emits), `/props` and `/slots` are present, and the OpenAI surface
+  (`/v1/chat/completions` SSE, `/v1/models`, `/v1/messages/count_tokens`, `/metrics`,
+  `/health`) matches. Adapting to Strata is therefore NOT a second protocol — it is
+  detection, launch equivalence, and metrics-shape tolerance.
+- `/v1/messages/count_tokens` works (verified live), so padded prompt sizes against
+  Strata are the Strata engine's own counts.
+- Strata's `/metrics` maps onto the existing sampler as-is: `live.queued` (queue
+  depth), `engine.max_context` + `live.prompt_tokens`/`generated` (KV usage derived),
+  `hardware.gpu_util`/`gpu_mem_used`/`gpu_mem_total` (bytes → MiB), and
+  `totals{prompt_ms, decode_ms, prompt_tokens, output_tokens, reused, requests}` (the
+  prefill/decode split; the `drafts_*` speculative counters are carried but ignored).
+  Fields Strata does not carry (`live.running`, `live.waiting`) degrade to
+  "unavailable" — verified against the mock's Strata shape, not assumed.
+
+### The engine-profile layer
+
+`agentic_bench/engine_profiles.py` (+ `--engine {auto,hydragen,strata,openai-compatible}`,
+a `engine` config field; old config files without the key default to `auto`):
+
+- `detect()` — read-only probes of `/v1/status` (+ the `/props`, `/slots` markers):
+  service family, engine version, native context, serving slots. Never raises.
+- `resolve()` — the operator's choice wins; `auto` maps a strata-family server to the
+  `strata` profile, anything else to `openai-compatible`.
+- Launch guidance is printed at start, stored in the manifest and rendered in the
+  report's new "Target engine" section.
+
+The mock server grew a `strata=True` mode (the `/v1/status`, `/props`, `/slots` and
+Strata-shaped `/metrics` verified above), so
+`python run_suite.py --mock --smoke --engine strata` smokes the whole Strata path with
+no Strata server or GPU anywhere near.
+
+### Strata launch-parameter equivalence
+
+Matrix condition → flags (sources: the `engine/docs/TERMINAL_LAUNCH.md` flags table
+for Strata; `configs/strata-iq3s-m25-0213-ctx131k.json` for the in-repo side):
+
+| Matrix condition | In-repo engine (config flag) | Strata (`strata launch` flag) |
+| --- | --- | --- |
+| context ≥ 128k prompts + multi-turn | `--max-context 131072` | `--context 131072` (a number of tokens is accepted; `256k` adds growth headroom — the suite's context guard reads whatever window the launch sets) |
+| concurrency C = 1..16 | batch slots (`--batch`; the config uses 2) | `--parallel min(C, 8)` — **the documented maximum is 8**: C=16 runs with server-side queueing, measured (TTFT/latency + queue depth), not hidden |
+| KV cache | `--kv int8` | `--kv int8` (the default; `q4_0` halves memory but changes numerics — pin it) |
+| speculative decoding | `--spec 4 --mtp ... --spec-min-p 0.45` | match drafters (`--mtp`, `--drafting`, `--set spec=...`) or disable both when comparing decode rates |
+| prefill | `--prefill auto:16384` | default `prefill_cap` may differ (the live server reported 8192); match with `--set prefill=<N>` for TTFT comparisons at high C |
+| model / pack | `--pack ... --native ... --ple-gguf ...` | `--family`/`--model` or `--model-path` (the server-reported id names the pack: `qwen3.8-flash-next-iq3_s` → `iq3_s`) |
+| headless bench host | — | `--yes --no-tui`, `--port <N>`, `--api-key-env <NAME>` |
+
+The suite emits the recommended command for the matrix it was given (the smoke 4k/C1 →
+`--context 4096 --parallel 1`; the full matrix → `--context 131072 --parallel 8` plus
+the queueing note).
+
+### Portability (item 10)
+
+`bench/agentic/PORTING.md` is the adapter contract: the required/optional surface,
+what a profile must provide (detection, token counting with the marked-estimate
+fallback, the metrics field map, launch guidance), config-only targeting
+(`--base-url --model --api-key --engine openai-compatible`), the worked Strata
+example, and the fair-comparison rules (pinned sampling + reproducible seeds,
+per-engine token truth, identical SLO template, slots-not-labels concurrency, one
+timing convention, match-the-knobs). The client docstring now says what it is: one
+client for every OpenAI-compatible target, no per-engine client code. One porting
+caveat is written down: the client sends `chat_template_kwargs.enable_thinking=false`
+on every request — the target must tolerate unknown body fields (both real stacks do).
+
+### Evidence
+
+- 144 tests pass (118 round-1 + 26 new: detection, resolution, launch equivalence,
+  config/CLI wiring, the mock Strata surface, the sampler on the Strata metrics shape,
+  the report engine section), zero ResourceWarnings under `-W error::ResourceWarning`.
+- Mock smoke, Strata path (`20261217-134850_smoke-strata`, mock numbers): detected
+  `service=strata`, SLO PASS, canaries 1.00, invariance 0/4, queue/KV/GPU sampled,
+  `running` marked unavailable (Strata carries no such field), split from
+  server-totals, launch hint + notes in manifest and report.
+- Mock smoke, hydragen-path regression (`20261217-134918_smoke-r2`, mock numbers):
+  SLO PASS; auto-detection degrades to `openai-compatible` against the plain mock (no
+  `/v1/status`), no launch hint emitted, nothing else changed.
+- NOT run: a live Strata benchmark. The engine on port 8080 was at 100% GPU
+  utilization with a long-context request in flight (the owner's work); a C=1 4k probe
+  would have contended with it and produced meaningless timings. What is needed: a
+  quiet-GPU window, then
+  `python bench/agentic/run_suite.py --base-url http://127.0.0.1:8080 --engine strata --smoke --label strata-live`
+  (canaries + invariance + one SLO table, minutes), and only then the matrix.

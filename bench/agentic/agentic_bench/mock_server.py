@@ -11,6 +11,19 @@ It implements the parts of engine/serve/server.py's surface the suite talks to:
   POST /v1/messages/count_tokens   {"input_tokens": N} - counts WITHOUT running "the model"
   GET  /metrics                    the HydraGen JSON shape (live/totals/engine/hardware/requests)
 
+With ``strata=True`` the mock speaks the Strata product server's surface instead (the
+shapes verified against the live server, engine 0.1.67):
+
+  GET  /v1/status                  {"service": "strata", "engine": ..., "context": {...},
+                                   "concurrency": {"serving": N}, "dialects": [...], ...}
+  GET  /props, /slots              the llama.cpp-style introspection endpoints
+  GET  /metrics                    the Strata shape: live WITHOUT running/waiting (the
+                                   sampler must degrade that field, not raise), bytes-valued
+                                   hardware.gpu_mem_*, totals with drafts_* counters
+
+so ``run_suite.py --mock --smoke --engine strata`` smokes the whole Strata path with no
+Strata server (and no GPU) anywhere near.
+
 Behaviour it simulates so the harness exercises real code paths:
   * a prefill delay proportional to prompt tokens, then per-token SSE delays (TTFT/TPOT
     are real numbers, not zeros);
@@ -84,9 +97,11 @@ class MockState:
     def __init__(self, model: str = "mock-hydragen", context_length: int = 131072,
                  prefill_ms_per_1k: float = 25.0, tok_delay_ms: float = 5.0,
                  error_rate: float = 0.0, degenerate_rate: float = 0.0,
-                 premature_eos_rate: float = 0.0, jitter_ms: float = 0.0, seed: int = 7):
+                 premature_eos_rate: float = 0.0, jitter_ms: float = 0.0, seed: int = 7,
+                 strata: bool = False):
         self.model = model
         self.context_length = context_length
+        self.strata = strata
         self.prefill_ms_per_1k = prefill_ms_per_1k
         self.tok_delay_ms = tok_delay_ms
         self.error_rate = error_rate
@@ -99,6 +114,7 @@ class MockState:
                        "prompt_ms": 0.0, "decode_ms": 0.0, "drafts_offered": 0, "drafts_accepted": 0}
         self.recent: deque = deque(maxlen=64)        # (text, prompt_tokens) for the prefix sim
         self.inflight = 0
+        self.last_prompt_tokens = 0                 # for the Strata-shaped live block
         self.started = time.time()
         self.request_log: deque = deque(maxlen=256)
 
@@ -152,23 +168,98 @@ class MockHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ GET
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
+        s = self.state
         if path in ("/health", "/api/health"):
             self._send_json(200, {"status": "ok", "engine": "mock"})
         elif path in ("/v1/models", "/models"):
-            s = self.state
             self._send_json(200, {"object": "list", "data": [
                 {"id": s.model, "object": "model", "context_length": s.context_length}]})
         elif path == "/metrics":
             self._send_json(200, self._metrics())
+        elif path == "/v1/status":
+            if s.strata:
+                self._send_json(200, self._status())
+            else:
+                self._send_json(404, {"error": {"message": "not found"}})
+        elif path == "/props":
+            if s.strata:
+                self._send_json(200, {"total_slots": 1, "model_alias": s.model,
+                                      "default_generation_settings": {
+                                          "n_ctx": s.context_length,
+                                          "params": {"n_predict": -1}}})
+            else:
+                self._send_json(404, {"error": {"message": "not found"}})
+        elif path == "/slots":
+            if s.strata:
+                with s.lock:
+                    busy = s.inflight > 0
+                    pt = s.last_prompt_tokens if busy else 0
+                self._send_json(200, [{"id": 0, "n_ctx": s.context_length,
+                                       "is_processing": busy, "n_prompt_tokens": pt}])
+            else:
+                self._send_json(404, {"error": {"message": "not found"}})
         else:
             self._send_json(404, {"error": {"message": "not found"}})
+
+    def _status(self) -> dict:
+        """The Strata product server's self-description (shape verified against the
+        live server, engine 0.1.67: service/model/context/concurrency/dialects/...)."""
+        s = self.state
+        with s.lock:
+            busy = s.inflight > 0
+            requests = s.totals["requests"]
+        return {
+            "service": "strata", "model": s.model, "loaded": True, "auto_load": True,
+            "structured_output": {"formats": ["json_object", "json_schema"],
+                                  "method": "prompt_and_validate",
+                                  "constrained_decoding": False, "stream_buffered": True},
+            "engine": "mock-strata", "started": int(s.started),
+            "uptime_s": int(time.time() - s.started),
+            "cache_max_tokens": s.context_length,
+            "context": {"native": s.context_length, "max_positions": s.context_length},
+            "concurrency": {"serving": 1, "requested": 1},
+            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "vision": {"enabled": False, "available": False, "error": None},
+            "image_generation": {"enabled": False},
+            "activity": {"requests": requests + (1 if busy else 0), "in_flight": 0,
+                         "last_request_at": None},
+            "last_timings": None, "vram": {"elastic": False}, "machine": None,
+        }
 
     def _metrics(self) -> dict:
         s = self.state
         with s.lock:
             totals = dict(s.totals)
             inflight = s.inflight
+            last_pt = s.last_prompt_tokens
         busy = inflight > 0
+        if s.strata:
+            # the Strata /metrics shape: live WITHOUT running/waiting (the sampler must
+            # degrade those to None, not raise), bytes-valued GPU memory, totals carrying
+            # the speculative-decoding counters.
+            totals.setdefault("drafts_offered", 0)
+            totals.setdefault("drafts_accepted", 0)
+            return {
+                "engine": {"model": s.model, "max_context": s.context_length,
+                           "version": "mock-strata", "kv": "int8", "prefill_cap": 8192,
+                           "spec": 12, "mtp_max": 4},
+                "live": {"state": "generating" if busy else "idle", "queued": 0,
+                         "phase": "decoding" if busy else "idle",
+                         "prompt_tokens": last_pt if busy else 0,
+                         "prompt_read": last_pt if busy else 0,
+                         "prompt_total": last_pt if busy else 0,
+                         "generated": 0, "max_tokens": 0, "elapsed_s": 0.0,
+                         "tok_s": None, "tok_s_mean": None, "prefill_tok_s_mean": None,
+                         "reused": 0, "tok_s_window_s": None},
+                "requests": [],
+                "totals": totals,
+                "hardware": {"gpu_util": 42.0, "gpu_mem_used": 8 * 1024 ** 3,
+                             "gpu_mem_total": 24 * 1024 ** 3, "gpu_temp": 55.0,
+                             "ram_used": 16 * 1024 ** 3, "ram_total": 64 * 1024 ** 3,
+                             "note": "mock GPU telemetry (fixed values, not real)"},
+                "conversation_cache": {"entries": len(s.recent)},
+                "time": time.time(),
+            }
         return {
             "engine": {"model": s.model, "max_context": s.context_length, "engine": "mock"},
             "live": {"state": "generating" if busy else "idle", "queued": 0, "running": inflight,
@@ -234,6 +325,7 @@ class MockHandler(BaseHTTPRequestHandler):
 
         with s.lock:
             s.inflight += 1
+            s.last_prompt_tokens = prompt_tokens
             s.totals["prompt_tokens"] += prompt_tokens
             s.totals["reused"] += cached
             s.totals["requests"] += 1
@@ -370,11 +462,14 @@ def main():
     ap.add_argument("--error-rate", type=float, default=0.0)
     ap.add_argument("--degenerate-rate", type=float, default=0.0)
     ap.add_argument("--premature-eos-rate", type=float, default=0.0)
+    ap.add_argument("--strata", action="store_true",
+                    help="speak the Strata product server's surface (/v1/status, /props, "
+                         "/slots, Strata-shaped /metrics) instead of the HydraGen one")
     a = ap.parse_args()
     h, base = make_server(port=a.port, model=a.model, tok_delay_ms=a.tok_delay_ms,
                           prefill_ms_per_1k=a.prefill_ms_per_1k, error_rate=a.error_rate,
                           degenerate_rate=a.degenerate_rate,
-                          premature_eos_rate=a.premature_eos_rate)
+                          premature_eos_rate=a.premature_eos_rate, strata=a.strata)
     print(f"mock server on {base} (model {a.model}); Ctrl-C to stop", flush=True)
     try:
         while True:

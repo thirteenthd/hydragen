@@ -217,11 +217,41 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
     md.append(f"- server: {probe.get('base_url', '?')} (reachable: {probe.get('reachable')})")
     md.append(f"- model: {probe.get('model_id') or cfg.get('model') or '?'}"
               + (f", context {probe.get('context_length')}" if probe.get("context_length") else ""))
+    eng = manifest.get("engine") or {}
+    if eng:
+        md.append(f"- engine profile: {eng.get('profile')} (family {eng.get('family')}, "
+                  f"--engine {eng.get('choice')})")
     run = cfg.get("run", {})
     md.append(f"- matrix: sizes {run.get('prompt_sizes')} x C {run.get('concurrency')}, "
               f"styles {run.get('styles')}, repeats {run.get('repeats')}")
     md.append(f"- gates: warmup {run.get('warmup_requests')} req, steady >= {run.get('min_steady_requests')} "
               f"req or >= {run.get('min_steady_s')} s")
+    md.append("")
+
+    # ---------------- target engine + launch equivalence
+    md.append("## Target engine")
+    md.append("")
+    if eng:
+        det = eng.get("detected") or {}
+        if det.get("service"):
+            bits = [f"service `{det['service']}`"]
+            if det.get("engine_version"):
+                bits.append(f"engine {det['engine_version']}")
+            conc = det.get("concurrency")
+            if isinstance(conc, dict) and conc.get("serving") is not None:
+                bits.append(f"serving slots {conc.get('serving')}")
+            if det.get("context_native"):
+                bits.append(f"native context {det['context_native']}")
+            md.append("- self-description: " + ", ".join(bits))
+        md.append(f"- introspection endpoints: /props "
+                  f"{'yes' if det.get('props_endpoint') else 'no'}, /slots "
+                  f"{'yes' if det.get('slots_endpoint') else 'no'}")
+        if eng.get("launch_hint"):
+            md.append(f"- recommended launch: `{eng['launch_hint']}`")
+        for note in eng.get("notes") or []:
+            md.append(f"- {note}")
+    else:
+        md.append("- (manifest carries no engine block)")
     md.append("")
 
     # availability notes

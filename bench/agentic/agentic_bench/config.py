@@ -142,6 +142,9 @@ class BenchConfig:
     base_url: str = "http://127.0.0.1:8181"
     api_key: str = ""
     model: str = ""                          # "" = ask the server (/v1/models)
+    engine: str = "auto"                     # auto | hydragen | strata | openai-compatible
+                                             # (engine_profiles.py: detection + launch
+                                             # equivalence guidance; auto detects)
     tokenizer_dir: str = ""                  # HydraGen tokenizer pack (engine/tools/strata_tokenizer.py)
     server_count: bool = True                # count tokens with the server's own tokenizer (count_tokens endpoint)
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)

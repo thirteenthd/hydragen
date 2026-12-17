@@ -28,6 +28,7 @@ if HERE not in sys.path:
 
 from agentic_bench.client import Client                     # noqa: E402
 from agentic_bench.config import BenchConfig, smoke_preset   # noqa: E402
+from agentic_bench import engine_profiles                    # noqa: E402
 from agentic_bench import report as report_mod                # noqa: E402
 from agentic_bench.orchestrator import Orchestrator, RunPaths  # noqa: E402
 from agentic_bench.tokenizer_bridge import (HeuristicCounter, ServerCountCounter,  # noqa: E402
@@ -41,6 +42,10 @@ def build_args(argv=None):
                          "no flag = whatever --config / the defaults say)")
     ap.add_argument("--api-key", default=os.environ.get("HG_API_KEY", ""))
     ap.add_argument("--model", default="", help="model id; empty = take the server's")
+    ap.add_argument("--engine", default=None, choices=list(engine_profiles.PROFILES),
+                    help="target engine profile (default: the config's, auto-detecting; "
+                         "strata = the Strata product server, openai-compatible = any "
+                         "third-party engine - see PORTING.md)")
     ap.add_argument("--config", default="", help="JSON config file (BenchConfig.to_dict shape)")
     ap.add_argument("--tokenizer-dir", default="", help="HydraGen tokenizer pack (vocab.json+merges.txt)")
     ap.add_argument("--server-count", dest="server_count", action="store_true", default=True,
@@ -78,6 +83,11 @@ def build_config(a) -> BenchConfig:
         cfg.api_key = a.api_key
     if a.model:
         cfg.model = a.model
+    if a.engine:
+        cfg.engine = a.engine
+    if cfg.engine not in engine_profiles.PROFILES:
+        raise SystemExit(f"[fatal] cfg.engine={cfg.engine!r} is not one of "
+                         f"{list(engine_profiles.PROFILES)}")
     if a.tokenizer_dir:
         cfg.tokenizer_dir = a.tokenizer_dir
     cfg.server_count = a.server_count and cfg.server_count
@@ -153,11 +163,15 @@ def main(argv=None) -> int:
     if a.mock:
         from agentic_bench.mock_server import make_server
         # fast mock timings: the smoke gates are seconds, not minutes - the mock must not
-        # eat the whole window in per-token sleep (defaults suit a manual dry-run server)
+        # eat the whole window in per-token sleep (defaults suit a manual dry-run server).
+        # --engine strata makes the mock speak the Strata server's surface (strata-shaped
+        # /metrics, /v1/status, /props, /slots) so the Strata path smokes without one.
         mock_handle, base = make_server(port=a.mock_port, tok_delay_ms=1.0,
-                                        prefill_ms_per_1k=5.0)
+                                        prefill_ms_per_1k=5.0,
+                                        strata=(cfg.engine == "strata"))
         cfg.base_url = base
-        print(f"[mock] server on {base}", flush=True)
+        print(f"[mock] server on {base}" + (" (strata shape)" if cfg.engine == "strata" else ""),
+              flush=True)
 
     client = Client(cfg.base_url, cfg.api_key, cfg.model, timeout_s=cfg.run.request_timeout_s)
     probe = client.probe()
@@ -168,8 +182,22 @@ def main(argv=None) -> int:
         return 2
     if not cfg.model:
         cfg.model = probe.get("model_id") or ""
+    # engine profile: detection (read-only) + the operator's choice -> launch guidance
+    detected = engine_profiles.detect(client)
+    profile = engine_profiles.resolve(
+        cfg.engine, detected,
+        max_prompt_tokens=max(cfg.run.prompt_sizes) if cfg.run.prompt_sizes else 0,
+        max_c=max(cfg.run.concurrency) if cfg.run.concurrency else 0)
     counter = make_counter(cfg, client)
-    print(f"[server] {cfg.base_url} model={cfg.model or '?'} ctx={probe.get('context_length')}", flush=True)
+    det_bit = (f" service={detected.get('service')} engine={detected.get('engine_version')}"
+               if detected.get("service") else "")
+    print(f"[server] {cfg.base_url} model={cfg.model or '?'} ctx={probe.get('context_length')}",
+          flush=True)
+    print(f"[engine] profile={profile.name} family={profile.family}{det_bit}", flush=True)
+    if profile.launch_hint:
+        print(f"[launch] recommended: {profile.launch_hint}", flush=True)
+        for n in profile.notes:
+            print(f"[launch]   - {n}", flush=True)
 
     run_id = time.strftime("%Y%m%d-%H%M%S") + ("_" + a.label if a.label else "")
     paths = RunPaths(cfg.run.results_dir if os.path.isabs(cfg.run.results_dir)
@@ -178,7 +206,11 @@ def main(argv=None) -> int:
     # Context headroom guard: sessions stop planning turns before a prompt would exceed
     # the engine's context length (the fixed-128k cell fills the window on turn 0).
     orch.context_limit = probe.get("context_length") or 0
-    orch.write_manifest({"plan": [list(p) for p in plan]})
+    orch.write_manifest({"plan": [list(p) for p in plan],
+                         "engine": {"choice": cfg.engine, "profile": profile.name,
+                                    "family": profile.family, "detected": detected,
+                                    "launch_hint": profile.launch_hint,
+                                    "notes": profile.notes}})
 
     t0 = time.time()
     closed_summaries, canary_baseline = [], {}
