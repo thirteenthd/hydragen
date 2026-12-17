@@ -2401,11 +2401,12 @@ static void test_m7b_integration_invariants() {
         const int K = 10, cap = 80, n_expert = 32, n_tok = 4;
         const int plan_i32 = 4 + (cap + 1) + 2 * cap;
         const int ptr_off = (plan_i32 + 1) & ~1;
+        const int s2_off = ptr_off + 4 * cap, d2_off = (s2_off + (cap + 1) + 1) & ~1;
         std::vector<int32_t> ids((size_t) n_tok * K), res((size_t) n_expert, -1);
         std::vector<uint64_t> soff((size_t) n_expert);
         for (int i = 0; i < n_tok * K; ++i) ids[(size_t) i] = i % n_expert;
         for (int e = 0; e < n_expert; ++e) soff[(size_t) e] = 4096ull + 0x20000ull * (uint64_t) e;
-        std::vector<int32_t> plan((size_t) plan_i32, 0x5A5A5A5A);
+        std::vector<int32_t> plan((size_t) d2_off + 2 * 64, 0x5A5A5A5A);   // h_plan_.size(), composition.cpp:445
         int32_t flag = -1;
         build_host_hit_plan_ref(ids.data(), res.data(), 0x700000000ull, soff.data(), n_tok, K, n_expert,
                                 cap, plan.data(), ptr_off, &flag);
