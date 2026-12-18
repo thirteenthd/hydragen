@@ -245,6 +245,14 @@ PageId PagedKvPool::alloc_page(int layer) {
                 const int64_t id = layer * max_slots_per_layer_ + local;
                 if (slot_state_[id] != want_state) continue;
                 if (want_state == 3 && !ensure_group_backed(layer, local / group_slots_)) continue;
+                if (want_state == 3) {
+                    // §498 fix 2: the remap zeroed the whole group, so siblings still at 3 are mapped+cached now -
+                    // promote them to 2 (free_cached_ unchanged: 2 and 3 both count) and keep their radix entries stale.
+                    const int64_t gbase = layer * max_slots_per_layer_ + (local / group_slots_) * group_slots_;
+                    const int64_t gend = std::min<int64_t>(gbase + group_slots_, (layer + 1) * max_slots_per_layer_);
+                    for (int64_t sid = gbase; sid < gend; ++sid)
+                        if (slot_state_[sid] == 3) slot_state_[sid] = 2;
+                }
                 slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id]; --free_cached_;   // §358 (b): new incarnation
                 const int64_t ggroup = layer * n_groups_ + local / group_slots_;
                 ++group_live_[ggroup];
@@ -326,7 +334,9 @@ int64_t PagedKvPool::evict_cached(int64_t pages_wanted) {
         for (int64_t s = 0; s < group_slots_; ++s) {
             const int64_t id = layer * max_slots_per_layer_ + group * group_slots_ + s;
             if (id >= (int64_t) slot_state_.size()) break;
-            if (slot_state_[id] == 2) { slot_state_[id] = 3; ++freed; }
+            // §498 fix 1: the 2->3 flip is an incarnation change - bump the gen or a sibling's filed key still matches
+            // and attach_prefix adopts the zeroed group bytes as a prefix hit after the next remap.
+            if (slot_state_[id] == 2) { slot_state_[id] = 3; ++slot_gen_[id]; ++freed; }
         }
         evicted += freed;
     }

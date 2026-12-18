@@ -1941,6 +1941,55 @@ static void test_m9s_paged_kv_reuse() {
         for (int64_t i = 0; i < (int64_t) l0b.size() && i < (int64_t) l0.size(); ++i)
             CHECK(l0b[(size_t) i] == l0[(size_t) i], "the recycler did not hand back slot %lld", (long long) i);
         for (PageId p : l0b) kv.release_page(p);
+    // §498 regression (fixes 1+2): evict_cached must move the incarnation with the 2->3 flip, and alloc_page's
+    // group remap must promote siblings so a filed key cannot adopt the zeroed bytes.  Seals slot 1, releases
+    // both, evicts WITHOUT radix.prune() (the pressure path leaves the filed key behind), then alloc_page(0)
+    // remaps+zeroes the group; slot 1 must miss and report cached+mapped, never cached+unmapped.
+    {
+        VramPool pool2;
+        CHECK(pool2.open(256 * MiB, 0, err), "open2: %s", err.c_str());
+        PagedKvPool kv2;
+        CHECK(kv2.open(geo, pool2, 16, err), "kv2 open: %s", err.c_str());
+        PrefixRadixIndex idx2;
+        const std::vector<int32_t> toksR = make_tokens(geo.page_tokens, 424242);
+
+        const PageId r0 = kv2.alloc_page(0);
+        const PageId r1 = kv2.alloc_page(0);
+        CHECK(r0 != kNoPage && r1 != kNoPage && r1 != r0, "alloc slots 0/1 layer 0: %lld/%lld",
+              (long long) r0, (long long) r1);
+        bool dd = false;
+        idx2.seal_page(kv2, 0, 0, toksR.data(), r1, dd);
+        CHECK(!dd, "seal slot 1 deduped");
+        kv2.release_page(r0);
+        kv2.release_page(r1);
+        CHECK(kv2.is_mapped(r1) && kv2.slot_gen(r1) == 1, "slot 1 not cached+mapped at gen 1 before evict");
+        const int64_t evicted2 = kv2.evict_cached(kv2.slots_free_cached());
+        CHECK(evicted2 == 2, "evict_cached took %lld of 2", (long long) evicted2);
+        CHECK(kv2.slot_gen(r1) == 2, "evict_cached did not bump slot 1's gen (still %llu)",
+              (unsigned long long) kv2.slot_gen(r1));
+
+        // alloc_page pass 1 reuses slot 0, remaps+zeroes the whole group and promotes slot 1 to cached+mapped.
+        const PageId r0b = kv2.alloc_page(0);
+        CHECK(r0b == r0, "alloc_page(0) did not reuse slot 0: got %lld", (long long) r0b);
+        const auto c2 = kv2.census();
+        CHECK(c2.slots_live == 1, "remapped group live %lld (want 1)", (long long) c2.slots_live);
+        CHECK(c2.slots_cached_mapped == 1, "sibling not promoted: cached_mapped %lld (want 1, slot 1 state 2)",
+              (long long) c2.slots_cached_mapped);
+        CHECK(c2.slots_cached_unmapped == 0, "sibling still cached+unmapped: %lld (want 0)",
+              (long long) c2.slots_cached_unmapped);
+        CHECK(c2.leaks == 0, "census leaks %lld", (long long) c2.leaks);
+
+        // The filed key must miss: the eviction gen moved, so attach_prefix cannot adopt the zeroed page.
+        std::vector<PageId> ap; std::vector<uint64_t> ak;
+        const auto ar = idx2.attach_prefix(kv2, toksR, geo.page_tokens, ap, ak);
+        CHECK(ar.pages_hit == 0, "attach_prefix hit the zeroed sibling page (hit %lld, new %lld)",
+              (long long) ar.pages_hit, (long long) ar.pages_new);
+        for (PageId p : ap) kv2.release_page(p);
+        CHECK(kv2.census().leaks == 0, "post-attach leaks %lld", (long long) kv2.census().leaks);
+        kv2.close();
+        pool2.close();
+    }
+
     CHECK(kv.census().leaks == 0, "pool census leaks %lld", (long long) kv.census().leaks);
     kv.close();
     pool.close();
