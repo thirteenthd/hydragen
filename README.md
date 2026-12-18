@@ -25,7 +25,7 @@ HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_v2_serv
 
 ## Benchmarks
 
-> **Status (`v0.1.0`):** The multi-turn agentic concurrency benchmark suite (`bench/agentic/`) ships in this release; end-to-end throughput, TTFT, TPOT, warm-vs-cold cache, soak, and capability/invariance numbers for `v0.1.0` will be published once it runs against the release build. Engine-level gate numbers (Gate 1 suite, byte-parity legs, and the ms01 all-ON board: PRIME 2010.4 tok/s prefill, C=4 fleet 77.6 tok/s, canary 5/5, zero refusals) are in `docs/reports/report-m6-release.md`.
+> **Measured `v0.1.0` baseline (RTX 3080 Ti 12 GB, Qwen3.8-Flash-Next IQ3_XXS, `bench/agentic/` closed-loop matrix, seed 1234, binary `8030f9c4257dfbee466d66f5732e594c`):** the SLO (P95 TTFT < 2.0 s, P95 TPOT < 50 ms, error < 0.1%) passes at `growth-8k-C1` (18.9 tok/s, TTFT p95 1.90 s, TPOT p95 28.6 ms, 0% err) and `growth-16k-C1` (21.9 tok/s, 1.92 s, 28.2 ms, 0% err) via prefix-cache reuse; `4k–64k` canaries 100% PASS, `degeneracy.empty = 0` in every cell, `4k` C=16 batch invariance 2/64 divergent (mean similarity 0.969). Honest limits, all fixed in `v0.2.0`: sustained closed-loop C≥4 hits 503 VRAM-floor refusals (4,392 total) from the `vram_elastic` grow-back latch; 32k–128k multi-turn is blocked by a `StateIOService` restore-unwind livelock; 128k solo prefill exhausts KV at 78.8k tokens under `--vram-reserve-mib 1536`; and the default `--prefill-chunk 16` silently caps prefill at ~124 tok/s unless you pass `7168`. Full locked tables, refusal breakdown, warm/cold deltas and reproduction: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Engine-level gate numbers (Gate 1 suite, byte-parity legs, ms01 all-ON board: PRIME 2010.4 tok/s prefill, C=4 fleet 77.6 tok/s, canary 5/5, zero refusals) are in `docs/reports/report-m6-release.md`.
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verification commands, and links to per-milestone engineering reports (`docs/reports/`) and archived `v0.0.2` measurements (`docs/archive/`).
 
@@ -105,7 +105,8 @@ Create a local serving config (e.g., `hydragen-v010.json`) pointing `exe` at you
     "--expert-profile", "./engine/data/expert-profile.bin",
     "--max-context", "131072",
     "--batch", "auto",
-    "--vram-reserve-mib", "512"
+    "--prefill-chunk", "7168",
+    "--vram-reserve-mib", "1536"
   ],
   "tokenizer": "/data/models/packs/iq3_xxs/tokenizer",
   "model_name": "qwen3.8-flash-next-iq3_xxs",
@@ -117,6 +118,8 @@ Create a local serving config (e.g., `hydragen-v010.json`) pointing `exe` at you
 ```
 
 Launch the OpenAI-compatible server and live dashboard:
+
+> **Note:** `--prefill-chunk 7168` engages the bulk-prefill pass (~2k tok/s); the `v0.1.0` default of `16` silently falls back to 16-token decode windows (~124 tok/s) — the default becomes `7168` in `v0.2.0`. `--vram-reserve-mib 1536` is the certified 12 GB value (512 is the 24 GB default).
 
 ```bash
 # Linux

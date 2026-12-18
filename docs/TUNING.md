@@ -31,6 +31,7 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 | `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th–14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). |
 | `--threads` / `HG_POOL_THREADS` | `auto` (`0`) | Resolves to `max(1, p_cores - 1)` on hybrid CPUs under `auto`/`p-cores`, or `11` on uniform CPUs. |
 | `HG_PF_TIER_KEEP_MIB` | `auto` | Keeps `4086` MiB on ≤ 8 GiB expert tiers (12 GB cards); on > 8 GiB tiers (24 GB+ cards) borrows only the exact pass footprint so warm expert slots stay resident. |
+| `--prefill-chunk` | `16` (`v0.1.0`) | **Pass `7168`** to engage the bulk-prefill pass (~2k tok/s); the `v0.1.0` default of `16` silently caps prefill at ~124 tok/s. Default becomes `7168` in `v0.2.0`. |
 
 ### Minimal / Fixed-Slot Diagnostic Mode
 
@@ -49,7 +50,8 @@ HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 \
 ### Profile A — 12 GB NVIDIA GPU + 64 GB+ Host RAM (Reference: RTX 3080 Ti)
 
 Use the shipped `v0.1.0` defaults directly:
-- `--max-context 131072 --batch auto --vram-reserve-mib 512`
+- `--max-context 131072 --batch auto --prefill-chunk 7168 --vram-reserve-mib 1536`
+  (`--prefill-chunk 7168` is required on `v0.1.0` for bulk-prefill throughput; `1536` is the certified 12 GB reserve — the `v0.1.0` agentic baseline ran exactly this posture.)
 - `HG_HOST_EXPERT_MODE=arena` (default)
 - Optional disk parking for deep fleets: `--park ./park-disk --park-budget 68719476736` (64 GiB)
 
