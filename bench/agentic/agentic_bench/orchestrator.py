@@ -10,7 +10,9 @@ Run styles (owner-approved design):
 
 Per cell: warmup requests are discarded (phase="warmup" in the JSONL, excluded from the
 aggregate), then the cell runs to steady state (>= min_steady_requests OR >=
-min_steady_s). Repeats: each cell runs `repeats` times; the report quotes the median.
+min_steady_s STEADY-PHASE seconds - the time clock starts at the first record beyond
+warmup, never mid-warmup). Repeats: each cell runs `repeats` times; the report quotes
+the median.
 
 Everything lands in results/<run_id>/: per-cell JSONL (one request per line), per-repeat
 summaries, the server-metrics samples, canary and invariance results, and the manifest.
@@ -201,18 +203,42 @@ class Orchestrator:
 
     def _gate_monitor(self, stop: threading.Event, store: RecordStore, t0: float,
                       duration_gate_s: float):
-        """Set stop when the steady-state gate (or a duration gate / hard ceiling) trips."""
+        """Set stop when the steady-state gate (or a duration gate / hard ceiling) trips.
+
+        The steady TIME gate measures elapsed time in the STEADY phase: its clock is the
+        first record beyond warmup_requests (when steady_n becomes 1), and it never fires
+        while the cell is still in warmup (steady_n == 0 with warmup_requests > 0). The
+        old cell-start clock ended cells mid-warmup on a slow engine (ms01 v0.1.0:
+        ~37 s/request at 4k C=1 tripped the default 300 s gate at request ~8, all
+        warmup -> zero steady records). The REQUEST gate (steady_n >= min_steady_requests)
+        is unchanged. A zero-warmup cell (warmup_requests == 0) has no warmup phase to
+        protect: before its first record it keeps the from-cell-start clock, so cells
+        that can produce no records at all (e.g. every turn stopped by the context
+        headroom guard) still end instead of hanging. duration_gate_s (burst phases /
+        soak) deliberately bounds the WHOLE cell from t0 and overrides both steady
+        gates; max_cell_s stays a from-cell-start hard ceiling."""
         cfg = self.cfg
+        t_steady0 = None                       # when steady_n first reached 1 (None before)
         while not stop.is_set():
             n = len(store.records)
             steady_n = max(0, n - cfg.run.warmup_requests)
-            steady_s = time.time() - t0
+            now = time.time()
+            if steady_n >= 1 and t_steady0 is None:
+                t_steady0 = now
             if duration_gate_s > 0:
-                if steady_s >= duration_gate_s:
+                if now - t0 >= duration_gate_s:
                     break
-            elif steady_n >= cfg.run.min_steady_requests or steady_s >= cfg.run.min_steady_s:
+            elif steady_n >= cfg.run.min_steady_requests:
                 break
-            if cfg.run.max_cell_s and time.time() - t0 >= cfg.run.max_cell_s:
+            elif t_steady0 is not None:
+                # the steady-phase clock: it started at the first record past warmup
+                if now - t_steady0 >= cfg.run.min_steady_s:
+                    break
+            elif cfg.run.warmup_requests <= 0 and now - t0 >= cfg.run.min_steady_s:
+                # zero-warmup cell with no records yet: nothing to warm up, keep the
+                # from-cell-start clock so record-starved cells still end (no hang)
+                break
+            if cfg.run.max_cell_s and now - t0 >= cfg.run.max_cell_s:
                 break
             stop.wait(0.25)
         stop.set()          # the gate tripped: make the "set stop" contract explicit

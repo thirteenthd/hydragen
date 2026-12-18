@@ -172,6 +172,15 @@ def _f(v, nd=2, suffix=""):
     return f"{v}{suffix}"
 
 
+def _slo_verdict(summary: dict) -> str:
+    """The verdict a cell renders: PASS/FAIL from its stored evaluation. A zero-request
+    cell is NOT EVALUABLE (the evaluate_slo guard: no measured latency to judge) - it
+    renders N/A, never a vacuous PASS (the ms01 empty-data trap)."""
+    if summary.get("requests") == 0:
+        return "N/A"
+    return "PASS" if summary.get("slo_pass") else "FAIL"
+
+
 def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | None = None,
                     invariance: dict | None = None, extra: dict | None = None,
                     slo=None) -> dict:
@@ -298,7 +307,7 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
                          _f(s.get("ttft_p50_s")), _f(s.get("ttft_p95_s")), _f(s.get("ttft_p99_s")),
                          _f(s.get("tpot_p95_ms"), 1), _f((s.get("error_rate") or 0) * 100, 3, "%"),
                          _f((s.get("cache_hit_rate") or 0) * 100, 1, "%"),
-                         "PASS" if s.get("slo_pass") else "FAIL"])
+                         _slo_verdict(s)])
         md.append(_md_table(["C", "tok/s", "req/s", "TTFT p50", "TTFT p95", "TTFT p99",
                              "TPOT p95 (ms)", "err %", "cache %", "SLO"], rows))
         md.append("")
@@ -327,7 +336,7 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
         rows.append([c.get("cell"), _f(c.get("ttft_p95_s")), _f(c.get("tpot_p95_ms"), 1),
                      _f((c.get("error_rate") or 0) * 100, 3, "%"),
                      _f(c.get("refusals")),
-                     "PASS" if c.get("slo_pass") else "FAIL",
+                     _slo_verdict(c),
                      "; ".join(c.get("slo_violations") or []) or "-"])
     if rows:
         md.append(_md_table(["cell", "TTFT p95 (s)", "TPOT p95 (ms)", "err %", "refusals (429/503)",

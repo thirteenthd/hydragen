@@ -175,6 +175,18 @@ class KneeAndSlo(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("error rate" in v for v in viol))
 
+    def test_zero_requests_not_evaluable(self):
+        # The ms01 empty-data trap: a zero-request summary (the steady gate ended every
+        # cell mid-warmup) must NOT be a vacuous PASS - there is no measured latency.
+        ok, viol = evaluate_slo({"size": 4096, "C": 1, "requests": 0}, SLOConfig())
+        self.assertFalse(ok)
+        self.assertTrue(any("not evaluable" in v for v in viol))
+        # a summary WITH requests keeps the ordinary verdict path
+        cell = self._cell(1, 10, 1.0, 20)
+        cell["requests"] = 5
+        ok, _viol = evaluate_slo(cell, SLOConfig())
+        self.assertTrue(ok)
+
     def test_128k_gets_the_looser_ceiling(self):
         slo = SLOConfig()
         cell = {"size": 131072, "C": 1, "throughput_tok_s": 1, "ttft_p95_s": 7.0,

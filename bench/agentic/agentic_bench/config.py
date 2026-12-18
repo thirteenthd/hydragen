@@ -60,7 +60,7 @@ class RunConfig:
     repeats: int = DEFAULT_REPEATS
     warmup_requests: int = 20                # discarded per cell before steady state counts
     min_steady_requests: int = 200           # steady state ends at >= this many ...
-    min_steady_s: float = 300.0              # ... or >= this many seconds (either gate ends the cell)
+    min_steady_s: float = 300.0              # ... or >= this many STEADY-PHASE seconds (clock starts at the first record beyond warmup, not cell start; either gate ends the cell)
     max_cell_s: float = 0.0                  # hard ceiling per cell (0 = no ceiling; soak sets its own)
     request_timeout_s: float = 1800.0        # per-request wall timeout (repo benches use 1800-3600)
     metrics_poll_s: float = 2.0              # GET /metrics sampling interval during a cell

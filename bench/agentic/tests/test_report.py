@@ -108,6 +108,22 @@ class ReportGeneration(unittest.TestCase):
         self.assertIn("KV-cache usage", md)
         self.assertIn("GPU utilization", md)
 
+    def test_zero_request_cell_renders_not_evaluable(self):
+        # The ms01 empty-data trap: a zero-request cell must render N/A (not-evaluable),
+        # never a vacuous PASS, in both the capability and the SLO tables.
+        cells = synthetic_cells()
+        cells.append({"cell": "fixed-4k-C8-closed", "size": 4096, "C": 8, "style": "closed",
+                      "mode": "fixed", "requests": 0, "slo_pass": False,
+                      "slo_violations": ["zero requests recorded: SLO not evaluable on empty data"]})
+        R.generate_report(self.dir, self.manifest, cells, slo=BenchConfig().slo)
+        with open(os.path.join(self.dir, "report.md"), encoding="utf-8") as f:
+            md = f.read()
+        self.assertGreaterEqual(md.count("N/A"), 2)    # capability row + SLO-table row
+        self.assertIn("SLO not evaluable on empty data", md)
+        for line in md.splitlines():                    # the empty cell never claims PASS
+            if "fixed-4k-C8-closed" in line:
+                self.assertNotIn("PASS", line)
+
     def test_canary_compare_renders_size_and_c(self):
         # Blocker 3: canary_compare is keyed by (size, C) - "4096x2", "8192x16" - because
         # the battery runs under each cell's real concurrency. The table must show both.
