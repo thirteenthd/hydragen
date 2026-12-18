@@ -16,7 +16,10 @@ Per request the client records:
   reasoning_content, tool_calls
 
 Nothing here raises on server-side failure: a benchmark run must record errors as data,
-not die on them.
+not die on them. The v0.1.0 server flushes the 200 SSE headers before the engine runs,
+so an admission refusal arrives as an IN-STREAM error chunk ({"error": {...}}), not an
+HTTP status: code or type "overloaded" is recorded as status "error:503" (a refusal),
+any other in-stream error as "error:<code>" ("error:sse" when the chunk has no code).
 """
 from __future__ import annotations
 
@@ -165,6 +168,26 @@ class Client:
                 d = json.loads(payload)
             except Exception:
                 continue
+            err = d.get("error")
+            if err:
+                # The v0.1.0 server flushes the HTTP 200 SSE headers BEFORE calling the
+                # engine, so an EngineOverloaded refusal (or any mid-stream engine
+                # failure) rides the stream as an in-stream error chunk - not an HTTP
+                # status (ms01 stage-1 baseline 20261218-025730_v010-baseline-4k: every
+                # refusal was misread as an ok/empty completion; owner GO e684). Record
+                # it as a failure: the overload refusal is a 503, the rest error:<code>.
+                # Timing fields stay as measured; the server ends the stream right after
+                # the chunk (data: [DONE]), so stop here.
+                if isinstance(err, dict):
+                    code = str(err.get("code") or "")
+                    typ = str(err.get("type") or "")
+                    message = str(err.get("message") or "")
+                else:
+                    code, typ, message = "", "", str(err)
+                o.status = ("error:503" if (code == "overloaded" or typ == "overloaded")
+                            else f"error:{code or 'sse'}")
+                o.error = message or json.dumps(err)[:300]
+                break
             if d.get("usage"):
                 u = d["usage"]
                 o.prompt_tokens = u.get("prompt_tokens", o.prompt_tokens)
@@ -216,7 +239,10 @@ class Client:
             o.content = "".join(p for _, p in pieces)
         else:
             # Streamed but no model output ever arrived: count it as an empty completion.
-            o.finish_reason = o.finish_reason or "empty"
+            # An in-stream error is a refusal/failure, not an empty completion: it keeps
+            # finish_reason None ("?" in the histogram), never "empty".
+            if o.status == "ok":
+                o.finish_reason = o.finish_reason or "empty"
         return o
 
     def _read_json(self, r, t0: float) -> Outcome:

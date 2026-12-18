@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agentic_bench.client import Client
+from agentic_bench.metrics import summarize
 from agentic_bench.mock_server import make_server, mock_count
 
 
@@ -132,6 +133,105 @@ class SseDeltaShapes(unittest.TestCase):
         self.assertEqual(o.finish_reason, "empty")
         self.assertIsNone(o.ttft_s)
         self.assertEqual(o.content, "")
+
+
+class SseErrorChunks(unittest.TestCase):
+    """In-stream SSE error chunks (ms01 stage-1 baseline, run 20261218-025730_v010-
+    baseline-4k, owner GO e684): the v0.1.0 server flushes the HTTP 200 SSE headers
+    BEFORE calling the engine, so an EngineOverloaded refusal - or any mid-stream engine
+    failure - rides the stream as data: {"error": {...}} + data: [DONE], not an HTTP
+    status. Before the fix _read_sse skipped those chunks (no choices) and every refusal
+    was recorded status="ok", finish_reason="empty" (3914/5416 records = 72.3%)."""
+
+    OVERLOAD_MSG = "OVERLOADED vram floor (tier=4616MiB min=4795MiB need=100MiB)"
+
+    def _read(self, *data_lines):
+        def stream():
+            for ln in data_lines:
+                yield ln.encode("utf-8")
+        return Client("http://127.0.0.1:1")._read_sse(stream(), time.time())
+
+    @staticmethod
+    def _err(type_=None, code=None, message=None):
+        err = {}
+        if type_ is not None:
+            err["type"] = type_
+        if code is not None:
+            err["code"] = code
+        if message is not None:
+            err["message"] = message
+        return "data: " + json.dumps({"error": err})
+
+    @staticmethod
+    def _delta(content=None, finish=None):
+        return "data: " + json.dumps({"choices": [{"index": 0,
+                                   "delta": {"content": content} if content is not None else {},
+                                   "finish_reason": finish}]})
+
+    def test_overloaded_error_chunk_is_a_refusal_not_empty_ok(self):
+        # (a) the exact v0.1.0 wire shape: type AND code "overloaded", then [DONE]
+        o = self._read(self._err(type_="overloaded", code="overloaded", message=self.OVERLOAD_MSG),
+                       "data: [DONE]")
+        self.assertEqual(o.status, "error:503")
+        self.assertEqual(o.error, self.OVERLOAD_MSG)     # the message is preserved
+        # not the pre-fix misclassification: no ok, no empty-completion finish reason
+        self.assertNotEqual(o.status, "ok")
+        self.assertIsNone(o.finish_reason)               # a refusal is not an empty completion
+        self.assertEqual(o.content, "")
+        self.assertIsNone(o.ttft_s)                      # no model output ever arrived
+        self.assertIsNotNone(o.wall_s)                   # timing fields stay as measured
+
+    def test_overloaded_by_type_alone_is_still_503(self):
+        o = self._read(self._err(type_="overloaded", message=self.OVERLOAD_MSG),
+                       "data: [DONE]")
+        self.assertEqual(o.status, "error:503")
+        self.assertIn("OVERLOADED vram floor", o.error)
+
+    def test_non_overloaded_in_stream_error_keeps_code_and_message(self):
+        # (b) the QueueWaitExpired shape: a code rides in the chunk
+        o = self._read(self._err(type_="rate_limit_error", code="queue_wait_timeout",
+                                 message="queue wait expired before a slot opened"),
+                       "data: [DONE]")
+        self.assertEqual(o.status, "error:queue_wait_timeout")
+        self.assertEqual(o.error, "queue wait expired before a slot opened")
+
+    def test_in_stream_error_without_code_is_error_sse(self):
+        # (b) the EngineDied / ValueError shapes carry type only, no code
+        o = self._read(self._err(type_="server_error", message="fatal GPU error: context lost"),
+                       "data: [DONE]")
+        self.assertEqual(o.status, "error:sse")
+        self.assertEqual(o.error, "fatal GPU error: context lost")
+
+    def test_mixed_stream_normal_chunks_then_error_then_done(self):
+        # (c) measured output BEFORE the error is kept; the refusal wins the status
+        o = self._read(self._delta(content="partial "),
+                       self._delta(content="answer"),
+                       self._err(type_="overloaded", code="overloaded", message=self.OVERLOAD_MSG),
+                       "data: [DONE]")
+        self.assertEqual(o.status, "error:503")
+        self.assertIn("OVERLOADED vram floor", o.error)
+        self.assertEqual(o.content, "partial answer")    # the streamed pieces survive
+        self.assertEqual(o.n_deltas, 2)
+        self.assertIsNotNone(o.ttft_s)                   # ... and their timing
+        self.assertIsNone(o.finish_reason)               # not "empty": no completion happened
+
+    def test_error_stream_counts_as_refusal_in_summarize(self):
+        # (a) accounting end: the refusal record is refusals_503 + error rate, never an
+        # ok completion, never degeneracy.empty
+        o = self._read(self._err(type_="overloaded", code="overloaded", message=self.OVERLOAD_MSG),
+                       "data: [DONE]")
+        rec = {"status": o.status, "error": o.error, "finish_reason": o.finish_reason,
+               "t_start": o.t_start, "wall_s": o.wall_s, "ttft_s": o.ttft_s,
+               "prompt_tokens": o.prompt_tokens, "completion_tokens": o.completion_tokens}
+        s = summarize([rec], {"cell": "t"})
+        self.assertEqual(s["requests"], 1)
+        self.assertEqual(s["requests_ok"], 0)
+        self.assertEqual(s["refusals"], 1)
+        self.assertEqual(s["refusals_503"], 1)
+        self.assertEqual(s["refusals_429"], 0)
+        self.assertAlmostEqual(s["error_rate"], 1.0)
+        self.assertEqual(s["degeneracy"]["empty"], 0)
+        self.assertEqual(s["finish_reasons"], {"?": 1})   # None, not "empty"
 
 
 class ErrorPaths(unittest.TestCase):
