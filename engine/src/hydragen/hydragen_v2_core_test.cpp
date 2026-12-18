@@ -1084,7 +1084,7 @@ static void test_m3_batch_auto_guard() {
     // off).  Only an unset knob lets --batch auto calibrate.
     CHECK(v2_auto_admit_floor(6314, 5800, true) == 5800, "explicit env wins over the auto figure");
     CHECK(v2_auto_admit_floor(6314, 0, true) == 0, "an explicit 0 keeps the gate off under --batch auto");
-    CHECK(v2_auto_admit_floor(6314, 0, false) == 4735, "unset env calibrates from the boot tier");
+    CHECK(v2_auto_admit_floor(6314, 0, false) == 4352, "unset env calibrates from the boot tier (68% = 4293, funds floor)");
 
     // (3) the PF_BORROW fit ladder both bulk paths now share: inert at or above a 4,256 MiB tier (every coal
     // and C4 posture this repo gates), stepping 7168 -> 5120/4096/3584 below it, and never touching an open
@@ -1916,37 +1916,31 @@ static void test_m9s_paged_kv_reuse() {
           "all cached+unmapped after evict (%lld)", (long long) kv.census().slots_cached_unmapped);
 
     // The arena is at max_slots_per_layer_ for every layer, yet every slot must still be allocatable: the
-    // state-3 reuse maps the group back and hands the slot out.  Pre-fix this is kNoPage (78,848/130,880).
-    int64_t ok = 0;
-    for (int64_t i = 0; i < max_slots; ++i) {
-        PageId p = kv.alloc_page(0);
-        CHECK(p != kNoPage, "layer 0 reuse %lld: kNoPage (state-3 reuse failed)", (long long) i);
-        if (p != kNoPage) ++ok;
-    }
-    CHECK(ok == max_slots, "layer 0: %lld of %lld slots reused after the evict", ok, max_slots);
-    CHECK(kv.census().slots_live == max_slots, "layer 0 live %lld after reuse (want %lld)",
-          (long long) kv.census().slots_live, max_slots);
+        // state-3 reuse maps the group back and hands the slot out.  Pre-fix this is kNoPage (78,848/130,880).
+        std::vector<PageId> l0;
+        for (int64_t i = 0; i < max_slots; ++i) {
+            PageId p = kv.alloc_page(0);
+            CHECK(p != kNoPage, "layer 0 reuse %lld: kNoPage (state-3 reuse failed)", (long long) i);
+            if (p != kNoPage) l0.push_back(p);
+        }
+        CHECK((int64_t) l0.size() == max_slots, "layer 0: %lld of %lld slots reused after the evict",
+              (long long) l0.size(), max_slots);
+        CHECK(kv.census().slots_live == max_slots, "layer 0 live %lld after reuse (want %lld)",
+              (long long) kv.census().slots_live, max_slots);
 
-    // Repeatability: release those 16 bare (cached+mapped) and refill - the recycler must hand back the same
-    // slots, never mint a new group past the arena cap.
-    std::vector<PageId> l0;
-    for (int64_t i = 0; i < max_slots; ++i) {
-        PageId p = kv.alloc_page(0);
-        CHECK(p != kNoPage, "layer 0 fill %lld", (long long) i);
-        if (p != kNoPage) l0.push_back(p);
-    }
-    CHECK((int64_t) l0.size() == max_slots, "layer 0 fill %lld of %lld", (long long) l0.size(), max_slots);
-    for (PageId p : l0) kv.release_page(p);
-    std::vector<PageId> l0b;
-    for (int64_t i = 0; i < max_slots; ++i) {
-        PageId p = kv.alloc_page(0);
-        CHECK(p != kNoPage, "layer 0 refill %lld", (long long) i);
-        if (p != kNoPage) l0b.push_back(p);
-    }
-    CHECK((int64_t) l0b.size() == max_slots, "layer 0 refill %lld of %lld", (long long) l0b.size(), max_slots);
-    for (int64_t i = 0; i < (int64_t) l0b.size() && i < (int64_t) l0.size(); ++i)
-        CHECK(l0b[(size_t) i] == l0[(size_t) i], "the recycler did not hand back slot %lld", (long long) i);
-    for (PageId p : l0b) kv.release_page(p);
+        // Repeatability: release those 16 bare (cached+mapped) and refill - the recycler must hand back the same
+        // slots, never mint a new group past the arena cap.
+        for (PageId p : l0) kv.release_page(p);
+        std::vector<PageId> l0b;
+        for (int64_t i = 0; i < max_slots; ++i) {
+            PageId p = kv.alloc_page(0);
+            CHECK(p != kNoPage, "layer 0 refill %lld", (long long) i);
+            if (p != kNoPage) l0b.push_back(p);
+        }
+        CHECK((int64_t) l0b.size() == max_slots, "layer 0 refill %lld of %lld", (long long) l0b.size(), max_slots);
+        for (int64_t i = 0; i < (int64_t) l0b.size() && i < (int64_t) l0.size(); ++i)
+            CHECK(l0b[(size_t) i] == l0[(size_t) i], "the recycler did not hand back slot %lld", (long long) i);
+        for (PageId p : l0b) kv.release_page(p);
     CHECK(kv.census().leaks == 0, "pool census leaks %lld", (long long) kv.census().leaks);
     kv.close();
     pool.close();
@@ -2005,8 +1999,10 @@ static void test_m9s_sio_prechecks() {
           "pool short of the need refuses even with driver headroom");
     CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 526),
           "driver 526 MiB leaves less than 512 after the 15 MiB mapping");
-    CHECK(hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 527),
-          "driver 527 MiB leaves exactly 512 after the 15 MiB mapping");
+    CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 527),
+              "driver 527 MiB leaves 511 after the 16 MiB (ceil) mapping");
+        CHECK(hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 528),
+              "driver 528 MiB leaves exactly 512 after the 16 MiB mapping");
     OK("sio prechecks: 12 GiB predicate and the pool/512 MiB headroom rule");
     }
 
