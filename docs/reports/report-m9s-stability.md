@@ -281,3 +281,95 @@ regression and G1 green the fix's own scope; G2 is the one gate the fix moves.
 
 HOLD: no merge, no tag, no ff-sync, no prune. Architect GO after reviewing this addendum (and the
 G2 ruling).
+
+## Addendum — §500 FINAL: ARMJSON harness restoration, G2 re-run PASS, smoke PASS on `f9fc8156` (2026-12-18, Tester)
+
+Architect ruling §500 (msg_ca87233d0ce8), banked after the §498 G2 hard stop: the §498 G2 FAIL was
+harness ARMJSON drift, not engine behavior — the fix build `f9fc8156` is fine. This is the FINAL
+board addendum: the disclosed harness restoration, the G2 re-run, the G3.1/G3.2 smoke on the fix
+build, and the Card 5 disposition. All runs 2026-12-18 22:51–23:03 UTC on ms01; boot-id
+`046119cf-12b5-4912-9f93-91eb5e55cd34` pinned verbatim throughout; clamp 260.00 W + gpu-management
+active (`-pl`/`-lgc` never used); no rebuild; control=self; per-arm bench.lock + quiesce + clamp
+proof + chat-probe/PID/md5 pre-flight + killpg teardown, zero-PID + port-8181-closed between arms.
+
+### The ARMJSON catch (disclosed per the harness mutation law)
+
+At **2026-12-18T17:53:34Z** (mtime of `g365_parity.py`) the parity harness's `ARMJSON` (line 29)
+was re-pointed to the board JSON
+`/var/tmp/opt365/strata-iq3xxs-m25-0213-ctx131k-lan-s180-g365-board.json` (created 19:37:32Z)
+instead of the bank lineage
+`/var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json` (g353/g357b lineage,
+Dec 6). The two arg sets differ exactly where the token stream cares: `--residency-epoch` **8 vs
+32**, `--residency-swaps` **2048 vs 400**, `--eos-ids 1000000` **absent vs present** (plus
+profile/bin paths). The §498 G2 run executed the board args, so its deterministic bank divergence
+was harness drift, not the KV fix — this supersedes the §498 addendum's causality reading ("the
+fix changes the G2 token stream").
+
+Harness mutation, disclosed: `/var/tmp/opt365/g365_parity.py` md5
+`711134cb2837ce1fc028cbe16e112222` (before, drifted) → `d786dab48b6ba6a2b486534c11e4071c`
+(after, restored to the lineage JSON); the diff is line 29 only (one hunk, verified); `.predrift`
+backup kept at `/var/tmp/opt365/g365_parity.py.predrift`. The §498 evidence was preserved in full
+before the re-run (`evidence-g2-498-fail/` now also holds the r2 leg captures).
+
+### G2 re-run on `f9fc8156` (no rebuild) — PASS
+
+Binaries re-verified at ceremony and unchanged after: serve `f9fc81560afe7aa9523dd5e92fc89cf8`,
+core_test `650882777ad71b5148644e444f94df1a`; every parity leg recorded `md5=f9fc81560afe`.
+All four arms × two runs (§462 full-64-hex banks):
+
+| Arm | r1==r2 | sha256_T (both runs) | Bank | Verdict |
+| --- | --- | --- | --- | --- |
+| x_pin | PASS | `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` | pin | PASS |
+| x_up | PASS | `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` | unset | PASS |
+| l_pin | PASS | `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` | pin | PASS |
+| l_up | PASS | `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` | unset | PASS |
+
+n_T=128, prompts_done=4, nan=0, posture + deprecation census PASS on every leg. Verbatim
+(`/var/tmp/m9s-logs/g2-parity-500.out`, rc 0, sentinel `DONE-M6B-PARITY`):
+
+    VERDICT: PASS
+    DONE-M6B-PARITY
+
+The banks reproduce exactly under the restored args: the §498 KV fix changes nothing in the G2
+token stream — the earlier divergence was the drifted arg set.
+
+### Smoke on `f9fc8156` — G3.1 + G3.2 PASS
+
+Robust driver `b3b61e298806f00a92d6b680b672f88f` (the §498 constants-only re-bank, `.pre498`
+backup kept; BINMD5/CORETEST_MD5 = the gated fix-build md5s), one arm at a time.
+
+G3.1 — PASS (verbatim clauses, `/var/tmp/m9s-logs/g365_py.out` 23:01:24Z, rc 0):
+
+- `boot-log-chunk-7168=PASS` — boot WITHOUT `--prefill-chunk` prints
+  `prompt chunk: 7168 cells (<=256: window rows per stream; >256: N_fresh > 256 routed to BulkPrefillPass up to 7168 rows)`
+- `boot-log-engine-0.1.1=PASS` —
+  `hydragen v2 serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0`
+- `single-4k-C1-cell=PASS` — 1 cell summary
+- `cold-4k-C1-ttft<=2500ms=PASS` — p50=2392.9ms p95=2392.9ms (warmup=0, single 4096/C=1 cell)
+- `requests-complete=PASS` — ok=1/1 errors=0 refusals_503=0
+
+G3.2 — PASS (68k natural single leg, verbatim, rc 0):
+
+- `68k-leg-rc0=PASS` — rc=0 timed_out=False elapsed_s=48.6
+- `68k-leg-found=PASS` — `68k depth  50%: FOUND  (68,296 prompt tokens, 48 s)`
+
+### Card 5 — DROPPED
+
+Card 5 DROPPED (pressure_flushes 0), per §500 — this supersedes the §498 addendum's keep-in-play
+census (pre-fix g33 pressure_flushes=1).
+
+### G1 (carried, not re-run)
+
+G1 PASS on `f9fc8156` stands from §498 (verbatim, `/var/tmp/m9s-logs/g1-unit-498.log`, rc 0):
+
+    == unit: PASS (0 failures) ==
+
+### Board state after §500
+
+G1 PASS (§498, carried) · G2 PASS (this addendum, banks exact) · waves 1+4 + needle fix-leg
+certified pre-fix (stand) · G3.1/G3.2 smoke PASS on the fix build (this addendum) · G3.3/G3.4/
+G4-flood pre-fix board PASS stands (§498 addendum). **Zero-fail on the fix build.**
+
+HOLD: no merge, no tag, no ff-sync, no prune. Coordination executes the pre-authorized v0.1.1
+chain on this green; condition (a) holds — zero engine/build file edits beyond `4f87526e`, this
+addendum is docs-only.
