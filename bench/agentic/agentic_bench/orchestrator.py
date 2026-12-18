@@ -37,6 +37,30 @@ from .tokenizer_bridge import messages_token_count
 
 _seq = itertools.count(1)
 
+# Hang watchdog (ms01 v0.1.0 baseline crash, 2026-12-18): every threaded drain -
+# canary lanes, closed-cell workers, invariance workers, open-loop request threads -
+# is bounded by ONE shared wall-clock deadline of request_timeout_s + JOIN_SLACK_S
+# from drain start. The client's own socket timeout (one per read) cannot bound a
+# livelocked engine that keeps the connection alive (SSE keep-alives reset it per
+# read): this deadline does. Threads still alive at the deadline are abandoned
+# (daemon threads - Python cannot kill them) and the abandonment is RECORDED
+# (canary timeout rows + anomaly marker / abandoned counts in the summaries),
+# never silently dropped. The old per-thread join(timeout=...) waited up to the
+# full budget PER thread: hours when every lane/worker hung.
+JOIN_SLACK_S = 30.0
+
+
+def _join_all(threads: list, deadline: float) -> int:
+    """Join every thread under ONE shared wall-clock deadline: the drain stays bounded
+    even when every thread hangs. Returns the number of threads still alive at the
+    deadline - the abandoned workers the caller must record, never silently drop."""
+    alive = 0
+    for t in threads:
+        t.join(timeout=max(0.0, deadline - time.time()))
+        if t.is_alive():
+            alive += 1
+    return alive
+
 
 class RunPaths:
     """Where a run's artifacts live."""
@@ -142,6 +166,7 @@ class Orchestrator:
             guard0 = self._ctx_guard_stops
         sampler.start()
         stop = threading.Event()
+        abandoned = 0
         try:
             workers = [threading.Thread(target=self._closed_worker,
                                         args=(tag, size, C, mode, w, store, writer, stop, prefix),
@@ -150,8 +175,12 @@ class Orchestrator:
                 t.start()
             self._gate_monitor(stop, store, t_cell0, duration_gate_s)
             stop.set()
-            for t in workers:
-                t.join(timeout=cfg.run.request_timeout_s + 30)
+            # Hang watchdog: ONE shared wall-clock deadline for the whole worker drain
+            # (the old per-thread join could block the cell for C x (timeout + slack)
+            # when every worker hung). Workers still alive at the deadline are
+            # abandoned and counted in the summary - never silent.
+            deadline = time.time() + cfg.run.request_timeout_s + JOIN_SLACK_S
+            abandoned = _join_all(workers, deadline)
         finally:
             sampler.stop()
             writer.close()
@@ -162,6 +191,7 @@ class Orchestrator:
         summary["cell"] = tag
         summary["records_total"] = len(records)
         summary["records_warmup"] = len(records) - len(steady)
+        summary["workers_abandoned"] = abandoned
         with self._ctx_guard_lock:
             summary["context_guard_stops"] = self._ctx_guard_stops - guard0
         # Workload-correctness facts (needle QC, degeneracy, realized fixed size) read EVERY
@@ -452,14 +482,16 @@ class Orchestrator:
             time.sleep(0.25)
         stop.set()
         at.join(timeout=5)
-        # DRAIN: every launched request must finish before the writer closes, or a late
-        # worker would write to a closed file (and the JSONL would lose records the run
-        # counted). The timeout matches the closed-cell worker join; a hung request is
-        # daemon-threaded, so the run still ends.
+        # DRAIN: every launched request must finish before the JSONL writer closes, or
+        # a late worker would write to a closed file (and the JSONL would lose records
+        # the run counted). The drain is bounded by ONE shared wall-clock deadline (the
+        # hang watchdog, same mechanism as the closed-cell join): a hung request is
+        # daemon-threaded and is abandoned at the deadline, counted in the summary -
+        # the run never blocks for hours on it.
         with req_lock:
             pending = list(req_threads)
-        for t in pending:
-            t.join(timeout=cfg.run.request_timeout_s + 30.0)
+        deadline = time.time() + cfg.run.request_timeout_s + JOIN_SLACK_S
+        abandoned = _join_all(pending, deadline)
         sampler.stop()
         writer.close()
 
@@ -477,6 +509,7 @@ class Orchestrator:
             "error_rate": ((len(records) - len(ok)) / len(records)) if records else None,
             "offered": offered["n"], "completed": len(records),
             "jsonl_dropped": writer.dropped,
+            "requests_abandoned": abandoned,
             "completions_per_s": len(records) / span,
             "output_tokens": sum(r.get("completion_tokens") or 0 for r in records),
             "throughput_tok_s": sum(r.get("completion_tokens") or 0 for r in records) / span,
@@ -556,18 +589,39 @@ class Orchestrator:
 
         Results MERGE into canary_results[str(c)]: a later battery at the same c adds
         its sizes instead of clobbering the earlier ones (the old code replaced the
-        whole per-c dict, so the second size at a given C erased the first)."""
+        whole per-c dict, so the second size at a given C erased the first).
+
+        A battery whose lanes hit the wall-clock deadline (_canary_lanes) is marked
+        with an explicit anomaly ("lane_timeout" + the timed-out lane ids) on top of
+        its per-job status="timeout" rows: results and the report surface the hang
+        honestly instead of a silently empty battery (pass_rate None)."""
         cfg = self.cfg
         out = {}
         for size in sizes:
-            rows = self._canary_lanes(size, c)
-            out[size] = {"c": c, "rows": rows,
-                         "pass_rate": sum(1 for r in rows if r["pass"]) / len(rows) if rows else None}
+            rows, timed_out = self._canary_lanes(size, c)
+            entry = {"c": c, "rows": rows,
+                     "pass_rate": sum(1 for r in rows if r["pass"]) / len(rows) if rows else None}
+            if timed_out:
+                entry["anomaly"] = "lane_timeout"
+                entry["timed_out_lanes"] = timed_out
+            out[size] = entry
         self.canary_results.setdefault(str(c), {}).update(out)
         return out
 
-    def _canary_lanes(self, size: int, c: int) -> list:
-        """The battery (needle + QA canaries) executed on max(1, c) concurrent lanes."""
+    def _canary_lanes(self, size: int, c: int) -> tuple:
+        """The battery (needle + QA canaries) executed on max(1, c) concurrent lanes.
+
+        Hang watchdog (ms01 v0.1.0 baseline crash, 2026-12-18): the drain is bounded by
+        ONE shared wall-clock deadline (request_timeout_s + JOIN_SLACK_S from battery
+        start) - the client's per-read socket timeout cannot bound it, because a
+        livelocked engine that keeps the connection alive (SSE keep-alives) resets it
+        per read. Lanes still inside client.chat at the deadline are abandoned (daemon
+        threads) and every job they had not completed gets an explicit status="timeout"
+        row, so a hung engine fails the battery promptly with marked rows instead of
+        blocking the run for hours and returning silently empty rows (the old code's
+        join expired with zero rows appended -> pass_rate None -> the canary print
+        crashed). Returns (rows, timed_out_lanes).
+        """
         cfg = self.cfg
         prompt, code, realized = can.needle_canary(size, cfg.seed + size, self.counter)
         jobs = [("needle", [{"role": "user", "content": prompt}], 64, code, size, realized)]
@@ -575,6 +629,7 @@ class Orchestrator:
             jobs.append(("qa", [{"role": "user", "content": q}], 96, expected, size, None))
         lanes = max(1, int(c))
         rows_by_lane: list = [[] for _ in range(lanes)]
+        abandoned = [False] * lanes        # deadline passed: a late lane drops its row
         lock = threading.Lock()
 
         def lane(lid: int):
@@ -588,17 +643,45 @@ class Orchestrator:
                     row.update({"planned_tokens": sz, "realized_tokens": realized,
                                 "prompt_tokens": o.prompt_tokens})
                 with lock:
+                    if abandoned[lid]:
+                        return              # the battery already recorded a timeout row
                     rows_by_lane[lid].append(row)
 
         ts = [threading.Thread(target=lane, args=(lid,), daemon=True) for lid in range(lanes)]
+        t_start = time.time()
         for t in ts:
             t.start()
+        deadline = t_start + cfg.run.request_timeout_s + JOIN_SLACK_S
         for t in ts:
-            t.join(timeout=cfg.run.request_timeout_s + 30)
-        return [row for lane_rows in rows_by_lane for row in lane_rows]
+            t.join(timeout=max(0.0, deadline - time.time()))
+        timed_out: list = []
+        with lock:
+            timed_out = [lid for lid in range(lanes)
+                         if ts[lid].is_alive() and len(rows_by_lane[lid]) < len(jobs)]
+            for lid in timed_out:
+                abandoned[lid] = True
+                done = len(rows_by_lane[lid])
+                for family, _msgs, _mt, expected, sz, realized in jobs[done:]:
+                    row = {"family": family, "size": sz, "expected": expected, "lane": lid,
+                           "status": "timeout", "pass": False,
+                           "error": (f"canary lane abandoned at the battery deadline "
+                                     f"({cfg.run.request_timeout_s + JOIN_SLACK_S:.0f}s)"),
+                           "content_head": ""}
+                    if family == "needle":
+                        row.update({"planned_tokens": sz, "realized_tokens": realized,
+                                    "prompt_tokens": None})
+                    rows_by_lane[lid].append(row)
+        return [row for lane_rows in rows_by_lane for row in lane_rows], timed_out
 
     def compare_canaries(self, baseline: dict, current: dict) -> dict:
-        """Canary pass-rate degradation vs the C=1 baseline (per size)."""
+        """Canary pass-rate degradation vs the C=1 baseline (per size).
+
+        A comparison with no usable data - either side's pass_rate is None, or either
+        battery carries an anomaly marker (lane timeout: the engine never answered) -
+        gets drop=None, pass=False and the anomaly marker, never a coerced 0 treated
+        as a real drop (the old `or 0` silently turned "no data" into a verdict: a
+        missing baseline even claimed a vacuous OK). The print/report render such an
+        entry as UNKNOWN, never OK or DEGRADED."""
         out = {}
         for size_s, cur in current.items():
             size = int(size_s)
@@ -606,9 +689,16 @@ class Orchestrator:
             if not base:
                 continue
             tol = self.cfg.capability.canary_tolerance
-            drop = (base["pass_rate"] or 0) - (cur["pass_rate"] or 0)
-            out[size] = {"baseline_pass_rate": base["pass_rate"], "pass_rate": cur["pass_rate"],
-                         "drop": drop, "pass": drop <= tol + 1e-9}
+            base_pr, cur_pr = base.get("pass_rate"), cur.get("pass_rate")
+            anomaly = cur.get("anomaly") or base.get("anomaly")
+            no_data = base_pr is None or cur_pr is None
+            drop = None if (anomaly or no_data) else (base_pr - cur_pr)
+            entry = {"baseline_pass_rate": base_pr, "pass_rate": cur_pr,
+                     "drop": drop,
+                     "pass": bool(drop is not None and drop <= tol + 1e-9)}
+            if anomaly or no_data:
+                entry["anomaly"] = anomaly or "no_canary_data"
+            out[size] = entry
         return out
 
     # ================================================================== invariance
@@ -661,13 +751,15 @@ class Orchestrator:
               for wid in range(n_workers)]
         for t in ts:
             t.start()
-        for t in ts:
-            t.join(timeout=cfg.run.request_timeout_s + 30)
+        # Hang watchdog: ONE shared wall-clock deadline for the whole drain (as in
+        # run_closed_cell); abandoned workers are counted in the result.
+        deadline = time.time() + cfg.run.request_timeout_s + JOIN_SLACK_S
+        abandoned = _join_all(ts, deadline)
         for wid in range(n_workers):
             for i in range(len(prompts)):
                 comparisons.append(can.compare_invariance(base_texts[i], loaded[wid][i]))
         out = {"size": size, "c": cfg.capability.invariance_c, "workers": n_workers,
-               "max_inflight": inflight["max"],
+               "max_inflight": inflight["max"], "workers_abandoned": abandoned,
                **can.invariance_summary(comparisons)}
         self.invariance_results[str(size)] = out
         return out

@@ -133,7 +133,15 @@ before marginal throughput gain < 10%) and the max C meeting SLOs are computed p
 
 - **Canaries**: needle-recall + fixed QA prompts at each size; the C=1 pass is the
   baseline, and every cell's pass rate is compared against it (drop > tolerance =
-  DEGRADED in the report).
+  DEGRADED in the report). **Hang watchdog**: the battery drain (and every other
+  threaded drain: closed-cell workers, invariance workers, open-loop request threads)
+  is bounded by ONE shared wall-clock deadline of `request_timeout_s` + 30 s - the
+  client's per-read socket timeout cannot bound a livelocked engine that keeps the
+  connection alive. Lanes alive at the deadline are abandoned with explicit
+  `status="timeout"` rows + a `lane_timeout` anomaly marker (the summaries carry
+  `workers_abandoned` / `requests_abandoned` counts), and any comparison with no
+  usable data renders UNKNOWN / `n/a` - never a vacuous 0% / DEGRADED or a crash
+  (ms01 v0.1.0 baseline crash hardening, 2026-12-18).
 - **Degeneracy detectors**: repetition loops (word 6-gram x3), empty outputs,
   truncation (`finish_reason=length`), premature EOS (ended "stop" far below the
   turn's expectation). Counted per cell.
