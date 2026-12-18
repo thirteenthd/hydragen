@@ -92,6 +92,9 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168) lives with the other bulk constants
+bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
+bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
 }  // namespace hydragen
 
 namespace {
@@ -162,7 +165,7 @@ struct Options {
     // boundary the next turn needs is the one BELOW the deepest.  One boundary and every turn after the first
     // re-reads its whole prompt; three costs 3 state blocks per conversation (63 MiB each at bf16).
     int64_t prefix_cache_depth = 3;
-    int64_t prefill_chunk = 16;        // prompt cells per stream per window (0/1 = the M1a one-token arm)
+    int64_t prefill_chunk = v2_default_prefill_chunk();   // §472 fix 1: default 7168 rows; --prefill-chunk N overrides verbatim
     // §343 M4-2: the DFlash2 drafter.  ALL default-OFF: no flag, no drafter, no taps, no spec window - the
     // shipped path stays byte-identical to the pre-M4-2 binary.  --draft dflash2 + --draft-model <pack> arm
     // it; --spec K caps the verify window (T = 1 + k_draft <= K, clamped 1..8); --draft-conf P truncates the
@@ -488,8 +491,11 @@ struct Slot {
     // checkpoint over a page this slot no longer holds.  Both stay empty/zero on every un-spilled slot, so an
     // un-spilled stream's request path is the shipped path.
     std::vector<int32_t> basin_host;
-    int64_t basin_spilled = 0;
-};
+        int64_t basin_spilled = 0;
+        // §472 fix 3: the StateIOService adopt is attempted at most ONCE per request.  A failed adopt must not be
+        // retried inside the same request's bulk/window loop - that retry cycle is the 26,385-iteration livelock.
+        bool sio_adopt_attempted = false;
+    };
 
 struct Engine {
     Options o;
@@ -1557,6 +1563,24 @@ void ck_drain_res(Engine& E, const char* site) {
         std::fprintf(stderr, "v2 residency drain (§336-C2, %s): %s\n", site, gerr.c_str());
 }
 
+// §472 fix 3: the StateIOService restore pre-checks.  A 12 GB card must not take a VRAM-only restore of a
+// boundary larger than HG_BASINKV_SPILL_AFTER (the hybrid BasinKV restore that owns that case is M9-B), and
+// the restore must be fundable from the parked pool while leaving >= 512 MiB of driver headroom.  Either way
+// the caller falls back to a re-prefill instead of hunting for a free card with the pool pinned.
+static bool v2_card_12gib() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+    return v2_total_is_12gib(total_b);
+}
+
+static bool v2_sio_restore_fundable(Engine& E, const StateIOService::Restore& rs) {
+    const int64_t need = rs.logical_pages * E.n_qsa * E.geo.page_bytes;
+    const auto ps = E.pool.stats();
+    size_t dfree = 0, dtotal = 0;
+    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
+    return v2_sio_restore_fundable_bytes(need, ps.free_chunks * ps.chunk_bytes, (int64_t)(dfree >> 20));
+}
+
 // The read half: how much of this prompt is already here, and does a saved state sit at that boundary?
 // §352 M2-A: the off-lane adoption path.  The VRAM radix found nothing adoptable - the conversation's pages
 // were evicted and/or its checkpoint spilled - but the StateIOService's host RAM tier (or --park disk tier)
@@ -1566,6 +1590,7 @@ void ck_drain_res(Engine& E, const char* site) {
 // The slot ends with exactly the fields the VRAM adoption path would have set; there is no E.ckpt entry, so
 // nothing is entered in the chain - the manifest lives in the service and the pages live in the radix.
 bool state_io_adopt(Engine& E, Slot& r) {
+    r.sio_adopt_attempted = true;   // §472 fix 3: one adopt attempt per request, before any lookup or page mint
     state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
     if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) return false;
@@ -1574,16 +1599,38 @@ bool state_io_adopt(Engine& E, Slot& r) {
     const int64_t cap = (r.prompt_tokens - 1) / P;   // never adopt the whole prompt (the answer-token law)
     if (rs.logical_pages > cap) return false;        // a manifest deeper than the cap is not this boundary
     if (rs.pos_next != rs.logical_pages * P) return false;
+    // §472 fix 3: pre-checks before minting a single VRAM page.  On a 12 GB card a boundary larger than
+    // HG_BASINKV_SPILL_AFTER belongs to the hybrid BasinKV restore (M9-B), not a VRAM-only restore; and a
+    // restore the parked pool cannot fund while leaving >= 512 MiB of driver headroom would pin the card at
+    // the floor and re-create the livelock it exists to kill.  Both fall through to a re-prefill.
+    if (v2_card_12gib() && E.basin_spill_after > 0
+        && rs.logical_pages * P > E.basin_spill_after) return false;
+    if (!v2_sio_restore_fundable(E, rs)) return false;
     std::vector<PageId> fresh;
-    if (!E.state_io.restore_pages(E.kv, rs, E.ex.stream(), fresh)) return false;
+    if (!E.state_io.restore_pages(E.kv, rs, E.ex.stream(), fresh)) {
+        // §472 fix 3: a refused/partial restore must not leave the card pinned at the floor - the same
+        // refcount-0-only chain the bulk pass uses before its fallback re-prefill.
+        E.radix.prune(E.kv);
+        E.kv.evict_cached(E.kv.slots_free_cached());
+        { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
+        return false;
+    }
     if ((int64_t) fresh.size() != rs.logical_pages * Q) {
         for (PageId pg : fresh) E.kv.release_page(pg);
+        E.radix.prune(E.kv);
+        E.kv.evict_cached(E.kv.slots_free_cached());
+        { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
         return false;
     }
     std::vector<PageId> pages(fresh.size(), kNoPage);
     std::vector<uint64_t> keys(fresh.size(), 0);
     uint64_t parent = 0;
     int64_t sealed_n = 0;
+    auto reclaim_card = [&]() {
+        E.radix.prune(E.kv);
+        E.kv.evict_cached(E.kv.slots_free_cached());
+        { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
+    };
     auto unwind = [&](int64_t upto_n) {
         for (int64_t idx = 0; idx < upto_n; ++idx)
             if (pages[(size_t) idx] != kNoPage)
@@ -1598,7 +1645,7 @@ bool state_io_adopt(Engine& E, Slot& r) {
                                                    fresh[(size_t) (i * Q + q)], deduped);
             const size_t idx = (size_t) (i * Q + q);
             keys[idx] = key;
-            if (owner == kNoPage) { unwind(sealed_n); return false; }
+            if (owner == kNoPage) { unwind(sealed_n); reclaim_card(); return false; }
             pages[idx] = owner;
             ++sealed_n;
         }
@@ -1606,6 +1653,7 @@ bool state_io_adopt(Engine& E, Slot& r) {
     }
     if (!E.hook.load_state(r.id, rs.state_block.data(), rs.pos_next, E.ex.stream())) {
         unwind(sealed_n);
+        reclaim_card();
         return false;
     }
     r.sealed = std::move(pages);
@@ -1672,8 +1720,11 @@ bool ck_adopt(Engine& E, Slot& r) {
         give_back(0);
         // §352 M2-A: the VRAM tier has nothing adoptable.  Under the StateIOService posture the off-lane tier
         // may still hold this conversation's boundary - ask it before falling back to a full re-prefill.
-        if (E.state_io_on) return state_io_adopt(E, r);
-        return false;
+        if (E.state_io_on && !r.sio_adopt_attempted) {
+                    r.sio_adopt_attempted = true;   // §472 fix 3: at most one SIO adopt attempt per request
+                    return state_io_adopt(E, r);
+                }
+                return false;
     }
     if (prefix_trace())
         std::fprintf(stderr, "prefix hit: slot %lld prompt %lld radix_pages %lld adopted_pages %lld adopted_cells "
@@ -1878,24 +1929,39 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // unpinned cached KV chunks are evicted first: `evict_cached` only ever takes refcount==0 slots, so pinned
     // prefix checkpoints are never touched.  HG_VRAM_ELASTIC=0: this block never runs.
     if (vram_elastic()) {
-        int64_t active_count = 0;
-        for (const auto& s2 : E.slots) if (s2.active) ++active_count;
-        auto& xc = E.mc.experts();
-        if (active_count <= 1 && xc.valid() && xc.segmented() && xc.mapped_bytes() < xc.full_bytes()) {
-            const int64_t want_bytes = xc.full_bytes() - xc.mapped_bytes();
-            if (active_count == 0) {
-                const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
-                E.kv.evict_cached((want_bytes + page_bytes - 1) / page_bytes);
+            int64_t active_count = 0;
+            for (const auto& s2 : E.slots) if (s2.active) ++active_count;
+            auto& xc = E.mc.experts();
+            // §472 fix 2: the grow-back also fires when the mapped tier is under the --batch auto admission floor
+            // (even with several streams still active) - the floor is the admission policy, so growing back to it
+            // is what lets the next request in.  HG_ADMIT_MIN_TIER_MIB=0 keeps the old <=1-active-only law.
+            const bool below_floor = xc.valid() && E.admit_min_tier_mib > 0
+                && xc.mapped_bytes() < ((int64_t) E.admit_min_tier_mib << 20);
+            if (xc.valid() && xc.segmented() && xc.mapped_bytes() < xc.full_bytes()
+                && (active_count <= 1 || below_floor)) {
+                const int64_t want_bytes = xc.full_bytes() - xc.mapped_bytes();
+                if (active_count == 0) {
+                    const int64_t page_bytes = E.geo.page_bytes > 0 ? E.geo.page_bytes : 1;
+                    E.kv.evict_cached((want_bytes + page_bytes - 1) / page_bytes);
+                } else if (below_floor) {
+                    // §472 fix 2: with a stream live and the tier under the floor, grow only after a refcount-0-only
+                    // reclaim - land retired state-io claims, drop filed keys whose slots are gone, unmap refcount-0
+                    // KV groups, and hand the parked chunks to the driver so the grow sees the driver bytes.  No
+                    // pinned checkpoint page is touched.
+                    state_io_reap(E);
+                    E.radix.prune(E.kv);
+                    E.kv.evict_cached(E.kv.slots_free_cached());
+                    { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }
+                }
+                E.pool.release_free(want_bytes);
+                std::string gerr;
+                // §336-C2 (3): growing the tier moves the slots a residency batch may be writing.  Land it first.
+                ck_drain_res(E, "grow-back");
+                if (!E.hook.try_grow_expert_tier(512ll << 20, 128ll << 20, E.ex.stream(), gerr))
+                    std::fprintf(stderr, "v2 vram grow-back (§336-B2): failed: %s\n", gerr.c_str());
+                pp_refresh_b(E);   // §351 refresh point (c): grow-back moved the owner's residency map
             }
-            E.pool.release_free(want_bytes);
-            std::string gerr;
-            // §336-C2 (3): growing the tier moves the slots a residency batch may be writing.  Land it first.
-            ck_drain_res(E, "grow-back");
-            if (!E.hook.try_grow_expert_tier(512ll << 20, 128ll << 20, E.ex.stream(), gerr))
-                std::fprintf(stderr, "v2 vram grow-back (§336-B2): failed: %s\n", gerr.c_str());
-            pp_refresh_b(E);   // §351 refresh point (c): grow-back moved the owner's residency map
         }
-    }
 }
 
 // ------------------------------------------------------------------ stdin
@@ -2178,6 +2244,16 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
 }
 
 // ------------------------------------------------------------------ bulk prefill (M1b STEP 2, §326)
+// §472 fix 3: the non-headroom bulk_open recovery.  A cublasCreate/CUDA exhaustion must not fall through to
+// the window drip at an exhausted card: hand the parked pool chunks and refcount-0 KV to the driver, prune the
+// radix, and retry the open ONCE.  False = still down; the caller then refuses structurally.
+static bool v2_bulk_open_recover_once(Engine& E, int64_t want_open, std::string& err) {
+    state_io_reap(E);                                   // §358 (c): land retired state-io claims
+    E.radix.prune(E.kv);                                // drop filed keys whose slots are gone
+    E.kv.evict_cached(E.kv.slots_free_cached());         // refcount-0 KV groups only
+    { const auto ps = E.pool.stats(); E.pool.release_free(ps.free_chunks * ps.chunk_bytes); }  // parked chunks -> driver
+    return E.hook.bulk_open(want_open, err);
+}
 // Routes any active slot with N_fresh = prompt_tokens - pos > 256 (when --prefill-chunk > 256) through
 // CompositionHook::bulk_prefill up to the deepest 64-token page boundary below prompt_tokens, sealing
 // pages AFTER each chunk writes them, saving the conversation checkpoint at that boundary, and leaving
@@ -2242,7 +2318,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
     const bool pd = prime_diag();
     const double pr_o0 = pd ? now_ms() : 0.0;
-    const bool opened = E.hook.bulk_open(want_open, E.err);
+    bool opened = E.hook.bulk_open(want_open, E.err);
     if (pd) r.pr_open += now_ms() - pr_o0;   // §336-C1 (5): the pass's buffers + the tier release
     if (v2_tele()) {
         const double ms = now_ms() - tele_o0;
@@ -2251,29 +2327,44 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                      (long long) want_open, ms, E.hook.tier_released() ? 1 : 0);
         std::fflush(stderr);
     }
+    if (!opened && E.err.rfind("OVERLOADED bulk headroom", 0) != 0) {
+        // §472 fix 3: a non-headroom bulk_open failure (cublasCreate failed / CUDA exhaustion) is not a
+        // licence to drip the prompt through the window path - at an exhausted card that drip dies in the
+        // same place and the next bulk dies again.  Reclaim the driver-visible pool once, retry the open once,
+        // and only then refuse structurally.
+        std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
+                     (long long) want_open, E.err.c_str());
+        std::fflush(stderr);
+        std::string rerr;
+        opened = v2_bulk_open_recover_once(E, want_open, rerr);
+        if (!opened) {
+            std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) retry failed (%s); refusing\n",
+                         (long long) want_open, rerr.c_str());
+            std::fflush(stderr);
+            trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
+            std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
+            std::fflush(stdout);
+            ++E.refused; ++E.refused_bulk;
+            return false;
+        }
+    }
     if (!opened) {
         // §349 M3-3 P3: a headroom refusal is a STRUCTURED refusal of this request, not a licence to drip the
         // prompt through the window path - under a flood the window path holds the card at the same floor and
         // the next bulk dies in the same place.  The caller's pass-level bulk_close (did_bulk is set before the
         // call) is what closes the hook cleanly here, and end_slot("error") retires the slot's pages, so the
-        // refusal leaves 0 leaks.  Any OTHER bulk_open failure keeps the shipped fall-through untouched.
-        if (E.err.rfind("OVERLOADED bulk headroom", 0) == 0) {
-            size_t f_h = 0, t_h = 0;
-            if (cudaMemGetInfo(&f_h, &t_h) != cudaSuccess) f_h = 0;
-            const int64_t need_mib = v2_bulk_min_free_mib();
-            trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
-            std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
-                        f_h >> 20, (long long) need_mib);
-            std::fflush(stdout);
-            ++E.refused; ++E.refused_bulk;
-            return false;
-        }
-        std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); falling back to window path\n",
-                     (long long) want_open, E.err.c_str());
-        std::fflush(stderr);
-        return true;   // non-fatal: caller falls through to run_window
-    }
-    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+        // refusal leaves 0 leaks.
+        size_t f_h = 0, t_h = 0;
+        if (cudaMemGetInfo(&f_h, &t_h) != cudaSuccess) f_h = 0;
+        const int64_t need_mib = v2_bulk_min_free_mib();
+        trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
+        std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
+                    f_h >> 20, (long long) need_mib);
+        std::fflush(stdout);
+        ++E.refused; ++E.refused_bulk;
+                return false;
+            }
+            const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "v2 serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -2782,23 +2873,44 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     const bool pd = prime_diag();
     const double tele_o0 = v2_tele() ? now_ms() : 0.0;
     const double pr_o0 = pd ? now_ms() : 0.0;
-    const bool opened = E.hook.bulk_open(want_open, E.err);
-    const double open_ms = pd ? now_ms() - pr_o0 : 0.0;
-    if (pd) for (Slot* r : pend) r->pr_open += open_ms;   // one open serves the wave; every slot carries it
-    if (v2_tele()) {
-        const double ms = now_ms() - tele_o0;
-        E.ms_bulk_open_sum += ms; ++E.bulk_opens;
-        std::fprintf(stderr, "v2 tele bulk_open(%lld): %.1f ms (tier released inside: %d)\n",
-                     (long long) want_open, ms, E.hook.tier_released() ? 1 : 0);
-        std::fflush(stderr);
-    }
-    if (!opened) {
-        std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
-                     (long long) want_open, E.err.c_str());
-        std::fflush(stderr);
-        for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
-        return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
-    }
+    bool opened = E.hook.bulk_open(want_open, E.err);
+        const double open_ms = pd ? now_ms() - pr_o0 : 0.0;
+        if (pd) for (Slot* r : pend) r->pr_open += open_ms;   // one open serves the wave; every slot carries it
+        if (v2_tele()) {
+            const double ms = now_ms() - tele_o0;
+            E.ms_bulk_open_sum += ms; ++E.bulk_opens;
+            std::fprintf(stderr, "v2 tele bulk_open(%lld): %.1f ms (tier released inside: %d)\n",
+                         (long long) want_open, ms, E.hook.tier_released() ? 1 : 0);
+            std::fflush(stderr);
+        }
+        if (!opened && E.err.rfind("OVERLOADED bulk headroom", 0) != 0) {
+            // §472 fix 3: same non-headroom recovery as the per-slot path - a cublasCreate/CUDA exhaustion must
+            // not fall back to the window drip at an exhausted card.  Reclaim once, retry the open once, then
+            // refuse structurally and retire the wave's slots through the caller's error path.
+            std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
+                         (long long) want_open, E.err.c_str());
+            std::fflush(stderr);
+            std::string rerr;
+            opened = v2_bulk_open_recover_once(E, want_open, rerr);
+            if (!opened) {
+                std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) retry failed (%s); refusing\n",
+                             (long long) want_open, rerr.c_str());
+                std::fflush(stderr);
+                trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
+                std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
+                std::fflush(stdout);
+                ++E.refused; ++E.refused_bulk;
+                for (Slot* r : pend) r->co_staged = false;
+                return false;
+            }
+        }
+        if (!opened) {
+            std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
+                         (long long) want_open, E.err.c_str());
+            std::fflush(stderr);
+            for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
+            return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
+        }
     const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "v2 serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
