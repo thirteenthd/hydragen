@@ -28,7 +28,9 @@ from agentic_bench.tokenizer_bridge import HeuristicCounter
 class GateMonitor(unittest.TestCase):
     """The steady gate is an OR: >= min_steady_requests OR >= min_steady_s ends the cell
     (the owner-approved design: "steady >= 5 min OR >= 200 requests"). Both paths must
-    fire, and a duration_gate (burst/soak windows) must override both."""
+    fire, and a duration_gate (burst/soak windows) must override both. The TIME gate
+    measures STEADY-PHASE seconds: its clock starts at the first record beyond warmup
+    (steady_n == 1), and it never fires while the cell is still in warmup."""
 
     def _orch(self, d: str) -> Orchestrator:
         cfg = smoke_preset(BenchConfig())
@@ -40,11 +42,33 @@ class GateMonitor(unittest.TestCase):
             orch = self._orch(d)
             orch.cfg.run.min_steady_requests = 10_000_000     # unreachable
             orch.cfg.run.min_steady_s = 0.4
-            stop, store = threading.Event(), RecordStore()
+            stop, store = threading.Event(), RecordStore(warmup=2)
+            for _ in range(3):                                # 2 warmup + 1 steady: the
+                store.add({"t_start": time.time()})          # time clock starts here
             t0 = time.time()
             orch._gate_monitor(stop, store, t0, 0.0)
             self.assertTrue(stop.is_set())
             self.assertLess(time.time() - t0, 5.0)            # ended by the time gate
+
+    def test_time_gate_never_fires_during_warmup(self):
+        # Regression (ms01 v0.1.0 smoke): the old gate measured min_steady_s from CELL
+        # start, so a slow engine tripped it mid-warmup and every cell ended with zero
+        # steady records. With steady_n == 0 the time gate must wait for steady data.
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d)
+            orch.cfg.run.min_steady_requests = 10_000_000     # unreachable
+            orch.cfg.run.min_steady_s = 0.3
+            orch.cfg.run.warmup_requests = 2
+            stop, store = threading.Event(), RecordStore(warmup=2)
+            for _ in range(2):                                # warmup only: steady_n == 0
+                store.add({"t_start": time.time()})
+            t = threading.Thread(target=orch._gate_monitor,
+                                 args=(stop, store, time.time(), 0.0), daemon=True)
+            t.start()
+            t.join(timeout=1.5)
+            self.assertFalse(stop.is_set())                   # mid-warmup: the gate waits
+            stop.set()
+            t.join(timeout=2.0)
 
     def test_request_gate_ends_the_cell(self):
         with tempfile.TemporaryDirectory() as d:
@@ -71,6 +95,48 @@ class GateMonitor(unittest.TestCase):
             orch._gate_monitor(stop, store, t0, duration_gate_s=0.3)
             self.assertTrue(stop.is_set())
             self.assertLess(time.time() - t0, 5.0)
+
+
+class SlowEngineSteadyGate(unittest.TestCase):
+    """Regression for the ms01 v0.1.0 baseline defect (run 20261218-015322_v010-smoke):
+    the steady TIME gate measured min_steady_s from CELL start, so on a slow engine
+    (~37 s/request at 4k C=1) the default 300 s gate tripped at request ~8 - all
+    warmup - and every low-C cell ended with ZERO steady records (summary requests=0,
+    throughput=0, SLO=PASS on empty data).
+
+    The cell below runs ~0.6 s/request against the mock's EXISTING latency knobs
+    (prefill_ms_per_1k; no mock-server change, defaults untouched): warmup_requests=2
+    so the warmup phase (~1.3 s) outlasts min_steady_s (1.0 s), and min_steady_requests
+    is unreachable so only the STEADY-PHASE time gate can end the cell. Before the fix
+    the cell ends at t=min_steady_s with zero steady records; after it, the clock starts
+    at the first steady record and the cell accumulates steady data."""
+
+    def test_slow_engine_still_reaches_steady_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            handle, base = make_server(port=0, tok_delay_ms=0.0, prefill_ms_per_1k=150.0)
+            try:
+                cfg = smoke_preset(BenchConfig())
+                cfg.base_url = base
+                cfg.run.warmup_requests = 2
+                cfg.run.min_steady_requests = 10_000          # unreachable: the TIME gate binds
+                cfg.run.min_steady_s = 1.0                    # > warmup phase, binds in steady
+                client = Client(base, timeout_s=60.0)
+                paths = RunPaths(d, "slow-gate")
+                orch = Orchestrator(cfg, client, HeuristicCounter(4.0), paths)
+                s = orch.run_closed_cell("fixed-4k-C1-closed", 4096, 1, "fixed", 0)
+                # the unfixed gate ended this cell mid-warmup with zero steady records
+                self.assertGreaterEqual(s["requests"], 1,
+                                        "steady records must accumulate before the gate ends the cell")
+                self.assertLess(s["requests"], cfg.run.min_steady_requests)   # the TIME gate bound it
+                self.assertEqual(s["records_warmup"], cfg.run.warmup_requests)
+                with open(paths.cell_jsonl("fixed-4k-C1-closed", 0), encoding="utf-8") as f:
+                    rows = [json.loads(ln) for ln in f if ln.strip()]
+                steady = [r for r in rows if r.get("phase") == "steady"]
+                self.assertTrue(steady, "the JSONL must carry steady records")
+                self.assertTrue(all(r["status"] == "ok" for r in rows),
+                                "a slow engine is not an erroring engine")
+            finally:
+                handle.stop()
 
 
 class SmokeAgainstMock(unittest.TestCase):
