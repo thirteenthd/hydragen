@@ -19,7 +19,7 @@ from agentic_bench import report as report_mod
 from agentic_bench import workload as wl
 from agentic_bench.client import Client, Outcome
 from agentic_bench.config import BenchConfig, smoke_preset
-from agentic_bench.metrics import RecordStore
+from agentic_bench.metrics import RecordStore, summarize
 from agentic_bench.mock_server import make_server
 from agentic_bench.orchestrator import Orchestrator, RunPaths
 from agentic_bench.tokenizer_bridge import HeuristicCounter
@@ -390,6 +390,80 @@ class RecordDegeneracyShape(unittest.TestCase):
             outcome = Outcome(status="ok", finish_reason="stop", completion_tokens=0)
             deg = self._rec(orch, outcome)["degeneracy"]
             self.assertTrue(deg["empty"])
+
+
+class SseRefusalAccounting(unittest.TestCase):
+    """The accounting end of the in-stream-SSE-error fix (owner GO e684, ms01 stage-1
+    baseline 20261218-025730_v010-baseline-4k): a refusal the engine delivers as an
+    in-stream error chunk (client status "error:503") must be counted as a refusal -
+    never as a normal completion, never as degeneracy.empty, never as a wrong needle
+    answer - while genuine empty completions still are."""
+
+    OVERLOAD_MSG = "OVERLOADED vram floor (tier=4616MiB min=4795MiB need=100MiB)"
+
+    def _orch(self, d: str, client=None) -> Orchestrator:
+        cfg = smoke_preset(BenchConfig())
+        return Orchestrator(cfg, client or Client("http://127.0.0.1:1"),
+                            HeuristicCounter(4.0), RunPaths(d, "sse-refusal"))
+
+    def _rec(self, orch: Orchestrator, outcome: Outcome, needle: str = "") -> dict:
+        turn = wl.TurnSpec("reason", 400, "think step by step", needle=needle)
+        return orch._record("c", 4096, 1, "growth", 0, 0, 0, turn, outcome, time.time(), None)
+
+    def test_workload_lane_classification_refused_vs_empty_vs_ok(self):
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d)
+            refused = self._rec(orch, Outcome(status="error:503", error=self.OVERLOAD_MSG),
+                                needle="INCAB12CDE")
+            empty_ok = self._rec(orch, Outcome(status="ok", finish_reason="stop",
+                                               completion_tokens=0))
+            good = self._rec(orch, Outcome(status="ok", finish_reason="stop",
+                                           completion_tokens=500, content="INCAB12CDE"),
+                             needle="INCAB12CDE")
+            wrong = self._rec(orch, Outcome(status="ok", finish_reason="stop",
+                                            completion_tokens=500, content="no code here"),
+                              needle="INCAB12CDE")
+            # a refusal carries no degeneracy flag and no needle verdict: it is neither
+            # an empty completion nor a wrong answer
+            self.assertEqual(refused["status"], "error:503")
+            self.assertNotIn("degeneracy", refused)
+            self.assertNotIn("needle", refused)
+            self.assertIsNone(refused["finish_reason"])
+            # a genuinely empty completion is still flagged empty
+            self.assertTrue(empty_ok["degeneracy"]["empty"])
+            # needle verdicts exist only for delivered responses
+            self.assertTrue(good["needle_ok"])
+            self.assertFalse(wrong["needle_ok"])
+            s = summarize([refused, empty_ok, good, wrong], {"cell": "c"})
+            self.assertEqual(s["requests"], 4)
+            self.assertEqual(s["requests_ok"], 3)            # refusals are not completions
+            self.assertEqual(s["refusals"], 1)
+            self.assertEqual(s["refusals_503"], 1)
+            self.assertAlmostEqual(s["error_rate"], 0.25)    # refusals count toward it
+            self.assertEqual(s["degeneracy"]["empty"], 1)    # only the genuine empty
+            self.assertEqual(s["needle"]["checked"], 2)      # the refused needle: not judged
+            self.assertEqual(s["needle"]["ok"], 1)
+            self.assertAlmostEqual(s["needle"]["rate"], 0.5)
+            self.assertEqual(s["finish_reasons"], {"?": 1, "stop": 3})  # not "empty"
+
+    def test_canary_lanes_record_refusals_as_refusals(self):
+        # a refused canary lane is a refusal recorded on the row, not a wrong answer:
+        # pre-fix the row claimed status "ok" with empty content (indistinguishable
+        # from a model that answered wrong).
+        msg = self.OVERLOAD_MSG
+
+        class RefusingClient:
+            def chat(self, msgs, max_tokens, **kw):
+                return Outcome(status="error:503", error=msg)
+
+        with tempfile.TemporaryDirectory() as d:
+            orch = self._orch(d, client=RefusingClient())
+            res = orch.run_canary_battery([4096], c=1)
+            rows = res[4096]["rows"]
+            self.assertEqual(len(rows), 5)                   # needle + 4 QA canaries
+            self.assertTrue(all(r["status"] == "error:503" for r in rows), rows)
+            self.assertFalse(any(r["pass"] for r in rows))
+            self.assertEqual(res[4096]["pass_rate"], 0.0)
 
 
 class DegenerateAndErrorPaths(unittest.TestCase):
