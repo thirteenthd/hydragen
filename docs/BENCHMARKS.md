@@ -28,7 +28,7 @@
 | 8 | 33.8 | 1.67 | 4.64 | 9.85 | 10.89 | 366.0 | 85.644% | 0% | FAIL |
 | 16 | 45.6 | 4.81 | 3.54 | 5.86 | 5.86 | 111.8 | 96.098% | 12.5% | FAIL |
 
-Knee (diminishing returns): C=1. Max C meeting SLO: none (0 of 30 matrix cells). The C=1 err 2.128% is a single non-refusal error in growth-4k-C1 repeat 2; C=1 cache 81.2% is prefix-cache reuse across the 3 repeats. Per-cell TTFT p95 at C=1: fixed 2.12–2.45 s, growth 2.66–2.81 s — the 2.0 s line is unmet even at C=1 in the honest run.
+Knee (diminishing returns): C=1. Max C meeting SLO: none (0 of 30 SLO-evaluated cells; 0 of 32 executed — the 2 warm-cold rows carry no SLO). The C=1 err 2.128% is a single non-refusal error in growth-4k-C1 repeat 2; C=1 cache 81.2% is prefix-cache reuse across the 3 repeats. Per-cell TTFT p95 at C=1: fixed 2.12–2.45 s, growth 2.66–2.81 s — the 2.0 s line is unmet even at C=1 in the honest run.
 
 ### 8k, all arms (steady values, r = 1; canary = per-cell battery verdict)
 
