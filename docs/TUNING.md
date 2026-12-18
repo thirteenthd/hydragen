@@ -61,6 +61,9 @@ All major optimizations engage automatically in `v0.1.0`:
   `hydragen v2 pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)`
 - Add DFlash2 speculative decoding for interactive single-stream and low-concurrency speed:
   `--draft dflash2 --draft-model <path-to-dflash2-pack> --spec 4`
+- Measured `v0.1.0` recommended posture for this box (live RTX 3090, Qwen3.8-Flash-Next-IQ3_S):
+  `--tier-mib 16384 --vram-reserve-mib 1536 --draft dflash2 --spec 6 --draft-conf 0.50`
+  (auto tier-keep + hybrid pool threading certified on this geometry: 265x KV refill, 7 pool workers, C=1 ~55.8 tok/s with DFlash2 — see `docs/reports/report-m6-windows.md`)
 
 ### Profile C — Constrained Host RAM (32 GB–48 GB) or Multi-Service Host
 

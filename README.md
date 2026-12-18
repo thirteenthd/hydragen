@@ -25,7 +25,7 @@ HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_v2_serv
 
 ## Benchmarks
 
-> **Status (`v0.1.0`):** End-to-end throughput, TTFT, TPOT, warm-vs-cold cache, soak, and capability/invariance numbers for `v0.1.0` will be published once the new multi-turn agentic concurrency benchmark suite (`bench/agentic/`) finishes validation and runs against the `v0.1.0` release build.
+> **Status (`v0.1.0`):** The multi-turn agentic concurrency benchmark suite (`bench/agentic/`) ships in this release; end-to-end throughput, TTFT, TPOT, warm-vs-cold cache, soak, and capability/invariance numbers for `v0.1.0` will be published once it runs against the release build. Engine-level gate numbers (Gate 1 suite, byte-parity legs, and the ms01 all-ON board: PRIME 2010.4 tok/s prefill, C=4 fleet 77.6 tok/s, canary 5/5, zero refusals) are in `docs/reports/report-m6-release.md`.
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verification commands, and links to per-milestone engineering reports (`docs/reports/`) and archived `v0.0.2` measurements (`docs/archive/`).
 
