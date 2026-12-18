@@ -1,180 +1,166 @@
-# HydraGen — massive MoE models, a live fleet of deep chats, on consumer 12 GB GPUs
+# HydraGen
 
-### Eight 100,000-token conversations live at once. Two answering at a time. All of them interactive. On the GPU already in your desktop.
+**High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-![context per chat: 131k tokens](https://img.shields.io/badge/context_per_chat-131k_tokens-2f81f7) ![hosted 100k-deep chats: 8](https://img.shields.io/badge/hosted_100k_deep_chats-8_measured-2f81f7) ![batched decode: 2-up](https://img.shields.io/badge/batched_decode-2up-2f81f7) ![warm resume at 100k depth: ~2 s](https://img.shields.io/badge/warm_resume_at_100k-~2_s-2f81f7) ![idle chat return: 0.1 MiB](https://img.shields.io/badge/idle_chat_return-0.1_MiB-2f81f7) [![notarized experiments: 183](https://img.shields.io/badge/notarized_experiments-183_incl._failures-6e7681)](docs/CHANGES.md)
+HydraGen `v0.1.0` is a clean-sheet C++/CUDA serving engine (`hydragen_v2_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
-Every number measured on one RTX 3080 Ti and quality-gated before it counted;
-the naive tier moves ~2 GiB to return an idle chat. No multi-GPU. No
-datacenter card. No answer-quality compromise.
+---
 
-One fleet of agent sessions, each holding a ~100k-token conversation, on one
-RTX 3080 Ti (12 GB). Same benchmark, run **before** and **after** HydraGen's
-concurrency features: *Before* is the stock approach (RAM cache + full-copy
-disk tier, shallow resume); *After* is this repo's stack (park-disk tier +
-shared-view restores + deep resume + CoW parks). Every number client-side,
-every arm needle-checked[^run10].
+## Why HydraGen
 
-| Metric | C=4 before | C=4 after | C=8 before | C=8 after |
-|---|---|---|---|---|
-| wall time | 501 s | **317 s** | 951 s | **548 s** |
-| warm turn TTFT p50 | 48.0 s | **6.9 s** | 41.0 s | **21.2 s** |
-| warm decode p50 | 8.0 tok/s | **24.6 tok/s** | 13.8 tok/s | **17.9 tok/s** |
-| turns losing their parked prefix | 5 of 20 | **1 of 20** | 7 of 40 | **1 of 48** |
-| tokens wasted re-prefilling lost history | 505k | **~180k** | 712k | **~200k** |
+Running a 100B-class MoE model on a 12 GB–24 GB GPU has two bottlenecks:
 
-What that means in practice, at ~100k-token depth on a 12 GB card:
+1. **Weights don't fit in VRAM.** Routed experts live in host RAM or on NVMe and stream into a dynamic VRAM expert cache on demand.
+2. **Concurrent long-context conversations blow out both VRAM and scheduling.** Manually tuning fixed batch sizes for long contexts either leaves the GPU underutilized or crashes with OOM as sessions grow.
 
-- **One to two deep agent sessions: comfortable.** Warm turns 2-3 s, decode
-  60-94 tok/s per stream.
-- **Four deep sessions: interactive.** ~7 s warm turns at ~25 tok/s decode —
-  the same arm cost ~48 s per warm turn before these features landed.
-- **Eight deep sessions: workable.** ~21 s warm turns (queue-bound at this
-  depth), ~18 tok/s decode. Cold admission in an 8-way burst still costs
-  ~100 s — that is prefill physics, not a cache failure.
-- Peak single-stream decode (~70-100 tok/s at 100k depth) is unaffected by any
-  tier machinery.
-- Append-only history is the contract: edit mid-history and you pay the full
-  ~40 s re-prefill. These are measurements on one hardware class (12 GB
-  Ampere, single NVMe), not a product promise.
+HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_v2_serve`) built for automatic, memory-aware concurrency:
 
-## Why this exists
+- **Automatic Concurrency Batching — Just Set Your Context Window:** With `--batch auto` enabled by default, the **only sizing parameter you need to pick is `--max-context`** (e.g., `131072`). HydraGen automatically derives safe concurrency up to 16 active slots from your GPU's available VRAM, calibrates an admission floor, guards bulk-prefill headroom, coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches into 2-lane CUDA-graphed ping-pong decode when 4+ streams run concurrently (`HG_PINGPONG=1`), and applies clean HTTP `429`/`503` backpressure when saturated — no manual batch-size tuning required.
+- **Elastic VRAM & Paged KV (`VramPool` + `PagedKV` + `BasinKV`):** Full 131k-token contexts per stream with active-stream host KV spill (`HG_BASINKV=1`), automatic demand-aware prefill tier borrowing, and host/disk conversation parking (`HG_STATE_IO=1`).
+- **Speculative Decoding:** Native DFlash2 drafter integration (`--draft dflash2 --draft-model <pack>`) with graphed verification.
+- **Cross-Platform & Hybrid-CPU Aware:** Full CUDA-graph decode/verify support on both Linux and Windows, automatic P-core affinity and worker sizing on hybrid CPUs (`--pool-affinity auto`, `--threads` / `HG_POOL_THREADS`), and an opt-in hybrid pinned-hot + mmap-cold host expert tier (`HG_HOST_EXPERT_MODE=hybrid`) for memory-constrained hosts.
+- **Configuration & Live Telemetry:** Clean `HG_*` environment controls, OpenAI-compatible HTTP API, live Monitor dashboard (`/`), `/metrics` JSON, `/health`, and Prometheus export.
 
-**The goal is more live conversations, not one faster request.** Many
-users (or many cooperating agents) each keeping a long, growing chat — tens of
-thousands of tokens deep — on one small consumer graphics card. The datacenter
-answer (buy a bigger card, or several) is off the table by design.
+---
 
-A model of this class doesn't fit in 12 GB to begin with — that half is solved
-by streaming model pieces in from disk as they are needed. The real squeeze is
-*conversation memory*: one 100k-token chat wants about 2 GB of fast memory, a
-dozen want over 20 GB, and the card has 12 GB total — shared with the model
-itself.
+## Benchmarks
 
-**Our answer: never duplicate what you already have.** Chats that share
-content — the same instructions, the same agent's earlier turns, a forked
-conversation — share that stored memory instead of paying for it once per
-chat. Idle chats are put away as small deltas that point at what they have in
-common with their siblings, first into system memory, then onto disk. A
-returning chat comes back for 0.1 MiB of reading instead of ~2 GB, because its
-shared parts were never actually thrown away — and it resumes at the deepest
-point it had remembered, not by rereading its own history. Those rules are
-what turn "this fleet does not fit" into "this fleet fits at 97%", and make
-four and eight deep chats interactive instead of impossible.
+> **Status (`v0.1.0`):** End-to-end throughput, TTFT, TPOT, warm-vs-cold cache, soak, and capability/invariance numbers for `v0.1.0` will be published once the new multi-turn agentic concurrency benchmark suite (`bench/agentic/`) finishes validation and runs against the `v0.1.0` release build.
 
-**How is that possible?** Session forks with ref-counted memory pages, a
-cross-boot disk tier, restores that re-attach shared parts instead of copying,
-deepest-checkpoint resume, and eviction rules that refuse to drop anything
-still in use — plus the closed-negative experiments we publish too. Built on
-top of [Strata](https://github.com/Niko1221/Strata), which already streams
-disk-backed MoE experts; our contribution is concurrency funded by deleting
-duplication. The full layer map: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verification commands, and links to per-milestone engineering reports (`docs/reports/`) and archived `v0.0.2` measurements (`docs/archive/`).
 
-## Where everything lives
+---
 
-| Read this | For |
-|---|---|
-| [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | the layers, the knobs, the eviction rules |
-| [docs/MILESTONES.md](docs/MILESTONES.md) | every milestone marker (M-C10c, forkb4, b3a…) defined with outcome and progression |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | methodology, every measurement table, how to reproduce them |
-| [docs/MODELS.md](docs/MODELS.md) | model files: what to get, where it comes from, one-command fetch via Strata setup |
-| [docs/CHANGES.md](docs/CHANGES.md) | the journey: 183 notarized entries, newest first — reads bottom-up from day one |
-| [docs/FINAL_REPORT.md](docs/FINAL_REPORT.md) | the Nov-12 program snapshot (pre-disk-tier era) |
-| [docs/laws/](docs/laws/) | engineering laws distilled the hard way |
-| `engine/` | our fork of [Strata](https://github.com/Niko1221/Strata) (MIT): v0.2.13 + the full M-C1→M-C10 chain (tip: M-C10c); per-piece classification in [docs/UPSTREAM_DELTA.md](docs/UPSTREAM_DELTA.md) |
-| [docs/UPSTREAM_DELTA.md](docs/UPSTREAM_DELTA.md) | what we re-engineered, what is net-new vs upstream Strata, and which shipped defaults are upstream features we measured and enabled |
-| `configs/` + `bench/` | canonical ctx-131k serving config + launcher, and the gate suite every landing must pass (quality battery, concurrency ladder, park-ladders) |
+## Quick Start (Build from Source)
 
-## Install
+> **Note:** Prebuilt `v0.1.0` release archives and updated `install.sh` / `install.ps1` installers are tracked for the `v0.1.0` release cut; the legacy root installer scripts still reference the archived `v0.0.2` binary. Use the source build below for `v0.1.0`.
 
-**Requirements:** NVIDIA Ampere GPU with **12 GB+ VRAM** (RTX 3060 Ti / 3080
-Ti class) and **64 GB+ system RAM** — conversation memory streams to pinned
-host RAM — plus an NVMe, CUDA toolkit 11+/12, and Python 3.10+.
+### Requirements
 
-**Try it** — the installer builds the engine from source, detects your GPU
-(model, VRAM, compute capability) and system RAM, sizes the park-tier budget to
-your machine, and writes a default `hydragen-local.json` (localhost, canonical
-stack pre-wired):
+- **GPU:** NVIDIA Ampere (`sm_80` / `sm_86`) or newer with **12 GB+ VRAM** (tested on RTX 3080 Ti 12 GB and RTX 3090 24 GB).
+- **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM can opt into `HG_HOST_EXPERT_MODE=hybrid` with `HG_HOST_EXPERT_PIN_MIB=24576` (see [docs/TUNING.md](docs/TUNING.md)).
+- **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
+- **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), CMake, Ninja, Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows).
 
-Linux:
+### 1. Build `hydragen_v2_serve`
+
+**Linux:**
 
 ```bash
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
-./install.sh
-.venv/bin/python engine/serve/server.py --engine hydragen --config hydragen-local.json
+python3 -m venv .venv
+.venv/bin/pip install -U pip -r engine/requirements.txt -r engine/requirements-build.txt
+
+cmake -S engine -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DHYDRAGEN_V2_KERNELS=ON \
+  -DSTRATA_BUILD_TESTS=ON \
+  -DSTRATA_WERROR=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES="86"   # 86=RTX 30, 89=RTX 40, 120=RTX 50
+
+cmake --build build --target hydragen_v2_serve hydragen_v2_core_test -j "$(nproc)"
 ```
 
-Windows (PowerShell):
+**Windows (x64 Native Tools / `vcvars64.bat` environment):**
 
-```powershell
-git clone https://github.com/thirteenthd/hydragen.git; cd hydragen
-.\install.ps1
-.venv\Scripts\python.exe engine\serve\server.py --engine hydragen --config hydragen-local.json
+```bat
+git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
+py -3 -m venv .venv
+.venv\Scripts\pip install -U pip -r engine\requirements.txt -r engine\requirements-build.txt
+
+cmake -S engine -B build -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DGGML_AVX=ON -DGGML_AVX2=ON ^
+  -DSTRATA_ENABLE_CUDA=ON ^
+  -DHYDRAGEN_V2_KERNELS=ON ^
+  -DSTRATA_BUILD_TESTS=OFF ^
+  -DSTRATA_WERROR=OFF ^
+  -DCMAKE_CUDA_ARCHITECTURES=86
+
+cmake --build build --target hydragen_v2_serve hydragen_v2_core_test --parallel
 ```
 
-Both installers first fetch a **prebuilt CUDA engine** from this repo's GitHub
-Releases (RTX 30/40/50 fat binary, bundled CUDA runtime libs, SHA-256-verified
-against the release manifest) and fall back to a source build automatically.
-The prebuilt binary is unsigned, like every community CUDA build: if you
-download the `.zip` yourself in a browser, Windows SmartScreen may show
-"Windows protected your PC" — *More info → Run anyway*. The installer route
-adds no browser mark, unblocks what it extracts, and always verifies the hash.
-On Linux the installer also compares your distro's glibc against the binary's
-build floor and falls back by itself. Prefer to run only code you compiled
-yourself? `./install.sh --build-from-source` / `.\install.ps1 -BuildFromSource`
-skips the download entirely — same engine, built on your machine, just more
-time and the toolchain prerequisites.
+Verify the engine unit suite (requires an idle GPU or ≥ 2 GiB free VRAM):
 
-OpenAI-compatible API + live concurrency dashboard → `http://127.0.0.1:8181/`
-(point the config's model-blob paths at your own model set first — **Model
-blobs** below).
+```bash
+./build/hydragen_v2_core_test --unit
+```
 
-**First run and build:** every installer tells you exactly what a missing
-prerequisite is and how to get it (Windows adds an MSVC C++ toolchain to the list
-above). The installers provision `.venv` (cmake + ninja from pip), compile the
-vendored engine with upstream release flags, and write `hydragen-local.json`
-from the canonical config. Default build arch is sm_86 — the 3060 Ti / 3080 Ti
-this program was developed on; override with `HYDRAGEN_CUDA_ARCH` (e.g.
-`89-real` for RTX 40-series). A source build is always available: prebuilt Strata release binaries
-alone do not contain this engine's chain — the installers compile this repo's
-engine when no matching prebuilt is fetched. Verified
-end-to-end: both installers from a fresh clone build a working engine on a
-3080 Ti.
+### 2. Fetch Model Weights & Build Pack
 
-**Model blobs.** The canonical config serves Qwen3.8-Flash-Next with
-ISTA-DASLab's GSQ-RCO IQ3_XXS quant (~76 GB GGUFs + a built expert pack;
-license: Qwen Community). The installer rewrites all model paths to a
-directory you choose (`--model-dir DIR` / `-ModelDir DIR`), and the vendored
-Strata setup can fetch, verify (SHA-256, resumable) and process everything for
-that directory in one command. Full sources and commands:
-[docs/MODELS.md](docs/MODELS.md). The expert-routing profile already ships in
-this repo.
+HydraGen shares Strata's on-disk model-pack layout (`--pack`, `--native`, `--ple-gguf`, optional `--draft-model`), so existing Strata model directories work without re-downloading. Full download and pack-build commands live in [docs/MODELS.md](docs/MODELS.md).
 
-**Living beside upstream Strata.** HydraGen's engine is a fork of Strata, and it
-is built to coexist with an upstream install on the same machine. The binary
-installs as `engine/build/hydragen` (`hydragen.exe`), not `strata`, so `ps`,
-PATH and task managers never go ambiguous; the serve layer accepts both
-`--engine strata` and `--engine hydragen`. Nothing runtime is shared: configs,
-logs and the park-disk tier all live inside this repo's folder. Only *model
-data* is shareable — the quant packs follow Strata's data-dir layout, so a
-`--model-dir` (or `--gguf-dir`) pointing at an existing Strata data folder
-reuses its files without re-downloading. One port rule: both dashboards
-default to 8181, so run the second with `--port 8182`. The `STRATA_*`
-environment variables and everything inside `engine/` keep their upstream
-names on purpose — that is what keeps the fork mergeable with Strata and keeps
-provenance legible (see Provenance & license) - with one fork addition: knobs
-introduced by this campaign's chain read `HG_*` first (`HG_PARK_DISK`,
-`HG_PARK_COW`, ...), with the legacy `STRATA_*` spelling still honored as a
-fallback, so the two knob families are distinguishable at a glance.
+### 3. Configure and Serve
 
-## Provenance & license
+Create a local serving config (e.g., `hydragen-v010.json`) pointing `exe` at your built `hydragen_v2_serve` binary:
 
-The engine is a fork of **[Strata](https://github.com/Niko1221/Strata)** (MIT,
-Niko1221) — vendored at v0.2.13 plus our full M-C1→M-C10 chain (tip: M-C10c),
-upstream commit history preserved under `engine/` (see `NOTICE`). HydraGen
-code is Apache-2.0 (`LICENSE`); Strata-derived engine code remains MIT. The
-167-section change log (`docs/CHANGES.md`) is the notarized record of every
-measurement → decision → commit in this campaign — including the ideas that
-measured badly and were reverted.
+```json
+{
+  "exe": "./build/hydragen_v2_serve",
+  "args": [
+    "--pack", "/data/models/packs/iq3_xxs",
+    "--native", "/data/models/models/IQ3_XXS/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--ple-gguf", "/data/models/models/IQ3_XXS/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "./engine/data/expert-profile.bin",
+    "--max-context", "131072",
+    "--batch", "auto",
+    "--vram-reserve-mib", "512"
+  ],
+  "tokenizer": "/data/models/packs/iq3_xxs/tokenizer",
+  "model_name": "qwen3.8-flash-next-iq3_xxs",
+  "host": "127.0.0.1",
+  "port": 8181,
+  "gpu": 0,
+  "open_browser": false
+}
+```
 
-[^run10]: [§159](docs/CHANGES.md#159-c4c8-deep-re-bench-on-the-canonical-m-c9m-c10c-stack-run-conc8_run10-2026-11-15) — Nov-15 c4/c8 re-bench; source of the *after* columns, with the *before* columns from the pre-feature run it compares against.
+Launch the OpenAI-compatible server and live dashboard:
+
+```bash
+# Linux
+.venv/bin/python engine/serve/server.py --engine hydragen --config hydragen-v010.json
+
+# Windows
+.venv\Scripts\python.exe engine\serve\server.py --engine hydragen --config hydragen-v010.json
+```
+
+Endpoints:
+- **OpenAI-compatible API:** `http://127.0.0.1:8181/v1/chat/completions` (and `/v1/models`, `/v1/messages/count_tokens`)
+- **Live Dashboard & Monitor:** `http://127.0.0.1:8181/` (five HydraGen telemetry cards + slot view)
+- **Health & Metrics:** `/health`, `/metrics` (JSON), `/metrics?format=prometheus`
+
+To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path> --spec 4` to `args`. To add disk-backed conversation parking under `HG_STATE_IO=1`, add `--park ./park-disk --park-budget <bytes>`. See [docs/TUNING.md](docs/TUNING.md) for all `v0.1.0` flags and `HG_*` environment variables.
+
+---
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Clean-sheet `hydragen_v2` architecture, module map, memory tiers, and Strata boundary |
+| [docs/TUNING.md](docs/TUNING.md) | `v0.1.0` shipped defaults, CLI flags, `HG_*` environment reference, and hardware profiles |
+| [docs/MODELS.md](docs/MODELS.md) | Supported model artifacts, GGUF/pack/drafter layout, and download commands |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | `v0.1.0` benchmark status (pending agentic suite), test commands, and report links |
+| [docs/UPSTREAM_DELTA.md](docs/UPSTREAM_DELTA.md) | Clean boundary between HydraGen `v0.1.0` and vendored Strata components |
+| [docs/reports/](docs/reports/) | Per-milestone verification packets and gate reports |
+| [docs/CHANGES.md](docs/CHANGES.md) | Complete notarized engineering ledger (every experiment, gate, and decision) |
+| [docs/archive/](docs/archive/) | Archived `v0.0.2` / early Strata-fork design notes, milestones, and historical benchmarks |
+
+---
+
+## Roadmap
+
+- **`v0.1.0` (current):** Clean-sheet `hydragen_v2_serve` engine, automatic context-driven concurrency batching (`--batch auto`, ping-pong decode, coalesced prefill, `StateIOService`, `BasinKV`), hybrid host expert tier, Windows + Linux CUDA graphs, and live Monitor telemetry.
+- **`v0.2.0` (planned):** Decode and residency throughput optimizations (in-place expert hot-swap, GPU-side hit-plan building inside CUDA graphs, multi-stream prefill/decode overlap).
+- **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families, pluggable drafter adapters, and modular looping / recurrent execution).
+
+---
+
+## Provenance & License
+
+HydraGen builds on low-level quantized kernels, pack loading, and serving infrastructure from **[Strata](https://github.com/Niko1221/Strata)** (MIT, Niko1221); upstream attribution and commit history are preserved in `NOTICE` and `engine/`.
+
+- HydraGen-authored code (`engine/include/hydragen/`, `engine/src/hydragen/`, top-level tooling and docs): **Apache-2.0** (`LICENSE`).
+- Strata-derived code under `engine/`: **MIT** (`engine/LICENSE`, `NOTICE`).
