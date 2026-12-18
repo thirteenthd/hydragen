@@ -233,17 +233,34 @@ PageId PagedKvPool::alloc_page(int layer) {
     // Reuse a cached slot in this layer first: its bytes are stale, so the owner overwrites them, but its
     // physical backing is already paid for.
     int64_t& nl = next_local_[(size_t) layer];
-    for (int64_t local = 0; local < nl; ++local) {
-        const int64_t id = layer * max_slots_per_layer_ + local;
-        if (slot_state_[id] == 2) {                       // mapped + cached (refcount 0)
-            slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id]; --free_cached_;   // §358 (b): new incarnation
-            const int64_t ggroup = layer * n_groups_ + local / group_slots_;
-            ++group_live_[ggroup];
-            in_lru_.erase(ggroup);
-            std::erase(lru_groups_, ggroup);
-            return (PageId) id;
+        // §472 fix 4: a cached slot in this layer is reusable - its bytes are stale, so the owner overwrites them,
+        // but its physical backing is already paid for.  Pass 0 takes the mapped+cached slots; pass 1 takes the
+        // cached+unmapped slots a spill or evict_cached left behind (slot_state 3) and maps their group back with
+        // ensure_group_backed before reusing the slot.  Without that second pass, a 128k solo stream that spilled
+        // its oldest pages burned a fresh group per chunk even though the spilled groups were free, and hit
+        // max_slots_per_layer_ with the arena full of reusable slots (the 78,848/130,880 exhaustion).
+        for (int64_t pass = 0; pass < 2; ++pass) {
+            const int want_state = pass == 0 ? 2 : 3;
+            for (int64_t local = 0; local < nl; ++local) {
+                const int64_t id = layer * max_slots_per_layer_ + local;
+                if (slot_state_[id] != want_state) continue;
+                if (want_state == 3 && !ensure_group_backed(layer, local / group_slots_)) continue;
+                if (want_state == 3) {
+                    // §498 fix 2: the remap zeroed the whole group, so siblings still at 3 are mapped+cached now -
+                    // promote them to 2 (free_cached_ unchanged: 2 and 3 both count) and keep their radix entries stale.
+                    const int64_t gbase = layer * max_slots_per_layer_ + (local / group_slots_) * group_slots_;
+                    const int64_t gend = std::min<int64_t>(gbase + group_slots_, (layer + 1) * max_slots_per_layer_);
+                    for (int64_t sid = gbase; sid < gend; ++sid)
+                        if (slot_state_[sid] == 3) slot_state_[sid] = 2;
+                }
+                slot_state_[id] = 1; refs_[id] = 1; ++slot_gen_[id]; --free_cached_;   // §358 (b): new incarnation
+                const int64_t ggroup = layer * n_groups_ + local / group_slots_;
+                ++group_live_[ggroup];
+                in_lru_.erase(ggroup);
+                std::erase(lru_groups_, ggroup);
+                return (PageId) id;
+            }
         }
-    }
     if (nl >= max_slots_per_layer_) return kNoPage;      // the arena is exhausted (a policy line, not VRAM)
     const int64_t local = nl++;
     const int64_t group = local / group_slots_;
@@ -317,7 +334,9 @@ int64_t PagedKvPool::evict_cached(int64_t pages_wanted) {
         for (int64_t s = 0; s < group_slots_; ++s) {
             const int64_t id = layer * max_slots_per_layer_ + group * group_slots_ + s;
             if (id >= (int64_t) slot_state_.size()) break;
-            if (slot_state_[id] == 2) { slot_state_[id] = 3; ++freed; }
+            // §498 fix 1: the 2->3 flip is an incarnation change - bump the gen or a sibling's filed key still matches
+            // and attach_prefix adopts the zeroed group bytes as a prefix hit after the next remap.
+            if (slot_state_[id] == 2) { slot_state_[id] = 3; ++slot_gen_[id]; ++freed; }
         }
         evicted += freed;
     }

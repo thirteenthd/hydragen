@@ -68,6 +68,9 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168)
+bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
+bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
 int64_t pf_gdn_tile_nb(int64_t n, int64_t base, int64_t GB, int64_t gdn_min_rows);   // §358 (a), bulk_prefill.cpp
 }  // namespace hydragen
 
@@ -1040,9 +1043,9 @@ static void test_m6_hg_env() {
     unsetenv("HG_PINGPONG"); unsetenv("HG_STATE_IO"); unsetenv("HG_BASINKV"); unsetenv("HG_COALESCE_PREFILL");
     CHECK(hydragen::hg_pingpong_on() && hydragen::hg_state_io_on() && hydragen::hg_basinkv_on() &&
           hydragen::hg_coalesce_prefill_n() == 4, "the env is restored: defaults back to the v0.1.0 cut");
-    // (4) the version cut the serve INFO line prints (engine=0.1.0): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.1.1): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.0", "HYDRAGEN_VERSION is the v0.1.0 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.1", "HYDRAGEN_VERSION is the v0.1.1 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -1059,28 +1062,29 @@ static void test_m3_batch_auto_guard() {
     const int64_t M = 1ll << 20;
 
     // (1) the --batch auto floor at the four boot tiers the boards run: 6314 (TIER_MIB 6394), 5914, 4300, 2000.
-    CHECK(v2_auto_admit_min_tier_mib(6314) == 4735, "6314 MiB boot -> 4735 MiB floor, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(6314));
-    CHECK(v2_auto_admit_min_tier_mib(5914) == 4435, "5914 -> 4435, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(5914));
-    CHECK(v2_auto_admit_min_tier_mib(4300) == 3225, "4300 (<= 4864: three quarters, no funds floor) -> 3225, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(4300));
-    CHECK(v2_auto_admit_min_tier_mib(2000) == 1500, "2000 -> 1500, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(2000));
-    // The 4,352 MiB funds floor binds just above the branch, and the boot-512 cap is defensive: with a boot
-    // over 4,864 it can never fall below max(4352, 75%), so it must not move the figure either.
-    CHECK(v2_auto_admit_min_tier_mib(4864) == 3648, "4864 is the <= branch: 3648, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(4864));
-    CHECK(v2_auto_admit_min_tier_mib(4865) == 4352, "4865 takes the funds floor: 4352, got %lld",
-          (long long) v2_auto_admit_min_tier_mib(4865));
-    CHECK(v2_auto_admit_min_tier_mib(0) == 0, "no tier mapped, no floor");
-    CHECK(v2_auto_admit_min_tier_mib(-7) == 0, "a negative boot tier is 0, not a negative floor");
+        // §472 fix 2: 68% under a 4,352 MiB funds floor and a boot-512 cap; >7680 keeps 75%.
+        CHECK(v2_auto_admit_min_tier_mib(6314) == 4352, "6314 MiB boot -> 4352 MiB floor (68% = 4293, funds floor), got %lld",
+              (long long) v2_auto_admit_min_tier_mib(6314));
+        CHECK(v2_auto_admit_min_tier_mib(5914) == 4352, "5914 -> 4352 (68% = 4021, funds floor), got %lld",
+              (long long) v2_auto_admit_min_tier_mib(5914));
+        CHECK(v2_auto_admit_min_tier_mib(4300) == 3788, "4300 -> 3788 (68% = 2924, capped at boot-512), got %lld",
+              (long long) v2_auto_admit_min_tier_mib(4300));
+        CHECK(v2_auto_admit_min_tier_mib(2000) == 1488, "2000 -> 1488 (capped at boot-512), got %lld",
+              (long long) v2_auto_admit_min_tier_mib(2000));
+        // The 4,352 MiB funds floor binds just above the branch, and the boot-512 cap is defensive: with a boot
+        // over 4,864 it can never fall below max(4352, 68%), so it must not move the figure either.
+        CHECK(v2_auto_admit_min_tier_mib(4864) == 4352, "4864 -> 4352 (68% = 3307, funds floor = cap), got %lld",
+              (long long) v2_auto_admit_min_tier_mib(4864));
+        CHECK(v2_auto_admit_min_tier_mib(4865) == 4352, "4865 -> 4352, got %lld",
+              (long long) v2_auto_admit_min_tier_mib(4865));
+        CHECK(v2_auto_admit_min_tier_mib(0) == 0, "no tier mapped, no floor");
+        CHECK(v2_auto_admit_min_tier_mib(-7) == 0, "a negative boot tier is 0, not a negative floor");
 
     // (2) precedence: an explicit HG_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
     // off).  Only an unset knob lets --batch auto calibrate.
     CHECK(v2_auto_admit_floor(6314, 5800, true) == 5800, "explicit env wins over the auto figure");
     CHECK(v2_auto_admit_floor(6314, 0, true) == 0, "an explicit 0 keeps the gate off under --batch auto");
-    CHECK(v2_auto_admit_floor(6314, 0, false) == 4735, "unset env calibrates from the boot tier");
+    CHECK(v2_auto_admit_floor(6314, 0, false) == 4352, "unset env calibrates from the boot tier (68% = 4293, funds floor)");
 
     // (3) the PF_BORROW fit ladder both bulk paths now share: inert at or above a 4,256 MiB tier (every coal
     // and C4 posture this repo gates), stepping 7168 -> 5120/4096/3584 below it, and never touching an open
@@ -1876,11 +1880,186 @@ static void test_paged_kv_slot_gen() {
     std::printf("[paged_kv slot_gen] done\n");
 }
 
-// §446 (M6-Win3): the demand-aware tier-keep table and the --pool-affinity word, both pure functions the
-// shipped serve path actually calls (bulk_prefill.cpp:537 and hydragen_v2_serve.cpp's hook-A Config).
-// No model, no CUDA context, no allocation - the whole decision surface grades here.
-static void test_m6win3_tier_keep_affinity() {
-    std::printf("[m6win3 tier_keep+pool_affinity]\n");
+// §472 fix 4: alloc_page must reuse a cached+unmapped slot (slot_state 3, left by basin_spill/evict_cached)
+// by mapping its group back with ensure_group_backed instead of advancing next_local_ into virgin groups.
+// The 128k solo exhaustion was the arena hitting max_slots_per_layer_ while every slot was still reusable.
+static void test_m9s_paged_kv_reuse() {
+    sync_check("[m9s paged_kv reuse]");
+    std::printf("[m9s paged_kv reuse]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    VramPool pool;
+    CHECK(pool.open(256 * MiB, 0, err), "open: %s", err.c_str());
+    PagedKvPool kv;
+    const int64_t max_slots = 16;
+    CHECK(kv.open(geo, pool, max_slots, err), "kv open: %s", err.c_str());
+    const int64_t Q = geo.n_qsa_layers;
+
+    // Fill every slot of every layer, release them bare (cached+mapped), then evict the cached groups so the
+    // slots become cached+unmapped (3) - exactly the spill/evict shape.
+    std::vector<PageId> held;
+    for (int64_t l = 0; l < Q; ++l)
+        for (int64_t i = 0; i < max_slots; ++i) {
+            PageId p = kv.alloc_page((int) l);
+            CHECK(p != kNoPage, "alloc layer %lld slot %lld", (long long) l, (long long) i);
+            if (p != kNoPage) held.push_back(p);
+        }
+    CHECK((int64_t) held.size() == max_slots * Q, "filled %lld of %lld slots", (long long) held.size(),
+          (long long) (max_slots * Q));
+    for (PageId p : held) kv.release_page(p);
+    CHECK(kv.census().slots_cached_mapped == (int64_t) held.size(), "all cached+mapped before evict (%lld)",
+          (long long) kv.census().slots_cached_mapped);
+    const int64_t evicted = kv.evict_cached(kv.slots_free_cached());
+    CHECK(evicted == (int64_t) held.size(), "evict_cached took %lld of %lld", (long long) evicted,
+          (long long) held.size());
+    CHECK(kv.census().slots_cached_unmapped == (int64_t) held.size(),
+          "all cached+unmapped after evict (%lld)", (long long) kv.census().slots_cached_unmapped);
+
+    // The arena is at max_slots_per_layer_ for every layer, yet every slot must still be allocatable: the
+        // state-3 reuse maps the group back and hands the slot out.  Pre-fix this is kNoPage (78,848/130,880).
+        std::vector<PageId> l0;
+        for (int64_t i = 0; i < max_slots; ++i) {
+            PageId p = kv.alloc_page(0);
+            CHECK(p != kNoPage, "layer 0 reuse %lld: kNoPage (state-3 reuse failed)", (long long) i);
+            if (p != kNoPage) l0.push_back(p);
+        }
+        CHECK((int64_t) l0.size() == max_slots, "layer 0: %lld of %lld slots reused after the evict",
+              (long long) l0.size(), max_slots);
+        CHECK(kv.census().slots_live == max_slots, "layer 0 live %lld after reuse (want %lld)",
+              (long long) kv.census().slots_live, max_slots);
+
+        // Repeatability: release those 16 bare (cached+mapped) and refill - the recycler must hand back the same
+        // slots, never mint a new group past the arena cap.
+        for (PageId p : l0) kv.release_page(p);
+        std::vector<PageId> l0b;
+        for (int64_t i = 0; i < max_slots; ++i) {
+            PageId p = kv.alloc_page(0);
+            CHECK(p != kNoPage, "layer 0 refill %lld", (long long) i);
+            if (p != kNoPage) l0b.push_back(p);
+        }
+        CHECK((int64_t) l0b.size() == max_slots, "layer 0 refill %lld of %lld", (long long) l0b.size(), max_slots);
+        for (int64_t i = 0; i < (int64_t) l0b.size() && i < (int64_t) l0.size(); ++i)
+            CHECK(l0b[(size_t) i] == l0[(size_t) i], "the recycler did not hand back slot %lld", (long long) i);
+        for (PageId p : l0b) kv.release_page(p);
+    // §498 regression (fixes 1+2): evict_cached must move the incarnation with the 2->3 flip, and alloc_page's
+    // group remap must promote siblings so a filed key cannot adopt the zeroed bytes.  Seals slot 1, releases
+    // both, evicts WITHOUT radix.prune() (the pressure path leaves the filed key behind), then alloc_page(0)
+    // remaps+zeroes the group; slot 1 must miss and report cached+mapped, never cached+unmapped.
+    {
+        VramPool pool2;
+        CHECK(pool2.open(256 * MiB, 0, err), "open2: %s", err.c_str());
+        PagedKvPool kv2;
+        CHECK(kv2.open(geo, pool2, 16, err), "kv2 open: %s", err.c_str());
+        PrefixRadixIndex idx2;
+        const std::vector<int32_t> toksR = make_tokens(geo.page_tokens, 424242);
+
+        const PageId r0 = kv2.alloc_page(0);
+        const PageId r1 = kv2.alloc_page(0);
+        CHECK(r0 != kNoPage && r1 != kNoPage && r1 != r0, "alloc slots 0/1 layer 0: %lld/%lld",
+              (long long) r0, (long long) r1);
+        bool dd = false;
+        idx2.seal_page(kv2, 0, 0, toksR.data(), r1, dd);
+        CHECK(!dd, "seal slot 1 deduped");
+        kv2.release_page(r0);
+        kv2.release_page(r1);
+        CHECK(kv2.is_mapped(r1) && kv2.slot_gen(r1) == 1, "slot 1 not cached+mapped at gen 1 before evict");
+        const int64_t evicted2 = kv2.evict_cached(kv2.slots_free_cached());
+        CHECK(evicted2 == 2, "evict_cached took %lld of 2", (long long) evicted2);
+        CHECK(kv2.slot_gen(r1) == 2, "evict_cached did not bump slot 1's gen (still %llu)",
+              (unsigned long long) kv2.slot_gen(r1));
+
+        // alloc_page pass 1 reuses slot 0, remaps+zeroes the whole group and promotes slot 1 to cached+mapped.
+        const PageId r0b = kv2.alloc_page(0);
+        CHECK(r0b == r0, "alloc_page(0) did not reuse slot 0: got %lld", (long long) r0b);
+        const auto c2 = kv2.census();
+        CHECK(c2.slots_live == 1, "remapped group live %lld (want 1)", (long long) c2.slots_live);
+        CHECK(c2.slots_cached_mapped == 1, "sibling not promoted: cached_mapped %lld (want 1, slot 1 state 2)",
+              (long long) c2.slots_cached_mapped);
+        CHECK(c2.slots_cached_unmapped == 0, "sibling still cached+unmapped: %lld (want 0)",
+              (long long) c2.slots_cached_unmapped);
+        CHECK(c2.leaks == 0, "census leaks %lld", (long long) c2.leaks);
+
+        // The filed key must miss: the eviction gen moved, so attach_prefix cannot adopt the zeroed page.
+        std::vector<PageId> ap; std::vector<uint64_t> ak;
+        const auto ar = idx2.attach_prefix(kv2, toksR, geo.page_tokens, ap, ak);
+        CHECK(ar.pages_hit == 0, "attach_prefix hit the zeroed sibling page (hit %lld, new %lld)",
+              (long long) ar.pages_hit, (long long) ar.pages_new);
+        for (PageId p : ap) kv2.release_page(p);
+        CHECK(kv2.census().leaks == 0, "post-attach leaks %lld", (long long) kv2.census().leaks);
+        kv2.close();
+        pool2.close();
+    }
+
+    CHECK(kv.census().leaks == 0, "pool census leaks %lld", (long long) kv.census().leaks);
+    kv.close();
+    pool.close();
+    std::printf("[m9s paged_kv reuse] done\n");
+}
+
+// §472 fixes 1+2 unit blocks: the shipped prefill-chunk default and the 68% auto floor / 75% high-card law.
+static void test_m9s_auto_floor() {
+    std::printf("[m9s auto_floor]\n");
+    using hydragen::v2_auto_admit_min_tier_mib;
+    using hydragen::v2_auto_admit_floor;
+    using hydragen::v2_default_prefill_chunk;
+    const int64_t M = 1ll << 20;
+    // fix 1: the omitted-flag default is 7168 rows; an explicit --prefill-chunk still overrides verbatim in
+    // the parser (Options::prefill_chunk), so this is only the default the serve boots with.
+    CHECK(v2_default_prefill_chunk() == 7168, "default prefill chunk %lld, want 7168",
+          (long long) v2_default_prefill_chunk());
+    // fix 2: the 12 GB boot (6,394 MiB) lands exactly on the 4,352 MiB floor.
+    CHECK(v2_auto_admit_min_tier_mib(6394) == 4352, "6394 -> 4352 (68% = 4347, funds floor), got %lld",
+          (long long) v2_auto_admit_min_tier_mib(6394));
+    CHECK(v2_auto_admit_min_tier_mib(6314) == 4352, "6314 -> 4352");
+    CHECK(v2_auto_admit_min_tier_mib(7680) == 5222, "7680 -> 5222 (68% = 5222), got %lld",
+          (long long) v2_auto_admit_min_tier_mib(7680));
+    // The law boundary: >7680 keeps 75%.
+    CHECK(v2_auto_admit_min_tier_mib(7681) == 5760, "7681 -> 5760 (75%), got %lld",
+          (long long) v2_auto_admit_min_tier_mib(7681));
+    CHECK(v2_auto_admit_min_tier_mib(8192) == 6144, "8192 -> 6144 (75%), got %lld",
+          (long long) v2_auto_admit_min_tier_mib(8192));
+    CHECK(v2_auto_admit_min_tier_mib(16299) == 12224, "16299 -> 12224 (75%), got %lld",
+          (long long) v2_auto_admit_min_tier_mib(16299));
+    // The cap never lands within 512 MiB of the boot figure.
+    CHECK(v2_auto_admit_min_tier_mib(7680) <= 7680 - 512, "7680 cap respected");
+    CHECK(v2_auto_admit_min_tier_mib(8192) <= 8192 - 512, "8192 cap respected");
+    // Precedence: an explicit HG_ADMIT_MIN_TIER_MIB wins verbatim, including 0.
+    CHECK(v2_auto_admit_floor(6394, 5800, true) == 5800, "explicit env wins");
+    CHECK(v2_auto_admit_floor(6394, 0, true) == 0, "explicit 0 keeps the floor off");
+    CHECK(v2_auto_admit_floor(6394, 0, false) == 4352, "unset env calibrates to 4352");
+    OK("auto floor: 68%/4352 floor/boot-512 cap <=7680, 75% >7680, env verbatim; default prefill chunk 7168");
+}
+
+// §472 fix 3: the restore pre-checks' policy (the 12 GB total predicate and the 512 MiB driver-headroom rule),
+// graded without a device.  The live Engine path calls the same helpers in hydragen_v2_serve.cpp.
+static void test_m9s_sio_prechecks() {
+    std::printf("[m9s sio_prechecks]\n");
+    const int64_t M = 1ll << 20;
+    CHECK(v2_total_is_12gib((size_t) (12ll << 30)), "12 GiB total is the 12 GB card");
+    CHECK(v2_total_is_12gib((size_t) (12ull << 30) + (512ull << 20)), "12.5 GiB total is still the 12 GB card");
+    CHECK(!v2_total_is_12gib((size_t) (16ll << 30)), "16 GiB is not the 12 GB card");
+    CHECK(!v2_total_is_12gib((size_t) (11ll << 30)), "11 GiB is not the 12 GB card");
+    // need = 100 pages * 12 layers * 13,440 B/page = 16,128,000 B (~15.4 MiB); pool free 16 MiB, driver
+    // 528 MiB: exactly enough (15 + 512 = 527 <= 528).  One MiB short on either side must refuse.
+    const int64_t need = 100 * 12 * 13440;
+    CHECK(hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 528),
+          "restore fundable at 528 MiB driver free for a 15.4 MiB need");
+    CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 15 * M, 900),
+          "pool short of the need refuses even with driver headroom");
+    CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 526),
+          "driver 526 MiB leaves less than 512 after the 15 MiB mapping");
+    CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 527),
+              "driver 527 MiB leaves 511 after the 16 MiB (ceil) mapping");
+        CHECK(hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 528),
+              "driver 528 MiB leaves exactly 512 after the 16 MiB mapping");
+    OK("sio prechecks: 12 GiB predicate and the pool/512 MiB headroom rule");
+    }
+
+    // §446 (M6-Win3): the demand-aware tier-keep table and the --pool-affinity word, both pure functions the
+    // shipped serve path actually calls (bulk_prefill.cpp:537 and hydragen_v2_serve.cpp's hook-A Config).
+    // No model, no CUDA context, no allocation - the whole decision surface grades here.
+    static void test_m6win3_tier_keep_affinity() {
+        std::printf("[m6win3 tier_keep+pool_affinity]\n");
     const int64_t mib = 1ll << 20;
     // The 12 GB fleet, unset: the shipped §335-P2B-2 default VERBATIM - ms01's 6,394 MiB tier and the
     // 8,192 MiB boundary both answer 4086 (the Phase B parity invariant).
@@ -1965,7 +2144,10 @@ int unit_tests() {
     test_basin_kv();
     test_m2c_host_experts();
     test_paged_kv_slot_gen();
-    test_pf_gdn_tiling();
+        test_m9s_paged_kv_reuse();
+        test_m9s_auto_floor();
+        test_m9s_sio_prechecks();
+        test_pf_gdn_tiling();
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
     sync_check("the end of the unit suite");

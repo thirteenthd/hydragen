@@ -373,13 +373,36 @@ bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t ch
     return active_non_hold >= 2 && free_mib < chunk_kv_mib + 384;
 }
 
-/// The --batch auto admission floor: the auto posture has no operator-tuned HG_ADMIT_MIN_TIER_MIB,
-/// so it calibrates from the tier the boot actually mapped - keep three quarters of it, never below the
-/// 4352 MiB the 348 boards showed funds, and never within 512 MiB of the boot figure.
+// §472 fix 3: the SIO restore pre-checks' pure predicates (declared in hydragen_v2_serve.cpp and graded by
+// the [m9s sio_prechecks] unit).  A 12 GB card must not take a VRAM-only restore of a boundary larger than
+// HG_BASINKV_SPILL_AFTER (the hybrid BasinKV restore that owns that case is M9-B), and the restore must be
+// fundable from the parked pool while leaving >= 512 MiB of driver headroom.
+bool v2_total_is_12gib(size_t total_b) {
+    return total_b >= (12ull << 30) && total_b < (13ull << 30);
+}
+
+bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib) {
+    if (pool_free_bytes < need_bytes) return false;
+    const int64_t need_mib = (need_bytes + (1 << 20) - 1) >> 20;
+    return driver_free_mib >= need_mib + 512;
+}
+
+/// The shipped --prefill-chunk default (§472 fix 1): 7,168 prompt rows per bulk pass.  An explicit
+/// --prefill-chunk N overrides it verbatim (serve.cpp parses the flag into Options::prefill_chunk), so this is
+/// only the omitted-flag default.
+int64_t v2_default_prefill_chunk() { return 7168; }
+
+/// The --batch auto admission floor (§472 fix 2): a 12 GB boot tier keeps 68% of it under a 4,352 MiB funds
+/// floor and a boot-512 cap - 4,352 MiB on the 6,394 MiB boot the boards run, not the old 75% figure
+/// (4,795 MiB) that shrank the decode path by ~440 MiB and pushed the C4 flood into refusals.  Boots above
+/// 7,680 MiB keep 75%: the larger cards have the headroom the old law was written for.  An explicit
+/// HG_ADMIT_MIN_TIER_MIB wins verbatim (v2_auto_admit_floor).
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib) {
     if (boot_tier_mib <= 0) return 0;
-    if (boot_tier_mib <= 4864) return std::max<int64_t>(0, boot_tier_mib * 75 / 100);
-    return std::min(boot_tier_mib - 512, std::max<int64_t>(4352, boot_tier_mib * 75 / 100));
+    if (boot_tier_mib > 7680)
+        return std::min(boot_tier_mib - 512, std::max<int64_t>(4352, boot_tier_mib * 75 / 100));
+    const int64_t floor = std::max<int64_t>(4352, boot_tier_mib * 68 / 100);
+    return std::min(boot_tier_mib - 512, floor);
 }
 
 /// The precedence rule the --batch auto boot runs: an explicit HG_ADMIT_MIN_TIER_MIB always wins
