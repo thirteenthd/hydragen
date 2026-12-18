@@ -372,6 +372,23 @@ class CanaryPrintNoneSafe(unittest.TestCase):
         self.assertIn("ANOMALY", out)
         self.assertIn("8k=1.00", out)
 
+    def test_baseline_print_masks_lane_timeout_rate_as_na(self):
+        # Architect re-check of PR #7: a lane_timeout battery carries explicit
+        # status="timeout" rows, so its pass_rate is 0.0 (not None). The print must
+        # mask that as n/a, never "0.00 ANOMALY" (consistent with
+        # print_canary_comparison and report.py:_canary_pct).
+        baseline = {4096: {"pass_rate": 0.0, "anomaly": "lane_timeout",
+                           "timed_out_lanes": [0],
+                           "rows": [{"pass": False, "status": "timeout"}] * 5},
+                    8192: {"pass_rate": 1.0, "rows": [{"pass": True}]}}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            run_suite.print_canary_baseline(baseline)
+        out = buf.getvalue()
+        self.assertIn("4k=n/a ANOMALY", out)
+        self.assertNotIn("0.00", out)
+        self.assertIn("8k=1.00", out)
+
 
 class ReportSurfacesAnomalyHonestly(unittest.TestCase):
     """report.py's `or 0` coercion was the empty-data trap: a None/anomalous battery

@@ -320,8 +320,12 @@ def print_canary_baseline(baseline: dict):
     on None (the ms01 v0.1.0 baseline crash formatted None as a float)."""
     bits = []
     for s, r in sorted(baseline.items(), key=lambda kv: int(kv[0])):
-        bit = f"{s // 1024}k={_f(r.get('pass_rate'))}"
-        if r.get("anomaly") or r.get("pass_rate") is None:
+        # A hung/empty battery's rate is not a measurement: mask it n/a (a lane_timeout
+        # battery carries status="timeout" rows, so its pass_rate is 0.0, not None -
+        # printing 0.00 would contradict the ANOMALY marker and the other printers).
+        no_data = bool(r.get("anomaly")) or r.get("pass_rate") is None
+        bit = f"{s // 1024}k=" + ("n/a" if no_data else _f(r.get("pass_rate")))
+        if no_data:
             bit += " ANOMALY"
         bits.append(bit)
     print(f"[canaries] baseline done: " + ", ".join(bits), flush=True)
