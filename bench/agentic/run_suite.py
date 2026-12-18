@@ -220,9 +220,7 @@ def main(argv=None) -> int:
         # ---- canary baseline (C=1) first: the matrix compares against it
         if cfg.capability.canaries:
             canary_baseline = orch.run_canary_battery(cfg.run.prompt_sizes, c=1)
-            print(f"[canaries] baseline done: " +
-                  ", ".join(f"{s // 1024}k={r['pass_rate']:.2f}" for s, r in
-                            sorted(canary_baseline.items(), key=lambda kv: int(kv[0]))), flush=True)
+            print_canary_baseline(canary_baseline)
 
         # ---- the matrix
         for size in cfg.run.prompt_sizes:
@@ -242,10 +240,7 @@ def main(argv=None) -> int:
                     if cfg.capability.canaries and c != 1:
                         cur = orch.run_canary_battery([size], c=c)
                         cmp = orch.compare_canaries(canary_baseline, cur)
-                        for k, v in cmp.items():
-                            print(f"[canary] {k // 1024}k @C={c}: {v['pass_rate']:.2f} "
-                                  f"(baseline {v['baseline_pass_rate']:.2f}) "
-                                  f"{'OK' if v['pass'] else 'DEGRADED'}", flush=True)
+                        print_canary_comparison(cmp, c)
             if "open" in cfg.run.styles:
                 print(f"[open] {size // 1024}k ramp ...", flush=True)
                 r = orch.find_max_rps(size, cfg.workload.context_modes[0])
@@ -317,6 +312,37 @@ def _f(v, nd=2, suffix=""):
     if v is None:
         return "n/a"
     return f"{v:.{nd}f}{suffix}" if isinstance(v, float) else str(v)
+
+
+def print_canary_baseline(baseline: dict):
+    """The [canaries] baseline line, None-safe: a hung/empty battery (pass_rate None
+    or an anomaly marker like lane_timeout) renders n/a + ANOMALY instead of crashing
+    on None (the ms01 v0.1.0 baseline crash formatted None as a float)."""
+    bits = []
+    for s, r in sorted(baseline.items(), key=lambda kv: int(kv[0])):
+        # A hung/empty battery's rate is not a measurement: mask it n/a (a lane_timeout
+        # battery carries status="timeout" rows, so its pass_rate is 0.0, not None -
+        # printing 0.00 would contradict the ANOMALY marker and the other printers).
+        no_data = bool(r.get("anomaly")) or r.get("pass_rate") is None
+        bit = f"{s // 1024}k=" + ("n/a" if no_data else _f(r.get("pass_rate")))
+        if no_data:
+            bit += " ANOMALY"
+        bits.append(bit)
+    print(f"[canaries] baseline done: " + ", ".join(bits), flush=True)
+
+
+def print_canary_comparison(cmp: dict, c: int):
+    """The per-cell [canary] lines for one comparison vs the C=1 baseline, None-safe:
+    a hung/empty battery (an anomaly marker or a None rate on either side) renders
+    n/a + UNKNOWN - never a TypeError (the ms01 v0.1.0 crash formatted None as a
+    float), never OK or DEGRADED for a battery with no usable data."""
+    for k, v in cmp.items():
+        no_data = (v.get("anomaly") or v.get("pass_rate") is None
+                   or v.get("baseline_pass_rate") is None)
+        pr = "n/a" if no_data else _f(v.get("pass_rate"))
+        bpr = "n/a" if no_data else _f(v.get("baseline_pass_rate"))
+        verdict = "UNKNOWN" if no_data else ("OK" if v.get("pass") else "DEGRADED")
+        print(f"[canary] {k // 1024}k @C={c}: {pr} (baseline {bpr}) {verdict}", flush=True)
 
 
 if __name__ == "__main__":

@@ -172,6 +172,26 @@ def _f(v, nd=2, suffix=""):
     return f"{v}{suffix}"
 
 
+def _canary_pct(rate, anomaly=False) -> str:
+    """A canary pass rate as a percent; **n/a** when the rate is None or the entry
+    carries an anomaly marker. A timed-out battery is not a capability measurement:
+    rendering its 0% would invite misreading (the old `or 0` coercion was the ms01
+    v0.1.0 empty-data trap); the honest rows live in canaries.json."""
+    if anomaly or rate is None:
+        return "n/a"
+    return _f(rate * 100, 1, "%")
+
+
+def _canary_verdict(v: dict) -> str:
+    """OK / DEGRADED / UNKNOWN for a canary comparison entry: UNKNOWN when the
+    measurement carries no usable data (an anomaly marker, or a None rate on either
+    side) - a hung or empty battery is never rendered OK or DEGRADED."""
+    if (v.get("anomaly") or v.get("pass_rate") is None
+            or v.get("baseline_pass_rate") is None):
+        return "UNKNOWN"
+    return "OK" if v.get("pass") else "DEGRADED"
+
+
 def _slo_verdict(summary: dict) -> str:
     """The verdict a cell renders: PASS/FAIL from its stored evaluation. A zero-request
     cell is NOT EVALUABLE (the evaluate_slo guard: no measured latency to judge) - it
@@ -354,12 +374,23 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
         md.append("")
         for c_key, per_size in sorted(canaries.items(), key=lambda kv: int(kv[0])):
             rows = []
+            anomalies = []
             for size_s, res in sorted(per_size.items(), key=lambda kv: int(kv[0])):
-                rows.append([int(size_s) // 1024, int(c_key), _f((res.get("pass_rate") or 0) * 100, 1, "%"),
-                             sum(1 for r in res.get("rows", []) if r["pass"]), len(res.get("rows", []))])
+                rows.append([int(size_s) // 1024, int(c_key),
+                             _canary_pct(res.get("pass_rate"), res.get("anomaly")),
+                             sum(1 for r in res.get("rows", []) if r["pass"]),
+                             len(res.get("rows", []))])
+                if res.get("anomaly"):
+                    anomalies.append(f"{int(size_s) // 1024}k @C={c_key}: {res['anomaly']}")
             md.append(f"### concurrency C={c_key}")
             md.append("")
             md.append(_md_table(["size (k)", "C", "pass rate", "passed", "total"], rows))
+            if anomalies:
+                md.append("")
+                md.append("**ANOMALY** " + "; ".join(anomalies) +
+                          " - lanes hit the battery deadline; their rows carry "
+                          "status=timeout (canaries.json). A timed-out pass rate is "
+                          "not a capability measurement.")
             md.append("")
         compare = (extra or {}).get("canary_compare") or {}
         if compare:
@@ -371,9 +402,13 @@ def generate_report(out_dir: str, manifest: dict, cells: list, canaries: dict | 
                     size_k, c_disp = int(size_s) // 1024, int(c_s)
                 else:                               # legacy: size-only key
                     size_k, c_disp = int(ks) // 1024, "-"
-                rows.append([size_k, c_disp, _f((v.get("baseline_pass_rate") or 0) * 100, 1, "%"),
-                             _f((v.get("pass_rate") or 0) * 100, 1, "%"), _f(v.get("drop"), 3),
-                             "OK" if v.get("pass") else "DEGRADED"])
+                verdict = _canary_verdict(v)
+                no_data = verdict == "UNKNOWN"
+                rows.append([size_k, c_disp,
+                             _canary_pct(v.get("baseline_pass_rate"), no_data),
+                             _canary_pct(v.get("pass_rate"), no_data),
+                             "n/a" if no_data else _f(v.get("drop"), 3),
+                             verdict])
             md.append("Degradation vs the C=1 baseline, per size AND concurrency (the battery "
                       "runs under each cell's real C):")
             md.append("")
