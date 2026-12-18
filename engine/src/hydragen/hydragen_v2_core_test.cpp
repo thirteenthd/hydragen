@@ -1043,9 +1043,9 @@ static void test_m6_hg_env() {
     unsetenv("HG_PINGPONG"); unsetenv("HG_STATE_IO"); unsetenv("HG_BASINKV"); unsetenv("HG_COALESCE_PREFILL");
     CHECK(hydragen::hg_pingpong_on() && hydragen::hg_state_io_on() && hydragen::hg_basinkv_on() &&
           hydragen::hg_coalesce_prefill_n() == 4, "the env is restored: defaults back to the v0.1.0 cut");
-    // (4) the version cut the serve INFO line prints (engine=0.1.0): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.1.1): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.0", "HYDRAGEN_VERSION is the v0.1.0 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.1", "HYDRAGEN_VERSION is the v0.1.1 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
