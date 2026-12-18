@@ -211,3 +211,73 @@ packet does not execute any of those steps.** HOLD until the Architect reviews a
 
 *Executed by Tester (bot:tester) under Architect ruling §494/§496 reassignment; robust driver
 `g365_py_driver.robust.py` md5 `a62a628e667772b0540a181564ad27db`; arms g33/g34/g4f run 2026-12-18 20:43–21:24 UTC.*
+## Addendum — §498 Fix 4 silent KV-corruption fix (2026-12-18, worker task_a0420c3f41df)
+
+Fix commit `4f87526eb6ccbbaf53ffad1adc68f1ef7cd6c743` on `feat/v020-stability-m9s-365` (above
+`581bdeec`), two files, two hunks + regression test:
+- `engine/src/hydragen/paged_kv.cpp` — fix 1: `evict_cached` now does `++slot_gen_[id]` on the
+  2->3 flip (a sibling's filed radix key must not survive the incarnation change); fix 2: after
+  `ensure_group_backed` succeeds in alloc_page pass 1 for `want_state == 3`, every sibling still at
+  state 3 in the newly remapped group is promoted to state 2 (the group was zeroed as a whole;
+  `free_cached_` unchanged because 2 and 3 both count). Both hunks carry a two-line comment with
+  §498 + the corruption chain; no Windows-only block touched.
+- `engine/src/hydragen/hydragen_v2_core_test.cpp` — regression block inside `test_m9s_paged_kv_reuse`:
+  alloc slots 0+1 layer 0 (same group), seal slot 1, release both, `evict_cached` WITHOUT
+  `radix.prune()`, `alloc_page(0)` (reuses slot 0, remaps+zeros the group). Asserts (a) slot_gen(1)
+  1->2 on eviction, (b) `attach_prefix` for slot 1's tokens yields `pages_hit == 0`, (c) the sibling
+  reports `slots_cached_mapped == 1` / `slots_cached_unmapped == 0`, `leaks == 0`. Pre-fix it fails
+  on (a) and (c); with only one fix it fails on the other assertion.
+
+Gated rebuild (ms01 `/var/tmp/hydragen-m9s` @ `4f87526e`, build-m9s-tests, tests ON), MD5S.txt appended:
+- `hydragen_v2_serve` `f9fc81560afe7aa9523dd5e92fc89cf8` (was `b983e664a3921bc616d30ed2259aca91`)
+- `hydragen_v2_core_test` `650882777ad71b5148644e444f94df1a` (was `6db39877055cd3aaff304c04a0b3981e`)
+
+Windows W1-Rel clean rebuild (build-m9s-win-rel, same command lineage): 13 hydragen-TU warnings
+before and after (pre-existing C4476 format-string / C4189 unused-M in the test file), zero new.
+
+G1 — PASS (verbatim from `/var/tmp/m9s-logs/g1-unit-498.log`, rc 0, 0 FAIL lines):
+  [m9s paged_kv reuse]
+  [m9s paged_kv reuse] done
+  == unit: PASS (0 failures) ==
+  The new block sits inside `[m9s paged_kv reuse]` before its final leak check and is silent on
+  success; the suite-level `== unit: PASS (0 failures) ==` covers it.
+
+G2 — FAIL, hard stop (verbatim from `/var/tmp/m9s-logs/g2-parity-498.out`):
+  VERDICT: FAIL bank-x_pin,bank-x_up,bank-l_pin,bank-l_up
+  DONE-M6B-PARITY-FAIL
+The new binary does not reproduce the banks: pin (STRATA_ROUTE_PRIOR=0.8) sha256_T
+6e8412523ab9839d52b20abef82507733d387ec4f026a7fda3fca0ac5e61c1de, unset
+31fe9f295726bce8e51af47fa042f45b5c59957323fa3d381bce7d1dc90ab559; banks
+8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d (pin) /
+5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae (unset). Self-reproduction
+r1==r2 PASS on all four legs; n_T=128, prompts_done=4, 0 errors, 0 NaN, posture PASS on every
+leg — the token streams themselves differ, deterministically. Causality: the only serve-code delta
+between b983e664 and f9fc8156 is the §498 paged_kv hunks (ms01 tree clean, ff 581bdeec..4f87526e
+= the two files); the pre-fix `/var/tmp/m9s-logs/g365-parity.out` on b983e664 with the same
+script/config produced exactly the two banks. Diff of the new x_pin-r1 T lines against the pre-fix
+T lines (`/var/tmp/m6b-logs/logs/x_pin-r1.out`, sha256_T 8c14097c… == the bank, so token-identical):
+prompt 1 matches exactly; prompts 2-4 differ, 63/128 T lines, first at index 33 (the second
+prompt's first new token) through index 127. The fix therefore changes the G2 token stream — the
+pre-fix banked hashes were produced with the stale-gen prefix corruption active in this workload.
+Evidence: `/var/tmp/m9s-logs/evidence-g2-498-fail/` (per-leg .out/.err, parity-m6b.json, README).
+Hard stop per §498: no retry, no re-bank, smoke NOT RUN; Architect ruling needed (re-bank with
+the corruption correction documented, or investigate why G2 exercises the path).
+
+Smoke — NOT RUN (hard stop at G2; the §498 re-gate did not proceed to G3.1/G3.2).
+
+Driver re-bank (smoke prep, logic untouched): `g365_py_driver.robust.py` md5
+a62a628e667772b0540a181564ad27db -> b3b61e298806f00a92d6b680b672f88f; the diff is the two binary
+constants only (BINMD5/CORETEST_MD5 -> the new gated md5s); backup `.pre498` kept. The original
+robust driver md5 a62a628e is no longer current; the smoke has not been run with either.
+
+Card 5 / pressure_flushes census (pre-fix G3.3/G3.4 serve logs, per the §498 condition):
+`/var/tmp/opt365/logs/strata-g365-g33.log` pressure_flushes 1; `strata-g365-g34.log` pressure_flushes 0
+(2 matching lines total). Card 5 is therefore NOT dropped per the §498 condition (nonzero in g33);
+Architect call.
+
+Pre-fix board arms G3.3/G3.4/G4-flood stand as measured (b983e664, §497): the fix touches pool
+bookkeeping only, and those arms' clean censuses did not exercise the corruption path. The §498
+regression and G1 green the fix's own scope; G2 is the one gate the fix moves.
+
+HOLD: no merge, no tag, no ff-sync, no prune. Architect GO after reviewing this addendum (and the
+G2 ruling).
