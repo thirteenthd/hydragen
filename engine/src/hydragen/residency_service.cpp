@@ -1,5 +1,6 @@
 // engine/src/hydragen/residency_service.cpp - the epoch decision (§308 M1b).
 #include "hydragen/residency_service.hpp"
+#include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
@@ -30,20 +31,21 @@ inline int64_t ns_since(std::chrono::steady_clock::time_point t) {
 // most two blobs are ever in flight and every blob pays a host memcpy first: on the f335m1 board that refill moved
 // ~2.61 GB per turn in 163.8 ms = 16.0 GB/s, against the 25.65 GB/s this link sustains in situ (floor 101.8 ms).
 // Two changes, default ON since the §335-P2B-1 gates (10/10 paired board at f15e0af1, parity both shapes) -
-// HYDRAGEN_V2_RES_DIRECT=0 keeps the shipped path byte-identical to a2a14431:
+// HG_RES_DIRECT=0 keeps the shipped path byte-identical to a2a14431:
 //   * a blob whose source range the expert source reports as pinned is DMA'd straight out of blob_stable.  That
 //     pointer is documented to stay valid for the source's lifetime (expert_source.hpp:199-201) precisely for
 //     "a copy that runs asynchronously long after the call (the adaptive tier's swap-ins)", and note_async_read
 //     covers the recycle rule (#1237) - so there is no staging copy and no per-blob host wait at all;
-//   * a blob that is not pinned keeps the memcpy, through a deeper ring (HYDRAGEN_V2_RES_STAGE_SLOTS, default 8),
+//   * a blob that is not pinned keeps the memcpy, through a deeper ring (HG_RES_STAGE_SLOTS, default 8),
 //     so eight copies are in flight instead of two.
 // File-scope rather than ResidencyService members because residency_service.hpp is outside this line's authorized
 // files - the same precedent bulk_prefill.cpp records for the fused arm's buffers.
+// M6 (§357): hg_env - HG_* first, HYDRAGEN_V2_* / STRATA_* still resolve (one-time deprecation warning).
 inline int res_env_i(const char* n, int dflt) {
-    const char* v = std::getenv(n);
+    const char* v = hg_env(n);
     return v && v[0] ? std::atoi(v) : dflt;
 }
-inline bool res_direct_on() { static const bool on = res_env_i("HYDRAGEN_V2_RES_DIRECT", 1) != 0; return on; }
+inline bool res_direct_on() { static const bool on = res_env_i("HG_RES_DIRECT", 1) != 0; return on; }
 constexpr int kResStageMax = 32;
 uint8_t* res_stage_[kResStageMax] = {};
 void* res_stage_ev_[kResStageMax] = {};
@@ -66,7 +68,7 @@ void free_res_stage() {
 // Allocate (or re-allocate larger) the deep ring.  False leaves the caller on the shipped 2-deep path.
 bool alloc_res_stage_n(size_t blob_bytes, int want, std::string& err);
 bool alloc_res_stage(size_t blob_bytes, std::string& err) {
-    static const int want = std::max(2, std::min(kResStageMax, res_env_i("HYDRAGEN_V2_RES_STAGE_SLOTS", 8)));
+    static const int want = std::max(2, std::min(kResStageMax, res_env_i("HG_RES_STAGE_SLOTS", 8)));
     return alloc_res_stage_n(blob_bytes, want, err);
 }
 // §406(c): the async arm's staging ring takes an explicit depth (16-32 slots, ~35-70 MiB at blob size)
@@ -448,7 +450,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
             // entries per layer per epoch and adjacent counts are the same temperature.  shift=30 collapses
             // the band to one count, which is the pre-A2b rule.
             while (vi < held.size() &&
-                   held[vi].first + std::max<uint32_t>(1u, held[vi].first >> cfg_.swap_margin_shift) > w.first) ++vi;
+                   held[vi].first + std::max<uint32_t>(1u, (uint32_t) (held[vi].first >> cfg_.swap_margin_shift)) > w.first) ++vi;   // M6-Win: explicit (uint32_t) - the count is non-negative and fits (MSVC C4244)
             if (vi >= held.size()) break;
             const int32_t victim = held[vi].second;
             const int32_t slot = r[victim];
@@ -522,7 +524,7 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // own bounce buffer for a pageable H2D, and §335 measured the pinned ring to be net-negative below the
     // bulk-refill sizes anyway).
     bool use_pin = plan.size() >= 64 && lay.max_blob > 0;
-    // §335-P2B(b): with HYDRAGEN_V2_RES_DIRECT the epoch DMAs pinned source ranges straight into the slot and stages
+    // §335-P2B(b): with HG_RES_DIRECT the epoch DMAs pinned source ranges straight into the slot and stages
     // only the unpinned remainder, through a deeper ring.  A failed deep-ring allocation leaves the shipped path.
     bool deep = false;
     bool amode_pin = false;

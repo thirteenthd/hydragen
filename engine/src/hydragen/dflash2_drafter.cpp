@@ -395,6 +395,7 @@ void Dflash2Drafter::set_multi_mode(bool multi) {
 bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const void* xq, const float* xd, const int32_t* pos, std::string& err,
                                const RingGeom& g) {
     const int N = idx_.N, NKV = idx_.NKV, HD = idx_.HD;
+    (void) N; (void) HD;   // M6-Win: unused in this recorder (MSVC C4189); the geometry list stays whole
     try {
         for (int l = 0; l < idx_.L; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
@@ -423,6 +424,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
 
 bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, const RingGeom& g) {
     const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, HD = idx_.HD, I = idx_.I;
+    (void) HD;   // M6-Win: unused in this recorder (MSVC C4189); the geometry list stays whole
     try {
         if (rope) sk::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         embed_(d_meta_ + 24, B, h_, cs);

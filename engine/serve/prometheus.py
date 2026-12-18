@@ -103,7 +103,45 @@ def render(m: dict, lat: dict) -> str:
         out.append(f'{name}_bucket{{{lab},le="+Inf"}} {n}')
         out.append(f"{name}_sum{{{lab}}} {round(total, 6)}\n{name}_count{{{lab}}} {n}")
     strata(m, out, lab)
+    hydragen(m, out, lab)
     return "\n".join(out) + "\n"
+
+
+def hydragen(m: dict, out: list, lab: str):
+    """M6 (§436) 4c: the five M-series telemetry blocks under `hydragen:`, named after the engine's own census
+    keys (hydragen:basinkv_pages_spilled, hydragen:admit_refused_sla, hydragen:pingpong_windows, ...), the
+    v0.1.0 posture the engine reported on its INFO line, and this server's HTTP admission refusals.  A block
+    appears once the engine has printed its census line; string values ride as labels (mode="arena")."""
+    hg = m.get("hydragen") or {}
+    census, posture = hg.get("census") or {}, hg.get("posture") or {}
+    refusals = hg.get("http_refusals") or {}
+    typed = set()
+
+    def metric(name, kind, help_, value, labels=""):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return                                       # strings and unknowns: no sample (the label form carries them)
+        if name not in typed:                            # one HELP / TYPE per family, before its first sample
+            typed.add(name)
+            out.append(f"# HELP hydragen:{name} {help_}\n# TYPE hydragen:{name} {kind}")
+        out.append(f"hydragen:{name}{{{lab}{labels}}} {value}")
+
+    for k, v in posture.items():
+        metric(f"posture_{k}", "gauge", f"The v0.1.0 posture key {k} (engine INFO line).", v)
+    for name, key in (("posture_host_experts", "host_experts"), ("posture_draft_mode", "draft_mode")):
+        if isinstance(posture.get(key), str):
+            out.append(f'# HELP hydragen:{name} The v0.1.0 posture {key}, always 1 under its value label.\n'
+                       f'# TYPE hydragen:{name} gauge')
+            out.append(f'hydragen:{name}{{{lab},{key}="{posture[key]}"}} 1')
+    for block, vals in sorted(census.items()):
+        for k, v in sorted(vals.items()):
+            metric(f"{block}_{k}", "gauge", f"v2 serve census {block}: {k}.", v)
+        if isinstance(vals.get("mode"), str):
+            out.append(f'# HELP hydragen:{block}_mode The v2 census {block} mode, always 1 under its label.\n'
+                       f'# TYPE hydragen:{block}_mode gauge')
+            out.append(f'hydragen:{block}_mode{{{lab},mode="{vals["mode"]}"}} 1')
+    for code in sorted(refusals):
+        metric("http_refusals", "counter", "HTTP refusals answered by this server (admission control).",
+               refusals[code], f',code="{code}"')
 
 
 def strata(m: dict, out: list, lab: str):

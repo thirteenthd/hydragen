@@ -703,6 +703,52 @@ class TheInstalledEngineDecidesTheFlags(unittest.TestCase):
         self.assertIn(drafting._MARK_FALLBACK.decode(), src)
 
 
+class TheHydraGenV2EnginePassesItsOwnFlags(unittest.TestCase):
+    """M6-Win2 (§443): hydragen_v2_serve takes the DFlash2 flags natively (--draft dflash2 --draft-model PACK
+    --draft-vocab FILE --spec N --draft-conf C) and does not accept the legacy --draft-fallback as a valued
+    flag. The launcher reads the program, recognizes it, and lets its arguments stand; the legacy reading of
+    every other engine is unchanged."""
+
+    HYDRAGEN = (b"MZ\x00\x00 hydragen v2 serve: batch=8 max-context=131072 gdn=bf16 hits=1 \x00"
+                b"hydragen v2 serve draft: dflash2 layers=48 \x00--draft\x00--draft-model\x00--draft-vocab\x00--mtp-draft-vocab\x00--spec\x00")
+    NO_FALLBACK = b"MZ\x00\x00 an engine from before DFlash2 ran alone: --draft dflash2 --draft-model \x00"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def exe(self, name: str, body: bytes) -> Path:
+        path = self.root / name
+        path.write_bytes(body)
+        return path
+
+    def test_the_v2_serve_program_is_read_as_hydragen(self):
+        self.assertEqual(drafting.engine_form(self.exe("hydragen_v2_serve.exe", self.HYDRAGEN)), drafting.FORM_HYDRAGEN,
+                         "the v2 banner wins even though the binary carries --mtp-draft-vocab as an alias")
+
+    def test_apply_keeps_every_dflash2_flag_and_injects_nothing(self):
+        args = ["--pack", "/d/packs/qwen", "--native", "/d/m.gguf",
+                "--draft", "dflash2", "--draft-model", "/d/packs/qwen/df2.gguf",
+                "--draft-vocab", "/d/mtp/rt/draft_vocab.bin", "--spec", "4", "--draft-conf", "0.35"]
+        cfg = {"model_name": "Qwen3.8-Flash-Next", "args": list(args), "drafting": "dflash2"}
+        decision = drafting.apply(cfg, backend="cuda", engine=self.exe("v2.exe", self.HYDRAGEN))
+        self.assertEqual(cfg["args"], args, "nothing stripped, nothing added: the v2 engine's flags are its own")
+        self.assertNotIn("--draft-fallback", cfg["args"], "the v2 serve does not take it as a valued flag")
+        self.assertEqual((decision.asked, decision.drafter), ("dflash2", "dflash2"))
+
+    def test_the_config_choice_alone_passes_through_too(self):
+        args = ["--pack", "/d/packs/qwen", "--native", "/d/m.gguf"]
+        cfg = {"model_name": "Qwen3.8-Flash-Next", "args": list(args), "drafting": "dflash2"}
+        decision = drafting.apply(cfg, backend="cuda", engine=self.exe("v2.exe", self.HYDRAGEN))
+        self.assertEqual(cfg["args"], args, "the run-config's arguments are the v2 engine's own")
+        self.assertEqual(decision.drafter, "dflash2")
+
+    def test_a_legacy_engine_without_the_fallback_flag_is_still_form_none(self):
+        self.assertEqual(drafting.engine_form(self.exe("old.exe", self.NO_FALLBACK)), drafting.FORM_NONE,
+                         "unchanged: no --draft-fallback anywhere in the file and no v2 banner")
+
+
 class WhatTheEngineSaid(unittest.TestCase):
     ARGS = ["--mtp", "/m", "--draft", "dflash2", "--draft-model", "/p"]
 

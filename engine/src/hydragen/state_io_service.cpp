@@ -5,6 +5,11 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+// M6-Win (§358): MSVC's <sys/stat.h> has no two-arg mkdir and defines S_ISDIR as the mode BIT, not
+// the POSIX test macro; _mkdir/_stat64 with an explicit _S_IFMT test stand in below.
+#include <direct.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -51,9 +56,15 @@ std::string hex16(uint64_t v) {
 
 bool mkdir_one(const std::string& path) {
     if (path.empty()) return true;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path.c_str(), &st) == 0) return (st.st_mode & _S_IFMT) == _S_IFDIR;
+    return _mkdir(path.c_str()) == 0;   // MSVC _mkdir: no mode argument
+#else
     struct stat st;
     if (::stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
     return ::mkdir(path.c_str(), 0775) == 0;
+#endif
 }
 
 bool mkdir_p(std::string path) {
@@ -69,8 +80,13 @@ bool mkdir_p(std::string path) {
 }
 
 bool file_size(const std::string& path, int64_t& out) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path.c_str(), &st) != 0) return false;
+#else
     struct stat st;
     if (::stat(path.c_str(), &st) != 0) return false;
+#endif
     out = (int64_t) st.st_size;
     return true;
 }
@@ -103,7 +119,7 @@ uint64_t StateIOService::fnv64(const void* p, int64_t n, uint64_t h) {
 
 uint64_t StateIOService::geometry_hash(const KvPageGeometry& g) {
     uint64_t h = 1469598103934665603ULL;
-    const int32_t scalars[] = { g.page_tokens, g.n_qsa_layers };
+    const int32_t scalars[] = { (int32_t) g.page_tokens, (int32_t) g.n_qsa_layers };   // M6-Win: explicit (int32_t) - both are small geometry dims; the hashed bytes are unchanged (MSVC C4838/C4244, GCC -Wnarrowing)
     h = fnv64(scalars, sizeof scalars, h);
     h = fnv64(g.comp_stride, sizeof g.comp_stride, h);
     h = fnv64(g.comp_ppc, sizeof g.comp_ppc, h);
@@ -188,6 +204,7 @@ bool HostPagePool::hold_page(const Hash64PageKey& k, Held& h) {
 }
 
 void HostPagePool::release_held(const Hash64PageKey& k) {
+    (void) k;   // M6-Win: the key is not needed to balance the guard count (MSVC C4100)
     std::lock_guard<std::mutex> lk(mu_);
     if (guards_ > 0) --guards_;
     evict_to_budget_locked();

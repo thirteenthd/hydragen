@@ -1,78 +1,35 @@
-# Upstream delta — what HydraGen changed in Strata
+# Upstream Delta — HydraGen `v0.1.0` vs. Strata
 
-The engine in `engine/` is a fork of [Strata](https://github.com/Niko1221/Strata)
-(MIT), vendored at its **v0.2.13** release, plus this campaign's chain. This
-page classifies every difference against that baseline; the per-arm narrative
-with measurements lives in [CHANGES.md](CHANGES.md), and every milestone
-marker it mentions is defined in [MILESTONES.md](MILESTONES.md).
+HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/Niko1221/Strata)** (MIT, Niko1221). In `v0.1.0`, the serving engine was rewritten as a **clean-sheet C++/CUDA core** (`engine/include/hydragen/` + `engine/src/hydragen/`) that builds alongside Strata's low-level libraries without linking Strata's legacy generation/verification engine.
 
-## Net-new subsystems (nothing like them in upstream v0.2.13)
+---
 
-- **Park-disk tier** — `ParkDisk`, `STRATA_PARK_DISK*` env family (0 identifier
-  hits upstream, 49 now). Evicted conversation images persist across boots:
-  v2 writer, per-session store files, budget + keep-free guards, drop-oldest
-  pruning, lineage-aware two-phase boot rebuild with revalidation and
-  corrupt-file quarantine.
-- **Parked-session CoW dedup** — `STRATA_PARK_COW` (0 upstream). At park time,
-  a session adopts a donor's shared-prefix K/V segments as verified views
-  (verify-then-view, device-resident pools fall back to copy, views bill
-  0 bytes); the M-C10 chain keeps RAM-tier view donors pinned while anchored
-  children are resident and holds the park anchor through the cache's own
-  single-slot guard.
-- **Deep checkpoint resume** — `STRATA_RESUME_DEEPEST` (0 upstream). A parked
-  session resumes at its own deepest checkpoint instead of re-reading its
-  tail, competing with the RAM match at admission (M-C9).
+## 1. Link-Time Boundary (`engine/cmake/hydragen_v2.cmake`)
 
-## Re-engineered (the feature exists upstream; the internals were replaced)
+| Layer | Used by `hydragen_v2_serve`? | Notes |
+|---|---|---|
+| `hydragen_v2_core` (`engine/src/hydragen/*`) | **Yes (100% HydraGen)** | Clean-sheet serving loop, VRAM pool, paged KV, BasinKV, StateIOService, bulk prefill, 2-lane graphed ping-pong decode, async residency, DFlash2 drafter, hybrid CPU pool sizing, `hg_env`. |
+| `strata_kernels` + `strata_kernels_cpu` | **Yes (linked)** | Low-level quantized CUDA/CPU GEMM, IQ/Q6K/MMQ, attention, GDN, PLE, and CPU expert pool primitives. |
+| `strata_artifact` | **Yes (linked)** | GGUF reader, native pack loader, tokenizer utilities. |
+| Keep-list `strata_core` primitives | **Yes (compiled selectively)** | VMM range primitive (`vmm.cpp`), `expert_cache`, `expert_source`, `native_dense`, `native_head`, `conversation_memory`. |
+| `strata_engine` (`verify.cpp`, `layer.cpp`, `session.cpp`, `mtp.cpp`, `dflash2.cpp`) | **No (deliberately excluded)** | Zero link dependency — verified by CMake link lines and `dumpbin`/`ldd` audits. |
+| `engine/serve/` (Python HTTP front end) | **Yes (extended)** | Shared OpenAI-compatible HTTP layer extended with HydraGen `v0.1.0` posture parsing, `V2CensusLog`, `/metrics` `hydragen` block, Prometheus `hydragen:` series, Monitor UI cards, `hg_env.py`, and `hydragen-v2` drafting passthrough. |
 
-- **K/V slot bookkeeping**: per-conversation page ownership → global
-  per-layer K/V slot arenas with `slot_base` indirection, per-slot refcounts,
-  and clock-sweep holds.
-- **Eviction path**: `evict_oldest()` now hands the full victim image to the
-  park tier before RAM is freed, and admission with no usable RAM match reads
-  the deepest disk prefix back through the normal snapshot-take path.
-- **Store boot rebuild**: two-phase, lineage-aware, with a published-parent
-  guard (M-C7) and the empty-span SEGV fix (M-C8).
-- **serve/web dashboard**: full Concurrency States panel (slot tiles, live
-  state, decode/prefill rates, queue), split Conversation-cache (RAM) /
-  Park-disk tier cards, and a parser that turns the engine's park-disk log
-  lines into `/metrics park_disk` counters.
+---
 
-## Shipped but OFF by default (mechanisms that measured negative, kept for provenance)
+## 2. Major HydraGen `v0.1.0` Subsystems (Net-New vs. Upstream Strata)
 
-- **Join-at-fetch cold-page sharing** (`CowPeer` registry,
-  `STRATA_COW_JOIN_HH=0`): race-clean but farm-negative at expert parity —
-  cold-head cost is VRAM capacity, not dedup traffic.
-- **Per-lineage shared region** (`STRATA_COW_SHARED=0`): floor-guarded region
-  sharing, mechanism clean, farm-negative; kept as the M-C1e line.
+- **Elastic VRAM & Paged KV (`vram_pool`, `paged_kv`, `basin_kv`):** Unified VMM pool, 131k paged KV tables, and active-stream host KV spill (`HG_BASINKV=1`).
+- **Coalesced Bulk Prefill (`bulk_prefill`, `pf_ffn`, `pf_ple_batch`):** Multi-slot wave coalescing (`HG_COALESCE_PREFILL=4`), chunk-wide PLE batching, and demand-aware VRAM expert-tier borrow (`HG_PF_TIER_KEEP_MIB`).
+- **2-Lane CUDA-Graphed Ping-Pong Decode (`composition`, `step_executor`, `v2_kernels`):** Direct kernel composition with runtime CUDA driver patching (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows) and overlapping dual-lane decode (`HG_PINGPONG=1`).
+- **Automatic Concurrency Batching (`--batch auto`):** Systematic slot management driven only by `--max-context`, with a calibrated VRAM admission floor, 512 MiB bulk headroom guard, and explicit HTTP `429`/`503` backpressure telemetry.
+- **StateIOService (`state_io_service`):** Host-tier (2,048 MiB default) and optional disk-backed (`--park`) conversation state parking and prefix-cache restore.
+- **Hybrid Host Expert Tier (`model_core`):** Opt-in bounded pinned-hot + mmap-cold host expert mode (`HG_HOST_EXPERT_MODE=hybrid`, `HG_HOST_EXPERT_PIN_MIB`) for lower anonymous RAM footprint.
+- **Hybrid CPU Pool Placement & Sizing (`composition`, `hydragen_v2_serve`):** Automatic P-core affinity (`--pool-affinity auto`) and pure P-core worker sizing (`--threads` / `HG_POOL_THREADS`) on hybrid CPUs while preserving uniform-CPU defaults.
 
-## Upstream features this campaign measured, enabled, and ships as default
+---
 
-Not our code — worth knowing before crediting or debugging it as ours:
+## 3. Historical Provenance
 
-- `STRATA_ADMIT_SHORT_FIRST` / `STRATA_ADMIT_MAX_WAIT_S` (serve-side admit
-  ordering) exist in v0.2.13; this campaign A/B-quantified them (warm-turn
-  TTFT p50 halved at C8 — CHANGES §164) and the installers ship them on.
-- `--prompt-cache-tail`, the prefill coalesce budget (`COALESCE_TOKENS`), and
-  crash-backtrace instrumentation (`STRATA_CRASH_BT`) are likewise upstream
-  mechanisms the stack wiring turns on.
-
-## Surface-only renames
-
-The installed binary is `hydragen` and serve accepts `--engine hydragen`, so
-an upstream Strata install and HydraGen coexist on one machine. Internals —
-CMake target, source names, and every upstream-derived `STRATA_*` env var —
-deliberately keep upstream identity for mergeability and provenance. The
-thirteen fork-introduced env names (park-disk tier family, parked-session CoW,
-deep resume, the CoW arena/plumbing experiments) read `HG_*` first — e.g.
-`HG_PARK_COW`, `HG_PARK_DISK_MIB`, `HG_RESUME_DEEPEST` — with the legacy
-`STRATA_*` spelling honored as a fallback, so a process environment instantly
-shows which knobs are ours and which are upstream's.
-
-## Commit granularity in this repo
-
-The early chain (page-table validation probe → arena/refcount plumbing →
-parked dedup → park-disk v1 → dashboard arms, 16 commits) is individually
-attributed. The deeper chain (M-C3b → M-C10c) lands as one vendored-engine
-sync snapshot; every arm in it — including the farm-negative reverts — is
-notarized individually in CHANGES.md.
+- The earlier `v0.0.2` Strata-fork campaign (`M-C1`–`M-C10c` CoW parks and disk-tier lineage) is preserved in [archive/](archive/) and recorded chronologically in [CHANGES.md](CHANGES.md).
+- Upstream Strata commit history and licensing remain intact under `engine/` and [NOTICE](../NOTICE).

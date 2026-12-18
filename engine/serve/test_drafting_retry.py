@@ -28,6 +28,8 @@ if '--die-always' in args:
     sys.stderr.write('strata generate: something else is wrong\n')
     sys.stderr.flush()
     raise SystemExit(2)
+if '--info-draft-mode' in args:
+    print('INFO draft_mode=' + args[args.index('--info-draft-mode') + 1], flush=True)
 print('READY 4096 stop', flush=True)
 for line in sys.stdin:
     if line.startswith('QUIT'):
@@ -129,6 +131,47 @@ class AutoRetriesWithTheMtp(unittest.TestCase):
         with self.assertRaises(EngineDied):
             StrataEngine(str(self.script), self.first, log=self.log, retry_args=list(self.first))
         self.assertEqual(len(self.started()), 1)
+
+
+class TheEngineDraftModeClearsStaleNotes(unittest.TestCase):
+    """M6-Win2 (§443): the v2 serve names its drafter natively (INFO draft_mode=dflash2|none). Once the
+    engine has said it, a stale launcher note from an earlier attempt must not survive into /metrics."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        py = self.root / "v2.py"
+        if os.name == "nt":
+            py.write_text(FAKE)
+            self.script = self.root / "v2.cmd"
+            self.script.write_text(f'@"{sys.executable}" "{py}" %*\r\n')
+        else:
+            self.script = py
+            py.write_text("#!" + sys.executable + "\n" + FAKE)
+            py.chmod(0o700)
+        self.starts = self.root / "starts.txt"
+        self.log = str(self.root / "engine.log")
+        self.addCleanup(drafting.take_note)      # the remembered note is this test's, never the next start's
+
+    def test_an_info_draft_mode_of_dflash2_clears_a_stale_launcher_note(self):
+        drafting.remember_note(drafting.DIDNT_FIT)   # the stale line an earlier attempt left behind
+        args = ["--pack", "/d/packs/q", "--starts", str(self.starts), "--info-draft-mode", "dflash2",
+                "--draft", "dflash2", "--draft-model", "/p", "--draft-vocab", "/d/vocab.bin", "--spec", "4"]
+        engine = StrataEngine(str(self.script), args, log=self.log)
+        self.addCleanup(engine.close)
+        self.assertTrue(engine.alive())
+        self.assertEqual(engine.info["drafting"], "dflash2")
+        self.assertEqual(engine.info["drafting_note"], "Drafting: DFlash2", "the stale note is gone from /metrics")
+
+    def test_an_info_draft_mode_of_none_clears_a_stale_launcher_note(self):
+        drafting.remember_note(drafting.DIDNT_FIT)
+        args = ["--pack", "/d/packs/q", "--starts", str(self.starts), "--info-draft-mode", "none"]
+        engine = StrataEngine(str(self.script), args, log=self.log)
+        self.addCleanup(engine.close)
+        self.assertTrue(engine.alive())
+        self.assertEqual(engine.info["drafting"], "off")
+        self.assertEqual(engine.info["drafting_note"], "Drafting: off")
 
 
 if __name__ == "__main__":

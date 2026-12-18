@@ -8,6 +8,7 @@
 //
 // GPU runs are taken by hand under ~/g9/bench.lock (§306 build law); only --unit is registered with ctest.
 #include "hydragen/paged_kv.hpp"
+#include "hydragen/hg_env.hpp"   // §357 M6: the unified env surface graded by [m6 hg_env]
 #include "hydragen/basin_kv.hpp"
 #include "hydragen/state_io_service.hpp"
 #include "hydragen/model_core.hpp"
@@ -27,7 +28,9 @@
 #include <cmath>
 #include <cstring>
 #include <csignal>
-#include <execinfo.h>
+#ifndef _WIN32
+#include <execinfo.h>   // M6-Win (§358): glibc-only crash backtrace; the _WIN32 build skips it below
+#endif
 #include <fstream>
 #include <map>
 #include <memory>
@@ -38,6 +41,18 @@
 #include <random>
 #include <limits>
 #include <chrono>
+
+#ifdef _WIN32
+// M6-Win (§358): MSVC has no setenv/unsetenv.  _putenv_s(name, value) is the setenv(..., ..., 1)
+// form, and _putenv_s(name, "") REMOVES the variable - unsetenv's contract.  Shims only: the
+// [m6 hg_env] / [m3 batch_auto_guard] bodies below stay byte-identical on both platforms.
+static inline int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
+static inline int unsetenv(const char* n) { return _putenv_s(n, ""); }
+// M6-Win2 (§443): the --unit park dir has no /tmp on Windows - it lives under the OS temp folder,
+// and std::filesystem::remove_all replaces the `rm -rf` the POSIX branch runs.  Guarded include:
+// the Linux token stream is untouched.
+#include <filesystem>
+#endif
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
 // (composition.hpp is outside this item's authorized set).  They are declared here, OUTSIDE the anonymous
@@ -979,6 +994,61 @@ static bool m3_bco_wave_may_announce(int n_pend, int n_co_hold) { return n_pend 
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates are declared at the top of
 // this file (outside the anonymous namespace); see the note there for why they live in bulk_prefill.cpp.
+// §357 M6: the unified env surface.  This unit grades the shipped hg_env.hpp predicates: the
+// HG_* > HYDRAGEN_V2_* > STRATA_* precedence, the one-warning-per-legacy-name rule (through the internal
+// warn_once state and the reset hook), the explicit =0 override of every default-ON knob of the v0.1.0
+// cut, and the HYDRAGEN_VERSION figure the serve INFO line prints.  setenv/unsetenv around each read,
+// restored after - the same hygiene as test_m3_batch_auto_guard (6).
+static void test_m6_hg_env() {
+    std::printf("[m6 hg_env]\n");
+    // (1) precedence: HG_ wins over both legacy spellings; HYDRAGEN_V2_ wins over STRATA_; unset is nullptr.
+    setenv("HG_M6_SAMPLE", "modern", 1);
+    setenv("HYDRAGEN_V2_M6_SAMPLE", "v2", 1);
+    setenv("STRATA_M6_SAMPLE", "legacy", 1);
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "modern", "HG_ wins over both legacy names");
+    unsetenv("HG_M6_SAMPLE");
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "v2", "the HYDRAGEN_V2_ fallback lands");
+    unsetenv("HYDRAGEN_V2_M6_SAMPLE");
+    CHECK(std::string(hydragen::hg_env("HG_M6_SAMPLE")) == "legacy", "the STRATA_ fallback lands");
+    unsetenv("STRATA_M6_SAMPLE");
+    CHECK(hydragen::hg_env("HG_M6_SAMPLE") == nullptr, "unset resolves to nullptr");
+    CHECK(hydragen::hg_env("M6_NOT_AN_HG_NAME") == nullptr, "a name outside the HG_ family takes no fallback");
+    // (2) one deprecation per legacy name, and the test hook re-arms it.  warn_once is the state the lookup
+    // consults: first true, second false, true again after hg_env_reset_warnings().
+    CHECK(hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the first resolution warns");
+    CHECK(!hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the second stays quiet");
+    hydragen::hg_env_reset_warnings();
+    CHECK(hydragen::hg_env_detail::warn_once("HYDRAGEN_V2_M6_ONCE", "HG_M6_ONCE"), "the reset hook re-arms the notice");
+    hydragen::hg_env_reset_warnings();
+    // (3) the v0.1.0 default posture and its explicit =0 arms - deliverable 3's contract, graded on the
+    // shipped predicates the serve path calls.
+    CHECK(hydragen::hg_pingpong_on(), "pingpong defaults ON");
+    CHECK(hydragen::hg_pingpong_min_t() == 4, "pingpong min_t defaults to 4");
+    CHECK(hydragen::hg_state_io_on(), "state_io defaults ON");
+    CHECK(hydragen::hg_basinkv_on(), "basinkv defaults ON");
+    CHECK(hydragen::hg_coalesce_prefill_n() == 4, "coalesce prefill defaults to the validated wave of 4");
+    CHECK(hydragen::hg_host_expert_mode() == "arena", "the host expert tier stays arena");
+    CHECK(!hydragen::hg_specpilot_on(), "spec pilot stays default OFF (the M4-3B 12 GB ruling)");
+    setenv("HG_PINGPONG", "0", 1);
+    setenv("HG_STATE_IO", "0", 1);
+    setenv("HG_BASINKV", "0", 1);
+    setenv("HG_COALESCE_PREFILL", "0", 1);
+    CHECK(!hydragen::hg_pingpong_on(), "HG_PINGPONG=0 restores the pre-M6 arm");
+    CHECK(!hydragen::hg_state_io_on(), "HG_STATE_IO=0 restores the inert arm");
+    CHECK(!hydragen::hg_basinkv_on(), "HG_BASINKV=0 restores the pre-M6 arm");
+    CHECK(hydragen::hg_coalesce_prefill_n() == 0, "HG_COALESCE_PREFILL=0 restores the pre-M6 arm");
+    unsetenv("HG_PINGPONG"); unsetenv("HG_STATE_IO"); unsetenv("HG_BASINKV"); unsetenv("HG_COALESCE_PREFILL");
+    CHECK(hydragen::hg_pingpong_on() && hydragen::hg_state_io_on() && hydragen::hg_basinkv_on() &&
+          hydragen::hg_coalesce_prefill_n() == 4, "the env is restored: defaults back to the v0.1.0 cut");
+    // (4) the version cut the serve INFO line prints (engine=0.1.0): the CMake figure reaches this TU.
+#ifdef HYDRAGEN_VERSION
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.0", "HYDRAGEN_VERSION is the v0.1.0 cut, got %s",
+          std::string(HYDRAGEN_VERSION).c_str());
+#else
+    CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
+#endif
+}
+
 static void test_m3_batch_auto_guard() {
     std::printf("[m3_batch_auto_guard]\n");
     using hydragen::v2_auto_admit_min_tier_mib;
@@ -1006,7 +1076,7 @@ static void test_m3_batch_auto_guard() {
     CHECK(v2_auto_admit_min_tier_mib(0) == 0, "no tier mapped, no floor");
     CHECK(v2_auto_admit_min_tier_mib(-7) == 0, "a negative boot tier is 0, not a negative floor");
 
-    // (2) precedence: an explicit HYDRAGEN_V2_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
+    // (2) precedence: an explicit HG_ADMIT_MIN_TIER_MIB always wins, INCLUDING an explicit 0 (floor
     // off).  Only an unset knob lets --batch auto calibrate.
     CHECK(v2_auto_admit_floor(6314, 5800, true) == 5800, "explicit env wins over the auto figure");
     CHECK(v2_auto_admit_floor(6314, 0, true) == 0, "an explicit 0 keeps the gate off under --batch auto");
@@ -1046,11 +1116,11 @@ static void test_m3_batch_auto_guard() {
     {
         const int64_t shipped = hydragen::v2_bulk_min_free_mib();
         CHECK(shipped == 512, "the shipped default is 512 MiB, got %lld", (long long) shipped);
-        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "0", 1);
+        setenv("HG_BULK_MIN_FREE_MIB", "0", 1);
         CHECK(hydragen::v2_bulk_min_free_mib() == 0, "MIN_FREE_MIB=0 reads as 0 (guard off)");
-        setenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB", "768", 1);
+        setenv("HG_BULK_MIN_FREE_MIB", "768", 1);
         CHECK(hydragen::v2_bulk_min_free_mib() == 768, "MIN_FREE_MIB=768 reads as 768");
-        unsetenv("HYDRAGEN_V2_BULK_MIN_FREE_MIB");
+        unsetenv("HG_BULK_MIN_FREE_MIB");
         CHECK(hydragen::v2_bulk_min_free_mib() == 512, "the env is restored: back to the default");
     }
     // (7) §349 ruling 360: the BCO stdout invariant.  A BCO line is fire-and-forget (server.py:2526-2528 reads
@@ -1217,7 +1287,7 @@ static void test_m5a2_pingpong_math() {
 
 // §352 M2-A: [state_io] unit arm (Gate 1).  Grades the shipped StateIOService/HostPagePool classes
 // directly: HostPagePool inline dedup + true-LRU eviction + guard pinning; the disk v2 tier's atomic
-// write/read with strict 1-byte-corruption rejection and unlink; HYDRAGEN_V2_STATE_IO=0 inertness; and a
+// write/read with strict 1-byte-corruption rejection and unlink; HG_STATE_IO=0 inertness; and a
 // real-pool spill/drain/restore round trip that must be byte-exact and return every temporary claim
 // (the zero refcount/M-D2 leak law) with the pool census still clean.
 static void test_state_io_service() {
@@ -1286,7 +1356,11 @@ static void test_state_io_service() {
         StateIOService sio;
         StateIOService::Config c;
         c.enabled = true;
+#ifdef _WIN32
+        c.park_dir = (std::filesystem::temp_directory_path() / "m2a-unit-park").string();
+#else
         c.park_dir = "/tmp/m2a-unit-park";
+#endif
         c.host_budget_bytes = 16 * packed;
         c.park_budget_bytes = 0;
         c.park_min_tokens = 1;
@@ -1330,7 +1404,15 @@ static void test_state_io_service() {
         CHECK(pos == 4096 && pk == mkeys && st == state, "manifest round-trip exact");
         sio.close();
         CHECK(sio.census().leaks == 0, "closed with zero leaks");
+#ifdef _WIN32
+        {   // M6-Win2 (§443): no rm on Windows - remove_all with an error_code, so a missing park dir
+            // is a clean no-op and never an exception out of the unit suite.
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::temp_directory_path() / "m2a-unit-park", ec);
+        }
+#else
         std::system("rm -rf /tmp/m2a-unit-park");
+#endif
     }
 
     // (c) Real-pool round trip through the service: fill sealed pages with known bytes, spill, drain,
@@ -1365,10 +1447,10 @@ static void test_state_io_service() {
             chain.push_back(parent);
         }
         std::vector<std::vector<uint8_t>> pat((size_t) kCompCount);
-        for (int c = 0; c < kCompCount; ++c) {
-            pat[(size_t) c].resize((size_t) geo.comp_stride[c]);
-            for (int64_t i = 0; i < geo.comp_stride[c]; ++i)
-                pat[(size_t) c][(size_t) i] = (uint8_t) (c * 101 + i * 17 + 3);
+        for (int cc = 0; cc < kCompCount; ++cc) {
+            pat[(size_t) cc].resize((size_t) geo.comp_stride[cc]);
+            for (int64_t i = 0; i < geo.comp_stride[cc]; ++i)
+                pat[(size_t) cc][(size_t) i] = (uint8_t) (cc * 101 + i * 17 + 3);
         }
         std::vector<PageId> pages;
         std::vector<uint64_t> keys;
@@ -1377,10 +1459,10 @@ static void test_state_io_service() {
                 const PageId p = kv.alloc_page((int) q);
                 CHECK(p != kNoPage, "alloc_page(%lld)", (long long) q);
                 if (p == kNoPage) return;
-                for (int c = 0; c < kCompCount; ++c)
-                    CHECK(cudaMemcpy(kv.comp_addr(p, c), pat[(size_t) c].data(),
-                                     (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
-                          "fill comp %d", c);
+                for (int cc = 0; cc < kCompCount; ++cc)
+                    CHECK(cudaMemcpy(kv.comp_addr(p, cc), pat[(size_t) cc].data(),
+                                     (size_t) geo.comp_stride[cc], cudaMemcpyHostToDevice) == cudaSuccess,
+                          "fill comp %d", cc);
                 pages.push_back(p);
                 keys.push_back(chain[(size_t) i]);
             }
@@ -1404,11 +1486,11 @@ static void test_state_io_service() {
         CHECK(sio.restore_pages(kv, rs, nullptr, fresh), "restore_pages");
         CHECK((int64_t) fresh.size() == L * Q, "fresh slots minted: %zu", fresh.size());
         for (size_t i = 0; i < fresh.size(); ++i)
-            for (int c = 0; c < kCompCount; ++c) {
-                std::vector<uint8_t> got((size_t) geo.comp_stride[c], 0);
-                CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], c), (size_t) geo.comp_stride[c],
-                                 cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, c);
-                CHECK(got == pat[(size_t) c], "restored slot %zu comp %d byte-exact", i, c);
+            for (int cc = 0; cc < kCompCount; ++cc) {   // M6-Win: renamed from 'c' - it shadowed an outer local (MSVC C4456)
+                std::vector<uint8_t> got((size_t) geo.comp_stride[cc], 0);
+                CHECK(cudaMemcpy(got.data(), kv.comp_addr(fresh[i], cc), (size_t) geo.comp_stride[cc],
+                                 cudaMemcpyDeviceToHost) == cudaSuccess, "readback slot %zu comp %d", i, cc);
+                CHECK(got == pat[(size_t) cc], "restored slot %zu comp %d byte-exact", i, cc);
             }
         for (PageId p : fresh) kv.release_page(p);
         sio.close();
@@ -1609,7 +1691,8 @@ static void test_basin_kv() {
                 if (!(e_page <= -2 && -(long long) (e_page + 2) == hh)) enc_ok = false;
             }
             CHECK(enc_ok, "the -(h+2) encoding round-trips at page level and at granule level (gpp=%d)", gpp);
-            CHECK(!(kNoPage <= -2), "the -1 mask sentinel is never a host entry (kNoPage=%d)", (int) kNoPage);
+            int32_t sentinel = (int32_t) kNoPage;   // M6-Win: same value; deliberately non-const so MSVC does not constant-fold the compare below (C4127)
+            CHECK(!(sentinel <= -2), "the -1 mask sentinel is never a host entry (kNoPage=%d)", (int) kNoPage);
             CHECK(b.valid(h) && b.valid(h2), "a held slot is valid");
             CHECK(!b.valid(-1) && !b.valid(b.max_pages()), "an unheld or out-of-range slot is not valid");
         }
@@ -1629,7 +1712,7 @@ static void test_basin_kv() {
 // The 352 Gate 4 boot error was a 48-row final tile (18,480 = 9*2048 + 48) refused by mm_native_f16.
 static void test_pf_gdn_tiling() {
     std::printf("[pf_gdn tiling]\n");
-    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HYDRAGEN_V2_PF_WMMA_MIN
+    const int64_t GB = 2048, mn = 64;      // kPfGdnBlock and the default HG_PF_WMMA_MIN
     auto plan = [&](int64_t n, std::vector<int64_t>& t) {
         t.clear();
         int64_t sum = 0;
@@ -1793,6 +1876,73 @@ static void test_paged_kv_slot_gen() {
     std::printf("[paged_kv slot_gen] done\n");
 }
 
+// §446 (M6-Win3): the demand-aware tier-keep table and the --pool-affinity word, both pure functions the
+// shipped serve path actually calls (bulk_prefill.cpp:537 and hydragen_v2_serve.cpp's hook-A Config).
+// No model, no CUDA context, no allocation - the whole decision surface grades here.
+static void test_m6win3_tier_keep_affinity() {
+    std::printf("[m6win3 tier_keep+pool_affinity]\n");
+    const int64_t mib = 1ll << 20;
+    // The 12 GB fleet, unset: the shipped §335-P2B-2 default VERBATIM - ms01's 6,394 MiB tier and the
+    // 8,192 MiB boundary both answer 4086 (the Phase B parity invariant).
+    CHECK(v2_auto_pf_tier_keep_mib(6394ll * mib, 0, false) == 4086,
+          "6394 MiB tier unset -> %lld, want 4086",
+          (long long) v2_auto_pf_tier_keep_mib(6394ll * mib, 0, false));
+    CHECK(v2_auto_pf_tier_keep_mib(8192ll * mib, 0, false) == 4086, "8192 MiB tier unset -> want 4086");
+    // The 24 GB card, unset: the tier's own MiB (16,299 on the RTX 3090), so the §336-B1 borrow line
+    // min(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20) lands on xc.bytes() - pf_need_bytes_ and the
+    // borrow takes only the pass's footprint instead of the 6,064 slots the fixed 4,086 ask left it take.
+    CHECK(v2_auto_pf_tier_keep_mib(16299ll * mib, 0, false) == 16299, "16299 MiB tier unset -> want 16299");
+    // An explicit env always wins VERBATIM, on BOTH tiers: 0 (the §325 full release), 1200 (Gate 2
+    // pinned parity), 4086 (the shipped ask spelled out).
+    const int64_t tiers[] = {6394ll, 16299ll}, vals[] = {0ll, 1200ll, 4086ll};
+    for (int64_t t : tiers)
+        for (int64_t v : vals)
+            CHECK(v2_auto_pf_tier_keep_mib(t * mib, v, true) == v,
+                  "env %lld on a %lld MiB tier must win verbatim, got %lld",
+                  (long long) v, (long long) t,
+                  (long long) v2_auto_pf_tier_keep_mib(t * mib, v, true));
+    // parse_pool_affinity: the four accepted words, and a clean false on everything else, `out` untouched.
+    strata::kernels::cpu::PoolAffinity pa = strata::kernels::cpu::PoolAffinity::All;
+    CHECK(parse_pool_affinity("auto", pa) && pa == strata::kernels::cpu::PoolAffinity::Auto, "'auto'");
+    CHECK(parse_pool_affinity("p-cores", pa) && pa == strata::kernels::cpu::PoolAffinity::PCores, "'p-cores'");
+    CHECK(parse_pool_affinity("pcores", pa) && pa == strata::kernels::cpu::PoolAffinity::PCores, "'pcores'");
+    CHECK(parse_pool_affinity("all", pa) && pa == strata::kernels::cpu::PoolAffinity::All, "'all'");
+    pa = strata::kernels::cpu::PoolAffinity::All;
+    CHECK(!parse_pool_affinity("e-cores", pa), "'e-cores' must fail clean");
+    CHECK(!parse_pool_affinity("", pa), "the empty word must fail clean");
+    CHECK(pa == strata::kernels::cpu::PoolAffinity::All, "a failed parse must leave `out` untouched");
+    OK("tier-keep auto-sizing table + pool-affinity words: formula, verbatim env, 8192 boundary, clean rejects");
+}
+
+// §449 (M6-Win4): the owning pool's worker-count resolution, pure so the suite grades it with no model,
+// no CUDA context and no topology call - is_hybrid/affinity are exactly what composition.cpp feeds
+// v2_resolve_pool_threads, and the 0 arm is what pool.cpp:793/798 then resolves inside ExpertPool
+// (max(1, p_cores - 1) = 7 pure physical P-cores on the 8P+12E i7-14700K).
+static void test_m6win4_pool_threads() {
+    std::printf("[m6win4 pool_threads]\n");
+    using PA = strata::kernels::cpu::PoolAffinity;
+    // Hybrid CPU (this bench box), auto posture: 0 = AUTO, the pool sizes itself to the P-cores.
+    CHECK(v2_resolve_pool_threads(0, true, PA::Auto) == 0, "(0,hybrid,Auto) -> want 0 (auto)");
+    CHECK(v2_resolve_pool_threads(0, true, PA::PCores) == 0, "(0,hybrid,PCores) -> want 0 (auto)");
+    // Hybrid CPU but affinity All: the pool's :798 branch is gated on affinity != All, so the default
+    // count stands.
+    CHECK(v2_resolve_pool_threads(0, true, PA::All) == 11, "(0,hybrid,All) -> want 11");
+    // NON-hybrid CPUs (ms01's Ryzen 9 7950X): 11 VERBATIM under every affinity - the posture every
+    // certified ms01 stage §331-§358 ran with, unchanged by this stage.
+    CHECK(v2_resolve_pool_threads(0, false, PA::Auto) == 11, "(0,non-hybrid,Auto) -> want 11 verbatim");
+    CHECK(v2_resolve_pool_threads(0, false, PA::PCores) == 11, "(0,non-hybrid,PCores) -> want 11 verbatim");
+    CHECK(v2_resolve_pool_threads(0, false, PA::All) == 11, "(0,non-hybrid,All) -> want 11 verbatim");
+    // An explicit count wins VERBATIM on both CPU shapes and every affinity (pool.cpp:793 short-circuit).
+    const PA affs[] = {PA::Auto, PA::PCores, PA::All};
+    for (PA pa : affs) {
+        CHECK(v2_resolve_pool_threads(7, true, pa) == 7, "(7,hybrid) -> want 7 verbatim");
+        CHECK(v2_resolve_pool_threads(7, false, pa) == 7, "(7,non-hybrid) -> want 7 verbatim");
+    }
+    CHECK(v2_resolve_pool_threads(16, false, PA::Auto) == 16, "(16,non-hybrid,Auto) -> want 16 verbatim");
+    OK("pool worker-count resolution: hybrid auto -> 0 (pool.cpp:798 sizes 7 P-cores), non-hybrid -> 11 "
+       "verbatim, explicit counts verbatim");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -1808,6 +1958,7 @@ int unit_tests() {
     test_coalesce_plan();
     test_m3_admit();
     test_m3_batch_auto_guard();
+    test_m6_hg_env();
     test_m5a_borrow_posture();
     test_m5a2_pingpong_math();
     test_state_io_service();
@@ -1815,6 +1966,8 @@ int unit_tests() {
     test_m2c_host_experts();
     test_paged_kv_slot_gen();
     test_pf_gdn_tiling();
+    test_m6win3_tier_keep_affinity();
+    test_m6win4_pool_threads();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
@@ -2225,16 +2378,16 @@ int gate_model() {
 // --decode: the M1-G2/G3 harness. One token file per stream; every window is ONE wide batch (one row per
 // stream, one token per row - the token path the frozen oracle runs with --prefill-until 1). Logits are
 // dumped in the oracle's LOGS record format (verify.cpp:3658) so the same comparator reads both sides.
-// The expert tier's VRAM budget. HYDRAGEN_V2_TIER_MIB caps it; HYDRAGEN_V2_TIER_RESERVE_MIB is what the
+// The expert tier's VRAM budget. HG_TIER_MIB caps it; HG_TIER_RESERVE_MIB is what the
 // tier must leave for the pools (KV pages, stream state, window buffers). The default "take everything
 // but 640 MiB" starves a four-stream run: the AdmissionGate then refuses a KV page, which is the pool
 // correctly saying no rather than a hit-path fault.
 static int64_t tier_budget_mib(int64_t default_mib) {
-    const char* e = getenv("HYDRAGEN_V2_TIER_MIB");
+    const char* e = hg_env("HG_TIER_MIB");
     return e ? (int64_t) atoll(e) : default_mib;
 }
 static int64_t tier_reserve_mib() {
-    const char* e = getenv("HYDRAGEN_V2_TIER_RESERVE_MIB");
+    const char* e = hg_env("HG_TIER_RESERVE_MIB");
     return (e ? (int64_t) atoll(e) : 640) * MiB;
 }
 
@@ -2289,15 +2442,15 @@ int decode_mode(const std::string& spec, int64_t max_new, const std::string& log
     // §308 M1b: the epoch swap is opt-in per run, and only ever beside the hit path.  The parity arms
     // never set it, so the frozen oracle's static tier stays exactly as §312-§317 measured it.
     {
-        const char* e = getenv("HYDRAGEN_V2_RESIDENCY");
+        const char* e = hg_env("HG_RESIDENCY");
         hcfg.residency.enabled = hits && e != nullptr && atoi(e) > 0;
-        const char* p = getenv("HYDRAGEN_V2_RESIDENCY_EPOCH");
+        const char* p = hg_env("HG_RESIDENCY_EPOCH");
         if (p != nullptr && atoi(p) > 0) hcfg.residency.epoch_windows = atoi(p);
-        const char* q = getenv("HYDRAGEN_V2_RESIDENCY_SWAPS");
+        const char* q = hg_env("HG_RESIDENCY_SWAPS");
         if (q != nullptr && atoi(q) > 0) hcfg.residency.max_swaps_per_epoch = atoi(q);
         // §331 integrity: device-slot read-backs against the arena source, K per epoch.  The smoke fixture is the
         // cheapest place to see a mismatch, so the knob lives here as well as in the serve path.
-        const char* vv = getenv("HYDRAGEN_V2_RES_VERIFY");
+        const char* vv = hg_env("HG_RES_VERIFY");
         if (vv != nullptr && atoll(vv) > 0)
             hcfg.residency.verify_per_epoch = std::min<int64_t>(16, std::max<int64_t>(0, atoll(vv)));
     }
@@ -2883,7 +3036,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             // token.  The bonus cell must stay inside the generation budget, so k shrinks at the tail.
             const int k = pos0 + 1 < r.prompt_len
                               ? 1
-                              : std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);
+                              : (int) std::min<int64_t>(spec_k, gen_limit(r) - pos0 - 1);   // M6-Win: explicit (int) - the run length fits int (MSVC C4244)
 
             if (k < 2) {
                 // The tail: one ordinary row, exactly the shipped path, so the last cells match the baseline.
@@ -2971,7 +3124,7 @@ int spec_probe_mode(const std::string& spec, int64_t max_new, int spec_k, const 
             const int64_t pos0 = wrows[wi].pos;
             const int k = hook.spec_run_len(s);
             if (k <= 0) { std::printf("B: stream %lld has no pending run\n", (long long) s); return 2; }
-            if ((int64_t) k > (int64_t) wrows.size() - wi) {
+            if ((int64_t) k > (int64_t) wrows.size() - (int64_t) wi) {   // M6-Win: keep the compare signed (MSVC C4018); wi < wrows.size()
                 std::printf("B: a run of %d rows walks past the window\n", k); return 2;
             }
             std::vector<int64_t> g((size_t) k);
@@ -4069,8 +4222,8 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
             std::printf("ENABLE TAPS FAIL: %s\n", err.c_str()); return 2;
         }
         if (!hook.dec_graph_enabled() || !hook.spec_graph_enabled()) {
-            std::printf("this probe needs DEC_GRAPH and SPEC_GRAPH both on (HYDRAGEN_V2_DEC_GRAPH / "
-                        "HYDRAGEN_V2_SPEC_GRAPH unset or 1); got dec_graph=%d spec_graph=%d\n",
+            std::printf("this probe needs DEC_GRAPH and SPEC_GRAPH both on (HG_DEC_GRAPH / "
+                        "HG_SPEC_GRAPH unset or 1); got dec_graph=%d spec_graph=%d\n",
                         (int) hook.dec_graph_enabled(), (int) hook.spec_graph_enabled());
             return 2;
         }
@@ -4434,10 +4587,10 @@ int spec_graph_probe_mode(const std::string& spec, int64_t gen, const std::strin
                             const auto& ps = pool.stats();
                             size_t f2 = 0, t2 = 0;
                             cudaMemGetInfo(&f2, &t2);
-                            std::printf("POOL REFUSED (page): stream %d pos %lld layer %d | pool budget %lld "
+                            std::printf("POOL REFUSED (page): stream %lld pos %lld layer %d | pool budget %lld "
                                         "minted %lld free %lld kv %lld state %lld cache %lld floor %lld outstanding %lld "
                                         "refused_floor %lld refused_budget %lld | device free %zu MiB\n",
-                                        m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
+                                        (long long) m.sid, (long long) m.pos, (int) l, (long long) ps.budget_chunks,
                                         (long long) ps.minted_chunks, (long long) ps.free_chunks,
                                         (long long) ps.kv_chunks, (long long) ps.state_chunks,
                                         (long long) ps.cache_chunks, (long long) ps.floor_chunks,
@@ -5267,7 +5420,7 @@ int specpilot_probe_mode(const std::string& spec, int64_t gen, const std::string
             kv_leaks = (int64_t) kv.census().leaks;
             pool_leaks = (int64_t) pool.leak_count();
             spec_keys_at_teardown = hook.spec_graph_active_keys();
-            size_t f0 = 0, t0 = 0;
+            size_t f0 = 0;   // M6-Win: t0 was never read (MSVC C4189); cudaMemGetInfo below fills total_b
             cudaMemGetInfo(&f0, &total_b);
             std::printf("before teardown: device free %zu MiB | pool minted %lld kv %lld state %lld outstanding %lld\n",
                         f0 / MiB, (long long) ps.minted_chunks, (long long) ps.kv_chunks,
@@ -5675,7 +5828,6 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             CoDiff d = co_compare(C[(size_t) i], A[(size_t) i]);
             CHECK(d.pos_mismatch == 0 && d.tok_n == 257, "co1 C seg %d: %lld head rows, %lld pos mismatches",
                   i, (long long) d.tok_n, (long long) d.pos_mismatch);
-            double cross = 0.0;
             for (int j = 0; j < 4; ++j) {
                 if (j == i) continue;
                 CoDiff x = co_compare(C[(size_t) i], A[(size_t) j]);
@@ -5895,11 +6047,11 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
             if (g_gdn_bf16) {
                 CHECK(d.norm_ratio <= 1.25, "co2 bf16 seg %d: norm ratio %.4f over 1.25", i, d.norm_ratio);
                 CHECK(d.tok_n == 0 || (double) d.tok_match / (double) d.tok_n >= 0.98,
-                      "co2 bf16 seg %d: token match %lld/%lld under 98 pct", (long long) d.tok_match, (long long) d.tok_n);
+                      "co2 bf16 seg %d: token match %lld/%lld under 98 pct", i, (long long) d.tok_match, (long long) d.tok_n);   // M6-Win: the seg index was missing for 'seg %d' (MSVC C4473)
             } else {
                 CHECK(d.rel_l2 < 2e-3, "co2 fp32 seg %d: rel_L2 %.3e over 2e-3", i, d.rel_l2);
                 CHECK(d.tok_match == d.tok_n, "co2 fp32 seg %d: token match %lld/%lld must be exact",
-                      (long long) d.tok_match, (long long) d.tok_n);
+                      i, (long long) d.tok_match, (long long) d.tok_n);   // M6-Win: the seg index was missing for 'seg %d' (MSVC C4473)
             }
             if (d.rel_l2 > worst_rel) worst_rel = d.rel_l2;
             if (d.norm_ratio > worst_ratio) worst_ratio = d.norm_ratio;
@@ -5929,7 +6081,7 @@ int coalesce_probe_mode(const std::string& spec, int phase, bool hits) {
 // only the decode windows have it (prefill rows repeat a stream and stay eager, exactly as shipped).
 int m3_admit_probe_mode(const std::string& spec, int64_t max_new, bool hits, int64_t prefill_chunk) {
     std::printf("== M3-2 graph8 probe (%s, dec_graph=%d) ==\n", g_gdn_bf16 ? "bf16" : "fp32",
-                (int) (std::getenv("HYDRAGEN_V2_DEC_GRAPH") ? std::atoi(std::getenv("HYDRAGEN_V2_DEC_GRAPH")) : 1));
+                (int) (hg_env("HG_DEC_GRAPH") ? std::atoi(hg_env("HG_DEC_GRAPH")) : 1));
     std::string err;
     std::FILE* f = std::fopen(spec.c_str(), "rb");
     if (!f) { std::printf("cannot open %s\n", spec.c_str()); return 2; }
@@ -6301,9 +6453,9 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
     if (arms.size() == 1 && arms[0].pingpong && arms[0].rows == 4) hcfg.window_max_t = 4;
     // §368 (pre-arm amendment 2, Architect ruling) replaces the §367 posture: the arm phase runs the SHIPPED
     // ResidencyService policy - enabled = true, adapt_law = 1 (the policy-331 cadence-1 law, swaps_per_epoch 400,
-    // decay 0.970 / floor 2.00 / gain 1.50), async publish off (the chain exports HYDRAGEN_V2_RES_ASYNC=0) -
+    // decay 0.970 / floor 2.00 / gain 1.50), async publish off (the chain exports HG_RES_ASYNC=0) -
     // identical for u4, s2x2, pp2x2 and the two bonus arms.  My §367 adapt_law = 0 / interval 16 setting is the
-    // obsolete pre-331d rule (residency_service.hpp:123, restored only via HYDRAGEN_V2_RES_ADAPT_LAW=0) and is
+    // obsolete pre-331d rule (residency_service.hpp:123, restored only via HG_RES_ADAPT_LAW=0) and is
     // what stalled the 317aadfd resprobe at 58.6 pct with 3-4 epochs in 61 windows; the shipped law reaches
     // 85-92 pct in serving (g349-auto-flood 91.82, g349r2-p3-calib 92.59).  Every other field stays at its
     // shipped default so the board reads the policy the server actually runs.
@@ -6362,7 +6514,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
                     ? (hcfg.residency.adapt_law > 0 ? 1 : hcfg.residency.epoch_windows) : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.max_swaps_per_epoch : 0),
                 (long long) (hookA.owns_residency() ? hcfg.residency.adapt_law : -1),
-                (int) (getenv("HYDRAGEN_V2_RES_ASYNC") && strcmp(getenv("HYDRAGEN_V2_RES_ASYNC"), "0") == 0 ? 0 : 1));
+                (int) (hg_env("HG_RES_ASYNC") && strcmp(hg_env("HG_RES_ASYNC"), "0") == 0 ? 0 : 1));
 
     // ---- the lane plumbing ---------------------------------------------------------------------------
     struct M5aStream {
@@ -6945,7 +7097,7 @@ int m5a_probe_mode(const std::string& spec, const std::vector<std::string>& arm_
         std::printf("[%s] lane_walls_ms %.1f elapsed_ms %.1f overlap_efficiency %.4f\n",
                     ar.slug, lane_walls, R.wall_ms, eff > 0.0 ? eff : 0.0);
         if (!hookA.tele().on)
-            std::printf("[%s] NOTE: HYDRAGEN_V2_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
+            std::printf("[%s] NOTE: HG_DECODE_TELE was off at open(): the ms_* anatomy terms read 0\n",
                         ar.slug);
 
         // tear this arm's streams down, leaving the pools and the tier for the next arm
@@ -7099,7 +7251,13 @@ int m2a_stateio_probe_mode(const std::string& park_dir, int64_t bulk_rows, bool 
         if (!ok) { ++fails; std::printf("  FAIL: %s\n", what); }
         else std::printf("  ok: %s\n", what);
     };
+#ifdef _WIN32
+    // M6-Win2 (§443): the probe's park dir is cleared with remove_all on Windows (no rm there); the
+    // POSIX branch is untouched.
+    { std::error_code ec; std::filesystem::remove_all(std::filesystem::path(park_dir), ec); }
+#else
     std::system(("rm -rf '" + park_dir + "'").c_str());
+#endif
     std::string err;
     ModelCore mc;
     ModelCore::Config mcfg;
@@ -7758,7 +7916,7 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
     if (!hook.open(mc, kv, states, hcfg, err)) { std::printf("HOOK OPEN FAIL: %s\n", err.c_str()); return 2; }
     // The §353 gate law in the probe's own terms: an arena opened with a 0 budget allocates nothing and every
     // entry point refuses.  The probe always opens one (that IS the arm under test) and wires it into the hook,
-    // which is the one call serve makes when HYDRAGEN_V2_BASINKV is on and passes null when it is off.
+    // which is the one call serve makes when HG_BASINKV is on and passes null when it is off.
     BasinKvHostArena basin;
     if (!basin.open(geo, host_mib * MiB, err)) { std::printf("BASINKV OPEN FAIL: %s\n", err.c_str()); return 2; }
     hook.set_basin_kv(&basin);
@@ -8061,10 +8219,10 @@ int m2b_basinkv_probe_mode(int64_t bulk_rows, int64_t ctx_tokens, int64_t hot_to
             std::vector<CompositionHook::WindowRow> wrows{w};
             StepRow sr; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = pcell; sr.decode = true;
             StepBatch batch; batch.rows = {sr};
-            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i); return false; }
+            if (!hook.begin_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: begin %s\n", (long long) i, err.c_str()); return false; }
             WideBatchExecutor::Stats st;
-            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i); return false; }
-            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i); return false; }
+            if (!ex.run(batch, StreamDeviceTable{}, st, err)) { std::fprintf(stderr, "DEC %lld: run %s\n", (long long) i, err.c_str()); return false; }
+            if (!hook.finish_window(wrows, ex.stream(), err)) { std::fprintf(stderr, "DEC %lld: finish %s\n", (long long) i, err.c_str()); return false; }
             if (cudaStreamSynchronize(ex.stream()) != cudaSuccess) { std::fprintf(stderr, "DEC %lld: sync\n", (long long) i); return false; }
             const float* lg = hook.logits_row(0);
             if (!lg) { std::fprintf(stderr, "DEC %lld: no logits\n", (long long) i); return false; }
@@ -8674,11 +8832,16 @@ int main(int argc, char** argv) {
     std::string mode = "--unit";
     {   // crash diagnostics: a SIGFPE/SIGSEGV prints the stack instead of vanishing into a core dump
         auto crash = [](int sig) {
+#ifdef _WIN32
+            // M6-Win (§358): execinfo.h is glibc-only; the exit code stays the diagnostic.
+            (void) sig;
+#else
             void* bt[64];
             int n = backtrace(bt, 64);
             std::fprintf(stderr, "\n*** signal %d; backtrace:\n", sig);
             backtrace_symbols_fd(bt, n, 2);
             std::fflush(stderr);
+#endif
             _exit(139);
         };
         signal(SIGFPE, crash);
@@ -8710,7 +8873,11 @@ int main(int argc, char** argv) {
     bool m5a_topk = true;       // §366 Gate 4 posture: gpu_topk = true
     bool m5a_shared_streams = false;   // §351: hookB borrows hookA's streams_map (351 Gate 3 core_test arm)
     // §352 M2-A probe knobs: inert unless --m2a-stateio-probe is on the command line.
+#ifdef _WIN32
+    std::string m2a_park = (std::filesystem::temp_directory_path() / "m2a-probe-park").string();   // M6-Win2 (§443): no /tmp on Windows
+#else
     std::string m2a_park = "/tmp/m2a-probe-park";
+#endif
     int64_t m2a_bulk = 64;
     // §353 M2-B BasinKV probe (Gate 3) knobs: inert unless --m2b-basinkv-probe is on the command line. The
     // harness pins them so the arms are reproducible; g3.3's ctx is the long stream the 450 MiB bar is about.

@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata API Monitor</title>
+<title>HydraGen API Monitor</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
 <style>
@@ -14,7 +14,7 @@ header{height:70px;padding:0 32px;display:flex;align-items:center;justify-conten
 <script defer src="/web/monitor.js"></script>
 </head>
 <body>
-<header><div class="brand">Strata <span>Local inference</span></div><div class="controls"><button id="key">API key</button><button id="theme" aria-label="Switch color theme">Light / dark</button></div></header>
+<header><div class="brand">HydraGen <span>Local inference<span id="engine-version"></span></span></div><div class="controls"><button id="key">API key</button><button id="theme" aria-label="Switch color theme">Light / dark</button></div></header>
 <main>
 <div class="top"><div><h1>API Monitor</h1><p class="sub">Model status and every request, in one place.</p></div><div class="controls"><button id="load" class="primary" disabled>Load model</button><button id="unload" disabled>Unload model</button></div></div>
 <div id="error" class="notice" role="status" hidden></div>
@@ -25,6 +25,10 @@ header{height:70px;padding:0 32px;display:flex;align-items:center;justify-conten
 <div class="card"><div class="label">Last wall-clock</div><div id="wall" class="value">—</div><div class="small">Includes queue and model loading</div></div>
 <div class="card"><div class="label">Average decode speed</div><div id="speed" class="value">—</div><div class="small">Run average · tokens / second</div></div>
 </div>
+<!-- M6 (§436) 4a/4c/4d: the v0.1.0 engine card - version cut, posture, the five census blocks, and the
+     batch_auto slot view (dynamic active streams + headroom; a fixed --batch N keeps N tiles). -->
+<section class="panel" id="engine-panel" hidden><div class="panel-bar"><h2>Engine</h2><span class="small" id="engine-posture"></span></div>
+<div class="facts" id="engine-facts"></div></section>
 <section class="panel"><div class="panel-bar"><h2>Requests</h2><div class="filters"><input id="search" aria-label="Filter requests" placeholder="Search ID or endpoint"><select id="filter" aria-label="Request status"><option value="all">All statuses</option><option value="active">Active</option><option value="completed">Completed</option><option value="error">Errors</option></select></div></div>
 <div class="workspace"><div id="requests" class="requests" aria-label="Request list"></div><div class="detail">
 <div id="no-selection" class="empty"><strong>Inspect a request</strong>Select a request to see its input, output, and timings.</div>

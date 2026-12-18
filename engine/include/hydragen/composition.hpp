@@ -63,6 +63,33 @@ namespace hydragen {
 
 class BasinKvHostArena;
 
+/// §446 (M6-Win3): parse a --pool-affinity / HG_POOL_AFFINITY word: 'auto', 'p-cores' (or 'pcores'),
+/// 'all'.  False on anything else, `out` untouched on failure, so the serve path can print one clean
+/// error instead of guessing.
+bool parse_pool_affinity(const std::string& s, strata::kernels::cpu::PoolAffinity& out);
+
+/// §449 (M6-Win4): resolve the OWNING pool's worker count.  An explicit count (>0) wins VERBATIM -
+/// every caller that pins a count keeps its exact posture (pool.cpp:793 short-circuits the pool's own
+/// sizing).  Otherwise: a hybrid CPU with a hybrid-aware affinity (Auto or PCores, i.e. != All)
+/// answers 0, and the ExpertPool's own rule at pool.cpp:798 (`topo_.is_hybrid && affinity_ != All`)
+/// sizes it to max(1, p_cores - 1) pure physical P-cores (7 on the 8P+12E i7-14700K).  Everything
+/// else - every non-hybrid CPU (the ms01 Ryzen fleet), affinity All - takes `default_non_hybrid`
+/// (11), the count every certified ms01 stage §331-§358 ran with.  Pure: the caller passes what
+/// detect_cpu_topology saw; the unit suite grades the whole table with no topology and no CUDA.
+int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
+                            strata::kernels::cpu::PoolAffinity affinity,
+                            int default_non_hybrid = 11);
+
+/// §446 (M6-Win3): the demand-aware tier-keep ask, pure so the unit suite grades it with no model and
+/// no CUDA context.  An explicit HG_PF_TIER_KEEP_MIB (env_set) wins VERBATIM - 0, 1200, 4086, whatever
+/// the operator wrote (Gate 2 pinned parity rides 1200, the §325 full release rides 0).  Otherwise a
+/// tier above 8,192 MiB (the 24 GB+ cards) asks for its own size in MiB: the §336-B1 borrow line
+/// min(xc.bytes() - pf_need_bytes_, keep_ask_mib << 20) then lands on xc.bytes() - pf_need_bytes_, so
+/// borrow_expert_tail() borrows ONLY the pass's exact footprint instead of the 6,064 slots the fixed
+/// 4,086 ask left it taking.  At or below 8,192 MiB (the 12 GB fleet - ms01's 6,394 MiB tier) the
+/// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
+int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -89,7 +116,7 @@ public:
         /// head_logits_ slices and writes each emitting row's exact top-64 (val,id) pairs into mapped pinned
         /// h_topk_val_/h_topk_id_, skipping the ne x 993 KB D2D into c.logits; the sampler reads the 512 B/row
         /// instead of the full row.  Default FALSE: existing callers (the core_test arms) keep the shipped
-        /// full-row path byte-for-byte.  serve arms it from HYDRAGEN_V2_GPU_TOPK (default ON there, legal only
+        /// full-row path byte-for-byte.  serve arms it from HG_GPU_TOPK (default ON there, legal only
         /// because the §346 gate 2 proves byte-identical output at ON - the §344 SPEC_GRAPH precedent).
         bool gpu_topk = false;
         // ---- §366 (350 M5-A): the standalone 2-lane ping-pong probe's BORROW knobs.  Every one defaults to
@@ -137,7 +164,17 @@ public:
         // oracle's static tier, and only the speed arms retarget it from the live routing.
         // A hook with `shared_res_svc` set must leave this disabled; open() refuses the combination.
         ResidencyService::Config residency;
-        int pool_threads = 11;         ///< the CPU expert pool's workers
+        /// §449 (M6-Win4): the CPU expert pool's workers.  0 = AUTO (the new default): the owning pool's
+        /// count goes through v2_resolve_pool_threads - 7 pure physical P-cores on a hybrid CPU with
+        /// Auto/PCores affinity, 11 on every non-hybrid CPU (the count every certified ms01 stage
+        /// §331-§358 ran, verbatim).  Any explicit >0 still wins VERBATIM (pool.cpp:793 short-circuit).
+        int pool_threads = 0;
+        /// §446 (M6-Win3): hybrid-CPU worker placement for the OWNING pool (a borrower takes the owner's
+        /// pool and never reads this).  Auto on a NON-hybrid CPU takes the exact same topology branch as
+        /// All (pool.cpp:337 Windows, :517 Linux: `affinity == All || !is_hybrid`), so the Ryzen fleet's
+        /// pool is unchanged; on a hybrid CPU (the i7-14700K bench box) Auto keeps the workers on the
+        /// physical P-cores, off the E-core straggler barrier.
+        strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
         std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
     };
@@ -192,7 +229,7 @@ public:
         bool first = false;     ///< the stream's first token: zero the state and broadcast R
         /// §336-C2 (1): does this row ANSWER anything?  A row that feeds a prompt cell has no token to
         /// sample, so its output_hc mix, its `native_mmvq_il` row and its logits copy-out are dead work.
-        /// The caller sets it (`pos + 1 >= prompt_tokens`); HYDRAGEN_V2_SKIP_PROMPT_LOGITS=0 leaves the
+        /// The caller sets it (`pos + 1 >= prompt_tokens`); HG_SKIP_PROMPT_LOGITS=0 leaves the
         /// head running for every row exactly as dc5b2a0e did.
         bool need_logits = true;
         /// §342 M4-A: this row is a SPECULATIVE proposal of its stream's run.  A window with no speculative row
@@ -454,7 +491,7 @@ public:
     // The chunk width the open pass actually holds: a 12 GB card may have shrunk it (bulk_open's fit retry), so a
     // caller that asks for a bigger chunk is refused.  0 when the pass is not open.
     int64_t bulk_rows() const { return pf_ ? pf_rows_ : 0; }
-    /// §336-C2 (2): whether the prompt's last cells may ride the last bulk chunk (HYDRAGEN_V2_BULK_TAIL).
+    /// §336-C2 (2): whether the prompt's last cells may ride the last bulk chunk (HG_BULK_TAIL).
     /// The serve loop asks once per request, never per chunk.
     bool bulk_tail_enabled() const { return bulk_tail_; }
 
@@ -525,7 +562,7 @@ public:
     /// [gdn_state][gdn_conv][ple_hist][idx_state][ple_prev][pos_next], the exact order
     /// CompositionHook::save_state writes.  A whole-block hash mismatch cannot say which field moved, and the
     /// amendment's byte-level hunt is a question about fields.  Read-only getters; the shipped path never calls
-    /// them (the only caller is inside the HYDRAGEN_V2_STATE_DUMP block).
+    /// them (the only caller is inside the HG_STATE_DUMP block).
     int64_t state_gdn_state_bytes() const;
     int64_t state_gdn_conv_bytes() const;
     int64_t state_ple_bytes() const;
@@ -541,7 +578,7 @@ public:
     int64_t n_gdn_layers() const { return n_gdn_; }
     int64_t n_qsa_layers() const { return n_qsa_; }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
-    /// HYDRAGEN_V2_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
+    /// HG_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two
     /// device-wide `cudaDeviceSynchronize()` calls of §334-B3 are replaced by ONE stream sync at the end.
     /// `s == nullptr`, or the switch off, is exactly the 10e9ab46 path (device sync + blocking cudaMemcpy).
@@ -562,7 +599,7 @@ public:
     /// enabled); `fetch` runs the CPU pool and the block tail on the side stream.
     void execute(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
     void fetch(int layer, const StreamDeviceTable& table, cudaStream_t s) override;
-    bool all_resident(int layer) const override { return false; }   ///< the pool is always in the loop
+    bool all_resident(int layer) const override { (void) layer; return false; }   // M6-Win: (void) layer - MSVC C4100   ///< the pool is always in the loop
     bool host_fetch(int layer) const override { (void) layer; return true; }  ///< the pool runs on the host
 
     /// The rows of the window currently in flight (set by begin_window; read by execute/fetch).
@@ -640,7 +677,7 @@ public:
 
     /// §337 (1): the dense `idx_pooled` copy of this stream's sealed indexer blocks is stale.  The hook sets the
     /// flag itself at bind / load_state / a page-table move; the SERVE path calls this after a bulk pass, whose
-    /// own file is outside §337's authorized set.  Inert with HYDRAGEN_V2_IDX_LAZY_GATHER=0.
+    /// own file is outside §337's authorized set.  Inert with HG_IDX_LAZY_GATHER=0.
     void invalidate_indexer(int64_t stream_id);
 
     /// §337 (2): how many T-keys (1..4) currently hold a valid capture.  The gate clause is `active_keys <= 4`,
@@ -767,7 +804,7 @@ public:
     int64_t spec_norm_rows_bytes() const { return ple_norm_snap_bytes_; }
     int64_t spec_z_bytes() const { return z_spec_bytes_; }
 
-    // ---- §344 M4-3A: CUDA-graphed speculative verify (HYDRAGEN_V2_SPEC_GRAPH) -----------------------
+    // ---- §344 M4-3A: CUDA-graphed speculative verify (HG_SPEC_GRAPH) -----------------------
     /// A spec window's block front is captured per layer into a graph keyed by the window's EXACT launch
     /// signature (T, the number of DISTINCT streams, the per-row group / speculative pattern, the shape), and
     /// replayed for any later window with the same signature.  Inert unless DEC_GRAPH and IDX_LAZY_GATHER are
@@ -780,7 +817,7 @@ public:
     /// Live structural keys (0 with SPEC OFF): the census prints this before close().
     int64_t spec_graph_active_keys() const { return (int64_t) spec_keys_.size(); }
 
-    // ---- §328 A1 anatomy telemetry (HYDRAGEN_V2_DECODE_TELE=1) -------------------------------------
+    // ---- §328 A1 anatomy telemetry (HG_DECODE_TELE=1) -------------------------------------
     // The §328 Track A step A1 asks for a number the census does not carry: the SPLIT of one decode window's
     // wall.  Which term is the wall - the CPU expert pool, the host's wait on the publish event, the parts
     // upload, the combine issue, the launch time, or the GPU span itself - and how does it move with the
@@ -906,7 +943,7 @@ private:
     ///   BULK PROMPT (bulk_prefill.cpp) passes require_spilled = true.  Bulk is never graphed, and the un-spilled
     ///     prompt must stay on the SM80+ cp.async i8v3 instantiation - it switches to the v1 register-load host
     ///     arm only when the stream actually has spilled pages.
-    /// With no arena wired (HYDRAGEN_V2_BASINKV=0) every site keeps the shipped posture and HOST=false kernels.
+    /// With no arena wired (HG_BASINKV=0) every site keeps the shipped posture and HOST=false kernels.
     void basin_pools(int64_t qsa_i, const StreamCtx& c, strata::kernels::QsaAttnPools& p,
                      bool require_spilled) const;
     bool gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s);    ///< bf16 block -> fp32 scratch
@@ -957,7 +994,7 @@ private:
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
 
-    // §328 A1 probe state (see Tele).  Off unless HYDRAGEN_V2_DECODE_TELE=1 at open().
+    // §328 A1 probe state (see Tele).  Off unless HG_DECODE_TELE=1 at open().
     Tele tele_{};
     cudaEvent_t ev_win_a_ = nullptr, ev_win_b_ = nullptr;   ///< the window's GPU span
     bool win_pair_ = false;              ///< ev_win_a_ was recorded and awaits its end event
@@ -1076,39 +1113,39 @@ private:
 
     // ---- §336-C1: decode parity core.  Four switches, all `env_bool` default-ON, all inert at =0 (the
     // 10e9ab46 path byte-for-byte, rule #4402).  Resolved once in open(); nothing reads the environment per
-    // layer.  (1) HYDRAGEN_V2_SM86_PERF lives in the serve TU (it must be set before the model opens).
-    // (2) HYDRAGEN_V2_DEC_FAST: the hit-plan path drops the blocking cudaEventSynchronize(ev_hit_b_)
-    // (HYDRAGEN_V2_HIT_TIMING=1 asks for it back), uploads the parts with the pool's own device-side row
+    // layer.  (1) HG_SM86_PERF lives in the serve TU (it must be set before the model opens).
+    // (2) HG_DEC_FAST: the hit-plan path drops the blocking cudaEventSynchronize(ev_hit_b_)
+    // (HG_HIT_TIMING=1 asks for it back), uploads the parts with the pool's own device-side row
     // zeroing instead of the host memset + full copy, and folds moe_hit_add into the combine launch.
-    // (3) HYDRAGEN_V2_PCIE_STAGED: the PCIe share runs pcie_mode 2 - fetch_blobs + rebase_ptrs stage the
+    // (3) HG_PCIE_STAGED: the PCIe share runs pcie_mode 2 - fetch_blobs + rebase_ptrs stage the
     // blobs into this buffer inside the plan's stream, beside the CPU pool - instead of mode 1's direct
-    // reads from the arena's device alias.  (4) HYDRAGEN_V2_CKPT_STREAM: the checkpoint copies ride the
+    // reads from the arena's device alias.  (4) HG_CKPT_STREAM: the checkpoint copies ride the
     // caller's stream (see save_state).
-    bool dec_fast_ = false;        ///< HYDRAGEN_V2_DEC_FAST (default ON)
-    bool hit_timing_ = false;      ///< HYDRAGEN_V2_HIT_TIMING (default OFF: the blocking hit-event wait)
-    bool pcie_staged_ = false;     ///< HYDRAGEN_V2_PCIE_STAGED (default ON, only meaningful with pcie_frac > 0)
-    bool ckpt_stream_ = false;     ///< HYDRAGEN_V2_CKPT_STREAM (default ON)
+    bool dec_fast_ = false;        ///< HG_DEC_FAST (default ON)
+    bool hit_timing_ = false;      ///< HG_HIT_TIMING (default OFF: the blocking hit-event wait)
+    bool pcie_staged_ = false;     ///< HG_PCIE_STAGED (default ON, only meaningful with pcie_frac > 0)
+    bool ckpt_stream_ = false;     ///< HG_CKPT_STREAM (default ON)
     uint8_t* pcie_staging_ = nullptr;      ///< mode 2's staging: kPcieStagingBlobs expert blobs (~37 MiB)
     static constexpr int64_t kPcieStagingBlobs = 16;   ///< the pool gates each layer's fetches at staging_cap
-    int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HYDRAGEN_V2_PCIE_CAP overrides)
+    int64_t pcie_staging_cap_ = 0;         ///< what was actually asked for (HG_PCIE_CAP overrides)
 
     // ---- §336-C2: three more switches, the same law (env_bool default-ON; =0 restores dc5b2a0e byte for
     // byte, rule #4402).  Resolved once in open(); nothing reads the environment per layer.
-    // (1) HYDRAGEN_V2_SKIP_PROMPT_LOGITS: a window row that feeds a prompt cell answers nothing, so the
+    // (1) HG_SKIP_PROMPT_LOGITS: a window row that feeds a prompt cell answers nothing, so the
     //     output_hc mix, the `native_mmvq_il` row and the logits copy-out for that row are dead work.
     //     finish_window runs the head over the EMITTING rows only and maps `logits_row` through the emit list;
     //     with every row emitting, the emit list is the identity and the launches are the dc5b2a0e launches.
-    // (2) HYDRAGEN_V2_BULK_TAIL: the prompt's last cells ride the last bulk chunk instead of a window.  The
+    // (2) HG_BULK_TAIL: the prompt's last cells ride the last bulk chunk instead of a window.  The
     //     pass splits that chunk at the sealed page boundary, snapshots the stream's durable state into the
     //     caller's host block at save_state's byte offsets, and continues - see `bulk_prefill`'s snap_at.
-    // (3) HYDRAGEN_V2_RES_ASYNC: the epoch swap's H2D rides its own stream behind an event taken after the
+    // (3) HG_RES_ASYNC: the epoch swap's H2D rides its own stream behind an event taken after the
     //     window's last layer, so the serve's `cudaStreamSynchronize(ex.stream())` no longer waits for
     //     residency bytes.  Victims leave the hook's residency table at ISSUE time (so the next window cannot
     //     read a slot being overwritten) and the incoming pairs publish at the next begin_window once the
     //     copy event retires.
-    bool skip_prompt_logits_ = false;   ///< HYDRAGEN_V2_SKIP_PROMPT_LOGITS (default ON)
-    bool bulk_tail_ = false;            ///< HYDRAGEN_V2_BULK_TAIL (default ON)
-    bool res_async_ = false;            ///< HYDRAGEN_V2_RES_ASYNC (default ON)
+    bool skip_prompt_logits_ = false;   ///< HG_SKIP_PROMPT_LOGITS (default ON)
+    bool bulk_tail_ = false;            ///< HG_BULK_TAIL (default ON)
+    bool res_async_ = false;            ///< HG_RES_ASYNC (default ON)
     cudaStream_t res_copy_stream_ = nullptr;                    ///< (3): the epoch swap's H2D stream
     cudaEvent_t ev_res_start_ = nullptr, ev_res_done_ = nullptr; ///< disable-timing: last layer done / copies done
     /// §336-C2 (1): the window rows the head actually answered, in slice order, plus how many.  `logits_row`
@@ -1119,18 +1156,18 @@ private:
     int build_emit(const std::vector<WindowRow>& rows);
     // ---- §337: two decode levers, the same law (env_bool default-ON; =0 restores 811df2e1 byte for byte,
     // rule #4402).  Resolved once in open(); nothing reads the environment per layer.
-    // (1) HYDRAGEN_V2_IDX_LAZY_GATHER: the dense indexer gather runs ONCE PER DIRTY STREAM at the window's
+    // (1) HG_IDX_LAZY_GATHER: the dense indexer gather runs ONCE PER DIRTY STREAM at the window's
     //     front instead of once per QSA layer per row (12x per row per window before).  The residency mirror
     //     upload moves to the same point, so a window's layers never touch host-side bookkeeping.
-    // (2) HYDRAGEN_V2_DEC_GRAPH: the block front through the publish (execute_pre_body) is captured ONCE per
+    // (2) HG_DEC_GRAPH: the block front through the publish (execute_pre_body) is captured ONCE per
     //     layer into a CUDA graph per row-count T in 1..4, and replayed by cudaGraphLaunch.  It is active only
     //     with (1) on, because the gather's block count is a `pos`-derived VALUE baked into a captured kernel:
     //     with the gather outside the graph, nothing inside the graph depends on a per-window host scalar.
     //     The publish's cudaEventRecord and the shared-expert fork stay eager, so the pool's wall still
     //     overlaps the GPU and no wait node enters a graph.
-    bool idx_lazy_gather_ = false;   ///< HYDRAGEN_V2_IDX_LAZY_GATHER (default ON)
-    bool dec_graph_ = false;         ///< HYDRAGEN_V2_DEC_GRAPH (default ON; inert without the switch above)
-    /// §344 M4-3A: HYDRAGEN_V2_SPEC_GRAPH (default ON, inert unless DEC_GRAPH and IDX_LAZY_GATHER are both on).
+    bool idx_lazy_gather_ = false;   ///< HG_IDX_LAZY_GATHER (default ON)
+    bool dec_graph_ = false;         ///< HG_DEC_GRAPH (default ON; inert without the switch above)
+    /// §344 M4-3A: HG_SPEC_GRAPH (default ON, inert unless DEC_GRAPH and IDX_LAZY_GATHER are both on).
     /// ON, a window that carries a speculative run rides a captured graph of its own, keyed by the window's
     /// exact launch signature instead of by T alone.  =0, a spec window runs the §342 eager body exactly as it
     /// shipped, which is what makes the same-binary A/B in gate 4 honest.
@@ -1371,7 +1408,7 @@ private:
         int32_t* h_nkeep = nullptr;               ///< pinned host staging for nkeep_dev
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
-        // §328 B1 anatomy probe (HYDRAGEN_V2_PF_PROBE=1).  Counters and host clocks only: they never change
+        // §328 B1 anatomy probe (HG_PF_PROBE=1).  Counters and host clocks only: they never change
         // what the pass computes, and they are read out at the chunk's end.
         std::vector<uint8_t> seen_blob;         ///< (layer*n_expert + expert) streamed earlier in this pass
         int64_t probe_refetch = 0;              ///< blobs streamed again in a LATER chunk of the same pass
@@ -1386,8 +1423,8 @@ private:
         int64_t a_sh_fast = 0, a_sh_slow = 0;       ///< shared expert: cuBLAS f16 vs the native loop
         int64_t a_i8 = 0, a_i16 = 0;                ///< routed FFN: int8 vs f16 gather
         int64_t a_hc_fast = 0, a_hc_slow = 0;       ///< hyper-connection mixer: cuBLAS f16 vs the q8 arm
-        // §328 B3 (HYDRAGEN_V2_PF_STAGE=1): record-only CUDA event spans over the pass's stages.  The
-        // HYDRAGEN_V2_PF_DEBUG timers call cudaEventSynchronize at every boundary, which drains the pipeline
+        // §328 B3 (HG_PF_STAGE=1): record-only CUDA event spans over the pass's stages.  The
+        // HG_PF_DEBUG timers call cudaEventSynchronize at every boundary, which drains the pipeline
         // and so changes what they measure; these only record, and the elapsed times are read once after the
         // chunk's own sync.  Buckets are named in bulk_prefill.cpp's stage table.
         static constexpr int pf_n_stage_ = 9;        ///< span buckets
@@ -1422,7 +1459,7 @@ private:
     int64_t pf_sum_persist_ = 0, pf_sum_qsa_ = 0, pf_sum_gdn_ = 0, pf_sum_moe_ = 0, pf_sum_shared_ = 0;
     int64_t pf_arena_bytes_ = 0;     ///< max(qsa, gdn, moe + shared): the shared layer-phase arena
     int64_t pf_need_bytes_ = 0;      ///< persistent + arena: what the pass asks the card for
-    bool pf_borrow_ = false;         ///< HYDRAGEN_V2_PF_BORROW, resolved at every bulk_open
+    bool pf_borrow_ = false;         ///< HG_PF_BORROW, resolved at every bulk_open
     bool pf_borrow_banner_ = false;  ///< the resolved value is printed once, stderr only
     bool pf_fused_printed_ = false;  ///< the fused-coverage line prints once per bulk_open, not once per plan
     bool tier_borrowed_ = false;     ///< the pass's buffers ARE the expert tier's tail: nothing to free, nothing to grow
@@ -1435,38 +1472,38 @@ private:
     int64_t pf_rows_ = 0;                 ///< the pass's row capacity
     int64_t pf_sel_batch_ = 256;          ///< selection queries per scores launch (prefill.cpp's law)
     int64_t pf_ring_slots_ = 128;         ///< PCIe expert slots (two halves; a deep ring runs the copy beside the compute)
-    bool pf_dbg_ = false;                 ///< HYDRAGEN_V2_PF_DEBUG=1: the wave census on stderr
-    bool pf_stage_ = false;               ///< HYDRAGEN_V2_PF_STAGE=1: the §328 B3 non-syncing stage spans
+    bool pf_dbg_ = false;                 ///< HG_PF_DEBUG=1: the wave census on stderr
+    bool pf_stage_ = false;               ///< HG_PF_STAGE=1: the §328 B3 non-syncing stage spans
     int64_t pf_wmma_hits_ = 0, pf_wmma_misses_ = 0;  ///< how many projections the tensor-core GEMM took
     int64_t pf_f16_hits_ = 0, pf_f16_misses_ = 0;    ///< expert waves the FP16 FFN took / had to hand back
     int64_t pf_xh_cols_ = 0;  ///< widest projection input the FP16 activation image holds (zmax)
     int64_t pf_xh_cap_ = 0;   ///< halves in p.xh: pf_rows_ * pf_xh_cols_
-    int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async); HYDRAGEN_V2_PF_PLAN_DEPTH
+    int pf_plan_depth_ = 4;   ///< rotating pinned plan blocks (the upload is async); HG_PF_PLAN_DEPTH
     int pf_ring_depth_ = 4;   ///< rotating expert ring groups (copy overlaps compute across waves);
-                              ///< HYDRAGEN_V2_PF_RING_DEPTH.  The wave loop's plan gate (ev_plan) and the copy
+                              ///< HG_PF_RING_DEPTH.  The wave loop's plan gate (ev_plan) and the copy
                               ///< stream's ring gate (ev_calc) both cap how far ahead of the expert FFN the host
                               ///< may stage blobs, so they are the pass's copy-pipeline depth.
     int64_t pf_res_swaps_ = 1024;         ///< the tier retarget's swap floor at a chunk's epoch boundary
-    bool pf_wmma_ = true;                 ///< HYDRAGEN_V2_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
+    bool pf_wmma_ = true;                 ///< HG_PF_WMMA=0: keep the dp4a mmvq for the chunk's projections
     int64_t pf_wmma_min_ = 64;              ///< rows at which the tensor-core GEMM is worth its dequant pass
-    bool pf_i8_ = false;                  ///< HYDRAGEN_V2_PF_I8=1: the int8 prompt experts where the shipped rule takes them
-    bool pf_f16ffn_ = true;               ///< HYDRAGEN_V2_PF_F16FFN=0: keep the staged (dp4a/int8) expert FFN
+    bool pf_i8_ = false;                  ///< HG_PF_I8=1: the int8 prompt experts where the shipped rule takes them
+    bool pf_f16ffn_ = true;               ///< HG_PF_F16FFN=0: keep the staged (dp4a/int8) expert FFN
     int64_t pf_wave_ = 16;                ///< experts per grouped launch (matches frozen MMQ_GROUP=16; tight max_take)
     int64_t pf_wave_entries_ = 16384;     ///< entries per grouped launch (avoids splitting hot experts at 7,168 rows)
     int64_t pf_slot_bytes_ = 0;           ///< one expert blob
-    // §328 B1 anatomy probe.  Diagnostic only: HYDRAGEN_V2_PF_PROBE=1 turns on the census, and the three
+    // §328 B1 anatomy probe.  Diagnostic only: HG_PF_PROBE=1 turns on the census, and the three
     // SKIP knobs price a stage by removing it (results invalid, timing valid) — never ship them enabled.
-    bool pf_probe_ = false;               ///< HYDRAGEN_V2_PF_PROBE=1: blob census + host wall split per chunk
+    bool pf_probe_ = false;               ///< HG_PF_PROBE=1: blob census + host wall split per chunk
     bool pf_skip_h2d_ = false;            ///< stream no expert blobs: the ring keeps stale bytes (timing arm)
     bool pf_skip_ffn_ = false;            ///< launch no routed FFN (timing arm)
     bool pf_skip_wave_ = false;           ///< run no routed-expert wave loop at all (timing arm)
     int64_t pf_alloc_dev_ = 0, pf_alloc_pin_ = 0;   ///< bytes bulk_alloc() asked the card / pinned host for
-    bool pf_alloc_census_ = false;        ///< HYDRAGEN_V2_PF_ALLOC=1: per-buffer footprint table (the §329 anatomy step)
+    bool pf_alloc_census_ = false;        ///< HG_PF_ALLOC=1: per-buffer footprint table (the §329 anatomy step)
     std::vector<std::pair<std::string, int64_t>> pf_alloc_tab_;   ///< (buffer, bytes) in allocation order, census arm only
     BulkStats pf_stats_{};
 };
 
-// §348 M3-2: the serve-side admission predicates (HYDRAGEN_V2_SLA_MAX_MS / HYDRAGEN_V2_ADMIT_MIN_TIER_MIB).
+// §348 M3-2: the serve-side admission predicates (HG_SLA_MAX_MS / HG_ADMIT_MIN_TIER_MIB).
 // Inline in the header so hydragen_v2_serve.cpp and the hydragen_v2_core_test unit suite score ONE
 // definition - a serve-local copy would let the unit test grade a shadow of the shipped gate.
 struct V2Admit {

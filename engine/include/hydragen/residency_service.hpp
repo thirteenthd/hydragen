@@ -72,7 +72,7 @@ public:
         /// there are no ranges left to cover.
         /// Default ON since the §335-P2B-2 gates: with the shipped epoch rule (cadence 32) the last four layers
         /// starve to ~20 pct hit and the census loses 6.5 points, so the global pool is the shipped posture.
-        /// HYDRAGEN_V2_RES_GLOBAL=0 restores the pre-flip rule byte-identically.
+        /// HG_RES_GLOBAL=0 restores the pre-flip rule byte-identically.
         int64_t global_slots = 1;
         /// §331c profile-as-prior: the `--expert-profile` ranking stays in the candidate score after boot, so a
         /// tier restore seats the hot global distribution instead of re-learning it from a thin census.  The
@@ -119,7 +119,7 @@ public:
         /// half of `plan_global` runs first and the law gets the budget it leaves.
         /// Default ON since the §335-P2B-2 gates: the law's usage-decayed candidate set is what holds the tail
         /// layers, and it runs at cadence 1 (see the `residency policy 331:` boot line).
-        /// HYDRAGEN_V2_RES_ADAPT_LAW=0 restores the pre-flip epoch rule byte-identically.
+        /// HG_RES_ADAPT_LAW=0 restores the pre-flip epoch rule byte-identically.
         int64_t adapt_law = 1;
         float adapt_decay = 0.97f;   ///< usage *= this after every window (the comparator's --adapt-decay)
         float adapt_floor = 2.0f;    ///< a non-resident pair must reach this usage to be a candidate at all

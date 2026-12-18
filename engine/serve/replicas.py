@@ -42,6 +42,8 @@ import sys
 import threading
 import time
 
+from serve import hg_env  # M6 (§357): the unified env surface (HG_* > HYDRAGEN_V2_* > STRATA_*)
+
 BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
@@ -168,7 +170,8 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
     platform = sys.platform if platform is None else platform
     want = cfg.get("replica_shared_arena")
     if want is None:
-        want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
+        # M6 (§357): HG_REPLICA_SHARED_ARENA is the modern spelling; STRATA_/HYDRAGEN_V2_ still resolve.
+        want = str(hg_env.env("HG_REPLICA_SHARED_ARENA", None, environ) or "").strip().lower() in ("1", "true", "on", "yes")
     if not want or n_replicas < 2:
         return None, ""
     if platform.startswith("win"):

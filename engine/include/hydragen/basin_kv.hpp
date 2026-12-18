@@ -17,7 +17,7 @@
 // so a spilled page's granule entries are `-((h * gpp + g) + 2)`) and PAGE-level in `slot_tab` (the indexer
 // gather's table).  Both decode to the same `h`.
 //
-// THE GATE LAW (§352's pattern, unchanged): with HYDRAGEN_V2_BASINKV unset or 0 this class is never opened.
+// THE GATE LAW (§352's pattern, unchanged): with HG_BASINKV unset or 0 this class is never opened.
 // `open()` with a zero budget allocates 0 bytes and every entry point refuses; the census prints zeros; the
 // kernels' host fields stay null and their host loads live in a separate template instantiation, so the
 // shipped path's device code is the code it already has.

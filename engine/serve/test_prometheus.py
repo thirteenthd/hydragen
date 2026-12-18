@@ -76,6 +76,41 @@ class Units(unittest.TestCase):
         self.assertEqual(got[("vllm:spec_decode_num_accepted_tokens_total", lab)], 30)
         self.assertEqual(got[("vllm:time_to_first_token_seconds_count", lab)], 0)
 
+    def test_hydragen_census_blocks_render(self):
+        # M6 (§436) 4c: the five M-series blocks ride /metrics -> Prometheus under hydragen:, and the parse
+        # helper above proves every family keeps its HELP/TYPE discipline.
+        m = {"engine": {"model": "m", "max_context": 1000}, "live": {}, "totals": {}, "hardware": {},
+             "hydragen": {"version": "0.1.0",
+                          "posture": {"batch_auto": 1, "pingpong": 1, "state_io": 1, "basinkv": 1,
+                                      "host_experts": "arena", "coalesce_prefill": 4, "draft_mode": "dflash2",
+                                      "spec_pilot": 0},
+                          "census": {"basinkv": {"on": 1, "pages_spilled": 41, "peak_host_kv_mib": 1900},
+                                     "pingpong": {"on": 1, "min_t": 4, "windows": 9, "hookb_vram_mib": 640},
+                                     "coalesce": {"bco_cmds": 17, "coalesce_passes": 6, "coalesce_rows": 44},
+                                     "host_experts": {"mode": "arena", "pinned_mib": 0, "rss_anon_mib": 17500,
+                                                      "ram_reads": 0, "file_reads": 9},
+                                     "admit": {"refused_sla": 2, "refused_vram": 1, "refused_bulk": 3}},
+                          "http_refusals": {"429": 2, "503": 1}}}
+        got = parse(render(m, Latencies().snapshot()))
+        lab = 'model_name="m"'
+        self.assertEqual(got[("hydragen:basinkv_pages_spilled", lab)], 41)
+        self.assertEqual(got[("hydragen:pingpong_windows", lab)], 9)
+        self.assertEqual(got[("hydragen:coalesce_bco_cmds", lab)], 17)
+        self.assertEqual(got[("hydragen:host_experts_rss_anon_mib", lab)], 17500)
+        self.assertEqual(got[("hydragen:admit_refused_bulk", lab)], 3)
+        self.assertEqual(got[("hydragen:posture_batch_auto", lab)], 1)
+        self.assertEqual(got[("hydragen:posture_spec_pilot", lab)], 0)
+        self.assertEqual(got[("hydragen:posture_host_experts", lab + ',host_experts="arena"')], 1)
+        self.assertEqual(got[("hydragen:posture_draft_mode", lab + ',draft_mode="dflash2"')], 1)
+        self.assertEqual(got[("hydragen:host_experts_mode", lab + ',mode="arena"')], 1)
+        self.assertEqual(got[("hydragen:http_refusals", lab + ',code="429"')], 2)
+        self.assertEqual(got[("hydragen:http_refusals", lab + ',code="503"')], 1)
+
+    def test_no_hydragen_block_no_samples(self):
+        got = parse(render({"engine": {"model": "m"}, "live": {}, "totals": {}, "hardware": {}},
+                           Latencies().snapshot()))
+        self.assertFalse([k for k in got if k[0].startswith("hydragen:")])
+
     def test_strata_names_follow_the_json(self):
         m = {"engine": {"model": "m", "max_context": 1000},
              "live": {"state": "reading", "queued": 0, "prompt_read": 300, "prefill_tok_s_mean": 2500.0},
