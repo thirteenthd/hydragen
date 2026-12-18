@@ -263,7 +263,14 @@ def find_knee(size_summaries: dict, slo) -> dict:
 
 
 def evaluate_slo(summary: dict, slo) -> tuple:
-    """(passed, violations[]) for one cell summary against the SLO template."""
+    """(passed, violations[]) for one cell summary against the SLO template.
+
+    A summary with zero requests is NOT EVALUABLE, not PASS: there is no measured
+    latency to judge, and a vacuous pass on empty data hides exactly the cells a run
+    must surface (ms01 v0.1.0 smoke: SLO=PASS with requests=0 after the steady gate
+    ended every low-C cell mid-warmup)."""
+    if summary.get("requests") == 0:
+        return False, ["zero requests recorded: SLO not evaluable on empty data"]
     violations = []
     size = summary.get("size") or 0
     p95_ttft = summary.get("ttft_p95_s")
