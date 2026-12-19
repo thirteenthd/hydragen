@@ -280,26 +280,40 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // them absent the v2 core runs the geometry and the miss path it ran before.
         else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac = atof(v.c_str()); i += 1; }
         else if (a == "--tier-rebalance") {
-            if (!take("--tier-rebalance")) return false; o.tier_rebalance = atoi(v.c_str()) != 0; i += 1;
+            if (!take("--tier-rebalance")) return false;
+            o.tier_rebalance = atoi(v.c_str()) != 0;
+            i += 1;
         }
         else if (a == "--tier-min-slots") {
-            if (!take("--tier-min-slots")) return false; o.tier_min_slots = atoi(v.c_str()); i += 1;
+            if (!take("--tier-min-slots")) return false;
+            o.tier_min_slots = atoi(v.c_str());
+            i += 1;
         }
         else if (a == "--residency-break-swaps") {
-            if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
+            if (!take("--residency-break-swaps")) return false;
+            o.res_break_swaps = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--no-prefix-cache") o.prefix_cache = false;
         else if (a == "--prefix-cache-entries") {
-            if (!take("--prefix-cache-entries")) return false; o.prefix_cache_entries = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-entries")) return false;
+            o.prefix_cache_entries = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--prefix-cache-tokens") {
-            if (!take("--prefix-cache-tokens")) return false; o.prefix_cache_tokens = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-tokens")) return false;
+            o.prefix_cache_tokens = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--prefix-cache-depth") {
-            if (!take("--prefix-cache-depth")) return false; o.prefix_cache_depth = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-depth")) return false;
+            o.prefix_cache_depth = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--reserve-vram-mib" || a == "--reserve" || a == "--vram-reserve-mib") {
-            if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1;
+            if (!take("--reserve")) return false;
+            o.reserve_mib = atoll(v.c_str());
+            i += 1;
         }
         // (3) the fixed-completion leg arms an id above every vocab id; (4) the budget it declares.
         else if (a == "--eos-ids") {
@@ -314,13 +328,19 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
         else if (a == "--park" && state_io_env_on()) {
-            if (!take("--park")) return false; o.park_dir = v; i += 1;
+            if (!take("--park")) return false;
+            o.park_dir = v;
+            i += 1;
         }
         else if (a == "--park-budget" && state_io_env_on()) {
-            if (!take("--park-budget")) return false; o.park_budget = atoll(v.c_str()); i += 1;
+            if (!take("--park-budget")) return false;
+            o.park_budget = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--park-min-tokens" && state_io_env_on()) {
-            if (!take("--park-min-tokens")) return false; o.park_min_tokens = atoll(v.c_str()); i += 1;
+            if (!take("--park-min-tokens")) return false;
+            o.park_min_tokens = atoll(v.c_str());
+            i += 1;
         }
         else if (a.rfind("--", 0) == 0) {
             o.ignored.push_back(a);
