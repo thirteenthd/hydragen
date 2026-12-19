@@ -4,7 +4,8 @@ Branch `feat/m7c-queue-v020-365` @ 5b733e71 (chain 62252446 -> 3c24a2ba -> 47fbb
 Authority: §487 (the Card 1.5 contract) and the Architect's ruling to advance offline. This dispatch was 100%
 offline: no GPU serve arm was started anywhere, and the ms01 work was build-only under `~/g9/bench.lock`
 (taken 06:41Z, released 07:20Z; taken again 08:55Z, released 09:01Z for the W1-Rel re-verify; boot pin
-ea653ca2-4f60-4d21-9244-87ba70c4d001 confirmed before any of it).
+ea653ca2-4f60-4d21-9244-87ba70c4d001 confirmed before any of it). The §487 live ms01 bar was run afterwards in a
+separate dispatch under the Architect's ARM GO, on the frozen tip `de11d7d6` - see "Live ms01 C=8 burst addendum".
 
 ## Clause table
 
@@ -88,6 +89,60 @@ The binary md5s are unchanged from the pre-split build (`e6d98545520678465ef4c93
 `04482a700793edb6a85c1f02424059ec`) - the compiler emitted identical code, which is the cleanest available
 proof that the split was cosmetic.
 
+## Live ms01 C=8 burst addendum (frozen `de11d7d6`, evidence `/var/tmp/m7-logs/live6/`)
+
+Rig: `modelserver01.chung.lan`, RTX 3080 Ti 12 GB, boot id `ea653ca2-4f60-4d21-9244-87ba70c4d001` re-verified
+before every leg against `/var/tmp/m2b-logs/boot-id.txt`; `~/g9/bench.lock` taken 09:35:51Z, released 10:19:44Z;
+clamp captured read-only (`power.limit=260.00W`, `gpu-management=active`, never `-pl`/`-lgc`); the certified
+quiesce gate run before and after every engine launch; one runner; dmesg power-guard one-strike, never tripped.
+Binary `/var/tmp/hydragen-m7c/build-tests/hydragen_serve` md5 `04482a700793edb6a85c1f02424059ec`, verified before
+AND after each leg - identical every time. The tree was synced to the frozen tip with `git archive de11d7d6`:
+`serve/server.py` md5 `9da1ec567adf39e0a047c7a8a0a2a3bd`, `hydragen_serve.cpp` md5
+`5280518137d159d445474b718d2fb147`. No rebuild, no edit. One identity nuance, stated plainly: the binary under test
+was built from the `5b733e71` TU (the ten one-line splits), while the synced tree carries the `de11d7d6` TU; the
+W1-Rel re-verify already proved those two TUs emit byte-identical binaries (same md5 `04482a70...`), so the arm
+ran the code the card froze.
+
+Arm: the frozen `g34-m7` certified config with `exe` swapped to the branch binary and the arm's experiment pins
+(`HG_M7A_FAST_COMBINE`, `HG_DEV_HIT_PLAN`) dropped, so the engine ran shipped defaults. `server.py` translates the
+config's `parallel=4` into `--batch 4`, so the engine banner reads `posture batch_auto=0` with `batch_slots=4`;
+the card's "--batch auto" was therefore not applied as an engine flag - disclosed rather than silently changed.
+Client: `bench/agentic/run_suite.py --engine hydragen --sizes 4096 --C 8 --styles closed --modes fixed --repeats 1
+--no-canaries --no-invariance --seed 20269` (closed-loop, fixed prompts, greedy, sustained concurrency 8).
+
+**LEG 1 - latch ON, `--max-queue` unset.** 88 rows, all `ok`: **0.00 pct HTTP 503**, 0 pct 429, 0 timeouts,
+`NULL_STATUS=0`, `EMPTY_OK=0`, 0 OOM hits (word-boundary grep; a naive `oom` substring grep hits the word "room"
+in two banner notes and is disclosed here so nobody re-counts it as a fault). Engine alive at end (pid 157444;
+RSS 44.79 GB at boot to 51.31 GB at end as the host expert tier warms; GPU back to 9 MiB and host_avail back to
+61.9 GB after teardown - no leak). Banner in stderr: `hydragen serve: HydraGen engine=0.1.1 posture batch_auto=0
+pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0`, with 0
+old-name banner lines. Census from `/v1/status` (40 samples): `concurrency.serving=4`, `activity.in_flight` peak
+**8** (C=8 held end to end), last sample `requests=89 in_flight=4`. **The `engine_full` latch did NOT fire**: 0
+latch lines in the serve log, 0 `ERR OVERLOADED` lines in the engine log. Mechanism, from the shipped code path:
+with `--max-queue` unset the server queues the four arrivals beyond its four batch slots itself, so the engine is
+never offered more work than it has slots for and never refuses. The 503 storm is gone because the queue absorbs
+it - which is the bar's intent - but the engine-driven latch branch is not reachable by load alone on this rig,
+and is proven only by `serve/test_engine_queue_latch.py` (7 tests).
+
+**LEG 2 - strict fail-fast, `--max-queue 0`.** 224 rows: 22 `ok` + **202 `error:429` (90.18 pct)**, 0 pct 503, 0
+timeouts, `NULL_STATUS=0`, `EMPTY_OK=0`, 0 OOM. Rejection body verbatim:
+`{"error": {"type": "rate_limit_error", "code": "admission_full", "message": "the inference admission limit is full; retry later"}}`.
+Census (8 samples): `serving=4`, `in_flight` peak 4 - the overflow never reached the engine. Latch: 0 lines, as
+designed, because `--max-queue 0` turns it off.
+
+**LEG 2b - `--max-queue 0`, 300 s flood window then an explicit sanity request.** 224 rows: 27 `ok` + 197
+`error:429`, 0 pct 503, 0 null/empty rows. Engine alive right after the flood (pid 162610) and served two sanity
+requests at `http=200`, contents `Mars` and `still here`. Teardown `procs=0 port8181=0`, md5 re-verified.
+
+Rename parity visible in the live logs: the certified m9s arm log carries 14 `hydragen v2 serve: note, ...` lines;
+each live6 leg carries exactly 14 `hydragen serve: note, ...` lines - same emitters, new prefix. The phrase
+`v2 core` survives inside those note bodies; it is not the serve banner prefix and is out of this lane's scrub.
+
+Clause table on the box: `/var/tmp/m7-logs/live6/m7c-live-clauses.txt`, generated from the artifacts by
+`/var/tmp/m7c-clauses.py`. Artifacts: `ceremony.txt`, `clamp.txt`, `serve-leg{1,2,2b}.boot`,
+`engine-leg{1,2,2b}.log`, `status-leg*.jsonl`, `bench-leg*.out`, `sanity-leg2b.json`,
+`results/20261219-*_m7c-leg{1,2,2b}/cells/*`, harness `/var/tmp/m7c-live-b.sh` and `/var/tmp/m7c-live-leg2b.sh`.
+
 ## Files
 
 engine/serve/server.py; engine/serve/test_engine_queue_latch.py (new); engine/serve/test_monitor.py;
@@ -98,10 +153,22 @@ docs/UPSTREAM_DELTA.md. `serve/test_parallel.py` was authorized and needed no ch
 
 ## Left for the ledger
 
-- The §487 live ms01 C=8 closed-loop burst bar - the 503-storm disappearing and the p95 TTFB claim - needs a GPU
-  serve arm and was not run. It is unverified, not failed.
+- The §487 live ms01 C=8 closed-loop burst bar is now RUN (see the live addendum). LEG 1: 88/88 rows `ok`,
+  **0.00 pct HTTP 503**, 0 OOM, 0 null/empty rows, engine alive at end. LEG 2 (`--max-queue 0`): 202/224
+  structured HTTP 429 rejections with `code: admission_full`, 0 pct 503, engine alive and serving two sanity
+  requests after the flood. **The `engine_full` latch did not fire in any live leg**: with `--max-queue` unset the
+  server's own queue absorbs the C=8 overflow (in_flight peaked at 8 against 4 batch slots), so the engine never
+  emits `ERR OVERLOADED` and the latch branch is exercised only by `serve/test_engine_queue_latch.py`. Two things
+  this arm did NOT measure, stated so the ledger does not over-claim: no pre-latch baseline binary was launched, so
+  "the 503 storm disappears" is shown as an absolute (0 pct 503 under flood), not as a before/after delta; and the
+  measured p95 TTFB at C=8 was 59.1 s with the bench's own `slo_pass=false` (its SLO thresholds are not tuned to a
+  12 GB rig), so no p95 TTFB improvement is claimed here.
 - `composition.cpp:356` still prints `hydragen v2 pool: workers=...`. It is a different banner, in a file this
-  lane may not touch, and `docs/TUNING.md` documents it accurately as shipped.
+  lane may not touch, and `docs/TUNING.md` documents it accurately as shipped. The live arms surfaced a second
+  survivor of the same kind: the engine's own option notes print `hydragen serve: note, --prefill is not
+  implemented by the v2 core` (14 such lines per leg, 14 in the certified m9s log too - same emitters, new prefix).
+  The phrase `v2 core` sits in the note body, not the banner prefix, so it is outside this scrub; both are
+  candidates for the later comment/banner sweep, not for this lane.
 - Comment-only references to the old TU name remain in `hydragen/composition.hpp`, `dflash2_drafter.hpp`,
   `bulk_prefill.cpp`, `composition.cpp`, `hydragen_v2_core_test.cpp` and `v2_kernels.cu`. All are outside the
   authorized set; none is functional.
