@@ -1384,7 +1384,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     // and replays it, gated on first_row == 0 - the shape of the solo path and of the first stream of a
     // multi window.  A capture failure falls back to the eager loop for this commit; the loop below is the
     // shipped code path either way.
-    auto run_gdn_commit_pass=*** lerr) -> bool {
+    auto run_gdn_commit_pass = [&](std::string& lerr) -> bool {
         int64_t gj = 0;
         const size_t r0 = (size_t) first_row;
         for (int64_t l = 0; l < g.n_layers; ++l) {
