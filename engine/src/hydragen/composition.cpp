@@ -1328,10 +1328,14 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
     const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-    // §M8 S2 (HG_M8_COMMIT_GRAPH): with the lever ON, n_keep rides a pinned host mirror into keep_dev
-    // through an ASYNC H2D on the exec stream - stream-ordered ahead of every commit kernel that reads
-    // keep_dev, and off the null-stream path the synchronous cudaMemcpy takes.  With the lever OFF the
-    // shipped synchronous upload runs, byte-identical.
+    // §M8 S2 (HG_M8_COMMIT_GRAPH): with the lever ON, n_keep rides a pinned host mirror into keep_dev.
+    // The H2D copy is issued INSIDE the commit graph (see the capture block): dbg9 on ms01 proved a
+    // same-stream cudaMemcpyAsync enqueued just before cudaGraphLaunch does NOT order before the graph's
+    // kernel nodes on this stack - the step kernel read a garbage *keep_dev and scribbled the whole state.
+    // A captured memcpy node reads the pinned mirror at execution, so one exec per spec_k feeds every
+    // rollback width: write *keep_host, launch, and the node carries the current value.  The serve loop
+    // syncs the stream between a stream's window commits, so the value is stable from enqueue to replay.
+    // With the lever OFF the shipped synchronous cudaMemcpy runs, byte-identical.
     const bool m8_cg = hg_m8_commit_graph_on();
     if (m8_cg) {
         if (!c.keep_host) {
@@ -1340,11 +1344,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 return false;
             }
         }
-        *c.keep_host = n_keep;
-        if (cudaMemcpyAsync(c.keep_dev, c.keep_host, sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
-            err = "commit_speculative: the keep count could not be uploaded";
-            return false;
-        }
+        *c.keep_host = n_keep;   // the copy rides the graph, or the eager fallback below
     } else if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "commit_speculative: the keep count could not be uploaded";
         return false;
@@ -1414,13 +1414,18 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
             cudaGraph_t graph = nullptr;
             const cudaError_t beg = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
             if (beg == cudaSuccess) {
+                // Node 0: the mirror copy, INSIDE the graph (dbg9 law above).  The node reads the pinned
+                // keep_host at execution, so the value written at THIS commit is the value the kernels see.
                 std::string cerr;
-                (void) run_gdn_commit_pass(cerr);   // launches are RECORDED, not run
+                bool ok = cudaMemcpyAsync(c.keep_dev, c.keep_host, sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, s) == cudaSuccess;
+                if (ok) ok = run_gdn_commit_pass(cerr);   // launches are RECORDED, not run
                 const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
-                if (end_err != cudaSuccess || graph == nullptr) {
+                if (!ok || end_err != cudaSuccess || graph == nullptr) {
                     (void) cudaGetLastError();
                     std::fprintf(stderr, "commit_speculative: commit-graph capture refused (spec_k=%d): %s\n",
-                                 (int) c.spec_k, cudaGetErrorString(end_err));
+                                 (int) c.spec_k, ok ? cudaGetErrorString(end_err) : cerr.c_str());
+                    if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
                 }
             } else {
                 (void) cudaGetLastError();
@@ -1430,6 +1435,8 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
             if (graph) {
                 if (cudaGraphInstantiate(&gx, graph, 0ULL) != cudaSuccess) gx = nullptr;
                 cudaGraphDestroy(graph);
+                (void) cudaGetLastError();   // dbg11 law: instantiate can leave a sticky flag even on
+                                             // success; the next launcher's check() must see only its own
                 if (!gx) (void) cudaGetLastError();
             }
         }
@@ -1439,6 +1446,13 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
         }
     }
     if (!gdn_replayed) {
+        // Eager fallback: the mirror copy rides the stream here (plain stream ordering - the dbg9 hazard
+        // is specific to a memcpy enqueued ahead of a GRAPH launch).
+        if (m8_cg && cudaMemcpyAsync(c.keep_dev, c.keep_host, sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "commit_speculative: the keep count could not be uploaded";
+            return false;
+        }
         std::string lerr;
         if (!run_gdn_commit_pass(lerr)) { err = lerr; return false; }
     }
