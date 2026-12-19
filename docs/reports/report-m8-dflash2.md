@@ -185,3 +185,155 @@ re-taken, `GATE1 PASS ... RC=0`, identity x2 (noise 0/0, stripped diff 0) — an
   VRAM headroom >= 150 MiB at C=4) — live-arm question.
 - The §346 table numbers rest on the pre-registered §523/§524 record plus in-repo corroboration
   (§4); no fresh post-§346 T-curve log was found on ms01 in the targeted hunt (~14 probes).
+
+## 10. M8 LIVE addendum (ms01, 2026-12-19, ruling (c') then ruling (b))
+
+Provenance. The live board ran on the re-frozen T=16 pair ordered by ruling (c')
+(coord `msg_27d8feaac032`): both build trees reconfigured in place with
+`-DSTRATA_WINDOW_MAX_T=16`, zero code edits, `fc2d1fc7` and `664e667f` trees untouched.
+Evidence dir `/var/tmp/m8-logs/live1/`, clause table `m8-live-clauses.txt` (20,048 B).
+Rig: ms01 RTX 3080 Ti 12 GB, boot pin `ea653ca2-4f60-4d21-9244-87ba70c4d001` verified at every
+stage, clamp read-only at 260.00 W with `gpu-management.service` active, `nvidia-smi -pl`/`-lgc`
+never used, `~/g9/bench.lock` held by one holder per board.
+
+Re-gate (ruling (c'), steps 1-4). `CMAKE-*-RC=0` and `NINJA-*-RC=0` for both trees;
+`STRATA_WINDOW_MAX_T:STRING=16` in both `CMakeCache.txt`; `STRATA_VERIFY_MAX_T=16` in 24 TUs each
+(read from `compile_commands.json`, not the cache). T=16 md5s (append-only `MD5S.txt` block 2;
+the T=8 block above it untouched): H0 serve `4dd44efe2085d7b831450cad299d9d01`, H0 core_test
+`88713ee4520650a3f8a18d9ca0da30b7`, branch serve `30c0d04a359097a7ea934256ad07b923`, branch
+core_test `b0aa770c3b1c954e4ffe2c1092c863b7`. G1 on the T=16 branch core_test:
+`GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }`,
+`GATE1 RC=0`, and both M8 arms pass (`[m8 s2_commit_graph] … all 36 rollback widths … memcmp 0`,
+`[m8 s3_lookahead_kv] … leak == 0 at close`); the H0-vs-branch unit diff is exactly the six added
+M8 lines. G2 on both T=16 binaries with every `HG_M8_*` unset: `VERDICT: PASS` on each, all four
+arms on each binary hitting `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d`
+(pin) and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (unset) at full
+64 hex, `self-reproduction r1==r2: PASS` 4/4 per binary, and every leg
+`md5 == md5_after == 30c0d04a359097a7ea934256ad07b923`. The branch binary is token-identical to
+H0 with the levers unset.
+
+Harness defect found and fixed during the re-gate (disclosed): the first T=16 G2 pass printed
+`VERDICT: FAIL warn-*` x16 while all four bank comparisons passed. Cause was in the clone, not
+the engine: the lineage clause `want = 1 if tag.startswith("l") else 0` keys the deprecation-
+warning expectation on an arm-tag prefix that this clone's (N2) rename had silently inverted.
+Fixed by keying it on the arm set that actually sets the four legacy spellings
+(`LEGACY_ARMS`), and the corrected re-score was run under new arm tags (`tx_*`/`tl_*`,
+`tb_*`/`tbl_*`) writing new bank json, so the mis-scored logs stay on disk unjudged as evidence.
+The engine warned each legacy name exactly once on every leg, as the lineage records.
+
+Live fixture (disclosed as a hybrid). `~/g9` holds no dflash2 run config, so each live arm is
+the §462-lineage posture (`/var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json`,
+the posture G2 certifies byte-exact on both T=16 binaries) plus the certified draft shape from the
+g351r2-pp-draft lineage (`--spec 6 --draft dflash2 --draft-model
+…/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --draft-conf 0.5`), booted through
+`serve/server.py --engine strata --config <arm cfg> --port 8181` from `~/hydragen-sync180/engine`
+(tree at `664e667f`) with `exe` pointed at the branch T=16 build. Posture on every arm:
+`hydragen serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1
+host_experts=arena coalesce_prefill=4 draft_mode=dflash2 spec_pilot=0`. Parity bar: sha256 over
+four temperature-0 completions (`max_tokens 128`, `reasoning_budget_tokens 64`).
+
+Live breakdown (engine-reported decode tok/s median; census `refused / leaks / spin_wait_nodes`).
+
+| arm | lever | C | tok/s | greedy text vs B0 | census | VRAM peak MiB |
+|---|---|---|---|---|---|---|
+| L2-B0 | none | 1 | 74.9 | reference `035d46b2…` | 0 / 0 / 0 | 11259 |
+| L3-S2 | `HG_M8_COMMIT_GRAPH=1` | 1 | 75.2 | identical | 0 / 0 / 0 | 11263 |
+| L4-S3 | + `HG_M8_LOOKAHEAD_KV=1` | 1 | — | `a83d1f23…`, 3 of 4 prompts differ | 0 / 0 / 0 | not recorded |
+| L5a-S4solo | `HG_SPECPILOT=1` + `HG_M8_SPECPILOT_SOLO=1` | 1 | 71.9 | `da693002…` | 0 / 0 / 0 | 11235 |
+| L5b-S4multi | `HG_SPECPILOT=1` | 1 | 76.4 | `e81c7b70…` | 0 / 0 / 0 | 11269 |
+| L6a-S1vocab | `--draft-vocab …/draft_vocab_latin.bin` | 1 | 77.8 | `ecb265d8…` | 0 / 0 / 0 | 11279 |
+| L6b-S1ctl | none | 1 | 74.9 | identical | 0 / 0 / 0 | 11259 |
+| D3-b0-temp0 | `HG_TEMP0=1` | 1 | 75.3 | identical | 0 / 0 / 0 | 11259 |
+| D4-s4solo-t0 | S4 solo + `HG_TEMP0=1` | 1 | 75.5 | `1eb97a4a…` | 0 / 0 / 0 | 11235 |
+| D5-b0-nospec | `--spec 0` | 1 | 46.0 | `75d44811…` | 0 / 0 / 0 | 11167 |
+| M3-COMBINED | S2 + S4-multi + S1 | 1 | 79.4 | `96aaf029…` | 0 / 0 / 0 | 11213 |
+| M5-128K | S2 + S4-multi + S1 | 1 | 45.3 (prefill 769.3 tok/s, 115,617-token prompt) | `8d38853c…` (same 4 parity prompts; differs from B0) | 0 / 0 / 0 | 11771 |
+| N1-S1-C4 | `--draft-vocab` | 4 | 22.5 per-stream, 74.0 aggregate | `4e7711a3…` | 0 / 0 / 0 | 11643 |
+| N2-ctl-C4 | none | 4 | 22.3 per-stream, 76.0 aggregate | identical | 0 / 0 / 0 | 11643 |
+| N3-COMB-C4 | S2 + S4-multi + S1 | 4 | 19.9 per-stream, 69.5 aggregate | `41ad5d91…` | 0 / 0 / 0 | 11643 |
+| N4-wire | `--batch auto` + `HG_SLA_MAX_MS=1.0` | 4 | 76.1 per-stream, 64.9 aggregate | identical | refused 12 (`refused_sla 12`) / 0 / 0 | 11643 |
+
+Findings.
+
+1. S3 (`HG_M8_LOOKAHEAD_KV`) breaks greedy output parity against B0: 3 of 4 prompts diverge,
+   first difference at character 90 / 159 / 238, lengths differing in both directions, reproduced
+   byte-exactly on a second boot (`D2-par-s3`, `a83d1f233ea3…` on both boots). The bookkeeping it
+   claims is intact — full-arm census `windows 544 rows 2418` against B0's `windows 588 rows 2402`,
+   and on the parity-only pair `windows 199 rows 1023` (S3) against `windows 197 rows 939` (B0),
+   every one of them `refused 0 split_violations 0 leaks 0 spin_wait_nodes 0` — and the
+   `[m8 s3_lookahead_kv]` unit arm passes on the same binary, so this is a live-path divergence the
+   unit arm does not cover.
+   Dropped under ruling (b) (§524 per-sub-item parity rule); escalated to the Architect as a
+   code-fix question (coord `msg_d65f41de2f6d`).
+2. The parity bar does not isolate the M8 levers. `D5-b0-nospec` (`--spec 0`, no M8 lever) also
+   differs from B0 (`75d44811…`), so the shipped DFlash2 speculative path is itself not
+   output-invariant to window shape at greedy sampling. That arm also sizes the prize the M8
+   levers are chasing: speculation itself is worth 46.0 -> 74.9 tok/s at C1 on this fixture.
+   `D3-b0-temp0` (`HG_TEMP0=1`, the §334-B3 instrument that forces the argmax path) reproduces the
+   B0 hash exactly, which rules out a sampling draw: under that instrument a difference is a state
+   difference and nothing else.
+3. Boot-to-boot reproducibility. The un-levered config is byte-stable: six independent boots
+   (`L2-B0`, `L6b-S1ctl`, `M2-ctl-C4`, `M6-wire`, `D3-b0-temp0`, `P3-ctl`) all give
+   `035d46b29eb0ec2c86d1542e0fd62655e5cf11208152f12b25f9bb7be0c9700f`. The `--draft-vocab` config
+   is not: six boots of the identical config give three distinct hashes
+   (`ecb265d8…` x3, `4e7711a3…` x2, and `34941814…` with prefill coalescing disabled). The S4-solo
+   config gave two distinct hashes across its two boots. Divergence that is not reproducible
+   cannot be attributed to a lever by a single-arm comparison; this is the strongest reason the
+   §524 parity bar needs a spec-off reference rather than a B0 reference.
+4. S2 (`HG_M8_COMMIT_GRAPH`) is a cost, not a win, on this fixture: C1 75.2 vs 74.9 (+0.4 pct)
+   with the draft pass measurably slower per round (`draft_ms 576.4 (1.24 ms/r)` against
+   B0's `239.7 (0.52 ms/r)`, launches `543 (1.06 ms/l)` against `(0.44 ms/l)`), graph census
+   identical (`replays 4032 repatches 576 repatch_failures 0 eager_fallbacks 0`). At C=4 the
+   combined arm is a net loss: 69.5 aggregate against the control's 76.0 (-8.6 pct) and 19.9
+   per-stream against 22.3 (-10.8 pct). `Stats::spec_commit_graph_replays` still has no census
+   line, so the graph win is not directly observable live; the draft/launch timings above are the
+   observable proxy.
+5. §524 S1 conditions on the real C=4 numbers: C1 lift +3.87 pct (77.8 vs 74.9), C4 refusals
+   delta 0 (N1 0 vs N2 0), VRAM headroom 645 MiB at C=4 (12288 - 11643). All three hold, and the
+   draft census shows the vocab head doing work (`vram_mib 516 head vocab`, `draft_ms 113.6
+   (0.22 ms/r)` against the native head's `239.4 (0.52 ms/r)` at the same posture). S1 is still
+   dropped under the per-sub-item parity rule, and its non-reproducibility (finding 3) is the
+   reason not to promote it on those numbers.
+6. 128K BasinKV leg (`M5-128K`, combined config): 115,617-token prompt, prefill 769.3 tok/s,
+   census `refused 0 leaks 0 spin_wait_nodes 0 split_violations 0`, and the spill path active —
+   `basinkv: on=1 … streams_spilled 2 pages_spilled 3102 bytes_d2h_mib 2544.6 ckpt_refused 29
+   copy_fails 0 leaks 0`.
+7. M7-C forced-refusal wire check (`N4-wire`, `--batch auto` -> `slots=16` at T=16,
+   `HG_SLA_MAX_MS=1.0`): the engine refused 12 admissions (`refused_sla 12`,
+   `dec_ewma_ms 27.95`) and all twelve reached the server layer as
+   `[strata] parallel: the engine refused admission (OVERLOADED interactive sla (ewma=…ms >
+   max=1.0ms active=N)); the request queues for the next slot it frees (§487 M7-C)`. No client
+   request errored and none hung: server.py queues a refused request instead of returning 503, so
+   a client-visible 503 is not the pass condition on this stack. Zero HTTP 503s in any boot log.
+
+Fixture defects disclosed. (a) Boards 2 and 3 fired their "C=4" reps with a list comprehension,
+which is sequential: aggregate tok/s equalled single-stream tok/s, the admit gate's
+`active_non_hold` stayed 0 and `refused_sla` stayed 0. Every concurrency-dependent leg was
+re-cut on board 4 with threaded concurrent posts; the sequential C4 arms (`L6c`, `M1`, `M2`, `M3`,
+`M4`, `M6`) stay on disk unjudged as evidence and the judged C4 numbers are `N1`-`N4`.
+(b) The `http503=1` first reported on `M5-128K` was a grep artifact — the pattern `" 503 "`
+matched `layers 503 waves` in a prefill census line; a proper scan finds zero 503s.
+(c) Two driver crashes before any boot and one after the last arm are banked as
+`legs-seq.crash1.out` / `legs-live.crash1.out` (a `log()` flush-kwarg `TypeError`), the
+`statistics.median` crash on `L6c` (concurrent arms carry a per-request list), and the `SUMMARY`
+crash (`json.dumps(..., flush=True)`); none of them touched an arm result, and the arm json files
+are complete for every arm that reached grading. (d) One ceremony smoke boot (`L0-smoke`) ran
+outside the lock wrapper to validate the boot/census/teardown path before the first board; its
+parity hash equals B0's, and it is banked as `logs/legs-live-smoke.json`. (e) Boards 2-5 each
+held `bench.lock` under one holder id across the whole board; board 2's `L6c` crash left two
+processes up, which were killed and re-censused to zero before the next board.
+(f) Two arms that failed a bar were never appended to their board json: `L4-S3` (absent from
+`logs/legs-live.json`) and `D2-par-s3` (absent from `logs/legs-live-diag.json`). Their clause lines,
+census lines and parity text live in `legs-live.out`, `legs-diag.out`, `logs/L4-S3.eng.log`,
+`logs/L4-S3.parity.txt` and `logs/D2-par-s3.parity.txt`; the S3 row above reads from those.
+
+## 11. What is NOT claimed (live)
+
+- No merge, no tag, no default flip, no `main` touch: the branch stays `feat/m8-dflash2-v020-372`
+  at this docs commit, and all three M8 levers stay default OFF.
+- The live numbers are one board per arm on one 12 GB card with a hybrid posture (§10); they are
+  not a sweep and carry no confidence intervals.
+- The S3 divergence is localized to the live speculative path, not to a root cause in the code;
+  no fix was attempted (zero code edits under ruling (c')).
+- The non-reproducibility in finding 3 is measured across boots of an identical config; its
+  mechanism (vocab head vs prefill coalescing vs the draft ring) is not established here.
