@@ -17,6 +17,7 @@
 #include "hydragen/composition.hpp"
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // §M8: the sk:: commit kernels graded by [m8 s2_commit_graph]
 
 #include "strata/core/geometry.hpp"
 
@@ -1803,6 +1804,193 @@ static void test_m2c_host_experts() {
        "rest, unloaded census all-zero with a no-op pin, VmHWM readable");
 }
 
+// §M8 S2: [m8 s2_commit_graph] grades the graphed-commit premise at kernel level, model-free.  The GDN commit
+// pair (gdn_conv_commit + gdn_step_norm_multi in its commit form) replayed from ONE CUDA graph must be BITWISE
+// the eager launch list for every partial rollback n_keep = 1..spec_k, with n_keep riding DEVICE memory exactly
+// as the pinned mirror delivers it in commit_speculative (HG_M8_COMMIT_GRAPH).  Parity is memcmp - 0.000e+00,
+// never a tolerance: the same kernels, the same buffers, the same stream order, so any difference is a bug.
+static void test_m8_s2_commit_graph() {
+    sync_check("[m8 s2_commit_graph]");
+    std::printf("[m8 s2_commit_graph]\n");
+    const strata::core::ModelGeometry& g = kCompiledGeometry;
+    const int C = (int) g.ssm_conv_channels, HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads;
+    const int64_t ZV = g.ssm_value_dim;
+    const StreamStateBytes sb = StreamStateBytes::for_model(g, false);   // fp32 state: the readback is the state
+    constexpr int KMAX = 8;                                              // kSpecMaxK (composition.hpp)
+    constexpr float EPS = 1e-6f;                                         // the constant commit_speculative uses
+    auto pattern = [](std::vector<float>& v, uint64_t seed) {
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint64_t x = seed + i * 0x9E3779B97F4A7C15ULL;
+            x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL; x ^= x >> 27; x *= 0x94D049BB133111EBULL; x ^= x >> 31;
+            v[i] = (float) ((int64_t) (x >> 11) % 2000000 - 1000000) / 1000000.0f;
+        }
+    };
+    const int64_t conv_n = sb.conv_floats_per_layer, st_n = sb.state_floats_per_layer;
+    std::vector<float> hq((size_t) KMAX * C), hh((size_t) KMAX * C), hg((size_t) KMAX * HV),
+        hb((size_t) KMAX * HV), hz((size_t) KMAX * ZV), hgamma(8192), hconv((size_t) conv_n), hstate((size_t) st_n);
+    pattern(hq, 11); pattern(hh, 22); pattern(hg, 33); pattern(hb, 44); pattern(hz, 55);
+    pattern(hgamma, 66); pattern(hconv, 77); pattern(hstate, 88);
+    float *qkv = nullptr, *hbuf = nullptr, *gate = nullptr, *beta = nullptr, *zbuf = nullptr, *gamma = nullptr;
+    float *convA = nullptr, *stateA = nullptr, *yA = nullptr, *convB = nullptr, *stateB = nullptr, *yB = nullptr;
+    int32_t *keepA = nullptr, *keepB = nullptr, *keep_host = nullptr;
+    auto af = [&](float** p, size_t n) { return cudaMalloc((void**) p, n * sizeof(float)) == cudaSuccess; };
+    CHECK(af(&qkv, hq.size()) && af(&hbuf, hh.size()) && af(&gate, hg.size()) && af(&beta, hb.size()) &&
+          af(&zbuf, hz.size()) && af(&gamma, hgamma.size()) &&
+          af(&convA, (size_t) conv_n) && af(&stateA, (size_t) st_n) && af(&yA, (size_t) KMAX * ZV) &&
+          af(&convB, (size_t) conv_n) && af(&stateB, (size_t) st_n) && af(&yB, (size_t) KMAX * ZV) &&
+          cudaMalloc((void**) &keepA, sizeof(int32_t)) == cudaSuccess &&
+          cudaMalloc((void**) &keepB, sizeof(int32_t)) == cudaSuccess &&
+          cudaHostAlloc((void**) &keep_host, sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess,
+          "the commit buffers fit");
+    bool up = true;
+    up &= cudaMemcpy(qkv, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    up &= cudaMemcpy(hbuf, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    up &= cudaMemcpy(gate, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    up &= cudaMemcpy(beta, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    up &= cudaMemcpy(zbuf, hz.data(), hz.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    up &= cudaMemcpy(gamma, hgamma.data(), hgamma.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    CHECK(up, "the window buffers uploaded");
+    cudaStream_t s1 = nullptr, s2 = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess &&
+          cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking) == cudaSuccess, "the two streams");
+    std::vector<float> aC((size_t) conv_n), aS((size_t) st_n), aY((size_t) KMAX * ZV),
+                       bC((size_t) conv_n), bS((size_t) st_n), bY((size_t) KMAX * ZV);
+    int pairs = 0;
+    for (int K = 1; K <= KMAX; ++K) {
+        // Capture the pair ONCE per spec_k - the same per-spec_k graph the lever instantiates.  n_keep is NOT
+        // baked: the nodes read keepB, so one exec serves every rollback width (the pinned-mirror law).
+        cudaGraphExec_t exec = nullptr;
+        {
+            const cudaError_t beg = cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal);
+            CHECK(beg == cudaSuccess, "capture begin spec_k=%d: %s", K, cudaGetErrorString(beg));
+            strata::kernels::gdn_conv_commit(convB, qkv, C, keepB, (void*) s2);
+            strata::kernels::gdn_step_norm_multi(stateB, hbuf, C, gate, beta, zbuf, gamma, EPS, yB,
+                                                 HK, HV, K, keepB, (void*) s2, 0);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t end_err = cudaStreamEndCapture(s2, &graph);
+            CHECK(end_err == cudaSuccess && graph != nullptr, "capture end spec_k=%d: %s", K,
+                  cudaGetErrorString(end_err));
+            if (graph) {
+                const cudaError_t ins = cudaGraphInstantiate(&exec, graph, 0ULL);
+                cudaGraphDestroy(graph);
+                CHECK(ins == cudaSuccess && exec != nullptr, "instantiate spec_k=%d: %s", K,
+                      cudaGetErrorString(ins));
+            }
+        }
+        if (!exec) continue;
+        for (int nk = 1; nk <= K; ++nk, ++pairs) {
+            // Eager arm: the shipped commit shape (synchronous upload, then the launch pair).
+            bool rst = cudaMemcpy(convA, hconv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(stateA, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(keepA, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+            CHECK(rst, "eager reset spec_k=%d n_keep=%d", K, nk);
+            strata::kernels::gdn_conv_commit(convA, qkv, C, keepA, (void*) s1);
+            strata::kernels::gdn_step_norm_multi(stateA, hbuf, C, gate, beta, zbuf, gamma, EPS, yA,
+                                                 HK, HV, K, keepA, (void*) s1, 0);
+            CHECK(cudaStreamSynchronize(s1) == cudaSuccess, "eager sync spec_k=%d n_keep=%d", K, nk);
+            // Graph arm: the S2 shape - pinned mirror, async H2D on the exec stream, ONE replay.
+            rst = cudaMemcpy(convB, hconv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(stateB, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            CHECK(rst, "graph reset spec_k=%d n_keep=%d", K, nk);
+            *keep_host = nk;
+            CHECK(cudaMemcpyAsync(keepB, keep_host, sizeof(int32_t), cudaMemcpyHostToDevice, s2) == cudaSuccess &&
+                  cudaGraphLaunch(exec, s2) == cudaSuccess &&
+                  cudaStreamSynchronize(s2) == cudaSuccess, "graph replay spec_k=%d n_keep=%d", K, nk);
+            // Read back and grade bitwise.  y rows past n_keep are scratch in both arms; only [0, nk) is compared.
+            bool rb = cudaMemcpy(aC.data(), convA, (size_t) conv_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(aS.data(), stateA, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(aY.data(), yA, (size_t) nk * ZV * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(bC.data(), convB, (size_t) conv_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(bS.data(), stateB, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(bY.data(), yB, (size_t) nk * ZV * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            CHECK(rb, "readback spec_k=%d n_keep=%d", K, nk);
+            CHECK(memcmp(aC.data(), bC.data(), aC.size() * 4) == 0,
+                  "spec_k=%d n_keep=%d: the conv history moved (%d of %lld bytes)", K, nk,
+                  memcmp(aC.data(), bC.data(), aC.size() * 4), (long long) aC.size() * 4);
+            CHECK(memcmp(aS.data(), bS.data(), aS.size() * 4) == 0,
+                  "spec_k=%d n_keep=%d: the recurrent state moved", K, nk);
+            CHECK(memcmp(aY.data(), bY.data(), (size_t) nk * ZV * 4) == 0,
+                  "spec_k=%d n_keep=%d: the kept y rows moved", K, nk);
+        }
+        cudaGraphExecDestroy(exec);
+    }
+    CHECK(pairs == KMAX * (KMAX + 1) / 2, "all %d (spec_k, n_keep) rollback widths graded, got %d",
+          KMAX * (KMAX + 1) / 2, pairs);
+    if (keep_host) cudaFreeHost(keep_host);
+    for (float* p : {qkv, hbuf, gate, beta, zbuf, gamma, convA, stateA, yA, convB, stateB, yB}) if (p) cudaFree(p);
+    if (keepA) cudaFree(keepA);
+    if (keepB) cudaFree(keepB);
+    if (s1) cudaStreamDestroy(s1);
+    if (s2) cudaStreamDestroy(s2);
+    sync_check("[m8 s2_commit_graph] teardown");
+    OK("m8 s2_commit_graph: one graph per spec_k replayed bitwise the eager GDN commit pair for all %d "
+       "rollback widths n_keep=1..spec_k (conv history, recurrent state and kept y rows all memcmp 0)", pairs);
+}
+
+// §M8 S3: [m8 s3_lookahead_kv] grades the lookahead page lifecycle at pool level, model-free: the open page
+// grows to the 64-token edge, ONE lookahead page is pre-claimed, the crossing rows land in it, then the full
+// page is sealed (radix-keyed) and the lookahead adopted as the open page.  The bytes across the edge must be
+// bitwise the contiguous pattern, the sealed page must be findable by its key (a duplicate rebinds), and the
+// end_slot sweep must end at leak == 0.  The §352 slot_gen anti-aliasing law itself is graded by
+// [paged_kv slot_gen]; this arm exercises the lifecycle that leans on it.
+static void test_m8_s3_lookahead_kv() {
+    sync_check("[m8 s3_lookahead_kv]");
+    std::printf("[m8 s3_lookahead_kv]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    VramPool pool; CHECK(pool.open(256 * MiB, 0, err), "open: %s", err.c_str());
+    PagedKvPool kv; CHECK(kv.open(geo, pool, 4096, err), "kv open: %s", err.c_str());
+    PrefixRadixIndex idx;
+    const int layer = 5;
+    const int64_t PT = geo.page_tokens;
+    const int64_t row_bytes = geo.comp_stride[kCompK] / PT;
+    CHECK(row_bytes > 0, "the K component splits into %lld-byte rows", (long long) row_bytes);
+    // The stream's first page of tokens; the window reaches cells 56..67, crossing the edge at 64.
+    const std::vector<int32_t> toks = make_tokens(PT, 4242);
+    PageId cur = kv.alloc_page(layer), la = kv.alloc_page(layer);   // claim_page + claim_lookahead
+    CHECK(cur != kNoPage && la != kNoPage, "the open page and the lookahead page are claimed");
+    std::vector<unsigned char> pat((size_t) (PT + 4) * row_bytes);
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (unsigned char) (i * 31 + 7);
+    CHECK(cudaMemcpy(kv.comp_addr(cur, kCompK), pat.data(), (size_t) PT * row_bytes,
+                     cudaMemcpyHostToDevice) == cudaSuccess &&
+          cudaMemcpy(kv.comp_addr(la, kCompK), pat.data() + (size_t) PT * row_bytes, 4 * row_bytes,
+                     cudaMemcpyHostToDevice) == cudaSuccess,
+          "the window's rows are written across the 64-token edge");
+    std::vector<unsigned char> back((size_t) (PT + 4) * row_bytes);
+    CHECK(cudaMemcpy(back.data(), kv.comp_addr(cur, kCompK), (size_t) PT * row_bytes,
+                     cudaMemcpyDeviceToHost) == cudaSuccess &&
+          cudaMemcpy(back.data() + (size_t) PT * row_bytes, kv.comp_addr(la, kCompK), 4 * row_bytes,
+                     cudaMemcpyDeviceToHost) == cudaSuccess,
+          "both pages read back");
+    CHECK(memcmp(back.data(), pat.data(), back.size()) == 0,
+          "the rows across the page edge are bitwise the contiguous pattern (%d differ)",
+          memcmp(back.data(), pat.data(), back.size()));
+    // Promote: seal the full page under (parent 0, toks) and adopt the lookahead as the open page.
+    bool deduped = false;
+    PageId sealed = idx.seal_page(kv, layer, 0, toks.data(), cur, deduped);
+    CHECK(!deduped && sealed == cur, "the first seal claims the full page under its key");
+    const uint64_t key = PrefixRadixIndex::page_hash(0, toks.data(), PT);
+    PageId dup = kv.alloc_page(layer);
+    bool deduped2 = false;
+    PageId rebound = idx.seal_page(kv, layer, 0, toks.data(), dup, deduped2);
+    CHECK(deduped2 && rebound == sealed, "the sealed page is findable by its key: the duplicate rebinds");
+    CHECK(kv.refcount(dup) == 0, "the duplicate went back to the cached pool");
+    // The adopted page keeps taking rows from cell 0 (cells 64..71 of the stream).
+    std::vector<unsigned char> more((size_t) 8 * row_bytes, 0xA5);
+    CHECK(cudaMemcpy(kv.comp_addr(la, kCompK), more.data(), more.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+          "the adopted page writes from cell 0");
+    // end_slot's sweep: the open page released bare, the keyed holder given back through the radix.
+    kv.release_page(la);
+    idx.release(kv, layer, key, sealed);
+    CHECK(kv.refcount(sealed) == 0, "the sealed page's holders are gone");
+    CHECK(kv.census().leaks == 0, "leak == 0 across the lookahead lifecycle: %lld", (long long) kv.census().leaks);
+    CHECK(kv.close() == 0, "kv close: no slot still claimed");
+    CHECK(pool.leak_count() == 0, "pool leaks: %lld", (long long) pool.leak_count());
+    CHECK(pool.close() == 0, "pool close: nothing outstanding");
+    OK("m8 s3_lookahead_kv: claim-lookahead, bitwise-contiguous rows across the 64-token edge, seal+adopt with "
+       "the sealed page keyed and dedup-findable, leak == 0 at close");
+}
+
 // §358 (b): [paged_kv slot_gen] Gate 1 arm.  The anti-aliasing law: a radix entry names a slot INCARNATION.
 // This walks the exact 352 Gate 4 sequence: seal, BARE release (the shipped end_slot bug leaves the key filed
 // against a mapped cached slot), alloc_page recycles the slot for another conversation, and every read site
@@ -2148,6 +2336,8 @@ int unit_tests() {
         test_m9s_auto_floor();
         test_m9s_sio_prechecks();
         test_pf_gdn_tiling();
+    test_m8_s2_commit_graph();
+    test_m8_s3_lookahead_kv();
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
     sync_check("the end of the unit suite");
