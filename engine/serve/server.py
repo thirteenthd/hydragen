@@ -1605,7 +1605,8 @@ class StrataEngine:
             # while requests are still waiting on it.
             self.engine_full = False                    # the engine refused an admission with work still running
             self.full_q: collections.deque = collections.deque()   # ... and the requests queued behind that, in order
-            self.full_latches = 0                       # refusals that set the latch (the tests' and /metrics' proof)
+            self.full_latches = 0                       # refusals that set the latch (the latch tests' proof)
+            self.full_seq = 0                           # ticket counter: two arrivals in one tick stay distinct
             self.full_queued = 0                        # arrivals that queued behind it instead of hammering it
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -2261,9 +2262,12 @@ class StrataEngine:
     def _full_join(self, prompt_len: int, refused: bool) -> list:
         """§487 M7-C: take this request's place in line (and, for the arrival the engine actually refused, latch
         the engine full first).  The ticket is its place by identity, so two arrivals in the same instant still
-        have an order.  slot_cv is an RLock, so this is safe to call while already holding it."""
-        ticket = [time.monotonic(), prompt_len]
+        have an order - and the sequence number makes two tickets that arrive in the same clock tick distinct
+        objects, so `remove` can never take the wrong one.  slot_cv is an RLock, so this is safe to call while
+        already holding it."""
         with self.slot_cv:
+            self.full_seq += 1
+            ticket = [time.monotonic(), prompt_len, self.full_seq]
             if refused:
                 self.engine_full = True
                 self.full_latches += 1
