@@ -334,8 +334,7 @@ bool Dflash2Drafter::bind_vocab(const std::string& vocab_file, std::string& err)
         err = "dflash2 drafter: the draft vocabulary's row gather";
         return false;
     }
-    cudaFree(dv);
-    dvocab_ = dv;   // the top-k maps its columns back through this
+    dvocab_ = dv;   // the top-k maps its columns back through this (freed only in ~Dflash2Drafter)
     dhead_ = dh;
     head_w_ = dhead_;
     const int64_t old_rows = n_dvocab_;
