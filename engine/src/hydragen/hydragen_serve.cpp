@@ -4530,9 +4530,9 @@ int main(int argc, char** argv) {
         // T=7/8 keep the shipped seed (no post-§346 measurement exists at those widths - the EWMA adapts).
         if (E.specpilot && hg_m8_specpilot_solo_on()) {
             static const double m8_W_solo[9] = {0.0, 17.0, 23.5, 30.5, 43.5, 42.5, 49.5, 60.5, 69.0};
-            for (int t = 1; t <= 8; ++t) E.sp_W_solo[t] = m8_W_solo[t];
-            std::fprintf(stderr, "v2 specpilot M8 S4: sp_W_solo re-seeded to the post-346 Top-64 curve "
-                                 "(17.0/23.5/30.5/43.5/42.5/49.5/60.5/69.0 ms)\n");
+            for (int t = 1; t <= 6; ++t) E.sp_W_solo[t] = m8_W_solo[t];   // T=7/8 stay at the shipped seed
+            std::fprintf(stderr, "v2 specpilot M8 S4: sp_W_solo T=1..6 re-seeded to the post-346 Top-64 "
+                                 "curve (17.0/23.5/30.5/43.5/42.5/49.5 ms); T=7/8 keep the shipped seed\n");
             std::fflush(stderr);
         }
         // The multi-mode graphs must exist before the first multi round; capture them once here, at
