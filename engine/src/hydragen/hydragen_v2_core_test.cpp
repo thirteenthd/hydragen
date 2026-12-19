@@ -1860,9 +1860,11 @@ static void test_m8_s2_commit_graph() {
     std::vector<float> aC((size_t) conv_n), aS((size_t) st_n), aY((size_t) KMAX * ZV),
                        bC((size_t) conv_n), bS((size_t) st_n), bY((size_t) KMAX * ZV),
                        dS((size_t) st_n), dY((size_t) KMAX * ZV);
-    float* stateD = nullptr; float* yD = nullptr;
-    CHECK(cudaMalloc((void**) &stateD, st_n * 4) == cudaSuccess &&
-          cudaMalloc((void**) &yD, (size_t) KMAX * ZV * 4) == cudaSuccess, "the eager-vs-eager control buffers");
+    float* convE = nullptr; float* stateE = nullptr; float* yE = nullptr; int32_t* keepE = nullptr;
+    CHECK(cudaMalloc((void**) &convE, (size_t) conv_n * 4) == cudaSuccess &&
+          cudaMalloc((void**) &stateE, st_n * 4) == cudaSuccess &&
+          cudaMalloc((void**) &yE, (size_t) KMAX * ZV * 4) == cudaSuccess &&
+          cudaMalloc((void**) &keepE, sizeof(int32_t)) == cudaSuccess, "the eager-vs-eager control buffers");
     int pairs = 0, ee_bad = 0;
     for (int K = 1; K <= KMAX; ++K) {
         // Capture the pair ONCE per spec_k - the same per-spec_k graph the lever instantiates.  n_keep is NOT
@@ -1871,13 +1873,11 @@ static void test_m8_s2_commit_graph() {
         {
             const cudaError_t beg = cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal);
             CHECK(beg == cudaSuccess, "capture begin spec_k=%d: %s", K, cudaGetErrorString(beg));
-            // The mirror copy is INSIDE the graph: dbg9 proved a same-stream cudaMemcpyAsync enqueued
-            // just before cudaGraphLaunch does NOT order before the graph's kernel nodes on this stack
-            // (step read a garbage *n_keep -> state garbage everywhere; a sync upload replay was exact).
-            // A captured memcpy node reads the pinned keep_host at execution, so writing *keep_host =
-            // nk before each launch feeds every rollback width through ONE exec - the pinned-mirror law.
-            CHECK(cudaMemcpyAsync(keepB, keep_host, sizeof(int32_t), cudaMemcpyHostToDevice, s2) == cudaSuccess,
-                  "capture mirror copy spec_k=%d", K);
+            // dbg9/dbg12 law: the mirror copy must NOT ride the graph (a captured H2D memcpy node left
+            // the step kernel reading a stale *keepB despite correct edges), and a same-stream
+            // cudaMemcpyAsync enqueued just before cudaGraphLaunch does not order before the graph's
+            // nodes either.  The proven shape: a SYNCHRONOUS upload before the launch, kernels in the
+            // graph.  dbg9 replay2 with exactly this shape was bit-exact against eager.
             strata::kernels::gdn_conv_commit(convB, qkv, C, keepB, (void*) s2);
             strata::kernels::gdn_step_norm_multi(stateB, hbuf, C, gate, beta, zbuf, gamma, EPS, yB,
                                                  HK, HV, K, keepB, (void*) s2, 0);
@@ -1888,7 +1888,7 @@ static void test_m8_s2_commit_graph() {
             if (graph) {
                 size_t nodes = 0;
                 cudaGraphGetNodes(graph, nullptr, &nodes);
-                CHECK(nodes == 3, "the captured spec_k=%d graph holds %zu nodes (mirror + conv + step)", K, nodes);
+                CHECK(nodes == 2, "the captured spec_k=%d graph holds %zu kernel nodes (conv + step)", K, nodes);
                 if (K == 1) {   // one-time census: what the capture actually recorded
                     cudaGraphNode_t ns[8] = {};
                     cudaGraphGetNodes(graph, ns, &nodes);
@@ -1930,6 +1930,9 @@ static void test_m8_s2_commit_graph() {
                             std::printf("    [m8 s2 args] h_k=%d h_v=%d T=%d (want %d) n_keep=%p (want %p) tob=%d xq=%p\n",
                                         *(int*) a[9], *(int*) a[10], *(int*) a[11], K,
                                         *(void**) a[12], (void*) keepB, *(int*) a[13], *(void**) a[14]);
+                            // a[15] = the by-value GdnGroups: if its captured bytes carry n != 0 the node
+                            // retargets state/hbuf/n_keep through grp - the whole garbage explained.
+                            std::printf("    [m8 s2 args] grp.n=%d (want 0)\n", a[15] ? *(int*) a[15] : -1);
                         break;
                     }
                 }
@@ -2010,7 +2013,8 @@ static void test_m8_s2_commit_graph() {
             rst = cudaMemcpy(convB, hconv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
                   cudaMemcpy(stateB, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             CHECK(rst, "graph reset spec_k=%d n_keep=%d", K, nk);
-            *keep_host = nk;
+            CHECK(cudaMemcpy(keepB, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "sync keep upload (replay 1)");
             std::fflush(stdout); std::fputs("    [m8 s2 ph] pre-replay\n", stderr);
             CHECK(cudaGraphLaunch(exec, s2) == cudaSuccess &&
                   cudaStreamSynchronize(s2) == cudaSuccess, "graph replay spec_k=%d n_keep=%d", K, nk);
@@ -2027,7 +2031,8 @@ static void test_m8_s2_commit_graph() {
             rst = cudaMemcpy(convB, hconv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
                   cudaMemcpy(stateB, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             CHECK(rst, "graph reset (second replay) spec_k=%d n_keep=%d", K, nk);
-            *keep_host = nk;
+            CHECK(cudaMemcpy(keepB, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "sync keep upload (replay 2)");
             CHECK(cudaGraphLaunch(exec, s2) == cudaSuccess &&
                   cudaStreamSynchronize(s2) == cudaSuccess, "graph replay 2 spec_k=%d n_keep=%d", K, nk);
             CHECK(cudaMemcpy(bS.data(), stateB, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -2047,17 +2052,20 @@ static void test_m8_s2_commit_graph() {
             rb = cudaMemcpy(bC.data(), convB, (size_t) conv_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                  cudaMemcpy(bY.data(), yB, (size_t) nk * ZV * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
             CHECK(rb, "readback graph arm spec_k=%d n_keep=%d", K, nk);
-            // Control: the SAME eager sequence a second time into a third buffer set.  If this arm
-            // disagrees with the first eager arm, the kernel itself is not deterministic and the
-            // graph grade below is void.
-            CHECK(cudaMemcpy(stateD, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess,
-                  "control state reset spec_k=%d n_keep=%d", K, nk);
-            strata::kernels::gdn_conv_commit(convA, qkv, C, keepA, (void*) s1);
-            strata::kernels::gdn_step_norm_multi(stateD, hbuf, C, gate, beta, zbuf, gamma, EPS, yD,
-                                                 HK, HV, K, keepA, (void*) s1, 0);
+            // Control: the SAME eager sequence a second time into a third buffer set - EVERY buffer the
+            // arm reads freshly reset from the same host images (dbg13: the earlier control skipped the
+            // convA/keepA re-uploads and disagreed; this version differs ONLY in device addresses, so if
+            // it still moves, the kernel genuinely depends on more than its declared inputs).
+            rst = cudaMemcpy(convE, hconv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(stateE, hstate.data(), (size_t) st_n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(keepE, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+            CHECK(rst, "control full reset spec_k=%d n_keep=%d", K, nk);
+            strata::kernels::gdn_conv_commit(convE, qkv, C, keepE, (void*) s1);
+            strata::kernels::gdn_step_norm_multi(stateE, hbuf, C, gate, beta, zbuf, gamma, EPS, yE,
+                                                 HK, HV, K, keepE, (void*) s1, 0);
             CHECK(cudaStreamSynchronize(s1) == cudaSuccess, "sync eager control");
-            bool rc2 = cudaMemcpy(dS.data(), stateD, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                       cudaMemcpy(dY.data(), yD, (size_t) nk * ZV * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            bool rc2 = cudaMemcpy(dS.data(), stateE, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       cudaMemcpy(dY.data(), yE, (size_t) nk * ZV * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
             CHECK(rc2, "read back eager control spec_k=%d n_keep=%d", K, nk);
             const bool ee_ok = memcmp(aS.data(), dS.data(), (size_t) st_n * 4) == 0 &&
                                memcmp(aY.data(), dY.data(), (size_t) nk * ZV * 4) == 0;
@@ -2091,9 +2099,8 @@ static void test_m8_s2_commit_graph() {
           KMAX * (KMAX + 1) / 2, pairs);
     CHECK(ee_bad == 0, "the eager-vs-eager control held: the commit kernels are deterministic (%d moved)", ee_bad);
     if (keep_host) cudaFreeHost(keep_host);
-    for (float* p : {qkv, hbuf, gate, beta, zbuf, gamma, convA, stateA, yA, convB, stateB, yB, stateD, yD}) if (p) cudaFree(p);
-    if (keepA) cudaFree(keepA);
-    if (keepB) cudaFree(keepB);
+    for (float* p : {qkv, hbuf, gate, beta, zbuf, gamma, convA, stateA, yA, convB, stateB, yB, convE, stateE, yE}) if (p) cudaFree(p);
+    if (keepA) cudaFree(keepA); if (keepB) cudaFree(keepB); if (keepE) cudaFree(keepE);
     if (s1) cudaStreamDestroy(s1);
     if (s2) cudaStreamDestroy(s2);
     sync_check("[m8 s2_commit_graph] teardown");

@@ -926,7 +926,9 @@ private:
         // the window-row offsets, so it is only replayed when the run starts at window row 0 (the solo
         // path's shape); every other shape keeps the eager loop.  Null until the first graphed commit;
         // freed by free_spec_snap with the rest of the rollback set.
-        int32_t* keep_host = nullptr;
+        int32_t* keep_host = nullptr;   // vestigial: the async pinned mirror was graded UNSAFE on this
+                                        // stack (dbg9/dbg12 - the graph's kernels read a stale value);
+                                        // never allocated, freed defensively by free_spec_snap
         cudaGraphExec_t commit_graph[kSpecMaxK + 1] = {};
         int64_t spec_first = -1;          ///< the run's first cell
         int32_t spec_k = 0;               ///< the run's length (1..8)
