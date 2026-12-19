@@ -1,21 +1,21 @@
 # HydraGen `v0.1.0` Architecture
 
-HydraGen `v0.1.0` introduces a clean-sheet C++/CUDA serving core (`hydragen_v2_core` / `hydragen_v2_serve`) written under `engine/include/hydragen/` and `engine/src/hydragen/`.
+HydraGen `v0.1.0` introduces a clean-sheet C++/CUDA serving core (`hydragen_v2_core` / `hydragen_serve`) written under `engine/include/hydragen/` and `engine/src/hydragen/`.
 
 ## 1. Clean-Sheet Boundary (`engine/cmake/hydragen_v2.cmake`)
 
-`hydragen_v2_serve` reuses Strata's low-level primitives — quantized CUDA/CPU kernels (`strata_kernels`, `strata_kernels_cpu`), model/pack loaders (`strata_artifact`), low-level VMM/cache/expert-source building blocks (`strata_core`, `strata_plan`), and the Python HTTP front end (`engine/serve/`) — while maintaining a strict link-time boundary:
+`hydragen_serve` reuses Strata's low-level primitives — quantized CUDA/CPU kernels (`strata_kernels`, `strata_kernels_cpu`), model/pack loaders (`strata_artifact`), low-level VMM/cache/expert-source building blocks (`strata_core`, `strata_plan`), and the Python HTTP front end (`engine/serve/`) — while maintaining a strict link-time boundary:
 
-- **`strata_engine` is never linked** into `hydragen_v2_core`, `hydragen_v2_serve`, or `hydragen_v2_core_test`.
+- **`strata_engine` is never linked** into `hydragen_v2_core`, `hydragen_serve`, or `hydragen_v2_core_test`.
 - The legacy generation, verification, and drafting pipeline (`layer.cpp`, `session.cpp`, `verify.cpp`, `mtp.cpp`, `dflash2.cpp`) stays completely off the HydraGen `v0.1.0` execution path.
-- `hydragen_v2_serve` communicates with `engine/serve/server.py` over the line protocol, emitting its own `INFO engine=0.1.0 ...` posture banner and live census lines (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`).
+- `hydragen_serve` communicates with `engine/serve/server.py` over the line protocol, emitting its own `INFO engine=0.1.0 ...` posture banner and live census lines (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`).
 
 ## 2. System Overview
 
 ```mermaid
 flowchart TD
     Client["OpenAI / HTTP Clients"] --> Server["engine/serve/server.py<br/>(API, Coalescing, Monitor UI, /metrics)"]
-    Server --> ServeBin["hydragen_v2_serve<br/>(Scheduler, --batch auto, Protocol)"]
+    Server --> ServeBin["hydragen_serve<br/>(Scheduler, --batch auto, Protocol)"]
     ServeBin --> BulkPF["bulk_prefill + pf_ffn + pf_ple_batch<br/>(Coalesced Multi-Slot Prefill)"]
     ServeBin --> StepExec["step_executor + composition<br/>(2-Lane Graphed Ping-Pong Decode)"]
     StepExec --> Draft["dflash2_drafter<br/>(Optional DFlash2 Speculative Decode)"]
@@ -42,7 +42,7 @@ flowchart TD
 | **Async Residency Service** | `residency_service.hpp/.cpp` | Tracks live expert routing hotness and asynchronously swaps cold VRAM expert slots with hot experts from host memory between decode windows. |
 | **StateIO & Prefix Cache** | `state_io_service.hpp/.cpp` | Saves and restores multi-turn conversation state (KV pages + GDN/recurrent state) across an in-memory host tier (2,048 MiB default when `HG_STATE_IO=1`) and optional cross-boot disk directory (`--park <dir>`). |
 | **DFlash2 Speculative Decoding** | `dflash2_drafter.hpp/.cpp` | Optional opt-in speculative drafter (`--draft dflash2 --draft-model <pack> --spec K`) with confidence truncation (`--draft-conf`) and graphed verification (`SPEC_GRAPH`). |
-| **Serve Loop, Auto-Batching & Telemetry** | `hydragen_v2_serve.cpp`, `engine/serve/server.py`, `engine/serve/prometheus.py`, `engine/serve/web/` | Systematic automatic concurrency batching (`--batch auto`): given only `--max-context`, dynamically manages up to 16 concurrent slots using a calibrated VRAM admission floor, 512 MiB bulk-prefill headroom guard, and HTTP `429`/`503` backpressure, while streaming posture and live census metrics (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`) to `/metrics`, Prometheus, and the Monitor web UI. |
+| **Serve Loop, Auto-Batching & Telemetry** | `hydragen_serve.cpp`, `engine/serve/server.py`, `engine/serve/prometheus.py`, `engine/serve/web/` | Systematic automatic concurrency batching (`--batch auto`): given only `--max-context`, dynamically manages up to 16 concurrent slots using a calibrated VRAM admission floor, 512 MiB bulk-prefill headroom guard, and HTTP `429`/`503` backpressure, while streaming posture and live census metrics (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`) to `/metrics`, Prometheus, and the Monitor web UI. |
 
 ## 4. Memory Hierarchy
 

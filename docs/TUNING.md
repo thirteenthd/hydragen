@@ -83,7 +83,7 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 
 ---
 
-## 4. Key `hydragen_v2_serve` CLI Flags
+## 4. Key `hydragen_serve` CLI Flags
 
 | Flag | Default | Description |
 |---|---|---|
@@ -113,7 +113,7 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 
 ## 5. Key `HG_*` Environment Variables
 
-### Engine (`hydragen_v2_serve`)
+### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
 - **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
 - **CPU Pool & Speculation:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_DEC_GRAPH`.

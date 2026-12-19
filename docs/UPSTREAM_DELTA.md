@@ -6,7 +6,7 @@ HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/
 
 ## 1. Link-Time Boundary (`engine/cmake/hydragen_v2.cmake`)
 
-| Layer | Used by `hydragen_v2_serve`? | Notes |
+| Layer | Used by `hydragen_serve`? | Notes |
 |---|---|---|
 | `hydragen_v2_core` (`engine/src/hydragen/*`) | **Yes (100% HydraGen)** | Clean-sheet serving loop, VRAM pool, paged KV, BasinKV, StateIOService, bulk prefill, 2-lane graphed ping-pong decode, async residency, DFlash2 drafter, hybrid CPU pool sizing, `hg_env`. |
 | `strata_kernels` + `strata_kernels_cpu` | **Yes (linked)** | Low-level quantized CUDA/CPU GEMM, IQ/Q6K/MMQ, attention, GDN, PLE, and CPU expert pool primitives. |
@@ -25,7 +25,7 @@ HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/
 - **Automatic Concurrency Batching (`--batch auto`):** Systematic slot management driven only by `--max-context`, with a calibrated VRAM admission floor, 512 MiB bulk headroom guard, and explicit HTTP `429`/`503` backpressure telemetry.
 - **StateIOService (`state_io_service`):** Host-tier (2,048 MiB default) and optional disk-backed (`--park`) conversation state parking and prefix-cache restore.
 - **Hybrid Host Expert Tier (`model_core`):** Opt-in bounded pinned-hot + mmap-cold host expert mode (`HG_HOST_EXPERT_MODE=hybrid`, `HG_HOST_EXPERT_PIN_MIB`) for lower anonymous RAM footprint.
-- **Hybrid CPU Pool Placement & Sizing (`composition`, `hydragen_v2_serve`):** Automatic P-core affinity (`--pool-affinity auto`) and pure P-core worker sizing (`--threads` / `HG_POOL_THREADS`) on hybrid CPUs while preserving uniform-CPU defaults.
+- **Hybrid CPU Pool Placement & Sizing (`composition`, `hydragen_serve`):** Automatic P-core affinity (`--pool-affinity auto`) and pure P-core worker sizing (`--threads` / `HG_POOL_THREADS`) on hybrid CPUs while preserving uniform-CPU defaults.
 
 ---
 

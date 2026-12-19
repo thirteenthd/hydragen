@@ -837,8 +837,10 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    V2PREFIX = re.compile(r"v2 serve prefix cache: (\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
+    V2PREFIX = re.compile(r"(?:hydragen |v2 )serve prefix cache: (\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
                           r"saves (?P<saves>\d+) evicts (?P<evicts>\d+) entries (?P<entries>\d+)")
+    # §487 M7-C (Card 1.5): the serve binary's banners dropped the "v2" ("hydragen serve prefix cache:"); the older
+    # spelling stays in the alternation so a log written by a v0.1.1 engine still feeds the same card.
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -877,7 +879,7 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "conversation cache:" not in line and "v2 serve prefix cache:" not in line:
+            if "conversation cache:" not in line and "serve prefix cache:" not in line:
                 continue
             m = self.V2PREFIX.search(line)
             if m:
@@ -922,7 +924,7 @@ class ParkDiskLog:
     REFUSE = re.compile(r"park disk: (?:index )?refuse ")
     FAIL = re.compile(r"park disk: spill failed")
     V2 = re.compile(r"park disk: v2 dedup tier active \(store (\d+) chunks, ([\d.]+) GiB\)")
-    V2STATE = re.compile(r"v2 serve state_io: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) disk=(?P<disk>\d+).*?"
+    V2STATE = re.compile(r"(?:hydragen |v2 )serve state_io: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) disk=(?P<disk>\d+).*?"
                          r"spills_host=(?P<spills_host>\d+) spills_disk=(?P<spills_disk>\d+) "
                          r"restores_host=(?P<restores_host>\d+) restores_disk=(?P<restores_disk>\d+).*?"
                          r"disk_write_mib=(?P<dw>[\d.]+) disk_read_mib=(?P<dr>[\d.]+)")
@@ -967,7 +969,7 @@ class ParkDiskLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "park disk:" not in line and "v2 serve state_io:" not in line:
+            if "park disk:" not in line and "serve state_io:" not in line:
                 continue
             st = self.state
             m = self.V2STATE.search(line)
@@ -1033,14 +1035,16 @@ class ParkDiskLog:
 
 
 class V2CensusLog:
-    """M6 (§436) 4c: the hydragen v2 engine's own census lines - "v2 serve basinkv:", "v2 serve pingpong:",
-    "v2 serve coalesce:", "v2 serve admit:", "v2 serve host_experts:" and "v2 serve state_io:" - written to
+    """M6 (§436) 4c: the hydragen engine's own census lines - "hydragen serve basinkv:", "hydragen serve pingpong:",
+    "hydragen serve coalesce:", "hydragen serve admit:", "hydragen serve host_experts:" and "hydragen serve
+    state_io:" (a v0.1.1 engine writes the same lines with "v2 serve" - §487 M7-C keeps both spellings readable) -
+    written to
     stderr, which is the log.  They carry the five M-series telemetry blocks (BasinKV, 2-Lane Ping-Pong,
     Prefill Coalescing BCO, Host Expert Tier, Admission Control); the engine prints them with the same
     `key value`/`key=value` shape, so one tokenizer reads them all: numbers become int/float, anything else
     (mode=arena) stays a string.  A block appears only once its line has been seen; the OFF posture is on=0
     inside the line, not a missing block, so an arm proves its own posture."""
-    LINE = re.compile(r"v2 serve (basinkv|pingpong|coalesce|admit|host_experts|state_io)( arm)?: (.*)$")
+    LINE = re.compile(r"(?:hydragen |v2 )serve (basinkv|pingpong|coalesce|admit|host_experts|state_io)( arm)?: (.*)$")
     KV = re.compile(r"([a-z_][a-z0-9_]*)[= ](\S+)")
     READ_MAX = 1 << 20
 
@@ -1592,6 +1596,17 @@ class StrataEngine:
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            # §487 M7-C (Card 1.5): the engine_full latch.  The engine's own admission gate (the interactive-SLA and
+            # VRAM-floor gates in hydragen_serve.cpp) can answer ERR OVERLOADED to a BGEN although a batch slot
+            # looks free here.  While other slots are still running that refusal is a *when*, not a *no*: the engine
+            # is latched full, the arrivals queue behind it in arrival order, and each slot the engine gives back
+            # (its BDONE) opens the gate for the one that asked first - never for all of them at once.  Like
+            # slot_cv itself this belongs to the server, not to one engine process: restart() runs this block again
+            # while requests are still waiting on it.
+            self.engine_full = False                    # the engine refused an admission with work still running
+            self.full_q: collections.deque = collections.deque()   # ... and the requests queued behind that, in order
+            self.full_latches = 0                       # refusals that set the latch (the tests' and /metrics' proof)
+            self.full_queued = 0                        # arrivals that queued behind it instead of hammering it
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -1754,6 +1769,9 @@ class StrataEngine:
             self.starting = False
             # a lazy first start never reached the post-READY __init__ where slot_cv is made (#1527)
             if "slot_cv" in self.__dict__:
+                # §487 M7-C: the latch belongs to the engine process that refused; a new process has said nothing,
+                # so it falls and the queued requests go on with the new engine in their arrival order.
+                self.engine_full = False
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
@@ -1879,7 +1897,7 @@ class StrataEngine:
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         # §348 M3-2 round 6 (ruling C): an OpenAI-body ignore_eos that is present and truthy rides the
-        # request line as ignore_eos=1 (hydragen_v2_serve.cpp reads it); absent or false/0 sends NOTHING,
+        # request line as ignore_eos=1 (hydragen_serve.cpp reads it); absent or false/0 sends NOTHING,
         # so the shipped default path stays byte-identical (rule #4402).
         ie = sampling.get("ignore_eos")
         if (isinstance(ie, bool) and ie) or (isinstance(ie, int) and not isinstance(ie, bool) and ie != 0):
@@ -1980,6 +1998,7 @@ class StrataEngine:
                         with self.slot_cv:
                             self.slot_busy[slot] = False
                             self.slot_releasing.discard(slot)
+                            self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                             self.slot_cv.notify_all()
             finally:
                 if holding:
@@ -2211,11 +2230,102 @@ class StrataEngine:
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
+                self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
+
+    # ---- §487 M7-C (Card 1.5): the engine_full FIFO queue latch ------------------------------------------------
+    # The engine's admission gate answers `ERR OVERLOADED ...` for reasons the server cannot see from its slot
+    # table: the interactive-SLA guard (HG_SLA_MAX_MS) and the VRAM floor refuse an admission although a batch
+    # slot is free here.  Before this card the request ended as a 503 and every refused arrival came straight back
+    # at the engine.  While the engine has work running, the refusal is a *when*: the slot goes back, the engine is
+    # latched full, and the request waits its turn on slot_cv - the queue, not the wake order, decides whose turn
+    # the next slot the engine frees is.  A slot's BDONE opens the gate for exactly one of them.
+    queue_latch = True       # --max-queue 0 turns the latch off: strict fail-fast, the flood arms' measurement
+
+    def _full_gate(self, ticket) -> bool:
+        """(slot_cv held) is it this request's turn to take a slot?  While the engine is latched full, nobody: the
+        gate opens only when a slot has actually come back from the engine (`_slot_back`), and then for the head of
+        the queue alone - the request that asked first.  (Letting the head through while the latch is still up is
+        how a refused request walks straight back into the same refusal.)  A request holding no ticket is unqueued
+        and goes when the latch is off and nobody is ahead of it."""
+        if self.engine_full:
+            return False
+        if ticket is None or ticket not in self.full_q:
+            return not self.full_q
+        return bool(self.full_q) and self.full_q[0] is ticket
+
+    def _full_join(self, prompt_len: int, refused: bool) -> list:
+        """§487 M7-C: take this request's place in line (and, for the arrival the engine actually refused, latch
+        the engine full first).  The ticket is its place by identity, so two arrivals in the same instant still
+        have an order.  slot_cv is an RLock, so this is safe to call while already holding it."""
+        ticket = [time.monotonic(), prompt_len]
+        with self.slot_cv:
+            if refused:
+                self.engine_full = True
+                self.full_latches += 1
+            self.full_q.append(ticket)
+            self.full_queued += 1
+        return ticket
+
+    def _full_take_slot(self, ticket) -> None:
+        """(slot_cv held) the head got its slot: it steps out of line, and the latch stays up for whoever is still
+        behind it - one slot the engine frees opens the gate for exactly one more request."""
+        try:
+            self.full_q.remove(ticket)
+        except ValueError:
+            pass
+        self.engine_full = bool(self.full_q)
+
+    def _full_leave(self, ticket) -> None:
+        """(slot_cv held) a queued request went away (cancelled, closed, ended) without taking a slot: the room the
+        engine gave back is still there, so the gate is not closed again - the next in line simply becomes the
+        head, and the caller wakes it."""
+        try:
+            self.full_q.remove(ticket)
+        except ValueError:
+            pass
+        if not self.full_q:
+            self.engine_full = False
+
+    def _slot_back(self) -> None:
+        """(slot_cv held) a slot came back from the engine (its BDONE, or one handed back for another reason): the
+        latch falls, so the head of the queue may go.  The callers' notify_all() wakes the waiters and `_full_gate`
+        lets exactly one of them through - the one that asked first.  (A targeted notify() could wake a waiter that
+        is not the head and leave the head asleep on the same condition; waking all and gating on the queue is what
+        makes "the head only" hold.)"""
+        self.engine_full = False
+
+    def _pick_turn(self, prompt: list[int], ticket) -> int | None:
+        """(slot_cv held) pick_slot, but only when the latch says it is this request's turn.  A latch with nothing
+        running any more is stale - the work ended by a path that never handed a slot back - so it falls here too:
+        a queue never waits on an engine that is sitting idle."""
+        if self.engine_full and not any(self.slot_busy) and not self.slot_releasing:
+            self.engine_full = False
+        return self.pick_slot(prompt) if self._full_gate(ticket) else None
+
+    def _latch_behind_full(self, cancel) -> bool:
+        """§487 M7-C: may an OVERLOADED refusal be turned into a queue wait?  Not with --max-queue 0 (the strict
+        fail-fast the flood arms measure), not for a request whose client already left, not on an engine that is
+        gone, and not when nothing is running there: with no slot active the refusal is the whole answer, and the
+        503 the HTTP layer already gives is the shipped one (§348 M3-2)."""
+        if not self.queue_latch or cancel is not None and cancel.is_set() or not self.alive():
+            return False
+        with self.slot_cv:
+            return any(self.slot_busy) or bool(self.slot_releasing)
+
+    def _release_refused_slot(self, slot: int) -> None:
+        """§487 M7-C: the engine refused this admission, so the slot it was claimed for goes back at once - nothing
+        was read and no BDONE is owed for it.  The latch is NOT touched: the engine has just said it is full."""
+        self.slot_live[slot] = None
+        self.slot_held[slot] = []
+        with self.slot_cv:
+            self.slot_busy[slot] = False
+            self.slot_claims.discard(slot)
+            self.slot_cv.notify_all()
 
     def _park_slot(self, slot: int) -> None:
         """#1994: the engine refused a BGEN for `slot`.  Keep it busy here for SLOT_PARK_S (no request owns it), then
@@ -2229,6 +2339,7 @@ class StrataEngine:
             with self.slot_cv:
                 if slot not in self.slot_claims and slot not in self.slot_releasing:
                     busy[slot] = False
+                self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                 self.slot_cv.notify_all()
         t = threading.Timer(self.SLOT_PARK_S, free)
         t.daemon = True
@@ -2256,6 +2367,7 @@ class StrataEngine:
         if freed:
             print(f"[strata] parallel: slot(s) {', '.join(map(str, freed))} were marked busy with no request using them "
                   "(issue #1603); freed, the waiting request goes on", flush=True)
+            self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
             self.slot_cv.notify_all()
         return freed
 
@@ -2340,6 +2452,7 @@ class StrataEngine:
         with self.slot_cv:
             self.slot_busy[slot] = False
             self.slot_claims.discard(slot)
+            self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
             self.slot_cv.notify_all()
 
     def _coalesce(self, cancel, lead_prompt):
@@ -2361,6 +2474,10 @@ class StrataEngine:
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
+            if self.engine_full or self.full_q:
+                return      # §487 M7-C: the engine has refused admissions and requests are queued behind that:
+                #           pre-filling would hand slots to requests behind the queue's head and read prompts the
+                #           engine's own gate is refusing anyway
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2471,6 +2588,7 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        full_ticket = None    # §487 M7-C: this request's place in the engine_full queue, while it holds one
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -2506,6 +2624,8 @@ class StrataEngine:
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
+                                if self.engine_full or self.full_q:
+                                    return            # §487 M7-C: no slot hand-outs behind a latched engine
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
@@ -2534,6 +2654,7 @@ class StrataEngine:
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
                             self.slot_claims.discard(reserved)
+                            self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
@@ -2558,8 +2679,16 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                if full_ticket is None and (self.engine_full or self.full_q):
+                                    # §487 M7-C (Card 1.5): the engine refused an admission while its slots still
+                                    # run (or somebody is already queued behind that): this arrival queues too,
+                                    # rather than sending a BGEN the engine has just said no to.
+                                    full_ticket = self._full_join(len(prompt), refused=False)
+                                slot = self._pick_turn(prompt, full_ticket)
                                 if slot is not None:
+                                    if full_ticket is not None:
+                                        self._full_take_slot(full_ticket)   # its turn: whoever is behind it waits
+                                        full_ticket = None                  # for the next slot the engine frees
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -2576,7 +2705,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_turn(prompt, full_ticket) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2587,7 +2716,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self._pick_turn(prompt, full_ticket) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2661,6 +2790,23 @@ class StrataEngine:
                                 ask()
                                 note_progress()
                                 yield None
+                    except EngineOverloaded as e:
+                        # §487 M7-C (Card 1.5): the engine's own admission gate refused this admission - the
+                        # interactive-SLA guard or the VRAM floor (hydragen_serve.cpp:2134, :2156) - although a
+                        # batch slot looked free here.  With other slots still running that is a *when*, not a *no*:
+                        # hand the slot straight back (nothing was read, no BDONE is owed), latch the engine full,
+                        # and take this request's turn at the next slot the engine frees - instead of a 503 that
+                        # sends the whole flood back at it at once.  With nothing active, or with --max-queue 0, the
+                        # 503 of §348 M3-2 stands exactly as shipped.
+                        self._release_refused_slot(slot)
+                        slot, phase = None, "none"
+                        self._ctl_erred = False
+                        if not self._latch_behind_full(cancel):
+                            raise
+                        full_ticket = self._full_join(len(prompt), refused=True)
+                        print(f"[strata] parallel: the engine refused admission ({e}); the request queues for the "
+                              f"next slot it frees (§487 M7-C)", flush=True)
+                        continue
                     except ValueError as e:
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
@@ -2746,6 +2892,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
+                                self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                                 self.slot_cv.notify_all()
                             slot, gen0 = None, None
                             if reused0 is None:
@@ -2803,6 +2950,7 @@ class StrataEngine:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_claims.discard(reserved)
+                    self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                     self.slot_cv.notify_all()
             if slot is not None and same and not handed:
                 self.slot_live[slot] = None
@@ -2813,6 +2961,7 @@ class StrataEngine:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
+                        self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     self.slot_held[slot] = []
@@ -2823,7 +2972,12 @@ class StrataEngine:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
+                        self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
                         self.slot_cv.notify_all()
+            if full_ticket is not None:                 # §487 M7-C: it never got its turn (cancelled, closed, or it
+                with self.slot_cv:                      # ended waiting): out of the queue, and the next in line
+                    self._full_leave(full_ticket)       # becomes the head - the room the engine gave back is
+                    self.slot_cv.notify_all()          # still there, so someone may well take it now
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
@@ -9569,6 +9723,18 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def apply_queue_policy(svc: Service) -> None:
+    """§487 M7-C (Card 1.5): wire --max-queue into the engine's engine_full latch.
+
+    --max-queue N (N > 0, or unset: an unbounded queue) is the arm that waits: an OVERLOADED refusal with slots
+    still running queues the request instead of answering 503.  --max-queue 0 is the strict fail-fast the flood
+    arms measure - nothing may wait anywhere, so the latch must not hold anyone either, and the refusal stays the
+    503 of §348 M3-2.  Called by main() with the parsed flags, and by the latch tests the same way."""
+    latch = getattr(svc.engine, "queue_latch", None)      # a mock/split engine says nothing about it
+    if latch is not None:
+        setattr(svc.engine, "queue_latch", svc.max_queue != 0)
+
+
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
@@ -10615,6 +10781,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+    apply_queue_policy(svc)                             # §487 M7-C: --max-queue 0 also turns off the engine_full latch
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family(None)

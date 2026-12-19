@@ -33,7 +33,7 @@ if(STRATA_ENABLE_SYCL)
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # M6 (§357): HydraGen's own release line. The v0.1.0 release cut carries its own version figure -
-# STRATA_VERSION stays 0.1.60 for the legacy Strata targets - and hydragen_v2_serve.cpp prints
+# STRATA_VERSION stays 0.1.60 for the legacy Strata targets - and hydragen_serve.cpp prints
 # engine=<HYDRAGEN_VERSION> on the serve INFO line the wrapper parses.
 set(HYDRAGEN_VERSION "0.1.1")
 add_compile_definitions(HYDRAGEN_VERSION="${HYDRAGEN_VERSION}")
@@ -984,7 +984,7 @@ if(STRATA_BUILD_TESTS)
   )
   # slow_kernel: the five pure low-level CUDA kernel families (prefill_fused_iq_test*, prefill_fused_q36_test*,
   # gemm_w16_parity, native_i8_parity, pf_wmma_parity) and their HIP twins - 851.5 s of the §389 serial pass.  None
-  # of them links libhydragen_v2_core.a or hydragen_v2_serve: they link strata_kernels / strata_prefill / the
+  # of them links libhydragen_v2_core.a or hydragen_serve: they link strata_kernels / strata_prefill / the
   # prefill test library, so a diff that touches neither engine/src/kernels/ nor engine/src/prefill/ cannot change
   # what they measure, which is what lets tools/gate1_run.sh skip them on that diff.
   set(_strata_test_slow_kernel

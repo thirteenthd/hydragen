@@ -65,10 +65,12 @@ foreach(_hg_extra model_core.cpp step_executor.cpp bulk_prefill.cpp composition.
   # The serve binary: the resident process serve/server.py drives over its line protocol.  Same core,
   # same boundary law - `strata_engine` is not on this link line either, and the serve loop is written in
   # engine/src/hydragen/ against the same objects the standalone harness drives.
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/hydragen_v2_serve.cpp")
-    add_executable(hydragen_v2_serve src/hydragen/hydragen_v2_serve.cpp)
-    target_include_directories(hydragen_v2_serve PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(hydragen_v2_serve PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
+  # §487 M7-C (Card 1.5): the TU and target drop the "v2" - the v2 core is the only engine this branch ships, so
+  # the name carries no information the wrapper does not already have.  The core and test targets keep theirs.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hydragen/hydragen_serve.cpp")
+    add_executable(hydragen_serve src/hydragen/hydragen_serve.cpp)
+    target_include_directories(hydragen_serve PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hydragen_serve PRIVATE hydragen_v2_core strata_artifact ${_strata_gpu_runtime_target})
   endif()
 
   # The standalone test + microbench binary (§306 M0).  GPU runs are taken by hand under ~/g9/bench.lock, so
