@@ -711,6 +711,8 @@ class TheHydraGenV2EnginePassesItsOwnFlags(unittest.TestCase):
 
     HYDRAGEN = (b"MZ\x00\x00 hydragen v2 serve: batch=8 max-context=131072 gdn=bf16 hits=1 \x00"
                 b"hydragen v2 serve draft: dflash2 layers=48 \x00--draft\x00--draft-model\x00--draft-vocab\x00--mtp-draft-vocab\x00--spec\x00")
+    SERVE = (b"MZ\x00\x00 hydragen serve: batch=8 max-context=131072 gdn=bf16 hits=1 \x00"
+             b"hydragen serve draft: dflash2 layers=48 \x00--draft\x00--draft-model\x00--draft-vocab\x00--mtp-draft-vocab\x00--spec\x00")
     NO_FALLBACK = b"MZ\x00\x00 an engine from before DFlash2 ran alone: --draft dflash2 --draft-model \x00"
 
     def setUp(self):
@@ -726,6 +728,32 @@ class TheHydraGenV2EnginePassesItsOwnFlags(unittest.TestCase):
     def test_the_v2_serve_program_is_read_as_hydragen(self):
         self.assertEqual(drafting.engine_form(self.exe("hydragen_v2_serve.exe", self.HYDRAGEN)), drafting.FORM_HYDRAGEN,
                          "the v2 banner wins even though the binary carries --mtp-draft-vocab as an alias")
+
+    def test_the_renamed_serve_program_is_read_as_hydragen_too(self):
+        """§487 M7-C (Card 1.5): the TU and target become hydragen_serve and its banners drop the "v2".  The
+        launcher reads the program, not its file name, so it must mark BOTH spellings: a box still holding the
+        v0.1.1 binary and a box that has been rebuilt are the same engine and get the same flags."""
+        self.assertEqual(drafting.engine_form(self.exe("hydragen_serve.exe", self.SERVE)), drafting.FORM_HYDRAGEN,
+                         "the renamed banner marks it")
+        self.assertEqual(drafting.engine_form(self.exe("hydragen_v2_serve.exe", self.HYDRAGEN)), drafting.FORM_HYDRAGEN,
+                         "and so does the v0.1.1 banner, on the same interpreter")
+
+    def test_the_renamed_tu_carries_the_banner_the_launcher_looks_for(self):
+        src = (ROOT / "src" / "hydragen" / "hydragen_serve.cpp").read_text(encoding="utf-8")
+        self.assertIn('"hydragen serve: batch=', src, "the renamed binary prints the banner drafting reads")
+        self.assertIn('"hydragen serve draft: dflash2', src, "and the drafter line with it")
+        for mark in (b"hydragen v2 serve", b"hydragen serve"):
+            self.assertIn(mark, drafting._MARK_HYDRAGEN, f"{mark!r} must stay a mark")
+
+    def test_the_renamed_program_keeps_its_own_dflash2_flags(self):
+        args = ["--pack", "/d/packs/qwen", "--native", "/d/m.gguf",
+                "--draft", "dflash2", "--draft-model", "/d/packs/qwen/df2.gguf",
+                "--draft-vocab", "/d/mtp/rt/draft_vocab.bin", "--spec", "4", "--draft-conf", "0.35"]
+        cfg = {"model_name": "Qwen3.8-Flash-Next", "args": list(args), "drafting": "dflash2"}
+        decision = drafting.apply(cfg, backend="cuda", engine=self.exe("hydragen_serve.exe", self.SERVE))
+        self.assertEqual(cfg["args"], args, "the renamed engine's flags are still its own")
+        self.assertNotIn("--draft-fallback", cfg["args"])
+        self.assertEqual((decision.asked, decision.drafter), ("dflash2", "dflash2"))
 
     def test_apply_keeps_every_dflash2_flag_and_injects_nothing(self):
         args = ["--pack", "/d/packs/qwen", "--native", "/d/m.gguf",

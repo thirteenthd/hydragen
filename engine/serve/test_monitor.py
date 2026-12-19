@@ -342,5 +342,60 @@ class M6Telemetry(unittest.TestCase):
         self.assertNotIn("Strata <span>Local inference", mhtml)
 
 
+class TheRenamedServeBanners(unittest.TestCase):
+    """§487 M7-C (Card 1.5): the serve binary is `hydragen_serve` and its banners dropped the "v2" - "hydragen serve
+    basinkv:", "hydragen serve prefix cache:", "hydragen serve state_io:".  The cards read BOTH spellings, so a log
+    written by a v0.1.1 engine and one written by the renamed engine feed the same monitor."""
+
+    OLD = M6Telemetry.CENSUS
+    NEW = M6Telemetry.CENSUS.replace("v2 serve ", "hydragen serve ")
+
+    def test_the_new_spelling_feeds_the_same_census_blocks(self):
+        from serve.server import V2CensusLog
+        import tempfile
+        for spelling, tag in ((self.NEW, "hydragen serve"), (self.OLD, "v2 serve")):
+            with self.subTest(banners=tag):
+                with tempfile.TemporaryDirectory() as d:
+                    log = Path(d) / "serve.log"
+                    log.write_text("", encoding="utf-8")
+                    log.write_text(spelling, encoding="utf-8")
+                    st = V2CensusLog().poll(str(log), 0)
+                    self.assertEqual(set(st), {"basinkv", "pingpong", "coalesce", "admit", "host_experts",
+                                               "state_io"}, tag)
+                    self.assertEqual(st["admit"]["refused_sla"], 2, tag)          # the SLA gate's counter, on the card
+                    self.assertEqual(st["state_io"]["restores_disk"], 1, tag)
+
+    def test_the_new_spelling_feeds_the_two_cache_cards(self):
+        from serve.server import ConvCacheLog, ParkDiskLog
+        import tempfile
+        for spelling, tag in (("hydragen serve ", "hydragen serve"), ("v2 serve ", "v2 serve")):
+            with self.subTest(banners=tag):
+                with tempfile.TemporaryDirectory() as d:
+                    log = Path(d) / "serve.log"
+                    log.write_text("", encoding="utf-8")
+                    with open(log, "a", encoding="utf-8") as f:
+                        f.write(f"{spelling}prefix cache: on hits 7 cells 5120 saves 9 evicts 2 entries 4 "
+                                "pressure_flushes 0 pinned_kv_tokens 3000\n")
+                        f.write(f"{spelling}state_io: on=1 host_mib=2048 disk=1 ck_async_saves=4 spills_host=2 "
+                                "spills_disk=1 restores_host=1 restores_disk=1 pages_spilled=7 disk_write_mib=12.0 "
+                                "disk_read_mib=6.0\n")
+                    cc = ConvCacheLog().poll(str(log), 0)
+                    self.assertEqual((cc["parked"], cc["parks"], cc["restores"], cc["evictions"]), (4, 9, 7, 2), tag)
+                    pd = ParkDiskLog().poll(str(log), 0)
+                    self.assertTrue(pd["enabled"], tag)
+                    self.assertEqual((pd["spills"], pd["restores"]), (1, 1), tag)
+
+    def test_the_engine_writes_the_new_spelling(self):
+        """static reading of the renamed TU: the lines the cards parse carry the new prefix (and the TU no longer
+        carries the old one, so a scraper that dropped it would not be papering over a half-done rename)."""
+        src = (Path(__file__).resolve().parents[1] / "src" / "hydragen" / "hydragen_serve.cpp").read_text(
+            encoding="utf-8", errors="replace")
+        for line in ('"hydragen serve basinkv: ', '"hydragen serve pingpong: ', '"hydragen serve coalesce: bco_cmds ',
+                     '"hydragen serve admit: ', '"hydragen serve host_experts: ', '"hydragen serve state_io: ',
+                     '"hydragen serve prefix cache: '):
+            self.assertIn(line, src, line)
+        self.assertNotIn('"v2 serve ', src)
+
+
 if __name__ == "__main__":
     unittest.main()

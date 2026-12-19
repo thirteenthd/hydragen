@@ -1,4 +1,4 @@
-// engine/src/hydragen/hydragen_v2_serve.cpp - the v2 serve binary (§308 M1b item 2).
+// engine/src/hydragen/hydragen_serve.cpp - the serve binary (§308 M1b item 2; named by §487 M7-C).
 //
 // WHAT THIS IS: the resident process `serve/server.py` drives over its line protocol, built on the v2 core
 // only - ModelCore + VramPool + PagedKvPool + StreamStatePool + PrefixRadixIndex + CompositionHook +
@@ -280,26 +280,40 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // them absent the v2 core runs the geometry and the miss path it ran before.
         else if (a == "--pcie-frac") { if (!take("--pcie-frac")) return false; o.pcie_frac = atof(v.c_str()); i += 1; }
         else if (a == "--tier-rebalance") {
-            if (!take("--tier-rebalance")) return false; o.tier_rebalance = atoi(v.c_str()) != 0; i += 1;
+            if (!take("--tier-rebalance")) return false;
+            o.tier_rebalance = atoi(v.c_str()) != 0;
+            i += 1;
         }
         else if (a == "--tier-min-slots") {
-            if (!take("--tier-min-slots")) return false; o.tier_min_slots = atoi(v.c_str()); i += 1;
+            if (!take("--tier-min-slots")) return false;
+            o.tier_min_slots = atoi(v.c_str());
+            i += 1;
         }
         else if (a == "--residency-break-swaps") {
-            if (!take("--residency-break-swaps")) return false; o.res_break_swaps = atoll(v.c_str()); i += 1;
+            if (!take("--residency-break-swaps")) return false;
+            o.res_break_swaps = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--no-prefix-cache") o.prefix_cache = false;
         else if (a == "--prefix-cache-entries") {
-            if (!take("--prefix-cache-entries")) return false; o.prefix_cache_entries = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-entries")) return false;
+            o.prefix_cache_entries = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--prefix-cache-tokens") {
-            if (!take("--prefix-cache-tokens")) return false; o.prefix_cache_tokens = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-tokens")) return false;
+            o.prefix_cache_tokens = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--prefix-cache-depth") {
-            if (!take("--prefix-cache-depth")) return false; o.prefix_cache_depth = atoll(v.c_str()); i += 1;
+            if (!take("--prefix-cache-depth")) return false;
+            o.prefix_cache_depth = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--reserve-vram-mib" || a == "--reserve" || a == "--vram-reserve-mib") {
-            if (!take("--reserve")) return false; o.reserve_mib = atoll(v.c_str()); i += 1;
+            if (!take("--reserve")) return false;
+            o.reserve_mib = atoll(v.c_str());
+            i += 1;
         }
         // (3) the fixed-completion leg arms an id above every vocab id; (4) the budget it declares.
         else if (a == "--eos-ids") {
@@ -314,13 +328,19 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
         else if (a == "--park" && state_io_env_on()) {
-            if (!take("--park")) return false; o.park_dir = v; i += 1;
+            if (!take("--park")) return false;
+            o.park_dir = v;
+            i += 1;
         }
         else if (a == "--park-budget" && state_io_env_on()) {
-            if (!take("--park-budget")) return false; o.park_budget = atoll(v.c_str()); i += 1;
+            if (!take("--park-budget")) return false;
+            o.park_budget = atoll(v.c_str());
+            i += 1;
         }
         else if (a == "--park-min-tokens" && state_io_env_on()) {
-            if (!take("--park-min-tokens")) return false; o.park_min_tokens = atoll(v.c_str()); i += 1;
+            if (!take("--park-min-tokens")) return false;
+            o.park_min_tokens = atoll(v.c_str());
+            i += 1;
         }
         else if (a.rfind("--", 0) == 0) {
             o.ignored.push_back(a);
@@ -2332,13 +2352,13 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         // licence to drip the prompt through the window path - at an exhausted card that drip dies in the
         // same place and the next bulk dies again.  Reclaim the driver-visible pool once, retry the open once,
         // and only then refuse structurally.
-        std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
+        std::fprintf(stderr, "hydragen serve bulk: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
                      (long long) want_open, E.err.c_str());
         std::fflush(stderr);
         std::string rerr;
         opened = v2_bulk_open_recover_once(E, want_open, rerr);
         if (!opened) {
-            std::fprintf(stderr, "v2 serve bulk: bulk_open(%lld) retry failed (%s); refusing\n",
+            std::fprintf(stderr, "hydragen serve bulk: bulk_open(%lld) retry failed (%s); refusing\n",
                          (long long) want_open, rerr.c_str());
             std::fflush(stderr);
             trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
@@ -2366,7 +2386,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             }
             const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
-        std::fprintf(stderr, "v2 serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
+        std::fprintf(stderr, "hydragen serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
         std::fflush(stderr);
         return true;
@@ -2887,13 +2907,13 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             // §472 fix 3: same non-headroom recovery as the per-slot path - a cublasCreate/CUDA exhaustion must
             // not fall back to the window drip at an exhausted card.  Reclaim once, retry the open once, then
             // refuse structurally and retire the wave's slots through the caller's error path.
-            std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
+            std::fprintf(stderr, "hydragen serve coalesce: bulk_open(%lld) failed (%s); reclaiming driver-visible chunks, retrying once\n",
                          (long long) want_open, E.err.c_str());
             std::fflush(stderr);
             std::string rerr;
             opened = v2_bulk_open_recover_once(E, want_open, rerr);
             if (!opened) {
-                std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) retry failed (%s); refusing\n",
+                std::fprintf(stderr, "hydragen serve coalesce: bulk_open(%lld) retry failed (%s); refusing\n",
                              (long long) want_open, rerr.c_str());
                 std::fflush(stderr);
                 trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
@@ -2905,7 +2925,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             }
         }
         if (!opened) {
-            std::fprintf(stderr, "v2 serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
+            std::fprintf(stderr, "hydragen serve coalesce: bulk_open(%lld) failed (%s); falling back to window path\n",
                          (long long) want_open, E.err.c_str());
             std::fflush(stderr);
             for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
@@ -2913,7 +2933,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         }
     const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
-        std::fprintf(stderr, "v2 serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
+        std::fprintf(stderr, "hydragen serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
         std::fflush(stderr);
         for (Slot* r : pend) r->co_staged = false;
@@ -4240,12 +4260,12 @@ int main(int argc, char** argv) {
     { const char* v = hg_env("HG_ADMIT_MIN_TIER_MIB");
       admit_floor_from_env = v && *v; }
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)
-        std::fprintf(stderr, "v2 serve admit armed: HG_SLA_MAX_MS=%.1f HG_ADMIT_MIN_TIER_MIB=%lld\n",
+        std::fprintf(stderr, "hydragen serve admit armed: HG_SLA_MAX_MS=%.1f HG_ADMIT_MIN_TIER_MIB=%lld\n",
                      E.sla_max_ms, (long long) E.admit_min_tier_mib);
 
-    std::fprintf(stderr, "hydragen v2 serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
+    std::fprintf(stderr, "hydragen serve: batch=%d max-context=%lld gdn=%s hits=%d\n",
                 o.batch, (long long) o.max_context, o.gdn_state.c_str(), (int) o.hits);
-    for (const auto& f : o.ignored) std::fprintf(stderr, "hydragen v2 serve: note, %s is not implemented by the v2 core\n", f.c_str());
+    for (const auto& f : o.ignored) std::fprintf(stderr, "hydragen serve: note, %s is not implemented by the v2 core\n", f.c_str());
 
     ModelCore::Config mc;
     mc.pack_dir = o.pack_dir;
@@ -4276,7 +4296,7 @@ int main(int argc, char** argv) {
         // line-for-line what the 5afb601e comparator prints (Gate 2's purity anchor), and the arm is
         // still provable from the unconditional census line at exit, which prints mode=arena there.
         if (hm != ModelCore::HostExpertMode::kArena) {
-            std::fprintf(stderr, "v2 serve host_experts arm: mode=%s pin_mib=%lld headroom_mib=%lld\n",
+            std::fprintf(stderr, "hydragen serve host_experts arm: mode=%s pin_mib=%lld headroom_mib=%lld\n",
                          host_expert_mode_name(hm), (long long) (mc.host_expert_pin_bytes >> 20),
                          (long long) (mc.host_expert_headroom_bytes >> 20));
             std::fflush(stderr);
@@ -4293,7 +4313,7 @@ int main(int argc, char** argv) {
     if (env_bool("HG_SM86_PERF", true)) {
         const char* perf_off = std::getenv("STRATA_SM86_PERF");
         if (perf_off && perf_off[0] == '0') {
-            std::fprintf(stderr, "hydragen v2 serve: STRATA_SM86_PERF=0 - the sm_86 exact-switch table is skipped\n");
+            std::fprintf(stderr, "hydragen serve: STRATA_SM86_PERF=0 - the sm_86 exact-switch table is skipped\n");
         } else {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major == 8 && prop.minor == 6) {
@@ -4312,7 +4332,7 @@ int main(int argc, char** argv) {
                     if (!set_line.empty()) set_line += ' ';
                     set_line += k;
                 }
-                std::fprintf(stderr, "hydragen v2 serve: sm_86 exact-switch table (nv_defaults.cpp:39-44) - "
+                std::fprintf(stderr, "hydragen serve: sm_86 exact-switch table (nv_defaults.cpp:39-44) - "
                                      "set %s%s\n", set_line.empty() ? "nothing" : set_line.c_str(),
                              kept_line.empty() ? "" : ("; operator values kept: " + kept_line).c_str());
                 std::fflush(stderr);
@@ -4366,7 +4386,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERR drafter prepare_multi: %s\n", E.err.c_str());
             return 3;
         }
-        std::fprintf(stderr, "hydragen v2 serve draft: dflash2 layers=%d hidden=%d vram=%lld MiB head=%s "
+        std::fprintf(stderr, "hydragen serve draft: dflash2 layers=%d hidden=%d vram=%lld MiB head=%s "
                              "graphs=%lld wait_nodes=%lld capture=%.1f ms spec=%d conf=%.2f specpilot=%s max_t=%d\n",
                      (int) E.drafter.tap_layers().size(), E.drafter.hidden(),
                      (long long) (E.drafter.vram_bytes() >> 20), E.draft_vocab_head ? "vocab" : "native",
@@ -4409,7 +4429,7 @@ int main(int argc, char** argv) {
         sc.park_min_tokens = o.park_min_tokens;
         if (!E.state_io.open(E.geo, sc, E.err))
             { std::fprintf(stderr, "ERR state_io open: %s\n", E.err.c_str()); return 3; }
-        std::fprintf(stderr, "v2 serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
+        std::fprintf(stderr, "hydragen serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
                      (int) E.state_io_on, (long long) (host_bytes >> 20),
                      (int) E.state_io.disk_on(), (long long) o.park_min_tokens);
         std::fflush(stderr);
@@ -4436,7 +4456,7 @@ int main(int argc, char** argv) {
         const int64_t bhost_bytes = E.basin_on ? bhost_mib * (1ll << 20) : 0;   // inert posture: 0 B, no mapping
         if (!E.basin.open(E.geo, bhost_bytes, E.err))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
-        std::fprintf(stderr, "v2 serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
+        std::fprintf(stderr, "hydragen serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "host_slots=%lld slot_mib=%.3f\n",
                      (int) E.basin_on, (long long) (bhost_bytes >> 20),
                      (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
@@ -4463,7 +4483,7 @@ int main(int argc, char** argv) {
                                     ? o.pool_affinity : hg_env_str("HG_POOL_AFFINITY", "auto");
         strata::kernels::cpu::PoolAffinity pa = strata::kernels::cpu::PoolAffinity::Auto;
         if (!parse_pool_affinity(aff, pa)) {
-            std::fprintf(stderr, "hydragen v2: HG_POOL_AFFINITY '%s' is not auto|p-cores|pcores|all; "
+            std::fprintf(stderr, "hydragen: HG_POOL_AFFINITY '%s' is not auto|p-cores|pcores|all; "
                                  "using auto\n", aff.c_str());
             std::fflush(stderr);
             pa = strata::kernels::cpu::PoolAffinity::Auto;
@@ -4485,7 +4505,7 @@ int main(int argc, char** argv) {
                 const long long t = hg_env_i64("HG_POOL_THREADS", 0);
                 if (t > 0) pt = (int) t;
                 else {
-                    std::fprintf(stderr, "hydragen v2: HG_POOL_THREADS '%s' is not a positive "
+                    std::fprintf(stderr, "hydragen: HG_POOL_THREADS '%s' is not a positive "
                                          "integer; using auto\n", raw);
                     std::fflush(stderr);
                 }
@@ -4569,20 +4589,20 @@ int main(int argc, char** argv) {
     const double pcie_frac_ask = pcie_frac_env ? std::atof(pcie_frac_env) : -1.0;
     const bool pcie_opt_in = (pcie_frac_ask > 0.0) || hg_env("HG_LEVERS") != nullptr;
     if (o.pcie_frac > 0.0 && !pcie_opt_in) {
-        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f is HELD OFF by the §329 bank ruling "
+        std::fprintf(stderr, "hydragen serve: --pcie-frac %.3f is HELD OFF by the §329 bank ruling "
                              "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
                              "HG_LEVERS=1, to arm\n", o.pcie_frac);
         o.pcie_frac = 0.0;
     }
     if (pcie_frac_ask >= 0.0) o.pcie_frac = pcie_frac_ask;   // =0 is an explicit OFF either way
     if (o.tier_rebalance && !pcie_opt_in) {
-        std::fprintf(stderr, "hydragen v2 serve: --tier-rebalance is HELD OFF by the §329 bank ruling "
+        std::fprintf(stderr, "hydragen serve: --tier-rebalance is HELD OFF by the §329 bank ruling "
                              "(net-negative in §328f); set HG_PCIE_FRAC=f with f > 0, or "
                              "HG_LEVERS=1, to arm\n");
         o.tier_rebalance = false;
     }
     if (o.pcie_frac > 0.0 && !env_bool("HG_PCIE_STAGED", true)) {
-        std::fprintf(stderr, "hydragen v2 serve: --pcie-frac %.3f runs mode 1 (uncached arena reads); "
+        std::fprintf(stderr, "hydragen serve: --pcie-frac %.3f runs mode 1 (uncached arena reads); "
                              "HG_PCIE_STAGED=1 (the default) runs the staged transport\n", o.pcie_frac);
     }
     // §328f: the PCIe expert share of the decode misses.  The pool refuses the share on its own if the arena is
@@ -4660,7 +4680,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERR pingpong lane alloc: %s\n", cudaGetErrorString(cudaGetLastError()));
             return 3;
         }
-        std::fprintf(stderr, "hydragen v2 serve: 351 M5-A2 ping-pong ON - min_t %d, lane cap %d, "
+        std::fprintf(stderr, "hydragen serve: 351 M5-A2 ping-pong ON - min_t %d, lane cap %d, "
                              "hook_b borrows pool/rope/ple/res_svc/streams, hookb_vram_mib %.1f\n",
                      E.pp_min_t, E.hook_b.window_cap(), E.hookb_vram_mib);
         std::fflush(stderr);
@@ -4748,7 +4768,7 @@ int main(int argc, char** argv) {
         // The precedence lives in the graded predicate, not in an if here: an explicit env passes straight
         // through, an unset one calibrates.
         E.admit_min_tier_mib = v2_auto_admit_floor(boot_tier_mib, E.admit_min_tier_mib, admit_floor_from_env);
-        std::fprintf(stderr, "v2 serve batch=auto -> slots=%d auto_admit_min_tier_mib=%lld (boot_tier=%lld MiB%s)\n",
+        std::fprintf(stderr, "hydragen serve batch=auto -> slots=%d auto_admit_min_tier_mib=%lld (boot_tier=%lld MiB%s)\n",
                      o.batch, (long long) E.admit_min_tier_mib, (long long) boot_tier_mib,
                      admit_floor_from_env ? ", HG_ADMIT_MIN_TIER_MIB explicit" : "");
         std::fflush(stderr);
@@ -4766,7 +4786,7 @@ int main(int argc, char** argv) {
 #endif
         const char* draft_mode = o.draft.empty() ? "none" : o.draft.c_str();
         const long long co_n = hg_coalesce_prefill_n();
-        std::fprintf(stderr, "hydragen v2 serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
+        std::fprintf(stderr, "hydragen serve: HydraGen engine=%s posture batch_auto=%d pingpong=%d "
                              "state_io=%d basinkv=%d host_experts=%s coalesce_prefill=%lld draft_mode=%s "
                              "spec_pilot=%d\n",
                      HYDRAGEN_VERSION, (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on,
@@ -4784,7 +4804,7 @@ int main(int argc, char** argv) {
         // the same numbers for the log: INFO goes to the protocol pipe, and the runner's boot gates -
         // and every later reader of this arm's geometry - read the log file.
         std::fprintf(stderr,
-                     "v2 serve geometry: context=%lld kv=pages batch_slots=%d expert_slots=%lld "
+                     "hydragen serve geometry: context=%lld kv=pages batch_slots=%d expert_slots=%lld "
                      "expert_cache_mib=%lld free_mib=%zu reserve_mib=%lld tier_mib=%lld\n",
                      (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
                      (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
@@ -4904,7 +4924,7 @@ int main(int argc, char** argv) {
                     std::fflush(stderr);
                 }
                 if (!okc) {
-                    std::fprintf(stderr, "v2 serve bulk: bulk_close failed: %s\n", cerr.c_str());
+                    std::fprintf(stderr, "hydragen serve bulk: bulk_close failed: %s\n", cerr.c_str());
                     std::fflush(stderr);
                 }
             }
@@ -4947,7 +4967,7 @@ int main(int argc, char** argv) {
     E.basin.close();
     const auto& c = E.ex.census();
     const auto kc = E.kv.census();
-    std::fprintf(stderr, "v2 serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
+    std::fprintf(stderr, "hydragen serve census: windows %lld rows %lld mean %.2f ms/window requests %lld refused %lld "
                 "spin_wait_nodes %lld split_violations %lld leaks %lld\n",
                 (long long) E.windows, (long long) E.rows_total,
                 E.windows ? E.ms_window_sum / (double) E.windows : 0.0,
@@ -4960,7 +4980,7 @@ int main(int argc, char** argv) {
     // elasticity-proof gate clause reads this line; `leaks` above stays the leak law (minted - free - held).
     {
         const auto ps = E.pool.stats();
-        std::fprintf(stderr, "v2 serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
+        std::fprintf(stderr, "hydragen serve vram pool: chunk %.2f MiB budget %lld minted %lld free %lld kv %lld "
                              "state %lld cache %lld takes %lld gives %lld double_gives %lld refused_floor %lld "
                              "refused_budget %lld releases %lld\n",
                      ps.chunk_bytes / (1024.0 * 1024.0), (long long) ps.budget_chunks,
@@ -4972,7 +4992,7 @@ int main(int argc, char** argv) {
     // The conversation cache's own line: a hit is prompt read NOT done, so `cells` over `rows` is the share of
     // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
     // the running streams, which is the price of those cells.
-    std::fprintf(stderr, "v2 serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
+    std::fprintf(stderr, "hydragen serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
                 "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
                 "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld "
                 "state_free_blocks %zu state_free_bytes %lld state_blocks_freed %lld\n",
@@ -4989,7 +5009,7 @@ int main(int argc, char** argv) {
     // the chunk guard leaves the shipped close surface byte-identical.  stage1/stage2 beside refused_bulk
     // is the before/after census the §466 report requires.
     if (E.bulk_reclaim_stage1 || E.bulk_reclaim_stage2)
-        std::fprintf(stderr, "v2 serve bulk reclaim: stage1 %lld stage2 %lld refused_bulk %lld\n",
+        std::fprintf(stderr, "hydragen serve bulk reclaim: stage1 %lld stage2 %lld refused_bulk %lld\n",
                      (long long) E.bulk_reclaim_stage1, (long long) E.bulk_reclaim_stage2,
                      (long long) E.refused_bulk);
     // §352 M2-A: the StateIOService's own line, printed UNCONDITIONALLY - all zeros when on=0, which is the
@@ -4998,7 +5018,7 @@ int main(int argc, char** argv) {
     // enqueue, because the copy itself runs off-lane on the io stream.
     {
         const auto sio = E.state_io.census();
-        std::fprintf(stderr, "v2 serve state_io: on=%d host_mib=%lld disk=%d ck_async_saves=%lld "
+        std::fprintf(stderr, "hydragen serve state_io: on=%d host_mib=%lld disk=%d ck_async_saves=%lld "
                              "ck_save_ms=%.1f spills_host=%lld spills_disk=%lld restores_host=%lld "
                              "restores_disk=%lld pages_spilled=%lld pages_restored=%lld pages_dedup_host=%lld "
                              "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
@@ -5026,7 +5046,7 @@ int main(int argc, char** argv) {
     // checkpoint saves BasinKV declined over a spilled slot - the price of the spill, printed not hidden.
     {
         const auto bk = E.basin.census();
-        std::fprintf(stderr, "v2 serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
+        std::fprintf(stderr, "hydragen serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "streams_spilled=%lld pages_spilled=%lld bytes_d2h_mib=%.1f "
                              "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f pool_kv_mib=%.1f peak_host_kv_mib=%.1f "
                              "ckpt_refused=%lld copy_fails=%lld slots_live=%lld leaks=%lld\n",
@@ -5051,7 +5071,7 @@ int main(int argc, char** argv) {
     // the serving work and strictly before E.mc.close(): the sampling law.
     {
         const auto hc2 = E.mc.host_expert_census();
-        std::fprintf(stderr, "v2 serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
+        std::fprintf(stderr, "hydragen serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
                              "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
                              "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld "
                              "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld pages_released_mib=%lld\n",
@@ -5067,14 +5087,14 @@ int main(int argc, char** argv) {
 
     // §347 M3-1: the coalesce census.  Every figure is zero unless a BCO line arrived, so the COALESCE=0
     // parity arm proves its own posture from this line.
-    std::fprintf(stderr, "v2 serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "
+    std::fprintf(stderr, "hydragen serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "
                          "coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld\n",
                  (long long) E.co_bco_cmds, (long long) E.co_adopted_full, (long long) E.co_dedup_tokens,
                  (long long) E.co_passes, (long long) E.co_segs, (long long) E.co_rows);
     // §348 M3-2: the admission census, its own line (the existing census formats are untouched).  Zero on
     // every unset-knob arm; the 4B proof arms read their refusals off this line, and dec_ewma_ms shows
     // the estimate the SLA predicate was pricing against at the last admission.
-    std::fprintf(stderr, "v2 serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f refused_bulk %lld\n",
+    std::fprintf(stderr, "hydragen serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f refused_bulk %lld\n",
                  (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms,
                  (long long) E.refused_bulk);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
@@ -5083,7 +5103,7 @@ int main(int argc, char** argv) {
     {
         const auto& hstats = E.hook.stats();   // M6-Win: renamed from 'hs' - it shadowed an outer local (MSVC C4456)
         const long long look = (long long) (hstats.hit_entries + hstats.miss_entries);
-        std::fprintf(stderr, "v2 serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
+        std::fprintf(stderr, "hydragen serve expert: hit %lld look %lld rate %.2f%% hit_layers %lld started %lld "
                              "overlapped %lld | pool %.1f ms over %lld calls (%.3f ms/call) gpu_hit %.1f ms | "
                              "residency epochs %lld swaps %lld copy %.1f MiB counts window %lld bulk %lld (rank %s) "
                              "async %lld/%lld "
@@ -5108,7 +5128,7 @@ int main(int argc, char** argv) {
         // talking about.  `solo` counts only requests that never shared a decode window with another stream;
         // `concurrent` counts those that rode a window of two or more.  The `sum` tail is the self-check: the
         // per-stream attribution walks the pool's own plan list, so it must reproduce the census hit/look.
-        std::fprintf(stderr, "v2 serve wave hit: solo requests %lld hit %lld look %lld rate %.2f%% | "
+        std::fprintf(stderr, "hydragen serve wave hit: solo requests %lld hit %lld look %lld rate %.2f%% | "
                              "concurrent requests %lld hit %lld look %lld rate %.2f%% | "
                              "sum %lld/%lld rate %.2f%% vs census %lld/%lld rate %.2f%%\n",
                      (long long) E.wave_solo.requests, (long long) E.wave_solo.hit, (long long) E.wave_solo.look,
@@ -5129,7 +5149,7 @@ int main(int argc, char** argv) {
         // a node whose parameter cannot be located or patched falls that layer back to eager and lands here.
         // `active_keys` is the live key count: this line prints before E.hook.close() (line ~2403), and Option A
         // never destroys a graph on unbind, so the count here is the count the run actually held.
-        std::fprintf(stderr, "v2 serve graph: dec_graph=%d active_keys=%lld captures=%lld replays=%lld "
+        std::fprintf(stderr, "hydragen serve graph: dec_graph=%d active_keys=%lld captures=%lld replays=%lld "
                              "repatches=%lld repatch_failures=%lld eager_fallbacks=%lld nodes=%lld "
                              "spin_wait_nodes=%lld idx_gathers=%lld\n",
                      (int) E.hook.dec_graph_enabled(), (long long) E.hook.graph_active_keys(),
@@ -5147,7 +5167,7 @@ int main(int argc, char** argv) {
         {
             const CompositionHook::Census bc =
                 E.hook_b_open ? E.hook_b.census() : CompositionHook::Census{};
-            std::fprintf(stderr, "v2 serve pingpong: on=%d min_t=%d windows=%lld capture_serial=%lld "
+            std::fprintf(stderr, "hydragen serve pingpong: on=%d min_t=%d windows=%lld capture_serial=%lld "
                                  "rows_a=%lld rows_b=%lld hookb_vram_mib=%.1f graph_b_captures=%lld "
                                  "graph_b_replays=%lld graph_b_eager=%lld graph_b_repatch_fail=%lld "
                                  "graph_b_spin=%lld res_refreshes=%lld\n",
@@ -5167,7 +5187,7 @@ int main(int argc, char** argv) {
         // `spec_spin_wait_nodes` is the wait-class census across every captured spec graph (v007 §5: 0).
         // `spec_keys` is the live structural-key count, read before E.hook.close() for the same reason as
         // `active_keys` above.
-        std::fprintf(stderr, "v2 serve spec_graph: spec_graph=%d spec_keys=%lld spec_captures=%lld "
+        std::fprintf(stderr, "hydragen serve spec_graph: spec_graph=%d spec_keys=%lld spec_captures=%lld "
                              "spec_replays=%lld spec_repatches=%lld spec_repatch_failures=%lld "
                              "spec_eager_fallbacks=%lld spec_spin_wait_nodes=%lld\n",
                      (int) E.hook.spec_graph_enabled(), (long long) E.hook.spec_graph_active_keys(),
@@ -5179,7 +5199,7 @@ int main(int argc, char** argv) {
         // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps
         // allocates, and `spec_snap_bytes` is the per-stream rollback total, which is lazy: 0 until a stream
         // rides its first spec window.  It prints after the graph line and before close(), like active_keys.
-        std::fprintf(stderr, "v2 serve spec: taps=%d tap_bytes=%lld spec_windows=%lld spec_rows=%lld "
+        std::fprintf(stderr, "hydragen serve spec: taps=%d tap_bytes=%lld spec_windows=%lld spec_rows=%lld "
                              "spec_commits=%lld spec_rollbacks=%lld spec_replay_rows=%lld tap_launches=%lld "
                              "spec_snap_bytes=%lld\n",
                      (int) E.hook.taps_enabled(), (long long) E.hook.tap_bytes(),
@@ -5192,7 +5212,7 @@ int main(int argc, char** argv) {
         // --draft flag every field is 0 and mode is off: the line exists to prove the shipped posture spent
         // nothing.  `spec_windows`/`spec_rollbacks` are the hook's own counters, so the C4 clause
         // (spec_windows == 0 on C4, > 0 on C1) scores off this line and the spec line above it.
-        std::fprintf(stderr, "v2 serve draft: mode %s vram_mib %lld head %s rounds %lld proposed %lld "
+        std::fprintf(stderr, "hydragen serve draft: mode %s vram_mib %lld head %s rounds %lld proposed %lld "
                              "accepted %lld mean_acc %.2f draft_ms %.1f (%.2f ms/r) ctx_ms %.1f "
                              "spec_windows %lld spec_rollbacks %lld launches %lld (%.2f ms/l)\n",
                      E.draft_on ? "dflash2" : "off",
@@ -5209,7 +5229,7 @@ int main(int argc, char** argv) {
         // turn_adopts counts the begin_turn calls that kept the epoch because the ring's transcript
         // covered the adopted prefix; turn_resets counts the epoch bumps; ring_invalidations counts the
         // multi-slot latch.  Gate 4 Arm B reports these as the per-run ring continuity hits.
-        std::fprintf(stderr, "v2 serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
+        std::fprintf(stderr, "hydragen serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
                              "ctx_rows %lld graphs %lld wait_nodes %lld multi_slot_spec_windows %lld\n",
                      (long long) E.drafter.turn_adopts, (long long) E.drafter.turn_resets,
                      (long long) E.drafter.ring_invalidations, (long long) E.drafter.ctx_rows,
@@ -5224,7 +5244,7 @@ int main(int argc, char** argv) {
         {
             const double sp_mean = E.sp_multi_rounds > 0
                 ? (double) E.sp_multi_accepted / (double) E.sp_multi_rounds : 0.0;
-            std::fprintf(stderr, "v2 serve specpilot: %s solo_spec_win %lld multi_spec_win %lld "
+            std::fprintf(stderr, "hydragen serve specpilot: %s solo_spec_win %lld multi_spec_win %lld "
                                  "multi_rounds %lld multi_proposed %lld multi_accepted %lld "
                                  "multi_mean_acc %.2f "
                                  "multi_draft_launches %lld multi_draft_skips %lld "
@@ -5262,7 +5282,7 @@ int main(int argc, char** argv) {
     }
     const auto& bs = E.hook.bulk_stats();
     if (bs.chunks > 0) {
-        std::fprintf(stderr, "v2 serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "
+        std::fprintf(stderr, "hydragen serve bulk: chunks %lld rows %lld wall %.1f ms (%.1f tok/s) entries %lld ring %lld "
                              "h2d %.1f MiB (%.2f MB/tok)\n",
                      (long long) bs.chunks, (long long) bs.rows, bs.ms,
                      bs.ms > 0.0 ? (double) bs.rows / (bs.ms / 1000.0) : 0.0,

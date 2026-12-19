@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.1.0` is a clean-sheet C++/CUDA serving engine (`hydragen_v2_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.1.0` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -13,7 +13,7 @@ Running a 100B-class MoE model on a 12 GB–24 GB GPU has two bottlenecks:
 1. **Weights don't fit in VRAM.** Routed experts live in host RAM or on NVMe and stream into a dynamic VRAM expert cache on demand.
 2. **Concurrent long-context conversations blow out both VRAM and scheduling.** Manually tuning fixed batch sizes for long contexts either leaves the GPU underutilized or crashes with OOM as sessions grow.
 
-HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_v2_serve`) built for automatic, memory-aware concurrency:
+HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_serve`) built for automatic, memory-aware concurrency:
 
 - **Automatic Concurrency Batching — Just Set Your Context Window:** With `--batch auto` enabled by default, the **only sizing parameter you need to pick is `--max-context`** (e.g., `131072`). HydraGen automatically derives safe concurrency up to 16 active slots from your GPU's available VRAM, calibrates an admission floor, guards bulk-prefill headroom, coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches into 2-lane CUDA-graphed ping-pong decode when 4+ streams run concurrently (`HG_PINGPONG=1`), and applies clean HTTP `429`/`503` backpressure when saturated — no manual batch-size tuning required.
 - **Elastic VRAM & Paged KV (`VramPool` + `PagedKV` + `BasinKV`):** Full 131k-token contexts per stream with active-stream host KV spill (`HG_BASINKV=1`), automatic demand-aware prefill tier borrowing, and host/disk conversation parking (`HG_STATE_IO=1`).
@@ -42,7 +42,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 - **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
 - **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), CMake, Ninja, Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows).
 
-### 1. Build `hydragen_v2_serve`
+### 1. Build `hydragen_serve`
 
 **Linux:**
 
@@ -59,7 +59,7 @@ cmake -S engine -B build -G Ninja \
   -DSTRATA_WERROR=OFF \
   -DCMAKE_CUDA_ARCHITECTURES="86"   # 86=RTX 30, 89=RTX 40, 120=RTX 50
 
-cmake --build build --target hydragen_v2_serve hydragen_v2_core_test -j "$(nproc)"
+cmake --build build --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
 ```
 
 **Windows (x64 Native Tools / `vcvars64.bat` environment):**
@@ -78,7 +78,7 @@ cmake -S engine -B build -G Ninja ^
   -DSTRATA_WERROR=OFF ^
   -DCMAKE_CUDA_ARCHITECTURES=86
 
-cmake --build build --target hydragen_v2_serve hydragen_v2_core_test --parallel
+cmake --build build --target hydragen_serve hydragen_v2_core_test --parallel
 ```
 
 Verify the engine unit suite (requires an idle GPU or ≥ 2 GiB free VRAM):
@@ -93,11 +93,11 @@ HydraGen shares Strata's on-disk model-pack layout (`--pack`, `--native`, `--ple
 
 ### 3. Configure and Serve
 
-Create a local serving config (e.g., `hydragen-v010.json`) pointing `exe` at your built `hydragen_v2_serve` binary:
+Create a local serving config (e.g., `hydragen-v010.json`) pointing `exe` at your built `hydragen_serve` binary:
 
 ```json
 {
-  "exe": "./build/hydragen_v2_serve",
+  "exe": "./build/hydragen_serve",
   "args": [
     "--pack", "/data/models/packs/iq3_xxs",
     "--native", "/data/models/models/IQ3_XXS/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
@@ -155,7 +155,7 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 
 ## Roadmap
 
-- **`v0.1.0` (current):** Clean-sheet `hydragen_v2_serve` engine, automatic context-driven concurrency batching (`--batch auto`, ping-pong decode, coalesced prefill, `StateIOService`, `BasinKV`), hybrid host expert tier, Windows + Linux CUDA graphs, and live Monitor telemetry.
+- **`v0.1.0` (current):** Clean-sheet `hydragen_serve` engine, automatic context-driven concurrency batching (`--batch auto`, ping-pong decode, coalesced prefill, `StateIOService`, `BasinKV`), hybrid host expert tier, Windows + Linux CUDA graphs, and live Monitor telemetry.
 - **`v0.2.0` (planned):** Decode and residency throughput optimizations (in-place expert hot-swap, GPU-side hit-plan building inside CUDA graphs, multi-stream prefill/decode overlap).
 - **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families, pluggable drafter adapters, and modular looping / recurrent execution).
 
