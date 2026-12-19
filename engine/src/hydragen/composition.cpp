@@ -353,7 +353,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         pool_ = cfg_.shared_pool;
     }
     if (owns_pool_)
-        std::fprintf(stderr, "hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
+        std::fprintf(stderr, "hydragen pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
                      pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
                      pool_->p_cores(), pool_->e_cores());
     disp_.pool = pool_;
@@ -1255,6 +1255,8 @@ bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
         err = "ensure_spec_snap: a rollback buffer could not be allocated";
         return false;
     }
+    // §M8 S2: the pinned n_keep mirror is allocated LAZILY by commit_speculative, and only with
+    // HG_M8_COMMIT_GRAPH on - the OFF posture allocates exactly the shipped set.
     c.spec_snap_bytes = pb + ib + (int64_t) sizeof(int32_t);
     return true;
 }
@@ -1263,7 +1265,10 @@ void CompositionHook::free_spec_snap(StreamCtx& c) {
     if (c.ple_hist_snap) cudaFree(c.ple_hist_snap);
     if (c.idx_snap) cudaFree(c.idx_snap);
     if (c.keep_dev) cudaFree(c.keep_dev);
-    c.ple_hist_snap = nullptr; c.idx_snap = nullptr; c.keep_dev = nullptr;
+    if (c.keep_host) cudaFreeHost(c.keep_host);   // §M8 S2: the pinned n_keep mirror (null when OFF)
+    for (cudaGraphExec_t& gx : c.commit_graph)    // §M8 S2: the per-spec_k GDN commit graphs
+        if (gx) { cudaGraphExecDestroy(gx); gx = nullptr; }
+    c.ple_hist_snap = nullptr; c.idx_snap = nullptr; c.keep_dev = nullptr; c.keep_host = nullptr;
     c.spec_snap_bytes = 0;
     c.spec_pending = false; c.spec_k = 0; c.spec_first = -1;
 }
@@ -1323,39 +1328,120 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
     const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-    if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+    // §M8 S2 (HG_M8_COMMIT_GRAPH): with the lever ON, n_keep rides a pinned host mirror into keep_dev
+    // through an ASYNC H2D on the exec stream - stream-ordered ahead of every commit kernel that reads
+    // keep_dev, and off the null-stream path the synchronous cudaMemcpy takes.  With the lever OFF the
+    // shipped synchronous upload runs, byte-identical.
+    const bool m8_cg = hg_m8_commit_graph_on();
+    if (m8_cg) {
+        if (!c.keep_host) {
+            if (cudaHostAlloc((void**) &c.keep_host, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                err = "commit_speculative: the keep mirror could not be allocated";
+                return false;
+            }
+        }
+        *c.keep_host = n_keep;
+        if (cudaMemcpyAsync(c.keep_dev, c.keep_host, sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "commit_speculative: the keep count could not be uploaded";
+            return false;
+        }
+    } else if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "commit_speculative: the keep count could not be uploaded";
         return false;
     }
 
-    // ---- GDN: the commit halves, one launch pair per GDN layer -------------------------------------
+    // §M8 S2: the ssm_norm weight pointers are memoized on the first speculative commit (the dense weight
+    // table is immutable after open).  The loop below used to build a "blk.<l>." string and hash a
+    // weights().find per GDN layer per commit; the memo returns the identical pointers, so every launch is
+    // the launch it always was - this removes host work, not bytes.
+    if ((int64_t) gdn_norm_w_.size() != n_gdn_) {
+        gdn_norm_w_.assign((size_t) n_gdn_, nullptr);
+        qsa_knorm_w_.assign((size_t) n_qsa_, nullptr);
+        int64_t gl = 0, ql = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            if (sc::is_qsa_layer(g, l)) {
+                const sc::WeightRef* wk = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
+                if (!wk) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
+                qsa_knorm_w_[(size_t) ql++] = (const float*) wk->data;
+                continue;
+            }
+            const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
+            if (!wnm) { err = "commit_speculative: " + bp + "ssm_norm.weight is not in the dense table"; return false; }
+            gdn_norm_w_[(size_t) gl++] = (const float*) wnm->data;
+        }
+    }
+
+    // ---- GDN: the commit halves, one launch triple per GDN layer -------------------------------------
     // The conv history and the recurrent state still hold the PRE-window values (the verify half never wrote
     // them), so gdn_conv_commit folds the kept prefix into the history and gdn_step_norm_multi with a real
     // keep-row runs the kept prefix and writes the state - the same arithmetic, in the same order, as the
     // single-token path would have run for those tokens.
-    int64_t gi = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (sc::is_qsa_layer(g, l)) continue;
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
-        if (!wnm) { err = "commit_speculative: " + bp + "ssm_norm.weight is not in the dense table"; return false; }
+    // The launch list this pass issues depends on nothing that moves between commits of one stream: the
+    // window buffers, the per-stream state/conv/keep_dev addresses and the weight pointers are all fixed,
+    // and n_keep rides keep_dev (device), so the ONLY baked-in variable is first_row.  §M8 S2 captures the
+    // whole pass (36 GDN layers x 3 launches = 108 nodes at this geometry) into one CUDA graph per spec_k
+    // and replays it, gated on first_row == 0 - the shape of the solo path and of the first stream of a
+    // multi window.  A capture failure falls back to the eager loop for this commit; the loop below is the
+    // shipped code path either way.
+    auto run_gdn_commit_pass=*** lerr) -> bool {
+        int64_t gj = 0;
         const size_t r0 = (size_t) first_row;
-        float* qkv = qkv_L_ + (size_t) gi * MT_ * C + r0 * C;
-        float* hb = h_L_ + (size_t) gi * MT_ * C + r0 * C;
-        float* gate = gate_L_ + (size_t) gi * MT_ * HV + r0 * HV;
-        float* beta = beta_L_ + (size_t) gi * MT_ * HV + r0 * HV;
-        // z_ is a WINDOW buffer, so at commit time it names the LAST GDN layer's projection.  The spec path
-        // copies each layer's z into z_spec_ as it goes; that copy is issued only for spec windows.
-        float* zz = z_spec_ + (size_t) gi * MT_ * ZV + r0 * ZV;
-        float* cx = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
-        sk::gdn_conv_commit(cx, qkv, (int) C, c.keep_dev, (void*) s);
-        float* stx = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
-        sk::gdn_step_norm_multi(stx, hb, (int) C, gate, beta, zz, (const float*) wnm->data, EPS,
-                                y_ + r0 * ZV, (int) HK, (int) HV, c.spec_k, c.keep_dev, (void*) s, 0);
-        if (!gdn_state_out(c, gi, s)) { err = "commit_speculative: gdn_state_out failed"; return false; }
-        ++gi;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (sc::is_qsa_layer(g, l)) continue;
+            float* qkv = qkv_L_ + (size_t) gj * MT_ * C + r0 * C;
+            float* hb = h_L_ + (size_t) gj * MT_ * C + r0 * C;
+            float* gate = gate_L_ + (size_t) gj * MT_ * HV + r0 * HV;
+            float* beta = beta_L_ + (size_t) gj * MT_ * HV + r0 * HV;
+            // z_ is a WINDOW buffer, so at commit time it names the LAST GDN layer's projection.  The spec path
+            // copies each layer's z into z_spec_ as it goes; that copy is issued only for spec windows.
+            float* zz = z_spec_ + (size_t) gj * MT_ * ZV + r0 * ZV;
+            float* cx = (float*) c.handle.gdn_conv + (size_t) gj * sb.conv_floats_per_layer;
+            sk::gdn_conv_commit(cx, qkv, (int) C, c.keep_dev, (void*) s);
+            float* stx = c.gdn_state_f32 + (size_t) gj * sb.state_floats_per_layer;
+            sk::gdn_step_norm_multi(stx, hb, (int) C, gate, beta, zz, gdn_norm_w_[(size_t) gj], EPS,
+                                    y_ + r0 * ZV, (int) HK, (int) HV, c.spec_k, c.keep_dev, (void*) s, 0);
+            if (!gdn_state_out(c, gj, s)) { lerr = "commit_speculative: gdn_state_out failed"; return false; }
+            ++gj;
+        }
+        if (gj != n_gdn_) { lerr = "commit_speculative: the GDN layer count moved between the window and the commit"; return false; }
+        return true;
+    };
+    bool gdn_replayed = false;
+    if (m8_cg && first_row == 0 && c.spec_k >= 1 && c.spec_k <= kSpecMaxK) {
+        cudaGraphExec_t& gx = c.commit_graph[c.spec_k];
+        if (!gx) {
+            cudaGraph_t graph = nullptr;
+            const cudaError_t beg = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+            if (beg == cudaSuccess) {
+                std::string cerr;
+                (void) run_gdn_commit_pass(cerr);   // launches are RECORDED, not run
+                const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+                if (end_err != cudaSuccess || graph == nullptr) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "commit_speculative: commit-graph capture refused (spec_k=%d): %s\n",
+                                 (int) c.spec_k, cudaGetErrorString(end_err));
+                }
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "commit_speculative: commit-graph begin capture refused (spec_k=%d): %s\n",
+                             (int) c.spec_k, cudaGetErrorString(beg));
+            }
+            if (graph) {
+                if (cudaGraphInstantiate(&gx, graph, 0ULL) != cudaSuccess) gx = nullptr;
+                cudaGraphDestroy(graph);
+                if (!gx) (void) cudaGetLastError();
+            }
+        }
+        if (gx && cudaGraphLaunch(gx, s) == cudaSuccess) {
+            gdn_replayed = true;
+            ++st_.spec_commit_graph_replays;
+        }
     }
-    if (gi != n_gdn_) { err = "commit_speculative: the GDN layer count moved between the window and the commit"; return false; }
+    if (!gdn_replayed) {
+        std::string lerr;
+        if (!run_gdn_commit_pass(lerr)) { err = lerr; return false; }
+    }
 
     // ---- PLE: restore the history, then replay the kept advances ------------------------------------
     // ple_history_advance has no non-mutating form, so the pre-window hist was snapshotted at begin_window and
@@ -1392,9 +1478,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     int64_t qi = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!sc::is_qsa_layer(g, l)) continue;
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
-        if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
+        const float* wikn = qsa_knorm_w_[(size_t) qi];   // §M8 S2: memoized with the GDN norms (same immutability law)
         sc::QsaState& sx = c.qsa[(size_t) qi];
         if (n_keep < c.spec_k) {
             char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
@@ -1409,7 +1493,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 sk::native_qsa_indexer_append(raw + (size_t) j * ID,
                                               step_dev_ + (size_t) (first_row + j) * sk::kStepCount + sk::kStepPos, 0,
-                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                                              wikn, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
                 ++st_.spec_replay_rows;
             }
         }
@@ -2278,7 +2362,7 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
     // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
     // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
-    // for a page this stream never processed (hydragen_v2_serve.cpp:470: `if (deduped) ... p = owner;`), and
+    // for a page this stream never processed (hydragen_serve.cpp:470: `if (deduped) ... p = owner;`), and
     // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
     // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
     {

@@ -132,4 +132,17 @@ inline bool hg_basinkv_on() { return hg_env_bool("HG_BASINKV", true); }
 inline std::string hg_host_expert_mode() { return hg_env_str("HG_HOST_EXPERT_MODE", "arena"); }
 inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 
+// ------------------------------------------------------------------ M8 DFlash2 S2/S3/S4 (Card 2, §523)
+// The three M8 levers, ALL default OFF: with none set the shipped v0.1.1+ path runs byte-identical.
+// Each honors the same hg_env_bool rule (set and not starting with '0' is ON).
+//   HG_M8_COMMIT_GRAPH   - S2: the commit_speculative GDN commit pass replays as one CUDA graph per
+//                          spec_k, and n_keep rides a pinned mirror with an async H2D on the exec stream.
+//   HG_M8_LOOKAHEAD_KV   - S3: a speculative window may cross a 64-token page edge because the slot
+//                          pre-claims one lookahead KV page (r.cur holds current + next in slot_tab).
+//   HG_M8_SPECPILOT_SOLO - S4: the solo SPECPILOT window curve is decoupled from C4 multi-spec windows
+//                          and re-seeded to the post-§346 Top-64 timings.
+inline bool hg_m8_commit_graph_on()   { return hg_env_bool("HG_M8_COMMIT_GRAPH", false); }
+inline bool hg_m8_lookahead_kv_on()   { return hg_env_bool("HG_M8_LOOKAHEAD_KV", false); }
+inline bool hg_m8_specpilot_solo_on() { return hg_env_bool("HG_M8_SPECPILOT_SOLO", false); }
+
 }  // namespace hydragen

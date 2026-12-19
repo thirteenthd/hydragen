@@ -444,6 +444,13 @@ struct Slot {
     std::vector<PageId> sealed, cur, held_new;
     std::vector<uint64_t> keys;
     bool tables_pushed = false;
+    // §M8 S3 (HG_M8_LOOKAHEAD_KV): one lookahead page set (one per QSA group) claimed ahead of a
+    // speculative window that would cross a 64-token page edge, so the window runs mid-page with no seal.
+    // `la_edge` is the cell where the OPEN page completes (= the lookahead page's first cell); -1 = none
+    // held.  The pages ride held_new exactly like r.cur's, so end_slot's release sweep covers them; they are
+    // never keyed until promote_lookahead seals them.
+    std::vector<PageId> la;
+    int64_t la_edge = -1;
     // conversation cache: cells this slot ADOPTED at admission (the `reused` figure DONE reports), and the keys
     // of the checkpoints this slot saved, oldest first, so the boundaries beyond `--prefix-cache-depth` are the
     // ones that lose their pins.
@@ -805,6 +812,9 @@ void seal_pages(Engine& E, Slot& r, int64_t logical) {
 bool push_tables(Engine& E, Slot& r) {
     std::vector<PageId> all = r.sealed;
     for (PageId p : r.cur) all.push_back(p);
+    // §M8 S3: a held lookahead page extends the pushed table by one page.  With HG_M8_LOOKAHEAD_KV off
+    // r.la is always empty and this loop is a no-op - the shipped table is untouched.
+    for (PageId p : r.la) all.push_back(p);
     // §353 M2-B BasinKV: a slot that has spilled pages installs its tables through the basin form, which
     // encodes those logical pages as host slots (`-(h + 2)` page-level, `-((h * gpp + g) + 2)` granule-level)
     // instead of VRAM slot ids.  A slot with none - every slot, when HG_BASINKV is off - takes the
@@ -815,6 +825,44 @@ bool push_tables(Engine& E, Slot& r) {
         return E.hook.update_pages_basin(r.id, all, r.basin_host, E.err);
     }
     return E.hook.update_pages(r.id, all, E.err);
+}
+
+// ------------------------------------------------------------------ §M8 S3 lookahead KV page (HG_M8_LOOKAHEAD_KV)
+// A speculative window that would cross a 64-token page edge pre-claims ONE lookahead page instead of being
+// capped at the edge: r.cur stays the open page, r.la holds the next, and push_tables maps both, so the
+// window's rows land in two pages with no seal mid-window.  The pages ride held_new exactly like claim_page's,
+// so end_slot's release sweep covers them and the leak census stays at zero; they are never radix-keyed until
+// promote_lookahead seals them, which keeps seal_page's slot_gen anti-aliasing (§352) on the shipped path.
+bool claim_lookahead(Engine& E, Slot& r, int64_t pos0) {
+    r.la.assign((size_t) E.n_qsa, kNoPage);
+    for (int64_t q = 0; q < E.n_qsa; ++q) {
+        r.la[(size_t) q] = E.kv.alloc_page((int) q);
+        if (r.la[(size_t) q] == kNoPage) {
+            for (PageId p2 : r.la) if (p2 != kNoPage) E.kv.release_page(p2);
+            r.la.clear();
+            return false;
+        }
+        r.held_new.push_back(r.la[(size_t) q]);
+    }
+    r.la_edge = pos0 - (pos0 % E.geo.page_tokens) + E.geo.page_tokens;   // the open page's completing cell
+    return true;
+}
+
+// A committed window that crossed la_edge left the open page full and committed and the lookahead page holding
+// the stream's live cells.  Seal the full page (the shipped seal_pages, keys and all) and adopt the lookahead
+// as the open page.  No ck_save here: the shipped boundary law saves the state AT the boundary cell, and the
+// live state now sits past it - the next real boundary saves as usual.  When the commit landed exactly ON
+// la_edge, the boundary block's own claim site adopts the lookahead instead (see the three claim sites).
+int64_t basin_spill(Engine& E, Slot& r);   // §353 M2-B: defined below (the BasinKV section)
+bool promote_lookahead(Engine& E, Slot& r) {
+    const int64_t logical = r.la_edge / E.geo.page_tokens - 1;
+    if ((int64_t) r.keys.size() > logical) return true;   // already sealed (adopted prefix): nothing to do
+    seal_pages(E, r, logical);
+    r.cur = std::move(r.la);
+    r.la.clear();
+    r.la_edge = -1;
+    basin_spill(E, r);   // §353 law: a page just sealed, so the oldest hot-band outsider moves before the next claim
+    return push_tables(E, r);
 }
 
 // ------------------------------------------------------------------ §353 M2-B BasinKV
@@ -1930,7 +1978,9 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
         E.radix.release(E.kv, (int) (i % (size_t) E.n_qsa), r.keys[i / (size_t) E.n_qsa], r.sealed[i]);
     }
     for (PageId p : r.cur) if (p != kNoPage) E.kv.release_page(p);   // the unsealed tail: no key to retire
-    r.held_new.clear();   // held_new == sealed + cur, and both loops above released every entry exactly once
+    // §M8 S3: a lookahead page held at close is unsealed exactly like the cur tail - no key, bare release.
+    for (PageId p : r.la) if (p != kNoPage) E.kv.release_page(p);
+    r.held_new.clear();   // held_new == sealed + cur + la (§M8 S3), and the loops above released every entry once
     // §353 M2-B BasinKV: the host slots are this slot's own allocation, not the radix's, and the sealed loop
     // above skipped their VRAM pages on purpose (the spill released them when it copied them out).  They go
     // back to the arena HERE, or the arena carries a stream's pages for the life of the process and the exit
@@ -3101,9 +3151,12 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         }
     }
     // Page-edge cap (§334-B3 law, matching the k=1 cap at the window builder): a spec window never crosses a
-    // 64-token page boundary mid-window, so the seal/ck_save/claim work always lands at k == 0.
+    // 64-token page boundary mid-window, so the seal/ck_save/claim work always lands at k == 0.  §M8 S3
+    // (HG_M8_LOOKAHEAD_KV) lifts this cap: run_spec_window pre-claims one lookahead page instead, and the
+    // seal/claim work lands at the next window's boundary (or the promote step) with the edge already mapped.
     const int64_t into = pos0 % E.geo.page_tokens;
-    if (into != 0 && (int64_t) kd + 1 > E.geo.page_tokens - into) kd = (int) (E.geo.page_tokens - into) - 1;
+    if (!hg_m8_lookahead_kv_on() && into != 0 && (int64_t) kd + 1 > E.geo.page_tokens - into)
+        kd = (int) (E.geo.page_tokens - into) - 1;
     if (E.specpilot) {
         // §345 ROUND 2 (1): the ledger allocator governs the SOLO path too (T_cap = min(o.spec,8),
         // rows = anchor + drafts, k=1 is the disable).  The flat-conf pick above is exactly what the
@@ -3113,7 +3166,7 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         for (int m = 0; m < nd && m < 7; ++m) sp_p[0][m] = (double) p[m];
         sp_avail[0] = nd + 1;                       // anchor + every collected pick
         int cap = T_cap;
-        if (into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));
+        if (!hg_m8_lookahead_kv_on() && into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));   // §M8 S3: lookahead replaces the edge cap
         cap = std::min(cap, (int) std::min<int64_t>(8, r.max_new - r.produced));
         cap = std::min(cap, (int) std::min<int64_t>(8, E.o.max_context - pos0 - 8));
         sp_cap[0] = std::max(cap, 1);
@@ -3129,11 +3182,30 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
     return kd;
 }
 
+// §M8 S4 (HG_M8_SPECPILOT_SOLO): the solo window curve must learn from solo moments only.  A window that
+// rides inside a multi-stream wave carries that wave's card contention (expert-tier pressure, PCIe sharing,
+// pool churn) even when only one stream had rows in it, and folding its ms into sp_W_solo is the C4
+// contamination that pushed the §344-era seed above the post-§346 Top-64 reality.  With the lever ON,
+// sp_W_solo updates only while the process holds at most one active slot; the multi curve is untouched and
+// a contaminated window feeds NEITHER curve (it is neither posture).  With the lever OFF the shipped
+// updates run unchanged.
+bool sp_solo_sample_ok(const Engine& E) {
+    if (!hg_m8_specpilot_solo_on()) return true;
+    int live = 0;
+    for (const auto& s : E.slots) if (s.active) ++live;
+    return live <= 1;
+}
+
 // One speculative window: 1 anchor row + kd draft rows (WindowRow::speculative), verified against the
 // target's own logits with the slot's own sampler, then committed as a prefix.  The page-boundary work is
 // the k=1 law verbatim at k == 0; the draft rows never cross a boundary because df_draft capped them.
 bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     const int64_t pos0 = r.pos;
+    // §M8 S3: a previous window may have committed past a held lookahead edge mid-page; seal the completed
+    // page and adopt the lookahead before this window writes (no-op unless HG_M8_LOOKAHEAD_KV ever fired).
+    if (r.la_edge >= 0 && r.pos > r.la_edge) {
+        if (!promote_lookahead(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+    }
     if (pos0 % E.geo.page_tokens == 0) {
         if (pos0 > 0) {
             const int64_t logical = pos0 / E.geo.page_tokens - 1;
@@ -3148,7 +3220,13 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             // publishes the host encoding; with HG_BASINKV off this call returns 0 and touches nothing.
             basin_spill(E, r);
         }
-        bool got = claim_page(E, r);
+        bool got;
+        if (!r.la.empty() && r.la_edge == pos0) {
+            // §M8 S3: the last commit landed exactly on the lookahead edge - adopt the held page instead of
+            // claiming a fresh one, or the lookahead would sit in held_new unsealed while a duplicate page
+            // carries the stream.
+            r.cur = std::move(r.la); r.la.clear(); r.la_edge = -1; got = true;
+        } else got = claim_page(E, r);
         if (!got && !E.ckpt.empty()) {
             while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
             E.ckpt.clear();
@@ -3161,6 +3239,27 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
             return false;
         }
         if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+    }
+    // §M8 S3 (HG_M8_LOOKAHEAD_KV): pre-claim the one lookahead page when this window reaches or crosses the
+    // page edge, so the run lands in two mapped pages with no seal mid-window.  With the lever off df_draft
+    // capped the window at the edge, so this condition never fires and the shipped path is untouched.
+    if (hg_m8_lookahead_kv_on() && r.la.empty()) {
+        const int64_t into = pos0 % E.geo.page_tokens;
+        if (into + (int64_t) kd + 1 > E.geo.page_tokens) {   // the exact shape the shipped cap clamped
+            bool got = claim_lookahead(E, r, pos0);
+            if (!got && !E.ckpt.empty()) {
+                while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): same retry law
+                E.ckpt.clear();
+                ++E.prefix_pressure;
+                got = claim_lookahead(E, r, pos0);
+            }
+            if (!got) {
+                std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                std::fflush(stdout);
+                return false;
+            }
+            if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return false; }
+        }
     }
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
@@ -3211,7 +3310,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     E.ms_window_sum += st.ms_window;
     if (E.sla_max_ms > 0.0 || E.admit_min_tier_mib > 0)     // §348: the admit EWMA (inert when unset)
         E.dec_ewma_ms = E.dec_ewma_ms > 0.0 ? 0.75 * E.dec_ewma_ms + 0.25 * st.ms_window : st.ms_window;
-    if (E.specpilot) { hydragen::specpilot_note_window(E.sp_W_solo, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
+    if (E.specpilot && sp_solo_sample_ok(E)) { hydragen::specpilot_note_window(E.sp_W_solo, (int) wrows.size(), st.ms_window); ++E.sp_solo_win; }
     // Verify.  Read each row's OWN logits and sample with the slot's own sampler and rng - the exact k=1
     // sampler, consuming r.rng once per emitted token - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
@@ -3424,7 +3523,7 @@ int run_spec_window_multi(Engine& E) {
         Slot& r = *act[i];
         int cap = kmax;                                        // rows, anchor included (ROUND 2)
         const int64_t into = r.pos % E.geo.page_tokens;
-        if (into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));
+        if (!hg_m8_lookahead_kv_on() && into != 0) cap = std::min(cap, (int) (E.geo.page_tokens - into));   // §M8 S3: lookahead replaces the edge cap
         cap = std::min(cap, (int) std::min<int64_t>(8, r.max_new - r.produced));
         cap = std::min(cap, (int) std::min<int64_t>(8, E.o.max_context - r.pos - 8));
         cap_rows[i] = std::max(cap, 1);
@@ -3444,6 +3543,10 @@ int run_spec_window_multi(Engine& E) {
     for (int oi = 0; oi < C; ++oi) {
         Slot& r = *act[pl.order[oi]];
         const int64_t pos0 = r.pos;
+        // §M8 S3: seal-and-adopt a crossed lookahead edge before this lane writes (see run_spec_window).
+        if (r.la_edge >= 0 && r.pos > r.la_edge) {
+            if (!promote_lookahead(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return -1; }
+        }
         if (pos0 % E.geo.page_tokens == 0) {
             const int64_t logical = pos0 / E.geo.page_tokens - 1;
             if (pos0 > 0 && (int64_t) r.keys.size() <= logical) {
@@ -3453,7 +3556,11 @@ int run_spec_window_multi(Engine& E) {
             // §353 M2-B BasinKV: the decode spill point (see run_spec_window).  The window's own push_tables
             // below publishes the host encoding, and the spill runs on this lane before claim_page.
             basin_spill(E, r);
-            bool got = claim_page(E, r);
+            bool got;
+            if (!r.la.empty() && r.la_edge == pos0) {
+                // §M8 S3: adopt the held lookahead instead of claiming a duplicate at the edge.
+                r.cur = std::move(r.la); r.la.clear(); r.la_edge = -1; got = true;
+            } else got = claim_page(E, r);
             if (!got && !E.ckpt.empty()) {
                 while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): pressure flush = eviction
                 E.ckpt.clear();
@@ -3466,6 +3573,26 @@ int run_spec_window_multi(Engine& E) {
                 return -1;
             }
             if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return -1; }
+        }
+        // §M8 S3 (HG_M8_LOOKAHEAD_KV): pre-claim this lane's lookahead page when its run reaches or crosses
+        // the page edge (rows = anchor + dk, the same shape the cap above used to clamp).
+        if (hg_m8_lookahead_kv_on() && r.la.empty()) {
+            const int64_t into = pos0 % E.geo.page_tokens;
+            if (into + (int64_t) dk[pl.order[oi]] + 1 > E.geo.page_tokens) {   // the exact shape the cap clamped
+                bool got = claim_lookahead(E, r, pos0);
+                if (!got && !E.ckpt.empty()) {
+                    while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front(), true);   // §358 (d): same retry law
+                    E.ckpt.clear();
+                    ++E.prefix_pressure;
+                    got = claim_lookahead(E, r, pos0);
+                }
+                if (!got) {
+                    std::printf("ERR OVERLOADED the pool refused a KV page\n");
+                    std::fflush(stdout);
+                    return -1;
+                }
+                if (!push_tables(E, r)) { std::printf("ERR tables: %s\n", E.err.c_str()); return -1; }
+            }
         }
     }
     // ---- rows in CANONICAL descending-k_i order (load-bearing: the §344 spec-graph key names the
@@ -3874,6 +4001,15 @@ bool run_window(Engine& E) {
     for (auto& r : E.slots) {
         if (!r.active || r.co_hold || co_deferred(E, r) || r.pos >= (int64_t) r.toks.size()) continue;
         const int64_t pos = r.pos;
+        // §M8 S3: a spec window may have committed past a held lookahead edge mid-page; seal the completed
+        // page and adopt the lookahead before this window's cells are laid out (no-op unless the lever fired).
+        if (r.la_edge >= 0 && r.pos > r.la_edge) {
+            if (!promote_lookahead(E, r)) {
+                std::printf("ERR tables: %s\n", E.err.c_str());
+                std::fflush(stdout);
+                return false;
+            }
+        }
         // A stream inside its prompt rides several rows of this window.  The composition's row law is 'each
         // row is that stream's next cell' and begin_window advances pos_next per row, so these rows are
         // exactly consecutive cells; the GDN state is per stream and the recurrence walks the rows in order
@@ -3911,7 +4047,11 @@ bool run_window(Engine& E) {
                 }
             }
             if (p % E.geo.page_tokens == 0) {
-                bool got = claim_page(E, r);
+                bool got;
+                if (!r.la.empty() && r.la_edge == p) {
+                    // §M8 S3: adopt the held lookahead instead of claiming a duplicate at the edge.
+                    r.cur = std::move(r.la); r.la.clear(); r.la_edge = -1; got = true;
+                } else got = claim_page(E, r);
                 if (!got && !E.ckpt.empty()) {
                     // The cache's pins are the one KV hold this process can give back on the spot.  Hand them all
                     // back and try once before declaring the pool full: a conversation cache that starves the
@@ -4018,8 +4158,11 @@ bool run_window(Engine& E) {
             int n_cls = 0;
             for (const auto& r : E.slots)
                 if (r.active && r.pos < (int64_t) r.toks.size()) ++n_cls;
-            hydragen::specpilot_note_window(n_cls <= 1 ? E.sp_W_solo : E.sp_W_multi,
-                                            (int) wrows.size(), st.ms_window);
+            // §M8 S4: with HG_M8_SPECPILOT_SOLO on, a single-class window inside a multi-slot wave feeds
+            // neither curve - it is neither a clean solo sample nor a multi sample.  Lever off: shipped.
+            if (n_cls <= 1 && !sp_solo_sample_ok(E)) { /* contaminated solo sample: skip the fold */ }
+            else hydragen::specpilot_note_window(n_cls <= 1 ? E.sp_W_solo : E.sp_W_multi,
+                                                 (int) wrows.size(), st.ms_window);
         }
     }
     // §343 M4-2: the drafter's window feed.  A single-slot window's rows are consecutive cells, and the tap
@@ -4380,6 +4523,18 @@ int main(int argc, char** argv) {
         // =0 keeps the exact M4-3A posture in the SAME binary (paired same-binary control clause).
         E.specpilot = hg_specpilot_on();   // §436: stays default OFF (M4-3B 12 GB ruling); HG_SPECPILOT=1 opts in
         E.sp_max_t = (int) std::min<int64_t>(8, std::max<int64_t>(1, env_i64("HG_SPECPILOT_MAX_T", 8)));
+        // §M8 S4 (HG_M8_SPECPILOT_SOLO): the shipped sp_W_solo seed is the §344-era c1graph curve; the
+        // post-§346 Top-64 decode is materially faster per window, so the solo allocator starts pessimistic
+        // and pays for it in under-planned T.  With the lever ON the seed moves to the banked post-§346
+        // table (report-m8-dflash2.md, S4 clause): T=1..6 measured 17.0/23.5/30.5/43.5/42.5/49.5 ms/window;
+        // T=7/8 keep the shipped seed (no post-§346 measurement exists at those widths - the EWMA adapts).
+        if (E.specpilot && hg_m8_specpilot_solo_on()) {
+            static const double m8_W_solo[9] = {0.0, 17.0, 23.5, 30.5, 43.5, 42.5, 49.5, 60.5, 69.0};
+            for (int t = 1; t <= 8; ++t) E.sp_W_solo[t] = m8_W_solo[t];
+            std::fprintf(stderr, "v2 specpilot M8 S4: sp_W_solo re-seeded to the post-346 Top-64 curve "
+                                 "(17.0/23.5/30.5/43.5/42.5/49.5/60.5/69.0 ms)\n");
+            std::fflush(stderr);
+        }
         // The multi-mode graphs must exist before the first multi round; capture them once here, at
         // startup, exactly like the solo set.  (=0 never captures them: the M4-3A posture spends nothing.)
         if (E.specpilot && !E.drafter.prepare_multi(E.err)) {

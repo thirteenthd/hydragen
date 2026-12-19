@@ -415,7 +415,7 @@ public:
         // segs[leader] not segs[0] (segs[0] may be dead), and scan L from
         // pos0 = segs[leader].pos with lp relative to pos0.  Phase-1 dedup is
         // gated on pos0 == 0, matching the serve-side adoption gate (f->pos == 0,
-        // hydragen_v2_serve.cpp:2149); with the scan bounded by bmin this makes
+        // hydragen_serve.cpp:2149); with the scan bounded by bmin this makes
         // end = pos0 + dedup_prefix <= bmin by construction, so leader_prefix
         // chunks can never schedule takes past a page boundary.
         size_t leader = K;
@@ -647,6 +647,7 @@ public:
         int64_t spec_commits = 0;      ///< commits that kept the whole run (no rollback issued)
         int64_t spec_rollbacks = 0;    ///< commits that dropped at least one proposal
         int64_t spec_replay_rows = 0;  ///< state rows a rollback re-ran (PLE advance + indexer append)
+        int64_t spec_commit_graph_replays = 0;   ///< §M8 S2: commits whose GDN pass replayed from a graph
         int64_t tap_launches = 0;      ///< tap captures issued (df2_tap_gr, or the c4 reference arm)
         /// §344 M4-3A: the speculative-window graph's own census, a SIBLING of the §337 line above and never
         /// folded into it, so a non-spec window's numbers cannot move.  `spec_graph_captures` counts FULL
@@ -919,6 +920,14 @@ private:
         // different baked destination, so the second stream's replay would write the first stream's rows.
         float* idx_snap = nullptr;        ///< n_qsa_ * (idx_dim + 2) floats: tail, dead, block_pos
         int32_t* keep_dev = nullptr;      ///< one int32: the n_keep the commit kernels read
+        // §M8 S2 (HG_M8_COMMIT_GRAPH): the pinned mirror the commit writes n_keep into (async H2D on the
+        // exec stream), and one CUDA graph per spec_k holding the whole GDN commit pass (per GDN layer:
+        // conv commit + step-norm commit + state-out; 36x3 = 108 nodes at this geometry).  The graph bakes
+        // the window-row offsets, so it is only replayed when the run starts at window row 0 (the solo
+        // path's shape); every other shape keeps the eager loop.  Null until the first graphed commit;
+        // freed by free_spec_snap with the rest of the rollback set.
+        int32_t* keep_host = nullptr;
+        cudaGraphExec_t commit_graph[kSpecMaxK + 1] = {};
         int64_t spec_first = -1;          ///< the run's first cell
         int32_t spec_k = 0;               ///< the run's length (1..8)
         bool spec_pending = false;        ///< the run awaits its commit
@@ -991,6 +1000,12 @@ private:
     strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;
     int64_t n_qsa_ = 0, n_gdn_ = 0;
+    /// §M8 S2: the GDN layers' `ssm_norm.weight` pointers, memoized on the first speculative commit (the
+    /// dense weight table is immutable after open).  commit_speculative used to build a "blk.<l>." string and
+    /// hash a weights().find per GDN layer per commit; the memo returns the identical pointers, so every
+    /// launch is unchanged - it removes host work, not bytes.
+    std::vector<const float*> gdn_norm_w_;
+    std::vector<const float*> qsa_knorm_w_;   // §M8 S2: same memo for the QSA layers' indexer.k_norm.weight
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
 
@@ -1504,7 +1519,7 @@ private:
 };
 
 // §348 M3-2: the serve-side admission predicates (HG_SLA_MAX_MS / HG_ADMIT_MIN_TIER_MIB).
-// Inline in the header so hydragen_v2_serve.cpp and the hydragen_v2_core_test unit suite score ONE
+// Inline in the header so hydragen_serve.cpp and the hydragen_v2_core_test unit suite score ONE
 // definition - a serve-local copy would let the unit test grade a shadow of the shipped gate.
 struct V2Admit {
     /// SLA gate: trips only while other streams are live (active_non_hold >= 1), the knob is set, and the
