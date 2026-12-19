@@ -272,7 +272,7 @@ private:
 };
 
 // ---- §345 M4-3B: SpecPilot's pure allocation decision ---------------------------------------------------
-// The scheduler itself lives in hydragen_v2_serve.cpp (it owns the streams, the windows and the rings);
+// The scheduler itself lives in hydragen_serve.cpp (it owns the streams, the windows and the rings);
 // what lives HERE is the two decisions that must be identical in the serve and in the gate-1
 // [specpilot_alloc] unit test: the shared-budget greedy marginal allocator, and the canonical
 // descending-k_i row ordering the §344 spec-graph key collapse depends on.  Header-inline, no GPU,
