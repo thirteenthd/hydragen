@@ -1894,45 +1894,38 @@ static void test_m8_s2_commit_graph() {
                     cudaGraphGetNodes(graph, ns, &nodes);
                     size_t de = 0;
                     cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &de);
-                    std::printf("    [m8 s2 edges] nodes=%zu edges=%zu\n", nodes, de);
-                    if (de && de <= 16) {
+                    CHECK(de == 1, "the captured spec_k=%d graph chains %zu edges (conv -> step)", K, de);
+                    if (de > 0 && de <= 16) {
                         std::vector<cudaGraphNode_t> fr(de), to(de);
                         cudaGraphGetEdges(graph, fr.data(), to.data(), nullptr, &de);
-                        for (size_t i = 0; i < de; ++i) {
-                            size_t a = 0, b = 0;
-                            for (size_t j = 0; j < nodes; ++j) { if (fr[i] == ns[j]) a = j; if (to[i] == ns[j]) b = j; }
-                            std::printf("    [m8 s2 edge] %zu -> %zu\n", a, b);
-                        }
+                        size_t a = 0, b = 0;
+                        for (size_t j = 0; j < nodes; ++j) { if (fr[0] == ns[j]) a = j; if (to[0] == ns[j]) b = j; }
+                        CHECK(a == 0 && b == 1, "the single edge runs conv -> step (got %zu -> %zu)", a, b);
                     }
                     for (size_t i = 0; i < nodes && i < 8; ++i) {
                         cudaKernelNodeParams p{};
-                        if (cudaGraphKernelNodeGetParams(ns[i], &p) == cudaSuccess)
-                            std::printf("    [m8 s2 node] idx=%zu func=%p grid=(%d,%d,%d) block=(%d,%d,%d) shared=%u\n",
-                                        i, (void*) p.func, p.gridDim.x, p.gridDim.y, p.gridDim.z,
-                                        p.blockDim.x, p.blockDim.y, p.blockDim.z, p.sharedMemBytes);
-                        else
-                            std::printf("    [m8 s2 node] idx=%zu is not a kernel node\n", i);
+                        CHECK(cudaGraphKernelNodeGetParams(ns[i], &p) == cudaSuccess && p.func != nullptr,
+                              "captured node %zu of the spec_k=%d graph is a kernel node", i, K);
                     }
-            // The step node's baked args, decoded against the kernel signature.  Any pointer
-            // that is not the buffer the eager arm passes is the whole bug, printed.  The step node is
-            // the kernel node whose grid is (h_v): the graph now holds mirror + conv + step.
+                    // The step node's baked args ASSERTED against the buffers the eager arm passes - the
+                    // census prints raw pointers during the bug hunt, which made the battery's own output
+                    // run-to-run different (ASLR); the toggle-off identity proof grades bit-identity, so
+                    // the census must assert, not print.
                     for (size_t si = 0; si < nodes; ++si) {
                         cudaKernelNodeParams p{};
                         if (cudaGraphKernelNodeGetParams(ns[si], &p) != cudaSuccess || !p.kernelParams) continue;
-                        if (p.gridDim.x != HV) continue;
+                        if (p.gridDim.x != (unsigned int) HV) continue;   // the step node: grid = h_v
                         void** a = p.kernelParams;
-                            std::printf("    [m8 s2 args] state=%p (want %p) hbuf=%p (want %p) C=%d gate=%p (want %p)\n",
-                                        *(void**) a[0], (void*) stateB, *(void**) a[1], (void*) hbuf, *(int*) a[2],
-                                        *(void**) a[3], (void*) gate);
-                            std::printf("    [m8 s2 args] beta=%p (want %p) z=%p (want %p) eps=%.9g y=%p (want %p)\n",
-                                        *(void**) a[4], (void*) beta, *(void**) a[5], (void*) zbuf,
-                                        *(float*) a[7], *(void**) a[8], (void*) yB);
-                            std::printf("    [m8 s2 args] h_k=%d h_v=%d T=%d (want %d) n_keep=%p (want %p) tob=%d xq=%p\n",
-                                        *(int*) a[9], *(int*) a[10], *(int*) a[11], K,
-                                        *(void**) a[12], (void*) keepB, *(int*) a[13], *(void**) a[14]);
-                            // a[15] = the by-value GdnGroups: if its captured bytes carry n != 0 the node
-                            // retargets state/hbuf/n_keep through grp - the whole garbage explained.
-                            std::printf("    [m8 s2 args] grp.n=%d (want 0)\n", a[15] ? *(int*) a[15] : -1);
+                        const bool args_ok =
+                            *(void**) a[0] == (void*) stateB && *(void**) a[1] == (void*) hbuf &&
+                            *(int*) a[2] == C && *(void**) a[3] == (void*) gate &&
+                            *(void**) a[4] == (void*) beta && *(void**) a[5] == (void*) zbuf &&
+                            *(void**) a[6] == (void*) gamma && *(float*) a[7] == (float) EPS &&
+                            *(void**) a[8] == (void*) yB && *(int*) a[9] == HK && *(int*) a[10] == HV &&
+                            *(int*) a[11] == K && *(void**) a[12] == (void*) keepB &&
+                            *(int*) a[13] == 0 && *(void**) a[14] == nullptr &&
+                            (!a[15] || *(int*) a[15] == 0);   // grp rides default {} - n must be 0
+                        CHECK(args_ok, "the captured step node bakes exactly the eager arm's arguments (spec_k=%d)", K);
                         break;
                     }
                 }
@@ -1953,10 +1946,8 @@ static void test_m8_s2_commit_graph() {
                        cudaMemcpy(keepA, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
             CHECK(rst, "eager reset spec_k=%d n_keep=%d", K, nk);
             strata::kernels::gdn_conv_commit(convA, qkv, C, keepA, (void*) s1);
-            std::fflush(stdout); std::fputs("    [m8 s2 ph] convA ok\n", stderr);
             strata::kernels::gdn_step_norm_multi(stateA, hbuf, C, gate, beta, zbuf, gamma, EPS, yA,
                                                  HK, HV, K, keepA, (void*) s1, 0);
-            std::fflush(stdout); std::fputs("    [m8 s2 ph] stepA ok\n", stderr);
             CHECK(cudaStreamSynchronize(s1) == cudaSuccess, "eager sync spec_k=%d n_keep=%d", K, nk);
             bool rb = cudaMemcpy(aC.data(), convA, (size_t) conv_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       cudaMemcpy(aS.data(), stateA, (size_t) st_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -2015,10 +2006,8 @@ static void test_m8_s2_commit_graph() {
             CHECK(rst, "graph reset spec_k=%d n_keep=%d", K, nk);
             CHECK(cudaMemcpy(keepB, &nk, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
                   "sync keep upload (replay 1)");
-            std::fflush(stdout); std::fputs("    [m8 s2 ph] pre-replay\n", stderr);
             CHECK(cudaGraphLaunch(exec, s2) == cudaSuccess &&
                   cudaStreamSynchronize(s2) == cudaSuccess, "graph replay spec_k=%d n_keep=%d", K, nk);
-            std::fflush(stdout); std::fputs("    [m8 s2 ph] post-replay\n", stderr);
             int32_t kb = -7;
             CHECK(cudaMemcpy(&kb, keepB, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess && kb == nk,
                   "spec_k=%d n_keep=%d: the graph arm saw keepB=%d - the mirror upload did not land", K, nk, kb);
