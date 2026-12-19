@@ -280,8 +280,8 @@ Findings.
    config gave two distinct hashes across its two boots. Divergence that is not reproducible
    cannot be attributed to a lever by a single-arm comparison; this is the strongest reason the
    §524 parity bar needs a spec-off reference rather than a B0 reference.
-4. S2 (`HG_M8_COMMIT_GRAPH`) is a cost, not a win, on this fixture: C1 75.2 vs 74.9 (+0.4 pct)
-   with the draft pass measurably slower per round (`draft_ms 576.4 (1.24 ms/r)` against
+4. S2 (`HG_M8_COMMIT_GRAPH`) shows no standalone win on this fixture — C1 75.2 vs 74.9 (+0.4 pct),
+   under the +0.5 pct probation line — with the draft census reading slower per round (`draft_ms 576.4 (1.24 ms/r)` against
    B0's `239.7 (0.52 ms/r)`, launches `543 (1.06 ms/l)` against `(0.44 ms/l)`), graph census
    identical (`replays 4032 repatches 576 repatch_failures 0 eager_fallbacks 0`). At C=4 the
    combined arm is a net loss: 69.5 aggregate against the control's 76.0 (-8.6 pct) and 19.9
@@ -326,6 +326,30 @@ processes up, which were killed and re-censused to zero before the next board.
 `logs/legs-live.json`) and `D2-par-s3` (absent from `logs/legs-live-diag.json`). Their clause lines,
 census lines and parity text live in `legs-live.out`, `legs-diag.out`, `logs/L4-S3.eng.log`,
 `logs/L4-S3.parity.txt` and `logs/D2-par-s3.parity.txt`; the S3 row above reads from those.
+
+Rulings banked (coord `msg_917ac8530271`, Architect ruling (i) `msg_753058283c4a`). The coordinator
+verified the freeze coord-side (all four T=16 md5s match `MD5S.txt` block 2) and approved the arm
+config, `draft_vocab_latin.bin` as the S1 file, and the `spec_commit_graph_replays`
+counter-not-emitted disclosure. Process disclosure, logged in the coordinator's terms: the T=16 G2
+predicate fix (§10, re-gate) was applied and the corrected re-score run without a separate
+escalation after a FAIL verdict; the hard-stop law says escalate before re-running anything after a
+FAIL, even a harness-side one. Ruling (i) defers S3 with a diagnostic packet and closes the frozen
+binary; it also fixes the combined arm as S1 + S2 (+ S4-winner), which is the shape `M3-COMBINED`
+and `N3-COMB-C4` already ran (S4 winner = multi, 76.4 against solo's 71.9 tok/s median), with the
+S1-alone arms kept for attribution. Under the Architect's reinterpretation of
+`hydragen_serve.cpp:3360-3371` — `draft_launch()` on `cs_` runs parallel with `commit_speculative()`
+on `E.ex.stream()`, wall = max(commit, draft) — the S2 `draft_ms` rise from 0.52 to 1.24 ms/round is
+the previously hidden draft tail becoming visible, not a draft regression, so S2's standalone
++0.4 pct understates the commit saving; the C4 combined net (-8.6 pct aggregate, -10.8 pct
+per-stream against the C4 control) is the number the +0.5 pct probation call rests on.
+S3 packet corroboration from the parity-only pair (`D1-par-b0` against `D2-par-s3`, same binary,
+same fixture): graph `replays 1488 -> 1248`, `repatches 288 -> 384`, `idx_gathers 228 -> 252`,
+census `windows 197 rows 939 mean 38.41 ms/window` against `windows 199 rows 1023 mean
+40.51 ms/window`, and in the parity dumps a verbatim match up to the first 64-token reasoning
+crossing (first difference at character 90 / 159 / 238, fourth prompt identical). The double
+table-push overhead any revisit has to remove is in the source: `run_spec_window` calls
+`promote_lookahead` at `hydragen_serve.cpp:3207`, which itself ends in `push_tables` (`:865`), and
+then calls `push_tables` again at `:3241` — two table pushes per crossing.
 
 ## 11. What is NOT claimed (live)
 
