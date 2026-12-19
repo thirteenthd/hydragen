@@ -415,7 +415,7 @@ public:
         // segs[leader] not segs[0] (segs[0] may be dead), and scan L from
         // pos0 = segs[leader].pos with lp relative to pos0.  Phase-1 dedup is
         // gated on pos0 == 0, matching the serve-side adoption gate (f->pos == 0,
-        // hydragen_v2_serve.cpp:2149); with the scan bounded by bmin this makes
+        // hydragen_serve.cpp:2149); with the scan bounded by bmin this makes
         // end = pos0 + dedup_prefix <= bmin by construction, so leader_prefix
         // chunks can never schedule takes past a page boundary.
         size_t leader = K;
@@ -1504,7 +1504,7 @@ private:
 };
 
 // §348 M3-2: the serve-side admission predicates (HG_SLA_MAX_MS / HG_ADMIT_MIN_TIER_MIB).
-// Inline in the header so hydragen_v2_serve.cpp and the hydragen_v2_core_test unit suite score ONE
+// Inline in the header so hydragen_serve.cpp and the hydragen_v2_core_test unit suite score ONE
 // definition - a serve-local copy would let the unit test grade a shadow of the shipped gate.
 struct V2Admit {
     /// SLA gate: trips only while other streams are live (active_non_hold >= 1), the knob is set, and the

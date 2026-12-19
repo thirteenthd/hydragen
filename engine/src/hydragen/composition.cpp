@@ -353,7 +353,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         pool_ = cfg_.shared_pool;
     }
     if (owns_pool_)
-        std::fprintf(stderr, "hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
+        std::fprintf(stderr, "hydragen pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
                      pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
                      pool_->p_cores(), pool_->e_cores());
     disp_.pool = pool_;
@@ -2278,7 +2278,7 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
     // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
     // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
-    // for a page this stream never processed (hydragen_v2_serve.cpp:470: `if (deduped) ... p = owner;`), and
+    // for a page this stream never processed (hydragen_serve.cpp:470: `if (deduped) ... p = owner;`), and
     // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
     // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
     {
