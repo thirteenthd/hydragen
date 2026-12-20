@@ -264,3 +264,247 @@ present at lane tip `hydragen_serve.cpp:2270`).
 - `STATUS.txt` (stages 0-2 + crash), `STATUS2.txt` (resume stages 3-5, crash),
   `STATUS3.txt` (regate attempt 1 crash), `STATUS4.txt` (regate DRIFT),
   `STATUS5.txt` (regate2 + stages 4-5, ALL-STAGES-OK), `stage-*.log`
+
+---
+
+# Phase 2 — A-GI root cause and fix, three prefill levers, batch-end gates (2026-12-20)
+
+Lane `feat/m9a-prefill-v020-373`, base `5237ee81` (this report's Phase 1 commit `ce1c899f`, D7 banner
+`4a58c749`), final tip `b893bcea`. Dispatch ctx_feb6cfc1598c / task_a71306e832fa under Architect GO
+msg_b76b69635eab (§541). Four items, one commit each; every perf lever is default OFF and declared in
+`engine/include/hydragen/hg_env.hpp`, never at the call site. No merges, no default flips, no live A/B
+perf arms in this dispatch: the levers are landed and gated, not measured. No perf number is claimed
+anywhere below.
+
+## Commit chain
+
+| commit | item | files (+/−) |
+|---|---|---|
+| `c51e629b` | 1a A-GI instrument | composition.hpp, composition.cpp, v2_kernels.cu (+43/−7) |
+| `34ad7ee5` | 1b A-GI fix + unit arm | composition.hpp/.cpp, bulk_prefill.cpp, hydragen_serve.cpp, v2_kernels.cu, hydragen_v2_core_test.cpp (+204/−30) |
+| `d1c7ae78` | 1b unit-arm correction | hydragen_v2_core_test.cpp (+3/−4) |
+| `87df851a` | 2 A-P1 `HG_M9A_PF_CHUNK_OPT` | hg_env.hpp, bulk_prefill.cpp, hydragen_serve.cpp (+43/−4) |
+| `d4ebac49` | 3 A-P2.3 `HG_M9A_GDN_FUSE` | composition.hpp, hg_env.hpp, v2_kernels.hpp/.cu, bulk_prefill.cpp (+87/−5) |
+| `2f67ea1c` | 4 A-P3 `HG_M9A_TTFT_OPT` | composition.hpp/.cpp, hg_env.hpp, bulk_prefill.cpp, hydragen_serve.cpp, hydragen_v2_core_test.cpp (+301/−19) |
+| `b893bcea` | 4 safety net (deferred restore before a new bulk open) | hydragen_serve.cpp (+16) |
+
+## ITEM 1 — A-GI: the 400 is a stale CUDA error, not a failed launch
+
+Instrumented repro (pre-authorized leg, instrument-only build `c51e629b`, `build-m9a2-tests`, serve md5
+`3b0a0a9712b18473f81282201633e4be`, legs `i1-hit1`/`i2-hit0`, 2026-12-20T02:17:03Z→02:18:15Z): both
+legs returned 4/4 slots HTTP 400 with the body banked verbatim in Phase 1
+(`{"error": {"type": "invalid_request_error", "message": "begin_window: begin_window: gather_indexer failed"}}`),
+and the instrument fired on every stream. The line, from `agi/serve-i1-hit1.log:353` (that file carries
+two boots, boundaries at lines 30 and 704; this is the first):
+
+```
+v2k idx_gather_f16: pre=1(invalid argument) post=1(invalid argument) stale=1 n_bid=64 idx_dim=128
+  rows_per_page=16 arena=0x40a000000 page_table=0x7bc4b79fc600 dense=0x7bc3e4c00000 host_arena=(nil)
+  stream=0x63352ee87e90
+gather_indexer: FAILED stream=0 qsa_i=0 pos=256 n_bid=64 rows_per_page=16 slot_slots=2050 idx_dim=128
+  pt=0x7bc4b79fc600 arena=0x40a000000 dense=0x7bc3e4c00000 host_idx=(nil) stream=0x63352ee87e90
+```
+
+`pre == post` is the finding: the code was already pending in the calling thread's last-error slot when
+the wrapper entered, and the launch itself is well-formed — 64–77 blocks × 128 threads, live arena,
+page table and dense pointers, `host_arena` null as shipped. Streams 1–3 repeat it at `n_bid=77
+pos=311` (lines 451/546/641), and `serve-i2-hit0.log` mirrors the whole pattern with its own pointers.
+
+Source. CUDA records every non-success return in the calling thread's last-error slot and a successful
+call never clears it, so the next `cudaGetLastError() == cudaSuccess` test convicts whatever launch
+follows. The producer named by the instrument's posture is `composition.cpp` `fetch()`'s hit-span
+census: on the shipped fast path `hit_wait = hit_timing_ || !dec_fast_` is false, so
+`cudaEventElapsedTime` is read without waiting and answers `cudaErrorInvalidValue` while the grouped
+launch is still moving; the `== cudaSuccess` test walks past the answer and leaves the code in the
+slot. The census agrees with the mechanism — `overlapped 811` of `hit 19550` layers on the A-GI boot.
+Which exact line produced the code is inferred, not printed by the instrument: unconfirmed as to the
+line, confirmed as to the class (a tolerated probe that never consumed its own status).
+
+Fix (`34ad7ee5`). `hg_query_take` (`composition.hpp`) consumes a tolerated probe's own code and returns
+the probe's answer unchanged; it is applied to every census/telemetry probe in `composition.cpp`
+(telemetry close, `begin_window` span, capture-invalidated probes, hit census), `bulk_prefill.cpp`
+(stage spans) and `hydragen_serve.cpp` (the three ping-pong per-layer flushes). In `v2_kernels.cu` the
+wrappers call `take_inherited()` before a launch and judge only what appears after it. That is not a
+blind clear: an inherited code is printed with its string and the wrapper that inherited it, and a
+sticky context error printed there still fails every later sync loudly. `gather_indexer` also gained a
+defaulted `stream_id` so a fault inside a coalesce wave names its segment.
+
+Post-fix legs on `34ad7ee5` (serve md5 `590c2213474f2bb15e8380b2c1cffa8e`, 02:28:16Z / 02:28:53Z): all
+four slots `status=200` (`ct=20/12/7/1`), `gather_indexer_failed=0` in all six serve logs,
+`PROBE-DONE i2-hit0 rc=0`. The second boot of the same log carries exactly one new-format line
+(`:1027`): `v2k idx_gather_f16: clearing an error this launch did not cause: pre=1(invalid argument)
+stream=0x60a0fee8ccf0 (a tolerated probe upstream never consumed its status - §541 A-GI)` — a producer
+is still upstream; the gather is no longer convicted by it.
+
+Unit arm `test_m9a_agi_gather_hygiene` (registered in `unit_tests()`): the gather slot law (arena slot,
+absent page reads zeros, spilled page from the mapped-pinned host arena, 2 host reads counted), a
+planted unconsumed probe (the gather must succeed, bytes identical, error slot clean), and the scatter
+round-trip writing only the sealed row's slot.
+
+Still open, outside this dispatch's authorized file set, untouched: `residency_service.cpp:773`
+(`commit_async`'s tolerated `cudaEventQuery`) and `step_executor.cpp:237/256`
+(`cudaEventElapsedTime(...) == cudaSuccess` on the telemetry span) are the same tolerated-probe shape.
+With `--no-residency` on the A-GI posture, `step_executor` is the likelier remaining producer of the
+one inherited code at `:1027`. Unconfirmed static analysis.
+
+## ITEM 2 — A-P1 `HG_M9A_PF_CHUNK_OPT` (default OFF)
+
+Two separate knobs, deliberately not one. `HG_M9A_PF_CHUNK_MIN_ROWS` (3072) raises the per-chunk
+fused-ring floor at `bulk_prefill.cpp:496` only when the lever is on, and prints
+`pf chunk opt (§541 A-P1): fused-ring floor raised to N rows` so an arm proves its own engagement.
+The sign is a posture question, not a settled fact: §334-C1 measured the ring arm at +48.0% (1,024
+rows), +9.9% (2,048), a wash (3,072) and −3.3% (4,096) against the routed wave, and §336-B1 promoted
+1,024 because the zero-copy tail borrow made the ring look dominant at every width.
+`HG_M9A_PF_CHUNK_STRETCH` (0) raises the chunk cap through `v2_chunk_cap_rows(E)`, which replaces
+`E.o.prefill_chunk` at both `want_open` sites and both `max_chunk` sites; it reuses the shipped
+headroom arithmetic (bounded by the fit ladder's `E.hook.bulk_rows()` and the per-chunk VRAM guard)
+rather than inventing an admission rule. Grading law stays as pre-registered: the floor raise at a
+fixed 7,168 chunk is same-shape (0.000e+00 vs B0); the stretch changes the window shape and is graded
+only by 12/12 needles + self-repro across ≥2 boots + quality sanity. Neither arm was run here.
+
+## ITEM 3 — A-P2.3 `HG_M9A_GDN_FUSE` (default OFF)
+
+One cast and one gate GEMM where the shipped fast arm does two casts and two GEMMs
+(`bulk_prefill.cpp:2413`): `v2k::f32_to_f16_bf16_bulk` writes the f16 and bf16 images of the tile in
+one pass, and `wa`/`wb` are stacked into one `p.gdn_wab` image for a single
+`gemm_bf16(p.xbf, p.gdn_wab, p.ab, nb, 2*HV, N, 2*HV)`. The stacked buffer is one per pass, reused
+across the 36 GDN layers, allocated only when the lever is on and freed in `bulk_free_buffers`.
+
+Cast identity is by construction, and the construction is checkable: the shipped `to_f16_kernel` and
+`to_bf16_kernel` (`src/kernels/cuda/elementwise.cu:62-70`) call `f16_from_f32` / `bf16_from_f32`, and
+the fused kernel calls the same two functions from the same headers. Both converters are integer-only
+(memcpy the bits, integer arithmetic — `f16_bits.hpp:37`, `bf16_bits.hpp:37`), so the fast-math flag
+difference between TUs cannot move them: `cmake/hydragen_v2.cmake:49` lands `--use_fast_math` on
+`pf_ple_batch.cu` alone, while `strata_kernels` carries it, and `v2_kernels.cu` does not. No strata
+kernel was edited; the headers are only included.
+
+Not claimed: end-to-end bit identity. cuBLAS may choose a different kernel for `n = 2*HV` than for
+`n = HV`; the same-shape 0.000e+00 grading is a perf arm and this dispatch does not run perf arms.
+
+## ITEM 4 — A-P3 `HG_M9A_TTFT_OPT` (default OFF)
+
+Three admission costs moved off the time-to-first-token span, all gated on one knob.
+
+1. The BULK_TAIL snapshot block is taken from `E.ckpt_free` back-to-front instead of a fresh
+   `cudaHostAlloc` per chunk, using the same fit law `ck_save_body` already applies
+   (`hydragen_serve.cpp:1327-1331`), extracted as `v2_ckpt_block_fits` in `composition.hpp` so the
+   rule is one line and unit-gradable: pinned and capacity ≥ need. A `std::malloc` fallback block from
+   `ck_save_body` is refused because the bulk pass DMAs the snapshot out of the block.
+2. The pinned prompt-tap buffer (`df_host_taps`) is cached on the slot (`df_taps_cap`) and re-armed
+   across turns instead of freed and re-allocated; the three mid-request releases route through
+   `v2_df_taps_release`, and `end_slot` keeps the single real free, so the exit census's `leaks` term
+   still has exactly one live pointer per slot.
+3. The bulk-end `ck_save` and the expert tier's grow+refill move to the first row that emits a token.
+   `bulk_close` is split — `bulk_close_buffers_only()` then `bulk_finish_tier_restore()` — neither
+   shipped half changed, and `tier_released()` makes the finish idempotent. The deferral is offered
+   only for a pass that opened the tier for one prompt (`!any_co && pend.size() == 1`), because a
+   second pass opening against a still-released tier would mis-price its release (§336-B1 counter law);
+   `b893bcea` adds the matching safety net that pays any owed restore before a new bulk open. The
+   §351 refresh point (c) (`pp_refresh_b`) moves with the restore.
+
+The span this targets is the one the engine already measures: `pr_close` → `pr_t_close` → `pr_tail`
+(`hydragen_serve.cpp:462-501`), and the cost sitting inside it is the
+`bulk: restored expert tier: … (grow X + refill Y)` line. The target was −150..−250 ms C1 TTFT; no
+number is claimed here because no arm with the lever on was run.
+
+Unit arm `test_m9a_ckpt_free_reuse`: the fit law (pinned and capacity ≥ need; a `std::malloc` fallback
+block refused), the checkpoint artifact's exactness when the carrying block is bigger than the state,
+and the restart itself — a checkpoint that fails its checksum is refused, not adopted.
+
+Known limitation, static reading: the deferred half runs at the first row that prints a token, which is
+inside the `solo || !admission_done` print block; a batched row that does not print defers it further.
+That is a perf question for the arm, not a correctness fault — no decode path refuses on a released
+tier (`tier_released()` is read only by telemetry, the print, and the idempotency guard), and the flag
+self-heals at the next emitting row or the next bulk open.
+
+## Batch-end gates (final tip `b893bcea`)
+
+ms01 T=16 build `/var/tmp/hydragen-m9a/build-m9a2-tests`, canonical §528 flags, boot
+`ea653ca2-4f60-4d21-9244-87ba70c4d001`, bench.lock holder `m9a2`/`m9a2-gates`, quiesce and read-only
+clamp proof per the banked ceremony. `tree tip b893bcea7178c1c7aac3e402eb82d103c93caefb dirty=0`,
+`WINDOW-MAX-T OK: STRATA_WINDOW_MAX_T:STRING=16`, `cmakecache diff lines=122`,
+`BUILD-OK full ninja (72 steps)`. md5s appended to `MD5S.txt` under tag `M9A2 b893bcea
+2026-12-20T03:53:46Z`: `hydragen_serve` md5 `0200c07fe985772600e0e3971021e6c9` / sha256
+`457de63aaceba020259f07145ea9dfa7e34439e9b692d14cf9f89337fed5cdeb`; `hydragen_v2_core_test` md5
+`46924bcca3cf13ba851e7053ce62a028` / sha256 `a8b1f394da570bec58c8dbe64e41929020a0120182d3f507acdf4f14081d1899`.
+
+G1 (`gate1b.out`, `stage-1-g1.log`):
+
+```
+GATE1 labels: registered=280 gpu=118 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0
+GATE1 schedule: serial=44 parallel=236 serial_and_parallel=0 unscheduled=0
+GATE1 diff: 11 file(s) changed vs 664e667f; production trigger: none
+GATE1 selected: passA=28 passB=236
+GATE1 failing names: cuda_spill_guard ple_parity
+GATE1 wall: passA=43s passB=76s total=119s
+GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }
+GATE1 RC=0
+  == unit: PASS (0 failures) ==      (run 1)
+  == unit: PASS (0 failures) ==      (run 2)
+[m9a2-s1] unit rep-diff 0 OK   [m9a2-s1] unit rc r1=0 r2=0
+arms: [m9a_agi_gather_hygiene]  [m9a_ckpt_free_reuse]
+```
+
+G2 toggle-OFF parity (`m9a2_g2.py`, `stage-2-g2.log`, bank `logs/parity-m9a2-t16q.json`; arm tags
+`mx_*`/`ml_*` so the H0 logs stay untouched; `POP` extended with the five `HG_M9A_*` names so a parity
+leg cannot inherit a Phase-2 lever). All 8 legs ran on md5 `0200c07fe985772600e0e3971021e6c9` before
+and after exec, `n_T=128`, `prompts_done=4`, `nan=0`:
+
+| arm | r1 sha256(T) | r2 sha256(T) | self-repro | bank |
+|---|---|---|---|---|
+| `mx_pin` | `8c14097c…` | `8c14097c…` | PASS | `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` PASS |
+| `mx_up` | `5994c3dc…` | `5994c3dc…` | PASS | `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` PASS |
+| `ml_pin` | `8c14097c…` | `8c14097c…` | PASS | `8c14097c…` PASS |
+| `ml_up` | `5994c3dc…` | `5994c3dc…` | PASS | `5994c3dc…` PASS |
+
+`VERDICT: PASS`, `DONE-M9A2-G2`, `STAGE-2-g2 rc=0`, `ALL-GATES-OK 2026-12-20T04:03:33Z`. Parity legs
+ran with `HG_RES_ASYNC=0` per the grading law; no perf leg was run.
+
+Windows suite parity vs the `664e667f` control (`C:/DevOps/HydraGen/m8-base`, detached HEAD; lane
+`C:/DevOps/HydraGen/m9a`), contract interpreter `py -3.12` 3.12.10, `pytest 9.1.1`, `textual 8.2.8`,
+each run redirected to its own log with the exit code recorded inside the log (no truncating pipe), and
+the sorted `^(FAILED|ERROR)` name lists diffed mechanically:
+
+| suite | tip `b893bcea` | control `664e667f` | NEW | GONE |
+|---|---|---|---|---|
+| serve (`unittest discover -s serve`) | Ran 1550, failures=4, errors=6, skipped=39, 753.15 s | Ran 1550, failures=4, errors=6, skipped=39, 720.37 s | [] | [] |
+| terminal (`pytest tests/terminal`) | 9 failed, 2923 passed, 90 skipped, 27 errors, 438 subtests, 1728.65 s | 9 failed, 2923 passed, 90 skipped, 27 errors, 438 subtests, 1676.34 s | [] | [] |
+
+Failure-name sets are identical on both suites (serve 10 names, terminal 36 names). The tip's terminal
+run additionally printed 2 warnings; warnings are not in the failure set and the name diff is empty.
+
+## Disclosures (Phase 2)
+
+- The first STEP 0 re-run was a silent no-op: `git fetch <bundle> HEAD:refs/heads/<branch>` into a tree
+  that has that branch checked out prints `fatal: refusing to fetch into branch …` and the script
+  carried on, reporting `BUILD-OK full ninja (4 steps)` while re-pinning the previous build's md5s.
+  `m9a2_build.sh` now fast-forwards (`fetch "$BR"` + `merge --ff-only FETCH_HEAD`, exit 6 on failure)
+  and breaks on `TREE-TIP-MISMATCH`. Every build quoted above was re-run under the fixed script.
+- The gather-hygiene arm failed on its first ms01 run (`d4ebac49`, core_test md5
+  `2071c26e482b7447aae3c6e07020a898`, 03:00:38Z) on exactly one clause, and the bug was in the arm: it
+  planted `cudaEventQuery(nullptr)` and then asserted `cudaGetLastError() == cudaSuccess`, but that
+  call consumes and returns the code — the clause contradicted the law the arm grades. Corrected in
+  `d1c7ae78`; green since.
+- `agi/serve-i1-hit1.log` mixes two boots (boundaries at lines 30 and 704). The old-format
+  `pre=… post=… stale=1` + `gather_indexer: FAILED` lines at 353/451/546/641 belong to the
+  instrument-only run; the new-format line at 1027 belongs to the fixed run. The serve log prints no
+  binary md5, so the probe JSON (`bin_md5 590c2213474f2bb15e8380b2c1cffa8e`) and the runner's
+  `PROBE-DONE … rc=0` are the provenance for the post-fix legs.
+- `AGI2-MD5.txt` pins the `34ad7ee5` serve md5; the gate build's md5 is `0200c07f…`. Any further A-GI
+  leg must re-pin before it runs.
+- ITEM 4's deferral is graded only by the toggle-OFF legs (lever off, byte-identical) and the unit arm.
+  No leg ran with `HG_M9A_TTFT_OPT=1`, so its TTFT claim is a target, not a result.
+
+## Evidence index (Phase 2 additions, ms01 `/var/tmp/m9a-logs/live1/`)
+
+- `m9a2_build.sh`, `m9a2_stage1_g1.sh`, `m9a2_gates.sh`, `m9a2_g2.py`, `m9a2_unit.sh`,
+  `m9a2_agi_runner.sh`, `m9a2_agi_probe.py`, `m9a-agit.bundle`
+- `m9a2-step0{,b,c,d,e,f}.out`, `m9a2-agi.out`, `m9a2-agi-fix.out`, `m9a2-unit.out`,
+  `unit-m9a2.out`, `m9a2-gates.out`, `m9a2-gates2.out`, `STATUS2.txt`, `stage-1-g1.log`,
+  `stage-2-g2.log`, `gate1b.out`, `gate1-passA.log`, `gate1-passB.log`, `unit2-r1.out`, `unit2-r2.out`
+- `MD5S.txt` tags `M9A2 2f67ea1c 2026-12-20T03:21:21Z` and `M9A2 b893bcea 2026-12-20T03:53:46Z`,
+  `AGI2-MD5.txt`, `agi/ceremony2.txt`, `agi/probe-i{1,2}-hit{1,0}.json`, `agi/serve-i{1,2}-hit*.log`
+- `logs/parity-m9a2-t16q.json`
+- Windows parity logs (this workstation, `AppData/Local/hermes/cache/scratch/win-parity/`):
+  `run_parity.sh`, `tip-serve.log`, `tip-term.log`, `ctrl-serve.log`, `ctrl-term.log`,
+  `tip-DONE`, `ctrl-DONE`, `ALL-DONE`
