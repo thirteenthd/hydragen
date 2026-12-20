@@ -508,3 +508,190 @@ run additionally printed 2 warnings; warnings are not in the failure set and the
 - Windows parity logs (this workstation, `AppData/Local/hermes/cache/scratch/win-parity/`):
   `run_parity.sh`, `tip-serve.log`, `tip-term.log`, `ctrl-serve.log`, `ctrl-term.log`,
   `tip-DONE`, `ctrl-DONE`, `ALL-DONE`
+
+---
+
+# Phase 3 — ITEM 1c, re-gate, and the live perf/parity board on one frozen binary
+
+Scope (GO `msg_fb0b5ffb649c`, Architect approval `msg_233b68388cb3`, A-GI clause ruling
+`msg_4b042c80b955`): land ITEM 1c, re-run the gate trio, re-run A-GI, then run every remaining M9-A
+perf/parity leg on ONE frozen ITEM 1c binary, and hold at the live breakdown table. No default-ON flip,
+no merge. Engine tip throughout: `9bd88794`.
+
+## Frozen binary (one binary for the whole board)
+
+`hydragen_serve` md5 `afb2e7254ed5126701498120a84f5fef`, sha256
+`f1fa43c74f351e0916b4cc8f410564d945443be884365c4f002b8cb1f9bcfd59`, ms01 T=16 build
+`/var/tmp/hydragen-m9a/build-m9a2-tests`, tree `9bd88794` dirty=0, `MD5S.txt` tag
+`M9A2 2424c3ad hydragen_serve 2026-12-20T06:33:52Z`. The `9bd88794` test correction rebuilt only
+`hydragen_v2_core_test`, so the graded serve bytes are identical at `2424c3ad` and `9bd88794`.
+Every one of the 15 board legs below records `md5_before == md5_after == afb2e7254ed5`.
+
+## ITEM 1c (`bc4103ab`, compile fix `2424c3ad`, test correction `9bd88794`)
+
+Every `ExpertCache` path that reports a CUDA failure now consumes the code it reported: `(void)
+cudaGetLastError();` placed after the `cudaGetErrorString(e)` formatting in `fill_slot`,
+`fill_slot_blocking`, `fill_slot_queued`, `fill_slot_queued_parts`, `sync_queued`, `verify_slot`.
+Nothing was added on any success path. The regression clause sits inside
+`test_m9a_agi_gather_hygiene`: a tiny cache forces a `fill_slot_blocking` failure with a HostToDevice
+copy whose source is a device address, the report must name its own site, `cudaGetLastError()` must then
+read `cudaSuccess`, and the following `idx_gather_f16` must see a clean slot.
+
+Two of my own defects, disclosed as harness fixes and not engine findings (coordinator ruling): the
+clause first named `ExpertCache` without its `strata::core` namespace (`2424c3ad`), and it then tried to
+force a failure on the asynchronous `fill_slot` with a bogus `cudaStream_t` — `cudaMemcpyAsync` accepts
+`(void*)(size_t)1` and enqueues the copy, so the assertion failed and `hydragen_v2_core_unit` entered the
+G1 failing set (`9bd88794` drops that clause; only the synchronous path is forced, because an injected
+async fault could poison the CUDA context).
+
+## Re-gate on the frozen binary
+
+- G1: `GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}`, `RC=0`,
+  unit `PASS (0 failures)` with `unit rc r1=0 r2=0` and `rep-diff 0 OK`; `[m9a_agi_gather_hygiene]`
+  present in the CTest list.
+- G2 (toggle-OFF, `HG_RES_ASYNC=0` grading): 8/8 legs, `self-reproduction r1==r2: PASS` ×4, banks exact
+  (`ml_pin` `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d`, `ml_up`
+  `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`), `n_T=128 nan=0 prompts=4`,
+  `VERDICT: PASS`.
+- W1-Rel (`hydragen_serve.exe`, MSVC Release, re-run on the ITEM 1c tip because `expert_cache.cpp` is
+  strata_core): `BUILD OK`, `WINBUILD-RC=0`, `serve.exe` md5 `2f2c930b70a8997c722556ea4f85c2a0`,
+  `hydragen_v2_core_test.exe` md5 `d539ae947335b4e9b6b096ad5f9dd51c`. This is a compile/link check only:
+  the configure mirrors `build-m9s-rel.cmd` with no `STRATA_WINDOW_MAX_T` pin, and the exe md5s move
+  across rebuilds of identical sources (PE link stamps), so they are not graded identity.
+
+## A-GI re-run and the ratified clause
+
+On the frozen binary: 8/8 slots `status=200`, `gather_indexer_failed=0`, `stale=0`, and the §513 HTTP-400
+is gone. The literal "0 clearing lines" clause is NOT met on the `--no-residency` probe posture: each
+probe leg emits exactly 1 `v2k idx_gather_f16: clearing an error this launch did not cause` line. The
+counts narrow it: each probe leg has TWO `bulk_close failed` events (`serve-i1-hit1.log:354`, `:756`) but
+only ONE clearing line, because only the first failure is followed by a gather launch — the second is
+followed by wave telemetry. The consume is proven in isolation by the unit clause, so the residual code 1
+is re-set further along the post-failure path; the exact re-setter is not located, and that part stays
+unconfirmed static analysis. The Architect ruled (`msg_4b042c80b955`) that the clause is amended: the
+breadcrumb is permitted only on the `--no-residency` post-shrink probe leg, and the shipped residency=ON
+posture must show ZERO clearing lines on every perf/parity leg. That assertion is enforced in the board
+harness and holds: `clearing_error_lines=0` and `agi_400_lines=0` on all 15 legs.
+
+## Live board — perf1 (shipped posture, `HG_RES_ASYNC=1`)
+
+PRIME is one 16,763-token prompt; standalone rows are `http_s` at `max_tokens=1` (2,100 / 8,244 /
+16,436 prompt tokens). Posture was proved per arm from its own boot banner
+`hydragen m9a levers: ...`.
+
+| leg | levers on | PRIME TTFT ms | PRIME prefill tps | 2K / 8K / 16K s | needles | refused / leaks |
+|---|---|---|---|---|---|---|
+| q0 | none (shipped) | 8492.0 | 1973.9 | 1.8 / 2.7 / 4.7 | — | 0 / 0 |
+| q1a | `PF_CHUNK_OPT=1` | 8481.0 | 1976.5 | 2.1 / 2.7 / 4.7 | — | 0 / 0 |
+| q1b | `PF_CHUNK_OPT=1 STRETCH=8192` | 9267.0 | 1808.8 | 2.1 / 2.7 / 5.2 | 12/12 | 0 / 0 |
+| q2 | `GDN_FUSE=1` | 8469.0 | 1979.4 | 1.8 / 2.7 / 4.7 | — | 0 / 0 |
+| q3 | `TTFT_OPT=1` | 8488.0 | 1974.8 | — | — | 0 / 0 |
+
+q3 warm multi-turn: turn1 7,552 tokens in 5.0 s, turn2 7,570 tokens in 1.7 s (prefix adoption engaged),
+flood at conc 8 with `errs=[]`, C=4 sustained agg tok/s 82.60 / 80.42 / 75.97, VRAM peak 11,715 MiB.
+
+## Live board — parity1 (`HG_RES_ASYNC=0`, greedy 4 × 8,192 tokens, `MAXNEW=32`)
+
+| leg | levers on | greedy sha256 (first 16) | verdict |
+|---|---|---|---|
+| z0 | none | `ecf23bde38df9086` | baseline |
+| z0b | none (2nd boot) | `ecf23bde38df9086` | self-repro z0==z0b PASS |
+| z1a | `PF_CHUNK_OPT=1` | `ecf23bde38df9086` | parity vs z0 PASS |
+| z1b | `PF_CHUNK_OPT=1 STRETCH=8192` | `ecf23bde38df9086` | parity vs z0 PASS |
+| z1bb | same as z1b (2nd boot) | `ecf23bde38df9086` | self-repro z1b==z1bb PASS |
+| z2 | `GDN_FUSE=1` | `ecf23bde38df9086` | parity vs z0 PASS |
+| z3 | `TTFT_OPT=1` | `ecf23bde38df9086` | parity vs z0 PASS |
+
+Full baseline sha256 `ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f`. Warm-turn
+adoption z0 vs z3 PASS (turn2 sha `7ef6bfbb72940a2e83df364d12130e69574665c1203c3bcfa091d9873203fef6`
+identical) — this is the A-P3 checkpoint-corruption scenario (a >7,168-token prompt followed by a warm
+follow-up turn) and it now matches the baseline byte-for-byte with `TTFT_OPT=1`.
+
+## Live board — combo1 (combined winners, shipped posture)
+
+No lever won on speed, so "winners" here means the levers that are at worst neutral and clear every
+safety bar. w0 is the shipped-posture control, added because q0 ran no C=4 leg and the combo numbers
+otherwise have nothing to be compared against.
+
+| leg | levers on | C=4 sustained agg tok/s (3 reps) | median | needles | flood errs | VRAM peak MiB | refused / leaks |
+|---|---|---|---|---|---|---|---|
+| w0 | none | 78.20 / 85.99 / 81.59 | 81.59 | — | [] | 11,643 | 0 / 0 |
+| w1 | `GDN_FUSE=1 TTFT_OPT=1` | 77.43 / 78.27 / 80.75 | 78.27 | 12/12 | [] | 11,645 | 0 / 0 |
+| w2 | all three | 85.87 / 86.36 / 81.25 | 85.87 | — | [] | 11,643 | 0 / 0 |
+
+The 128K guard is engaged in every boot: `hydragen serve basinkv: on=1 host_mib=2048 hot_tok=16384
+spill_after=24576`, and the needle suite reaches 123,083-token prompts at 50% and 90% depth (12/12 found
+on q1b and w1).
+
+## Board verdict
+
+- `perf1` `VERDICT: PASS` rc=0, `parity1` `VERDICT: PASS` rc=0, `combo1` `VERDICT: PASS` rc=0.
+- No M9-A lever is a measured win at these shapes on this rig. `PF_CHUNK_OPT` alone is a wash on PRIME
+  (−0.13% TTFT) and costs +0.3 s on the 2K standalone; `STRETCH=8192` is a measured regression
+  (PRIME +9.1% TTFT, −8.4% prefill tps; 16K standalone +0.5 s ≈ +11%); `GDN_FUSE` is −0.27% TTFT /
+  +0.28% tps on PRIME and identical on standalone; `TTFT_OPT` is −0.05% TTFT with warm-turn adoption
+  engaged. C=4 sustained medians (w0 81.59, w1 78.27, w2 85.87) sit inside the rep-to-rep spread of the
+  control alone (78.20–85.99), so no combination claim is supportable.
+- Safety bars are clean everywhere: `refused/refused_bulk/refused_vram/refused_sla = 0`, `leaks 0`,
+  `spin_wait_nodes 0`, `split_violations 0`, `clearing_error_lines 0`, `agi_400_lines 0`,
+  `procs_after 0`, md5 pinned before and after every leg.
+- Per the flag law in `engine/AGENTS.md` ("change a default only where you measured it faster"), nothing
+  on this board qualifies for a default-ON flip. All five levers stay default OFF in
+  `engine/include/hydragen/hg_env.hpp`. HOLD: no merge, no default change.
+
+## Follow-up entry (banked by the coordinator, verbatim)
+
+> underlying --no-residency bulk_close failure with your forensic trigger - fill_expert_tier succeeded 2/2
+> BEFORE vram_guard shrank tier 3792->3597 (serve-i1-hit1.log:156,:253) then failed with
+> fill_slot_blocking: invalid argument on EVERY bulk_close AFTER the shrink (:352,:450), decode hit rate
+> dropping to 46-52 pct; suspect ExpertCache::shrink_segments vs off_[]/mapped_bytes_/layer_lo_ boundary
+> interaction when restore_expert_tier takes the --no-residency model_->fill_expert_tier path after VMM
+> shrink.
+
+Line numbers in that entry cite an older copy of the log. In the fresh `9bd88794`-era legs the successful
+refills are at `serve-i1-hit1.log:158` and `:255` (1,175 slots in 100.6 / 100.0 ms, `tier live again: 1`),
+the guard shrinks at `:662`/`:663` (`6316 -> 6250 MiB, 3792/3760 live slots`, then
+`6250 -> 5942 MiB, 3760/3597 live slots`), and the failures at `:354` and `:756` (`v2 tele bulk_close:
+2.2-2.3 ms (tier live again: 0)`), with decode hit rate falling to 43.55–49.33%. The same two shrinks
+appear in both probe legs and ZERO times across all eight G2 legs, which is why the failure is
+probe-posture-only.
+
+Third breadcrumb detail (folded in per the ruling, confirmed by reading `bulk_prefill.cpp`): the
+`bulk_close` refill sites at `:951`, `:996` and `:1065` do `if (!model_->fill_expert_tier(err)) return
+false;` and only reach `tier_borrowed_ = false;` at `:1006` on the success path, so a failed refill returns
+with `tier_borrowed_` still set while the tier is not live. That is consistent with the observed
+`ensure_vram_headroom` no-op and the skipped scratch free on the post-failure path. This is a code reading,
+not a runtime measurement.
+
+## Disclosures (Phase 3)
+
+- The A-GI zero-clearing-lines clause is not met literally as written on the `--no-residency` probe
+  posture (1 line per leg); the amended clause ratified in `msg_4b042c80b955` is what the board enforces,
+  and it is met (0 on all 15 residency=ON legs). The re-setter of the residual code 1 is not located.
+- Harness defect, mine: the first board launch of `perf1` died because a `server.py` wrapper left behind by
+  the earlier interrupted run kept port 8181 bound; the boot-wait loop then burned its full 600 s before
+  failing the leg (726 s lost). Fixed by adding a pre-boot port-free check that fails fast and names the
+  cause, and by extending `m9a2_stop.sh` to kill stale `server.py` wrappers and report port state. The
+  failed artifact is kept as `logs/board-perf1-q0-portfail.json`, not deleted.
+- The `combo1` plan and the w0 control were added by me during the board (the GO named a combined-winners
+  stage but no shipped-posture C=4 control; without it the combo C=4 numbers are ungradeable).
+- Windows `W1-Rel` exe md5s are not stable across rebuilds of identical sources, so that leg is a
+  compile/link check only.
+- No engine file was edited after `9bd88794`; the board ran on the frozen bytes and the tree stayed
+  dirty=0.
+
+## Evidence index (Phase 3 additions, ms01 `/var/tmp/m9a-logs/live1/`)
+
+- `m9a2_board2.sh` / `m9a2-board2.out` / `m9a2-board3.out`, `STATUS5.txt`
+  (`STAGE g1/g2/agi` earlier, `STAGE perf1 rc=0`, `STAGE parity1 rc=0`, `BOARD2-OK`)
+- `m9a2_board3.sh` / `m9a2-board4.out`, `STATUS6.txt` (`STAGE combo1 rc=0`, `BOARD3-OK`)
+- `stage-1-g1c.log`, `stage-2-g2c.log`, `stage-agi3.log`, `stage-perf1.log`, `stage-parity1.log`,
+  `stage-combo1.log`
+- `logs/board-perf1.json`, `logs/board-parity1.json`, `logs/board-combo1.json`,
+  `logs/board-perf1-q0-portfail.json`, `logs/needles-q1b.txt`, `logs/needles-w1.txt`,
+  `logs/{q0,q1a,q1b,q2,q3,z0,z0b,z1a,z1b,z1bb,z2,z3,w0,w1,w2}.{eng,boot}.log`,
+  `logs/ag-*.json`, `logs/traces-*.jsonl`, `logs/clamp-*.txt`
+- `m9a2_perf.py` (md5 `8a9c19144d80f9d6a9131b0e7b3e7635` with the port fast-fail), `m9a2_stop.sh`
+- `agi/serve-i1-hit1.log`, `agi/serve-i2-hit0.log` (frozen-binary probe legs, `bulk_close_failed=2
+  clearing=1 stale=0 gather_indexer_failed=0`)
+
