@@ -494,8 +494,6 @@ struct Slot {
     // prompt of this conversation re-arms the SAME allocation instead of paying cudaHostAlloc inside the
     // time-to-first-token span.  0 = nothing cached, which is the shipped state.  end_slot frees the buffer.
     int64_t df_taps_cap = 0;
-    // §541 M9-A ITEM 4 (A-P3): the bulk-end checkpoint deferred past the first flushed token.
-    bool ck_bulk_end_pending = false;
     int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
     // §345 M4-3B: SpecPilot per-slot state.  sp_cool is the selective-draft cooldown: a draft round whose
     // first pick's confidence fell under the honest S_req(T=C->C+1) threshold skips the full draft_launch
@@ -1953,9 +1951,28 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     // allocation cached on the slot (df_taps_cap > 0), and it is freed here, so the exit census's leaks term
     // still reads 0.  With the lever off df_taps_cap is always 0 and this is the shipped line.
     if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
-    // (df_taps_cap and ck_bulk_end_pending ride the r = Slot{} below: a reset slot caches nothing.)
+    // (df_taps_cap rides the r = Slot{} below: a reset slot caches nothing.)
     r = Slot{};
     r.active = false;
+    // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF) review fix (2): a tier restore deferred past
+    // Token-1 is normally paid by the row that emits that token, or by the pass-level flush before the next
+    // bulk pass opens the tier.  Neither is guaranteed: this slot can be cancelled (STOP/BSTOP), error out, or
+    // hand back before its first token, and the next prompt can be small enough never to open a bulk pass -
+    // the tier would then stay released for the rest of the process.  With no active slot left, pay the owed
+    // half HERE, before the §336-B2 grow-back below reads the mapped tier.  Unset: one false test.
+    if (E.tier_restore_deferred) {
+        bool any_active = false;
+        for (const auto& s2 : E.slots) if (s2.active) { any_active = true; break; }
+        if (!any_active) {
+            std::string ferr;
+            const bool okf = E.hook.bulk_finish_tier_restore(E.ex.stream(), ferr);
+            E.tier_restore_deferred = false;
+            pp_refresh_b(E);   // §351 refresh point (c): the restore moved the owner's residency map
+            if (!okf)
+                std::fprintf(stderr, "hydragen serve bulk: the tier restore owed by a closed slot failed: %s\n",
+                             ferr.c_str());
+        }
+    }
     // §336-B2: bidirectional expert-tier elasticity.  The §336-A guard only ever SHRINKS the tier; these lines
     // are the other direction.  Once the wave that squeezed the card has drained (at most one stream still
     // active), the KV pool's parked chunks are handed to the DRIVER (`release_free` - parked bytes are invisible
@@ -2684,14 +2701,17 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fflush(stdout);
     }
     if (r.pos == boundary && !r.keys.empty()) {
-        // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the bulk-end checkpoint is a full host copy of
-        // the stream's state (state_bytes: ~85 MB at 22K-token depth) and the shipped path pays it HERE, at the
-        // end of the pass - i.e. between the last bulk chunk and the first token.  With the lever on it moves
-        // to the first row that emits a token (see the ck_bulk_end_pending hook in the emit path): the slot is
-        // still live there, its state is still resident, and the checkpoint still exists before any end_slot
-        // path can run.  Unset: this is the shipped save.
-        if (hg_m9a_ttft_opt()) r.ck_bulk_end_pending = true;
-        else ck_save(E, r, "bulk-end");
+        // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF) review fix (1): the bulk-end checkpoint stays
+        // HERE, at the pass boundary, with the lever on or off.  Deferring it to the first emitted token was a
+        // correctness bug, not a saving: by then run_window has executed the cell at `boundary` and flushed
+        // Token-1, so the live GDN/PLE state has advanced to pos_next = boundary + 1 while the save files it
+        // under the key for `boundary` - a warm turn of the same conversation restores state one token ahead of
+        // its key and re-feeds the boundary token.  And the shipped save is already off the hot lane: with
+        // HG_STATE_IO=1 (default ON) ck_save forks the D2H onto E.state_io.io_stream() (save_state_async,
+        // :1369-1375) and only the adoption waits it via ck_block_ready.  So there was no TTFT cost to move and
+        // a silent multi-turn corruption to gain.  Parts (a) ckpt_free reuse, (b) the cached pinned tap buffer
+        // and (c) the split bulk_close keep the lever's three real wins.
+        ck_save(E, r, "bulk-end");
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
     // window path still owes (the unabsorbed tail, if any) arrive through the window feed rule instead.
@@ -4297,11 +4317,12 @@ bool run_window(Engine& E) {
                 std::printf("BT %d %d\n", r.id, (int) best);
             }
             std::fflush(stdout);
-            // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the two costs the bulk pass handed forward
-            // now that the first token is on the wire.  The token the client waits for has been flushed, the
-            // slot is still live, and its state is still resident - so the bulk-end checkpoint's host copy and
-            // the expert tier's grow+refill both run HERE rather than inside the time-to-first-token span.
-            // Neither flag is ever set unless the lever moved it, so an unset lever never enters this block.
+            // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the one cost the bulk pass handed forward.
+            // The token the client waits for has been flushed, the slot is still live, and its state is still
+            // resident - so the expert tier's grow+refill runs HERE rather than inside the time-to-first-token
+            // span.  (The bulk-end checkpoint is NOT deferred: review fix (1) put it back at the pass boundary,
+            // where its key matches its state.)  The flag is never set unless the lever moved it, so an unset
+            // lever never enters this block.
             if (E.tier_restore_deferred) {
                 std::string rerr;
                 const double rt0 = now_ms();
@@ -4323,10 +4344,6 @@ bool run_window(Engine& E) {
                                  rerr.c_str());
                     std::fflush(stderr);
                 }
-            }
-            if (r.ck_bulk_end_pending) {
-                r.ck_bulk_end_pending = false;
-                ck_save(E, r, "bulk-end-defer");
             }
             if (eos && !r.ignore_eos) { log_eos_stop(r, best, fed); end_slot(E, r, "stop"); continue; }   // the wrapper's word for a natural stop (v1 law)
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
