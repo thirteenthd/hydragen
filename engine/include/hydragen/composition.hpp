@@ -90,6 +90,20 @@ int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
 /// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
 int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
 
+/// §541 (M9-A ITEM 1, A-GI): the tolerated-probe law, in code.  CUDA records EVERY non-success return in the
+/// calling thread's last-error slot, and a successful call never clears it.  So a probe that deliberately
+/// tolerates a non-success answer - `cudaEventQuery`/`cudaStreamQuery` asked only "is it done yet", and
+/// `cudaErrorNotReady` is the expected answer for work still moving - leaves that code PENDING until the next
+/// `cudaGetLastError()`.  In this engine the next one is usually a kernel wrapper's success test
+/// (v2_kernels.cu), where a stale 600 reads as "the launch failed": that is the A-GI 400
+/// (`begin_window: gather_indexer failed`) with nothing wrong on the stream.  Every tolerated probe in the
+/// engine wraps its call in this.  It consumes the code the probe itself created and returns `q` unchanged,
+/// so the call site still reads as a test.
+inline cudaError_t hg_query_take(cudaError_t q) {
+    if (q != cudaSuccess) (void) cudaGetLastError();
+    return q;
+}
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
