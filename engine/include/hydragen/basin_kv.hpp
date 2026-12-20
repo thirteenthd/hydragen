@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "hydragen/paged_kv.hpp"
@@ -53,10 +54,19 @@ public:
         int64_t peak_kv_chunks = 0;     ///< high-water of the KV pool's held chunks, sampled at spill points
         int64_t chunk_bytes = 0;        ///< the chunk size that figure is quoted in
         int64_t leaks = 0;              ///< host slots still held at close
+        // ---- M9-B B1 (HG_M9B_BASIN_DEDUP): appended, never reordered.  Existing parsers read the fields
+        // above by position; these four are 0 in every posture that does not arm the dedup path, so the
+        // shipped census line keeps its shape and its values.
+        int64_t hits = 0;               ///< find_or_alloc lookups that found the key already resident
+        int64_t dup_avoided = 0;        ///< logical pages whose D2H was skipped (0 bytes moved, refcount++)
+        int64_t evictions = 0;          ///< refcount==0 cached slots repurposed for a new key (slot_gen bumped)
+        int64_t cached_pages = 0;       ///< keyed slots resident RIGHT NOW with refcount==0 (LRU-eligible)
     };
 
     /// `budget_bytes` 0: refuse to arm - the arena stays closed, allocates nothing, and reports zeros.
-    bool open(const KvPageGeometry& geo, int64_t budget_bytes, std::string& err);
+    /// `dedup` (M9-B B1, HG_M9B_BASIN_DEDUP): content-addressed refcounted slots.  Default false keeps the
+    /// shipped slot law exactly: one slot per spill, released back to the free list, no key, no refcount.
+    bool open(const KvPageGeometry& geo, int64_t budget_bytes, std::string& err, bool dedup = false);
     /// Frees the arenas.  Returns the number of host slots a stream was still holding (the leak figure),
     /// and records it in the census so the exit line can print it after close too.
     int64_t close();
@@ -69,13 +79,85 @@ public:
     /// §385 (Option D): has this arena spilled even one page in its lifetime?  Process-scope and monotonic - the
     /// census is not zeroed between windows - so a hook that sees true here never goes back to the HOST=false
     /// graph posture.  That is the whole point: the graph upgrade below happens at most once per hook lifetime.
-    bool ever_spilled() const { return census_.pages_spilled > 0; }
+    /// M9-B B3 extends the predicate to `populated_`: a page filled straight out of the StateIO tier (a fresh
+    /// boot that restored a boundary deeper than the spill line, with no device->host copy ever run) is just as
+    /// host-resident as a spilled one, and decoding it against the HOST=false graph would read slot -1.
+    bool ever_spilled() const { return census_.pages_spilled > 0 || populated_; }
 
     /// One host slot for one logical page.  -1 when the arena is full: the caller stops spilling and the
     /// page stays in VRAM, which is the safe direction (a spill that cannot be served is never an error).
     long long alloc();
+    /// Give one holder's reference back.  Shipped posture: the slot goes straight to the free list.  Under
+    /// HG_M9B_BASIN_DEDUP the slot's refcount drops by one, and at 0 a KEYED slot keeps its bytes resident
+    /// (LRU-eligible, `cached_pages`) instead of being handed to the free list - that residency is what makes
+    /// the next stream's identical page a hit rather than a copy.  A cached slot is NOT a leak; only a slot
+    /// still at refcount > 0 at close() is.
     void release(long long h);
+
+    // ---- M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): the host<->host bridge to the StateIO tier ----
+    //
+    // A spilled page already lives in mapped host RAM, so moving it to the StateIO tier - or bringing a
+    // restored page back - is a memcpy, never a CUDA transfer.  Both directions run on the SERVE MAIN LANE
+    // (the arena's thread law): the StateIO worker is handed finished packed blocks and never touches this
+    // object.  The block layout is HostPagePool's: the five components [K|V|KS|VS|Idx] at the geometry's
+    // comp_stride offsets, one block per (logical page, QSA layer).
+
+    /// Copy one (layer) slice of a host slot into a packed block.  `expected_gen` is checked (§358(b)): a slot
+    /// whose incarnation changed since the caller looked it up is refused, not read.  A slot no holder owns is
+    /// refused too - it can be LRU-evicted at any moment, and a torn page on the disk tier is worse than a
+    /// page that never spilled.
+    bool pack_layer_page(long long h, uint64_t expected_gen, int layer, uint8_t* dst) const;
+
+    /// The mirror: fill one (layer) slice of a host slot from a packed block, arming ever_spilled() so the hook
+    /// picks the HOST=true instantiation even on a boot that never copied a page out.
+    bool populate_layer_page(long long h, int layer, const uint8_t* src);
     bool valid(long long h) const { return on_ && h >= 0 && h < max_pages_ && held_[(size_t) h] != 0; }
+
+    // ---------------------------------------------------------------- M9-B B1 (HG_M9B_BASIN_DEDUP)
+    // Content-addressed, refcounted host slots.  The key is the logical page's PREFIX-CHAIN key - the exact
+    // `r.keys[i]` the VRAM radix already computes with PrefixRadixIndex::seal_key, which covers all n_qsa QSA
+    // layers of that page (one BasinKV slot is one logical page across every layer, so one key names it).
+    // Two streams that sealed the same tokens hold the same key, so the second one shares the resident slot
+    // instead of paying a second D2H of the same bytes.
+    //
+    // THE PUBLISH-AFTER-COPY LAW: a miss allocates the slot UNKEYED (refcount 1, has_key false); the key is
+    // bound only once the copy has succeeded.  A failed copy returns the unkeyed slot to the free list, so a
+    // half-written slot can never be handed to another stream.
+    //
+    // THE ANTI-ALIASING LAW (§358(b), same shape as PagedKvPool::slot_gen): every slot carries a monotonic
+    // generation, bumped when a refcount==0 cached slot is evicted and repurposed for a new key.  A holder
+    // that names {h, gen} cannot pin a later incarnation of the same physical slot: add_ref(h, stale_gen)
+    // refuses.  A slot at refcount > 0 is NEVER evicted, repurposed or freed.
+    bool dedup_enabled() const { return dedup_; }
+
+    /// HIT: the key is resident - refcount++, evictable-LRU removal on the 0->1 edge, `out_hit` true, and
+    /// `census_.hits` / `census_.dup_avoided` count the copy that did not happen.  MISS: hands back an
+    /// UNKEYED slot (refcount 1) for the caller to fill and then publish, evicting the LRU refcount==0
+    /// cached slot when the free list is empty.  FALSE: the arena is closed, the dedup posture is off, or
+    /// every slot is pinned (refcount > 0) - the caller keeps the page in VRAM, the safe direction.
+    bool find_or_alloc(uint64_t key, long long& out_h, uint64_t& out_gen, bool& out_hit);
+
+    /// Bind `key` to the slot the caller just filled.  Refuses (leaving the slot unkeyed and still owned by
+    /// the caller) on a generation mismatch, and if the key somehow already names ANOTHER slot the copy stays
+    /// valid but unshared - never a second key for one slot, never a lost page.
+    bool publish_key(uint64_t key, long long h, uint64_t expected_gen);
+
+    /// Take an extra reference on a slot the caller already names, generation-checked.  False = the slot is
+    /// gone, out of range, or a different incarnation (`slot_gen(h) != expected_gen`).
+    bool add_ref(long long h, uint64_t expected_gen);
+
+    /// Look a key up and pin it in one step (the adopt path's acquire).  False = not resident.
+    bool lookup_and_pin(uint64_t key, long long& out_h, uint64_t& out_gen);
+
+    uint64_t slot_gen(long long h) const {
+        return on_ && h >= 0 && h < max_pages_ ? slot_gen_[(size_t) h] : 0ull;
+    }
+    int32_t refcount(long long h) const {
+        return on_ && h >= 0 && h < max_pages_ ? refs_[(size_t) h] : 0;
+    }
+    bool keyed(long long h) const {
+        return on_ && h >= 0 && h < max_pages_ && has_key_[(size_t) h] != 0;
+    }
 
     /// Copy one logical page's five components, for every QSA layer, out of the VRAM arena into host slot
     /// `h`.  `pages[qi]` are the pool page ids the stream sealed at that logical index; every one must be
@@ -97,8 +179,13 @@ public:
 
 private:
     int64_t offset(int layer, KvComp comp) const;   ///< byte offset of that arena inside the block
+    void unkey_locked(long long h);                 ///< drop a slot's key + generation bump (eviction)
+    void lru_push(long long h);                     ///< a keyed refcount==0 slot becomes evictable
+    void lru_erase(long long h);                    ///< it stopped being evictable (a holder took it)
 
     bool on_ = false;
+    bool dedup_ = false;                            ///< M9-B B1 posture, fixed at open()
+    bool populated_ = false;                        ///< M9-B B3: a slot was filled straight from the StateIO tier
     KvPageGeometry geo_{};
     int64_t max_pages_ = 0;
     int64_t bytes_per_page_ = 0;                    ///< one logical page, all layers, all five comps
@@ -107,6 +194,16 @@ private:
     uint8_t* dev_ = nullptr;                        ///< the same block, device view (UVA: the same address)
     std::deque<long long> free_;
     std::vector<uint8_t> held_;
+    // M9-B B1: the content-addressed layer.  `held_` keeps its shipped meaning (the slot is out of the free
+    // list); `refs_` counts the holders on top of that, and a keyed slot at refs_==0 sits in `cached_lru_`
+    // with its bytes intact until an eviction repurposes it.
+    std::vector<int32_t> refs_;                     ///< slot -> refcount (0 while unkeyed/cached)
+    std::vector<uint64_t> slot_gen_;                ///< slot -> incarnation, bumped on repurpose (§358(b))
+    std::vector<uint64_t> key_;                     ///< slot -> prefix-chain key (valid iff has_key_)
+    std::vector<uint8_t> has_key_;
+    std::vector<uint8_t> in_lru_;                   ///< slot is in cached_lru_ (keyed && refs_==0)
+    std::deque<long long> cached_lru_;              ///< evictable slots, oldest touch first
+    std::unordered_map<uint64_t, long long> by_key_;
     std::vector<int64_t> off_;                     ///< [layer * kCompCount + comp] -> byte offset in the block
     Census census_{};
 };

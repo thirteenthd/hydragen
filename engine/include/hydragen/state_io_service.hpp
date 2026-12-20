@@ -109,6 +109,11 @@ public:
         int64_t pages_spilled = 0, pages_restored = 0, pages_dedup_host = 0;
         int64_t bytes_d2h = 0, bytes_h2d = 0, disk_write_bytes = 0, disk_read_bytes = 0;
         int64_t checksum_fails = 0, leaks = 0;
+        // M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): pages that crossed between the BasinKV host arena and this
+        // tier without any CUDA transfer.  Appended at the END so every shipped field keeps its position, and
+        // all zero unless the hybrid levers were armed.
+        int64_t pages_spilled_direct_host = 0, bytes_direct_host = 0;
+        int64_t pages_restored_host_arena = 0, bytes_host_arena = 0;
     };
 
     bool open(const KvPageGeometry& geo, const Config& cfg, std::string& err);
@@ -135,7 +140,8 @@ public:
                           const std::vector<PageId>& pages, const std::vector<uint64_t>& keys,
                           int64_t logical_tokens,
                           char* state_block, int64_t state_bytes, bool state_pinned,
-                          int64_t pos_next);
+                          int64_t pos_next,
+                          const std::vector<uint8_t*>& host_blocks = {});
 
     /// The read half: walk the token page chain to `upto`, find the deepest boundary with a manifest
     /// (RAM or --park disk) whose every page is present (host RAM or disk file).  Strict read-side
@@ -155,8 +161,21 @@ public:
     /// host RAM, or from a verified disk read into a temporary block).  out_pages is parallel to
     /// r.page_keys; the caller registers each with PrefixRadixIndex::seal_page.  Bails (releasing every
     /// slot it minted) if the pool refuses a page.
+    /// M9-B B3: `skip_logical` leaves the oldest N logical pages unrestored - the hybrid restore takes those
+    /// into the BasinKV host arena instead - and out_pages then covers the remaining
+    /// (logical_pages - skip_logical) * n_qsa entries in order.  0 (the default) is the shipped call.
     bool restore_pages(PagedKvPool& kv, const Restore& r, cudaStream_t dst_stream,
-                       std::vector<PageId>& out_pages);
+                       std::vector<PageId>& out_pages, int64_t skip_logical = 0);
+
+    /// M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): fetch ONE page's packed bytes into a caller-owned buffer
+    /// (host RAM tier first, then the verified --park artifact), WITHOUT minting a VRAM slot.  This is the
+    /// read half of the hybrid restore: the serve main lane copies the bytes straight into a BasinKV host
+    /// arena slot, so the page never costs the card any VRAM and the worker never touches the arena.
+    /// `dst` must hold packed_bytes() bytes; `from_disk` reports which tier answered.
+    bool fetch_packed_page(uint64_t hash, int32_t layer, uint8_t* dst, bool& from_disk);
+
+    /// M9-B B3: the size of one packed page block, so a caller can allocate its own staging buffer.
+    int64_t packed_bytes() const { return host_.packed_bytes(); }
 
     /// Disk-path helpers, public for the unit tests (they build artifacts by hand and corrupt them).
     std::string page_file_path(uint64_t hash, int32_t layer) const;
@@ -192,6 +211,11 @@ private:
         std::vector<PageId> pages;                    // pages actually copied (claims held)
         std::vector<Hash64PageKey> page_keys;         // parallel
         std::vector<uint8_t*> blocks;                 // parallel destination blocks
+        // M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): pages whose bytes the MAIN THREAD already packed out of the
+        // BasinKV host arena.  They need no D2H at all - the worker only files them (host tier, disk artifact,
+        // manifest), which is what keeps the worker from ever touching the arena (the thread-safety law).
+        std::vector<uint8_t*> host_blocks;            // owned by the job once accepted
+        std::vector<Hash64PageKey> host_block_keys;   // parallel
         std::vector<uint64_t> all_keys;               // the manifest's interleaved key list
         int64_t n_logical = 0, n_qsa = 0, pos_next = 0;
         char* state_block = nullptr;                  // owned once the spill is accepted

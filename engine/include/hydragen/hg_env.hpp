@@ -132,4 +132,21 @@ inline bool hg_basinkv_on() { return hg_env_bool("HG_BASINKV", true); }
 inline std::string hg_host_expert_mode() { return hg_env_str("HG_HOST_EXPERT_MODE", "arena"); }
 inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 
+// ------------------------------------------------------------------ M9-B Phase 2 (B1-B3)
+// The M9-B BasinKV levers, ALL DEFAULT OFF.  With every HG_M9B_* unset or 0 the serve path is byte-identical
+// to `main @ b076e979`: no behavior change, no extra allocation, and every new census counter reads 0.  They
+// are declared HERE (not at the call sites) so the unit suite and the serve path grade the same predicate.
+//
+// B1: content-addressed, refcounted BasinKV host slots - a page whose content is already resident in the host
+// arena is shared (refcount++) instead of copied, so N streams over one shared prefix pay ONE D2H.
+inline bool hg_m9b_basin_dedup() { return hg_env_bool("HG_M9B_BASIN_DEDUP", false); }
+
+// B2: hybrid VRAM + BasinKV checkpointing - a spilled conversation keeps its boundary, pinning its hot pages
+// in VRAM and its spilled pages in the host arena, instead of the save being refused outright.
+inline bool hg_m9b_basin_ckpt() { return hg_env_bool("HG_M9B_BASIN_CKPT", false); }
+
+// B3: the hybrid restore - a StateIO boundary deeper than HG_BASINKV_SPILL_AFTER lands split across the host
+// arena (oldest pages) and fresh VRAM pages (hot tail) instead of being refused on a 12 GB card.
+inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYBRID_RESTORE", false); }
+
 }  // namespace hydragen
