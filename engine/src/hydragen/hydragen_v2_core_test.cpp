@@ -2336,6 +2336,147 @@ static void test_m9b_basin_hybrid() {
     std::printf("[m9b_basin_hybrid] done\n");
 }
 
+static void test_m9b_error_unwind_hygiene() {
+    // M9-B B4: the post-error contract.  A request that dies mid-page must leave every pool it touched
+    // balanced, must not leave a half-written page reachable under its key, and must not let the next request
+    // read bytes that are not its own.  This arm drives exactly the primitives end_slot(), ck_release_pages()
+    // and the B2/B3 unwind lambdas drive, and grades the leak counters of all three pools at close.
+    std::printf("[m9b_error_unwind] start\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "unwind geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    const int64_t Q = geo.n_qsa_layers, P = geo.page_tokens;
+    const int NL = 2;
+    VramPool pool;
+    CHECK(pool.open(64 * MiB, 0, err), "unwind pool: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 4096, err), "unwind kv: %s", err.c_str());
+    PrefixRadixIndex idx;
+    BasinKvHostArena b;
+    CHECK(b.open(geo, 6ll * geo.page_bytes * geo.n_qsa_layers, err, true), "unwind arena: %s", err.c_str());
+    CHECK(b.max_pages() >= NL + 2, "the arena has room to be pushed to its limit");
+
+    // (1) request A grows two logical pages, seals them through the radix, spills them into the arena, and
+    //     only then lets the VRAM half go - the lifetime law (copy out before the page is released).
+    std::vector<int32_t> toks = make_tokens(NL * (int) P, 4242u);
+    std::vector<int32_t> phys((size_t) (NL * Q), kNoPage), held((size_t) (NL * Q), kNoPage);
+    for (int64_t i = 0; i < NL; ++i)
+        for (int64_t q = 0; q < Q; ++q) {
+            phys[(size_t) (i * Q + q)] = kv.alloc_page((int) q);
+            uint8_t* p = (uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], kCompK);
+            for (int64_t x = 0; x < geo.comp_stride[kCompK]; ++x) p[x] = (uint8_t) (0x40 + i * 7 + q);
+        }
+    std::vector<uint64_t> lk((size_t) NL, 0);
+    {
+        uint64_t parent = 0;
+        for (int64_t i = 0; i < NL; ++i) {
+            for (int64_t q = 0; q < Q; ++q) {
+                bool deduped = false;
+                held[(size_t) (i * Q + q)] =
+                    idx.seal_page(kv, (int) q, parent, toks.data() + (size_t) i * (size_t) P,
+                                  phys[(size_t) (i * Q + q)], deduped);
+            }
+            parent = PrefixRadixIndex::seal_key(parent, toks.data() + (size_t) i * (size_t) P, P);
+            lk[(size_t) i] = parent;
+        }
+    }
+    std::vector<long long> hs((size_t) NL, -1);
+    std::vector<uint64_t> hg((size_t) NL, 0);
+    for (int64_t i = 0; i < NL; ++i) {
+        long long h = -1; uint64_t g = 0; bool hit = false;
+        CHECK(b.find_or_alloc(lk[(size_t) i], h, g, hit), "spill find_or_alloc page %lld", (long long) i);
+        hs[(size_t) i] = h; hg[(size_t) i] = g;
+        CHECK(b.copy_page_from_kv(kv, held.data() + (size_t) (i * Q), h, nullptr, err),
+              "spill copy page %lld: %s", (long long) i, err.c_str());
+        CHECK(b.publish_key(lk[(size_t) i], h, g), "spill publish page %lld", (long long) i);
+    }
+    for (int64_t i = 0; i < NL; ++i)
+        for (int64_t q = 0; q < Q; ++q)
+            idx.release(kv, (int) q, lk[(size_t) i], held[(size_t) (i * Q + q)]);   // basin_spill's release
+
+    // (2) a checkpoint entry takes its own ref on every host page (ck_save_body), so the stream's death must
+    //     not make the page evictable.
+    for (int64_t i = 0; i < NL; ++i)
+        CHECK(b.add_ref(hs[(size_t) i], hg[(size_t) i]), "the checkpoint pins host page %lld", (long long) i);
+    CHECK(b.census().in_use == NL, "both host slots are held after the checkpoint's pin: %lld",
+          (long long) b.census().in_use);
+
+    // (3) the error path: end_slot lets go of the slot's own refs first, exactly as the shipped unwind does.
+    for (int64_t i = 0; i < NL; ++i) b.release(hs[(size_t) i]);
+    CHECK(b.refcount(hs[0]) == 1, "the checkpoint still holds its ref after the stream died: %d",
+          (int) b.refcount(hs[0]));
+    {
+        long long nh = -1; uint64_t ng = 0; bool nhit = false;
+        CHECK(!b.find_or_alloc(0xFEED0001ull, nh, ng, nhit),
+              "an arena whose every slot is pinned refuses instead of evicting a live page");
+        CHECK(nh == -1 && b.census().evictions == 0, "the refusal allocated and evicted nothing");
+    }
+
+    // (4) the checkpoint is dropped twice - the supersede-then-shutdown shape ck_release_pages guards against.
+    //     release() is a no-op on a slot nobody holds, so the second pass cannot underflow the count.
+    for (int64_t i = 0; i < NL; ++i) b.release(hs[(size_t) i]);
+    for (int64_t i = 0; i < NL; ++i) b.release(hs[(size_t) i]);
+    CHECK(b.census().in_use == 0, "the double release did not underflow: in_use %lld",
+          (long long) b.census().in_use);
+    CHECK(b.census().cached_pages == NL, "the keyed pages stay resident as cache: %lld",
+          (long long) b.census().cached_pages);
+
+    // (5) request B re-adopts the same boundary: the same slots, the same generations, zero bytes over the bus.
+    {
+        const int64_t d2h_before = b.census().bytes_d2h;
+        for (int64_t i = 0; i < NL; ++i) {
+            long long ah = -1; uint64_t ag = 0;
+            CHECK(b.lookup_and_pin(lk[(size_t) i], ah, ag), "request B finds page %lld", (long long) i);
+            CHECK(ah == hs[(size_t) i] && ag == hg[(size_t) i],
+                  "request B gets the same slot under the same generation");
+        }
+        CHECK(b.census().bytes_d2h == d2h_before, "the reuse moved no device->host bytes");
+        CHECK(b.census().hits >= NL && b.census().dup_avoided >= NL,
+              "the reuse is counted as a dedup hit (hits %lld dup %lld)",
+              (long long) b.census().hits, (long long) b.census().dup_avoided);
+        for (int64_t i = 0; i < NL; ++i) b.release(hs[(size_t) i]);
+    }
+
+    // (6) §358(b): once a cached slot is recycled for another key, the dead request's {slot, generation} pair
+    //     must be refused - never read.  Fill the arena to force the oldest cached slot out.
+    {
+        const uint64_t old_gen = b.slot_gen(hs[0]);
+        const long long old_slot = hs[0];
+        std::vector<long long> filler;
+        for (int64_t n = 0; n < b.max_pages(); ++n) {
+            long long h = -1; uint64_t g = 0; bool hit = false;
+            if (!b.find_or_alloc(0x1000ull + (uint64_t) n * 7919ull, h, g, hit)) break;
+            filler.push_back(h);
+        }
+        CHECK(b.census().evictions > 0, "a full arena evicts a cached slot: evictions %lld",
+              (long long) b.census().evictions);
+        CHECK(!b.add_ref(old_slot, old_gen), "a stale {slot, generation} pair is refused");
+        for (long long h : filler) b.release(h);
+    }
+
+    // (7) a page whose copy failed is never reachable under its key: the slot went back unkeyed.
+    {
+        long long h = -1; uint64_t g = 0; bool hit = false;
+        CHECK(b.find_or_alloc(0xABCD1234ull, h, g, hit), "a torn page's key allocates a slot");
+        std::vector<int32_t> bad((size_t) Q, kNoPage);
+        CHECK(!b.copy_page_from_kv(kv, bad.data(), h, nullptr, err), "an unmapped page's copy fails");
+        b.release(h);
+        CHECK(!b.keyed(h), "a page whose copy failed is never published");
+        long long fh = -1; uint64_t fg = 0;
+        CHECK(!b.lookup_and_pin(0xABCD1234ull, fh, fg), "the torn page is not reachable under its key");
+    }
+
+    // (8) every pool balances at close: the error path leaked nothing.
+    const int64_t arena_leaks = b.close();
+    CHECK(arena_leaks == 0, "arena: leaks == 0 at close, got %lld", (long long) arena_leaks);
+    const int64_t kv_leaks = kv.close();
+    CHECK(kv_leaks == 0, "kv pool: nothing still claimed, got %lld", (long long) kv_leaks);
+    const int64_t pool_leaks = pool.close();
+    CHECK(pool_leaks == 0, "vram pool: nothing outstanding, got %lld", (long long) pool_leaks);
+    std::printf("[m9b_error_unwind] done\n");
+}
+
 // §358 (a): Gate 1 arm for the gdn_fast tile plan.  pf_gdn_tile_nb lives in bulk_prefill.cpp and the shipped
 // gdn_fast loop calls it per tile, so these CHECKs grade the SHIPPED decision function, not a copy of it.
 // The 352 Gate 4 boot error was a 48-row final tile (18,480 = 9*2048 + 48) refused by mm_native_f16.
@@ -2771,6 +2912,7 @@ int unit_tests() {
     test_m9b_basin_dedup();          // M9-B B1 (HG_M9B_BASIN_DEDUP): content-addressed refcounted host slots
     test_m9b_basin_ckpt();           // M9-B B2 (HG_M9B_BASIN_CKPT): the hybrid checkpoint's hold on host pages
     test_m9b_basin_hybrid();         // M9-B B3: the arena <-> StateIO page bridge, both directions
+    test_m9b_error_unwind_hygiene(); // M9-B B4: the post-error unwind leaves all three pools balanced
     test_m2c_host_experts();
     test_paged_kv_slot_gen();
         test_m9s_paged_kv_reuse();
