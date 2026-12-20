@@ -123,6 +123,13 @@ long long BasinKvHostArena::alloc() {
 
 void BasinKvHostArena::release(long long h) {
     if (!on_ || h < 0 || h >= max_pages_ || held_[(size_t) h] == 0) return;
+    if (dedup_ && refs_[(size_t) h] <= 0) {
+        // A slot at refs_ == 0 is ALREADY released: keyed, it sits in the LRU as cache; unkeyed, it is back on
+        // the free list.  A second let-go must be inert - PagedKvPool::release_page's law for a page released
+        // twice ("counted, never a phantom free").  Falling through below would push a resident, still-keyed
+        // slot onto the free list and drive in_use negative: the corruption the B4 guard arm exists to catch.
+        return;
+    }
     if (dedup_ && refs_[(size_t) h] > 0) {
         // M9-B B1: one holder lets go.  At 0 a KEYED slot keeps its bytes resident and becomes the LRU
         // eviction candidate; an unkeyed one (a copy that never published) goes straight back to the pool.

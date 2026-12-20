@@ -2006,6 +2006,7 @@ static void test_m9b_basin_dedup() {
         // The leak law: every holder lets go, the keyed slots stay resident as cache, and a cached slot is
         // NOT a leak - only a slot a holder still owns at close() is.
         for (long long s : held_slots) b.release(s);
+        b.release(h1);   // add_ref above made a SECOND holder on the recycled slot: both let go
         CHECK(b.census().in_use == 0, "no slot is held at close: %lld", (long long) b.census().in_use);
         CHECK(b.census().cached_pages == 4, "every keyed slot is cached, not destroyed: %lld",
               (long long) b.census().cached_pages);
