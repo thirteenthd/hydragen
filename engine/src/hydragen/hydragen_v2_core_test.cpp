@@ -928,7 +928,7 @@ static void test_m9a_agi_gather_hygiene() {
     // validation, so they cannot poison the context: a HostToDevice copy whose source is a DEVICE address, and
     // an async copy on a bogus stream.  Each must report its own site AND leave the thread slot clean.
     {
-        ExpertCache xc;
+        strata::core::ExpertCache xc;
         std::string xerr;
         CHECK(xc.open(2, 1, 2, 4096, xerr), "the tiny expert cache opens: %s", xerr.c_str());
         if (xc.valid()) {
