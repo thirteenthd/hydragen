@@ -2603,7 +2603,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             StreamCtx& c = sm().at(rows_[t].stream_id);
             if (!c.idx_dirty) continue;
             for (int64_t qi = 0; qi < n_qsa_; ++qi) {
-                if (!gather_indexer(c, qi, rows_[t].pos, s)) {
+                if (!gather_indexer(c, qi, rows_[t].pos, s, rows_[t].stream_id)) {
                     err = "begin_window: gather_indexer failed";
                     return false;
                 }
@@ -2659,7 +2659,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
     return true;
 }
 
-bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
+bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s,
+                                     int64_t stream_id) {
     const int64_t n_bid = pos / sh_.idx_block;          // sealed blocks behind this token
     if (n_bid <= 0) return true;
     // The slot table is 64-CELL granular, one entry per pool page, and the co-paged IDX arena strides by the
@@ -2676,8 +2677,22 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
     // shipped gather.
     const uint16_t* host_idx = (basin_ && basin_->on() && c.basin_spilled > 0)
                                    ? basin_->dev_idx((int) qsa_i) : nullptr;
-    return v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim, (int) rows_per_page, s,
-                               host_idx, basin_idx_reads_);
+    const bool ok = v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim,
+                                        (int) rows_per_page, s, host_idx, basin_idx_reads_);
+    if (!ok) {
+        // §541 A-GI: the wrapper printed the CUDA code (and whether it was already pending on entry); this
+        // line names WHICH stream and WHICH QSA layer asked for the gather, so a fault caught inside a
+        // coalesce wave can be tied to the segment that produced the state.  Failure path only.
+        std::fprintf(stderr, "gather_indexer: FAILED stream=%lld qsa_i=%lld pos=%lld n_bid=%lld "
+                             "rows_per_page=%lld slot_slots=%lld idx_dim=%lld pt=%p arena=%p dense=%p "
+                             "host_idx=%p stream=%p\n",
+                     (long long) stream_id, (long long) qsa_i, (long long) pos, (long long) n_bid,
+                     (long long) rows_per_page, (long long) c.slot_slots, (long long) sh_.idx_dim,
+                     (const void*) pt, (const void*) arena, (void*) dense,
+                     (const void*) host_idx, (void*) s);
+        std::fflush(stderr);
+    }
+    return ok;
 }
 
 // §375 discriminator (3): the probe needs the row the gather actually produced, plus the same law the gather
@@ -2873,7 +2888,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             // §337 (1): with the lazy gather on, begin_window already pulled this stream's sealed blocks into the
             // dense copy (once, when it was dirty).  With it off this is the 811df2e1 site, unchanged.
             if (!idx_lazy_gather_ &&
-                !gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
+                !gather_indexer(c, qsa_i, rows_[r].pos, s, rows_[r].stream_id)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
         }
