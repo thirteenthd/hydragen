@@ -132,4 +132,22 @@ inline bool hg_basinkv_on() { return hg_env_bool("HG_BASINKV", true); }
 inline std::string hg_host_expert_mode() { return hg_env_str("HG_HOST_EXPERT_MODE", "arena"); }
 inline bool hg_specpilot_on() { return hg_env_bool("HG_SPECPILOT", false); }
 
+// ------------------------------------------------------------------ M9-A prefill lane (§541)
+// Every lever in this block is OPT-IN and default OFF: with none of these set, the engine's decision path is
+// the shipped one, byte for byte (the §541 G2 toggle-OFF arms grade that against the 8c14097c/5994c3dc banks).
+//
+// ITEM 2 (A-P1): the fused cross-layer ring streams the whole 48 x 512 blob set per chunk whatever the row
+// count (bulk_prefill.cpp:496-502), so a 1.3K-2.4K remainder chunk pays ~36-38 GiB of PCIe for rows the
+// routed wave arm serves out of the borrowed tier tail.  The shipped floor is HG_PF_FUSED_MIN_ROWS=1024; this
+// lever raises the floor to the §334-C1 measured wash point (1,024 rows +48.0% worse on the ring, 2,048
+// +9.9%, 3,072 a wash, 4,096 -3.3% better), so the remainder chunks take the wave arm.  The sign is a
+// posture question, not a settled one: §336-B1 promoted 1,024 because with the zero-copy tail borrow the ring
+// looked dominant at every width, so this lever exists to be measured, and it is graded same-shape at a fixed
+// 7,168 chunk where no window shape changes (0.000e+00 against B0).
+// The stretch is a SEPARATE knob and default 0: raising the per-chunk row cap changes the window shape, so it
+// is graded by 12/12 needles + self-repro across boots + quality sanity, never as a same-shape arm.
+inline bool hg_m9a_pf_chunk_opt() { return hg_env_bool("HG_M9A_PF_CHUNK_OPT", false); }
+inline long long hg_m9a_pf_chunk_min_rows() { return hg_env_i64("HG_M9A_PF_CHUNK_MIN_ROWS", 3072); }
+inline long long hg_m9a_pf_chunk_stretch() { return hg_env_i64("HG_M9A_PF_CHUNK_STRETCH", 0); }
+
 }  // namespace hydragen

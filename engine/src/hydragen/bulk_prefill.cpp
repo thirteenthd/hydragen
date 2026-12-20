@@ -501,6 +501,15 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     // the pass, the 3-arm board made the ring arm strictly dominant at every width (PRIME 1,859.4 tok/s, C4 wall
     // 138.0 s, gaps 12.82 pct, expert_rate 83.44), so chunks below 4,096 now take the ring too.
     pf_fused_min_rows_ = pf_env_i64("HG_PF_FUSED_MIN_ROWS", 1024);
+    // §541 M9-A ITEM 2 (A-P1, HG_M9A_PF_CHUNK_OPT, default OFF): raise the ring floor to the §334-C1 measured
+    // crossover (3,072 rows by default) so a 1.3K-2.4K remainder chunk takes the routed wave arm instead of
+    // streaming the whole 48 x 512 blob set for a few hundred rows.  Unset: this branch never runs and the
+    // shipped 1,024 floor stands.
+    if (hg_m9a_pf_chunk_opt() && hg_m9a_pf_chunk_min_rows() > pf_fused_min_rows_) {
+        pf_fused_min_rows_ = (int64_t) hg_m9a_pf_chunk_min_rows();
+        fprintf(stderr, "pf chunk opt (§541 A-P1): fused-ring floor raised to %lld rows\n",
+                (long long) pf_fused_min_rows_);
+    }
     pf_fused_ring_ = pf_fused_covered_all() && !pf_env_on("HG_PF_FUSED_WAVE", false)
                      && max_rows >= pf_fused_min_rows_;
     if (pf_fused_covered_all() && !pf_fused_ring_ && pf_fused_min_rows_ > 0)

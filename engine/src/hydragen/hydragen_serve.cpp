@@ -2267,6 +2267,18 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
 // §472 fix 3: the non-headroom bulk_open recovery.  A cublasCreate/CUDA exhaustion must not fall through to
 // the window drip at an exhausted card: hand the parked pool chunks and refcount-0 KV to the driver, prune the
 // radix, and retry the open ONCE.  False = still down; the caller then refuses structurally.
+// §541 M9-A ITEM 2 (A-P1, HG_M9A_PF_CHUNK_OPT + HG_M9A_PF_CHUNK_STRETCH, both default OFF): the chunk width a
+// pass may take.  Shipped: --prefill-chunk, unchanged.  With the stretch set, the pass is opened and chunked
+// at up to that width - bounded by what bulk_open actually fitted (E.hook.bulk_rows(), which the fit ladder
+// already steps down when the tier cannot fund it) and still priced per chunk by the VRAM headroom guard, so
+// "when headroom allows" is decided by the same arithmetic the shipped path uses.  This CHANGES THE WINDOW
+// SHAPE (fewer, wider chunks), so it is graded by 12/12 needles + self-repro across boots + quality sanity,
+// never as a same-shape parity arm; the same-shape grading of ITEM 2 is the ring floor at a fixed 7,168.
+static inline int64_t v2_chunk_cap_rows(const Engine& E) {
+    const long long st = hg_m9a_pf_chunk_opt() ? hg_m9a_pf_chunk_stretch() : 0;
+    return st > 0 ? std::max<int64_t>(E.o.prefill_chunk, st) : E.o.prefill_chunk;
+}
+
 static bool v2_bulk_open_recover_once(Engine& E, int64_t want_open, std::string& err) {
     state_io_reap(E);                                   // §358 (c): land retired state-io claims
     E.radix.prune(E.kv);                                // drop filed keys whose slots are gone
@@ -2300,7 +2312,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     // INSIDE that chunk at the boundary - so the checkpoint the next turn adopts is the same bytes, and the
     // window that follows carries one row: the cell that answers.
     const int64_t rem = E.hook.bulk_tail_enabled() ? (r.prompt_tokens - 1 - boundary) : 0;   // 0..pt-1
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
+    int64_t want_open = std::min<int64_t>(v2_chunk_cap_rows(E), std::max<int64_t>(256, need + (rem > 0 ? pt + rem : 0)));
     // §349 M3-3: the PF_BORROW fit ladder the coalesce wave has run since §347 r6/r7, ported to the per-slot
     // path (the same shared predicate, so one arithmetic).  A wide open on a tier that cannot fund it steps
     // down 7168 -> 5120/4096/3584 instead of forcing the shipped release path - and the release path is the one
@@ -2384,7 +2396,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         ++E.refused; ++E.refused_bulk;
                 return false;
             }
-            const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+            const int64_t max_chunk = (std::min<int64_t>(v2_chunk_cap_rows(E), E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve bulk: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
@@ -2852,7 +2864,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
     const bool announce = v2_wave_may_announce((int) pend.size(), n_co_hold);
     // ---- one open for the wave.  The width is asked for the whole pending total; the 12 GB fit retry
     // inside bulk_open may grant less, and the packing below adapts to the granted width.
-    int64_t want_open = std::min<int64_t>(E.o.prefill_chunk, std::max<int64_t>(256, total_need));
+    int64_t want_open = std::min<int64_t>(v2_chunk_cap_rows(E), std::max<int64_t>(256, total_need));
     ck_drain_res(E, "co-bulk-open");
     // §347 M3-1 round 6 (ruling msg_ab48fcdd24b9): pay for the wave's KV pages BEFORE bulk_open
     // borrows the tier's tail.  The shipped path pays at admission (§336-A); the coalesce wave is
@@ -2931,7 +2943,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             for (Slot* r : pend) r->co_staged = false;   // the shipped per-slot path picks them up next pass
             return true;   // non-fatal: staged slots wait for the stale guard, plain slots ride run_window
         }
-    const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
+    const int64_t max_chunk = (std::min<int64_t>(v2_chunk_cap_rows(E), E.hook.bulk_rows()) / pt) * pt;
     if (max_chunk < pt) {
         std::fprintf(stderr, "hydragen serve coalesce: usable chunk %lld < page_tokens %lld; falling back to window path\n",
                      (long long) max_chunk, (long long) pt);
