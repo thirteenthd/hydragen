@@ -1119,12 +1119,21 @@ void ck_drop(Engine& E, uint64_t key, bool spill = false) {
         // §358 (d): deepest-of-remaining-owner guard.  ck_drop_owner and the flush loops walk the LRU, so the
         // owner's deepest entry is the LAST one dropped and is the only one that sees no deeper sibling.
         bool deepest = true;
-        const int64_t my_depth = (int64_t) it->second.keys.size();
+        // M9-B fix 3: §358 (d) ranks the owner's entries by DEPTH, and for a hybrid entry `keys` holds only the
+        // VRAM-backed pages - a 126K stream spilled to BasinKV carries ~256*Q of them while its logical depth is
+        // 1,968*Q.  Ranking on keys.size() let a shallower unspilled 24K entry (384*Q) outrank it and veto the
+        // spill of the deeper boundary.  logical_pages * n_qsa is the depth the chain actually has; entries
+        // without a hybrid record (every shipped entry) keep the shipped figure.
+        const int64_t QD = std::max<int64_t>(1, E.n_qsa);
+        auto ck_depth = [&](const Engine::CkEntry& ce) -> int64_t {
+            return ce.logical_pages > 0 ? ce.logical_pages * QD : (int64_t) ce.keys.size();
+        };
+        const int64_t my_depth = ck_depth(it->second);
         for (const uint64_t k2 : E.ckpt_lru) {
             if (k2 == key) continue;
             auto o = E.ckpt.find(k2);
             if (o != E.ckpt.end() && o->second.owner == it->second.owner
-                    && (int64_t) o->second.keys.size() > my_depth) { deepest = false; break; }
+                    && ck_depth(o->second) > my_depth) { deepest = false; break; }
         }
         if (deepest) {
             ck_block_ready(E, it->second);
@@ -2001,7 +2010,11 @@ bool ck_adopt(Engine& E, Slot& r) {
     std::vector<PageId> pages;
     std::vector<uint64_t> keys;
     const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys);
-    if (cells <= 0 && !E.state_io_on) return false;   // §352: the off-lane tier gets its chance below
+    // M9-B fix 3: a hybrid boundary's page 0 can live in the BasinKV host arena, where the VRAM radix has
+    // nothing to match - cells == 0 is exactly the shape B2's chain walk exists for.  With HG_STATE_IO off and
+    // HG_M9B_BASIN_CKPT on, the walk below is the only path that can find the record, so this early exit must
+    // not close it.  With B2 off (the shipped posture) `hybrid` is false and the line is unchanged.
+    if (cells <= 0 && !E.state_io_on && !hybrid) return false;   // §352: the off-lane tier gets its chance below
     // The pages run to the deepest boundary the conversation that grew this prefix reached; a saved state exists
     // only at the boundaries this engine actually saved.  Walk back from the page hit to the deepest one with a
     // state and adopt exactly that far - the cells between that boundary and the page hit are re-read.
@@ -4823,7 +4836,13 @@ int main(int argc, char** argv) {
         if (E.basin_spill_after < 0) E.basin_spill_after = 0;
         const int64_t bhost_bytes = E.basin_on ? bhost_mib * (1ll << 20) : 0;   // inert posture: 0 B, no mapping
         E.basin_dedup = hg_m9b_basin_dedup();                                   // M9-B B1, default OFF
-        if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup))
+        // M9-B fix 3: the arena's refcount machinery - add_ref, and with it B2's pin of a spilled slot - lives
+        // behind the arena's dedup_ flag, so arming HG_M9B_BASIN_CKPT alone made every add_ref refuse and every
+        // hybrid checkpoint land in basin_ckpt_refused.  The arena therefore opens in refcount mode when EITHER
+        // lever is armed.  Keyed spill dedup (B1's behaviour) stays gated on E.basin_dedup at every call site
+        // (901, 1867-1888), so the two levers remain independently toggleable, and with both unset this is
+        // `false` exactly as before.
+        if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on()))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
         std::fprintf(stderr, "hydragen serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
                              "host_slots=%lld slot_mib=%.3f\n",

@@ -115,7 +115,15 @@ long long BasinKvHostArena::alloc() {
     const long long h = free_.front();
     free_.pop_front();
     held_[(size_t) h] = 1;
-    if (dedup_) { refs_[(size_t) h] = 1; has_key_[(size_t) h] = 0; }   // unkeyed, one holder
+    if (dedup_) {
+        // M9-B fix 3 (§358(b)): a slot that reaches free_ UNKEYED - a miss whose copy failed, or a shipped-path
+        // release - never passed through unkey_locked, so its generation would otherwise survive into the next
+        // incarnation and a holder still naming {h, old_gen} could pin bytes that are now somebody else's.
+        // Every free_ pop therefore starts a new incarnation, exactly as PagedKvPool::alloc_page does.  The
+        // shipped (non-dedup) posture never reads slot_gen_, so it stays byte-identical.
+        ++slot_gen_[(size_t) h];
+        refs_[(size_t) h] = 1; has_key_[(size_t) h] = 0;   // unkeyed, one holder
+    }
     census_.in_use++;
     census_.peak_host_bytes = std::max(census_.peak_host_bytes, census_.in_use * bytes_per_page_);
     return h;
@@ -186,8 +194,10 @@ bool BasinKvHostArena::find_or_alloc(uint64_t key, long long& out_h, uint64_t& o
         return true;
     }
     long long h = -1;
-    if (!free_.empty()) { h = free_.front(); free_.pop_front(); held_[(size_t) h] = 1; }
-    else {
+    if (!free_.empty()) {
+        h = free_.front(); free_.pop_front(); held_[(size_t) h] = 1;
+        ++slot_gen_[(size_t) h];                   // M9-B fix 3: a recycled slot is a NEW incarnation (§358(b))
+    } else {
         while (!cached_lru_.empty()) {
             const long long c = cached_lru_.front();
             cached_lru_.pop_front();

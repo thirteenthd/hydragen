@@ -377,6 +377,15 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
     job.state_bytes = state_bytes;
     job.state_pinned = state_pinned;
 
+    // M9-B fix 3: the caller's contract is that spill_checkpoint owns every host_blocks entry from the first
+    // line to the last.  The loop below MOVES entries into the job one at a time, so a mid-loop failure - or a
+    // block handed to us for a position that turns out to be VRAM-backed - used to strand the entries the job
+    // never adopted, and drop_all only frees what the job took.  rem_hb tracks exactly those: an entry is
+    // nulled the moment the job adopts it, and everything still non-null is freed on every way out.
+    std::vector<uint8_t*> rem_hb = host_blocks;
+    auto free_rest = [&]() {
+        for (uint8_t*& p : rem_hb) { if (p) { std::free(p); p = nullptr; } }
+    };
     {
         std::lock_guard<std::mutex> lk(disk_mu_);
         for (size_t i = 0; i < pages.size(); ++i) {
@@ -388,6 +397,7 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
                 if (i < host_blocks.size() && host_blocks[i]) {
                     job.host_blocks.push_back(host_blocks[i]);
                     job.host_block_keys.push_back(k);
+                    rem_hb[i] = nullptr;                       // the job owns it from here
                 }
                 continue;
             }
@@ -401,12 +411,14 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
             if (packed <= 0 || (blk = (uint8_t*) std::malloc((size_t) packed)) == nullptr) {
                 kv.release_page(pages[i]);
                 drop_all(job);
+                free_rest();                       // the tail this loop never reached is still ours
                 return false;
             }
             job.pages.push_back(pages[i]);
             job.page_keys.push_back(k);
             job.blocks.push_back(blk);
         }
+        free_rest();   // a block handed to us for a VRAM-backed position is never consumed: free it here
     }
     if (job.pages.empty()) {
         // Nothing to copy, but the manifest is still worth filing: the boundary's pages are all already
@@ -563,6 +575,15 @@ bool StateIOService::process_job(SpillJob& job) {
                 HostPagePool::Held h;
                 if (!host_.hold_page(job.page_keys[i], h) || !h.data) continue;
                 if (write_page_file(job.page_keys[i], h.data)) ++wrote;
+            }
+            // M9-B fix 3: the manifest filed below lists EVERY key in the chain, host-backed pages included, so
+            // the disk tier has to carry their artifacts too.  Without this a hybrid boundary's manifest names
+            // keys with no file behind them - adoptable only while the RAM tier still holds them, and
+            // un-adoptable after an eviction or a restart, which is the whole point of --park.
+            for (size_t i = 0; i < job.host_block_keys.size(); ++i) {
+                HostPagePool::Held h;
+                if (!host_.hold_page(job.host_block_keys[i], h) || !h.data) continue;
+                if (write_page_file(job.host_block_keys[i], h.data)) ++wrote;
             }
             if (wrote > 0) ++census_.spills_disk;
         }
