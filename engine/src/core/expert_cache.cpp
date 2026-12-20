@@ -914,6 +914,8 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
                                           (cudaStream_t) stream);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
+        // §541 A-GI ITEM 1c: a reported failure must leave the thread clean - see fill_slot_blocking.
+        (void) cudaGetLastError();
         return false;
     }
     ++fills_;
@@ -946,6 +948,17 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
 #endif
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
+        // §541 A-GI ITEM 1c (the A-GI slot law, extended from tolerated probes to reported failures):
+        // cudaGetErrorString does NOT consume the thread last-error state, so a failure that is reported and
+        // survived leaves its code pending, and the NEXT CUDA call on this thread reports it as its own.  The
+        // serve log proved the chain in the --no-residency probe posture: a bulk_close tier refill that
+        // reported "fill_slot_blocking: invalid argument" (serve-i1-hit1.log:354) was followed two lines later
+        // by "v2k idx_gather_f16: clearing an error this launch did not cause: pre=1(invalid argument)" (:355),
+        // which is exactly the shape that produced the A-GI 400.  Print, never mask, and consume here, where
+        // the code was earned.  Whether this code was this copy's own or an earlier asynchronous error the
+        // synchronous call reported is not confirmed; either way it belongs to this call site, not to the
+        // gather that follows.
+        (void) cudaGetLastError();
         return false;
     }
     ++fills_;
@@ -964,6 +977,8 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
+        // §541 A-GI ITEM 1c: consume the code this call earned (see fill_slot_blocking).
+        (void) cudaGetLastError();
         return false;
     }
     ++fills_;
@@ -988,6 +1003,8 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
                                               (cudaStream_t) 0);
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
+            // §541 A-GI ITEM 1c: consume the code this call earned (see fill_slot_blocking).
+            (void) cudaGetLastError();
             return false;
         }
     }
@@ -999,6 +1016,10 @@ bool ExpertCache::sync_queued(std::string& err) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
+        // §541 A-GI ITEM 1c: this is the site that reports an asynchronous failure from a copy queued earlier,
+        // so it is the site most likely to hand that code to the next launch.  Consume it (see
+        // fill_slot_blocking); the caller still gets the message.
+        (void) cudaGetLastError();
         return false;
     }
     return true;
@@ -1018,6 +1039,10 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);
+        // §541 A-GI ITEM 1c: consume the code this call earned (see fill_slot_blocking).  This copy also
+        // synchronises the fills queued before it, so it can surface someone else's asynchronous failure - all
+        // the more reason it must not leave that code pending for the next launch.
+        (void) cudaGetLastError();
         return false;
     }
     if (std::memcmp(got.data(), host_blob, (size_t) nb) != 0) {
