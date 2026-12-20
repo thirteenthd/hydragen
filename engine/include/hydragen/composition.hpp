@@ -928,7 +928,7 @@ private:
     };
 
     void free_stream(StreamCtx& c);
-    bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
+    bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s, int64_t stream_id = -1);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     /// §353 M2-B BasinKV: fill the attention pools' four host-arena fields for one QSA ordinal.  A no-op - the
     /// fields stay null - when no arena is wired or when the pools are not the INT8 format BasinKV spills.

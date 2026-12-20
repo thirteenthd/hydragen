@@ -2,6 +2,8 @@
 // in the shipped kernels.
 #include "hydragen/v2_kernels.hpp"
 
+#include <cstdio>   // §541 A-GI: the gather-fault instrument (failure path only)
+
 namespace hydragen {
 namespace v2k {
 
@@ -213,9 +215,28 @@ bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* 
                     int n_bid, int idx_dim, int rows_per_page, cudaStream_t s,
                     const uint16_t* host_arena, unsigned long long* host_hits) {
     if (n_bid <= 0) return true;
+    // §541 A-GI instrument (the Architect's diagnostic, msg_b76b69635eab): a ~75-block 1D launch cannot fail
+    // launch-time on a live stream without poisoning the context UNLESS the calling thread's last-error slot
+    // was already non-zero when we got here - a successful cudaMemcpyAsync does not clear it.  PEEK before the
+    // launch (peek never consumes), TAKE after, and if the two agree the launch itself added nothing: the
+    // error is upstream of this wrapper and the line below names it.  Failure path only; the success path is
+    // the shipped `cudaGetLastError() == cudaSuccess` test, character for character.
+    const cudaError_t pre = cudaPeekAtLastError();
     idx_gather_kernel<<<n_bid, 128, 0, s>>>(arena, page_table, dense, n_bid, idx_dim, rows_per_page,
                                             host_arena, host_hits);
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t post = cudaGetLastError();
+    if (post != cudaSuccess) {
+        std::fprintf(stderr, "v2k idx_gather_f16: pre=%d(%s) post=%d(%s) stale=%d "
+                             "n_bid=%d idx_dim=%d rows_per_page=%d arena=%p page_table=%p dense=%p "
+                             "host_arena=%p stream=%p\n",
+                     (int) pre, cudaGetErrorString(pre), (int) post, cudaGetErrorString(post),
+                     (int) (pre == post), n_bid, idx_dim, rows_per_page,
+                     (const void*) arena, (const void*) page_table, (void*) dense,
+                     (const void*) host_arena, (const void*) s);
+        std::fflush(stderr);
+        return false;
+    }
+    return true;
 }
 
 bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
