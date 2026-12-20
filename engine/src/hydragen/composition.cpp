@@ -353,7 +353,7 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         pool_ = cfg_.shared_pool;
     }
     if (owns_pool_)
-        std::fprintf(stderr, "hydragen v2 pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
+        std::fprintf(stderr, "hydragen pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
                      pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
                      pool_->p_cores(), pool_->e_cores());
     disp_.pool = pool_;
@@ -750,9 +750,9 @@ void CompositionHook::close() {
     }
     if (tele_.on && tele_.windows > 0) {
         // The last window's GPU span has no following begin_window to close it; the stream is idle by here.
-        if (win_pair_ && cudaEventSynchronize(ev_win_b_) == cudaSuccess) {
+        if (win_pair_ && hg_query_take(cudaEventSynchronize(ev_win_b_)) == cudaSuccess) {
             float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_) == cudaSuccess) {
+            if (hg_query_take(cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_)) == cudaSuccess) {
                 tele_.ms_gpu += ms;
                 if (tele_prev_T_ >= 0 && tele_prev_T_ < kTeleMaxT) tele_.hist_gpu[tele_prev_T_] += ms;
             }
@@ -2278,7 +2278,7 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
     // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
     // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
-    // for a page this stream never processed (hydragen_v2_serve.cpp:470: `if (deduped) ... p = owner;`), and
+    // for a page this stream never processed (hydragen_serve.cpp:470: `if (deduped) ... p = owner;`), and
     // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
     // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
     {
@@ -2603,7 +2603,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             StreamCtx& c = sm().at(rows_[t].stream_id);
             if (!c.idx_dirty) continue;
             for (int64_t qi = 0; qi < n_qsa_; ++qi) {
-                if (!gather_indexer(c, qi, rows_[t].pos, s)) {
+                if (!gather_indexer(c, qi, rows_[t].pos, s, rows_[t].stream_id)) {
                     err = "begin_window: gather_indexer failed";
                     return false;
                 }
@@ -2646,20 +2646,21 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         // synchronized the stream - a CPU read of an event pair, never a GPU wait.
         if (win_pair_) {
             float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_) == cudaSuccess) {
+            if (hg_query_take(cudaEventElapsedTime(&ms, ev_win_a_, ev_win_b_)) == cudaSuccess) {
                 tele_.ms_gpu += ms;
                 if (tele_prev_T_ >= 0 && tele_prev_T_ < kTeleMaxT) tele_.hist_gpu[tele_prev_T_] += ms;
             }
             win_pair_ = false;
         }
-        if (cudaEventRecord(ev_win_a_, s) == cudaSuccess) { win_pair_ = true; tele_prev_T_ = (int) rows_.size(); }
+        if (hg_query_take(cudaEventRecord(ev_win_a_, s)) == cudaSuccess) { win_pair_ = true; tele_prev_T_ = (int) rows_.size(); }
         tele_t0_ = tele_t0;
         tele_pool0_ = st_.ms_pool;
     }
     return true;
 }
 
-bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
+bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s,
+                                     int64_t stream_id) {
     const int64_t n_bid = pos / sh_.idx_block;          // sealed blocks behind this token
     if (n_bid <= 0) return true;
     // The slot table is 64-CELL granular, one entry per pool page, and the co-paged IDX arena strides by the
@@ -2676,8 +2677,22 @@ bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, c
     // shipped gather.
     const uint16_t* host_idx = (basin_ && basin_->on() && c.basin_spilled > 0)
                                    ? basin_->dev_idx((int) qsa_i) : nullptr;
-    return v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim, (int) rows_per_page, s,
-                               host_idx, basin_idx_reads_);
+    const bool ok = v2k::idx_gather_f16(arena, pt, dense, (int) n_bid, (int) sh_.idx_dim,
+                                        (int) rows_per_page, s, host_idx, basin_idx_reads_);
+    if (!ok) {
+        // §541 A-GI: the wrapper printed the CUDA code (and whether it was already pending on entry); this
+        // line names WHICH stream and WHICH QSA layer asked for the gather, so a fault caught inside a
+        // coalesce wave can be tied to the segment that produced the state.  Failure path only.
+        std::fprintf(stderr, "gather_indexer: FAILED stream=%lld qsa_i=%lld pos=%lld n_bid=%lld "
+                             "rows_per_page=%lld slot_slots=%lld idx_dim=%lld pt=%p arena=%p dense=%p "
+                             "host_idx=%p stream=%p\n",
+                     (long long) stream_id, (long long) qsa_i, (long long) pos, (long long) n_bid,
+                     (long long) rows_per_page, (long long) c.slot_slots, (long long) sh_.idx_dim,
+                     (const void*) pt, (const void*) arena, (void*) dense,
+                     (const void*) host_idx, (void*) s);
+        std::fflush(stderr);
+    }
+    return ok;
 }
 
 // §375 discriminator (3): the probe needs the row the gather actually produced, plus the same law the gather
@@ -2774,8 +2789,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                 // poisoned stream stops the run loudly.  capture_spec_graph_layer latches failed_ itself when
                 // EndCapture refuses, which is the invalidated-capture case.
                 if (failed_) return;
-                if (cudaStreamQuery(s) == cudaErrorStreamCaptureInvalidated) {
-                    (void) cudaGetLastError();
+                if (hg_query_take(cudaStreamQuery(s)) == cudaErrorStreamCaptureInvalidated) {
                     failed_ = true;
                     err_ = "spec graph capture invalidated the stream at layer " + std::to_string(layer);
                     return;
@@ -2804,8 +2818,7 @@ void CompositionHook::execute(int layer, const StreamDeviceTable& table, cudaStr
                 // A capture invalidated mid-way leaves its stream returning errors for everything after.  A layer
                 // that falls back to eager on a healthy stream is a benign outcome; a poisoned stream must stop
                 // the run loudly rather than feed the board garbage.
-                if (cudaStreamQuery(s) == cudaErrorStreamCaptureInvalidated) {
-                    (void) cudaGetLastError();
+                if (hg_query_take(cudaStreamQuery(s)) == cudaErrorStreamCaptureInvalidated) {
                     failed_ = true;
                     err_ = "graph capture invalidated the stream at layer " + std::to_string(layer);
                     return;
@@ -2873,7 +2886,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             // §337 (1): with the lazy gather on, begin_window already pulled this stream's sealed blocks into the
             // dense copy (once, when it was dirty).  With it off this is the 811df2e1 site, unchanged.
             if (!idx_lazy_gather_ &&
-                !gather_indexer(c, qsa_i, rows_[r].pos, s)) { failed_ = true; err_ = "gather_indexer failed"; return; }
+                !gather_indexer(c, qsa_i, rows_[r].pos, s, rows_[r].stream_id)) { failed_ = true; err_ = "gather_indexer failed"; return; }
         } else if (!gdn_state_in(c, gdn_i, s)) {
             failed_ = true; err_ = "gdn_state_in failed"; return;
         }
@@ -3432,7 +3445,8 @@ void CompositionHook::publish_hit_plan(void* ctx) {
                                   h.hit_scratch_, h.hit_out_, (void*) s, kPcieGroupRows);
     }
     if (cudaEventRecord(h.ev_hit_b_, s) != cudaSuccess) { h.failed_ = true; h.err_ = "publish_hit_plan: event b"; return; }
-    (void) cudaEventQuery(h.ev_hit_b_);   // one driver entry: let the queued work start beside the pool
+    hg_query_take(cudaEventQuery(h.ev_hit_b_));   // one driver entry: let the queued work start beside the pool
+                                                  // §541: the probe tolerates NotReady, so it eats its own code
 }
 
 // ------------------------------------------------------------------ fetch: the pool and the combine (post)
@@ -3578,8 +3592,8 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         }
         if (pub_entries_ > 0) {
             ++st_.hit_layers;
-            if (cudaEventQuery(ev_hit_b_) == cudaErrorNotReady) ++st_.overlapped_layers;   // GPU still busy
-            if (cudaEventQuery(ev_hit_a_) == cudaSuccess) ++st_.hit_started_layers;   // GPU ran beside the pool
+            if (hg_query_take(cudaEventQuery(ev_hit_b_)) == cudaErrorNotReady) ++st_.overlapped_layers;   // GPU still busy
+            if (hg_query_take(cudaEventQuery(ev_hit_a_)) == cudaSuccess) ++st_.hit_started_layers;   // GPU ran beside the pool
         }
     }
     if (disp_.fail != nullptr) {   // a latched pool failure is fatal: never let stale parts ride on
@@ -3634,13 +3648,20 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
             // ms_hit sees the whole span.
             const bool hit_wait = hit_timing_ || !dec_fast_;
             if (hit_wait) {
-                if (cudaEventSynchronize(ev_hit_b_) == cudaSuccess) {
+                if (hg_query_take(cudaEventSynchronize(ev_hit_b_)) == cudaSuccess) {
                     float ms = 0.f;
-                    if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+                    if (hg_query_take(cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_)) == cudaSuccess) st_.ms_hit += ms;
                 }
             } else {
                 float ms = 0.f;
-                if (cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_) == cudaSuccess) st_.ms_hit += ms;
+                // §541 A-GI: THIS line is the A-GI 400.  On the shipped fast path (`hit_wait == false`) the
+                // span is read without waiting, so whenever the grouped launch is still moving - the census
+                // counted 811 such layers on the A-GI board - cudaEventElapsedTime answers cudaErrorInvalidValue
+                // and the `== cudaSuccess` test walks past it, leaving the code in the calling thread's
+                // last-error slot.  The next `cudaGetLastError() == cudaSuccess` to be asked is a kernel
+                // wrapper's, and it convicts a launch that never failed: `begin_window: gather_indexer failed`,
+                // 16/16, with a healthy stream.  hg_query_take eats the census's own answer.
+                if (hg_query_take(cudaEventElapsedTime(&ms, ev_hit_a_, ev_hit_b_)) == cudaSuccess) st_.ms_hit += ms;
             }
         }
     }

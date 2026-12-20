@@ -90,6 +90,20 @@ int v2_resolve_pool_threads(int explicit_threads, bool is_hybrid,
 /// answer is the shipped 4,086 MiB verbatim: the §335-P2B-2 default, byte-identical (Phase B parity).
 int64_t v2_auto_pf_tier_keep_mib(int64_t tier_bytes, int64_t env_mib, bool env_set);
 
+/// §541 (M9-A ITEM 1, A-GI): the tolerated-probe law, in code.  CUDA records EVERY non-success return in the
+/// calling thread's last-error slot, and a successful call never clears it.  So a probe that deliberately
+/// tolerates a non-success answer - `cudaEventQuery`/`cudaStreamQuery` asked only "is it done yet", and
+/// `cudaErrorNotReady` is the expected answer for work still moving - leaves that code PENDING until the next
+/// `cudaGetLastError()`.  In this engine the next one is usually a kernel wrapper's success test
+/// (v2_kernels.cu), where a stale 600 reads as "the launch failed": that is the A-GI 400
+/// (`begin_window: gather_indexer failed`) with nothing wrong on the stream.  Every tolerated probe in the
+/// engine wraps its call in this.  It consumes the code the probe itself created and returns `q` unchanged,
+/// so the call site still reads as a test.
+inline cudaError_t hg_query_take(cudaError_t q) {
+    if (q != cudaSuccess) (void) cudaGetLastError();
+    return q;
+}
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -415,7 +429,7 @@ public:
         // segs[leader] not segs[0] (segs[0] may be dead), and scan L from
         // pos0 = segs[leader].pos with lp relative to pos0.  Phase-1 dedup is
         // gated on pos0 == 0, matching the serve-side adoption gate (f->pos == 0,
-        // hydragen_v2_serve.cpp:2149); with the scan bounded by bmin this makes
+        // hydragen_serve.cpp:2149); with the scan bounded by bmin this makes
         // end = pos0 + dedup_prefix <= bmin by construction, so leader_prefix
         // chunks can never schedule takes past a page boundary.
         size_t leader = K;
@@ -928,7 +942,7 @@ private:
     };
 
     void free_stream(StreamCtx& c);
-    bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
+    bool gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s, int64_t stream_id = -1);
     bool scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s);
     /// §353 M2-B BasinKV: fill the attention pools' four host-arena fields for one QSA ordinal.  A no-op - the
     /// fields stay null - when no arena is wired or when the pools are not the INT8 format BasinKV spills.
@@ -1504,7 +1518,7 @@ private:
 };
 
 // §348 M3-2: the serve-side admission predicates (HG_SLA_MAX_MS / HG_ADMIT_MIN_TIER_MIB).
-// Inline in the header so hydragen_v2_serve.cpp and the hydragen_v2_core_test unit suite score ONE
+// Inline in the header so hydragen_serve.cpp and the hydragen_v2_core_test unit suite score ONE
 // definition - a serve-local copy would let the unit test grade a shadow of the shipped gate.
 struct V2Admit {
     /// SLA gate: trips only while other streams are live (active_non_hold >= 1), the knob is set, and the

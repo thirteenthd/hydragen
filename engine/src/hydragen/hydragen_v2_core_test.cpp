@@ -818,6 +818,144 @@ static void test_v2_gpu_topk() {
     std::printf("[v2_gpu_topk]\n");
 }
 
+// ---------------------------------------------------------------- §541 M9-A ITEM 1: [m9a_agi_gather_hygiene]
+// Two laws in one arm, both from the A-GI 400 (`begin_window: gather_indexer failed`, 16/16 on the
+// 4-simultaneous coalesce wave, --no-prefix-cache, N_fresh=300).
+//
+// (1) THE GATHER'S SLOT LAW - what begin_window relies on for every DIRTY stream in a wave.  Row b lives in
+// page `page_table[b / rows_per_page]`: a slot >= 0 reads the paged IDX arena at `slot * rows_per_page +
+// b % rows_per_page`; slot == -1 (an absent page) and a spilled entry <= -2 with no host arena wired read
+// ZEROS; a spilled entry <= -2 with the layer's mapped-pinned Idx arena wired reads host slot `-(slot + 2)`
+// and counts one host read (the §375 discriminator).  One launch pins all four cases.
+//
+// (2) THE ERROR-SLOT LAW - the bug.  The shipped wrapper judged its own launch with `cudaGetLastError() ==
+// cudaSuccess`, which cannot tell its launch from an UNCONSUMED status a tolerated probe left in the calling
+// thread's last-error slot: CUDA records every non-success return there and a successful call never clears
+// it, so an `cudaEventQuery`/`cudaStreamQuery` that answered cudaErrorNotReady (the expected answer for work
+// still moving) made the NEXT gather read as a launch failure.  The planted probe below is that shape.  After
+// it the gather must still run, still produce the right bytes, and still leave a clean error slot.  A launch
+// that genuinely fails is still convicted: `take_inherited` clears what it INHERITED (and prints it) before
+// the launch, so any code found after the launch came from the launch itself.
+static void test_m9a_agi_gather_hygiene() {
+    sync_check("[m9a_agi_gather_hygiene]");
+    const int idx_dim = 8, rows_per_page = 2, n_bid = 6;      // three pages, two indexer rows each
+    const int32_t h_pt[3] = { 0, -1, -2 };                    // live page, absent page, spilled page
+    std::vector<uint16_t> h_arena((size_t) 2 * rows_per_page * idx_dim, 0);
+    std::vector<uint16_t> h_host((size_t) rows_per_page * idx_dim, 0);
+    for (int r = 0; r < 2 * rows_per_page; ++r)               // arena rows 0..3 (slot 0 holds rows 0-1)
+        for (int d = 0; d < idx_dim; ++d) h_arena[(size_t) r * idx_dim + d] = (uint16_t) (1000 + r * 10 + d);
+    for (int r = 0; r < rows_per_page; ++r)                   // host slot 0 = spilled page 2
+        for (int d = 0; d < idx_dim; ++d) h_host[(size_t) r * idx_dim + d] = (uint16_t) (2000 + r * 10 + d);
+
+    uint16_t* d_arena = nullptr; uint16_t* d_dense = nullptr; int32_t* d_pt = nullptr;
+    unsigned long long* d_hits = nullptr; uint16_t* h_host_pin = nullptr;
+    CHECK(cudaMalloc((void**) &d_arena, h_arena.size() * 2) == cudaSuccess, "d_arena");
+    CHECK(cudaMalloc((void**) &d_dense, (size_t) n_bid * idx_dim * 2) == cudaSuccess, "d_dense");
+    CHECK(cudaMalloc((void**) &d_pt, sizeof h_pt) == cudaSuccess, "d_pt");
+    CHECK(cudaMalloc((void**) &d_hits, sizeof(unsigned long long)) == cudaSuccess, "d_hits");
+    CHECK(cudaHostAlloc((void**) &h_host_pin, h_host.size() * 2, cudaHostAllocDefault) == cudaSuccess, "host arena");
+    CHECK(cudaMemcpy(d_arena, h_arena.data(), h_arena.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess, "arena up");
+    CHECK(cudaMemcpy(d_pt, h_pt, sizeof h_pt, cudaMemcpyHostToDevice) == cudaSuccess, "page table up");
+    CHECK(cudaMemcpy(h_host_pin, h_host.data(), h_host.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess, "host arena up");
+    CHECK(cudaMemset(d_hits, 0, sizeof(unsigned long long)) == cudaSuccess, "hits zero");
+
+    // (1) the slot law, on a clean error slot.
+    CHECK(v2k::idx_gather_f16(d_arena, d_pt, d_dense, n_bid, idx_dim, rows_per_page, 0, h_host_pin, d_hits),
+          "gather launch (clean slot)");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "gather sync");
+    std::vector<uint16_t> got((size_t) n_bid * idx_dim, 0);
+    CHECK(cudaMemcpy(got.data(), d_dense, got.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "gather down");
+    unsigned long long hits = 0;
+    CHECK(cudaMemcpy(&hits, d_hits, sizeof hits, cudaMemcpyDeviceToHost) == cudaSuccess, "hits down");
+    auto row_at = [&](int b) { return got.data() + (size_t) b * idx_dim; };
+    for (int b = 0; b < n_bid; ++b) {
+        const char* what = nullptr; const uint16_t* want = nullptr;
+        if (b < rows_per_page) { what = "arena slot 0"; want = &h_arena[(size_t) b * idx_dim]; }
+        else if (b < 2 * rows_per_page) { what = "absent page reads zeros"; want = nullptr; }
+        else { what = "spilled page from the host arena"; want = &h_host[(size_t) (b - 2 * rows_per_page) * idx_dim]; }
+        bool ok = true;
+        for (int d = 0; d < idx_dim; ++d) ok = ok && (row_at(b)[d] == (want ? want[d] : 0));
+        CHECK(ok, "row %d: %s", b, what);
+    }
+    CHECK(hits == 2ULL, "the spilled rows counted 2 host reads, got %llu", hits);
+
+    // (2) the hygiene law.  A tolerated probe that tolerates its own non-success answer must consume it:
+    // cudaEventQuery(NULL) is the deterministic shape of "the probe answered something the caller accepts".
+    const cudaError_t probe = cudaEventQuery(nullptr);
+    CHECK(probe != cudaSuccess, "the planted probe must answer non-success (got %d)", (int) probe);
+    CHECK(cudaPeekAtLastError() != cudaSuccess, "the planted probe must leave its code PENDING in the slot");
+    CHECK(hg_query_take(probe) == probe, "hg_query_take returns the probe's own code, unchanged");
+    CHECK(cudaGetLastError() == cudaSuccess, "hg_query_take consumed the code the probe left pending");
+
+    // Plant an UNCONSUMED code - exactly what the census probes used to leave - and gather again.  The gather
+    // must succeed, must produce the same bytes, and must not carry the planted code into the next call.
+    const cudaError_t planted = cudaEventQuery(nullptr);
+    CHECK(planted != cudaSuccess, "the planted code must be non-success (got %d)", (int) planted);
+    CHECK(v2k::idx_gather_f16(d_arena, d_pt, d_dense, n_bid, idx_dim, rows_per_page, 0, h_host_pin, d_hits),
+          "gather with an inherited pending error must NOT fail (the A-GI false negative)");
+    CHECK(cudaGetLastError() == cudaSuccess, "the gather consumed the error it inherited, not left it pending");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "gather sync 2");
+    std::fill(got.begin(), got.end(), (uint16_t) 0);
+    CHECK(cudaMemcpy(got.data(), d_dense, got.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "gather down 2");
+    bool same = true;
+    for (int b = 0; b < n_bid; ++b)
+        for (int d = 0; d < idx_dim; ++d)
+            same = same && row_at(b)[d] == (b < rows_per_page ? h_arena[(size_t) b * idx_dim + d]
+                                       : (b < 2 * rows_per_page ? 0
+                                                                : h_host[(size_t) (b - 2 * rows_per_page) * idx_dim + d]));
+    CHECK(same, "the second gather produced the same bytes as the first");
+
+    // The scatter side of the same law: a sealed row goes back to its slot, and a row whose page is absent or
+    // spilled keeps its home UNWRITTEN (the dense window stays the row's only copy).
+    std::vector<uint16_t> sealed((size_t) n_bid * idx_dim, 0);
+    for (size_t i = 0; i < sealed.size(); ++i) sealed[i] = (uint16_t) (3000 + (int) i);
+    CHECK(cudaMemcpy(d_dense, sealed.data(), sealed.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess, "sealed up");
+    CHECK(v2k::idx_scatter_f16(d_dense, d_arena, d_pt, 1, idx_dim, rows_per_page, 0), "scatter row 1 (slot 0)");
+    CHECK(v2k::idx_scatter_f16(d_dense, d_arena, d_pt, 2, idx_dim, rows_per_page, 0), "scatter row 2 (slot -1)");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "scatter sync");
+    std::fill(h_arena.begin(), h_arena.end(), (uint16_t) 0);
+    CHECK(cudaMemcpy(h_arena.data(), d_arena, h_arena.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "arena down");
+    bool s_ok = true;
+    for (int d = 0; d < idx_dim; ++d) {
+        s_ok = s_ok && h_arena[(size_t) 1 * idx_dim + d] == sealed[(size_t) 1 * idx_dim + d];   // row 1 landed
+        s_ok = s_ok && h_arena[(size_t) 0 * idx_dim + d] == (uint16_t) (1000 + d);              // row 0 untouched
+    }
+    CHECK(s_ok, "the scatter wrote the sealed row to its slot and nothing else");
+
+    // (3) §541 A-GI ITEM 1c: the same law on a REPORTED FAILURE, not only on a tolerated probe.  The live A-GI
+    // chain was ExpertCache::fill_slot_blocking reporting a failed cudaMemcpy and leaving code 1 pending for the
+    // next idx_gather_f16 launch (serve-i1-hit1.log:354 then :355).  The shape below fails at parameter
+    // validation - a HostToDevice copy whose source is a DEVICE address - so it cannot poison the context, and
+    // it is the same code (1, invalid argument) the production site reported.  The report must name its own
+    // site AND leave the thread slot clean, and the gather that follows must inherit nothing.  The sibling paths
+    // (fill_slot, fill_slot_queued, fill_slot_queued_parts, sync_queued, verify_slot) carry the identical
+    // consume by construction; they are not forced here because no failure can be injected into them without an
+    // asynchronous copy that could fault and take the context with it.
+    {
+        strata::core::ExpertCache xc;
+        std::string xerr;
+        CHECK(xc.open(2, 1, 2, 4096, xerr), "the tiny expert cache opens: %s", xerr.c_str());
+        if (xc.valid()) {
+            CHECK(!xc.fill_slot_blocking(0, reinterpret_cast<const uint8_t*>(d_arena), xerr, 4096),
+                  "fill_slot_blocking rejects a HostToDevice copy whose source is device memory");
+            CHECK(xerr.find("ExpertCache::fill_slot_blocking") != std::string::npos,
+                  "the report names its own site: %s", xerr.c_str());
+            CHECK(cudaGetLastError() == cudaSuccess,
+                  "fill_slot_blocking consumed the code it reported (ITEM 1c), got %d", (int) cudaGetLastError());
+            CHECK(v2k::idx_gather_f16(d_arena, d_pt, d_dense, n_bid, idx_dim, rows_per_page, 0, h_host_pin, d_hits),
+                  "gather after a reported expert-cache failure must see a clean slot");
+            CHECK(cudaGetLastError() == cudaSuccess, "the gather inherited nothing from the reported failure");
+            CHECK(cudaDeviceSynchronize() == cudaSuccess, "gather sync 3");
+        } else {
+            std::printf("[m9a_agi_gather_hygiene] expert-cache failure-hygiene clause skipped: %s\n", xerr.c_str());
+        }
+        xc.close();
+    }
+
+    cudaFree(d_arena); cudaFree(d_dense); cudaFree(d_pt); cudaFree(d_hits); cudaFreeHost(h_host_pin);
+    std::printf("[m9a_agi_gather_hygiene]\n");
+}
+
 // ---------------------------------------------------------------- §347 M3-1: [coalesce_plan]
 // The wave planner is pure logic in composition.hpp, so the unit scores the SAME function the serve wave
 // executes.  Clauses: the dedup prefix is the longest page-aligned shared prefix at >= 256 tokens, only
@@ -2134,6 +2272,7 @@ int unit_tests() {
     test_df2_index();
     test_specpilot_alloc();
     test_v2_gpu_topk();
+    test_m9a_agi_gather_hygiene();
     test_coalesce_plan();
     test_m3_admit();
     test_m3_batch_auto_guard();

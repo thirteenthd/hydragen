@@ -2,6 +2,8 @@
 // in the shipped kernels.
 #include "hydragen/v2_kernels.hpp"
 
+#include <cstdio>   // §541 A-GI: the gather-fault instrument (failure path only)
+
 namespace hydragen {
 namespace v2k {
 
@@ -191,12 +193,51 @@ __global__ void topk64_stage2_kernel(const float* __restrict__ scratch_val, cons
 
 }  // namespace
 
+// §541 (M9-A ITEM 1, A-GI): the launch-hygiene pair every wrapper below uses.  The shipped wrappers judged
+// their own launch with `cudaGetLastError() == cudaSuccess`, which cannot tell "this launch failed" from
+// "some other call on this thread failed earlier and nobody consumed it" - CUDA records every non-success
+// return in the calling thread's last-error slot and a successful call never clears it.  A tolerated probe
+// upstream (an `cudaEventQuery` that accepts cudaErrorNotReady as the expected answer) therefore poisoned the
+// next gather's verdict: the A-GI 400 `begin_window: gather_indexer failed` on a stream that was fine.
+// The upstream fix is hg_query_take (composition.hpp), which makes every tolerated probe eat its own code.
+// These two helpers are the second half: a wrapper must not convict a launch for a code it did not produce.
+// That is NOT a blind clear - the inherited code, its string and the wrapper that inherited it are printed,
+// and a sticky context error printed here still fails every later sync loudly.  A code that appears only
+// AFTER the launch fails launch_ok exactly as before.
+namespace {
+
+inline cudaError_t take_inherited(const char* what, cudaStream_t s) {
+    const cudaError_t pre = cudaPeekAtLastError();
+    if (pre != cudaSuccess) {
+        std::fprintf(stderr, "v2k %s: clearing an error this launch did not cause: pre=%d(%s) stream=%p "
+                             "(a tolerated probe upstream never consumed its status - §541 A-GI)\n",
+                     what, (int) pre, cudaGetErrorString(pre), (const void*) s);
+        std::fflush(stderr);
+        (void) cudaGetLastError();
+    }
+    return pre;
+}
+
+inline bool launch_ok(const char* what, cudaStream_t s) {
+    const cudaError_t post = cudaGetLastError();
+    if (post != cudaSuccess) {
+        std::fprintf(stderr, "v2k %s: launch failed post=%d(%s) stream=%p\n",
+                     what, (int) post, cudaGetErrorString(post), (const void*) s);
+        std::fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab, float* scratch_val, int32_t* scratch_id,
                         float* out_val, int32_t* out_id, cudaStream_t s) {
     if (ne <= 0) return true;
     if (!logits || !scratch_val || !scratch_id || !out_val || !out_id || n_vocab <= 0) return false;
     const int chunk = (int) ((n_vocab + v2k::kTopkBlocksPerRow - 1) / v2k::kTopkBlocksPerRow);
     const int per_thread = (chunk + kTopkThreads - 1) / kTopkThreads;
+    (void) take_inherited("logits_topk64_rows", s);
     dim3 g1((unsigned) ne, v2k::kTopkBlocksPerRow);
     if (per_thread <= 32)
         topk64_stage1_kernel<32><<<g1, kTopkThreads, 0, s>>>(logits, n_vocab, chunk, scratch_val, scratch_id);
@@ -206,40 +247,62 @@ bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab, float* scr
         topk64_stage1_kernel<128><<<g1, kTopkThreads, 0, s>>>(logits, n_vocab, chunk, scratch_val, scratch_id);
     else return false;   // a vocab wider than the register staging: the caller keeps the full-row path
     topk64_stage2_kernel<<<(unsigned) ne, kTopkThreads, 0, s>>>(scratch_val, scratch_id, out_val, out_id);
-    return cudaGetLastError() == cudaSuccess;
+    return launch_ok("logits_topk64_rows", s);
 }
 
 bool idx_gather_f16(const uint16_t* arena, const int32_t* page_table, uint16_t* dense,
                     int n_bid, int idx_dim, int rows_per_page, cudaStream_t s,
                     const uint16_t* host_arena, unsigned long long* host_hits) {
     if (n_bid <= 0) return true;
+    // §541 A-GI instrument (the Architect's diagnostic, msg_b76b69635eab): a ~75-block 1D launch cannot fail
+    // launch-time on a live stream without poisoning the context UNLESS the calling thread's last-error slot
+    // was already non-zero when we got here - a successful cudaMemcpyAsync does not clear it.  PEEK before the
+    // launch (peek never consumes), TAKE after, and if the two agree the launch itself added nothing: the
+    // error is upstream of this wrapper and the line below names it.
+    const cudaError_t pre = take_inherited("idx_gather_f16", s);
     idx_gather_kernel<<<n_bid, 128, 0, s>>>(arena, page_table, dense, n_bid, idx_dim, rows_per_page,
                                             host_arena, host_hits);
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t post = cudaGetLastError();
+    if (post != cudaSuccess) {
+        std::fprintf(stderr, "v2k idx_gather_f16: pre=%d(%s) post=%d(%s) stale=%d "
+                             "n_bid=%d idx_dim=%d rows_per_page=%d arena=%p page_table=%p dense=%p "
+                             "host_arena=%p stream=%p\n",
+                     (int) pre, cudaGetErrorString(pre), (int) post, cudaGetErrorString(post),
+                     (int) (pre == post), n_bid, idx_dim, rows_per_page,
+                     (const void*) arena, (const void*) page_table, (void*) dense,
+                     (const void*) host_arena, (const void*) s);
+        std::fflush(stderr);
+        return false;
+    }
+    return true;
 }
 
 bool idx_scatter_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
                      int b, int idx_dim, int rows_per_page, cudaStream_t s) {
+    (void) take_inherited("idx_scatter_f16", s);
     idx_scatter_kernel<<<1, 128, 0, s>>>(dense, arena, page_table, b, idx_dim, rows_per_page);
-    return cudaGetLastError() == cudaSuccess;
+    return launch_ok("idx_scatter_f16", s);
 }
 
 bool idx_scatter_batch_f16(const uint16_t* dense, uint16_t* arena, const int32_t* page_table,
                            int b_first, int n_b, int idx_dim, int rows_per_page, cudaStream_t s) {
     if (n_b <= 0) return true;
+    (void) take_inherited("idx_scatter_batch_f16", s);
     idx_scatter_batch_kernel<<<(unsigned) n_b, 128, 0, s>>>(dense, arena, page_table, b_first, n_b,
                                                             idx_dim, rows_per_page);
-    return cudaGetLastError() == cudaSuccess;
+    return launch_ok("idx_scatter_batch_f16", s);
 }
 
 bool cvt_bf16_to_f32(const uint16_t* in, float* out, size_t n, cudaStream_t s) {
+    (void) take_inherited("cvt_bf16_to_f32", s);
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(in, out, n);
-    return cudaGetLastError() == cudaSuccess;
+    return launch_ok("cvt_bf16_to_f32", s);
 }
 
 bool cvt_f32_to_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t s) {
+    (void) take_inherited("cvt_f32_to_bf16", s);
     f32_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(in, out, n);
-    return cudaGetLastError() == cudaSuccess;
+    return launch_ok("cvt_f32_to_bf16", s);
 }
 
 }  // namespace v2k
