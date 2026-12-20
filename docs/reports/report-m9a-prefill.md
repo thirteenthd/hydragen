@@ -141,12 +141,19 @@ Greedy self-repro (4-prompt fixture, temperature 0.0, max_new 192, C1):
 - Architect pre-ruling branch (B) control (msg_f3dba0582039): boots ra1/ra2 with
   `HG_RES_ASYNC=0`, everything else identical: **byte-identical** — both
   `9cd50a70a2b147c1cc46006b9f629a2050cbeac5b09fe18eac8e8ecc11d0f57a`, md5 stable,
-  procs_after 0, censuses clean. Causal proof of Substrate Finding (c): the async-residency
-  swap thread (`HG_RES_ASYNC=1`, shipped default) races window placement with request
-  timing; a 1-window placement shift moves an expert between GPU CUDA and CPU AVX2
-  accumulation, flipping near-tie greedy argmax. Per ruling: B0 PASS with this finding
-  banked; future self-repro/parity legs lock `HG_RES_ASYNC=0`; shipped `HG_RES_ASYNC=1`
-  stays for all perf/PRIME/needle/C4 legs (as used above).
+  procs_after 0, censuses clean. Control PASS ratifies Substrate Finding (c) (§538,
+  Architect msg_658376ab6c31), ratified wording: "Under shipped HG_RES_ASYNC=1, background
+  residency-swap completion timing varies across boots, shifting which experts execute on
+  GPU CUDA vs CPU AVX2 (different FP accumulation order) and flipping near-tie greedy argmax
+  over >=192-token horizons (3/3 distinct hashes on clean H0 fb97e722). This also
+  retro-explains M8 --draft-vocab's 3/6 hash drift (update M8 S1 exp/ provenance note; do
+  not re-open M8)." The M8 S1 provenance note was updated accordingly (exp/m8-dflash2-lane
+  `0213296d`, §539 addendum to report-m8-dflash2.md); M8 is not re-opened. Grading law
+  (§538), applied throughout this report: deterministic parity/self-repro legs pin
+  `HG_RES_ASYNC=0`; performance/serving legs (PRIME, 8K/remainder, TTFT, C=4) keep shipped
+  `HG_RES_ASYNC=1` as measured above; the 12/12 needle bar is scored as structural
+  pass/fail (needle FOUND per prompt), not byte-identical text, under async=1.
+  B0 PASS with this finding banked.
 - `HG_TELE=1` drift (b1 vs b2) disclosed as a diagnostic finding: the telemetry hot-loop
   timing work shifts wall-clock against the async-residency thread, same mechanism class.
 
