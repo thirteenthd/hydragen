@@ -695,3 +695,9 @@ not a runtime measurement.
 - `agi/serve-i1-hit1.log`, `agi/serve-i2-hit0.log` (frozen-binary probe legs, `bulk_close_failed=2
   clearing=1 stale=0 gather_indexer_failed=0`)
 
+
+---
+
+## Archive note — correctness-only merge (2026-12-20)
+
+This branch (feat/m9a-correctness-v020-373) carries only the M9-A correctness items: D0 (dflash2 bind_vocab UAF), D7 (banner/comment refs), A-GI instrument + fix + unit arm (ITEM 1a/1b), and ITEM 1c (ExpertCache reported-failure consume + test corrections). The A-P1 (HG_M9A_PF_CHUNK_OPT / HG_M9A_PF_CHUNK_STRETCH), A-P2.3 (HG_M9A_GDN_FUSE) and A-P3 (HG_M9A_TTFT_OPT) lever code and arms are archived on exp/m9a-prefill-levers @ 94f18e55, not merged. The Phase 2/3 lever descriptions and perf-board numbers above were measured on the lane binary; none of that lever code exists on this branch.
