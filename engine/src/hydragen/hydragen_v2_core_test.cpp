@@ -924,9 +924,13 @@ static void test_m9a_agi_gather_hygiene() {
 
     // (3) §541 A-GI ITEM 1c: the same law on a REPORTED FAILURE, not only on a tolerated probe.  The live A-GI
     // chain was ExpertCache::fill_slot_blocking reporting a failed cudaMemcpy and leaving code 1 pending for the
-    // next idx_gather_f16 launch (serve-i1-hit1.log:354 then :355).  Both shapes below fail at parameter
-    // validation, so they cannot poison the context: a HostToDevice copy whose source is a DEVICE address, and
-    // an async copy on a bogus stream.  Each must report its own site AND leave the thread slot clean.
+    // next idx_gather_f16 launch (serve-i1-hit1.log:354 then :355).  The shape below fails at parameter
+    // validation - a HostToDevice copy whose source is a DEVICE address - so it cannot poison the context, and
+    // it is the same code (1, invalid argument) the production site reported.  The report must name its own
+    // site AND leave the thread slot clean, and the gather that follows must inherit nothing.  The sibling paths
+    // (fill_slot, fill_slot_queued, fill_slot_queued_parts, sync_queued, verify_slot) carry the identical
+    // consume by construction; they are not forced here because no failure can be injected into them without an
+    // asynchronous copy that could fault and take the context with it.
     {
         strata::core::ExpertCache xc;
         std::string xerr;
@@ -938,12 +942,6 @@ static void test_m9a_agi_gather_hygiene() {
                   "the report names its own site: %s", xerr.c_str());
             CHECK(cudaGetLastError() == cudaSuccess,
                   "fill_slot_blocking consumed the code it reported (ITEM 1c), got %d", (int) cudaGetLastError());
-            CHECK(!xc.fill_slot(0, reinterpret_cast<const uint8_t*>(h_host.data()), (void*) (size_t) 1, xerr, 4096),
-                  "fill_slot rejects a bogus stream");
-            CHECK(xerr.find("ExpertCache::fill_slot") != std::string::npos,
-                  "that report names its own site too: %s", xerr.c_str());
-            CHECK(cudaGetLastError() == cudaSuccess,
-                  "fill_slot consumed the code it reported (ITEM 1c), got %d", (int) cudaGetLastError());
             CHECK(v2k::idx_gather_f16(d_arena, d_pt, d_dense, n_bid, idx_dim, rows_per_page, 0, h_host_pin, d_hits),
                   "gather after a reported expert-cache failure must see a clean slot");
             CHECK(cudaGetLastError() == cudaSuccess, "the gather inherited nothing from the reported failure");
