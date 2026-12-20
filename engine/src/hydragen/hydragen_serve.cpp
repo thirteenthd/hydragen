@@ -3687,7 +3687,7 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
             std::printf("ERR pp begin_window B: %s\n", E.err.c_str()); return false; }
         E.hook.execute(0, tbl, sA);
         E.hook_b.execute(0, tbl, sB);
-        (void) cudaStreamQuery(sA); (void) cudaStreamQuery(sB);   // the capture law in code
+        hg_query_take(cudaStreamQuery(sA)); hg_query_take(cudaStreamQuery(sB));   // the capture law in code
         for (int l = 0; l < L; ++l) {
             if (!E.hook.all_resident(l)) {
                 cudaEventRecord(E.pp_ev_join_a_, sA);
@@ -3696,7 +3696,7 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
                 cudaEventRecord(E.pp_ev_fetch_a_, E.pp_side_a_);
                 cudaStreamWaitEvent(sA, E.pp_ev_fetch_a_, 0);
             }
-            if (l + 1 < L) { E.hook.execute(l + 1, tbl, sA); (void) cudaStreamQuery(sA); }
+            if (l + 1 < L) { E.hook.execute(l + 1, tbl, sA); hg_query_take(cudaStreamQuery(sA)); }
             if (!E.hook_b.all_resident(l)) {
                 cudaEventRecord(E.pp_ev_join_b_, sB);
                 cudaStreamWaitEvent(E.pp_side_b_, E.pp_ev_join_b_, 0);
@@ -3704,7 +3704,7 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
                 cudaEventRecord(E.pp_ev_fetch_b_, E.pp_side_b_);
                 cudaStreamWaitEvent(sB, E.pp_ev_fetch_b_, 0);
             }
-            if (l + 1 < L) { E.hook_b.execute(l + 1, tbl, sB); (void) cudaStreamQuery(sB); }
+            if (l + 1 < L) { E.hook_b.execute(l + 1, tbl, sB); hg_query_take(cudaStreamQuery(sB)); }
         }
         // The epilogue order is the residency law: B first, event, then A's epoch.
         if (!E.hook_b.finish_window(rowsB, sB, E.err)) {

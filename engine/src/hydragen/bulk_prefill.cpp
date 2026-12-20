@@ -1805,9 +1805,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     auto tend = [&](double* acc, const char* tag = "?") {
         if (!pf_dbg_) return;
         cudaEventRecord(p.te1, s);
-        if (cudaEventSynchronize(p.te1) == cudaSuccess) {
+        if (hg_query_take(cudaEventSynchronize(p.te1)) == cudaSuccess) {
             float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, p.te0, p.te1) == cudaSuccess) *acc += ms;
+            if (hg_query_take(cudaEventElapsedTime(&ms, p.te0, p.te1)) == cudaSuccess) *acc += ms;
         }
         pf_ck(tag);
     };
@@ -3299,7 +3299,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         err = "bulk: the pass did not finish"; return false;
     }
     float ms_span = 0.f;
-    if (cudaEventElapsedTime(&ms_span, p.ev_expert_a, p.ev_expert_b) == cudaSuccess) pf_stats_.ms_expert += ms_span;
+    // §541 A-GI: a census read of an event span must eat its own non-success answer (hg_query_take) - an
+    // unconsumed code here outlives the pass and convicts the next window's kernel launch.
+    if (hg_query_take(cudaEventElapsedTime(&ms_span, p.ev_expert_a, p.ev_expert_b)) == cudaSuccess) pf_stats_.ms_expert += ms_span;
     pf_stats_.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count();
     ++pf_stats_.chunks;
     pf_stats_.rows += n;
@@ -3331,7 +3333,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     }
     if (pf_probe_) {
         float cs_ms = 0.f;
-        if (cudaEventElapsedTime(&cs_ms, p.cs0, p.cs1) == cudaSuccess) p.c_copy += cs_ms;
+        if (hg_query_take(cudaEventElapsedTime(&cs_ms, p.cs0, p.cs1)) == cudaSuccess) p.c_copy += cs_ms;
         const double wall = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_wall).count();
         const int64_t ring_c = pf_stats_.ring_slots - ring0, h2d_c = pf_stats_.h2d_bytes - h2d0;
@@ -3453,7 +3455,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         for (int k = 0; k < Pf::pf_n_stage_; ++k) {
             for (int i = 0; i < p.st_n[k]; ++i) {
                 float ms = 0.f;
-                if (cudaEventElapsedTime(&ms, p.st_a[k][i], p.st_b[k][i]) == cudaSuccess) p.st_ms[k] += ms;
+                if (hg_query_take(cudaEventElapsedTime(&ms, p.st_a[k][i], p.st_b[k][i])) == cudaSuccess) p.st_ms[k] += ms;
             }
             sum += p.st_ms[k];
         }
