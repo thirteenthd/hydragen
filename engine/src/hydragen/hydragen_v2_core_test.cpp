@@ -2126,6 +2126,17 @@ static void test_m9b_basin_ckpt() {
     CHECK(b.refcount(h0) == 2 && b.refcount(h1) == 2, "stream + checkpoint hold the slot: %d/%d",
           (int) b.refcount(h0), (int) b.refcount(h1));
 
+    // The refusal below only exists once NOTHING is evictable, so the rest of the arena is filled with held,
+    // keyed slots first: while the free list still has a slot, find_or_alloc takes it and never consults the LRU.
+    std::vector<long long> filled;
+    while (b.census().in_use < b.max_pages()) {
+        const uint64_t fkey = 0x5EED0000ull + (uint64_t) filled.size() * 65537ull;
+        long long fh = -1; uint64_t fg = 0; bool fhit = false;
+        CHECK(b.find_or_alloc(fkey, fh, fg, fhit) && !fhit, "fill slot %zu takes a free slot", filled.size());
+        CHECK(b.publish_key(fkey, fh, fg), "fill slot %zu publishes", filled.size());
+        filled.push_back(fh);
+    }
+
     // A checkpoint's hold is not evictable.  Pin every remaining cached slot too, so the whole arena is held:
     // the next spill REFUSES, the pinned pages keep their key and their generation, and nothing moves.
     long long nh = -1; uint64_t ng = 0; bool nhit = false;
@@ -2165,6 +2176,10 @@ static void test_m9b_basin_ckpt() {
           (int) b.refcount(h0), (int) b.refcount(h1));
     b.release(h0); b.release(h1);                        // the stream that spilled lets go
     CHECK(b.refcount(h0) == 0 && b.keyed(h0), "resident as cache, not destroyed");
+    // The fill was scaffolding for the refusal check; it lets go only AFTER h0/h1 are cached, so the LRU front
+    // is still h0 when the next spill recycles a slot below.
+    for (long long fh : filled) b.release(fh);
+    filled.clear();
 
     // The generation law: the arena recycles that cached slot for another key, and the {slot, generation} pair
     // the save recorded is refused - the adopt reads nothing, which is the whole point of carrying `gen`.
@@ -2217,15 +2232,23 @@ static void test_m9b_basin_hybrid() {
 
     // Distinct bytes per (logical page, layer, component): a packed block that matches the pool's own view
     // proves the component ORDER and the comp_stride offsets, not merely the byte count.
+    // comp_addr hands back a DEVICE address (paged_kv.hpp:81), so the pattern is generated in host bytes and
+    // crosses the bus by cudaMemcpy - the shipped arms' fill law (this file, the §basinkv copy-law arm) - and
+    // the reference side of every comparison below is the same deterministic function, never a device read.
+    auto pat_byte = [](int64_t i, int64_t q, int c, int64_t b) {
+        return (uint8_t) (((0x11 * (c + 1)) ^ (0x37 * (i + 1) + 0x09 * (q + 1) + b)) & 0xff);
+    };
     std::vector<int32_t> phys((size_t) (NL * Q), kNoPage);
     for (int64_t i = 0; i < NL; ++i)
         for (int64_t q = 0; q < Q; ++q) {
             phys[(size_t) (i * Q + q)] = kv.alloc_page((int) q);
             CHECK(phys[(size_t) (i * Q + q)] != kNoPage, "alloc_page layer %lld", (long long) q);
             for (int c = 0; c < kCompCount; ++c) {
-                uint8_t* p = (uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], (KvComp) c);
-                for (int64_t b = 0; b < geo.comp_stride[c]; ++b)
-                    p[b] = (uint8_t) ((0x11 * (c + 1)) ^ (0x37 * (i + 1) + 0x09 * (q + 1) + b));
+                std::vector<uint8_t> bytes((size_t) geo.comp_stride[c]);
+                for (int64_t b = 0; b < geo.comp_stride[c]; ++b) bytes[(size_t) b] = pat_byte(i, q, c, b);
+                CHECK(cudaMemcpy(kv.comp_addr(phys[(size_t) (i * Q + q)], (KvComp) c), bytes.data(),
+                                 (size_t) geo.comp_stride[c], cudaMemcpyHostToDevice) == cudaSuccess,
+                      "fill page %lld layer %lld comp %d", (long long) i, (long long) q, c);
             }
         }
 
@@ -2246,8 +2269,8 @@ static void test_m9b_basin_hybrid() {
           "seal_key chains across the host/VRAM boundary");
 
     // Fill the source arena the shipped way (one D2H per page), keyed and published.
-    std::vector<long long> hs((size_t) NL, -1);
-    std::vector<uint64_t> hg((size_t) NL, 0);
+    std::vector<long long> hs((size_t) NL, -1), hs2((size_t) NL, -1);
+    std::vector<uint64_t> hg((size_t) NL, 0), hg2((size_t) NL, 0);
     for (int64_t i = 0; i < NL; ++i) {
         long long h = -1; uint64_t g = 0; bool hit = false;
         CHECK(src.find_or_alloc(lk[(size_t) i], h, g, hit), "find_or_alloc page %lld", (long long) i);
@@ -2269,8 +2292,8 @@ static void test_m9b_basin_hybrid() {
                   "pack_layer_page page %lld layer %lld", (long long) i, (long long) q);
             int64_t off = 0;
             for (int c = 0; c < kCompCount; ++c) {
-                const uint8_t* a = (const uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], (KvComp) c);
-                for (int64_t b = 0; b < geo.comp_stride[c]; ++b) ref[(size_t) (off + b)] = a[b];
+                for (int64_t b = 0; b < geo.comp_stride[c]; ++b)
+                    ref[(size_t) (off + b)] = pat_byte(i, q, c, b);
                 off += geo.comp_stride[c];
             }
             CHECK(std::memcmp(blk.data(), ref.data(), (size_t) packed) == 0,
@@ -2290,29 +2313,32 @@ static void test_m9b_basin_hybrid() {
         for (int64_t q = 0; q < Q; ++q) {
             int64_t off = 0;
             for (int c = 0; c < kCompCount; ++c) {
-                const uint8_t* a = (const uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], (KvComp) c);
-                for (int64_t b = 0; b < geo.comp_stride[c]; ++b) blk[(size_t) (off + b)] = a[b];
+                for (int64_t b = 0; b < geo.comp_stride[c]; ++b)
+                    blk[(size_t) (off + b)] = pat_byte(i, q, c, b);
                 off += geo.comp_stride[c];
             }
             CHECK(dst.populate_layer_page(h, (int) q, blk.data()),
                   "populate_layer_page page %lld layer %lld", (long long) i, (long long) q);
         }
         CHECK(dst.publish_key(lk[(size_t) i], h, g), "restore publish_key page %lld", (long long) i);
-        hs[(size_t) i] = h; hg[(size_t) i] = g;
+        CHECK(dst.slot_gen(h) == g, "the recorded generation names the restored slot's incarnation");
+        hs2[(size_t) i] = h; hg2[(size_t) i] = g;
     }
     CHECK(dst.ever_spilled(),
           "populate_layer_page arms ever_spilled on an arena that never copied a page out of VRAM");
     CHECK(dst.census().bytes_d2h == 0, "the restore path moved no device->host bytes");
     for (int64_t i = 0; i < NL; ++i)
         for (int64_t q = 0; q < Q; ++q) {
-            CHECK(dst.pack_layer_page(hs[(size_t) i], hg[(size_t) i], (int) q, ref.data()),
+            CHECK(dst.pack_layer_page(hs2[(size_t) i], hg2[(size_t) i], (int) q, ref.data()),
                   "re-pack page %lld layer %lld", (long long) i, (long long) q);
             int64_t off = 0;
             for (int c = 0; c < kCompCount; ++c) {
-                const uint8_t* a = (const uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], (KvComp) c);
-                CHECK(std::memcmp(ref.data() + off, a, (size_t) geo.comp_stride[c]) == 0,
+                std::vector<uint8_t> want((size_t) geo.comp_stride[c]);
+                for (int64_t b = 0; b < geo.comp_stride[c]; ++b) want[(size_t) b] = pat_byte(i, q, c, b);
+                CHECK(std::memcmp(ref.data() + off, want.data(), (size_t) geo.comp_stride[c]) == 0,
                       "the restored slot holds the bytes it was filled with (page %lld layer %lld comp %d)",
                       (long long) i, (long long) q, c);
+                off += geo.comp_stride[c];
             }
         }
 
@@ -2327,10 +2353,13 @@ static void test_m9b_basin_hybrid() {
     }
     for (int64_t i = 0; i < NL; ++i) {
         src.release(hs[(size_t) i]);
-        dst.release(hs[(size_t) i]);
+        dst.release(hs2[(size_t) i]);
     }
     CHECK(src.close() == 0, "source arena: leaks == 0");
     CHECK(dst.close() == 0, "restored arena: leaks == 0");
+    // Every VRAM page this arm claimed goes back before the pool closes: a slot still in state 1 at close is
+    // the pool's leak figure, and the gate reads that figure.
+    for (int32_t p : phys) if (p != kNoPage) kv.release_page(p);
     CHECK(kv.close() == 0, "kv pool: nothing still claimed");
     CHECK(pool.close() == 0, "vram pool: nothing outstanding");
     std::printf("[m9b_basin_hybrid] done\n");
@@ -2364,8 +2393,13 @@ static void test_m9b_error_unwind_hygiene() {
     for (int64_t i = 0; i < NL; ++i)
         for (int64_t q = 0; q < Q; ++q) {
             phys[(size_t) (i * Q + q)] = kv.alloc_page((int) q);
-            uint8_t* p = (uint8_t*) kv.comp_addr(phys[(size_t) (i * Q + q)], kCompK);
-            for (int64_t x = 0; x < geo.comp_stride[kCompK]; ++x) p[x] = (uint8_t) (0x40 + i * 7 + q);
+            CHECK(phys[(size_t) (i * Q + q)] != kNoPage, "unwind alloc_page layer %lld", (long long) q);
+            // comp_addr is a DEVICE address: the fill crosses the bus, it is never written from host code.
+            std::vector<uint8_t> bytes((size_t) geo.comp_stride[kCompK]);
+            for (int64_t x = 0; x < geo.comp_stride[kCompK]; ++x) bytes[(size_t) x] = (uint8_t) (0x40 + i * 7 + q);
+            CHECK(cudaMemcpy(kv.comp_addr(phys[(size_t) (i * Q + q)], kCompK), bytes.data(),
+                             (size_t) geo.comp_stride[kCompK], cudaMemcpyHostToDevice) == cudaSuccess,
+                  "unwind fill layer %lld", (long long) q);
         }
     std::vector<uint64_t> lk((size_t) NL, 0);
     {
@@ -2407,10 +2441,22 @@ static void test_m9b_error_unwind_hygiene() {
     CHECK(b.refcount(hs[0]) == 1, "the checkpoint still holds its ref after the stream died: %d",
           (int) b.refcount(hs[0]));
     {
+        // The refusal only exists once the arena is FULL of held slots, so push it there: the two checkpoint
+        // pages plus enough fresh held slots to fill max_pages.
+        std::vector<long long> pinned_extra;
+        for (int64_t n = 0; n < b.max_pages() - NL; ++n) {
+            long long xh = -1; uint64_t xg = 0; bool xhit = false;
+            CHECK(b.find_or_alloc(0x7700ull + (uint64_t) n * 104729ull, xh, xg, xhit) && !xhit,
+                  "fill slot %lld of the arena is taken", (long long) n);
+            pinned_extra.push_back(xh);
+        }
+        CHECK(b.census().in_use == b.max_pages(), "the arena is entirely pinned: in_use %lld of %lld",
+              (long long) b.census().in_use, (long long) b.max_pages());
         long long nh = -1; uint64_t ng = 0; bool nhit = false;
         CHECK(!b.find_or_alloc(0xFEED0001ull, nh, ng, nhit),
               "an arena whose every slot is pinned refuses instead of evicting a live page");
         CHECK(nh == -1 && b.census().evictions == 0, "the refusal allocated and evicted nothing");
+        for (long long xh : pinned_extra) b.release(xh);
     }
 
     // (4) the checkpoint is dropped twice - the supersede-then-shutdown shape ck_release_pages guards against.
@@ -2432,8 +2478,8 @@ static void test_m9b_error_unwind_hygiene() {
                   "request B gets the same slot under the same generation");
         }
         CHECK(b.census().bytes_d2h == d2h_before, "the reuse moved no device->host bytes");
-        CHECK(b.census().hits >= NL && b.census().dup_avoided >= NL,
-              "the reuse is counted as a dedup hit (hits %lld dup %lld)",
+        CHECK(b.census().hits >= NL && b.census().dup_avoided == 0,
+              "the adopt-side reuse is a hit, not a spill-side duplicate (hits %lld dup %lld)",
               (long long) b.census().hits, (long long) b.census().dup_avoided);
         for (int64_t i = 0; i < NL; ++i) b.release(hs[(size_t) i]);
     }
@@ -2455,12 +2501,17 @@ static void test_m9b_error_unwind_hygiene() {
         for (long long h : filler) b.release(h);
     }
 
-    // (7) a page whose copy failed is never reachable under its key: the slot went back unkeyed.
+    // (7) a page whose copy failed is never reachable under its key: the slot went back unkeyed.  kNoPage is
+    //     SKIPPED by the copy law (basin_kv.cpp continues the layer loop and the copy still retires), so a
+    //     torn copy has to be provoked with an id that is not kNoPage and is not mapped: an id past the pool's
+    //     last slot fails the mapped law, returns false, and leaves the slot unkeyed.
     {
         long long h = -1; uint64_t g = 0; bool hit = false;
         CHECK(b.find_or_alloc(0xABCD1234ull, h, g, hit), "a torn page's key allocates a slot");
-        std::vector<int32_t> bad((size_t) Q, kNoPage);
+        const int32_t unmapped = (int32_t) (kv.slots_total() + 7);
+        std::vector<int32_t> bad((size_t) Q, unmapped);
         CHECK(!b.copy_page_from_kv(kv, bad.data(), h, nullptr, err), "an unmapped page's copy fails");
+        CHECK(err.find("not mapped") != std::string::npos, "the refusal names the mapped law: %s", err.c_str());
         b.release(h);
         CHECK(!b.keyed(h), "a page whose copy failed is never published");
         long long fh = -1; uint64_t fg = 0;
