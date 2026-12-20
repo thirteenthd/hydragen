@@ -926,6 +926,114 @@ static void test_m9a_agi_gather_hygiene() {
     std::printf("[m9a_agi_gather_hygiene]\n");
 }
 
+// §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT): the checkpoint-block reuse law, and the restart artifact a reused
+// block feeds.  With the lever on, the bulk pass's boundary snapshot is taken from the serve path's checkpoint
+// free list instead of a fresh cudaHostAlloc, so a block whose CAPACITY exceeds the state being written stops
+// being an unusual case and becomes the normal one.  Two things must hold for that to be safe and both are
+// graded here: the fit rule that decides reuse (composition.hpp:v2_ckpt_block_fits - the same predicate the
+// serve site calls), and the checkpoint artifact's exactness when the block carrying it is bigger than the
+// state.  The third clause is the restart itself: a checkpoint that fails its checksum is refused, not adopted.
+static void test_m9a_ckpt_free_reuse() {
+    std::printf("[m9a_ckpt_free_reuse] start\n");
+    std::string err;
+
+    // (1) the fit law.  Pinned because the pass DMAs the snapshot out of the block; capacity because the free
+    // list keeps superseded blocks of every size (§334-B3).
+    CHECK(v2_ckpt_block_fits(4096, 4096, true), "an exact-size pinned block fits");
+    CHECK(v2_ckpt_block_fits(9000, 4096, true), "a larger pinned block fits: reuse is by capacity");
+    CHECK(!v2_ckpt_block_fits(4095, 4096, true), "a short block never fits");
+    CHECK(!v2_ckpt_block_fits(1 << 20, 4096, false), "a malloc'd block never carries a pinned snapshot");
+    CHECK(!v2_ckpt_block_fits(0, 1, true), "an empty block fits a non-empty state");
+
+    // (2) the scan order.  ck_save_body walks the free list back-to-front (hydragen_serve.cpp:1337-1341) and
+    // the bulk-snapshot site walks it the same way: the most recently retired block is the one whose pages are
+    // still warm, and the LAST fitting block wins - not the biggest, not the first.
+    struct Blk { int64_t bytes; bool pinned; };
+    const std::vector<Blk> list = {{4096, true}, {2048, false}, {9000, true}, {1024, true}};
+    auto scan = [&](int64_t need) {
+        for (size_t i = list.size(); i-- > 0;)
+            if (v2_ckpt_block_fits(list[i].bytes, need, list[i].pinned)) return (int) i;
+        return -1;
+    };
+    CHECK(scan(4096) == 2, "need 4096 takes the last fitting block (index %d, want 2)", scan(4096));
+    CHECK(scan(1000) == 3, "need 1000 takes the tail block, not the biggest (index %d, want 3)", scan(1000));
+    CHECK(scan(20000) == -1, "a state bigger than every block takes nothing (index %d)", scan(20000));
+
+    // (3) the restart artifact through an oversized block, and the refusal of a corrupted one.
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "ckpt reuse geometry: %s", err.c_str());
+    if (err.empty()) {
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+#ifdef _WIN32
+        c.park_dir = (std::filesystem::temp_directory_path() / "m2a-unit-park").string();
+#else
+        c.park_dir = "/tmp/m2a-unit-park";
+#endif
+        c.host_budget_bytes = 4 * geo.page_bytes;
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "ckpt reuse service open: %s", err.c_str());
+        if (sio.enabled()) {
+            const int64_t need = 6000;                 // the state this stream writes
+            const int64_t cap = need + 4096;           // the block the free list handed back
+            std::vector<uint8_t> block((size_t) cap, 0xA5);
+            for (int64_t i = 0; i < need; ++i) block[(size_t) i] = (uint8_t) (i * 7 + 1);
+            const std::vector<uint64_t> keys = {0x10ull, 0x20ull, 0x30ull, 0x40ull};
+            const uint64_t ckey = 0xBB01ull;
+            CHECK(sio.write_manifest_file(ckey, 8192, keys, block.data(), need),
+                  "manifest written from an oversized block");
+            int64_t pos = 0;
+            std::vector<uint64_t> pk;
+            std::vector<uint8_t> st;
+            CHECK(sio.read_manifest(sio.ckpt_file_path(ckey), ckey, pos, pk, st), "the restart reads back");
+            CHECK(pos == 8192, "the restart's pos_next survived (%lld)", (long long) pos);
+            CHECK(pk == keys, "the restart's page-key chain survived");
+            CHECK((int64_t) st.size() == need,
+                  "the blob is the state's length, not the block's (%zu vs %lld)", st.size(),
+                  (long long) need);
+            bool same = (int64_t) st.size() == need;
+            for (int64_t i = 0; i < need && same; ++i) if (st[(size_t) i] != block[(size_t) i]) same = false;
+            CHECK(same, "the state blob is byte-exact through an oversized block");
+            bool tail = true;
+            for (int64_t i = need; i < cap && tail; ++i) if (block[(size_t) i] != 0xA5) tail = false;
+            CHECK(tail, "the write never ran past the state into the block's unused tail");
+
+            const std::string mpath = sio.ckpt_file_path(ckey);
+            std::FILE* f = std::fopen(mpath.c_str(), "r+b");
+            CHECK(f != nullptr, "reopen the manifest for corruption");
+            if (f) {
+                std::fseek(f, -24, SEEK_END);          // inside the state payload, clear of the checksum
+                const int ch = std::fgetc(f);
+                std::fseek(f, -1, SEEK_CUR);
+                std::fputc(ch ^ 0x5A, f);
+                std::fclose(f);
+            }
+            const int64_t cf = sio.census().checksum_fails;
+            int64_t pos2 = 0;
+            std::vector<uint64_t> pk2;
+            std::vector<uint8_t> st2;
+            CHECK(!sio.read_manifest(mpath, ckey, pos2, pk2, st2), "a corrupted checkpoint is REFUSED");
+            CHECK(sio.census().checksum_fails == cf + 1, "checksum_fails counted (%lld)",
+                  (long long) sio.census().checksum_fails);
+            { std::ifstream g(mpath, std::ios::binary); CHECK(!g.good(), "the corrupt artifact was unlinked"); }
+            sio.close();
+            CHECK(sio.census().leaks == 0, "closed with zero leaks");
+        }
+#ifdef _WIN32
+        {   // M6-Win2 (§443): no rm on Windows - remove_all with an error_code.
+            std::error_code ec;
+            std::filesystem::remove_all(std::filesystem::temp_directory_path() / "m2a-unit-park", ec);
+        }
+#else
+        std::system("rm -rf /tmp/m2a-unit-park");
+#endif
+    }
+    sync_check("m9a ckpt free reuse: the end");
+    std::printf("[m9a_ckpt_free_reuse]\n");
+}
+
 // ---------------------------------------------------------------- §347 M3-1: [coalesce_plan]
 // The wave planner is pure logic in composition.hpp, so the unit scores the SAME function the serve wave
 // executes.  Clauses: the dedup prefix is the longest page-aligned shared prefix at >= 256 tokens, only
@@ -2243,6 +2351,7 @@ int unit_tests() {
     test_specpilot_alloc();
     test_v2_gpu_topk();
     test_m9a_agi_gather_hygiene();
+    test_m9a_ckpt_free_reuse();
     test_coalesce_plan();
     test_m3_admit();
     test_m3_batch_auto_guard();

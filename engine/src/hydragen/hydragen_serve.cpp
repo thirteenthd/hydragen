@@ -490,6 +490,12 @@ struct Slot {
     float* df_host_taps = nullptr;     // pinned prompt-tap capture (bulk-routed prompts only)
     int64_t df_taps_first = 0, df_taps_rows = 0;
     bool df_taps_ready = false;
+    // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): capacity of the pinned tap buffer, so the next
+    // prompt of this conversation re-arms the SAME allocation instead of paying cudaHostAlloc inside the
+    // time-to-first-token span.  0 = nothing cached, which is the shipped state.  end_slot frees the buffer.
+    int64_t df_taps_cap = 0;
+    // §541 M9-A ITEM 4 (A-P3): the bulk-end checkpoint deferred past the first flushed token.
+    bool ck_bulk_end_pending = false;
     int64_t df_offered = 0, df_taken = 0;   // per-request draft fields for DONE
     // §345 M4-3B: SpecPilot per-slot state.  sp_cool is the selective-draft cooldown: a draft round whose
     // first pick's confidence fell under the honest S_req(T=C->C+1) threshold skips the full draft_launch
@@ -623,6 +629,11 @@ struct Engine {
     std::unordered_map<PageId, std::pair<int32_t, uint64_t>> ck_where;   // layer + key, for the release
     int64_t ckpt_bytes = 0, ck_pages = 0;
     int64_t ckpt_free_bytes = 0, ck_blocks_freed = 0;   // the free list's footprint, and what the bound released
+    // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): a bulk pass closed its buffers but still owes
+    // the expert tier its grow+refill, because the refill moved past the first flushed token.  One pass at a
+    // time can be in this state - the serve path only offers the deferral when the pass opened the tier for a
+    // single prompt - and the window path's tier_released() posture is what the decode steps run against.
+    bool tier_restore_deferred = false;
     int64_t prefix_hits = 0, prefix_cells = 0, prefix_saves = 0, prefix_evicts = 0, prefix_pressure = 0;
     // §466 Fix 2 telemetry (coord-accepted addition, same file): the two-stage chunk-trip reclaim's stage
     // counts - Stage 1 non-destructive (checkpoints kept), Stage 2 checkpoint-dropping.  Printed on one
@@ -1938,7 +1949,11 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
     for (int32_t h : r.basin_host) if (h >= 0) E.basin.release(h);
     r.basin_host.clear();
     r.basin_spilled = 0;
-    if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }   // §343 M4-2
+    // §343 M4-2.  This is the buffer's ONE real free: with HG_M9A_TTFT_OPT on, the mid-request sites keep the
+    // allocation cached on the slot (df_taps_cap > 0), and it is freed here, so the exit census's leaks term
+    // still reads 0.  With the lever off df_taps_cap is always 0 and this is the shipped line.
+    if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+    // (df_taps_cap and ck_bulk_end_pending ride the r = Slot{} below: a reset slot caches nothing.)
     r = Slot{};
     r.active = false;
     // §336-B2: bidirectional expert-tier elasticity.  The §336-A guard only ever SHRINKS the tier; these lines
@@ -2267,6 +2282,20 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
 // §472 fix 3: the non-headroom bulk_open recovery.  A cublasCreate/CUDA exhaustion must not fall through to
 // the window drip at an exhausted card: hand the parked pool chunks and refcount-0 KV to the driver, prune the
 // radix, and retry the open ONCE.  False = still down; the caller then refuses structurally.
+// §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the pinned prompt-tap buffer's release.  Unset, this is
+// the shipped free, character for character.  With the lever on the allocation stays on the slot - the next
+// prompt of the same conversation re-arms it in place at run_bulk_prefill_slot, and end_slot frees it, so the
+// exit census's leaks term still reads 0.  What is dropped here is only the pending-tap STATE: a buffer that is
+// cached is not a buffer whose taps are ready.
+static inline void v2_df_taps_release(Slot& r) {
+    if (!hg_m9a_ttft_opt()) {
+        if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+        return;
+    }
+    r.df_taps_first = 0;
+    r.df_taps_rows = 0;
+}
+
 // §541 M9-A ITEM 2 (A-P1, HG_M9A_PF_CHUNK_OPT + HG_M9A_PF_CHUNK_STRETCH, both default OFF): the chunk width a
 // pass may take.  Shipped: --prefill-chunk, unchanged.  With the stretch set, the pass is opened and chunked
 // at up to that width - bounded by what bulk_open actually fitted (E.hook.bulk_rows(), which the fit ladder
@@ -2418,13 +2447,33 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
     if (E.draft_on && r.solo && r.pos < boundary) {
         const int64_t first = std::max<int64_t>(0, r.prompt_tokens - (E.drafter.ctx_window() - 1));
         const size_t bytes = (size_t) (r.prompt_tokens - first) * E.drafter.tap_row_floats() * sizeof(float);
-        if (bytes <= (size_t) 100 * 1024 * 1024 &&
-            cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) == cudaSuccess) {
-            cap.first_pos = first;
-            cap.n_rows = r.prompt_tokens - first;
-            cap_on = true;
-            r.df_host_taps = cap.host;
-            r.df_taps_first = first;
+        if (bytes <= (size_t) 100 * 1024 * 1024) {
+            // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): re-arm the slot's cached pinned buffer
+            // when it is already big enough.  The shipped path pays cudaHostAlloc here - inside the span the
+            // TTFT number measures - and frees the same size at the end of the turn, on a conversation that
+            // will ask for it again on its next prompt.  Unset: df_taps_cap is 0, this branch never fires, and
+            // the shipped cudaHostAlloc runs.
+            if (hg_m9a_ttft_opt() && r.df_host_taps && r.df_taps_cap >= (int64_t) bytes) {
+                cap.host = r.df_host_taps;
+            } else {
+                // A fresh allocation replaces the cached one: the old block is freed here, not leaked, and
+                // end_slot's free (which sees only the current pointer) still has exactly one owner.
+                if (hg_m9a_ttft_opt() && r.df_host_taps) {
+                    cudaFreeHost(r.df_host_taps);
+                    r.df_host_taps = nullptr;
+                    r.df_taps_cap = 0;
+                }
+                if (cudaHostAlloc((void**) &cap.host, bytes, cudaHostAllocDefault) != cudaSuccess)
+                    cap.host = nullptr;
+            }
+            if (cap.host) {
+                if (hg_m9a_ttft_opt()) r.df_taps_cap = (int64_t) bytes;
+                cap.first_pos = first;
+                cap.n_rows = r.prompt_tokens - first;
+                cap_on = true;
+                r.df_host_taps = cap.host;
+                r.df_taps_first = first;
+            }
         }
     }
     while (r.pos < boundary) {
@@ -2509,8 +2558,26 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         int64_t snap_bytes = 0;
         if (tail > 0) {
             snap_bytes = E.hook.state_bytes(r.id);
-            if (snap_bytes <= 0 ||
-                cudaHostAlloc((void**) &snap, (size_t) snap_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): take the boundary snapshot's block from
+            // the checkpoint free list before paying for a new one.  ck_save_body already recycles exactly this
+            // shape of block back-to-front (hydragen_serve.cpp:1337-1341), and every snapshot this loop makes
+            // is retired INTO that list at the next seal - so the shipped sequence is: free a block here,
+            // allocate the identical size there, once per chunk, inside the time-to-first-token span.  Pinned
+            // blocks only: the pass DMAs the snapshot out of it.  Unset: this scan never runs and the shipped
+            // cudaHostAlloc is the only allocator.
+            if (hg_m9a_ttft_opt()) {
+                for (size_t i = E.ckpt_free.size(); i-- > 0;) {
+                    if (!v2_ckpt_block_fits(E.ckpt_free[i].bytes, snap_bytes, E.ckpt_free[i].pinned)) continue;
+                    snap = E.ckpt_free[i].p;
+                    snap_bytes = E.ckpt_free[i].bytes;      // the block's capacity is what ck_save is handed
+                    E.ckpt_free_bytes -= snap_bytes;
+                    E.ckpt_free.erase(E.ckpt_free.begin() + (long long) i);
+                    break;
+                }
+            }
+            if (snap == nullptr &&
+                (snap_bytes <= 0 ||
+                 cudaHostAlloc((void**) &snap, (size_t) snap_bytes, cudaHostAllocDefault) != cudaSuccess)) {
                 snap = nullptr; snap_bytes = 0; tail = 0;
             }
         }
@@ -2617,7 +2684,14 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::fflush(stdout);
     }
     if (r.pos == boundary && !r.keys.empty()) {
-        ck_save(E, r, "bulk-end");
+        // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the bulk-end checkpoint is a full host copy of
+        // the stream's state (state_bytes: ~85 MB at 22K-token depth) and the shipped path pays it HERE, at the
+        // end of the pass - i.e. between the last bulk chunk and the first token.  With the lever on it moves
+        // to the first row that emits a token (see the ck_bulk_end_pending hook in the emit path): the slot is
+        // still live there, its state is still resident, and the checkpoint still exists before any end_slot
+        // path can run.  Unset: this is the shipped save.
+        if (hg_m9a_ttft_opt()) r.ck_bulk_end_pending = true;
+        else ck_save(E, r, "bulk-end");
     }
     // §343 M4-2: the capture covered [first_pos, r.pos) - everything the pass actually ran.  The rows the
     // window path still owes (the unabsorbed tail, if any) arrive through the window feed rule instead.
@@ -2625,8 +2699,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         r.df_taps_rows = r.pos - cap.first_pos;
         r.df_taps_ready = true;
     } else if (cap_on && r.df_host_taps) {
-        cudaFreeHost(r.df_host_taps);
-        r.df_host_taps = nullptr;
+        v2_df_taps_release(r);
     }
     if (pd) {
         r.pr_bulk = true;
@@ -3070,7 +3143,7 @@ int df_draft(Engine& E, Slot& r, int32_t* out) {
         if (!E.drafter.context_from_host(r.df_host_taps, r.df_taps_rows, r.df_taps_first, ferr))
             std::fprintf(stderr, "v2 draft: prompt tap feed failed: %s\n", ferr.c_str());
         r.df_taps_ready = false;
-        if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+        v2_df_taps_release(r);
     }
     // The block's input rows are the rows committed since the last draft, and they must end exactly at the
     // slot's next cell - the invariant every path maintains (df_src_pos + df_src_n == pos).
@@ -3380,7 +3453,7 @@ int run_spec_window_multi(Engine& E) {
             if (!E.drafter.context_from_host(r.df_host_taps, r.df_taps_rows, r.df_taps_first, ferr, ring))
                 std::fprintf(stderr, "v2 draft: prompt tap feed failed: %s\n", ferr.c_str());
             r.df_taps_ready = false;
-            if (r.df_host_taps) { cudaFreeHost(r.df_host_taps); r.df_host_taps = nullptr; }
+            v2_df_taps_release(r);
         }
         std::string derr;
         const double t0 = now_ms();
@@ -4224,6 +4297,37 @@ bool run_window(Engine& E) {
                 std::printf("BT %d %d\n", r.id, (int) best);
             }
             std::fflush(stdout);
+            // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): the two costs the bulk pass handed forward
+            // now that the first token is on the wire.  The token the client waits for has been flushed, the
+            // slot is still live, and its state is still resident - so the bulk-end checkpoint's host copy and
+            // the expert tier's grow+refill both run HERE rather than inside the time-to-first-token span.
+            // Neither flag is ever set unless the lever moved it, so an unset lever never enters this block.
+            if (E.tier_restore_deferred) {
+                std::string rerr;
+                const double rt0 = now_ms();
+                const bool okr = E.hook.bulk_finish_tier_restore(E.ex.stream(), rerr);
+                const double rt1 = now_ms();
+                E.tier_restore_deferred = false;
+                pp_refresh_b(E);   // §351 refresh point (c), moved with the restore: the map moved here
+                if (v2_tele()) {
+                    E.ms_bulk_close_sum += rt1 - rt0; ++E.bulk_closes;
+                    if (okr) E.hook.note_tier_restore(rt1 - rt0);
+                    std::fprintf(stderr,
+                                 "v2 tele bulk_close (tier restore deferred past Token-1): %.1f ms "
+                                 "(tier live again: %d)\n",
+                                 rt1 - rt0, E.hook.tier_released() ? 0 : 1);
+                    std::fflush(stderr);
+                }
+                if (!okr) {
+                    std::fprintf(stderr, "hydragen serve bulk: the deferred tier restore failed: %s\n",
+                                 rerr.c_str());
+                    std::fflush(stderr);
+                }
+            }
+            if (r.ck_bulk_end_pending) {
+                r.ck_bulk_end_pending = false;
+                ck_save(E, r, "bulk-end-defer");
+            }
             if (eos && !r.ignore_eos) { log_eos_stop(r, best, fed); end_slot(E, r, "stop"); continue; }   // the wrapper's word for a natural stop (v1 law)
             if (r.produced >= r.max_new) { end_slot(E, r, "length"); continue; }
             // The wrapper's word for ITS stop (preempt STOP / BSTOP, and the slot->solo hand-back) is "cancel":
@@ -4914,8 +5018,24 @@ int main(int argc, char** argv) {
                 const bool tele_was_released = E.hook.tier_released();
                 const double tele_c0 = v2_tele() ? now_ms() : 0.0;
                 const double pr_c0 = prime_diag() ? now_ms() : 0.0;
-                const bool okc = E.hook.bulk_close(E.ex.stream(), cerr);
-                pp_refresh_b(E);   // §351 refresh point (c): bulk_close restored the tier, the map moved
+                // §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF): split the pass's close.  The pass's
+                // device buffers come back here - the window path needs them for the sealed boundary's tail
+                // cells - but the expert tier's grow+refill (bulk_prefill's "grow X + refill Y" line, hundreds
+                // of ms of PCIe on a 6,394 MiB tier) moves to the first row that emits a token.  Offered only
+                // when this pass opened the tier for ONE prompt and nothing else is mid-prompt in a wave: a
+                // second pass bulk_open-ing against a tier that is still released would price its release
+                // against a teardown that has not finished.  Unset: the shipped bulk_close, and the §351
+                // refresh point (c) that follows it.
+                const bool defer_restore = hg_m9a_ttft_opt() && !any_co && pend.size() == 1 &&
+                                           tele_was_released && !E.tier_restore_deferred;
+                bool okc = true;
+                if (defer_restore) {
+                    E.hook.bulk_close_buffers_only();
+                    E.tier_restore_deferred = true;
+                } else {
+                    okc = E.hook.bulk_close(E.ex.stream(), cerr);
+                    pp_refresh_b(E);   // §351 refresh point (c): bulk_close restored the tier, the map moved
+                }
                 if (prime_diag()) {
                     // One close serves the whole pass; every slot that bulked in it carries it, because the
                     // prime line is per request.  pr_t_close anchors the tail-window span below.
@@ -4929,8 +5049,10 @@ int main(int argc, char** argv) {
                 }
                 if (v2_tele() && tele_was_released) {
                     const double ms = now_ms() - tele_c0;
-                    E.ms_bulk_close_sum += ms; ++E.bulk_closes;
-                    if (okc) E.hook.note_tier_restore(ms);
+                    // With the restore deferred, the tier counters belong to the restore, not to this half of
+                    // the close: the deferred finish below pays them.  The line still prints what it measured.
+                    if (!defer_restore) { E.ms_bulk_close_sum += ms; ++E.bulk_closes; }
+                    if (okc && !defer_restore) E.hook.note_tier_restore(ms);
                     std::fprintf(stderr, "v2 tele bulk_close: %.1f ms (tier live again: %d)\n",
                                  ms, E.hook.tier_released() ? 0 : 1);
                     std::fflush(stderr);

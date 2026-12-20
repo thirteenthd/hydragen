@@ -356,6 +356,12 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         std::fprintf(stderr, "hydragen pool: workers=%d affinity=%s hybrid=%d (p=%d e=%d)\n",
                      pool_->workers(), pool_affinity_name(cfg_.pool_affinity), (int) pool_->is_hybrid(),
                      pool_->p_cores(), pool_->e_cores());
+    // §541 M9-A: the prefill lane's opt-in levers, printed once at open.  An arm has to prove its own posture
+    // from the engine's banner, not from the environment it remembers being launched with.
+    std::fprintf(stderr, "hydragen m9a levers: pf_chunk_opt=%d min_rows=%lld stretch=%lld gdn_fuse=%d ttft_opt=%d\n",
+                 hg_m9a_pf_chunk_opt() ? 1 : 0, (long long) hg_m9a_pf_chunk_min_rows(),
+                 (long long) hg_m9a_pf_chunk_stretch(), hg_m9a_gdn_fuse() ? 1 : 0,
+                 hg_m9a_ttft_opt() ? 1 : 0);
     disp_.pool = pool_;
     disp_.src = &model.expert_source();
     disp_.n_expert = g.n_expert;

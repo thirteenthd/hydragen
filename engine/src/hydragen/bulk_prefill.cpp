@@ -1098,6 +1098,18 @@ void CompositionHook::bulk_close() {
         std::fprintf(stderr, "bulk: the expert tier restore FAILED: %s\n", dummy.c_str());
 }
 
+// §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF at the call site): the two halves of bulk_close, apart.
+// bulk_free_buffers() is what the window path is waiting for - the pass's activation images and rings come
+// back so the sealed boundary's tail cells can run.  restore_expert_tier() is the PCIe grow+refill that makes
+// the tier whole again, and it is pure cost until the next decode step actually misses on a released expert.
+// Neither half is changed here: this is the shipped pair, split.
+void CompositionHook::bulk_close_buffers_only() { bulk_free_buffers(); }
+
+bool CompositionHook::bulk_finish_tier_restore(cudaStream_t s, std::string& err) {
+    if (!tier_released()) return true;   // the tier is already whole: the finish is idempotent
+    return restore_expert_tier(s, err);
+}
+
 // §336-B1 (1): the pass's buffer plan, priced before a device byte is committed.  Every device buffer the pass
 // touches is classified by how long it lives, and the class decides where it sits:
 //

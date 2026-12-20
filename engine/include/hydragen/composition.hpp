@@ -104,6 +104,15 @@ inline cudaError_t hg_query_take(cudaError_t q) {
     return q;
 }
 
+/// §541 M9-A ITEM 4 (A-P3): the fit law for reusing a block from the serve path's checkpoint free list.  A
+/// block carries a state snapshot only if it is PINNED (the bulk pass DMAs out of the snapshot block, and a
+/// malloc'd free-list block from the ck_save fallback is not) and at least as large as the state the stream
+/// will write into it.  ck_save_body applies the same rule inline (hydragen_serve.cpp:1327-1331); this is the
+/// form the bulk-snapshot site calls, so the rule is one line and is graded by a unit arm.
+inline bool v2_ckpt_block_fits(int64_t block_bytes, int64_t need_bytes, bool pinned) {
+    return pinned && block_bytes >= need_bytes;
+}
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -299,6 +308,16 @@ public:
     bool bulk_open(int64_t max_rows, std::string& err);
     bool bulk_close(cudaStream_t s, std::string& err);
     void bulk_close();
+
+    /// §541 M9-A ITEM 4 (A-P3, HG_M9A_TTFT_OPT, default OFF at the call site): bulk_close split in two.
+    /// `bulk_close_buffers_only()` frees the pass's device buffers - what the window path needs back to run the
+    /// sealed boundary's tail cells - and leaves the expert tier RELEASED.  `bulk_finish_tier_restore()` runs
+    /// the grow+refill that bulk_close would have run (bulk_prefill prints it as "grow X + refill Y"), which on
+    /// a 6,394 MiB tier is hundreds of ms of PCIe work sitting between the last bulk chunk and the first token.
+    /// A caller that uses neither sees the shipped bulk_close untouched; `tier_released()` is the caller's guard
+    /// that a restore is still owed, so the finish is idempotent.
+    void bulk_close_buffers_only();
+    bool bulk_finish_tier_restore(cudaStream_t s, std::string& err);
     bool bulk_ready() const { return pf_ != nullptr; }
     // §336-B1 amendment 2 (Architect ruling): a borrow is a tier teardown of exactly the kind this counter
     // prices, so a borrow arm's bulk_close is timed and logged by the serve path with ZERO serve.cpp edits.

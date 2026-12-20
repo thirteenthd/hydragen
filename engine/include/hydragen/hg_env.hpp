@@ -160,4 +160,18 @@ inline long long hg_m9a_pf_chunk_stretch() { return hg_env_i64("HG_M9A_PF_CHUNK_
 // perf arms are not run in this dispatch.
 inline bool hg_m9a_gdn_fuse() { return hg_env_bool("HG_M9A_GDN_FUSE", false); }
 
+// ITEM 4 (A-P3): three admission-path costs sit inside the time-to-first-token span and none of them has to.
+// (a) the BULK_TAIL boundary snapshot pays a fresh cudaHostAlloc per chunk while ck_save's own free list
+//     (E.ckpt_free) is full of exactly that shape of block; (b) the pinned prompt-tap buffer is allocated and
+//     freed around every prompt of a conversation that will immediately want the same size again; (c) the
+//     bulk-end checkpoint and the expert tier's grow+refill (bulk_close's "grow X + refill Y" line) both run
+//     BEFORE the first token is flushed.  With the lever on, (a) takes from the free list first, (b) keeps the
+//     buffer on the slot (end_slot still frees it, so the exit census's leaks term stays at 0), and (c) moves
+//     both to the first row that emits a token - the slot is still live and its state still resident there.
+//     The deferral is offered only for a pass that opened the tier for ONE prompt (pend.size() == 1, no
+//     coalesced wave), because a second pass opening against a tier that is still released would mis-price its
+//     own release.  Unset: every one of those lines runs exactly as shipped.  Target -150..-250 ms of C1 TTFT;
+//     the perf arms are not run by this dispatch, so no number is claimed here.
+inline bool hg_m9a_ttft_opt() { return hg_env_bool("HG_M9A_TTFT_OPT", false); }
+
 }  // namespace hydragen
