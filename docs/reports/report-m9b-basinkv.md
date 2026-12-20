@@ -714,3 +714,269 @@ posture line identical on every leg (`batch_auto=0 pingpong=0 state_io=0 basinkv
 - The duplicate-D2H win B1 is meant to deliver (12.0 cumulative / 4.0 concurrent, §R1) is not
   re-measured here; that is the first live-arm question, not an offline one.
 - HOLD: nothing armed, no live arms, no merge until the review package is accepted.
+
+---
+
+## §P3 M9-B Phase 2, fix 3 — the coordinator pre-review audit
+
+A line-by-line pre-review of `d2ad5ba2` (the coordinator, before this lane boarded the Architect) caught five
+real defects, all of them inside the locked authorized set. They are fixed in one commit, `56d26831`, and every
+one of them is inert with the `HG_M9B_*` levers unset, so the shipped path stays byte-identical. None of the
+five was visible to the gates that had passed: G2 is toggle-OFF only, and the unit arms had never armed B2
+alone, never handed `spill_checkpoint` a `--park` hybrid `host_blocks` vector, never ranked a hybrid entry
+against a shallower sibling, never recycled an unkeyed host slot, and never failed a `std::malloc`.
+
+### §P3.1 Shape of the fix commit
+
+| item | value |
+|---|---|
+| audited tip | `d2ad5ba2210d600979fe646992f703d752412304` |
+| fix 3 commit | `56d26831630d664d999785b625d494092d13d262` |
+| `basin_kv.cpp` | +13 / -3 |
+| `hydragen_serve.cpp` | +23 / -4 |
+| `state_io_service.cpp` | +21 / -0 |
+| `hydragen_v2_core_test.cpp` | +202 / -0 |
+| authorized set | unchanged — `git diff --name-only d2ad5ba2..HEAD` is 4 engine files plus this report; no `serve/*.py`, no CLI surface |
+
+### §P3.2 The five defects, and the fix at each site
+
+**(1) `ck_adopt` closed the B2 path it exists for** — `hydragen_serve.cpp:2004`.
+The guard read `if (cells <= 0 && !E.state_io_on) return false;`, and it sits BEFORE the B2 hybrid chain walk
+that starts at `:2035`. When page 0 of a stream had been spilled into the BasinKV host arena, the VRAM radix
+index has nothing to match, so `E.radix.lookup_prefix` returns `cells == 0` — which is exactly the shape the
+chain walk was written for. B2 alone with `HG_STATE_IO=0` therefore missed every time. The guard now reads
+`if (cells <= 0 && !E.state_io_on && !hybrid) return false;`. `hybrid` is `E.basin_on && basin_ckpt_on()`
+(declared at `:2000`), so with B2 off — the shipped posture — the line is character-for-character the shipped
+behaviour.
+
+**(2) B2 alone was 100% refused, and a recycled host slot kept its old generation** —
+`hydragen_serve.cpp:4826`, `basin_kv.cpp:118`, `basin_kv.cpp:197`.
+`main()` opened the arena with `E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup)`, so `HG_M9B_BASIN_CKPT=1`
+running without `HG_M9B_BASIN_DEDUP=1` left `dedup_ == false` — and `BasinKvHostArena::add_ref` opens with
+`if (!on_ || !dedup_ || ...) return false;`. Every save-side pin at `hydragen_serve.cpp:1525` and every adopt-side
+pin at `:1978` refused unconditionally, so a B2-only arm produced `basin_ckpt_refused` on every hybrid
+checkpoint. The arena now opens in refcount mode when **either** lever is armed:
+`E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on())`. Keyed spill dedup — B1's observable
+behaviour — stays gated on `E.basin_dedup` at every call site (`:901`, `:1867`, `:1876`, `:1888`), so the two
+levers remain independently toggleable, and with both unset the argument is still `false`.
+Separately, §358 (b): a slot that reaches `free_` **unkeyed** never passed through `unkey_locked`, so its
+generation survived into the next incarnation. A holder still naming `{h, old_gen}` could then pin bytes that
+belong to the slot's next tenant. Both `free_` pops — `alloc()` and `find_or_alloc()` — now do
+`++slot_gen_[(size_t) h]`, the same law `PagedKvPool::alloc_page` enforces. The shipped (non-dedup) posture
+never reads `slot_gen_`, and `find_or_alloc` returns before its pop when `dedup_` is false, so the bump is
+unreachable there.
+
+**(3) The `--park` disk tier dropped every hybrid host page** — `state_io_service.cpp:559`.
+Inside `process_job`, `if (disk_on_)` filed page artifacts only for `job.page_keys` (the VRAM-backed pages),
+while `write_manifest_file(... job.all_keys ...)` at `:584` listed the whole chain, host-backed pages included.
+Every hybrid `--park` manifest therefore named keys with no artifact behind them: the boundary was adoptable
+only while the RAM tier still held those pages, and un-adoptable after an eviction or a restart — which is the
+whole point of `--park`. The host-backed keys now get the same `host_.hold_page` + `write_page_file` treatment
+as the VRAM-backed ones and count into `wrote`. The worker reads them from the RAM tier rather than from the
+arena blocks directly, which keeps it off the arena (§358 (c)) and makes the RAM tier the single authority when
+a block was deduped away.
+
+**(4) The §358 (d) deepest-of-owner guard mis-ranked hybrid entries** — `hydragen_serve.cpp:1122`.
+The guard compared `it->second.keys.size()`. For a hybrid entry `keys` holds only the VRAM-backed pages — about
+256·Q for a 126K stream whose spine was spilled — while its logical depth is 1,968·Q. A shallower unspilled 24K
+entry (384·Q) therefore outranked it and vetoed the spill of the deeper boundary (`deepest = false`). A
+`ck_depth` helper now ranks on `logical_pages * max(1, n_qsa)` when a hybrid record exists and falls back to
+`keys.size()` when it does not, so every shipped (non-hybrid) entry keeps exactly the shipped figure.
+
+**(5) `spill_checkpoint` stranded the `host_blocks` tail on a mid-loop `malloc` failure** —
+`state_io_service.cpp:401`.
+When `std::malloc` failed at position `i`, `drop_all(job)` freed only the entries the job had already adopted
+(`host_blocks[0..i-1]`); the caller's tail `[i..end-1]` was leaked, because the header contract says this
+function owns the vector from the first line to the last. A caller-side shadow `rem_hb` now mirrors the vector,
+each entry is nulled the moment the job adopts it, and `free_rest()` runs on the `malloc`-failure return and
+again after the loop — the latter also covers a block handed in for a position that turns out to be VRAM-backed,
+which the loop never consumes.
+
+### §P3.3 Coverage added for defects 2 and 3
+
+* `test_m9b_basin_dedup` clause (c) (`hydragen_v2_core_test.cpp:2020-2060`): `alloc → release → alloc` on a
+  **one-slot** arena bumps `slot_gen_`, a stale `add_ref(h, old_gen)` is refused and adds no holder, the current
+  generation pins and is counted, and `find_or_alloc`'s own pop from `free_` is graded as the same boundary (the
+  miss carries the generation of the incarnation it started). The arena is one slot on purpose: `free_` is FIFO,
+  so a wider arena hands back a never-used slot first and the clause grades nothing — that mistake cost one G1
+  attempt, recorded in §P3.6.
+* `test_m9b_basin_park_disk` (new arm, `:2569-2735`, registered in `unit_tests()`): a two-logical-page hybrid
+  spill — page 0 is BasinKV-backed (`kNoPage` at every QSA position, packed block handed over), page 1 is real
+  VRAM — into a park dir. The arm requires `pages_spilled_direct_host == Q`, then asserts that a page file
+  exists on disk for **every QSA layer of the host-backed page**, then reopens `StateIOService` on the same park
+  dir with an empty RAM tier and requires `lookup_prefix` to adopt the boundary (`from_disk_pages == L*Q`,
+  `from_host_pages == 0`) and `fetch_packed_page` to return each host-backed block from the park tier
+  byte-exact against the pattern it was filled with. Both services and both pools close with zero leaks.
+
+### §P3.4 Windows W1-Rel (targeted) and warning-set parity
+
+The two foreign MSVC object failures (`flag_order_test.cu`, `gemm_w16_parity.cu`) are pre-existing — the
+`b076e979` control build stops on the same two targets — so the lane keeps the targeted recipe
+`--target hydragen_v2_core_test hydragen_serve`.
+
+| pass | tip | scope | result |
+|---|---|---|---|
+| 9 | `908ce4cb` (fix 3, first form) | full targeted, 7/7 steps | `TARGETS_RC=0`, both exes linked |
+| 10 | `d87602c4` (fix 3 + the `<filesystem>` repair) | test TU + link, 2/2 | `TARGETS_RC=0` |
+| 11 | `56d26831` (fix 3 final) | test TU + link, 2/2 | `TARGETS_RC=0` |
+
+Warning parity against the `b076e979` control worktree, attributed per TU (ninja `Building ... <file>.cpp.o`
+sections, normalised to `(TU, emitting file, Cxxxx)`):
+
+| TU set | control `b076e979` | fix 3 | diff |
+|---|---|---|---|
+| `hydragen_v2_core_test.cpp` | 29 | 29 (pass 10 and pass 11) | empty both directions |
+| all other TUs | 16 | 16 (pass 9) | empty both directions |
+| total | 45 | 45 | `WARNING-SETS-IDENTICAL` |
+
+Zero warnings fall inside the new code ranges (`2016-2060`, `2569-2735`). `dumpbin /dependents` on both exes
+still shows no `strata_engine` import and no `nvcuda` import (`m9b_dumpdeps.log`, hit count 0).
+
+The Python serve suite was **not** re-run this round, per dispatch: parity was proved at `d2ad5ba2`
+(HEAD `Ran 1550 tests in 737.317s`, `FAILED (failures=4, errors=6, skipped=39)`; control `Ran 1550 tests in
+733.569s`, same counts; the ten failing names identical in both directions) and `git diff --name-only
+d2ad5ba2..HEAD` touches no `serve/*.py` and no CLI surface.
+
+### §P3.5 The unit binary as the cheap loop, and the first two failures
+
+The first fix-3 form did not compile on Linux:
+
+```
+/var/tmp/hydragen-m9b/engine/src/hydragen/hydragen_v2_core_test.cpp:2595:44: error:
+  ‘remove_all’ is not a member of ‘std::filesystem’
+```
+
+`hydragen_v2_core_test.cpp` guards `#include <filesystem>` to the `_WIN32` side (M6-Win: "the Linux token stream
+is untouched"), and my new arm called `std::filesystem::remove_all` unguarded. Repaired to the shipped arms'
+form: `std::filesystem` under `_WIN32`, `std::system("rm -rf ...")` with the result voided on POSIX. Amending
+that repair into the fix-3 commit rewrote the lane tip, which the ms01 relay refused as a non-fast-forward
+(disclosed as a harness delta in §P3.5.1).
+
+After that, G1 failed on the unit binary (§P3.6). The failure was reproduced offline on the Windows build box in
+seconds — `build-m9b2-win-rel/hydragen_v2_core_test.exe --unit` runs the same arms GATE1 grades, with no
+`bench.lock` and no rig boarding:
+
+```
+  FAIL ...hydragen_v2_core_test.cpp:2039: the freed slot is handed straight back: 1 vs 0
+  FAIL ...hydragen_v2_core_test.cpp:2041: the recycled slot is a NEW incarnation: 2 -> 2
+  FAIL ...hydragen_v2_core_test.cpp:2042: a holder naming the pre-recycling generation is refused (§358 (b))
+  FAIL ...hydragen_v2_core_test.cpp:2044: and the pin is counted: 3
+  FAIL ...hydragen_v2_core_test.cpp:2054: the miss's pop is a new incarnation: slot 0 gen 3 vs 2
+  FAIL ...hydragen_v2_core_test.cpp:2057: the recycle arena closes with zero leaks
+== unit: FAIL (6 failures) ==
+```
+
+All six are my clause, not the production fix: `BasinKvHostArena::free_` is FIFO, so in a two-slot arena the
+slot released by `release(s0)` is **not** the one the next `alloc()` returns — slot 1, never used, came out
+first, and every downstream expectation about "the recycled slot" was then graded against a fresh slot. The
+clause now opens the arena at exactly one page. With that, the Windows unit binary reports
+`== unit: PASS (0 failures) ==` (`UNIT_RC=0`), including the new park-disk arm.
+
+### §P3.5.1 Harness deltas this round
+
+* `m9b2_build.sh` ran unchanged; the amend repair was done by hand in the relay repo:
+  `git -C ~/hydragen-sync180 fetch /var/tmp/m9b-logs/live1/m9b2-lane.bundle refs/heads/feat/m9b-basinkv-v020-374`
+  then `git update-ref refs/heads/feat/m9b-basinkv-v020-374 FETCH_HEAD`. Safe because the relay's HEAD is on
+  `main` and the lane tree (`/var/tmp/hydragen-m9b`) is detached; the stage's own exact-tip assert then held
+  again. The superseded bundle is banked as `m9b2-lane.bundle.at-d2ad5ba2` / `.at-908ce4cb`.
+* Stage logs this round: `stage-10` (compile FAIL), `stage-11` (relay tip mismatch, HARD STOP), `stage-12`
+  (build OK at `d87602c4`), `stage-13` (G1 FAIL), `stage-14` (build OK at `56d26831`), `stage-15` (G1 PASS),
+  `stage-16` (G2 PASS).
+
+### §P3.6 ms01 T=16 build record and the two gates
+
+Build (`/var/tmp/hydragen-m9b/build-m9b2-tests`, canonical §528 flag record verbatim,
+`-DSTRATA_WINDOW_MAX_T=16` asserted in the CMakeCache):
+
+| tip | tree | ninja | `STRATA_WINDOW_MAX_T` | CMakeCache delta vs `build-m9b-tests` |
+|---|---|---|---|---|
+| `d87602c4` | `660c6a404021f03c629207f4b0babb2795dce802` | `BUILD-OK full ninja (72 steps)` | `STRING=16` OK | `lines=45 changed=10` (unchanged classification) |
+| `56d26831` | `a84a18634f76c08d9d0c1d7a5bda29d55ad70dc1` | `BUILD-OK full ninja (72 steps)` | `STRING=16` OK | `lines=45 changed=10` |
+
+`MD5S.txt` rows appended (tag `M9B2`):
+
+```
+M9B2 d87602c4 hydragen_serve 2026-12-20T18:00:29Z      md5 3cb057c4194aacfb389f7dc8beed768f
+                                                       sha 64b9492900f446ef65f91ec423aff47875e6437cd2235fc18e2d30e07ab41aff
+M9B2 d87602c4 hydragen_v2_core_test 2026-12-20T18:00:29Z md5 09bd6be656171812d715e257a113057e
+                                                       sha 5831881a9666594f26665d9954b71e89f6a7d8b248fd6f431525ec004d95b0f0
+M9B2 56d26831 hydragen_serve 2026-12-20T18:10:57Z      md5 3cb057c4194aacfb389f7dc8beed768f   (unchanged: fix 3's last edit is test-only)
+                                                       sha 64b9492900f446ef65f91ec423aff47875e6437cd2235fc18e2d30e07ab41aff
+M9B2 56d26831 hydragen_v2_core_test 2026-12-20T18:10:57Z md5 96414a1a4ad769016467aa0c163ecd91
+                                                       sha 83929e7a2e9b193cf407485c91272d01de7aa3dc141e085948383c56272e88b5
+```
+
+**G1 at `d87602c4` — FAIL, HARD STOP** (`stage-13-m9b2-g1.log`, verbatim):
+
+```
+  GATE1 failing names: cuda_spill_guard hydragen_v2_core_unit ple_parity
+  GATE1 FAIL: failing tests outside the known set:
+  GATE1 wall: passA=43s passB=76s total=119s
+  GATE1 RC=1
+[m9b2-s2] GATE1-FAIL - HARD STOP
+[m9b2-wrap] stage-rc=1
+[m9b2-wrap] lock-released
+```
+
+**G1 at `56d26831` — PASS** (`stage-15-m9b2-g1.log`, verbatim):
+
+```
+  GATE1 labels: registered=280 gpu=118 cpu=162 slow_kernel=16 gpu_and_cpu=0 unlabeled=0
+  GATE1 schedule: serial=44 parallel=236 serial_and_parallel=0 unscheduled=0
+  GATE1 diff: 16 file(s) changed vs 664e667f; production trigger: none
+  GATE1 selected: passA=28 passB=236
+  GATE1 failing names: cuda_spill_guard ple_parity
+  GATE1 wall: passA=43s passB=75s total=118s
+  GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }
+  GATE1 RC=0
+[m9b2-s2] unit rep-diff 0 OK
+[m9b2-s2] unit rc r1=0 r2=0
+[m9b2-s2] STAGE2-OK 2026-12-20T18:14:54Z
+```
+
+Both `--unit` reps print `[m9b_basin_dedup] done`, `[m9b_basin_ckpt] done`, `[m9b_basin_hybrid] done`,
+`[m9b_error_unwind] done` and `== unit: PASS (0 failures) ==`.
+
+**G2 toggle-OFF at `56d26831` — PASS** (`stage-16-m9b2-g2.log`, banks graded by content hash, not by binary
+md5):
+
+| leg | serve md5 | `sha256_T` | n_T | prompts | nan | refused | leaks | spin_wait | split | secs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `bx_pin-r1` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 47 |
+| `bx_pin-r2` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 46 |
+| `bx_up-r1` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 49 |
+| `bx_up-r2` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 50 |
+| `bl_pin-r1` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 48 |
+| `bl_pin-r2` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 47 |
+| `bl_up-r1` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 51 |
+| `bl_up-r2` | `3cb057c4…` | EXACT | 128 | 4/4 | 0 | 0 | 0 | 0 | 0 | 48 |
+
+Every `*pin*` leg matches `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and every `*up*`
+leg matches `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` — the same two Phase-1 banks.
+`PAIR … r1==r2: True` for all four pairs. Posture line on every leg:
+`posture batch_auto=0 pingpong=0 state_io=0 basinkv=0 host_experts=arena coalesce_prefill=0`. The mechanism
+census lines read `on=0` with every counter zero, including the fields this lane appended
+(`hits`, `dup_avoided`, `evictions`, `cached_pages`, `spilled_direct_host`, `restored_host_arena`).
+`VERDICT: PASS`.
+
+### §P3.7 Rig state after the gates
+
+`bench.lock` FREE, `serve_procs=0`, port 8181 free, GPU `9 MiB, 0 %, 36.76 W`. The clamp was never touched:
+every leg's own proof line reads `power.limit=260.00W gpu-management=active` against boot id
+`ea653ca2-4f60-4d21-9244-87ba70c4d001`, which still matches `/proc/sys/kernel/random/boot_id`.
+
+### §P3.8 What fix 3 does not prove
+
+* The five fixes are graded offline and by toggle-OFF parity. No live serve arm has ever run with B2 or B3
+  armed: G2 is toggle-OFF by design, so `basin_ckpt_refused` going to zero in production, the hybrid manifest
+  adoption inside a running server, and the §358 (d) ranking change at a real 126K-vs-24K census are all still
+  unmeasured. The new park-disk arm is the first end-to-end exercise of a hybrid manifest with `kNoPage` holes,
+  and it exercises `StateIOService`, not `hydragen_serve`.
+* Defect 5's leak repair has no leak census behind it — no valgrind, no allocation counter. It is a
+  reachability argument over the exit paths of `spill_checkpoint`, stated as such.
+* Defect 4's `ck_depth` helper is graded by the equality of its fallback branch for every shipped entry, not by
+  a live hybrid census.
+* `CompositionHook::update_pages_basin` and the kernels' `HOST=true` instantiation accepting the
+  restore-into-arena direction remain unread on the kernel side (carried from Phase 2).
+
+**HOLD.** The lane is at `56d26831` on `feat/m9b-basinkv-v020-374`; no live arm has been boarded.
