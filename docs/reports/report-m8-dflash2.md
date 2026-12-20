@@ -361,3 +361,7 @@ then calls `push_tables` again at `:3241` — two table pushes per crossing.
   no fix was attempted (zero code edits under ruling (c')).
 - The non-reproducibility in finding 3 is measured across boots of an identical config; its
   mechanism (vocab head vs prefill coalescing vs the draft ring) is not established here.
+
+---
+
+**Provenance addendum (§539, M9-A Phase 1):** the S1 boot-level nondeterminism (3 hashes/6 boots) recorded in §11 is now explained by Substrate Finding (c): under shipped HG_RES_ASYNC=1 the residency-swap completion timing varies across boots and expert GPU/CPU placement changes FP accumulation order, flipping near-tie greedy argmax. M9-A proved it on an un-levered H0 (3/3 distinct hashes; HG_RES_ASYNC=0 boots byte-identical, 9cd50a70a2b147c1cc46006b9f629a2050cbeac5b09fe18eac8e8ecc11d0f57a). M8 is NOT re-opened; the drop stands.
