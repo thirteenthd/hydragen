@@ -35,6 +35,13 @@ bool cvt_bf16_to_f32(const uint16_t* in, float* out, size_t n, cudaStream_t s);
 /// FP32 -> BF16, round-to-nearest-even (the GDN state leaving the kernels).
 bool cvt_f32_to_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t s);
 
+/// §541 M9-A ITEM 3 (A-P2.3): one read of `in`, both images written.  The shipped GDN tile path calls
+/// sk::f32_to_f16_bulk and sk::f32_to_bf16_bulk back to back, so the nb x n_embd f32 block crosses the L2/L1
+/// boundary twice (16 MiB per 2,048-row tile at n_embd 2,048).  The rounding is strata's by construction: both
+/// halves come from f16_from_f32 / bf16_from_f32 in strata/kernels/{f16,bf16}_bits.hpp, the very functions
+/// strata's to_f16_kernel / to_bf16_kernel call, so the fused cast is bit-identical to the two shipped calls.
+bool f32_to_f16_bf16_bulk(const float* in, uint16_t* f16_out, uint16_t* bf16_out, size_t n, cudaStream_t s);
+
 /// §346 M4-4A: deterministic 2-stage GPU Top-64 for each of `ne` logit rows (row r at `logits + r * n_vocab`).
 /// Stage 1: kTopkBlocksPerRow blocks per row reduce their chunk to an exact local top-64 in `scratch_val` /
 /// `scratch_id` (device, ne x kTopkBlocksPerRow x 64 each).  Stage 2: one block per row merges the 32 x 64

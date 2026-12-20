@@ -1386,6 +1386,10 @@ private:
         int64_t deq_cap = 0;                      ///< capacity of deq_w in halves
         void* xh = nullptr;                       ///< the FP16 activation image (PF * zmax halves)
         uint16_t* xbf = nullptr;                  ///< the BF16 activation image (PF * n_embd halves)
+        uint16_t* gdn_wab = nullptr;              ///< §541 M9-A ITEM 3 (A-P2.3): the stacked [ssm_alpha; ssm_beta]
+                                                  ///  bf16 weight image (2 * ssm_v_heads * n_embd halves) that turns
+                                                  ///  the two GDN gate GEMMs into one.  Allocated only while
+                                                  ///  HG_M9A_GDN_FUSE is on; the shipped pass never pays for it.
         uint16_t* hc_xn16 = nullptr;              ///< GR_B * hc * n_embd BF16 normalized residual stack
         uint16_t* hc_lo16 = nullptr;              ///< GR_B * hc_lr BF16 low-rank HC state
         float* hc_gated = nullptr;                ///< GR_B * hc * n_embd FP32 HC up projection output

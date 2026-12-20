@@ -150,4 +150,14 @@ inline bool hg_m9a_pf_chunk_opt() { return hg_env_bool("HG_M9A_PF_CHUNK_OPT", fa
 inline long long hg_m9a_pf_chunk_min_rows() { return hg_env_i64("HG_M9A_PF_CHUNK_MIN_ROWS", 3072); }
 inline long long hg_m9a_pf_chunk_stretch() { return hg_env_i64("HG_M9A_PF_CHUNK_STRETCH", 0); }
 
+// ITEM 3 (A-P2.3): the GDN input block is cast twice per tile - sk::f32_to_f16_bulk and sk::f32_to_bf16_bulk
+// each read the whole nb x n_embd f32 tile and write their own image - and the two gate projections (ssm_alpha,
+// ssm_beta) run as two cuBLAS calls against the same bf16 image.  The lever casts once (v2k::f32_to_f16_bf16_bulk,
+// strata's own converters, so bit-identical by construction) and runs one GEMM against a stacked
+// [ssm_alpha; ssm_beta] weight image (p.gdn_wab, one buffer reused per layer: the ~11.25 MiB the item names is
+// the per-layer-live figure).  OFF by default: the fused CAST is bit-identical, but cuBLAS may pick a different
+// kernel for n = 2*HV than for n = HV, so the stacked GEMM's 0.000e+00 is a same-shape perf-arm claim, and the
+// perf arms are not run in this dispatch.
+inline bool hg_m9a_gdn_fuse() { return hg_env_bool("HG_M9A_GDN_FUSE", false); }
+
 }  // namespace hydragen

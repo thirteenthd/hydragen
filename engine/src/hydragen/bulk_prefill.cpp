@@ -803,7 +803,7 @@ void CompositionHook::bulk_free_buffers() {
     f(p.router_logits); f(p.ids); f(p.w);
     f(p.sh_gate); f(p.sh_up); f(p.sh_g); f(p.sh_h16); f(p.parts); f(p.xq); f(p.xr); f(p.xq_e); f(p.expert_scratch);
     f(p.plan_dev); f(p.ring); f(p.keep_dev); f(p.nkeep_dev); f(p.ple_scratch); f(p.x_i8); f(p.scratch_i8);
-    f(p.deq_w); f(p.xh); f(p.xbf); f(p.hc_xn16); f(p.hc_lo16); f(p.hc_gated); f(p.bounds_dev);
+    f(p.deq_w); f(p.xh); f(p.xbf); f(p.gdn_wab); f(p.hc_xn16); f(p.hc_lo16); f(p.hc_gated); f(p.bounds_dev);
     f(p.xf); f(p.gu_out); f(p.hh); f(p.dm);
     f(p.tap_scratch); p.tap_scratch = nullptr;   // §343 M4-2: the prompt-tap capture scratch (armed passes only)
     // §334-C1 Step 2: the fused arm's buffers (file-scope: composition.hpp is outside this line's ownership).
@@ -1249,6 +1249,11 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev(&p.xh, (size_t) PF * zmax * 2, "fp16 activation image");
     pf_xh_cols_ = zmax; pf_xh_cap_ = (int64_t) PF * zmax;
     dev((void**) &p.xbf, (size_t) PF * N * 2, "bf16 activation image");
+    // §541 M9-A ITEM 3 (A-P2.3, HG_M9A_GDN_FUSE, default OFF): one buffer, reused per GDN layer, holding
+    // [ssm_alpha; ssm_beta] stacked as a single 2*HV x N bf16 weight image.  The figure the item names
+    // (~11.25 MiB across the 36 GDN layers) is what keeping one per layer live would cost; this holds one.
+    if (hg_m9a_gdn_fuse() && g.ssm_v_heads > 0)
+        dev((void**) &p.gdn_wab, (size_t) 2 * g.ssm_v_heads * N * 2, "gdn stacked ssm_alpha;ssm_beta");
     dev((void**) &p.hc_xn16, (size_t) GRB * HC * N * 2, "hc_xn16");
     dev((void**) &p.hc_lo16, (size_t) GRB * g.hc_lr * 2, "hc_lo16");
     dev((void**) &p.hc_gated, (size_t) GRB * HC * N * 4, "hc_gated");
@@ -2408,16 +2413,41 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                   pf_dequant_f16_ok(wout->native_type, ZV);
             if (pf_probe_) { if (gdn_fast) ++p.a_gdn_fast; else ++p.a_gdn_slow; }
             if (gdn_fast) {
+                // §541 M9-A ITEM 3 (A-P2.3, HG_M9A_GDN_FUSE, default OFF): with the lever on the tile is cast
+                // ONCE into both images (v2k::f32_to_f16_bf16_bulk - strata's own converters, so bit-identical)
+                // and the two gate projections run as ONE cuBLAS call against a stacked [ssm_alpha; ssm_beta]
+                // image.  The output was already one nb x 2*HV matrix with ldc 2*HV, so the halves land exactly
+                // where the shipped pair puts them.  NOT claimed bit-identical: cuBLAS may choose a different
+                // kernel for n = 2*HV than for n = HV, and the same-shape perf arm that would show 0.000e+00 is
+                // not run in this dispatch.  Unset: the shipped four calls run, character for character.
+                const bool gdn_fuse = hg_m9a_gdn_fuse() && p.gdn_wab != nullptr;
+                if (gdn_fuse) {
+                    const size_t half = (size_t) HV * N * 2;
+                    if (cudaMemcpyAsync(p.gdn_wab, wa->data, half, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                        cudaMemcpyAsync(p.gdn_wab + (size_t) HV * N, wb->data, half, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                        const cudaError_t ce = cudaGetLastError();
+                        err = std::string("bulk: the GDN stacked ssm_alpha;ssm_beta copy failed: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                }
                 for (int64_t base = 0; base < n; ) {
                     // §358 (a): balanced plan - no tile ever lands under gdn_min_rows (see pf_gdn_tile_nb).
                     const int64_t nb = pf_gdn_tile_nb(n, base, GB, gdn_min_rows);
                     const float* xblk = p.mixed + (size_t) base * N;
-                    sk::f32_to_f16_bulk(xblk, (uint16_t*) p.xh, nb * N, (void*) s);
-                    sk::f32_to_bf16_bulk(xblk, p.xbf, nb * N, (void*) s);
+                    if (gdn_fuse) {
+                        if (!v2k::f32_to_f16_bf16_bulk(xblk, (uint16_t*) p.xh, p.xbf, (size_t) nb * N, s)) {
+                            err = "bulk: GDN fused cast failed"; return false;
+                        }
+                    } else {
+                        sk::f32_to_f16_bulk(xblk, (uint16_t*) p.xh, nb * N, (void*) s);
+                        sk::f32_to_bf16_bulk(xblk, p.xbf, nb * N, (void*) s);
+                    }
                     if (!mm_native_f16(wqkv, (const uint16_t*) p.xh, p.qkv, N, C, nb) ||
                         !mm_native_f16(wg, (const uint16_t*) p.xh, p.z, N, ZV, nb) ||
-                        !gemm_bf16(p.xbf, (const uint16_t*) wa->data, p.ab, nb, HV, N, 2 * HV) ||
-                        !gemm_bf16(p.xbf, (const uint16_t*) wb->data, p.ab + HV, nb, HV, N, 2 * HV)) {
+                        !(gdn_fuse
+                          ? gemm_bf16(p.xbf, p.gdn_wab, p.ab, nb, 2 * HV, N, 2 * HV)
+                          : (gemm_bf16(p.xbf, (const uint16_t*) wa->data, p.ab, nb, HV, N, 2 * HV) &&
+                             gemm_bf16(p.xbf, (const uint16_t*) wb->data, p.ab + HV, nb, HV, N, 2 * HV)))) {
                         err = "bulk: GDN input cuBLAS GEMM failed"; return false;
                     }
                     v2ffn::gdn_gates(p.ab, (const float*) wdt->data, (const float*) wsa->data,

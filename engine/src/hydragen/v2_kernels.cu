@@ -4,6 +4,15 @@
 
 #include <cstdio>   // §541 A-GI: the gather-fault instrument (failure path only)
 
+// §541 M9-A ITEM 3 (A-P2.3): the fused GDN cast reuses strata's OWN bit converters rather than restating a
+// rounding rule here, so the fp16 and bf16 halves it writes are the same 16 bits strata's to_f16_kernel and
+// to_bf16_kernel write (f16_bits.hpp saturates an overflowing finite to inf and keeps inf/NaN; bf16_bits.hpp
+// is round-to-nearest-even with the NaN quieting).  Headers only - no shipped kernel is touched.
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+
+namespace sk = strata::kernels;
+
 namespace hydragen {
 namespace v2k {
 
@@ -230,6 +239,28 @@ inline bool launch_ok(const char* what, cudaStream_t s) {
 }
 
 }  // namespace
+
+// §541 M9-A ITEM 3 (A-P2.3, HG_M9A_GDN_FUSE, default OFF at the call site): the GDN input tile, cast once.
+// The shipped path calls sk::f32_to_f16_bulk then sk::f32_to_bf16_bulk on the same nb x n_embd f32 block, so the
+// block is read twice (16 MiB per 2,048-row tile at n_embd 2,048) for two outputs that are each half its size.
+// One kernel, one read, both images.  Bit-identical to the two shipped calls because both halves go through the
+// same strata::kernels converters the shipped elementwise kernels call.
+namespace {
+
+__global__ void f32_to_f16_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ h,
+                                       uint16_t* __restrict__ b, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { const float v = x[i]; h[i] = sk::f16_from_f32(v); b[i] = sk::bf16_from_f32(v); }
+}
+
+}  // namespace
+
+bool f32_to_f16_bf16_bulk(const float* in, uint16_t* f16_out, uint16_t* bf16_out, size_t n, cudaStream_t s) {
+    if (n == 0) return true;
+    (void) take_inherited("f32_to_f16_bf16_bulk", s);
+    f32_to_f16_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(in, f16_out, bf16_out, (int64_t) n);
+    return launch_ok("f32_to_f16_bf16_bulk", s);
+}
 
 bool logits_topk64_rows(const float* logits, int ne, int64_t n_vocab, float* scratch_val, int32_t* scratch_id,
                         float* out_val, int32_t* out_id, cudaStream_t s) {
