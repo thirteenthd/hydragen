@@ -883,10 +883,9 @@ static void test_m9a_agi_gather_hygiene() {
     // cudaEventQuery(NULL) is the deterministic shape of "the probe answered something the caller accepts".
     const cudaError_t probe = cudaEventQuery(nullptr);
     CHECK(probe != cudaSuccess, "the planted probe must answer non-success (got %d)", (int) probe);
-    CHECK(cudaGetLastError() == cudaSuccess, "hg_query_take-equivalent: the probe's code must be consumed");
-    hg_query_take(probe);   // idempotent: nothing left to consume, the value comes back unchanged
-    CHECK(hg_query_take(cudaEventQuery(nullptr)) == probe, "hg_query_take returns the probe's own code");
-    CHECK(cudaGetLastError() == cudaSuccess, "hg_query_take left the thread's error slot clean");
+    CHECK(cudaPeekAtLastError() != cudaSuccess, "the planted probe must leave its code PENDING in the slot");
+    CHECK(hg_query_take(probe) == probe, "hg_query_take returns the probe's own code, unchanged");
+    CHECK(cudaGetLastError() == cudaSuccess, "hg_query_take consumed the code the probe left pending");
 
     // Plant an UNCONSUMED code - exactly what the census probes used to leave - and gather again.  The gather
     // must succeed, must produce the same bytes, and must not carry the planted code into the next call.
