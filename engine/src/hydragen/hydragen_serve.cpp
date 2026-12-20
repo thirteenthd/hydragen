@@ -4976,6 +4976,22 @@ int main(int argc, char** argv) {
             continue;
         }
         if (E.o.prefill_chunk > 256) {
+            // §541 M9-A ITEM 4 safety net (HG_M9A_TTFT_OPT, default OFF): a new bulk pass must not open the
+            // expert tier while a previous pass still owes its restore - the open would price its release
+            // against a teardown that has not finished (§336-B1 counter law) and the tier would stay released
+            // through another prompt's whole pass.  The owed half runs HERE, before any open.  Unset: the flag
+            // is never set, so the shipped path sees one false test.
+            if (E.tier_restore_deferred) {
+                std::string ferr;
+                const bool okf = E.hook.bulk_finish_tier_restore(E.ex.stream(), ferr);
+                E.tier_restore_deferred = false;
+                pp_refresh_b(E);   // §351 refresh point (c): the map moved when the restore ran
+                if (!okf) {
+                    std::fprintf(stderr, "hydragen serve bulk: the tier restore owed by the previous bulk "
+                                         "pass failed: %s\n", ferr.c_str());
+                    std::fflush(stderr);
+                }
+            }
             bool did_bulk = false;
             bool bulk_err = false;
             std::vector<int> bulked;   // §336-C1 (5): whose prime this pass's bulk_close belongs to
