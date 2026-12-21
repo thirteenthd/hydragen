@@ -1375,4 +1375,195 @@ measured** on `b7375ff6…`: (a) cold-vs-restored C=1 token parity (`l3par`), (b
 2-request shared-prefix pair and the pinned `L2c` check, (c) the `C=16` guarded stretch smoke. The
 `OFF`-vs-`B1` pair result in §P10 was produced on the retired `3cb057c4…` binary and is not re-graded
 here. Clause (d), the Windows terminal-suite parity against the `b076e979` control, is offline work and
-is reported separately when both runs land.
+is reported separately when both runs land. §P12 reports it.
+
+---
+
+## P12. Phase 4 addendum P12 — fix 5 landed and gated; the L3b restore gate still fails, and the cause moved one level up
+
+Run window 2026-12-21T04:21:49Z (preflight census) → 05:09:31Z (post-diagnostic census) on ms01, boot-id
+`ea653ca2-4f60-4d21-9244-87ba70c4d001` asserted before every stage and boot, one frozen binary throughout:
+tip `3153bc0b6813cd70ae71b78bc9f0da56b1474476`, `hydragen_serve` md5 `eaafbcfaf9c1acc3b305c81335196fa4` /
+sha256 `0b8f73013bfb415407cfa9aec1435e2df5c424d4e49adaad06cd862d4df10491`, `hydragen_v2_core_test` md5
+`888ebbffe0bb19fb4c61eb233b2c7132`. No engine file was edited in this addendum — the only repo file changed
+is this report; the two changes made on ms01 are harness files under `/var/tmp/m9b-logs/live1`.
+
+### P12.0 What fix 5 changed
+
+`3153bc0b` — one file, `engine/src/hydragen/hydragen_serve.cpp`, +49/−5. The hybrid split is now entered on
+`hy_restore && E.basin_spill_after > 0 && rs.logical_pages * P > E.basin_spill_after` instead of the
+`v2_card_12gib()` gate that never opened on this card (`cudaMemGetInfo` reports 12,155 MiB against the
+12,288 MiB window at `bulk_prefill.cpp:380`), and the four previously silent returns in `state_io_adopt`
+now name themselves with `need_mib`, `pool_free_mib`, `driver_free_mib`, `card_12gib`.
+
+### P12.1 Step 2 clause scoreboard on this binary
+
+| Clause | Result |
+|---|---|
+| toggle-OFF `G2`, 8 legs, banks `8c14097c…` / `5994c3dc…` | **PASS** (`stage-54-m9b3-g2.log`) |
+| (a) L3a reuse > 95 % **and** L3b `restored_host_arena > 0`, `restores_disk > 0`, reuse > 95 % | **FAIL** (`stage-49-m9b3-l3fix.log`, `stage-rc=2`) |
+| (b) cold-vs-restored C=1 token parity (`l3par`) | not run — chain stopped |
+| (c) `OFF` vs `B1` 2-request pair (`pair`), pinned `L2c` (`l2cpin`), `C=16` smoke (`c16fix`) | not run — chain stopped |
+| (d) Windows terminal-suite parity vs the `b076e979` control | **PASS**, 36/36, `NEW=[] GONE=[]` |
+| Step 3 default-ON flip + post-flip re-gate | **not started** (HARD STOP) |
+
+### P12.2 Pre-live gates on the fix-5 tip
+
+Windows `W1-Rel` targeted build (`m9b_fix5_targets2.log`, 2026-12-20 20:44): RC=0, zero warnings in owned
+files; `hydragen_v2_core_test.exe --unit` → `unit: PASS (0 failures)`.
+
+Windows terminal suite, head vs control — re-derived here from the two logs rather than relayed:
+`m9b_term_head.log` (250,507 B, 2026-12-20 19:51, 1878.12 s) and `m9b_term_ctrl2.log` (250,520 B,
+2026-12-20 20:52, 1722.51 s) end with the identical line:
+
+    9 failed, 2923 passed, 90 skipped, 2 warnings, 27 errors, 438 subtests passed
+
+The `FAILED`/`ERROR` name sets are 36 entries each and set-equal: `NEW = []`, `GONE = []`.
+
+ms01 G1 (`stage-48-m9b3-g1.log`): `GATE1 PASS: partition gpu^cpu=280, failing set exactly
+{cuda_spill_guard ple_parity}`, `GATE1 RC=0`, `--unit` r1 = r2 = 0, rep-diff 0.
+
+### P12.3 Toggle-OFF G2 on the fix-5 binary — PASS
+
+`stage-54-m9b3-g2.log`, holder `m9b-phase2`, 2026-12-21T04:22:15Z → 04:29:16Z. All eight legs ran on md5
+`eaafbcfaf9c1` before exec and after teardown. `bx_pin`/`bl_pin` →
+`8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` PASS; `bx_up`/`bl_up` →
+`5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` PASS; self-reproduction r1==r2 PASS ×4;
+posture PASS ×8; `n_T=128`, `nan=0`, `prompts=4`.
+
+    VERDICT: PASS
+    DONE-M9B-G2
+    [m9b2-wrap] 2026-12-21T04:29:16Z stage-rc=0
+    [m9b2-wrap] 2026-12-21T04:29:16Z lock-released
+
+The default-off byte-identity claim is therefore graded against the binary that was then measured, not
+against a retired one.
+
+### P12.4 Step 2 clause (a): the gate still fails, and fix 5 is measurably not a no-op
+
+`m9b3_chain2.sh` ran `l3fix` as `stage-49-m9b3-l3fix.log` (2026-12-21T04:30:58Z → 04:43:18Z). Per-boot
+`state_io` census lines, verbatim (`rha` = `restored_host_arena`, `sdh` = `spilled_direct_host`):
+
+    f32k  state_io on=1 disk=1 spills_host=8  spills_disk=18 restores_host=1 restores_disk=0 pages_spilled=18384 pages_restored=3072 checksum=0 leaks=0 sdh=24204 sdh_mib=1654.6 rha=12   rha_mib=0.8
+    f65k  state_io on=1 disk=1 spills_host=11 spills_disk=25 restores_host=0 restores_disk=0 pages_spilled=29856 pages_restored=0    checksum=0 leaks=0 sdh=44736 sdh_mib=3058.1 rha=0    rha_mib=0.0
+    f126k state_io on=1 disk=1 spills_host=12 spills_disk=25 restores_host=0 restores_disk=3 pages_spilled=45072 pages_restored=9216 checksum=0 leaks=0 sdh=68328 sdh_mib=4670.9 rha=5328 rha_mib=364.2
+    ffresh state_io on=1 disk=1 spills_host=0 spills_disk=0 restores_host=0 restores_disk=0 pages_spilled=0 pages_restored=0 checksum=0 leaks=0 sdh=0 sdh_mib=0.0 rha=0 rha_mib=0.0
+
+This is the first time in the campaign that any restore counter is non-zero: on the fix-4 binary every boot
+reported `restores_disk=0`, `restored_host_arena=0`, `pages_restored=0` (§P11.3). The `f126k` boot restored
+9,216 pages / 364.2 MiB through the host arena and read 3 manifests off disk. Fix 5's band trigger works
+when the boundary the lookup hands back is deep enough.
+
+The graded boot is still the failure, unchanged in outcome:
+
+    HARD-STOP after boot ffresh ["ffresh-hybrid-restore-never-fired(restored_host_arena=0)", "ffresh-disk-restore-never-fired(restores_disk=0)", "ffresh-disk-read-zero(disk_read_mib=0.0)", "ffresh-pages-restored-zero(pages_restored=0)"] - stage not continued
+    VERDICT: FAIL ffresh-hybrid-restore-never-fired(restored_host_arena=0),ffresh-disk-restore-never-fired(restores_disk=0),ffresh-disk-read-zero(disk_read_mib=0.0),ffresh-pages-restored-zero(pages_restored=0)
+    [m9b3-wrap] 2026-12-21T04:43:18Z stage-rc=2
+    [m9b3-chain2] 2026-12-21T04:43:18Z CHAIN-STOP after l3fix (rc=2)
+
+The reuse half of clause (a) passed: best `reuse_pct` per L3a shape 99.85 (32,500), 99.94 (65,000), 99.96
+(126,000), and no reuse clause appears in the HARD-STOP list. Zero-defect set held on all four boots:
+`checksum=0 leaks=0`, `refused=0/0/0/0`, `spin=0 split=0`, no `SIO RESTORE FAIL`, no `cublasCreate`,
+`leaks=0` across `PagedKvPool` / `BasinKvHostArena` / `StateIOService`.
+
+### P12.5 The fresh-boot refusal is now named — fix 5's instrumentation did its job
+
+`logs/ffresh.eng.log`, the six runtime prefix lines of that boot:
+
+    62:prefix miss: slot 0 prompt 65124 radix_pages 0 walk_cap 1017 walked 0 present 0 pos_mismatch 0 entries 0 pinned_pages 0
+    63:prefix sio-refuse shipped-fundable: slot 0 prompt 65124 logical_pages 224 need_mib 184 pool_free_mib 0 driver_free_mib 1200 card_12gib 0
+    64:prefix miss: slot 0 prompt 65124 radix_pages 0 walk_cap 1017 walked 0 present 0 pos_mismatch 0 entries 0 pinned_pages 0
+    617:prefix hit: slot 0 prompt 65190 radix_pages 0 adopted_pages 1018 adopted_cells 65152 entries 3 pinned_pages 3192
+    619:prefix hit: slot 0 prompt 126124 radix_pages 0 adopted_pages 1008 adopted_cells 64512 entries 3 pinned_pages 3192
+    1119:prefix hit: slot 0 prompt 126190 radix_pages 0 adopted_pages 1971 adopted_cells 126144 entries 6 pinned_pages 7068
+
+The refusal is `shipped-fundable`, and the boundary it priced is `logical_pages 224`. The arithmetic closes:
+224 × 64 = 14,336 tokens against `HG_BASINKV_SPILL_AFTER = 24576` (`hydragen serve basinkv arm: …
+spill_after=24576`), so fix 5's new band condition `rs.logical_pages * P > E.basin_spill_after` is **false**
+for the boundary the lookup returned, `n_host` stays 0, the hybrid path is never entered, and the shipped
+VRAM-only pre-check (`v2_sio_restore_fundable`, `hydragen_serve.cpp:1756`) decides on `pool_free_mib 0` — a
+fresh boot has an empty parked pool, so it refuses. `need_mib 184` is 224 pages × the 0.820 MiB slot the arm
+prints at boot. The three later `prefix hit` lines are in-boot adoptions from the tier this boot itself
+filled, not disk restores: the boot's exit census is `spills_disk=0 … disk_read_mib=0.0
+restored_host_arena=0`, and its park dir census is unchanged
+(`before={"files": 42195…}` → `after={"files": 42195…}`).
+
+The question is no longer "why is the hybrid branch not entered". It is "why did `lookup_prefix` hand back a
+224-page boundary when a 1,017-page boundary for the same conversation is sitting in the park dir".
+
+### P12.6 Park-dir forensics (read-only; three staged scripts, no engine file touched)
+
+`m9b3_parkaudit.py`, `m9b3_manifest_probe.py`, `m9b3_chaincheck.py` in `/var/tmp/m9b-logs/live1` parse
+`CkptFileHdr` (`state_io_service.cpp:37`, 72 B) and the page-file naming law (`page_file_path`,
+`state_io_service.cpp:330`). The retained park holds 27 manifests, 42,168 page files, 4,593.6 MiB.
+
+1. **The deep manifest is there and complete.** `76f8f58f65469732.bin`, `pos_next 65088`, `n_logical 1017`,
+   `n_keys 12204`: `missing_pages=0/12204`. All 27 manifests report `missing_pages=0`.
+2. **`chain_ok`'s per-layer test is not the blocker.** Every manifest carries identical page keys across the
+   12 QSA layers (`per_layer_keys_identical=yes`, `bad_pages=0` in all 27), so the
+   `page_keys[i*Q+q] == chain[i]` loop (`state_io_service.cpp:870-874`) has nothing to reject on key shape.
+3. **The 65K conversation's chain has only three boundaries filed.** Grouping by `chain[0]` and testing
+   prefix-consistency: the 65K/126K family (`chain[0]=bf45216239e5ca83`) holds `14336 (224 pages)`,
+   `65088 (1017)`, `65152 (1018)`, `126080 (1970)`, `126144 (1971)`, plus a set of `32512/32576/32640`
+   manifests that **diverge from the 65K chain at page 508 (token 32,512)** — they belong to the churn wave,
+   which shares the fixture's first 32,512 tokens. Between 225 and 1,016 pages on the 65K chain there is
+   **nothing filed at all**.
+4. **The token law explains the depth.** Measured prompt sizes: turn-1 shape 65,068 tokens
+   (`turn1_prompt_tokens` in `logs/board-l3fix.json`, confirmed by `l3t1` below), the 3-message conversation
+   65,124. `lookup_prefix` caps its walk at `max_pages = n / P` (`state_io_service.cpp:838`), so a
+   65,068-token request can never probe past k=1016, and the 1,017/1,018-page manifests — filed by the
+   **turn-2** request, whose prompt is 65,124 — are out of its range. For the 65,124-token request k=1017 is
+   in range, the manifest exists, and its pages are all present; the boot still returned 224.
+
+### P12.7 Diagnostic boot `d-t1` (harness-side `l3diag` plan, `stage-55-m9b3-l3diag.log`)
+
+To separate "the deep manifest is unfoundable" from "the 3-message conversation path misses it", one leg and
+one plan were added to the ms01 board (`m9b3_board.py`, staged harness file; `m9b3_board.py.pre-l3diag`
+kept): a fresh boot on the **retained** park dir that posts only the fixture's first message — the exact
+turn-1 shape. Not graded; the census is the answer.
+
+     l3t1 65000 s 35.8 prompt_tokens 65068 …
+     62:prefix miss: slot 0 prompt 65068 radix_pages 0 walk_cap 1016 walked 0 present 0 pos_mismatch 0 entries 0 pinned_pages 0
+     63:prefix sio-refuse shipped-fundable: slot 0 prompt 65068 logical_pages 224 need_mib 184 pool_free_mib 0 driver_free_mib 1200 card_12gib 0
+     BOOT-OK d-t1 secs 62 … sio {"sio_spills_disk": 0, "sio_restores_disk": 0, "sio_spilled_direct_host": 0, "sio_restored_host_arena": 0, "sio_checksum_fails": 0, "sio_leaks": 0}
+
+For this shape the answer is fully explained by the cap: k=1017 is out of range, the deepest filed boundary
+on the chain is 224, and 224 is below the band. It does not discriminate the 65,124-token case.
+
+### P12.8 What is located, and the one link that is still not measured
+
+Located, by measurement:
+
+- fix 5's band trigger fires (`f126k`: `restores_disk=3`, `restored_host_arena=5328`, `pages_restored=9216`);
+- the fresh-boot refusal is the shipped VRAM-only pre-check, priced on a 224-page boundary that is below
+  `basin_spill_after`, with `pool_free_mib 0`;
+- the park dir holds the deep manifest with every page file present, so this is not a lost-page, checksum
+  or eviction problem (`checksum_fails=0` everywhere);
+- a turn-1-shaped request cannot reach the deep boundary at all (`max_pages` cap), and in this fixture
+  family the deep boundaries were filed only by the turn-2 shape.
+
+Not measured, and not claimed: whether the fresh 65,124-token request's own page-hash chain actually reaches
+`chain[1016] == 76f8f58f65469732` or diverges somewhere between page 224 and page 1016. The park artifacts
+cannot discriminate, because nothing is filed on that chain between 225 and 1,016 pages (the prefix cache
+keeps three boundaries per conversation — `prefix cache: on (12 conversations, 3 boundaries each, 65536
+pinned KV tokens…)`), so the walk falls to 224 in both worlds. Pinning it needs one `prefix_trace()` line
+inside `lookup_prefix` printing `k` and `bkey` per probe (an engine edit plus rebuild), or a park fixture
+that holds an intermediate boundary on the same chain.
+
+Three candidate next moves, for the coordinator to rule on — none taken here:
+
+1. Instrument `lookup_prefix` (`state_io_service.cpp:850-897`) with a per-probe trace and re-run one
+   ~4-minute fresh boot; that names the exact probe that rejects the 1,017-page manifest.
+2. Re-gate with a fresh-boot shape whose `max_pages` reaches the filed deep boundary — the current `l3b`
+   turn-1 half is 56 tokens short of 1,017 pages, and the refusal is logged on that lookup.
+3. Rule on the shipped pre-check itself: on a fresh boot the parked pool is always empty
+   (`pool_free_mib 0`), so `v2_sio_restore_fundable` refuses every disk-tier restore regardless of the
+   hybrid posture. That is a policy question about the lever-off path, not about fix 5.
+
+### P12.9 Rig state
+
+Step 3 (the `HG_M9B_*` default-ON flip and its post-flip re-gate) was **not started**, per the HARD STOP.
+Verified clean at 2026-12-21T05:09:31Z: `CENSUS … label=post-l3diag serve=0 serverpy=0`, `~/g9/bench.lock`
+absent (`LOCK_FREE`), nothing listening on 8181, GPU `0 %, 9 MiB, 260.00 W`, boot-id still
+`ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 still `eaafbcfaf9c1acc3b305c81335196fa4`. The park dir
+`/var/tmp/m9b-logs/live1/park-l3` (42,195 files, 4,593.6 MiB) is retained as the evidence set behind §P12.6.
