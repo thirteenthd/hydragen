@@ -15,14 +15,17 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
+#include "hydragen/dev_hit_plan.hpp"
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
 
 #include "strata/core/geometry.hpp"
 
+#include <cuda.h>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -30,6 +33,7 @@
 #include <csignal>
 #ifndef _WIN32
 #include <execinfo.h>   // M6-Win (§358): glibc-only crash backtrace; the _WIN32 build skips it below
+#include <dlfcn.h>
 #endif
 #include <fstream>
 #include <map>
@@ -37,6 +41,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <random>
 #include <limits>
@@ -3243,6 +3248,273 @@ static void test_m6win4_pool_threads() {
        "verbatim, explicit counts verbatim");
 }
 
+// M9-C: unit test for HG_M9C_WHOLE_STEP_GRAPH default OFF, 1-warp device hit-plan exactness against CPU
+// reference across T=1..8 (all-hit, partial, all-miss, duplicate ids), and 48-layer Alternative-B whole-step
+// conditional graph (`cudaStreamBeginCaptureToGraph` + `build_dev_hit_plan_and_signal_cuda` + dynamic
+// `cuGraphAddBatchMemOpNode` + `cudaGraphCondTypeIf(size=2)` THEN/ELSE + CPU doorbell worker).
+static void test_m9c_whole_step_graph() {
+    std::printf("[m9c whole_step_graph] start\n");
+    // (1) Env switch defaults to OFF and toggles cleanly on =1 / =0.
+    {
+        const char* prev = std::getenv("HG_M9C_WHOLE_STEP_GRAPH");
+        std::string saved = prev ? prev : "";
+        bool had = (prev != nullptr);
+        unsetenv("HG_M9C_WHOLE_STEP_GRAPH");
+        CHECK(!hg_m9c_whole_step_graph(), "HG_M9C_WHOLE_STEP_GRAPH unset must default false");
+        setenv("HG_M9C_WHOLE_STEP_GRAPH", "1", 1);
+        CHECK(hg_m9c_whole_step_graph(), "HG_M9C_WHOLE_STEP_GRAPH=1 must return true");
+        setenv("HG_M9C_WHOLE_STEP_GRAPH", "0", 1);
+        CHECK(!hg_m9c_whole_step_graph(), "HG_M9C_WHOLE_STEP_GRAPH=0 must return false");
+        if (had) setenv("HG_M9C_WHOLE_STEP_GRAPH", saved.c_str(), 1);
+        else unsetenv("HG_M9C_WHOLE_STEP_GRAPH");
+    }
+
+    // (2) build_dev_hit_plan_cuda byte-exact vs build_host_hit_plan_ref across T=1,2,4,8 and hit patterns.
+    constexpr int K = 10;
+    constexpr int NE = 512;
+    constexpr int kCap = 80;
+    constexpr int kPlanI32 = 4 + (kCap + 1) + 2 * kCap;
+    constexpr int kPtrOff = (kPlanI32 + 1) & ~1;
+    constexpr int kPlanWords = kPtrOff + 2 * kCap;
+    constexpr int kSlots = 128;
+    constexpr uint64_t kCacheBase = 0x7F0000000000ull;
+
+    std::vector<uint64_t> h_soff(kSlots);
+    for (int i = 0; i < kSlots; ++i) h_soff[(size_t) i] = (uint64_t) i * 262144ull;
+    uint64_t* d_soff = nullptr;
+    int32_t* d_res = nullptr;
+    int32_t* d_ids = nullptr;
+    int32_t* d_plan = nullptr;
+    int32_t* d_all_hit = nullptr;
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "m9c stream create");
+    CHECK(cudaMalloc(&d_soff, (size_t) kSlots * sizeof(uint64_t)) == cudaSuccess, "m9c alloc soff");
+    CHECK(cudaMalloc(&d_res, (size_t) NE * sizeof(int32_t)) == cudaSuccess, "m9c alloc res");
+    CHECK(cudaMalloc(&d_ids, (size_t) kCap * sizeof(int32_t)) == cudaSuccess, "m9c alloc ids");
+    CHECK(cudaMalloc(&d_plan, (size_t) kPlanWords * sizeof(int32_t)) == cudaSuccess, "m9c alloc plan");
+    CHECK(cudaMalloc(&d_all_hit, sizeof(int32_t)) == cudaSuccess, "m9c alloc all_hit");
+    CHECK(cudaMemcpy(d_soff, h_soff.data(), (size_t) kSlots * sizeof(uint64_t), cudaMemcpyHostToDevice) == cudaSuccess,
+          "m9c copy soff");
+
+    std::vector<int32_t> h_res(NE, -1);
+    for (int i = 0; i < kSlots; ++i) h_res[(size_t) (i * 3)] = i;
+    CHECK(cudaMemcpy(d_res, h_res.data(), (size_t) NE * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+          "m9c copy res");
+
+    const int ts[4] = {1, 2, 4, 8};
+    for (int ti = 0; ti < 4; ++ti) {
+        const int n_tok = ts[ti];
+        for (int mode = 0; mode < 4; ++mode) {
+            std::vector<int32_t> h_ids((size_t) n_tok * K, 0);
+            for (int r = 0; r < n_tok * K; ++r) {
+                if (mode == 0) h_ids[(size_t) r] = ((r % 17) * 3);               // all-hit with duplicates
+                else if (mode == 1) h_ids[(size_t) r] = (r % 2 == 0) ? ((r % 19) * 3) : ((r % 19) * 3 + 1); // partial
+                else if (mode == 2) h_ids[(size_t) r] = (r % 50) * 3 + 1;        // all-miss
+                else h_ids[(size_t) r] = (r < 5) ? 6 : 7;                        // concentrated dup hit + dup miss
+            }
+            std::vector<int32_t> ref_plan(kPlanWords, 0), gpu_plan(kPlanWords, 0);
+            int32_t ref_ah = -1, gpu_ah = -1;
+            build_host_hit_plan_ref(h_ids.data(), h_res.data(), kCacheBase, h_soff.data(),
+                                    n_tok, K, NE, kCap, ref_plan.data(), kPtrOff, &ref_ah);
+            CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "m9c copy ids");
+            CHECK(cudaMemset(d_plan, 0, (size_t) kPlanWords * sizeof(int32_t)) == cudaSuccess, "m9c zero plan");
+            DevHitPlanParams p{};
+            p.ids_dev = d_ids; p.res_layer_dev = d_res; p.cache_base_addr = kCacheBase; p.slot_off_dev = d_soff;
+            p.n_tok = n_tok; p.K = K; p.n_expert = NE; p.cap = kCap;
+            p.plan_dev = d_plan; p.ptr_off = kPtrOff; p.all_hit_flag_dev = d_all_hit; p.stream = (void*) st;
+            build_dev_hit_plan_cuda(p);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "m9c plan sync");
+            CHECK(cudaMemcpy(gpu_plan.data(), d_plan, (size_t) kPlanWords * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "m9c read plan");
+            CHECK(cudaMemcpy(&gpu_ah, d_all_hit, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess, "m9c read ah");
+            CHECK(gpu_ah == ref_ah, "m9c T=%d mode=%d all_hit %d != ref %d", n_tok, mode, gpu_ah, ref_ah);
+            CHECK(gpu_plan == ref_plan, "m9c T=%d mode=%d plan block mismatch (ng %d vs %d, ne %d vs %d)",
+                  n_tok, mode, gpu_plan[0], ref_plan[0], gpu_plan[1], ref_plan[1]);
+        }
+    }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    // (3) 48-layer Alternative-B whole-step conditional graph end-to-end test:
+    //     Segment A (build_dev_hit_plan_and_signal_cuda) -> top-level BatchMemOpNode(WAIT_VALUE_32 + WRITE_VALUE_32(0))
+    //     -> cudaGraphCondTypeIf(size=2): THEN writes 0x11, ELSE writes 0x22.
+    {
+        typedef CUresult (CUDAAPI *add_memop_fn)(CUgraphNode*, CUgraph, const CUgraphNode*, size_t, const CUDA_BATCH_MEM_OP_NODE_PARAMS*);
+        typedef CUresult (CUDAAPI *ctx_cur_fn)(CUcontext*);
+        auto resolve_drv = [](const char* name) -> void* {
+            void* fn = nullptr;
+#if CUDART_VERSION >= 12050
+            cudaDriverEntryPointQueryResult qs = cudaDriverEntryPointSymbolNotFound;
+            if (cudaGetDriverEntryPointByVersion(name, &fn, 12000, cudaEnableDefault, &qs) == cudaSuccess && fn) return fn;
+#endif
+#ifndef _WIN32
+            if (void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL)) fn = dlsym(h, name);
+#endif
+            return fn;
+        };
+        add_memop_fn add_memop = (add_memop_fn) resolve_drv("cuGraphAddBatchMemOpNode");
+        ctx_cur_fn ctx_cur = (ctx_cur_fn) resolve_drv("cuCtxGetCurrent");
+        CHECK(add_memop != nullptr && ctx_cur != nullptr, "m9c dynamic driver entry points available");
+        CUcontext cu_ctx = nullptr;
+        if (add_memop && ctx_cur && ctx_cur(&cu_ctx) == CUDA_SUCCESS && cu_ctx) {
+            constexpr int L = 48;
+            int32_t* d_ids_L = nullptr;
+            uint8_t* d_branch = nullptr;
+            uint32_t* h_db = nullptr; uint32_t* d_db = nullptr;
+            uint32_t* h_rep = nullptr; uint32_t* d_rep = nullptr;
+            CHECK(cudaMalloc(&d_ids_L, (size_t) L * K * sizeof(int32_t)) == cudaSuccess, "m9c ids_L");
+            CHECK(cudaMalloc(&d_branch, (size_t) L) == cudaSuccess, "m9c branch");
+            CHECK(cudaHostAlloc(&h_db, (size_t) L * sizeof(uint32_t), cudaHostAllocMapped) == cudaSuccess, "m9c h_db");
+            CHECK(cudaHostAlloc(&h_rep, (size_t) L * sizeof(uint32_t), cudaHostAllocMapped) == cudaSuccess, "m9c h_rep");
+            CHECK(cudaHostGetDevicePointer(&d_db, h_db, 0) == cudaSuccess, "m9c d_db");
+            CHECK(cudaHostGetDevicePointer(&d_rep, h_rep, 0) == cudaSuccess, "m9c d_rep");
+            std::memset(h_db, 0, (size_t) L * sizeof(uint32_t));
+            std::memset(h_rep, 0, (size_t) L * sizeof(uint32_t));
+
+            cudaGraph_t master = nullptr;
+            CHECK(cudaGraphCreate(&master, 0) == cudaSuccess, "m9c master create");
+            std::vector<cudaGraphNode_t> prev;
+            for (int l = 0; l < L; ++l) {
+                cudaGraphConditionalHandle ch = 0;
+                CHECK(cudaGraphConditionalHandleCreate(&ch, master, 0, 0) == cudaSuccess, "m9c cond handle");
+                CHECK(cudaStreamBeginCaptureToGraph(st, master, prev.empty() ? nullptr : prev.data(), nullptr, prev.size(),
+                                                    cudaStreamCaptureModeThreadLocal) == cudaSuccess, "m9c beg segA");
+                DevHitPlanParams p{};
+                p.ids_dev = d_ids_L + (size_t) l * K; p.res_layer_dev = d_res; p.cache_base_addr = kCacheBase;
+                p.slot_off_dev = d_soff; p.n_tok = 1; p.K = K; p.n_expert = NE; p.cap = kCap;
+                p.plan_dev = d_plan; p.ptr_off = kPtrOff; p.stream = (void*) st;
+                CHECK(build_dev_hit_plan_and_signal_cuda(p, (uint64_t) ch, d_db + l, d_rep + l), "m9c signal");
+                cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+                const cudaGraphNode_t* deps = nullptr; size_t ndep = 0;
+#if CUDART_VERSION >= 13000
+                CHECK(cudaStreamGetCaptureInfo(st, &cst, nullptr, nullptr, &deps, nullptr, &ndep) == cudaSuccess, "m9c capinfo");
+#else
+                CHECK(cudaStreamGetCaptureInfo_v2(st, &cst, nullptr, nullptr, &deps, &ndep) == cudaSuccess, "m9c capinfo");
+#endif
+                std::vector<CUgraphNode> cu_deps(ndep);
+                for (size_t i = 0; i < ndep; ++i) cu_deps[i] = (CUgraphNode) deps[i];
+                cudaGraph_t out_g = nullptr;
+                CHECK(cudaStreamEndCapture(st, &out_g) == cudaSuccess && out_g == master, "m9c end segA");
+
+                CUstreamBatchMemOpParams ops[2];
+                std::memset(ops, 0, sizeof(ops));
+                ops[0].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                ops[0].waitValue.address = (CUdeviceptr) (uintptr_t) (d_rep + l);
+                ops[0].waitValue.value = 1u;
+                ops[0].waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;
+                ops[1].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+                ops[1].writeValue.address = (CUdeviceptr) (uintptr_t) (d_rep + l);
+                ops[1].writeValue.value = 0u;
+                ops[1].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+                CUDA_BATCH_MEM_OP_NODE_PARAMS bmp{};
+                bmp.ctx = cu_ctx; bmp.count = 2; bmp.paramArray = ops; bmp.flags = 0;
+                CUgraphNode cu_mo = nullptr;
+                CHECK(add_memop(&cu_mo, (CUgraph) master, cu_deps.empty() ? nullptr : cu_deps.data(), cu_deps.size(), &bmp) == CUDA_SUCCESS,
+                      "m9c add memop");
+                cudaGraphNode_t mo_nd = (cudaGraphNode_t) cu_mo;
+
+                cudaGraphNodeParams cnp{};
+                cnp.type = cudaGraphNodeTypeConditional;
+                cnp.conditional.handle = ch;
+                cnp.conditional.type = cudaGraphCondTypeIf;
+                cnp.conditional.size = 2;
+                cudaGraphNode_t cond_nd = nullptr;
+#if CUDART_VERSION >= 13000
+                CHECK(cudaGraphAddNode(&cond_nd, master, &mo_nd, nullptr, 1, &cnp) == cudaSuccess, "m9c add cond");
+#else
+                CHECK(cudaGraphAddNode(&cond_nd, master, &mo_nd, 1, &cnp) == cudaSuccess, "m9c add cond");
+#endif
+                // THEN (has miss): write 0x11
+                CHECK(cudaStreamBeginCaptureToGraph(st, cnp.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                                    cudaStreamCaptureModeThreadLocal) == cudaSuccess, "m9c beg THEN");
+                CHECK(cudaMemsetAsync(d_branch + l, 0x11, 1, st) == cudaSuccess, "m9c THEN memset");
+                cudaGraph_t og0 = nullptr;
+                CHECK(cudaStreamEndCapture(st, &og0) == cudaSuccess, "m9c end THEN");
+                // ELSE (all-hit): write 0x22
+                CHECK(cudaStreamBeginCaptureToGraph(st, cnp.conditional.phGraph_out[1], nullptr, nullptr, 0,
+                                                    cudaStreamCaptureModeThreadLocal) == cudaSuccess, "m9c beg ELSE");
+                CHECK(cudaMemsetAsync(d_branch + l, 0x22, 1, st) == cudaSuccess, "m9c ELSE memset");
+                cudaGraph_t og1 = nullptr;
+                CHECK(cudaStreamEndCapture(st, &og1) == cudaSuccess, "m9c end ELSE");
+
+                prev.assign(1, cond_nd);
+            }
+            cudaGraphExec_t exec = nullptr;
+            CHECK(cudaGraphInstantiate(&exec, master, 0ULL) == cudaSuccess, "m9c instantiate 48L");
+
+            auto run_phase = [&](bool mixed, int expect_then, int expect_else) {
+                std::vector<int32_t> ids_L((size_t) L * K, 0);
+                for (int l = 0; l < L; ++l) {
+                    const bool miss_l = mixed && (l < 25);
+                    for (int j = 0; j < K; ++j)
+                        ids_L[(size_t) l * K + (size_t) j] = (miss_l && j == K - 1) ? 1 : (j * 3);
+                }
+                CHECK(cudaMemcpy(d_ids_L, ids_L.data(), ids_L.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "m9c up ids_L");
+                CHECK(cudaMemset(d_branch, 0, (size_t) L) == cudaSuccess, "m9c zero branch");
+                std::memset(h_db, 0, (size_t) L * sizeof(uint32_t));
+                std::memset(h_rep, 0, (size_t) L * sizeof(uint32_t));
+                std::atomic<int> stop{0};
+                int serviced = 0;
+                std::thread worker([&]() {
+                    int nl = 0;
+                    const volatile uint32_t* db = h_db;
+                    volatile uint32_t* dbw = h_db;
+                    volatile uint32_t* rep = h_rep;
+                    while (nl < L) {
+                        int hl = -1;
+                        for (int l = nl; l < L; ++l) if (db[l] != 0u) { hl = l; break; }
+                        if (hl < 0) {
+                            if (stop.load(std::memory_order_acquire)) break;
+                            continue;
+                        }
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        dbw[hl] = 0u;
+                        ++serviced;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        rep[hl] = 1u;
+                        nl = hl + 1;
+                    }
+                });
+                CHECK(cudaGraphLaunch(exec, st) == cudaSuccess, "m9c launch 48L");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "m9c sync 48L");
+                stop.store(1, std::memory_order_release);
+                worker.join();
+                std::vector<uint8_t> h_br(L, 0);
+                CHECK(cudaMemcpy(h_br.data(), d_branch, (size_t) L, cudaMemcpyDeviceToHost) == cudaSuccess, "m9c read branch");
+                int n_then = 0, n_else = 0, rep_nz = 0;
+                for (int l = 0; l < L; ++l) {
+                    if (h_br[(size_t) l] == 0x11) ++n_then;
+                    else if (h_br[(size_t) l] == 0x22) ++n_else;
+                    if (h_rep[l] != 0u) ++rep_nz;
+                }
+                CHECK(serviced == expect_then, "m9c phase mixed=%d serviced %d != %d", (int) mixed, serviced, expect_then);
+                CHECK(n_then == expect_then && n_else == expect_else,
+                      "m9c phase mixed=%d THEN=%d (want %d) ELSE=%d (want %d)",
+                      (int) mixed, n_then, expect_then, n_else, expect_else);
+                CHECK(rep_nz == 0, "m9c phase mixed=%d reply auto-reset left %d non-zero", (int) mixed, rep_nz);
+            };
+            run_phase(false, 0, 48);
+            run_phase(true, 25, 23);
+
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(master);
+            cudaFreeHost(h_db);
+            cudaFreeHost(h_rep);
+            cudaFree(d_branch);
+            cudaFree(d_ids_L);
+        }
+    }
+#endif
+
+    cudaFree(d_all_hit);
+    cudaFree(d_plan);
+    cudaFree(d_ids);
+    cudaFree(d_res);
+    cudaFree(d_soff);
+    cudaStreamDestroy(st);
+    OK("m9c whole_step_graph: env default OFF, dev_hit_plan exact T=1..8, 48L conditional IF/ELSE + memop PASS");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3277,6 +3549,7 @@ int unit_tests() {
         test_pf_gdn_tiling();
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
+    test_m9c_whole_step_graph();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

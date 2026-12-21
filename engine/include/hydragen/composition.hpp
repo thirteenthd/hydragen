@@ -47,10 +47,14 @@
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -261,6 +265,15 @@ public:
     /// After the last layer: the final mix + native head for every row; logits land in per-stream device
     /// buffers (`logits_dev(stream_id)`).
     bool finish_window(const std::vector<WindowRow>& rows, cudaStream_t s, std::string& err);
+
+    /// M9-C: attempt to run all n_layers of the current window (after begin_window, before finish_window) as ONE
+    /// whole-step CUDA conditional graph (`IF/ELSE (n_misses > 0)` + top-level `BatchMemOpNode(WAIT_VALUE_32)` +
+    /// lockstep CPU miss worker).  Inert (returns true with ran_out=false) when HG_M9C_WHOLE_STEP_GRAPH=0 or when
+    /// the window is ineligible (ping-pong, hits off, PCIe share active, T > 8, driver memop ABI missing).
+    /// Returns false only on a real runtime/CUDA/pool failure (setting `err`).
+    bool try_run_whole_step(cudaStream_t s, double& ms_out, bool& ran_out, std::string& err);
+    bool whole_step_graph_enabled() const { return whole_step_graph_; }
+    int64_t whole_step_active_keys() const;
     const float* logits_dev(int64_t stream_id) const;
     /// The window's own row logits: head_logits_ holds one row per window row, in row
     /// order.  logits_dev is the per-stream copy, where the stream's LAST row wins, so a
@@ -679,6 +692,15 @@ public:
         int64_t spec_graph_nodes = 0;
         int64_t spec_graph_spin_wait_nodes = 0;
         int64_t spec_graph_active_keys_at_close = 0;
+        /// M9-C whole-step conditional CUDA graph census (all 0 when HG_M9C_WHOLE_STEP_GRAPH=0).
+        int64_t ws_captures = 0;
+        int64_t ws_replays = 0;
+        int64_t ws_repatches = 0;
+        int64_t ws_repatch_failures = 0;
+        int64_t ws_fallbacks = 0;
+        int64_t ws_all_hit_layers = 0;
+        int64_t ws_miss_layers = 0;
+        int64_t ws_active_keys_at_close = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -1297,7 +1319,9 @@ private:
 
     /// The block front: layer start through the three D2H publish copies.  Nothing here reads a per-window host
     /// scalar that is not already in a device buffer, which is what makes it capturable.
-    void execute_pre_body(int layer, cudaStream_t s);
+    /// `ids_dst`: when non-null, overrides h_ids_ as the D2H destination of ids_dev_ (used by M9-C whole-step
+    /// graph capture so each layer writes its own per-layer ids slice).
+    void execute_pre_body(int layer, cudaStream_t s, int32_t* ids_dst = nullptr);
     /// The eager half: the publish event, then the shared expert on its own stream (fork/join unchanged).
     void post_publish(int layer, cudaStream_t s);
     /// Recompute this window's graph posture at the window's front: eligibility, signature, shape.  Cheap
@@ -1326,6 +1350,71 @@ private:
     bool patch_spec_graph_layer(SpecGraphKey& k, GraphLayer& gl, int layer, int t);
     bool launch_spec_graph_layer(int ki, int layer, cudaStream_t s);
     void destroy_spec_graphs();            ///< close() only, before the streams and buffers it names
+
+    // ---- M9-C: whole-step conditional CUDA graph (HG_M9C_WHOLE_STEP_GRAPH, default OFF) ---------------
+    // One 48-layer master cudaGraph_t per structural key (T, C, group[], spec[], shape):
+    //   Segment A (execute_pre_body -> dev_hit_plan_and_signal -> quantize -> native_expert_grouped ->
+    //              shared_expert_multi on stream s, zero sh_stream_ fork/join)
+    //   -> top-level BatchMemOpNode(WAIT_VALUE_32(reply[l]==1) + WRITE_VALUE_32(reply[l]=0))
+    //   -> cudaGraphCondTypeIf(size=2): THEN (copy_rows_from_mapped + combine_hits_added),
+    //                                   ELSE (all-hit native_moe_combine_multi(hit_out_))
+    //   -> Segment B (optional df2_tap_gr + last-layer gr_write).
+    // All per-layer dynamic-pointer kernel nodes live at top level of master and are repatched via
+    // cuGraphExecKernelNodeSetParams_v2 only when the stream signature moves.
+    static constexpr int kWsGraphMaxT = 8;
+    static constexpr int kWsGraphMaxC = 8;
+    static constexpr int kWsGraphMaxKeys = 8;
+    struct WsGraphKey {
+        bool valid = false;
+        bool bad = false;
+        bool spec = false;
+        int t = 0;
+        int c = 0;
+        int shape = 0;
+        std::vector<int8_t> group;
+        std::vector<int8_t> spec_flags;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        std::vector<std::vector<GraphNode>> layer_nodes;   ///< [layer] -> dynamic kernel nodes in master
+        uint64_t last_sig = 0;
+    };
+    bool whole_step_graph_ = false;
+    bool ws_logged_ = false;
+    std::vector<WsGraphKey> ws_keys_;
+    uint64_t* slot_off_dev_ = nullptr;                     ///< device copy of xc.slot_offset(0..full_slots-1)
+    uint32_t* h_ws_doorbell_ = nullptr;                    ///< mapped pinned [n_layers]
+    uint32_t* d_ws_doorbell_ = nullptr;                    ///< device alias of h_ws_doorbell_
+    uint32_t* h_ws_reply_ = nullptr;                       ///< mapped pinned [n_layers]
+    uint32_t* d_ws_reply_ = nullptr;                       ///< device alias of h_ws_reply_
+    int32_t* h_ws_ids_ = nullptr;                          ///< pinned [n_layers * MT_ * K]
+    float* y_miss_dev_ = nullptr;                          ///< device alias of h_ymiss_
+    cudaEvent_t ev_ws_a_ = nullptr, ev_ws_b_ = nullptr;
+    // Persistent CPU miss worker (pure CPU expert_pool_dispatch_multi, zero CUDA calls).
+    strata::core::ExpertDispatch ws_disp_{};
+    std::thread ws_worker_;
+    std::mutex ws_mu_;
+    std::condition_variable ws_cv_;
+    bool ws_worker_started_ = false;
+    bool ws_stop_ = false;
+    bool ws_run_ = false;
+    int ws_n_ = 0;
+    bool ws_inv_pool_ = false;
+    std::atomic<int> ws_stop_poll_{0};
+    bool ws_failed_ = false;
+    std::string ws_err_;
+    int64_t ws_miss_layers_step_ = 0;
+    double ws_ms_pool_step_ = 0.0;
+    bool ws_start_worker(std::string& err);
+    void ws_stop_worker();
+    void ws_worker_loop();
+    void destroy_ws_graphs();
+    void invalidate_ws_sigs();
+    int ws_shape(int t) const;
+    uint64_t ws_sig(int t, int c, const std::vector<int64_t>& group_streams) const;
+    int ws_find_or_new_key(int t, int c, int shape, const std::vector<int>& row_group);
+    bool ws_dyn_for_layer(int layer, int c, const std::vector<int64_t>& group_streams, std::vector<void*>& dyn) const;
+    bool ws_capture_key(int ki, const std::vector<int64_t>& group_streams, cudaStream_t s);
+    bool ws_patch_key(WsGraphKey& k, const std::vector<int64_t>& group_streams);
     // §336-C2 (2), amended: one chunk of the prompt pass.  With `snap_at` in (0, n) the dc5b2a0e body runs ONCE
     // over all n rows and splits only its three row-sequential ops at the boundary, lifting each layer's durable
     // slice into `snap_host` as it goes.  `bulk_prefill` is the thin wrapper that validates and forwards.

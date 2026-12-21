@@ -150,4 +150,10 @@ inline bool hg_m9b_basin_ckpt() { return hg_env_bool("HG_M9B_BASIN_CKPT", true);
 // arena (oldest pages) and fresh VRAM pages (hot tail) instead of being refused on a 12 GB card.
 inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYBRID_RESTORE", true); }
 
+// ------------------------------------------------------------------ M9-C (v0.2.0 Whole-Step Conditional Graph)
+// Whole-step 48-layer conditional CUDA graph (dev_hit_plan + top-level WAIT_VALUE_32 + IF/ELSE combine) for
+// non-pingpong solo decode windows (C=1..3 undrafted and C=1 DFlash2 speculative T=1..8).  DEFAULT OFF until
+// Phase 3 live A/B clears kill bars; =0 restores the shipped per-layer path byte-for-byte with 0 extra VRAM.
+inline bool hg_m9c_whole_step_graph() { return hg_env_bool("HG_M9C_WHOLE_STEP_GRAPH", false); }
+
 }  // namespace hydragen
