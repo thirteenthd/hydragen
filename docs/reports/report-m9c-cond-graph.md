@@ -99,3 +99,44 @@ Before writing engine code, standalone CUDA 13 probes (`m9c_cap_probe.cu`, `m9c_
    - **Rig state:** clean (`bench.lock` released, `serve=0`, `serverpy=0`, boot-id unchanged).
 
 **HOLDING at `4bbcdbee` (frozen `8f0face2bdef99591b2fc0173f808c78`) for Architect line-by-line review before running any Phase 3 `HG_M9C_WHOLE_STEP_GRAPH=1` live A/B arms.**
+
+---
+
+## P3. Phase 3 Live A/B Breakdown (`stage-05-p3-ab.log`, Frozen `8f0face2bdef99591b2fc0173f808c78`)
+
+All 13 armed boots ran on single frozen binary `hydragen_serve` md5 `8f0face2bdef99591b2fc0173f808c78` (`md5_before == md5_after` asserted on every boot, `boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001`, 260.00 W clamp, `bench.lock` released cleanly).
+
+### Hard Parity & Safety Gates (`HG_M9C_WHOLE_STEP_GRAPH=1`) — ALL PASS
+
+| Gate | Result | Details |
+|---|---|---|
+| **P3-1 Armed `G2` (8/8 legs)** | **PASS (`RC=0`)** | All 8 legs exact vs `8c14097c`/`5994c3dc`, `r1==r2 x4`; every leg `replays=124 repatches=3 repatch_failures=0 fallbacks=0 leaks=0 refused=0 spin_wait_nodes=0 split_violations=0` (`all_hit_layers=2695` pin / `846` up, bit-identical across reps) |
+| **P3-2 Armed `C=1` Undrafted Parity (`HG_RES_ASYNC=0`)** | **EXACT vs `B0`** | `e18581ee91a49fc5 == e18581ee91a49fc5` (`keys=1 captures=1 replays=380 repatches=3 repatch_failures=0 fallbacks=0 all_hit_layers=8399 miss_layers=9841`) |
+| **P3-2 Armed `C=1` DFlash2 `--spec 6` Parity (`HG_RES_ASYNC=0`)** | **EXACT vs `B0`** | `fb4f50324cf07916 == fb4f50324cf07916` (`keys=6 captures=6 repatch_failures=0 fallbacks=0 leaks=0`) |
+| **P3-5 `HG_PINGPONG` + `§385` BasinKV Coexistence** | **PASS** | `pp_windows=1752`, `graph_b_replays=84096`, `ws_captures=5` (`§385` `ever_spilled()` destroy/re-capture proven live -> `keys=1`), `ws_replays=1646`, `repatch_failures=0`, `fallbacks=0`, `12/12` `18K–128K` needles FOUND, `5/5` canary, `0` leaks across all 3 pools |
+| **Footprint Delta** | **0 MiB VRAM delta** | `free_mib=1490` (`B0` `1490`), `tier_mib=6394` (`B0` `6394`) — well within `<= +2 MiB` VRAM / `<= +8 MiB` host bars |
+| **Windows WDDM RTX 3090 Smoke** | **Unit-verified / live skipped** | Local `:8080` held `16,928 / 24,576 MiB` VRAM on RTX 3090 so live server smoke was skipped to avoid disrupting `:8080`; `W1-Rel` `hydragen_v2_core_test.exe --unit` (`ae4dabf6`) already verified the 48-layer Alternative-B conditional graph + dynamic `BatchMemOpNode` + CPU doorbell worker on RTX 3090 WDDM (`0` failures) |
+
+### Performance & Telemetry Comparison (`B0` OFF vs `M9-C` ON) — HONEST NEGATIVE
+
+| Metric | `B0` (`9db1b16f`, OFF) | `M9-C` (`4bbcdbee`, ON) | Delta | Kill Bar | Verdict |
+|---|---|---|---|---|---|
+| **`C=1` Undrafted (`--spec 0`, 3-rep median)** | **50.75 tok/s** `[49.00, 51.14, 50.75]` | **47.77 tok/s** `[47.23, 47.77, 48.84]` | **-5.87%** | `>= +10%` | **MISS** |
+| **`C=1` `HG_DECODE_TELE=1` (`T=1 n=541`)** | `host 18.88 / gpu 18.19 / pool 4.06 ms` | `host 19.67 / gpu 18.68 / pool 3.40 ms` | `host +0.79 / gpu +0.49 / pool -0.66 ms` | — | Proves GPU-bound |
+| **`C=1` All-Win Telemetry (`n=549`)** | `pub_wait 10.56 / exec 1.91 / up 0.30 / cmb 0.15 ms` | `pub_wait 0.62 / exec 0.37 / up 0.01 / cmb 0.00 ms` | `pub_wait -9.94 ms` | — | Barrier removed |
+| **`C=1` DFlash2 (`--spec 6`, 3-rep median)** | **66.21 tok/s** `[61.18, 84.32, 66.21]` (`mean_acc 2.87`) | **64.91 tok/s** `[59.24, 64.91, 65.42]` (`mean_acc 2.70`) | **-1.96%** | `>= +8%` | **MISS** |
+| **Canonical `PRIME` (16,763 tok)** | `1,953.5 tok/s` (`8,581 ms`) | `1,955.2 tok/s` (`8,574 ms`) | `+0.09%` | neutral | PASS |
+| **Canonical `C=1` Wave** | `dec 49.2 / fleet 37.3 / itl 19.7` | `dec 48.8 / fleet 37.2 / itl 19.8` | `-0.8%` | — | Wash / slight reg |
+| **Canonical `C=4` Wave (`pingpong=1`)** | `dec 66.8 / fleet 60.2 / itl 39.2` | `dec 57.2 / fleet 57.7 / itl 39.2` | `-4.2%` fleet (inside §548 spread) | neutral | PASS |
+| **18K–128K Needles / Canary / Leaks** | `12/12`, `5/5`, `0` | `12/12`, `5/5`, `0` | exact | exact | PASS |
+
+### Root-Cause Analysis (Amdahl's-Law Proof from `HG_DECODE_TELE=1`)
+1. **Mis-attributed `pub_wait` in the pre-M9-C hypothesis:** In shipped `B0` (`HG_DEC_GRAPH=1`), `T=1` `host = 18.88 ms` vs `gpu = 18.19 ms` — the **entire** non-GPU host gap across all 48 layers is only **`0.69 ms` (`3.6%`)**. The `10.56 ms` recorded in `pub_wait` (`cudaEventSynchronize(ev_pub_)`) was **not** host launch/sync overhead idling the GPU; it was the CPU waiting for the RTX 3080 Ti to execute `18.19 ms` of real memory-bandwidth-bound dense + expert + attention kernels.
+2. **Why `M9-C` regressed `gpu` by `+0.49 ms` (`18.19 -> 18.68 ms`) and `host` by `+0.79 ms` (`18.88 -> 19.67 ms`):**
+   - Although `M9-C` successfully eliminated `pub_wait` (`10.56 -> 0.62 ms`) and cut CPU `pool` time (`4.06 -> 3.40 ms`, `-0.66 ms` via skipping CPU dispatch on `44.8%` all-hit layers `26,394 / 58,944`), `pool` was already overlapped behind GPU compute in `B0`.
+   - Meanwhile, inlining `shared_expert_multi` on stream `s` (mandated by the P0 `WAIT_VALUE_32` peer-stream blocking law) serialized `shared_expert_multi` behind `native_expert_grouped` (losing GPU-GPU stream overlap), and `48x` (`dev_hit_plan_signal_kernel` + `BatchMemOpNode` + `cudaGraphCondTypeIf(size=2)`) + per-window `96 KiB` `sync_res_dev` H2D added `+0.49 ms` directly to the GPU critical path.
+3. **Physics Ceiling:** Even an idealized zero-overhead whole-step graph with zero `sh_stream_` serialization cannot exceed `18.88 / 18.19 = +3.8%` on `ms01` (`RTX 3080 Ti 12 GB @ 260 W`), well below the `+10%` kill bar. `C=1` decode on `ms01` is GPU VRAM-bandwidth bound (`18.19 ms`), not host-launch bound (`0.69 ms`).
+
+### Recommended Disposition
+Close **Stage `M9-C`** as an honest negative (per M9-A precedent): do **not** flip `HG_M9C_WHOLE_STEP_GRAPH` default-ON and do **not** merge dead lever code onto `main`. Archive `feat/m9c-cond-graph-v020-375` to `exp/m9c-cond-graph` (preserving the proven bit-exact Alternative-B implementation & P0/P3 findings), bank the `0.69 ms` Amdahl's-law finding in `doc/designs/v020-throughput-roadmap.md §2`, prune the feature branch/worktree, and proceed to the **`v0.2.0` release cut on `main @ 9db1b16f`**.
+
