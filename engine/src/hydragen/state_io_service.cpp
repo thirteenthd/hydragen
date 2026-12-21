@@ -340,13 +340,31 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
                                       const std::vector<PageId>& pages, const std::vector<uint64_t>& keys,
                                       int64_t logical_tokens,
                                       char* state_block, int64_t state_bytes, bool state_pinned,
-                                      int64_t pos_next) {
-    if (!open_ || !cfg_.enabled || !io_stream_ || !state_block || state_bytes <= 0) return false;
+                                      int64_t pos_next,
+                                      const std::vector<uint8_t*>& host_blocks) {
+    // M9-B B3: `host_blocks` is parallel to `pages` and non-null exactly where pages[i] == kNoPage - the
+    // caller packed those bytes out of the BasinKV host arena on the main thread.  THIS function owns them
+    // from the first line to the last: every rejection below frees them, so a caller that handed blocks in
+    // never frees them and never uses them again, whatever the return value says.
+    auto free_hb = [&](const std::vector<uint8_t*>& v) { for (uint8_t* hb : v) std::free(hb); };
+    if (!open_ || !cfg_.enabled || !io_stream_ || !state_block || state_bytes <= 0) {
+        free_hb(host_blocks); return false;
+    }
     const int64_t Q = n_qsa_;
-    if (Q <= 0 || (int64_t) pages.size() != (int64_t) keys.size() || keys.empty()) return false;
-    if ((int64_t) pages.size() % Q != 0) return false;
-    if (logical_tokens < cfg_.park_min_tokens) return false;      // --park-min-tokens floor
+    if (Q <= 0 || (int64_t) pages.size() != (int64_t) keys.size() || keys.empty()) {
+        free_hb(host_blocks); return false;
+    }
+    if ((int64_t) pages.size() % Q != 0) { free_hb(host_blocks); return false; }
+    if (logical_tokens < cfg_.park_min_tokens) { free_hb(host_blocks); return false; }   // --park-min-tokens floor
     const int64_t n_logical = (int64_t) pages.size() / Q;
+    auto drop_all = [&](SpillJob& j) {
+        for (size_t jx = 0; jx < j.pages.size(); ++jx) {
+            kv.release_page(j.pages[jx]);
+            std::free(j.blocks[jx]);
+        }
+        for (uint8_t* hb : j.host_blocks) std::free(hb);
+        j.host_blocks.clear();
+    };
 
     SpillJob job;
     job.pool = &kv;
@@ -359,12 +377,30 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
     job.state_bytes = state_bytes;
     job.state_pinned = state_pinned;
 
+    // M9-B fix 3: the caller's contract is that spill_checkpoint owns every host_blocks entry from the first
+    // line to the last.  The loop below MOVES entries into the job one at a time, so a mid-loop failure - or a
+    // block handed to us for a position that turns out to be VRAM-backed - used to strand the entries the job
+    // never adopted, and drop_all only frees what the job took.  rem_hb tracks exactly those: an entry is
+    // nulled the moment the job adopts it, and everything still non-null is freed on every way out.
+    std::vector<uint8_t*> rem_hb = host_blocks;
+    auto free_rest = [&]() {
+        for (uint8_t*& p : rem_hb) { if (p) { std::free(p); p = nullptr; } }
+    };
     {
         std::lock_guard<std::mutex> lk(disk_mu_);
         for (size_t i = 0; i < pages.size(); ++i) {
             const Hash64PageKey k{ keys[i], (int32_t) (i % (size_t) Q) };
-            if (pages[i] == kNoPage) continue;                    // a hole: the manifest keeps its key,
-                                                                  // lookup will treat it as a miss
+            if (pages[i] == kNoPage) {
+                // M9-B B3: a hole.  With no block behind it this is the shipped line - the manifest keeps the
+                // key and lookup treats the page as a miss.  With a main-thread-packed BasinKV block behind
+                // it, the block rides along and the page becomes restorable at zero CUDA cost.
+                if (i < host_blocks.size() && host_blocks[i]) {
+                    job.host_blocks.push_back(host_blocks[i]);
+                    job.host_block_keys.push_back(k);
+                    rem_hb[i] = nullptr;                       // the job owns it from here
+                }
+                continue;
+            }
             if (host_.has_page(k) && (!disk_on_ || disk_pages_.count(k))) {
                 ++census_.pages_dedup_host; continue;             // held in both tiers already
             }
@@ -374,27 +410,28 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
             const int64_t packed = host_.packed_bytes();
             if (packed <= 0 || (blk = (uint8_t*) std::malloc((size_t) packed)) == nullptr) {
                 kv.release_page(pages[i]);
-                for (size_t j = 0; j < job.pages.size(); ++j) {
-                    kv.release_page(job.pages[j]);
-                    std::free(job.blocks[j]);
-                }
+                drop_all(job);
+                free_rest();                       // the tail this loop never reached is still ours
                 return false;
             }
             job.pages.push_back(pages[i]);
             job.page_keys.push_back(k);
             job.blocks.push_back(blk);
         }
+        free_rest();   // a block handed to us for a VRAM-backed position is never consumed: free it here
     }
     if (job.pages.empty()) {
         // Nothing to copy, but the manifest is still worth filing: the boundary's pages are all already
         // held somewhere in the tier.  Take the state block and let the worker file the manifest.
-        if (cudaEventCreateWithFlags(&job.ev_fork, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaEventCreateWithFlags(&job.ev_fork, cudaEventDisableTiming) != cudaSuccess) {
+            drop_all(job); return false;
+        }
         if (cudaEventRecord(job.ev_fork, compute_stream) != cudaSuccess) {
-            cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr; return false;
+            cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr; drop_all(job); return false;
         }
         {
             std::lock_guard<std::mutex> lk(q_mu_);
-            if (stop_) { cudaEventDestroy(job.ev_fork); return false; }
+            if (stop_) { cudaEventDestroy(job.ev_fork); drop_all(job); return false; }
             queue_.push_back(std::move(job));
         }
         q_cv_.notify_one();
@@ -402,18 +439,12 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
     }
 
     if (cudaEventCreateWithFlags(&job.ev_fork, cudaEventDisableTiming) != cudaSuccess) {
-        for (size_t j = 0; j < job.pages.size(); ++j) {
-            kv.release_page(job.pages[j]);
-            std::free(job.blocks[j]);
-        }
+        drop_all(job);
         return false;
     }
     if (cudaEventRecord(job.ev_fork, compute_stream) != cudaSuccess) {
         cudaEventDestroy(job.ev_fork); job.ev_fork = nullptr;
-        for (size_t j = 0; j < job.pages.size(); ++j) {
-            kv.release_page(job.pages[j]);
-            std::free(job.blocks[j]);
-        }
+        drop_all(job);
         return false;
     }
     outstanding_claims_ += (int64_t) job.pages.size();
@@ -423,10 +454,7 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
         if (stop_) {
             outstanding_claims_ -= (int64_t) job.pages.size();
             cudaEventDestroy(job.ev_fork);
-            for (size_t j = 0; j < job.pages.size(); ++j) {
-                kv.release_page(job.pages[j]);
-                std::free(job.blocks[j]);
-            }
+            drop_all(job);
             return false;
         }
         queue_.push_back(std::move(job));
@@ -529,6 +557,17 @@ bool StateIOService::process_job(SpillJob& job) {
             if (d) ++deduped; else ++copied;
             job.blocks[i] = nullptr;
         }
+        // M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): pages whose bytes the main thread packed straight out of the
+        // BasinKV host arena.  No D2H was launched for them and none is waited on - the worker only FILES them,
+        // which is what keeps this thread from ever touching the arena (the thread-safety law).
+        for (size_t i = 0; i < job.host_blocks.size(); ++i) {
+            bool d = false;
+            host_.put_page(job.host_block_keys[i], job.host_blocks[i], d);   // transfers the block
+            if (d) ++deduped; else ++copied;
+            ++census_.pages_spilled_direct_host;
+            census_.bytes_direct_host += packed;
+            job.host_blocks[i] = nullptr;
+        }
         if (disk_on_) {
             int64_t wrote = 0;
             for (size_t i = 0; i < job.page_keys.size(); ++i) {
@@ -537,10 +576,21 @@ bool StateIOService::process_job(SpillJob& job) {
                 if (!host_.hold_page(job.page_keys[i], h) || !h.data) continue;
                 if (write_page_file(job.page_keys[i], h.data)) ++wrote;
             }
+            // M9-B fix 3: the manifest filed below lists EVERY key in the chain, host-backed pages included, so
+            // the disk tier has to carry their artifacts too.  Without this a hybrid boundary's manifest names
+            // keys with no file behind them - adoptable only while the RAM tier still holds them, and
+            // un-adoptable after an eviction or a restart, which is the whole point of --park.
+            for (size_t i = 0; i < job.host_block_keys.size(); ++i) {
+                HostPagePool::Held h;
+                if (!host_.hold_page(job.host_block_keys[i], h) || !h.data) continue;
+                if (write_page_file(job.host_block_keys[i], h.data)) ++wrote;
+            }
             if (wrote > 0) ++census_.spills_disk;
         }
     } else {
         for (size_t i = 0; i < job.blocks.size(); ++i) std::free(job.blocks[i]);
+        for (uint8_t* hb : job.host_blocks) std::free(hb);
+        job.host_blocks.clear();
     }
     census_.pages_spilled += copied;
     census_.pages_dedup_host += deduped;
@@ -849,18 +899,20 @@ bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t u
 }
 
 bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream_t dst_stream,
-                                   std::vector<PageId>& out_pages) {
+                                   std::vector<PageId>& out_pages, int64_t skip_logical) {
     out_pages.clear();
     if (!open_ || !cfg_.enabled) return false;
     const int64_t packed = host_.packed_bytes();
     if (packed <= 0 || r.page_keys.empty() || n_qsa_ <= 0) return false;
+    if (skip_logical < 0) skip_logical = 0;
+    if (skip_logical * n_qsa_ > (int64_t) r.page_keys.size()) return false;
     int64_t comp_off[kCompCount];
     {
         int64_t o = 0;
         for (int c = 0; c < kCompCount; ++c) { comp_off[c] = o; o += geo_.comp_stride[c]; }
     }
     std::vector<uint8_t> tmp;                                // disk reads land here, reused per page
-    for (size_t i = 0; i < r.page_keys.size(); ++i) {
+    for (size_t i = (size_t) (skip_logical * n_qsa_); i < r.page_keys.size(); ++i) {
         const int32_t layer = (int32_t) (i % (size_t) n_qsa_);
         const PageId p = kv.alloc_page(layer);
         if (p == kNoPage) {                                  // the pool refused: unwind everything
@@ -928,6 +980,46 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
     }
     if (r.from_disk_pages > 0 || r.from_host_pages < r.logical_pages * n_qsa_) ++census_.restores_disk;
     else ++census_.restores_host;
+    return true;
+}
+
+// M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): the read half of the hybrid restore.  restore_pages mints one VRAM
+// slot per page and H2Ds into it; a boundary deeper than HG_BASINKV_SPILL_AFTER must instead land its oldest
+// pages in the BasinKV host arena, where they cost the card no VRAM and no CUDA transfer at all.  This hands
+// the caller the packed bytes for ONE page and nothing else - the serve main lane copies them into an arena
+// slot, so the tier's bytes never travel through this object's CUDA lane and the worker never sees the arena.
+bool StateIOService::fetch_packed_page(uint64_t hash, int32_t layer, uint8_t* dst, bool& from_disk) {
+    from_disk = false;
+    if (!open_ || !cfg_.enabled || !dst) return false;
+    const int64_t packed = host_.packed_bytes();
+    if (packed <= 0) return false;
+    const Hash64PageKey k{ hash, layer };
+    HostPagePool::Held h;
+    if (host_.hold_page(k, h) && h.data) {
+        std::memcpy(dst, h.data, (size_t) packed);
+        ++census_.pages_restored_host_arena;
+        census_.bytes_host_arena += packed;
+        return true;
+    }
+    if (!disk_on_) return false;
+    const std::string ppath = page_file_path(k.hash, k.layer);
+    const int64_t cf_before = census_.checksum_fails;
+    if (!read_page_file(ppath, k.hash, k.layer, dst)) {
+        // Same quarantine law as restore_pages: a checksum-failing artifact was already unlinked, so drop the
+        // presence entry too and let the caller fall back to re-prefill instead of re-reading a hole.
+        if (census_.checksum_fails > cf_before) {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            disk_pages_.erase(k);
+        }
+        std::fprintf(stderr, "SIO HYBRID FETCH MISS: key=%llx layer=%d cf_delta=%lld path=%s\n",
+                     (unsigned long long) k.hash, k.layer,
+                     (long long) (census_.checksum_fails - cf_before), ppath.c_str());
+        return false;
+    }
+    census_.disk_read_bytes += packed;
+    ++census_.pages_restored_host_arena;
+    census_.bytes_host_arena += packed;
+    from_disk = true;
     return true;
 }
 
