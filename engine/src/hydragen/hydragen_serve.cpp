@@ -1779,10 +1779,31 @@ bool state_io_adopt(Engine& E, Slot& r) {
         return false;
     }
     const int64_t Q = E.n_qsa, P = E.geo.page_tokens;
-    if (Q <= 0 || P <= 0 || rs.logical_pages <= 0) return false;
+    if (Q <= 0 || P <= 0 || rs.logical_pages <= 0) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse geometry: slot %lld prompt %lld n_qsa %lld page_tokens "
+                         "%lld logical_pages %lld\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (long long) Q, (long long) P,
+                         (long long) rs.logical_pages);
+        return false;
+    }
     const int64_t cap = (r.prompt_tokens - 1) / P;   // never adopt the whole prompt (the answer-token law)
-    if (rs.logical_pages > cap) return false;        // a manifest deeper than the cap is not this boundary
-    if (rs.pos_next != rs.logical_pages * P) return false;
+    if (rs.logical_pages > cap) {                    // a manifest deeper than the cap is not this boundary
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse cap: slot %lld prompt %lld logical_pages %lld cap %lld "
+                         "pos_next %lld\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
+                         (long long) cap, (long long) rs.pos_next);
+        return false;
+    }
+    if (rs.pos_next != rs.logical_pages * P) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse pos_next: slot %lld prompt %lld pos_next %lld "
+                         "logical_pages %lld page_tokens %lld\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (long long) rs.pos_next,
+                         (long long) rs.logical_pages, (long long) P);
+        return false;
+    }
     // §472 fix 3: pre-checks before minting a single VRAM page.  On a 12 GB card a boundary larger than
     // HG_BASINKV_SPILL_AFTER belongs to the hybrid BasinKV restore (M9-B), not a VRAM-only restore; and a
     // restore the parked pool cannot fund while leaving >= 512 MiB of driver headroom would pin the card at
@@ -1807,7 +1828,17 @@ bool state_io_adopt(Engine& E, Slot& r) {
         return false;
     }
     int64_t n_host = 0;
-    if (too_deep) {
+    // §472 fix 5: trigger the hybrid split on BasinKV's OWN band law, not on the card-size test.
+    // `too_deep` is gated by v2_card_12gib() -> v2_total_is_12gib() (bulk_prefill.cpp:380), whose window
+    // opens at 12 GiB = 12,288 MiB.  ms01's RTX 3080 Ti reports a cudaMemGetInfo total of 12,155 MiB (the
+    // eng log's "free 1190 MiB of 12155 MiB"), 133 MiB BELOW that window, so v2_card_12gib() is FALSE on
+    // the very card the hybrid tier was built for: n_host stayed 0, fix 4's pricing never ran, and the
+    // shipped `pool_free >= need` pre-check refused silently.  The band that actually decides the split is
+    // basin_spill's (hydragen_serve.cpp:879): a stream deeper than HG_BASINKV_SPILL_AFTER has its oldest
+    // sealed pages in the host arena, so with B3 armed that is the restore's shape too, whatever the card
+    // calls itself.  `too_deep` keeps its shipped meaning for the lever-off refusal above, so a toggle-OFF
+    // boot takes exactly the pre-fix lines.
+    if (hy_restore && E.basin_spill_after > 0 && rs.logical_pages * P > E.basin_spill_after) {
         const int64_t hot = std::min<int64_t>(rs.logical_pages,
                                               std::max<int64_t>(1, E.basin_hot_tokens / P));
         n_host = rs.logical_pages - hot;
@@ -1815,7 +1846,20 @@ bool state_io_adopt(Engine& E, Slot& r) {
     }
     const int64_t n_vram = rs.logical_pages - n_host;
     if (n_host == 0) {
-        if (!v2_sio_restore_fundable(E, rs)) return false;      // the shipped pre-check, unchanged
+        if (!v2_sio_restore_fundable(E, rs)) {                  // the shipped pre-check, unchanged
+            if (prefix_trace()) {
+                const auto ps0 = E.pool.stats();
+                size_t d0 = 0, t0 = 0;
+                const cudaError_t ce = cudaMemGetInfo(&d0, &t0);
+                std::fprintf(stderr, "prefix sio-refuse shipped-fundable: slot %lld prompt %lld logical_pages "
+                             "%lld need_mib %lld pool_free_mib %lld driver_free_mib %lld card_12gib %d\n",
+                             (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
+                             (long long) ((rs.logical_pages * E.n_qsa * E.geo.page_bytes + (1 << 20) - 1) >> 20),
+                             (long long) ((ps0.free_chunks * ps0.chunk_bytes) >> 20),
+                             (long long) (ce == cudaSuccess ? (d0 >> 20) : 0), (int) v2_card_12gib());
+            }
+            return false;
+        }
     } else {
         // M9-B fix 4.  The shipped pricing (`v2_sio_restore_fundable_bytes`) asks `pool_free_bytes >=
         // need_bytes`, and that is false on EVERY fresh boot: `VramPool::open` mints nothing, so
