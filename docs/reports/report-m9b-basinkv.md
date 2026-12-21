@@ -1922,3 +1922,39 @@ Verified clean at 2026-12-21T07:46:48Z: `CENSUS … serve=0 serverpy=0`, `~/g9/b
 listening on 8181, GPU `0 %, 9 MiB, 260.00 W` with SM clock at the locked 210 MHz floor, boot-id
 `ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 `eaafbcfaf9c1acc3b305c81335196fa4`. Gate-1 and gate-2
 evidence archived on ms01 at `logs/attempt-gate2-divergence/` (11 files).
+
+---
+
+## Addendum P15 — Stages 68–70 `0.00000`-Logit Exactness Proof, Step 3 Default-ON Flip (`bd6df1d4`), and Final Post-Flip Re-Gate PASS
+
+### P15.1 Root cause of the P14 `gate2` divergence: two pre-existing substrate confounders, zero M9-B defects
+
+Three zero-engine-edit diagnostics (`stage-68-m9b3-diag-tail.log`, `stage-69-m9b3-diag-b3ex.log`, `stage-70-m9b3-diag-nores.log`) ran on the identical frozen `3153bc0b` binary (`eaafbcfaf9c1acc3b305c81335196fa4`) with `HG_LOGIT_TOPK=5` and `HG_RES_ASYNC=0`, proving that `P14.6`'s hypothesis of an M9-B page-encoding discrepancy was false and isolating two pre-existing substrate confounders:
+
+1. **Confounder 1 (`bulk_prefill.cpp:977`):** `bulk_close()` invokes `res_svc_.break_epoch(borrowed = 2307)` when returning the borrowed expert-tier tail, overriding `--residency-swaps 0` and refilling 2,307 slots from the running `bulk` histogram rather than the learned profile. On `65K` cold prefill, this dropped decode expert hit rate from **`76.65%` → `58.42%`** (`~4,600` expert evaluations shifted GPU CUDA → CPU AVX2, `§538` FP order drift), while fresh-boot `--park` restore never ran `bulk_prefill` and stayed at **`76.65%`** (`0` swaps).
+2. **Confounder 2 (`composition.cpp:213` / `hydragen_serve.cpp:2812`):** `HG_BULK_TAIL=1` executes the 45 tail prompt tokens `[65024..65068]` inside `bulk_prefill` (capturing mid-chunk `bulk-tail-snap`), whereas adoption executes `[65024..65069]` in `run_window`. Even pure in-memory `B2` with zero `StateIO` shifted logit 0 by `-0.62` under `HG_BULK_TAIL=1` (`21.31356` vs `20.69152` in `stage-68` `diag-tail1-65k`).
+
+Controlling both confounders proves **`0.00000` top-5 logit bit-exactness** across B2 and B3 on frozen `eaafbcfaf9c1acc3b305c81335196fa4`:
+
+| Arm | Stage | Depth | Expert hits / looks | Top-5 logits (`HG_LOGIT_TOPK=5`) | Reply SHA-256 (16) | Delta |
+|---|---|---:|---|---|---|---|
+| Cold (`HG_BULK_TAIL=0`) | `stage-68` | 65K | `58.42%` (post-bulk) | `71764=21.21368 71376=18.60832 7976=18.08703 56227=17.42744 760=16.79152` | `b326a052f3c310f5` | ref |
+| `B2 ck_adopt` (`760` host + `256` VRAM) | `stage-68` | 65K | `58.42%` (same boot) | `71764=21.21368 71376=18.60832 7976=18.08703 56227=17.42744 760=16.79152` | `b326a052f3c310f5` | **`0.00000`** |
+| Cold (`HG_BULK_TAIL=0`) | `stage-68` | 126K | `59.70%` (post-bulk) | `71764=18.62873 71376=16.70937 760=15.94533 7976=15.87447 56227=15.52551` | `92e34ca5f1113bf6` | ref |
+| `B2 ck_adopt` (`1,713` host + `256` VRAM) | `stage-68` | 126K | `59.70%` (same boot) | `71764=18.62873 71376=16.70937 760=15.94533 7976=15.87447 56227=15.52551` | `92e34ca5f1113bf6` | **`0.00000`** |
+| Cold (`HG_BULK_TAIL=0`, `--no-residency`, 0 shrinks) | `stage-70` | 65K | **`19,499 / 25,440` (`76.65%`)** | `71764=21.58755 71376=18.67390 7976=18.00894 760=17.00913 56227=16.74786` | `37b2c4accfbc6da9` | ref |
+| `B3` fresh-boot `--park` disk restore (`pages_spilled=0`, `rha=9,120`, `disk_read=833.4 MiB`) | `stage-69` | 65K | **`19,499 / 25,440` (`76.65%`)** | `71764=21.58755 71376=18.67390 7976=18.00894 760=17.00913 56227=16.74786` | `37b2c4accfbc6da9` | **`0.00000`** |
+
+### P15.2 Step 3 Default-ON Flip (`bd6df1d4`) and Final Post-Flip Re-Gate
+
+Per Architect ruling `msg_362ef728e797`, commit `bd6df1d48323eea7e4775e7f49d5bc3845149052` flipped `hg_m9b_basin_dedup()`, `hg_m9b_basin_ckpt()`, and `hg_m9b_basin_hybrid_restore()` to default `true` in `engine/include/hydragen/hg_env.hpp` (preserving the exact `HG_M9B_*` env names and `=0` kill-switches) and added unset=`true` / `=0`=`false` unit assertions in `test_m6_hg_env()` (`engine/src/hydragen/hydragen_v2_core_test.cpp`).
+
+All mandatory post-flip gates passed strictly zero-fail on `bd6df1d4`:
+
+- **Windows `W1-Rel` targeted build (`m9b_step3_w1rel.log`):** `BUILD_RC=0` (9/9 ninja steps, `0` warnings in owned files), `hydragen_v2_core_test.exe --unit` → `== unit: PASS (0 failures) ==`, `UNIT_RC=0`.
+- **`ms01` canonical `T=16` build (`stage-71-step3-build.log`, boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001`):** `STRATA_WINDOW_MAX_T:STRING=16` asserted, 78 ninja steps, final `main`-candidate hashes banked in `/var/tmp/m9b-logs/live1/MD5S.txt`:
+  - `hydragen_serve`: md5 `52fc5ed1d775c7cf1c036301c70e2315`, sha256 `a0f083efcff8387fb8c2d79b6ea9e4751c7b3296dd9a497974cbe9c6f448bd00`
+  - `hydragen_v2_core_test`: md5 `158c36f07bdd6d3ec1e69617e874f601`, sha256 `ef63cdcdaadbb3e4969e72be9f4ef02725e5107a6cdc5c4e50ff9a55ebb8f31b`
+- **`ms01` `G1` (`stage-72-step3-g1.log`):** `GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}`, `GATE1 RC=0`; `--unit` `r1=0 r2=0`, `rep-diff 0`, all 5 M9-B unit arms + `[m6 hg_env]` default-ON / `=0` checks PASS.
+- **`ms01` default-ON `G2` (`stage-73-step3-g2.log`, all `HG_M9B_*` UNSET):** `VERDICT: PASS`, 8/8 legs exact vs banked `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`, `md5=52fc5ed1d775 -> 52fc5ed1d775`, `r1==r2` ×4, `0` refused/leaks/spin/split.
+- **Authorized file set (`b076e979..HEAD`):** strictly the 7 locked engine files (`basin_kv.hpp/.cpp`, `hg_env.hpp`, `state_io_service.hpp/.cpp`, `hydragen_serve.cpp`, `hydragen_v2_core_test.cpp`) plus `docs/reports/report-m9b-basinkv.md`; zero forbidden touches. Ready for `--no-ff` merge onto `main`.
