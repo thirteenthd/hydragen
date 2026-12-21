@@ -1772,7 +1772,12 @@ bool state_io_adopt(Engine& E, Slot& r) {
     r.sio_adopt_attempted = true;   // §472 fix 3: one adopt attempt per request, before any lookup or page mint
     state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
-    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) return false;
+    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
+        return false;
+    }
     const int64_t Q = E.n_qsa, P = E.geo.page_tokens;
     if (Q <= 0 || P <= 0 || rs.logical_pages <= 0) return false;
     const int64_t cap = (r.prompt_tokens - 1) / P;   // never adopt the whole prompt (the answer-token law)
@@ -1793,7 +1798,14 @@ bool state_io_adopt(Engine& E, Slot& r) {
     const bool hy_restore = E.basin_on && E.basin.on() && hg_m9b_basin_hybrid_restore();
     const bool too_deep = v2_card_12gib() && E.basin_spill_after > 0
                           && rs.logical_pages * P > E.basin_spill_after;
-    if (too_deep && !hy_restore) return false;
+    if (too_deep && !hy_restore) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse too_deep: slot %lld prompt %lld logical_pages %lld "
+                         "spill_after %lld hybrid_off 1\n",
+                         (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
+                         (long long) E.basin_spill_after);
+        return false;
+    }
     int64_t n_host = 0;
     if (too_deep) {
         const int64_t hot = std::min<int64_t>(rs.logical_pages,
@@ -1805,16 +1817,89 @@ bool state_io_adopt(Engine& E, Slot& r) {
     if (n_host == 0) {
         if (!v2_sio_restore_fundable(E, rs)) return false;      // the shipped pre-check, unchanged
     } else {
-        // The same law priced on the half that actually costs VRAM: the host half costs the card nothing.
+        // M9-B fix 4.  The shipped pricing (`v2_sio_restore_fundable_bytes`) asks `pool_free_bytes >=
+        // need_bytes`, and that is false on EVERY fresh boot: `VramPool::open` mints nothing, so
+        // `free_chunks == 0` until the first `take`, and `end_slot` / `basin_spill` both end with
+        // `release_free()`, which hands the parked chunks back to the DRIVER (vram_pool.hpp: the only way a
+        // parked chunk becomes visible to `cudaMemGetInfo`).  A hybrid restore therefore priced itself out of
+        // existence on exactly the boots it exists for.  The law is the same one the bulk pass pays at :2709
+        // and :3265: what has to be bought is the DEFICIT, out of the driver's free VRAM, with the expert
+        // tier's elastic tail available as the source and the >= 512 MiB driver-headroom floor untouchable.
+        //
+        //  * `kv_cached` is what the KV pool already holds mapped at refcount 0 - free to the restore, and
+        //    `restore_pages` will consume exactly those before minting anything new.
+        //  * `probe` asks the pool's own budget + floor gate, without taking.
+        //  * The reclaim runs ONLY when the driver is short AND `vram_guard()` says the tier may be shrunk,
+        //    and only when the shrinkable bytes above `HG_ADMIT_MIN_TIER_MIB` actually cover the gap, so a
+        //    boot that already has the room (the fresh-boot park case) shrinks nothing at all.
         const int64_t need = n_vram * Q * E.geo.page_bytes;
         const auto ps = E.pool.stats();
+        const int64_t pool_free = ps.free_chunks * ps.chunk_bytes;
+        const int64_t kv_cached = E.kv.slots_free_cached() * E.geo.page_bytes;
+        const int64_t pool_need = std::max<int64_t>(0, need - kv_cached);
+        const int64_t need_chunks =
+            ps.chunk_bytes > 0 ? (pool_need + ps.chunk_bytes - 1) / ps.chunk_bytes : 0;
+        if (!E.pool.probe(need_chunks, Consumer::Kv)) {
+            if (prefix_trace())
+                std::fprintf(stderr, "prefix sio-refuse pool-probe: slot %lld need %lld kv_cached %lld "
+                             "pool_need %lld need_chunks %lld free_chunks %lld chunk_bytes %lld\n",
+                             (long long) r.id, (long long) need, (long long) kv_cached,
+                             (long long) pool_need, (long long) need_chunks, (long long) ps.free_chunks,
+                             (long long) ps.chunk_bytes);
+            return false;
+        }
+        const int64_t deficit_bytes = std::max<int64_t>(0, pool_need - pool_free);
+        const int64_t target_free = (512ll << 20) + deficit_bytes;
         size_t dfree = 0, dtotal = 0;
         if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
-        if (!v2_sio_restore_fundable_bytes(need, ps.free_chunks * ps.chunk_bytes,
-                                           (int64_t) (dfree >> 20))) return false;
+        bool reclaimed = false;
+        if ((int64_t) dfree < target_free && vram_guard()) {
+            auto& xc = E.mc.experts();
+            const int64_t floor_b = E.admit_min_tier_mib > 0 ? ((int64_t) E.admit_min_tier_mib << 20) : 0;
+            const int64_t shrinkable =
+                (xc.valid() && xc.segmented() && xc.mapped_bytes() > floor_b)
+                ? (xc.mapped_bytes() - floor_b) : 0;
+            if ((int64_t) dfree + shrinkable >= target_free) {
+                // Queued residency copies land before their destinations are retired, then the tier gives
+                // back whole segments, then the KV pool re-reads its mapping - the shipped three-step order.
+                ck_drain_res(E, "sio-hybrid-restore");
+                std::string gerr;
+                if (E.hook.ensure_vram_headroom(target_free, gerr)) {
+                    pp_refresh_b(E);
+                    reclaimed = true;
+                    if (cudaMemGetInfo(&dfree, &dtotal) != cudaSuccess) return false;
+                } else if (prefix_trace()) {
+                    std::fprintf(stderr, "prefix sio-headroom-short: slot %lld target %lld shrinkable %lld "
+                                 "err %s\n", (long long) r.id, (long long) target_free,
+                                 (long long) shrinkable, gerr.c_str());
+                }
+            } else if (prefix_trace()) {
+                std::fprintf(stderr, "prefix sio-tier-floor: slot %lld dfree_mib %lld shrinkable %lld "
+                             "target_free %lld floor_mib %lld\n", (long long) r.id, (long long) (dfree >> 20),
+                             (long long) shrinkable, (long long) target_free,
+                             (long long) E.admit_min_tier_mib);
+            }
+        }
+        // The untouchable line, re-checked after any reclaim: the deficit in whole MiB rounded UP, plus the
+        // 512 MiB driver headroom the shipped guard has always demanded.
+        if ((int64_t) (dfree >> 20) <
+            ((deficit_bytes + (1ll << 20) - 1) >> 20) + 512) {
+            if (prefix_trace())
+                std::fprintf(stderr, "prefix sio-refuse hybrid-fund: slot %lld need %lld kv_cached %lld "
+                             "pool_free %lld pool_need %lld deficit_bytes %lld dfree_mib %lld target_free "
+                             "%lld reclaimed %d\n",
+                             (long long) r.id, (long long) need, (long long) kv_cached,
+                             (long long) pool_free, (long long) pool_need, (long long) deficit_bytes,
+                             (long long) (dfree >> 20), (long long) target_free, (int) reclaimed);
+            return false;
+        }
     }
     std::vector<PageId> fresh;
     if (!E.state_io.restore_pages(E.kv, rs, E.ex.stream(), fresh, n_host)) {
+        if (prefix_trace())
+            std::fprintf(stderr, "prefix sio-refuse restore_pages: slot %lld logical_pages %lld n_host %lld "
+                         "n_vram %lld\n", (long long) r.id, (long long) rs.logical_pages,
+                         (long long) n_host, (long long) n_vram);
         // §472 fix 3: a refused/partial restore must not leave the card pinned at the floor - the same
         // refcount-0-only chain the bulk pass uses before its fallback re-prefill.
         E.radix.prune(E.kv);

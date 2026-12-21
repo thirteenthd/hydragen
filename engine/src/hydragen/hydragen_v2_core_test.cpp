@@ -2397,8 +2397,21 @@ static void test_m9b_basin_hybrid() {
         src.release(hs[(size_t) i]);
         dst.release(hs2[(size_t) i]);
     }
+    // (9) M9-B fix 4: `populated_` is a per-INCARNATION predicate, not a lifetime one.  `dst` reached
+    //     ever_spilled() purely through populate_layer_page - it never ran a device->host copy, so its census
+    //     pages_spilled is still 0 - which is exactly the fresh `--park` boot's shape (a hybrid restore fills
+    //     the arena straight out of the tier).  close() has to clear the flag: an arena object that outlives a
+    //     close/reopen would otherwise claim a spill it never made, and §385's graph-posture catch
+    //     (`hy_host > 0 && !E.basin.ever_spilled()`) would be skipped on the boot that needs it most.
+    CHECK(dst.ever_spilled(), "the bridge-filled arena is armed before close");
+    CHECK(dst.census().pages_spilled == 0, "and it never ran a device->host copy: %lld",
+          (long long) dst.census().pages_spilled);
     CHECK(src.close() == 0, "source arena: leaks == 0");
     CHECK(dst.close() == 0, "restored arena: leaks == 0");
+    CHECK(!dst.ever_spilled(), "close() cleared populated_: a closed arena claims no spill");
+    CHECK(dst.open(geo, arena_bytes, err, true), "the restored arena reopens: %s", err.c_str());
+    CHECK(!dst.ever_spilled(), "the reopened arena claims no spill of its own");
+    CHECK(dst.close() == 0, "reopened arena: leaks == 0");
     // Every VRAM page this arm claimed goes back before the pool closes: a slot still in state 1 at close is
     // the pool's leak figure, and the gate reads that figure.
     for (int32_t p : phys) if (p != kNoPage) kv.release_page(p);
@@ -3071,7 +3084,78 @@ static void test_m9s_sio_prechecks() {
               "driver 527 MiB leaves 511 after the 16 MiB (ceil) mapping");
         CHECK(hydragen::v2_sio_restore_fundable_bytes(need, 16 * M, 528),
               "driver 528 MiB leaves exactly 512 after the 16 MiB mapping");
-    OK("sio prechecks: 12 GiB predicate and the pool/512 MiB headroom rule");
+
+    // M9-B fix 4: the HYBRID restore's pricing.  The shipped line above asks the pool to already hold the
+    // whole need, and on a 12 GB serve boot the pool never does: `VramPool::open` mints nothing (free_chunks
+    // == 0 until the first take), and `end_slot` / `basin_spill` both finish with `release_free()`, which
+    // returns parked chunks to the DRIVER.  So the hybrid branch priced itself out of existence on exactly
+    // the boots it exists for - measured live as `restored_host_arena 0` / `disk_read_mib 0.0` on a fresh
+    // `--park` boot.  The law it replaces is the one the bulk pass already pays: price the DEFICIT after the
+    // KV pool's own refcount-0 cache, ask the pool's budget gate, and require the driver to hold the deficit
+    // plus 512 MiB of headroom, with the expert tier's elastic tail (down to HG_ADMIT_MIN_TIER_MIB) as the
+    // only source of new headroom.
+    //
+    // hydragen_serve.cpp is its own executable (cmake/hydragen_v2.cmake:71) and is NOT on this binary's link
+    // line, so the arm transcribes the serve-side expression verbatim and pins the numbers the live path
+    // computes.  A drift here and a drift there are caught by the live L3b gate, which asserts
+    // `restored_host_arena > 0` and `restores_disk > 0` on a fresh boot.
+    struct Fund { int64_t kv_cached, pool_need, need_chunks, deficit, target_free; };
+    auto hybrid_fund = [&](int64_t need_bytes, int64_t kv_cached_bytes, int64_t pool_free_bytes,
+                           int64_t chunk_bytes) {
+        Fund f;
+        f.kv_cached = kv_cached_bytes;
+        f.pool_need = std::max<int64_t>(0, need_bytes - kv_cached_bytes);
+        f.need_chunks = chunk_bytes > 0 ? (f.pool_need + chunk_bytes - 1) / chunk_bytes : 0;
+        f.deficit = std::max<int64_t>(0, f.pool_need - pool_free_bytes);
+        f.target_free = (512ll << 20) + f.deficit;
+        return f;
+    };
+    auto hybrid_funded = [&](const Fund& f, int64_t driver_free_mib) {
+        return driver_free_mib >= ((f.deficit + M - 1) / M) + 512;
+    };
+    // (a) the fresh-boot shape the live rig measured: nothing parked, nothing cached, 15.4 MiB to map, 2 MiB
+    //     chunks.  The shipped law refuses; the hybrid law funds it at the ~815 MiB a fresh 3060 Ti/3080 Ti
+    //     boot actually has, and needs no tier shrink at all.
+    const Fund fresh = hybrid_fund(need, 0, 0, 2 * M);
+    CHECK(!hydragen::v2_sio_restore_fundable_bytes(need, 0, 900),
+          "the shipped law refuses a lazy pool that has not minted anything yet");
+    CHECK(fresh.need_chunks == 8, "15.4 MiB of need is 8 whole 2 MiB chunks, got %lld",
+          (long long) fresh.need_chunks);
+    CHECK(fresh.deficit == need, "with nothing parked the deficit IS the need");
+    CHECK(fresh.target_free == (512 * M) + need, "target free is the deficit plus the 512 MiB headroom");
+    CHECK(hybrid_funded(fresh, 815), "a fresh boot's ~815 MiB free funds the hybrid restore");
+    CHECK(!hybrid_funded(fresh, 527), "527 MiB free leaves less than 512 after the ceil'd deficit");
+    CHECK(hybrid_funded(fresh, 528), "528 MiB free leaves exactly 512 after the 16 MiB deficit");
+    // (b) the same-boot shape: end_slot left refcount-0 pages mapped in the KV pool.  Those are free to the
+    //     restore, so they come off the need BEFORE the pool is asked for anything.
+    const Fund cached = hybrid_fund(need, 16 * M, 0, 2 * M);
+    CHECK(cached.pool_need == 0 && cached.need_chunks == 0 && cached.deficit == 0,
+          "a KV cache that already covers the need asks the pool for nothing (need %lld chunks %lld deficit "
+          "%lld)", (long long) cached.pool_need, (long long) cached.need_chunks,
+          (long long) cached.deficit);
+    CHECK(cached.target_free == 512 * M, "and the only line left to clear is the 512 MiB headroom");
+    CHECK(hybrid_funded(cached, 512) && !hybrid_funded(cached, 511), "512 in, 511 out");
+    // (c) a partially parked pool buys part of it; only the remainder is bought from the driver.
+    const Fund part = hybrid_fund(need, 0, 8 * M, 2 * M);
+    CHECK(part.deficit == need - 8 * M, "8 MiB parked leaves a 7.4 MiB deficit, got %lld",
+          (long long) part.deficit);
+    CHECK(hybrid_funded(part, 520) && !hybrid_funded(part, 519), "the deficit moves the line by whole MiB");
+    // (d) the elastic-tier reclaim gate: the tier may be shrunk only down to HG_ADMIT_MIN_TIER_MIB, and only
+    //     when what that frees actually covers the gap - otherwise the reclaim is skipped and the restore
+    //     falls through to a re-prefill rather than thrashing the card.
+    // Not `const`: MSVC folds a constant comparison into warning C4127 inside CHECK, and this file's warning
+    // set is graded against the base-commit control build, so the arm keeps the values runtime-typed.
+    int64_t mapped = 6394ll * M, floor_b = 4352ll * M;
+    const int64_t shrinkable = std::max<int64_t>(0, mapped - floor_b);
+    CHECK(shrinkable == 2042 * M, "the 6394 MiB tier can give 2042 MiB down to the 4352 MiB floor");
+    const Fund big = hybrid_fund(1900 * M, 0, 0, 2 * M);
+    CHECK(!hybrid_funded(big, 815), "a 1900 MiB deficit does not fit in 815 MiB free");
+    CHECK(815 * M + shrinkable >= big.target_free, "and the tier's tail does cover it, so a reclaim runs");
+    const Fund huge = hybrid_fund(2600 * M, 0, 0, 2 * M);
+    CHECK(815 * M + shrinkable < huge.target_free,
+          "a deficit the whole tier cannot cover skips the reclaim instead of thrashing");
+    CHECK(hybrid_fund(need, 0, 0, 0).need_chunks == 0, "a card without VMM chunks asks for zero chunks");
+    OK("sio prechecks: 12 GiB predicate, the pool/512 MiB headroom rule, and the fix-4 hybrid deficit law");
     }
 
     // §446 (M6-Win3): the demand-aware tier-keep table and the --pool-affinity word, both pure functions the

@@ -102,6 +102,11 @@ int64_t BasinKvHostArena::close() {
     dedup_ = false;
     off_.clear();
     on_ = false;
+    // M9-B fix 4: `populated_` is a per-incarnation predicate, not a lifetime one.  It exists so §385's
+    // graph-posture catch (`hy_host > 0 && !E.basin.ever_spilled()`) sees the hybrid restore's fills; if it
+    // survived a close/reopen the reopened arena would claim a spill it never made and the catch would be
+    // skipped on the boot that most needs it.
+    populated_ = false;
     max_pages_ = 0;
     total_bytes_ = 0;
     bytes_per_page_ = 0;
