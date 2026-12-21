@@ -1,8 +1,8 @@
 # Stage M9-D Report — Strata Decode Parity Levers (`D1`–`D4`)
 
 - **Lane:** `feat/m9d-decode-parity-v020-376` (cut from `main @ 9db1b16f5e8ccc3e068e4bc6955188de84981df5`)
-- **Archived full implementation (including `D3` SM-wait whole-step graph):** `origin/exp/m9d-ws-sm-wait`
-- **Merged deliverable on `main`:** **`D2b` (`HG_M9D_BULK_REFILL_PROFILE`, default ON, `=0` kill-switch)** — 5-line surgical fix in `engine/src/hydragen/residency_service.cpp` + unit test in `hydragen_v2_core_test.cpp`. Zero dead lever code merged to `main`.
+- **Archived full implementation (including `D3` SM-wait whole-step graph & `D2b` `21d0dd48`):** `origin/exp/m9d-ws-sm-wait` & `C:\DevOps\HydraGen-archive\570-prune\m9d-lane-570.bundle`
+- **Merged deliverable on `main`:** **NONE** (Architect Option 1 ruling `msg_959fc75bb667` — `D1`, `D2a`, `D2b`, and `D3` all closed as honest negatives/washes; `main` untouched at `9db1b16f`, zero dead `HG_M9D_*` levers, zero `G2` re-bank).
 - **Rig (`ms01`):** RTX 3080 Ti 12 GB (`sm_86`, 260.00 W clamp read-only, boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001`, CUDA 13.1, `STRATA_WINDOW_MAX_T=16`), Qwen3.8-Flash-Next IQ3_XXS.
 
 ---
@@ -75,20 +75,31 @@ Source discoveries:
 
 ---
 
-## 4. `D2b` (`HG_M9D_BULK_REFILL_PROFILE`) — Clean Surgical Win (Approved & Merged)
+## 4. `D2b` (`HG_M9D_BULK_REFILL_PROFILE`) — Synthetic `113K` Win vs Realistic `8K` `G2` Regression (Closed Workload-Dependent Wash)
 
-On cold `113K` post-prefill decode (`st_.mass_window == 0`, `ewma_permille == 0`), `bulk_close()` (`bulk_prefill.cpp:977`) triggered `res_svc_.break_epoch(borrowed = 2307)` and `residency_service.cpp:313` fell back to `count_b_` (bulk prompt histogram) instead of `model_->expert_ranking()`, causing Substrate Finding `(d)` (`76.65% -> 58.42%` hit-rate collapse) and `2×` post-bulk swap churn.
+On cold `113K` synthetic repetitive filler (`st_.mass_window == 0`, `ewma_permille == 0`), `bulk_close()` (`bulk_prefill.cpp:977`) refilled `2,307` borrowed slots from `count_b_` instead of `model_->expert_ranking()`, so `D2b` lifted `113K` post-prefill decode hit rate `+3.26%`:
 
-| Arm (`113K` cold -> 256 raw dec, `--spec 0`) | `dec_tps` | `T=1` `host / gpu / pool` (ms) | Expert Hit % | Swaps |
+| Arm (`113K` cold synthetic -> 256 raw dec, `--spec 0`, `RP=0.8`) | `dec_tps` | `T=1` `host / gpu / pool` (ms) | Expert Hit % | Swaps |
 |---|---:|---|---:|---:|
 | `p1-b0-65k` (shipped OFF) | `45.42` | `22.19 / 21.11 / 4.83` | `82.99%` | `5,107` |
-| `q-d2-65k` (**`D2b` ON**) | **`46.31` (`+2.0%`)** | **`21.73 / 20.67 / 4.29`** (`-0.46 ms`) | **`86.25%` (`+3.26%`)** | `4,933` |
+| `q-d2-65k` (`D2b` ON) | `46.31` (`+2.0%`) | `21.73 / 20.67 / 4.29` (`-0.46 ms`) | `86.25%` (`+3.26%`) | `4,933` |
 | `q-d2d3-65k` (`D2b + D3 + rebal`) | `47.00` (`+3.5%`) | `21.19 / 20.48 / 3.30` (`-1.00 ms`) | `87.20%` (`+4.21%`) | `4,702` |
+
+However, when `D2b` (`feat/m9d-d2b-bulk-refill @ 21d0dd48`, `HG_M9D_BULK_REFILL_PROFILE` default ON) ran `ms01` `T=16` `G2` (`15714a5e`, `G1` PASS, Windows `W1-Rel` PASS), `G2` hard-stopped on banked hash equality across all 4 arms (all 8 legs `r1==r2` deterministic, `bx==bl`, `0` leaks/errors: `pin` `8c14097c -> 8f9ecb9f`, `up` `5994c3dc -> efd69d71`), AND exposed that **`count_b_` actually beats generic global `expert_ranking()` on realistic `8K` single-topic prompts**:
+
+| `G2` `8K` Arm (4 prompts × 32 decode tok) | Shipped `v0.2.0` (`count_b_`) | `D2b` ON (`21d0dd48`, `fallback_ranking`) | Delta |
+|---|---|---|---|
+| **`bx_up` (`8K`, `RP=0`)** | Hit **`70.49%`**, `32.71 ms/win`, `17,265` swaps | Hit `69.69%`, `33.09 ms/win`, `18,205` swaps | **`-0.80%` hit, `+0.38 ms/win`, `+940` swaps** |
+| **`bx_pin` (`8K`, `RP=1`)** | Hit **`89.42%`**, `25.26 ms/win`, `13,875` swaps | Hit `89.19%`, `24.94 ms/win`, `13,518` swaps | `-0.23%` hit, `-0.32 ms/win` |
+
+**Cause:** On realistic `8K` single-topic prompts, `count_b_` retains the prompt's own topic experts for immediate decode continuation, whereas replacing it with generic global `expert_ranking()` loses topic locality and alters `G2` placement hashes.
 
 ---
 
-## 5. Final Disposition (Architect Ruling `msg_c905a0bf2e75`)
+## 5. Final Disposition (Architect Option 1 Ruling `msg_959fc75bb667`)
 
-- **Closed Honest Negatives (zero dead lever code on `main`):** `D1` (`HG_PCIE_FRAC` Mode 2), `D2a` (`--tier-rebalance 1`, `adapt_law=0 --residency-epoch 4`, `--residency-swaps` cap reduction), `D3` (`HG_M9D_WS_SM_WAIT`, preserved at `origin/exp/m9d-ws-sm-wait`).
-- **Parked:** `D4` (`DFlash2` `S1`/`S2`) per owner refinement; `HG_ROUTE_PRIOR` remains opt-in (default `0`).
-- **Shipped to `main`:** **`D2b`** (`HG_M9D_BULK_REFILL_PROFILE`, default ON with `=0` kill-switch, 5 lines in `residency_service.cpp` + unit tests).
+- **Closed Honest Negatives / Workload-Dependent Washes (zero dead `HG_M9D_*` code on `main`, zero `G2` re-bank):**
+  - `D1` (`HG_PCIE_FRAC` Mode 2), `D2a` (`--tier-rebalance 1`, `adapt_law=0 --residency-epoch 4`, `--residency-swaps` cap reduction), `D2b` (`HG_M9D_BULK_REFILL_PROFILE`, `21d0dd48`), and `D3` (`HG_M9D_WS_SM_WAIT`, `c91a020c`). All preserved at `origin/exp/m9d-ws-sm-wait` and `m9d-lane-570.bundle`.
+- **Parked:** `D4` (`DFlash2` `S1`/`S2`) per owner refinement (`msg_487a07b80935`); `HG_ROUTE_PRIOR` remains opt-in (default `0`, matching Strata `0.2.7` quality policy).
+- **Harness Law Banked:** Legacy `BASECFG` debug override `HYDRAGEN_V2_RES_VERIFY=2` executes `~2,350` synchronous D2H read-backs (`~2.0 ms/tok` stall); all performance and `bench/agentic/` runs must explicitly assert `HYDRAGEN_V2_RES_VERIFY` and `HG_RES_VERIFY` are unset (`=0`).
+- **Next:** `main` remains clean at `9db1b16f`; `bot:Tester` `bench/agentic/` `4K–128K` suite resumed on the already strictly zero-fail-gated `feat/v020-release-cut @ dd5560d7` (`engine=0.2.0`, md5 `35381b887c1f6bc529dfbca0f0d84610`).
