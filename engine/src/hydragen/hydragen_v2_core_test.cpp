@@ -1199,9 +1199,9 @@ static void test_m6_hg_env() {
     unsetenv("HG_M9B_BASIN_HYBRID_RESTORE");
     CHECK(hydragen::hg_m9b_basin_dedup() && hydragen::hg_m9b_basin_ckpt() &&
           hydragen::hg_m9b_basin_hybrid_restore(), "M9-B defaults restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.1.1): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.2.0): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.1.1", "HYDRAGEN_VERSION is the v0.1.1 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.2.0", "HYDRAGEN_VERSION is the v0.2.0 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");

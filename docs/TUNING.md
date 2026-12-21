@@ -1,11 +1,11 @@
-# HydraGen `v0.1.0` Tuning & Configuration Reference
+# HydraGen `v0.2.0` Tuning & Configuration Reference
 
 ## 1. Automatic Concurrency Batching (Only `--max-context` Required)
 
 HydraGen is designed so you do **not** have to hand-tune fixed batch sizes for your GPU:
 
 - Set **`--max-context`** (e.g., `131072`) to match your target conversation length.
-- Leave **`--batch auto`** enabled (the default). At startup and at every admission boundary, the engine automatically sizes safe concurrency up to 16 active slots from the GPU's live VRAM and expert-tier footprint, guards bulk-prefill headroom (512 MiB), coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches to 2-lane graphed ping-pong decode at `C >= 4`, spills cold active KV to host RAM (`BasinKV`), parks idle sessions (`StateIOService`), and returns HTTP `429`/`503` backpressure when truly saturated.
+- Leave **`--batch auto`** enabled (the default). At startup and at every admission boundary, the engine automatically sizes safe concurrency up to 16 active slots from the GPU's live VRAM and expert-tier footprint, guards bulk-prefill headroom (512 MiB), coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches to 2-lane graphed ping-pong decode at `C >= 4`, spills cold active KV to deduplicated host RAM (`BasinKV`), checkpoints & restores hybrid VRAM+host prefixes past 24K (`>99%` warm reuse to 128K), parks idle sessions (`StateIOService`), and engages the `server.py` lock-step `engine_full` FIFO queue latch before returning HTTP `429`/`503` backpressure when truly saturated.
 
 Configuration precedence for all knobs:
 
@@ -17,21 +17,24 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 
 ---
 
-## 2. Shipped `v0.1.0` Default Posture
+## 2. Shipped `v0.2.0` Default Posture
 
-| Knob | Default (`v0.1.0`) | Effect |
+| Knob | Default (`v0.2.0`) | Effect |
 |---|---|---|
-| `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
+| `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with `server.py` `engine_full` FIFO queue latch and HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
+| `--prefill-chunk` | `7168` | Default bulk-prefill chunk width (~2k tok/s on 12 GB); engages `BulkPrefillPass` automatically without needing an explicit flag. |
 | `HG_PINGPONG` | `1` (`HG_PINGPONG_MIN_T=4`) | 2-lane CUDA-graphed ping-pong decode for windows with width ≥ 4 (never splits `C=1..3`). |
 | `HG_COALESCE_PREFILL` | `4` | Coalesces up to 4 concurrent prompt prefills into a shared wave. Set `0` or `1` to disable. |
 | `HG_STATE_IO` | `1` | Enables `StateIOService` host parking tier (2,048 MiB default). Disk spilling activates only when `--park <dir>` (or `HG_PARK_DISK`) is also configured. |
 | `HG_BASINKV` | `1` | Enables active-stream KV spill to host RAM (`HG_BASINKV_HOST_MIB=2048`, `HG_BASINKV_HOT_TOKENS=16384`, `HG_BASINKV_SPILL_AFTER=24576`). |
+| `HG_M9B_BASIN_DEDUP` | `1` | Content-addressed refcounted `BasinKvHostArena` dedup across concurrent shared-prefix streams (18–36× D2H reduction, ~4× active-spill host RAM savings). Set `=0` to disable. |
+| `HG_M9B_BASIN_CKPT` | `1` | Hybrid VRAM+host prefix checkpointing past 24K (prices only hot VRAM pages against `--prefix-cache-tokens`, unlocking >99% warm reuse to 128K). Set `=0` to disable. |
+| `HG_M9B_BASIN_HYBRID_RESTORE` | `1` | Direct `BasinKV` ↔ `StateIOService` host/disk spill and hybrid hot-VRAM + host-arena restore across evictions and `--park` cold boots. Set `=0` to disable. |
 | `HG_HOST_EXPERT_MODE` | `arena` | Full host-RAM expert arena. Set `hybrid` to cap pinned RAM via `HG_HOST_EXPERT_PIN_MIB` and stream cold experts via mmap. |
 | `HG_SPECPILOT` | `0` | Opt-in SpecPilot speculative controller (OFF by default). |
 | `--pool-affinity` / `HG_POOL_AFFINITY` | `auto` | P-core placement on hybrid CPUs (e.g., Intel 12th–14th gen); identical to `all` on uniform CPUs (e.g., AMD Ryzen). |
 | `--threads` / `HG_POOL_THREADS` | `auto` (`0`) | Resolves to `max(1, p_cores - 1)` on hybrid CPUs under `auto`/`p-cores`, or `11` on uniform CPUs. |
 | `HG_PF_TIER_KEEP_MIB` | `auto` | Keeps `4086` MiB on ≤ 8 GiB expert tiers (12 GB cards); on > 8 GiB tiers (24 GB+ cards) borrows only the exact pass footprint so warm expert slots stay resident. |
-| `--prefill-chunk` | `16` (`v0.1.0`) | **Pass `7168`** to engage the bulk-prefill pass (~2k tok/s); the `v0.1.0` default of `16` silently caps prefill at ~124 tok/s. Default becomes `7168` in `v0.2.0`. |
 
 ### Minimal / Fixed-Slot Diagnostic Mode
 
@@ -49,18 +52,18 @@ HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 \
 
 ### Profile A — 12 GB NVIDIA GPU + 64 GB+ Host RAM (Reference: RTX 3080 Ti)
 
-Use the shipped `v0.1.0` defaults directly:
-- `--max-context 131072 --batch auto --prefill-chunk 7168 --vram-reserve-mib 1536`
-  (`--prefill-chunk 7168` is required on `v0.1.0` for bulk-prefill throughput; `1536` is the certified 12 GB reserve — the `v0.1.0` agentic baseline ran exactly this posture.)
+Use the shipped `v0.2.0` defaults directly:
+- `--max-context 131072 --batch auto --vram-reserve-mib 1536`
+  (`--prefill-chunk 7168` and `HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE=1` are all default-ON in `v0.2.0`; `1536` is the certified 12 GB reserve.)
 - `HG_HOST_EXPERT_MODE=arena` (default)
 - Optional disk parking for deep fleets: `--park ./park-disk --park-budget 68719476736` (64 GiB)
 
 ### Profile B — 24 GB NVIDIA GPU + Hybrid Desktop CPU (Reference: RTX 3090 + i7-14700K)
 
-All major optimizations engage automatically in `v0.1.0`:
+All major optimizations engage automatically in `v0.2.0`:
 - Demand-aware `HG_PF_TIER_KEEP_MIB` automatically retains warm expert slots during chunked prefills instead of unmapping the entire tier tail.
 - `--pool-affinity auto` + `--threads` auto-sizing automatically pins CPU fallback workers to pure physical P-cores (`7` workers on an 8P+12E CPU). Check stderr at startup for:
-  `hydragen v2 pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)`
+  `hydragen pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)`
 - Add DFlash2 speculative decoding for interactive single-stream and low-concurrency speed:
   `--draft dflash2 --draft-model <path-to-dflash2-pack> --spec 4`
 - Measured `v0.1.0` recommended posture for this box (live RTX 3090, Qwen3.8-Flash-Next-IQ3_S):
@@ -115,7 +118,7 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 
 ### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
-- **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
+- **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
 - **CPU Pool & Speculation:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_DEC_GRAPH`.
 - **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
 
