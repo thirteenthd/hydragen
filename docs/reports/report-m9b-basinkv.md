@@ -980,3 +980,187 @@ every leg's own proof line reads `power.limit=260.00W gpu-management=active` aga
   restore-into-arena direction remain unread on the kernel side (carried from Phase 2).
 
 **HOLD.** The lane is at `56d26831` on `feat/m9b-basinkv-v020-374`; no live arm has been boarded.
+
+
+---
+
+# M9-B Phase 3 — live A/B on ms01, frozen binary
+
+Stage logs on ms01: `stage-17/18-m9b3-smoke*.log`, `stage-19-m9b3-l1.log`, `stage-20…24-m9b3-ctrl-{a,b,c,d,e}.log`,
+`stage-25-m9b3-l2.log`, `stage-27-m9b3-l3.log` (void park evidence), `stage-28-m9b3-l3b.log`,
+`stage-29-m9b3-l4.log`. Banks: `logs/board-{smoke,l1,ctrl-a,ctrl-b,ctrl-c,ctrl-d,ctrl-e,l2,l3,l3-attempt1-nopark,l4}.json`.
+Every number below is read out of those banks by `m9b3_md.py`; none is transcribed by hand.
+
+## P0. The frozen-binary law, and what Phase 3 touched
+
+| Item | Value |
+|---|---|
+| Binary | `/var/tmp/hydragen-m9b/build-m9b2-tests/hydragen_serve` |
+| Tree | `56d26831630d664d999785b625d494092d13d262` (ms01 tree hash `a84a18634f76c08d9d0c1d7a5bda29d55ad70dc1`) |
+| Expected MD5 | `3cb057c4194aacfb389f7dc8beed768f` |
+| MD5 asserted | before **and** after every boot: `3cb057c4->3cb057c4` on all 24 stage boots (26 with the two smoke boots) |
+| Engine edits / rebuilds in Phase 3 | **0 / 0** — `git diff 56d26831..HEAD -- engine/` is empty |
+| Boot-id pin | `ea653ca2-4f60-4d21-9244-87ba70c4d001`, asserted by the wrapper (`exit 9`) and by the board (`exit 4`) before every boot |
+| Clamp proof | read-only `bash /var/tmp/opt365/g365_clamp.sh <label>` per boot: `power.limit 260.00 W`, `gpu-management.service` active. **Never** `nvidia-smi -pl` / `-lgc` |
+| Clock band | this driver exposes idle `Graphics/SM 210 MHz` and `Max Clocks SM 2100 MHz`; `clocks.min.sm` is not a queryable field (`g365_clamp.sh` header), so the `[210, 1650]` band is proven by sampling under load instead: `q0` sampled `[1650, 1650]` MHz, live readouts during L1 ran 204.60–257.88 W at 1395–1650 MHz, never above the 260 W limit |
+| Census | only via the staged `m9b_census.sh` form (`pgrep -cx hydragen_serve`, `pgrep -cf 'serve/server[.]py'`) |
+| Teardown | `m9b_stop.sh` (recognises holder `m9b-p3`); `bench.lock` taken by `m9b3_wrap.sh` with an EXIT trap, released on every exit path including the two stage failures |
+| Grading posture | `HG_RES_ASYNC=0` on every parity / self-reproduction leg; shipped `HG_RES_ASYNC=1` on every perf / serving / needle / canary leg |
+
+Every GPU-touching command ran from a staged file on ms01: an inline ssh command line naming `hydragen_v2_*`
+self-matches `m9b_quiesce.sh`'s `pgrep -f "[h]ydragen_v2_"` and waits forever.
+
+## P1. Two disclosures about the parity bank, up front
+
+1. **The Phase-1 B0 parity bank seed `ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f is the SHA-256 of four `NULL-CONTENT` sentinel strings, not of four generated replies.** `sha256("\n".join(["NULL-CONTENT"]*4))` reproduces it exactly. Phase 1's B0 legs ran `max_new 32` against a 64-token reasoning budget, so every reply came back empty and `m9b_board.py:305` substituted the sentinel. It is still a working determinism anchor — it reproduces EXACTLY on the frozen binary on all four Phase-3 boots that ran that shape (`l1a-off`, `l1c-off`, `l1c-b1`, `qpar`) — but it carries no content, so it must never be the only parity anchor.
+2. **Phase 3 therefore grades a second, non-empty anchor**: the same 4×8192 shape with thinking disabled (`enable_think=false`) and `max_tokens 96`, with a hard clause that fails the boot if any reply comes back empty. Under the shipped async posture it is `4c40123c21edf3c6…`; under `HG_RES_ASYNC=0` it is `f40692b77ee78676…`. The two differ because the async posture changes the decode numerics. **Within one posture the anchor is byte-exact across boots and across lever settings** — `l1c-off` (levers off), `l1c-b1` (B1) and `qpar` (B1+B2+B3) all give `f40692b77ee78676` with `empty=0`. That is the positive parity result for the levers.
+
+## P2. The fixture property that decides how C=4 may be graded
+
+`agi/m9a_agi_probe.py:make_equal_prompts(tok, 1, plen)` is seeded, so the 32,500 / 65,000 / 126,000-token prefixes are **nested** — the character LCP of the 32.5K and 65K prompts is the whole 32.5K prompt (130,129 of 130,238 chars), and of 65K/126K the whole 65K prompt. Legs of increasing width inside one boot therefore share prefix state, and a "cold" leg that is not first in its boot is not cold. Cross-boot comparisons are the clean ones; within-boot width ladders are not independent. This is why the L2/L3 tables below read the first leg of each boot as the cold reference.
+
+## P3. Stage L1 — B1 solo (content dedup), the kill bar
+
+Board `stage-19-m9b3-l1.log`, `VERDICT: FAIL nt-parity-l1c-off,nt-parity-l1c-b1` (`stage-rc=2`). The kill bar is met; the parity clause is discussed in P4.
+
+| boot | levers | RES_ASYNC | secs | md5 b/a | pages_spilled | bytes_d2h MiB | peak_host MiB | hits | dup_avoided | ckpt_refused | leaks | vram_peak MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `l1a-off` | off | 1 (shipped) | 739 | 3cb057c4->3cb057c4 | 13,889 | 11,393.3 | 1,872.0 | 0 | 0 | 140 | 0 | 12,003 |
+| `l1a-b1` | B1 | 1 (shipped) | 692 | 3cb057c4->3cb057c4 | 762 | 625.1 | 625.1 | 13,127 | 13,127 | 143 | 0 | 11,759 |
+| `l1b-off` | off | 1 (shipped) | 1,765 | 3cb057c4->3cb057c4 | 39,272 | 32,215.3 | 2,047.5 | 0 | 0 | 366 | 0 | 11,751 |
+| `l1b-b1` | B1 | 1 (shipped) | 1,749 | 3cb057c4->3cb057c4 | 1,715 | 1,406.8 | 1,406.8 | 36,184 | 36,184 | 349 | 0 | 11,755 |
+| `l1c-off` | off | 0 | 2,164 | 3cb057c4->3cb057c4 | 51,050 | 41,877.0 | 2,047.5 | 0 | 0 | 491 | 0 | 12,059 |
+| `l1c-b1` | B1 | 0 | 2,161 | 3cb057c4->3cb057c4 | 1,715 | 1,406.8 | 1,406.8 | 47,578 | 47,578 | 472 | 0 | 12,059 |
+
+### Kill bar (`>= 3×` active-spill host-RAM savings, `leaks == 0`)
+
+| Shape | OFF pages | B1 pages | ratio | OFF bytes_d2h MiB | B1 bytes_d2h MiB | ratio | OFF peak_host MiB | B1 peak_host MiB | ratio |
+|---|---|---|---|---|---|---|---|---|---|
+| 32.5K C=4 (control boots) | 9,106 | 254 | 35.8× | 7,469.8 | 208.4 | 35.8× | 831.0 | 208.4 | 3.99× |
+| 65K C=4 (L1a) | 13,889 | 762 | 18.2× | 11,393.3 | 625.1 | 18.2× | 1,872.0 | 625.1 | 2.99× |
+| 126K C=4 + warm turn (L1b) | 39,272 | 1,715 | 22.9× | 32,215.3 | 1,406.8 | 22.9× | 2,047.5 | 1,406.8 | 1.46× |
+| 32.5K+65K+126K one boot (L1c) | 51,050 | 1,715 | 29.8× | 41,877.0 | 1,406.8 | 29.8× | 2,047.5 | 1,406.8 | 1.46× |
+
+`bytes_d2h_mib` clears the bar by 18–36× at every width. `peak_host_kv_mib` clears it at 32.5K (3.99×), misses by one percent at 65K (2.99×), and reads 1.46× at 126K only because the OFF leg is pinned against the arena ceiling — `peak_host_kv_mib 2047.5` against `host_mib=2048` on both `l1b-off` and `l1c-off`, i.e. the OFF demand is truncated by the arena, so `bytes_d2h_mib` is the uncapped measure there. Both readings are reported; the Architect has not ruled on which is authoritative.
+
+Internal consistency on the engine's own counters: `dup_avoided == hits` on every B1 boot, and `pages_spilled(OFF) − pages_spilled(B1) == dup_avoided` exactly (13,889 − 762 = 13,127; 9,106 − 254 = 8,852; 39,272 − 1,715 = 37,557 vs 36,184 hits — the 126K gap is the warm-turn leg, which re-prefills a conversation the OFF path had already spilled). B1 removes exactly the traffic it claims to avoid.
+
+## P4. The C=4 parity failure, and the attribution control
+
+Two separate things were inside that FAIL:
+
+1. **A grading flaw in the board.** The `NT-PARITY` clause compared the thinking-off anchor of `l1c-off`/`l1c-b1` (`HG_RES_ASYNC=0`, `f40692b77ee78676`) against `l1a-off`, which ran the shipped posture (`4c40123c21edf3c6`). Different postures are not a parity pair. Fixed: parity groups now key on the posture actually booted (the board had also been mislabelling the posture because it read `env` where the boot record stores `env_extra`).
+2. **A rig property, not a lever effect.** The C=4 shared-prefix wave is not token-reproducible on this rig at all.
+
+Attribution controls, all on the frozen binary, levers explicitly set per boot, `temperature 0.0`, thinking off, `max_tokens 96`, `HG_RES_ASYNC=0` unless noted:
+
+| Control | Posture | Result |
+|---|---|---|
+| `ctrl-a` / `ctrl-off1`: the same C=4 32.5K shape twice in one boot | levers OFF | reps disagree on 6 of 8 stream replies; `all_reply_sha` `b88ec4edd57fd636` vs `7e4b8faa1700b178` |
+| `ctrl-b` / `ctrl-off2`: same, second boot | levers OFF | 6 of 8 differ again; `30d698844faab86e` vs `b2e5530d0dd7c3d1`. **Four OFF runs, four distinct `all_reply_sha`** |
+| `ctrl-c` / `ctrl-b1`: same shape twice, B1 ON | B1 | B1's own two reps disagree with each other: `5076b68156ddd8ca` vs `8943687509001d27` |
+| `ctrl-d` / `ctrl-sync-adapt`: same, `--adapt-async 0` appended to a copy of the arm config (diagnostic, never shipped) | levers OFF | still two distinct shas: `bf975cf10b7bc551` vs `57cbd7be90ee3e69` |
+| `ctrl-e` / `ctrl-warm-off`: C=1 sequential 126K conversation, twice in one boot | levers OFF, shipped posture | **turn-1 and turn-2 SHA IDENTICAL between the reps** (`0f4583a46b28` / `562d34d33fe8`) |
+| same C=1 shape, different boot (`l1b-off`) | levers OFF, shipped posture | different (`c8e9cfadcc2e` / `91281669d3cb`) |
+| BasinKV exit census across the three OFF 32.5K control boots | levers OFF | **bit-identical**: `pages_spilled 9106`, `bytes_d2h_mib 7469.8`, `peak_host_kv_mib 831.0`, `ckpt_refused 102`, `leaks 0` |
+
+Reading: the spill / eviction / traffic machinery is deterministic to the decimal across boots, while the generated token stream at C=4 is not reproducible even with every M9-B lever off and `HG_RES_ASYNC=0`. C=1 long-context legs reproduce exactly **within** a boot and not **across** boots. Short C=1 greedy anchors reproduce across boots and across lever postures. The shipped arm runs `--spec 4` with `--adapt-every 1 --adapt-swaps 400 --adapt-async 1`, so the MoE expert tier is re-seated on an async wall-clock cadence and at C=4 the batch composition itself moves run to run; either is enough to flip a near-tie argmax. Pinning `--adapt-async 0` did not restore reproducibility, so the async cadence alone is not the cause. **Mechanism not established — this is a measured property of the rig, not a diagnosed one.**
+
+Consequence for grading, proposed for the Architect's ruling: token identity is graded on the C=1 anchors (cross-boot, exact) and on within-boot C=1 self-reproduction; C=4 legs are graded on census/traffic/capacity determinism, the zero-defect set, and the 12/12 needle-structural check. An OFF-vs-B1 SHA difference at C=4 is not evidence about B1 on this rig.
+
+## P5. Stage L2 — B2 solo, then B1+B2 (checkpoint budget + warm resume)
+
+`stage-25-m9b3-l2.log`, `VERDICT: PASS`, `stage-rc=0`.
+
+| boot | levers | RES_ASYNC | secs | md5 b/a | pages_spilled | bytes_d2h MiB | peak_host MiB | hits | ckpt_refused | leaks |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `l2a-b2` | B2 | 1 (shipped) | 148 | 3cb057c4->3cb057c4 | 1,773 | 1,454.4 | 1,454.4 | 0 | **0** | 0 |
+| `l2b-b12` | B1+B2 | 1 (shipped) | 166 | 3cb057c4->3cb057c4 | 1,713 | 1,405.2 | 1,405.2 | 60 | **0** | 0 |
+| `l2c-warm` | B1+B2 | 0 | 143 | 3cb057c4->3cb057c4 | 1,713 | 1,405.2 | 1,405.2 | 60 | **0** | 0 |
+| `l2c-cold` | B1+B2 | 0 | 112 | 3cb057c4->3cb057c4 | 1,714 | 1,406.0 | 1,406.0 | 70 | **0** | 0 |
+
+Warm-conversation legs (C=1, thinking off, `max_tokens 96`; `t1` = cold prefill of the conversation, `t2` = the follow-up turn on the same boot):
+
+| boot | levers | plen | t1 s | t2 s | follow-up adoption |
+|---|---|---|---|---|---|
+| `l1b-off` | OFF | 126,000 | 136.5 | 136.2 | (no trace on this boot) |
+| `ctrl-warm-off` | OFF | 126,000 | 144.4 / 136.4 | 136.0 / 136.2 | 336 pages / 21,504 cells = **17.06 %**, radix 336, ckpt entries 3 |
+| `l2a-b2` | B2 | 32.5K / 65K / 126K | 16.7 / 20.7 / 49.8 | 2.6 / 2.3 / 2.6 | 1,971 pages / 126,144 cells = **99.96 %**, ckpt entries 12, pins 7,020 |
+| `l2b-b12` | B1+B2 | 32.5K / 65K / 126K | 16.8 / 20.7 / 49.8 | 2.6 / 2.2 / 2.6 | 1,971 pages / 126,144 cells = **99.97 %** |
+| `l2c-warm` | B1+B2 | 32.5K / 65K / 126K | 16.8 / 20.7 / 49.9 | 2.6 / 2.3 / 2.6 | 1,971 pages / 126,144 cells = **99.96 %** |
+| `l2c-cold` | B1+B2 | 32.5K / 65K / 126K | 16.3 / 23.1 / 46.6 | — | 1,971 pages / 126,144 cells = **99.96 %** on a boot that never saw the conversation |
+
+| Measure | OFF baseline | B2 / B1+B2 armed |
+|---|---|---|
+| `basin_ckpt_refused` | 102 (32.5K), 140 (65K), 366 (126K), 491 (three widths) | **0 on all four L2 boots** |
+| Warm follow-up adoption at 126K | 336 pages / 21,504 cells = 17.06 % | 1,971 pages / 126,144 cells = 99.96 % |
+| Warm follow-up wall at 126K | 136.2–136.4 s | **2.6 s** (52×) |
+| Cold prefill wall at 126K | 136.5–144.4 s | 46.6–49.9 s |
+| `basin_leaks`, `sio_leaks`, `sio_checksum_fails`, `SIO RESTORE FAIL` | 0 | 0 |
+
+`ckpt_refused` going to zero is the fix-3 decoupling working live: with `HG_M9B_BASIN_CKPT` armed the checkpoint budget is priced on VRAM-backed pages only and the arena-backed pages are pinned by reference instead of refused, so every boundary that Phase 1 measured as refused (29 / 88 / 184 at any width above 24,576) is now saved, and the saved boundaries are what the follow-up turn adopts.
+
+Warm-vs-cold SHA: the 32.5K conversation reproduces byte-identically across the warm and cold boots (`91281669d3cb`); the 65K and 126K conversations do not (`dc2497b185bd` vs `c034a981b3d8`, `dc1046f490ce` vs `37b2c4accfbc`) — the same cross-boot C=1 noise documented in P4, not a restore defect: the cold boot's adoption counters show 1,971 pages / 126,144 cells adopted, i.e. the state did come back.
+
+## P6. Stage L3 — B3 hybrid spill and restore
+
+**The spill side fires and the restore side does not. As measured, B3 is currently pure cost.**
+
+Attempt 1 (`stage-27-m9b3-l3.log`, bank kept as `logs/board-l3-attempt1-nopark.json`) is **void as park evidence**: the board set `STRATA_PARK_DISK` but never passed `--park`, and `hydragen_serve.cpp:330` claims the disk tier only when `--park` is on the command line, so `state_io disk=0` and no manifest was ever written. That is a harness defect, now enforced by a hard clause (`%s-park-cli-not-armed`). Attempt 2 (`stage-28-m9b3-l3b.log`) re-ran the same five boots with the disk tier armed; `VERDICT: PASS` means no hard clause failed, not that the restore path engaged.
+
+| boot | levers | md5 b/a | `disk` | `spilled_direct_host` | `bytes_direct_host` MiB | `spills_disk` | `disk_write` MiB | `restored_host_arena` | `restores_disk` | `pages_restored` | `disk_read` MiB | leaks |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `l3a-32k` | B1+B2+B3 | 3cb057c4->3cb057c4 | 1 | 29,520 | 2,018.0 | 20 | 3,338.4 | **0** | **0** | 0 | **0.0** | 0 |
+| `l3a-65k` | B1+B2+B3 | 3cb057c4->3cb057c4 | 1 | 54,528 | 3,727.5 | 32 | 6,097.0 | **0** | **0** | 0 | **0.0** | 0 |
+| `l3a-126k` | B1+B2+B3 | 3cb057c4->3cb057c4 | 1 | 74,376 | 5,084.3 | 32 | 7,445.1 | **0** | **0** | 0 | **0.0** | 0 |
+| `l3b-fresh` (fresh boot, same populated park dir) | B1+B2+B3 | 3cb057c4->3cb057c4 | 1 | 0 | 0.0 | 0 | 0.0 | **0** | **0** | 0 | **0.0** | 0 |
+| `l3c-cold` | B1+B2+B3 | 3cb057c4->3cb057c4 | 1 | 0 | 0.0 | 0 | 0.0 | **0** | **0** | 0 | **0.0** | 0 |
+
+The park dir after those boots holds 28 manifest files under `ckpt/` (up to 66.5 MB each) and 42,192 per-layer page artifacts under `pages/xx/`, 4.7 GiB total. The fresh boot pointed at that directory read **zero bytes back**, and its first request logged `prefix miss: … walk_cap 1970 walked 0 present 0 entries 0`.
+
+Within the same boot the host-arena restore never fires either: `restored_host_arena 0` on all three `l3a` boots while `spilled_direct_host` moved 2.0–5.1 GiB into the arena. The follow-up turns that did hit (`l3a-32k` 99.85 %, `l3a-65k` 99.94 %) adopted from the **radix** tier (`radix_pages 510` / `508`), not from the hybrid spill — and the nested-prefix property of P2 means those hits are partly the churn conversations' own prefixes.
+
+Static reading, **unconfirmed static analysis**, consistent with the counters: `state_io_adopt` is reached — `hydragen_serve.cpp:2080` calls it on the `take == 0` path and the trace confirms the miss path ran — and `StateIOService::lookup_prefix` (`state_io_service.cpp:833`) does read manifests off disk on a fresh boot (`:863`). The candidate is then dropped by the presence loop at `:884-893`, which requires **every** page of the boundary chain to be present in the host tier or on disk. The chain keys match (`seal_key` is literally `page_hash`, `paged_kv.hpp:193`), so the rejection is presence, not keying: the disk artifacts on these boots number about `pages_spilled` (the VRAM-backed half), while `spilled_direct_host` (74,376 pages on `l3a-126k`) has no matching disk artifacts, and a fresh boot starts with an empty host tier. That is the same shape as defect 5 in the Phase-2 audit, which fix 3 was meant to close; the live rig says it is still open.
+
+## P7. Stage L4 — combined posture (B1+B2+B3) on the B0 board shape
+
+`stage-29-m9b3-l4.log`, `VERDICT: PASS`, `stage-rc=0`. Graded against the Phase-1 B0 baseline (same rig, same boot-id, binary `361bc1e2…`, `VERDICT: PASS` at 2026-12-20T11:46:01Z).
+
+| Measure | Phase-1 B0 baseline | Phase 3 `q0` | Phase 3 `q0b` | Phase 3 `q0c` |
+|---|---|---|---|---|
+| PRIME prefill tok/s | 1,971.8 | **1,972.8** (+0.05 %) | 1,962.6 (−0.47 %) | 1,962.9 (−0.45 %) |
+| PRIME TTFT ms | 8,501 | **8,497** | 8,541 | 8,540 |
+| C=4 sustained agg tok/s, 3 reps | 67.72 / 75.96 / 76.58 | 67.62 / 69.89 / 75.59 | — | — |
+| C=4 rep-to-rep spread | 8.86 (11.6 %) | 7.97 (11.8 %) | — | — |
+| Needles 12/12 structural | 12/12 | **12/12** (18k/32k/64k/128k × depth 10/50/90, all found) | — | — |
+| 128K canary | 5/5, `cross_leaks=0` | — | **5/5 needles, 20/20 tiny QAs** | — |
+| VRAM peak MiB | 11,643 | 11,643 | — | 11,845 |
+| refused alloc / sla / vram / bulk | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| `basin_leaks`, `sio_leaks`, spin, split, `#481`, `SIO RESTORE FAIL`, `cublasCreate`, `clearing an error`, A-GI 400 | 0 | **all 0** | all 0 | all 0 |
+| thinking-on anchor | `ecf23bde…` | `ecf23bde…` EXACT | — | — |
+| thinking-off anchor (`HG_RES_ASYNC=0`) | — | — | — | `f40692b77ee78676`, `empty=0` |
+
+The combined posture costs 0.05–0.47 % of PRIME prefill throughput and stays inside the B0 C=4 spread band, with needles, canaries and the zero-defect set clean. What it buys: `basin_hits`/`dup_avoided` 1,771 (`q0`) and 4,068 (`q0b`) pages of duplicate spill avoided, `basin_ckpt_refused` 0, and `bytes_d2h_mib` 4,058.1 / 3,500.3 MiB where the equivalent OFF-path traffic at these widths runs 11–42 GiB (P3). It also costs 95,976 / 60,012 direct-host spills that are never read back (P6).
+
+## P8. Harness defects found and fixed during Phase 3 (all disclosed; none is an engine change)
+
+1. `spc4` / `warmturn` / `coldturn` / `l3a` records were stored under a single key per boot, so a boot running several legs of the same kind kept only the last one. Records are now keyed `<plen>-r<rep>`. This is what made the L1c 32.5K/65K per-stream detail unrecoverable on the first L1 pass.
+2. `stop_all()` polled `pgrep -fc '[h]ydragen'`, which self-matches the harness interpreter path (`/home/thirteenthd/hydragen-live-venv/bin/python`), so every boot paid a fixed dead wait (6 s + 30×4 s) and `stop_all()` returned `False`. Replaced with the ceremony's own census form.
+3. The parity blocks read `b["env"]` while the boot record stores the environment under `env_extra`, so every `C4-PARITY` line mislabelled the posture as `async=1`. Both sites now read `env_extra`.
+4. Per-leg reuse rows were taken from the boot-accumulated trace list, so every leg in a boot printed the last leg's adoption rows. And `leg_key()` is a stateful repeat counter: calling it twice in one leg burned two counters and the second call's key did not exist, which crashed L3 attempt 1 mid-boot with `KeyError: '32500-r3'`.
+5. `STRATA_PARK_DISK` without `--park` leaves the StateIO disk tier off (`hydragen_serve.cpp:330`), which silently voided L3 attempt 1. Now passed per-entry and enforced by a hard clause.
+
+## P9. Phase-3 verdict
+
+| Gate | Result |
+|---|---|
+| Frozen binary, zero edits, zero rebuilds | **PASS** — 24 stage boots, `md5_before == md5_after == 3cb057c4…` on every one |
+| Ceremony (lock, boot-id, clamp, census, teardown) | **PASS** — lock released on every exit path; rig verified `LOCK_FREE`, 0 serve procs, port 8181 free after every stage |
+| Zero-defect set on every boot | **PASS** — `leaks`, `spin_wait_nodes`, `split_violations`, `basin_leaks`, `sio_leaks`, `sio_checksum_fails`, `basin_copy_fails`, `SIO RESTORE FAIL`, `cublasCreate`, `clearing an error`, A-GI 400, `#481` all 0 on all 24 boots |
+| L1 kill bar (B1, ≥3× active-spill host RAM) | **PASS** on `bytes_d2h_mib` (18.2–35.8×); `peak_host_kv_mib` 3.99× / 2.99× / arena-capped 1.46× |
+| L1 C=4 token parity | **FAIL**, and not attributable to B1 — see P4. Escalated before any further stage ran |
+| L2 (B2 checkpoint + warm resume) | **PASS** — `ckpt_refused` 102–491 → 0, warm reuse 17.06 % → 99.96 %, follow-up wall 136.4 s → 2.6 s |
+| L3 (B3 hybrid spill + restore) | **FAIL as a feature** — spill side fires (29,520–74,376 direct-host pages, 7.4 GiB of disk artifacts), restore side never engages (`restored_host_arena 0`, `restores_disk 0`, `disk_read_mib 0.0`) |
+| L4 (combined posture on the B0 shape) | **PASS** — PRIME −0.05 % to −0.47 %, C=4 spread inside the B0 band, needles 12/12, canary 5/5 + 20/20 QA, zero-defect set clean |
+
+Recommended posture for the default-ON decision, on these numbers: **B1 + B2 armed, B3 held off.** B1 and B2 are measured wins at every width with zero defects and under half a percent of prefill cost; B3's spill path currently writes 2–7.4 GiB per boot that the engine never reads back, and its restore path is not reachable in the live serve path.
