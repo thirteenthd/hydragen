@@ -1681,8 +1681,11 @@ boot's own turn-2 row was:
      l3a 126000 … reuse [{"kind": "hit", "prompt": 126124, "adopted_pages": 508, "adopted_cells": 32512, "reuse_pct": 25.78, …}]
 
 25.78 pct — and the boot still passed, because churn-vs-churn rows (32,520-token prompts adopting 508 pages,
-99.9 pct) carry the max. The same holds at 65K, whose first row was a 0.0 miss. The post-fix 126K numbers in
-§P13.2 are the first time the bar was met by the follow-up request itself.
+99.9 pct) carry the max. **[Superseded by §P14.1 — this attribution is wrong.]** The row that carried the max
+was a reasoning-close **retry** at prompt 126190 / 126,144 cells / 99.96 pct; the churn wave runs before the
+trace window opens, so churn rows never entered `l3a_reuse` at all. The same holds at 65K, whose first row was
+a 0.0 miss. The post-fix 126K numbers in §P13.2 are the first time the bar was met by the follow-up request
+itself.
 
 ### P13.5 The remaining Option-A stages, on the corrected posture
 
@@ -1776,7 +1779,8 @@ Two rulings for the coordinator, neither taken here:
    65K/32K is 44.06/88.03 for the §P13.3 reason), or re-shape the churn so it cannot leave a record on the
    target chain (distinct fixture prefixes per group, or a churn width that actually reaches the leg's depth —
    `make_equal_prompts` currently caps it at ~32.5K). Relaxing the bar to 44 pct would be the wrong fix: it
-   would grade the churn, which is what §P13.4 discloses the old passes did.
+   would grade the churn. **[§P14.1: the old passes were carried by a reasoning-close RETRY row, not by churn
+   rows — the churn wave runs before the graded trace window opens.]**
 2. **Restore exactness.** `deep6` shows the restore path is bit-stable (same sha twice in one boot, five
    observations across four boots), so the `deep3` warm-vs-fresh sha gap is an adoption-**depth** difference,
    not restore instability. The open half is whether restored pages equal recomputed pages: `deep5`'s cold
@@ -1793,3 +1797,128 @@ floor, boot-id still `ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 still
 2.8 GiB — the `deep6` evidence set, which is what makes the 1,969-page fresh-boot restore re-runnable without a
 writer boot. The prior attempt's cited artifacts were archived to `logs/attempt-p12-thinking-on/` (23 files)
 **before** any of them were overwritten, and the pre-fix board is at `m9b3_board.py.bak-m9bstep2`.
+
+---
+
+## P14. Phase 4 addendum P14 — the coordinator's two gates: gate 1 PASSES, gate 2 diverges at both depths, Step 3 stays withheld
+
+Frozen binary unchanged throughout: `eaafbcfaf9c1acc3b305c81335196fa4`, re-pinned by the wrapper on stages
+64-66. Boot pin `ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp 260.00 W / `[210, 1650]`. **Still no engine code
+change in Phase 4** — every edit is in the staged ms01 harness.
+
+### P14.1 Correction: §P13.4's attribution of the old passes was wrong
+
+The archived pre-fix rows say something different from what §P13.4 claimed. Every row in `l3a_reuse` belongs to
+the follow-up family — the churn wave runs before `mark2 = trace_mark(r)`, so churn rows never enter the window
+at all — and each boot recorded a **pair** of attempts, the second exactly 66 tokens longer than the first:
+
+     f32k    prompt  32624 cells  32512 pct 99.66   then prompt  32690 cells  32640 pct 99.85
+     f65k    prompt  65124 cells      0 pct  0.00   then prompt  65190 cells  65152 pct 99.94
+     f126k   prompt 126124 cells  32512 pct 25.78   then prompt 126190 cells 126144 pct 99.96
+
+The +66 is the thinking block: with thinking ON, `reasoning_close_retry` re-posted the request with the block
+appended, and that prompt extended turn 1's own checkpoint chain, so the retry adopted the whole chain
+(1,018 / 1,971 pages). At 65K and 126K the boot's pass is carried entirely by that **retry** row — the
+first-attempt row is 0.00 and 25.78. At 32K the first attempt cleared the bar on its own. So §P13.4's
+underlying point survives — a boot-max grading hid the first-attempt follow-up row — and the ruling's
+follow-up-row-only grading is still the right remedy, but the mechanism named there (churn-vs-churn rows) is
+superseded by this one.
+
+### P14.2 Gate 1 — PASS (`stage-64-m9b3-gate1.log`, plan `gate1`, rc=0)
+
+Churn conversations now carry distinct headers (`UNRELATED-CHURN-<k>: `), which removes the shallow sibling
+`make_equal_prompts` used to plant on the target's own page chain. The ckpt walk now reports `walked 0
+present 0` and the off-lane tier answers, graded strictly on the follow-up row (the row whose `prompt` equals
+that leg's `turn2_prompt_tokens`), per leg:
+
+     FOLLOWUP-REUSE  65000-r1 prompt  65070 kind state_io_hit cells  65024 pct 99.93 from_host 11635 from_disk   557
+     FOLLOWUP-REUSE 126000-r1 prompt 126070 kind state_io_hit cells 126016 pct 99.96 from_host 11635 from_disk 11993
+
+Both clear the 95.0 bar. A new clause `followup-not-state-io-hit` hard-fails if that row was served by a
+surviving RAM record instead of the hybrid restore, so the bar cannot be met without the restore actually
+engaging. Boot counters clean: `basin_leaks 0`, `sio_leaks 0`, `sio_checksum_fails 0`,
+`basin_ckpt_refused 0`, `oom_lines 0`, `VERDICT: PASS`.
+
+### P14.3 Gate 2 — FAIL, divergence at BOTH depths (`stage-65-m9b3-gate2.log`, plan `gate2`, rc=2)
+
+Two boots, same stored conversation, C=1, `HG_RES_ASYNC=0`, residency pinned, thinking off, `max_tokens=96`.
+`p-cold` carries **no `--park`**, so the disk tier is unarmed and nothing is adoptable anywhere; `p-warm` is a
+fresh boot on the park gate 1 wrote.
+
+     p-cold  requests 2   park_cli False   l3b 126000 s 74.7 prompt 126070 completion 5 sha b326a052f3c310f5
+                                          l3b  65000 s 32.6 prompt  65070 completion 6 sha 37b2c4accfbc6da9
+             (trace rows all kind=miss, ckpt_entries 0 — a genuine full re-prefill at both depths)
+     p-warm  requests 2   park_cli True    state_io_hit 1969 pages / 126016 cells / 99.96 pct / from_disk 23628
+                                          state_io_hit 1016 pages /  65024 cells / 99.93 pct / from_disk 12192
+             LEG-REUSE 126000 pct 99.96   LEG-REUSE 65000 pct 99.93
+             pages_spilled=0  restores_disk=2  restored_host_arena=20556  disk_read_mib=1825.2
+             checksum_fails=0  leaks=0  basin_ckpt_refused=0
+
+     L3-PARITY plen 126000 p-cold p-warm -> DIVERGENCE (b326a052f3c310f5 6e4e7930e4c45921)
+     L3-PARITY plen  65000 p-cold p-warm -> DIVERGENCE (37b2c4accfbc6da9 d575a3a0a0f7d03d)
+     VERDICT: FAIL l3-parity-divergence-126000,l3-parity-divergence-65000
+
+The new `require_served` clause passed on both boots — `requests 2`, no `err`, no `empty`, non-zero
+`prompt_tokens` and `completion` on every leg — so unlike §P13.6's `deep5` this is a comparison of two real
+answers, not an answer against an error string.
+
+### P14.4 What the divergence actually is (`stage-66-m9b3-gate2t.log`, plan `gate2t`)
+
+Same two postures at 65K with the answer text recorded:
+
+     t-cold  prompt 65070 completion 6 sha 37b2c4accfbc6da9   "Expert cache window residency policy"
+     t-warm  prompt 65070 completion 5 sha d575a3a0a0f7d03d   "Expert cache residency policy"
+
+The restored path drops the word **window**. It is deterministic, not noise: the same two shas come back in
+`gate2` and `gate2t`, and the restore-side sha equals gate 1's same-boot restore at 65K
+(`conv-l3-65000.json turn2_sha = d575a3a0…`). At 126K there are **three** distinct answers for one prompt:
+
+| KV source | adopted_cells | sha |
+|---|---|---|
+| cold re-prefill, no park | 0 | `b326a052f3c310f5` |
+| same-boot hybrid restore, `from_host 11635 + from_disk 11993` | 126016 | `92e34ca5f1113bf6` |
+| fresh-boot restore, `from_host 0 + from_disk 23628` | 126016 | `6e4e7930e4c45921` |
+
+So the answer depends on which tier supplied the pages, and on whether they were supplied at all. Restored KV
+is not numerically equivalent to recomputed KV, and host-arena pages are not equivalent to disk pages.
+
+### P14.5 Harness changes on ms01
+
+Board md5 `005cabe821ce3c5979006e17b174ceff` → `129c4d8ab7eba9c6bcf081cc2caa4725` (intermediate
+`6e52486d2ca5aa9fa1e9f078dc691289` after the churn and grading edits). `py_compile` clean at each upload; the
+engine binary md5 unchanged.
+
+1. `l3a` churn gets distinct `UNRELATED-CHURN-<k>: ` headers.
+2. New clause `require_followup_reuse` — per leg, only the row whose `prompt` equals that leg's
+   `turn2_prompt_tokens`; plus `followup-not-state-io-hit` and `followup-row-missing`.
+3. New clause `require_leg_reuse` — the same bar applied per `l3b` leg instead of as a boot max.
+4. New clause `require_served` — fails a boot that served zero requests, or a leg with `err`, `empty`,
+   zero `prompt_tokens` or zero `completion`. This is what makes §P14.3 trustworthy and what would have
+   caught `deep5`'s void leg.
+5. `l3b` now records the answer text (diagnostic only, never graded).
+6. Plans `gate1`, `gate2`, `gate2t`; driver `m9b3_chain4.sh` (first-fail stop, because gate 2 consumes gate
+   1's fixtures and park).
+
+No bar was lowered: the 95.0 clause is now applied more strictly than the `require_reuse` it supplements.
+`park-l3` was wiped by `gate1`'s `n65k` and rewritten with the distinct-churn chains (3.7 GiB now) — the
+`deep6` park is gone, its evidence lives in the archived logs and board JSONs, and gate 2's fresh-boot restore
+runs against the gate-1 park.
+
+### P14.6 Step 3 remains withheld, and what the ruling needs next
+
+The ruling's condition was strict zero-fail on both gates. Gate 1 passes; gate 2 diverges at both depths, so
+**Step 3 (the `HG_M9B_*` default-ON flip) was not started** and no engine file was touched.
+
+The capacity claim the lever exists for is now demonstrated on the corrected posture: 99.93 / 99.96 pct
+follow-up reuse served by the hybrid restore, off disk, with `pages_spilled == 0`, `restores_disk > 0`,
+`restored_host_arena > 0`, and zero leaks or checksum failures. What blocks the flip is exactness, and it is
+an engine question, not a harness one: the spill path's page representation is not reproducing what
+re-prefill computes, and the three-way split in §P14.4 says the host-arena and park-disk encodings disagree
+with each other as well.
+
+### P14.7 Rig state
+
+Verified clean at 2026-12-21T07:46:48Z: `CENSUS … serve=0 serverpy=0`, `~/g9/bench.lock` absent, nothing
+listening on 8181, GPU `0 %, 9 MiB, 260.00 W` with SM clock at the locked 210 MHz floor, boot-id
+`ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 `eaafbcfaf9c1acc3b305c81335196fa4`. Gate-1 and gate-2
+evidence archived on ms01 at `logs/attempt-gate2-divergence/` (11 files).
