@@ -1567,3 +1567,229 @@ Verified clean at 2026-12-21T05:09:31Z: `CENSUS … label=post-l3diag serve=0 se
 absent (`LOCK_FREE`), nothing listening on 8181, GPU `0 %, 9 MiB, 260.00 W`, boot-id still
 `ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 still `eaafbcfaf9c1acc3b305c81335196fa4`. The park dir
 `/var/tmp/m9b-logs/live1/park-l3` (42,195 files, 4,593.6 MiB) is retained as the evidence set behind §P12.6.
+
+---
+
+## P13. Phase 4 addendum P13 — the board was asking for thinking-off in a key the engine never reads; with that fixed the L3b disk restore fires at 1,969 pages, and two new questions open
+
+Frozen binary throughout: `eaafbcfaf9c1acc3b305c81335196fa4` (fix-5 tip `3153bc0b`), re-asserted by
+`m9b3_wrap.sh`'s EXE-MD5 pre-flight on every stage in this addendum. Boot pin
+`ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp 260.00 W / `[210, 1650] MHz`, unchanged. **No engine code was
+changed in Phase 4** — every edit below is in the staged ms01 harness file.
+
+### P13.1 The key law: `enable_thinking` at the top level is not a key the engine reads
+
+`serve/frontend.py:567 openai_to_messages` builds the template kwargs from exactly three request fields —
+`reasoning_effort`, `reasoning.effort`, and `chat_template_kwargs` — and never consults a top-level
+`enable_thinking`. The board's `post()` had been sending `"enable_thinking": False` at the top level of the
+payload, plus `"reasoning_budget_tokens": 64`. Both were silently accepted; neither was read as intended.
+Thinking stayed ON on every `no_think=True` leg, and the 64-token budget was read (`Service.reasoning_budget`
+takes `reasoning_budget_tokens` first) and applied.
+
+Proof at the frontend, no GPU and no boot:
+
+     OLD payload template kwargs: {}
+     NEW payload template kwargs: {'enable_thinking': False}
+
+The old payload is the first line: an empty kwargs dict, i.e. the template's default, which for this model is
+thinking ON. The new payload — `chat_template_kwargs: {"enable_thinking": false}` plus
+`reasoning_effort: "none"` (which `effort_kwargs` maps to `{"enable_thinking": False}`) plus
+`reasoning_budget_tokens: 0` (`Service.reasoning_budget` returns `None` at `<= 0`, so a configured budget
+cannot re-open a thinking block) — is the second.
+
+The token arithmetic this was hiding, side by side on the same fixture:
+
+| leg | pre-fix (thinking ON) | post-fix (thinking OFF) |
+|---|---|---|
+| 65K turn-1 prompt | 65,068 | 65,028 |
+| 65K turn-2 prompt | 65,134 (**+66**) | 65,070 (**+42**) |
+| 126K turn-1 prompt | — | 126,028 |
+| 126K turn-2 prompt | — | 126,070 |
+
+The +66 was the thinking block, and the 40-token gap in the *prompt* itself is the think opener the template
+adds to the generation prompt. Either one breaks the page-hash chain a restore lookup walks, which is exactly
+the `logical_pages 224` pricing in `ffresh.eng.log:63` (§P12.6) and the `walked 0 present 0` in §P12.7.
+
+### P13.2 The gate that has failed five fixes now fires
+
+`deep2` (`stage-57-m9b3-deep2.log`) — one writer boot at 126K into a wiped `--park`, then a fresh boot against
+that retained park. Warm follow-up, same boot:
+
+     l3a 126000 t1 74.5 t2 1.0 reuse [{"kind": "miss", "prompt": 126070, … "walked": 0, "present": 0, "reuse_pct": 0.0},
+       {"kind": "state_io_hit", "prompt": 126070, "adopted_pages": 1969, "adopted_cells": 126016, "reuse_pct": 99.96, "from_host": 17743, "from_disk": 5885}]
+
+Fresh boot, `E.ckpt` empty at request #1 — the clause Option-A Step 2 exists to prove:
+
+     l3b 126000 s 11.5 … {"kind": "state_io_hit", "prompt": 126070, "adopted_pages": 1969, "adopted_cells": 126016,
+                          "reuse_pct": 99.96, "from_host": 0, "from_disk": 23628}
+     BOOT-OK hfresh secs 70 basin {"basin_pages_spilled": 0, …} sio {"sio_spills_disk": 0, "sio_restores_disk": 1,
+                          "sio_spilled_direct_host": 0, "sio_restored_host_arena": 20556, "sio_checksum_fails": 0, "sio_leaks": 0}
+        state_io on=1 disk=1 spills_host=0 spills_disk=0 restores_host=0 restores_disk=1 pages_spilled=0
+                   pages_restored=3072 checksum=0 leaks=0 sdh=0 sdh_mib=0.0 rha=20556 rha_mib=1405.2
+     VERDICT: PASS
+
+`adopted_pages 1969` / `adopted_cells 126016` is the clean pre-think prompt boundary — 126,016 = 1,969 × 64 —
+the depth §P12.8 named as unreachable. It is reached because the request's own chain now hashes to the chain
+the manifest was filed under. `pages_spilled=0` on that boot satisfies GO Step 2 (2) verbatim ("pages_spilled
+== 0 (0 prior `copy_page_from_kv`)"): §385 `ever_spilled()` is met by the park's `populated_`, not by a
+same-boot spill. `from_host 0` with `from_disk 23628` says the pages came off disk straight into
+`BasinKvHostArena`, which is the B3 hybrid path fix 5 was written for.
+
+`deep3` (`stage-61-m9b3-deep3.log`) repeats it with both chains in the park and every boot pinned
+`HG_RES_ASYNC=0`:
+
+     l3b 126000 s 11.6 … state_io_hit adopted_pages 1969 adopted_cells 126016 reuse 99.96 from_host 0 from_disk 23628
+     l3b  65000 s  1.0 … state_io_hit adopted_pages 1016 adopted_cells  65024 reuse 99.93 from_host 0 from_disk 12192
+     BOOT-OK ifresh … sio {"sio_spills_disk": 0, "sio_restores_disk": 2, "sio_spilled_direct_host": 0, "sio_restored_host_arena": 20556, …}
+     VERDICT: PASS
+
+65,024 = 1,016 × 64 at the 65K depth, and a 65,070-token prompt served in **1.0 s**. The 126K restored answer
+sha is `6e4e7930e4c45921…` in `deep2` and `6e4e7930e4c45921…` again in `deep3` — the restore path is
+reproducible across boots.
+
+### P13.3 Two reuse misses, and the tier rule that causes them
+
+The graded `l3fix` and `l3fix2` stages hard-stopped on the warm-reuse bar:
+
+     stage-49  HARD-STOP after boot f32k  ["f32k-warm-reuse-below-bar(best=88.03 pct, bar 95.0)"]
+     stage-56  HARD-STOP after boot g65k  ["g65k-warm-reuse-below-bar(best=44.06 pct, bar 95.0)"]
+
+Both misses are the same shape, and the engine source names the rule. `ck_adopt` walks the prompt's own
+page-chain down from `cap` and takes the deepest record `E.ckpt` holds (`hydragen_serve.cpp:2177-2193`, the
+fix-3 walk). The off-lane tier is consulted **only if that walk found nothing at all**:
+
+     if (take == 0) { … if (E.state_io_on && !r.sio_adopt_attempted) { … return state_io_adopt(E, r); } }
+                                                                  // hydragen_serve.cpp:2204-2211
+
+So one shallow record anywhere on the chain short-circuits the disk tier. In both failing boots the walk
+stopped at **448 pages = 28,672 tokens** — a record belonging to the churn wave, which shares the fixture's
+first 32,512 tokens with the target chain (§P12.6 item 3 already located that divergence point). The churn
+legs in `g65k` ran at prompt 32,520 even though the leg asked for 65,000: `churn_prompt_tokens` is
+`[32520] × 5` at every depth, so the fixture caps the churn width at ~32.5K. At 126K in `deep2` the walk found
+`walked 0 present 0` — nothing at any depth — fell through to `state_io_adopt`, and reuse was 99.96.
+
+The bar is therefore satisfiable at 126K and not at 32K/65K **with this fixture**, because at the shorter
+depths the churn's shallow record survives on the shared prefix. That is a fixture/tier interaction, not a
+regression: the same clause under the same harness passed at 126K in two independent boots.
+
+### P13.4 `require_reuse` was never measuring the follow-up
+
+Disclosed because it changes how §P11/§P12's "95% warm reuse" reads. The clause takes the max over *every*
+trace row recorded in the boot, and the churn legs contribute their own rows. In the pre-fix run the 126K
+boot's own turn-2 row was:
+
+     l3a 126000 … reuse [{"kind": "hit", "prompt": 126124, "adopted_pages": 508, "adopted_cells": 32512, "reuse_pct": 25.78, …}]
+
+25.78 pct — and the boot still passed, because churn-vs-churn rows (32,520-token prompts adopting 508 pages,
+99.9 pct) carry the max. The same holds at 65K, whose first row was a 0.0 miss. The post-fix 126K numbers in
+§P13.2 are the first time the bar was met by the follow-up request itself.
+
+### P13.5 The remaining Option-A stages, on the corrected posture
+
+All three pass on the frozen binary with the corrected request shape (`stage-58` / `stage-59` / `stage-60`,
+`m9b3_chain3.sh`, each rc=0):
+
+- `pair` — `pair-off` (lev off) and `pair-b1` both BOOT-OK, `VERDICT: PASS`.
+- `l2cpin` — `VERDICT: PASS`, with cold-vs-warm token-exact at all three depths:
+  `L2C-PARITY plen 32500 cold b326a052f3c310f5 vs warm b326a052f3c310f5 -> IDENTICAL`,
+  `plen 65000 cold 474a1e110db24e3f vs warm 474a1e110db24e3f -> IDENTICAL`,
+  `plen 126000 cold 474a1e110db24e3f vs warm 474a1e110db24e3f -> IDENTICAL`.
+- `c16fix` — `c16 wall 66.7 errs 0 ok 16`, `needles=12/12`, `ttft_ms=8215.0 prefill_tps=2040.6`,
+  `vram_peak=11879`, `basin_pages_spilled 4947 / bytes_d2h 4058.1 MiB / sio_spilled_direct_host 95976`,
+  `oom_lines 0`, `VERDICT: PASS`.
+
+### P13.6 The open question: is the restored answer the same answer?
+
+`deep3` pins every boot at `HG_RES_ASYNC=0` and still reports, for the same conversation:
+
+     i65k  warm turn-2 sha 37b2c4accfbc6da9   vs   ifresh l3b 65000  sha d575a3a0a0f7d03d   DIFFER
+     i126k warm turn-2 sha 8cebae1d9349c676   vs   ifresh l3b 126000 sha 6e4e7930e4c45921   DIFFER
+
+That comparison is **not** clean, and the harness says why: `i126k`'s warm leg adopted 448 pages (§P13.3)
+while `ifresh` adopted 1,969 off disk, so the two shas compare two different adoption depths. The pre-fix
+run's one `MATCH` (`ffresh l3b 65000 sha 562d34d33fe85823 == warm`) is not evidence either way — in that run
+the restore never fired, so both sides were full re-prefills.
+
+`deep5` (`stage-62-m9b3-deep5.log`) tried to isolate it — `kfull` posts the conversation on a fresh boot with
+the park wiped and `E.ckpt` empty (nothing adoptable anywhere, a full re-prefill, the reference answer),
+`kwrite` writes the chain's manifests to disk, `krest` posts the same conversation on a fresh boot against that
+park. **The reference leg is void**: `kfull`'s engine exited before serving anything —
+
+     l3b 126000 s 0.0 sha 61e933d71851dddf trace []
+     err: <urlopen error [Errno 111] Connection refused]        # census: requests 0, basinkv pages_spilled 0
+
+— so the stage's `L3-PARITY plen 126000 kfull krest -> DIVERGENCE (61e933d71851dddf 6e4e7930e4c45921)` compares
+an answer against an error string. It is not an exactness result and is recorded here only so the verdict is
+not misread. `krest` itself behaved: `state_io_hit adopted_pages 1969 … from_disk 23628`, sha `6e4e7930…`.
+
+`deep6` (`stage-63-m9b3-deep6.log`) isolates the question inside **one** boot, where async, fixture, prompt and
+depth are fixed by construction: the identical 126,070-token request posted twice on one fresh boot.
+
+     62:prefix miss: slot 0 prompt 126070 radix_pages 0 walk_cap 1969 walked 0 present 0 … entries 0 pinned_pages 0
+     63:prefix state_io hit: slot 0 prompt 126070 adopted_pages 1969 adopted_cells 126016 from_host 0 from_disk 23628
+     66:prefix miss: slot 0 prompt 126070 radix_pages 0 walk_cap 1969 walked 0 present 0 … entries 0 pinned_pages 0
+     67:prefix state_io hit: slot 0 prompt 126070 adopted_pages 1969 adopted_cells 126016 from_host 0 from_disk 23628
+     l3b 126000 s 11.4 sha 6e4e7930e4c45921        l3b 126000 s 1.1 sha 6e4e7930e4c45921
+     sio {"sio_restores_disk": 2, "sio_restored_host_arena": 20556, "sio_checksum_fails": 0, "sio_leaks": 0}
+     VERDICT: PASS
+
+**The disk restore is bit-stable.** The same sha comes back twice in one boot and, across the whole addendum,
+five times in four separate boots (`deep2 hfresh`, `deep3 ifresh`, `deep5 krest`, `deep6` ×2), at 11.4 s then
+1.1 s. What is *not* measured is the comparison `deep3` appeared to make: a request that re-prefills pages
+448…1,016 versus one that restores them. The restore path is deterministic; whether restored pages are
+numerically equivalent to recomputed pages is still open, and it needs the cold reference leg to actually
+serve — a 126K full re-prefill with nothing adoptable did not survive its own boot on this card.
+
+### P13.7 Harness changes on ms01
+
+All in the staged file `/var/tmp/m9b-logs/live1/m9b3_board.py`; the pre-fix version is kept as
+`m9b3_board.py.bak-m9bstep2`. Board md5 `a0349daa28954d6c293d846f0af66f02` → `005cabe821ce3c5979006e17b174ceff`;
+`python3 -m py_compile` clean at each upload; the engine binary md5 is unchanged and re-pinned by the wrapper
+on every stage.
+
+1. `post()` — thinking-off now goes through the keys the engine reads (`chat_template_kwargs.enable_thinking`,
+   `reasoning_effort: "none"`, `reasoning_budget_tokens: 0`). `reasoning_budget_tokens: 64` is kept **only** on
+   thinking-ON legs, so the P1-SHAPE bank anchor posture (`no_think=False`) is byte-unchanged.
+2. `l3a` Turn 1 `max_tokens` is now a leg field (`l3a:<plen>:<maxtok>:<nothink>:<t1tok>`, default 16) so the
+   stage log shows which posture a boot ran. At 16 the answer never opens a new page (65,068 % 64 = 44 and
+   65,068 + 16 < 65,088 pre-fix; measured 65,028 / 126,028 post-fix), so the deepest manifest the boot can
+   save — and therefore the deepest one §358(d) spills — is the clean prompt boundary, 1,016 / 1,969 pages.
+3. `ffresh` and both `l3par` boots run **126K first**: on a fresh boot `E.ckpt` starts empty and
+   `sio pages_spilled` stays 0, so the deep restore can only come off the park disk.
+4. New hard clause `require_no_spill` grades `sio_pages_spilled == 0` on the fresh-boot leg (the `sio_`
+   counter, not `basin_pages_spilled`, which legitimately moves), and the `L3-RESTORE` evidence line now
+   prints `pages_spilled=`.
+5. Diagnostic plans `l3fix2`, `l3a96`, `deep2`, `deep3`, `deep5`, `deep6` added, and `m9b3_chain3.sh` added to
+   run the three remaining Option-A stages without stopping at the first failure. No graded plan's clauses were
+   relaxed: `l3fix` still carries `require_reuse=95.0` on all four boots, and it still hard-stops.
+
+### P13.8 Step 3 was not executed, and the two rulings it needs
+
+Step 3 (the `HG_M9B_*` default-ON flip in `hg_env.hpp` and its post-flip re-gate) was **not started**: the
+Option-A Step-2 suite is not strict zero-fail — `l3fix` hard-stopped at 32K (88.03) and `l3fix2` at 65K
+(44.06). The clauses that decide the lever's value all pass; the two that fail are reuse bars at the shorter
+depths, and §P13.3 locates the cause in the tier rule plus this fixture's shared churn prefix.
+
+Two rulings for the coordinator, neither taken here:
+
+1. **The reuse bar's shape.** Either grade reuse on the follow-up row only (which at 126K is 99.96 and at
+   65K/32K is 44.06/88.03 for the §P13.3 reason), or re-shape the churn so it cannot leave a record on the
+   target chain (distinct fixture prefixes per group, or a churn width that actually reaches the leg's depth —
+   `make_equal_prompts` currently caps it at ~32.5K). Relaxing the bar to 44 pct would be the wrong fix: it
+   would grade the churn, which is what §P13.4 discloses the old passes did.
+2. **Restore exactness.** `deep6` shows the restore path is bit-stable (same sha twice in one boot, five
+   observations across four boots), so the `deep3` warm-vs-fresh sha gap is an adoption-**depth** difference,
+   not restore instability. The open half is whether restored pages equal recomputed pages: `deep5`'s cold
+   reference leg never served, and a 126K full re-prefill with nothing adoptable did not survive its own boot
+   on this 12 GiB card. If the coordinator wants that number, the leg needs a depth the card can prefill cold
+   (65K) rather than 126K.
+
+### P13.9 Rig state
+
+Verified clean at 2026-12-21T07:01:44Z: `CENSUS … serve=0 serverpy=0`, `~/g9/bench.lock` absent
+(`LOCK_FREE`), nothing listening on 8181, GPU `0 %, 9 MiB, 260.00 W` with SM clock at the locked 210 MHz
+floor, boot-id still `ea653ca2-4f60-4d21-9244-87ba70c4d001`, serve md5 still
+`eaafbcfaf9c1acc3b305c81335196fa4`. The park dir `/var/tmp/m9b-logs/live1/park-l3` now holds 35,848 files /
+2.8 GiB — the `deep6` evidence set, which is what makes the 1,969-page fresh-boot restore re-runnable without a
+writer boot. The prior attempt's cited artifacts were archived to `logs/attempt-p12-thinking-on/` (23 files)
+**before** any of them were overwritten, and the pre-fix board is at `m9b3_board.py.bak-m9bstep2`.
