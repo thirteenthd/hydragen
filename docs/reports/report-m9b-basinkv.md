@@ -1186,3 +1186,193 @@ Both completions non-empty (96 and 69 tokens), zero errors, zero leaks, and the 
 This is the token-exact result the ruling asked for, and it retroactively grades the L1c C=4 divergence correctly: under the ratified law the L1c C=4 SHA differences are **not** a parity failure, and the board's `nt-parity-*` hard clause that fired on them has been corrected to compare only same-posture anchors.
 
 Hypothesis worth one later leg, labelled as unconfirmed: with residency pinned, this C=1 32.5K pair reproduced byte-identically across two fresh boots, whereas the unpinned C=1 126K pair in P4 (`ctrl-warm-off` vs `l1b-off`) did not. The residency-swap confounder the ruling pre-empted is therefore a candidate cause of the earlier cross-boot C=1 divergence, but a 126K pinned pair has not been run, so it is not established.
+
+---
+
+## P11. Phase 4 — fix 4 (B3 hybrid restore fundability) and the Option-A Step 2 re-gate
+
+### P11.0 What fix 4 changed, and the measurement that motivated it
+
+Phase 3 §P6 graded L3 as "spill fires, restore never does": on the frozen binary
+`3cb057c4194aacfb389f7dc8beed768f` the spill side ran (`spilled_direct_host` 32544 / 54528 / 77400 on
+the 32.5K / 65K / 126K legs, ~4.7 GiB of park artifacts on disk) while every restore counter stayed
+zero on every leg, including a fresh boot pointed at the populated park dir
+(`restored_host_arena 0`, `restores_disk 0`, `pages_restored 0`, `disk_read_mib 0.0`).
+
+Read from the frozen tree, the hybrid branch of `state_io_adopt` priced itself with
+`v2_sio_restore_fundable_bytes(need, pool_free_bytes, driver_free_mib)`, which requires
+`pool_free_bytes >= need_bytes`. On a 12 GB serve boot that is false by construction: `VramPool::open`
+mints nothing (`free_chunks == 0` until the first take), and `end_slot` and `basin_spill` both finish
+with `release_free()`, which hands parked chunks back to the driver. The branch therefore refused
+before `cudaMemGetInfo` was ever consulted, on exactly the boots it exists for.
+
+Fix 4 (commit `14790008c48ce48ce033d5d4ba4b5423858e0966`, `[Engine] M9-B fix 4: price the hybrid
+StateIO restore on the deficit, and make the arena's populated_ per-incarnation`) is three files and
+nothing else — `engine/src/hydragen/hydragen_serve.cpp` 90/5, `engine/src/hydragen/basin_kv.cpp` 5/0,
+`engine/src/hydragen/hydragen_v2_core_test.cpp` 85/1. No `bulk_prefill.cpp`, no `paged_kv.cpp`, no
+`CMakeLists.txt`, no harness edits in the engine tree.
+
+- `hydragen_serve.cpp`, hybrid branch only (`n_host > 0`); the `n_host == 0` path keeps the shipped
+  `v2_sio_restore_fundable(E, rs)` call byte-unchanged. The new law is the one the bulk pass already
+  pays: `need = n_vram * Q * page_bytes`; `kv_cached = E.kv.slots_free_cached() * page_bytes` comes off
+  first; `need_chunks = ceil((need - kv_cached) / chunk_bytes)` goes through
+  `E.pool.probe(need_chunks, Consumer::Kv)`; `deficit = max(0, pool_need - pool_free)` and
+  `target_free = 512 MiB + deficit` are checked against `cudaMemGetInfo`. Only when the driver is short
+  **and** `vram_guard()` allows it **and** the expert tier's elastic tail above
+  `HG_ADMIT_MIN_TIER_MIB` actually covers the gap does the bounded reclaim run
+  (`ck_drain_res(E, "sio-hybrid-restore")` → `ensure_vram_headroom(target_free)` → `pp_refresh_b`), so
+  a boot that already has the room shrinks nothing and an uncoverable deficit falls through to a
+  re-prefill instead of thrashing the card. The final line is untouchable:
+  `dfree_mib >= ceil(deficit_bytes / MiB) + 512`, else refuse.
+- `prefix_trace()` now names the cause on every `state_io_adopt` early return — `lookup`, `too_deep`,
+  `pool-probe`, `tier-floor`, `hybrid-fund`, `restore_pages` — so a refusal is never silent. This is
+  what turned the Phase-3 L3 finding from a counter reading into a located return.
+- `basin_kv.cpp`: `close()` clears `populated_`. It is a per-incarnation predicate feeding
+  `ever_spilled()`, and §385's graph-posture catch (`hy_host > 0 && !E.basin.ever_spilled()`) would be
+  skipped on a reopened arena that still claimed a spill it never made — which is the fresh `--park`
+  boot's shape exactly.
+- `hydragen_v2_core_test.cpp`: `test_m9b_basin_hybrid()` arm (9) grades `populated_` across
+  close/reopen on an arena that reached `ever_spilled()` only through `populate_layer_page` (census
+  `pages_spilled` still 0); `test_m9s_sio_prechecks()` gains the deficit law — the shipped line
+  refusing a lazy pool, `need_chunks == 8` for 15.4 MiB of 2 MiB chunks, `deficit == need` with nothing
+  parked, a KV-cache-covered request asking the pool for nothing, the 512 MiB headroom boundary at 512
+  in / 511 out, and the elastic-tier reclaim gate (6394 MiB tier, 4352 MiB floor, 2042 MiB shrinkable;
+  a deficit the whole tier cannot cover skips the reclaim). `hydragen_serve.cpp` is its own executable
+  (`cmake/hydragen_v2.cmake:71`) and is not on the test binary's link line, so that arm **transcribes**
+  the serve expression rather than linking it; drift is caught by the live L3b gate asserting
+  `restored_host_arena > 0` and `restores_disk > 0`.
+
+Offline gate: Windows W1-Rel configure `build-m9b2-win-rel`, targets `hydragen_v2_core_test` +
+`hydragen_serve`, `TARGETS_RC=0`; `--unit` → `== unit: PASS (0 failures) ==`, `UNIT_RC=0`; no new
+warnings in the three touched TUs (the `C4476` set at test `:1204-1225` is pre-existing).
+
+### P11.1 The new frozen binary and the pre-live gates
+
+ms01 rebuild of `build-m9b2-tests` at `14790008` (`stage-32-m9b3-build.log`): sync180 lane tip == tree
+tip == `14790008c48ce48ce033d5d4ba4b5423858e0966`, `tree=6ffd0220ee7f6198aa60a4a19204ecddaf2d96a9`,
+`WINDOW-MAX-T OK STRATA_WINDOW_MAX_T:STRING=16`, `cmakecache diff lines=45 changed=10`, `BUILD-OK full
+ninja (75 steps)`.
+
+| artifact | md5 |
+|---|---|
+| `hydragen_serve` (new pin for every Step-2 leg) | `b7375ff6781a59ce59433f40596c823c` |
+| `hydragen_v2_core_test` | `888ebbffe0bb19fb4c61eb233b2c7132` |
+
+Both banked in `/var/tmp/m9b-logs/live1/MD5S.txt`. The Phase-3 pin `3cb057c4194aacfb389f7dc8beed768f`
+is retired; every Step-2 boot asserts `md5_before == md5_after == b7375ff6…` and the board hard-stops
+if the on-disk binary is not the pinned one.
+
+| gate | result |
+|---|---|
+| G1 (`stage-33-m9b3-g1.log`) | `GATE1 rc=0`, `GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }`, wall passA=43s passB=76s total=119s, `unit rep-diff 0 OK`, both reps `== unit: PASS (0 failures) ==` with the new arms present |
+| G2 toggle-OFF (`stage-34-m9b3-g2.log`) | `VERDICT: PASS`, 8 legs, `md5 b7375ff6…` before and after every leg, `r1==r2` on all four pairs |
+
+### P11.2 Gate-placement disclosure (board correction, not an engine change)
+
+The first Step-2 boarding of the L3 plan (`stage-35-m9b3-l3fix.log`) hard-stopped on its own first
+boot: `HARD-STOP after boot f32k ["f32k-hybrid-restore-never-fired(restored_host_arena=0)"]`,
+`VERDICT: FAIL`, `stage-rc=2`, stage not continued. That clause was placed by my board, not by the
+gate: the Option-A Step 2 wording asserts `restored_host_arena > 0` and `restores_disk > 0` **on L3b**
+and grades **`> 95%` warm reuse on both L3a and L3b**. The engine log for that boot shows the clause
+was unreachable rather than unmet:
+
+```
+prefix miss: slot 0 prompt 32568 radix_pages 0
+prefix sio-refuse lookup: slot 0 prompt 32568 disk 1
+prefix hit: slot 0 prompt 32634 radix_pages 0 adopted_pages 509 adopted_cells 32576 entries 3 pinned_pages 3804
+```
+
+Turn 2 (prompt 32634 = the 32,568-token prefix plus the turn-1 answer plus the second question) hit the
+checkpoint tier at **99.66 pct** reuse (`adopted_pages 508`, `ckpt_entries 9`, `ck_pins 9936`): the five
+32.5K churn entries did not cross `ck_trim`'s budget with 9 hybrid entries live, so the target entry
+was never evicted and no hybrid restore was ever attempted. No `sio-refuse pool-probe`, `tier-floor`,
+`hybrid-fund` or `headroom-short` line appears anywhere in that log — the adopt path stopped at
+`lookup_prefix` on the cold first request, which is the expected shape. The spill side did run
+(`spilled_direct_host 24228`, `disk_write_mib 3281.7`, `spills_disk 18`; `park-l3` holds 9 ckpt
+manifests at ~66 MB each plus 255 page shards).
+
+The board was corrected to the gate's wording — L3a legs carry `require_reuse=95`, the fresh-boot L3b
+leg carries `require_restore` + `require_disk_restore` + `require_reuse=95` — and every L3 boot now runs
+`C=1` with `HG_RES_ASYNC=0` and `--residency-swaps 0 --residency-break-swaps -1` pinned, per ruling
+`msg_c1e13e8cd5ee` rule (3). A new `l3par` plan runs the identical stored conversation cold (no
+`--park`, pure re-prefill) against warm (populated `--park`, restore path) and hard-stops on any token
+diff. The eviction arithmetic for the L3a churn is **not** re-derived: the gate does not require an
+in-boot eviction, and forcing one would change the fixture rather than measure the fix.
+
+### P11.3 Step 2 clause (a) result: the L3b restore gate still fails, and fix 4 is not what fails it
+
+Board `l3fix` (`stage-36-m9b3-l3fix2.log`), all four boots on `b7375ff6781a59ce59433f40596c823c` with
+`md5_before == md5_after` asserted per boot, `C=1`, `HG_RES_ASYNC=0`,
+`--residency-swaps 0 --residency-break-swaps -1` pinned on every boot, `HG_PREFIX_TRACE=1`,
+`HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE = 1/1/1`, `--park /var/tmp/m9b-logs/live1/park-l3`:
+
+| boot | secs | basin spilled / D2H MiB / peak host MiB | hits == dup | ckpt_refused | leaks | StateIO spill side | StateIO restore side | warm reuse (best row) |
+|---|---|---|---|---|---|---|---|---|
+| `f32k` | 182 | 1011 / 829.3 / 620.2 | 1008 == 1008 | 0 | 0 | `spills_host 8`, `spills_disk 18`, `pages_spilled 18384`, `spilled_direct_host 24228` (1656.2 MiB), `disk_write_mib 3281.7` | `restores_host 0`, `restores_disk 0`, `pages_restored 0`, `restored_host_arena 0`, `disk_read_mib 0.0` | **99.85 pct** |
+| `f65k` | 191 | 1517 / 1244.4 / 831.0 | 1012 == 1012 | 0 | 0 | `11 / 25 / 29856 / 44736` (3058.1 MiB), `disk_write_mib 5052.3` | all zero | **99.94 pct** |
+| `f126k` | 295 | 2470 / 2026.2 / 1612.7 | 1965 == 1965 | 0 | 0 | `11 / 25 / 44316 / 67608` (4621.6 MiB), `disk_write_mib 6479.5` | all zero | **99.96 pct** |
+| `ffresh` (fresh boot, populated park dir) | 108 | 1714 / 1406.0 / 1406.0 | 9 == 9 | 0 | 0 | **all zero** (`spills_host 0`, `spills_disk 0`, `pages_spilled 0`, `spilled_direct_host 0`) | **all zero** | 99.96 pct (trace rows) |
+
+Zero-defect set on all four boots: `clearing_error_lines 0`, `agi_400_lines 0`, `#481 watchdog 0`,
+`SIO RESTORE FAIL 0`, `cublasCreate 0`, `spin_wait_nodes 0`, `split_violations 0`,
+`leaks 0` across `PagedKvPool` / `BasinKvHostArena` / `StateIOService`, `checksum_fails 0`.
+
+Clause outcome against the Option-A Step 2 (a) wording:
+
+- `> 95%` warm reuse on L3a: **PASS** at 32.5K / 65K / 126K (99.85 / 99.94 / 99.96).
+- `restored_host_arena > 0` and `restores_disk > 0` on L3b: **FAIL**. The fresh boot pointed at the
+  populated park dir still reports every StateIO restore counter at zero, and every StateIO **spill**
+  counter at zero too — that boot wrote nothing and read nothing.
+- `0` `SIO RESTORE FAIL` / `cublasCreate` / livelock / leaks / checksum fails: **PASS**.
+
+The board hard-stopped after `ffresh` (`VERDICT: FAIL`, `stage-rc=2`), the Step-2 chain
+(`l3par → pair → l2cpin → c16fix`) detected the non-zero predecessor rc and aborted before its first
+boot, and nothing further ran on ms01.
+
+**What the new traces prove.** Fix 4's whole point was the fundability branch, and none of its refusal
+paths fired: `logs/ffresh.eng.log` contains **no** `prefix sio-refuse pool-probe`, `tier-floor`,
+`hybrid-fund` or `headroom-short` line. The failure is upstream of the code fix 4 rewrote.
+
+**Located, from the park artifacts themselves.** `park-l3/ckpt` holds 26 manifests; parsing the
+`CkptFileHdr` (`state_io_service.cpp:37`, 72 bytes) gives `page_tokens = 64` (pos_next 32576 = 509×64)
+and this depth census:
+
+```
+pos_next 14336 x3   21504 x1   28672 x1   32512 x2   32576 x6   32640 x9
+pos_next 65088 x1   65152 x1   126080 x1  126144 x1        (n_qsa 12, state_bytes 66314312 each)
+```
+
+The `state_io_adopt` cap law is `cap = (r.prompt_tokens - 1) / page_tokens` and it refuses any manifest
+deeper than `cap` (`hydragen_serve.cpp:1784`). For the fresh boot's 65K request
+(`prompt 65124`, trace `walk_cap 1017`) the manifest at `pos_next 65152` carries `n_logical = 1018`,
+so `1018 > 1017` refuses it; the same arithmetic refuses the 126K pair (`1971 > 1970`). The requests
+whose prompt is deep enough to satisfy the cap (`65190`, `126190`) never reach `state_io_adopt` at all,
+because the call site only asks StateIO when the VRAM radix and the B2 chain walk both came up empty
+(`take == 0`, `hydragen_serve.cpp:2163`) and those requests report a `prefix hit` from the in-boot
+tiers.
+
+**Instrumentation gap that must be closed before this is diagnosable to a line.** Three returns in
+`state_io_adopt` still have no `prefix_trace()` line — `:1782` (`Q <= 0 || P <= 0 || logical_pages <=
+0`), `:1784` (`rs.logical_pages > cap`, the one the arithmetic above points at) and `:1785`
+(`rs.pos_next != rs.logical_pages * P`). Fix 4 instrumented `lookup`, `too_deep`, `pool-probe`,
+`tier-floor`, `hybrid-fund` and `restore_pages` but not these three, which is why the fresh boot prints
+`prefix miss` twice and then nothing. Pinning which of the three fires needs three added trace lines and
+one `ffresh` re-run (~4 minutes) — an engine edit plus rebuild, which the Step-2 HARD STOP forbids me
+to make without clearance.
+
+**Wall-time caveat, recorded rather than smoothed.** The `prefix hit` line's `adopted_cells` is
+`take * page_tokens` (`hydragen_serve.cpp:2170-2174`), i.e. a real adoption count, but the fresh-boot
+walls (`l3b 65000 35.4 s`, `l3b 126000 46.8 s`) and the same-boot warm walls (`f65k t2 34.8 s`,
+`f126k t2 77.8 s`) are full-prefill-shaped, while `f32k t2` is 2.8 s. With `--residency-swaps 0` the
+whole boot is slower than the Phase-3 L2 legs were (`f65k t1 35.8 s` vs L2 `warmturn 65000 t1 20.7 s`),
+so the reuse percentage and the wall time are not telling the same story at 65K and above. I am not
+grading reuse on wall time, and I am not claiming the adoption is free.
+
+### P11.4 Step 2 clauses that did not run
+
+Because the chain aborted on the clause-(a) failure, the following Option-A Step 2 clauses are **not
+measured** on `b7375ff6…`: (a) cold-vs-restored C=1 token parity (`l3par`), (b) the `OFF` vs `B1`
+2-request shared-prefix pair and the pinned `L2c` check, (c) the `C=16` guarded stretch smoke. The
+`OFF`-vs-`B1` pair result in §P10 was produced on the retired `3cb057c4…` binary and is not re-graded
+here. Clause (d), the Windows terminal-suite parity against the `b076e979` control, is offline work and
+is reported separately when both runs land.
