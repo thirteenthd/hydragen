@@ -1181,6 +1181,24 @@ static void test_m6_hg_env() {
     unsetenv("HG_PINGPONG"); unsetenv("HG_STATE_IO"); unsetenv("HG_BASINKV"); unsetenv("HG_COALESCE_PREFILL");
     CHECK(hydragen::hg_pingpong_on() && hydragen::hg_state_io_on() && hydragen::hg_basinkv_on() &&
           hydragen::hg_coalesce_prefill_n() == 4, "the env is restored: defaults back to the v0.1.0 cut");
+    // (3b) M9-B BasinKV levers (v0.2.0 default ON, with explicit =0 kill-switches preserved).
+    unsetenv("HG_M9B_BASIN_DEDUP");
+    unsetenv("HG_M9B_BASIN_CKPT");
+    unsetenv("HG_M9B_BASIN_HYBRID_RESTORE");
+    CHECK(hydragen::hg_m9b_basin_dedup(), "HG_M9B_BASIN_DEDUP defaults ON");
+    CHECK(hydragen::hg_m9b_basin_ckpt(), "HG_M9B_BASIN_CKPT defaults ON");
+    CHECK(hydragen::hg_m9b_basin_hybrid_restore(), "HG_M9B_BASIN_HYBRID_RESTORE defaults ON");
+    setenv("HG_M9B_BASIN_DEDUP", "0", 1);
+    setenv("HG_M9B_BASIN_CKPT", "0", 1);
+    setenv("HG_M9B_BASIN_HYBRID_RESTORE", "0", 1);
+    CHECK(!hydragen::hg_m9b_basin_dedup(), "HG_M9B_BASIN_DEDUP=0 disables B1");
+    CHECK(!hydragen::hg_m9b_basin_ckpt(), "HG_M9B_BASIN_CKPT=0 disables B2");
+    CHECK(!hydragen::hg_m9b_basin_hybrid_restore(), "HG_M9B_BASIN_HYBRID_RESTORE=0 disables B3");
+    unsetenv("HG_M9B_BASIN_DEDUP");
+    unsetenv("HG_M9B_BASIN_CKPT");
+    unsetenv("HG_M9B_BASIN_HYBRID_RESTORE");
+    CHECK(hydragen::hg_m9b_basin_dedup() && hydragen::hg_m9b_basin_ckpt() &&
+          hydragen::hg_m9b_basin_hybrid_restore(), "M9-B defaults restored after unset");
     // (4) the version cut the serve INFO line prints (engine=0.1.1): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
     CHECK(std::string(HYDRAGEN_VERSION) == "0.1.1", "HYDRAGEN_VERSION is the v0.1.1 cut, got %s",
