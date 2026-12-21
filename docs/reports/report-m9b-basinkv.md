@@ -1158,9 +1158,31 @@ The combined posture costs 0.05–0.47 % of PRIME prefill throughput and stays i
 | Ceremony (lock, boot-id, clamp, census, teardown) | **PASS** — lock released on every exit path; rig verified `LOCK_FREE`, 0 serve procs, port 8181 free after every stage |
 | Zero-defect set on every boot | **PASS** — `leaks`, `spin_wait_nodes`, `split_violations`, `basin_leaks`, `sio_leaks`, `sio_checksum_fails`, `basin_copy_fails`, `SIO RESTORE FAIL`, `cublasCreate`, `clearing an error`, A-GI 400, `#481` all 0 on all 24 boots |
 | L1 kill bar (B1, ≥3× active-spill host RAM) | **PASS** on `bytes_d2h_mib` (18.2–35.8×); `peak_host_kv_mib` 3.99× / 2.99× / arena-capped 1.46× |
-| L1 C=4 token parity | **FAIL**, and not attributable to B1 — see P4. Escalated before any further stage ran |
+| L1 C=4 token parity | board verdict **FAIL**, and not attributable to B1 — see P4. Escalated before any further stage ran; re-graded by the Architect ruling in P10: C=4 is not a token-exact fixture, and the C=1 pair there is token-identical OFF vs B1 |
 | L2 (B2 checkpoint + warm resume) | **PASS** — `ckpt_refused` 102–491 → 0, warm reuse 17.06 % → 99.96 %, follow-up wall 136.4 s → 2.6 s |
 | L3 (B3 hybrid spill + restore) | **FAIL as a feature** — spill side fires (29,520–74,376 direct-host pages, 7.4 GiB of disk artifacts), restore side never engages (`restored_host_arena 0`, `restores_disk 0`, `disk_read_mib 0.0`) |
 | L4 (combined posture on the B0 shape) | **PASS** — PRIME −0.05 % to −0.47 %, C=4 spread inside the B0 band, needles 12/12, canary 5/5 + 20/20 QA, zero-defect set clean |
 
 Recommended posture for the default-ON decision, on these numbers: **B1 + B2 armed, B3 held off.** B1 and B2 are measured wins at every width with zero defects and under half a percent of prefill cost; B3's spill path currently writes 2–7.4 GiB per boot that the engine never reads back, and its restore path is not reachable in the live serve path.
+
+## P10. Architect ruling `msg_c1e13e8cd5ee`: ratified parity law + the required C=1 >24K OFF-vs-B1 pair
+
+The ruling arrived after the L1 escalation and is honoured here. It ratifies the parity grading law proposed in P4: **token-exact parity is graded strictly at C=1 with `HG_RES_ASYNC=0`** (thinking off, non-empty completions, `max_tokens=96`); **C=4 waves are graded on BasinKV traffic/capacity/census determinism** (`pages_spilled(OFF) − pages_spilled(B1) == dup_avoided`, the ≥3× bar), zero leaks/errors/refusals, and structural quality (12/12 needles, non-empty coherent replies). It also forbids re-burning the 70-minute C=4 L1c boots, which this lane did not do.
+
+Rule (2) required a fast C=1 >24K OFF-vs-B1 parity **pair** on fresh boots (`B2=0`, `B3=0`): two sequential single-stream requests over the same >24K prefix with different suffixes — Req 1 exercises the miss + populate (spill) path, Req 2 exercises the `find_or_alloc` dedup **HIT** path reading a shared `BasinKvHostArena` slot through `qsa_basin`. Rule (3) required pinning `--residency-swaps 0 --residency-break-swaps -1` on **both** legs so cold `bulk_prefill` cannot trigger `residency_break(0)` swaps that the warm/dedup-hit request skips (never `--no-residency`).
+
+`stage-31-m9b3-pair.log`, `VERDICT: PASS`, `stage-rc=0`, 64 s per boot, both boots with `args_add = ["--residency-swaps", "0", "--residency-break-swaps", "-1"]` recorded in the bank, `HG_RES_ASYNC=0`, thinking off, `max_tokens 96`, prefix 32,500 tokens:
+
+| boot | levers | Req 1 (cold populate) | Req 2 (dedup HIT) | `hits` | `dup_avoided` | `pages_spilled` | `bytes_d2h` MiB | `peak_host` MiB | `ckpt_refused` | leaks |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `pair-off` | all off | 21.8 s, 32,568 tok, 96 completion, sha `73178b3960fa9594` | 12.4 s, 32,565 tok, 69 completion, sha `eb23571fdc628048` | 0 | 0 | 1,010 | 828.5 | 207.5 | 11 | 0 |
+| `pair-b1` | B1 only | 22.0 s, 32,568 tok, 96 completion, sha `73178b3960fa9594` | 12.4 s, 32,565 tok, 69 completion, sha `eb23571fdc628048` | **757** | **757** | 253 | 207.5 | 207.5 | 11 | 0 |
+
+**`PAIR-PARITY req1_sha pair-b1 vs pair-off -> IDENTICAL (73178b3960fa9594)`**
+**`PAIR-PARITY req2_sha pair-b1 vs pair-off -> IDENTICAL (eb23571fdc628048)`**
+
+Both completions non-empty (96 and 69 tokens), zero errors, zero leaks, and the B1 boot shows the HIT path actually taken: `hits 757 == dup_avoided 757`, with `pages_spilled` 1,010 → 253 and `bytes_d2h_mib` 828.5 → 207.5 (4.0× each) for byte-identical output. Req 2's adoption row reads `kind hit, adopted_pages 336, adopted_cells 21504, radix_pages 336, ckpt_entries 3, ck_pins 4032, reuse_pct 66.03`.
+
+This is the token-exact result the ruling asked for, and it retroactively grades the L1c C=4 divergence correctly: under the ratified law the L1c C=4 SHA differences are **not** a parity failure, and the board's `nt-parity-*` hard clause that fired on them has been corrected to compare only same-posture anchors.
+
+Hypothesis worth one later leg, labelled as unconfirmed: with residency pinned, this C=1 32.5K pair reproduced byte-identically across two fresh boots, whereas the unpinned C=1 126K pair in P4 (`ctrl-warm-off` vs `l1b-off`) did not. The residency-swap confounder the ruling pre-empted is therefore a candidate cause of the earlier cross-boot C=1 divergence, but a 126K pinned pair has not been run, so it is not established.
