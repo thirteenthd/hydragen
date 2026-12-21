@@ -3709,7 +3709,11 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
         std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
     }
     WideBatchExecutor::Stats st;
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+    bool ws_ran = false;
+    if (!E.hook.try_run_whole_step(E.ex.stream(), st.ms_window, ws_ran, E.err)) {
+        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+    }
+    if (!ws_ran && !E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
         std::printf("ERR run: %s\n", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
@@ -4007,7 +4011,9 @@ int run_spec_window_multi(Engine& E) {
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR begin_window: %s\n", E.err.c_str()); return -1; }
     StepBatch batch; batch.rows = srows;
     WideBatchExecutor::Stats st;
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
+    bool ws_ran = false;
+    if (!E.hook.try_run_whole_step(E.ex.stream(), st.ms_window, ws_ran, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
+    if (!ws_ran && !E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
     if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync"; return -1; }
     ++E.windows;
@@ -4502,7 +4508,11 @@ bool run_window(Engine& E) {
     if (!E.hook.begin_window(wrows, E.ex.stream(), E.err)) {
         std::printf("ERR begin_window: %s\n", E.err.c_str()); return false;
     }
-    if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
+    bool ws_ran = false;
+    if (!E.hook.try_run_whole_step(E.ex.stream(), st.ms_window, ws_ran, E.err)) {
+        std::printf("ERR run: %s\n", E.err.c_str()); return false;
+    }
+    if (!ws_ran && !E.ex.run(batch, StreamDeviceTable{}, st, E.err)) {
         std::printf("ERR run: %s\n", E.err.c_str()); return false;
     }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) {
@@ -5723,6 +5733,16 @@ int main(int argc, char** argv) {
                      (long long) hstats.spec_graph_captures, (long long) hstats.spec_graph_replays,
                      (long long) hstats.spec_graph_repatches, (long long) hstats.spec_graph_repatch_failures,
                      (long long) hstats.spec_graph_eager_fallbacks, (long long) hstats.spec_graph_spin_wait_nodes);
+        if (E.hook.whole_step_graph_enabled() || hstats.ws_replays > 0 || hstats.ws_captures > 0) {
+            std::fprintf(stderr, "hydragen serve whole_step: enabled=%d keys=%lld captures=%lld replays=%lld "
+                                 "repatches=%lld repatch_failures=%lld fallbacks=%lld all_hit_layers=%lld "
+                                 "miss_layers=%lld\n",
+                         (int) E.hook.whole_step_graph_enabled(), (long long) E.hook.whole_step_active_keys(),
+                         (long long) hstats.ws_captures, (long long) hstats.ws_replays,
+                         (long long) hstats.ws_repatches, (long long) hstats.ws_repatch_failures,
+                         (long long) hstats.ws_fallbacks, (long long) hstats.ws_all_hit_layers,
+                         (long long) hstats.ws_miss_layers);
+        }
         // §342 M4-A: the speculative-verify census.  Every field here is zero unless a caller asked for taps or
         // put a WindowRow::speculative row in a window, and the serve path does neither - this line is the census
         // evidence for the gate's "zero tap/snap VRAM with SPEC OFF" clause.  `tap_bytes` is 0 until enable_taps

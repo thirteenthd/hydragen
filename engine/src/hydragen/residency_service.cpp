@@ -310,8 +310,15 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
     // §331 ewma: the ranking statistic becomes the per-window decayed score.  It is window traffic by
     // construction (note() only feeds it Window origins), so the census reads it as a window rank.
     const bool use_ewma = cfg_.ewma_permille > 0;
-    const std::vector<uint32_t>& cnt = use_ewma ? score_ : (use_window ? count_w_ : count_b_);
-    st_.ranking_is_window = use_window || use_ewma;
+    // M9-D D2: on a bulk_close transition refill when no decode windows have run yet (st_.mass_window == 0),
+    // do NOT fall back to count_b_ (the bulk prompt histogram, which drops post-prefill decode hit rate
+    // 76.65% -> 58.42% and causes 2x swap thrash); pass count_w_ (all zeros) so plan_global step 3b seats
+    // the borrowed slots from fallback_ranking (model_->expert_ranking(), the learned decode profile).
+    const bool m9d_profile_refill = hg_m9d_bulk_refill_profile() && transition_refill &&
+                                    cfg_.window_ranking && !use_window && !use_ewma &&
+                                    fallback_ranking && !fallback_ranking->empty();
+    const std::vector<uint32_t>& cnt = use_ewma ? score_ : ((use_window || m9d_profile_refill) ? count_w_ : count_b_);
+    st_.ranking_is_window = use_window || use_ewma || m9d_profile_refill;
 
     const auto& lay = strata::kernels::cpu::expert_layout();
     int64_t budget = cfg_.max_swaps_per_epoch;

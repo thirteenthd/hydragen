@@ -150,4 +150,18 @@ inline bool hg_m9b_basin_ckpt() { return hg_env_bool("HG_M9B_BASIN_CKPT", true);
 // arena (oldest pages) and fresh VRAM pages (hot tail) instead of being refused on a 12 GB card.
 inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYBRID_RESTORE", true); }
 
+// ------------------------------------------------------------------ M9-C / M9-D (Whole-Step Graph & Raw Decode Parity)
+// Whole-step 48-layer conditional CUDA graph (dev_hit_plan + top-level WAIT_VALUE_32 + IF/ELSE combine) for
+// non-pingpong solo decode windows (C=1..3 undrafted and C=1 DFlash2 speculative T=1..8).  DEFAULT OFF.
+inline bool hg_m9c_whole_step_graph() { return hg_env_bool("HG_M9C_WHOLE_STEP_GRAPH", false); }
+
+// M9-D D2: on bulk_close transition refill when st_.mass_window == 0, seat borrowed slots from the learned
+// decode profile (model_->expert_ranking()) instead of count_b_ (bulk prompt histogram).  DEFAULT OFF.
+inline bool hg_m9d_bulk_refill_profile() { return hg_env_bool("HG_M9D_BULK_REFILL_PROFILE", false); }
+
+// M9-D D3: solo C=1 (!pingpong) 1-thread SM wait-and-reset whole-step conditional graph (ZERO BatchMemOpNode,
+// ZERO wait on all-hit ELSE layers, concurrent sh_stream_ shared_expert_multi, main-thread inline miss dispatch).
+// DEFAULT OFF.
+inline bool hg_m9d_ws_sm_wait() { return hg_env_bool("HG_M9D_WS_SM_WAIT", false); }
+
 }  // namespace hydragen

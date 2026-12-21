@@ -685,7 +685,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
             std::fill(res_.begin(), res_.end(), sc::kNotResident);
             res_svc_.invalidate_at_or_above(0);                  // the whole tier is gone: nothing may publish into it
         }
-        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f: the released tier is not the tier the router reads
         tier_released_ = true;
         size_t f_after = 0;
         cudaMemGetInfo(&f_after, &t_total);
@@ -884,7 +884,7 @@ bool CompositionHook::ensure_vram_headroom(int64_t min_free_bytes, std::string& 
     for (auto& r : res_)
         if (r >= live) r = sc::kNotResident;
     res_svc_.invalidate_at_or_above(live);   // §336-C2 (3): a pending publish must not name a removed slot
-    if (route_prior_ > 0.0f) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;                 // §331f: the shrunk tier is not the tier the router reads
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
     std::fprintf(stderr, "v2 vram guard (§336-A): shrank expert tier (%lld MiB -> %lld MiB, %lld/%lld live slots); "
@@ -946,7 +946,7 @@ bool CompositionHook::try_grow_expert_tier(int64_t headroom_bytes, int64_t min_d
                     res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
         }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;       // §331f: the regrown tier is not the tier the router read
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;       // §331f: the regrown tier is not the tier the router read
     const auto t1 = std::chrono::steady_clock::now();
     size_t f_after = 0;
     cudaMemGetInfo(&f_after, &t_total);
@@ -991,7 +991,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                         res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
             }
         }
-        if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a refill re-seats slots; the next window's router
+        if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f: a refill re-seats slots; the next window's router
                                                       // must read the restored table, not the borrowed one
         const auto t1 = std::chrono::steady_clock::now();
         tier_borrowed_ = false;
@@ -1060,7 +1060,7 @@ bool CompositionHook::restore_expert_tier(cudaStream_t s, std::string& err) {
                     res_[(size_t) l * (size_t) g.n_expert + (size_t) e] = xc.slot_of(l, e);
         }
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: a restore re-seats slots; the next window's router must
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f: a restore re-seats slots; the next window's router must
                                                   // read the restored table, not the released one
     const auto t2 = std::chrono::steady_clock::now();
     tier_kept_slots_ = 0;   // the tier is whole again: the next release starts from the §325 baseline
@@ -1451,7 +1451,7 @@ bool CompositionHook::borrow_expert_tail(int64_t keep_slots, std::string& err) {
         std::fill(res_.begin(), res_.end(), sc::kNotResident);
         res_svc_.invalidate_at_or_above(0);
     }
-    if (route_prior_ > 0.0f) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
+    if (route_prior_ > 0.0f || whole_step_graph_) res_dirty_ = true;   // §331f: the borrowed tier is not the tier the router reads
     tier_borrowed_ = true;
     tier_kept_slots_ = keep_slots;
     std::fprintf(stderr,
