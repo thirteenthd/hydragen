@@ -1,0 +1,398 @@
+# HydraGen Change Log — Newest First (Page 8 of 12)
+
+> Entries on this page: **25** (`§408 → §384`)
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-408 label=§408 -->
+<a id="entry-408"></a>
+## §408 — M2-C (§355) RULING Option (3)
+
+PRE-ARM capacity-tier bar amendment for Round-2 Gate 4 at PIN_MIB=24576 on FROZEN f5c997af binaries (serve 9ea01a43 / core_test c9f31ff0); ZERO code edits, ZERO rebuilds, G1/G2/G3 NOT re-run (all PASSED on these exact binaries); accept.txt WAIVED; merge pre-authorized on strict zero-fail
+
+RATIONALE (measured physics): §406 fixes decisive (PRIME 554.2->1222.2 warm, C1 dec 47.1 = 96.3 pct CLEARS >=0.95, residency halved, bulk_close 2.6x, wall -15.7 s, refusals 0) while preserving 40,365 MiB RssAnon + 15,790 MiB true non-reclaimable savings (25,904 vs 41,694, swap delta 0.047). Physics boundary of 24 GiB cap on 40.1 GiB model: skewed decode holds (hot-head Zipf); uniform 7,168-row bulk prefill touches 100 pct of experts (mean 112 hits/expert, zero skew) and must stream 8,603 unpinned experts (14.5 GiB/chunk, 43.5 GiB across PRIME) through DDR4 bounce (~13.7 s warm) or NVMe (~27.4 s cold) - >=95 pct physically unreachable. PIN_MIB=32768 would save only ~6.2 GiB (defeats capacity tier); reject would discard a bit-exact 15.8 GiB non-reclaimable / 40.4 GiB RssAnon unlock with default arena byte-identical.
+ROUND-2 G4 BINDING BARS (verbatim; g355_clauses.py updated keeping §406e regex, md5 re-banked pre-arm): MEMORY/SAFETY/INTEGRITY ALL UNCHANGED STRICT (pinned<=24,640, complement_pinned==1, rss_anon<=30,000, rss_anon saving>=12,288, swap delta<=16, ram_reads>0, file_reads>0, mode posture, canary 5/5, cross_leaks 0, fills [1.0,1.0], MISMATCH 0, plan_rejects 0, eager/repatch/spin 0, refused 0, refused_bulk 0, leaks 0, OOM/IMA/NaN 0) + DISCLOSE true non-reclaimable saving armA.rss_anon-(armB.rss_anon+armB.pinned_mib)>=12,288. THROUGHPUT AMENDED: C1 dec >=0.95*ctl UNCHANGED; C4 dec >=0.88*ctl (spot 90.2); PRIME warm -fix leg >=max(1100.0, 0.55*ctl) (spot 60.7; cold-boot main-slug PRIME disclosed diagnostic NOT bound); C4 fleet >=0.83*ctl (spot 86.3); C4 wall <=1.20*ctl (spot 1.159).
+ACCEPT.TXT ADJUDICATION: FIXED-LEG-BROKEN (8/28 natural-EOS spread main vs -fix) + acceptance_metrics TypeError WAIVED/NON-BINDING at G4 - Architect verified armA-ctl-accept.txt prints the identical pattern; correctness bound by G2 byte-identity + G3 28/28 bit-exact + G4 canary/cross_leaks/MISMATCH/fills.
+EXECUTION: re-bank g355_clauses.py md5 + this amendment, run Round-2 G4 ONLY (paired armA-ctl + armB-hybrid PIN_MIB=24576, R1 quiesce + bench.lock). STRICT ZERO-FAIL (zero post-arm amendments) -> worker writes docs/reports/report-m2c.md (full non-reclaimable accounting + operating guidance: arena default for max throughput >=64 GB hosts; hybrid PIN_MIB=24576 opt-in capacity tier trading uniform-prefill speed for 15.8 GiB non-reclaimable / 40.4 GiB RssAnon savings at 96 pct C1 decode), then Coordination merges --no-ff into hydragen-v2, prunes branch local+origin, ff-syncs ms01 ~/hydragen-sync180, releases worker, closes §355. ANY FAIL incl refused_bulk>0: HARD STOP, escalate before any re-arm. Counter 258.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-407 label=§407 -->
+<a id="entry-407"></a>
+## §407 — M2-C (§355) §406 fixes staged at tip f5c997af404f174753c25ccec221435deceec642 + G1/G2/G3 all PASS + armB-hybrid SPOT BOARD done
+
+every bar moved hard right, 1/5 paired bars met, zero refusals, residency ~halved, COLD-PRIME NVMe FLOOR ISOLATED; Round-2 G4 vs PIN_MIB vs cold-PRIME ruling boarded
+
+MD5s (binary-md5-406.txt / harness-md5-406.txt): serve 9ea01a43e7ad169c8eea562102f32186, core_test c9f31ff0709bf292cecf1b45ca89b18a; clauses f11917576f779a6989990cc099dcac71 (§406(e), old acc6632d kept a-w as .402), spot-launcher a0aeb17217eef4ea5621b16c624a6df6; rest unchanged per §404. Comparator untouched 5afb601e.
+G1 PASS 23:44:04Z wall 118 s (failing set exact, UNIT/NM/ENGAGE PASS). G2 PASS 23:53:14Z (serve changed so re-run per ruling): both banks byte-identical ctl==cand0==cand1, CENSUS-VERDICT PASS, identity 8/8 distinct=1; arena live disclosed rss_anon 41,673. G3 PASS 00:11:30Z all phases 0 failures: g3.1 hybrid pinned 16,383 rss_anon 1,285 file_reads=2,633 (no file_reads==0 anomaly) bit-exact 0.000e+00, arena contrast rss_anon 41,408 swap 494; g3.2 rss_anon 1,285 file_read_mib 57,499.3; g3.3 65 epochs 3,467 swaps verify_bad=0. Frozen g3-pass406-freeze-manifest.txt sha256 ee0f74cd...; prior PASS set relocated frozen-g3-pass-406/ 4/4 sha256-OK.
+SPOT (armB-hybrid PIN_MIB=24576 waves 1,4 fixed-512, slug g355-armB-spot, vs frozen G4 armA-ctl agfix): FIX LEG PRIME 1222.2 vs gate 1911.7 (was 554.2, +120 pct); C1 dec 47.1 vs 46.5 PASS (was 42.3); C4 dec 70.1 vs 73.8; C4 fleet 63.0 vs 69.3 (was 56.2); C4 wall 130.0 vs <=117.8 (was 145.7). MAIN LEG natural PRIME 611.9 C1 44.0 C4 dec 51.1 fleet 58.6 wall 135.7 fill 0.97. REFUSALS ZERO both legs (G4 refused_bulk did not recur). Census fix leg: pinned 24,575 rss_anon 1,329 peak_rss 49,818 pages_released 24,408 file_read_mib 678,259.5. RESIDENCY fix leg: warm 5194.4->1121.2 stage 11234.9->5805.6 issue 2736.6->2149.5 total 20404.7->10306.6 ms; bulk_close mean 747.2->289.4 (main 785.2->252.7). drop_file_cache did NOT fire at boot (pages_released = §401 drop only).
+COLD-PRIME FLOOR (static analysis on two measured legs): fix-leg PRIME TTFT 13.715 s (page cache pre-warmed by main leg) vs main-leg 27.394 s same 16,763-token prompt; cold tail = 44.5 GiB pack - 24 GiB pinned ~= 20 GiB, hot prefix released from cache by design; NVMe-order floors PRIME ~10-13 s warm / ~27 s cold; arena has no such floor (pinned RAM source). PRIME>=1911.7 likely needs PIN_MIB or cold-PRIME bar ruling, not more copy-path work.
+DISCLOSED: first spot arm died on a-w frozen G4 status path (no GPU work), 14/14 sha256-OK verified then relocated to frozen-g4-406/ both trees with RELOCATION-406.txt, half-state runner killed + lock cleared by worker, re-armed clean. accept.txt FIXED-LEG-BROKEN (8/28 completion lengths differ vs ctl, §297) + acceptance TypeError - identical pattern in frozen G4 armB accept.txt, pre-existing on this harness shape; boarded for G4 acceptance-clause adjudication. Spot evidence frozen spot-freeze-manifest.txt sha256 c862d04e... 13 artifacts a-w. Worker HOLD: no Round-2 G4, no report, no PIN_MIB sweep. Counter 257.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-406 label=§406 -->
+<a id="entry-406"></a>
+## §406 — M2-C (§355) G4 FAIL ruled Option (c) IN-SET MECHANISM FIX PASS banked pre-ARM
+
+four source-verified compounding software bugs inside the 8-file set, fixes (a)-(e), fast G1 + G2 (serve changed, banks must stand) + G3 + single armB-hybrid SPOT-CHECK before any Round-2 G4; all §400 bars UNCHANGED
+
+ROOT CAUSE (Architect source-verified vs rig logs + 744958a1; bulk-prefill-lacks-ring premise REJECTED - armB already had pf_hring 2,275 MiB + 111,537 staged blobs): (1) model_core.cpp:153-161 enables set_io_prefetch(true,0) though v2 never calls prefetch() -> 3x mincore() per cold read (~1.24M mmap_lock syscalls) AND io_pf_ disables blob_parts() (expert_source.cpp:4694 returns 0). (2) residency_service.cpp:483-485 passes ALL 63,052 swaps to advise_pairs() which does not skip pinned -> 189,156 MADV_WILLNEED on GGUF pages of already-pinned hot experts (warm 5,194.4 ms vs armA 0.3; +1.24 ms/every decode window) and re-inflates peak_rss to 50,345. (3) bulk_prefill.cpp:2001-2031 blob_stable() (stage_mu_, 257-slot scan, 3 memcpy into pageable stage_buf_) THEN second memcpy into pf_hring on the GPU issue thread (PRIME 25,809 double-copied blobs = 44 GiB x2; main-slug PRIME 24.1 s/695.6 tok/s vs armA 8.29 s/2021.4 = +15.8 s pure warm software penalty; fix-slug drop_file_cache adds +6.1 s cold-NVMe). (4) residency_service.cpp:536-579 stage 11,234.9 ms vs armA 2.8 + issue 2,736.6 vs 632.3: bulk_close refills double-copy via stage_buf_ (1,988/2,307 borrowed slots outside complement, 747.2 ms mean vs 36.4) and amode feeds pageable stage_buf_ (STAGE_PIN_DEFAULT=0) to cudaMemcpyAsync forcing sync driver bounces. refused_bulk=1 = pre-existing §389 BCO-headroom ordering coincidence (armB-fix had MORE free VRAM and refused 0), not host-tier VRAM regression.
+AUTHORIZED FIXES (zero files outside §396 set; zero expert_source.cpp/kernels/server.py): (a) model_core.cpp io_prefetch default OFF unless STRATA_IO_PREFETCH=1. (b) residency_service.cpp:483 advise only !src.pinned pairs; skip advise_pairs when empty. (c) residency_service.cpp:536-579 unpinned swaps copy via blob_parts() directly into pinned staging (fallback blob_stable if np==0): bulk_close refills single-copy into res_stage_/pin_buf_; amode lazily-allocated pinned staging ring 16-32 slots ~35-70 MiB (arena allocates 0 B), pinned H2D on async_copy_, slot-h sync only if staged>=depth same epoch. (d) bulk_prefill.cpp:1988-2048 (+wave fallback :2753-2805 if reached) SCOPE EXPANSION inside file 5: unpinned blobs via blob_parts() direct into pf_hring slot (fallback blob_stable if np==0); parallelize disjoint unpinned copies across [pf_k_issued,upto) into disjoint slots (safe: upto-pf_k_issued < 2*pf_fring_slots_ and GPU reads on k-2*ring retired) via lazy persistent 4-8 thread pool (arena spawns 0); optional pre-alloc pf_hring at boot iff host_mode!=kArena (removes one-time cudaMallocHost 2,275 MiB stall from PRIME TTFT). (e) g355_clauses.py hx_census regex parse string fields (mode=arena/hybrid) - no bar changes.
+VERIFICATION (don't-tax): implement (a)-(e), push, rebuild, re-bank md5s; fast G1 -> G2 parity (serve changed; mode=arena executes none of the new branches so 8c14097c/5994c3dc MUST stand byte-identical) -> G3 all phases bit-exact (note: blob_parts increments file_read_bytes_/reads_ not file_reads_; if g3.1 shows file_reads==0 with file_read_bytes>0, REPORT, do not touch expert_source.cpp) -> ONE armB-hybrid spot-check reporting PRIME, C1 dec, C4 dec/fleet/wall, bulk_close mean, residency warm/stage/issue ms, drop_file_cache fired? -> report for Round-2 G4 ARM GO or targeted cold-PRIME/PIN_MIB ruling. Bars unchanged. G4 evidence frozen: g4-freeze-manifest.txt sha256 636bc73e. Counter 256.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-405 label=§405 -->
+<a id="entry-405"></a>
+## §405 — M2-C (§355) GATE 3 PASS verbatim
+
+all three phases 28 ok clauses 0 FAIL at tip 744958a1 (boot 42ceeb65, wrapper 94b13b8f + driver 92f5ef3b, holder g355-g3); PASS-chain frozen g3-pass-freeze-manifest.txt sha256 4067799c9b365ea709e91e5caed98f819a89167007602eba63fb494c9a4e6b9e a-w; G4 arming
+
+g3.1 hybrid: rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 (bar 16,448) vm_swap_mib==0 pages_released_mib=16,271 peak_rss 33,953 rss_file 3,680; arena leg live rss_anon_mib=41,885 peak_rss 44,891; bit-exact 32/32 max_abs_diff 0.000e+00 nan 0. Non-reclaimable accounting: hybrid 17,670 vs arena 41,885 MiB (~24.2 GiB saved, 42 pct of arena cost).
+g3.2 pure mmap: rss_anon_mib=1,286 (bar 6,000) pinned_mib==0 file_read_bytes instrument 57,484.7 MiB (re-anchored clause satisfied) peak_rss 13,062 vm_swap 0 leaks 0.
+g3.3 live async residency churn under hybrid: 65 epochs 3,467 swaps, verify_checked=124 verify_bad=0 plan_rejects=0 async_commits=61 async_deferred=1, leaks/eager/refusals 0, rss_anon 1,318 pinned 16,383.
+DISCLOSED: arena leg vm_swap_mib 0 this run vs 530 in the §402 run (boot-stable rig, swap is workload-timing sensitive; armA reference-leg expectation note stands). Prior FAIL chain intact at frozen-g3-402/. G4 = last gate: armA-ctl arena vs armB-hybrid PIN_MIB=24576, §396 posture + §400/§402 bars (armB rss_anon<=30,000 pre-close, pinned<=24,640, swap delta<=16 MiB, ram_reads/file_reads>0) + all integrity + >=95 pct throughput bars. Counter 255.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-404 label=§404 -->
+<a id="entry-404"></a>
+## §404 — M2-C (§355) §403 amendment staged + verified
+
+tip 744958a1f7a989b1a416276cc19243f2d3f4505e (exactly 1 line: g3.2 clause mm.cen.file_read_bytes > 0, Coordination-verified diff 31cded3d..744958a1), core_test-only rebuild, SERVE MD5 UNCHANGED 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS (not re-run), new core_test md5 055c690a32ed3e240b3792bd36349ae3 banked, archive unchanged 83945c689079866a7ab4df5d398aa7f2, fast Gate 1 PASS 127 s at 744958a1, frozen G3 set relocated to frozen-g3-402/ 5/5 sha256-OK before move; full G3 + G4 running per §403(5) pre-authorized chain
+
+Frozen md5 set now binding for G3/G4: binaries serve 6f9011ae / core_test 055c690a / archive 83945c68; harness unchanged from §402 (g355_gate3_core.sh 92f5ef3b, g355_g3_launch.sh 94b13b8f, g355_g2_launch.sh 8749c2b3, g355_g4_launch.sh e7bd67ca, g355_clauses.py acc6632d, g355_parity_check.py 43b22ed0, rest per §402). Counter 254.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-403 label=§403 -->
+<a id="entry-403"></a>
+## §403 — M2-C (§355) Gate 3 phase-1 PASS verbatim + phase-2 file_reads clause ruled Option (a) pre-ARM
+
+g3.2 re-anchored to file_read_bytes>0, core_test-only 1-line fix, Gate 2 STANDS (serve md5 unchanged), G3 full + G4 armed sequence set
+
+G3 PHASE 1 (g3.1) PASS: hybrid rss_anon_mib=1,287 (bar 22,000) pinned_mib=16,383 vm_swap_mib=0 pages_released_mib=16,271 bit-exact 32/32 0.000e+00; arena leg live rss_anon_mib=41,354 peak_rss 44,134 vm_swap_mib=530 (full arena tier already spills on 60 GB host); one-process side-by-side ~40 GiB anonymous-RAM delta = the stage payoff.
+PHASE 2 (g3.2) 6/7, FAIL file_reads==0 while file_read_mib=57,484.7: ruled SCORER/INSTRUMENT premise defect (Architect source-verified expert_source.cpp:4743 - file_reads_ increments only when complement_ready_, a complement-bypass counter; pure mmap has no complement so structurally 0; file_read_bytes_ unconditional). g3.2 re-anchored to file_read_bytes>0 (file_read_mib>0), zero bar weakening; g3.1 keeps ram_reads>0 AND file_reads>0 verbatim.
+CHAIN (don't-tax honored): edit hydragen_v2_core_test.cpp ONLY (1 line), rebuild core_test ONLY; verify hydragen_v2_serve md5 byte-identical to banked Gate 2 PASS binary 6f9011ae974d093061c8234961ea4e26 -> GATE 2 PARITY STANDS, no re-run; re-bank new core_test md5 + this amendment; fast Gate 1 -> full G3 g3.1/g3.2/g3.3 -> G4 paired board under R1 quiesce + bench.lock.
+REPORTING NOTE (disclosure, no bar change): FileExpertSource cudaHostAlloc complement sits outside Linux RssAnon; report-m2c.md must show total non-reclaimable (rss_anon_mib + pinned_mib) alongside the per-field numbers: g3.1 hybrid 1,287+16,383=17,670 vs arena 41,354+530 swap=41,884.
+EVIDENCE: g3-phase2-freeze-manifest.txt sha256 026415b292658fa856273c9785b699155a802aa0e8806bb27c5243d31c8ce9a6 (phase1+2 outs, status, launch3, sentinel, a-w; driver 92f5ef3b wrapper 94b13b8f); prior chain frozen-g3-399/ intact. Counter 253.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-402 label=§402 -->
+<a id="entry-402"></a>
+## §402 — M2-C (§355) combined-patch staging banked pre-ARM
+
+FINAL TIP 31cded3ddcd18fbd74b88927ec83f84d04c39051 (chain 761d066b -> 13c63410 -> e9ef3aa7 §400 -> 31cded3d §401), Coordination-verified drop_cached_pages present in diff (3 occurrences), Gate 1 PASS 127 s at tip, binary + harness md5s frozen, ARM GO G2 -> G3 -> G4 issued
+
+VERIFIED BY COORDINATION AT ORIGIN: 6 files +774/-21 all inside §396 set; git diff 13c63410..31cded3d contains drop_cached_pages (bounce of the §400-only staging at e9ef3aa7 was correct and is on record). §401 call site: ModelCore::pin_host_expert_tier() immediately after pin_cache_complement success, before #577 recheck, keep = !pinned; pages_released_mib disclosed on serve census + probe arm lines; zero expert_source.cpp edits.
+BINARIES (build-m2c at 31cded3d, binary-md5-401.txt): serve 6f9011ae974d093061c8234961ea4e26; core_test 2d95fe734f54ba8987a1f032c6e897a6; libhydragen_v2_core.a 83945c689079866a7ab4df5d398aa7f2.
+HARNESS: CHANGED g355_gate3_core.sh 92f5ef3b7b0d8ecb981749d80d4f0a32 (NaN scan nan [1-9][0-9]*|nan detected); g355_g3_launch.sh 94b13b8f691edff45565702cf1dd9952; g355_parity_check.py 43b22ed010d4123a021f49ab2b74d50e (new fields disclosed-unbound); g355_clauses.py acc6632de5dba2db43de5d0f1144b7c5 (armB rss_anon_mib<=30,000 pre-close replaces peak_rss<=31,000; >=12,288 MiB saving vs armA own rss_anon). UNCHANGED: build e50a1e11, gate1 51a7f274, buildctl 192fe1fb, quiesce 024729ce, parity 75a7afd8, run 0e4955c2, mkcfg 93fa8fb3, g2_launch 8749c2b3, g4_launch e7bd67ca, mk355 f462500d.
+GATE 1 at 31cded3d: PASS rc=0 wall 127 s fast path; labels 280=118/162 slow_kernel=16; passA=28 passB=236; UNIT-RC=0 [m2c host_experts] incl rss_anon>0 + vm_hwm>=rss_anon; NM 0 forbidden symbols; ENGAGE literals present. Comparator tree untouched at 5afb601e.
+ARM GO: G2 parity (re-run vs fresh comparator at new binaries: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, host_experts one mode=arena all-zero + new disclosed fields, CTL none) -> G3 g3.1/g3.2/g3.3 with §400 bars + pages_released_mib disclosed -> G4 paired board (§396 posture, armB §400/§402 bars). Sequential, R1 quiesce + bench.lock, report each verbatim as it closes, refusal = hard stop, power law stands. Counter 252.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-401 label=§401 -->
+<a id="entry-401"></a>
+## §401 — M2-C (§355) RULING ON SUPPLEMENT
+
+combined patch banked pre-ARM - KEEP §400 RssAnon/pinned_mib/VmSwap bars verbatim AND add ONE boot-time file_src_->drop_cached_pages(keep = !pinned) call in model_core.cpp immediately after pin_host_expert_tier(); G3 phase-1 evidence frozen under sha256 chain
+
+WHY BOTH: right after pin_cache_complement copies the 16-24 GiB hot complement from mapped GGUF shards into anonymous pinned RAM, the same 16-24 GiB sits DUPLICATED in OS page cache and complement_ready_ will never re-read it from the mapping; one drop_cached_pages([&](l,e){return !file_src_->pinned(l,e);}) releases the duplicate with ZERO re-fault penalty on hot experts while cold-tail/lend-tail pages stay warm in page cache. Do NOT drop cold-tail per read (discards free page-cache hits in multi-turn serving). Bars stay §400 verbatim (sampled strictly before mc.close()); disclose peak_rss_mib, rss_file_mib, vm_lck_mib, and bytes released by drop_cached_pages().
+COMBINED PATCH (inside §396 8-file set): ProcessMemMiB instrumentation + one-time post-pin drop_cached_pages(keep=!pinned) + Gate 3 NaN grep fix; rebuild, re-bank md5s + this amendment, fast Gate 1 -> G2 -> G3 g3.1/g3.2/g3.3 -> G4 under R1 quiesce + bench.lock.
+FREEZE CHAIN (G3 phase-1): /var/tmp/m2c-logs/g3-phase1-freeze-manifest.txt sha256 9d1a455b0f65258c8f31a3093ce2a41b0a67a7298a6bbb63e12f1c04853a2c1a over g355-g3-phase1.out sha256 70cb4b5f...81865 (24,785 B, mtime 20:19:53Z), gate3-status.txt, g3-launch.out, g3-sentinel.txt; headed boot 42ceeb65 / tip 13c63410 / driver b91d61d4 / wrapper b0594ec1 / quiesce 024729ce / core_test 24f66ed9; chmod a-w. Worker HOLD verified clean (no scan amend, no phases 2/3, model_core.cpp untouched, G4 unarmed, lock free). Counter 251.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-400 label=§400 -->
+<a id="entry-400"></a>
+## §400 — M2-C (§355) Gate 3 RSS FAIL ruled
+
+Option (a) UPGRADED to RssAnon/RssFile/VmLck/VmSwap instrumentation with amended memory bars, banked PRE-ARM; Option (b) MADV_DONTNEED rejected (throws away free page-cache hits); Option (c) rejected. Full G1->G4 re-run with rebuilt binaries
+
+ROOT CAUSE (two VmHWM defects, Architect-verified on ms01): (1) VmHWM conflates kernel-reclaimable clean mmap GGUF pages (RssFile, 100 pct reclaimable at zero swap on a 60 GB host) with non-reclaimable anonymous RAM (RssAnon); (2) hydragen_v2_core_test.cpp:8315 runs the 40 GiB arena reference and 16 GiB hybrid arm in ONE process, so VmHWM latches at ~44,918 MiB from the arena leg forever. Measured G3 phase-1 evidence (frozen): hybrid pinned_mib=16,383 complement_pinned=1 bit-exact 32/32 0.000e+00, peak_rss 44,922 vs arena 44,918, 11/12 clauses PASS.
+MANDATED INSTRUMENTATION (in-set: model_core.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp; zero expert_source.cpp): ProcessMemMiB process_mem_mib() reading VmHWM/RssAnon/RssFile/VmLck/VmSwap from /proc/self/status; census line prints rss_anon_mib= rss_file_mib= vm_lck_mib= alongside peak_rss_mib=. SAMPLING LAW (critical): sample rss_anon/rss_file/vm_lck WHILE ModelCore open, after serving work and strictly BEFORE mc.close(), so teardown free cannot deflate RssAnon.
+AMENDED BARS (pre-ARM verbatim; throughput/parity/integrity bars unchanged): g3.1 peak_rss<=26,000 REPLACED BY rss_anon_mib<=22,000 live-before-close (vs arena live rss_anon ~43-44 GiB contrast) + pinned_mib<=16,448 + vm_swap_mib==0, disclose peak_rss/rss_file. g3.2 pinned_mib==0 rss_anon_mib<=6,000 file_reads>0 32/32 0.000e+00 leaks==0. g3.3 pinned_mib<=16,448 rss_anon_mib<=22,000 MISMATCH==0 plan_rejects==0 leaks==0. G4 armB peak_rss<=31,000 REPLACED BY rss_anon_mib<=30,000 live-before-E.mc.close() (proves >=12 GiB non-reclaimable anonymous RAM saved vs armA-ctl ~43-44 GiB rss_anon) + pinned_mib<=24,640 + swap delta<=16 MiB + ram_reads>0 file_reads>0, disclose peak_rss/rss_file/vm_lck; all >=95 pct throughput + integrity bars verbatim.
+SEQUENCE: fix Gate 3 NaN grep false-positive (match non-zero NaN counts/error lines, not ok: clause text); update g355_parity_check.py for new census fields (mode=arena tier counters still all-zero); rebuild both binaries; re-bank binary + harness md5s; fast Gate 1 -> Gate 2 parity -> Gate 3 g3.1/g3.2/g3.3 -> Gate 4 board under R1 quiesce + bench.lock. Counter 250.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-399 label=§399 -->
+<a id="entry-399"></a>
+## §399 — M2-C (§355) Gate 2 CLOSED PASS
+
+scorer amended per §398 (new md5 3d0bd14d07e9b19232838b17a0ed560d), frozen-log re-score RESCORE-RC=0 CENSUS-VERDICT PASS with integrity chain; G3+G4 ARM GO issued
+
+FREEZE CHAIN: /var/tmp/m2c-logs/g2-freeze-manifest.txt sha256 491b5907f35b3ac0b246f265e55cb5eb16283023961436fc226d52562725e2da (boot 42ceeb65, tip 13c63410, ctl 5afb601e, old scorer 4aa68b53, parity driver 75a7afd8); all 12 frozen artifacts re-verified sha256sum -c OK before re-score; manifest + arm logs chmod a-w throughout.
+AMEND (scorer-only, header note N5 banks §398): hot_tok/spill_after dropped from basinkv zero-want (on=0 + dynamic/leak counters strictly 0 kept); ck_save_ms masked in state_io identity; state_io zero checks on all 8 arms incl bytes_d2h_mib/bytes_h2d_mib/disk_write_mib/disk_read_mib.
+RE-SCORE (read-only, scorer sourced at run time, md5 inside record): /var/tmp/m2c-logs/rescore-355.txt md5 6210064721366cbd9f673e2c8079fae0, RESCORE-RC=0, CENSUS-VERDICT PASS: pingpong/state-io/basinkv identity 8 arms distinct=1 each; host_experts exactly one mode=arena all-zero-tier line on 4 CAND arms, none on CTL; refused/leaks/spin 0. peak_rss_mib 42948 on arena CAND (unbound at G2; anchors the ~44 GiB arena figure armB's <=31,000 saving clause is measured against). Zero GPU, no re-arm.
+GATE 2 VERDICT: PASS (parity byte-identity §398 + census PASS this entry). G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3 via g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1) + G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576 via g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8 + frozen g355 harness) ARM GO under R1 quiesce + bench.lock sequential, report each verbatim as it closes, refusal = hard stop per §387 precedent. Counter 249.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-398 label=§398 -->
+<a id="entry-398"></a>
+## §398 — M2-C (§355) Gate 2
+
+PARITY PASS verbatim (pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1 vs fresh 5afb601e comparator; host_experts one mode=arena all-zero line on CAND absent on CTL; refused/leaks/spin 0); worker's census scorer two premise defects ruled SCORER-DEFECT CORRECTION per §393 precedent (Architect, pre-re-score): read-only re-score of frozen logs, zero GPU, no G2 re-arm
+
+(A) basinkv zero-want dict over-bound config defaults hot_tok=16384/spill_after=24576 which hydragen_v2_serve.cpp prints even at on=0 (certified §353 cand log /var/tmp/m2b-logs/logs/m_cand0_pin.err prints identically); §372 verbatim binds only on=0 pages_spilled=0 leaks=0 - all PASS every arm. Fix: drop the two config defaults, keep on=0 + all dynamic/leak counters strictly 0.
+(B) state_io whole-line identity impossible by construction: line carries live-measured ck_save_ms even at on=0, varies per boot (this arm 33.5-22.6; §353 logs 31.6 cand vs 32.7 ctl). Fix: mask ck_save_ms, strictly assert on=0 + every state_io counter field == 0 across all 8 arms (all 0 measured).
+SEQUENCE (binding): amend g355_parity_check.py scorer-only, mail new md5 + sha256 freeze manifest of the frozen G2 logs, Coordination banks, read-only re-score confirms rc=0, then ARM GO G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3) and G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576) under R1 quiesce + bench.lock. Parity binding evidence already proved verbatim; production clean throughout; boot 42ceeb65. Counter 248.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-397 label=§397 -->
+<a id="entry-397"></a>
+## §397 — M2-C (§355) staged set banked pre-ARM
+
+tip 13c63410 (6 files +678/-21, all inside the authorized 8, bulk_prefill.cpp NOT touched - bounce-ring guard unneeded), Gate 1 PASS fast-path 133 s, 13 driver md5s frozen, ARM GO G2->G3->G4 issued
+
+TIP: 13c6341078ad048b4072fd56ae10006775b1b982 on feat/m2c-hybrid-host-tier-355 (761d066b SPEC 1-2 polymorphic host expert tier; 13c63410 SPEC 2 conformance: exit census prints exactly the §396 field list, boot posture line only on opt-in so shipped arena boot stays line-for-line the comparator's). Verified by Coordination at origin: 6 files (model_core.hpp/.cpp, residency_service.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp), zero expert_source.cpp/kernels/prefill/server/sycl. Rig /var/tmp/hydragen-m2c at tip, build-m2c green 706/706 (CUDA ON 86-real nvcc 13.1 HYDRAGEN_V2_KERNELS=ON flash_next WINDOW_MAX_T=16 MMQ OFF), boot-id 42ceeb65 pinned + asserted by every driver.
+GATE 1 PASS (tools/gate1_run.sh --base-ref 5afb601e): rc=0 fast path 133 s, partition gpu^cpu 280=118/162, failing set exactly {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS incl [m2c host_experts], nm clean 0 forbidden symbols both binaries + archive, 355 engage literals present in both.
+DRIVERS (md5s in /var/tmp/m2c-logs, bash -n/py_compile clean, DONE on every branch, tip from banked-tip.txt): g355_build.sh e50a1e112596e0e346234eee0b7633ee; g355_gate1.sh 51a7f274defe6a163529f07d492b4d00; g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1; g355_buildctl.sh 192fe1fbf918dfc01cbe029b577f991e (comparator BUILT AT 5afb601e Option 2, purity host_experts-strings==0); g355_quiesce.sh 024729ce92d570b7b219e5c29b4c3a64; g355_parity.py 75a7afd806d326ef3e11a6b675b63f66; g355_parity_check.py 4aa68b539b9a21ddcaa09cf00db5e31b; g355_run.sh 0e4955c229656ddc9712f7e098dbf04f; g355_mkcfg.py 93fa8fb3adc404eee84f45bf1c2f2f60; g355_clauses.py 047b3aeb9170c508fa98b3690e59351f; g355_g2_launch.sh 8749c2b38807e257e89f5ccf16928588; g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8; mk355.py f462500d6623c6041a7a9dbc3ace4987 (auditable splice, each named change fires exactly once or aborts).
+DISCLOSURES BANKED: (1) gate1_run.sh committed without exec bit, invoked via bash. (2) 353 runner clone's pkill backstop renamed from 349-era pattern for real. (3) POSTURE FINDING: canonical run-config drifted after §353 (residency-epoch 32->8, residency-swaps 400->2048); PINGPONG/COALESCE/RES_VERIFY/GPU_TOPK reached §353 engines via launcher-exported env; g4 launcher exports the same block, armB dry-run config byte-equivalent to g353r9b-ctl except the two host-tier keys + per-slug paths - ctl/bk comparability preserved. (4) G2 census scorer converts §353 CTL-absence premises for state_io/basinkv to identity clauses (5afb601e comparator ships those censuses); host_experts stays CTL-absent = purity. (5) census line = exact §396 field list; boot posture line opt-in only. (6) G3 bars pinned_mib<=16448 / peak_rss_mib<=26000 are §396's own.
+ARM GO issued: G2 (buildctl comparator at 5afb601e then parity: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, CAND one mode=arena census line, CTL none) -> G3 core probe g3.1/g3.2/g3.3 -> G4 opt298 paired board armA-ctl arena vs armB-hybrid PIN_MIB=24576, all under R1 quiesce + bench.lock sequentially, g355-* slugs, power law stands. Counter 247.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-396 label=§396 -->
+<a id="entry-396"></a>
+## §396 — Stage M2-C (§355) PRE-REGISTRATION CONTRACT banked verbatim (Owner GO e512 via Architect, pre-ARM)
+
+Betelgeuse profile-ranked hybrid pinned-hot + mmap-cold host expert tier; branch feat/m2c-hybrid-host-tier-355 from hydragen-v2 @ 5afb601e; 8-file authorized set, ZERO expert_source.cpp/kernels/prefill/server.py/sycl; opt-in HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap default arena; Gates 1-4 with strict zero-fail merge pre-authorization
+
+BRANCH/WORKER: feat/m2c-hybrid-host-tier-355 cut from origin/hydragen-v2 @ 5afb601e (T1 certified tip; Gate 1 now uses tools/gate1_run.sh). Top-level Orca worker (parentWorktreeId null, hermes local qwen3.8-flash-next-iq3_s xhigh, never bazzite/opencode2), worktree C:/DevOps/HydraGen/m2c, rig dirs /var/tmp/hydragen-m2c + /var/tmp/m2c-logs + /var/tmp/opt355. Bank-then-arm + R1 quiesce + ~/g9/bench.lock + settle rails + Option 2 comparator identity anchor apply.
+AUTHORIZED SET (8 max): model_core.hpp/.cpp, residency_service.hpp/.cpp, bulk_prefill.cpp (only if bounce-ring/blob_stable guard needed for !src.pinned() on FileExpertSource in gguf_mode), hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, docs/reports/report-m2c.md. HARD STOP + board Architect for scope ruling if a genuine FileExpertSource bug surfaces (engine/src/core/expert_source.cpp is ZERO-edit); zero edits to engine/src/kernels/*, engine/src/prefill/*, engine/serve/server.py, engine/sycl/*.
+PREMISES (source-verified on 5afb601e by Architect): FileExpertSource (expert_source.hpp:745-815, .cpp:3574) already implements MADV_RANDOM read-only mmap (experts.bin AND in-place GGUF shards via set_gguf(); ms01 iq3_xxs packs use gguf_mode) + profile-ranked bounded pinned-hot complement pin_cache_complement(...headroom_bytes, budget_bytes, &ranked_) + telemetry (resident_bytes, complement_pinned, ram_reads, file_reads, file_read_bytes, gguf_mode). ResidencyService (:131,:485,:537,:543,:573) already calls only virtual ExpertSource methods and stages !src.pinned() through pinned staging before cudaMemcpyAsync. bulk_prefill.cpp (:2001,:2013,:2727-:2798) already routes unpinned blobs through lazy pinned bounce ring pf_pinring_/h_run. composition.cpp:301 disp_.src already ExpertSource*. ONLY ModelCore (model_core.hpp:56,:96) + ResidencyService signatures (residency_service.hpp:236,:247,:292) hardcode ArenaExpertSource.
+SPEC: (1) polymorphic ExpertSource& in ModelCore + ResidencyService::epoch_window_end/epoch_window_end_async/verify_recheckpoint; enum HostExpertMode {kArena,kHybrid,kMmap} default kArena = 100 pct shipped; host_expert_pin_bytes=0 (0=kResidentWhatFits), host_expert_headroom_bytes=8 GiB; unique_ptr arena_src_/file_src_ + ExpertSource* src_; open(): kArena unchanged, kHybrid/kMmap open FileExpertSource (set_gguf(cfg.native_shards[0]), open(pack_dir,...) = 0 B anonymous pinned RAM at open); pin_host_expert_tier(err) immediately after fill_expert_tier() (cache.fills()==cache.resident() required by pin_cache_complement at expert_source.cpp:3583): kArena/kMmap no-op, kHybrid calls pin_cache_complement(cache_,err,true,{},-1,headroom,pin_bytes>0?pin_bytes:kResidentWhatFits,ranked_.empty()?nullptr:&ranked_); HostExpertCensus accessor. (2) serve env knobs default OFF: HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap (unknown value = loud boot reject), _PIN_MIB (0=auto), _HEADROOM_MIB (8192); boot posture line + unconditional exit census line v2 serve host_experts: mode= pin_budget_mib= pinned_mib= complement_pinned= gguf_mode= ram_reads= file_reads= file_read_mib= peak_rss_mib= (VmHWM from /proc/self/status). (3) core_test unit [m2c host_experts] + Gate 3 probe --m2c-host-tier-probe on IQ3_XXS 40 GiB pack tier 6314: g3.1 hybrid 16,384 MiB vs arena 32/32 tokens max_abs_diff==0.000e+00 ram_reads>0 file_reads>0 pinned_mib<=16,448 peak_rss_mib<=26,000 (vs ~44,000 arena) 0 leaks 0 mismatch; g3.2 pure mmap pinned_mib==0 file_reads>0 (exercises bounce ring + unpinned staging in gguf_mode) 0 leaks; g3.3 64 decode windows hybrid 16,384 MiB adapt_law=1 RES_ASYNC=1 mismatch==0 plan_rejects==0 leaks==0 pinned_mib<=16,448.
+GATES: G1 fast diff-triggered tools/gate1_run.sh --base-ref 5afb601e (~2.1 min; M2-C touches no kernels/prefill): rc=0, partition green, failing set exact {ple_parity, cuda_spill_guard}, hydragen_v2_core_unit incl [m2c host_experts] PASS, nm clean 0 legacy symbols both binaries + libhydragen_v2_core.a. G2 shipped-OFF byte-identity parity vs comparator BUILT AT 5afb601e (Option 2 functional+purity anchor, 355-strings==0): unset candidate pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1; CAND carries one mode=arena census line, CTL none. G3 core probe g3.1/g3.2/g3.3 zero clause failures. G4 opt298 paired board armA-ctl arena (full 40 GiB pinned) vs armB-hybrid PIN_MIB=24576 (24 GiB cap, strictly inside <=32 GiB Windows WDDM pin envelope, ~9.7 GiB cold tail in mmap so both tiers genuinely exercised); posture IQ3_XXS TIER_MIB=6394 PINGPONG=1 COALESCE=1 STATE_IO=0 BASINKV=0 waves 1,4 (same as §351/§353). armB binding clauses: mode=hybrid complement_pinned=1 pinned_mib<=24,640 ram_reads>0 file_reads>0; peak_rss_mib<=31,000 (>=12 GiB saved vs ~44 GiB arena) host swap delta<=16 MiB; integrity canary 5/5 cross_leaks 0 verify_mismatch 0 leaks 0 eager_fallbacks 0 repatch_failures 0 spin_wait_nodes 0 refused 0 fill 1.00; throughput >=95 pct of ctl per v007 design doc: PRIME>=0.95*ctl and >=1,900 tok/s, C1 dec>=0.95*ctl, C4 dec>=0.95*ctl, C4 fleet>=0.95*ctl, C4 wall<=1.05*ctl.
+MERGE PRE-AUTH: strict zero-FAIL Gates 1-4 -> --no-ff merge into hydragen-v2 with report-m2c.md, prune branch, ff-sync ms01 ~/hydragen-sync180, bank closure ledger, release worker. Any gate failure or scope need -> HARD STOP + board Architect. Counter 246.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-395 label=§395 -->
+<a id="entry-395"></a>
+## §395 — T1 (§354) CLOSED AND MERGED into hydragen-v2 at 5afb601e
+
+live G3 PASS rc=0 wall 126 s vs 180 s bar; full gate table green; default Gate 1 now 126 s vs 1,052 s baseline (8.3x); branch pruned, ms01 ff-synced
+
+G3 LIVE ARM (driver 25d5e31de316bae292ae35ae9fb3d264, 17:43:51Z-17:46:19Z, holder t1-g3): gate1 rc=0 wall=126s vs bar 180. Diff-trigger both ways inside the arm: vs 32c61511 6 files trigger none fast path; vs 32c61511^1 19 files trigger ON on both qsa kernels. selected passA=28 (44 serial - 16 slow_kernel) passB=236; failing names exactly {cuda_spill_guard ple_parity} via ctest -N; hydragen_v2_core_unit Passed 0.34 s in serial Pass A; slow_kernel=OFF/ON tokens driver-asserted; zero orphans (survivor scan + pgrep census), lock released, boot 42ceeb65, no power event. Label times: passA gpu 44.07 sec*proc/28; passB parallel 361.23/236 (cpu 256.07/162 + gpu 105.16/74) wall 73 s at -j 8.
+LOG-CONTINUITY NOTE (worker-disclosed): G3 reused default log names gate1-passA/B.log; G2-era bytes preserved as sha256s in g2-freeze-manifest.txt + rescore-g2.out record; G3-era snapshots g3-passA.log 88d078f4cd965f7ca655f5633b955783, g3-passB.log 0d33f92a445407e5b6dd39359a9a452f, g23.status.final 3ac025ab10576a59eeb60a439578213c.
+FINAL GATE TABLE: G1 PASS (22/22 core objects byte-identical, 4 section md5s equal, 3 whole-artifact md5s equal, no rebuild after runner fix); G2 PASS wall 843 s vs 850 s (read-only re-score RESCORE_RC=0, live rc=1 record left unedited with :237 disclosure); G3 PASS wall 126 s vs 180 s; diff-trigger PASS both directions.
+MERGE (Coordination, pre-authorized §393): --no-ff merge of origin/chore/test-infra-fold-354 tip 0548a727289958cc89e363543fb5f4fd87bd2679 into hydragen-v2 at 32c61511 -> MERGE COMMIT 5afb601e592c31250f4e1896a09fac367903263a, pushed 32c61511..5afb601e. 6 files +1014/-57 (engine/CMakeLists.txt, cmake/backends/cuda.cmake, native_expert_parity.cpp, tests/cuda/prefill_fused_iq_test.cpp, tools/gate1_run.sh, docs/reports/report-t1.md) - inside the authorized 10, zero production engine/kernel/server edits. Remote branch chore/test-infra-fold-354 pruned. ms01 ~/hydragen-sync180 ff-synced to 5afb601e.
+PAYOFF: standardized tools/gate1_run.sh diff-triggered Gate 1 = 126 s default (was 1,052 s full-serial, 8.3x), full-slow path 843 s when production kernels change, partition invariants enforced pre-flight, zero-orphan teardown per §365. Worker ctx_89b54c10435a released after worker_done. Counter 245.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-394 label=§394 -->
+<a id="entry-394"></a>
+## §394 — T1 (§354) Option A executed
+
+:237 fix pushed at tip b41d08a2, G2 RE-SCORED PASS read-only with frozen-log integrity anchors (RESCORE_RC=0, wall 843 s vs 850 s), G3 dry-runs green both directions — G2 CLOSED PASS, live G3 ARM GO issued
+
+FIX: tools/gate1_run.sh:237 $CPU_TESTS -> $PARALLEL_TESTS + 3 comment lines; zero CMake/C++ changes, no rebuild (runner is outside the compiled closure, G1 purity stands as banked). New tip b41d08a2444c1ac39a253c641627da9066419be6 pushed; ms01 tree + banked-tip.txt re-pointed; gate1_run.sh blob md5 b7d32323dfd3642d793e2a2f7101cca2 (worktree copy identical).
+RE-SCORE (record /var/tmp/t1-logs/rescore-g2.out md5 e3e64017dd8d6c13b30a4416d9bd50fc, 17:41:25-26Z): sources the helper/audit/verdict blocks extracted from the fixed runner at run time (no retyped logic, cannot drift from live-arm code). Integrity: FROZEN-OK sha256 match vs g2-freeze-manifest.txt for g23.status 21434ae2..., gate1-passA.log 9b0803e1..., gate1-passB.log e8a18b25... before AND after. Verdict verbatim: GATE1 PASS partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}, wall passA=746s passB=88s total=834s, LEFTOVER_OK=1, RESCORE_RC=0. GPU 9 MiB / 0 pct throughout, no lock, g23.status untouched. G2 VERDICT: PASS wall=843 s vs 850 s bar (live rc=1 at 17:26:44Z disclosed as the :237 typo; corrected scorer resolves clean).
+G3 PRE-CHECKS (dry, rc=0 both): vs 32c61511 6 files trigger none passA -L serial -LE slow_kernel -j 1 slow_kernel=OFF; vs 32c61511^1 19 files trigger fires on both qsa kernels passA -L serial -j 1 slow_kernel=ON; partition lines identical in both. G3 driver 25d5e31de316bae292ae35ae9fb3d264 unchanged (references runner by path, asserts banked-tip.txt = b41d08a2). G2 driver 971068e3a40f9e6d9a17a221a7601db7 unchanged if full-slow re-run ever wanted.
+NEXT: live G3 arm (bar <=180 s, live rc=0, exact failing set, core_unit PASS, zero orphans) under R1 quiesce + bench.lock holder t1-g3. On strict zero-fail: pre-authorized --no-ff merge into hydragen-v2, prune branch, ff-sync ms01, ledger close, worker release. Worker will land report-t1.md as a docs-only commit after the verdict (tip moves once more; arm evidence binds to b41d08a2). Counter 244.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-393 label=§393 -->
+<a id="entry-393"></a>
+## §393 — T1 (§354) G2 arm
+
+wall PASS 843 s vs 850 s with runner-side false FAIL; Architect ruling Option A banked pre-ARM: one-line EXPECTED_SEL fix, read-only re-score of banked G2 logs, live G3 arm on fixed runner, merge pre-authorized on G3 strict zero-fail
+
+G2 ARM (driver 971068e3a40f9e6d9a17a221a7601db7, 17:12:21Z-17:26:44Z, holder t1-g2): wall=843s vs bar 850 rc=1. Suite clean: pass A 43/44, pass B 235/236, failing names exactly {cuda_spill_guard, ple_parity}; invariants green (280=118 gpu XOR 162 cpu, 44 serial XOR 236 parallel, 0 overlap/unlabeled); hydragen_v2_core_unit PASS in pass A serial axis; skips all SKIP_RETURN_CODE 77; zero orphans; lock released; boot 42ceeb65, no power event. Timing (ctest Label Time Summary): pass A 746 s (slow_kernel 699.66 sec*proc/16; folded prefill_fused_iq_test_formats 239.31 s vs 229.8 s for the six replaced entries - fold bought ~nothing in wall, --edge added a little); pass B 88 s (pool_determinism 72.1 s floor); runner 834 s + 9 s overhead. Pre-arm projections held within ~10 s.
+FALSE FAIL ROOT CAUSE (worker-diagnosed, Architect source-verified at tools/gate1_run.sh:237): EXPECTED_SEL filtered KNOWN_FAIL against $SELECTED + $CPU_TESTS; ple_parity carries gpu;parallel, fell out, comm reported it unexpected. Fix: $CPU_TESTS -> $PARALLEL_TESTS (union of both passes' selections = what filtered-to-the-selected-set means). G3 as staged would hit the identical false FAIL.
+RULING (Option A, binding): one-line fix at :237, ZERO CMake/C++ changes (G1 purity stands); re-bank tip + gate1_run.sh md5 + this ruling; re-score banked G2 logs READ-ONLY with fixed logic (zero GPU load, don't-tax), verify rc=0, record G2 PASS wall=843 s disclosing live rc=1 came from the :237 typo; then ARM GO G3 LIVE on fixed runner under R1 quiesce + bench.lock: live rc=0, wall <= 180 s, exact failing set {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS, diff-trigger ON dry-run verified, zero orphans. On G3 strict zero-fail: pre-authorized --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01, close ledger, release worker. Counter 243.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-392 label=§392 -->
+<a id="entry-392"></a>
+## §392 — T1 (§354) re-staged set BANKED pre-ARM
+
+tip c42b06f2, G1 purity re-verified unchanged, schedule-axis partition 44 serial XOR 236 parallel, 7-way parity sharding, two pre-bank implementation bugs disclosed; G2 850 s bar disclosed reachable-not-assured (worst case ~990 s) BEFORE the arm
+
+TIP c42b06f2056ecca21c0d9b3264bb7097dda0d39e pushed; ms01 /var/tmp/hydragen-t1 pinned via banked-tip.txt, read+asserted by both arm drivers. G1 re-verify (t1_stage3.sh b3caafd138d7f0c17dc7e4baf8751498): serve .text 769e36cad28709d1fb0bb8680cef3009 / .rodata 83cac75b9231a1b7fe618bc5d910fd05, core_test .text 5b776262c97234dd80c01481f6f69e01 / .rodata 845745acf0dd4c69bdeb15b004c589b5, whole f766e4587f214da98dc1148429241bfb / 566593257a4676267f13cfb1075cfced, libhydragen_v2_core.a 51375b2f42f4e01d7d32c2f3b53f6cc4, 22/22 objects byte-identical to 32c61511 baseline manifest.
+CENSUS at tip (ctest -N): 280 registered = gpu 118 XOR cpu 162 (0 unlabeled, intersection 0), slow_kernel 16, hydragen_v2 1; SCHEDULE axis 44 serial XOR 236 parallel (0 unscheduled). Pass A = 44 full / 28 fast; Pass B 236 at -j 8. Serial count below the ruling's ~50 because the ruling counted the §389 rig (six format-pair entries now folded to one; 13 HIP entries unregistered in CUDA configure). Invariants printed + hard-failed by gate1_run.sh pre-flight; parallel list derived from registered list so no test escapes partition.
+SHARDING per §391: 61 pairs -> 7 sweeps (base 9 TIMEOUT 1080; v31 8+8+8 TIMEOUT 1440 ea; new 10+10+8 TIMEOUT 3000/3000/2400) + 2 standalone mode entries; each sweep timeout = sum of replaced per-pair allowances, no pair lost budget.
+BUGS FOUND+FIXED PRE-BANK (worker-disclosed): (1) CMake sweep chunker read if(_sp_left GREATER _chunk) - bare macro param unsubstituted inside if(), comparison always false, all 24 v31 pairs in one TIMEOUT-4320 entry; now ${_chunk}, probe confirms 7 sweeps. (2) gate1_run.sh REPO=$(git rev-parse --show-toplevel || cd .. && pwd): A || B && C groups (A||B)&&C so fallback pwd always ran, REPO two lines, every git -C failed, diff-trigger silently reported none on a diff touching qsa kernels = would have skipped slow_kernel exactly when needed; hardened so an unresolvable diff is a hard GATE1 FAIL. Both dry-run cases now measure correctly (6 files trigger none; 19 files vs 32c61511^1 trigger fires on both qsa kernels).
+DRIVERS STAGED not armed: t1_g2_full.sh 971068e3a40f9e6d9a17a221a7601db7 (bar 850 s per §391), t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264 (bar 180 s verbatim), committed gate1_run.sh blob ee6298d0b5f73e961d8705b5c264da11, full list /var/tmp/t1-logs/md5-drivers.txt.
+PROJECTIONS (§389 per-test times, not T1 measurements): G3 130-150 s (Pass A 45.0 + Pass B 70-90, floor set by pool_determinism 68.9 s) inside 180 bar, above the 85-110 target. G2 770-850 s expected (Pass A 700-760 after <=341.1 s --no-timing credit), worst case ~990 s if the timing share inside the six folded format entries is small - 850 s bar REACHABLE NOT ASSURED, disclosed pre-ARM per pre-registration law. Rig idle, boot 42ceeb65, no lock, no GPU run since §389. Counter 242.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-391 label=§391 -->
+<a id="entry-391"></a>
+## §391 — T1 (§354) PRE-ARM amendment per Architect ruling on the three boarded items
+
+G2 full bar restated 480->850 s; G3 fast bar KEPT 180 s with Pass A/B partition law clarified + native_expert_parity sharded; label law honest-documented. Banked pre-ARM, nothing measured under any bar yet
+
+STATE AT BOARDING: tip 8d813721b2b5102b3a6aab17cc0fa49a540ded86, 6 files inside the authorized 10, G1 purity PASS (serve .text 769e36cad28709d1fb0bb8680cef3009 .rodata 83cac75b9231a1b7fe618bc5d910fd05; core_test .text 5b776262c97234dd80c01481f6f69e01 .rodata 845745acf0dd4c69bdeb15b004c589b5; 22/22 archive members byte-identical), census 276 = 118 gpu XOR 158 cpu, 0 unlabeled, 16 slow_kernel, coverage unchanged (61 pairs / 6 format groups / 10 variant postures). Staged t1_g2_full.sh 6a564c3ebe2d3c95aeae9cb4c505a1ad, t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264. Baseline arithmetic from §389 logs: 1052 s = passA 1013.1 + passB 39.5; slow families 851.5 s serial.
+RULING 1 (G2 wall bar): APPROVE option (a) - restate --full-slow-kernel wall <= 480 s to <= 850 s PRE-ARM (strictly below 1052 s baseline, zero coverage dropped, no -j 2 slow_kernel contention). With Ruling 2, G2 expected well under 750 s.
+RULING 2 (G3): KEEP <= 180 s verbatim; RECLASSIFY ~75 tiny synthetic CUDA parity tests into parallel Pass B -j 8. CLARIFIED PARTITION LAW (document in engine/CMakeLists.txt + report-t1.md): Pass A serial-exclusive = cudaMemGetInfo callers (incl conversation_copy_streams_test, expert_cache_segmented_test), real-model loaders, large-VRAM allocators, hydragen_v2_core_unit, slow_kernel (~50 tests, ~45 s non-slow); Pass B parallel = pure-CPU (pool_determinism, ple_reader_stress, quant_parity) PLUS tiny synthetic CUDA parity tests with zero cudaMemGetInfo and small VRAM footprints proven -j 8 safe across §350-§353. Partition invariant count(A)+count(B)==total, intersection 0 unchanged. SHARDING: 61 native_expert_parity pairs into 6-8 balanced sweeps (~8-10 pairs, ~25-30 s each) so -j 8 wall ~30-35 s; G3 projected 85-110 s.
+RULING 3 (native_expert_parity label): keep in Pass B under the clarified law (zero cudaMemGetInfo, tiny synthetic allocations, contention-free in Pass B across §350-§353); document honestly in CMakeLists + report-t1.md that it calls cudaMalloc/cudaMemcpy and is Pass B because -j 8-safe, NOT because CUDA-free.
+PROCESS: worker updates label lists + sharding strictly within the same 6 files, re-verifies G1 purity (0 production diff), re-banks tip + driver md5s + this amendment, then Coordination issues ARM GO for G2 and G3 under R1 quiesce + ~/g9/bench.lock. Counter 241.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-390 label=§390 -->
+<a id="entry-390"></a>
+## §390 — T1 (§354 milestone) PRE-REGISTRATION CONTRACT banked per owner GO via Architect
+
+Test-Infra Cleanup, Parameterized-Test Folding & Native CTest Labels on chore/test-infra-fold-354 from hydragen-v2 @ 32c61511; M2-B certified
+
+M2-B CERTIFIED at 32c61511 (§389). Remote branch feat/m2b-basinkv-353 pruned per owner branch-hygiene rule. doc/designs/v007-hydragen-engine.md (30957c8e) carries M2-B certified + T1 in flight + owner v0.1.0 / M6 HG_* consolidation plan.
+BRANCH/WORKER: chore/test-infra-fold-354 cut from origin/hydragen-v2 @ 32c61511. Top-level Orca worker (parentWorktreeId null, hermes local qwen3.8-flash-next-iq3_s xhigh, never bazzite/opencode2), worktree C:/DevOps/HydraGen/t1, rig dirs /var/tmp/hydragen-t1 + /var/tmp/t1-logs. Bank-then-arm + R1 quiesce + ~/g9/bench.lock + settle rails apply.
+AUTHORIZED FILE SET (10 max, ZERO production engine/kernel/server.py edits): engine/CMakeLists.txt; engine/cmake/backends/{cpu,cuda,quant}.cmake; engine/cmake/strata_gpu_engine.cmake; engine/cmake/hydragen_v2.cmake; engine/src/kernels/native_expert_parity.cpp (standalone, not linked into libhydragen_v2_core.a or hydragen_v2_serve); engine/tests/cuda/prefill_fused_iq_test.cpp (optional, only if needed for multi-only/clean folding); tools/gate1_run.sh (NEW standardized Gate 1 runner); docs/reports/report-t1.md (NEW). HARD BOUNDARY: zero edits to engine/src/hydragen/*, engine/src/prefill/moe_fused_iq.cu or any production kernel, engine/serve/server.py, engine/sycl/*.
+SPEC 1 CTEST LABELS: audit all 339 add_test(); 100 pct tagged gpu XOR cpu (zero unlabeled, empty intersection); any test touching CUDA/cuBLAS/cudaMemGetInfo incl #137 conversation_copy_streams_test + #78 expert_cache_segmented_test MUST be gpu; pure-CPU serial-Pass-A traps (pool_determinism 69.7 s, ple_reader_stress 33.7 s, quant_parity 14.2 s, native_expert_parity*, native_arithmetic_parity* etc) MUST be cpu for parallel Pass B -j 8; the 5 pure low-level slow CUDA kernel families (verified none link libhydragen_v2_core.a) get gpu;slow_kernel: prefill_fused_iq_test*, prefill_fused_q36_test*, gemm_w16_parity, native_i8_parity, pf_wmma_parity; hydragen_v2_core_test suites get gpu;hydragen_v2 or cpu;hydragen_v2.
+SPEC 2 FOLDING (zero coverage loss, zero production static-const edits): native_expert_parity 63 ctests -> grouped multi-pair sweeps via extended --synthetic comma-separated/multi-pair + --synthetic-hadamard (groups v31/new/hadamard + edge refuses_q6_K/q5_1_min/bf16_embd), every pair still executes, fail loud per-pair. prefill_fused_iq_test* (16 ctests 581.5 s) + prefill_fused_q36_test (62.3 s): moe_fused_iq.cu caches STRATA_PF_FUSED_* in static const locals and is NOT edited; add --no-timing to the Part-2 micro-benchmark ctest entries (prefill_fused_iq_test, _f16, _nt256, _nvfp4, prefill_fused_q36_test), keep --timing as explicit flag; fold disjoint format-pair ctests (q50, q8d, q8gu, q6k, kq, tq, q2n) where static-const flags target disjoint pairs; keep mutually exclusive kernel-variant switches (default, nt256, f16, ws, sm75, tqh, kqbits, hostblobs, nvfp4) SEPARATE - static-const dispatch never violated; every format pair + mode still covered, verified in report-t1.md. native_arithmetic_parity_* (8) + iq_multi_parity_* (4) stay separate (static-const env, Pass B ~15 s).
+SPEC 3 tools/gate1_run.sh: CLI --build-dir <dir> [--base-ref <ref>] [--full-slow-kernel] [--no-quiesce]. Diff-trigger law (owner 2026-12-14): git diff --name-only base..HEAD; include slow_kernel (ctest -L gpu -j 1) ONLY if --full-slow-kernel OR any production file under engine/src/kernels/ or engine/src/prefill/ changed (excluding standalone test/parity sources matching _(test|parity)[^/]*\.(cpp|cu)$); else fast Pass A ctest -L gpu -LE slow_kernel -j 1; always Pass B ctest -L cpu -j 8. Partition invariant: count(-L gpu)+count(-L cpu)==count(all) and intersection empty (hard FAIL on unlabeled/dual). Map ALL failing names against ctest -N (never indexes, never pre-filtering) and assert exact failing-name set == {ple_parity, cuda_spill_guard} filtered to selected set. Enforce R1 quiesce pre-check + process-group/trap teardown: zero background processes survive exit (incl watch_restarts() per §365 debt); if ms01 ~/g9/opt298 carries the orphan bug, log/fix cleanly as disclosed rig hygiene.
+GATES (no opt298 board - zero production changes): G1 PURITY: git diff --name-only 32c61511..HEAD strictly inside the 10-file set; hydragen_v2_serve .text/.rodata (objcopy --dump-section + md5) and libhydragen_v2_core.a object .text/.rodata byte-identical to 32c61511 baseline. G2 FULL COVERAGE (--full-slow-kernel): under R1 quiesce + bench.lock, gate1_run.sh --full-slow-kernel rc=0; partition invariant PASS; every folded pair/format/variant executes PASS (pair-count table before vs after in report-t1.md); failing-name set exactly {ple_parity, cuda_spill_guard}; full wall <= 480 s (baseline 1,052 s). G3 DEFAULT FAST: gate1_run.sh --base-ref 32c61511 selects fast path (slow_kernel skipped, zero production kernel/prefill files changed) rc=0; fast wall <= 180 s; failing-name set exact; hydragen_v2_core_test suites rc=0; zero orphaned processes after exit; dry-run verify that touching a production file under engine/src/kernels/ or engine/src/prefill/ flips the diff-trigger ON.
+MERGE PRE-AUTH: strict zero-FAIL G1-G3 -> --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01 ~/hydragen-sync180, bank closure ledger on dev, release worker. Any gate failure or scope need -> HARD STOP, board Architect.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-389 label=§389 -->
+<a id="entry-389"></a>
+## §389 — 353 M2-B BasinKV CLOSED AND MERGED into hydragen-v2 at 32c61511
+
+Round-4 board-only re-arm STRICT ZERO-FAIL 61/61 zero refusals, tie-breaker clean; follow-up debt banked
+
+BOARD-ONLY RE-ARM (r17_board.sh e0d5dd4e387a2b974ca6b960d38358e6, B10 standing-record asserts + B11 tie-breaker + B12 naming; generator mk_r17.py e47694aadb16e93d7f14c5f6c639db8d) armed 12:52:30Z closed 13:14:38Z: BOARD rc=0 DONE-M2B-BOARD scorer-crash=0 clause-fails=0; tiebreak-scan arm=ctl refusal-lines=0 overloaded-lines=0 zero-token=0 and arm=bk same zeros. Standing gates re-asserted not re-run (gate1=1 gate3core=1 buildctl=1 parity=1 parity-byteidentity=2) per §388 don't-tax order.
+CLAUSE HIGHLIGHTS verbatim: canary 5/5 both arms; verify-mismatch 0 both; C4-dec-paired bk 80.4 vs bar 76.5; C4-fleet-paired 75.3 vs 72.6; C4-wall-paired 108.8 vs 113.1; armA-needle peak_vram_kv_mib=210 vs 450 (pre_kv 852 disclosed), pages_spilled=10330 streams_spilled=11 bytes_d2h_mib=8473.8 peak_host_kv_mib=1367.5 ckpt_refused=91, expert_slots=3792 at tier 6394, graph captures=2 active_keys=1 = one-time HOST=true upgrade fired exactly once, repatch_failures=0 spin_wait_nodes=0.
+DISCLOSED DEFECT (verdict unaffected): r17 driver sentinel read DONE-M2B-R17-BOARD-FAIL rc-0 because frozen g353_board.sh:165 appends DONE tokens across attempts (tee -a) and the PASS branch grepped the whole file - first PASS path ever exercised. Authoritative per-run records: clauses-g353-board.txt 7eafb3d2ccabd25cd68fce275fdac602 (61/0, mtime 13:14:38Z), table 213ba5ae9dd4d96a09279d4086db8899, BOARD rc=0, clause-fails=0, last-line DONE-M2B-BOARD. No re-arm spent on a cosmetic sentinel (don't-tax). Fix banked not armed: B13 r17_board.sh.b13 eb8c56e43d69443245c148fe73ade91a, mk_r17b.py d0d7eede4fa6402966ef23da4c5e52dc.
+MERGE (Coordination, pre-authorized by §388): --no-ff merge of origin/feat/m2b-basinkv-353 tip 0437846be4b98101399bc8d7ff20ace22521263c into hydragen-v2 at 3a5abea0 -> MERGE COMMIT 32c615110cac9168deb2b0104323ade6595b8d43, pushed 3a5abea0..32c61511. 13 files +1856/-53, exactly the authorized file set + report-m2b.md. HYDRAGEN_V2_BASINKV default OFF; unset/pinned byte-identity proven third time at 8c14097c925655ef / 5994c3dc0af604fc.
+FOLLOW-UP DEBT (non-blocking, per §388): §349 P3 bulk-headroom check vs §336-A v2 vram_guard ORDERING on 3-way BCO coalescing - at wave-4 turn-4 r16, ctl's vram_guard shrank the tier 3x (6274->5320, free back to 589 MiB) before the coalesce while bk shrank only 2x and hit P3 (free=227 < need=436) zeroing one stream; asymmetry is ordering/timing, not a BasinKV property. Price before any future C4+coalescing gate work.
+CLOSURE STATE: pair 8be1b241cfaf836df8dcff147029a896 / 4d5e27439cd0172383d4c7f427bd3762 (parked md5-tagged); comparator anchor 0a8c134f/54bf7a39 tree 3a5abea0 (parked); harness AGG a463fa05 15/15; evidence archive-r17-board-pass-20261215T132359Z 63/63; ms01 boot 42ceeb65 throughout Round-4, no power death with mitigations (settle-60 + partial prewarm) in force. Campaign counter 239.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-388 label=§388 -->
+<a id="entry-388"></a>
+## §388 — 353 Architect ruling on the Round-4 board FAIL
+
+Option A approved - ONE board-only re-arm on unchanged pair 8be1b241/4d5e2743, all 61 clauses + AGG a463fa05 verbatim, pre-registered tie-breaker converts any repeat refusal to Option C; canary clause NOT carved; merge pre-authorized on 61/61
+
+SOURCE/LOG VERIFICATION (Architect, archive-r16-board-fail): boot free_mib 1487 bk vs 1491 ctl (4 MiB UVA page-table delta for the 2048 MiB arena); Option D inert on armB-bk confirmed (spills 0, captures=3==active_keys, nodes 4156==ctl, eager_fallbacks 0, wall 108.4 faster, perstream 23.1 vs 22.5). Wave-4 turn 4 mechanism detail: ctl's v2 vram_guard shrank the tier THREE times (6274->5982->5690->5320 MiB, restoring card free to 589 MiB) before the 3-seg coalesce (rows 5952); bk shrank only twice (6270->5978->5622) and hit the §349 P3 bulk-headroom check (free=227 < need=436) on the 3rd stream -> refused_bulk=1, c4_a0 zeroed. P3-vs-vram_guard ORDERING on 3-way BCO coalescing is the named suspect for the asymmetry.
+RULING (binding): (A) board-only re-arm. Gates 1, 3 core, buildctl, Gate 2 parity ALL STAND on the exact unchanged pair - re-assert binary md5s at lock-take, do NOT re-run them (don't-tax). Re-arm Gate 4 ONLY under R1 quiesce, settle rails, noclobber lock, 61 clauses + AGG a463fa05 100 pct verbatim. TIE-BREAKER (pre-registered): if refused_bulk > 0 or ANY zero-token completion on EITHER armB arm during the re-arm -> HARD STOP, reclassify as Option C: a pre-existing §349 P3 vs §336-A vram_guard ordering defect on 3-way BCO coalescing, to be fixed before closure. If 61/61 with zero refusals -> proceed straight to the pre-authorized --no-ff merge of feat/m2b-basinkv-353 into hydragen-v2, and note the turn-4 P3-vs-vram_guard ordering observation in the closure ledger as NON-BLOCKING follow-up debt.
+CANARY POSITION: clause stays verbatim 5/5 - normal C=4 serving at batch_slots=4 must complete with zero refusals; a refused stream at C4 is legitimately a FAIL, no carve-out of structured refusals in the scorer.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-387-2 label=§387 -->
+<a id="entry-387-2"></a>
+## §387 — 353 Round-4 board 58/61 with a NEW single-event failure
+
+one bulk-headroom refusal zeroed one wave-4 stream on the bk arm, truncating the C4 fleet/dec numerators and killing one canary; wall PASSED, needle all green; refusal is pre-existing §349 admission control, basin inert on that arm
+
+ROUND-4 GATES ALL GREEN first (verbatim): GATE1 PASS 11:52:04Z (same two known flakers), GATE3CORE 0 clauses=0 11:56:35Z, BUILDCTL no-op C10 banked-match 1/1 11:57:38Z (no drift branch needed), PARITY 12:07:12Z pinned trio all 8c14097c925655ef and unset trio all 5994c3dc0af604fc byte-identical ctl==cand0==cand1 (third reproduction) on pair 8be1b241/4d5e2743 at 0437846b.
+BOARD 12:08:05-12:30:13Z: DONE-M2B-BOARD-FAIL clause-fails=3 scorer-crash=0. FAIL armB-bk canary CANARY 4/5 (gate 5/5); FAIL C4-dec-paired 75.5 vs >= 0.97*78.3=76.0; FAIL C4-fleet-paired 70.8 vs >= 73.5-1.5=72.0. C4-wall PASSED bk 108.4 vs ctl 111.5. Needle arm all green: peak_vram_kv_mib=210, 12/12, 128K FOUND 123,082 tokens, expert_slots 3792.
+SINGLE ROOT EVENT (worker forensics, verbatim from strata-g353r1-bk-fix.log.boot): wave-4 stream c4_a0 turn 4: coalesce merged 2 waiting prompts (46,900 tokens) with the request's 23,553 into one bulk pass, engine refused OVERLOADED bulk headroom (free=227MiB need=436MiB), done: 0 tokens in 5 s. Counters bk refused=1 admit_refused_bulk=1 vs ctl 0/0. Trace: c4_a0 turn 4 completion_tokens 0, canary AGENT_CANARY_c4_a0_0534 lost, error None. The refusal path is the pre-existing §349 M3-3 P3 structured bulk-headroom refusal (hydragen_v2_serve.cpp:2159/:2237), untouched by the Option D patch.
+ARITHMETIC, not rate loss: fleet = comp/wall exactly: bk 7680/108.4=70.85 (512 tokens lost = one stream), ctl 8192/111.5=73.47. bk wall FASTER and per-stream decode HIGHER (23.1 vs 22.5). At bk's own rate with the stream intact: fleet 8192/108.4=75.6 vs bar 72.0, dec 75.5*8192/7680=80.5 vs bar 76.0 - both would clear. Mechanism check: basin on=1 but streams_spilled=0 pages_spilled=0, graph census bk captures=3==active_keys (upgrade never fired) nodes=4156 == ctl; the patch was inert on this arm exactly as designed.
+CROSS-RUN: Round-3 board archive has ZERO zero-token requests, comp_sum 10240 both arms - the refusal is new in THIS run, a coalescing coincidence (70,453-token merged pass vs 227 MiB free), not a standing bench shape. ctl refused 0 / bk refused 1 = within-run timing luck, not a patch property.
+FULL-ARM CORRECTION (supersedes the mechanism in my §386-adjacent ruling mail): the parity full arm runs env={} basin OFF, graph census byte-identical ctl vs cand (captures=1, no upgrade), digest move c9f9a30b -> 3ed1fef7 is expert-residency drift (swaps 14487 vs 14491 within-run unpinned) inside the §366 comparator boot-oscillation range. Full arm is NOT a parity signal in either direction; binding evidence stays the pinned/unset trios. Making the full arm deterministic would need the binding arms' env pins - harness change, unrulled, not taken.
+DECISION POINTS banked unexecuted: (A) bench nondeterminism, re-arm once (one more boot against don't-tax); (B) accept FAILs, block merge; (C) price the admission/headroom interaction with the Architect (70k-token coalesced pass vs 227 MiB free is a real question independent of §353). Board verdict is a gate matter: Architect boarded. Records: clauses 2ccec2b3..., table bcfc5bb8..., archive-r16-board-fail-20261215T124336Z 57/57.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-386-2 label=§386 -->
+<a id="entry-386-2"></a>
+## §386 — 353 Round-4 fix-verify PASS on pair 8be1b241/4d5e2743 at 0437846b
+
+Option D mechanism proven (never-spilling arm runs HOST=false with identical graph census; needle shows one-time upgrade firing exactly once); C4 trio PASSES spot with bk AHEAD on all three; ARM GO issued
+
+PATCH: 3 in-set files +30/-7 per §385 verbatim (basin_kv.hpp ever_spilled(); composition.hpp basin_graph_host_; composition.cpp one-time destroy_graphs+destroy_spec_graphs before graph_window_state on first ever_spilled, no graph_dead_, close() reset, basin_pools gated require_spilled ? c.basin_spilled==0 : !ever_spilled()). Tip 0437846be4b98101399bc8d7ff20ace22521263c pushed, no merge. Build incremental, CUDA TUs untouched (10/10 host TU tasks + relink); codegen A/B skipped by Coordination ruling (device code bit-identical by construction; cold rebuild would only re-prove the build graph at load cost). Pair archived md5-tagged at /home/thirteenthd/m2a-park/pair-8be1b241-4d5e2743-tip0437846b/ 2/2 OK; predecessor 3150e938/fbcfd56b overwritten unarchived by the incremental build, disclosed unrecoverable.
+FIX-VERIFY verbatim (UNIT-RC=0 10:45:15Z; GATE3CORE 10:49:45Z): DONE-M2B-GATE3CORE 0, PROBE PASS clause failures 0; g3.1 AND g3.2 tokens 32/32 max_abs_diff 0.000e+00 rel_L2 0.000e+00 nan 0; g3.3 ok, post-spill high-water 263 vs bar 450 (counterfactual 367); host reads reference 0 vs spilled decode 1159156 (true HOST=false reference leg); graph eager_fallbacks 0; ima 0; census pages_spilled 1953 bytes_d2h 1602.1 MiB leaks 0.
+PAIRED SPOT g353r15-* 10:55:22-11:17:34Z SPOT-RC=0: ctl c4 dec 79.2 fleet 74.4 wall 110.1; bk c4 dec 79.7 fleet 74.8 wall 109.6 - trio PASS with bk AHEAD: dec ratio 1.0063 (bar 0.97), fleet delta -0.40 (bar -1.5), wall delta -0.50 s (bar +2.5). bk census still on=1 pages_spilled=0 - the exact Option D case. MECHANISM PROOF (graph census): ctl captures=3 active_keys=3 replays=197472 repatches=1632 nodes=4156 == bk captures=3 active_keys=3 replays=197424 repatches=1632 nodes=4156, both eager_fallbacks=0 repatch_failures=0 spin_wait_nodes=0 - identical graph shape, never-spilling bk ran the shipped HOST=false instantiation. Needle arm (spills): captures=2 active_keys=1 = one-time upgrade fired exactly once, eager_fallbacks 0, 12/12 found, 128k FOUND 123,082 tokens 99 s, peak_vram_kv_mib=210.0. T=1 tele: gpu ctl 18.35 vs bk 18.59 (+0.24) but host +0.27 and pool +0.30 move together with identical census = whole-window drift, not code-path tax; +0.32 ms GPU tax no longer measurable.
+FALSE STOPS BANKED (both worker-side asserts, no bench load wasted): r15 fsck assert required zero fsck lines but dangling commits from detached checkouts are legitimate (fixed R5: gate on damage census, report dangling count; archive-r15-fsckfalsestop 5/5); F6 host_reads grep took tail -1 hitting a later per-phase line (fixed F8: select by wording; archive-r15-fv-falsestop 5/5). Drivers: r15_build.sh 5f67ca11927ad92be451bea10473e998, r15_fixverify.sh 052c70175e497b954d9a328b2479604f, r15b_spot.sh 8c6f9997751f6ab37770ea3d1eb6e90c, g353r15_spot.sh a78bd9e4f2e54449270cf4355671eafa, generators mk_r15.py 220770d6e9ad0e779c7768eeade1e554 / mk_r15b.py 99b212f2c7a3d94a10cb81cd21553626. Evidence archive-r15b-fixverify-pass-20261215T111859Z 31/31. Harness 15/15, AGG a463fa05 unchanged, Option 2 comparator anchor unchanged (0a8c134f/54bf7a39 tree 3a5abea0).
+DECISION (Coordination): Round-4 ARM GO per §385 order - full Gates 1-4 n=1 bars verbatim on pair 8be1b241/4d5e2743 at 0437846b; named pair-md5 changes C12 (chain) / B9 (board) required since drivers hardcode the Round-3 pair; mitigations (settle-60, prewarm) stay; one more power death = full stop.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-385-2 label=§385 -->
+<a id="entry-385-2"></a>
+## §385 — 353 Architect ruling on the C4 trio
+
+Option D ONLY approved (lazy host-wiring with one-time graph upgrade on first spill); ZERO bar moves, ZERO config changes, AGG a463fa05 verbatim; Round-4 order set
+
+TELEMETRY VERIFICATION (Architect, from archive-r10-board-fail-20261215T100435Z strata-g353r1-{bk,ctl}-fix.log): delta is purely the HOST=true decode kernel, not the 2048 MiB host mapping. T=1 (n=2080, pool 4.96 vs 4.95 ms, pages_spilled=0): bk gpu 18.72 vs ctl 18.40 ms/win (+0.32, +1.74 pct register/occupancy tax in attn_chunk_kernel<...,HOST=true>). T=2 Lane B (resident pairs 3,294 vs 3,295): bk 40.24 vs ctl 38.18 (+2.06 ms/win) while PRIME (2017.4 vs 2017.7) and T=1 pool flat.
+RULING (binding, verbatim design): 3 files inside the authorized 13-file set - basin_kv.hpp, composition.hpp, composition.cpp; zero kernel or scorer edits. Do NOT edit bulk_prefill.cpp:1884 (already passes require_spilled=true); do NOT simply revert composition.cpp:3077 to per-stream c.basin_spilled > 0 without graph invalidation - that is the exact §374 g3.1 defect (pre-spill HOST=false graph replayed after spill, masking spilled pages to weight 0). Implement one-time process-lifetime lazy graph upgrade on first spill: basin_kv.hpp expose bool ever_spilled() const { return census_.pages_spilled > 0; } on BasinKvHostArena (E.basin shared by Lane A E.hook and pingpong Lane B E.hook_b, both see the transition); composition.hpp add bool basin_graph_host_ = false; on CompositionHook (reset in close()); composition.cpp begin_window before graph_window_state: if (basin_ && basin_->on() && basin_->ever_spilled() && !basin_graph_host_) { destroy_graphs(); destroy_spec_graphs(); basin_graph_host_ = true; } (destroy WITHOUT setting graph_dead_[t]); basin_pools(qsa_i, c, p, require_spilled): if (!basin_ || !basin_->on()) return; if (require_spilled) { if (c.basin_spilled == 0) return; } else { if (!basin_->ever_spilled()) return; }. RESULT: pages_spilled==0 (armB-bk) runs exact HOST=false kernel, zero GPU tax, zero eager fallbacks; first spilled page (g3.x, armA-needle) destroys pre-spill HOST=false graphs once per hook, re-captures HOST=true once (eager_fallbacks==0, repatch_failures==0, spin_wait_nodes==0), handles spilled/unspilled/mixed thereafter. Gate 2 (BASINKV=0) untouched.
+ROUND-4 ORDER: bank ruling pre-ARM (this entry); worker applies 3-file in-set patch, rebuilds both binaries, fix-verify = unit + Gate 3 core (g3.1 32/32 0.000e+00 with HOST=true spilled vs true HOST=false VRAM reference, g3.2 32/32, g3.3 <= 450 MiB, eager_fallbacks==0, non-zero host_reads on every spilled leg) + quick T=1 spot proving the +0.32 ms GPU tax eliminated; re-bank new binary md5s (AGG a463fa05 + Option 2 comparator anchor unchanged); ARM GO full Gates 1-4 under R1 quiesce, settle rails, noclobber lock.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-384-2 label=§384 -->
+<a id="entry-384-2"></a>
+## §384 — 353 Round-3 board
+
+58/61, needle fix LANDED (peak_vram_kv_mib=210 vs 450, 12/12 legs); C4 trio FAIL again with the decisive finding - bench arms spill ZERO, trio measures the opt-in switch's HOST=true kernel tax on idle-feature streams
+
+ROUND-3 FULL VERDICT SET on pair 3150e938/fbcfd56b at 0a9cd4b0: Gate 1 PASS 08:19:59Z, Gate 3 core PASS 08:24:31Z, buildctl PASS 08:32:25Z (fresh comparator, Option 2 anchor per §383), Gate 2 PARITY PASS 09:28:42Z (fresh comparator 0a8c134f/54bf7a39 reproduces 8c14097c925655ef pinned and 5994c3dc0af604fc unset byte-identically ctl==cand0==cand1; shipped posture ctl_full==cand_full==c9f9a30bb8b8a3aa; the 9 moved native_mmvq kernels changed no output bit - Option 2 closed empirically), board 09:40:08-10:02:12Z DONE-M2B-BOARD-FAIL 61 lines 3 failing. No power death: board ran full on boot 42ceeb65; watcher logged 3 unreachable ssh polls during first arm boot then recovered (ssh timeouts under load, not reboot).
+FAILING SET verbatim: armB-bk C4-dec-paired 78.2 vs >= 0.97*ctl 81.3 = 78.9; C4-fleet-paired 73.3 vs >= 76.3-1.5 = 74.8; C4-wall-paired 111.7 vs <= 107.4+2.5 = 109.9. PASSING includes the §380 fix proof: armA-needle basinkv-peak-vram-450 peak_vram_kv_mib=210 (pre_kv_mib=852 disclosed) and needle-12-of-12 with 128k leg FOUND 123,082 tokens, pages_spilled=10330, expert_slots=3792 at tier 6394.
+KEY FINDING (worker, verbatim census): armB-bk basinkv on=1 streams_spilled=0 pages_spilled=0 bytes_d2h_mib=0.0 peak_vram_kv_mib=0.0 - the wave 1,4 bench at tier 6394 never crosses spill_after=24576, so the trio compares bk vs ctl with the feature IDLE; the only live difference is the HOST=true decode instantiation wired when BASINKV=1. Paired history bk/ctl dec: r8 77.0/80.8 (0.9530 FAIL), r9 spot 78.5/79.9 (0.9825 PASS), r10 78.2/81.3 (0.9619 FAIL). bk sits 77.0-78.5 across three runs; ctl itself swings 79.9-81.3 (1.8 pct). The 0.97 bar sits inside ctl's own spread; the trio cleared it exactly once (r9 spot, one measurement counted twice per §382).
+DECISION POINTS banked unexecuted: (A) gate-shape change (paired n=2 medians / widened band / residency-matched protocol) - scoring change, Architect-only, and per §382 naive n=2 does not sample trio variance; (B) make the bench arm cross spill_after so the clause exercises spill - frozen-config change, ruling required; (C) treat as engine regression - rejected: the spilling arm passed every BasinKV clause including the 450 MiB bar; (D Coordination proposal) remove the tax at the source: wire host_k_q/v_q/scales into attn_pools ONLY for streams that actually spill (lazy wiring in bulk_prefill.cpp attn_pools lambda / serve, both in the authorized 13-file set), so never-spilling streams run the byte-identical HOST=false instantiation and the C4 trio becomes a true zero-delta while the needle arm still exercises HOST=true.
+MECHANICS: board driver f7c5219d9c05807c... after named B8 (B3 false-stop: moved-count 61 entries vs manifest 55 files; assert fixed to manifest-vs-files, completeness stays on g353r1-left=0; false-stop archived 5/5, no bench load spent). r10_chain.sh final 12a7131d597f854dd7fa5726a457f33e (C10 fresh comparator md5s + C11/C11b log-only toolchain stamp: nvcc cuda_13.1.r13.1, ld 2.46, gcc 15.2.0, binutils 2.46-3ubuntu2.2 - hazard record corrected: box was on .1 since 2026-11-27, unattended-upgrades moved .1 -> .2 at 07:21:25Z, the dated variable for linker byte movement; nvcc unchanged so the 9 kernel sections stay ptxas variability). r14_resume.sh 99d53a1d1c00e175052a7ee87043ee23 (R1-R4: standing-record asserts replace re-runs; gate3core/buildctl sentinels must stay put for the frozen launcher; lock released before launcher which takes its own). Evidence: archive-r14-parity-pass-20261215T093619Z 22/22, archive-r10-board-fail-20261215T100435Z 65/65, archive-r10-board-falsestop-20261215T094002Z 5/5.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

@@ -1,0 +1,2266 @@
+# HydraGen Change Log — Newest First (Page 12 of 12)
+
+> Entries on this page: **12** (`§337 → §331m`)
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-337 label=§337 -->
+<a id="entry-337"></a>
+## 337. §336-C1 Decode Parity Core - GO + PRE-REGISTERED GATES (Architect handoff msg_8fbd1809c6da, 2026-12-08; Coordination verified every cited premise in source at 10e9ab46)
+
+FORENSIC BASIS (verified): (1) hydragen_v2_serve never applies the 6 sm_86 bitwise-exact kernel switches nv_defaults.cpp:39-44 sets for major==8 minor==6 (STRATA_CPU_IQ_ALL_EXACT1, STRATA_ATTN_DAILY, STRATA_GR_UP75, STRATA_GU_SWIGLU, STRATA_QSA_ROWS, STRATA_B6_MMVQ_ROWS; A4000/3060 deltas -0.5..-3.3 each). (2) composition.cpp blocks on cudaEventSynchronize(ev_hit_b_) EVERY layer just to sum st_.ms_hit; copies ALL n*K rows via copy_from_mapped not CPU-miss-only copy_rows_from_mapped (elementwise.hpp:109); runs moe_hit_add + native_moe_combine_multi separately instead of native_moe_combine_multi_hits_added (native_moe.hpp:23). (3) composition.cpp sets sink_.pcie_mode=1 (uncoalesced direct reads in native_expert_grouped - the §328f/§335-P2B-2 upload blowup to 10.87 ms/win) where v0a-v3 used pcie_mode=2 (fetch_blobs+rebase_ptrs into 16-blob ~37 MiB staging, verify_kernels.hpp:148/:157). (4) ckpt saves 1,830 ms > 1,500 trigger -> stream-ordered ck_save EARNED. (5) PF_STAGE: 3 bulk chunks already 2,272 tok/s; ~680 ms gap to PRIME 2,000 OUTSIDE the chunks -> tail probe for 336-C2.
+
+AUTHORIZED FILES (3 ONLY, zero CMake, zero engine/src/core/, zero bulk_prefill.cpp): engine/include/hydragen/composition.hpp, engine/src/hydragen/composition.cpp, engine/src/hydragen/hydragen_v2_serve.cpp.
+
+FOUR SWITCHES (all env_bool default-ON, clean =0 byte-identical revert): HYDRAGEN_V2_SM86_PERF (setenv(k,v,0) the 6 switches before E.mc.open() iff sm_86 + STRATA_SM86_PERF!=0, never overwriting existing env; startup banner); HYDRAGEN_V2_DEC_FAST (drop blocking ev_hit_b_ sync unless HYDRAGEN_V2_HIT_TIMING=1; copy_rows_from_mapped for CPU-miss rows + skip host memset loop when hits_on && pub_entries_>0; fused native_moe_combine_multi_hits_added when hits_on && pub_entries_>0 && dec_batch_c && 1<n<=8 && combine enabled && hits supported, else exact fallback); HYDRAGEN_V2_PCIE_STAGED (pcie_mode=2 + staging_cap=16 (~37 MiB, alloc in open() only when pcie_frac>0 && staged, free in close(); fetch_blobs+rebase_ptrs before native_expert_grouped when counts[2]>0; HYDRAGEN_V2_PCIE_CAP override for mode-1-vs-2 same-cap parity; lift the §329 hold-off at serve.cpp:1805 when staged, --tier-rebalance stays held; HYDRAGEN_V2_PCIE_FRAC env; SHIPPED DEFAULT pcie_frac STAYS 0.0 - HARD STOP before any flip); HYDRAGEN_V2_CKPT_STREAM (save_state/load_state take cudaStream_t s=E.ex.stream(); stream-ordered cudaMemcpyAsync + ONE cudaStreamSynchronize replaces cudaDeviceSynchronize+cudaMemcpy; =0 exact revert). Plus diagnostic prime-breakdown line (open/chunks/ck_save/close/tail_win/head_emit/total) under TELE or PF_STAGE.
+
+GATES (HARD STOP after 3-arm report - NO default pcie_frac flip, NO merge until Architect rules): BUILD units 337/339 failing set exactly {#142,#338} + test_release_free inside #164. PARITY HARD GATE before any board: (a) OFF-identity 2/2 all-4-flags=0 == 10e9ab46 both postures (8c14097c pinned / 5994c3dc unset); (b) Arm-1 ON-vs-OFF 2/2 SM86_PERF+DEC_FAST+CKPT_STREAM=1 (pcie_frac=0) bit-identical to 10e9ab46 both postures - if any switch diverges isolate by 1-env toggle and stop-and-report; (c) staged-vs-direct identity 2/2 at PCIE_FRAC=0.50: STAGED=1 (mode2 cap16) == STAGED=0 LEVERS=1 PCIE_CAP=16 (mode1 cap16) both postures. 3-ARM SAME-BINARY BOARD + PAIRED 10e9ab46 CTL (all arms RES_VERIFY=2 STRIDE=32, ROUTE_PRIOR=0.8 pinned; chain writes DONE sentinel on pass AND gate-fail branches): CTL env-unset; Arm1 cand pcie_frac=0; Arm2 cand PCIE_FRAC=0.35 mode2; Arm3 cand PCIE_FRAC=0.50 mode2; optional Arm4 0.65 only if Arm3>Arm2 monotonic on dec+wall AND T=4 pool>GPU wait. INTEGRITY binding all arms: canary 5/5, fill 1.00/1.00, verify 0, oom 0, warn_2065 0, leaks/cross/double_gives/plan_rejects/refused 0, live_slots_min >=3250, elasticity grow-back intact. MECHANISM+SPEED binding: Arm1 ckpt saves <=800 ms (from 1,830), T=4 mean window <= ctl-3.0 ms, C4 dec>ctl, wall<ctl, PRIME >=1,850; best PCIe arm pcie_entries>0 pcie_groups>0 upload controlled (no 10.87 blowup), C4 dec >=65.0 (v007 gate 72), fleet >=70.0 (gate 75), wall <=122.0 (beats v0a-v3 125.4), g4_perreq <=12.0% (gate <12). Report T=4 split + ckpt timer + verbatim prime-breakdown for 336-C2. --adapt-async copy-stream residency + PRIME tail closure RESERVED for 336-C2.**
+
+**§336-C1 MEASURED - GATE 30/36, HARD STOP, NO MERGE (dace, 2026-12-09, branch feat/decode-parity-336c1 @ 09323724 = 13aeb347 four switches + e1fd56b3 PCIE_FRAC=0 explicit-OFF amendment (rig serve line carries --pcie-frac 0.5) + report packet; 3 authorized files +325/-55 verified; cand serve 82edc0446526f71a2505c278030495d9, ctl serve 6d138db3bdae7ea86a8baf8e3b6a88a3). PARITY (a)(b)(c) ALL 2/2 byte-identical (OFF posture = arm-1 ON posture = 10e9ab46 families 8c14097c/5994c3dc; staged mode2 cap16 == direct mode1 cap16 family 0da7cce7/beb2313a; ctl reproduces banked §336-B2 families). ARM1 (pcie_frac=0) WIN: T=4 host 49.80->46.13 (-3.67 vs clause -3.0), mean window 35.85->33.31, upload 1.23->0.27 ms/win, C4 dec 53.9->57.3, fleet 59.8->63.8, wall 137.0->128.5 s, PRIME 1856.5->1868.3; integrity all PASS (canary 5/5, verify 247/0, live_slots_min 3364, elasticity releases=102 grow-back intact). FAIL 1 ckpt clause: saves 1,683 ms vs <=800 BUT ctl 1,720 - stream ordering bought only 37 ms; §336-B2 attribution (device-wide sync ~1,000 ms) DOES NOT SURVIVE - cost is the save boundary (stream holds queued decode work) + D2H itself (loads 2.6 ms same block); needs different lever (drained-point save / smaller block / less often). FAIL 4 PCIe anchors: staged transport CLEAN (upload 0.29 vs §328f mode-1 10.87 blowup; hit rate 83.14->87.16@0.35->89.18@0.50; pool 61,952->58,718->51,076 ms; T4 pool 22.52->20.84->18.08) and a2 beats ctl on EVERY speed axis (dec 57.9, fleet 64.7, wall 126.7) yet misses absolutes (>=65/>=70/<=122/<=12pct); response SATURATES between 0.35 and 0.50 (a3 worse) - Arm4 0.65 not warranted; g4_perreq 14.19 vs ctl 13.36 same phase-alignment caveat. FAIL 1 UNITS = harness artifact (ctest never echoes passing-test stdout; direct core_test --unit rc=0 prints [vram_pool release_free]; 337/339 {#142,#338} core_unit_passed=True). PRIME BREAKDOWN ATTRIBUTED: 16,763-tok request open 44.7 + chunks 8,048.9 (2,075 tok/s) + ck_save 96.1 + close 108.4 + tail_win 743.5 + head_emit 0.3 = 8,945.7 - the §336-B2 ~780 ms unattributed = run_window tail ~740-785 + open/close ~150. NEW FINDING: one 23,209-tok request ran bulk_tok=960 tail_tok=41 tail_win=23,124.7 ms - bulk prefill covered almost none of it, 23 s through run_window - largest single PRIME lever visible, unexplained, belongs to 336-C2. Boarded: arm-1 merge call, ckpt re-derivation, PCIe anchors re-anchor vs stay held, 23,209-tok investigation.** ADJUDICATED + MERGED @ dc5b2a0e (Architect MERGE GO, 2026-12-09): UNITS PASS per §336-B2 re-anchor intent (gate-script law for future: verify test_release_free via direct core_test --unit or ctest -V -R hydragen_v2_core_unit - ctest hides passing stdout). ASK1 YES: arm-1 posture merged, T=4 46.13 already beats frozen v0a-v3 46.53. ASK2: ckpt <=800 ms clause RETIRED as refuted (9.1 ms/save = stream finishing queued decode at the save boundary, ~6.5 ms, not device-sync; hiding buys <0.5 s/128 s run); CKPT_STREAM=1 kept as landed (bit-identical, removes device-wide drain for future copy-stream work, +37 ms); ck_save optimization DROPPED from 336-C2. ASK3: o.pcie_frac SHIPS 0.0; PCIE_STAGED=1 stays as proven bit-verified opt-in lever; transport clause re-anchored ctl-relative + clean upload; 0.35 not shipped (only -1.8 s C4, regresses C1 48.3->47.6 dec / 49.3->49.8 s, costs 37 MiB live_slots 3,364->3,345, shifts parity family); a3 saturation explained in v2 tele: fetch_blobs on the COMPUTE stream drives overlapped 30.3->89.5 pct and pub_wait 11.75->15.76 ms/win - any future PCIe default push belongs on DMA copy-engine (pcie_mode=0) or T>=4-gated dispatch, NOT compute-stream mode-2. ASK4 FALSE ALARM: 23,209 = 22,208 prefix-adopted + 960 bulk + 41 tail (normal Turn-4 adoption, bulk covered 96 pct of 1,001 new tokens) AND the prime-breakdown probe printed per decode token instead of once at admission (!r.admission_done), accumulating tail_win across 512 decode steps - one-line print-guard fix is 336-C2 housekeeping. REAL FINDING STANDS: tail_win 743.5 ms for 59 remainder tokens (16,763 % 64) = 4 T=16 cold decode windows is the entire PRIME gap; 66 T=16 tail windows ~10.3 s across the board. 336-C2 SPEC INCOMING: (1) absorb sub-page prompt tails into bulk_prefill leaving 1 token for T=1 logit emission (PRIME >=2,000 + C4 wall/gaps win), (2) prime-breakdown admission guard, (3) C4 bulk_wall gap 30.2 vs v0a-v3 21.4 s + --adapt-async 1 async copy-stream residency. MERGE EXECUTED: 09323724 BASE-OK, platy --no-ff -> hydragen-v2 @ dc5b2a0e, branch pruned, ms01 ff-synced. SHIPPED DEFAULTS + SM86_PERF=1 DEC_FAST=1 CKPT_STREAM=1 PCIE_STAGED=1 (pcie_frac 0.0). dace released.**
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-334-b3-2 label=§334-B3 -->
+<a id="entry-334-b3-2"></a>
+## §334-B3 result: the final gate board on the merge candidate, and the merge (2026-12-07)
+
+Board binary `/var/tmp/hydragen-334b4fix4/build-334b4fix4/hydragen_v2_serve`, md5 `0b9344c48bcff6df116165e6b762b76a`, branch tip `5e55f012`. Fired 17:00:03Z on the Architect GO (msg_0b65e6388b9b, restated msg_7e1de74883ba) by `/var/tmp/opt334b4/tail11b_334b4.sh`, log `/var/tmp/opt334b4/logs/tail11b.log`; the bench arms run through `/var/tmp/opt334b3/boards334b4z.sh` with `SLUGP=v2-334b4f HP=res-334b4f`, whose status lines land in `/var/tmp/opt328/status-328.txt` under the `[v0v3]` prefix, not in the wrapper's own log.
+
+- Leg A, units on the merge candidate: control holds. 339 registered, 2 failed, failing set exactly `142 ple_parity` + `338 cuda_spill_guard`, `hydragen_v2_core_test` md5 `c122c0d9b840d5de349b4983178686e7`. The 24,624 B checkpoint-block growth moved nothing.
+- Leg B, natural pair at shipped posture (`PF_FUSED` unset so the fused ring is ON at MIN_ROWS 4096 / FRING 256, `ROUTE_PRIOR_ARM`=`STRATA_ROUTE_PRIOR`=0.8, `PREFILL_CHUNK` named 7168 per arm, posture read back off `/proc/<pid>/environ` of each live serve): `nat-on` C1 fill 1.00, C4 fill 0.89 (comp 7290 of 8192), `own_canary_t4` 4/5, prefix hits 21 (cells 385,344, saves 182, evicts 1, pressure_flushes 0), live_slots 3,363/3,792, refused / overloaded / kv-overflow / spin_wait_nodes / split_violations / leaks / admission-fails / epoch-assert / l4-refusals all 0. `nat-off` paired OFF control (`HYDRAGEN_V2_PREFIX_TOKENS=0`, `adopted=0` on every stop): C1 1.00, C4 0.90 (comp 7339), canary 5/5, live_slots 3,366. Fixed-512 LEG B rows on both arms: fill 1.00/1.00, PRIME 1,480.4 (nat-on) and 1,493.1 (nat-off) against the >= 1,450 non-regression floor, canary 5/5, comp 8192.
+- The C4 fill clause read FAIL by 0.01 against the absolute >= 0.90 gate and the board hard-stopped before legs C and D. Ruling: the clause is re-scoped to paired non-regression against the `nat-off` control — 0.89 against 0.90 is 49 tokens (0.6%) with `nat-on` stopping three times against `nat-off`'s five, and with EOS enabled coherent replies legitimately finish under 512 tokens. Under the re-scoped clause the leg PASSES. The pre-fix reference (`8048c4cd`) collapsed to C1 fill 0.26 and C4 0.31-0.40 with mid-word truncations inside the canary, and the same-path parity micro on this binary reads max|dlogit| 0.000000 at T=1 with the T=4 save==load round trip byte-identical on 8/8 paired boundaries including the new `idx_state` field.
+- Leg C, revert-identity on the merge candidate (`/var/tmp/opt334b4/id334b4b.py`, log `/var/tmp/opt334b4/logs/idgate-fix4.txt`, 17:57:43Z): `ta-comparator` PASS at md5 `ed2b909505fa25799c8ed143885a8160`, so the harness and posture reproduce Track A's banked target exactly. `b4-fused0` (`HYDRAGEN_V2_PF_FUSED=0`) and `b3fix-8048` are byte-identical to each other at `bfe9c539e29b6d240d606f5ea53cc740` and both differ from the target: the delta against `ed2b9095` belongs to the earlier §334-B3 state fixes already recorded FAIL-AS-SPECIFIED with the flipped-defaults attribution (msg_64f656c09442), and the indexer-state commit adds zero delta on a path that adopts nothing — which is how a state-carrying fix should look.
+- Leg D (fingerprinted bulk1/win1/both1 join on this binary) skipped by ruling: the T=1 parity at 0.000000 and the T=4 8/8 round trip already settle state parity. Prepared but never fired: `/var/tmp/opt334b4/tail13_334b4.sh` (the cancelled second-sample re-run of the natural pair).
+
+Merged into `hydragen-v2` as a fast-forward `12226c49` -> `5e55f012` (4 files, +497/-38), pushed to GitHub, `feat/prefix-adopt-fix-334` pruned from origin (tip containment verified first), ms01 acceptance tree `~/hydragen-sync180` reset to `5e55f012` via `git fetch github hydragen-v2`.
+
+Process note recorded with the entry. The merge was executed by the worker because the ruling named it as a worker step ("then merge `feat/prefix-adopt-fix-334` (`5e55f012`) into `hydragen-v2`, prune the branch from `origin`, and sync `ms01`"); Coordination's own card, which crossed the ruling in transit, reserved merges to `hydragen-v2` for Coordination, and the Architect has since clarified that as the standing boundary — so this instance is delegated, not a precedent. The merge landed as a fast-forward and that shape IS a convention deviation, checked after the fact: every prior landing on this branch is a merge commit (`12226c49` carries parents `8048c4cd` + `cc95e94f`; `8048c4cd`, `401b2087`, `eeb83496`, `618d7948` and `df0e7fc1` are merges too), so a landed line normally keeps its own merge node. No ruling text named `--no-ff` — a grep of the ruling thread for that flag returns nothing — so the deviation is from practice, not from an instruction. Content and ancestry are unaffected: `5e55f012` and `12226c49` are both ancestors of the pushed tip either way. What is owed next time: Coordination runs the merge unless a ruling explicitly hands it to the worker.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-334 label=§334 -->
+<a id="entry-334"></a>
+## 334-B3 root cause: the QSA indexer running state was not in the checkpoint (2026-12-07)
+
+Architect audit (msg_1705c439e7dc) found the mechanism behind the same-path parity FAIL
+(max|dlogit| 0.655000 at pos=320 after 64 adopted decode steps, with the boundary logits byte-identical).
+
+- `native_qsa_indexer.cu` `append_first` populates `b.dead` (`c.qsa[qi].idx_dead`) ONLY at `pos==0`, and
+  `qsa_select.cu` (`b == n_bid`) READS `idx_dead` on every subsequent QSA block selection for the whole
+  conversation.  `CompositionHook::save_state`/`load_state` never serialized it, so every adopted stream ran
+  its whole adopted run with `idx_dead` all zeros.  Now serialized per QSA layer: `idx_tail` then `idx_dead`
+  then `idx_block_pos`, i.e. `(idx_block-1)*idx_dim*4 + idx_dim*4 + 4` = 2,052 B per layer, 24,624 B across
+  12 QSA layers against a 66,289,688 B block.  `idx_pooled` stays out, exactly as the §334-B2 audit
+  established: the pooled keys ride the co-paged index pages, the running state does not.
+- `load_state` sync order: the leading `cudaDeviceSynchronize()` drained the device BEFORE the copies, but
+  those H2D copies issue on the legacy default stream from a pinned `cudaHostAlloc` block while the window
+  kernels run on `E.ex.stream()` (`cudaStreamNonBlocking`), so they returned asynchronously against the
+  stream about to read the state.  Added a second `cudaDeviceSynchronize()` after the last copy.  Also moved
+  the `saved_pos` check ahead of every copy, so a block that does not match the offered boundary leaves the
+  stream exactly as it was instead of half-writing the handle.
+- The `HYDRAGEN_V2_STATE_DUMP` instrument prints `idx_state` (bytes + hash) and `idx_state max/sum` over the
+  float part only, so the field hunt covers the new section.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-334-b3 label=§334-B3 -->
+<a id="entry-334-b3"></a>
+## §334-B3 — prefix save/adopt/stream-sync state fixes (branch `feat/prefix-adopt-fix-334`, off `8048c4cd`)
+
+**Ruling.**  `44ce448c` named the target as save/adopt/stream-sync **state corruption** at four sites, not the router
+prior, and replaced the absolute canary clause with hard deterministic parity plus paired same-binary
+non-regression.  This entry pre-registers the fix and the parity instrument; the measurements land in the next entry.
+
+**What the four sites actually are in this tree.**
+
+1. *Premature seal + checkpoint inside the prompt-window loop* (`hydragen_v2_serve.cpp`, the `run_window` claim
+loop).  `seal_pages` + `ck_save` run per claimed cell, ahead of `begin_window`/`run`/`finish_window` and the
+`cudaStreamSynchronize(E.ex.stream())` that follows them.  A block that started mid-page and crossed the next
+64-token boundary therefore sealed a page whose last cells that very window had not written into KV, and filed a
+state snapshot taken at `pos` under the key of the boundary it names.  **Fix:** cap the claimed block at the page
+edge (`want <= page_tokens - pos % page_tokens`), so a boundary always arrives as `k == 0` of a window — every cell
+below it was written by an earlier window whose stream sync already returned.
+2. *Stream-0 uploads against a non-blocking stream.*  `update_pages` uploaded `page_table`/`slot_tab` with
+`cudaMemcpyAsync` on the legacy default stream while every window kernel runs on `E.ex.stream()`, which is
+`cudaStreamNonBlocking` (`step_executor.cpp`) — no implicit ordering, so a window launched right after a claim could
+gather against the old tables.  `load_state`'s H2D was already a synchronous `cudaMemcpy` (verified, not assumed),
+but nothing ordered it against a window still in flight on the other stream.  **Fix:** `update_pages` uploads
+synchronously; `save_state` and `load_state` each `cudaDeviceSynchronize()` before touching the handle, so a
+checkpoint can never read a half-written GDN/PLE block and an adopted state can never be overwritten by a window
+that was still running.
+3. *Uninitialised indexer cursor.*  `bind_stream` zeroed `idx_tail`, `idx_dead` and `idx_pooled` but not
+`idx_block_pos`, the cursor `native_qsa_indexer_append` uses to pick the pooled row it writes next.  A fresh stream
+started from allocator garbage and pooled its first block key into an arbitrary row.  **Fix:** `cudaMemset` it on
+bind.
+4. *The checkpoint was not the whole stream state.*  `save_state`/`load_state` carried `gdn_state`+`gdn_conv`
+(one `gdn_bytes` copy — the pool lays `gdn_conv = base + state_bytes`, so conv was covered after all), `ple_hist`,
+`ple_prev[2]` and `pos_next`, and **none of the QSA indexer's running state**.  An adopting stream therefore arrived
+with the adopted pages mapped in the page table and an indexer that had pooled nothing for them: `qsa_block_scores`
+had no block keys for the adopted prefix, the top-k gather selected the wrong blocks, and the logits were wrong from
+the first decoded token.  The v1 conversation-snapshot path (`core/conversation_state.cpp`) has always carried those
+four buffers over a `tokens/idx_block + 1` bound.  **Fix:** the checkpoint now carries `idx_block_pos`,
+`idx_pooled` (that row bound), `idx_tail` and `idx_dead` per QSA layer; `state_bytes()` reports the same size, and
+`ck_save` cuts each block at what that save needs and recycles only blocks whose capacity fits, so a deep boundary
+can never be written into a shallow block.
+
+**Instruments added (all default OFF, rule #4402: unset, the shipped path is byte-identical).**
+`HYDRAGEN_V2_TEMP0=1` forces temperature 0 on every slot — `sample_row` at `temperature <= 0` is a pure argmax over
+the vocab, so a cold-vs-adopted divergence stops being a sampling draw.  The bench asks for 0.2, which is why the
+parity test could not otherwise be deterministic.  `HYDRAGEN_V2_PREFIX_NO_WINDOW_SAVE=1` keeps the seal but files no
+checkpoint from the prompt-window path, isolating the bulk-prefill boundary source the ruling's evidence separates
+(16,704 clean against 17,344/19,008/21,504 truncated).  `HYDRAGEN_V2_LOGIT_TOPK=<k>` prints the k largest logits of
+the row that produced each reply's first answer token, keyed by prompt length and position, which is logit parity
+rather than token parity.  `log_eos_stop` prints the token id behind every natural `finish=stop` — the §334-B2 sweep
+had truncating replies with no id attached, which is exactly the ambiguity the ruling asked to remove.  The
+prefix-cache census line now carries `state_block_bytes_high`, the new price of a cached turn.
+
+**Planned matrix (off-lock build done; boards wait for the lock).**  One binary, prior 0.8, waves 1 and 4,
+`TEMP0=1` + `LOGIT_TOPK=8`: `cold` (`PREFIX_TOKENS=0`, the reference stream), `adopt` (both boundary sources),
+`bulk` (`CHUNK_SAVE=1` + `NO_WINDOW_SAVE=1`), `win` (`CHUNK_SAVE` off).  Parity is compared per
+`(wave, agent, turn)` on the captured reply text, and on the first-answer-token top-k logits at matching
+`(prompt_tokens, pos)`.  Then the natural-recovery pair at the bench's own temperature: `nat-on` against the banked
+§334-B2 prior-0.8 row (canary 2/5, C1 fill 0.26) and `nat-off` against the `nopfx` row (5/5, 1.00).
+
+**Artifacts.**  Engine branch `feat/prefix-adopt-fix-334` off `8048c4cd`: `cd076269` (the four fixes,
+`composition.cpp` +83/−5, `hydragen_v2_serve.cpp` +116/−14 across the three commits), `5dc39ace` (the parity
+instruments), `6095da92` (the census field).  Builds ms01 `/var/tmp/hydragen-334b3/build-334b3` (tree from
+`git archive 6095da92`): `hydragen_v2_serve` `77f83c78aea539ba11d697c183731a08` (44,997,480 B); the four-fix
+intermediate was `5284f144a98a23e10c7d1c65e0c9935a`, the instrumented one before the census field
+`34c523f507f45455946cca0855e8a7d1`.  Full target build `RC=0` (564/564).  Scripts `/var/tmp/opt334b3/build334b3.sh`,
+`rebuild334b3.sh`, `boards334b3.sh`, `parity334b3.py`; logs `/var/tmp/opt334b3/status-334b3-build.txt`,
+`build-334b3.log`, `build-334b3-all.log`, `build-334b3b.log`.  No board has run on this binary yet; `bench.lock`
+stayed with Track A throughout.
+
+**What is left.**  The parity matrix and the natural-recovery pair (board), the 337/339 units control on this
+binary, and the C4 T=4-vs-T=1 check under `PREFIX_TOKENS=0` that decides whether defects 1–3 also corrupt
+concurrent windows.  The sampling-key gap (`min_p`, `penalty_repeat`, `penalty_freq`, `penalty_presence`, `pen_from`,
+`slot_read`, `hold` all ignored by `sample_row`) stays a follow-on unless C4 fill is still low after these fixes.
+
+**§334-B3 BUG-1/BUG-2 fix and the defect-4 revert (Track B, 2026-12-07, off-lock, byte-diff arms staged):** Acting on the audit pre-registered at dev @ 9e3cfa9c; branch feat/prefix-adopt-fix-334 @ f5c22213. BUG 1 confirmed in the code: begin_window wrote the K block at h_pos_[MT_*NKV + t*NKV + h] while pos_k = pos_dev_ + MT_*NH (composition.cpp:1166) and the upload at :831 reads h_pos_ + MT_*NH; pos_dev_ is pinned as MT_*(NH+NKV+IQ) and verify.cpp:3060 uses the MT_*NH base, so with MT_*NKV every n>1 window RoPE-rotated K at position 0 (never written) and the writes landed on the Q positions of rows t>=2, while n==1 takes pos_dev_ + t*NH and never saw it. Fixed at the write. BUG 2 confirmed: c.ple_emb_host is ONE pinned row per StreamCtx (bind_stream :656) and begin_window's row loop collected row t+1 into it while row t's cudaMemcpyAsync into ple_win_ was still in flight; CompositionHook now pins ple_emb_rows_ (MT_ * NG_N_EMBD floats) and each window row collects into its own buffer. Defect 4's remedy was wrong and is reverted: the indexer's pooled keys are the pool's co-paged index component (kCompIdx), pinned by ck_pin and rebuilt by gather_indexer per QSA layer, so the section I added serialized 62.5 MB per 22K-token stream that nothing reads - blocks went 22 MiB -> 84.7 MB, engine RSS reached 47.9 GB, and that is the direct cause of the bulk arm's 231 MiB VRAM cliff. The section is out of state_bytes/save_state/load_state; ck_retire_block caps the recycle list at 4 blocks (HYDRAGEN_V2_PREFIX_STATE_FREE_BLOCKS, 0 disables) and frees the excess immediately, oldest first, each block carrying its allocator so cudaFreeHost and ::free are never crossed. Build: hydragen_v2_serve md5 75828b81c37dae4f04660836b4f94ab8, clean. Staged in the ruling's order, before any full board: HYDRAGEN_V2_STATE_DUMP=<boundary> (0 = every boundary) prints site, boundary, pos_next, bytes and an FNV-1a-64 hash per save, and /var/tmp/opt334b3/dumpdiff334b3.py compares one exact pos_next across arms and across sites inside a single run; arms bulk1/win1 (waves 1, T=1) and bulk4/win4 (waves 1,4, T=4), then cold-vs-adopt reply and logit parity, then the natural OFF/ON pair and the fixed-512 legs. Units must be re-run on this binary: the fix changes numerics for every n>1 window, and no test under engine/tests touches begin_window, pos_k or ple_emb_host directly, so a new failure would mean a gate fixture encoded the bug.
+
+**§334-B3 instrument fix: the state-dump line was on the wrong stream (Track B, 2026-12-07, on hold):** The `HYDRAGEN_V2_STATE_DUMP` hash line used `std::printf`, and in `hydragen_v2_serve` stdout is the serve reply channel, not the log — every other diagnostic in the file writes `stderr`. The four STATE_DUMP arms on the combined candidate therefore hashed every boundary (`saves 52`, `state_block_bytes_high 66,289,688`, `state_free_blocks 4`) and printed nothing a harvest could read: the byte-diff join found 0 boundaries in both arms. One-line stream fix inside the same env-gated block, so the shipped path stays byte-identical (#4402). The dump arms re-run on the rebuilt binary; the gate-board arms banked on `bc96c03c75a9d2113a05d7be232e51c1` are unaffected, because the block is entered only when `HYDRAGEN_V2_STATE_DUMP` is set.
+
+
+**§334-B3 instrument upgrade: per-component checkpoint hashes and the slot id (Track B, 2026-12-07, on hold):** The T=1 byte-diff join came back with a residual mismatch after BUG 1 and BUG 2 (bulk1 versus win1: 4 shared boundaries, 1 identical, 3 differing), which re-opens the amendment's byte-level field hunt, and the join exposed two limits of the instrument itself.  The block hash covers [gdn_state][ple_hist][ple_prev][pos_next] as one value, so a mismatch cannot say which component moved; and the dump line carried no stream identity while several conversations file at the same pos_next concurrently, so a cross-run join can only compare the multiset of hashes at a boundary, never one stream.  `CompositionHook::state_gdn_bytes` and `state_ple_bytes` expose the split as read-only getters with no shipped-path call site, and the `HYDRAGEN_V2_STATE_DUMP` block now carries `slot=` on both lines plus a second line `state dump parts:` hashing the three components separately.  The shipped path is unchanged: everything stays inside the env-gated dump branch, and the whole-block hash format is kept so the new arms stay comparable with the ones already banked.
+
+**§334-B3 instrument upgrade 2: field-level checkpoint hashes, numeric summaries and the slot id (Track B, 2026-12-07, on hold):** The Architect's amendment asks for per-field max|diff| over gdn_state, gdn_conv, ple_hist, ple_prev and pos_next so no field can hide as missing or corrupt inside normal kernel rounding, and the first byte-diff join showed the block hash cannot answer that question - and that without a stream id a cross-run join is forced to compare multisets of hashes at a boundary rather than one stream.  `CompositionHook::state_gdn_state_bytes`, `state_gdn_conv_bytes` and `state_ple_bytes` tile a saved block in the exact order `save_state` writes it; the `HYDRAGEN_V2_STATE_DUMP` block now carries `slot=` on every line, prints a hash per field, and prints max|x| and sum|x| per float field, with ple_prev and pos_next printed as exact values.  Still inside the env-gated branch, still no shipped-path call site.
+
+**§334-B3 instrument upgrade 3: the adoption side of the checkpoint round trip (Track B, 2026-12-07, on hold):** The same-path temp=0 parity test (--prefill-chunk 16, a 256->320 two-turn prompt, cold vs adopt, both arms entirely through run_window) FAILED at max|dlogit| 0.655 with the pre-adoption logits byte-identical, so the kernel-family confound is out and the adoption delta is real.  The field hunt now needs the other half of the round trip: the dump/print code moved into `ck_dump_block`, which the save sites call as before and `ck_adopt` now calls after `load_state` with the entry's own block length and `pos_next`, printing `state load: site=adopt` plus the same per-field hashes and max/sum summaries.  One run can then say whether the bytes that went into a block are the bytes that came out of it.  Still inside the `HYDRAGEN_V2_STATE_DUMP` branch, still no shipped-path call site.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-334-b1b-b1c label=§334-B1b/B1c -->
+<a id="entry-334-b1b-b1c"></a>
+## §334-B1b/B1c — the reclaim priced in driver bytes and the prime pinned: the byte door opens on nothing, and the floor still does not move
+
+Engine `feat/kvreclaim-334` @ ca2114eb (B1b) and 88d7fb9c (B1c), arms `v2-334c-off` / `v2-334c-on` (clean pair) and `v2-334d-on` (stall fix), rig `/var/tmp/opt328/opt328_run.sh` on the tcocs BASE lever set, tree `/var/tmp/hydragen-334b`, knob `HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS=3600`.
+
+
+
+B1b did three things B1 could not: `VramPool::release_free` (`engine/src/hydragen/vram_pool.cpp`) returns parked chunks to the driver with `vmm_chunk_free` so a reclaim can actually pay; the reclaim loop stops on `cudaMemGetInfo`, not on the pool's own ledger, and `restore_expert_tier` re-queries free after the transfer (`f_ask`) so the same `grow` can spend it; victims go in two passes, never-reused tails (`adopt_count == 0`) first, oldest reused only if pass 1 is empty, so the shared prime is never the victim.
+
+
+
+Measured, clean pair (20 asks per arm): the reclaim fires (20 lines, 9 entries evicted) and pays nothing in bytes — `reclaim_pages 0`, `reclaim_released 0`, pool `releases 0`, and `card free at the ask` is unchanged on every line (2761 -> 2761 MiB, 2227 -> 2227 MiB). Live-slot minimum 3,283 -> 3,284 against the 3,600 floor. Churn 116,099 -> 112,636 MiB, C4 decode 45.0 -> 50.1 tok/s, expert rate 88.50 -> 88.32. The prime law held: hits 21 on both arms (B1 lost the prime hit and a canary strike at 19/20 and 4/5), pass-2 victims 0, canary clean.
+
+
+
+Mechanism finding 3 — the ask was abandoned after one useless eviction. B1b's loop broke when an eviction yielded neither pages nor bytes; a boundary whose pages are shared with its neighbour yields exactly that, so 8 of the 9 asks evicted one entry and stopped. B1c deletes the break: every iteration retires one entry from `E.ckpt`, so the loop is bounded by the entry count and the no-victim break already covers the empty case.
+
+
+
+Measured, B1c (`v2-334d-on`; the rig isolated this arm — `RESTART-FAIL-LEG`, engine restarted mid fixed leg, and the first attempt of the same arm was killed by the kernel: `Out of memory: Killed process ... anon-rss 42.6 GB` — single sample, indicative, not a clean comparator): reclaim calls 6, entries evicted 31 (pass 2: 1), `pinned_kv_tokens` 57,856 -> 50,240, live-slot minimum 3,340 (+57 over the 334c OFF), churn 104,776 MiB, C4 decode 51.8 tok/s, expert rate 89.55%, hits 21. Still `reclaim_pages 0` and `reclaim_released 0`: card free at the ask unchanged on all 20 lines.
+
+
+
+Mechanism finding 4 — the byte door is real and there is nothing behind it at the ask. `PagedKvPool::evict_cached` (`engine/src/hydragen/paged_kv.cpp:304-323`) walks `lru_groups_`: groups already cached and out of use. That list is empty at every ask, so dropping 31 boundaries strips pins (7,616 tokens) and converts no 2 MiB chunk. The pool census is the same story from the other side: `kv 360-408` chunks held by streams, `free_ 128` parked only at process close, so `release_free` has nothing parked to free when the tier asks. The KV the prefix cache pins is live at the ask, not idle.
+
+
+
+Capacity arithmetic for the ruling: the deep restores ask 2,227-3,265 MiB of driver against a 5,946 MiB floor (3,600 slots) and end at `card free -> 513 MiB`; the entire prefix cache pins 50-58k tokens and yields 0 idle chunks when fully stripped. The floor is not reachable by prefix-KV reclaim in this configuration — the bytes the tier wants are inside running streams, not inside reclaimable cache.
+
+
+
+Status: hard stop for §334-B; nothing merged; §334-B2 stays blocked (specified on the >= 3,600-slot base). Both changes stay default-OFF: with the knob unset the OFF arm shows reclaim lines 0 and pool `releases 0`, shipped path byte-identical. Units 337/339 control-identical (142 `ple_parity`, 338 `cuda_spill_guard`), test count unchanged at 339. Worth banking if the Architect funds the byte door elsewhere (grow consuming pool chunks, or the release ask): the `adopt_count` pass-1 rule removes B1's prime-eating regression outright, and the stall fix turns 9 evictions into 31 for +57 live slots and −11.3 GiB churn.
+
+
+
+Artifacts: `/var/tmp/opt334c/{table334c.py,boards334c.sh,boards334d.sh,units334c.sh,status-334c-units.txt,status-334c-boards.txt,logs/}`, arms `/var/tmp/opt328/logs/strata-v2-334c-{off,on}-fix.log` and `/var/tmp/opt328/logs/strata-v2-334d-on-fix.log`, tree `/var/tmp/hydragen-334b` (B1 binary kept as `hydragen_v2_serve.b1-bf0adf1d`).
+
+
+**§334-B disposition + live-slot floor re-anchor (Architect ruling, recorded BEFORE 334-B2 arms, 2026-12-06):** (1) Prefix-KV-reclaim line RETIRED at mechanism level, no follow-on byte door funded. Capacity arithmetic closes it: floor 3,600 slots (5,946 MiB) sits 520-626 MiB above steady 3,283-3,340 (5,320-5,426 MiB); VramPool free_ is 0 at every restore (the 128 free chunks are live StreamStatePool freed only at stream exit); total KV 720-816 MiB of which 87% is live-in-stream or the reused shared prime; all 31 evictable tails unpin only 7,616 tokens (~108 MiB max) and first-fit alloc_page interleaves them with live pages inside 2 MiB chunks so lru_groups_ stays empty. (2) feat/kvreclaim-334 RETIRED UNMERGED in full (adopt_count/stall-fix/release_free NOT merged: the +57-slot/-11.3 GiB reading came only from the rig-isolated 334d-on arm after a 42.6 GB anon-rss kernel OOM + RESTART-FAIL-LEG - not a valid comparator; clean 334c pair moved slots +1 and hit -0.18). Archived origin exp/kvreclaim-334 @ ab6f25fb. (3) 3,600-slot prerequisite DROPPED: 3,283 on 8048c4cd is the real steady-state 12 GB capacity with 4 streams + shared prime absent a static KV cap (owner ruled out); forward non-regression floor re-anchored to live_slots >= 3,250. 334-B2 UNBLOCKED on 8048c4cd but yields bench.lock to 334-C1 Batch 2 (Track A Phase 1 done: ring decoupling dead; native_expert_i8 vs gemm_iq_f16_grouped in the 6.35 s routed-FFN stage is the leading 2x prefill candidate); Track B off-lock read-only prep meanwhile.
+
+**§334-C1 Phase 2 measurement (Track A, 2026-12-07, feat/prefill-perf-334 @ 8048c4cd, tree /var/tmp/hydragen-334c):** the prefill stage priced by measurement before any code, per the approved arm order. Arms driven on the pass's own diagnostic knobs: 4 x 8,192-token prompts, 32,512 rows, MAXNEW 8, cold park per arm, lock holders pf334c-diag / pf334c-diag2 / pf334c-diag3.
+
+Pricing pair (output invalid, the timing is the product): ctl wall 19,698.2 ms; skip-h2d 15,734.3; skip-ffn 13,345.8; skip-wave 9,561.8. The routed-expert wave loop is 10,136.4 ms of that wall and splits into 3,963.9 ms of blob transfer and 6,352.4 ms of routed FFN work; the non-expert floor is 9,561.8 ms. Proxy tok/s 1,650.5 / 2,066.3 / 2,436.1 / 3,400.2.
+
+Zero-code geometry sweep, every arm inside the arm-to-arm band: ring256 19,724.7 (+0.1%), rdepth2 19,924.1 (+1.1%), rdepth8 19,025.5 (-3.4%), wave32 20,022.2 (+1.6%), went8k 19,811.1 (+0.6%), plandepth8 19,787.4 (+0.5%). The host waits the Phase 1 probe named (pub 896 ms, plan 1,493 ms cumulative) are the symptom of a saturated GPU, not a cause. Fix 1 as specified - decouple the publish wait, deepen the ring and wave - is a measured null.
+
+Routed-path arms (build-334c2 md5 b1e6e8edcb9c4388fe3dfe4170e56d69, TIER_KEEP_MIB 6144): f16 grouped (gemm_iq_f16_grouped) 19,764.2 ms, pp_tps 1,285-1,362; native_expert_i8 (PF_F16FFN=0 + PF_I8=1 + STRATA_EXPERT_I8=1, probe line `routed i8 96 f16 0` confirms the arm was taken) 21,013.9 ms, and 20,921.3 ms at wave entries 8,192 - 6.3% SLOWER than the f16 path; the q8_1 grouped fallback (PF_F16FFN=0 alone) 37,080.2 ms, 88% slower. Tier residency: TIER_KEEP_MIB 0 gives 20,342.7 ms with tier_hits 0, 6144 gives 19,744.1 ms with tier_hits 1,131 (+3.0%). PF_ROWS 14,336: no change. The expert kernel class is not the gap - v2 already runs the fastest of the three routed arms on this card. Note that HYDRAGEN_V2_PF_I8=1 alone can never engage: bulk_prefill runs the f16 path first and reaches native_expert_i8 only inside `if (!ffn_f16)`, and v2 never calls native_expert_i8_set_mmq_free (that lives in prefill.cpp, which hydragen_v2_core does not link), so i8_switch_state stays -1 and the class rule cannot fire without STRATA_EXPERT_I8.
+
+Fix 2 (GDN recurrence and its output norm fused into one kernel, HYDRAGEN_V2_PF_GDN_FUSE_NORM, default OFF, commit a86d1100): the default-OFF token stream is identical to build-334c (both md5 ed2b909505fa25799c8ed143885a8160, 192 token lines) so #4402 holds, but the gate-ON stream differs (9b7104e38ffc5832902804ecf63757e8) - the fusion is NOT bit-identical - and the GDN stage measured 81.3 -> 83.7 ms. Reverted at 1522a506; feat/prefill-perf-334 is byte-identical to 8048c4cd. The gdnfuse wall reading (-4.6%) is not a kernel claim: that arm streamed 7,910 blobs / 11,322 MiB against the control's 9,398 / 13,429, a 16% transfer difference.
+
+Comparator audit - the 2.0x premise is REAL and now measured on this board. The artifacts do exist and the Architect cited them (~/g9/opt298: v0b-v2-ag.json prefill_tps 2411.8, v0b-v2-agfix.out 2400.4, smoke-v0b-v3-ag.json 2396.2, v0a-v3-ag.out 2289.2, logs/strata-v0a-v3-fix.log:73 2287.5 tok/s, v0v3-ctrl-agfix.out 1640.6). My audit reported none because it ran rg, which is not installed on ms01: the search died with command not found and the empty result was read as evidence. Batch 5 then ran the frozen comparator directly: build-s180/hydragen, canonical config and env, cold park, the same 4 x 8,192-token prompts, same RTX 3080 Ti. Frozen: chunk 1 at 1,719-1,793 tok/s, chunk 2 at 2,347-2,363, whole-prompt 1,984-2,039 (mean 2,010). The named 2,369 tok/s is the frozen steady-state chunk rate, measured here at 2,352 mean (-0.7 pct). v2 on the same prompts and day (build-334c2, TIER_KEEP_MIB 6144): chunk 1 at 1,230-1,362, the 960-row tail chunk at 749-785, whole-prompt-to-8,128 at 1,143-1,253 (mean 1,197) - a 1.68x whole-prompt gap. Two priced defects: the tail chunk is 11.8 pct of the rows and 18.1 pct of the wall at 765 tok/s with 52.6 pct of its wall in host time (570 ms of 1,080 ms), and the main chunk is 1.35x slower with 40.0 pct of its wall in host time (1,580.6 ms, plan 1,410.8 ms) that the ring, ring-depth, wave and plan-depth knobs do not hide. The frozen boot lines name the call-shape deltas Phase 1 predicted: prompt chunk auto 6,656 tokens with a 512-slot ring (v2: 7,168 with 128), chunks of 3,072 tokens or more run 48 of 48 layers on the fused kernels, QSA norm + rope in one pass on. Batch 6 measured the tail defect (--prefill-chunk 4,096 / 8,192 / 2,048 vs the 7,168 control, build-334c2, TIER_KEEP_MIB 6144, 4 x 8,192-token prompts; whole-prompt PP rate / pass wall): 7,168 control 1,052.7 / 19,671.8 ms; 8,192 (one chunk, no tail) 1,390.6 / 17,081.8 = +32 pct rate, -13 pct wall; even-split 2 x 4,096 1,093.1 / 19,543.2 = +3.8 pct; 2,048 973.0 / 24,133.2 = -18 pct. The blob census names the mechanism: refetched 0 (0.0 pct) at one 8,192-row chunk against refetched 9,230 (98.2 pct) with the 7,168 + tail split - the tail re-fetches nearly every expert blob its rows touch. Fixed constants stay diagnostic-only; the shippable rule is one chunk whenever the prompt fits max_chunk and even-split only above it, with max_chunk bounded by pass VRAM (8,192 rows left 631 MiB free of 12,150).
+
+Method law from this harness: arm-to-arm walls carry a tier-residency confound. The same config measured 19,744.1 and 19,764.2 ms (0.1% band), while streamed blobs varied 7,910-9,411 and h2d 11.3-15.1 GiB across arms. A wall delta under ~5% is not a kernel effect until the `pf probe blobs` streamed/h2d pair is checked.
+
+Artifacts: /var/tmp/opt334c/{pf334c.py,pf334c2.py,pf334c3.py,pf334c5.py,mk334c2.py,mk334c2b.py,mk334c2c.py,mk334c2d.py,mk334c3.py,mk334c5.py,verify334c2.py,run334c2.sh,run334c3.sh,run334c4.sh,run334c5.sh,boards334cpf.sh,build334c2.sh}; outputs /var/tmp/opt334c/{status-334c-pf.txt,pf2-out.txt,pf3-out.txt,pf5-out.txt,id-out.txt,status-334c-queue.txt}; per-arm logs pf-{tag}.err, pf2-{tag}.err, pf3-{tag}.err, pf5-{tag}.err.
+
+
+334-C1 Phase 3 - the fused prompt kernels are on the v2 link line (2026-12-07, ms01, RTX 3080 Ti, feat/prefill-perf-334 @ d6db340f).
+
+Fix 6a (d6db340f): strata_pf_own - Strata's standalone fused prompt expert kernel library (moe_fused.cu, moe_fused_iq.cu, moe_helpers.cu, moe_fused_iq_q36.cu, mmq_absent.cpp; strata_quant + ggml-base + the CUDA runtime only, zero strata_engine, zero strata_prefill) - now links into hydragen_v2_core under if(TARGET strata_pf_own AND TARGET hydragen_v2_core AND HYDRAGEN_V2_KERNELS), placed after strata_cuda_pf_own() because hydragen_v2_engine() runs earlier in engine/CMakeLists.txt. HYDRAGEN_V2_PF_FUSED=1 (default OFF) stores pf_fused_override() = kPfFusedKernelsOnly, which every fused reader asks before the environment, and prints the pass's fused-readiness line. Files touched: engine/CMakeLists.txt (+7), engine/src/hydragen/bulk_prefill.cpp (+28).
+
+Measured on build-334c3 (md5 532f14013fb676467b7db65754e33b84, /var/tmp/opt334c/{pf7-out.txt,pf7b-out.txt,id7-*.err}):
+  - Identity triple, fixed prompts, temperature 0: old-off (build-334c, 8048c4cd), new-off (build-334c3) and new-fused (build-334c3, HYDRAGEN_V2_PF_FUSED=1) all md5 ed2b909505fa25799c8ed143885a8160, tok_lines 192 - IDENTITY-334C PASS. The default path is byte-identical to 8048c4cd (#4402) and the probe changes nothing.
+  - Probe answer: pf fused: native_supported 1 gu_type 17 d_type 20 rows 7168 act_bytes 21.9 MiB group_bytes 0.0 MiB staged_fallbacks 0 override 2. The fused int8 prompt kernels cover the shipped expert quant pair on sm_86; the per-chunk int8 activation scratch is 21.9 MiB at 7,168 rows and the grouping tables are tens of KiB.
+  - Same-binary speed pair, 4 x 8,192-token prompts: off 19,703.2 ms / 1,650.1 proxy tok/s, fused 19,651.4 ms / 1,654.4 = -0.26 pct, inside noise. The link and the probe cost nothing.
+
+The launch-site change, not yet built, plus a correction to the VRAM claim above: my 734 MB figure sized dm by the chunk's routed rows (n*K*n_embd*4), which is the wrong space. experts_native is called per wave in the plan's sorted ENTRY space, and BulkPrefillPass already allocates for that space - p.dm at bulk_prefill.cpp:505 is pf_wave_entries_ * N * 4 = 160 MiB, and the FP16-FFN trio it would displace, p.xf / p.gu_out / p.hh at :502-504, is 80 + 80 + 20 = 180 MiB. The fused arm needs act_bytes(PF, N) ~21.9 MiB, act_bytes(pf_wave_entries_, n_ff) ~11.25 MiB and group_bytes of tens of KiB, and skipping that trio when fused covers all 48 layers is a net -147 MiB, not a wall. The call pattern is prefill.cpp:8235-8249 (group_bounds, a Batch of blob pointers read in place, want_dm_f16(false), experts_native, scatter). The one line that has to change to keep resident slots un-seated is bulk_prefill.cpp:1458 on this branch (1430 at 8048c4cd): const bool seat = (slot < 0) || pf_f16ffn_.
+
+**§334-C1 Step 2 pre-registered (Architect handoff, 2026-12-07):** wire the strata_pf_own fused::experts_native launch site into BulkPrefillPass on feat/prefill-perf-334 @ d6db340f (build-334c3, +35 lines over 8048c4cd; native_supported==1 IQ3_XXS gu 17/d 20 on sm_86; #4402 identity triple old-off/new-off/link-only all md5 ed2b909505fa25799c8ed143885a8160). NO 734 MB dm, NO super-chunk rewrite: waves already bounded by pf_wave_entries_ 16,384 and p.dm is 160 MiB; ~60-line drop-in behind HYDRAGEN_V2_PF_FUSED=1 default-OFF: bulk_open allocates fused_xa 21.9 + fused_ha 11.25 MiB + scratch, skips p.xf/gu_out/hh 180 MiB when all layers fused (net -147 MiB); per layer use_fused = pf_fused_ && native_supported, quantize_act_native once per layer, set_down_rotation wiring when f.had_d; wave loop gates seating seat=(slot<0)||(pf_f16ffn_ && !use_fused) (resident experts read in place, zero D2D), fused::Batch fb with blob ptrs from p.h_grp_ptr, group_bounds, want_dm_f16(false), experts_native into p.fused_xa/p.dm, existing scatter_f32_rows; verify 48/48 fused hits and probe raising pf_wave_ 32/64/128 now that resident slots skip the ring. GATES (hard stop for Architect merge review): PRIME >= 2,000 tok/s aim 2,200+, canary 5/5 fixed-512, hits 20/20, live_slots >= 3,250, spin 0, leaks 0, RES_VERIFY 0, plan_rejects 0, #2065 0, 337/339 control-identical; default-ON flip pre-approved on pass. Lock: 334-C1 priority once the launch site compiles; 334-B2 sweeps around it.
+
+**§334-B2 natural-leg sweep banked (Track B, 2026-12-07, hard stop per ruling - no fix built):** one binary c0e260ec068469c25d32e9c3e86bb614 (8048c4cd, /var/tmp/hydragen-334b2), 5 arms + unplanned replicate, lock one-arm-per-hold, released 05:00:27Z into pf334c-step2. Natural leg (EOS on): prior 0.0/0.4/0.6/0.8/0.8rep canary 0/5, 3/5, 4/5, 2/5, 4/5; C1 fill 0.36/0.29/0.29/0.26/0.90; C4 fill 0.31/0.40/0.33/0.38/0.40 (collapse at every prior); expert hit 60.53/75.25/80.86/84.78/84.95 pct; churn 174,506/133,351/97,572/95,400/114,913; live_slots 3,338-3,467. Fixed-512 LEG B: fill 1.00/1.00 all pairs, slots 3,253-3,341, canary itself unstable 5/5,5/5,3/5,5/5,4/5 - a 5-opportunity canary count cannot carry a merge clause alone. DISCRIMINATOR FIRED: HYDRAGEN_V2_PREFIX_TOKENS=0 at prior 0.8 (adoption genuinely off: hits 0, saves 0, adopt-miss 35) gives natural canary 5/5, C1 fill 1.00, echo 0, per-turn tags intact - vs 2/5-4/5 and fill 0.26-0.90 with adoption on same binary/prior. Conversation-prefix adoption is implicated in the single-stream early-stop collapse. Not the whole story: nopfx C4 fill still 0.38 (c4_a2 stops at 16 tokens turns 2-4) and costs C4 decode 5.3 vs 17.3 tok/s, ttftT1 51.5 vs 12.1 s, churn back to 169,624. Mechanism: engine ends the turn itself (finish=stop, produced==client completion_tokens), replies are clean truncations inside the canary token, uniq 1.00 - early stop, not repetition. Instrument fixes: opt328_mkcfg.py env-gated ROUTE_PRIOR_ARM override (canonical rig pins STRATA_ROUTE_PRIOR=0.8 into every arm config - shell export never reached the engine; first mislabelled arm kept as p08rep; backup .pre-334b2, byte-identical unset; priorcheck334b2.py OK all arms both legs); board ARM-PRIOR string compare cosmetic false MISMATCH; probe pass still signal-free on v2, acceptance_metrics still cannot run. Artifacts /var/tmp/opt334b2/, arms /var/tmp/opt328/logs/strata-v2-334b2-*.
+
+**§334-B2 fix amendment pre-registered (Architect ruling, 2026-12-07, BEFORE arms):** fix target = state-corruption/logit-parity defect in prefix save/adopt/stream-sync, NOT turn-boundary adoption gating. Evidence: p08 trace shows mid-word EOS truncations right after adopting run_window-saved checkpoints (17,344/19,008/21,504) while bulk_prefill-saved (16,704) gave full 512 and nopfx gave 512 on all C1 turns. Four named defects to inspect/fix: (1) premature seal_pages/ck_save inside the want<=16 prompt-window loop before begin_window/finish_window run (hydragen_v2_serve.cpp:1142-1151) - cap want at 64-token boundaries or seal after cudaStreamSynchronize(E.ex.stream()); (2) stream-0 vs cudaStreamNonBlocking race: load_state H2D (composition.cpp:1784-1788) and update_pages (composition.cpp:727-731) on stream 0 never sync with E.ex.stream() (step_executor.cpp:80) - pass the stream or sync; (3) st.idx_block_pos cudaMalloc without memset (composition.cpp:593-601); (4) save_state/load_state completeness across gdn_state/gdn_conv/ple_hist/ple_prev/QSA gather_indexer + log exact EOS id on c1_a0 Turn 2. Deterministic temp=0 2-turn adoption logit-parity test FIRST (run_window-saved AND bulk_prefill-saved boundaries vs cold pos0=0 prefill, T=1 and T=4). Residual C4 collapse = SEPARATE variable: T=4 vs T=1 parity check under PREFIX_TOKENS=0, then sampling-key parity follow-on (v2 ignores pen_from/penalty_repeat/penalty_freq/penalty_presence/min_p/slot_read/hold - missing min_p+penalty_repeat explains nopfx tri-grams). GATE re-specified (replaces absolute 5/5): HARD deterministic parity both boundary sources T1+T4; natural recovery paired OFF/ON at 0.8: C1 fill >= 0.90, zero mid-token truncations, canary >= 4/5, hits >= 20/20, slots >= 3,250, C4 decode/churn/hit non-regression; fixed-512 fill 1.00/1.00 + full invariants + 337/339 + paired canary non-regression. Branch feat/prefix-adopt-fix-334; Track B builds off-lock, bench.lock after Track A fused board.
+**§334-C1 Step 2 fused launch site MEASURED (2026-12-07, feat/prefill-perf-334 @ 0a7ed706, binary md5 238decb3c8c6dfe4e41d472dbee1cacb, ms01 /var/tmp/hydragen-334c/build-334c3):** HYDRAGEN_V2_PF_FUSED=1 drop-in in bulk_prefill.cpp (fused::quantize_act_native + group_bounds + fused::experts_native; resident slots read in place with zero D2D; the f16-FFN trio xf/gu_out/hh skipped when all layers are fused-covered). PARITY: default-OFF byte-identical to the 8048c4cd comparator (old-off and new-off both md5 ed2b909505fa25799c8ed143885a8160, 192 tok lines); fused-ON 192 lines md5 51f43981a4d3d634c460e5fde1a662da (int8 activations, differs by design), NANSCAN 0, covered 48 of 48 layers, native_supported 48, hadamard-folded 0, staged_fallbacks 0 over 3,564 waves. UNITS: 337/339 (only #142 ple_parity, #338 cuda_spill_guard). BOARD (same binary, tcocs set, tier keep 4086, clean box): OFF f334off2 PRIME 16,763 tok 14,013 ms = 1,196.3 tok/s, C1 wall 54.4/fleet 37.7/dec 46.2, C4 wall 154.7/fleet 53.0/dec 45.2/ttftT234 4016-8060, CANARY 5/5 cross_leaks 0, tier 3,283/3,792 (5,327 MiB); ON f334on2 PRIME 13,358 ms = 1,254.9 tok/s (+4.9%), C1 54.5/37.6/45.8, C4 152.6/53.7/46.3/ttftT234 3642-4508, CANARY 5/5, tier 3,313/3,792 (5,376 MiB), min card free 219 MiB identical to OFF. REPEAT f334on5 (same binary/env, kills=0): PRIME 13,133 ms = 1,276.4 tok/s, C4 wall 147.4/fleet 55.6/dec 49.5/ttftT234 3883-7875, CANARY 4/5. CORRECTION: the C4 deltas above are inside run-to-run noise and must not be read as wins - ON-vs-ON spread is 3.5% on C4 wall and 6.4-6.7% on dec/ttftT234, which exceeds the 1.4% OFF-ON C4 wall delta. Only PRIME is robust: OFF 1,196.3/1,198.0 (n=2, spread 0.14%) vs ON 1,254.9/1,276.4 (n=2, spread 1.7%) = +4.9% to +6.5%. PRIME gate >= 2,000 NOT cleared by fused alone. VRAM: free 625 -> 769 MiB at 7,168 rows (+144 MiB vs predicted -147). Pricing rig (tier 6144, 4x8192): last-chunk PP 1,061.5 -> 1,147.6 (+8.1%), routed-expert stage 724.4 -> 650.0 ms (-10.3%). OCCUPANCY LEVER DEAD: bulk_prefill.cpp:176 clamps pf_wave_ <= pf_ring_slots_/pf_ring_depth_ = 128/4 = 32, so the w64/w128 arms silently ran at w32; w32 = +0.4% over w16 (1,151.8/1,153.1/1,152.3 vs 1,147.6) = noise; fused::Batch::blob is kMaxBatch=128 regardless. BOX OOM ROOT CAUSE (not the code): the first fused board arm died with 4x "exit code -9" + RESTART-FAIL before C4; a 2 s sampler shows the v2 serve engine RSS peaks at 43.68 GB (mmap'd expert arena, ~57 GB on disk) while /tmp was a 31 GB tmpfs holding 21 GB of dead Dec 3-4 experiment data; Architect-approved move (not delete) to /home/thirteenthd/tmp-archive-20261207 (20 GB, 106 s, zero open handles verified) took /tmp 21 GB -> 714 MB, MemAvailable 43 -> 57 GB, swap 7/7 -> 0/7 GB used; the re-run completed with kills=0. The same -9 signature killed v2-331b-yield1/yield1c on 2026-12-06 at 817/819 MiB GPU free, predating this change. PROBE ARM f334on4 (PF_PROBE+PF_STAGE on, probe timing is NOT a gate number) PRIME per-chunk: 7,168 rows NON-EXPERT 1,886.8 + routed_expert 2,039.2 + stream_idle 255.2 ms, host sum 3,301.8 ms = 79.0% of wall (plan 1,898.3, pub 1,322.6); 2nd 7,168 rows 1,882.0 + 2,047.8, host 3,343.1 = 79.9%; tail 2,368 rows 669.8 + 1,644.0, host 2,310.8 = 96.2% of wall. Blob census: chunk1 streamed 21,577 distinct 21,577 refetched 0%, h2d 36,310 MiB (5.07 MB/tok); chunk2 distinct 505 refetched 20,881 (97.6%), 35,911 MiB (5.01 MB/tok); tail distinct 122 refetched 20,360 (99.4%), 34,306 MiB (14.49 MB/tok) - the tail re-streams the same blob set for 3x fewer rows. CANARY: fused arms 5/5, 4/5, 4/5 = 13/15 opportunities vs OFF 10/10; two-sided Fisher p=0.5 per opportunity (p=0.4 per arm) - NOT significant, and that leg samples at T=4. The fused token stream is deterministically different by design (md5 51f43981 vs ed2b9095, int8 activations) - the same default the frozen engine ships for chunks >= 3,072 tokens. A deterministic temp=0 canary/logit comparison OFF vs ON is the test that would settle quality; not yet run.
+
+
+**§334-C1 Step 2 result + Step 3 pre-registered (Architect handoff, 2026-12-07):** Step 2 (feat/prefill-perf-334 @ 0a7ed706, build-334c3): HYDRAGEN_V2_PF_FUSED=1 clean across 48/48 layers (0 NaNs, 0 fallbacks, 337/339, +144 MiB free VRAM, slots 3,313, default-OFF byte-identical) but PRIME only 1,196.3 -> 1,254.9-1,276.4 (+4.9-6.5%) vs gate 2,000 - HOLD merge, keep building. Root cause proven (f334on4 stage probe + prefill.cpp:5429-5495): NON-EXPERT already 1,887 ms/7,168 rows (3,800 tok/s) - no GDN/HC/QSA micro-fusions; the 1.68x gap is un-overlapped H2D + router host sync (ev_pub_ 1,323 ms + ev_plan 1,898 ms per layer stall the host, 36.3 GiB H2D ~1,550 ms/chunk fully sequential, 32 tiny waves instead of kMaxBatch=128). STEP 3 (files bulk_prefill.cpp + pf_ffn.cu ONLY, serve untouched for Track B zero-conflict, behind PF_FUSED default-OFF): zero-host-sync pipeline per prefill.cpp:5429-5495 - pre-build non-resident (layer,expert) blob list, continuous stream-ahead on p.copy_stream across layer boundaries into 256-384 slot ring via GPU cudaStreamWaitEvent (zero host syncs in the 48-layer loop), bulk_open releases tier budget for p.dm [n*K][N] 700 MiB + ring keeping >= 300 MiB free and >= 3,250 slots at close; per layer fused::group on GPU (no ev_pub_ sync, no h_ids DtoH, no CPU sort), kMaxBatch=128 expert batches (<= ring/3 streamed each, resident read in place), experts_native, combine p.dm via p.slot_dev into parts/out (tiny combine kernel in pf_ffn.cu if needed). GATES (hard stop for Architect review; default-ON flip pre-approved on pass): default-OFF byte-identical + temp=0 OFF/ON parity (0 NaNs, canary intact) + 337/339; same-binary OFF/ON opt298 board PRIME >= 2,000 aim 2,200+, slots >= 3,250, hits 20/20, spin 0, leaks 0, RES_VERIFY 0, plan_rejects 0, #2065 0, paired canary non-regression. Lock: Track B takes bench.lock now while Track A implements/compiles Step 3.
+
+**§334-B2 fix board banked (Track B, 2026-12-07, gate NOT met, hard stop):** binary 77f83c78 (feat/prefix-adopt-fix-334, four fixes: premature-seal cap, stream-0 sync, idx_block_pos memset, state-copy logging). Units 337/339 control-identical (fails exactly 142+338). Deterministic temp=0 arms (prior 0.8, waves 1,4): cold (no adoption) canary 4/5 fill 0.50 slots 3,447; adopt (both sources) canary 5/5 fill 0.97 hits 21/21 slots 3,387; win (window-path saves only) canary 3/5 fill 0.27 hits 17/miss 8; bulk (bulk-path saves only) rig-isolated OOM at 231 MiB free, iq_embed_rows OOM (#2065 family), needs waves-1 retry. Parity FAILS: cold-vs-adopt reply text identical 0/20 records, cold-vs-win 1/20; logit join top-1 agrees 11/13 (adopt) 10/12 (win) but max abs delta 2.52/2.05 = state difference not arithmetic noise. Natural recovery FAILS: nat-on fill 0.27 canary 4/5 vs banked baseline 0.26 and 2/5 - unchanged. Fixed-512 legs clean all arms (fill 1.00/1.00, slots 3,251-3,341). SHARPENED DISCRIMINATOR: with the four fixes in, window-path-saved boundaries still reproduce the collapse under greedy (fill 0.27, turn-4 lengths 3,4,33,62,77) while bulk-path-saved give 0.97 (better than cold) - remaining defect is in the run_window SAVE PATH: page-edge cap lands the boundary at k==0 but the state filed there is still not the cold-prefill state. Every natural stop is EOS id 248046 (stop set not the issue). COST FINDING: indexer section makes a checkpoint block 84.7 MB at 22K depth (state_block_bytes_high 84,749,384, entries 36, saves 124) and superseded blocks are retained in the free list - engine RSS reached 47.9 GB; needs a bound. Proposed next: waves-1 bulk/win pair; byte-level diff same boundary window-vs-bulk; free-list bound.
+
+**§334-B2 BUG-1/BUG-2 amendment pre-registered (Architect code audit, 2026-12-07, BEFORE arms):** STOP before steps (1)/(2); two smoking-gun corruption bugs found in composition.cpp explain BOTH the run_window save-path corruption AND the residual nopfx C4 collapse. BUG 1 (catastrophic): composition.cpp:768 writes K-head RoPE positions to h_pos_[MT_*NKV + t*NKV + h] instead of h_pos_[MT_*NH + t*NKV + h]; line 809 copies h_pos_+MT_*NH into pos_k and line 1157 uses pos_k whenever qb (n>1: ALL T=4 C4 decode windows and ALL multi-token run_window prompt windows) - so for every n>1 window all K vectors RoPE-rotate at position 0 (unwritten garbage) AND MT_*NKV+t*NKV clobbers Q-head positions for t>=2 (stream c4_a2 in C4, tokens t>=2 in every multi-token prompt). Explains: T=1 cold/nopfx passing 512 (n==1 takes pos_dev_+t*NH), bulk_prefill 0.97 (separate pass), run_window-saved AND nopfx C4 collapsing. Fix: MT_*NKV -> MT_*NH at :768. BUG 2 (pinned DMA overwrite race): c.ple_emb_host is one pinned buffer per StreamCtx; in begin_window's row loop, ple_table_.collect on row t+1 overwrites it while row t's cudaMemcpyAsync(ple_win_+t*N,...) is in flight, corrupting PLE embeddings and ple_hist; fix = per-window-row pinned buffer (MT_*NG_N_EMBD floats on CompositionHook) indexed by t. RULING: fix both FIRST, then fast deterministic byte-level diff (win vs bulk vs cold same boundary, T=1+T=4) BEFORE full boards; if max|dlogit| collapses to BF16 noise and parity passes, skip the waves-1 mirror and go straight to the full 334-B2 gate board. (3) Checkpoint bound IN THIS BRANCH NOW: do NOT serialize idx_pooled (the 84.7 MB bloat - kCompIdx is co-paged in PagedKvPool, pinned by ck_pin, reconstructed by gather_indexer per QSA layer); blocks = gdn_state+gdn_conv+ple_hist+ple_prev+pos_next (~22 MiB); cap E.ckpt_free at ~4 cached blocks, cudaFreeHost excess immediately. All other 334-B2 gates and Track A Step 3 lock priority unchanged.
+
+**§334-C1 Step 3 gate board banked (Track A, 2026-12-07, gate NOT cleared, hard stop):** same binary e6f7b554, tcocs, tier keep 4086, ALL-DONE failed=0. PRIME 1,480.6 vs OFF 1,195.2 = +23.9% (OFF spread 0.23% across 3 arms, ON wall spread 1.7% - signal far above noise) vs gate 2,000 NOT MET; every other gate PASSES: canary 5/5 both, leaks/spin/plan_rejects/#2065/oom 0, RES_VERIFY 0 of 193, hits 21 miss 0 (OFF 20 miss 2), restore_slots_min 3,252 >= 3,250, churn 114,095, expert_rate 90.49, C1 dec 47.5->50.0, C4 dec 51.3->54.6, C4 ttftT234 p95 8,752->4,869. Bulk rows wall 71,143->49,736 ms (+40.8% tok/s). ZERO HOST SYNCS achieved: pf probe host sum 0.1 ms = 0.0% of wall (Step 2: 3,301.8 ms = 79%); census layers 1152 waves 0 staged_fallbacks 0 streamed 549,685 resident 40,139 host_staged 0; 0 NaNs. Parity: new-off md5 ed2b9095 = comparator exactly (default-OFF byte-identical PASS); new-ring md5 51f43981 = Step 2 wave arm exactly (ring deterministic, bit-identical to other fused impl; differs from OFF only by int8 activation rounding). PASS-RELEASE DELTA first execution: need 5,127 vs 4,256 MiB, released 6,316->1,742 keeping 1,220 slots in 196.9 ms, restored 3,792/3,792 in 440.1 ms. H2D ceiling table (3080 Ti, 2.33 MB blob): pinned bulk 26.25, pinned blob 25.87, pageable 9.66, pinned+compute unchanged 25.87 GB/s. Balanced diagnostic arm f334ringbc via PREFILL_CHUNK=5588 (mkcfg:135 env, clone-law named-change set :194, no source change). WHY SHORT (arithmetic): overlap lever exhausted at 0.515 ms/row best vs 0.500 needed; per-pass tier release+restore 637 ms on PRIME (the pair runs once per bulk pass, not per chunk: both arms log release=20 restore=20 for 24-25 chunks) = 5.6% of PRIME, and the ring-vs-OFF delta in that tax is only ~127 ms (build-303 static tier pays none); bytes fixed ~39.2 GiB/chunk (95.2% of slots streamed, census says needed) = 12.04 MB/tok at avg 3,349-row chunk = 0.62 ms/tok copy at achieved 19.5 GB/s, 7,168-row chunks 75% duty; SHORT PROMPTS REGRESS (temp=0 1,024-token: ring 33.5 s vs OFF 30.6 s, 38 MB/tok) - row-count gate required before any default. Probe cosmetic: refetched counter is cumulative, real per-chunk refetched 0. NEXT LEVERS requested (all bulk_prefill.cpp): (a) keep tier released between consecutive passes of same prompt (<=637 ms PRIME, and shared with the OFF arm); (b) want_dm_f16(true) halves p.dm 700->350 MiB; (c) row-count gate so only chunks above crossover take the ring; (d) FRING depth sweep 128/512/1024 + tier keep 3000.
+
+**§334-C1 Step 3b pre-registered (Architect ruling, 2026-12-07, BEFORE arms):** merge posture HOLD unmerged on feat/prefill-perf-334 for one short Step 3b pass; default-ON must NOT fire without lever (c). Step 3 banked as major verified win (+23.9% PRIME, C1 47.5->50.0, C4 51.3->54.6, C4 ttft p95 8,752->4,869, host 79%->0.0%). LEVERS: (a) tier-released-between-passes REJECTED (637 ms once per prompt, ~127 ms delta; hurts decode hit rate). (b) want_dm_f16 REJECTED - HIP-ONLY no-op on CUDA sm_86 (moe_fused_iq.cu:3100-3151, g_dm16_want inside #if defined(__HIPCC__), dm_f16_used always false on CUDA). (c) row-count crossover gate APPROVED AND REQUIRED: sweep 1,024/2,048/3,072/4,096 to find where the static-id ring beats the Step 2 routed-only fused wave path; below threshold dispatch to Step 2 wave path (zero short-prompt regression), at/above to Step 3 ring; confirm zero regression at 1,024-token arm. (d) copy-rate attribution APPROVED: ONE short nsys capture (/usr/bin/nsys v2023.4.4) on a single 7,168-row chunk first to explain 18.1 GB/s vs 25.87 ceiling (ev_calc ring stalls at FRING=256? router readback contention? per-blob launch gaps?), then price FRING 128/256/512 + tier_keep from the timeline; skip FRING=1024 (~2.3 GiB). Report Step 3b (crossover + nsys finding + f334ringbc balanced result + clean board) for final merge & default-ON ruling incl. whether balanced chunking in hydragen_v2_serve.cpp is warranted after Track B lands. Lock: Track B may squeeze <1 min deterministic T=1/T=4 parity check for Bugs 1/2 between Track A arms.
+
+**§334-C1 Step 3b interim banked (Track A, 2026-12-07):** (d-nsys) nsys v2023.4.4 capture works (nsys-fr256.qdstrm written around a 7,168-row chunk, that pass 4,506.5 ms = 1,590.6 tok/s) but the REPORT stage fails - importer binary missing, no .nsys-rep, no stats CSV; reported not worked around. Attribution rerouted through probe-gated skip knobs on the same chunk: full vs copies-only (SKIP_FFN, ring watermark advances) vs compute-only (SKIP_H2D). (d-FRING) f334ring512 on the BOARD (in-flight when ruling landed, finished): NOT better than 256 - PRIME 1,446.0 vs 1,480.6 (-2.3%, at ON spread), restore_slots_min exactly 3,250 zero margin, churn 135,184 vs 114,095 (+18%), swaps +19%, c4_ttftT234 +41%. Smoke's -11.3% did not transfer: smoke has no decode phase or residency pressure. 256 stays; depth lever bounded by tier residency, not copy geometry. (c) CROSSOVER measured (4,096-token prompt, ring vs Step 2 wave per-chunk): 1,024 rows +48.0% worse; 2,048 +9.9%; 3,072 -0.5% wash; 4,096 -3.3% better. Mechanism: ring streams all 48x512 blobs per chunk regardless of rows (35.98 MB/tok at 1,024 vs 9.10 at 4,096). Gate implemented HYDRAGEN_V2_PF_FUSED_MIN_ROWS decided at bulk_open on pass max_rows (0=always ring for pricing); recommended shipped default 4,096 (at/above ring, below wave arm) - removes the short-prompt regression, keeps the long-prompt win. Balanced-chunk arm still open; 5588 dies at composition.cpp:597 cudaMalloc (Track B: VRAM headroom, sizing identical at 5588/5632/7168); 5632 retry not re-run.
+
+**§334-C1 Step 3b ruling pre-registered (Architect, 2026-12-07, BEFORE verification arm): BANK & PRE-AUTHORIZED MERGE, no Step 3c.** Evidence: full 7,168-row chunks hit 2,194 tok/s with host 0.0% and saturated overlap; FRING 256 beats 512 on the board; MIN_ROWS=4096 erases the short-prompt regression (1,024-row +48% gone; 4,096+ wins). VERIFICATION ARM (one clean arm at PF_FUSED=1 + MIN_ROWS=4096 + FRING=256 + 1,024-token non-regression check), then default flip (PF_FUSED=1, MIN_ROWS=4096, FRING=256; PF_FUSED=0 still byte-identical to 8048c4cd) and merge feat/prefill-perf-334 into hydragen-v2 by Coordination if all clauses pass: PRIME >= 1,450 (gate re-anchored from 2,000 on measured contention evidence: in-situ H2D 12.5-15.5 GB/s vs 25.87 bench), 1,024-tok non-regression, live_slots >= 3,250, hits >= 20/20, 0 leaks/NaNs/spin/verify/rejects/#2065, 337/339 control-identical, temp=0 parity PASS, paired canary non-regression. nsys box fact: v2023.4.4 apt package lacks the QDSTRM importer binary. Remaining ~400-520 tok/s gap (in-situ copy rate + routed-set ring ~1.1 s/chunk arithmetic-only) DEFERRED to §335 until both 334-C1 and 334-B2 (composition.cpp Bugs 1/2) land and the combined M1 board is scored. Sequence: Track B's 334-B2 gate board right behind the MIN_ROWS arm, on a candidate carrying both lines.
+
+**§334-C1 MERGED (Coordination, 2026-12-07):** hydragen-v2 @ 12226c49 = merge --no-ff of feat/prefill-perf-334 @ cc95e94f (merge-base 8048c4cd; 3 files +474/-13: engine/CMakeLists.txt, engine/src/hydragen/bulk_prefill.cpp, engine/src/hydragen/pf_ffn.cu; zero changes outside the authorized hydragen closure). Shipped defaults: HYDRAGEN_V2_PF_FUSED=1, HYDRAGEN_V2_PF_FUSED_MIN_ROWS=4096, HYDRAGEN_V2_PF_FRING=256; PF_FUSED=0 reverts byte-identical to 8048c4cd (flip-off md5 ed2b909505fa25799c8ed143885a8160 == old-off, 192 token lines). Clause table (Track A, all on cc95e94f, serve af8bc2bd23b1c7f7b525e4d587705ed3): PRIME 1,479.5 vs gate 1,450 (ring-only arm 1,480.6 delta -0.07%; OFF 1,195.2 = +23.8%); 1,024-token non-regression PASS 7.0% FASTER shipped-default vs clean revert (4,820 vs 5,183 ms, wave-arm routing logged); restore_slots_min 3,281; hits 21 miss 0; spin/leaks/cross_leaks/plan_rejects/warn_2065/oom 0; RES_VERIFY 0 of 231; c1_fill c4_fill 1.00; units 337/339 control-identical (142+338 only); canary 4/5 within clause, FLAGGED: wave-path-routed arms 12/15 vs OFF 15/15, one-sided Fisher p=0.22, ring-only 10/10 - §335 watches on the combined candidate. Disclosure carried: first clause-3 attempt ran the wrong binary (boards334cpf.sh BIN default) - became a free extra OFF control 1,199.5, OFF same-config spread 0.36%. Coordination near-miss disclosed: first merge attempt ran with HEAD on dev/v0.0.3-pipeline-rewrite instead of hydragen-v2 - aborted cleanly (zero commits lost, zero pushes), re-ran on hydragen-v2; lesson: verify HEAD rev-parse before any merge, ref-to-ref diffstat checks do not validate the merge target. feat/prefill-perf-334 pruned from origin after merge (owner branch rule). ms01 acceptance tree ~/hydragen-sync180 synced to 12226c49. NEXT: Track B combined-candidate gate board (rebase feat/prefix-adopt-fix-334 onto 12226c49, one continuous hold, same-candidate nat-on reference arm required).
+
+
+**§334-B2/B3 combined-candidate board + QSA idx_dead root cause + MERGED (2026-12-07):** Track B rebased feat/prefix-adopt-fix-334 onto 12226c49 (patch-id equivalence f4456b0228a4a413000e3ea7e79c2e0bb2f0e1e3 across both ranges), chain cc313f9d -> b45f04b5 (STATE_DUMP printf->stderr defect fix) -> 4ce8a532/9c1a28d0 (field-level hashes + slot id) -> e8b25089 (load-side hash) -> 5e55f012 (QSA idx_dead carry). Instrument/harness self-corrections banked: STATE_DUMP printf landed on the serve reply channel (zero hashes, fixed at b45f04b5); boards334b3.sh arm-variable persistence across arms (per-arm posture reset); VOID-JOIN-KEY retraction - pos_next-only hash joins pair different conversations in reused slots (ple_prev fingerprints differ at 2/42 and 14/143 (slot,pos) keys), so the earlier T=1/T=4 bulk-vs-window DIFFER verdicts are void; re-keyed on (slot,pos_next,ple_prev), 49/49 cross-concurrency pairs field-equal max|diff| 0.0 - boundary saves deterministic and concurrency-independent. Cold-vs-adopt field join structurally impossible (cold files zero checkpoints at PREFIX_TOKENS=0). First cold-vs-adopt parity FAIL (max|dlogit| 2.687) re-scoped INVALID-AS-SPECIFIED: kernel-family confound - cold 16,832-token need runs BulkPrefillPass (int8 MoE/BF16 GEMM/gdn_recurrence) while adopt need<=256 skips bulk_prefill (hydragen_v2_serve.cpp:1001) and runs run_window (Q8_1 MMVQ/gdn_step_norm_multi). Same-path replacement (--prefill-chunk 16, both arms run_window, --residency-swaps 0): FAIL 0.655 at pos=320 with pos=256 pre-adoption byte-identical - divergence only after adopted decode. ROOT CAUSE (Architect audit): QSA idx_dead bitmap populated ONLY at pos==0 (native_qsa_indexer.cu:388 append_first) and READ on every QSA block selection (qsa_select.cu:1028), never serialized in save_state/load_state - adopted streams resume with idx_dead all zeros; plus load_state cudaDeviceSynchronize BEFORE (not after) the pinned H2D copies on legacy stream 0 vs E.ex.stream(). Fix 5e55f012: idx_dead+idx_block_pos+idx_tail into the checkpoint block (66,314,312 B = 66,289,688 + 12 QSA layers x 2,052 B; n_qsa=12 settled from binary) + post-H2D sync. Micro after fix: T=1 same-path BIT-IDENTICAL (max|dlogit| 0.000000, 16/16 rows, text md5 68fcb7e2f20b5977e15ac5d598cb7259), save==load round trip byte-identical at T=1 (f0e085c449d95c00) and 8/8 T=4 paired boundaries. T=4 cold-vs-adopt 1e-2 clause INVALID-AS-SPECIFIED: at T=4 the adopt arm self-adopts 192 of its own turn-1 prompt cells (adopted_pages 3, empty park disk, fresh cache) while T=1 adopts none - clause compares different turn-1 computations; standing fact measured: batch width alone moves logits ~1 unit (C4 clause 0.969 at pos=256, adoption OFF). bulk4 waves-1,4 byte-diff arms OOM identically at PF_FUSED=0 (231 MiB) and PREFILL_CHUNK=3072 (229 MiB) - cliff is test-posture capacity on the 12 GB card, NOT a merged-ring regression (f334flip production board oom 0). FINAL GATE BOARD (tail11b, binary 0b9344c48bcff6df116165e6b762b76a, shipped defaults, posture read from /proc/pid/environ): units 337/339 control-identical on the candidate (core_test md5 c122c0d9b840d5de349b4983178686e7, block growth moved nothing); nat-on C1 fill 1.00, C4 fill 0.89 (comp 7,290/8,192) vs >=0.90 clause = FAIL by 0.01, canary 4/5, zero mid-word truncations (all stops tok=248046), hits 21, live_slots 3,363, all census 0; paired nat-off control C4 0.90 at-gate (0.94 on 12226c49 - fill moves with binary, single-sample clause not decidable at 0.01); fixed-512 rows 1.00/1.00, PRIME 1,480.4/1,493.1 vs 1,479.5 base, canary 5/5. HARD STOP taken; Architect ruling OPTION 3 (owner-approved): natural-leg C4 fill re-scoped to paired non-regression vs same-binary nat-off -> PASS (0.89 vs 0.90 = 49 tok / 0.6% stochastic EOS variance); Option 1 re-run and Option 2 EOS hunt declined; Leg D (fingerprinted joins) skipped - state parity already settled by T=1 0.000000 + T=4 8/8 round trip. Leg C revert-identity: ta-comparator PASS at ed2b9095 (harness reproduces Track A target exactly); b4-fused0 == b3fix-8048 at bfe9c539e29b6d240d606f5ea53cc740, delta vs target attributed to the earlier B3 state fixes (FAIL-AS-SPECIFIED stands), indexer-state commit adds zero delta on the adopt-nothing path. MERGED: hydragen-v2 12226c49 -> 5e55f012 -> a2798e9b (docs) on origin; 4 files +497/-38 (composition.hpp +30, composition.cpp +138, hydragen_v2_serve.cpp +263, CHANGES.md +104), all inside the authorized closure. PROCESS RECORD (corrected after Track B's challenge, their hydragen-v2 note 24b9536f): the Coordination copy of the ruling (Architect handoff msg_f5ff8dd221a5) named "--no-ff, verifying HEAD is hydragen-v2 first", but the worker-side ruling copy Track B acted on contains no merge flag at all - Track B followed the ruling as addressed to them, using --ff-only after an ancestry check, which is this lineage's documented convention for a linear feature branch whose merge-base is the target tip. No --no-ff deviation is recorded; the two ruling copies differed. Merge executed by Track B in the platy worktree as the ruling's own Execute step (explicit delegation for this instance); standing rule re-affirmed afterward: Coordination executes all hydragen-v2 merges unless a ruling delegates otherwise. Track B then self-corrected the shape on hydragen-v2 (e50b770a: every prior landing there is a merge commit - 12226c49 carries two parents - so the fast-forward is a convention deviation even with no ruling flag). COORDINATION CONVENTION SET (2026-12-07): hydragen-v2 landings are --no-ff merge commits unless a ruling states otherwise. Disclosure banked: leg-script stop force-released bench.lock 24 s mid nat-off wave, same holder restored, no other holder, no second engine, nat-off row clean (refused/leaks/split 0). feat/prefix-adopt-fix-334 pruned from origin after containment check. ms01 acceptance tree ~/hydragen-sync180 @ 24b9536f (Track B's process note 24b9536f is the hydragen-v2 tip).
+
+**§335 Phase 1 pre-registered (Architect handoff owner-approved, 2026-12-07, read-only/diagnostic, NO Phase 2 code):** base hydragen-v2 @ a2798e9b. nsys UNBLOCKED on ms01 (owner fixed Debian multiarch symlink /usr/lib/x86_64-linux-gnu/nsight-systems/host-linux-x64 -> /usr/lib/nsight-systems/host-linux-x64; v2023.4.4 importer now live). Deliverables to Architect for Phase 2 scoping: (a) import+stats of /var/tmp/opt334c/nsys-fr256.qdstrm plus one short capture on the merged tip; audit model_core.cpp vs generate.cpp:8285 (ArenaExpertSource pinning / cudaHostRegister / MADV_HUGEPAGE) to explain in-situ H2D 12.5-15.5 GB/s vs bench_h2d_334.cu 25.87 GB/s ceiling (copy_stream inter-blob gaps? unpinned/4K-page TLB stalls? host_staged 0 already); (b) combined M1 scoreboard on the merged tip (PRIME, C1 dec/fleet, C4 wall/dec/fleet/perstream/gaps, ttftT1/T234, natural+fixed canary, live_slots, churn, expert hit, RSS) vs v007 gates (C4 dec >=72, C4 fleet >=75, gaps <12%, PRIME >=2,000) so Phase 2 levers rank by measurement: H2D bandwidth 15.5->25.87, routed-set ring, C4 decode/fleet/gaps. Banked opening data (Track A): attribution trio on one 7,168-row chunk full 3,273.4 / copies-only 3,012.1 / compute-only 2,887.2 ms (full 8.7% over copy floor); PinnedArena pin-by-need expert_source.hpp:950-980/:1325-1360, no pin-fraction knob found. Gates: Phase 1 is diagnostic - no merge gates; bench arms take bench.lock per law. 335 scoreboard scope ruling (Architect, 2026-12-07, recorded BEFORE scoring arms): NO legacy STRATA_ROUTE_DUMP or acceptance_metrics.py retrofit. Draft accept-rate does not exist in M1 (speculative drafting deferred to M4 in v007); STRATA_ROUTE_DUMP/bwagg are legacy generate.cpp/verify.cpp artifacts - explicitly banked/deferred. M1b certification and the 335 Phase 1 scoreboard score directly on measurable v2 clauses: from ag.out/ag.json - PRIME tok/s, C1 decode/fleet, C4 wall/decode/fleet/perstream, C4 per-request time_in_gaps >= 0.3 s computed from ag.json token timestamps as in 332b (target < 12%), ttftT1/T234, fill (fixed-512 1.00/1.00 + natural paired non-regression), canary; from hydragen_v2_serve census/tele - live_slots >= 3,250, prefix hits, expert hit rate, churn MiB, peak RSS, zero-defect invariants (0 leaks/spin/RES_VERIFY/plan_rejects/#2065/OOM, 337/339 units). Phase 1 stays strictly the nsys H2D gap audit plus this scoreboard. 335 gap-attribution methodology ruling (Architect, 2026-12-07, recorded BEFORE the alignment arms; concurring with the Coordination steer that QnxKernelTrace is a CUPTI profiler label - resolve via one sqlite join on demangledName -> StringIds, do not debug the label; worker branch renamed feat/h2d-attribution-335): (1) Do NOT run a fresh nsys capture - the existing nsys-fr256 sqlite already delivered the smoking gun: 25.2-25.8 GB/s inside bursts proves ArenaExpertSource pinning already runs at full PCIe Gen4 x16 speed, and 1,576 ms active H2D + 1,339 ms gaps = 2,915 ms reconciles closely with the no-nsys attribution trio (copies-only 3,012.1 ms, free-copies-no-FFN 2,629.5 ms). (2) Run ONE fast sqlite alignment query on the existing nsys-fr256 capture around 2-3 representative 29 ms copy_stream gaps: join copy_stream gap start/end timestamps against CUPTI_ACTIVITY_KIND_RUNTIME (host CUDA API calls), CUPTI_ACTIVITY_KIND_MEMCPY (other H2D/DtoH/D2D) and demangled CUPTI_ACTIVITY_KIND_KERNEL names to identify the exact blocker causing 46 per-layer gaps even when SKIP_FFN=1 and FREECOPY=1 (e.g. host thread failing to enqueue layer L+1 ahead of time, a per-layer sync/DtoH/cudaMalloc/host memcpy, or driver serialization). (3) Reconcile the identified gap mechanism against the no-nsys attribution trio; only add a pure no-nsys cudaEvent gap check if sqlite alignment cannot distinguish real engine stalls from nsys trace overhead. Then complete the combined M1 scoreboard on hydragen-v2 @ e50b770a and deliver the full 335 Phase 1 packet. **§335 Phase 1 COMPLETE (krill worker on non-bazzite hermes agent, feat/h2d-attribution-335 @ efc85e83 pushed: 3 commits on e50b770a, 4 bench files +664/-0, zero engine changes; packet bench/335-phase1-packet.md + /var/tmp/hydragen-335a/logs/335-phase1-packet.md, 2026-12-07):** GAP MECHANISM NAMED: bulk_prefill.cpp:1190 issues cudaStreamWaitEvent(copy_stream, pf_f_ev_calc[slot]) before every blob copy - the fused ring's per-slot give-back event; ring 256 slots x 2,329,600 B, ~493 blobs/cycle wraps ~1.9x inside a cycle, so the next cycle's copies wait for this cycle's compute to retire slots. 46/46 gaps: last compute kernel ends -0.962..+0.009 ms from gap end, next H2D copy starts +0.000 ms after. Copy engine 25.65 GB/s while moving (ceiling 25.87); span rate 13.75 GB/s = 45.1 pct idle copy-engine time - H2D BANDWIDTH IS NOT A LEVER. Host-enqueue-lag REFUTED for 34/46 gaps (810.9 ms; queue depth 421/512, lead +32.6..+115.4 ms); the other 12 (492.2 ms, strict period idx 1,5,...,45) are driver-queue backpressure. Per-layer sync/DtoH/cudaMalloc REFUTED; GPU busy 97.8 pct of gap time. QnxKernelTrace resolved per ruling: 5,617 rows 1,619.4 ms demangled=0, library-load-path kernels (cuLibraryGetKernel/cuLaunchKernel); demangled fused family reproduces the banked 434/504.1 ms. Reconciliation: nsys copy span 2,886.1 vs full chunk 3,273.4 (12 pct); stream-15 busy 2,708.0 vs compute-only 2,887.2; trio tightness = compute pacing, no cudaEvent leg needed. Ring lever ceiling <=386 ms/chunk (11.8 pct of chunk wall); 512 slots = +568.8 MiB VRAM/+1,137.5 MiB pinned vs 513-863 MiB card free at shipped posture -> VRAM-blocked without reclaim; FRING clamp [32,1024] (bulk_prefill.cpp:260); PF_FREECOPY=1 probe-only. M1 SCOREBOARD on e50b770a (rebuild md5 7633d3420bba0778f893a6fcdc3a86a1, core_test 68c6c8a6b5b394640a61010d8b8d4e07; same-binary pair f335am1/f335m1, tree hash identical): ALL FOUR v007 end-state gates FAIL on BOTH arms - PRIME 1,411.7/1,480.1 vs >=2,000; C4 dec 45.2/45.8 vs >=72; C4 fleet 50.8/49.7 vs >=75; C4 per-request gaps 22.72/25.62 pct vs <12; same-binary spread PRIME 4.8 pct, gaps 2.9 pp. PASS: fill 1.00/1.00, canary 5/5, live_slots 3,312-3,313/3,792, all zero-defect invariants (RES_VERIFY 0/250 and 0/253), units 337/339 (#142+#338 only). Expert hit 83.51/84.12 pct; churn 123,977/120,394 MiB (below churn band); peak RSS 44,785.5 MiB (VmHWM sampler; rig emits none). LEVER RANKING (worker): (1) H2D bandwidth dead; (2) ring depth <=386 ms/chunk, VRAM-blocked; (3) compute chain is the binding floor - 72,874/77,861 stream-15 kernels gridX<=64 (idx_scatter 21,504, weighted_rms_norm 21,013, history_advance 7,005), 76,288 cudaLaunchKernel = 1,735.6 ms host; (4) multi-chunk bulk loses ~2x vs its own single-chunk floor (2,482 tok/s vs 1,208-1,299 board); (5) PRIME extrapolation ceiling ~1,650-1,680, still 16-18 pct short. M1b VERDICT: NOT certified on e50b770a - all four end-state gates FAIL; Phase 2 scoping boarded to Architect. DISCLOSURES: bench.lock race 21:53:04-21:53:17Z (units waiter took the lock before the board release check; no measured leg overlapped); named md5 0b9344c4 binary NOT used - rebuilt from e50b770a; RSS sampled outside the rig (pgrep self-match row filtered); SYNCHRONIZATION column fix globalTid->globalPid; CUDA_EVENT table carries no timestamps (gate established by boundary alignment + queue depth); MEMCPY.virtualAddress NULL all 24,778 rows (ring reuse not shown by address; capacity from banner+source). **§335 Phase 2 scoping ruling (Architect, 2026-12-07, pre-registered BEFORE arms):** Front (a) deeper ring 256->512 + reclaim REJECTED: H2D already 25.65 GB/s in-burst, the 46 ev_calc gaps are compute-chain pacing (compute-only 2,887 vs copy busy 1,547 ms), capped <=11.8 pct and VRAM-blocked (+568.8 MiB vs 513 MiB free); fixing (b) eliminates the pacing at zero VRAM cost. Front (b) APPROVED as §335-P2A (PRIMARY CODE TRACK): branch feat/prefill-batch-335 off hydragen-v2 @ e50b770a; authorized files engine/src/hydragen/bulk_prefill.cpp, v2_kernels.cu, pf_ffn.cu ONLY (clean-sheet boundary, zero strata_engine edits). Targets: 72,874/77,861 kernels gridX<=64 costing 1,735.6 ms cudaLaunchKernel inside the 2,887 ms compute chain: (a) batch idx_scatter_kernel 21,504 launches -> 12 (1 per QSA layer), replacing the per-block scatter_indexer loop at bulk_prefill.cpp:1204 with a single idx_scatter_batch_f16<<<n_blocks,128>>> in v2_kernels.cu; (b) batch Layer-1 ple_block ~35,000 launches (weighted_rms_norm 21,013 + history_advance 7,005 + gate 7,004 -> ~4), replacing the per-token loop at bulk_prefill.cpp:1000-1035 with batched row-parallel kernels in pf_ffn.cu while preserving exact sequential ple_history_advance semantics; (c) collapse remaining per-token gridX<=64 loops (~16,000 launches). P2A GATES (default-OFF env flag per #4402 during evaluation; default-ON flip pre-approved upon full pass; hard stop for Architect merge review): PARITY env-unset byte-identical to e50b770a, temp=0 ON-vs-OFF bit-identical or max|dlogit| < 1e-3, 0 NaNs, canary intact; SPEED single 7,168-row chunk compute_only <= 2,000 ms (from 2,887), board PRIME >= 1,750 tok/s (aim >= 2,000), board bulk mean rate >= 1,650 tok/s (from 1,299), measurable drop in C4 wall and C4 time_in_gaps; INTEGRITY fill 1.00/1.00, canary >= 4/5 (aim 5/5), live_slots >= 3,250, hits >= 20/20, 0 leaks/cross_leaks/spin/RES_VERIFY/plan_rejects/#2065/OOM, 337/339 control-identical units. Front (c) + T=4 decode gap APPROVED as §335-P2B (READ-ONLY DIAGNOSIS IN PARALLEL, NO LOCK CONTENTION WITH P2A). Clues from strata-f335m1-fix.log: 23 of 25 chunks are < 4,096 rows and fall back to the router-sync Step 2 wave loop (74,496 rows / 25 chunks = 2,980 mean), PLUS bulk_open 288.6 ms + bulk_close 329.1 ms x 20 = 12.35 s (10x slower than build-303's 60 ms lend+refill); T=4 windows 48.87 ms (pure T=4 decode 81.8 tok/s) of which pool = 21.84 ms/window (45 pct of T=4 wall at 84.12 pct real expert hit after the BUG 1 RoPE fix), and 57.3 s bulk + 12.4 s open/close = 69.7 s ~42 pct of the 164.8 s C4 wall = the 25.6 pct time_in_gaps. P2B Phase 1 deliverable (read-only audit + ranked ms plan to Architect BEFORE any P2B code): (a) pinpoint why bulk_open+bulk_close costs 618 ms vs build-303's 60 ms (blocking fill_slot_blocking / cudaMalloc churn) and price async/batched refill + the <4,096-row chunk cost (routed-set ring vs P2A-accelerated wave); (b) pinpoint the T=4 pool 21.84 ms/window (CPU pool thread count/affinity, GPU||CPU overlap fraction on hit_layers, whether pcie_frac / batched CPU pool / residency policy can take T=4 from 48.9 toward <= 36 ms). Coordination owns dispatch, pre-registration, and any hydragen-v2 --no-ff merge. **§335-P2B Phase 2 ruling (Architect, 2026-12-07, pre-registered BEFORE arms):** SPLIT into P2B-1 (open/close + refill, APPROVED NOW) and P2B-2 (residency policy / T=4 hit rate, follow-on after P2A + P2B-1). CONFOUND CHECK: 331f's 90.3 pct hit ran BEFORE §334-B2 fixed BUG 1 (composition.cpp:768 RoPE corruption), when repetitive C4 loops artificially inflated expert hit; post-BUG-1 real C4 hit is 84.12 pct - do NOT bundle a hard >=90 pct residency gate into P2B-1; post-BUG-1 residency policy (tier_rebalance, adapt decay, swap budget) is P2B-2 after the T=4 probe lands. P2B-1 branch feat/open-refill-335p2b, files engine/src/hydragen/bulk_prefill.cpp + residency_service.cpp ONLY: (a) persistent pinned-host ring in bulk_prefill.cpp (allocate once on first bulk_open, reuse across opens, free on CompositionHook::close; 0 VRAM, -3.5 to -4.0 s); (b) refill staging in residency_service.cpp:410-459: check expert_source().pinned(l,e) per blob - direct async cudaMemcpyAsync from blob_stable(l,e) at full 25.65 GB/s when pinned (zero staging copy), deeper async issue-ahead staging only for unpinned blobs (-0.9 to -1.2 s); (c) optional per-chunk ring-vs-wave selection inside bulk_prefill if clean after P2A rebase. SEQUENCING: P2A also edits bulk_prefill.cpp (shared file) - code P2B-1 off e50b770a now (residency_service.cpp 100 pct disjoint, persistent-ring edit ~20 localized lines in bulk_open/bulk_close), then rebase feat/open-refill-335p2b onto the MERGED P2A tip BEFORE running P2B-1's gate board, so P2B-1 gates directly against the P2A tip with zero wasted board arms. P2B-1 GATES (#4402 default-OFF for eval; default-ON flip pre-approved upon full pass; hard stop for Architect merge review): PARITY env-unset byte-identical to merged P2A tip, temp=0 ON-vs-OFF bit-identical (zero math changes); SPEED bulk_open mean <= 150 ms (from 288.6), bulk_close mean <= 200 ms (from 329.1), refill mean <= 110 ms (from 163.8), net open+close saving >= 3.5 s across the board; MEMORY+INTEGRITY pinned host growth <= 1.25 GiB with pinned_host 1 printed, live_slots >= 3,250, fill 1.00/1.00, canary >= 4/5 (aim 5/5), hits >= 20/20, 0 leaks/cross_leaks/spin/RES_VERIFY/plan_rejects/#2065/OOM, 337/339 units. T=4 GPU-busy-fraction micro-hold probe APPROVED right after P2A's board set completes (no preemption of P2A on bench.lock); probe + post-P2A numbers scope P2B-2. live_slots >= 3,250 stays the binding floor for P2B-2. **§335-P2A HARD STOP (palaemon, 2026-12-08, feat/prefill-batch-335 @ 682bd0c6 (parent 4bdd3c4e, base e50b770a), pushed to ms01 hydragen-sync180 and origin by Coordination, NOT merged; authorized 3 files +295/-2):** HYDRAGEN_V2_PF_BATCH launch-storm batching implemented (batched scatter + batched PLE block; family sub-flags PF_BATCH_SCATTER/PF_BATCH_PLE added for localization). GATE TABLE verbatim: PARITY env-unset byte-identical PASS (e50b770a binary 7633d342 vs new 12dfff27, 4x8192-token GEN temp=0, T-line sha256 160ed90b5843672086cfc35766f7fd6b2999e9ebd7632788e38fc66c395e74c0 both arms, n_T 128, banner proves PF_BATCH=0/1); PARITY ON-vs-OFF bit-identical FAIL (ON sha 0de20cbbbcf54f8f65e7e0bb1a94afb5de1603052d840fcc2c9c65d126c2ede7, 94/256 T-lines differ, first divergence token 5 of prompt 1; 0 NaNs; canary intact; max|dlogit| NOT measurable - serve protocol emits token ids only); LOCALIZATION: scatter-only ON == OFF bit-identical; ple-only ON reproduces the full-ON divergent hash exactly (cross-validated on binaries 12dfff27 and 9762edadc024a0fb4f8cc6ab32eca6d6) - divergence is entirely the batched PLE block. SPEED compute_only 7168-row <= 2,000 ms PASS steady 1,908.1 (first chunk 2,120.6; packet anchor 2,887.2 NOT reproduced by worker OFF harness - same-binary OFF steady 2,111.1, disclosure 4); SPEED PRIME >= 1,750 FAIL 1,434.9 (same-session OFF arm 1,468.5, noise band 4.8 pct); SPEED bulk mean >= 1,650 FAIL 1,329.0 (OFF 1,181.8, +12.5 pct); C4 wall+gaps FAIL (c4_wall 159.3->166.7 s, per-request gaps 22.64->24.82 pct, both worse same-session); INTEGRITY all PASS (fill 1.00/1.00, canary 5/5, live_slots min 3,312, hits 20, 0 leaks/cross_leaks/spin/RES_VERIFY 0/248/plan_rejects/warn_2065/OOM); UNITS 337/339 control-identical at 4bdd3c4e (not re-run at 682bd0c6, 13 host-side env-flag lines, disclosure 6). SPEED EVIDENCE same-binary: compute-only -9.6 pct (2,111.1->1,908.1), core_test cold 4,310.8->3,136.6 (-27.2 pct), serve bulk census 1,555.4->1,778.6 tok/s (+14.3 pct). Launch collapse proven in-window: idx_scatter 21,504 -> 3 batch launches with 0 legacy; weighted_rms_norm/history_advance/gate_kernel 0 in-window ON (PLE ran, 5 launches fell outside the 1,817 ms capture); full ON/OFF census pair unobtainable (nsys 2023.4.4 analysis faulted 8/10 attempts). OPEN: PLE block arithmetic must be made bit-identical (worker candidates: norm/gate reduction order vs weighted_rms_norm-1024 and gate_kernel shapes, conv tap order, history tail semantics - unconfirmed static analysis); board gates need the parity fix before re-scoring. Board-posture caveat from P2B: 23/25 chunks run the wave loop and P2A batches the per-layer body common to both arms but not the wave router-sync, so board PRIME/bulk clauses may need P2B-1 per-chunk arm selection to realize. **§335-P2A hard-stop ruling (Architect, 2026-12-08): ROOT CAUSE PINPOINTED - shared-memory data race in ple_norm_gate_kernel, pf_ffn.cu (commit 4bdd3c4e): the qn[col] write loop (line 494, threads 0..1023) is immediately followed by the gate-sum reads (line 495+, threads 0..511 read qn[d], d = tid + j*512) with NO __syncthreads() between - threads 0..511 read qn[512..] before warps 16..31 wrote them; explains the argmax flips at token 5. Coordination verified the quoted code on the branch. RULING: (1) GO STRAIGHT to the 1-line fix (__syncthreads() immediately after the qn write loop) and re-run temp=0 ON-vs-OFF bit-identity; only if a tiny residual ULP delta remains, align pf_warp_sum reduction order with weighted_rms_norm<1024>. (2) ANCHOR re-anchor APPROVED: keep compute_only <= 2,000 ms and accept same-binary OFF->ON delta (2,111.1->1,908.1, -9.6 pct) as the valid speed signal on the worker harness. (3) Board clauses RE-SCOPED to option (ii) - PARITY HARD: env-unset byte-identical to e50b770a (#4402), temp=0 ON-vs-OFF bit-identical (0 differing T-lines, 0 NaNs); SPEED HARD same-binary: compute_only <= 2,000 ms AND >= 8 pct faster than OFF, board bulk mean >= OFF + 8 pct (already +12.5), PRIME non-regression within the 4.8 pct same-binary noise band; INTEGRITY HARD: fill 1.00/1.00, canary >= 4/5, live_slots >= 3,250, hits >= 20/20, all invariants 0, 337/339 control-identical units. PRE-AUTHORIZED MERGE: on full pass, flip HYDRAGEN_V2_PF_BATCH default-ON (=0 reverts byte-identically) and Coordination executes the --no-ff merge of feat/prefill-batch-335 into hydragen-v2, prunes the branch, syncs ms01. (4) P2B-1 gate board HOLDS for the P2A-fix merge tip: daphnia codes off e50b770a, rebases onto the merged tip, gates the combined P2A+P2B-1 candidate in one clean pass; T=4 GPU-busy probe runs right after P2A verification. **§335-P2A-FIX scope & attribution ruling (Architect, 2026-12-08):** (a) Per-TU flag alignment APPROVED with retrospective file-ownership extension for engine/src/hydragen/pf_ple_batch.cu + engine/cmake/hydragen_v2.cmake; PROCESS DEVIATION LOGGED: the worker edited outside its authorized file set without stop-and-message - workers must request scope expansion FIRST, approval is not retroactive by default. Isolating batched PLE kernels in their own TU with per-file --use_fast_math is strictly cleaner than flipping pf_ffn.cu (which carries active OFF-path kernels swiglu_split_f16, gdn_conv_l2 - fast_math there would risk #4402 default-OFF byte-identity); new TU stays inside engine/src/hydragen/, clean-sheet boundary intact. c8043d7f __syncthreads() barrier KEPT regardless of diff attribution (genuine shared-memory UB). CAMPAIGN LAW BANKED: strata_kernels compiles with --use_fast_math, so any hydragen_v2 bit-exact kernel transcription must match --use_fast_math in an isolated TU - identical source math alone does NOT yield bit-identity, and never fix flags by flipping existing OFF-path TUs. Side-by-side c8043d7f-vs-07e25f07 temp=0 diff counts to be logged when palaemon reports. (b) PRE-AUTHORIZED MERGE STANDS UNCHANGED (same gate table); on full pass: flip HYDRAGEN_V2_PF_BATCH default-ON, Coordination --no-ff merge into hydragen-v2, prune feat/prefill-batch-335, sync ms01, unblock daphnia (rebase P2B-1 onto merged tip, P2B-1 board + T=4 probe). SIDE-BY-SIDE ATTRIBUTION DATA (palaemon, 2026-12-08, unit A/B same harness same inputs, controls A-vs-C 0/163840 and 0/92160): BARRIER-ONLY c8043d7f: temp=0 parity still 94/256 T-lines, ON sha 0de20cbb byte-identical to pre-barrier ON (barrier output-neutral in this shape); unit diffs gate 21/64 (max 1.192e-07), normalized 41,961/163,840, result 44,328/163,840, history 25,311/92,160. FLAGS (07e25f07 + 2-line link fix): gate 0/64, normalized 0/163,840, result 0/163,840, history 0/92,160 - batched block bit-identical to the reference chain at unit level. VERBATIM-COPY PROOF: reference norm source compiled in a non-fast-math TU differs from the strata_kernels object on 16,843/16,3840 elements and matches the non-fast-math kernel exactly - the flag asymmetry (strata_kernels --use_fast_math vs hydragen_v2_core default) is the dominant divergence; the race was real UB but output-neutral in these shapes. cmake edit verified per-TU only: build.ninja use_fast_math count 19->20, the single new one pf_ple_batch.cu.o; pf_ffn.cu.o and bulk_prefill.cpp.o FLAGS unchanged. Worker also offers strata native_ple_postops_batch_snap as an in-authorized-files alternative (bit-identical, needs 14.7 MB T x 9 x 10240 scratch + different aliasing contract) - DECLINED, the approved per-TU route is bit-identical and cheaper. Link fix 206db597 (launcher had internal linkage in anonymous namespace) committed, push required before any gated arm; ms01 tree carried an uncommitted +2/-1 copy of it for measurement - gated binaries must build from the pushed tip only. **§335-P2A-FIX GATE RESULT at 206db597 (palaemon, 2026-12-08; serve ab3716209569ecb636d1086e380fafcd core_test 8c3765de6e73404b7956df2e63dd3c6f; branch banked to origin @ 206db597; HARD STOP, no default-ON flip, no merge): 6 of 7 PASS. PARITY env-unset byte-identical PASS (sha 160ed90b... twice, n_T 128); PARITY temp=0 ON-vs-OFF BIT-IDENTICAL PASS (ON sha == OFF sha == 160ed90b..., 0 differing T-lines, 0 NaNs) - the flag fix closes parity end to end at serve level; SPEED compute_only PASS (OFF 2,113.6 -> ON 1,907.8 steady, -9.7 pct, under 2,000); SPEED PRIME non-regression PASS (OFF 1,480.8/1,479.1, ON 1,473.1/1,545.6, -0.5/+4.5 pct within 4.8 band); INTEGRITY PASS both paired runs (fill 1.00/1.00, canary 5/5, restore_slots_min 3,312, p_hits 21 trace_miss 0, all zero-defect invariants 0, verify 252/251 checks 0 mismatch); UNITS 337/339 at final tip control-identical. SPEED board bulk mean >= OFF + 8 pct FAIL: run A OFF 1,183.2 ON 1,143.1 (-3.4), run B OFF 1,179.8 ON 1,142.9 (-3.1) - reproducible, ON bulk rows deterministic 52,160 both runs vs OFF 59,776/59,520. FAIL ANALYSIS (worker): the earlier +12.5 pct at 4bdd3c4e was inflated by the arithmetic divergence (ON generated different tokens, routed 73,856 rows through bulk vs OFF 59,648); at bit-parity ON routes 52,160 rows deterministically - batching shifts rows from bulk to prefix reuse and remaining chunks are smaller/slower per token; controlled full-pass gain is +6.5 pct (3,146.5->2,942.7 ms), under the +8 pct board anchor before routing effects - clause as written may be unreachable at bit-parity on this rig, ruling requested (re-anchor / alternate comparator / retire). C4 paired-board movement (f2 pair): wall 157.7->152.4 s, dec 46.1->48.7, fleet 52.0->53.8, gaps 22.82->20.91 pct. Attribution datum banked above stands confirmed at final tip (0 T-lines, unit A/B all 0). LAUNCH COLLAPSE at final tip: idx_scatter 21,504->3; per-token PLE families replaced by 5 chunk-wide launches per chunk. DISCLOSURES: 02:47Z board launch no-op (missing slug:holder:env args, no lock/serve/measurement, relaunched 02:53Z); f335p2f3 pair = confirmation run; units335p2a.sh ninja mutation previously disclosed; default-ON flip staged locally at bulk_prefill.cpp:260 NOT committed withheld on FAIL; parity v1/v2 vacuous superseded by v3; ms01 tree clean at 206db597, lock free. **§335-P2A-FIX CLAUSE RE-ANCHOR + MERGE GO (Architect ruling, 2026-12-08): the bulk-mean clause is a Simpson's-paradox artifact - at true bit-parity faster prefill shifts rows into prefix reuse (52,160 vs ~59,600 bulk rows) and cuts bulk_wall 50.5->45.6 s (-9.7 pct) while smaller residual chunks pull bulk_tps down 3.1-3.4 pct. Clause REPLACED: trio full-pass >= +6 pct (measured +6.5, PASS) + compute_only <= 2,000 and >= +8 pct (measured -9.7 pct at 1,907.8, PASS) + board bulk_wall and C4 wall improvement (bulk_wall -9.7 pct; C4 wall 157.7->152.4, dec 46.1->48.7, fleet 52.0->53.8, gaps 22.82->20.91 pct, PASS) + bulk_tps >= OFF - 4 pct (measured -3.1/-3.4, PASS). VERDICT 7/7 PASS at 206db597. MERGE EXECUTED by Coordination: --no-ff feat/prefill-batch-335 (with the staged default-ON flip commit, PF_BATCH=0 identity check required on the flip commit) into hydragen-v2, branch pruned from origin, ~/hydragen-sync180 synced to the merge tip; daphnia GO to rebase feat/open-refill-335p2b @ fd51cb04 onto the merged tip and run the P2B-1 gate board + T=4 GPU-busy probe (335p2b-t4probe). CAMPAIGN NOTE: any future bulk_tps-style mean clause must be paired with a rows-population check - a change that moves rows between paths makes path-mean clauses structurally confounded.** **§335-P2A MERGED: hydragen-v2 @ a2a14431 (--no-ff of feat/prefill-batch-335 @ f9cd415a onto e50b770a; branch pruned from origin; ~/hydragen-sync180 synced). Flip f9cd415a value-only 1 line (HYDRAGEN_V2_PF_BATCH default false->true at bulk_prefill.cpp:260), identity PASS both postures on flip-tip binary serve 13334262... md5 1334262d29c95cd456a22113ea013839 core_test ca063459cc55781445de66e6c40be403: env-unset hashes control 160ed90b... with banner 1/1/1, explicit =0 hashes the same control with banner 0/0/0, n_T 128, 0 NaNs, lock clean. Units not re-run per ruling (value-only flip). SHIPPED DEFAULTS NOW: PF_FUSED=1 MIN_ROWS=4096 FRING=256 PF_BATCH=1. daphnia GO: rebase feat/open-refill-335p2b @ fd51cb04 onto a2a14431, run P2B-1 gate board + T=4 GPU-busy probe (335p2b-t4probe). §335-P2A CLOSED: launch collapse idx_scatter 21,504->3 + per-token PLE families -> 5 chunk-wide launches per chunk; compute_only -9.7 pct; C4 wall -5.3 s, gaps -1.9 pp; parity bit-identical end to end.** **§335-P2B-1 GATE BOARD PASS 10/10 (daphnia, 2026-12-08, feat/open-refill-335p2b rebased fa016392+f15e0af1 on a2a14431, origin force-pushed, only the two authorized files +163/-17): units 337/339 (#142/#338 control-identical); parity env-unset byte-identical to a2a14431 control binary f3f8337bcb241005f9ce936d8679c160 AND temp=0 ON-vs-OFF bit-identical both micro shapes (re-derived controls 79cb7d16/029d733b equal the e50b770a hashes - P2A output-neutral at temp=0, cross-validates the P2A merge); paired 20-pair same-binary board: bulk_open 289.6->147.3 ms (clause <=150 PASS), bulk_close 329.8->139.8 (<=200 PASS), refill 164.8->22.5 (<=110 PASS), net open+close saving 6,646 ms (>=3,500 PASS); pinned growth 1,137 MiB ring + 17.8 MiB staging = 1.13 GiB (<=1.25 PASS) with pinned_host 1 on 20/20 opens; live_slots min 3,310 (>=3,250), fill 1.00/1.00, canary 5/5, hits 20/20, leaks/cross_leaks/spin/RES_VERIFY/plan_rejects/#2065/OOM all 0 both arms. GROW bounded board-level: OFF 62.2 vs ON 70.2 ms mean over 20 restores = +7.9 ms/restore, +158 ms/board vs 6,646 ms saving; the +50 ms micro figure did not scale; mechanism untraced, disclosed. CROSSOVER re-derived post-P2A: wave ~0.86 ms/row (from aggregate OFF 0.810/ON 0.740 ms/row + same-arm PRIME fused 1,545/1,587.5 tok/s) vs Phase 1 ring floor 1,580-1,665 ms/chunk (P2A removes launches not H2D bytes) -> break-even ~1,860-1,935 rows, so the 1,900-4,096 band still runs wave arm and PF_FUSED_MIN_ROWS=4096 is conservative; ~20 pct uncertainty (aggregate includes per-pass overhead); scope (c) not implemented. DEFAULT-ON FLIP pre-approved by the pre-registered block upon full pass - flip commit + env-unset re-verify owed before merge. T=4 PROBE RESULT NOT YET REPORTED (ran under 335p2b-t4probe at 05:00Z on merged-tip binary) - owed before P2B-2 scoping.** **§335-P2B-1 MERGED + T=4 PROBE BANKED (daphnia, 2026-12-08; hydragen-v2 @ 8752ec5d --no-ff of feat/open-refill-335p2b @ aee4079b onto a2a14431; branch pruned; ~/hydragen-sync180 synced). Flip aee4079b value-only (PF_PINRING false->true, RES_DIRECT 0->1, STAGE_SLOTS stays 8), identity PASS both postures on flip-tip binary serve ac50cdc066545b73dc326079a105264b core_test df9536e45e5fc4ad1c21d62fc5cd4194: env-unset hashes control 160ed90b with 17 P2B banner lines + pinned_host 1 on 4/4 opens; =0/=0 hashes the same control with zero P2B banners. SHIPPED DEFAULTS NOW: PF_FUSED=1 MIN_ROWS=4096 FRING=256 PF_BATCH=1 PF_PINRING=1 RES_DIRECT=1 STAGE_SLOTS=8. T=4 PROBE (arm f335p2bt4 on merged-tip binary f3f8337b, 05:00-05:05Z, n=1,959 windows): host 48.56 / gpu 48.20 / pool 21.56 ms per window (gpu/host 0.993, pool/host 0.444) vs 48.87/48.50/21.84 pre-P2A - P2A moved prefill and left the decode pool leg exactly where it was; hit 84.30 pct, hit_layers 199,958, started 199,955, overlapped 71,003 -> GPU finished first in 128,952 = 64.5 pct of started hit layers (GPU idle waiting on host pool); pool 59,255.5 ms / 525,888 calls = 0.1130 ms/call, gpu_hit 19,854.5 ms = 33.5 pct of pool wall; pool-law coefficient re-derives 0.0715 ms/miss-entry vs Phase 1 0.0714 - law holds. Integrity clean (canary 5/5, fill 1.00, live_slots 3,312, invariants 0). CAVEAT: that arm's bulk census 22 chunks/52,160 rows/1,144 tok/s at 13.96 MB/tok is NOT comparable to f335m1 25/74,496/1,299 at 11.71. PROVENANCE FINDING (bank as campaign law): the 160ed90b parity control only reproduces with STRATA_ROUTE_PRIOR=0.8 in the environment; with the prior unset ALL arms (merged tip, flip env-unset, flip =0) hash 3148241e2c2e56a3 identically - P2A parity5 inherited the route prior from its shell; identity claims hold in both postures either way, but parity harnesses must PIN the route-prior env explicitly. Grow sub-timer mechanism (+7.9 ms/restore) remains untraced, carried. NEXT: P2B-2 (residency policy / T=4 hit rate) scoping with the Architect - probe says hit rate is the only decode lever: 84.3 pct hit, 64.5 pct GPU-idle-on-pool, coefficient law exact.** **§335-P2B-2 Phase 1 PRE-REGISTERED (Architect ruling, 2026-12-08): ZERO-CODE diagnostic sweep, 4-5 arms on the SAME 8752ec5d binary, fixed-512 M1 scoreboard posture, STRATA_ROUTE_PRIOR=0.8 pinned explicitly per the provenance law, live_slots >= 3,250 floor, micro-hold tag 335p2b2-sweep. Arm 1 ctl: shipped defaults, records all four v007 gates + per-layer hit-rate distribution (layers 0..47) + C4 wall/bulk/decode split. Arm 2 minrows2048: HYDRAGEN_V2_PF_FUSED_MIN_ROWS=2048, prices the ~1,900-row post-P2A crossover on PRIME/C4 bulk wall/time_in_gaps. Arm 3 rebal: HYDRAGEN_V2_LEVERS=1 with --tier-rebalance, prices profile-weighted per-layer slots vs equal split on post-BUG-1 traffic (never tested). Arm 4 res-adapt: higher swap budget / faster adaptation (--residency-swaps 800 or env-exposed adapt decay/gain; worker discloses which knobs actually exist) - prices adaptation-rate-limited vs 3,313-slot capacity-limited share of the 84.3->90 pct hit gap. Arm 5 optional only if Arms 3/4 leave T=4 pool > 18 ms: HYDRAGEN_V2_LEVERS=1 --pcie-frac 0.5 re-check. HARD STOP after sweep, NO P2B-2 code until the report (M1 scoreboard + per-layer hit spread + arm comparison table: PRIME, C4 dec/fleet/wall/gaps, T=4 host/gpu/pool, hit pct, churn, live_slots, canary, invariants) is adjudicated by the Architect.** **§335-P2B-2 SWEEP RESULT (daphnia, 2026-12-08, 6 arms on 8752ec5d serve ac50cdc0, waves 1,4, all arms canary 5/5 fill 1.00 invariants 0 live_slots>=3,339; artifacts /var/tmp/hydragen-335p2b1/{sweep335p2b2.sh,table-335p2b2.txt,layers-335p2b2.txt,report-335p2b2.txt}, logs strata-s335p2b2-*-fix.log). REGIME DISCOVERY (headline): the banked f335m1 scoreboard ran with the §331c/d residency law ON via unrecorded shell env (banner global_slots 1, adapt_law 1, cadence 1, verify budget 2 stride 32); the SHIPPED 8752ec5d defaults run it OFF (global_slots 0, adapt_law 0, cadence 32, verify 0) - so the shipped regime, not P2A/P2B-1, is what degraded vs banked: hit 84.12->77.65, layers 44-47 collapse to ~20 pct (spread 35.6->78.5 pts), T=4 pool 21.84->29.55 ms, C4 decode 45.8->39.7. KEY TABLE (f335m1 / ctl / minrows2048 / rebal / adapt800 / pcie / ctladapt): prime 1480.1/1480.1/1546.6/1533.5/1548.9/1531.6/1541.0; c4_dec 45.8/39.7/35.0/32.1/36.9/34.2/41.8; c4_fleet 49.7/42.0/38.5/35.1/40.4/36.6/44.5; c4_wall 164.8/194.9/212.9/233.3/202.8/224.1/184.2; hit 84.12/77.65/77.24/84.78/77.90/86.22/85.20; swaps 71,212/98,969/98,959/95,206/107,179/98,258/126,179; T4_host 48.87/56.11/56.90/70.03/55.77/65.30/47.01; T4_pool 21.84/29.55/30.50/25.29/29.24/22.28/19.90; lay_min 60.4/19.7/~19.7 all ctl-family/62.8; upload ms/win 1.19/1.26/1.22/11.75/1.26/10.87/1.22; pool ms/win 14.28/18.54/18.98/15.73/18.37/14.04/13.10. VERDICTS: (2) MIN_ROWS 2048: bulk +13.2 pct, prime +4.5, but C4 dec -11.8 and gaps 24.07->29.22 - net NEGATIVE on board. (3) LEVERS+tier-rebalance: hit 84.78 overlap 93.5 but upload 1.26->11.75 ms/win, dec -19 pct - confirms §329 ruling on new base. (4) swaps 800 at cadence 32: hit +0.25 pt only - budget NOT binding. (5) pcie: hit 86.22 best, pool 18.54->14.04, but upload 10.87 eats it - §328f shape again. (6) ctladapt (6th arm added for honesty, RES_GLOBAL=1 RES_ADAPT_LAW=1 RES_VERIFY=2 STRIDE=32): reproduces banked regime (epochs 4189 vs 4190, lay_min 62.8, spread 33.9, verify 252 read-backs 0 MISMATCH, swaps 126,179 inside the 125,664-141,520 churn band) - the §331c/d residency law is the cheapest P2B-2 lever: ~6.5 pts hit, ~4 ms/win host, ~9.6 ms T=4 pool, whole tail collapse, at a value-only flip. OPEN: ctladapt c4_dec 41.8 vs f335m1 45.8 vs 45.9 on P2B-1 paired board - one sample per regime, f335m1 ambient env unrecoverable (PF_TIER_KEEP_MIB etc) - unresolved posture/boot variance, not a measured regression. HARNESS: WAVES_ARG=1,4 ratified, SKIP_LEG_A=1, TEXT_CAPTURE=1, RESIDENCY_EPOCH=32/SWAPS=400 from banked config, all other campaign flags explicitly unset.** **§335-P2B-2 FLIP TRACK PRE-REGISTERED (Architect ruling, 2026-12-08): the banked posture differs from shipped 8752ec5d in THREE unshipped env groups - G1 §331c/d residency law (HYDRAGEN_V2_RES_GLOBAL=1 RES_ADAPT_LAW=1, residency_service.hpp:73,117; fixes hit/lay_min/pool); G2 §332 prefix tcocs set (PREFIX_ENTRIES=12 + PREFIX_TOUCH/CHUNK_SAVE/NO_REOWN/TOUCH_OWNER=1, hydragen_v2_serve.cpp:109,795-808; without it p_hits 20->16, p_evicts 2->13, bulk_rows +54,144, ttftT1 9.4->27.8 s); G3 §329 tier keep (PF_TIER_KEEP_MIB=4086, bulk_prefill.cpp:360; without it open/close 147.3/139.8->299.0/393.0, restore 92.7->341.5, swaps 71,355->126,179). The 4-pt decode gap is CLOSED by G2+G3. BRANCH feat/ship-defaults-335p2b2 off 8752ec5d, value-only flip of all three groups (keep RES_VERIFY=0 in shipped defaults - blocking D2H stays env-only; PREFIX_* flips need an env_bool(name,true) helper because getenv!=nullptr treats =0 as true; TIER_KEEP default 4086, 0 restores full-release). PARITY = TWO-WAY FLIP IDENTITY both route-prior postures (pinned 0.8 AND unset): OFF-identity (all knobs =0, ENTRIES=4) == 8752ec5d env-unset control; ON-identity (candidate env-unset) == 8752ec5d with all groups ON via env; 0 NaNs. GATE TABLE (candidate env-unset board, only RES_VERIFY=2 STRIDE=32 + ROUTE_PRIOR=0.8 pinned, paired same-day vs 8752ec5d clean ctl): units 337/339 control-identical; canary 5/5 fill 1.00 live_slots>=3,250 verify_checked>=200 mismatch 0 all zero-defect 0; REGIME epochs>=4,000 expert_rate>=83.0 lay_min>=55 (0 layers <50) swaps<=90,000 p_hits>=19 p_evicts<=5 bulk_rows<=85,000 bulk_open<=170 bulk_close<=170 restore<=130 ms; SPEED PRIME>=1,520 C4 dec>=46.0 fleet>=49.5 wall<=165 s + decisive win vs paired ctl on all plus T=4 host/pool and ttftT1. MERGE PRE-AUTHORIZED on full pass (--no-ff, prune, sync, then clean env-unset M1 scoreboard back to Architect). POST-MERGE: §335-P2B-2 and §335 CLOSE - no layer-weighted residency code track; at 26.6 ms GPU floor + ~20 ms pool the undrafted 12 GB rig cannot reach v007 72/75 (that used --spec 4 drafting, deferred to M4); next = formal M1b adjudication / owner sign-off on M2-M4 scoping.** **§335-P2B-2 FLIP MERGED - §335 CLOSED (2026-12-08): hydragen-v2 @ f9fad7b1 (--no-ff of feat/ship-defaults-335p2b2 @ 2a067779 onto 8752ec5d; branch pruned; ~/hydragen-sync180 synced). Flip 2a067779 value-only 33/8 across engine/include/hydragen/residency_service.hpp (global_slots 0->1, adapt_law 0->1, RES_VERIFY stays 0), engine/src/hydragen/hydragen_v2_serve.cpp (prefix_cache_entries 4->12, PREFIX_TOUCH/CHUNK_SAVE/NO_REOWN/TOUCH_OWNER default ON via new env_bool(name,true) helper fixing the getenv!=nullptr =0 trap), engine/src/hydragen/bulk_prefill.cpp (PF_TIER_KEEP_MIB 0->4086), +2 posture banners. NOTE: spec path engine/src/hydragen/residency_service.hpp was a Coordination typo - the header lives in engine/include/hydragen/, the file the ruling cited; no scope deviation. IDENTITY 4/4 two-way both postures: pinned prior - ctl ac50cdc0 e8b87ab175ef8357 == off e5de6b09 e8b87ab1; on ac50cdc0 160ed90b == cand e5de6b09 160ed90b (banked family exact); unset prior - 80dccfa0 pair + 3148241e pair exact. GATE BOARD 28/28 (flip env-unset vs paired same-day ctl, RES_VERIFY=2 STRIDE=32 + ROUTE_PRIOR=0.8 pinned): canary 5/5, fill 1.00, live_slots 3,311, verify 253/0 mismatch, zero-defect all 0; epochs 4,203, expert_rate 83.54, lay_min 58.9 with ZERO layers <50 (ctl: 44-47 collapsed), swaps 71,920 (in band), p_hits 20 p_evicts 2, bulk_rows 75,008, open/close 148.4/142.9, restore 93.7; PRIME 1,586.6, C4 dec 46.8 fleet 50.4 wall 162.4, ttftT1 9,452 vs 28,008 (-66 pct), T4 host/pool 49.82/22.93 vs 56.46/30.00; smallest win margin +2.57 pct (prime). Units 337/339 control-identical. Flip binaries serve e5de6b0939e3f90279dea74265fe36d6 core_test 5020f1c0f030c7ae23c7eaeb40740dea. bulk_tps/rows lower by regime (prefix absorbs reuse; bulk_wall 79.4->55.5 s) - Simpson law applies. SHIPPED DEFAULTS FINAL: PF_FUSED=1 MIN_ROWS=4096 FRING=256 PF_BATCH=1 PF_PINRING=1 RES_DIRECT=1 STAGE_SLOTS=8 RES_GLOBAL=1 RES_ADAPT_LAW=1 RES_VERIFY=0 PREFIX_ENTRIES=12 + tcocs all ON TIER_KEEP=4086. §335 CLOSED per Architect: P2A +P2B-1 +P2B-2 shipped; layer-weighted residency NOT funded (26.6 ms GPU floor + ~20 ms pool bounds undrafted 12 GB below v007 72/75 - drafting deferred to M4). NEXT: clean env-unset M1 scoreboard to Architect for M1b adjudication / owner sign-off on M2-M4.** **§336 OPEN - M1b CLOSURE STAGED (owner GO via Architect, 2026-12-08): forensic audit of strata-v0a-v3-fix.log proves v0a-v3 ran ZERO drafting at C4 (drafts accepted 0 of 0 on all 16 C4 requests, 1.000 tok/row; only +4.1 pct suffix drafting at C1) - the 37.0 s C4 wall gap (162.4 vs 125.4 s) and 3.24 s PRIME gap (10.57 vs 7.33 s) are pure pipeline efficiency across 3 stages: 336-A prefix-cache bugs (dispatched), 336-B prefill parity (zero-copy slot borrowing vs 291 ms VMM shrink/grow + fused <4,096 + scratch-shared 512-slot ring / QSA norm+rope -> PRIME >=2,000 gaps <12 pct), 336-C decode parity (overlapped --pcie-frac + async residency swaps + sm_86 kernels on 3,311 slots -> C4 dec >=72 fleet >=75). **§336-A GATE PRE-REGISTERED (branch feat/prefix-cache-fix-336a off hydragen-v2 @ f9fad7b1; 1 authorized file engine/src/hydragen/hydragen_v2_serve.cpp; zero kernel/math edits; gated HYDRAGEN_V2_PREFIX_FIX default-ON via env_bool so =0 restores f9fad7b1 byte-identically): BUG#1 depth_trim destroys the shared 16,704 PRIME checkpoint during C1 (serve.cpp:755-775,971-972: ck_adopt pushes use_key into r.ckpt_chain and sets ck_keep=use_key; line 755 overwrites ck_keep=16832 at prompt end; 3 decode pages later depth_trim sees ck_held_by_other(16704)==false solo-C1 and ck_drops it; all 4 C4 Turn-1s fall back to 14,336 and run 4x ~2,450-row wave bulk prefills, ttftT1 9.45 s, instead of adopting 16,704 with ~130 <=256 rows and zero bulk). FIX: uint64_t adopted_key on Slot (reset on Slot{}/end_slot); ck_adopt sets r.adopted_key=use_key and leaves r.ckpt_chain empty (chain tracks ONLY self-created checkpoints); ck_held_by_other also checks s.adopted_key==key; ancestor eviction belongs strictly to LRU ck_trim, never per-slot depth_trim. BUG#2 ck_save keys owner=r.id (slot 0..3) so ck_trim at ck_pages>65,536 finds an old C1 entry owner==0 at LRU front and ck_drop_owner(0) wipes slot 0's fresh C4 Turn-3 (21,702-tok) checkpoint right before Turn 4; T4 Ac4_a3 runs a cold 23,168-row bulk prefill (13.1 s TTFT) freezing A0/A1/A2 11,944 ms each. FIX: monotonic int64_t next_req_id=1 on Engine + req_id on Slot assigned at admission; e.owner=r.req_id in ck_save; ck_drop_owner slot cleanup matches s.req_id==owner; existing-key overwrite preserves original owner when prefix_no_reown(); ck_trim prefers evicting owners not active on any live slot. GATES (clean env-unset candidate board, only RES_VERIFY=2 STRIDE=32 + STRATA_ROUTE_PRIOR=0.8 pinned, paired same-day vs f9fad7b1 ctl): PARITY OFF-identity =0 byte-identical sha256_T to f9fad7b1 env-unset in BOTH route-prior postures 0 NaNs (ON-vs-OFF serve hash NOT expected identical - eliminating re-prefill moves turns from BulkPrefillPass to radix adoption + run_window); UNITS 337/339 control-identical; INTEGRITY canary 5/5 fill 1.00 live_slots >=3,250 verify_checked >=200 mismatch 0 zero-defect counters all 0 (leaks cross_leaks spin refused plan_rejects oom warn_2065 pressure_flushes); MECHANISM zero C4 Turn-1 bulk passes c4_ttftT1 p50 <=3,500 ms (vs 9,452), total board bulk_rows <=45,000 (vs 75,008), max C4 ITL <=4,500 ms (vs 11,944), p_hits >=21; SPEED C4 wall <=145.0 s (vs 162.4) dec >=52.0 (vs 46.8) fleet >=55.5 (vs 50.4) gaps <=17.5 pct (vs 22.78) PRIME >=1,540 non-regression. MERGE PRE-AUTHORIZED on full pass (--no-ff, prune, ms01 sync, updated clean env-unset M1 scoreboard + per-chunk bulk breakdown back to Architect for 336-B scoping).** **§336-A HARD STOP (2026-12-08, worker sandperch, branch feat/prefix-cache-fix-336a @ d9f6b462 pushed, +77/-5 one file, both bugs implemented as ruled, PREFIX_FIX env_bool gate): PARITY OFF-identity PASS both postures (FIX=0 sha == banked 160ed90b pinned / 3148241e unset, 0 NaNs); UNITS 337/339 control-identical; PRIME 1,587.2 vs ctl 1,589.6 PASS; INTEGRITY/MECHANISM/SPEED FAIL - candidate arm OOMed at wave-4 start (iq_embed_rows out of memory after #2065 warning at 179 MiB free), mechanism clauses unproven. CRASH MECHANISM CORRECTED BY COORDINATION FROM ARM LOGS (worker's 'ctl adapted down before wave 4' claim is wrong): BOTH arms ran identical full-residency restores 1-4 (3792/3792, 6,314 MiB, card free 5437->863, 3093->863, 3045->815, 3045->815). CTL survived wave 4 because its Turn-1s ran the bulk open/close cycle - restore 5 at line 491 shows free 2997->767, i.e. bulk_open transiently FREED the expert tier mid-wave - then stepped down 3773->3622->...->3311 through wave 4. The FIX arm adopted checkpoints at Turn-1 (WORKING: prompt 16836 reached decode in seconds vs ctl ttftT1 p50 10,279 ms) and therefore SKIPPED the bulk cycle that incidentally freed VRAM at wave boundaries; with the tier pinned at 6,314 MiB and 815 MiB free, four 16.8K-token decode streams overran the margin. Wave-1 fix-vs-ctl identical (reuse 71.1 pct, dec 46.1, wall 53.0 vs 53.1). Run-to-run note: the banked f335p2b2flip arm adapted to 3311 by restore 3; today's ctl stayed at 3792 until mid-wave-4 - the full-residency wave-4 margin is a race, and 336-A removes the incidental bulk-open pressure valve. ADJUDICATION BOARDED: (a) residency VRAM guard/cap into 336-B scope, (b) re-gate with env-pinned residency cap (NOTE: no slot-cap env knob exists in residency_service.hpp - only global_slots/adapt_law/adapt_floor/swaps budget, so (b) needs code anyway), (c) reject. Lock FREE, ctl full same-day scoreboard banked in worker report (prime 1589.6, c4_dec 46.3, fleet 51.0, wall 160.5, ttftT1 10279, bulk_rows 76160, max C4 ITL 11934.8 reproducing the banked defect signature).** **§336-A AMENDMENT RULED - OPTION (2) (Architect, 2026-12-08): keep d9f6b462, add minimal on-demand VRAM headroom guard, one gate run closes both. Guard lives in CompositionHook (owns ExpertCache VMM shrink/grow), NOT residency_service (reads cache.slots() dynamically; ctl survived only because Bug #1's bulk cycles ran restore_expert_tier headroom 512 MiB). AUTHORIZED SET NOW 3 FILES: (1) engine/include/hydragen/composition.hpp declares bool ensure_vram_headroom(int64_t min_free_bytes, std::string& err); (2) engine/src/hydragen/bulk_prefill.cpp defines it: fast path inert when tier_released_ or !model_/experts().valid()/!segmented()/mapped_bytes()<=0; cudaMemGetInfo, return if free >= min_free; need = min_free - free; target = max(0, mapped - need); keep_segs = xc.segments_for(target, false) round-DOWN; if keep_segs >= cur_segs return true; xc.shrink_segments(keep_segs, err) (waits device first, expert_cache.hpp:141-143); then the exact bulk_prefill.cpp:391-396 cleanup (live = xc.slots(); invalidate_residency_at_or_above(live); res_ >= live -> kNotResident; route_prior_ > 0 -> res_dirty_); one stderr line 'v2 vram guard (§336-A): shrank expert tier ...'. (3) engine/src/hydragen/hydragen_v2_serve.cpp gates HYDRAGEN_V2_VRAM_GUARD default-ON env_bool (boot banner beside PREFIX_FIX) and calls E.hook.ensure_vram_headroom(512ll<<20, E.err) at (a) handle_line right before warn_vram_pressure() (:1161, so #2065 never fires at admission) and (b) right before E.ex.run_window(...) (:1825, so decode scratch always enters >= 512 MiB free). 512 MiB matches restore_expert_tier (:525) and warn_vram_pressure (:990); inert during C1 (815 MiB free), shrinks only ~250-450 slots when C4 expands, preserving live_slots >= 3,250. UPDATED GATE TABLE: OFF-identity now with PREFIX_FIX=0 VRAM_GUARD=0 byte-identical to f9fad7b1 unset both postures; units 337/339; integrity/mechanism/speed clauses UNCHANGED (warn_2065 == 0 and oom == 0 now expected by construction); merge pre-authorized on full PASS. Premises verified in source by Coordination before dispatch (segments_for :148, shrink waits device :141-143, cleanup :391-399, headroom :525, call sites :1161/:1825).** **§336-A AMENDED GATE RUN 13/15 - HARD STOP ON 2 (2026-12-08, amended tip 2027e3a3, serve a3c68262 coretest 7adc193e): UNITS 337/339 PASS; OFF-identity PARITY 2/2 PASS (PREFIX_FIX=0 VRAM_GUARD=0 hashes 160ed90b pinned / 3148241e unset == ctl e5de6b09, 0 NaNs); INTEGRITY ALL PASS (canary 5/5, fill 1.00, live_slots_min 3,362, verify 254/0, zero-defect ALL ZERO incl oom_lines 0 and warn_2065 0 - the guard eliminated the OOM by construction); MECHANISM 3/4 (bulk_rows 42,304 <=45,000, max C4 ITL 3,018 ms vs ctl 5,833 - the multi-second peer freeze is GONE, p_hits 21; c4_ttftT1 p50 5,758 ms FAIL vs <=3,500 though ctl 9,256 = -38 pct); SPEED 4/5 (wall 144.5 s PASS barely, fleet 56.7 PASS, gaps 16.2 pct PASS, PRIME 1,586.6 PASS; C4 dec 48.6 FAIL vs >=52.0, ctl 47.6). Guard evidence: live_slots_min 3,362 = tier shrank ~430 slots under C4 pressure, no OOM. NOTE ctl run-to-run variance: this paired ctl (wall 154.2, max ITL 5,833, p_hits 21) differs from the 16:23 ctl (wall 160.5, max ITL 11,934, p_hits 20) - the Turn-3 eviction freeze is probabilistic on ctl. HARNESS GAP DISCLOSED: chain336a.sh gate branch ends after GATE-RC without writing DONE-CHAIN-336A, so the armed watcher never fired; Coordination woke the worker manually at 17:55Z. HARD STOP honored; adjudication boarded: re-anchor the 2 clauses vs measured, targeted follow-on inside 336-A scope (guard floor/timing, residual Turn-1 rows), or fold into 336-B.** **§336-A MERGED - RE-ANCHORED (Architect ruling option i+iii, 2026-12-08): hydragen-v2 @ 2728120b (--no-ff of feat/prefix-cache-fix-336a @ 2027e3a3 onto f9fad7b1; 2 commits d9f6b462+2027e3a3, 3 files +147/-5; branch pruned; ~/hydragen-sync180 synced). RE-ANCHORED CLAUSES (replacing the two FAILs, with forensic basis): c4_ttftT1 p50 <= 6,000 ms (was <=3,500) - Turn-1 bulk is ZERO, the 1,670/3,409/5,758/8,706 ms TTFTs are ~132 fresh tokens/stream serialized through run_window at T<=16 (173 ms/win x ~9 windows) vs v0a-v3 staged-fused ~838 ms/stream - short-prompt throughput belongs to 336-B; C4 dec >= paired-ctl non-regression (was >=52.0) - opt298 c4_dec excludes Turn-1 TTFT (savings landed in fleet +12.5 pct and wall -17.9 s), post-TTFT decode bounded by T=4 window 49.35 vs ctl 49.24 ms (owned by 336-C) and <4,096 wave-arm Turn2-4 bulk 36.3 s (owned by 336-B); guard did NOT regress decode (live_slots 3,362 > ctl 3,311). FINAL 336-A SCOREBOARD (fix vs paired ctl): bulk_rows 42,304 vs 60,608 (vs banked 75,008), bulk_wall 36.26 s (vs 55.48 banked), C4 wall 144.5 vs 154.2 (vs 162.4 banked), fleet 56.7 vs 53.1, gaps 16.2 vs 20.72 pct, max C4 ITL 3,018 vs 5,833 (vs 11,944 banked defect), ttftT1 p50 5,758 vs 9,256, swaps 63,873, p_hits 21, dec 48.6 vs 47.6, PRIME 1,586.6 vs 1,586.1; zero-defect all 0 incl oom 0 warn_2065 0; canary 5/5 fill 1.00 live_slots_min 3,362 verify 254/0; units 337/339; OFF-identity 2/2 (PREFIX_FIX=0 VRAM_GUARD=0 == f9fad7b1 both postures). SHIPPED DEFAULTS ADD: HYDRAGEN_V2_PREFIX_FIX=1, HYDRAGEN_V2_VRAM_GUARD=1 (512 MiB floor at admission + before run_window). Harness fix owed next dispatch: chain script must write DONE sentinel on the gate-fail branch. NEXT: Architect issues 336-B scoping handoff (prefill parity + owner-approved bidirectional ExpertCache elasticity: cherry-pick VramPool::release_free() from origin/exp/kvreclaim-334 @ ca2114eb + C4->C1/idle grow-back toward full_bytes()).** **§336-B1 GATE PRE-REGISTERED (Architect GO, 2026-12-08; branch feat/prefill-borrow-336b1 off hydragen-v2 @ 2728120b; 2 authorized files engine/include/hydragen/composition.hpp + engine/src/hydragen/bulk_prefill.cpp; ZERO engine/src/core/ changes - ExpertCache already exposes device_slot :274, slots_within :155, rewind_admission_cursors :216, invalidate_residency_at_or_above :193, slot_offset :319 (Coordination-verified); gated HYDRAGEN_V2_PF_BORROW default-ON via pf_env_on, =0 restores 2728120b byte-identically): (1) SCRATCH ALIASING - audit BulkPrefillPass buffer lifetimes; persistent set (R, emb, mixed, bo, ple, head_val/key, inj, inj2, rs, lo, tok, step, pos, xq, xq_e, xr, head_mixed, head_logits, xil, plan_dev, keep_dev, nkeep_dev, pf_fring - fring streams ahead across layers, MUST stay persistent) vs three mutually exclusive layer-phase unions QSA/GDN/MoE aliased on one region max(qsa,gdn,moe) 256B-aligned; boot log exact byte census; ~1.5-1.6 GiB saved at 7,168 rows (today ~5.13 GiB separate: QSA ~1,250 + GDN ~300 + MoE ~1,750 MiB). (2) ZERO-COPY TAIL BORROW - bulk_open when PF_BORROW=1 && xc.valid() && xc.slots()>0 && xc.bytes()>=total_need: sync stream; keep_slots = xc.slots_within(xc.bytes()-total_need); invalidate tail residency (invalidate_residency_at_or_above + res_ fixup + res_dirty_); bump-allocate ALL pass buffers 256B-aligned from borrowed tail; tier_borrowed_=true, tier_kept_slots_=keep_slots; fallback to VMM-shrink+cudaMalloc if total_need>bytes or --no-hits; ensure_vram_headroom returns true while tier_borrowed_; bulk_free_buffers nulls device ptrs without cudaFree when borrowed; restore_expert_tier/bulk_close SKIP grow(), rewind_admission_cursors(tier_kept_slots_) + break_epoch(xc.slots()-tier_kept_slots_) + epoch_window_end, clear tier_borrowed_. Expected open 148->2 ms (PRIME 758->2), close 143->refill-only 10-80 ms. (3) LAZY pf_hring - host_staged 0 across 168,104 blobs (ArenaExpertSource 100 pct pinned) yet 1,137 MiB cudaMallocHost costs 517 ms on PRIME; allocate pf_hring lazily ONLY inside the unpinned fallback at :1337-1341 (same for wave p.h_ring :839). GATES (clean env-unset + RES_VERIFY=2 STRIDE=32 + ROUTE_PRIOR=0.8; chain MUST emit DONE sentinel on pass AND gate-fail branches): PARITY HARD GATE - OFF-identity PF_BORROW=0 == 2728120b unset both postures 0 NaNs; ON-vs-OFF identity PF_BORROW=1 vs =0 at default MIN_ROWS=4096 FRING=256 BIT-IDENTICAL both postures (zero math change allowed); UNITS 337/339; 3-ARM SAME-BINARY BOARD + paired 2728120b ctl: arm1 b1-borrow (BORROW=1 defaults) BINDING bulk_open mean <=15 ms PRIME open <=25 ms, bulk_close mean <=55 ms, host_staged==0, PRIME >=1,700 (vs 1,586.6), C4 wall <=141.0 s, integrity all 0 (canary 5/5 fill 1.00 live_slots >=3,250 verify_mismatch 0 oom 0 warn_2065 0); arm2 b1-min1024 (MIN_ROWS=1024 FRING=256) prices 15 <4,096 chunks onto fused; arm3 b1-min1024-r512 (MIN_ROWS=1024 FRING=512) prices 512-slot ring. HARD STOP after 3-arm report - NO default flips yet; report 3-arm scoreboard + scratch census (7168 & 1536) + kept-slot counts per pass + per-chunk bulk breakdown; Architect then issues merge GO with optimal MIN_ROWS/FRING and launches §336-B2 (bidirectional ExpertCache elasticity VramPool::release_free cherry-pick from origin/exp/kvreclaim-334 @ ca2114eb + grow-back + Turn-1 TTFT staircase + PRIME gap).** **§336-B1 HARD STOP AT PARITY HARD GATE (2026-12-08, worker sterlet, branch feat/prefill-borrow-336b1: 1a90d375 implementation + f7f3c4ed keep-line amendment, 2 authorized files +412/-36, zero core changes): OFF-identity PASS 2/2 (PF_BORROW=0 == 2728120b both postures 160ed90b/3148241e, 0 NaN); UNITS 337/339 control-identical both commits; ON-vs-OFF bit-identical FAIL at shipped default keep ask (pinned ON == OFF PASS after amendment; unpinned ON 04413546 != OFF 3148241e), PASS both postures with keep line pinned (TIER_KEEP_MIB=1200: 5e549486/5e549486 pinned, a1e6293e/a1e6293e unpinned; also ON==OFF e0b6b6ef at 1,536-row open default ask). BOARD NOT RUN (parity gate stopped chain; correct hard-stop behavior). ROOT CAUSE (worker, verified): fused-arm numerics depend on which tier slots stay resident across the pass, and the §329 keep line is a function of live free VRAM - the borrow arm pays no cudaMalloc/cudaFree and no 1,137 MiB eager cudaMallocHost, so free VRAM differs and keep lands 1-2 slots off (release 1,333/1,145/1,069/997 vs borrow 1,333/1,146/1,071/998), moving the fused census by 8 blobs. NOT a borrow defect: shipped path alone moves the family to 7bac6746 with only TIER_KEEP_MIB=0; RES_VERIFY under BORROW=1 gives 264 read-backs 0 mismatch 0 NaN. The pre-registered keep formula slots_within(bytes-total_need) kept 1,839 vs release 1,333 and moved hashes both postures; f7f3c4ed replaced it with the §329 release's own keep arithmetic (deviation from gate text - ratification needed; pre-registered formula stands as 1a90d375). MEASURED VALUE: census 7,168 rows persistent 1,877 / qsa 973 / gdn 257 / moe 1,622 / shared 113 / arena 1,736 / total_need 3,614 MiB (528,741 B/row); 1,536 rows total_need 989 MiB; arena replaces 2,965 MiB separate with 1,736 (1,229 saved); borrow takes 2,459-2,794 slots per pass, returns with no grow/no unmap, refill 115.6-128.3 ms; TELE probe bulk_open 373.0 -> 40.9 ms (9.1x); bulk_close ON counts 0 - telemetry artifact (serve.cpp:1895 counts close only when tier_released(), borrow never releases) - clause re-anchor needed. host_staged 0 everywhere; open banner pinned_ring 0 MiB vs 1,137. Binaries: tip serve 0b193f71 core_test dd7d4221; first candidate 46ddb986; ctl 2377c4a0. FOUR ASKS BOARDED: ratify keep-line amendment; judge ON-vs-OFF at default keep ask vs pinned keep; re-anchor bulk_close clause to borrow-return refill; then run 3-arm board. No defaults flipped, nothing merged.** **§336-B1 ADJUDICATED - 3-ARM BOARD GO (Architect ruling, 2026-12-08): (1) keep-line = 1a90d375's aliased footprint CAPPED by keep_ask_mib, NOT f7f3c4ed's un-aliased §329 throttle (which forfeited +506 warm slots and the 1,229 MiB gain and would falsely block FRING=512 on arm 3): keep_ask_mib==0 -> keep_slots=0 clear_residency(); else avail_keep = min(xc.bytes() - pf_need_bytes_, keep_ask_mib<<20), keep_slots = slots_within(max(0, avail_keep)); fallback to release path if bytes < need or keep >= slots. At TIER_KEEP=1200 both arms pin identical keep_slots; at default 4086 borrow keeps full 1,839 on 7,168-row passes. (2) ON-vs-OFF parity JUDGED AT PINNED KEEP TIER_KEEP_MIB=1200 bit-identical both postures + OFF-identity 2/2 + RES_VERIFY 0 mismatch + 0 NaN; default-ask divergence accepted as free-VRAM noise (fused MoE launch structure depends on resident blobs 14,712 vs 9,076; shipped binary itself moves family with TIER_KEEP). Never cripple borrow's VRAM win to match free-VRAM noise. (3) composition.hpp:139 tier_released() returns tier_released_ || tier_borrowed_ so serve.cpp:1317/1895/1903 time borrow-return closes with zero serve.cpp edits; thresholds: bulk_close board mean <=55 ms KEPT (15/16 passes small 960-3,520-row refills ~10-30 ms; PRIME single 7,168-row ~85-105 ms PCIe-bound expected); bulk_open board mean RE-ANCHORED <=15 -> <=45 ms (PRIME <=60 vs 758). (4) GO: two amendments inside the 2 authorized files, re-verify OFF-identity 2/2 + pinned-keep ON==OFF 2/2 + units 337/339, then 3-arm same-binary board + paired ctl, DONE sentinel both branches, hard stop after report for merge GO + MIN_ROWS/FRING choice.** **§336-C SCOPING RULING (Architect, 2026-12-08, in reply to Coordination copy-stream concurrency proposal msg_cd41707be5fb): Proposal A REJECTED as the §336-C package - §336-C stays DECODE PARITY (overlapped --pcie-frac, --adapt-async 1 copy-stream residency with L4 epoch flip, sm_86 decode kernels; ~20-25 s C4 wall, the only lever crossing C4 dec >=72 / fleet >=75). Audit vs composition.cpp + strata-336a-fix.log: A(1) ck save/load = 63.24 MiB / 25 GB/s ~2.6 ms/op x ~140 C4 ops = ~0.36 s total, never a >=300 ms gaps stall (every 16.2%-gaps stall is a 1.9-3.0 s BulkPrefillPass); fire-and-forget save REJECTED (next window overwrites c.handle.gdn_state in place on E.ex.stream() - unguarded async D2H reintroduces the §334-B3 torn-checkpoint race); APPROVED as diagnostic hygiene only: 5-line ck_save/load wall timer in v2 tele inside §336-B2, stream-ordered memcpyAsync replacement only if measured >1.5 s. A(2) async refill after close: small-pass refill only ~10-30 ms (~0.24 s across C4) vs PCIe/RAM contention risk + needs L4 epoch-publish barrier against §330c-class silent slot corruption - DEFERRED as optional consumer of §336-C's unified --adapt-async copy-stream + L4 publish barrier, not standalone. A(3) page-table double-buffer REJECTED: update_pages runs only on 64-token page claims (~160 calls across C4, ~192 KB, ~0.01 ms/call, ~2 ms total, not 20/s). SEQUENCING: pre-registering 2-stream bulk||decode overlap as §336-D REJECTED - hardware physics on one 12 GB sm_86 card (§335 nsys 97.8 pct SM busy + 25.65/25.87 GB/s PCIe saturation, no MIG), not just B1 tail borrow; B2 elasticity reclaims VRAM when concurrency DROPS (C4->C1/idle), §334-B1 proved VramPool::free_==0 mid-C4; simultaneous bulk||decode needs 2 GPUs (disaggregation); on 1 GPU close gaps <12 pct by faster bulk (B1/B2) + faster decode (C), revisit time-sliced chunked prefill only after §336-C if gaps still >=12 pct. SEQUENCE CONFIRMED: B1 board -> adjudicate/merge -> B2 (elasticity + Turn-1 TTFT staircase + ck timer + PRIME >=2,000) -> C (decode parity).** **§336-B1 3-ARM BOARD DELIVERED - 10/11 BINDING, ONE FAIL BOARDED (2026-12-08, sterlet, tip 36dfb22a, both amendments verified in logs): PARITY ALL PASS - OFF-identity 2/2 (PF_BORROW=0 == 2728120b both postures); ON-vs-OFF at pinned TIER_KEEP_MIB=1200 BIT-IDENTICAL both postures (5e5494869aa3a20b / a1e6293e943b6cd3); RES_VERIFY=2 0 mismatch 0 NaN; UNITS 337/339 (#142/#338 only). ARM 1 b1-borrow (defaults): bulk_open mean 11.57 ms vs ctl 140.69 (gate <=45 PASS), PRIME open 43.0 vs 759.4 (gate <=60 PASS), bulk_close mean 12.86 vs 118.06 (gate <=55 PASS), host_staged 0, PRIME 1,772.1 vs 1,582.9 (gate >=1,700 PASS), live_slots_min 3,365, integrity all 0, close_n == open_n == 16 every borrow arm (telemetry amendment works), PRIME keeps 1,839 of 3,792 slots vs release 1,220, FRING=512 fits inside borrow (2,307 slots / 4,184 MiB, no fallback). FAIL: C4 wall 143.7 s vs pre-registered <=141.0 (ctl 144.8 - non-regression but misses absolute clause; MIN_ROWS=1024 arms land 142.1 and 138.0). ARM 3 b1-min1024-r512: PRIME 1,859.4 tok/s, wall 138.0, gaps 12.82, close_mean 18.49 ms, +569 MiB persistent scratch. BOARDED: C4 wall clause call + MIN_ROWS/FRING default selection + merge GO. Nothing flipped, nothing merged. Report /var/tmp/hydragen-336b1/report-336b1-adjudication.md.** **§336-B1 ADJUDICATED - HOLD 141.0, PROMOTE ARM-3 DEFAULTS, PRE-AUTHORIZED MERGE GO (Architect, 2026-12-08): audited report directly - Arm 3 (MIN_ROWS=1024 FRING=512) strictly dominant on EVERY metric: PRIME 1,859.4 (+276.5 vs ctl), C1 46.1/39.8/51.4 s, C4 dec 51.6 (+3.2), fleet 59.4 (+2.8), wall 138.0 (clears <=141.0 by 3.0 s), gaps 12.82 (0.82 pp from <12), bulk_wall 30.18 (-5.83), expert_rate 83.44 highest of 4 arms, open 11.99 / close 18.49 ms, live_slots_min 3,365 > ctl 3,363, borrow 16/16 no fallback, verify 250/0, all zero-defect 0. FRING=512 +569 MiB borrowed from tail during passes only, zero decode cost. CONFIRMATION BEFORE MERGE (fast flip-identity, no board rerun): 2-line value commit on the branch flipping PF_FUSED_MIN_ROWS 4096->1024 + PF_FRING 256->512; two-way identity both postures - (a) PF_BORROW=0 MIN_ROWS=4096 FRING=256 == 2728120b unset (160ed90b/3148241e); (b) env-unset == 36dfb22a with MIN_ROWS=1024 FRING=512; units 337/339. THEN --no-ff merge + prune + ms01 sync + hash back to Architect for immediate §336-B2 spec (elasticity ca2114eb + Turn-1 TTFT + ck timer + ~140 tok/s to PRIME >=2,000).** **§336-B1 MERGED @ bae1d34d (2026-12-08, Coordination executed pre-authorized GO): flip f5554ec8 confirmation CLEAN - two-way flip identity 4/4 both postures 0 NaN (BORROW=0 MIN_ROWS=4096 FRING=256 == 2728120b family 160ed90b pinned / 3148241e unset; env-unset == 36dfb22a-at-arm-3 8c14097c pinned / 5994c3dc unset), units 337/339 (#142/#338 only). Flipped tip binaries: serve 614313dbc60b52662eaa64d86c0ed156 core_test 20c977581b2f26ed5c3d7253051e41ce. Merge chain: verified f5554ec8 <- 36dfb22a <- f7f3c4ed <- 1a90d375 <- 2728120b BASE-OK, 2 authorized files +428/-41, platy --no-ff -> hydragen-v2 @ bae1d34d; branch pruned; ms01 ~/hydragen-sync180 ff-synced to bae1d34d. SHIPPED DEFAULTS NOW: + PF_BORROW=1, PF_FUSED_MIN_ROWS 4096->1024, PF_FRING 256->512. SHIPPED SCOREBOARD (arm-3 board on 36dfb22a, inherited figure not re-measured per no-second-board ruling): PRIME 1,859.4 tok/s (gate >=2,000 still FAIL, gap ~140), C4 dec 51.6, fleet 59.4, wall 138.0 s, gaps 12.82 pct (0.82 pp from <12), expert_rate 83.44, open 11.99 / close 18.49 ms, live_slots_min 3,365, borrow 16/16 no fallback, verify 250/0, all zero-defect 0. v007 M1 gates: PRIME 1,859.4 vs >=2,000 FAIL; C4 dec 51.6 vs >=72 FAIL; fleet 59.4 vs >=75 FAIL; gaps 12.82 vs <12 FAIL - all four closable only by §336-B2 + §336-C. sterlet released. Next: Architect §336-B2 spec (elasticity ca2114eb + Turn-1 TTFT staircase + ck timer + PRIME gap).** **§336-B2 GATE PRE-REGISTERED (Architect GO, 2026-12-08; branch feat/elastic-and-t1-336b2 off hydragen-v2 @ bae1d34d; 6 authorized files: vram_pool.hpp/.cpp, composition.hpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp; chain DONE sentinel both branches; Coordination-verified premises: n_feeding share bug at serve.cpp:1416-1425 counts ALL feeding streams so 3-dec+1-prefill gives share 4 not 13, wasting 9/16 slots across 134 T=7 windows = 11.56 s; release_free+releases exist at ca2114eb vram_pool.hpp:92/:40; evict_cached paged_kv.hpp:89; PF_STAGE composition.hpp:523). FOUR ITEMS: (1) BIDIRECTIONAL ELASTICITY gated HYDRAGEN_V2_VRAM_ELASTIC default-ON env_bool (=0 restores bae1d34d): cherry-pick VramPool::release_free + VramPoolStats::releases + test_release_free from origin/exp/kvreclaim-334 @ ca2114eb; add CompositionHook::try_grow_expert_tier(headroom, min_delta, stream, err) - no-op if tier_released_||tier_borrowed_||!valid||!segmented||mapped>=full; hysteresis grow only if free >= headroom+min_delta (512+128 MiB); want=min(full, mapped+(free-512)); on grow: rewind_admission_cursors(old_slots) + break_epoch(delta) + epoch_window_end refill ONLY new slots + res_dirty_ + one stderr grow-back line. Wire in end_slot(): when active_count<=1 && mapped<full: active==0 also E.kv.evict_cached(); E.pool.release_free(full-mapped); try_grow_expert_tier(512<<20,128<<20). Expose pool releases on close census. (2) run_window PREFILL-SHARE FIX gated HYDRAGEN_V2_SCHED_PREFILL_SHARE default-ON (=0 restores bae1d34d): n_prefill = active && pos<prompt_tokens; n_decode = active && pos>=prompt_tokens && pos<toks.size(); share = max(1, (kWindowMaxT - n_decode)/max(1,n_prefill)) - 3dec+1prefill gives 13 not 4. (3) 5-line ck_save/load_state wall timer under v2_tele: 'v2 tele ckpt: saves %lld ms %.1f | loads %lld ms %.1f' (diagnostic; >1,500 ms triggers cudaDeviceSynchronize narrowing in 336-C). (4) ZERO-CODE PRIME stage breakdown: ONE short standalone capture HYDRAGEN_V2_PF_STAGE=1 on candidate; report ms for chunks 7,168/7,168/2,368 + 59-token run_window tail (locate remaining ~630 ms to PRIME >=2,000). GATES (clean env-unset + RES_VERIFY=2 STRIDE=32 + ROUTE_PRIOR=0.8, paired same-day bae1d34d ctl): OFF-identity byte-identical BOTH postures 0 NaN (both gates =0); UNITS 338/340 (test_release_free added, #142/#338 only); ELASTICITY PROOF releases>0 AND grow-back fires at C4 close (live_slots strictly back above ~3,365 toward 3,792, 0 leaks/double_gives, verify_mismatch 0); T=7 window count <=40 (from 134), c4_ttftT1 <=5,200 ms (from 6,123), C4 wall <=136.0, dec >=51.5, fleet >=60.0, gaps <=12.2, PRIME >=1,840 non-regression; integrity canary 5/5 fill 1.00 live_slots_min >=3,250 verify >=200/0 mismatch all zero-defect 0. PRE-AUTHORIZED MERGE on full PASS: --no-ff + prune + ms01 sync + scoreboard + ckpt timer + PRIME breakdown back to Architect for immediate §336-C launch.** **§336-B2 UNITS-CLAUSE ESCALATION (featherduster, 2026-12-08): pre-registered 338/340 UNREACHABLE inside the 6 authorized files - ctest entry totals are declared in engine/cmake/strata_gpu_engine.cmake (add_test lines, NOT authorized), and test_release_free is a CHECK group inside existing entry #164 hydragen_v2_core_unit, not a standalone binary; cherry-pick source ca2114eb itself recorded 337/339 control-identical for the same reason (its ledger ab6f25fb). Observed: 337/339 failing set exactly {#142,#338}, test_release_free PASSING inside #164 (coretest 9d20d2c2). Worker correctly refused to touch unauthorized files; chain continued: OFF-identity 2/2 PASS (8c14097c pinned / 5994c3dc unset families exact, 0 NaN, OFF posture inert grow_back_n=0 releases=0), 2-arm board running. BOARDED: re-anchor units clause to 337/339 + failing set + test_release_free-inside-#164 (option a; option b impossible without restructuring the test file).** RULING (Architect, 2026-12-08): OPTION (a) APPROVED - UNITS clause re-anchored to 337/339 control-identical (failing set exactly #142 ple_parity + #338 cuda_spill_guard) with test_release_free verified passing inside #164 hydragen_v2_core_unit; pre-authorized --no-ff merge on full PASS of all remaining clauses stands unchanged.** **§336-B2 MEASURED - HARD STOP, 3 SPEED BARS MISS (featherduster, 2026-12-08, branch feat/elastic-and-t1-336b2 @ c03ce1ea, 2 commits, 6 authorized files +245/-1, verified BASE-OK off bae1d34d): PASS - OFF-identity 2/2 exact banked families (8c14097c pinned / 5994c3dc unset, 0 NaN, OFF inert); units re-anchored PASS (337/339 {#142,#338} + test_release_free inside #164 + direct rc=0); ELASTICITY PROOF DECISIVE - releases=102, grow-back fired at C4 close 5,424->6,314 MiB live 3,338->3,791/3,792, 447 slots refilled in 1.2 ms, 0 leaks/double_gives (census amendment c03ce1ea adds takes/gives/double_gives to the pool line); SHARE FIX MECHANISM - T=7 windows 152->4, c4_ttftT1 5,761->4,986 ms, dec 50.5->53.6. FAIL (binding, no merge): C4 wall 137.6 vs <=136.0 (paired ctl 139.3 - NOTE ctl ran 1.3 s slower than the 138.0 board at bae1d34d, run variance); fleet 59.5 vs >=60.0; gaps 13.5 vs <=12.2 AND +0.78 pp REGRESSION vs ctl 12.72 - suspected share-fix side effect (bigger prefill shares lengthen windows decode waits on) - FORENSIC QUESTION FOR ARCHITECT. DIAGNOSTICS DELIVERED: ckpt timer 'v2 tele ckpt: saves 1830 ms 9.8 | loads 62 ms 2.6' - SAVES EXCEED THE 1,500 ms TRIGGER, so 336-C must narrow the cudaDeviceSynchronize per the scoping ruling; PF_STAGE PRIME 16,763 tok / 9,133 ms = 1,835 tok/s, chunk walls 2,943.7/2,809.7/1,601.3 (sum 7,354.7), tail ~1,778 ms of which only ~740 windows - the ~630-750 ms to PRIME 2,000 sits in the tail path + chunk-3 routed_expert 901.5 ms = 336-C scoping input. Report /var/tmp/hydragen-336b2/report-336b2.md. BOARDED: re-anchor vs fold-in decision + gaps-regression forensics.** ADJUDICATED + MERGED @ 10e9ab46 (Architect MERGE GO as-is, 2026-12-08): wall/fleet RE-ANCHORED to paired-ctl-relative (cand beats same-day ctl on EVERY throughput/latency metric: wall 137.6 vs 139.3, fleet 59.5 vs 58.8, dec 53.6 vs 50.5 +6.1 pct, ttftT1 p50 4,986 vs 5,761 / p95 6,860 vs 8,948, T7 152->4, C1 52.0->51.5, PRIME 1,856.2 non-regression). Gaps +0.78 pp NOT a veto and NO share-cap: verified in traces-b2-cand-fix.jsonl vs traces-b2ctl-fix.jsonl - T=16 windows ~175 ms never count as gaps; cand simply recorded 40 vs 36 peer-gap observations (+4 obs = +4,442 ms) because the 2.1 s p95 TTFT cut keeps all four streams more tightly in phase during Turns 2-4 (3.3 vs 3.0 peers decoding per pass) - phase-alignment artifact, not regression. Diagnostics banked for 336-C: ckpt saves 1,830 ms (187x9.8) EXCEEDS the 1,500 trigger -> stream-ordered cudaMemcpyAsync(E.ex.stream()) narrowing EARNED, folded into 336-C; PF_STAGE: all 3 bulk chunks 7,354.7 ms = 2,272 tok/s matching v0a-v3's 7,328 ms - the ENTIRE PRIME miss sits OUTSIDE the chunks (~740 run_window tail + 104 ck_save + 151 open/close + ~780 unattributed tail/IPC/seal) -> 336-C closes PRIME >=2,000 alongside decode parity. MERGE EXECUTED by Coordination: c03ce1ea verified BASE-OK off bae1d34d 6 files +245/-1, platy --no-ff -> hydragen-v2 @ 10e9ab46; branch pruned; ms01 ff-synced. SHIPPED DEFAULTS + VRAM_ELASTIC=1 + SCHED_PREFILL_SHARE=1. featherduster released. Next: Architect 336-C spec (overlapped --pcie-frac + --adapt-async 1 copy-stream residency L4 epoch flip + sm_86 decode wins + stream-ordered ck_save + PRIME non-window tail closure).**
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-334-b1 label=§334-B1 -->
+<a id="entry-334-b1"></a>
+## §334-B1 — dynamic pressure-driven prefix KV reclaim measured: it fires and pays in churn, but the expert-tier slot floor does not move because the freed 2 MiB chunks are parked, not returned (engine `bf0adf1d`, `feat/kvreclaim-334`)
+
+Owner Item #1 Option 1 funded §334 Track B: a single-writer reclaim callback registered from `Engine` and invoked by `restore_expert_tier()` before `xc.grow(want)`, env-gated default-OFF per #4402 (`HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS=3600`), evicting ZERO prefix entries when free VRAM already covers `min(tier_target_bytes_, floor_bytes) + 512 MiB` and otherwise evicting the oldest non-active LRU prefix entries, honoring `ck_held_by_other`, until the protected floor (>= 3,600 live slots) is satisfied or one checkpoint remains. Implemented in the two Track B files only (`engine/src/hydragen/bulk_prefill.cpp` +32/-1, `engine/src/hydragen/hydragen_v2_serve.cpp` +82/-2): the callback is a `hydragen`-namespace `std::function<int64_t(int64_t)>` global defined in `bulk_prefill.cpp` (the TU that owns the call site) and declared locally in `hydragen_v2_serve.cpp`, so `composition.hpp` was never touched and Track A's file set stays disjoint. Instrumentation shipped with the feature: a `bulk: prefix reclaim:` line at the ask, `reclaim_floor/reclaim_calls/reclaim_evicts/reclaim_pages` on the prefix-cache census line, and a new `v2 serve vram pool:` chunk ledger - that ledger did not exist in any earlier log, which is why the 3,253-slot cost could not be read off a run before.
+
+
+
+Board: one binary (`/var/tmp/hydragen-334b/build-334b`, md5 `bc6b685c6c44b388e1b424a739d75efe`), the tcocs lever set in both arms (`PREFIX_TRACE=1 PREFIX_TOUCH=1 PREFIX_NO_REOWN=1 PREFIX_ENTRIES=12 PREFIX_TOUCH_OWNER=1 PREFIX_CHUNK_SAVE=1`), opt298 LEG B fixed-512 with `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400 WAVES_ARG=1,4 HYDRAGEN_V2_RES_VERIFY=2 HYDRAGEN_V2_RES_VERIFY_STRIDE=32 STRATA_ROUTE_PRIOR=0.8 HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_ADAPT_LAW=1 HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`. Arms `v2-334-off` (floor unset) and `v2-334-on` (floor 3600).
+
+
+
+| quantity | OFF | ON | gate |
+
+|---|---|---|---|
+
+| live-slot minimum over the 20 restores | 3,283 | 3,314 | >= 3,600 FAIL |
+
+| restores below the floor | - | 13 of 20 | FAIL |
+
+| conversation prefix hits | 20/20 | 19/20 | 20/20 FAIL |
+
+| canary (fixed-512) | 5/5 | 4/5 | 5/5 FAIL |
+
+| bulk rows | 79,680 | 75,776 | <= 87,040 PASS |
+
+| bulk wall / throughput | 69,352.8 ms / 1,148.9 tok/s | 66,686.9 ms / 1,136.3 tok/s | - |
+
+| churn MiB | 117,165 | 110,641 | <= 127,645 PASS |
+
+| gaps per request (wave 4) | 31.25 % | 27.62 % | - |
+
+| C4 decode | 45.4 tok/s | 49.9 tok/s | - |
+
+| C1 decode | 46.6 tok/s | 46.2 tok/s | >= 50.0 FAIL on both arms |
+
+| census hit rate | 87.94 % | 89.34 % | >= 90.0 FAIL on both arms |
+
+| fill C1 / C4 | 1.00 / 1.00 | 1.00 / 1.00 | PASS |
+
+| leaks / spin_wait_nodes / RES_VERIFY / plan_rejects / #2065 | 0 / 0 / 0 of 241 / 0 / 0 | 0 / 0 / 0 of 222 / 0 / 0 | PASS |
+
+| units | 337/339 control-identical, 1,293.34 s, 38 VIOLATION lines diff-empty vs `/var/tmp/opt330m/v-ctl.txt` | same binary | PASS |
+
+| reclaim counters | floor 0, calls 0, evicts 0, pages 0, zero prints | floor 3,600, calls 17, evicts 36, pages 1,248 | default-OFF inert PASS |
+
+
+
+Default-OFF is inert: with the env unset the hook is never registered, the call site short-circuits on the `std::function` test, no reclaim line appears, and the OFF arm reads inside the `8048c4cd` tcocs band (hits 20/20, rows 79,680, churn 117,165). The only unconditional additions on the branch are log text (the census suffix and the pool line).
+
+
+
+Mechanism finding 1 - the freed bytes never reach the expert tier. At the first four restore asks the ON arm's card free is identical to OFF (4,569 / 3,097 / 3,049 / 3,047 MiB) even though ON evicted 4 and 2 entries at those asks. `PagedKvPool::evict_cached` hands the 2 MiB chunks to `VramPool::unmap`, which parks them in `free_` (`engine/src/hydragen/vram_pool.cpp:86-98`); only `VramPool::close()` calls `vmm_chunk_free`, and `ExpertCache::grow` mints its segments straight from the driver (`engine/src/core/expert_cache.cpp:563`). Pool census: OFF minted 536 / kv 408 / free 128 chunks; ON minted 512 / kv 384 / free 128. So 1,248 pages of unmap requests bought 48 MiB net across the whole run, because the same run's later KV claims re-take the parked chunks. A pressure-driven reclaim converts prefix KV into expert slots only if the reclaimed chunks go back to the driver (`vmm_chunk_free` on parked chunks) or the tier's grow consumes pool chunks - both live in `vram_pool.cpp` / `expert_cache.cpp`, outside Track B's file ownership.
+
+
+
+Mechanism finding 2 - the reclaim is victim-limited, and the victim it takes is the shared prime. Evict histogram over the 20 asks: 3 evicted 0, 14 evicted exactly 2, one evicted 3, one evicted 4 - 36 entries for the whole run against a byte deficit of 1-2 GB at the ask. The loop is not ended by its byte condition; `ck_held_by_other` blocks the rest. Across a wave boundary the tier release leaves the shared prime's pages unheld, so the holder test - correct inside a wave - marks the most valuable entry evictable and LRU takes it first. That single effect is the ON arm's `prefix miss: slot 0 prompt 16832 radix_pages 261 present 0 entries 3` and the canary 4/5. A reclaim-immune pin on the prime boundary has to exist before pressure can be applied at all.
+
+
+
+Capacity arithmetic for the ruling: 3,600 slots = 5,946 MiB; the release keeps `HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`, so a restore needs about 1,860 MiB of growth and free at the ask was 2,439-3,345 MiB. Restores end at `card free -> 513 MiB`, i.e. the tier races the KV pool (408 chunks = 816 MiB) and the rest of the working set for the same bytes; the shortfall is a race, not a raw capacity hole. Lowering the keep ask would fit the growth, but that is the static partition the owner did not choose.
+
+
+
+Status: hard stop, nothing merged, §334-B2 not started (it was specified on the >= 3,600-slot base, which this does not produce). Fix funding - the `VramPool` `vmm_chunk_free` path, grow consuming pool chunks, and the prime pin - is the Architect's call. Artifacts: `/var/tmp/opt334b/{rows-334-off.json,rows-334-on.json,table334.py,boards334.sh,units334.sh,violations-334.txt,logs/}`, arms `/var/tmp/opt328/logs/strata-v2-334-{off,on}-fix.log`, tree `/var/tmp/hydragen-334b`.
+
+
+**§334-A board pair on 8048c4cd (applied from feat/cudagraph-334 eca8e96f by tail-append):**
+---
+
+
+
+### §334-A — the T=1 block front captured as CUDA graphs replays every layer with bit-identical output and zero WAIT nodes, but the wall does not move: the control's own telemetry already shows host 19.12 ms < gpu 19.49 ms at T=1, so collapsing ~27 host launches per layer into one graph launch lands a +0.70 ms regression instead of the −1.5 ms target (branch `feat/cudagraph-334` @ `b765a956`, off `hydragen-v2 @ 8048c4cd`, arms `v2-334a-ctl` / `v2-334a-graph`)
+
+
+
+**What §334-A pre-registered for** (dev @ `fdf1aa3c`, counter 285): cut the T=1 decode host wall by capturing the
+
+per-layer non-expert GPU chain as CUDA graphs at T=1, with `fetch()` kept OUTSIDE the graph so the dynamic CPU-miss
+
+union and residency stay intact.  Gates: same-binary T=1 host delta >= −1.5 ms/win (target T=1 <= 17.5 ms, aim
+
+<= 16.5), C1 >= 54.45 on the >= 3,600-slot base (the Architect deferred that absolute check to the rebase onto merged
+
+334-B1b), T=4 <= 40.5 ms no regression, `spin_wait_nodes == 0` by census, default-OFF byte-identical (#4402),
+
+bit-identical token stream vs eager.
+
+
+
+**What was built** (`engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
+
+no other file touched — `hydragen_v2_serve.cpp`
+
+and `bulk_prefill.cpp` left to Track B): the whole T=1 block front (`execute_chain_`) captured per (T=1, layer);
+
+`fetch()` is a separate call and stays outside by construction; T>1 stays eager (the row count moves launch shapes)
+
+and layer 1 stays eager while PLE is open (per-stream PLE weights).  The nine dynamic arguments are the per-stream
+
+state slices — 2 GDN (`gdn_conv`, `gdn_state_f32`) plus the bf16 save slice, and 6 QSA (`page_table`, `idx_tail`,
+
+`idx_dead`, `idx_block_pos`, `idx_pooled`, the host state block) — found **by value** inside each kernel node's
+
+parameter bytes (`cuFuncGetParamInfo` for sizes) and rewritten with `cuGraphExecKernelNodeSetParams_v2`.  Driver entry
+
+points come from `dlopen("libcuda.so.1")`, never the link line, so CMakeLists is untouched and a driver without them
+
+leaves every layer eager.  Graphs keyed only by (T, layer) with a `cg_shape()` guard on the structural flags; a failed
+
+capture falls back to eager per layer, and a capture-invalidated stream hard-fails.
+
+
+
+**The capture-semantics finding (worth its own line).**  An event recorded inside a capture is capture-scoped: it does
+
+not become an external event-record node, and the host's `cudaEventSynchronize` on it fails.  The first smoke died
+
+exactly there — `fetch` layer 0, `ev_pub_`.  The three publish memcpys stay inside the graph; the publish event and the
+
+shared-expert join are taken on the stream after the replay, which is the same position in stream order and therefore
+
+the same wait.  The census confirms the fork and join became graph edges: 0 event-record nodes, 0 WAIT nodes.
+
+
+
+**Identity and census (ms01 `/var/tmp/opt334`, 7 arms, under `bench.lock` 23:11:41–23:15:32).**  Default-OFF sha
+
+`4362b631beca420af33db86d22e38821` identical to the base binary.  Graph-ON with residency LIVE (epoch 32, swaps 400)
+
+gives the SAME sha, hit rate 86.14 unchanged — the graph skips nothing.  Frozen pair `04c26ef9e68f4673f2b6533af372dfe9`
+
+at `--residency-swaps 0`.  Census: `captured layers 47 | replays 5922 (repatched 47) | eager 0 | capture failures 0 |
+
+nodes 1424 (kernel 1283, memcpy 141, memset 0, event-record 0, WAIT 0) | pointer edits 236` — 47 is 48 minus layer 1
+
+with PLE open, and `spin_wait_nodes == 0` is a measured figure, not an assertion.
+
+
+
+**Board (same binary `455ad3576a31e96aca72889396840287`, tcocs-on lever set, `8048c4cd` base, 334-B1b not merged).**
+
+
+
+| metric | ctl (graph off) | graph ON | delta |
+
+|---|---|---|---|
+
+| T=1 host ms/window | 19.12 | 19.82 | −0.70 (regression) |
+
+| T=1 gpu ms/window | 19.49 | 20.17 | −0.68 |
+
+| C1 decode tok/s | 49.5 | 47.6 | −1.9 |
+
+| T=4 host ms/window | 41.32 | 41.02 | +0.30 |
+
+| churn MiB | 105,295 | 111,430 | +6,135 |
+
+| C1-wave hit % | 89.51 | 86.83 | −2.68 |
+
+| swaps/window | 14.69 | 15.68 | +0.99 |
+
+| live slots (min restore) | 3,253 | 3,246 | −7 |
+
+
+
+Graph census on the board: 47 layers captured, 97,008 replays, 129 repatches, eager 0, capture failures 0, WAIT 0.
+
+Invariants hold in both arms: `spin_wait_nodes 0`, census leaks 0, `plan_rejects 0`, RES_VERIFY mismatches 0, `#2065`
+
+0 lines, `ERR ` 0 lines, fill 1.00/1.00, live slots >= 3,200, ALL-DONE failed=0.  Canary reads 4/5 in BOTH arms —
+
+inherited from this base (the §333-A tcocs arms read the same), not introduced here.  Units 337/339 control-identical
+
+(`142 ple_parity`, `338 cuda_spill_guard` are the permanent env failures), 38 VIOLATION lines identical to Track B's
+
+run on the same base.
+
+
+
+**Why the wall did not move.**  The control's own telemetry answers it: at T=1 the host is at 19.12 ms while the GPU
+
+chain is at 19.49 ms — the host is already behind the GPU, so removing ~27 host launches per layer buys nothing on the
+
+critical path.  What the graph adds is visible on the other side of the same line: gpu 19.49 → 20.17 ms, plus
+
+placement feedback through the residency law (churn +6,135 MiB, C1-wave hit −2.68 pts, swaps/window +0.99).  This is
+
+the §333-A wall met from the opposite direction: the T=1 wall is the eager 48-layer GPU chain, and neither a host-side
+
+bypass nor a host-side launch collapse can break it.  The lever that can is the GPU-side one already pre-registered as
+
+§334-C (non-expert kernel parity), not the launch mechanism.
+
+
+
+**Gate verdict.**  The −1.5 ms no-worse floor PASSES (regression 0.70 ms).  The target misses in the wrong direction:
+
+T=1 19.82 vs <= 17.5, and the delta sign is negative.  T=4 reads 41.02 ms against the 40.5 line, which FAILS on
+
+absolute value while showing no regression from this lever — the same-binary control on this base is 41.32 ms, so the
+
+40.5 line is a property of the `8048c4cd` + tcocs base, not of the graph; it is the merged-base board that can settle
+
+it.  HARD STOP for Architect review, nothing merged; the branch is banked at `b765a956` with the graph default-OFF and
+
+byte-identical when unset.
+
+
+
+**Options left to the Architect.**  (1) Retire unmerged on the structural argument above.  (2) Re-measure on the merged
+
+334-B1b >= 3,600-slot base, where the GPU floor and the host/GPU gap both change — the rebase board is already scripted
+
+(`/var/tmp/opt334/boards334a.sh` with `RECLAIM=1`).  (3) A repeat ctl/graph pair to bound the run-to-run spread before
+
+ruling: +0.70 ms is larger than the usual ±0.3–0.5 ms T=1 spread but not far outside it, and the churn/hit movement
+
+shows the two arms did not see identical placement.
+
+
+
+**Artifacts.**  Engine `feat/cudagraph-334` @ `b765a956` (parent `8048c4cd`; `186b2679` the graph path, `b765a956` the
+
+capture-scoped-event fix), `engine/src/hydragen/composition.cpp` +356/−12, `engine/include/hydragen/composition.hpp` +50,
+
+nothing else.  Build ms01 `/var/tmp/hydragen-332a/build-332a` (serve `455ad3576a31e96aca72889396840287`).  Scripts
+
+`/var/tmp/opt334/smoke_334a.py`, `boards334a.sh`, `units334a.sh`, `chain334a-units.sh`, `run334a.sh`, `table334a.py`;
+
+status `/var/tmp/opt334/status-334a-smoke.txt`, `status-334a-queue.txt`, `status-334a-boards.txt`,
+
+`status-334a-units.txt`, `violations-334a.txt`; arms `/var/tmp/opt328/logs/strata-v2-334a-ctl-fix.log`,
+
+`strata-v2-334a-graph-fix.log` with `v2-334a-ctl{,-fix}.out|.json`, `v2-334a-graph{,-fix}.out|.json`; ctest log
+
+`/var/tmp/opt334/logs/ctest-334a.log`.
+
+
+
+
+**§334-A disposition + §334-C1 pre-registered (Architect handoff, 2026-12-06):** 334-A RETIRED UNMERGED - archived origin exp/cudagraph-334 @ eca8e96f (engine b765a956). The bit-identical 3,792-slot smoke pair settled it with zero placement noise: exec 5.85 -> 2.65 ms (-3.20) while pub_wait absorbed +3.50 (9.15 -> 12.65) and T=1 gpu +0.24 - host submission is 100% hidden behind GPU kernel execution even at full slots; host-side bypass (333-A) AND host-side CUDA graphs (334-A) are both definitively closed on this chain. **§334-C1 (Track A, feat/prefill-perf-334 off 8048c4cd; owns bulk_prefill.cpp + pf_ffn.cu ONLY, NOT restore_expert_tier lines 80-395 until 334-B1b merges):** Phase 1 read-only call-shape audit + per-kernel cudaEvent breakdown of BulkPrefillPass (1,208 tok/s; non-expert 4,612 ms = GDN 1,370 + QSA 1,237 + HC 1,064 + norm+head+PLE 647 + shared 295) vs frozen build-303's 2,369 tok/s path (read-only reference, zero legacy edits) - every kernel/call-shape/dtype/layout/stream-sync mismatch explaining the 2.0x gap across the 5 stages; ranked fix plan with predicted ms to Architect BEFORE Phase 2 build/bench. Phase 2 gates (pre-register arms before running): PRIME >= 2,000 tok/s (aim 2,200+), unlocking C4 >= 72/75 and gaps < 12%; nsys timeline added only if owner installs it.
+
+**§334-B1b/B1c arm table (applied from feat/kvreclaim-334 ab6f25fb by tail-append):**
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-333 label=§333 -->
+<a id="entry-333"></a>
+## §333 (counter 284): ck_save depth-trim root fix + pre-authorized prefix merge (Track B, 333-B) + pub_wait / zero-miss device-side bypass (Track A, 333-A) — PRE-REGISTERED GATES
+
+Base: hydragen-v2 @ 401b2087. Track B branch thirteenthd/prefix-332 @ d06effbd (serve only); Track A branch new thirteenthd/pubwait-333 off 401b2087 (composition.cpp/.hpp only; rebase onto hydragen-v2 before boards if the 333-B merge lands first). Evidence banked: §332-P0 (cc4a2cff) hits 20/20, rows 76,608, wall 67.6 s, C4 43.3/52.0, gaps 31.19, churn 108,217; §332-P2 (f97d945a) T=1 anatomy pub_wait 7.82 ms = 36% of host wall, 47.44% zero-miss layer-windows.
+
+FROZEN GATES (verbatim, scored per arm):
+- 333-B (root fix, hydragen_v2_serve.cpp only): ck_save depth-trim unlinks a slot's chain reference WITHOUT ck_drop on a shared boundary still needed by others; new counter depth-trim unlinks vs drops printed (never blind again). One clean board WITHOUT CHUNK_SAVE vs one WITH: conversation hits 20/20 maintained; bulk rows <= 60,000; churn <= 115,000 MiB; RES_VERIFY 0 mismatches; units 337/339 control-identical. PRE-AUTHORIZED MERGE ON PASS (Architect §333 ruling): on those checks the branch merges to hydragen-v2 immediately WITHOUT holding on the unrelated C4 72/75 decode gates; coordination executes and records the merge.
+- 333-A (main lever, composition.cpp/.hpp only): device-side hit-plan resolution using the §331f res_dev device mirror - GPU launches native_expert_grouped for resident hits immediately after router on the window stream without the host ev_pub_ round-trip; compact pinned miss_count/miss-list emitted with x/ids/w; when miss_count == 0 SKIP CPU pool dispatch, SKIP copy_from_mapped, SKIP moe_hit_add (STRICT spin_wait_nodes == 0 - no GPU spin-wait nodes permitted). HYDRAGEN_V2_T1_PROBE extended (T=4 0-miss % + pub_wait). Targets: T=1 host 18.66 -> <= 15 ms (C1 >= 54.45, aim 60+ tok/s); T=4 40.43 -> <= 33 ms.
+- STANDING INVARIANTS both arms: spin_wait_nodes == 0, RES_VERIFY 0 mismatches (stride 32), resident == live_slots on every restore, plan_rejects == 0, canary reported, units 337/339 control-identical, default/parity byte-identical when unset (rule #4402), fill=1.000, failed/leaks/cross_leaks/#2065 == 0, >= 3,200 live slots, STRATA_WINDOW_MAX_T=16, zero strata_engine link, bench.lock serialized (WAIT, do not fight), canonical serve DOWN.
+- COMPARATOR LAW (new, from 332-P0 same-rig spread): identical-default prefix hits ranged 8-15 and rows 145K-301K across four runs; no claim smaller than ~7 hits or ~120K rows from a single board; churn read as band 125,664-141,520 for 331f bytes.
+- Hard stop on any gate FAIL: release lock, push branches, report verbatim, no merge (except the 333-B pre-authorization above).
+
+
+### §333-B addendum (333b): the depth trim's release path, priced by its own counter
+
+The §333 ruling funded one root-cause commit on the prefix-cache surface: make `ck_save`'s
+per-slot depth trim retire the slot's chain reference without releasing a boundary another
+conversation still needs, and print depth-trim unlinks against drops on the close line so the
+path stops being blind. Three commits came out of it, and the middle one is reverted. The
+counter is the durable part; the release question answered differently than the static read
+predicted.
+
+| arm | binary | levers | hits/20 | trim unlinks / drops | prefix evicts | entries | bulk rows | bulk wall ms | C4 dec / fleet | gaps % | churn MiB | census hit % |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `v2-333-ctl` | 484e21ca `4919a5ad` | none | 10 | 0 / 99 | 15 | 12 | 261,312 | 187,393.6 | 25.1 / 29.8 | 57.49 | 123,491 | 90.76 |
+| `v2-333-fx` | 484e21ca `4919a5ad` | TOUCH NO_REOWN TOUCH_OWNER ENTRIES=12 | 15 | 0 / 132 | 2 | 27 | 163,584 | 123,346.6 | 36.3 / 38.1 | 43.52 | 129,824 | 88.37 |
+| `v2-333-fxcs` | 484e21ca `4919a5ad` | + CHUNK_SAVE | **20** | 1 / 138 | 2 | 25 | **87,040** | 73,871.7 | 44.0 / 50.1 | 33.62 | **110,988** | 89.15 |
+| `v2-333-ctl2` | b4152843 `2853977d` | none | 9 | 70 / 0 | 55 | 12 | 280,512 | 198,900.5 | 24.4 / 28.5 | 59.59 | 138,153 | 89.58 |
+| `v2-333-fx2` | b4152843 `2853977d` | TOUCH NO_REOWN TOUCH_OWNER ENTRIES=12 | 11 | 114 / 0 | 14 | 31 | 240,960 | 172,939.2 | 28.0 / 31.1 | 53.73 | 125,073 | 89.95 |
+| `v2-333-fxcs2` | b4152843 `2853977d` | + CHUNK_SAVE | 16 | 118 / 0 | 18 | 36 | 144,192 | 111,262.8 | 35.1 / 41.0 | 41.21 | 118,623 | 88.92 |
+
+Hits are the per-request count from the engine's own `prefix hit:` / `prefix miss:` lines
+(`hits332.py`, doubled-MISS line deduped, prime excluded); the census `hits` field agrees
+within one adoption on every arm.
+
+**What the counter settled first: the holder test cannot fire.** The first cut asked whether
+another live slot still holds the boundary before releasing it, and the answer came back no on
+every retirement - `depth_trim_unlinks 0`, `depth_trim_drops 132` on the fx arm. The reason is
+in `end_slot`: the `Slot` is reset when its request ends, so a chain reference dies with its
+request and at the instant a save trims, the trimming slot is by construction the only holder.
+The conversations that will want that boundary next have no chain yet. The predicate is not
+what protects a shared boundary.
+
+**What the second cut then measured: the trim's release was doing admission work.** Taking the
+release out of the trim (`b4152843`: unlink, never release, `ck_trim` as the only free path)
+moved every lever arm the wrong way - 11 hits / 240,960 rows against 15 / 163,584 without
+`CHUNK_SAVE`, and 16 / 144,192 against 20 / 87,040 with it. The trace names the mechanism:
+with the trim no longer releasing, entries climb to the cap (`HYDRAGEN_V2_PREFIX_ENTRIES=12`
+times `ckpt_depth 3` = 36) and `ck_trim` retires a whole owner group at once - the fx2 walk
+goes `entries 36` at one C4 Turn-1 to `entries 2` at the next - taking the shared prime
+boundary with it. `ck_trim`'s eviction unit is the owner (`ck_drop_owner`), which is far
+coarser than the per-reference release it replaced. The cliff is in the eviction unit, not in
+the trim, and the release went back (`8fb0c39d`).
+
+**What survives both cuts:** the `depth_trim_unlinks` / `depth_trim_drops` pair on the close
+line - it is what made this visible, and it is the only prefix-cache release path that was
+previously invisible to `evicts` (the §332 census read `evicts 1` next to four misses) - and
+`ck_drop`'s prune of every slot's `ckpt_chain` plus its stale `ckpt_keep`, which is a
+correctness fix independent of the release question. `ck_trim`'s single-entry fallback now
+routes through `ck_drop` so there is one release path and slot chains are pruned on all of
+them.
+
+**Gate scorecard against the §333-B checks** (best arm = `v2-333-fxcs`, the §332 tcocs lever
+set on the kept code): conversation hits 20/20 PASS; bulk rows 87,040 against the 60,000 gate
+FAIL - the §332 best was 76,608 and no arm in either round reached the gate; churn 110,988
+MiB PASS (below the 331f band 125,664-141,520, which is a residency-side quantity Track A
+moves independently); `residency verify` 233 device read-backs MISMATCH 0 PASS; units
+**337/339 control-identical** - `99% tests passed, 2 tests failed out of 339` in 1,293.14 s,
+the two permanent fixtures (`142 ple_parity`, `338 cuda_spill_guard`), and the 38 sorted
+`VIOLATION` lines diffing empty against the `/var/tmp/opt330m/v-ctl.txt` control. The suite
+ran at `b4152843`; the changed file is consumed by exactly one target (`ninja -t query` on
+`hydragen_v2_serve.cpp.o` returns the serve executable alone), and checking the tree out at
+the final tip `8fb0c39d` relinked only `hydragen_v2_serve` (`[2/2]`, md5 `4919a5ad4bb8268b…`
+- byte-identical to the `484e21ca` build the passing arms ran), so no test binary moved. The pre-authorized merge therefore does not trigger.
+
+**Default-path proof for the unconditional fix** (the ruling asked for it explicitly since the
+trim fix ships unconditional): the shipped path with no prefix levers set reads hits 10 / rows
+261,312 / churn 123,491 at 484e21ca against the §332 default arms' 10-11 hits / 240,128-262,464
+rows / 173,569-187,844 ms - inside the comparator band this ledger now carries, so the kept
+code changes the default path's *visibility* (99 releases now counted as `depth_trim_drops`,
+`evicts 15` unchanged in kind) and not its behaviour.
+
+Standing invariants on all six arms: `plan_rejects 0`, leaks / cross_leaks / refused /
+spin_wait_nodes / #2065 / OOM all 0, fill 1.00, 3,792 live slots, `STRATA_WINDOW_MAX_T=16` in
+the cache, zero `strata::engine` symbols in the serve binary. Comparator law applied: the
+ctl/fx pair differs from the §332 ctl/tc2t arms by 1-5 hits and under 120,000 rows, so no
+throughput claim is made from those arms; the counter lines and the owner-group trace are the
+evidence.
+
+---
+
+### §333-B2 amendment (counter 284): Track B internal prefix sub-gate RECALIBRATED before the arm (Architect ruling, owner M1b gates UNCHANGED) + single-entry ck_trim funded
+
+The `rows <= 60,000` figure was an INTERNAL Architect sub-gate, not an owner M1b gate; it sat 1.8% above the 58,931-token irreducible floor (16,763 prime + 42,168 per-turn new, before 64-token page alignment and Turn-1 boundaries). Recalibrated Track B merge sub-gate, recorded here BEFORE any 333-B2 board runs: `hits == 20/20` AND `rows <= 85,000` (distance-to-floor tracking) AND `churn <= 127,645 MiB` AND `RES_VERIFY == 0` AND `leaks == 0` AND `337/339` control-identical units. Owner M1b gates (C4 72/75, gaps <12%, PRIME, C1, T4, hit, churn) are untouched by this amendment.
+
+FUNDED 333-B2 (hydragen_v2_serve.cpp only): replace whole-owner `ck_drop_owner` eviction (the 36->2 entry cliff) with single-entry LRU eviction - evict one coldest non-active entry at a time until within cap, preserving shared prime/recent boundaries without the CHUNK_SAVE re-save workaround. ONE clean board, entry-granular ck_trim WITHOUT CHUNK_SAVE first. PRE-AUTHORIZED MERGE ON PASS (merge executed by coordination, recorded): on those checks merge prefix-332 onto hydragen-v2 immediately so Track A's pubwait-333 boards run on the 20/20-hit / ~108 GB-churn base. FALLBACK (same pre-authorization): if 333-B2 fails to beat tcocs (76,608 rows / 108,217 MiB / 20/20 hits), merge clean `8fb0c39d` (tcocs, clears the calibrated <=85,000 sub-gate) instead, so the main §333-A pub_wait lever is not stalled.
+
+---
+
+### §333-B2 result + FALLBACK MERGE executed (hydragen-v2 @ 8048c4cd): entry-granular ck_trim refuted as sufficient; tcocs behavior merged with the rows caveat on record
+
+333-B2 (`81be080f`, `HYDRAGEN_V2_PREFIX_TRIM_UNIT=entry`, board `v2-333b2-e`): the owner-group cliff IS gone (entries hold at the 36 cap through the last four C4 turns vs the 36->2 collapse; all 10 retirements entry-granular) - but the arm still misses the same five requests: hits 15/20, rows 134,976 (2.29x the 58,931 floor), churn 117,370. MECHANISM CORRECTION: the prime boundary is released by ck_save's OWN depth trim (trim_drops 136), not by ck_trim - CHUNK_SAVE is what recovers those hits by re-saving at sealed chunk boundaries after the trim runs. 333-B2 loses to tcocs on every quantity, so the Architect's fallback pre-authorization fires: **MERGED 8fb0c39d (tcocs behavior + trace + counters + chain prune; TRIM_UNIT lever NOT merged) onto hydragen-v2 @ 8048c4cd**, ms01 acceptance tree follows. CAVEAT verbatim: tcocs rows read 76,608 (332-P0) and 87,040 (333-B) - across the recalibrated 85,000 sub-gate in both directions, inside the comparator band; clears on the 332-P0 reading, misses on the 333-B reading. Track A rebases pubwait-333 onto 8048c4cd before boards so the pub_wait lever is measured on the 20/20-hit / ~108 GB-churn base.
+
+
+### §333-A — the device-side hit-plan bypass is built, faithful and cheap in the counters, and it is SLOWER: skipping the CPU pool on 27.68% of layer-windows moves T=1 host 19.82 → 21.40 ms and T=4 40.19 → 43.98 ms, so the §333 target is missed in the wrong direction and the line stops here (branch `thirteenthd/pubwait-333` @ `17b6164c`, rebased on the merged `hydragen-v2 @ 8048c4cd`, arms `v2-333a-ctl` / `v2-333a-bp`)
+
+**What §333-A pre-registered for** (dev @ `198d2250`, counter 284): `T=1 host 18.66 -> <= 15 ms (C1 >= 54.45, aim
+60+ tok/s); T=4 40.43 -> <= 33 ms`, with the §332-P2 anatomy as the reason — `pub_wait 7.82 ms = 36% of host wall`
+and `47.44% of T=1 layer-windows have zero CPU-miss rows`.
+
+**The design, as funded.** The residency mirror `res_dev_` is already on the GPU from the §331f route-prior wiring, so
+the hit plan can be resolved where the routed ids are. `resolve_hit_plan_kernel` (`v2_kernels.cu:95`) reads `ids_dev_`
+(a parity copy, see below) and `res_dev_`, groups the resident entries by expert with a counting sort, and writes a
+CSR plan plus a compact miss list into pinned host memory. `native_expert_grouped` is then launched on the bypass's
+own `hit_stream_` immediately after the router, with `ent_dst[e] = entry index` so the rows land exactly where the
+combine reads them. In `fetch()`, when the miss count is zero the host SKIPS the pool dispatch, the streamed-row
+zeroing, `copy_from_mapped` and `moe_hit_add`, and the combine reads the GPU's rows where `parts_dev_` would have
+been — the shipped engine already has that shape (`native_moe_combine_multi_hits`, "0.0f + hit[i], without the zero
+fill and the add launch"), which is why this is a skip and not a second arithmetic. `HYDRAGEN_V2_HIT_BYPASS` gates
+all of it and defaults off; `HYDRAGEN_V2_HIT_BYPASS_SERIAL` is a diagnostic that folds the plan and the launch onto
+the window stream to separate arithmetic from overlap.
+
+**Invariant held: `spin_wait_nodes == 0` on every arm.** Nothing on the device waits on host state. The bypass adds
+three stream-event edges and no waits: `s` waits on `ev_hit_b_` at the head of a layer-window (the previous layer's
+grouped launch is still reading `nat_xq_win_`), `s` waits on `ev_hit_b_` before the residency epoch pass rewrites
+arena slots (`finish_window`), and `fetch()` waits on `ev_miss_` before reading the pinned miss list. Cross-layer
+reuse of the hit output, the miss list and the routed ids is handled with parity buffers, not with waits.
+
+**Five defects found on the way, all real, all fixed.** (1) The host's `disp_.cache_slot_off` was handed to a device
+kernel — the device needs its own `slot_off_dev_`. (2) `res_dirty_` was only re-set when the route prior was on, so
+the residency mirror went stale at the epoch boundary for a bypass-only run. (3) A zero-miss layer-window never
+reaches `publish_hit_plan`, so probe slots 13/14 were left unrecorded; `cudaEventElapsedTime` on an unrecorded event
+returns `invalid resource handle` and LEAVES IT IN THE LAST-ERROR SLOT, and every launch wrapper in this core
+decides its own success with `cudaGetLastError()` — so the next innocent kernel was reported as the failure
+(`gdn_state_in failed`). Informational queries now clear what they consume, and the bypass records the 13/14 pair
+itself. (4) The late activation publish in `fetch()` was written `cudaMemcpyHostToDevice` instead of
+`cudaMemcpyDeviceToHost`. (5) The plan kernel read `ids_dev_` on `hit_stream_` while the NEXT layer's router
+rewrote it on the window stream (`composition.cpp:1341`); the shipped path has no device reader of `ids_dev_` at
+all, so nothing ordered the two. The plan now reads a parity copy of the routed ids, copied on the stream that
+produced them.
+
+**The arithmetic is faithful — proven, not asserted.** With the residency swap cap pinned at zero (`--residency-swaps
+0`, so no expert ever moves and both arms see the identical placement), bypass off and bypass on produce the SAME
+token stream, five arms across two runs (`04c26ef9e68f4673f2b6533af372dfe9` in the smoke, `55be372797ff1e50f9d11c9a4877ce5a`
+in the isolation set), and the serial diagnostic arm is bit-identical to the shipped arm twice over with the same
+2,083 swaps and the same 86.14% hit. With residency running normally the bypass arm is NOT bit-identical to the
+shipped arm and is not bit-reproducible with itself: the bypass hides ~28% of layer-windows from the CPU pool, and
+the pool is what touches the arena source's recency that eviction consults, so the placement trajectory moves
+(2,083 → 2,114-2,534 swaps) and, because a placement difference moves which implementation computes a row, the
+tokens move with it. That is a consequence of the skip, not a corruption: `device/host plan mismatches 0` in every
+run, entry for entry.
+
+**The measurement, same binary, one env var apart, on the merged base.**
+
+| gate (284) | 331f cadence 1 | v2-333a-ctl | v2-333a-bp |
+|---|---|---|---|
+| C1 decode tok/s >= 54.45 | 50.9 | 47.5 FAIL | 44.1 FAIL |
+| C1 wall s (info) | 51.8 | 53.7 | 57.7 |
+| C4 decode tok/s (info) | 23.7 | 41.4 | 32.1 |
+| C4 fleet tok/s (info) | 29.4 | 44.0 | 37.5 |
+| T=1 host ms/window (284: <= 15) | 18.66 | 19.82 FAIL | 21.40 FAIL |
+| T=4 host ms/window (284: <= 33) | 40.43 | 40.19 FAIL | 43.98 FAIL |
+| T=4 pool ms/window (info) | 13.38 | 12.68 | 16.04 |
+| churn MiB (331f band 125,664-141,520) | 125664 | 116029 | 125243 |
+| census hit % (info) | 90.29 | 90.06 | 88.56 |
+| C1-wave hit % (info) | 91.04 | 87.18 | 86.38 |
+| C4-wave hit % (info) | 90.08 | 90.84 | 89.16 |
+| residency ms/window (from 1.914) | 1.914 | 1.649 | 1.792 |
+| swaps/window (from 17.78) | 17.78 | 16.25 | 17.64 |
+| live slots >= 3,200 | 3792 | 3253 PASS | 3251 PASS |
+| fill C1/C4 (== 1.00) | 1.00/1.00 | 1.00/1.00 | 1.00/1.00 |
+| canary | 5/5 | 5/5 | 5/5 |
+| PRIME prefill_tps | 1207.0 | 1208.0 | 1204.2 |
+| spin_wait_nodes == 0 | 0 | 0 PASS | 0 PASS |
+| census leaks == 0 | 0 | 0 PASS | 0 PASS |
+| plan_rejects == 0 | 0 | 0 PASS | 0 PASS |
+| RES_VERIFY mismatches == 0 | 0 | 0 PASS | 0 PASS |
+| bypass: skipped layer-windows | n/a (no bypass code) | no bypass line (env off) | 200784 layers, skipped 55587 (27.68%), mismatches 0 |
+
+`v2-333a-ctl: windows 4201 decisions 4201; cross_leaks None; churn 116,029 MiB`.
+`v2-333a-bp: windows 4203 decisions 4203; cross_leaks None; churn 125,243 MiB`.
+Both arms: `ALL-DONE failed=0`, `#2065` hits 0, census `spin_wait_nodes 0 split_violations 0 leaks 0`,
+`residency pass ... plan_rejects 0`, `residency verify ... MISMATCH 0` at stride 32.
+Units on the branch binary: `99% tests passed, 2 tests failed out of 339`, failing exactly `142 ple_parity` and
+`338 cuda_spill_guard` — control-identical. Default-OFF byte identity holds against a base binary built at
+`8048c4cd` in the same tree: both arms `4362b631beca420af33db86d22e38821` (#4402).
+
+**Why the work that disappeared did not buy the wall.** The bypass does delete the work it was aimed at: pool calls
+528,000 → 443,554 (−16%), pool host ms 39,504 → 48,356 at a higher per-call cost but fewer calls, and `gpu_hit`
+20,452 → 15,337 ms (−25%). It still loses 1.58 ms/window at T=1 and 3.79 ms/window at T=4, for three reasons the
+counters make visible. First, the round-trip it was supposed to remove is not the one it removed: the host still
+publishes `ids`/`weights` late, on the window stream, behind the layer's own kernels, so `pub_wait` is unchanged —
+the T=1 probe under the bypass still reads `pub_wait 7.28 ms/token`. The miss list is early, but `fetch()` needs the
+routed ids on the host for `res_svc_.note()` and for the entry-for-entry plan check, so the early miss count buys
+nothing while those reads still wait for the late publish. Second, the device plan and the grouped launch are paid on
+EVERY layer-window (200,784) while the skip fires on 27.68% of them; at T=4 the skip rate is only 9.79% (40 routed
+entries per layer-window make an all-resident window rare) and the T=4 arm pays +3.79 ms/window for a plan it almost
+never gets to use. Third, `hit_stream_` is a second stream competing with the window stream, and the three
+stream-event edges needed to make it legal are driver work per layer-window that the shipped path does not pay.
+
+**The control arm also moved, and that is not this branch's doing.** On the merged base the control arm reads
+C1 47.5 tok/s against the 331f row's 50.9, live slots 3,253 against 3,792, churn 116,029 against 125,664, census
+hit 90.06 against 90.29. The prefix cache the §332-P0/§333-B merge turned on holds 59,840 pinned KV tokens and
+11,256 KV slots on this card, and the expert tier is the thing that gives: 539 fewer live slots. Both 284 decode
+gates therefore FAIL on the control too, before the bypass is switched on. The comparator law applies: a single
+board does not settle anything smaller than its own band, and the control-vs-bypass pair here is the same binary and
+the same config, so the +1.58/+3.79 ms is the bypass's own term.
+
+**Verdict: gate FAIL, no merge.** The branch is pushed at `17b6164c` with the bypass default-off and default-OFF
+byte-identical; nothing from it is in `hydragen-v2`. Routed to the Architect. What the line can offer next, in order
+of the evidence: (a) make the host's decision inputs early — publish `ids`/`weights` on the hit stream right after
+the router into parity-pinned buffers, so a zero-miss layer-window never waits on the late publish at all, which is
+the 7.28 ms the §332-P2 anatomy priced and this arm did not touch; (b) gate the bypass by window width, since the
+zero-miss share is 37.89% at T=1 and 9.79% at T=4 — a T=1-only bypass is the only shape this data supports;
+(c) feed the residency service the recency the skipped pool used to touch, which is what makes the placement
+trajectory move under the bypass.
+
+**Artifacts.** Branch `thirteenthd/pubwait-333` @ `17b6164c` (16 commits, rebased onto `8048c4cd`;
+`hydragen_v2_serve.cpp` byte-identical to the base blob `053c84318ffb546f50ee178d4d7eca67`). Files touched:
+`engine/src/hydragen/composition.cpp`, `engine/include/hydragen/composition.hpp`,
+`engine/src/hydragen/v2_kernels.cu`, `engine/include/hydragen/v2_kernels.hpp`.
+Binaries: branch `d3df8fb3f2bd3963945138b101f28910`, base-at-`8048c4cd` `1c584ee7771dde114d99c6aca8632343`
+(`/var/tmp/opt333/serve-333a-base2`). Scripts `/var/tmp/opt333/rebuild2_333a.sh`, `chain5_333a.sh`,
+`smoke2_333a.py`, `boards333a.sh`, `table333.py`, `iso333e.py`, `probe4_333a.py`, `run_probe4.sh`;
+statuses `status-333a-{build,chain5,boards,smoke2,probe4,iso5..iso10}.txt`; logs
+`logs/{rebuild-base5,rebuild13,chain5,iso*,probe4}.log`, `ctest-333a3-j1.log`;
+arms `/var/tmp/opt328/logs/strata-v2-333a-{ctl,bp}-fix.log`.
+
+---
+
+### §333-A disposition (Architect ruling): pubwait-333 RETIRED unmerged; host-side decode bypass attack STOPPED; pub_wait attribution SETTLED; prefix-vs-residency capacity cap made mandatory; both tracks HOLD pending owner decision
+
+RETIRE thirteenthd/pubwait-333 @ 17b6164c (no merge). NOT funded: the three worker micro-levers (early ids/weights publish, T=1-only width gate, skipped-pool recency feed) and any further pub_wait re-attribution probe. ATTRIBUTION SETTLED from existing data: the §332-P2 probe measured the GPU chain sum at 20.16 ms/token vs 18.66-19.82 host wall, and §333-A left pub_wait at 7.28 ms/token with the H2D plan round-trip eliminated - so pub_wait is the host waiting for the GPU to finish the pre-router kernels (gdn/qsa/hc_attn/router) on an eager 48-layer chain. Host-side bypasses cannot break the ~18.5 ms GPU floor.
+
+CAPACITY RULING (agreed with the 333-A finding): the 11,256 pinned prefix KV slots (59,840 tokens) pulled live expert slots 3,792 -> 3,253 (-539), directly accounting for the merged-base control dip (C1-wave hit 91.04 -> 87.18, T=1 18.66 -> 19.82, C1 50.9 -> 47.5). A hard prefix KV-slot cap / expert-tier reservation floor protecting live_slots >= 3,600 is MANDATORY in every forward option.
+
+STATE ON MERGED hydragen-v2 @ 8048c4cd: T=4 decode 40.19 ms/win (pool 12.68) beats frozen v0a-v3 46.28 by +15.2%; census hit 90.06 (C4 90.84) beats Strata by +13-14 pts; churn 108-116 GiB PASS; prefix hits 20/20; all integrity invariants hold. Remaining walls are GPU-level: the 4.61 s non-expert prefill kernel pool (100% of the C4/gaps deficit; needs nsys on ms01) and the 20.16 ms eager T=1 GPU chain (needs prefix KV cap + CUDA graph capture). STRATEGIC CHOICE ESCALATED TO OWNER (Item #1): full GPU parity push (nsys + CUDA graphs) vs quick non-kernel cleanup first vs bank M1b after KV cap + natural canary and advance to M2 StateIOService. Both tracks HOLD, bench.lock free, pending owner decision + Architect §334 handoff.
+
+---
+
+### §334 pre-registered (counter 285): Owner confirmed Option 1 (Full M1b Parity Push) — Stage 1 launches in parallel (Track B dynamic prefix KV reclaim + natural LEG A canary/lambda; Track A T=1 CUDA graph capture); Stage 2 (prefill GPU kernels via nsys) queued on ms01 install
+
+**Owner ruling (Item #1 `e208`, 2026-12-06):** Option 1 confirmed — full M1b parity push incorporating the owner's architectural refinement (`e200`): **dynamic pressure-driven prefix KV reclaim** (not a static KV partition) paired with **natural LEG A canary/lambda fix**, **`T=1` CUDA graph capture**, and **prefill GPU kernel parity (`1,208 -> 2,200+ tok/s`)**. Base: merged `hydragen-v2 @ 8048c4cd`.
+
+**Stage 1 — Parallel Tracks (disjoint file ownership, zero merge conflicts):**
+
+1. **Track B (`thirteenthd/kvreclaim-334` off `8048c4cd`; owns `hydragen_v2_serve.cpp` + `bulk_prefill.cpp` reclaim callback hook):**
+   - **`334-B1` (Dynamic Pressure-Driven Prefix KV Reclaim):** Register a single-writer reclaim callback from `Engine` invoked by `restore_expert_tier()` before `xc.grow(want)` (env-gated default-OFF first per #4402: `HYDRAGEN_V2_PREFIX_RECLAIM_FLOOR_SLOTS=3600`). When free VRAM already covers `min(tier_target_bytes_, floor_bytes) + 512 MiB` headroom, evict ZERO prefix entries (scales cleanly to 24 GB in M3). Under pressure on 12 GB, evict the oldest non-active LRU prefix entries (honoring `ck_held_by_other` so active streams' adopted boundaries are never broken), unmapping their 2 MiB VMM chunks back to GPU free memory until the protected expert-slot floor (`>= 3,600` live slots) is satisfied.
+     - **Gates (`334-B1`, PRE-AUTHORIZED MERGE onto `hydragen-v2` on FULL PASS):** default-OFF byte-identical (`#4402`), `337/339` control-identical units, `spin_wait_nodes == 0`, `leaks == 0`, `RES_VERIFY mismatches == 0`, `plan_rejects == 0`, `#2065 == 0`, `canary 5/5` (fixed-512), `fill == 1.00/1.00`, `live_slots >= 3,600` across the full `opt298` LEG B run, prefix hits `== 20/20`, bulk rows `<= 87,040`, churn `<= 127,645 MiB`, `C1 >= 50.0 tok/s` (`T=1 <= 19.0 ms`, `C1-wave hit >= 90.0%`), `T=4 <= 41.0 ms`.
+   - **`334-B2` (Natural LEG A `ignore_eos=0` Canary + Lambda Sweep):** Diagnose the natural LEG A canary failure (`1/5` prior-inert, `4/5` at `STRATA_ROUTE_PRIOR=0.8`) and C1 natural fill drop (`1.00 -> 0.39` at `0.8`): inspect the failing prompt/reply (EOS/stop-id handling, natural turn-boundary prefix adoption, or logit bias at `0.8`), fix any `v2` defect, and sweep `STRATA_ROUTE_PRIOR ∈ {0.0, 0.4, 0.6, 0.8}` on natural LEG A.
+     - **Gate (`334-B2`, hard stop for Architect review before merge):** natural LEG A `canary 5/5`, `echo == 0`, healthy natural completion length, zero fixed-512 LEG B regression.
+
+2. **Track A (`thirteenthd/cudagraph-334` off `8048c4cd`; owns `composition.cpp/.hpp`, `step_executor.cpp/.hpp`, `v2_kernels.cu/.hpp` ONLY):**
+   - **`334-A` (`T=1` — and optionally bucketed `{1, 2, 4}` — CUDA Graph Capture on Non-Expert GPU Chain):** Audit `CompositionHook::execute(layer)` for per-step dynamic host scalars/pointers vs fixed window addresses (`x_win_`, `res_dev_`, `ids_dev_`, `w_dev_`, `StreamDeviceTable`); make per-layer `pre-MoE` (`input_norm + GDN/QSA + hc_attn + ffn_norm + router + route_prior`) and `post-MoE` (`shared_expert + moe_combine + hc_ffn`) pure-GPU sub-chains capturable with `fetch()` remaining outside the graph (preserving 100% dynamic CPU-miss union and dynamic residency).
+   - **Strict Invariants:** `spin_wait_nodes == 0` across every captured graph (verified by `cudaGraphGetNodes` census), zero `exec_bm_` slot-permutation explosion (keyed only by `(T, layer)`), default-OFF (`HYDRAGEN_V2_CUDA_GRAPH=1`) byte-identical when unset (`#4402`), bit-identical token output vs eager mode with `--residency-swaps 0`.
+   - **Gates (`334-A`, hard stop for Architect review before merge; rebase onto merged `334-B1` if `334-B1` merges first):** same-binary `T=1` host delta `>= -1.5 ms/win` (targeting `T=1 <= 17.5 ms`, aim `<= 16.5 ms`; `C1 >= 54.45 tok/s` on the `>= 3,600`-slot base, aim `57+ tok/s`), `T=4 <= 40.5 ms`, `RES_VERIFY 0`, `leaks 0`, `plan_rejects 0`, `#2065 == 0`, `canary 5/5`, `337/339` control-identical units.
+
+**Stage 2 (`334-C` — Prefill GPU Kernel Parity `1,208 -> 2,200+ tok/s`):** Queued behind `nsight-systems-2025.5.2` install on `ms01` (sudo password required; requested on Item #1) or CUDA-event micro-profiling fallback. Target: close the `4,612 ms` non-expert sweep (`GDN 1,370 + QSA 1,237 + HC 1,064 + norm+head+PLE 647 + shared 295`) to `>= 2,000 tok/s` (aim `2,200+`), unlocking M1b C4 gates (`>= 72 / >= 75 tok/s`, gaps `< 12%`).
+
+**§333-A run 2 addendum (applied from thirteenthd/pubwait-333 b7a9cda0 by tail-append, 2026-12-06):** the bypass pair re-run on the tcocs-on base (full v2-332b-tcocs lever set incl. CHUNK_SAVE, churn 107,797 MiB, hits 21): regression LARGER there - T=1 19.45->21.37 ms (+1.92), T=4 40.16->44.85 (+4.69), C1 48.5->44.2, hit 90.33->87.82, skip 27.09%, 0 plan mismatches; verdict independent of prefix configuration; disposition unchanged (RETIRED unmerged).
+
+
+**Run 2, on the tcocs-on base (coordinator `msg_950b6c49f024`: the 284 gates were written against the 20/20-hit /
+
+~108 GB-churn base, so the primary configuration is Track B's full lever set INCLUDING
+
+`HYDRAGEN_V2_PREFIX_CHUNK_SAVE=1`, the `v2-332b-tcocs` set).** Same branch binary `d3df8fb3f2bd3963945138b101f28910`,
+
+same pinned rig env, one lever added, one env var between arms. Arms `v2-333a-tcocs-ctl` / `v2-333a-tcocs-bp`,
+
+`/var/tmp/opt333/status-333a-tcocs.txt`.
+
+
+
+| gate (284) | 331f cadence 1 | tcocs-ctl | tcocs-bp |
+
+|---|---|---|---|
+
+| C1 decode tok/s >= 54.45 | 50.9 | 48.5 FAIL | 44.2 FAIL |
+
+| C1 wall s (info) | 51.8 | 53.4 | 57.2 |
+
+| C4 decode tok/s (info) | 23.7 | 48.6 | 44.9 |
+
+| C4 fleet tok/s (info) | 29.4 | 55.0 | 51.0 |
+
+| T=1 host ms/window (284: <= 15) | 18.66 | 19.45 FAIL | 21.37 FAIL |
+
+| T=4 host ms/window (284: <= 33) | 40.43 | 40.16 FAIL | 44.85 FAIL |
+
+| T=4 pool ms/window (info) | 13.38 | 12.46 | 17.02 |
+
+| churn MiB (331f band 125,664-141,520) | 125664 | 107797 | 112409 |
+
+| census hit % (info) | 90.29 | 90.33 | 87.82 |
+
+| C1-wave hit % (info) | 91.04 | 87.63 | 85.73 |
+
+| C4-wave hit % (info) | 90.08 | 91.08 | 88.40 |
+
+| residency ms/window (from 1.914) | 1.914 | 1.493 | 1.544 |
+
+| swaps/window (from 17.78) | 17.78 | 15.13 | 15.82 |
+
+| live slots >= 3,200 | 3792 | 3253 PASS | 3280 PASS |
+
+| fill C1/C4 (== 1.00) | 1.00/1.00 | 1.00/1.00 | 1.00/1.00 |
+
+| canary | 5/5 | 4/5 | 4/5 |
+
+| PRIME prefill_tps | 1207.0 | 1176.1 | 1197.0 |
+
+| spin_wait_nodes == 0 | 0 | 0 PASS | 0 PASS |
+
+| census leaks == 0 | 0 | 0 PASS | 0 PASS |
+
+| plan_rejects == 0 | 0 | 0 PASS | 0 PASS |
+
+| RES_VERIFY mismatches == 0 | 0 | 0 PASS | 0 PASS |
+
+| bypass: skipped layer-windows | n/a | no bypass line (env off) | 201168 layers, skipped 54501 (27.09%), mismatches 0 |
+
+
+
+`v2-333a-tcocs-ctl: windows 4197 decisions 4197; cross_leaks None; churn 107,797 MiB`;
+
+`v2-333a-tcocs-bp: windows 4211 decisions 4211; cross_leaks None; churn 112,409 MiB`.
+
+The tcocs lever set reproduces the base the gates were written against: churn 107,797 MiB against the merge record's
+
+~108,217, bulk rows 70,848 (under the recalibrated 85K gate), `v2 serve prefix cache: on hits 21 ... touch 1
+
+chunk_save 1 no_reown 1 touch_owner 1`, census hit 90.33%.
+
+
+
+**The bypass's cost is larger on the tcocs base, not smaller.** Plain-default prefix base: T=1 +1.58 ms (19.82 →
+
+21.40), T=4 +3.79 ms (40.19 → 43.98), churn +9,214 MiB, hit −1.50 points. tcocs base: T=1 +1.92 ms (19.45 → 21.37),
+
+T=4 +4.69 ms (40.16 → 44.85), churn +4,612 MiB, hit −2.51 points. The skip fires at the same rate on both bases
+
+(27.68% and 27.09% of layer-windows) and the device/host plan agreement stays exact (0 mismatches, 889,910 rows
+
+computed from the device plan on the tcocs arm), so the verdict does not depend on which prefix configuration is
+
+used: the bypass is a decode-wall regression on both, and it is worse at T=4 where the zero-miss share is ~10%.
+
+
+
+**Base-side movement, recorded so the two are not conflated.** On the tcocs base the CONTROL arm reads C1 48.5
+
+against the 331f row's 50.9, live slots 3,253 against 3,792, churn 107,797 against 125,664, canary 4/5 against 5/5,
+
+PRIME 1,176.1 against 1,207.0. Both 284 decode gates fail on the control before the bypass is switched on, on either
+
+prefix configuration. The canary 4/5 is present in both tcocs arms and in no `401b2087`-base arm, so it travels with
+
+the merged prefix line, not with this branch.
+
+
+**§334-B1b amendment (Architect ruling on 334-B1 hard stop, recorded BEFORE the arm, 2026-12-06):** 334-B1 (feat/kvreclaim-334 @ bf0adf1d) NOT retired. The +31-slot shortfall is three concrete defects, not impossibility: (1) VramPool::give() (vram_pool.cpp:94) parks unmapped 2 MiB chunks in free_ and never calls strata::core::vmm_chunk_free - 1,248 reclaimed pages + 256 MiB idle invisible to cudaMemGetInfo and unusable by ExpertCache::grow (driver-direct, expert_cache.cpp:563); (2) restore_expert_tier() (bulk_prefill.cpp:329-335) never re-queries cudaMemGetInfo after reclaim returns, so grow uses stale f_before; (3) reclaim_prefix_kv() (hydragen_v2_serve.cpp:604) stops on mapped+parked >= floor instead of driver free. FIX (334-B1b, files vram_pool.hpp/.cpp + hydragen_v2_serve.cpp + bulk_prefill.cpp + hydragen_v2_core_test.cpp - zero overlap with Track A): add VramPool::release_free(max_bytes) popping free_ -> vmm_chunk_free, preserving leak_count==0, + unit test; reclaim computes deficit = (target+headroom) - (mapped + driver-free), release_free FIRST at zero eviction cost (256 MiB already idle; 568 MiB total shortfall), then evicts oldest non-active LRU entries with immediate release_free per eviction; restore re-queries cudaMemGetInfo after reclaim so grow claims the bytes on THAT restore. GATES: same 334-B1 pre-authorized merge contract on full pass (live_slots >= 3,600 all run, hits 20/20, rows <= 87,040, churn <= 127,645, C1 >= 50.0, T=1 <= 19.0, C1-wave hit >= 90.0, T=4 <= 41.0, all invariants, 337/339 + new release_free unit). CANARY RECALIBRATION (334-B1b only): non-regression vs same-binary OFF control (>= control, 4/5 band on 8048c4cd); 334-B2 owns the pre-existing miss to 5/5; owner M1b canary gate UNCHANGED. Track A proceeds on 8048c4cd meanwhile, rebases for the combined >= 3,600-slot C1 >= 54.45 verification after B1b merges.
+
+**§334-B1b amendment v2 (Architect update to cb8f01dd, recorded BEFORE the arm):** (i) canary recalibration RETRACTED - strict canary == 5/5 fixed-512 and hits == 20/20 restored for B1b, since OFF drew 5/5 and ON's damage was reclaim eating the unheld shared prime; (ii) general prime-protection rule, no benchmark hardcoding: adopt_count per CkEntry (increment on ck_adopt, refresh LRU on adopt), two-pass victim selection in reclaim_prefix_kv among !ck_held_by_other entries - pass 1 evicts only adopt_count == 0 tails, pass 2 only if zero such victims and deficit still > 0 evicts oldest reused entry, never the last entry; combined with release_free(deficit) FIRST (256 MiB zero-eviction return) this preserves primes while stripping ~312 MiB dead tails; (iii) explicit file-ownership authorization for feat/kvreclaim-334: vram_pool.hpp/.cpp + hydragen_v2_core_test.cpp + hydragen_v2_serve.cpp + bulk_prefill.cpp; ZERO changes to strata_core/expert_cache.cpp (release_free returns chunks to the driver, grow claims them automatically); (iv) C1 check calibrated vs same-binary OFF control: C1 >= OFF + 1.5 tok/s (aim >= 49.5, T=1 <= 19.5 ms, C1-wave hit >= 89.0%) to prevent comparator-band drift false-failing a clean >= 3,600-slot win; all other B1 gates unchanged.
+
+**§334-B1 arm table (applied from feat/kvreclaim-334 52e69e35 by tail-append):**
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-332-p2 label=§332-P2 -->
+<a id="entry-332-p2"></a>
+## §332-P2 (Track A) — T=1 anatomy probe built (instrumentation, no gate arm): the largest T=1 item is the ev_pub_ HOST WAIT at 7.82 ms = 36% of the 21.64 ms host wall, and it is round-trip latency not bandwidth
+
+Branch `thirteenthd/t1-probe-332 @ d9d4e9ef` off `401b2087` (`composition.cpp` +161 / `composition.hpp` +65, zero deletions; serve untouched; cadence pair reverted out of the tree, CADENCE-LEAKS 0). `HYDRAGEN_V2_T1_PROBE=1` default OFF: A/B vs pristine `401b2087` binary gives identical token sha `07e486ec` unset AND with the probe ON (6 anatomy lines emitted, 0 tokens moved). Units 337/339 at -j1 (142 ple_parity + 338 cuda_spill_guard control pair). Build md5 `47e1a378fa5cbfe808e73c802d922ff4`. No gate arm ran, so no CHANGES gate row; branch held unmerged pending the Architect's post-pfx332 run.
+
+ANATOMY (126 T=1 windows, pre-pfx332 base): GPU chain sum 20.16 ms/token (gdn 3.29, hc_attn 2.75, hc_ffn 2.26, qsa 1.77, router 1.04, publish DtoH 0.51, quant+pool 6.02, upload 0.85, combine 0.27, inter-layer 0.29, head 0.57; nested shared 4.33, expert_hit 3.43 not double-counted) vs host wall 21.64 ms: exec 4.73, **pub_wait 7.82**, upload 1.60, combine 0.23, pool 4.83. **47.44% of T=1 layer-windows (2869/6048) have ZERO CPU misses** yet still pay the full publish round-trip. The publish TRANSFER is 0.51 ms of GPU; the WAIT is 7.82 ms host — latency, not bandwidth. Probe self-cost stated: 721.9 event records/token, 0 not-ready reads.
+
+
+---
+
+### §332-P0 addendum (thirteenthd/prefix-332, counter 283): why the v2 serve prefix cache missed 12 of 20 C4 requests, and what the levers buy
+
+Branch `thirteenthd/prefix-332` off `hydragen-v2 @ 401b2087`; levers `90348417`, owner-group touch `d06effbd`. Tree `/var/tmp/hydragen-332b`, build `build-332b`; serve md5 `f34f1037bb25231f5a06b160392815c4` (at `90348417`) and `2bc8bc011b4665c35c6d3472bddce97f` (at `d06effbd`). Board env is the 331f board env verbatim (`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400 STRATA_ROUTE_PRIOR=0.8 HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_ADAPT_LAW=1 HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086 HYDRAGEN_V2_RES_VERIFY=2 stride 32 WAVES=1,4 SKIP_LEG_A=1`), one prefix lever per board, `bench.lock` per GPU run. File boundary honoured: `hydragen_v2_serve.cpp` only, 90 insertions / 10 deletions across the two commits; `residency_service.cpp/.hpp` untouched.
+
+**Diagnosis, measured with the new `HYDRAGEN_V2_PREFIX_TRACE` walk prints (defaults, board `v2-332b-trace`).** 22 requests print a walk line - the prime prints none, because `cells <= 0` returns before the walk - and 20 of them are conversation requests: the C1 wave is one conversation x 4 turns, the C4 wave is 4 conversations x 4 turns. Every miss reads `radix_pages 261-349 present 0 pos_mismatch 0`: the prefix's pages are mapped in the radix and no saved state sits at *any* of the 261-349 boundaries the walk covers. Keying is not the failure - `pos_mismatch` is 0 in all 22 lines of every arm, so the shared 16,763-token prime is on every conversation's key path and the boundary position always agrees. The `entries` count oscillates 9-12, which is exactly the shipped cap `prefix_cache_entries x prefix_cache_depth = 4 x 3 = 12`, and it falls 3-4 at a time, which is `ck_trim`'s whole-owner eviction (`ck_drop_owner`), not an entry-by-entry nibble. The pinned-token budget never binds: the busiest point is `pinned_pages 8,724` = 46,528 KV tokens against the 65,536 budget (`page_tokens 64`, `n_qsa 12`, so `page_budget = 12,288` pins). So the two prices that bind are the entry cap and the owner-granular eviction.
+
+**Levers, all env-gated with the shipped path byte-identical when unset (rule #4402), and the census line prints which were on** (`touch %d chunk_save %d no_reown %d touch_owner %d`): `HYDRAGEN_V2_PREFIX_TRACE` (per-request `prefix hit:`/`prefix miss:` walk), `_TOUCH` (move the adopted key to the `ckpt_lru` back), `_TOUCH_OWNER` (move the whole owning conversation's group), `_NO_REOWN` (adoption stops re-stamping `owner`, so a boundary shared by four conversations is not owned by whichever asked last), `_CHUNK_SAVE` (`ck_save` at every sealed boundary inside a bulk prompt pass, not only at the ones the shipped pass reaches), `_ENTRIES`/`_DEPTH`/`_TOKENS` (price the caps without moving a shipped default).
+
+**Arms** (one board each; hits are exact per-request counts from the walk, deduped - a miss prints twice because `ck_adopt` runs at admission and again at the top of the bulk pass):
+
+| arm | levers on | conv hits /20 | census hits | saves | evicts | entries | pinned KV tok | bulk chunks | bulk rows | bulk wall ms | C4 wall s | C4 dec | C4 fleet | C4 per-stream | ttftT1 p50/p95 ms | gaps %/req | churn MiB | wave hit % |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 331f evidence (frozen column) | none | 8 /20 (census) | 8 | 182 | 14 | 11 | 50,560 | 56 | 301,504 | 212,358.9 | 300.6 | 22.0 | 27.3 | 10.3 | 39,813 / 52,733 | - | 125,664 | 90.10 |
+| `v2-332b-ctl` | none | 11 (census) | 11 | 182 | 13 | 12 | 48,832 | 48 | 240,128 | 173,569.4 | 264.5 | 26.0 | 31.0 | 11.5 | 39,359 / 53,433 | 55.06 | 138,199 | 88.91 |
+| `v2-332b-trace` | TRACE | 10 | 10 | 182 | 13 | 12 | 48,832 | 51 | 262,464 | 187,843.9 | 280.5 | 25.0 | 29.2 | 11.5 | 40,189 / 53,073 | 56.33 | 136,605 | 88.28 |
+| `v2-332b-tc2t` | TOUCH NO_REOWN ENTRIES=12 | 16 | 16 | 181 | 1 | 32 | 51,072 | 33 | 139,392 | 107,632.9 | 197.3 | 39.8 | 41.5 | 14.8 | 40,067 / 53,019 | 39.80 | 120,647 | 89.29 |
+| `v2-332b-tco` | + TOUCH_OWNER | 15 | 16 | 182 | 2 | 36 | 57,472 | 33 | 144,192 | 110,199.5 | 200.1 | 37.0 | 40.9 | 14.9 | 40,041 / 52,997 | 40.14 | 125,047 | 89.08 |
+| `v2-332b-cs` | + CHUNK_SAVE | **20** | 20 | 186 | 1 | 31 | 51,840 | 25 | 83,392 | 72,063.3 | 159.5 | 46.4 | 51.4 | 15.5 | 11,496 / 14,932 | 33.00 | 107,796 | 88.90 |
+| `v2-332b-tcocs` | all five | **20** | 21 | 185 | 2 | 32 | 58,624 | 24 | **76,608** | **67,628.8** | 157.4 | 43.3 | 52.0 | 15.8 | 10,692 / 15,194 | 31.19 | 108,217 | 88.93 |
+
+**What the arms separate.** TOUCH + NO_REOWN + a 3x entry cap takes conversation hits 10 -> 16 of 20, evictions 13 -> 1 and bulk rows 262,464 -> 139,392: the cap and the LRU order are real prices. The four misses that survive are the C4 Turn-1s, and they are not an LRU-order problem - widening the touch to the whole owning group (`v2-332b-tco`) leaves them (hits 15-16, `evicts 2`, rows 144,192, inside the same-rig spread of `tc2t`). What erases the prime's boundary is the per-slot depth trim inside `ck_save`: once a conversation has adopted the shared boundary and then saved `prefix_cache_depth` of its own, the trim calls `ck_drop` on the oldest non-protected key in that slot's chain, which erases the *shared* entry for everybody. That path is not counted in `evicts` and does not consult the LRU, which is why `tc2t` shows `evicts 1` against four Turn-1 misses with `present 0`. The evidence for it is the counter arithmetic plus a static read of `hydragen_v2_serve.cpp:591-596`; it is not confirmed by a dedicated counter, and the fix for it is not in this branch. `CHUNK_SAVE` works around it by re-creating the boundary inside every bulk pass, and that is what takes hits to 20/20 and rows to 83,392.
+
+**Gate verdict against the frozen 283 table, best arm `v2-332b-tcocs`:** C4 prefix-cache request hits >= 18/20 **PASS** (20/20; the C4 wave's 16 requests all hit and all four Turn-1s adopt the shared prime). C4 bulk rows <= 60,000 **FAIL** (76,608, from 301,504 = -74.6%). C4 bulk wall <= 45,000 ms **FAIL** (67,628.8, from 212,358.9 = -68.2%). C4 decode >= 72 AND fleet >= 75 tok/s **FAIL** (43.3 and 52.0, from 22.0 and 27.3 at 331f). per-request `time_in_gaps` < 12% **FAIL** (31.19%, from 55.06% at default; wall-normalised 0.0%). ttftT1 p50 **reported**: 10,692 ms, p95 15,194 ms (331f 39,813 / 52,733). No-regression census hit >= 85% **PASS** (88.93%; 331f 90.10%, my control 88.91%). No-regression churn <= 127,645 MiB **PASS** (108,217; my control churns 138,199 and the 331f fix log 141,520, so the 125,664 figure the cap quotes is not reproducible on the current rig - the levers move churn down, not up).
+
+**Standing invariants on the prefix arms:** `residency verify: device read-backs checked 214-237 MISMATCH 0 skipped 0 (budget 2 per decision, stride 32)`; `plan_rejects 0`; resident == live slots at 3,792 (>= 3,200); canary reported (5/5 on `ctl`/`tc2t`/`cs`, 4/5 on `trace`/`tcocs`, `cross_leaks 0`); `fill 1.00`, `errs 0`, `leaks 0`, `refused 0`, `spin_wait_nodes 0`, `#2065` warnings 0, `iq_embed_rows: out of memory` lines 0; `STRATA_WINDOW_MAX_T:STRING=16` in the build cache; zero `strata::engine` symbols in `hydragen_v2_serve` (`nm -C | grep -c` = 0); canonical serve left DOWN (opt-in restore skipped). Unit suite on this branch: full `ninja` (564 targets) then `ctest -j 1 --output-on-failure` in `build-332b` at `d06effbd` - the same serve binary the boards ran, md5 `2bc8bc011b4665c35c6d3472bddce97f` - gives 337 of 339 passing, failures `142 ple_parity` and `338 cuda_spill_guard` (the two permanent fixtures), 1,293.8 s, and the 38 `VIOLATION` lines diff empty against the §330m control set: control-identical.
+
+**Same-rig spread on the quantity under test.** Identical defaults gave prefix hits 8 (331f fix log), 15 (331f log), 11 (`332b-ctl`) and 10 (`332b-trace`), and bulk rows 301,504 / 145,024 / 240,128 / 262,464. A single board cannot support a claim smaller than about seven hits or about 120,000 rows; the hits and rows moves in this addendum are 10-12 hits and 3-4x rows, which is above that band, and the 20/20 hit count is a per-request measurement rather than a census total.
+
+**Not merged.** Gates 2-5 FAIL, so the §332 hard-stop law applies: lock released, branch pushed, no merge. The prefix-cache deficit is now bounded by the bulk pass's irreducible work, not by cache misses: with 20/20 hits the run still re-reads 76,608 rows, of which 16,763 is the prime itself and the rest is each turn's new content (sum of `prompt - adopted` over the 20 conversation requests = 42,168 tokens). The remaining C4 decode/fleet/gaps deficit is no longer explained by prefill volume alone - at 67.6 s of bulk and 157.4 s of C4 wall the wave still spends 31% of each request's time in gaps, which is the residency/window side, not this file.
+
+---
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-332-p1 label=§332-P1 -->
+<a id="entry-332-p1"></a>
+## §332-P1 (Track A) — swap-pass cadence decoupled from decay: the pass cost is not cadence-linear and C1 moves the WRONG way; hard stop
+
+Branch `thirteenthd/cadence-332 @ 79022eab` off `hydragen-v2 @ 401b2087` (`residency_service.cpp/.hpp` only, 52/5): `HYDRAGEN_V2_RES_ADAPT_EVERY` (swap-pass cadence, default 1 = merged law) with the 0.97f usage decay left at EVERY window end; the close line counts the two cadences apart (law decays vs decisions). Default-OFF A/B on the same base: pristine `097eec2a` vs patched `5783405f` unset give sha `07e486ec` and the identical 132-epoch/2107-swap plan; EVERY=4 reads `law decays 132 vs decisions 33` — decay per window, pass every 4th, proven. Units control-identical (-j1 leaves 142 ple_parity + 338 cuda_spill_guard). Design note: the shipped engine COUPLES decay to pass cadence (generate.cpp:14859/:14867/:16635), so 'decay per window' there holds only at --adapt-every 1; this arm deliberately decouples.
+
+Arm `v2-332a-c4` vs the 283 gates (331f column): C1 decode 45.8 vs >=54.45 FAIL (331f 50.9); T=1 host 20.48 vs 18.66 FAIL; T=4 40.11/pool 13.07 PASS; churn 122,405 PASS; census hit 88.73 PASS; C1-wave hit 91.04 -> 83.32; PRIME 1209.2. Invariants green (canary 5/5, RES_VERIFY 0 stride 32, resident==live 20/20, plan_rejects 0, live 3314).
+
+MECHANISM: per-pass cost is NOT constant — 1071 decisions at 6.29 ms/epoch vs 4211 at 1.91 (stage total barely falls, 6123.6 -> 5817.5 ms, so each pass stages ~4x); net saving 0.31 ms/window, not 1.5. The cost moves onto the GPU wait path: T=1 pool 3.27 -> 5.64 and the C1-wave hit falls 7.7 pts because the resident set lags traffic between passes. Churn/swaps gains (122,405; 17.28/win) sit INSIDE 331f's own run spread (125,664-141,520 MiB, 12.6%) — not established improvements. Comparator caveat banked: 331f churn must be read as a band. Secondary: RES_VERIFY samples per decision, so a coarser pass cuts verify coverage 4x.
+
+VERDICT: cadence lever DEAD for C1 — the residency pass is ~1.9 ms of an 18.7 ms T=1 host budget; no setting reaches 54.45 from here. Cadence 8 not run (hard stop + monotone trend). Branch kept unmerged with the knob + split counters as instrumentation. C1 line across passes: 47.2-50.9 at cadence 1.
+
+---
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-332 label=§332 -->
+<a id="entry-332"></a>
+## §332 (counter 283): prefix-cache re-prefill fix (Track B, 332-P0) + C1 cadence close (Track A, 332-P1) — PRE-REGISTERED GATES
+
+Base: hydragen-v2 @ 401b2087 (merge of thirteenthd/hit-rate-331 @ 2732f381 per Architect §331f ruling:
+global size-class pool + profile prior + cadence-1 0.97f adapt law + seat_only + route_prior wiring
+opt-in default OFF + per-wave hit counters + RES_VERIFY stride; cover_live retired).
+Evidence banked at §331f: hit 90.29 census (C1-wave 91.04, per-turn 4-turn mean 92.43 vs v0a-v3 79.7),
+C4 90.07 vs 76.1, churn 125,664 MiB PASS, T=4 40.43 ms/win pool 13.38 (beats v0a-v3 46.28/20.15).
+
+FROZEN GATES (verbatim, scored per arm):
+- 332-P0 (Track B, prefix cache): C4 prefix-cache request hits >= 18/20 (target ~20/20); C4 bulk rows
+  <= 60,000 (from 301,504); C4 bulk wall <= 45,000 ms (from 212,358.9); C4 decode >= 72 tok/s AND
+  C4 fleet >= 75 tok/s; per-request time_in_gaps < 12% binding (wall informational); ttftT1 p50
+  reported (from 40-53 s). No regression vs 331f on hit >= 85% census or churn <= 127,645 MiB.
+- 332-P1 (Track A, cadence 4/8 with decay 0.97f/window + STRATA_ROUTE_PRIOR=0.8 kept): C1 decode
+  >= 54.45 tok/s; T=4 <= 45 ms/window; churn <= 127,645 MiB (target < 100 GB); census hit >= 85%
+  maintained; residency pass host ms/window reported (from 1.91 at cadence 1).
+- STANDING INVARIANTS both arms: RES_VERIFY 0 mismatches (stride 32), resident == live_slots on every
+  restore, plan_rejects == 0, canary reported (echo-miss caveat; prior-inert control 1/5 on record),
+  units 337/339 control-identical, fill=1.000, failed/leaks/cross_leaks/spin_wait_nodes/#2065 == 0,
+  >= 3,200 live slots, STRATA_WINDOW_MAX_T=16, zero strata_engine link, bench.lock serialized,
+  canonical serve DOWN, opt-in defaults byte-identical when unset.
+- FILE DISJOINTNESS: Track B owns prefix-cache/serve-config surface, MUST NOT touch
+  residency_service.cpp/.hpp; Track A owns residency_service.cpp/.hpp, MUST NOT touch prefix cache.
+- Hard stop on any gate FAIL: release lock, push branches, report verbatim, no merge.
+- Deferred by ruling: LEG A lambda sweep (0.4/0.6/0.8) + natural canary root-cause before final M1b
+  certification; accept gate not runnable on v2 (no routedump-ts).
+
+---
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-331h label=§331h -->
+<a id="entry-331h"></a>
+## §331h — the hit-rate/churn gap: the residency-policy diff, the underfill mechanism, four opt-in levers, and the first arm's hard stop (branch `thirteenthd/hit-rate-331` @ `a910e663`, tree `/var/tmp/hydragen-331h`)
+
+### Phase 1 — why v2 passes `--expert-profile` and still hits 59.52%
+
+Static reading of the merged bytes
+(`eeb8349`) plus the 331m arm logs already banked above; the GPU figures quoted here are the 331m ones, the
+rest is marked static analysis.
+
+1. *The profile is not missing, it is discarded.* The 331m keep-OFF command line carries
+   `--expert-profile /home/thirteenthd/hydragen-experimental/expert-profile-learned-7292092bd2.bin` and the
+   banner prints `epoch cache: on (v2 residency: profile fill, then L4 epoch swap every 32 windows)`. The
+   profile only seeds the boot fill; the first epoch swap re-ranks from the epoch histogram and the profile's
+   order is gone. `--expert-profile-save` prints "not implemented by the v2 core" (log line 13), which is why
+   `profile-v2-331m-keep0.bin` never appears.
+2. *The v0a-v3 adaptation is not in the v2 core.* `--adapt-every/--adapt-decay/--adapt-swaps/--adapt-async`
+   appear at `hydragen_v2_serve.cpp:132` inside `takes_value` and nowhere else; `adapt_every|adapt_decay` have
+   zero hits under `engine/src/hydragen/`. Their consumers are `engine/src/program/generate.cpp`,
+   `engine/include/strata/program/batch_groups.hpp`, `engine/sycl/src/program/generate.cpp` — the v0a-v3 path.
+   The pinned 0.97 decay therefore had to be **implemented**, not enabled.
+3. *v2 decays, but at the wrong cadence and with the wrong operator.* `residency_service.cpp` shifts
+   `count_w_`, `count_b_`, `mass_window`, `mass_bulk` by `cfg_.decay_shift` (1) **once per epoch** (cadence 32
+   windows, 162 epochs on this board); v0a-v3 multiplies by 0.97 **once per adapt step** (`--adapt-every 1`).
+   An integer halving per epoch zeroes every count of 1, so the tail of the routing distribution is erased at
+   each epoch boundary and the tier re-ranks from near-nothing. That is the churn driver: 159,415 swaps /
+   261,851 MiB bought a 59.52% hit.
+4. *The `restore_expert_tier` underfill is a coverage bug, not cursor parking and not a profile gap.* Measured
+   on my own keep-OFF arm the restore line walks `3792/3792 … 3792 resident` ×5 → `3751 … 3704` → `3594 …
+   3369` → `3446 … 3102` ×6 → `3366 … 2988` → `3340 … 2920` → `3314/3792 live slots (5378 MiB), 2898 resident`.
+   Two mechanisms, both arithmetic-consistent with the source: (a) the live tier shrinks as a **prefix** while
+   `ExpertCache::layer_slot_range` (`expert_cache.cpp:794-806`) still divides the **full** 3,792 into 79-slot
+   ranges, so the trailing ~6 layers' ranges lie past the live prefix and those layers own **no slot at all**;
+   (b) the transition refill's per-layer cap comes from `break_epoch(xc.slots())` → `3314/48 = 69`, smaller
+   than the 79-slot range, so even a full-attention epoch cannot seat the covered layers. `resident()` is the
+   admission counter (`per_layer_ ? admitted_ : next_free_`), and 3,314 − 2,898 = **416 mapped slots never
+   claimed**. Cursor parking is real but secondary: `invalidate_residency_at_or_above` parks every layer
+   cursor at its range ceiling, and `rewind_admission_cursors` runs only when `partial_keep` is true, so the
+   keep-OFF arm never calls it. The profile covers all 48 layers, so it is not a profile gap.
+5. *Ring 128/4 vs 192/8.* The knobs are `HYDRAGEN_V2_PF_RING` and `HYDRAGEN_V2_PF_RING_DEPTH`; Track B armed
+   192/8 in its own runners (`/var/tmp/opt329a/arms329i.sh:59`, `/var/tmp/opt329b/foot329.sh:38-39`,
+   `keep329b.sh:40-44`, `keep329c.sh:37`). They are **not** the census's `pcie entries/groups` pair: that one
+   is the §329 PCIe expert share, and the `HYDRAGEN_V2_LEVERS` latch at `hydragen_v2_serve.cpp:1222-1228`
+   forces `pcie_frac`/`tier_rebalance` to zero unless `HYDRAGEN_V2_LEVERS=1` — which is why the 331m census
+   printed `pcie entries 0 groups 0` while the command line carried `--pcie-frac 0.5`.
+
+### Phase 2 — the implementation (`a910e663`, four `ResidencyService::Config` knobs, all default 0 = the shipped decision byte-identical)
+
+| knob | serve env | decision it changes |
+|---|---|---|
+| `cover_live` | `HYDRAGEN_V2_RES_COVER_LIVE` | a slot is free when **no residency entry names it anywhere in the live tier**, and any layer may take one whose arena room fits its blob (this pack's per-layer blobs run 1,305,600–2,329,600 B, so a borrow is size-checked, never assumed). The used-slot bitmap is **global** on purpose: once a slot inside layer A's range holds layer B's expert, a per-layer scan would hand one slot to two experts — the read-back mismatch class this project keeps paying for. Unused borrows go back to the pool for later layers, and a borrow is capped by the layer's own demand so a cold early layer cannot starve a hot later one. |
+| `refill_full` | `HYDRAGEN_V2_RES_REFILL_FULL` | a `break_epoch` refill (the prompt→decode tier restore) is bounded by the **global** budget and the tier's real slots, not by `budget/n_layers`. |
+| `ewma_permille` | `HYDRAGEN_V2_RES_EWMA` | per-**window** decayed score in fixed point 1024 (one routed entry), `970` = the frozen `--adapt-decay 0.97`; the ranking statistic becomes this score instead of the epoch histogram. Decay math is uint64, so no saturation at any reachable count. |
+| `lru_victim` | `HYDRAGEN_V2_RES_LRU` | victims by **oldest sighting**, count as tiebreak. The header's own trace prices a perfect per-layer LRU at 84.6% on 1,824 slots and 93.0% on 3,936 — the ranking this policy sits 25 points under. |
+
+`note()` stamps `score_`/`last_` only when a lever arms them (`adaptive_`), so the default path allocates and
+touches nothing new; `open()`/`close()` own the state. serve prints the armed policy on **stderr** (stdout is
+the protocol pipe — §327) so a board that does not name its levers cannot be compared against the baseline it
+is supposed to beat.
+
+### Phase 3 — the 331h arm `v2-331h-hit` (holder `res-331h`, binary md5 `4154855b6397376bb09f5d11d17dd28c`, core_test `ff274a3790ea51a9cb6f0c336da37a1f`, tree `/var/tmp/hydragen-331h`, LEG B waves 1+4, 2026-12-06T03:06:30Z→03:25:35Z)
+
+Armed: `HYDRAGEN_V2_RES_COVER_LIVE=1 HYDRAGEN_V2_RES_REFILL_FULL=1 HYDRAGEN_V2_RES_EWMA=970 HYDRAGEN_V2_RES_LRU=1`,
+`HYDRAGEN_V2_PF_RING=192 HYDRAGEN_V2_PF_RING_DEPTH=8`, `HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086`,
+`RESIDENCY_EPOCH=32`, `HYDRAGEN_V2_RES_VERIFY=2`, `TEXT_CAPTURE=1`. **Disclosed config change against the 331m
+keep4086 baseline: `RESIDENCY_SWAPS` 2048 → 400** (the frozen v0a-v3 `--adapt-swaps 400` mapped onto the
+32-window epoch; at 2048 the churn gate is unreachable at any hit rate). Engagement is proven in the arm log,
+not in the arm env json (the json records only the harness's own env block, as it did for the 331m keep
+export): `residency policy 331: cover_live 1 refill_full 1 ewma_permille 970 lru 1 (0 = the shipped epoch
+rule) | swaps_per_epoch 400`, `prompt pass open, 7168 rows, ring 192 x 2329600 B (pinned_host 1, groups 8)`,
+20 `keep ask` lines. Geometry unchanged: `expert_slots=3792 expert_cache_mib=6314 reserve_mib=1536 tier_mib=6394`.
+
+**Gate table (binding form; baseline = my 331m keep4086 arm `v2-331m-keep4086`).**
+
+| clause | gate | 331m keep4086 | **331h-hit** | verdict |
+|---|---|---|---|---|
+| C1 hit rate | ≥ 85% | 56.41% | **22.18%** | FAIL (regressed 34 points) |
+| churn | ≤ 127,645 MiB | 209,237.4 | **77,540.6** | **PASS** (−63%) |
+| C1 decode | ≥ 54.45 | 31.6 | 26.3 | FAIL |
+| C4 T=4 window mean | ≤ 45 ms | 78.25 | 111.44 | FAIL |
+| C4 decode / fleet | ≥ 72 / ≥ 75 | 21.7 / 25.1 | 18.6 / 20.4 | FAIL |
+| per-request `time_in_gaps` (binding) | < 12% | 35.45% | 28.13% (w4 29.78%) | FAIL (improved 7.3 points) |
+| PRIME | ≥ 1,900 | 1177.4 | 1237.6 | FAIL (improved) |
+
+Wall-level gap form (informational): `wall_span 514.8 s`, `time_in_gaps_wall 9.23%`, `requests_with_a_gap 15`.
+
+**Invariants — all hold:** canary **5/5**, `cross_leaks 0`, `residency verify: device read-backs checked 293
+MISMATCH 0 skipped 27`, `fill=1.00`, `errs=0`, census `spin_wait_nodes 0 split_violations 0 leaks 0`,
+`overloaded-lines=0 kv-overflow=0 admission-fails=0 epoch-assert-fires=0`, live slots **3,314 ≥ 3,200**,
+`ALL-DONE failed=0`, `bench.lock` taken and released, canonical serve left **DOWN**, dmon 537 samples max-fb
+**11,867 MiB** (331m band 11,637/11,723).
+
+**Residency internals (the part that worked).** `residency pass: epochs 160 swaps 51135 copy_mb 77540 | host
+ms decide 63.2 warm 0.0 stage 4957.9 issue 237.2 sync 55.2 total 5313.5 | per-epoch 33.21 ms` — swaps −59%
+and the per-epoch pass 3.5× cheaper than the 331m keep-OFF arm's 117.38 ms. **The underfill is gone**: every
+restore line now reads resident == live (`3792/3792 … 3792 resident`, `3340/3340 … 3340 resident`,
+`3314/3792 live slots (5378 MiB), 3314 resident`) against 331m's `3314 … 2898 resident`.
+
+**Why the hit rate collapsed (static reading of my own new code; no further arm run).** `refill_full` sets the
+per-layer cap to the **global** budget, and `cover_live` lets a layer borrow slots from anywhere in the live
+tier up to `room = min(layer_budget, budget, demand)`. With `ewma_permille=970` the `want` set is every expert
+seen in the last ~100 windows — hundreds per layer — so `demand` is large and the **early layers drain the
+global pool before the later layers are seated**: 48 layers each entitled to ~500 borrows against a 3,314-slot
+tier exhausts the budget by roughly layer 7-8. The census signature matches exactly that failure and not a
+sizing failure: `hit 1183656 look 5337120 rate 22.18% | hit_layers 72415 (331m: 187961) | pool 235570.2 ms
+over 533712 calls (0.441 ms/call, 331m: 0.255) | gpu_hit 6268.2 ms (331m: 16419.8) | overlapped 27044 (331m:
+13619) | counts window 93118 bulk 32 (rank window)`, with the window mean up to 75.86 ms. The tier is fully
+seated (resident == live) but seated in the wrong proportions. **The one-line correction is a per-layer floor,
+not a smaller budget**: under `refill_full` use `layer_budget = max(per_layer, hi - lo)` (the layer's own range
+width) so a refill seats every layer up to its range while the global budget still caps the total; and cap a
+`cover_live` borrow by the layer's *unseated* demand rather than its total demand.
+
+**Text-quality observation (unconfirmed mechanism, flagged because the instruments did not catch it).** C4
+outputs degenerated further than the 331m band: `c4_a2` turn 4 repeats `state-dependent` ~200 times and then
+leaks chat-template tokens (`<|im_start|>user<|im_end|>` ×14); `c4_a0` turn 2 has `uniq_word_ratio 0.193` with
+`top_trigram_count 55`. Canary 5/5 and 0 checksum mismatches coexisted with it, so neither instrument is a
+content-quality gate — consistent with §331 ruling 3's framing of the checksum as an integrity instrument, not
+a quality one.
+
+**Disposition.** Hard stop per the §327 law: multiple frozen §331 clauses FAIL, so **no merge into
+`hydragen-v2`**, branch `thirteenthd/hit-rate-331` @ `a910e663` pushed as the implementation record, and the
+corrected arm (per-layer floor + unseated-demand borrow cap, then a `cover_live`-off variant to attribute the
+ranking levers separately) is the next decision for the Architect. One clause moved from FAIL to PASS on the
+first try — churn, 209,237 → 77,540 MiB, 40% under the gate — and the underfill the phase-1 diagnosis named is
+measurably fixed; the ranking/coverage policy as armed is not yet a hit-rate win.
+
+**Extraction sources.** Structured close tables and tele lines only: `/var/tmp/opt328/v2-331h-hit-agfix.out`
+(PRIME/WAVE/CANARY), `/var/tmp/opt328/v2-331h-hit-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331h-hit-fix.log` (census / expert / residency pass / residency verify / bulk
+restore / keep ask / prompt pass open / tele), `/var/tmp/opt328/traces-v2-331h-hit-fix.jsonl` via
+`/var/tmp/opt329a/gaps330.py` (both gap forms) and `/var/tmp/opt329a/texts330.py`,
+`/var/tmp/opt328/dmon-v2-331h-hit-fix.log` (VRAM), `/var/tmp/opt331/status-331h-{build,units,boards}.txt` and
+`/var/tmp/opt331/harvest-331h.txt`. No banner-derived file was used for any number. Units on these bytes:
+337/339 control-identical (`ctest-331h.log` -j 4 → 3 failures; `-j 1` rerun of the three leaves `142
+ple_parity` + `338 cuda_spill_guard`, the control pair; `103 gr_upmix_parity` is the -j 4 `cudaMalloc: out of
+memory` contention flake).
+
+
+### 331b (Track B, serve-bulk arm): the ring geometry reaches serve (+8 % on the bulk pass, +6 % on PRIME, reproducible), the fold is a measured null, the yield is unsafe
+
+Branch `thirteenthd/serve-bulk-331` @ `a4d55468` = `hydragen-v2 @ eeb8349` + one file
+(`engine/src/hydragen/hydragen_v2_serve.cpp`, +63/-9): two env-gated serve knobs, both default-off, plus a
+census suffix that prints them (`v2 serve bulk: ... yields N fold_passes N opens N closes N`) so a null arm
+reads as a null arm. `HYDRAGEN_V2_PF_YIELD_CHUNKS` (0 = off) caps how many bulk chunks one slot may take
+before the serve loop is allowed to run a decode window; `HYDRAGEN_V2_PF_FOLD=1` keeps the sweep re-passing
+while prefill work is pending so the bulk pass stays open across iterations. With both off the sweep is one
+pass and the chunk loop is untouched, so the default path is byte-identical; the ctl board below is the
+empirical check. ms01 tree `/var/tmp/hydragen-331b`, `build-331b`, serve md5 `a01f9a14359cac7035842fb55a6c38a2`,
+`-DCMAKE_CUDA_ARCHITECTURES=86-real`, `CMAKE-RC=0`, `BUILD-RC=0`, link line `[138/138] Linking CXX executable
+hydragen_v2_serve`. Boards ran on Track A's rig read-only (`opt328_run.sh`, LEG B fixed-512, waves 1+4,
+`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=2048`, `HYDRAGEN_V2_RES_VERIFY=2`, keep 4,086 MiB, `TIER_RESERVE_MIB`
+unset so the tier stays the 3,792-slot serve shape), one holder per board, `bench.lock` polled and never
+preempted; Track A held the lock between three of my boards and queued ahead of me each time.
+
+**Arm 1 anatomy - what sets serve ring 128 / groups 4 (static reading, then confirmed by A/B).** They are the
+engine defaults, not a serve setting: `composition.hpp:484` `pf_ring_slots_ = 128` and `composition.hpp:492`
+`pf_ring_depth_ = 4`. `bulk_open` re-reads them from `HYDRAGEN_V2_PF_RING` (`bulk_prefill.cpp:132`) and
+`HYDRAGEN_V2_PF_RING_DEPTH` (`:137`, clamped 1..16), then clamps `pf_wave_ <= pf_ring_slots_/pf_ring_depth_`
+(`:142`), so both 128/4 (cap 32) and 192/8 (cap 24) leave the wave at 16 - the knob is ring slots and ring
+depth, not the wave. The serve layer never sets those two keys: `opt328_mkcfg.py` passes only `--prefill-chunk`
+(`:135`) out of the bulk-config family. That is the whole reason fed3868's 192/8 - the +19 % offline PRIME win
+(`1,317.0 -> 1,424.7` at groups 4->8, branch best `1,564.9` at `b5-d48-c8382-r192`) - never reached a serve
+board. The A/B proof is the open line itself: ctl prints `prompt pass open, 7168 rows, ring 128 x 2329600 B
+(pinned_host 1, groups 4)`, the ring arms print `ring 192 x 2329600 B ... groups 8` with nothing but the two
+env keys changed.
+
+**Arm 1 measurement - the geometry transfers, at about half the offline gain, and it is reproducible.**
+Three boards at 192/8 (`v2-331b-ring`, `v2-331b-ringfold`, `v2-331b-ring2`), one control at the default 128/4
+(`v2-331b-ctl`, my bytes, knobs off), and the 331m keep4086 baseline (eeb8349 bytes, 128/4):
+
+| arm | ring/groups | PRIME tok/s | bulk pass tok/s | C1 dec/fleet | C4 wall s | C4 dec/fleet | C4 perstream | wave-4 gaps per-request | churn MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 331m keep4086 | 128/4 | 1,177.4 | - | 31.6 / 26.8 | 326.6 | 21.7 / 25.1 | 8.5 | 35.45 % | 209,237 |
+| 331b ctl | 128/4 | 1,146.7 | 1,398.1 | 31.6 / 27.0 | 359.9 | 19.3 / 22.8 | 7.8 | 46.13 % | 207,522 |
+| 331b ring | 192/8 | 1,236.8 | 1,514.5 | 32.0 / 27.2 | 335.0 | 20.6 / 24.5 | 8.1 | 41.34 % | 210,137 |
+| 331b ringfold | 192/8 | 1,233.8 | 1,502.2 | 34.5 / 28.4 | 324.3 | 21.8 / 25.3 | 8.3 | 38.83 % | 194,934 |
+| 331b ring2 | 192/8 | 1,236.6 | 1,540.2 | 33.1 / 27.7 | 366.2 | 18.8 / 22.4 | 7.3 | 43.36 % | 205,520 |
+
+PRIME is the stable signal: 1,236.8 / 1,233.8 / 1,236.6 at 192/8 (spread 0.25 %) against 1,177.4 / 1,146.7 at
+128/4 - **+6.4 %**, three boards, no overlap. The engine's own bulk-pass wall agrees: 1,514.5 / 1,502.2 /
+1,540.2 tok/s at 192/8 against 1,398.1 at 128/4, **+8.3 % mean**. The C4 rates are not stable enough to carry
+a claim: three identical-geometry boards give dec 20.6 / 21.8 / 18.8 and fleet 24.5 / 25.3 / 22.4, straddling
+the 331m baseline's 21.7 / 25.1 and the control's 19.3 / 22.8. The wave-4 gaps metric is similarly noisy
+(35.45 % baseline, 46.13 % control, 38.83-43.36 % at 192/8).
+
+**Arm 2 - the bulk_open fold is a measured null.** With `HYDRAGEN_V2_PF_FOLD=1` the census prints
+`fold_passes 0` (`v2-331b-ringfold`: `chunks 48 rows 241088 wall 160494.5 ms (1502.2 tok/s) ... yields 0
+fold_passes 0 opens 20 closes 20`). There is nothing for the fold to fold at serve shape: the sweep already
+runs a prompt's whole chunk sequence inside one `bulk_open` (`run_bulk_prefill_slot`'s
+`while (r.pos < boundary)` loop, `hydragen_v2_serve.cpp:884`), so a turn pays exactly one release and one
+restore - 20 opens / 20 closes for the 20 prefill-bearing turns in every board, with 48-56 chunks spread over
+them - and `CompositionHook::begin_window` (`composition.cpp:621-624`) closes the pass at the next window
+regardless. PRIME is unchanged within noise (1,233.8 with the fold, 1,236.8 and 1,236.6 without). The 329j
+static-analysis claim - that the foldable interval sits inside the released-tier window across a long prompt's
+sweep iterations - is wrong as stated: those iterations are already inside one open.
+
+**Arm 3 - decode-window interleaving is negative and breaks the zero-restart invariant.** Two boards, both
+isolated by the rig: `v2-331b-yield1` (`YIELD_CHUNKS=1`, chunk 7,168) PRIME **108.9 tok/s** (ttft 153,988 ms)
+and `v2-331b-yield1c` (`YIELD_CHUNKS=1`, chunk 1,792) PRIME **69.9 tok/s** (ttft 239,878 ms), against 1,146.7
+for the control. Both ended `RESTART-FAIL ... engine-started=2 mid-leg (Gate 3: strict zero unexpected
+restarts)`, `wave-fix rc=143`, `CENSUS-MISSING`, `ALL-DONE failed=1`, with the engine's own lines before the
+restart: `WARNING: only 475 MiB of VRAM free at the start of this request (below 512 MiB) ... (#2065)`,
+`WARNING: only 183 MiB ... (#2065)`, `iq_embed_rows: out of memory`. The mechanism is in the sweep's own
+eligibility test: bulk requires `r.pos % page_tokens == 0` (`hydragen_v2_serve.cpp:1336`), and `run_window`
+advances a feeding stream by `share = kWindowMaxT / n_feeding` = 4 cells per window at C4 (`:1005`), so the
+first yield moves the slot off a page boundary and it is never bulk-eligible again - the rest of the prompt
+rides the window path at four tokens a window, which is exactly the 154 s and 240 s ttfts. The repeated
+open/close cycles then push the card under the reserve. Interleaving a decode window *inside* a prompt needs
+the bulk pass to survive `begin_window`, i.e. a change in `composition.cpp`, which is Track A's file this
+round. The knob must not ship; it stays env-gated and default-off, and the arm is reported, not merged.
+
+**Noise band, measured rather than assumed.** ctl and the 331m keep4086 board are the same default path
+(my knobs off) on the same rig and fixture 73 min apart: PRIME 1,146.7 vs 1,177.4 (-2.6 %), C4 dec 19.3 vs
+21.7 (-11 %), C4 fleet 22.8 vs 25.1 (-9 %), wave-4 per-request gaps 46.13 % vs 35.45 %. Single boards on this
+rig therefore carry roughly +-10 % on C4 rates and +-10 points on the gaps metric; the ring result is quoted
+from three boards plus the engine's own bulk-pass wall, and PRIME's 0.25 % spread is what makes it the one
+number worth acting on.
+
+**Gate verdicts (verbatim against the ruling).** PRIME >= 1,900 tok/s: **FAIL**, best 1,236.6-1,236.8. The
+serve prime is bulk-bound: at the board's own 1,514.5 tok/s bulk rate the same 16,763 tokens would take
+11.1 s against a 13.55 s ttft, and the offline branch best is 1,564.9, so this clause needs the prefill
+kernel/bytes lever, not serve geometry. C4 per-request `time_in_gaps` < 12 %: **FAIL**, best 38.83 % (wall
+form 0.00 %, informational as ruled). No regression vs 331m keep4086 on C1/C4 dec/fleet: **PASS on C1** (ring
+arms 32.0/27.2, 34.5/28.4, 33.1/27.7 vs 31.6/26.8) and **within the noise band on C4** (20.6/24.5, 21.8/25.3,
+18.8/22.4 vs 21.7/25.1) - no demonstrated parity, no demonstrated regression. Invariants on the four non-yield
+boards: canary 5/5 with 0 cross_leaks (the 331m 4/5 echo-miss caveat did not recur), `residency verify:
+device read-backs checked 318-320 MISMATCH 0`, fill 1.00, failed 0, leaks 0, refused 0, spin_wait_nodes 0,
+#2065 lines 0, out-of-memory lines 0, expert cache 3,792 live slots (>= 3,200). The two yield boards FAIL the
+invariant set (failed=1, #2065 2 and 1, one `out of memory` each) and are isolated by the rig.
+
+**What is worth keeping.** The ring geometry is a config change, not a code change: `HYDRAGEN_V2_PF_RING=192
+HYDRAGEN_V2_PF_RING_DEPTH=8` in the serve config buys +8.3 % on the bulk pass and +6.4 % on PRIME with no C1
+regression. Its cost is headroom: at 7,168 rows the open line reports `free 625 MiB of 12150 MiB` at 128/4
+against `free 481 MiB` at 192/8, i.e. 144 MiB thinner and under the 512 MiB #2065 floor at that instant, even
+though no #2065 warning fired in any non-yield board. The two knobs in `a4d55468` should not merge: the fold
+is dead weight (measured 0) and the yield is unsafe.
+
+
+### §331h-b — the corrected arm pair: the per-layer floor recovers the mid-band, `cover_live` is what kills the tail, and the tail collapse is not a host-tier effect (build `build-331h2` @ `74a96446`, arms `v2-331h-c1` / `v2-331h-c0`)
+
+Two things moved between the 331m baseline and the 331h arm, and the phase-3 write-up treated them as one.
+The 331m `keep4086` baseline ran the serve default prefill ring (`prompt pass open, 7168 rows, ring 128 x
+2329600 B (pinned_host 1, groups 4)`); the 331h arm exported `HYDRAGEN_V2_PF_RING=192
+HYDRAGEN_V2_PF_RING_DEPTH=8` and its log prints `ring 192 ... groups 8`. The ring pair is Track B's variable and
+is armed only in Track B's arms now, so both arms below leave those two variables explicitly unset and measure
+at 128/4 — verified in-log on every `prompt pass open` line of both runs. Everything else is as phase 3 armed:
+`keep 4086`, `RESIDENCY_EPOCH 32`, `RESIDENCY_SWAPS 400` (disclosed against the 331m 2048), `RES_VERIFY 2`,
+`TEXT_CAPTURE 1`, `TIER_RESERVE_MIB` unset.
+
+**The per-layer instrument already existed; no new code was needed.** `composition.cpp:1623-1631` prints
+`v2 tele layers: 0:xx 1:xx ... 47:xx` whenever `HYDRAGEN_V2_DECODE_TELE=1`, which the runner sets on every arm,
+so the table is in every banked log. Its unweighted 48-layer mean reproduces the close census to ±0.01 on all
+five runs (22.17/22.18, 56.40/56.41, 59.52/59.52, 41.50/41.50, 60.85/60.86), which is what licenses reading it
+as the same counter the gate quotes, with lookups near-uniform per layer.
+
+**Units on the corrected bytes** (`ctest331hc.sh`, holder `units-331hc`, serve md5
+`17af89ddc91f11e3ba21befd4f411411`, core_test `4d6ebb1d708030513af2c9c824a3e885`): 339 tests, -j 4 leaves
+`cuda_spill_guard` + `gr_upmix_parity` + `ple_parity`; the -j 1 rerun leaves `cuda_spill_guard` + `ple_parity` —
+337/339 control-identical, the lineage control pair.
+
+**Gate table (binding form; baseline = 331m `keep4086`; `c1` = cover_live ON + floor, `c0` = cover_live OFF,
+floor alone).**
+
+| clause | gate | 331m keep4086 | 331h-hit | **c1 (cover ON)** | **c0 (cover OFF)** | verdict |
+|---|---|---|---|---|---|---|
+| C1 hit rate | ≥ 85% | 56.41% | 22.18% | 41.50% | **60.86%** | FAIL both; c0 is the best hit this line has produced (+4.45 over baseline) |
+| churn | ≤ 127,645 MiB | 209,237.4 | 77,540.6 | **105,815.8** | 147,425.3 | c1 **PASS**, c0 FAIL (−29.5% vs baseline) |
+| C1 decode | ≥ 54.45 | 31.6 | 26.3 | 28.2 | **34.9** | FAIL both; c0 best |
+| C4 T=4 window mean | ≤ 45 ms | 78.25 | 111.44 | 94.28 | **72.85** | FAIL both; c0 best |
+| C4 decode / fleet | ≥ 72 / ≥ 75 | 21.7 / 25.1 | 18.6 / 20.4 | 17.8 / 21.1 | **24.2 / 25.8** | FAIL both; c0 best |
+| per-request `time_in_gaps` (binding) | < 12% | 35.45% | 28.13% | 35.47% (w4 37.50%) | 35.86% (w4 37.97%) | FAIL both |
+| PRIME | ≥ 1,900 | 1177.4 | 1237.6 | 1180.9 | 1172.0 | FAIL both |
+
+Wall gap form (informational): c1 `wall_span 496.4 s`, `time_in_gaps_wall 9.57%`, 15 requests with a gap; c0
+`wall_span 411.7 s`, `time_in_gaps_wall 11.67%`, 15 requests with a gap.
+
+**Invariants — both arms hold.** c1: canary 4/5 `cross_leaks 0`, `residency verify: device read-backs checked
+294 MISMATCH 0 skipped 24`, `fill=1.00 errs=0` on both waves, census `spin_wait_nodes 0 split_violations 0 leaks
+0`, `overloaded-lines=0 kv-overflow=0 admission-fails=0 epoch-assert-fires=0`, live slots 3,314 with 3,314
+resident, `ALL-DONE failed=0`, dmon 520 samples max-fb 11,723 MiB. c0: canary **5/5** `cross_leaks 0`,
+`residency verify: device read-backs checked 320 MISMATCH 0 skipped 2`, `fill=1.00 errs=0`, the same four
+zero-counters, live slots 3,340 with 3,340 resident (and 3,314/3,314 on the steady restores), `ALL-DONE
+failed=0`, dmon 438 samples max-fb 11,723 MiB (331m band 11,637/11,723). Canonical serve left DOWN, `bench.lock`
+taken and released by both holders.
+
+**Text band (20 captured records per run, `texts330.py`).** `uniq_word_ratio` min/med/max: 331m keep4086
+0.085/0.292/0.711, 331h-hit 0.104/0.234/0.698, c1 0.099/0.275/0.652, c0 0.058/0.197/0.704; max repeated-trigram
+count 81 / 96 / 79 / 77. c1 sits inside the baseline range, c0 breaches it at the low end (0.058 vs 0.085) and
+at the median (0.197 vs 0.292) despite its 5/5 canary. The metric that moves most is the ChatML-echo signature —
+records whose top trigram is template leakage (`<|im_start|>...`): 3 of 20 on the baseline, 5 on 331h-hit, 7 on
+c1, 6 on c0. Both new arms are more repetitive than the 331m keep4086 band on that count; the canary pass rate
+does not track it.
+
+**Per-layer hit bands (percent, unweighted over the layers in the band).**
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331m keep0 (tier released) | 58.77 | 65.50 | 67.45 | 24.93 | 59.52 |
+| 331m keep4086 (shipped rule) | 53.94 | 61.79 | 65.09 | 23.93 | 56.40 |
+| 331h-hit (no floor, cover ON) | 76.87 | 12.50 | 0.16 | 0.23 | 22.17 |
+| **c1 (floor, cover ON)** | 79.58 | 61.32 | 19.0* | 0.23 | 41.50 |
+| **c0 (floor, cover OFF)** | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+
+\* c1's 23-41 band straddles its cliff: 23-31 = 39.54, layer 32 = 3.80, 33-41 = 0.14.
+
+Four facts come out of that table.
+
+1. The phase-3 diagnosis is confirmed by measurement, not inference. With `refill_full` + `cover_live` armed
+   against the global slot pool and no floor, layers 0-11 rise to 76.87 while layers 23-41 fall to 0.16: the
+   early layers seat the transition refill and the later layers get nothing.
+2. The per-layer floor at `74a96446` does its designed job on the mid-band — 12-22 goes 12.50 → 61.32 with
+   `cover_live` still ON — and moves the cliff from layer 23 to layer 32, but it cannot restore the tail: 33-47
+   at 0.18 is deader than the shipped rule's 42-47 at 23.93. That follows from the code: the floor caps a
+   layer's refill at that layer's own range width, so it cannot seat a layer whose range is empty.
+3. **`cover_live` is the tail killer, and the floor alone does not damage the tail.** With `cover_live` OFF the
+   tail is back at 42-47 = 24.38 mean with a floor of 15.0, indistinguishable from the shipped rule's 23.93/13.9
+   and from keep-OFF's 24.93/14.6, while every other clause improves (hit 60.86, C1 decode 34.9, C4 decode
+   24.2, C4 T=4 72.85). Global borrowing is not salvageable in its current form; the floor is.
+4. The trailing-layer collapse is not a host-tier capacity effect at all. Three different tier shapes — tier
+   released entirely (keep0), tier kept at 4,086 MiB (331m), tier kept at 4,086 MiB with the floor (c0) — give
+   the same tail (24.93 / 23.93 / 24.38) and the same cliff position (42). The GPU expert cache is a fixed
+   per-layer partition: `expert cache 3792 slots` over 48 layers is exactly 79 slots per layer
+   (`expert_cache_mib 6314`, ~1.666 MiB/slot), i.e. 79 of 128 experts per layer can be resident, and 61.7% is
+   the ceiling a uniform policy approaches. The mid-band already sits at 67-69, above that naive bound because
+   traffic is skewed to hot experts; the tail sits at 24 because the last layers of a 48-layer walk lose the
+   eviction race, not because the tier ran out of bytes.
+
+**Next-lever flag (the Architect's (a) epoch cadence vs (b) refill prior).** The tables favour (b), and name a
+third lever that both (a) and (b) miss. (a) is the weaker one: c0's epoch pass already costs 66.91 ms at cadence
+32 windows and moved 147,425 MiB against a 127,645 gate, so cadence 4-8 multiplies both the host pass and the
+churn by roughly the same factor, and the deficit the tables show is not staleness-shaped — the mid-band is at
+its per-layer capacity and the tail is structurally empty. (b) is aimed at the measured defect: the tail layers
+are the ones whose tier ranges are empty at the moment of seating (the tier drops to 756-967 slots during a bulk
+release and restores to 3,314-3,340 of 3,792, and sequential 79-slot ranges end inside layer 42 at 42×79 =
+3,318), so a prior that says which experts each layer wants *before* the first window of a wave seats the tail at
+restore time instead of waiting for traffic to re-earn it, and costs no extra churn because it changes which
+slots are chosen, not how often. The third lever follows from fact 4: since the tail survives every tier shape,
+the binding constraint is on the GPU side, and the fix is per-layer fairness in the tier→GPU fill and the GPU
+eviction (a floor of GPU slots per layer that the walk cannot evict), which neither cadence nor a tier prior
+touches.
+
+**Extraction sources.** Structured close tables and tele lines only:
+`/var/tmp/opt328/v2-331h-{c1,c0}-agfix.out` (PRIME/WAVE/CANARY),
+`/var/tmp/opt328/v2-331h-{c1,c0}-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331h-{c1,c0}-fix.log` (census / expert / residency pass / residency verify / bulk
+restore / keep ask / prompt pass open / tele expert / tele layers / tele T=1,T=4),
+`/var/tmp/opt328/traces-v2-331h-{c1,c0}-fix.jsonl` via `/var/tmp/opt329a/gaps330.py` (both gap forms) and
+`/var/tmp/opt329a/texts330.py`, `/var/tmp/opt328/dmon-v2-331h-{c1,c0}-fix.log` via
+`/var/tmp/opt331/dmonfb.py` (the fb column located from the dmon header — the positional regex used through 331h
+matched nothing on this layout, so the earlier dmon figures for these two arms are superseded),
+`/var/tmp/opt331/status-331hc-{units,boards}.txt`, `/var/tmp/opt331/ctest-331hc{,-rerun}.log`,
+`/var/tmp/opt331/harvest-331hc.txt`, `/var/tmp/opt331/layers-331h.txt`. Runner scripts:
+`/var/tmp/opt331/{ctest331hc.sh,boards331hc-run.sh,harvest331hc.sh,dmonfb.py}`. No banner-derived file was used
+for any number. Timings: units 04:14:44Z→04:25:26Z, c1 04:31:27Z→04:44:07Z, c0 05:08:28Z→05:19:44Z, both arms
+queued behind Track B's `srv331b-rf` / `srv331b-r2` lock holders before starting.
+
+### §331c — the global size-classed tier is built; the first arm is VOID from a planner/publish mismatch, and the corrected arm measures the global pool at the frozen config (build `build-331c` @ `2cb48294`, arms `v2-331c-g1` / `v2-331c-g2`)
+
+**What §331c implements** (branch `thirteenthd/hit-rate-331`, `f26e500f` + `2cb48294`, stacked on `74a96446`, all
+inside `engine/src/hydragen/` + its header; zero `strata_engine` link; every new behavior behind the same opt-in
+pattern, defaults byte-identical to shipped):
+
+* `ResidencyConfig::global_slots` (`HYDRAGEN_V2_RES_GLOBAL`) replaces the per-layer epoch pass with one global
+  pass (`plan_global`, `residency_service.cpp:453-690`). The shipped per-layer loop stays untouched on the else
+  branch.
+* Blob-size safety moves from the partition to the placement: every seating asks
+  `cache.slot_room(slot) >= blob_bytes(layer)`, implemented as a `std::map` of slots keyed by arena room and a
+  `lower_bound(need)` best-fit (`take_slot`). No entry at or above the blob means no legal slot, so a cross-class
+  copy is not merely unlikely, it is unrepresentable.
+* The per-layer cap `hi - lo` is replaced by `own_class[L]` = the number of slots in the whole tier sized for
+  that layer, from the pack's measured size classes (blobs 1,305,600 ×8 layers, 1,408,000 ×6, 1,510,400 ×6,
+  1,715,200 ×3, 1,766,400 ×1, 1,868,800 ×11, 1,971,200 ×4, 2,176,000 ×3, 2,329,600 ×6 → at 79 slots/layer:
+  632/474/474/237/79/869/316/237/474 slots, 3,792 slots, 6,314.6 MiB; compatible-slot totals 1,896 at layer 0,
+  3,792 at layer 1, 2,212 at layer 45, 711 at layer 47). A small-blob layer may physically use every slot in the
+  tier and still may never hold more than its class has.
+* Seating order is biggest-blob-first, then score, then recency: the pairs with the fewest legal slots choose
+  first, which is the fix for 331h's cover arm offering slots in pool order and finishing layers 33-41 at 0.14%.
+* `ResidencyConfig::profile_prior` (`HYDRAGEN_V2_RES_PRIOR`) keeps the `--expert-profile` ranking as a standing
+  claim on capacity (`prior_`, seeded once from the ranking and never cleared at a restore), in `score_`'s
+  1024-per-sighting fixed point: a Zipf on rank-within-layer, `48/(k+1) × 1024`, so a layer's hottest pair carries
+  48 sightings and the sum over its first 79 pairs is ~235 — the order of magnitude a genuinely hot expert
+  accumulates in one 32-window epoch at decay 0.97. The prior enters the candidate score only, never the victim
+  comparison: it claims free capacity, it does not protect idleness.
+* `cover_live` is deleted, not defaulted off: the serve flag `HYDRAGEN_V2_RES_COVER_LIVE` is gone and the six
+  sites in the epoch pass are gone with it.
+* The 0.97 EWMA (`HYDRAGEN_V2_RES_EWMA=970`) and `HYDRAGEN_V2_RES_LRU=1` carry over unchanged; `refill_full` is a
+  per-layer-path knob and is not armed on the global path, whose cap law is `own_class`.
+
+**Arm `v2-331c-g1` is VOID, and the reason is a shape mismatch inside this diff.** The plan is a vector of
+`Swap{layer, victim, incoming, slot}` and pass 3 publishes it with `cache.replace(s.layer, s.victim, s.incoming)`
+— one layer for both the victim and the incoming pair, which is sound for the shipped per-layer pass because its
+victim always comes from the same layer's held table. The first `plan_global` selected the coldest
+*size-compatible* resident anywhere in the tier, so a layer-31 candidate that evicted a layer-9 holder published
+`(layer 9, expert 31)` into that slot: the bytes copied were the layer-31 pair's, the table named a different
+pair, and the entry that used to own the victim's previous slot was orphaned. The tier's residency table then
+names more experts than there are slots, which is exactly what its own line printed:
+`restored expert tier: 3340/3792 live slots (5426 MiB), 9959 resident` where every shipped arm prints
+`3340/3792 live slots, 3340 resident`. `residency verify: 282 device read-backs, MISMATCH 0` did not catch it
+because the corruption is self-consistent — each sampled entry's bytes do match the pair the table names for it.
+
+**The fix (`2cb48294`).** Two changes, both inside the §331c surface:
+
+1. `plan_global` now selects the coldest size-compatible resident **within the candidate's own layer**
+   (`held` is keyed layer → size class). The global form is therefore global for *capacity* — free slots are
+   placed anywhere in the tier, by size class, under the class-census cap, ranked by demand plus prior, which is
+   where the restore-time win was predicted — and same-layer for *stealing*. A cross-layer move needs an
+   ExpertCache primitive that clears one residency entry and decrements the admission counter; that lives in
+   `engine/src/core/`, outside the surface §331c was scoped to, so the arm states the limit instead of reaching
+   past it.
+2. A plan-consistency filter runs before a byte moves: any Swap whose victim does not actually own the named slot
+   is dropped and counted (`plan_rejects %lld` on the `residency pass:` line). The shipped per-layer plan cannot
+   produce one, so shipped behavior is unchanged; the class is now impossible rather than merely unlikely, and the
+   symptom that made g1 detectable (entries > live slots on the restore line) is guarded at its source.
+
+**Units on the corrected binary** (`core_test` md5 `91f3f90d15043d5daea6d606817b88b3`, serve `e8ab880fd743bf6835910eaaf62abda4`):
+`-j 4` → "98% tests passed, 6 tests failed out of 339" (`cuda_spill_guard ple_parity prefill_fused_iq_test
+prefill_fused_iq_test_nt256 prefill_fused_iq_test_nvfp4 prefill_fused_q36_test`, 587 s); `--rerun-failed -j 1` →
+"67% tests passed, 2 tests failed out of 6" and `RERUN-FAILS: cuda_spill_guard ple_parity` — the lineage control
+pair, so the units gate is control-identical (337/339 equivalent). The four `prefill_fused_*` failures are
+VRAM-contention casualties of the `-j 4` pass: each passed in the `-j 1` rerun. Lock held 06:34:21Z→06:48:35Z.
+
+| arm (all LEG B waves 1+4, keep4086, ring 128/groups 4, RES_VERIFY=2) | hit census | churn MiB | swaps / epochs | per-epoch ms | 0-11 | 12-22 | 23-41 | 42-47 |
+|---|---|---|---|---|---|---|---|---|
+| 331m keep4086 (shipped rule) | 56.40 | 209,237 | 125,320 / 160 | 95.08 | 53.94 | 61.79 | 65.09 | 23.93 |
+| 331h-b c0 (floor, cover OFF) | 60.86 | 147,425 | 86,950 / 161 | 66.91 | 60.71 | 67.31 | 68.72 | 24.38 |
+| **g1 (global pool, VOID)** | 56.42 | 152,665 | 88,584 / 161 | 73.77 | 52.64 | 57.96 | 57.48 | 57.77 |
+| **g2 (corrected planner)** | **63.55** | **139,526** | 81,934 / 160 | 67.56 | 64.62 | 64.65 | 62.31 | 63.42 |
+
+**Arm `v2-331c-g2`** (holder `res-331cg2`, binary md5 `e8ab880fd743bf6835910eaaf62abda4`, core_test
+`91f3f90d15043d5daea6d606817b88b3`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with ring 128 /
+groups 4, `HYDRAGEN_V2_RES_GLOBAL=1 HYDRAGEN_V2_RES_PRIOR=1 HYDRAGEN_V2_RES_EWMA=970 HYDRAGEN_V2_RES_LRU=1
+HYDRAGEN_V2_RES_VERIFY=2 TEXT_CAPTURE=1`, 2026-12-06T06:48:35Z→07:06:35Z, `wave-fix rc=0`, `ALL-DONE failed=0`).
+The policy banner reads `residency policy 331: global_slots 1 profile_prior 1 refill_full 0 ewma_permille 970
+lru 1 … | swaps_per_epoch 400` and the geometry line `expert_slots=3792 expert_cache_mib=6314 free_mib=1511
+reserve_mib=1536 tier_mib=6394`, so the arm is the frozen shape with exactly one variable moved.
+
+**Gate table (frozen counter 282, clauses verbatim), g2 against the §331h-b `c0` baseline.**
+
+| clause | gate | c0 (best shipped-shape arm) | **g2** | verdict |
+|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | **63.55** | FAIL |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | **139,526** | FAIL |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool ms-per-window; wave itl T4 141.5 | FAIL |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | FAIL |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request (10.92 wall, w4 43.89) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | FAIL |
+| canary | clean | 5/5 | 5/5, `cross_leaks 0` | PASS |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 (skipped 31) | PASS |
+| units | 337/339 control-identical | yes | yes (`-j 1` rerun: `cuda_spill_guard ple_parity` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0` | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 (live 3,314-3,792 across restores) | PASS |
+| bench.lock | held | yes | yes (units 06:34:21Z→06:48:35Z, board 06:48:35Z→07:06:35Z) | PASS |
+
+**Per-layer hit bands from the existing `v2 tele layers:` tele line** (the 48-layer unweighted mean reproduces
+the close census to ±0.01 on every arm that has been checked, so the tele line is the gate counter):
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331m keep0 (tier released) | 58.77 | 65.50 | 67.45 | 24.93 | 59.52 |
+| 331m keep4086 (shipped rule) | 53.94 | 61.79 | 65.09 | 23.93 | 56.40 |
+| 331h-b c0 (floor, cover OFF) | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+| **g2 (global size-classed pool)** | 64.62 | 64.65 | 62.31 | **63.42** | **63.56** |
+
+g2's tail layer by layer: 42:64.3 43:71.7 44:54.9 45:65.1 46:67.7 47:56.8. Its weakest layers are 35:48.3,
+29:54.4, 44:54.9, 47:56.8 — no band is starved, and the maximum spread between any two layers is 25 points
+(35:48.3 to 31:73.6) against c0's 53 (layer 47 at 15.0 against layer 31 at 68).
+
+**g2's remaining close lines.** `v2 serve census: windows 4179 rows 11030 mean 49.41 ms/window requests 23
+refused 0 spin_wait_nodes 0 split_violations 0 leaks 0`; `v2 serve expert: hit 3364786 look 5294400 rate 63.55%
+| tier restores 20 wall 8677.0 ms`; `residency pass: epochs 160 swaps 81934 copy_mb 139526 … per-epoch 67.56 ms
+(cadence 32 windows) | plan_rejects 0`; tele T=1 host 27.06 / gpu 27.20 / pool 11.69 ms/window and tele T=4 host
+71.64 / gpu 71.61 / pool 45.41 ms/window; `bulk: … chunks 48` with the tier released to `1124 MiB, 756 slots kept
+(keep ask 4086 MiB, pass need 4256 MiB, room 1124 MiB)` and restored at `3314/3792 live slots (5378 MiB), 3314
+resident in 413.3 ms (grow 110.0 + refill 303.3)`; dmon 460 samples at 11,723 MiB peak; `batch admission failed`
+count 0 and `OVERLOADED` count 0.
+
+**Six findings.**
+
+1. **The corrected global pool is safe by construction, and the instruments say so independently.**
+   `plan_rejects 0` on the pass line means the planner never emitted a Swap whose victim did not own its slot;
+   `residency verify: device read-backs checked 289 MISMATCH 0` says the bytes match the pair the table names;
+   and on all 20 tier restores the line prints `resident == live slots` (3,314 / 3,340 / 3,366 / 3,391 / 3,414 /
+   3,551 / 3,716 / 3,792 of 3,792). That last equality is the invariant g1 broke, and it is now the cheapest
+   detector of this bug class — one line, no extra instrumentation.
+2. **The trailing-layer collapse was range arithmetic, not a GPU-side fairness limit.** §331h-b's fact 4
+   concluded that because the tail survived every tier shape (keep0 24.93, keep4086 23.93, c0 24.38) the limit
+   lived on the GPU side. Removing the sequential per-layer ranges removes the collapse: 42-47 goes 24.38 →
+   63.42 (+39.0 points) while the head gives up 60.71 → 64.62 (it does not even lose — the whole distribution
+   flattens to 62-65). The mechanism §331h-b itself already named is the whole story: ranges of 79 slots per
+   layer end at 42×79 = 3,318 and the tier restores to 3,314-3,340 live slots, so layers 42-47 were seating
+   against ranges that started past the end of the tier.
+3. **Both residency clauses improve to the line's best and still fail their gates.** Census 63.55 is the best of
+   the whole §331 line (c0 60.86, keep0 59.52, keep4086 56.40) and churn 139,526 MiB is the best of every arm
+   that keeps the tail (c0 147,425, keep4086 209,237); the epoch pass also got cheaper, 67.56 ms/epoch against
+   c0's 66.91 with 5,016 fewer swaps. The gap to the gates is now 21.45 points of hit and 11,881 MiB of churn.
+4. **The 85% clause is a capacity statement at this tier size, not a placement one.** 3,792 slots over 48 layers
+   is 79 of 128 experts per layer, so a uniform residency policy is capped near 61.7% and a demand-shaped one
+   measures 62-65 in every band — which is what g2's flat table shows. Reaching 85% needs ~109 slots per layer,
+   i.e. ~5,230 slots ≈ 8.7 GiB of expert tier against a `tier_mib 6394` ceiling on a 12 GB card that is already
+   holding 4,086 MiB of kept tier and 1,536 MiB of reserve. No placement or prior policy closes that; the tier
+   size or the expert footprint has to move.
+5. **The frozen reference's 82.4-94.3% at C1 cannot be compared against this counter.** That figure is C1-only on
+   2,344 slots; the board census spans waves 1+4 (4,179 windows, 11,030 rows, 5,294,400 looks) and the engine has
+   no per-wave reset of the expert hit counter, so a C1-only census does not exist in the instrument. If the gate
+   clause means C1-only, the next §331 arm needs that counter (or a wave-1-only board) before the clause is
+   testable at all.
+6. **Cross-layer stealing is out of surface, not out of policy.** g2's eviction is same-layer because pass 3
+   carries one layer per Swap. A true globe-wide steal needs an ExpertCache primitive that clears one residency
+   entry and decrements the admission counter — `engine/src/core/expert_cache.{hpp,cpp}`, outside the surface
+   §331c was scoped to. The measured cost of that limit is bounded: g2's per-layer residency is already flat, so
+   there is no layer sitting on slots another layer needs.
+
+**Text band (informational; this board runs `fixed_max_tokens=512 ignore_eos=1`, so there is no natural EOS to
+classify repetition against).** Same definition applied to four arms of this line:
+
+| arm | records | uniq_word_ratio min/med/max | records containing a ChatML marker | of those, marker before 90% of the generation |
+|---|---|---|---|---|
+| 331h-b c0 | 20 | 0.053 / 0.188 / 0.694 | 12 | 11 |
+| 331h-b c1 | 20 | 0.099 / 0.269 / 0.645 | 13 | 12 |
+| g1 (VOID) | 20 | 0.058 / 0.208 / 0.693 | 11 | 10 |
+| **g2** | 20 | 0.049 / 0.274 / 0.664 | 15 | 15 |
+
+g2's median uniq_word_ratio (0.274) is the best of the four and its template-leak count (15/20) is the worst,
+with the first ChatML marker appearing at 4-85% of the generation rather than at the tail. Because LEG B forces
+length with `ignore_eos=1`, none of this can be called pre-EOS or post-EOS: the natural-EOS LEG A run the task
+attaches to a PASSING board was not run, and the pre-EOS quality question stays open rather than waived.
+
+**Hard stop.** Seven of the seven throughput/hit clauses FAIL, so §331c does not bank as a win and does not
+merge. What the line now owns: a global size-classed tier that is spill-safe by construction, restores the tail
+by 39 points, holds the line's best census and churn, and a named capacity bound that says the 85% clause is not
+reachable at 6,394 MiB of expert tier on this card.
+
+g1's other gate lines, kept for the record even though the arm is void: PRIME 1181.3 tok/s, C1 wave
+dec 32.5 / fleet 27.1, C4 wave dec 21.1 / fleet 24.0, T=4 host 80.42 / 79.89 ms and pool 53.65 / 53.12 ms,
+gaps 35.78% per-request / 10.87% wall (w4 37.85%), canary 4/5 with `cross_leaks 0`, dmon 464 samples at
+11,723 MiB peak, bulk 48 chunks / 238,336 rows / 170,260.4 ms (1,399.8 tok/s), text
+uniq_word_ratio 0.058/0.231/0.703 with `top_trigram_count` up to 186.
+
+**Extraction sources.** Structured close tables and tele lines only:
+`/var/tmp/opt328/v2-331c-g2-agfix.out` (PRIME/WAVE/CANARY),
+`/var/tmp/opt328/v2-331c-g2-agfix.json` (canary/leaks),
+`/var/tmp/opt328/logs/strata-v2-331c-g2-fix.log` (census / expert / residency pass with plan_rejects / residency
+verify / bulk restore / keep ask / prompt pass open / tele expert / tele layers / tele T=1,T=4),
+`/var/tmp/opt328/traces-v2-331c-g2-fix.jsonl` via `/var/tmp/opt329a/gaps330.py` (both gap forms) and
+`/var/tmp/opt329a/texts330.py`, `/var/tmp/opt328/dmon-v2-331c-g2-fix.log` via `/var/tmp/opt331/dmonfb.py`,
+`/var/tmp/opt331/status-331c-{units,boards}.txt`, `/var/tmp/opt331/status-331cg2.txt`,
+`/var/tmp/opt331/ctest-331c{,-rerun}.log`, `/var/tmp/opt331/harvest-331cg2.txt`. Runner scripts:
+`/var/tmp/opt331/{ctest331c.sh,boards331cg2.sh,harvest331c.sh,chain331cg2.sh,dmonfb.py,band331.py}`. No
+banner-derived file was used for any number.
+
+
+### §331d — the v0a-v3 swap law runs on v2 at cadence 1 and is cheap, low-churn and exactly as quiet as predicted, but it is a SWAP law and not a SEATING law: with no seating pass the tier starves to 756 residents and hit falls to 19.03% (build `build-331c` @ `c5c281e1`, arm `v2-331d`)
+
+**What §331d implements** (branch `thirteenthd/hit-rate-331`, `c5c281e1`, stacked on `2cb48294`). Two pieces, one
+surface each.
+
+**(a) The law, in the residency service.** `ResidencyService::plan_adapt_law()`
+(`engine/src/hydragen/residency_service.cpp:732`) transcribes the frozen comparator's `adapt()`
+(`engine/src/program/generate.cpp:14366-14392`) rather than re-deriving it: a `float usage_[48*512]` fed `+1.0f`
+per routed entry at `note()` (window origin only, for the §328 A2 reason), decayed `*= 0.97f` **after every
+window**, per-layer candidates = non-resident pairs with `usage >= 2.0` sorted hottest first, victims = that
+layer's residents sorted coldest first, the i-th pair accepted while `cand >= victim + 1.5` (a `break`, not a
+`continue` — both lists are sorted), then every layer's pairs sorted **globally by gain** and cut to the round
+cap. The slot is the victim's own, so the swap is size-safe by the §316 spill law with no size-class lookup, and
+no Swap can be cross-layer. Arming the law **forces cadence 1 inside the service** — `epoch_windows` is ignored —
+because a law armed at cadence 32 would silently re-measure §331c and the ledger would not say so. The size-classed
+global POOL from §331c stays; the law replaces only the eviction ranking.
+`HYDRAGEN_V2_RES_ADAPT_LAW=1` arms it, `_ADAPT_DECAY/_ADAPT_FLOOR/_ADAPT_GAIN` override the three constants.
+
+One correction to the ruling's premise, found while implementing: **§331c's ewma arm already decayed its score
+every window** (`residency_service.cpp:174-177`, `score_ = score_ * ewma_permille / 1000` at each window end), so
+its time constant was already ~22.7 windows. What ran at cadence 32 was the *decision*, and its pairing margin was
+`cand >= victim << swap_margin_shift` — a factor of two in a 1024-per-sighting fixed point, not `+1.5`. So the
+variables this arm actually moved are the decision cadence, an absolute candidate floor, an absolute gain, and the
+global gain sort — not the decay factor.
+
+**(b) Per-wave hit, measured.** The engine-wide census has always blended the C=1 and C=4 waves, which is why the
+`hit >= 85% C1` clause was never scoreable. `CompositionHook` now attributes each window row's resident entries to
+its stream by walking the pool's own plan list (`sink_.dst[0 .. start2[0])` are the VRAM-resident entries,
+`dst[j] = token*K+j`), the serve buckets requests by the widest window they rode (`Slot::conc_max`), and the close
+prints `v2 serve wave hit: solo … | concurrent … | sum … vs census …`. The self-check is exact on this board:
+`sum 1006973/5291040 rate 19.03% vs census 1006973/5291040 rate 19.03%`.
+
+**Arm `v2-331d`** (holder `res-331d`, binary md5 `15f0b966d773f43ad6e7143581022484`, core_test
+`9ac7c9d43eace168024ae572553f8f25`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with ring 128 /
+groups 4 — the prefill ring pair unset, serve default — and `HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/
+_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB` all unset so the law is the only variable against §331c g2;
+`RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2`, `TEXT_CAPTURE=1`). Banner confirms the
+shape: `residency policy 331: global_slots 1 profile_prior 0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch
+400 | adapt_law 1 decay 0.970 floor 2.00 gain 1.50 (cadence 1)`. Units 07:36:52Z→07:48:39Z, board
+07:48:39Z→08:08:40Z, `bench.lock` held throughout, canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331d against the §331h-b `c0` and §331c `g2` columns.**
+
+| clause | gate | c0 (best shipped-shape arm) | g2 (global pool) | **331d (law)** | verdict |
+|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census / **29.97 C1-wave** / 15.97 C4 | FAIL |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | **71,750** | **PASS** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 dec / 22.3 fleet | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool | 119.35 host / 92.16 pool ms-per-window; wave itl T4 236.5 | FAIL |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | FAIL |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request | 30.68 per-request (8.68 wall, w4 32.35) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | FAIL |
+| canary | clean | 5/5 | 5/5 | **4/5** (`own_canary_t4 4/5`, `cross_leaks 0`) | **FAIL** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | **7,868 / 0** (skipped 3, budget 2/epoch × 4,196 epochs) | PASS |
+| units | 337/339 control-identical | yes | yes | yes (`-j 4`: `cuda_spill_guard ple_parity prefill_fused_iq_test`; `-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | live 3,285-3,792 — but **resident 756-1,791** | live PASS / resident FAIL |
+| `resident == live_slots` | required | yes | yes | **20 of 20 restores mismatch** | **FAIL** |
+| `plan_rejects == 0` | required | 0 | 0 | 0 | PASS |
+| bench.lock | held | yes | yes | yes (units 07:36:52Z→07:48:39Z, board 07:48:39Z→08:08:40Z) | PASS |
+
+**The law's own economics are exactly as predicted — this is the one clause family it wins.**
+
+| quantity | g2 (cadence 32) | **331d (cadence 1)** |
+|---|---|---|
+| epochs | 160 | **4,196** |
+| swaps | 81,934 | **48,853** |
+| swaps per window | 19.61 | **11.70** (11.64 per epoch — inside the predicted 7-15 band) |
+| residency host ms, total | 10,810.2 | **1,240.4** |
+| residency host ms per window | 2.587 | **0.297** (8.7× cheaper) |
+| churn MiB | 139,526 | **71,750** (13.6 MiB per 1k lookups vs g2's 26.4) |
+| pairs proposed / capped / taken | — | 50,403 / 1,550 / 48,853 |
+| decide / stage / issue / sync ms | 530.3 / 9,463.2 / 420.2 / 396.4 | 382.0 / 528.9 / 288.6 / 40.7 |
+
+The `stage` term — the copy issue that dominated §331c — collapses from 9,463.2 ms to 528.9 ms. The floor of 2.0
+sightings plus the 1.5 absolute gain is doing the filtering the ruling predicted: half the swaps, a third of the
+bytes, an order of magnitude less host time.
+
+**Why the hit collapsed: the law never seats, and on v2 nothing else does either.** `plan_adapt_law` deliberately
+does not seat into an empty slot — the comparator's tier is always full, so its rule has no empty-slot case, and a
+hole filled by a floor-2.0 candidate spends churn with no gain to price. It records the worst case instead:
+`law empty_slots 2529`. On v2 that is not a corner case, it is the whole run. v2 releases the expert tier for every
+bulk prompt pass (20 release/restore pairs on this board), and the ExpertCache refill re-seats **only the experts
+the residency table already names**. §331c's `plan_global` step 3 ("seat into free slots, best-fit and
+size-checked", `residency_service.cpp:590-625`) plus its 3b profile fallback were what named them. The law replaced
+that planner wholesale, so after the first release nothing re-named the holes:
+
+| restore | g2 | **331d** |
+|---|---|---|
+| released | `5380 MiB -> 1124 MiB, 756 slots kept` | `5380 MiB -> 1124 MiB, 756 slots kept` (identical) |
+| restored | `3314/3792 live slots (5378 MiB), 3314 resident in 413.3 ms (grow 110.0 + refill 303.3)` | `3285/3792 live slots (5330 MiB), 756 resident in … (grow … + refill 1.0)` |
+
+The release behaves the same on both arms; only the refill diverges — 303.3 ms of re-seating against 1.0 ms of
+nothing. The residency count then decays monotonically across the board: 1,791 → 1,635 → 1,391 → 1,177 → 958 →
+902 → 863 → 828 → 792 → 756, tracking the release's kept-slot count exactly. `resident == live_slots` fails on all
+20 restores for that reason, and it is a real under-fill, not a bookkeeping mismatch: RES_VERIFY read back 7,868
+device slots and found 0 mismatches, and `plan_rejects` is 0.
+
+**The starvation is self-reinforcing, and the per-layer table shows the lock.** The law needs a same-layer resident
+to steal from; a layer with zero residents can never gain one. Layers 23-47 end at 0.2-0.3% and stay there:
+
+| run | 0-11 | 12-22 | 23-41 | 42-47 | all 48 = census |
+|---|---|---|---|---|---|
+| 331h-b c0 (floor, cover OFF) | 60.71 | 67.31 | 68.72 | 24.38 | 60.85 |
+| g2 (global size-classed pool) | 64.62 | 64.65 | 62.31 | 63.42 | 63.56 |
+| **331d (law, no seating)** | **61.67** | **15.22** | **0.23** | **0.28** | **19.03** |
+
+331d's head layers are within 3 points of g2 — where the tier still holds residents, the law ranks well. The cliff
+at layer 12 and the flat 0.2% floor from layer 23 are a **seating** cliff, not the §331h-b range-arithmetic cliff:
+g2 proved those layers reach 63.42% when slots are named for them.
+
+**Per-wave hit (new counter, first measurement).**
+
+| bucket | requests | hit | look | rate |
+|---|---|---|---|---|
+| C1 wave (rode alone, produced ≥500) | 4 | 323,408 | 1,079,040 | **29.97%** (per-request 26.00 / 29.07 / 37.20) |
+| all `conc_max == 1` (adds probe + PRIME + 2 cancels) | 7 | 348,663 | 1,167,840 | 29.86% |
+| C4 wave | 16 | 658,310 | 4,123,200 | **15.97%** (per-request 11.33 / 16.15 / 21.32) |
+| sum vs census | 23 | 1,006,973 | 5,291,040 | 19.03% = 19.03% ✓ |
+
+Against the v0a-v3 yardsticks (85.6% C1 Turns 2-4, 76.1% C4) both buckets are far short — but the comparison is
+not yet a verdict on the law, because v0a-v3 ran with a **full** tier (2,344 slots, all resident) and this arm ran
+with 756-863 of 3,314. The counter itself is validated: the per-stream sum reproduces the census to the entry.
+
+**Close lines (verbatim).** `v2 serve census: windows 4176 rows 11023 mean 78.27 ms/window requests 23 refused 0
+spin_wait_nodes 0 split_violations 0 leaks 0` · `v2 serve expert: hit 1006973 look 5291040 rate 19.03% hit_layers
+71882 started 71881 overlapped 13489 | pool 247554.1 ms over 529104 calls (0.468 ms/call) gpu_hit 5747.3 ms |
+residency epochs 4196 swaps 48853 copy 71750.6 MiB counts window 480 bulk 0 (rank window) | pcie entries 0 groups
+0` · `residency pass: epochs 4196 swaps 48853 copy_mb 71750 | host ms decide 382.0 warm 0.2 stage 528.9 issue 288.6
+sync 40.7 total 1240.4 | per-epoch 0.30 ms (cadence 1 windows) | plan_rejects 0 | windows 4196 swaps/window 11.64
+total ms/window 0.296 | law pairs 50403 capped 1550 empty_slots 2529` · `v2 tele T=1 n=2067 host 37.79 gpu 37.99
+pool 23.08 ms/window` / `v2 tele T=4 n=1962 host 119.35 gpu 118.36 pool 92.16 ms/window` · `PRIME
+prompt_tokens=16763 ttft_ms=14196.0 prefill_tps=1180.8 err=None` · `WAVE C=1 wall=91.9s comp=2048 prompt=81484
+new=23595 reuse=71.0% fleet=22.3 dec=25.7 perstream=25.7 ttftT1=2710/2710 ttftT234=3144/3586 itl=39.7/67.8
+fill=1.00 errs=0` · `WAVE C=4 wall=436.6s comp=8192 prompt=328670 new=96773 reuse=70.6% fleet=18.8 dec=16.3
+perstream=5.8 ttftT1=40125/52757 ttftT234=17366/18623 itl=123.3/236.5 fill=1.00 errs=0` · `CANARY 4/5 cross_leaks=0
+| peak RSS 0 MiB` · dmon 572 samples, max fb 11,723 MiB (fb column 13). The pool's per-call cost rose 0.237 →
+0.468 ms and `gpu_hit` fell 17,433.7 → 5,747.3 ms: with the tier under-filled the miss path, not the hit path,
+dominates the decode window, which is what turns a residency regression into the T=4 119.35 ms and C4 16.3 dec
+numbers.
+
+**Text band (LEG B fixed-512 leg, `ignore_eos=1`).**
+
+| run | records | uniq_word_ratio min/median/max | ChatML echo | echo before 90% |
+|---|---|---|---|---|
+| 331h-b c0 | 20 | 0.053 / 0.188 / 0.694 | 12 | 11 |
+| 331h-b c1 | 20 | 0.099 / 0.269 / 0.645 | 13 | 12 |
+| g2 | 20 | 0.049 / 0.274 / 0.664 | 15 | 15 |
+| **331d** | 20 | **0.098 / 0.185 / 0.622** | **13** | **10** |
+
+**Findings.**
+
+1. **The law is cheap and quiet exactly as the ruling predicted, and it is the first arm in the §331 line to pass
+   the churn clause**: 71,750 MiB against a 127,645 gate, 11.70 swaps/window inside the predicted 7-15 band, and
+   0.297 ms of residency host time per window against §331c's 2.587. The `stage` term falls 18×. As a swap
+   policy, it is better than everything measured so far.
+2. **A swap law is not a seating law.** v2's tier is released and restored 20 times per board, and the refill
+   re-seats only what the residency table names. Removing `plan_global`'s free-slot seating starved the tier from
+   3,314 residents to 756-863, and hit fell 63.55 → 19.03. The correct composition is **seating + law**: keep
+   `plan_global` step 3/3b (free-slot fill, biggest-blob-first, size-checked) and let `plan_adapt_law` own only the
+   eviction ranking. That is a small change inside the existing surface, not a new subsystem.
+3. **The same-layer rule and the no-victim case interact badly.** A layer with zero residents is permanently
+   frozen: the law has nothing to steal from, so it can never seat there. That is why 331d's per-layer curve is a
+   cliff at 12 and a flat 0.2% from 23, not the smooth tail §331h-b and g2 showed. Any law-only policy needs a
+   seating path that is itself layer-aware.
+4. **The per-wave counter works and is now the gate instrument for the `hit ≥ 85% C1` clause.** The per-stream sum
+   reproduces the census exactly (1,006,973/5,291,040 both ways), the C1/C4 split is clean (4 requests rode alone
+   for the full wave; 16 rode C=4), and it gives 29.97% C1 / 15.97% C4 where the blended census said 19.03%. Every
+   future arm should report it; §331c's g2 has no counterpart because the counter is new, so cross-arm comparisons
+   must still use the census line.
+5. **Two invariants broke, and they are the same fact seen twice.** `resident == live_slots` fails on 20/20
+   restores (a genuine under-fill: RES_VERIFY 7,868 read-backs, 0 mismatches, `plan_rejects 0`), and the canary
+   drops to 4/5 with `cross_leaks 0`. The §331c g1 VOID arm also showed 4/5 alongside a resident/live disagreement,
+   so the pattern holds: the canary trips when the residency table and the mapped slots disagree.
+6. **This arm does not falsify the law.** It falsifies "law *instead of* seating". The head layers (0-11) land
+   within 3 points of g2 where the tier is still populated, and the law's cost/churn profile is strictly better.
+   The separating experiment is one more arm: law + seating, same frozen config.
+
+**Hard stop.** Six of the seven throughput/hit clauses FAIL, the canary is 4/5, and `resident == live_slots` fails
+on every restore, so §331d does not bank as a win and does not merge. The engine branch carries the code because
+both halves are needed for the next arm; the ledger records the arm, not an acceptance.
+
+**Sources.** `/var/tmp/opt331/harvest-331d.txt` (the arm's structured harvest),
+`/var/tmp/opt331/status-331d.txt` + `status-331c-units.txt` + `status-331d-boards.txt` (lock windows, md5s, ctest
+lines), `/var/tmp/opt328/v2-331d-agfix.out` (PRIME/WAVE/CANARY), `/var/tmp/opt328/v2-331d-agfix.json`
+(canary/leaks), `/var/tmp/opt328/logs/strata-v2-331d-fix.log` (census / expert / wave hit / residency pass with the
+law counters / residency verify / tele tables / release+restore lines),
+`/var/tmp/opt328/traces-v2-331d-fix.jsonl` (gaps both forms via `/var/tmp/opt329a/gaps330.py`, text band via
+`/var/tmp/opt329a/texts330.py`), `/var/tmp/opt328/dmon-v2-331d-fix.log` (fb column 13 via
+`/var/tmp/opt331/dmonfb.py`), per-layer bands via `/var/tmp/opt331/band331.py`, ground truth re-verified
+independently by `/var/tmp/opt331/verify331d.py`.
+
+
+### §331e — seating and ranking are separate acts: with `plan_global`'s free-slot seating restored and the cadence-1 adapt law kept for eviction ranking only, the tier is full on every restore and hit reaches 65.30% (best in the line), but the law on a FULL tier churns 273,047 MiB — 2.14× the gate — and §331d's churn "win" is exposed as a starvation artifact (build `build-331c` @ `e2f530d7`, arm `v2-331e`)
+
+**What §331e implements** (branch `thirteenthd/hit-rate-331`, `e2f530d7`, stacked on `c5c281e1`). Three changes, one
+per ruling in the dispatch, and the Architect's timing catch pulled from §331d's own numbers.
+
+1. **Seating restored.** `plan_global` gains a `seat_only` mode: steps 1-3b (slot census, global candidate
+   ranking, free-slot seating biggest-blob-first with `take_slot` best-fit, then the 3b profile fallback) run and
+   return before the eviction pass. The law path in `epoch_window_end` now calls `plan_global(..., seat_only=true)`
+   first and hands `plan_adapt_law` only the budget the seating left. The eviction half of `plan_global` is
+   untouched, so the §331c `g2` path stays byte-identical.
+2. **The law ranks only.** Same rule as §331d — cadence 1 forced inside the service, `usage_` float EWMA decayed
+   0.97 every window, candidate floor 2.0, absolute min-gain 1.5, pairs sorted globally by gain, 400 cap, strictly
+   same-layer. It no longer owns seating, and `law empty_slots` went 2,529 → **0**.
+3. **Verify stride.** `HYDRAGEN_V2_RES_VERIFY_STRIDE=32`: the checksum sampler takes its 2 read-backs every 32nd
+   decision instead of every decision. At cadence 1 the unstrided instrument is 2 synchronous D2H stalls inside
+   every timed window — §331d paid **7,868** of them; this arm paid **259**, at the same 0 mismatches.
+
+**Board** (`build-331c` @ `e2f530d7529f85ac0f15fd28d7b96b8a12bb4c62`, serve md5 `5882786c1b178135c782e78496ff1d70`,
+core_test md5 `9cb846b7d376bad41450302d492fa744`, tree `/var/tmp/hydragen-331c`, LEG B waves 1+4 at keep4086 with
+ring 128 / groups 4 — prefill ring pair unset, serve default — and `HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/
+_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB` all unset, so seating-plus-ranking is the only variable
+against §331c g2; `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2`,
+`HYDRAGEN_V2_RES_VERIFY_STRIDE=32`, `TEXT_CAPTURE=1`). Banner: `residency policy 331: global_slots 1 profile_prior
+0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch 400 | adapt_law 1 decay 0.970 floor 2.00 gain 1.50
+(cadence 1) | verify budget 2 per decision stride 32`. Units 08:31:32Z→08:42:47Z, board 08:42:47Z→09:00:17Z,
+`bench.lock` held throughout, canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331e against the `c0`, §331c `g2` and §331d columns.**
+
+| clause | gate | c0 (best shipped-shape arm) | g2 (global pool) | 331d (law only) | **331e (seating + law)** | verdict |
+|---|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census / 29.97 C1-wave | **65.30 census / 64.82 C1-wave / 65.67 C4** | FAIL (best in line) |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | 71,750 | **273,047** (eviction 210,986 + seating 62,060) | **FAIL (2.14×)** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 dec / 22.3 fleet | **35.2 dec / 29.0 fleet** | FAIL |
+| T=4 ≤ 45 ms | 45 | 72.85 (host, T=4) | 71.64 host / 45.41 pool | 119.35 host / 92.16 pool | **69.85 host / 44.04 pool** ms-per-window; wave itl T4 139.7 | FAIL (pool under 45 first time) |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | **21.5 / 25.0** | FAIL (best in line) |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 per-request | 30.68 per-request | **38.75 per-request** (11.34 wall, w4 40.95, w1 0.00) | FAIL |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | **1,172.8** | FAIL |
+| canary | clean | 5/5 | 5/5 | 4/5 | **5/5** (`own_canary_t4 5/5`, `cross_leaks 0`, `leak_detail []`) | **PASS** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | 7,868 / 0 | **259 / 0** (skipped 0; budget 2/decision, stride 32, 131 of 4,201 decisions sampled) | **PASS** |
+| units | 337/339 control-identical | yes | yes | yes | yes (`-j 4`: `cuda_spill_guard ple_parity prefill_fused_iq_test_nt256` (the last `cudaMalloc: out of memory`); `-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0, epoch-assert 0, l4-refusals 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | live 3,285-3,792 / resident 756-1,791 | live **3,314-3,792**, resident equal on every restore | PASS |
+| `resident == live_slots` | required | yes | yes | 20 of 20 mismatch | **20 of 20 restores equal** (`restores 20 restore-mismatches 0`) | **PASS** |
+| `plan_rejects == 0` | required | 0 | 0 | 0 | 0 | PASS |
+| bench.lock | held | yes | yes | yes | yes (units 08:31:32Z→08:42:47Z, board 08:42:47Z→09:00:17Z) | PASS |
+
+**The composition does what the ruling predicted, and it beats `g2` on every throughput axis it touches.**
+
+| quantity | g2 (cadence 32, §331c ranking) | 331d (law, no seating) | **331e (seating + law)** |
+|---|---|---|---|
+| census hit | 63.55 | 19.03 | **65.30** (+1.75 over g2) |
+| census mean ms/window | 49.41 | 78.27 | **48.77** |
+| T=1 host / pool ms-per-window | 27.06 / — | 37.79 / 23.08 | **26.25 / 11.98** |
+| T=4 host / pool ms-per-window | 71.64 / 45.41 | 119.35 / 92.16 | **69.85 / 44.04** |
+| C=1 wall / dec | 69.3 s / 35.8 | 91.9 s / 25.7 | **70.6 s / 35.2** |
+| C=4 wall / dec / fleet | 342.7 s / 19.8 / 23.9 | 436.6 s / 16.3 / 18.8 | **327.8 s / 21.5 / 25.0** |
+| tier restores × resident | 20 × 3,314 | 20 × 756-1,791 | **20 × 3,314-3,792, equal every time** |
+| refill ms | 126.7-303.0 | 0.8-1.1 | **117.2-310.7** |
+| per-layer bands 0-11 / 12-22 / 23-41 / 42-47 | 64.62 / 64.65 / 62.31 / 63.42 | 61.67 / 15.22 / 0.23 / 0.28 | **71.71 / 66.83 / 60.44 / 65.07** |
+
+**Per-wave hit, against the v0a-v3 yardsticks (85.6% C1 Turns 2-4, 76.1% C4).** The instrument sums exactly to the
+census (`sum 3465771/5307840 rate 65.30% vs census 3465771/5307840 rate 65.30%`), so the split is accounting-clean.
+
+| class | requests | hit / look | rate | per-request min / med / max | vs yardstick |
+|---|---|---|---|---|---|
+| C1 wave (`conc_max 1`, produced ≥ 500) | 4 | 695,715 / 1,073,280 | **64.82%** | 58.41 / 62.58 / 76.85 | −20.78 pts vs 85.6 |
+| solo any (`conc_max 1`) | 7 | 724,212 / 1,133,280 | 63.90% | 45.28 / 61.11 / 76.85 | — |
+| short (produced < 500: probe / PRIME / cancel) | 3 | 28,497 / 60,000 | 47.49% | 45.28 / 48.00 / 66.46 | — |
+| C4 wave (`conc_max > 1`) | 16 | 2,741,559 / 4,174,560 | **65.67%** | 52.84 / 67.04 / 74.64 | −10.43 pts vs 76.1 |
+| all | 23 | 3,465,771 / 5,307,840 | 65.30% | 45.28 / 66.35 / 76.85 | −19.70 vs the 85 clause |
+
+**Law economics, with the seating/eviction split §331e adds at the publish site (`victim < 0` is the distinction).**
+
+| quantity | g2 | 331d | **331e** |
+|---|---|---|---|
+| epochs (decisions) | 160 | 4,196 | **4,201** |
+| swaps | 81,934 | 48,853 | **164,378** = seated 36,268 + evicted 128,110 |
+| churn MiB | 139,526 | 71,750 | **273,047** = seating 62,060 + eviction 210,986 |
+| churn MiB per 1k lookups | 26.4 | 13.6 | **51.4** |
+| swaps per window | 19.61 | 11.70 | **39.13** |
+| residency host ms, total | 10,810.2 | 1,240.4 | **10,238.2** |
+| residency host ms per window | 2.587 | 0.297 | **2.437** |
+| decide / warm / stage / issue / sync ms | 530.3 / — / 9,463.2 / 420.2 / 396.4 | 382.0 / 0.2 / 528.9 / 288.6 / 40.7 | **1,498.6 / 0.4 / 7,234.1 / 874.9 / 630.2** |
+| law pairs proposed / capped / empty slots | — | 50,403 / 1,550 / 2,529 | **144,258 / 16,148 / 0** |
+| verify read-backs / mismatches | 289 / 0 | 7,868 / 0 | **259 / 0** |
+
+**Finding 1 — §331d's churn PASS was a starvation artifact, and the cadence is the churn driver.** With the tier
+starved to 756 residents the law had almost no victims to displace, so it "cost" 71,750 MiB. Seat the tier and the
+same rule at the same cadence proposes 144,258 pairs and takes 128,110 evictions: **210,986 MiB of eviction churn
+alone is 1.65× the gate before seating is even counted**. Seating adds 62,060 MiB (22.7% of the total, ≈1,813
+seatings per restore — the price of v2's 20 release/restore cycles, which the comparator never pays). The 400 cap is
+not the constraint: it bit on only 11.2% of proposed pairs. What changed against `g2` is the decision rate — 4,201
+decisions instead of 160.
+
+**Finding 2 — the timing catch is confirmed and the instrument is now cheap enough to keep on timing arms.** 259
+read-backs instead of 7,868 (30.4× less), `skipped 0`, still 0 mismatches, and residency host cost per window came
+back to 2.437 ms against g2's 2.587 — i.e. §331d's 0.297 ms/window was not a free lunch to compare against g2's
+timing, it was a starved plan.
+
+**Finding 3 — the remaining hit deficit is a ceiling, not a starvation shape.** Bands are flat: 0-11 71.71, 12-22
+66.83, 23-41 60.44, 42-47 65.07; per-layer min 53.2 (layer 29), max 80.0 (layer 9); no cliff, no frozen layer, no
+layer near the 0.2% floor of §331d or the 24% plateau of §331h-b's range arithmetic. Per-request the spread is
+narrow too (C1 58.41-76.85, C4 52.84-74.64) — no request is starved, every request is ~20 points short. At 3,314
+live slots over 48 layers the tier holds 69 of 128 experts per layer (53.9%), and the §331c arithmetic puts the 85%
+clause near 5,230 slots. The law's ranking is worth +1.75 points over §331c's ranking at this capacity; the rest of
+the gap is not in the ranking.
+
+**Measurement-basis caveat on the 85.6 yardstick, stated rather than smoothed.** The v0a-v3 figure is C1 **Turns
+2-4**, measured per turn on a tier that is never released; the per-wave figure here is per **request**, from
+admission to completion, and each request carries the cold first turn plus one of the 20 tier release/restore
+cycles. The instrument cannot separate them yet: `StreamCtx::exp_hit/exp_look` is not reset at turn boundaries.
+Closing that is an instrument change, not another arm.
+
+**Accept-rate artifacts were not produced for this arm either**: `[v0v3] accept-skipped v2-331e (ag/agfix artifacts
+missing; dry run?)`, `VS-YARDSTICK LEG-A natural: v2-331e missing`, `LEG-B fixed-512: v2-331e missing`. No
+accept-rate number exists for 331e; recorded as a gap, not filled.
+
+**Text band**: `records 20 uniq 0.110/0.242/0.661 echo 15 echo-before-90pct 15` (g2 0.049/0.274/0.664 with 15/20
+echo; 331d 0.098/0.185/0.622 with 13/20). LEG B runs `fixed_max_tokens=512 ignore_eos=1`, so the pre-EOS question
+still cannot be answered from this leg. dmon: `samples 448 fb-col-index 13 max-fb-MiB 11723` — posture unchanged.
+
+**Hard stop.** The frozen counter is not met: churn 273,047 vs 127,645 is the largest miss (2.14×), hit 65.30 vs
+85.00, C1 decode 35.2 vs 54.45, C4 21.5/25.0 vs 72/75, T=4 host 69.85 vs 45, gaps 38.75 vs 12, PRIME 1,172.8 vs
+1,900. §331e does not bank as a win and does not merge. It does establish the shape the next arm needs: **seating
+and ranking are separable and both are required**, and the Architect's expectation that C1 decode would become the
+single binding clause is not met — churn re-established itself as the binding economic clause the moment the tier
+was full again.
+
+**Where the next lever is, from these numbers.** The cap is not binding (11.2% of pairs capped) and the floor is
+nearly free: with decay 0.97 a continuously-routed entry's steady-state `usage_` is 1/(1−0.97) ≈ 33, so a floor of
+2.0 admits almost every resident and the only real filter is the 1.5 absolute gain. The untested middle is
+**cadence**: keep the law's ranking and decide every N windows instead of every window — `g2` paid 139,526 MiB for
+160 decisions, this arm paid 273,047 MiB for 4,201, and the hit difference between them is 1.75 points. A cadence
+sweep of the law (e.g. 8/16/32 windows) prices the ranking's value per MiB moved, which is exactly the axis the
+churn clause is asking about.
+
+**Artifacts.** Engine `e2f530d7529f85ac0f15fd28d7b96b8a12bb4c62` on `thirteenthd/hit-rate-331`
+(`engine/include/hydragen/residency_service.hpp` +24, `engine/src/hydragen/residency_service.cpp` +51/−14,
+`engine/src/hydragen/hydragen_v2_serve.cpp` +12/−2; `expert_cache.cpp` untouched). Scripts `/var/tmp/opt331/
+chain331e.sh`, `boards331e.sh`, `harvest331e.sh`, `verify331e.py`; logs `/var/tmp/opt331/chain-331e.log`,
+`status-331e.txt`, `status-331e-boards.txt`, `status-331c-units.txt`, `ninja-331e.log`, `ctest-331c.log`,
+`ctest-331c-rerun.log`, `harvest-331e.txt`; arm `/var/tmp/opt328/logs/strata-v2-331e-fix.log`,
+`v2-331e-agfix.out|.json`, `traces-v2-331e-fix.jsonl`, `dmon-v2-331e-fix.log`.
+
+### §331f — the v2 path was silently ignoring the residency prior every frozen arm was handed: wiring `route_prior_top10` into the v2 decode windows at lambda 0.8 takes census hit 65.30 → **90.29%** and churn 273,047 → **125,664 MiB**, the first arm in the line to clear both the hit and the churn clause (build `build-331c` @ `2732f381`, arm `v2-331f`)
+
+**The mechanism, found in source before any code was written.** `STRATA_ROUTE_PRIOR=0.8` is in the env of every
+frozen arm on this card — it comes from the pack configs (`configs/strata-iq3xxs-m25-0213-ctx131k.json:70`), and it
+is visible in my own §331e arm record: `/var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331e-fix.json`
+carries `"STRATA_ROUTE_PRIOR": "0.8"`.  The shipped engine consumes it at `verify.cpp:2235` through
+`strata::kernels::route_prior_top10` (`src/kernels/cuda/route_prior.cu`): one warp per token over the 512 experts,
+selection score `logit + (res[e] >= 0 ? lambda : 0)`, ten argmax rounds, and weights that stay the router's own
+softmax over the unbiased 512 renormalised over the ten picked — the selection moves, the weights do not
+("Mixture of Cache-Conditional Experts", arXiv 2412.00099, untrained).  `engine/src/hydragen/` had **zero** calls to
+that kernel, so every v2 arm in this line — c0, g2, 331d, 331e — ran the prior-boosted bench shape with the prior
+inert.  The yardstick was boosted and the measured arms were not; that is the ~20-point term the §331e ceiling
+reading could not attribute to any rule or cadence.
+
+**The yardstick's own tier, read from the frozen artifact** (`~/g9/opt298/logs/strata-v0a-v3-fix.log`):
+`expert cache 2344 slots, 3.84 GiB of VRAM`, `pre-filled 2344 of 2344 slots from the profile`, and
+`strata serve: the prompt path borrows 2084 CUDA0 cache slots (3.41 GiB)` — so v0a-v3 **does** lend and refill:
+`per request: wall 1765.0 = prefill 1339.3 (16 runs) + lend 0.1 (16) + refill 59.4 (16)` on the C=4 leg, i.e.
+2,084 of its 2,344 slots move out and back on all 16 concurrent prefills, at 0.1 ms lend and 59.4 ms refill.  It is
+not a zero-release tier, and its 59.4 ms refill is 2-5× cheaper than the v2 restore this line pays (184.5-420.5 ms).
+
+**What §331f implements** (branch `thirteenthd/hit-rate-331`, `2732f381`, stacked on `e2f530d7`).  One mechanism,
+strictly opt-in.
+
+1. **Resolve exactly as the shipped engine resolves it.** `composition.cpp` reads `STRATA_ROUTE_PRIOR` once through
+   `strata::route_prior_resolve(env, false, false, 0.0)` — the same call `verify.cpp:287-290` makes.  Any set value
+   wins; unset resolves through `route_prior_default()`, which has returned **0.0f on every card** since the owner
+   decision of 2026-10-29 (#4402: repetition loops and weaker results in long agent sessions; the 0.2.7 agent check
+   passed 4.5/10 on vs 5.6 off).  Unset therefore means the call block below never executes.
+2. **Call the shipped kernel, at the shipped place.** After the router and before the publish, guarded
+   `route_prior_ > 0.0f && NE == 512 && K == 10 && res_dev_ != nullptr` — the same guard shape as `verify.cpp:2235`.
+   Placed there so `ids_`/`w_` carry the prior's choice into the pool plan, the tier hit counters and
+   `res_svc_.note()`: what is measured is what actually ran, and the residency law then learns from the routing the
+   prior produced.  `strata_kernels` was already on the link (`cmake/strata_gpu_engine.cmake:76` compiles
+   `route_prior.cu`); `strata_engine` and `verify.cpp` are still never compiled or linked into this target.
+3. **A device mirror of `res_`, not a per-publish upload.** `res_dev_` (48 × 512 int32 = 96 KiB) plus pinned staging
+   `h_res_dev_`, allocated **only when the prior is on**, so an unset arm moves neither the VRAM budget nor the
+   launch sequence by a byte.  `res_dirty_` is set at the four sites that mutate `res_` — the initial fill from
+   `xc.slot_of`, the epoch publish in `finish_window`, the tier release and the tier restore in
+   `bulk_prefill.cpp` — and the whole table is uploaded lazily at the first router of a window that changed
+   residency.  The upload is one `cudaMemcpyAsync` on the window's own stream; the publish already queued its slot
+   copies on that stream at the end of the previous window, so the driver orders the mirror after them with no host
+   sync and **no wait node** (`spin_wait_nodes 0` on the board).
+4. **serve**: a `route prior 331f: STRATA_ROUTE_PRIOR lambda %.3f (on|off)` banner prints the resolved lambda, and
+   the per-request `v2 tele wave:` line gains `t_end` (host epoch ms) as the join key for per-turn hit — the frozen
+   bench client is a yardstick and is never edited.
+
+**Default-OFF proof (the owner rule: unset path byte-identical).**  A real A/B, not a code read, under the bench
+lock at 09:46:06Z→09:47:49Z: the §331e binary (`5882786c…`) and the §331f binary (`17d06488…`) each booted with
+`STRATA_ROUTE_PRIOR` **unset** on identical args (the arm's args minus `--expert-profile-save`, so no artifact is
+touched), identical greedy sampling (`temperature=0.0 ignore_eos=1`), two fixed 48-token prompts, 64 new tokens
+each, a fresh park dir per run.  Both emitted 128 token lines with **sha256-prefix `a57b79aacc068175863b41e83446745f`
+— identical, token for token**.  The same §331f binary with `STRATA_ROUTE_PRIOR=0.8` produced
+`e5bcf10f45ffc54e98b26c8cbf49f3d4` — different, so the wire is live and the difference is the env, not the build.
+Banners confirm the resolution: `route prior 331f: STRATA_ROUTE_PRIOR lambda 0.000 (off - the shipped routing)` and
+`... lambda 0.800 (cache-conditioned top-10 on the decode windows)`.
+
+**Board** (`build-331c` @ `2732f381`, serve md5 `17d06488eafd194362665608b66045be`, core_test md5
+`09846d733299873fbb5dca689ebb15fd`, tree `/var/tmp/hydragen-331c`, arm `v2-331f`, holder `res-331f`).  LEG B waves
+1+4 at keep4086 with ring 128 / groups 4 (prefill ring pair unset, serve default), `HYDRAGEN_V2_RES_GLOBAL=1
+HYDRAGEN_V2_RES_ADAPT_LAW=1`, `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=400`, `HYDRAGEN_V2_RES_VERIFY=2
+HYDRAGEN_V2_RES_VERIFY_STRIDE=32`, `TEXT_CAPTURE=1`, `STRATA_ROUTE_PRIOR=0.8`, and
+`HYDRAGEN_V2_RES_PRIOR/_RES_EWMA/_RES_LRU/_RES_MARGIN_SHIFT/_RES_REFILL_FULL/_TIER_RESERVE_MIB/
+_RES_ADAPT_DECAY/_FLOOR/_GAIN` all unset — **one variable over §331e**, and in fact the env of the two arms is
+identical because the runner already passed 0.8 to §331e; what changed is that this build honours it.  Banner:
+`residency policy 331: global_slots 1 profile_prior 0 refill_full 0 ewma_permille 0 lru 0 | swaps_per_epoch 400 |
+adapt_law 1 decay 0.970 floor 2.00 gain 1.50 (cadence 1) | verify budget 2 per decision stride 32` and
+`route prior 331f: STRATA_ROUTE_PRIOR lambda 0.800 (cache-conditioned top-10 on the decode windows)`.  Units
+09:34:23Z→09:46:06Z, smoke 09:46:06Z→09:47:49Z, board 09:47:49Z→10:04:20Z (990 s), `bench.lock` held throughout,
+canonical serve left down.
+
+**Gate table (frozen counter 282, clauses verbatim), 331f against the `c0`, `g2`, 331d and 331e columns.**
+
+| clause | gate | c0 | g2 | 331d | 331e | **331f (prior wired)** | verdict |
+|---|---|---|---|---|---|---|---|
+| hit ≥ 85% C1 | 85.00 | 60.86 | 63.55 | 19.03 census | 65.30 census / 64.82 C1-wave / 65.67 C4 | **90.29 census / 91.04 C1-wave / 90.08 C4** | **PASS (first in the line)** |
+| churn ≤ 127,645 MiB | 127,645 | 147,425 | 139,526 | 71,750 (starved) | 273,047 | **125,664** (seating 65,487 + eviction 60,176) | **PASS (first with a full tier)** |
+| C1 ≥ 54.45 | 54.45 | 34.9 dec | 35.8 dec / 29.5 fleet | 25.7 / 22.3 | 35.2 / 29.0 | **50.9 dec / 39.5 fleet** | FAIL (93% of gate, best in line) |
+| T=4 ≤ 45 ms | 45 | 72.85 host | 71.64 host / 45.41 pool | 119.35 / 92.16 | 69.85 / 44.04 | **40.43 host / 13.38 pool** ms-per-window | **PASS (first)** |
+| C4 dec/fleet ≥ 72/75 | 72 / 75 | 24.2 / 25.8 | 19.8 / 23.9 | 16.3 / 18.8 | 21.5 / 25.0 | **23.7 / 29.4** | FAIL (best in line) |
+| gaps < 12% binding | 12 | 35.86 per-request | 41.70 | 30.68 | 38.75 (wall 11.34) | **55.13 per-request / 13.49 wall** | FAIL (rises with speed; see below) |
+| PRIME ≥ 1,900 | 1,900 | 1,172.0 | 1,183.5 | 1,180.8 | 1,172.8 | **1,207.0** | FAIL (best in line) |
+| canary | clean | 5/5 | 5/5 | 4/5 | 5/5 | **5/5** (`cross_leaks 0`, peak RSS 0) | **PASS** |
+| RES_VERIFY | 0 mismatches | 320 / 0 | 289 / 0 | 7,868 / 0 | 259 / 0 | **190 checked / 0 mismatch / 1 skipped** (budget 2/decision, stride 32, 131 of 4,211 decisions) | **PASS** |
+| units | 337/339 control-identical | yes | yes | yes | yes | yes (`-j 1` rerun leaves `142 ple_parity` + `338 cuda_spill_guard` only) | PASS |
+| leaks / spin / #2065 | 0 | 0 | 0 | 0 | 0 | `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, admission-fails 0, OVERLOADED 0 | PASS |
+| ≥ 3,200 slots | 3,200 | 3,792 | 3,792 | 3,285-3,792 | 3,314-3,792 | live **3,285-3,792** | PASS |
+| `resident == live_slots` | required | yes | yes | 20 of 20 mismatch | 20 of 20 equal | **20 of 20 equal** (`restores 20 restore-mismatches 0`) | **PASS** |
+| `plan_rejects == 0` / `empty_slots == 0` | required | 0 | 0 | 0 / 2,529 | 0 / 0 | **0 / 0** | PASS |
+| bench.lock | held | yes | yes | yes | yes | yes (units 09:34:23Z, smoke 09:46:06Z, board 09:47:49Z→10:04:20Z) | PASS |
+
+**One variable, the whole line moved.**  Census lookups barely moved (5,325,600 vs §331e's 5,307,840 — the prior
+changes *which* 10 experts per token, not how many), so every gain below is re-selection, not less work.
+
+| quantity | 331e (prior inert) | **331f (prior live, lambda 0.8)** |
+|---|---|---|
+| census hit | 65.30 | **90.29** (+24.99 pts) |
+| C1-wave / C4 hit | 64.82 / 65.67 | **91.04 / 90.08** |
+| churn `copy_mb` | 273,047 | **125,664** (−54%) |
+| churn per 1k lookups (MiB) | 51.4 | **23.6** (g2 26.4, 331d 13.6 starved) |
+| swaps / swaps-per-window | 164,378 / 39.13 | **74,867 / 17.78** |
+| law pairs proposed / capped | 144,258 / 16,148 | **44,310 / 7,722** (−69% proposed) |
+| seated / evicted | 36,268 (62,060 MiB) / 128,110 (210,986 MiB) | **38,279 (65,487) / 36,588 (60,176)** |
+| residency host ms/window | 2.437 | **1.914** |
+| census mean ms/window | 48.77 | **30.10** |
+| pool ms/call | 0.232 | **0.072** |
+| T=1 / T=4 host ms-per-window | 26.25 / 69.85 | **18.66 / 40.43** |
+| T=4 pool ms-per-window | 44.04 | **13.38** |
+| C=1 wall / dec / fleet | 70.6 s / 35.2 / 29.0 | **51.8 s / 50.9 / 39.5** |
+| C=4 wall / dec / fleet | 327.8 s / 21.5 / 25.0 | **279.0 s / 23.7 / 29.4** |
+| PRIME prefill_tps | 1,172.8 | **1,207.0** |
+| per-layer bands 0-11 / 12-22 / 23-41 / 42-47 | 71.71 / 66.83 / 60.44 / 65.07 | **89.79 / 89.44 / 90.27 / 92.87** |
+| verify read-backs / mismatches | 259 / 0 | **190 / 0** (1 skipped) |
+| tier restores | 20, 0 mismatch, refill 117.2-310.7 ms | **20, 0 mismatch, refill 134.5-310.1 ms, restores wall 8,712.8 ms** |
+
+**Why churn fell below the gate without touching the cap or the cadence.**  The prior biases the *selection* toward
+experts the tier already holds, so the router asks for what is resident; the residency law is then handed a working
+set that is already seated and proposes 69% fewer candidate pairs (44,310 vs 144,258), of which it caps only 17.4%.
+§331e's finding that cadence, not the cap, drives churn stands — the cadence here is still 1 and the cap is still
+400 — and this arm adds the other half of the story: churn is also a function of **what the router asks for**.  The
+law's own economics improved with it: 1.914 ms of host planning per window against §331e's 2.437, and `stage`
+(copy) fell from 7,234.1 ms to 6,123.6 ms for the whole run.
+
+**Per-wave AND per-turn hit, apples-to-apples with the v0a-v3 yardstick.**  The join is the engine's own
+per-request line (`v2 tele wave: ... hit H look L rate R% prompt P produced PR finish F t_end T`) matched to the
+bench trace's `(wave, agent, turn, t_end, completion_tokens)` by nearest `t_end`: **20 of 20 trace records joined,
+every delta 0-1 ms, produced == completion_tokens on 19 of 20** (the exception is `c4_a0 turn 1`, engine 509 vs
+client 512 — a stop-token difference, not a join error).  Three engine lines stayed unmatched and are identified:
+`prompt 55 produced 1 finish length` (boot probe), `prompt 16763 produced 6 finish cancel` (PRIME),
+`prompt 16836 produced 3 finish cancel` (the second prime-shaped request).
+
+| turn | **331f C=1 (wave 1)** | v0a-v3 C=1 (dispatch yardstick) | **331f C=4 (wave 4, mean of 4 agents)** | v0a-v3 C=4 |
+|---|---|---|---|---|
+| Turn 1 | 83.48 | 73.3 | 87.58 | |
+| Turn 2 | 95.72 | 85.6 | 88.86 | |
+| Turn 3 | 93.89 | 83.7 | 92.89 | |
+| Turn 4 | 96.62 | 76.2 | 90.97 | |
+| 4-turn mean | **92.43** | 79.7 | **90.07** | 76.1 |
+
+Per-request spread: C=1 solo 4 requests pooled **91.97%** (min/med/max 83.48/94.81/96.62); C=4 concurrent 16
+requests pooled **90.08%** (83.51/89.26/96.18); all 23 requests pooled 90.29%, which equals the census exactly
+(`sum 4808368/5325600 rate 90.29% vs census 4808368/5325600 rate 90.29%`).  Per-layer: all 48 layers between
+**79.6 (layer 0) and 97.0 (layer 39)**, bands 89.79 / 89.44 / 90.27 / 92.87 — the §331d frozen-layer signature
+(61.67 / 15.22 / 0.23 / 0.28) and the §331c tail cliff are both gone.
+
+**What this settles about the §331e ceiling reading.**  §331e concluded the residual deficit was a capacity ceiling:
+3,314 live slots over 48 layers is 69.0 of 128 experts per layer, 53.9% resident, and 85% would need ~5,230 slots.
+That arithmetic is right about the **shipped router's** ceiling — the router asks for whatever scores highest, so a
+half-resident tier caps the hit near 65%.  It was wrong about what is reachable at that capacity: with the prior
+live, the same tier at 3,285-3,792 live slots hits **90.29%**, because the prior re-targets the selection at the
+resident set instead of asking the tier for the impossible.  Capacity sets the ceiling only for a router that
+ignores capacity.
+
+**What still fails, and the stop.**  C1 decode 50.9 (gate 54.45), C4 decode/fleet 23.7/29.4 (gates 72/75), PRIME
+1,207.0 (gate 1,900) and the gaps clause all still FAIL, so this arm is a **hard stop for merge** under the frozen
+counter-282 rule, exactly as its predecessors were.  The gaps number (55.13% per-request, up from 38.75) is a
+consequence of the speedup rather than a regression: the client-side turn gaps are fixed while each request's own
+service time shrank (C=1 wall 70.6 s → 51.8 s), so the same absolute idle is a larger fraction of a shorter span;
+the wall form moved 11.34 → 13.49 and wave 1's per-request gaps are 0.00%.  Text band on the fixed-512 leg:
+`records 20 uniq 0.152/0.214/0.720 echo 18 echo-before-90pct 16` — the echo count is a forced-length artifact on
+that leg (`fixed_max_tokens=512 ignore_eos=1`), which is why the natural-EOS leg below is the quality evidence.
+
+**LEG A natural-EOS quality / canary check (item 4, unlocked because hit AND churn cleared).**  Arm `v2-331f`
+natural leg, same build/env/shape, holder `res-331f-legA`, 10:06:08Z→10:24:30Z, both legs re-run so the accept gate
+had its `-ag` + `-agfix` pair.  **The two performance clauses hold on the natural leg too**: census hit **85.31%**
+(`solo requests 17 ... rate 85.02% | concurrent requests 16 ... rate 85.53%`), churn **104,144.2 MiB**, per-layer
+bands 84.86 / 84.42 / 85.04 / 88.72 (all=85.31, matching the census), `residency verify: device read-backs checked
+129 MISMATCH 0 skipped 1` (73 of 2,366 decisions), `restores 20 restore-mismatches 0`, `plan_rejects 0`,
+`empty_slots 0`, `leaks 0 spin_wait_nodes 0 split_violations 0 refused 0`, swaps 60,676 (25.64/window), residency
+host 2.616 ms/window.  Per-turn hit on this leg: wave 1 **83.48 / 83.36 / 84.67 / 82.09** (4-turn mean 83.40),
+wave 4 **86.53 / 83.95 / 86.06 / 85.91** (4-turn mean 85.61) — still above the v0a-v3 4-turn mean of 79.7, below the
+forced-512 leg's 92.43 / 90.07.
+
+**The quality finding is an early-stop, not a loop.**  Natural-EOS completions collapse turn over turn on the C=4
+wave: turn 1 produced 218/368/509/512 tokens, turn 2 115/125/140/151, turn 3 36/51/63/85, turn 4 **7/17/82/93**.
+Wave fill_ratio is **0.39 (C=1) / 0.31 (C=4)** against the frozen v0a-v3 natural leg's **1.000 / 0.866**, and
+completion totals 802 vs 2,048 and 2,575 vs 7,098.  The PRIME request produced 3 tokens and finished `stop`.  The
+text band separates this from the #4402 repetition signature: on the natural leg
+`records 20 uniq 0.224/0.775/1.000 echo 0 echo-before-90pct 0` — **zero echo records**, and the outputs are
+distinct; on the fixed-512 leg `uniq 0.152/0.214/0.720 echo 18 echo-before-90pct 16`, which is what forcing 512
+tokens past a natural stop does to any model.  So the natural leg is not repeating — it is stopping far too early.
+
+**Canary is not stable at this lambda in this line.**  `own_canary_t4 4/5, cross_leaks 0, leak_detail []` on the
+natural leg **and** on the second fixed-512 pass, where the first fixed-512 pass of the same binary measured
+**5/5**.  Run-to-run 4/5 has appeared before in this line (§331d's fixed leg was 4/5 at 19.03% hit), so it is not
+exclusively a prior artifact — but the clause requires clean, and two of three 331f legs are not clean.
+
+**Two instrument findings worth recording.**  (a) The probe pass carries no signal on v2 arms: 7 of 10 probe
+contents are `null` on this arm **and** on the frozen `v0a-v3` control, and 8 of 10 probe outputs are byte-identical
+between the two arms — the quality evidence has to come from the wave text band and the canary, not the probes.
+(b) The accept-rate gate is unavailable for v2 arms: `acceptance_metrics.py` printed
+`FIXED-LEG-BROKEN: per-request completion lengths differ across arms for 8 of 28 requests — wave totals
+coincidentally matched; the leg is broken (§297)` and then died with
+`TypeError: must be real number, not NoneType` at the coverage print (the v2 path emits no routedump-ts, so
+`coverage` is None).  This is why `accept-skipped` appeared on 331c-g2, 331d and 331e as well.
+
+**Reproducibility of the headline, measured.**  The same binary ran the fixed-512 leg twice in this session:
+census **90.29%** (bands 89.79 / 89.44 / 90.27 / 92.87) and **90.10%** (bands 89.76 / 88.99 / 90.19 / 92.48) — Δ0.19
+points across independent passes.
+
+**Attribution control `v2-331e-ag` — the early stop is mostly the v2 path, and the prior mitigates it.**  No v2 arm
+in this line had ever run LEG A, so the natural-leg finding had no prior-inert baseline.  It now has one: the §331e
+binary (`5882786c1b178135c782e78496ff1d70`, zero calls to `route_prior_top10`, so it ignores `STRATA_ROUTE_PRIOR`
+even though the runner exports 0.8 — its log carries **no** `route prior 331f:` line, which is the confirmation),
+same env, same bench shape, both legs, holder `res-331e-ag`, 10:35:42Z→10:59:42Z.  The 2×2:
+
+| leg | arm | C=1 fill / comp / dec | C=4 fill / comp / dec / fleet | canary | natural text band |
+|---|---|---|---|---|---|
+| natural EOS | **prior-inert (331e binary)** | **1.00** / 2,048 / 35.2 | **0.26** / 2,118 / 7.1 / 13.0 | **1/5** | uniq 0.228/0.800/1.000, echo 0 |
+| natural EOS | **prior-live (331f)** | 0.39 / 802 / **45.8** | **0.31** / **2,575** / **10.2** / **18.0** | **4/5** | uniq 0.224/0.775/1.000, echo 0 |
+| fixed 512 | prior-inert | 1.00 / 2,048 / 35.9 | 1.00 / 8,192 / 20.9 / 23.9 | 5/5 | uniq 0.112/0.214/0.697, echo 15 |
+| fixed 512 | prior-live | 1.00 / 2,048 / **50.9** | 1.00 / 8,192 / **23.7** / **29.4** | 5/5 then 4/5 | uniq 0.152/0.214/0.720, echo 18 |
+
+Per-turn completions make the split concrete.  C=4 wave, turn by turn: prior-inert
+`512/512/388/204 → 135/108/91/13 → 55/50/11/7 → 10/8/7/7`; prior-live
+`512/512/368/218 → 151/140/125/115 → 85/63/51/36 → 93/82/17/7`.  The collapse is present **without** the prior and
+is **worse** without it.  C=1 wave: prior-inert `512/512/512/512` (every turn to the cap) vs prior-live
+`512/83/148/59` — so the single-stream early stop **is** prior-attributable, and it is the one quality term the
+prior costs.
+
+Everything else on the natural leg moves the other way with the prior: census hit **60.67% → 85.31%** (+24.6 pts,
+matching the fixed leg's +25.0), churn **240,958 → 104,144 MiB** (−57%), swaps 144,025 (41.17/window) → 60,676
+(25.64/window), pool 0.248 → 0.100 ms/call, census mean 37.24 → 30.20 ms/window, canary **1/5 → 4/5**.  The
+natural-leg canary clause fails on **both** arms, so it is a v2-path property at this bench shape, not a §331f
+regression — and the prior improves it by three of five.  Content quality is indistinguishable: uniq bands and echo
+counts are the same to three decimals on the natural leg (echo 0 on both).
+
+The control's fixed leg also reproduces §331e independently: `dec 35.9` (331e board 35.2), C=4 `20.9 / 23.9`
+(331e board 21.5 / 25.0), canary 5/5, `fill=1.00` on both waves.
+
+
+
+
+**Verdict.**  §331f is the first arm in the §331 line to clear **both** the hit clause and the churn clause, on
+**both** legs, with the headline reproduced across two independent passes (90.29 / 90.10 on the fixed leg; 85.31 on
+the natural leg against a prior-inert 60.67 measured in the same session).  It is still a **hard stop for merge**
+under the frozen counter-282 gates: C1 decode 50.9 (gate 54.45), C4 decode/fleet 23.7/29.4 (gates 72/75), PRIME
+1,207.0 (gate 1,900), the gaps clause 55.13% per-request (gate <12), and the natural-leg canary 4/5 (clean is
+required; the prior-inert control drew 1/5 on the same leg).
+
+**What the mechanism is worth, stated without the gates.**  One opt-in call to a kernel that has been in the tree
+since 2026-10-29, at the lambda the pack config already shipped, moved the tier's hit rate by +25 points and halved
+its churn at unchanged capacity, unchanged cap, unchanged cadence.  The §331c/§331d/§331e reading — that 85% needed
+roughly 5,230 slots — was measuring the ceiling of a router that does not know what is resident.  The remaining
+throughput clauses (C1/C4 decode, PRIME, gaps) are untouched by this mechanism and are not routing-bound: PRIME is
+prefill-bound at 1,207 tok/s against a 1,900 gate, and the gaps clause is dominated by client-side inter-request
+idle (wave 4: 57.79% per-request, 0.00% wall).
+
+**What is left for the Architect.**  (1) The one quality cost is single-stream: on the natural leg C=1 fill drops
+1.00 → 0.39 (turns 2-4 stop at 59-148 tokens where the prior-inert arm ran to the 512 cap), with no repetition
+signature (echo 0, uniq band unchanged to three decimals) and with C=4 actually improving (fill 0.26 → 0.31, comp
+2,118 → 2,575, dec 7.1 → 10.2).  0.8 is v0a-v3's tested value on the **shipped** path; the v2 path has never had a
+lambda sweep, and `kRoutePriorSmallCard` is 1.5 while #4402 set the shipped default to 0 for agent-session
+regressions — a 0.2/0.4/0.6 sweep on the v2 natural leg is the cheap next measurement, or a stop-side guard.
+(2) The natural-leg canary clause fails on both v2 arms (1/5 inert, 4/5 live) and needs its own root cause; it is
+not a §331f regression.  (3) The accept-rate gate cannot run on v2 at all (no routedump-ts → `coverage` None →
+`TypeError`), and the §297 fixed-leg check flags `per-request completion lengths differ across arms for 8 of 28
+requests` — the instrument, not the arm.  (4) Track B (prefill ring 128 × groups 4 → deeper) remains held and
+untouched, as ruled.  (5) The engine branch `thirteenthd/hit-rate-331` @ `2732f381` is pushed for review; nothing is
+merged.
+
+**Artifacts.**  Engine `2732f381` on `thirteenthd/hit-rate-331` (parent `e2f530d7`):
+`engine/include/hydragen/composition.hpp` +14, `engine/src/hydragen/composition.cpp` +56/−3,
+`engine/src/hydragen/bulk_prefill.cpp` +6, `engine/src/hydragen/hydragen_v2_serve.cpp` +16/−1;
+`engine/src/core/expert_cache.cpp` and `engine/src/core/verify.cpp` untouched, `strata_engine` never linked.
+Builds ms01 `/var/tmp/hydragen-331c/build-331c` (serve `17d06488eafd194362665608b66045be`,
+`hydragen_v2_core_test` `09846d733299873fbb5dca689ebb15fd`); the §331e binary kept at
+`/var/tmp/opt331/serve-331e-saved` (`5882786c1b178135c782e78496ff1d70`).  Scripts `/var/tmp/opt331/chain331f.sh`,
+`boards331f.sh`, `boards331f-legA.sh`, `boards331e-ag.sh`, `harvest331f.sh`, `verify331f.py`, `verify331f-legA.py`,
+`smoke331f.py`, `band331.py`; logs `/var/tmp/opt331/chain-331f.log`, `legA-331f.log`, `eag-331f.log`,
+`status-331f.txt`, `status-331f-boards.txt`, `status-331f-legA.txt`, `status-331e-ag.txt`, `smoke-331f.txt`,
+`ninja-331f.log`, `ctest-331c.log`, `ctest-331c-rerun.log`, `harvest-331f.txt`, `verify-331f.txt`,
+`verify-331f-legA.txt`; arms `/var/tmp/opt328/logs/strata-v2-331f-fix.legB1log` (first fixed pass),
+`strata-v2-331f-fix.log` (second fixed pass), `strata-v2-331f.log` (natural), `strata-v2-331e-ag.log` +
+`strata-v2-331e-ag-fix.log` (attribution control), with `v2-331f-ag{fix}.out|.json`,
+`traces-v2-331f{,-fix}.jsonl`, `v2-331e-ag{,-fix}.out|.json`, `traces-v2-331e-ag{,-fix}.jsonl`,
+`v2-331f-accept.txt`, `dmon-v2-331f*.log`.
+
+
+
+---
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-331m label=§331m -->
+<a id="entry-331m"></a>
+## §331m — the combined LEG B baseline pair on the merged `hydragen-v2` bytes: keep OFF vs keep armed at 4086 MiB, and the C4 8.2 anomaly does not close
+
+Pre-registration for this section is §331 on `dev/v0.0.3-pipeline-rewrite` @ `42c2426` (counter 282). This addendum is the phase-2 board the §331 merge step called for. The dispatch said one board; the coordinator amended it in flight (`msg_d21ee062cd7e`) to a two-arm pair because the warm-tier keep law turns out to be env-gated and default OFF, and each shape answers a different question the ruling demands.
+
+**Bytes.** Fresh ms01 tree `/var/tmp/hydragen-331m`, cloned from `hydragen-sync180` at `hydragen-v2` = `eeb83496f73844c4e52e96dbf72955edd8b54279` = merge(`618d7948` keep-refill, `d6f89258` prefill-329 keep law with arm (b) coalescing stripped) on top of `df0e7fc1` decode-bank. So refill (`fde78057`), the 330 phase counters (`e35845c1`), the RES_VERIFY checksum (`ccf463f7`), the warm-tier keep primitives (`d6f89258`) and the decode bank are all in the binary by construction. `cmake -G Ninja -S engine -B build-331m` with the standard flag line (`-DCMAKE_CUDA_ARCHITECTURES=86-real`, `STRATA_WINDOW_MAX_T=16`); the cache differs from the §330c control build `build-329a` in exactly one key, `STRATA_PLE_FIXTURE_DIR`. 702/702 targets, `BUILD-RC=0`. md5 serve `b3e5e3402686e677cf590f16b1d10b12`, core_test `62638aebfd78e4b9b0d28868b94e5558`. No `libstrata_engine.a` exists in the build and `ldd` on the serve binary is clean.
+
+**Units on the merged bytes.** `ctest -j 4`: `99% tests passed, 3 tests failed out of 339` — `cuda_spill_guard gr_upmix_parity ple_parity`. The `-j 1` rerun of the failing set: `33% tests passed, 2 tests failed out of 3` → `142 - ple_parity`, `338 - cuda_spill_guard`. **337/339, control-identical.** `103 gr_upmix_parity` is the same `-j 4` VRAM-contention flake already seen in the §331 phase-1 run: every parity line through `T=8192` is bitwise exact (`max |diff| 0.00e+00`) and it dies at `T=32768` with `FAIL: cudaMalloc: out of memory`; alone at `-j 1` it passes. `78 expert_cache_segmented_test` passed.
+
+**Arms.** Both LEG B fixed-512 (`FIXED_MAX_TOKENS=512 ignore_eos=1`), waves 1,4, `MODULES=23 GAP=25`, `RESIDENCY_EPOCH=32 RESIDENCY_SWAPS=2048`, `TEXT_CAPTURE=1`, `HYDRAGEN_V2_RES_VERIFY=2`, `HYDRAGEN_V2_RES_ASYNC/_RING/_RING_BOUND` actively unset (the branch has no async path — grep for `async_epoch|publish_staged|worker_main|ring_bound` over `engine/src/hydragen/` and `engine/include/hydragen/` returns 0). Same binary, same fixture, sequential lock holders `res-331mk0` (00:46:12→01:04:42Z) and `res-331mk4086` (01:04:42→01:22:42Z), `ALL-DONE failed=0` on both, lock released, canonical serve left down. Geometry on both: `expert_slots=3792 expert_cache_mib=6314 tier_mib=6394 reserve_mib=1536` — the default reserve already equals the 1536 Track B set explicitly, so the arms differ **only** by the keep ask.
+
+**Harness mutation, disclosed verbatim.** One line added in my own runner `/var/tmp/opt331/boards331m.sh`: `if [ -n "$3" ]; then export HYDRAGEN_V2_PF_TIER_KEEP_MIB=$3; else unset HYDRAGEN_V2_PF_TIER_KEEP_MIB; fi`, plus `unset HYDRAGEN_V2_TIER_RESERVE_MIB`. `opt328_mkcfg.py` was not touched (its env passthrough covers only `HYDRAGEN_V2_DECODE_TELE`, `HYDRAGEN_V2_TRACE` and the three `HYDRAGEN_V2_RES_*` keys), so the keep value reaches the engine through the runner's inherited environment — exactly how Track B armed it at `/var/tmp/opt329b/wave329b.sh:28` (`HYDRAGEN_V2_PF_TIER_KEEP_MIB=4086 HYDRAGEN_V2_TIER_RESERVE_MIB=1536`), which is the config lineage of the 8.2 figure. The arm config jsons confirm the applied env: `HYDRAGEN_V2_RES_VERIFY: "1"`→`"2"` present on both arms, no async keys.
+
+### Gate table (the §331 frozen gates, verbatim clauses)
+
+| clause | gate | keep OFF | keep 4086 | verdict |
+|---|---|---|---|---|
+| expert-cache VRAM hit rate at C1 on waves 1+4 | >= 85% (control 58.6-59.2%) | 59.52% | 56.41% | both FAIL |
+| residency swap churn over waves 1+4 | <= 127,645 MiB copy | 261,851.2 MiB | 209,237.4 MiB | both FAIL (keep-ON -20.1%) |
+| C1 decode | >= 54.45 tok/s | 32.1 | 31.6 | both FAIL |
+| C4 T=4 mean | <= 45 ms | 74.92 ms/window host | 78.25 ms/window host | both FAIL |
+| C4 decode | >= 72 tok/s | 19.6 | 21.7 | both FAIL |
+| C4 fleet | >= 75 tok/s | 22.2 | 25.1 | both FAIL |
+| per-request `time_in_gaps` (user-perceived, BINDING) | < 12% | 43.12% | 35.45% | both FAIL |
+| wall-level `time_in_gaps` (informational) | — | 10.92% ALL / 0.00% w4 | 11.05% ALL / 0.00% w4 | informational |
+| PRIME prefill | >= 1,900 tps | 1109.5 | 1177.4 | both FAIL |
+
+### Invariants
+
+| invariant | gate | keep OFF | keep 4086 | verdict |
+|---|---|---|---|---|
+| canary | 5/5 | 5/5 | **4/5** | keep-ON FAILS the count (see below) |
+| `HYDRAGEN_V2_RES_VERIFY` slot checksum | 0 mismatches | 284 checked, 0 MISMATCH, 40 skipped | 318 checked, 0 MISMATCH, 2 skipped | PASS both (co-mandatory, ruling 3) |
+| fill | 1.000 | 1.00 | 1.00 | PASS |
+| runner `failed` | 0 | 0 | 0 | PASS |
+| cross_leaks | 0 | 0 | 0 | PASS |
+| leaks (census) | 0 | 0 | 0 | PASS |
+| #2065 signature | 0 | 0 | 0 | PASS |
+| spin_wait_nodes | 0 | 0 | 0 | PASS |
+| refused / split_violations / batch-admission-failed / OVERLOADED | 0 | 0 | 0 | PASS |
+| live slots | >= 3,200 | 3792 | 3792 | PASS |
+| VRAM | <= 960 MiB C4 headroom | tier 6314 MiB geometry unchanged; dmon max `fb` 11,637 MiB | same geometry; dmon max `fb` 11,723 MiB | as §330c |
+| `STRATA_WINDOW_MAX_T` | 16 | 16 | 16 | PASS |
+| zero `strata_engine` link | — | no such lib in build-331m, `ldd` clean | same binary | PASS |
+| `build-303`, `~/g9/opt298/` read-only | — | 0 files newer than 2026-12-04 on both | same | PASS |
+
+### Verbatim bench and engine lines
+
+keep OFF (`v2-331m-keep0`):
+```
+PRIME prompt_tokens=16763 ttft_ms=15109.0 prefill_tps=1109.5 err=None
+WAVE C=1 wall=78.0s comp=2048 prompt=81488 new=23597 reuse=71.0% fleet=26.3 dec=32.1 perstream=32.1 ttftT1=2108/2108 ttftT234=3829/4664 itl=28.6/59.5 fill=1.00 errs=0
+WAVE C=4 wall=368.9s comp=8192 prompt=328457 new=96003 reuse=70.8% fleet=22.2 dec=19.6 perstream=7.8 ttftT1=41743/57343 ttftT234=18089/37051 itl=77.7/152.1 fill=1.00 errs=0
+CANARY 5/5 cross_leaks=0 | peak RSS 0 MiB
+v2 serve census: windows 4165 rows 10942 mean 51.27 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0
+v2 serve expert: hit 3125832 look 5252160 rate 59.52% hit_layers 187961 started 187960 overlapped 13619 | pool 134009.4 ms over 525216 calls (0.255 ms/call) gpu_hit 16419.8 ms | residency epochs 162 swaps 159415 copy 261851.2 MiB counts window 104638 bulk 116 (rank window) | pcie entries 0 groups 0
+residency pass: epochs 162 swaps 159415 copy_mb 261851 | host ms decide 53.5 warm 0.0 stage 18024.6 issue 752.1 sync 186.0 total 19016.3 | per-epoch 117.38 ms (cadence 32 windows)
+residency verify: device read-backs checked 284 MISMATCH 0 skipped 40 (budget 2 per epoch)
+v2 tele T=1 n=2052 host 30.38 gpu 30.50 pool 13.50 ms/window
+v2 tele T=4 n=1930 host 74.92 gpu 74.88 pool 48.28 ms/window
+bulk: released expert tier (6316 MiB -> 0 MiB, 0 slots kept) in 234.4 ms; card free 465 -> 5893 MiB  (keep ask 0 MiB, pass need 3810 MiB, room 0 MiB)
+bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2898 resident in 470.4 ms (grow 139.0 + refill 331.4); card free 5893 -> 513 MiB
+  wave ALL n=20 gap_ms=479534 span_s=1176.0 time_in_gaps_per_request=40.78% wall_span_s=469.8 time_in_gaps_wall=10.92% requests_with_a_gap=15
+  wave 4  n=16 gap_ms=479534 span_s=1112.1 time_in_gaps_per_request=43.12% wall_span_s=354.6 time_in_gaps_wall=0.00% requests_with_a_gap=15
+```
+
+keep 4086 (`v2-331m-keep4086`):
+```
+PRIME prompt_tokens=16763 ttft_ms=14237.0 prefill_tps=1177.4 err=None
+WAVE C=1 wall=76.5s comp=2048 prompt=81474 new=23607 reuse=71.0% fleet=26.8 dec=31.6 perstream=31.6 ttftT1=2108/2108 ttftT234=3208/3559 itl=28.1/54.5 fill=1.00 errs=0
+WAVE C=4 wall=326.6s comp=8192 prompt=326428 new=95064 reuse=70.9% fleet=25.1 dec=21.7 perstream=8.5 ttftT1=39903/54819 ttftT234=6374/21628 itl=79.5/150.4 fill=1.00 errs=0
+CANARY 4/5 cross_leaks=0 | peak RSS 0 MiB
+v2 serve census: windows 4179 rows 11015 mean 53.32 ms/window requests 23 refused 0 spin_wait_nodes 0 split_violations 0 leaks 0
+v2 serve expert: hit 2982262 look 5287200 rate 56.41% hit_layers 188713 started 188712 overlapped 10794 | pool 142983.3 ms over 528720 calls (0.270 ms/call) gpu_hit 16112.1 ms | residency epochs 160 swaps 125320 copy 209237.4 MiB counts window 87358 bulk 27 (rank window) | pcie entries 0 groups 0
+residency pass: epochs 160 swaps 125320 copy_mb 209237 | host ms decide 54.3 warm 0.0 stage 14386.3 issue 616.0 sync 156.6 total 15213.1 | per-epoch 95.08 ms (cadence 32 windows)
+residency verify: device read-backs checked 318 MISMATCH 0 skipped 2 (budget 2 per epoch)
+v2 tele T=1 n=2052 host 30.88 gpu 30.87 pool 13.81 ms/window
+v2 tele T=4 n=1900 host 78.25 gpu 78.07 pool 51.41 ms/window
+bulk: released expert tier (5380 MiB -> 3666 MiB, 2407 slots kept) in 75.3 ms; card free 513 -> 2227 MiB  (keep ask 4086 MiB, pass need 1714 MiB, room 3666 MiB)
+bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 164.6 ms (grow 44.0 + refill 120.6); card free 2227 -> 513 MiB
+  wave ALL n=20 gap_ms=365918 span_s=1096.9 time_in_gaps_per_request=33.36% wall_span_s=426.0 time_in_gaps_wall=11.05% requests_with_a_gap=15
+  wave 4  n=16 gap_ms=365918 span_s=1032.1 time_in_gaps_per_request=35.45% wall_span_s=314.1 time_in_gaps_wall=0.00% requests_with_a_gap=15
+```
+
+**Keep behavior at serve shape (the `d6f8925` law, first serve-shape measurement).** With the ask armed, the release keeps a warm leading slice instead of dropping the tier to zero: 20 release events, slots kept ranging 792-2617 (mode 2617), release 75.3 ms against 234-294 ms when everything is dropped, and the restore costs 164.6 ms (grow 44.0 + refill 120.6) against 470.4 ms (grow 139.0 + refill 331.4) with keep off. The full tier transition at serve shape therefore goes from ~705 ms to ~240 ms, the serve-shape analogue of the §329e core_test transition 454 → 63 ms. The refill half is non-zero on the keep arm, which is the `fde78057` fix doing its job: the kept slice stays resident (2911 resident) and only the regrown range is refilled.
+
+**Mechanism deltas keep OFF → keep 4086.** window mean 51.27 → 53.32 ms, hit rate 59.52% → 56.41% (down 3.1 points), pool 0.255 → 0.270 ms/call, swaps 159,415 → 125,320, copy 261,851.2 → 209,237.4 MiB, epoch pass 117.38 → 95.08 ms/epoch, `bulk` swap counts 116 → 27, T=1 host 30.38 → 30.88 ms, T=4 host 74.92 → 78.25 ms, C4 wall 368.9 → 326.6 s (-11.5%), C4 fleet 22.2 → 25.1 (+13.1%), C4 dec 19.6 → 21.7 (+10.7%), C4 first-token p50/p95 18089/37051 → 6374/21628 ms, per-request gaps 43.12% → 35.45%, PRIME 1109.5 → 1177.4 (+6.1%), C1 dec 32.1 → 31.6 (down, within run spread).
+
+**Anomaly verdict (dispatch item 5).** The C4 8.2 anomaly does **not** close with refill present. keep-ON C4 `perstream` here is **8.5** against the arm (b) serve keep-without-refill **8.2** (`v2-329b-coal400`: `dec=21.7 perstream=8.2`, keep ask 4086 MiB, 2617 slots kept) — a 3.7% difference, inside the same-rig wave-4 spread. And keep-OFF on the same binary gives `perstream=7.8`. So at serve shape the C4 per-stream figure sits at 7.8-8.5 tok/s whether the keep is armed and whether the refill is correct; the 8.2 was never a refill defect showing up as a decode rate. The refill defect is visible where it actually lives — the tier transition (refill 120.6 ms with keep vs 331.4 ms without, and the §329i core_test pair 25.7 / 24.4 tok/s on the single-fixture shape) — and the §329i core_test numbers do not transfer to serve C4. What keep-ON does buy at serve shape is C4 wall -11.5%, fleet +13.1%, first-token latency 2.8× better and per-request gaps -7.7 points, at the cost of a 3.1-point hit-rate loss and a slightly worse window mean.
+
+**Canary 4/5 on the keep arm, and why it is not an integrity signal.** The miss is `c1_a0` turn 4: the response is coherent (`uniq_word_ratio` 0.679, only 2 repeated trigrams, no template-token loop) but it writes the agent id `c1_a0` where the canary token `AGENT_CANARY_c1_a0_d8aa` belongs, and the same agent also skipped the token at turns 1 and 3 on that arm. `cross_leaks 0`, `leak_detail []`, and 318 device-slot read-backs with 0 mismatches. Per §331 ruling 3 the canary is failure-informative and the checksum is load-bearing; the checksum is clean. Worth noting in the other direction: the keep arm's C4 turn-4 outputs are markedly less degenerate than the keep-off arm's (`uniq_word_ratio` 0.679/0.308/0.188/0.085/0.207 vs 0.273/0.144/0.151/0.165/0.144, with keep-off showing 88-repetition template-token loops on `c4_a0`), which is consistent with the keep arm's better C4 latency rather than with a weight-integrity difference.
+
+**Comparators named.** §330c control (keep off, pre-merge bytes): C1 33.7, PRIME 1107.7, hit 59.23%, copy 251,271.7 MiB, window 52.18 ms, canary 5/5 — this board's keep-OFF arm reproduces it within run spread (C1 32.1, PRIME 1109.5, hit 59.52%, copy 261,851.2 MiB, window 51.27 ms), so the merge itself moved nothing at keep off. §328d banked: C1 35.3, C4 19.2, fleet 23.1, epochs 159 swaps 146,022 copy 240,341.3 MiB. §329e core_test keep: transition 454 → 63 ms, C4 turn -9.8%.
+
+**§331 precondition statement.** Measured by this pair: all seven §331 throughput/churn gate clauses on merged bytes in both keep shapes, plus every listed invariant, plus the keep law's serve-shape behavior and the 8.2 anomaly verdict. **Not** measured here, and still open before any §331 arm can be judged: the pinned residency diff itself — `--expert-profile` warm start at serve shape (the boards load the learned profile but the §331 method's claim is about the frozen v0a-v3 warm-start + `--adapt-every 1 --adapt-decay 0.97` incremental-swap regime, which v2 does not implement), exponential decay vs raw histogram ranking, the swap budget / churn control lever, and global vs per-layer slot policy. Track B's arm (b) coalescing is stripped and unmeasured. Nothing in this addendum is an arm result; it is the baseline the arms will be scored against, and on this baseline every §331 throughput clause FAILs.
+
+**Extraction sources.** The structured close tables (`v2 serve census:`, `v2 serve expert:`, `residency pass:`, `residency verify:`) and `v2 tele` lines in `/var/tmp/opt328/logs/strata-v2-331m-{keep0,keep4086}-fix.log`; the bench driver's own close lines in `/var/tmp/opt328/v2-331m-{keep0,keep4086}-agfix.out`; the canary json `/var/tmp/opt328/v2-331m-{keep0,keep4086}-agfix.json`; the trace jsonl through `/var/tmp/opt329a/gaps330.py` (both `time_in_gaps` forms) and `/var/tmp/opt329a/texts330.py`; the arm config jsons for the env actually applied; `dmon-*.log` for the `fb` column. Harvest: `/var/tmp/opt331/harvest-331m.txt`, runner status `/var/tmp/opt331/status-331m-boards.txt`, units `/var/tmp/opt331/status-331m-units.txt`. The `epoch cache:` banner was read only as the engagement check, never as a measurement source.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

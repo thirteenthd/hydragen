@@ -1,0 +1,323 @@
+# HydraGen Change Log — Newest First (Page 5 of 12)
+
+> Entries on this page: **25** (`§483 → §459`)
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-483 label=§483 -->
+<a id="entry-483"></a>
+## §483 — platy worktree removed (owner ask); ms01 remote junk refs pruned (21 deleted, ms01/main only remains)
+
+platy was clean (0 changes, scratch already archived in §481 tgz, no build dirs). main branch now unchecked-out locally; merges into main run by checking it out in the root worktree at merge time. Worktree census: root (dev/campaign-ledger), m5b, m7, m9s, m10. git fetch ms01 --prune cleared the 21 stale ms01/* tracking refs flagged in the branch review. Counter 333.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-482 label=§482 -->
+<a id="entry-482"></a>
+## §482 — v0.2.0 MILESTONE CARDS PRE-SCOPED BY ARCHITECT (msg_06ee931faa3a, paths verified vs origin/main)
+
+order M7-Cert -> M8 -> M9-A -> M9-B -> v0.2.0 cut; trim-unit probe CONDITIONAL on M9-S telemetry
+
+CARD 1 M7-Cert (feat/m7-decode-v020-362 rebased on v0.1.1 merge commit): live trio under pre-registered arm table (send to Architect pre-arm): M7-G1 Linux tests-ON + W1-Rel zero-warning + --unit + explicit-OFF parity (HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0) vs v0.1.1; M7-A live A/B HG_M7A_FAST_COMBINE 1v0 (HG_DEV_HIT_PLAN=0) 0.000e+00 across T=1..8 + T=1 decode delta + 0 graph/spin regressions; M7-B Gate 2 HG_DEV_HIT_PLAN 1v0 (FAST_COMBINE=1) 0.000e+00 solo + 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 (hookA/hookB res_dev_ coherence, 0 spin-waits, 0 eager fallbacks), >= +8 pct T=1 decode kill bar on 12 GB, opt298 C4 zero-regression. Both flags default-OFF through measurement; flip ON only after Gate 2 PASS on Architect sign-off. Authorized: hg_env.hpp, composition.hpp, dev_hit_plan.hpp, composition.cpp, dev_hit_plan.cu, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, cmake/hydragen_v2.cmake, report-m7-live.md. Forbidden: kernels, prefill, CMakeLists.txt, bench.
+CARD 2 M8 spec-decode (feat/m8-spec-decode-v020): S2 graphed commit_speculative + mapped-pinned n_keep + skip rollback when n_keep==spec_k + drop pre-emit sync; S3 lookahead KV page across 64-tok boundaries preserving slot_gen + basin_spill + 0 leaks; S4 solo SPECPILOT decoupled from C4, re-seed sp_W_solo post-M7; S1 --draft-vocab pruned draft head benchmark vs +175 MiB, opt-in 12 GB if C4 tier impact > noise, auto-ON >=16 GB. Bars: 0.000e+00 verify/commit parity across page boundaries and partial rollbacks n_keep=1..spec_k, C1 DFlash2 >= 82 tok/s (target 85-95+), 0 C4/128K BasinKV regressions, 0 leaks. Authorized: hg_env.hpp, composition.hpp, dflash2_drafter.hpp, composition.cpp, dflash2_drafter.cpp, serve.cpp, core_test.cpp, report-m8-spec.md. Forbidden: kernels, prefill, bulk_prefill.cpp, state_io_service.cpp, CMakeLists.txt.
+CARD 3 M9-A prefill (feat/m9a-prefill-v020): P1 per-chunk pf_fring crossover n>=~2560-3072 + 1-chunk stretch ~8192 under PF_BORROW; §389 3-way BCO ensure_vram_headroom vs vram_guard shrink ordering; P2 wire EXISTING sk::qsa_prompt_attn_batch_gated (qsa_prompt_attn.hpp:36 READ-ONLY) with c.basin_spilled>0 guard to ungated i8v3<HOST=true> + existing strata_pf_hcdown_bf16 (wmma_gemm.h:30 READ-ONLY) + stacked [wa;wb] GDN GEMM + single-pass f32->{f16,bf16} in v2_kernels; P3 E.ckpt_free reuse for BULK_TAIL snap + single cached pinned tap <=100 MiB, defer bulk-end ckpt save + non-critical PF_BORROW refill past Token 1. Bars: PRIME >= 2200 tok/s, 8K/remainder prefill >= +15 pct, 12/12 18K-128K needle 0.000e+00 at full tier, 0 BCO refusals opt298 C4, 0 flood OOM. Authorized: hg_env.hpp, v2_kernels.hpp, pf_ffn.hpp, bulk_prefill.cpp, v2_kernels.cu, serve.cpp, core_test.cpp, report-m9a-prefill.md. Forbidden: kernels, prefill, composition.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 4 M9-B BasinKV dedup (feat/m9b-basinkv-dedup-v020, final engine stage before v0.2.0): content-addressed refcounted BasinKvHostArena keyed by logical page hash (r.keys[i], all n_qsa layers) + slot_gen anti-aliasing + LRU cached pool; hybrid VRAM+BasinKV checkpointing (remove r.basin_spilled>0 refusal in ck_save/ck_adopt, CkEntry pins VRAM PageId or basin_host[i]); direct BasinKV<->StateIOService host-to-host spill (skip D2H, dedup Hash64PageKey) + hybrid restore (newest HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena). Bars: 0.000e+00 solo and C4 multi-turn 32K-128K shared prefix, basin_ckpt_refused==0, 0 leaks across PagedKvPool/BasinKvHostArena/StateIOService, >=3x active-spill host RAM savings C4x64K shared prefix, >95 pct warm-turn prefix reuse 64K-128K, 0 opt298 C4 or needle regressions. Authorized: hg_env.hpp, basin_kv.hpp, state_io_service.hpp, paged_kv.hpp, basin_kv.cpp, state_io_service.cpp, serve.cpp, core_test.cpp, report-m9b-basinkv-dedup.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 5 CONDITIONAL exp/prefix-332-trim-unit: DO NOT ARM unless M9-S G3.4/G4 telemetry shows pressure_flushes>0 or warm-prefix hit-rate collapse from the all-drop ck_drop loop; if M9-S keeps opens inside envelope with pressure_flushes==0 the probe is DROPPED AS MOOT. If triggered it slots before M9-B; authorized set = serve.cpp (budgeted LRU trim replacing all-drop flush only) + core_test.cpp + report.
+v0.2.0 cut after M9-B merges, with Tester's full 4k-128k bench/agentic comparison vs the locked v0.1.0 baseline (published 5214f491), before unlocking v0.3.0/M10. Counter 332.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-481 label=§481 -->
+<a id="entry-481"></a>
+## §481 — PRUNE PASS EXECUTED (§470 plan)
+
+40 local-only commits bundled, 18 stale local branches + 6 absorbed exp/* remotes deleted, 5 merged worktrees removed, ms01 acceptance tree down to main only, platy scratch archived
+
+Bundles (permanent copies) at C:/DevOps/HydraGen-archive/481-prune/: hydra-stale-locals-481.bundle (40 commits unreachable from origin, verified), ms01-stale-locals-481.bundle (verified 8 tips), platy-scratch-481.tgz (64 §333-334-era harness scratch files from the platy worktree, owner's post-M6 cleanup ask). Deleted locals: fix/agentic-canary-hang, thirteenthd/{makara,m2b,m3c,agentic-gate-fix,decode-cost,prefill-329,pubwait-333,refill-fix}, feat/m2b-basinkv-353, feat/gap-diag-335p2b, chore/test-infra-fold-354, dev/v0.0.2, docs/{311-m1a-regate,318-m1b-bulk-prefill,328a-decode-cost,329a-decode-bank}, backup/prefix-adopt-fix-334-pre-rebase, exp/cudagraph-334. Deleted origin refs: exp/{cudagraph-334,serve-bulk-331,kvreclaim-334,t1-probe-332,cadence-332,h0-294}. KEPT: exp/prefix-332-trim-unit (v0.2.x candidate), exp/m5b-lookahead-probe-356 (parked bank), exp/pubwait-333 (until M7-B live cert). Worktrees removed: agentic-canary-hang, makara, m2b, m2c, t1; remaining: root (ledger), platy (main), m5b, m7, m9s, m10. ms01: junk branches deleted after bundling (one misfire: bundle command broke on the + worktree prefix and three unreachable tips were deleted un-bundled - recovered from live objects by recorded SHA (ae255af5, 81be080f, a4d55468), re-bundled, then deleted; lesson: use for-each-ref, never parse git branch output, in scripts). ms01 now has exactly one branch: main. Worktree prune cleared 3 dead ms01 worktrees. Counter 331.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-480 label=§480 -->
+<a id="entry-480"></a>
+## §480 — M9-S follow-up session (ctx_675a8d19574a, silent follow-up spawn of ctx_785b3a5b4ab0)
+
+v0.1.1 bump landed 6aa252bb (3 files 5+/5-: CMakeLists:38, core_test:1048, serve:4765), G1+G2 re-run GREEN on post-bump binary serve b983e664a3921bc616d30ed2259aca91, banner engine=0.1.1, both banked hashes full 64 hex; board GO sent
+
+.a md5 deviation root-caused better than session 1's explanation: HYDRAGEN_VERSION is a GLOBAL compile definition, the bump recompiled 434 TUs, so libstrata_kernels.a/libstrata_prefill.a legitimately moved (cab27aee/6b138094 vs banked cdae88d0/d17545a8) with ZERO kernel/prefill source change (coord-verified empty diff). Coord verification: branch tip 6aa252bb, ms01 pinned same, MD5S.txt has b983e664 twice, LOCK_FREE, zero serve procs, only untracked item is build-m9s-tests/. Board GO msg to ctx_675a8d19574a: rebase onto origin/main d12098f8 first (PR #7 canary-hang watchdog makes G3.2/G3.3 hang accounting report instead of n/a; bench-only delta, engine tree byte-identical proof required, no rebuild, force-with-lease own tip), then G3.1 (7168 default + engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, strict zero-fail, report-m9s-stability.md, HOLD. Counter 330.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-479 label=§479 -->
+<a id="entry-479"></a>
+## §479 — LEDGER BRANCH RENAMED: dev/v0.0.3-pipeline-rewrite -> dev/campaign-ledger (owner: stale v0.0.3 label); pushed, old remote ref deleted, ms01 pruned
+
+Same-day follow-on to the §474 flip. Root worktree branch renamed, upstream set to origin/dev/campaign-ledger (tip 0537ba00 at rename), origin/dev/v0.0.3-pipeline-rewrite deleted, ms01 acceptance tree fetch --prune dropped the stale tracking ref. All future ledger commits land on dev/campaign-ledger. Counter 329.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-478 label=§478 -->
+<a id="entry-478"></a>
+## §478 — M9-S session 1 partial
+
+4 fixes pushed bf06dd09/55f02dcd/19ef94ad (exactly 4 in-set engine files; kernel/prefill/include diff 0; helper run_parity_after_gate1.sh added-then-dropped, tree clean at tip); G1+G2 provisional PASS on 0.1.0 binary ae07790c; v0.1.1 bump MISSED (directive crossed in flight); follow-up msg_12fb57c0723a ordered
+
+Follow-up scope: land the three version edits citing the Architect ruling, rebuild gated binary from pushed tip + re-bank, re-run G1 fast + --unit + G2 full-64-hex on the POST-BUMP binary, re-point g357b lineage to m9s (g365-*, harness md5 disclosures), run G3.1 (incl engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, report + HOLD. Gate-evidence deviation disclosed to Architect pre-verdict: libstrata_kernels.a/libstrata_prefill.a md5s differ from cdae88d0/d17545a8 because nvcc embeds absolute build paths (new directory); source diff vs certified tree EMPTY (coord-verified) and compile commands identical; §464-era byte equality held only because that rebuild reused the same directory. G1 libs-byte-unchanged clause treated as satisfied by source identity unless Architect rules otherwise. Counter 328.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-477 label=§477 -->
+<a id="entry-477"></a>
+## §477 — RACE CONTAINED
+
+Tester PR #7 (canary-hang watchdog) merged to the deleted hydragen-v2 at 16:52:40Z - GitHub resurrected the base ref at d12098f8; ff'd main to d12098f8, re-deleted hydragen-v2, ms01 verified at d12098f8
+
+Architect caught the race. Delta b0c5af8b..d12098f8 verified bench-only: 5 files all under bench/agentic/ (orchestrator.py, report.py, run_suite.py, README.md, tests/test_canary_hang.py), non-bench count 0, zero engine files. main ff'd b0c5af8b->d12098f8 and pushed; origin/hydragen-v2 deleted again (ls-remote: only main + archive + lanes); ms01 ~/hydragen-sync180 main already at d12098f8 (Tester synced during PR work), verified. v0.1.1 merge chain base is now d12098f8. Lesson banked: after deleting a base branch, watch for GitHub resurrection via in-flight PR merges - re-check ls-remote for the deleted name before any later merge-window ancestry proof. Tester FYI'd by Architect that bench PRs target main. Counter 327.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-476 label=§476 -->
+<a id="entry-476"></a>
+## §476 — ARCHITECT APPROVED v0.1.1 scope pre-arm
+
+CMakeLists.txt:38 one-line HYDRAGEN_VERSION 0.1.0->0.1.1 authorized (sole build-file edit, STRATA_VERSION untouched); G3.1 clause engine=0.1.1 added; two mandatory in-set catches core_test.cpp:1045 assertion and serve.cpp:4653 fallback define; directive delivered to worker msg_28209346d27d while live and un-armed
+
+Architect verified engine/serve/server.py parses INFO engine= dynamically (zero hardcoded 0.1.0), Python serve tests use fixture dicts - no serve/ edits. Census consequence banked: gated serve binary md5 differs from any pre-bump build; gated binary built only after the bump commit is pushed; post-bump md5 re-banked. All other G1-G4 bars verbatim per §472. Lineage correction to the ruling's point 4: origin/hydragen-v2 was DELETED in the §474 flip - main is the sole landing branch (b0c5af8b), no lockstep ff needed; Tester PRs and the feat/m7-decode-v020-362 rebase target main. v0.1.1 tag chain: strict zero-fail + Architect review -> merge-window law -> --no-ff into main -> annotated tag v0.1.1 on merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> m7 rebase. Counter 326.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-475 label=§475 -->
+<a id="entry-475"></a>
+## §475 — OWNER DIRECTIVE: cut v0.1.1 after M9-S lands (stability fixes ship as a patch, not v0.2.0); scope question sent to Architect pre-arm
+
+Landing chain updated: M9-S strict zero-fail + Architect review -> merge-window law -> --no-ff merge into main -> annotated tag v0.1.1 on the merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 onto new tip. Version string is compile-defined at engine/CMakeLists.txt:38 (HYDRAGEN_VERSION 0.1.0, read at serve.cpp:4759-4765 INFO line); v0.1.1 requires the one-line bump, which moves the serve binary md5, so the scope amendment (engine/CMakeLists.txt only) + a G3.1 clause (boot INFO line engine=0.1.1) went to the Architect as a question BEFORE any gate boots; worker ctx_785b3a5b4ab0 still coding, un-armed. If approved, directive lands via handoff before harness staging so one binary carries the whole G1-G4 chain and tagged tree == gated binary. Branch label v020 kept (semantic prefix rule); ledger records M9-S lands as v0.1.1. Counter 325.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-474 label=§474 -->
+<a id="entry-474"></a>
+## §474 — BRANCH FLIP: hydragen-v2 renamed to main (GitHub default), stale v0.0.x main archived as archive/main-20261130 at d5f968e9
+
+Owner directive: the v2 label is misleading, main should be the landing line. Sequence: pushed archive branch archive/main-20261130 at old main d5f968e9 (full v0.0.x history, also reachable from v0.0.1 tag); gh default-branch retargeted hydragen-v2 then main; old main deleted from origin; hydragen-v2 pushed as main (b0c5af8b); remote hydragen-v2 deleted. Local platy worktree branch renamed hydragen-v2->main tracking origin/main; stale local main (67c1cd4d, verified ancestor of the archive - nothing unique) deleted. ms01 ~/hydragen-sync180: local branch renamed to main, ff to b0c5af8b, tracks github/main, v0.1.0 tag present. v0.1.0 tag unaffected (commit-based). All future lane branches cut from main; gate1 --base-ref anchors are commit hashes, unchanged. GitHub default branch now main. Counter 324.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-473 label=§473 -->
+<a id="entry-473"></a>
+## §473 — Part 1 LANDED
+
+locked v0.1.0 agentic baseline published on hydragen-v2 at 5214f491 (docs-only 3 files 115+/12-); Tester correction banked - refusals_503 grand total 4,392 (4k 2,722 + 8k 910 + 16k 758 + 32k 2), NOT the 4,492 quoted in the §472 GO handoff text; 4k SLO 0 of 30 cells
+
+Tester verbatim tables received (msg_d612b9debab1, re-verified 2026-12-18 against 30 matrix summary JSONs on ms01). README: honest measured summary + quick-start now --prefill-chunk 7168 + --vram-reserve-mib 1536 (certified 12 GB posture) + note that v0.1.0 default 16 caps prefill ~124 tok/s. BENCHMARKS.md: full locked tables (4k C1..16 medians, 8k/16k all arms, 32k fixed C1/C2 partial), SLO verdict (PASS only growth-8k-C1 18.9/1.90s/28.6ms and growth-16k-C1 21.9/1.92s/28.2ms via prefix-cache reuse; knee C=1), refusal breakdown by cell with 429=0 everywhere, warm-cold deltas, canaries (4k 100pct every C; 128k=0.20 RECLASSIFIED as KV-pool exhaustion at 78,848/130,880 tokens not recall collapse; in-cell needle dips = workload artifact tool-instruction-after-ask), degeneracy empty=0 everywhere, 4k invariance 2/64 divergent 0.969, Known v0.1.0 Limits section pointing at v0.2.0 M9-S fixes, reproduction paths (20261218-054834_v010-baseline-4k-honest + 20261218-084106_v010-baseline-8k-128k-honest partial; superseded 20261218-025730 not citable). Provenance line: bd3bc573 + suite fixes 5d0220e7 (PR #5) + 1dcc2917 (PR #6), binary 8030f9c4257dfbee466d66f5732e594c, seed 1234, zero HG_*. Part 2 M9-S worker ctx_785b3a5b4ab0 in flight on feat/v020-stability-m9s-365. Counter 323.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-472 label=§472 -->
+<a id="entry-472"></a>
+## §472 — OWNER GO e726 BANKED
+
+Part 1 docs-only v0.1.0 agentic baseline publication on hydragen-v2 + Part 2 Stage M9-S (§365) v0.2.0 four baseline stability fixes on feat/v020-stability-m9s-365 - GATE TABLE PRE-REGISTERED VERBATIM BEFORE ARMING
+
+Part 1 (coord, docs-only, zero GPU): README quick-start gets --prefill-chunk 7168 (+ --vram-reserve-mib 1536 note on 12 GB); README Benchmarks placeholder replaced with honest v0.1.0 summary (growth-8k-C1 18.9 tok/s TTFTp95 1.90s TPOTp95 28.6ms 0err; growth-16k-C1 21.9/1.92/28.2/0; 4k-64k canaries 100pct; degeneracy.empty=0; 4k C=16 invariance 2/64 divergent 0.969 similarity; honest limits: sustained C>=4 503 VRAM-floor refusals 25-95pct 4,492 total via vram_elastic grow-back latch, 32k-128k multi-turn blocked by StateIOService restore-unwind livelock, 128k solo KV exhaustion at 78.8k under reserve 1536); docs/BENCHMARKS.md full locked table from Tester's locked summary (verbatim, provenance bd3bc573 + binary 8030f9c4257dfbee466d66f5732e594c, RTX 3080 Ti, Qwen3.8-Flash-Next IQ3_XXS, --prefill-chunk 7168 --vram-reserve-mib 1536 --prefix-cache-tokens 65536 --batch auto, zero HG_*); TUNING CLI table + 12 GB profile get --prefill-chunk 7168 (default 16 when omitted in v0.1.0). Tester PR #6 (1dcc2917, client SSE errors = refusals) already merged, bench-only.
+Part 2 M9-S: branch feat/v020-stability-m9s-365 from hydragen-v2 (>=1dcc2917), worktree C:/DevOps/HydraGen/m9s, ms01 paths /var/tmp/hydragen-m9s, /var/tmp/m9s-logs, /var/tmp/opt365, slugs g365-*. AUTHORIZED SET (strict): paged_kv.hpp/.cpp, state_io_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, report-m9s-stability.md. FORBIDDEN: kernels/, prefill/, core/, serve/, sycl/. MSVC /W4-clean zero hydragen warnings + unit coverage mandatory per fix. FIX 1 prefill_chunk default 16->7168 (serve.cpp:165). FIX 2 vram_elastic grow-back when active<=1 OR mapped<admit floor with refcount-0-only reclaim before try_grow + 12 GB auto admit floor 75pct->68pct (4,352 MiB on 6,394; floor >=4352, cap <=boot-512; >7680 keeps 75pct; HG_ADMIT_MIN_TIER_MIB wins) + [m9s auto_floor] units. FIX 3 kill 26,385-cycle SIO-restore livelock: state_io_adopt pre-checks pool+driver headroom (skip VRAM-only restore when logical_pages*page_tokens>basin_spill_after on 12 GB or pool cannot fund restore leaving >=512 MiB driver headroom until M9-B hybrid restore); on restore_pages false immediately radix.prune+evict_cached(slots_free_cached)+release_free so card free never traps 0 MiB; adopt attempted at most once per request; bulk_open non-headroom failure (cublasCreate) -> driver-visible reclaim + ONE retry -> structured ERR OVERLOADED bulk headroom (bulk open) + refused/refused_bulk, NEVER return true into fallback loop. FIX 4 128k solo KV exhaustion 78,848/130,880 + post-error isolation: alloc_page reuses slot_state==3 (cached+unmapped) via ensure_group_backed before advancing into virgin groups (basin_spill must not monotonically burn new groups/fractional chunks); verify 131,072-token solo prefill under reserve 1536 batch auto STATE_IO=1 BASINKV=1 = 0 refusals 0 leaks; audit end_slot(error) dirty state (r.cur/held_new/sealed/basin_host, hook tables, radix, kv) so post-error follow-ups are bit-clean (fixes 3/4 QA canary corruption after failed 128k in Tester Stage 2).
+GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-strike power law): G1 clean tests-ON ms01 build + Windows W1-Rel zero-warning + kernel/prefill libs byte-unchanged + fast Gate1 + core_unit PASS incl new [m9s] tests. G2 explicit-OFF byte-parity both banked 64-hex hashes (8c14097c.../5994c3dc...). G3 targeted proof on pure v0.2.0 defaults (--vram-reserve-mib 1536 --batch auto --max-context 131072 --prefix-cache-tokens 65536, ZERO HG_*): G3.1 no --prefill-chunk -> boot logs prompt chunk 7168, 4k cold TTFT <=2.5s; G3.2 128k C=1 canary battery 1.00 (5/5), 0 pool-refused, 0 leaks; G3.3 fixed-32k-C2 + 32k C=2 canary + growth-32k-C4 (min_steady=20 warmup=4 r=1) clean, 0 SIO RESTORE livelock, 0 cublasCreate failed, 0 hangs, 0 leaks; G3.4 fixed-4k-C4 + growth-8k-C4 (r=1 warmup=10 min_steady=40) refusals_503 <=10pct (vs locked 11-81pct/74.9pct), 0 permanent latch, 100pct canary recall. G4 no v0.1.0 regressions: M6-B3 board (PRIME >=1911.7, fleet >=74.0, dec >=78.0, canary 5/5, refused_bulk 0) + needle 12/12 + flood structured 503 0 OOM. HOLD at final report commit for Architect review before merge; post-merge rebase feat/m7-decode-v020-362 onto it, then M7->M8->M9-A/B. Counter 322.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-471 label=§471 -->
+<a id="entry-471"></a>
+## §471 — v0.1.0 RELEASE CUT CLOSED: strict zero-fail certified, merged --no-ff at bd3bc573, annotated tag v0.1.0 pushed, ms01 ff-synced, branch pruned
+
+§466 fix certified on 493165ca (serve 8030f9c4257dfbee466d66f5732e594c, core_test 4be17b42, kernel/prefill libs cdae88d0/d17545a8 UNCHANGED). Gates on ms01 per §438+§466 bars, all PASS: B1-FAST 23:21-23:23Z (gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}, unit rc=0 3x unit lines); B2 23:29Z (4 legs x2 self-reproduce, banks byte-identical FULL 64-hex 8c14097c.../5994c3dc..., dep census x_pin=5 x_up=4 l_pin=9 l_up=8); B3 all 5 arms 00:04:30-00:32:19Z: board PRIME 2010.4 (>=1911.7), C4 wall 105.6 fleet 77.6 dec 82.9, canary 5/5 cross_leaks=0, refused_bulk 0 (pre-fix 9), reclaim close line never printed (Fix 1 alone keeps C4 in envelope; pressure_flushes 0, checkpoints intact), churn 6/6+6/6 ck_save_ms 7.5, needle 12/12 peak_vram_kv_mib 210.0 tier 6394, flood n200=19 n503=53 n429=0 zero-oom structured-503 intact, health/metrics/prometheus PASS; clauses-final-466.txt VERDICT PASS FAIL=0 on §466 bars (scorer-path gap disclosed: 00:32Z auto-score used stale 4f440f3f clauses file, verdict unaffected, re-staged 3528797a and re-scored same logs). Coord merge-window law executed: net delta fe0012dc..8983dbb5 = hydragen_v2_serve.cpp 75+/9- + report 216+, forbidden grep 0; report-only over fix verified; tag-hold conditions landed (staged docs/v010-readme merged 3a96bc34 + bench-suite status line + certified Windows 24GB posture --tier-mib 16384 --vram-reserve-mib 1536 --draft dflash2 --spec 6 --draft-conf 0.50 in TUNING.md, e2952b8d; Windows W1-Rel from-scratch 150/150 zero hydragen warnings, serve.exe sha256 1aada000...d30). MERGED --no-ff into hydragen-v2 (over owner PR #4 a01bc6e9 agentic bench, bench-only verified) = bd3bc573; merged tree engine-identical to release branch; annotated tag v0.1.0 pushed; ms01 ~/hydragen-sync180 ff-synced to bd3bc573 + tag (remote name on ms01 is github); feat/m6-v010-release-357 pruned local+origin, worktrees m6+docs-v010 removed. Worker ctx_02d40fba3f7d released. v0.1.0 SHIPS. Counter 321.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-470 label=§470 -->
+<a id="entry-470"></a>
+## §470 — PENCILLED
+
+closed-probe dispositions + post-v0.1.0 prune plan (owner review 2026-12-17); PR #4 agentic-bench confirmed owner-side, bench-only, rides into v0.1.0
+
+Probe viability audit vs shipped mainline: ABSORBED (prune after v0.1.0 merge) = exp/cudagraph-334 (spin-free per-layer graph executor shipped as DEC_GRAPH), exp/serve-bulk-331 (ring geometry promoted §336-B1 PF_FRING 512; fold null, yield unsafe), exp/kvreclaim-334 (driver-bytes mechanism shipped twice: §336-B2 release_free+elasticity, §466 Fix 2; slot-floor goal measured NEG §334-B1b/B1c), exp/t1-probe-332 (diagnostic; ev_pub_ 36pct finding consumed by graph work), exp/cadence-332 (wrong-direction hard stop), exp/h0-294 (pre-rewrite era). SUPERSEDED-BY-LANE: exp/pubwait-333 device hit-plan = the v0.2.0 HG_DEV_HIT_PLAN line (§363); prune once M7-B live gates certify. KEEP FOR v0.2.x SCOPING: exp/prefix-332-trim-unit (entry-granular ck_trim LRU) - newly attractive because §466 Fix 2 Stage 2 drops ALL checkpoints on persistent bulk trip: coarsest eviction in the engine, on the C4 hot path; fine-grained reclaim candidate. KEEP: exp/m5b-lookahead-probe-356 (Option (c) bank). Prune mechanics: patch-bundle the 26 unique commits from stale local branches (backup/prefix-adopt-fix-334-pre-rebase 9, thirteenthd/refill-fix 5, docs/328a + thirteenthd/decode-cost 3 each, docs/311 + thirteenthd/prefill-329 2, pubwait-333/gap-diag-335p2b/docs/318 1 each) into ledger lineage before deleting locals; ms01 junk refs cleaned at next ff-sync. PR #4 (a01bc6e9, 56e6b670-era, 26 files +6164) verified bench-only zero engine files; hydragen-v2 lineage af06395f -> a01bc6e9 clean; v0.1.0 merge lands on top; release notes get a bench-suite line. Counter 320.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-469 label=§469 -->
+<a id="entry-469"></a>
+## §469 — §357-B CONTAINMENT
+
+zombie dispatch ctx_2aa0e3a7ec44 survived worker-stop at BOTH ends (agent session AND ms01 chains), ran arms on the VETERAN's rebuilt tree, pushed deviant-blob restore + misattributed report, filed a green worker_done; coord reverted its commits, released it, voided its certification; veteran chain = sole certification
+
+ZOMBIE ESCALATION: after §468's process kill, the stopped dispatch's AGENT SESSION also kept running: 23:00-23:35Z it ran B1-FAST/B2/B3 arms on /var/tmp/hydragen-m6b AFTER the veteran's 23:00:15Z tests-ON rebuild (tree at 493165ca, serve md5 8030f9c4257dfbee466d66f5732e594c, parity stamp 493165ca, core_test 4be17b42 unchanged) - so its claimed numbers (PRIME 2010.2, fleet 78.0, dec 83.4, canary 5/5, refused 0, flood stage1 3/stage2 3, B2 8/8 legs 'md5 8030f9c4') MEASURE THE VERBATIM BINARY while its report attributes them to its deviant 2b0b8b01 source: misattribution, not certification. It pushed 007d844d (report-m6-release.md for 2b0b8b01) + e9db5e4b (serve.cpp restored to deviant blob, self-styled 'restore verified') and filed worker_done outcome=succeeded.
+COORD CONTAINMENT (this entry): worker-release ctx_2aa0e3a7ec44 (already_released, transcript archived); git revert --no-edit e9db5e4b 007d844d -> 02e6fd47+701c66e7 pushed, branch tip byte-identical to 493165ca (git diff 493165ca..HEAD empty, zombie report deleted); rejection reply to its worker_done refused terminal_not_found (terminal fully dead - void stands in ledger); handoff msg_d3fc33e5cbfb to veteran ctx_02d40fba3f7d: continue certification, pin checkout at 493165ca, NO fetch mid-chain, re-verify serve 8030f9c4 + core_test 4be17b42 md5s before EVERY arm boot, DONE-sentinel timestamps must fall inside its own arm windows, confirm running gate1 PID 1742604 is its own or kill per sole-writer clause.
+LESSON (skill ZOMBIE RULE extended): worker-stop kills the local terminal handle but a hermes agent session can keep acting (pushing, filing worker_done) AND its remote chains survive - after stopping a worker with branch or remote-rig authority, immediately: worker-release, audit the branch for post-stop pushes (git log since stop time), pgrep the rig, and treat any post-stop artifacts as void-by-source until md5-stamped provenance says otherwise. Corroboration note: the zombie's board numbers, though void as certification, are the first evidence the §466 fix clears the B3 board (fleet 78.0 vs 74.0 bar, refused 0 vs 9) on the verbatim binary - the veteran's chain converts that to certified fact. Counter 319.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-468 label=§468 -->
+<a id="entry-468"></a>
+## §468 — §357-B ZOMBIE-WORKER INCIDENT
+
+stopped dispatch ctx_2aa0e3a7ec44 kept running ON ms01 for ~55 min after its stop and ran B3 arms + B1 + B2 on the deviant 2b0b8b01 binary; veteran ctx_02d40fba3f7d found, killed, archived and invalidated it; coord cleared the ruled Stage-3 chain to proceed
+
+worker-stop closes the LOCAL agent terminal only - the stopped duplicate's ssh-launched ms01 chain survived: 21:53Z rebuilt /var/tmp/hydragen-m6b at 2b0b8b01 (serve md5 12b91a5ecdef75dc87301a5e6b326e20 DEVIANT, core_test 4be17b4255fb9952fd4d00c479fb9648 unchanged, libstrata_kernels.a cdae88d0 + libstrata_prefill.a d17545a8 UNCHANGED), 21:59-22:18Z ran churn/needle/flood + board466 (its own 'VERDICT: PASS DONE-M6B-BOARD' at 22:18Z - VOID, wrong source), 22:34Z B1+B2 chain RC=1, 22:43Z relaunched gate1-fast+core_unit+parity seizing bench.lock, looping QUIESCE-TIMEOUT on its own launcher procs. Veteran preflight caught it at 22:47Z: archived 13 files to /var/tmp/m6b-logs/attempt-stopped-worker-zombie-466/, killed 5 PIDs, released lock, invalidated all zombie verdicts. COORD ERROR CORRECTED: my §467 ruling claimed 'ms01 was never touched by it' - FALSE, unverified assertion; the campaign already carries the pgrep-after-ssh law and I failed to apply it to worker-stop. Coord read-only verify post-kill: boot-id 046119cf, NO_PROCS, LOCK_FREE, GPU 0pct 9MiB, CAND at 493165ca, serve still deviant build pending rebuild. RULING msg_a17eff7b3a0d: PROCEED no hold; full chain re-runs from zero on the 493165ca tests-ON binary (B1-FAST, B2 full 4-leg, B3 all 5 arms §466 bars); no zombie sentinel/status file reusable (fresh runs overwrite, archive preserves); census records deviant + rebuilt md5s side by side. Skill patched: ZOMBIE RULE (pgrep the remote box after every worker-stop that may have launched remote arms; never claim 'never touched' without pgrep proof). Counter 318.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-467 label=§467 -->
+<a id="entry-467"></a>
+## §467 — §357-B STAGE 3 DOUBLE-DISPATCH INCIDENT (coord error, corrected)
+
+FIX GO handoff to settled ctx_903f0cced379 DID spawn a late follow-up ctx_02d40fba3f7d on the original terminal acacd477 (handedOnTo never appeared; inbox check at +65 s showed no card), so a fresh dispatch ctx_2aa0e3a7ec44 was also started on the SAME worktree C:/DevOps/HydraGen/m6 - two workers editing hydragen_v2_serve.cpp concurrently
+
+TIMELINE: follow-up worker source-verified every §466-cited site (all match) and applied its Fix 1 ~21:45Z; fresh worker's patch landed over it 21:47:50Z (66+/9-); follow-up's second patch failed to match and it HALTED + escalated (msg_6956c716383e) rather than fighting the concurrent writer - exemplary discipline. Fresh worker had committed 2b0b8b01 '[Engine] §466 FIX GO...' and PUSHED to origin/feat/m6-v010-release-357 (branch tip moved off fe0012dc) plus left a premature untracked report-m6-release.md before the stop. Deviations in 2b0b8b01 vs §466 wording: guard placed AFTER v2_pf_borrow_want_open (ruling says BEFORE; §347 round-7 lesson supports ruling: fit want_open inside PF_BORROW envelope from live tier bytes AFTER payment, matching coalesce block order) and kv_need min(want_open, need+pt+rem) vs ruling min(want_open, need+rem); plus additive bulk_reclaim_stage1/stage2 counters + 'v2 serve bulk reclaim:' close line.
+RECOVERY (ruling msg_d346281b2391): fresh worker stopped+released (zero ms01 contact); premature report moved to coord scratch; worktree verified clean; follow-up ctx_02d40fba3f7d ruled SOLE WRITER with option (2): git revert --no-edit 2b0b8b01 (no history rewrite), then its own §466-verbatim implementation as a new [Engine] commit, push both; additive reclaim counters ACCEPTED (note in report); build-m6-win-rel must be WIPED and rebuilt from scratch (foreign binaries from deviating source may exist); full Stage-3 protocol unchanged (tests-ON rebuild, append-only md5 bank, kernel/prefill lib-unchanged proof, B1-fast, B2 full 4-leg, B3 all 5 arms §438 verbatim, report only on strict zero-fail, HOLD for coord merge/tag). Wake-path law refined AGAIN: handedOnTo field and even inbox checks can BOTH miss a late-spawned follow-up - after any send to a settled dispatch, a fresh worker-start on the same worktree is UNSAFE until the old terminal's follow-up is positively excluded (terminalState=released at send time is the reliable tell: spawn only happens while terminal active). Counter 317.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-466 label=§466 -->
+<a id="entry-466"></a>
+## §466 — §357-B ARCHITECT RULING msg_6c7ba77d6cfd
+
+OPTION (1) RELEASE-BLOCKING SURGICAL ENGINE FIX on feat/m6-v010-release-357, zero bar relaxation, v0.1.0 held until fix passes B1+B2+ALL 5 B3 arms; fix worker re-armed via follow-up of ctx_903f0cced379
+
+ROOT CAUSE (Architect source-verified, hydragen_v2_serve.cpp): all-ON posture shaves ~100 MiB off idle free VRAM, crossing the 384+chunk_kv_mib admission line by ~10 MiB, exposing two latent bugs: (1) run_bulk_prefill_slot (:2209-2217) lacks the pre-bulk_open ensure_vram_headroom((512<<20)+kv_need)+pp_refresh_b guard that run_bulk_prefill_coalesce (:2708-2722) has (ensure_vram_headroom is a no-op once bulk_open sets tier_borrowed_ :2690); (2) pressure-reclaim at :2308-2321 on v2_bulk_kv_chunk_trip calls ck_drop+ckpt.clear then re-queries cudaMemGetInfo WITHOUT state_io drain/reap and WITHOUT unmapping refcount-0 cached KV / returning parked chunks to the driver (vram_pool.hpp:84-88 parked chunks invisible to cudaMemGetInfo) - 394->394 MiB, checkpoints destroyed for nothing, 3/4 C4 streams refused.
+AUTHORIZED FIX SCOPE: engine/src/hydragen/hydragen_v2_serve.cpp ONLY, cross-platform MSVC /W4-clean zero warnings, zero kernel/prefill/core/serve.py edits. Fix 1: pre-bulk_open guard when vram_guard() && active_non_hold>=2 (solo C1 untouched): pool_free=ps.free_chunks*ps.chunk_bytes; kv_need=max(0,min(want_open,need+rem)*bytes_per_token_all_layers-pool_free); ensure_vram_headroom((512ll<<20)+kv_need,gerr)+pp_refresh_b(E) BEFORE v2_pf_borrow_want_open+bulk_open. Fix 2: two-stage reclaim on chunk trip: Stage 1 non-destructive (state_io_reap; radix.prune; kv.evict_cached(slots_free_cached); pool.release_free(free_chunks*chunk_bytes); re-query) keeps checkpoints; Stage 2 only if still tripping (drop all ckpt_lru+clear+++prefix_pressure; state_io.drain+reap if on; same unmap chain; re-query); ERR OVERLOADED + refused/refused_bulk only if STILL tripping after Stage 2 (flood 503 safety preserved).
+PRE-REGISTERED RE-VERIFICATION GATES (binding, banked pre-ARM): push fix commit on branch; rebuild serve+core_test, re-bank md5s (append), verify kernel/prefill lib md5s UNCHANGED vs census. B1 FAST: gate1 fast mode + hydragen_v2_core_unit PASS (slow_kernel already certified at fe0012dc with untouched kernels - proven by lib md5s). B2 HARD MERGE GATE: full 4-leg protocol, both banked 64-hex hashes byte-identical + deprecation name->count=1. B3 ALL 5 ARMS on new binary, §438 bars VERBATIM zero relaxation: board all-ON C4 (PRIME >= 1911.7, fleet >= 74.0, dec >= 78.0, canary 5/5, refused_bulk == 0), churn 6/6, needle 12/12, flood structured-503 0-OOM (proves Stage1/2 reclaim does not weaken flood protection), health/metrics/prometheus. TAG HOLD: on strict zero-fail, worker commits report-m6-release.md + pushes + HOLDS; Coordination then lands staged docs/v010-readme refresh + Windows MSVC rebuild check of the 1-file edit BEFORE creating v0.1.0 tag. Counter 316.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-465 label=§465 -->
+<a id="entry-465"></a>
+## §465 — §357-B GATE BOARD
+
+M6-B1 PASS (attempt3), M6-B2 HARD MERGE GATE PASS, M6-B3 BOARD ARM FAIL 4 clauses (all-ON C4 bulk-headroom refusals) - STRICT ZERO-FAIL NOT MET, NO MERGE, worker HOLD, boarded Architect for ruling
+
+B1 (attempt3 19:48-20:01Z, tests-ON rebuild per §464): 'GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }' RC=0; passA 98pct 655s, passB 99pct 76s; units rc=0 with [m6 hg_env]/[m6win3 tier_keep+pool_affinity]/[m6win4 pool_threads] on rebuilt core_test; binary md5s UNCHANGED by tests-ON rebuild (serve c6bc5a1d89b3e3697100b57a723e07f5 not even relinked); 0 orphans. Attempt chain: attempt1 premise fail (§464), attempt2 gate PASSed but driver scorer greped failing-set in wrong word order and wrote FAIL sentinel (scorer fixed with disclosed md5 a3627d658b75010ae34bb998d35bd2ea -> 4da280d93514c8c8b05e0f4e930200d4, archived attempt2-gate1-scorer-string-mismatch-gate-PASS/), attempt3 clean.
+B2 (20:06-20:31Z) VERDICT PASS DONE-M6B-PARITY: 4 legs r1==r2 self-reproduced, then candidate identity at FULL 64 hex: x_pin/l_pin sha256_T=8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d; x_up/l_up sha256_T=5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae; n_T=128 nan=0 prompts=4 every leg; deprecation name->count=1 enumerated (l legs 7 legacy vars incl HYDRAGEN_V2_SKIP_PROMPT_LOGITS/BULK_TAIL/RES_ASYNC; x legs 0 feature names).
+B3 board arm (20:35-20:39Z) FAIL: PRIME prompt_tokens=16763 ttft 8342.0 prefill_tps 2009.5 PASS; WAVE C=4 wall=61.7s PASS but fleet=58.1 (bar >=74.0) FAIL dec=65.1 (bar >=78.0) FAIL; CANARY 2/5 FAIL (cross_leaks=0); zero-refusals clause FAIL: 9x 'OVERLOADED bulk headroom (free=394MiB need=404MiB)' + need=475MiB variants; census windows 4158 refused 9 spin 0 leaks 0; refused_bulk 9 refused_sla 0 refused_vram 0. Streams c4_a0/a1/a2 completion_tokens=0 from turn 2 -> 3 canaries lost + 22K decode shortfall drags fleet/dec. co_bco=0 co_rows=0: refusals are the §349 structured bulk-headroom admission check, not coalesce merge. Same class as m2b single-refusal event (ledger 3034-3043; prior Architect ruling: canary stays 5/5, refused stream at C4 is legitimately FAIL). Posture banner: engine=0.1.0 batch_auto=0 (wrapper --batch 4 calibration) pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4; envdump 46 lines zero HG_* feature names both surfaces; rig exports verbatim §462.
+B3 OTHER ARMS ALL PASS: churn 6/6 canary ck_save_ms=7.5 checksum_fails=0; needle 12/12 FOUND 128k=123,082 tokens peak_vram_kv_mib=210 slots 3792 tier 6394; flood n200=6 n503=66 n429=0 503=overloaded retry_after=1 0 OOM; /health engine=0.1.0; /metrics hydragen block version=0.1.0 batch_auto=1; Prometheus 15 type_lines ok=1.
+HARNESS DISCLOSURES: board unbound-var abort 20:33Z (no engine launched, lock hand-released, fixed); scorer fixes post-run (wave group renumber, posture regex, metrics json group) re-scored from untouched archive; flood runner orphan PID 1161778 killed post-ALL-DONE (last arm has no next-arm stray-killer). Archive /var/tmp/m6b-logs/attempt-board2-allon-c4-bulk-refusals/ 29 files. State: lock free, 0 procs, GPU idle, boot-id 046119cf unchanged. NOTE FOR RULING: this is the FIRST ms01 all-ON-defaults board ever run; §438 bars are opt298-lineage - provenance posture of 74.0/78.0 determines regression-vs-posture-interaction reading. Counter 315.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-464 label=§464 -->
+<a id="entry-464"></a>
+## §464 — §357-B M6-B1 attempt1 HARD STOP = CONTRACT-PREMISE ERROR IN COORD BUILD LINE (authorized fix, gate NOT failed)
+
+§461 canonical line set -DSTRATA_BUILD_TESTS=OFF (Windows-stage convention), but the ctest label block engine/CMakeLists.txt:990-1058 (gpu/cpu/slow_kernel/serial/parallel) is inside if(STRATA_BUILD_TESTS) at :327, so gate1_run.sh's partition law cannot hold: registered=87 all unlabeled, gpu=cpu=slow_kernel=0, GATE1 RC=1 with ZERO tests executed. Worker discipline exemplary: DONE-M6B-GATE1-FAIL sentinel, lock released, quiesce clean, zero GPU work, full archive /var/tmp/m6b-logs/attempt1-gate1-labels-missing/. Coord source-verified the premise (label block + guard lines quoted; last PASS lineage g351_build1.sh:43 built ON). RULING msg_ef1e6bdc236e: rebuild build-m6b with -DSTRATA_BUILD_TESTS=ON, all other flags byte-identical; re-bank md5s (append to MD5S.txt); serve md5 unchanged (c6bc5a1d89b3e3697100b57a723e07f5) -> B1 attempt2 proceeds and B2/B3 keep ARM-GO census, serve md5 moved -> B1 proceeds but STOP before first B2 boot for coord re-confirmation; attempt2 census must show gpu+cpu partition + slow_kernel=16 and report registered count (mail before the 1-2 h serial pass if not 280); unit-name-line clause re-proven with REBUILT core_test (attempt1 unit PASS was the OFF-build binary, does not carry); report records the premise correction with before/after md5s. Counter 314.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-463 label=§463 -->
+<a id="entry-463"></a>
+## §463 — §357-B STAGE 2 LIVE
+
+ARM GO landed via follow-up dispatch ctx_903f0cced379 (followUpOf ctx_fe28248ee41f, same Stage-1 worker/terminal); M6-B1 gate1 launched 18:31Z on ms01 (clamp OK, quiesce OK, ctest pass A running); coord duplicate dispatch ctx_bc305aa31021 STOPPED before any ms01 contact
+
+PROCESS INCIDENT (coord error, corrected same minute): the ARM GO handoff to settled ctx_fe28248ee41f had already spawned follow-up ctx_903f0cced379 on the original terminal, but worker-show on the old id showed no handedOnTo flip in my flags-filtered read, so I started a fresh stage-resume worker (ctx_bc305aa31021). The dispatch_inactive error on a reply attempt revealed the live follow-up; duplicate stopped immediately (never touched ms01 or the GPU; only skill loading). Follow-up kept - it carries the full Stage-1 context. Skill orca-bot-orchestration patched with the handedOnTo-check-before-worker-start law.
+WORKER §462 FOLD CONFIRMED via task note (18:31Z): full-64-hex banks staged in parity driver, g357b_clamp.sh per-launch proof wired into all drivers, run.sh R5 engine-envdump added for the B3 feature-env absence proof, all with before/after md5s; one harness path fix at B1 start (clamp copy into m6b-logs; aborted start ran no gate, engine never launched). B1 = tools/gate1_run.sh --full-slow-kernel, expected 1-2 h serial ctest. Counter 313.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-462 label=§462 -->
+<a id="entry-462"></a>
+## §462 — §357-B STAGE 1 COMPLETE + COORD INDEPENDENTLY VERIFIED + ARM GO SENT: M6-B1/B2/B3 GPU gates authorized on rebuilt ms01 (boot 046119cf)
+
+STAGE 1 (worker, HOLD honored): fresh GitHub clone fe0012dc -> /var/tmp/hydragen-m6b, full ninja 395/395 with link lines (ninja-m6b.log). BINARIES: hydragen_v2_serve md5 c6bc5a1d89b3e3697100b57a723e07f5 50,853,776 B SHA256 457be311e216f8e648dc13b1774e2cce9121fd8eeeee954847e7202021624310; hydragen_v2_core_test md5 4be17b4255fb9952fd4d00c479fb9648 51,373,848 B SHA256 d347b779fbee92a4d17f055f55d60c111cad075cd08fb1f1855d3d34618d314f; native_expert_parity md5 bf6fd925ec76f66ec4cf8d868a44ae45. NO comparator built (correct: §461 B2 runs CAND vs banked hashes; surviving /var/tmp/hydragen-m2bctl is 3a5abea0-era, not af06395f, unused). Harness 14 files /var/tmp/opt357b cloned from certified g353/g352/m3b lineage (originals untouched, md5s banked; flood byte-identical to m3b_flood.py d00260d60bf83e96729c446acb95650a); serve wrapper /var/tmp/m6b-serve = straight fe0012dc engine/ copy (server.py 916168d2c18e7caf407debbefabcc865). Full census /var/tmp/m6b-logs/MD5S.txt.
+COORD VERIFICATION (own ssh read, 2026-12-17): boot_id == 046119cf-12b5-4912-9f93-91eb5e55cd34; / has 31G free (>=25 GiB bar); binary + harness md5s re-read on host MATCH the HOLD mail verbatim; no bench.lock, zero hydragen processes; gpu-management.service active. NOTE: nvidia-smi --query-gpu=clocks.min.sm invalid field on this driver - clamp proof per launch = nvidia-smi -q -d POWER,CLOCK capture + service active + 260.00 W power.limit readout.
+RULINGS ON WORKER'S TWO READINGS (both CONFIRMED): (1) B3 zero-feature-env = zero §436 feature switches on either name surface, but frozen opt298 board-rig posture exports kept verbatim (RESIDENCY_EPOCH=32/SWAPS=400 as CLI args, STRATA_ROUTE_PRIOR=0.8, RES_VERIFY=2/STRIDE=32, DECODE_TELE=1 legacy names) -> ~3 deprecation warnings per board arm on stderr, outside any hash stream, B3 has no hash clause. CONDITION: packet must enumerate every env var set per B3 arm and prove none of the five §436 feature names present. (2) flood arm pins BATCH_ARG=auto into engine args - CONFIRMED, tests shipped batch-auto behavior. B2 HARD REQUIREMENTS RE-STATED IN ARM GO: both banked hashes compared at FULL 64-hex (8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d pinned + 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae unset), no prefix matching; each of 4 legs run twice, self-reproduction proven before candidate identity quoted; legacy-arm l=7 deprecation warnings must be enumerated name->count=1. Counter 312.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-461 label=§461 -->
+<a id="entry-461"></a>
+## §461 — OWNER GO (Item 1 event e600)
+
+Stage M6 Phase B (§357-B, v0.1.0 RELEASE CUT) LAUNCHED on REBUILT ms01 against frozen feat/m6-v010-release-357 @ fe0012dc. ms01 PRE-FLIGHT (Architect read-only 2026-12-17 16:45Z): IP 192.168.7.224 (DHCP moved from .181 - always resolve via DNS), boot id PIN 046119cf-12b5-4912-9f93-91eb5e55cd34 (up 16:44:32Z, SecureBoot disabled), RTX 3080 Ti 12,288 MiB idle 35C, driver 595.112.07 pkg==/proc, gpu-management.service ACTIVE (260.00 W, [210,1650] MHz lock, +0 V/F, balance_power EPP 24 CPUs), 59 GiB RAM, ~/hydragen-sync180 intact at af06395f, / 90 pct full (11G free) from closed-stage /var/tmp trees, stale Dec-16 ~/g9/bench.lock
+
+AUTHORIZED PRE-FLIGHT HOUSEKEEPING (e600): (1) clear stale bench.lock with disclosure; (2) prune superseded closed-stage /var/tmp build dirs (bp76, hydragen-m3b*, hydragen-m3c*, hydragen-m4d1*, hydragen-m5a*, hydragen-m2a, hydragen-m2b, hydragen-t1; PRESERVE /var/tmp/opt* + log archives unless more space needed) to >= 25 GiB free before building; (3) fresh exclusive paths /var/tmp/hydragen-m6b, /var/tmp/m6b-logs, /var/tmp/opt357b, slugs g357b-*, boot-id breaker pinned 046119cf.
+CONTRACT: branch feat/m6-v010-release-357 @ fe0012dc (worktree m6 clean); m7 (4e00dafc) + m10 (8f9269c4) untouched. BANK-THEN-ARM: build Linux Release on ms01 from fe0012dc (clean comparator from af06395f if needed), stage harness, bank binary+harness MD5s, HOLD for Coordination ARM GO before GPU gates. R1 quiesce before EVERY launch, ~/g9/bench.lock, clamp untouched 260W/210-1650, boot-id breaker 046119cf, DONE sentinel on PASS AND FAIL, any-FAIL hard stop + archive before retry. STANDING POWER LAW: one hard power-off under load = IMMEDIATE STOP (no WOL/relaunch loops) + board Architect. Local worker on local hermes (never bazzite/opencode2).
+LOCKED §438 GATES (STRICT ZERO-FAIL ACROSS ALL THREE): M6-B1 tools/gate1_run.sh --full-slow-kernel PASS (all registered ctests incl 16 slow_kernel per 2026-12-14 release-cut law; exact failing set {ple_parity, cuda_spill_guard}; [m6 hg_env] + [m6win3 tier_keep+pool_affinity] + [m6win4 pool_threads] PASS on Linux; 0 orphans). M6-B2 HARD MERGE GATE: (a) Explicit-OFF arm HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 --batch 4 reproduces banked af06395f stdout hashes 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d (pinned) + 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae (unset) BYTE-IDENTICALLY with posture keys pingpong=0 state_io=0 basinkv=0 host_experts=arena coalesce_prefill=0 batch_auto=0; (b) Legacy-fallback arm HYDRAGEN_V2_PINGPONG=0 STRATA_COALESCE_PREFILL=0 HYDRAGEN_V2_STATE_IO=0 HYDRAGEN_V2_BASINKV=0 --batch 4 with ZERO HG_* set reproduces BOTH hashes BYTE-IDENTICALLY AND emits exactly ONE deprecation warning per legacy var on stderr. (§447 ruling: additive 'hydragen v2 pool:' startup stderr line outside stdout hash stream, stays as-is.) M6-B3 Combined All-ON default v0.1.0 release board (ZERO manual feature env vars): opt298 PRIME >= 1900, C4 fleet >= 74.0, C4 wall <= 111.0 s, C4 dec >= 78.0, canary 5/5, cross_leaks 0, fills [1.0,1.0], zero refusals/leaks/MISMATCH/spin/eager; multi-turn churn 6/6 canary + ck_save_ms <= 8.0 + 0 checksum fails; 18K-128K BasinKV needle 12/12 FOUND at full 6,394 MiB tier + peak_vram_kv_mib <= 450; --batch auto flood 0 OOM + structured 503/429; live /health engine=0.1.0 + /metrics hydragen JSON block + batch_auto=1 + Prometheus export check.
+MERGE & TAG PRE-AUTHORIZATION (STRICT ZERO-FAIL ONLY, zero code delta over fe0012dc, report/docs commit only): (1) commit docs/reports/report-m6-release.md on feat/m6-v010-release-357; (2) merge --no-ff into hydragen-v2 + push; (3) annotated tag v0.1.0 on merge commit + push; (4) ff-sync ms01 ~/hydragen-sync180 to hydragen-v2; (5) prune feat/m6-v010-release-357 local+origin, bank ledger closure, release worker, report closure to Architect. Merge/tag executed by COORDINATION per role boundary after verifying zero code delta. ANY gate failure / code fix needed / power event: HARD STOP, archive verbatim, NO merge/tag, board Architect immediately. Counter 311.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-460 label=§460 -->
+<a id="entry-460"></a>
+## §460 — M10-A-Scaffold (§364, 8f9269c4) ACCEPTED by Architect + LIVE RTX 3090 --unit PASS on BOTH lane builds beside idle Strata
+
+8080 (zero disruption, loaded=true): all three v-lanes clean and verified; HOLD for owner direction on Items 4 and 5, no new worker dispatch until owner rules
+
+LIVE --unit RESULTS: (1) build-m10-win-rel core_test @ 8f9269c4 PASS 0 failures incl [m10 arch_adapter] (Flash-Next byte-exact vs KvPageGeometry/StreamStateBytes, Qwen4-35B-A3B 40=30+10, qwen35moe idx=0/ple=0, pure-attention total=0, registry) + [m12 layer_schedule] (linear + looped 48 visits/24). (2) build-m7-win-rel core_test @ 4e00dafc PASS 0 failures incl [m7a combine_guard], [m7b dev_hit_plan] (1-warp CUDA kernel == host ref + graph capture 0 wait nodes), [m7b integration_invariants] - the --unit half of the §363 live trio is now DONE.
+LANE STATE: v0.1.0-rc feat/m6-v010-release-357 @ fe0012dc (frozen, awaiting ms01 Phase-B M6-B1/B2/B3); v0.2.0 feat/m7-decode-v020-362 @ 4e00dafc (OPEN live gates: HG_DEV_HIT_PLAN=1 vs 0 bit-exact parity 0.000e+00 + perf benchmark; M7-A serve A/B also open - both need quiet-GPU window vs :8080 auto-reload, owner-side); v0.3.0 feat/m10-arch-adapter-v030-364 @ 8f9269c4 (scaffold certified, integration stages future). hydragen-v2 = af06395f untouched. Counter 310.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-459 label=§459 -->
+<a id="entry-459"></a>
+## §459 — M10-A-Scaffold (§364) WORKER COMPLETE at feat/m10-arch-adapter-v030-364 tip 8f9269c4 (4 commits on fe0012dc)
+
+W1-Rel + zero-CUDA probe + W2-Audit ALL PASS, pushed, worker released; HANDOFF to Architect review; §363 live GPU gates now UNBLOCKED for Architect
+
+COORDINATION VERIFICATION at origin: 02a23aa6 (pre-code report: full ModelGeometry field map geometry.hpp:23-68, KvPageGeometry::for_model + StreamStateBytes::for_model byte formulas quoted paged_kv.cpp:29-79/472-490) -> 7371ae3b (IModelArchAdapter + RuntimeGeometry + KvPageSpec/StreamStateSpec + Qwen4Exp/Qwen35Moe adapters + M11 drafter_adapter.hpp + M12 layer_schedule.hpp + registry + [m10 arch_adapter]/[m12 layer_schedule] units) -> eabab623 (registry TU fix + vmm_2mib_aligned indexer-component skip) -> 8f9269c4 (verification packet). 10 files +1616/-1 = EXACTLY the authorized set; forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc, feat/m7-decode-v020-362 = 4e00dafc, hydragen-v2 = af06395f.
+W1-Rel PASS: build-m10-win-rel 152/152 edges, 0 errors, 0 warnings across HydraGen-owned sources (total 433 out-of-scope = §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,377,984 B SHA256 724c0e0441415a1e48ff221026594660ea2a9e03df40ae8b9f4581bf845e5af8; hydragen_v2_core_test.exe 54,779,904 B SHA256 091e60f5f7bd181143788886d0657d0738fe3f4b1f7869a472cb59e8b43a9e25.
+ZERO-CUDA PROBE PASS 0 failures: Flash-Next KvPageSpec/StreamStateSpec byte-for-byte vs paged_kv.cpp:29-48/472-490 (71,680 B page, 13,440 B/token, 66,289,664 B BF16 state); Qwen4-35B-A3B 40=30+10 on same compiled class; qwen35moe idx_key_bytes 0 / ple 0 / pure-attention total 0; registry nullptr on unknown; looped schedule 48 visits/24 phys.
+DEVIATIONS BANKED (report §7): registry definitions in qwen4_exp_adapter.cpp (no arch_adapter.cpp TU in authorized set; header-inline failed MSVC include-order); vmm_2mib_aligned grades indexer component only when has_indexer (shipped for_model always checks kCompIdx since pool is qwen4exp-only; 0-byte stride would refuse every qwen35moe page); task text cited m7 tip 587544f5 - actual 4e00dafc per §457 (worker read live state, correct); Qwen3.6-35B-A3B probe shape representative (repo publishes no constants), structural assertions only. Counter 309.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
