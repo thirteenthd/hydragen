@@ -23,6 +23,7 @@
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime_api.h>
@@ -46,6 +47,7 @@
 #include <random>
 #include <limits>
 #include <chrono>
+#include <filesystem>
 
 #ifdef _WIN32
 // M6-Win (§358): MSVC has no setenv/unsetenv.  _putenv_s(name, value) is the setenv(..., ..., 1)
@@ -53,10 +55,6 @@
 // [m6 hg_env] / [m3 batch_auto_guard] bodies below stay byte-identical on both platforms.
 static inline int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
 static inline int unsetenv(const char* n) { return _putenv_s(n, ""); }
-// M6-Win2 (§443): the --unit park dir has no /tmp on Windows - it lives under the OS temp folder,
-// and std::filesystem::remove_all replaces the `rm -rf` the POSIX branch runs.  Guarded include:
-// the Linux token stream is untouched.
-#include <filesystem>
 #endif
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
@@ -2661,6 +2659,7 @@ static void test_m9b_basin_park_disk() {
     c.host_budget_bytes = 64 * packed;
     c.park_budget_bytes = 0;                 // unbounded disk tier: the artifacts, not their budget, are graded
     c.park_min_tokens = 1;
+    c.write_through = true;                  // M10-A3: explicitly grade immediate write-through (HG_PARK_WRITE_THROUGH=1)
     CHECK(sio.open(geo, c, err), "park-disk service: %s", err.c_str());
     CHECK(sio.disk_on(), "the park dir arms the disk tier");
 
@@ -3793,11 +3792,11 @@ static void test_m10_runtime_and_update_pages() {
     }
     StreamStatePool states;
     CHECK(states.open(rg, ss_spec, pool, err), "states.open(total==0): %s", err.c_str());
-    const int64_t chunks_before = pool.stats().mapped_chunks;
+    const int64_t chunks_before = pool.stats().outstanding;
     auto h0 = states.acquire(42);
     CHECK(h0.stream_id == 42 && h0.chunks == 0 && h0.gdn_state == nullptr && h0.ple_hist == nullptr,
           "acquire(total==0) allocated chunks or invalid handle");
-    CHECK(pool.stats().mapped_chunks == chunks_before, "acquire(total==0) mapped VRAM chunks");
+    CHECK(pool.stats().outstanding == chunks_before, "acquire(total==0) mapped VRAM chunks");
     CHECK(states.save_checkpoint(0x1234ull, h0, nullptr) == 0, "save_checkpoint(total==0) failed");
     CHECK(states.load_checkpoint(0x1234ull, h0, nullptr) == 0, "load_checkpoint(total==0) failed");
     CHECK(states.drop_checkpoint(0x1234ull) == 1, "drop_checkpoint(total==0) failed");
@@ -3838,8 +3837,10 @@ static void test_m10_runtime_and_update_pages() {
     CHECK(sio.spill_checkpoint(kv, st, pages, pkeys, 64, nullptr, 0, false, 64),
           "spill_checkpoint(state_bytes==0, !has_indexer) failed");
     sio.drain();
-    auto ret = sio.take_retired();
-    for (PageId p : ret.pages) kv.release_page(p);
+    std::vector<PageId> rpages;
+    std::vector<StateIOService::RetiredBlock> rblks;
+    sio.take_retired(rpages, rblks);
+    for (PageId p : rpages) kv.release_page(p);
     StateIOService::Restore rst;
     CHECK(sio.lookup_prefix(toks, 64, rst) && rst.logical_pages == 1 && rst.state_block.empty(),
           "lookup_prefix(state_bytes==0) failed");
@@ -3972,7 +3973,9 @@ static void test_m10_direct_gguf() {
         t_router_bf16[i] = (uint16_t) (0x3f80u + (i % 16));
     }
     std::vector<uint8_t> t_q8(34 * 4, 0x2a);              // 4 blocks of Q8_0 = [32, 4]
-    const size_t exp_bytes = (size_t) (2048ull * 1024ull / 64ull * 18ull);  // Q2_0: 589,824 B per expert
+    const uint64_t exp_h = (uint64_t) strata::kernels::cpu::H;
+    const uint64_t exp_ff = (uint64_t) strata::kernels::cpu::FF;
+    const size_t exp_bytes = (size_t) (exp_h * exp_ff / 64ull * 18ull);  // Q2_0 per role
     std::vector<uint8_t> t_exp_g(exp_bytes, 0x11), t_exp_u(exp_bytes, 0x22), t_exp_d(exp_bytes, 0x33);
 
     struct SynthTensor {
@@ -3984,14 +3987,14 @@ static void test_m10_direct_gguf() {
         uint64_t rel_off = 0;
     };
     std::vector<SynthTensor> tensors = {
-        {"blk.0.attn_q_norm.weight",    {16},            0,  (const uint8_t*) t_norm.data(),        t_norm.size() * 4},
-        {"blk.0.ffn_gate_inp.weight",   {16, 4},         30, (const uint8_t*) t_router_bf16.data(), t_router_bf16.size() * 2},
-        {"blk.0.hc_attn_down.weight",   {16, 4},         0,  (const uint8_t*) t_hc_f32.data(),      t_hc_f32.size() * 4},
-        {"blk.1.ple_conv1d.weight",     {16},            0,  (const uint8_t*) t_ple_f32.data(),     t_ple_f32.size() * 4},
-        {"blk.0.attn_q.weight",         {32, 4},         8,  t_q8.data(),                           t_q8.size()},
-        {"blk.0.ffn_gate_exps.weight",  {2048, 1024, 1}, 42, t_exp_g.data(),                        t_exp_g.size()},
-        {"blk.0.ffn_up_exps.weight",    {2048, 1024, 1}, 42, t_exp_u.data(),                        t_exp_u.size()},
-        {"blk.0.ffn_down_exps.weight",  {1024, 2048, 1}, 42, t_exp_d.data(),                        t_exp_d.size()},
+        {"blk.0.attn_q_norm.weight",    {16},             0,  (const uint8_t*) t_norm.data(),        t_norm.size() * 4},
+        {"blk.0.ffn_gate_inp.weight",   {16, 4},          30, (const uint8_t*) t_router_bf16.data(), t_router_bf16.size() * 2},
+        {"blk.0.hc_attn_down.weight",   {16, 4},          0,  (const uint8_t*) t_hc_f32.data(),      t_hc_f32.size() * 4},
+        {"blk.1.ple_conv1d.weight",     {16},             0,  (const uint8_t*) t_ple_f32.data(),     t_ple_f32.size() * 4},
+        {"blk.0.attn_q.weight",         {32, 4},          8,  t_q8.data(),                           t_q8.size()},
+        {"blk.0.ffn_gate_exps.weight",  {exp_h, exp_ff, 1}, 42, t_exp_g.data(),                      t_exp_g.size()},
+        {"blk.0.ffn_up_exps.weight",    {exp_h, exp_ff, 1}, 42, t_exp_u.data(),                      t_exp_u.size()},
+        {"blk.0.ffn_down_exps.weight",  {exp_ff, exp_h, 1}, 42, t_exp_d.data(),                      t_exp_d.size()},
     };
 
     auto align32 = [](uint64_t v) -> uint64_t { return (v + 31ull) & ~31ull; };
@@ -4080,7 +4083,8 @@ static void test_m10_direct_gguf() {
     CHECK(strata::kernels::cpu::expert_layout_load_from_gguf({gguf_path.string()}, 1, 1, err),
           "expert_layout_load_from_gguf: %s", err.c_str());
     const auto lay_gguf = strata::kernels::cpu::expert_layout();
-    CHECK(lay_gguf.native == lay_pack.native && lay_gguf.total == lay_pack.total &&
+    CHECK(!lay_gguf.fmt.empty() && !lay_pack.fmt.empty() &&
+          lay_gguf.native == lay_pack.native && lay_gguf.total == lay_pack.total &&
           lay_gguf.max_blob == lay_pack.max_blob && lay_gguf.bytes == lay_pack.bytes &&
           lay_gguf.offset == lay_pack.offset && lay_gguf.gguf_off == lay_pack.gguf_off &&
           lay_gguf.fmt[0].gu_type == lay_pack.fmt[0].gu_type && lay_gguf.fmt[0].d_type == lay_pack.fmt[0].d_type,
@@ -4127,6 +4131,173 @@ static void test_m10_direct_gguf() {
     OK("M10-A2: direct GGUF ExpertLayout + WeightTable load_gguf bit-exact (0.000e+00) vs --pack");
 }
 
+// v0.3.0 M10-A3: StateIOService --park SSD-wear minimization:
+//   (1) lazy NVMe write-back default (0 B disk writes while resident in RAM)
+//   (2) eviction-triggered NVMe write-back when HostPagePool overflows host_budget_bytes
+//   (3) graceful close() flush + cross-boot index & byte-exact restore
+//   (4) cross-boot skip-if-exists (0 B rewrites on reopened park-disk)
+//   (5) >24K BasinKV host_blocks disk-dedup skip (0 B rewrite on repeated hybrid evictions)
+static void test_m10_state_io_ssd_wear() {
+    sync_check("[m10 state_io_ssd_wear]");
+    std::printf("[m10 state_io_ssd_wear]\n");
+    std::string err;
+
+    CHECK(!hg_park_write_through(), "HG_PARK_WRITE_THROUGH default must be false (lazy write-back)");
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "ssd_wear geometry: %s", err.c_str());
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t packed = geo.page_bytes;
+
+    const std::filesystem::path park = std::filesystem::temp_directory_path() / "hg_m10_ssd_wear_park";
+    std::error_code ec;
+    std::filesystem::remove_all(park, ec);
+
+    VramPool pool;
+    CHECK(pool.open(256 * MiB, 0, err), "ssd_wear pool: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 128, err), "ssd_wear kv: %s", err.c_str());
+
+    // Build two distinct 1-page boundaries A and B (each Q QSA layer-pages).
+    const std::vector<int32_t> toksA = make_tokens(geo.page_tokens, 0xA101ull);
+    const std::vector<int32_t> toksB = make_tokens(geo.page_tokens, 0xB202ull);
+    const uint64_t keyA = PrefixRadixIndex::seal_key(0, toksA.data(), geo.page_tokens);
+    const uint64_t keyB = PrefixRadixIndex::seal_key(0, toksB.data(), geo.page_tokens);
+    std::vector<uint64_t> keysA((size_t) Q, keyA), keysB((size_t) Q, keyB);
+
+    auto make_host_blocks = [&](uint8_t seed) {
+        std::vector<uint8_t*> hb((size_t) Q, nullptr);
+        for (int64_t q = 0; q < Q; ++q) {
+            hb[(size_t) q] = (uint8_t*) std::malloc((size_t) packed);
+            std::memset(hb[(size_t) q], (int) (seed + q), (size_t) packed);
+        }
+        return hb;
+    };
+    std::vector<PageId> holes((size_t) Q, kNoPage);
+
+    // (1)+(2)+(3): Tight RAM budget = exactly 1 logical page (Q * packed), lazy write-back default.
+    {
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = park.string();
+        c.host_budget_bytes = Q * packed;   // fits 1 logical page in RAM; 2nd page triggers LRU eviction
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        c.write_through = false;
+        CHECK(sio.open(geo, c, err), "sio1 open: %s", err.c_str());
+
+        char* stA = (char*) std::malloc(128);
+        std::memset(stA, 0xAA, 128);
+        CHECK(sio.spill_checkpoint(kv, nullptr, holes, keysA, geo.page_tokens, stA, 128, false,
+                                   geo.page_tokens, make_host_blocks(0x20)), "spill A");
+        sio.drain();
+        // (1) Fits in RAM -> ZERO bytes written to SSD!
+        CHECK(sio.census().disk_write_bytes == 0 && sio.census().spills_disk == 0,
+              "lazy write-back wrote %lld B eagerly on RAM-fit spill",
+              (long long) sio.census().disk_write_bytes);
+        StateIOService::Restore rA;
+        CHECK(sio.lookup_prefix(toksA, geo.page_tokens, rA) && rA.from_host_pages == Q && rA.from_disk_pages == 0,
+              "A must be served from RAM before eviction");
+
+        // (2) Spill B -> overflows 1-page HostPagePool budget -> evicts A's pages to park-disk!
+        char* stB = (char*) std::malloc(128);
+        std::memset(stB, 0xBB, 128);
+        CHECK(sio.spill_checkpoint(kv, nullptr, holes, keysB, geo.page_tokens, stB, 128, false,
+                                   geo.page_tokens, make_host_blocks(0x60)), "spill B");
+        sio.drain();
+        const int64_t bytes_after_evict = sio.census().disk_write_bytes;
+        CHECK(bytes_after_evict > 0 && sio.census().spills_disk >= 1,
+              "HostPagePool eviction did not flush A to park-disk (disk_write_bytes=%lld)",
+              (long long) bytes_after_evict);
+        // B's pages are still in RAM, so B's page files should NOT exist on disk yet!
+        {
+            std::ifstream fB(sio.page_file_path(keyB, 0), std::ios::binary);
+            CHECK(!fB.good(), "B's page was eagerly written to disk before eviction or close()");
+        }
+        // A's evicted pages MUST exist on disk now!
+        {
+            std::ifstream fA(sio.page_file_path(keyA, 0), std::ios::binary);
+            CHECK(fA.good(), "A's evicted page missing from park-disk");
+        }
+
+        // (3) Graceful close() flushes remaining RAM pages (B) + manifests (A & B) to park-disk.
+        sio.close();
+        CHECK(sio.census().leaks == 0, "sio1 close leaks=%lld", (long long) sio.census().leaks);
+        CHECK(sio.census().disk_write_bytes > bytes_after_evict,
+              "close() did not flush remaining RAM pages/manifests to park-disk");
+    }
+
+    // (4)+(5): Reopen fresh service on same park_dir with write_through=true.
+    // Boot index must discover all A+B pages & manifests, restore byte-exact, and incur 0 B SSD writes on re-spill!
+    {
+        StateIOService sio2;
+        StateIOService::Config c2;
+        c2.enabled = true;
+        c2.park_dir = park.string();
+        c2.host_budget_bytes = 4 * Q * packed;
+        c2.park_budget_bytes = 0;
+        c2.park_min_tokens = 1;
+        c2.write_through = true;
+        CHECK(sio2.open(geo, c2, err), "sio2 open: %s", err.c_str());
+
+        StateIOService::Restore rA, rB;
+        CHECK(sio2.lookup_prefix(toksA, geo.page_tokens, rA) && rA.from_disk_pages == Q,
+              "post-restart lookup A failed");
+        CHECK(sio2.lookup_prefix(toksB, geo.page_tokens, rB) && rB.from_disk_pages == Q,
+              "post-restart lookup B failed");
+        std::vector<uint8_t> got((size_t) packed, 0);
+        bool from_disk = false;
+        CHECK(sio2.fetch_packed_page(keyA, 0, got.data(), from_disk) && from_disk && got[0] == 0x20 && got.back() == 0x20,
+              "post-restart A page bytes mismatch");
+        CHECK(sio2.fetch_packed_page(keyB, 0, got.data(), from_disk) && from_disk && got[0] == 0x60 && got.back() == 0x60,
+              "post-restart B page bytes mismatch");
+
+        // Re-spill A (BasinKV host_blocks) with write_through=true -> boot index + skip-if-exists => 0 B SSD writes!
+        char* stA2 = (char*) std::malloc(128);
+        std::memset(stA2, 0xAA, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysA, geo.page_tokens, stA2, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x20)), "re-spill A");
+        sio2.drain();
+        CHECK(sio2.census().disk_write_bytes == 0,
+              "cross-boot re-spill rewrote %lld B to SSD (expected 0 B)",
+              (long long) sio2.census().disk_write_bytes);
+        CHECK(sio2.census().pages_dedup_host >= Q,
+              "host_blocks disk-dedup skip did not fire (dedup=%lld)",
+              (long long) sio2.census().pages_dedup_host);
+
+        // Spill a brand-new hybrid boundary C twice under write_through=true:
+        // 1st spill writes Q pages + 1 manifest; 2nd spill writes 0 B additional!
+        const std::vector<int32_t> toksC = make_tokens(geo.page_tokens, 0xC303ull);
+        const uint64_t keyC = PrefixRadixIndex::seal_key(0, toksC.data(), geo.page_tokens);
+        std::vector<uint64_t> keysC((size_t) Q, keyC);
+        char* stC1 = (char*) std::malloc(128);
+        std::memset(stC1, 0xCC, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysC, geo.page_tokens, stC1, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x90)), "spill C #1");
+        sio2.drain();
+        const int64_t bytes_c1 = sio2.census().disk_write_bytes;
+        CHECK(bytes_c1 > 0, "first write-through spill of C wrote 0 B");
+
+        char* stC2 = (char*) std::malloc(128);
+        std::memset(stC2, 0xCC, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysC, geo.page_tokens, stC2, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x90)), "spill C #2");
+        sio2.drain();
+        CHECK(sio2.census().disk_write_bytes == bytes_c1,
+              "repeated hybrid spill C rewrote %lld B (expected 0 B delta)",
+              (long long) (sio2.census().disk_write_bytes - bytes_c1));
+
+        sio2.close();
+        CHECK(sio2.census().leaks == 0, "sio2 close leaks=%lld", (long long) sio2.census().leaks);
+    }
+
+    CHECK(kv.close() == 0, "ssd_wear kv leaks");
+    pool.close();
+    std::filesystem::remove_all(park, ec);
+    OK("M10-A3: lazy write-back + eviction flush + close flush + cross-boot index/skip + host_blocks dedup verified");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -4166,6 +4337,7 @@ int unit_tests() {
     test_m12_layer_schedule();
     test_m10_runtime_and_update_pages();
     test_m10_direct_gguf();
+    test_m10_state_io_ssd_wear();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

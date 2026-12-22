@@ -41,15 +41,32 @@ namespace hydragen {
 /// dedup, exactly as seal_page dedups in VRAM.  Bounded by a byte budget with LRU eviction.
 class HostPagePool {
 public:
+    /// M10-A3: an LRU-evicted RAM page handed back to the caller OUTSIDE `mu_` so lazy NVMe write-back
+    /// can flush it to `park-disk` without ever acquiring `disk_mu_` under `HostPagePool::mu_`.
+    struct EvictedPage {
+        Hash64PageKey key{};
+        uint8_t* data = nullptr;
+    };
+    using EvictCallback = void (*)(void* ctx, std::vector<EvictedPage>& evicted);
+
     bool open(const KvPageGeometry& geo, int64_t budget_bytes, std::string& err);
     void close();                                    // frees every held block; returns the leaked-block count
+
+    /// Register an optional callback invoked OUTSIDE `mu_` when `release_held()` triggers deferred eviction.
+    void set_evict_callback(EvictCallback cb, void* ctx) { evict_cb_ = cb; evict_ctx_ = ctx; }
 
     bool has_page(const Hash64PageKey& k) const;
     int64_t packed_bytes() const { return packed_bytes_; }
 
     /// Insert an OWNED malloc'd block under the key.  A key already present (or a budget the block cannot
     /// fit) frees the block here; `deduped` says the content was already held.  Evicts LRU to the budget.
-    void put_page(const Hash64PageKey& k, uint8_t* packed, bool& deduped);
+    /// When `evicted != nullptr`, evicted blocks are appended there (caller owns & must std::free) instead
+    /// of being freed immediately inside `mu_`.
+    void put_page(const Hash64PageKey& k, uint8_t* packed, bool& deduped,
+                  std::vector<EvictedPage>* evicted = nullptr);
+
+    /// Snapshot all currently resident keys in LRU order (oldest first) for graceful shutdown flush.
+    std::vector<Hash64PageKey> keys_snapshot() const;
 
     /// Copy the packed bytes for the key into dst (dst must hold packed_bytes()).  False on miss.
     bool copy_out(const Hash64PageKey& k, uint8_t* dst);
@@ -75,7 +92,7 @@ public:
 
 private:
     struct Entry { uint8_t* data; uint64_t seq; };
-    void evict_to_budget_locked();
+    void evict_to_budget_locked(std::vector<EvictedPage>* out);
     void release_held(const Hash64PageKey& k);
 
     KvPageGeometry geo_{};
@@ -84,6 +101,8 @@ private:
     int64_t dedups_ = 0, evictions_ = 0;
     int64_t guards_ = 0;                             // >0: an external copy is reading a block; no eviction
     uint64_t seq_ = 0;
+    EvictCallback evict_cb_ = nullptr;
+    void* evict_ctx_ = nullptr;
     std::unordered_map<Hash64PageKey, Entry, Hash64PageKeyHash> pages_;
     std::deque<Hash64PageKey> lru_;                  // oldest first
     mutable std::mutex mu_;
@@ -100,6 +119,7 @@ public:
         int64_t host_budget_bytes = 0;     // HG_HOST_KV_MIB (default 2048 MiB when enabled)
         int64_t park_budget_bytes = 0;     // --park-budget (disk bytes, LRU file eviction); 0 = unbounded
         int64_t park_min_tokens = 1024;    // --park-min-tokens: skip spilling boundaries below this
+        bool write_through = false;        // M10-A3: false = lazy write-back (eviction + close); true = HG_PARK_WRITE_THROUGH=1
     };
 
     /// The census, printed verbatim on the serve's exit line (all zeros when enabled == false).
@@ -226,6 +246,10 @@ private:
 
     void worker_main();
     bool process_job(SpillJob& job);                  // D2H through the ring, file, release claims
+    void index_park_dir();                            // M10-A3: scan pre-existing park-disk/{pages,ckpt} on open()
+    void flush_evicted_pages(std::vector<HostPagePool::EvictedPage>& evicted);
+    void flush_ram_to_disk();                         // M10-A3: graceful close() flush of remaining RAM tier to disk
+    static void on_host_evict(void* ctx, std::vector<HostPagePool::EvictedPage>& evicted);
     void disk_enforce_budget_locked();
     bool page_present(const Hash64PageKey& k);   // takes disk_mu_ itself: callers must NOT hold it   // RAM or disk file (no read)
     void remember_manifest(uint64_t key, int64_t pos_next, const std::vector<uint64_t>& page_keys,

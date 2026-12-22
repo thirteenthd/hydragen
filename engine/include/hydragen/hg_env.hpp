@@ -159,4 +159,10 @@ inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYB
 // +0 MiB VRAM delta, 12/12 needles).  Explicit HG_V021_PF_STAGE_BASIN=0 restores the un-staged PCIe path.
 inline bool hg_v021_pf_stage_basin() { return hg_env_bool("HG_V021_PF_STAGE_BASIN", true); }
 
+// ------------------------------------------------------------------ v0.3.0 M10-A3 (SSD-wear minimization)
+// Lazy NVMe write-back is the default when --park is enabled: StateIOService keeps spilled pages/manifests
+// in RAM and writes to park-disk only on HostPagePool/manifest LRU eviction or graceful close().
+// Setting HG_PARK_WRITE_THROUGH=1 opts back into immediate eager write-through on every spill.
+inline bool hg_park_write_through() { return hg_env_bool("HG_PARK_WRITE_THROUGH", false); }
+
 }  // namespace hydragen

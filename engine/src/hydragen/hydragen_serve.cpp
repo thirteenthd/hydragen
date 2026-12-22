@@ -5027,6 +5027,7 @@ int main(int argc, char** argv) {
         sc.host_budget_bytes = host_bytes;
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
+        sc.write_through = hg_park_write_through();
         if (!E.state_io.open(E.geo, sc, E.err))
             { std::fprintf(stderr, "ERR state_io open: %s\n", E.err.c_str()); return 3; }
         std::fprintf(stderr, "hydragen serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
