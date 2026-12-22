@@ -17,6 +17,10 @@
 #include "hydragen/composition.hpp"
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
+#include "hydragen/arch_adapter.hpp"    // §364 M10-A: the arch-adapter scaffold ([m10 arch_adapter])
+#include "hydragen/qwen4_exp_adapter.hpp"
+#include "hydragen/qwen35_moe_adapter.hpp"
+#include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -3451,6 +3455,303 @@ static void test_v021_f4_f5() {
     OK("v0.2.1 F4a/F5 unit checks passed (F5 pinned async staged vs PCIe bit-exact 0.000e+00)");
 }
 
+// ---------------------------------------------------------------- §364 M10-A: [m10 arch_adapter]
+//
+// Pure CPU: the adapter classes are host-side data arithmetic (zero CUDA, zero pool), so this unit grades the
+// shipped adapter TUs linked into hydragen_v2_core.  The reference byte formulas below are transcribed
+// VERBATIM from paged_kv.cpp:29-48 (KvPageGeometry::for_model) and paged_kv.cpp:472-490
+// (StreamStateBytes::for_model) - the same transcription the zero-CUDA probe grades
+// (docs/reports/report-m10-scaffold.md section 2).  KvPageGeometry::for_model itself is not called: its
+// granularity query reaches the CUDA driver (vram_pool.cpp:12), which the zero-GPU law keeps untouched.
+
+/// The reference KV page: paged_kv.cpp:29-48 arithmetic, verbatim (the 2 MiB driver checks at :49-77 are
+/// graded separately by vmm_2mib_aligned against the constant chunk).
+static KvPageSpec m10_ref_kv(const ModelGeometry& g, int64_t page_tokens) {
+    KvPageSpec s;
+    s.native_granule = g.idx_block > 0 ? g.idx_block : 4;                 // :31
+    if (page_tokens <= 0) page_tokens = 64;                               // :32
+    s.page_tokens = page_tokens;                                          // :40
+    s.n_kv_layers = g.n_layers / g.qsa_interval;                          // :42
+    s.has_indexer = g.has_indexer();
+    const int64_t kv_cells = g.n_head_kv * g.head_dim;                    // :43
+    s.kv_codes_bytes = page_tokens * kv_cells * 2;                        // :44
+    s.kv_scale_bytes = page_tokens * (kv_cells * 2 / 64) * 2;             // :45
+    const int64_t idx_cells = g.idx_key_dim;                              // :46
+    s.idx_key_bytes = (page_tokens / s.native_granule) * idx_cells * 2;   // :47
+    s.page_bytes = s.kv_codes_bytes + s.kv_scale_bytes + s.idx_key_bytes; // :48
+    return s;
+}
+
+/// The reference stream state: paged_kv.cpp:472-490 arithmetic, verbatim.
+static StreamStateSpec m10_ref_state(const ModelGeometry& g, bool gdn_bf16) {
+    StreamStateSpec b;
+    b.n_gdn_layers = g.n_layers - g.n_layers / g.qsa_interval;            // :474
+    const int64_t state_floats = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;   // :475
+    const int64_t conv_floats = g.ssm_conv_channels * (g.ssm_d_conv - 1);               // :476
+    const int64_t esz = gdn_bf16 ? 2 : 4;                                 // :480
+    b.gdn_bf16 = gdn_bf16;
+    b.state_bytes = b.n_gdn_layers * state_floats * esz;                  // :482
+    b.conv_bytes = b.n_gdn_layers * conv_floats * 4;                      // :483
+    b.gdn_bytes = b.state_bytes + b.conv_bytes;                           // :484
+    const int64_t ple_rows = 128;                                         // :486
+    b.ple_bytes = ple_rows * (g.hc > 0 ? g.hc : 4) * g.n_embd * 4;        // :487
+    b.total_bytes = b.gdn_bytes + b.ple_bytes;                            // :488
+    return b;
+}
+
+static void test_m10_arch_adapter() {
+    std::printf("[m10 arch_adapter]\n");
+    std::string err;
+
+    // (a) Qwen3.8-Flash-Next (kCompiledGeometry = ModelGeometry defaults): adapter == reference byte-for-byte.
+    const ModelGeometry gfn{};
+    Qwen4ExpAdapter q4;
+    RuntimeGeometry rg;
+    CHECK(q4.derive_geometry(gfn, rg, err), "qwen4exp derive_geometry refused a Flash-Next geometry: %s",
+          err.c_str());
+    CHECK(rg.n_layers == 48 && rg.n_kv_layers == 12 && rg.n_gdn_layers == 36,
+          "Flash-Next layer split 48/12/36, got %lld/%lld/%lld", (long long) rg.n_layers,
+          (long long) rg.n_kv_layers, (long long) rg.n_gdn_layers);
+    CHECK(rg.layer_attn.size() == 48 && rg.layer_attn_kind(0) == LayerAttnKind::kGdn &&
+          rg.layer_attn_kind(3) == LayerAttnKind::kQsa && rg.layer_attn_kind(47) == LayerAttnKind::kQsa,
+          "layer_attn must mark 3:1 (layer 3, 7, ... 47 QSA)");
+    CHECK(rg.has_hc && rg.has_ple && rg.has_indexer && rg.residual_kind == ResidualKind::kHyperConnPle,
+          "Flash-Next residual/indexer flags");
+    // The lossless round-trip (report section 2.1 fidelity fields).
+    const ModelGeometry back = rg.to_model_geometry();
+    CHECK(back.n_embd == gfn.n_embd && back.n_layers == gfn.n_layers && back.qsa_interval == gfn.qsa_interval &&
+          back.n_vocab == gfn.n_vocab && back.rms_eps == gfn.rms_eps &&
+          back.ssm_state_size == gfn.ssm_state_size && back.ssm_k_heads == gfn.ssm_k_heads &&
+          back.ssm_v_heads == gfn.ssm_v_heads && back.ssm_d_conv == gfn.ssm_d_conv &&
+          back.ssm_conv_channels == gfn.ssm_conv_channels && back.ssm_value_dim == gfn.ssm_value_dim &&
+          back.n_head == gfn.n_head && back.n_head_kv == gfn.n_head_kv && back.head_dim == gfn.head_dim &&
+          back.n_rot == gfn.n_rot && back.idx_q_heads == gfn.idx_q_heads && back.idx_key_dim == gfn.idx_key_dim &&
+          back.idx_block == gfn.idx_block && back.idx_top_k == gfn.idx_top_k && back.hc == gfn.hc &&
+          back.hc_lr == gfn.hc_lr && back.n_expert == gfn.n_expert && back.n_expert_used == gfn.n_expert_used &&
+          back.n_ff == gfn.n_ff && back.n_ff_shexp == gfn.n_ff_shexp && back.family == gfn.family &&
+          back.n_mtp_layers == gfn.n_mtp_layers,
+          "RuntimeGeometry round-trip lost a ModelGeometry field");
+
+    for (const int64_t page : {64LL, 128LL, 32LL}) {
+        const KvPageSpec got = q4.kv_page_spec(rg, page, err);
+        const KvPageSpec ref = m10_ref_kv(gfn, page);
+        CHECK(err.empty() && got.native_granule == ref.native_granule && got.page_tokens == ref.page_tokens &&
+              got.n_kv_layers == ref.n_kv_layers && got.kv_codes_bytes == ref.kv_codes_bytes &&
+              got.kv_scale_bytes == ref.kv_scale_bytes && got.idx_key_bytes == ref.idx_key_bytes &&
+              got.page_bytes == ref.page_bytes,
+              "qwen4exp kv_page_spec(page=%lld) != KvPageGeometry::for_model arithmetic: %s", (long long) page,
+              err.c_str());
+        CHECK(got.bytes_per_token_all_layers() == ref.n_kv_layers * ref.page_bytes / ref.page_tokens,
+              "bytes_per_token_all_layers(page=%lld) mismatch", (long long) page);
+    }
+    {   // The §456 gate numbers for the shipped page (report section 2.2).
+        const KvPageSpec s = q4.kv_page_spec(rg, 64, err);
+        CHECK(s.kv_codes_bytes == 65536 && s.kv_scale_bytes == 2048 && s.idx_key_bytes == 4096 &&
+              s.page_bytes == 71680 && s.bytes_per_token_all_layers() == 13440,
+              "Flash-Next page: want 65,536/2,048/4,096/71,680 B and 13,440 B/token, got %lld/%lld/%lld/%lld "
+              "and %lld", (long long) s.kv_codes_bytes, (long long) s.kv_scale_bytes, (long long) s.idx_key_bytes,
+              (long long) s.page_bytes, (long long) s.bytes_per_token_all_layers());
+        CHECK(s.vmm_2mib_aligned(), "Flash-Next page must satisfy the 2 MiB stride law (paged_kv.cpp:57-77)");
+    }
+    for (const bool bf16 : {true, false}) {
+        const StreamStateSpec got = q4.stream_state_spec(rg, bf16);
+        const StreamStateSpec ref = m10_ref_state(gfn, bf16);
+        CHECK(got.n_gdn_layers == ref.n_gdn_layers && got.state_bytes == ref.state_bytes &&
+              got.conv_bytes == ref.conv_bytes && got.gdn_bytes == ref.gdn_bytes && got.ple_bytes == ref.ple_bytes &&
+              got.total_bytes == ref.total_bytes && got.gdn_bf16 == bf16,
+              "qwen4exp stream_state_spec(bf16=%d) != StreamStateBytes::for_model arithmetic", (int) bf16);
+    }
+    {   // The §456 gate numbers for the BF16 default (report section 2.3; paged_kv.hpp:216 "63.2 MiB").
+        const StreamStateSpec s = q4.stream_state_spec(rg, true);
+        CHECK(s.state_bytes == 56623104 && s.conv_bytes == 4423680 && s.gdn_bytes == 61046784 &&
+              s.ple_bytes == 5242880 && s.total_bytes == 66289664,
+              "Flash-Next BF16 stream state: want 56,623,104/4,423,680/61,046,784/5,242,880/66,289,664 B, got "
+              "%lld/%lld/%lld/%lld/%lld", (long long) s.state_bytes, (long long) s.conv_bytes,
+              (long long) s.gdn_bytes, (long long) s.ple_bytes, (long long) s.total_bytes);
+        CHECK(s.has_recurrent_state(), "Flash-Next has GDN + PLE state");
+    }
+    {   // Error paths mirror paged_kv.cpp:33-39 (page not a whole multiple of the granule).
+        std::string e2;
+        q4.kv_page_spec(rg, 66, e2);
+        CHECK(!e2.empty(), "page 66 (not a multiple of granule 4) must be refused");
+    }
+    OK("Flash-Next: kv_page_spec == KvPageGeometry::for_model and stream_state_spec == "
+       "StreamStateBytes::for_model byte-for-byte (pages 32/64/128, bf16+fp32); round-trip lossless");
+
+    // (b) Qwen4-35B-A3B on the SAME adapter instance (M10-B same-size proof): the repo's 35B-A3B-class shape
+    // (geometries/q4_lite.hpp: 40 layers = 30 GDN + 10 QSA, n_embd 2048, 16:2 heads, 32 GDN value heads,
+    // 256 experts top-8, ff 512).  No recompile, no second class.
+    ModelGeometry g35{};
+    g35.n_embd = 2048; g35.n_layers = 40; g35.n_head = 16; g35.n_head_kv = 2;
+    g35.ssm_v_heads = 32; g35.ssm_conv_channels = 2 * g35.ssm_state_size * g35.ssm_k_heads + g35.ssm_state_size * g35.ssm_v_heads;
+    g35.ssm_value_dim = g35.ssm_state_size * g35.ssm_v_heads;
+    g35.hc_lr = 256; g35.n_expert = 256; g35.n_expert_used = 8; g35.n_ff = 512; g35.n_ff_shexp = 512;
+    RuntimeGeometry rg35;
+    CHECK(q4.derive_geometry(g35, rg35, err), "qwen4exp refused the 35B-A3B shape: %s", err.c_str());
+    CHECK(rg35.n_layers == 40 && rg35.n_kv_layers == 10 && rg35.n_gdn_layers == 30,
+          "35B-A3B layer split 40/10/30, got %lld/%lld/%lld", (long long) rg35.n_layers,
+          (long long) rg35.n_kv_layers, (long long) rg35.n_gdn_layers);
+    {
+        const KvPageSpec got = q4.kv_page_spec(rg35, 64, err);
+        const KvPageSpec ref = m10_ref_kv(g35, 64);
+        CHECK(err.empty() && got.page_bytes == ref.page_bytes && got.page_bytes == 71680 &&
+              got.n_kv_layers == 10 && got.bytes_per_token_all_layers() == 11200 && got.vmm_2mib_aligned(),
+              "35B-A3B page: want 71,680 B/page over 10 layers (11,200 B/token), got %lld over %lld (%s)",
+              (long long) got.page_bytes, (long long) got.n_kv_layers, err.c_str());
+        const StreamStateSpec got2 = q4.stream_state_spec(rg35, true);
+        const StreamStateSpec ref2 = m10_ref_state(g35, true);
+        CHECK(got2.total_bytes == ref2.total_bytes && got2.total_bytes == 38600704,
+              "35B-A3B BF16 stream state: want 38,600,704 B, got %lld", (long long) got2.total_bytes);
+    }
+    OK("Qwen4-35B-A3B (40 = 30 + 10) derives cleanly on the same compiled Qwen4ExpAdapter");
+
+    // (c) Qwen35MoeAdapter: Qwen3.6-35B-A3B (pre-norm, dense GQA, GDN) + a pure-attention MoE.
+    Qwen35MoeAdapter q35;
+    ModelGeometry g36{};   // representative shape (report section 2.5): 40 layers at interval 4, hc/idx forced
+                           // to 0 by family_layout.hpp:65-66, Flash-Next's ssm/head widths (model_family.hpp:4)
+    g36.family = strata::ModelFamily::Qwen35Moe;
+    g36.n_layers = 40; g36.n_embd = 2048; g36.n_head = 16; g36.n_head_kv = 2;
+    g36.hc = 0; g36.hc_lr = 0; g36.idx_q_heads = 0; g36.idx_key_dim = 0;
+    g36.n_expert = 256; g36.n_expert_used = 8; g36.n_ff = 512; g36.n_ff_shexp = 512;
+    RuntimeGeometry rg36;
+    CHECK(q35.derive_geometry(g36, rg36, err), "qwen35moe refused the 3.6-35B-A3B shape: %s", err.c_str());
+    CHECK(!rg36.has_indexer && !rg36.has_hc && !rg36.has_ple && rg36.residual_kind == ResidualKind::kPreNorm,
+          "qwen35moe must be pre-norm, no HC/PLE, no indexer");
+    CHECK(rg36.layer_attn_kind(3) == LayerAttnKind::kGqa && rg36.layer_attn_kind(0) == LayerAttnKind::kGdn,
+          "qwen35moe full-attention layers are dense GQA (kGqa), not QSA");
+    {
+        const KvPageSpec s = q35.kv_page_spec(rg36, 64, err);
+        CHECK(err.empty() && s.has_indexer == false && s.idx_key_bytes == 0 && s.page_bytes == 67584 &&
+              s.n_kv_layers == 10 && s.bytes_per_token_all_layers() == 10560 && s.vmm_2mib_aligned(),
+              "3.6-35B-A3B page: want idx 0 / 67,584 B / 10 layers / 10,560 B/token, got idx %lld / %lld B / "
+              "%lld layers (%s)", (long long) s.idx_key_bytes, (long long) s.page_bytes,
+              (long long) s.n_kv_layers, err.c_str());
+        const StreamStateSpec st = q35.stream_state_spec(rg36, true);
+        CHECK(st.ple_bytes == 0 && st.n_gdn_layers == 30 && st.total_bytes == 50872320 &&
+              st.has_recurrent_state(),
+              "3.6-35B-A3B state: want ple 0 / 30 GDN / 50,872,320 B, got ple %lld / %lld GDN / %lld B",
+              (long long) st.ple_bytes, (long long) st.n_gdn_layers, (long long) st.total_bytes);
+    }
+    {   // Pure-attention MoE: qsa_interval 1 -> no GDN, no PLE -> total_bytes == 0 (§456).
+        ModelGeometry gpa{};
+        gpa.family = strata::ModelFamily::Qwen35Moe;
+        gpa.n_layers = 32; gpa.qsa_interval = 1; gpa.n_embd = 2048; gpa.n_head = 16; gpa.n_head_kv = 2;
+        gpa.hc = 0; gpa.hc_lr = 0; gpa.idx_q_heads = 0; gpa.idx_key_dim = 0;
+        RuntimeGeometry rgpa;
+        CHECK(q35.derive_geometry(gpa, rgpa, err), "qwen35moe refused the pure-attention shape: %s", err.c_str());
+        CHECK(rgpa.n_gdn_layers == 0 && rgpa.n_kv_layers == 32, "pure-attention split 0 GDN / 32 KV layers");
+        const StreamStateSpec st = q35.stream_state_spec(rgpa, true);
+        CHECK(st.total_bytes == 0 && !st.has_recurrent_state(),
+              "pure-attention MoE stream state must be 0 B, got %lld", (long long) st.total_bytes);
+        const KvPageSpec s = q35.kv_page_spec(rgpa, 64, err);
+        CHECK(err.empty() && s.n_kv_layers == 32 && s.idx_key_bytes == 0, "pure-attention page over 32 layers");
+    }
+    {   // required_dense_tensors: the shipped names, and the family rules (no indexer.* / no hc_* for
+        // qwen35moe; indexer.* present for qwen4exp QSA; routed ffn_*_exps never listed).
+        const std::vector<std::string> q4gdn = q4.required_dense_tensors(rg, 0);
+        const std::vector<std::string> q4qsa = q4.required_dense_tensors(rg, 3);
+        CHECK(q4gdn.size() == 22 && q4qsa.size() == 23,
+              "qwen4exp dense counts: want 22 (GDN) / 23 (QSA), got %zu / %zu", q4gdn.size(), q4qsa.size());
+        bool q4_has_indexer = false, any_exps = false;
+        for (const std::string& n : q4qsa) {
+            if (n.find("indexer.") != std::string::npos) q4_has_indexer = true;
+            if (n.find("_exps.") != std::string::npos) any_exps = true;
+        }
+        for (const std::string& n : q4gdn)
+            if (n.find("_exps.") != std::string::npos) any_exps = true;
+        CHECK(q4_has_indexer && !any_exps, "qwen4exp QSA layer names the indexer tensors and never ffn_*_exps");
+        const std::vector<std::string> g36gdn = q35.required_dense_tensors(rg36, 0);
+        const std::vector<std::string> g36gqa = q35.required_dense_tensors(rg36, 3);
+        bool idx_name = false, hc_name = false, norm_name = false;
+        for (const std::string& n : g36gqa) {
+            if (n.find("indexer.") != std::string::npos) idx_name = true;
+            if (n.find("hc_") != std::string::npos) hc_name = true;
+            if (n.find("attn_norm.weight") != std::string::npos) norm_name = true;
+        }
+        CHECK(g36gdn.size() == 16 && g36gqa.size() == 13 && !idx_name && !hc_name && norm_name,
+              "qwen35moe dense names: want 16 (GDN) / 13 (GQA), pre-norm names, no indexer.*/hc_*; got "
+              "%zu / %zu (idx %d hc %d norm %d)", g36gdn.size(), g36gqa.size(), (int) idx_name, (int) hc_name,
+              (int) norm_name);
+    }
+    OK("qwen35moe: pre-norm + dense GQA (idx_key_bytes 0, ple 0), pure-attention total 0, shipped tensor names");
+
+    // (d) The registry: known arch strings resolve, unknown yields null.
+    for (const char* arch : {"qwen4exp", "qwen3_8_flash_next", "qwen4_moe"}) {
+        const std::unique_ptr<IModelArchAdapter> a = ArchAdapterRegistry::create_for_arch(arch);
+        CHECK(a && a->family() == ArchFamily::kQwen4Exp, "create_for_arch(\"%s\") must yield kQwen4Exp", arch);
+    }
+    for (const char* arch : {"qwen35moe", "qwen3_6_moe", "qwen3moe"}) {
+        const std::unique_ptr<IModelArchAdapter> a = ArchAdapterRegistry::create_for_arch(arch);
+        CHECK(a && a->family() == ArchFamily::kQwen35Moe, "create_for_arch(\"%s\") must yield kQwen35Moe", arch);
+    }
+    CHECK(!ArchAdapterRegistry::create_for_arch("llama"), "create_for_arch(\"llama\") must be null");
+    CHECK(!ArchAdapterRegistry::create_for_arch(""), "create_for_arch(\"\") must be null");
+    CHECK(!ArchAdapterRegistry::create(ArchFamily::kUnknown), "create(kUnknown) must be null");
+    CHECK(ArchAdapterRegistry::create(ArchFamily::kQwen4Exp) && ArchAdapterRegistry::create(ArchFamily::kQwen35Moe),
+          "create(family) must yield the adapter");
+    OK("registry: 6 known arch strings + 2 families resolve; unknown name/family -> nullptr");
+}
+
+// ---------------------------------------------------------------- §364 M12: [m12 layer_schedule]
+
+static void test_m12_layer_schedule() {
+    std::printf("[m12 layer_schedule]\n");
+    std::string err;
+
+    // LinearLayerSchedule: the identity default (visit -> visit).
+    LinearLayerSchedule lin(48);
+    CHECK(lin.validate(err) && lin.n_visits() == 48 && lin.n_phys_layers() == 48, "linear 48 validates");
+    bool lin_ok = true;
+    for (int64_t v = 0; v < 48; ++v) {
+        if (lin.weight_layer(v) != v) lin_ok = false;
+        if (lin.visit_count(v) != 1) lin_ok = false;
+    }
+    CHECK(lin_ok, "linear schedule: weight_layer(v) == v and visit_count == 1 everywhere");
+    CHECK(lin.weight_layer(48) == -1 && lin.visit_count(48) == 0, "linear out-of-range -> -1 / 0");
+    LinearLayerSchedule bad(0);
+    CHECK(!bad.validate(err) && !err.empty(), "linear schedule with 0 layers is rejected");
+
+    // LoopedCoreSchedule: the §456 shape 0..5, (6..17)x3, 18..23 over 24 physical layers.
+    LoopedCoreSchedule loop(24, {{0, 5, 1}, {6, 17, 3}, {18, 23, 1}});
+    CHECK(loop.validate(err), "looped schedule must validate: %s", err.c_str());
+    CHECK(loop.n_visits() == 48 && loop.n_phys_layers() == 24,
+          "48 visits over 24 physical layers, got %lld / %lld", (long long) loop.n_visits(),
+          (long long) loop.n_phys_layers());
+    bool vc_ok = true;
+    for (int64_t p = 0; p < 24; ++p) {
+        const int64_t want = (p >= 6 && p <= 17) ? 3 : 1;
+        if (loop.visit_count(p) != want) vc_ok = false;
+    }
+    CHECK(vc_ok, "visit_count: 3 for 6..17, 1 for 0..5 and 18..23");
+    int64_t sum = 0;
+    for (int64_t p = 0; p < 24; ++p) sum += loop.visit_count(p);
+    CHECK(sum == loop.n_visits(), "visit counts must sum to n_visits (%lld vs %lld)", (long long) sum,
+          (long long) loop.n_visits());
+    // The visit table: head 0..5, then three whole passes of 6..17 (pass-major), then tail 18..23.
+    bool tbl_ok = true;
+    for (int64_t v = 0; v <= 5; ++v) tbl_ok = tbl_ok && loop.weight_layer(v) == v;
+    for (int64_t pass = 0; pass < 3; ++pass)
+        for (int64_t l = 6; l <= 17; ++l)
+            tbl_ok = tbl_ok && loop.weight_layer(6 + pass * 12 + (l - 6)) == l;
+    for (int64_t v = 42; v <= 47; ++v) tbl_ok = tbl_ok && loop.weight_layer(v) == v - 24;
+    CHECK(tbl_ok, "visit table: 0..5, (6..17)x3 pass-major, 18..23");
+    CHECK(loop.weight_layer(48) == -1 && loop.visit_count(24) == 0, "looped out-of-range -> -1 / 0");
+
+    // Invalid segments are rejected with a message (each law in validate()).
+    LoopedCoreSchedule zero_rep(24, {{0, 5, 1}, {6, 17, 0}});
+    CHECK(!zero_rep.validate(err) && !err.empty(), "repeats 0 rejected");
+    LoopedCoreSchedule oor(24, {{0, 5, 1}, {6, 24, 2}});
+    CHECK(!oor.validate(err) && !err.empty(), "segment past the physical range rejected");
+    LoopedCoreSchedule empty_seg(24, {{10, 4, 1}});
+    CHECK(!empty_seg.validate(err) && !err.empty(), "empty segment (first > last) rejected");
+    LoopedCoreSchedule gap(24, {{0, 5, 1}, {18, 23, 1}});
+    CHECK(!gap.validate(err) && !err.empty(), "a physical layer no segment visits is rejected");
+    LoopedCoreSchedule nophys(0, {{0, 5, 1}});
+    CHECK(!nophys.validate(err) && !err.empty(), "0 physical layers rejected");
+    OK("linear identity + looped 0..5,(6..17)x3,18..23 -> 48 visits/24 layers, pass-major table, "
+       "invalid segments rejected");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3486,6 +3787,8 @@ int unit_tests() {
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
     test_v021_f4_f5();
+    test_m10_arch_adapter();
+    test_m12_layer_schedule();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
