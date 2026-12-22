@@ -57,5 +57,24 @@
 
 ---
 
-## 3. Hold Status
-Phase 1 is complete and pushed to `origin/feat/v022-monitor-ui-fixes`. **HOLDING** for Architect line-by-line review before Phase 2 (`ms01` `T=16` gate, `v0.2.2` tag, and low-downtime `:8080` production rolling update).
+## 3. Phase 1b Additions (`U1` Sharded-Pages Fix + Clean Install & Update `I1`–`I3`)
+
+### A. `U1` Sharded `pages/<2-hex>/*.bin` Scan Fix
+- **`engine/serve/server.py` (`ParkDiskLog._scan_dir`):** Updated `_count_bin(subdir, descend=False)` so `pages/` descends one directory level (`descend=True`, `follow_symlinks=False`) into `StateIOService::page_file_path`'s 2-hex shard subdirectories (`park-disk/pages/00/*.bin` .. `park-disk/pages/ff/*.bin`) while keeping flat `ckpt/*.bin` and flat `pages/*.bin` fixtures supported.
+- **`engine/serve/test_hydragen_monitor_v022.py`:** Added sharded `pages/a3/a300000000000001_L0.bin`, `pages/ff/ff00000000000002_L1.bin`, and live-refresh `pages/00/0000000000000004_L2.bin` assertions.
+
+### B. `I1`–`I3` Clean First-Time Installers, In-Place Updaters, `configs/`, & `README.md`
+- **`I1` (`install.sh` + `install.ps1`):** Replaced legacy `v0.0.2` installers completely (zero `terminal/`, `prebuilt-1`, `engine/build/hydragen`, `HG_PARK_COW`, `STRATA_IDX_POOL_F16`, `--mtp`, `--conversation-cache-mib`, or `STRATA_ROUTE_PRIOR` tokens). Auto-detects GPU VRAM (`<20000 MiB` -> `--vram-reserve-mib 1536` Profile A; `>=20000 MiB` -> `512` Profile B), compute capability (`8.6 -> 86-real`, `8.9 -> 89-real`, `9.0 -> 90-real`, `12.0 -> 120-real`, overrideable via `--cuda-arch`/`-CudaArch`/`HYDRAGEN_CUDA_ARCH`), and host RAM (`<56000 MiB` -> Profile C `HG_HOST_EXPERT_MODE=hybrid` + clamped `HG_HOST_EXPERT_PIN_MIB`). Builds canonical `T=16` `build-release/hydragen_serve` using a self-contained `.venv` (`cmake` + `ninja`), creates `logs/` + `park-disk/`, preserves existing `hydragen.json` unless `--overwrite-config`/`-OverwriteConfig` is set, supports `--download-models`, `--lan`, `--install-service` (Linux systemd user unit with `UnsetEnvironment=HYDRAGEN_V2_RES_VERIFY HG_RES_VERIFY STRATA_URL`), and `--dry-run`/`-DryRun`.
+- **`I2` (`update.sh` + `update.ps1`):** Fetches `origin --tags --prune`, resolves latest `v*` semantic release tag by default (or `--main`/`-Main`, `--tag`/`-Tag`), refuses to run if tracked files are dirty (never touching untracked `hydragen.json`, `build-release/`, `.venv/`, `park-disk/`, `logs/`, `models/`), short-circuits when already up to date, preserves `STRATA_WINDOW_MAX_T=16` & `CMAKE_CUDA_ARCHITECTURES` from `build-release/CMakeCache.txt`, compiles `hydragen_serve` **before** restarting an active Linux `hydragen.service`, and polls `http://127.0.0.1:<port>/health` up to `120 s` for `loaded=true`.
+- **`I3` (`configs/`, `README.md`, `test_hydragen_install_update_v022.py`):** Removed legacy `configs/{strata-iq3xxs-m25-0213-ctx131k.json,strata-iq3s-m25-0213-ctx131k.json,launch_phase2_m11d5cn24c.sh}` and added clean `configs/hydragen-12gb-iq3xxs.json` (Profile A) and `configs/hydragen-24gb-iq3s.json` (Profile B). Confirmed no stale root `setup.sh` exists (`engine/setup.sh` and `engine/SETUP.bat` are intact). Updated `README.md` Quick Start to lead with `./install.sh` / `.\install.ps1` and `./update.sh` / `.\update.ps1` and added `-DSTRATA_WINDOW_MAX_T=16 -DGGML_AVX=ON -DGGML_AVX2=ON` to the manual CMake build commands. Enforced pure `LF` on `*.sh` (matching `.gitattributes`) and executable `100755` git mode on `install.sh` and `update.sh`.
+
+### C. Phase 1b Offline Verification Receipts
+- **Windows `W1-Rel` (`build-v022-win-rel`):** Zero C++ changes (`ninja: no work to do.`, `BUILD_RC=0`), binary MD5s unchanged (`hydragen_serve.exe` `5465DEDCF001AFE1CA6883650FBA98F4`, `hydragen_v2_core_test.exe` `44648930A06D475F571DE48B1049C7F0`), `--unit` `UNIT_RC=0` (`== unit: PASS (0 failures) ==`), local `:8080` PID `8656` untouched.
+- **Python `engine/serve`:**
+  - Targeted suite (`test_hydragen_monitor_v022` + `test_hydragen_install_update_v022` + `test_monitor` + `test_prometheus` + `test_v021_fixes`): **47/47 PASS** (`RC=0`, `12.35s`; covers sharded `pages/<2-hex>/*.bin`, Node.js `--check` & DOM render, `bash -n`, PowerShell Parser AST 0 errors, and `--dry-run`/`-DryRun` across Profiles A/B/C + `update.{sh,ps1}`).
+  - Full discovery (`python -m unittest discover -s serve -p "test_*.py"`): **1,573 run** (`1,553` baseline + `20` new `v0.2.2` tests): `1,524` passed, `39` skipped, `4` failed, `6` errored — exact same 10 baseline names as `main @ v0.2.1` → **`NEW=[] GONE=[]`, 0 regressions**.
+
+---
+
+## 4. Hold Status
+Phase 1 + 1b are complete and pushed to `origin/feat/v022-monitor-ui-fixes`. **HOLDING** for final Architect sign-off before Phase 2 (`ms01` `T=16` gate, `--no-ff` merge to `main`, `v0.2.2` tag, and live `./update.sh` dogfood on `ms01:8080`).
