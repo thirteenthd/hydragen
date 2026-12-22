@@ -32,10 +32,10 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
-# M6 (§357): HydraGen's own release line. The v0.1.0 release cut carries its own version figure -
+# M6 (§357): HydraGen's own release line. The v0.2.0 release cut carries its own version figure -
 # STRATA_VERSION stays 0.1.60 for the legacy Strata targets - and hydragen_serve.cpp prints
 # engine=<HYDRAGEN_VERSION> on the serve INFO line the wrapper parses.
-set(HYDRAGEN_VERSION "0.1.1")
+set(HYDRAGEN_VERSION "0.2.0")
 add_compile_definitions(HYDRAGEN_VERSION="${HYDRAGEN_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
