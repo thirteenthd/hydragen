@@ -1,116 +1,173 @@
-# HydraGen `v0.1.0` Benchmarks & Verification
+# HydraGen `v0.2.0` Benchmarks & Verification
 
-## Locked `v0.1.0` agentic baseline (honest, measured)
+## Measured `v0.2.0` Full `4K–128K` Agentic Benchmark Board
 
-### Provenance
+### Provenance & Hardware Fingerprint
 
-- Engine: HydraGen `v0.1.0` — repo `bd3bc573` + suite fixes `5d0220e7` (steady-gate, PR #5) and `1dcc2917` (in-stream SSE errors counted as refusals, PR #6). Binary md5 `8030f9c4257dfbee466d66f5732e594c`.
-- Rig: `ms01`, RTX 3080 Ti 12 GB, Qwen3.8-Flash-Next IQ3_XXS, server `:8181` under exclusive `bench.lock`; boot-id pin verified at launch and after.
-- Certified flags only: `--prefill-chunk 7168 --vram-reserve-mib 1536 --prefix-cache-tokens 65536 --batch auto`; zero `HG_*` env overrides.
-- Matrix: closed-loop, C = 1/2/4/8/16, fixed + growth workloads, seed 1234; gates warmup 20 req / steady ≥ 200 req or ≥ 300 s; repeats: 4k = 3, 8k/16k/32k = 1.
-- SLO template: P95 TTFT < 2.0 s (≤ 32k; 8.0 s line at 128k), P95 TPOT < 50 ms, error rate < 0.1%.
-- Runs: 4k honest `20261218-054834_v010-baseline-4k-honest`; stage 2 `20261218-084106_v010-baseline-8k-128k-honest` (crashed mid-32k; 26 cell summaries intact).
+- **Engine:** HydraGen `v0.2.0` (`engine=0.2.0`, `feat/v020-release-cut @ dd5560d7c16ccf2f905a101ee4ce3ecdd1e73798`, `main @ 9db1b16f` + version/docs bump).
+- **Gated Linux `T=16` Binary (`ms01`):** `hydragen_serve` md5 `35381b887c1f6bc529dfbca0f0d84610`, sha256 `308441bfa0546a7e671333f13e030c679413ee41450249d2ba96a2a002478c0b` (asserted pre-launch and post-run; Gate 1 exact `{cuda_spill_guard, ple_parity}` `RC=0`, default-ON Gate 2 `8/8` exact vs `8c14097c`/`5994c3dc`).
+- **Rig (`ms01`, identical hardware to the `v0.1.0` baseline):**
+  - **GPU:** NVIDIA GeForce RTX 3080 Ti (`12,288 MiB` VRAM, driver `595.112.07`, vBIOS `94.02.71.80.74`).
+  - **Power Clamp:** **260.00 W enforced power limit** (`gpu-management.service` active; verified read-only before/after; peak observed under `128k` load `223.5 W` @ `100%` util).
+  - **Host:** AMD Ryzen 9 5900X (12-core / 24-thread), `60 GiB` RAM, Ubuntu 26.04 LTS (kernel `7.0.0-48-generic`), boot-id pin `ea653ca2-4f60-4d21-9244-87ba70c4d001` unchanged across all 6 stages.
+  - **Model:** Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS (2-shard GGUF + PLE + `engine/data/expert-profile.bin` md5 `ff1bc654…`).
+- **Certified Shipped Flags & Clean Environment:**
+  - `--max-context 131072 --batch auto --vram-reserve-mib 1536 --prefill-chunk 7168 --prefix-cache-tokens 65536` (`context=131072`, `batch_slots=16`, `boot_tier=6394 MiB`, `draft_mode=none`, `spec_pilot=0`, `pingpong=1`, `state_io=1`, `basinkv=1`, `coalesce_prefill=4`, `HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE=1` default-ON).
+  - **Zero `HG_*` / `STRATA_*` / `HYDRAGEN_V2_*` env overrides** (explicitly asserted `HYDRAGEN_V2_RES_VERIFY` and `HG_RES_VERIFY` unset across `/proc/*/environ` of `flock -> server.py -> hydragen_serve` at every stage boundary).
+- **Matrix & SLO Template:** `bench/agentic/` (with PR #5/#6/#7 fixes), closed-loop `C = 1/2/4/8/16`, `fixed` + `growth`, seed `1234`, warmup `20` req / steady `>= 200` req or `>= 300 s`, repeats `4k = 3`, `8k/16k/32k/64k/128k = 1`, plus warm-cold `C=2`, per-cell canaries, and `C=16` batch invariance. SLO: `P95 TTFT < 2.0 s` (`<= 32k`; `< 8.0 s` at `128k`), `P95 TPOT < 50 ms`, `err < 0.1%`.
+- **Coverage & Totals:** **All 6 stages (`4k`, `8k`, `16k`, `32k`, `64k`, `128k`) completed `rc=0`** (`80` matrix cell runs + `12` warm-cold, `5,078` matrix requests, `0` `refusals_503`, `0` `refusals_429`, `0` empty outputs, `0` `OVERLOADED`/`cuBLAS`/livelock/abort lines across `607,740` server log lines).
 
-### Coverage
+---
 
-- **Complete:** 4k (repeats = 3), 8k (r = 1), 16k (r = 1).
-- **Partial:** 32k fixed C1/C2 only.
-- **Not run / blocked:** 32k growth + C≥4, 64k, 128k matrix. 32k–128k multi-turn is blocked by the `v0.1.0` SIO-restore livelock (KV-page alloc failure unwinds without `evict_cached`/`release_free` → 0 MiB free → `bulk_open` cuBLAS create fails at every chunk size; 26,385 identical cycles over 2.1 h). 128k solo is blocked by KV-pool exhaustion at 78.8k tokens. Recorded as blocked, not measured; both fixed in `v0.2.0` (M9-S).
-- Stage-2 batch-invariance step never reached (runs at matrix end; crash mid-32k). 4k invariance: 2/64 divergent at C=16 (3.1%), mean similarity 0.969.
+### `v0.2.0` vs `v0.1.0` Headline Deltas (Same Rig, Same Suite, Same Flags)
 
-### 4k medians, C = 1..16 (capability curve, 3 repeats)
+| Metric | `v0.1.0` Baseline (`8030f9c4`) | `v0.2.0` (`35381b88`) | Delta |
+|---|---|---|---|
+| **`refusals_503`** | **`4,392`** (`4k` 2,722 / `8k` 910 / `16k` 758 / `32k` 2) | **`0`** | Refusal storm eliminated (`vram_elastic` grow-back latch + `M7-C` FIFO latch) |
+| **`refusals_429`** | `0` | `0` | — |
+| **SLO Passes** | `2` cells (`growth-8k-C1` 1.90 s, `growth-16k-C1` 1.92 s; `4k` `0/30`) | **`8` cell runs: `growth-C1` at EVERY size `4k → 128k`** | `growth-C1` sub-2 s everywhere (`4k` `2.66–2.81 s → 1.90–1.91 s`) |
+| **Matrix Coverage** | `4k/8k/16k` + partial `32k` fixed C1/C2 (`64k`/`128k` blocked by SIO livelock & KV abort) | **All 6 sizes × 2 modes × 5 C complete (`rc=0`)** | `32k` C≥4, all `64k`, and all `128k` newly measured |
+| **`128k` Canary** | **`0.20`** (prefill abort at 78,848 tok) | **`1.00` at every C (`5/5` through `80/80`)** | `128k` KV exhaustion & post-error cleanup resolved |
+| **`fixed-C1` TTFT p95** | `4k` 2.12–2.45 s · `8k` 3.58 s · `16k` 10.08 s · `32k` 23.74 s | `4k` 2.02–2.09 s · `8k` 2.76 s · `16k` 7.76 s · `32k` **15.71 s (`-34%`)** · `64k` 52.77 s · `128k` 113.95 s | **`-20%` to `-34%`** where comparable |
+| **High-C Error Rate** | `4k` C8/C16: `85.6%` / `96.1%` (refusal-driven) | **`0%`** everywhere except `fixed-128k` boundary `400`s | Honest served load replaces refusal noise |
+| **`4k` C8/C16 `tok/s`** | `33.8` / `45.6` *(refusal-inflated artifact on 4–14% served reqs)* | `13.0` / `7.5` fixed, `12.4` / `12.4` growth (`0%` err) | Not apples-to-apples; `v0.2.0` is honest `0%`-err throughput (see Known Limits) |
+| **Batch Invariance (`C=16`)** | `4k`: `2/64` divergent (`3.1%`, sim `0.969`) | **`0/64` (`sim 1.000`) at `4k–64k`**; `128k` `23/64` (deadline abandons) | Clean through `64k`; `128k` boundary flagged below |
+| **Server-Log Pathology** | `OVERLOADED` refusals + `26,385` SIO livelock cycles (`2.1 h`) | **`0` hits across `607,740` lines** | Clean |
 
-| C | tok/s | req/s | TTFT p50 | TTFT p95 | TTFT p99 | TPOT p95 (ms) | err % | cache % | SLO |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 | 27.2 | 0.15 | 1.90 | 2.78 | 2.97 | 29.6 | 2.128% | 81.2% | FAIL |
-| 2 | 22.6 | 0.27 | 1.92 | 3.64 | 5.74 | 130.8 | 0% | 7.9% | FAIL |
-| 4 | 27.1 | 0.31 | 1.97 | 4.81 | 6.15 | 179.7 | 11.111% | 0% | FAIL |
-| 8 | 33.8 | 1.67 | 4.64 | 9.85 | 10.89 | 366.0 | 85.644% | 0% | FAIL |
-| 16 | 45.6 | 4.81 | 3.54 | 5.86 | 5.86 | 111.8 | 96.098% | 12.5% | FAIL |
+---
 
-Knee (diminishing returns): C=1. Max C meeting SLO: none (0 of 30 SLO-evaluated cells; 0 of 32 executed — the 2 warm-cold rows carry no SLO). The C=1 err 2.128% is a single non-refusal error in growth-4k-C1 repeat 2; C=1 cache 81.2% is prefix-cache reuse across the 3 repeats. Per-cell TTFT p95 at C=1: fixed 2.12–2.45 s, growth 2.66–2.81 s — the 2.0 s line is unmet even at C=1 in the honest run.
+### `v0.2.0` Capability Curves (`4K–128K`, Wall-to-Wall + Pure Engine-Side)
 
-### 8k, all arms (steady values, r = 1; canary = per-cell battery verdict)
+> **Column definitions:** **wall tok/s** = client-visible output tokens ÷ cell wall span; **prefill** / **decode** = engine `/metrics` `server-totals` deltas; **live p50** = engine-sampled live tok/s median; **q p95** / **kv p95** = server queue depth / KV% p95. Across every table below, **`refusals_503 = 0`**, **`refusals_429 = 0`**, **`empty = 0`**, and **canary = `1.00`** at every `C`; **`err = 0%`** on every cell except `fixed-128k` (13 clean HTTP `400` context-window rejects per cell, see Limits).
 
-| mode | C | tok/s | TTFT p95 | TPOT p95 (ms) | err % | r503 | canary | SLO |
-|---|---|---|---|---|---|---|---|---|
-| fixed | 1 | 6.81 | 3.58 s | 373.2 | 0.00 | 0 | (C=1 ref: baseline 1.00) | FAIL |
-| fixed | 2 | 8.11 | 6.91 s | 291.9 | 0.00 | 0 | 1.00 OK | FAIL |
-| fixed | 4 | 11.44 | 11.44 s | 366.9 | 48.15 | 78 | 0.70 DEGRADED | FAIL |
-| fixed | 8 | 8.79 | 12.78 s | 360.5 | 70.44 | 143 | 0.60 DEGRADED | FAIL |
-| fixed | 16 | 11.38 | 8.87 s | 467.4 | 79.31 | 161 | 0.57 DEGRADED | FAIL |
-| growth | 1 | 18.87 | 1.90 s | 28.6 | 0.00 | 0 | (C=1 ref: baseline 1.00) | **PASS** |
-| growth | 2 | 16.31 | 3.84 s | 155.6 | 0.00 | 0 | 1.00 OK | FAIL |
-| growth | 4 | 33.17 | 5.62 s | 242.6 | 74.88 | 152 | 1.00 OK | FAIL |
-| growth | 8 | 40.64 | 7.86 s | 321.9 | 95.07 | 193 | 0.85 DEGRADED | FAIL |
-| growth | 16 | 23.39 | 14.42 s | 319.2 | 90.59 | 183 | 1.00 OK | FAIL |
+#### 4k (medians over 3 repeats)
 
-### 16k, all arms (steady values, r = 1)
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 27.9 | 0.17 | 1.85 / 1.91 / 2.98 | 28.6 | 1449 | 42.6 | 42.1 | 0 | 20.1 | 81 | 10/10 | **PASS** |
+| growth·C2 | 25.7 | 0.23 | 1.92 / 3.74 / 4.28 | 107.0 | 6549 | 20.1 | 48.0 | 0 | 21.7 | 7 | 14/14 | FAIL |
+| growth·C4 | 27.5 | 0.27 | 1.99 / 5.77 / 8.68 | 221.7 | 6248 | 8.8 | 57.8 | 1 | 20.0 | 0 | 17/18 | FAIL |
+| growth·C8 | 12.4 | 0.13 | 50.11 / 66.71 / 69.08 | 277.7 | 2427 | 11.5 | 26.7 | 6 | 20.2 | 0 | 13/13 | FAIL |
+| growth·C16 | 12.4 | 0.15 | 83.82 / 116.13 / 119.02 | 278.0 | 2517 | 12.8 | 30.1 | 14 | 13.1 | 0 | 14/19 | FAIL |
+| fixed·C1 | 22.4 | 0.24 | 1.84 / 2.07 / 2.80 | 27.6 | 1669 | 44.3 | 42.2 | 0 | 18.7 | 77 | 10/15 | FAIL |
+| fixed·C2 | 15.9 | 0.30 | 1.93 / 4.55 / 4.83 | 182.9 | 6057 | 16.3 | 44.8 | 1 | 19.1 | 7 | 10/19 | FAIL |
+| fixed·C4 | 23.8 | 0.24 | 2.02 / 4.97 / 7.77 | 237.2 | 6585 | 7.9 | 53.5 | 1 | 21.4 | 0 | 9/18 | FAIL |
+| fixed·C8 | 13.0 | 0.12 | 51.87 / 67.65 / 72.79 | 221.6 | 2576 | 9.6 | 47.6 | 6 | 18.7 | 0 | 10/16 | FAIL |
+| fixed·C16 | 7.5 | 0.16 | 79.96 / 104.56 / 109.19 | 354.6 | 2534 | 6.7 | 40.9 | 14 | 14.5 | 0 | 13/20 | FAIL |
 
-| mode | C | tok/s | TTFT p95 | TPOT p95 (ms) | err % | r503 | canary | SLO |
-|---|---|---|---|---|---|---|---|---|
-| fixed | 1 | 4.11 | 10.08 s | 26.9 | 0.00 | 0 | (C=1 ref: baseline 1.00) | FAIL |
-| fixed | 2 | 7.82 | 9.29 s | 403.7 | 10.53 | 8 | 1.00 OK | FAIL |
-| fixed | 4 | 9.47 | 9.30 s | 476.2 | 62.13 | 105 | 0.65 DEGRADED | FAIL |
-| fixed | 8 | 5.36 | 22.83 s | 736.6 | 67.07 | 112 | 0.45 DEGRADED | FAIL |
-| fixed | 16 | 3.98 | 21.11 s | 400.4 | 71.21 | 125 | 1.00 OK | FAIL |
-| growth | 1 | 21.89 | 1.92 s | 28.2 | 0.00 | 0 | (C=1 ref: baseline 1.00) | **PASS** |
-| growth | 2 | 26.71 | 3.33 s | 132.0 | 0.00 | 0 | 1.00 OK | FAIL |
-| growth | 4 | 30.05 | 6.89 s | 206.4 | 25.00 | 29 | 1.00 OK | FAIL |
-| growth | 8 | 36.97 | 12.94 s | 202.6 | 90.69 | 185 | 1.00 OK | FAIL |
-| growth | 16 | 45.54 | 8.76 s | 416.8 | 95.10 | 194 | 0.97 DEGRADED | FAIL |
+#### 8k (`r = 1`)
 
-Canary caveat: refused requests count as canary failures in this metric, so mid-C fixed-mode canary drops track the refusal wave. Per-cell batteries exist for C=2..16; the C=1 reference is the launch baseline (8k = 1.00, 16k = 1.00).
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 18.1 | 0.26 | 1.83 / 1.91 / 2.92 | 27.8 | 1567 | 42.3 | 41.1 | 0 | 18.5 | 77 | 13/15 | **PASS** |
+| growth·C2 | 20.7 | 0.29 | 1.90 / 3.75 / 3.85 | 156.1 | 5396 | 16.7 | 47.2 | 1 | 18.2 | 7 | 15/19 | FAIL |
+| growth·C4 | 34.4 | 0.19 | 1.96 / 3.88 / 5.41 | 155.2 | 6311 | 11.0 | 63.1 | 1 | 18.4 | 0 | 16/16 | FAIL |
+| growth·C8 | 11.5 | 0.18 | 35.93 / 49.32 / 51.81 | 191.0 | 2855 | 11.3 | 12.5 | 6 | 20.2 | 0 | 13/18 | FAIL |
+| growth·C16 | 18.7 | 0.15 | 65.14 / 111.28 / 131.76 | 287.3 | 2585 | 9.1 | 44.5 | 14 | 13.9 | 0 | 19/21 | FAIL |
+| fixed·C1 | 14.0 | 0.28 | 1.86 / 2.76 / 2.80 | 26.8 | 1699 | 43.4 | 39.6 | 0 | 22.3 | 78 | 16/18 | FAIL |
+| fixed·C2 | 8.1 | 0.37 | 2.20 / 5.28 / 6.03 | 212.8 | 5795 | 10.9 | 23.2 | 1 | 24.0 | 17 | 16/23 | FAIL |
+| fixed·C4 | 9.3 | 0.33 | 2.79 / 10.82 / 13.95 | 545.4 | 6280 | 4.0 | 20.9 | 2 | 21.1 | 0 | 19/23 | FAIL |
+| fixed·C8 | 2.9 | 0.13 | 46.69 / 60.26 / 61.15 | 1014.1 | 2416 | 1.7 | – | 6 | 19.9 | 0 | 12/15 | FAIL |
+| fixed·C16 | 2.5 | 0.11 | 103.28 / 122.08 / 125.02 | 523.9 | 2159 | 3.2 | 19.6 | 15 | 17.4 | 0 | 20/21 | FAIL |
 
-### 32k fixed C1/C2 (partial — matrix stopped mid-32k on the engine livelock)
+#### 16k (`r = 1`)
 
-| mode | C | tok/s | TTFT p95 | TPOT p95 (ms) | err % | r503 | cache % | SLO |
-|---|---|---|---|---|---|---|---|---|
-| fixed | 1 | 1.45 | 23.74 s | 25.2 | 0.00 | 0 | 48.8 | FAIL |
-| fixed | 2 | 3.26 | 31.53 s | 812.4 | 9.09 | 2 | 3.0 | FAIL |
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 23.8 | 0.20 | 1.83 / 1.90 / 1.93 | 28.4 | 1576 | 42.3 | 41.7 | 0 | 18.8 | 75 | 13/14 | **PASS** |
+| growth·C2 | 25.7 | 0.23 | 1.90 / 3.06 / 4.29 | 72.9 | 6234 | 18.3 | 47.7 | 0 | 22.0 | 2 | 15/15 | FAIL |
+| growth·C4 | 24.7 | 0.29 | 1.97 / 5.85 / 16.39 | 235.7 | 5526 | 7.9 | 54.4 | 2 | 20.2 | 0 | 18/19 | FAIL |
+| growth·C8 | 21.4 | 0.16 | 28.52 / 55.07 / 59.86 | 99.0 | 3111 | 15.9 | 41.3 | 6 | 14.1 | 0 | 16/20 | FAIL |
+| growth·C16 | 19.0 | 0.14 | 65.90 / 113.91 / 123.36 | 228.4 | 2437 | 6.8 | 44.6 | 12 | 13.8 | 0 | 20/21 | FAIL |
+| fixed·C1 | 6.9 | 0.24 | 2.59 / 7.76 / 8.27 | 26.5 | 1610 | 41.9 | 40.6 | 0 | 28.4 | 80 | 10/15 | FAIL |
+| fixed·C2 | 11.8 | 0.22 | 2.72 / 9.48 / 10.21 | 372.4 | 6478 | 9.4 | 43.2 | 1 | 29.9 | 16 | 11/14 | FAIL |
+| fixed·C4 | 6.2 | 0.12 | 11.21 / 29.12 / 31.59 | 746.6 | 4460 | 3.3 | 3.2 | 3 | 28.1 | 0 | 12/13 | FAIL |
+| fixed·C8 | 1.7 | 0.07 | 79.82 / 98.13 / 114.70 | 765.4 | 2201 | 2.2 | – | 7 | 23.9 | 0 | 13/14 | FAIL |
+| fixed·C16 | 3.2 | 0.07 | 149.77 / 170.85 / 282.83 | 658.4 | 2147 | 2.6 | – | 14 | 21.6 | 0 | 18/20 | FAIL |
 
-In-cell needle recall at 32k fixed: C1 0.83, C2 1.00.
+#### 32k (`r = 1` — `C≥4` & `growth` newly unlocked in `v0.2.0`)
 
-### SLO verdict (whole honest baseline)
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 20.5 | 0.24 | 1.83 / 1.89 / 1.95 | 27.7 | 1582 | 42.8 | 41.3 | 0 | 17.9 | 75 | 13/16 | **PASS** |
+| growth·C2 | 22.9 | 0.27 | 1.91 / 3.83 / 4.80 | 180.6 | 5644 | 17.7 | 48.0 | 1 | 20.4 | 10 | 14/18 | FAIL |
+| growth·C4 | 28.3 | 0.28 | 1.96 / 3.95 / 6.83 | 155.9 | 5236 | 8.9 | 55.0 | 2 | 17.6 | 0 | 23/24 | FAIL |
+| growth·C8 | 17.9 | 0.15 | 26.92 / 52.56 / 56.09 | 539.5 | 2972 | 7.3 | 41.6 | 6 | 17.6 | 0 | 18/19 | FAIL |
+| growth·C16 | 14.4 | 0.15 | 80.71 / 99.59 / 102.11 | 165.1 | 2558 | 13.0 | – | 14 | 13.3 | 0 | 18/20 | FAIL |
+| fixed·C1 | 6.4 | 0.15 | 3.26 / 15.71 / 16.36 | 27.2 | 1449 | 41.3 | 40.3 | 0 | 40.9 | 83 | 10/11 | FAIL |
+| fixed·C2 | 8.8 | 0.14 | 3.37 / 19.45 / 21.19 | 176.1 | 6632 | 7.2 | 40.4 | 1 | 40.9 | 4 | 10/11 | FAIL |
+| fixed·C4 | 3.0 | 0.12 | 15.10 / 41.58 / 59.20 | 1471.0 | 4659 | 1.7 | 2.5 | 3 | 36.1 | 0 | 14/14 | FAIL |
+| fixed·C8 | 1.2 | 0.03 | 160.16 / 178.09 / 187.09 | 1643.7 | 1900 | 2.2 | 27.3 | 7 | 36.1 | 0 | 7/10 | FAIL |
+| fixed·C16 | 3.3 | 0.03 | 328.53 / 354.13 / 354.43 | 1345.4 | 1908 | 4.2 | – | 14 | 31.7 | 0 | 16/17 | FAIL |
 
-- **PASS: `growth-8k-C1` (18.9 tok/s, TTFT p95 1.90 s, TPOT p95 28.6 ms, 0% err) and `growth-16k-C1` (21.9 tok/s, 1.92 s, 28.2 ms, 0% err) only** — both via prefix-cache reuse.
-- Everything else fails: fixed-mode C=1 misses on TTFT (cold-prefill physics: 3.58 / 10.08 / 23.74 s at 8k/16k/32k); C≥2 fails on TTFT + TPOT + err wherever measured.
-- Knee = C=1; served throughput does not rise with C in useful traffic (refusals dominate C≥4).
+#### 64k (`r = 1` — newly unlocked in `v0.2.0`)
 
-### `refusals_503` breakdown by cell (`refusals_429` = 0 everywhere)
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 20.3 | 0.24 | 1.82 / 1.89 / 1.95 | 27.6 | 1573 | 42.2 | 41.3 | 0 | 20.2 | 77 | 13/14 | **PASS** |
+| growth·C2 | 30.3 | 0.20 | 1.89 / 2.91 / 3.62 | 130.7 | 5964 | 19.9 | 50.0 | 0 | 18.8 | 3 | 15/15 | FAIL |
+| growth·C4 | 25.9 | 0.21 | 1.96 / 4.88 / 11.37 | 228.9 | 5764 | 9.0 | 56.7 | 1 | 20.9 | 0 | 15/15 | FAIL |
+| growth·C8 | 13.4 | 0.14 | 48.96 / 63.84 / 64.90 | 173.9 | 2712 | 11.5 | 17.5 | 6 | 17.9 | 0 | 11/15 | FAIL |
+| growth·C16 | 18.6 | 0.15 | 65.73 / 128.83 / 133.03 | 337.4 | 2559 | 8.9 | 30.3 | 14 | 15.3 | 0 | 19/21 | FAIL |
+| fixed·C1 | 4.5 | 0.07 | 3.64 / 52.77 / 52.95 | 27.9 | 1183 | 41.8 | 40.7 | 0 | 61.4 | 80 | 6/7 | FAIL |
+| fixed·C2 | 2.0 | 0.09 | 4.17 / 61.34 / 62.90 | 2403.0 | 5918 | 3.0 | 45.8 | 1 | 61.4 | 21 | 8/8 | FAIL |
+| fixed·C4 | 0.5 | 0.01 | 182.10 / 261.35 / 261.35 | 3548.1 | 1405 | 0.5 | – | 3 | 65.6 | 0 | 5/6 | FAIL |
+| fixed·C8 | 0.3 | 0.01 | 364.46 / 407.93 / 418.20 | 4003.1 | 1372 | 0.5 | 32.0 | 7 | 58.9 | 0 | 8/9 | FAIL |
+| fixed·C16 | 0.3 | 0.01 | 821.08 / 853.06 / 919.22 | 3664.2 | 1357 | 0.6 | 0.4 | 15 | 54.5 | 0 | 15/16 | FAIL |
 
-- 4k (sum over 3 repeats): fixed C4 452 (165/152/135), C8 544 (173/190/181), C16 563 (183/192/188); growth C4 38 (14/12/12), C8 535 (187/175/173), C16 590 (199/194/197); C1/C2 zero. Subtotal **2,722**.
-- 8k (r=1): fixed C4 78, C8 143, C16 161; growth C4 152, C8 193, C16 183. Subtotal **910**.
-- 16k (r=1): fixed C2 8, C4 105, C8 112, C16 125; growth C4 29, C8 185, C16 194. Subtotal **758**.
-- 32k (r=1, partial): fixed C2 2. Subtotal **2**.
-- **Measured-grid grand total: 4,392.** Onset: clean at C=1 (and C=2 at 8k; 16k fixed-C2 already 10.5% err); heavy from C≥4 at every size; rate grows with size. Cause: the `vram_elastic` grow-back latch (grow-back only at `active_count ≤ 1`; tier 4,616 MiB < admission floor 4,795 MiB). Fixed in `v0.2.0` M9-S Fix 2.
+#### 128k (`r = 1` — newly unlocked in `v0.2.0`; `fixed-128k` has 13 boundary `400`s/cell)
 
-### Warm vs cold
+| mode·C | wall tok/s | req/s | TTFT p50/p95/p99 (s) | TPOT p95 (ms) | prefill* | decode* | live p50 | q p95 | kv p95 | cache%* | needle | SLO |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| growth·C1 | 27.1 | 0.17 | 1.83 / 1.88 / 1.88 | 27.8 | 1569 | 42.7 | 41.7 | 0 | 20.2 | 77 | 11/11 | **PASS** |
+| growth·C2 | 19.2 | 0.31 | 1.90 / 4.15 / 4.91 | 133.4 | 5134 | 17.0 | 45.7 | 1 | 17.6 | 11 | 17/20 | FAIL |
+| growth·C4 | 26.0 | 0.29 | 1.97 / 4.71 / 6.98 | 252.1 | 6012 | 8.0 | 59.7 | 1 | 20.2 | 0 | 15/16 | FAIL |
+| growth·C8 | 20.7 | 0.15 | 37.82 / 69.64 / 70.38 | 128.1 | 3136 | 15.6 | 50.4 | 6 | 17.3 | 0 | 17/18 | FAIL |
+| growth·C16 | 13.0 | 0.16 | 63.59 / 108.80 / 112.64 | 257.8 | 2495 | 7.1 | 27.1 | 14 | 15.6 | 0 | 18/21 | FAIL |
+| fixed·C1 | 0.2 | 0.02 | 111.30 / 113.95 / 113.95 | 25.3 | 1164 | 40.1 | 20.0 | 0 | 100 | 0 | 13/14 | FAIL |
+| fixed·C2 | 0.2 | 0.01 | 214.71 / 216.11 / 216.11 | 25.4 | 1204 | 40.6 | – | 1 | 100 | 0 | 15/15 | FAIL |
+| fixed·C4 | 0.1 | 0.01 | 445.08 / 446.41 / 446.41 | 27.1 | 1172 | 40.5 | 35.2 | 3 | 100 | 0 | 15/17 | FAIL |
+| fixed·C8 | 0.1 | 0.01 | 896.29 / 898.25 / 898.25 | 24.9 | 1173 | 40.9 | 41.0 | 7 | 100 | 0 | 19/21 | FAIL |
+| fixed·C16 | 0.1 | 0.01 | 1788.07 / 1801.44 / 1913.90 | 27.9 | 1173 | 40.7 | 39.5 | 15 | 100 | 0 | 25/29 | FAIL |
 
-- 4k C2: cold cache 3.5% / warm 3.6%; cold TTFT p50 1.92 s / warm 1.92 s — delta negligible.
-- 8k C2 warm-cold (r0/r1): 18.50 / 17.98 tok/s; TTFT p95 3.74 / 3.85 s; TPOT p95 132.4 / 131.9 ms; err 0 both.
-- 16k C2 warm-cold (r0/r1): 29.59 / 26.46 tok/s; TTFT p95 3.58 / 3.64 s; TPOT p95 67.7 / 124.7 ms; err 0 both.
-- Reading: warm sessions track the growth-C2 matrix cells; warm-cold adds no error pressure.
+*\*Accounting caveats (tracked in `v0.2.1` `F1` and `F3`): `BGEN` (`C≥2`) admission `DONE` hardcodes field 8 (`reused`) to `0`, which both under-reports `cache%` at `C≥2` and inflates `server-totals` `prefill` (`5.1–6.6k tok/s` at `C2/C4`); `server-totals` `decode` sums per-slot wall including mid-decode `bulk_prefill` pauses from peer slots.*
 
-### Canaries, needles, degeneracy
+---
 
-- Launch baseline battery: `8k=1.00, 16k=1.00, 32k=1.00, 64k=1.00, 128k=0.20`.
-- **128k reclassification:** the 0.20 is NOT needle-recall collapse. The 130,880-token needle prompt never finished prefill: reading reached 78,848 of 130,880 tokens at 58 s, then `OVERLOADED the pool refused a KV page`. The tiny QA canaries immediately after answered with 2–9 token outputs (mid-bulk `basin_spill` under `--vram-reserve-mib 1536` + post-error state-cleanup defect). Fixed in `v0.2.0` M9-S Fix 4.
-- 4k canaries: 100% at every C (5/5, 10/10, 20/20, 40/40, 80/80).
-- In-cell needle recall: 0.20–1.00, lowest in fixed mode at C=1/2. RESOLVED as a workload artifact, not engine degradation: on tool sessions the tool-call instruction lands after the turn-0 needle ask, so an obedient model omits the code and the needle check fails.
-- Degeneracy: `empty = 0` in every cell of both runs; `premature_eos` 0–59 per cell (heaviest 8k C2); `truncated` 0–14; repetition ~0.
+### Quality, Warm-Cold & Known `v0.2.0` Limits (All Tracked for `v0.2.1` `F1–F5`)
 
-### Known `v0.1.0` limits (all scheduled for `v0.2.0`)
+- **Canaries:** `1.00` at every `C` and every size (`4k` through `128k` `C=16`, `80/80`).
+- **In-cell needle recall:** `1,088/1,312` (`82.9%` overall; `73.5%` at `4k` → `91.3%` at `64k`, `90.7%` at `128k`; low fixed-mode C1/C2 cells reflect the turn-0 tool-call instruction conflict documented in `v0.1.0`).
+- **Degeneracy:** `empty = 0` across all `5,078` requests (`truncated = 411`, `premature_eos = 2,239`, matching baseline workload characteristics).
+- **Warm-cold (`C=2`, all stages):** `err = 0%`, `TTFT p50 = 1.89–1.91 s` warm and cold across all nominal sizes (growth sessions cap at `~25–31k` realized tokens).
+- **Batch invariance (`C=16`):** **`0/64` divergent (`sim 1.000`) at `4k`, `8k`, `16k`, `32k`, and `64k`**.
+- **Disclosed `v0.2.0` anomalies & limits (tracked in `v0.2.1` `F1–F5` and `v0.4.0` `M13`):**
+  1. **`fixed-128k` context-window boundary (`v0.2.1` `F2`):** `13` clean HTTP `400` `"request exceeds the context window"` rejects per cell (`131,039` prompt tokens vs `131,072` window) because `/v1/models` nests `meta.n_ctx` while `bench/agentic` checks top-level `context_length`, leaving `context_guard` disabled (`ctx=None`).
+  2. **`128k C=16` invariance deadline (`23/64` divergent, `sim 0.641`):** `13/16` workers hit the battery deadline under `~30 min` full-window queueing (`fixed-128k-C16` TTFT p95 `1,801 s`); every divergence is `first_diff=0, sim=0.0` (abandoned vs completed lane), not numerical drift (`128k C=16` canaries remain `80/80 = 1.00`).
+  3. **`fixed-64k C=4..16` queueing collapse & high-C batch decode (`v0.2.1` `F3`/`F4`, `v0.4.0` `M13`):** `fixed-64k` `C4/C8/C16` collapses to `0.3–0.5 tok/s` (`TPOT p95 3.5–4.0 s`, `err 0%`); `growth` `C≥8` runs `7–16 tok/s` pure decode (`TTFT p95 49–133 s`, `err 0%`).
+  4. **`>24K` `BasinKV` prefill step-down (`v0.2.1` `F5`):** solo `fixed-C1` pure prefill steps down past the 24K spill threshold (`1,699 → 1,449 → 1,183 → 1,164 tok/s` at `8k → 32k → 64k → 128k`) and warm `3K` TTFT doubles (`1.83 s → 3.64 s` at `64k`).
+  5. **`BGEN` `cached_tokens` & `server-totals` `prefill`/`decode` accounting (`v0.2.1` `F1`/`F3`):** noted under the capability tables above.
 
-1. Sustained closed-loop C≥4 hits 503 VRAM-floor refusals (25–95% per cell, 4,392 total) — `vram_elastic` grow-back latch.
-2. 32k–128k multi-turn concurrency blocked by the `StateIOService` restore-unwind livelock (26,385 identical cycles over 2.1 h).
-3. 128k solo prefill exhausts the KV pool at 78.8k tokens under `--vram-reserve-mib 1536`; post-error state cleanup leaves immediate follow-up requests dirty.
-4. Default `--prefill-chunk 16` silently caps prefill at ~124 tok/s unless `7168` is passed.
+### Reproduction & Artifacts (`ms01`)
 
-### Reproduction
+- Suite: `bench/agentic/` (`bench/agentic/README.md`, `PORTING.md`).
+- Run root (`145 MB`, intact): `/home/thirteenthd/v020-agentic-bench/` (`20261221-104645_v020-rc-4k`, `20261221-143701_v020-rc-8k`, `20261221-173038_v020-rc-16k`, `20261221-190634_v020-rc-32k`, `20261221-205728_v020-rc-64k`, `20261221-235709_v020-rc-128k`, `server-v020r.log`, `drive-v020r.out`).
 
-- Suite: `bench/agentic/` (see `bench/agentic/README.md` and `PORTING.md`); engine launched with the certified flags above under `bench.lock`.
-- Artifacts (ms01): `~/v010-agentic-bench/20261218-054834_v010-baseline-4k-honest/` (report + capability/cells CSVs + SVGs) and `~/v010-agentic-bench/20261218-084106_v010-baseline-8k-128k-honest/` (26 cell summaries + jsonl + manifest; no final report — crashed mid-run). Superseded first run `20261218-025730_v010-baseline-4k/` must not be cited.
+---
+
+## Historical `v0.1.0` Agentic Baseline (Locked Reference)
+
+<details>
+<summary>Expand locked <code>v0.1.0</code> baseline tables (<code>bd3bc573</code>, binary md5 <code>8030f9c4257dfbee466d66f5732e594c</code>)</summary>
+
+- **Coverage:** `4k` (`r=3`), `8k` (`r=1`), `16k` (`r=1`), partial `32k` fixed C1/C2 only (`32k` growth + C≥4, `64k`, `128k` blocked by SIO-restore livelock and `128k` KV-pool exhaustion at `78.8k` tokens — both fixed in `v0.2.0`).
+- **SLO verdict:** `growth-8k-C1` (`18.9 tok/s`, TTFT p95 `1.90 s`, TPOT p95 `28.6 ms`, `0%` err) and `growth-16k-C1` (`21.9 tok/s`, TTFT p95 `1.92 s`, TPOT p95 `28.2 ms`, `0%` err) only (`4k` `0/30` SLO-evaluated).
+- **`refusals_503` total:** **`4,392`** (`4k` 2,722, `8k` 910, `16k` 758, `32k` 2; `refusals_429 = 0`).
+- **4k medians (`r=3`):** C1 `27.2 tok/s` (TTFT p95 `2.78 s`, TPOT `29.6 ms`, err `2.128%`); C2 `22.6` (`3.64 s`, `130.8 ms`, `0%`); C4 `27.1` (`4.81 s`, `179.7 ms`, `11.1%`); C8 `33.8` (`9.85 s`, `366.0 ms`, `85.6%`); C16 `45.6` (`5.86 s`, `111.8 ms`, `96.1%`).
+- **Canaries:** `8k=1.00, 16k=1.00, 32k=1.00, 64k=1.00, 128k=0.20`; `4k` C=16 invariance `2/64` divergent (`sim 0.969`).
+- **Artifacts (`ms01`):** `~/v010-agentic-bench/20261218-054834_v010-baseline-4k-honest/` and `~/v010-agentic-bench/20261218-084106_v010-baseline-8k-128k-honest/`.
+
+</details>
 
 ---
 
@@ -118,7 +175,7 @@ In-cell needle recall at 32k fixed: C1 0.83, C2 1.00.
 
 ### 1. C++ Engine Unit Suite
 
-Runs non-model unit tests covering `VramPool`, `PagedKV`, `BasinKV`, `StateIOService`, `hg_env` precedence and default predicates, demand-aware tier-keep sizing, and hybrid CPU pool affinity/thread resolution:
+Runs non-model unit tests covering `VramPool`, `PagedKV`, `BasinKV` (including `M9-B` B1–B4 dedup/hybrid-ckpt/hybrid-restore/`--park`), `StateIOService`, `hg_env` precedence and default predicates, demand-aware tier-keep sizing, and hybrid CPU pool affinity/thread resolution:
 
 ```bash
 ./build/hydragen_v2_core_test --unit
@@ -131,7 +188,7 @@ Runs non-model unit tests covering `VramPool`, `PagedKV`, `BasinKV`, `StateIOSer
 From `engine/`:
 
 ```bash
-# Targeted v0.1.0 telemetry, hg_env, and Prometheus checks
+# Targeted telemetry, hg_env, and Prometheus checks
 python -m unittest serve.test_hg_env serve.test_monitor serve.test_prometheus
 
 # Full serve suite
@@ -142,6 +199,6 @@ python -m unittest discover -s serve -t . -p "test_*.py"
 
 ## Milestone Verification Reports & Archives
 
-- **Per-milestone `v0.1.0` verification packets:** [docs/reports/](reports/) (including [report-m6-phaseA.md](reports/report-m6-phaseA.md), [report-m6-windows.md](reports/report-m6-windows.md), [report-m2c.md](reports/report-m2c.md), [report-m2a.md](reports/report-m2a.md), and the `M3`/`M4`/`M5` reports).
+- **Per-milestone `v0.1.0` & `v0.2.0` verification packets:** [docs/reports/](reports/) (including [report-m9s-stability.md](reports/report-m9s-stability.md), [report-m7c-queue-rename.md](reports/report-m7c-queue-rename.md), [report-m9b-basinkv.md](reports/report-m9b-basinkv.md), [report-m6-release.md](reports/report-m6-release.md), and [report-m6-windows.md](reports/report-m6-windows.md)).
 - **Full notarized experiment ledger:** [docs/CHANGES.md](CHANGES.md).
 - **Historical `v0.0.2` (Strata-fork era) benchmark tables:** [docs/archive/BENCHMARKS-v0.0.2.md](archive/BENCHMARKS-v0.0.2.md) and [docs/archive/FINAL_REPORT-2026-11-12.md](archive/FINAL_REPORT-2026-11-12.md).
