@@ -116,6 +116,9 @@ class BashScriptSyntaxAndDryRunTests(unittest.TestCase):
         for name in ("install.sh", "update.sh"):
             r = subprocess.run([self.bash, "-n", str(REPO_ROOT / name)], capture_output=True, text=True, timeout=15)
             self.assertEqual(r.returncode, 0, f"{name} syntax error:\n{r.stderr}")
+        upd = (REPO_ROOT / "update.sh").read_text(encoding="utf-8")
+        self.assertIn("main() {", upd)
+        self.assertTrue(upd.rstrip().endswith('main "$@"; exit $?'), "update.sh must end with self-update guard")
 
     def test_install_sh_dry_run_profiles_a_b_c_and_service(self):
         # Profile A (12 GB VRAM, 64 GB RAM) + --lan + --install-service

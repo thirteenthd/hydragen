@@ -15,6 +15,7 @@
 #   ./update.sh --dry-run
 set -euo pipefail
 
+main() {
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR"
 
@@ -260,3 +261,6 @@ PYEOF
 fi
 
 echo "update.sh: Update complete at $TARGET_REF ($SHORT_SHA)."
+}
+
+main "$@"; exit $?
