@@ -56,3 +56,27 @@
 3. **A/B `F4b` (`HG_V021_C4_COALESCE=0` vs `=1`):** measure `growth-4k/8k/64k` `C=4` `tpot_p50` + pure active/fleet decode rates vs `C=8`.
 4. **Verify `F1`–`F4a` live:** `fixed-128k-C1` (`context_length` probe `131072`, `0` HTTP 400s, warm-turn cache hit), `growth-4k-C4` (`cached_tokens > 0`, accurate `prefill_tok_s`, separated `decode_tok_s` / `decode_fleet_tok_s` / `bulk_pause_ms`), and `C=16` prefix-cache entries `= 16`.
 5. Decide default-ON flip for `F4b` / `F5` strictly on measured ms01 wins (prune any non-winner per M9-A/M9-C/M9-D honest-negative law), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate, merge `--no-ff` to `main`, and tag `v0.2.1`.
+
+---
+
+## 4. Phase 1b Review Fixups Addendum (Architect `msg_f3de053478ae`)
+
+All three Architect line-by-line review fixups were applied offline on `feat/v021-post-bench-fixes` with zero `ms01` touches:
+
+1. **`F5` Pinned Host Page-Table Staging (`composition.hpp:1483-1492`, `bulk_prefill.cpp:422-530, 991-996, 1635-1653, 2750-2790`, `hydragen_v2_core_test.cpp`):**
+   - Removed the stack-local pageable `std::vector<int32_t> gt`.
+   - Added persistent pinned host buffer `pf_stage_pt_host_` (`cudaHostAlloc` in `bulk_alloc` ONLY when `pf_stage_basin_` is ON, `0 B` when OFF; freed in `bulk_free_buffers`), sized `[n_qsa_ * 4 * max_granules]` (`~6 MiB` at `128K` context) so every `(qsa_i, seg_idx)` slice has its own disjoint pinned memory for genuinely non-blocking `cudaMemcpyAsync` across all 12 QSA layers and multi-segment waves without aliasing or pageable sync stalls (and `bulk_prefill_range` ends with `cudaStreamSynchronize(s)` at `:3581`).
+   - `v2_stage_basin_layer_qsa(...)` now accepts `(pinned_pt_host, pinned_pt_cap)` and gracefully falls back to un-staged `HOST=true` if `pinned_pt_host == nullptr`, `seg_idx >= pf_stage_pt_max_segs_`, or `slack_bytes < total_need`.
+   - `[v021 f4_f5]` updated to allocate a `cudaHostAlloc` pinned table buffer and grade both null-pinned fallback, insufficient-slack fallback, and bit-exact `0.000e+00` pinned async staging.
+2. **`F4b` Protocol Fix (`hg_env.py:77-85`, `server.py:2468-2555, 2770-2774`, `test_v021_fixes.py:168-226`; C++ `co_deferred` restored to `v0.2.0`):**
+   - Removed the C++ `n_bulk_ready == 1` self-hold from `hydragen_serve.cpp` / `bulk_prefill.cpp` / `hg_env.hpp` so `hydragen_serve` never stalls behind `server.py`'s `self.ctl` control lock.
+   - Wired default-OFF `HG_V021_C4_COALESCE` in `engine/serve/hg_env.py` + `server.py:_coalesce`: pair coalescing (`min_reqs = 2`), bounded busy wait (`HG_V021_C4_WAIT_MS`, default `25` ms when `any(self.slot_busy)`), `COALESCE_TOKENS` (`16384`) priced against estimated uncached delta tokens (`_est_delta_tokens(prompt)` = `max(64, len(prompt) - longest_lcp_against_slot_held)`), and `prompt=` passed to `_take_control` after slot wait at `:2771`.
+   - Added `test_f4b_c4_coalesce_delta_pricing_and_pair_bco` in `serve/test_v021_fixes.py` verifying two `32K`-history / `3K`-delta turns coalesce into `BCO + BGEN` when `HG_V021_C4_COALESCE=1`, do not when unset/`=0`, and still respect `COALESCE_TOKENS` on genuinely cold `12K+12K` prompts.
+3. **`F3` Completeness in `run_spec_window_multi` (`hydragen_serve.cpp:4010-4060`):**
+   - Mirrored `run_window`'s `1/C` `fleet_decode_ms` credit across `act[pl.order[0..C-1]]` inside `run_spec_window_multi`.
+
+### Phase 1b Offline Windows Gate Results
+- **`W1-Rel` (`C:\DevOps\HydraGen\build-v021-win-rel`):** `BUILD_RC = 0`, **0 warnings** in `bulk_prefill.cpp`, `hydragen_serve.cpp`, `composition.cpp`, `composition.hpp`; **0 new warnings** in `hydragen_v2_core_test.cpp`; `dumpbin /dependents` **0 `nvcuda` / 0 `strata_engine`**.
+- **Fresh MD5s:** `hydragen_serve.exe` = `30814CD4C57FEA73900CCF90193A00F8`; `hydragen_v2_core_test.exe` = `B96C0357324C59C740CE0FF6D4A0285D`.
+- **`hydragen_v2_core_test.exe --unit`:** **`UNIT_RC = 0`**, `== unit: PASS (0 failures) ==`, `[v021 f4_f5]` verbatim: `ok  v0.2.1 F4a/F5 unit checks passed (F5 pinned async staged vs PCIe bit-exact 0.000e+00)` (`7395 / 24576 MiB` free, `:8080` untouched).
+- **Python suites:** `bench/agentic` **`175/175 PASS` (`RC = 0`)**; `engine/serve` targeted (`test_v021_fixes`, `test_hg_env`, `test_monitor`, `test_prometheus`, `test_request_accounting`, `test_parallel`, `test_server`) **`465` run, `462` passed, `0` failed, `0` errors, `3` skipped (`RC = 0`)**, `test_v021_fixes` **`4/4 PASS`**.
