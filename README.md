@@ -40,35 +40,61 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 
 ---
 
-## Quick Start (Build from Source)
-
-> **Note:** Use the source build below for `v0.2.2`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
+## Quick Start
 
 ### Requirements
 
 - **GPU:** NVIDIA Ampere (`sm_80` / `sm_86`) or newer with **12 GB+ VRAM** (tested on RTX 3080 Ti 12 GB and RTX 3090 24 GB).
-- **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM can opt into `HG_HOST_EXPERT_MODE=hybrid` with `HG_HOST_EXPERT_PIN_MIB=24576` (see [docs/TUNING.md](docs/TUNING.md)).
+- **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM (`32–48 GB`) are auto-configured with `HG_HOST_EXPERT_MODE=hybrid` by the installer (see [docs/TUNING.md](docs/TUNING.md)).
 - **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
-- **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), CMake, Ninja, Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows).
+- **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows). `cmake` and `ninja` are installed automatically inside `.venv`.
 
-### 1. Build `hydragen_serve`
+### One-Command Install & In-Place Update
+
+**First-time install** (creates self-contained `.venv`, builds canonical `T=16` `build-release/hydragen_serve`, auto-sizes GPU VRAM / CUDA arch / host RAM, creates `logs/` & `park-disk/`, and writes `hydragen.json`):
+
+```bash
+# Linux (add --download-models to fetch weights, --lan for 0.0.0.0, --install-service for systemd)
+git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
+./install.sh --model IQ3_XXS --model-dir ./models
+
+# Windows (PowerShell)
+git clone https://github.com/thirteenthd/hydragen.git; cd hydragen
+.\install.ps1 -Model IQ3_XXS -ModelDir .\models
+```
+
+**In-place update** (fetches latest release tag `v*` by default, or pass `--main` / `--tag vX.Y.Z`; builds `build-release/hydragen_serve` before restarting any running `hydragen.service`, never overwriting `hydragen.json`, `park-disk/`, or `models/`):
+
+```bash
+# Linux
+./update.sh
+
+# Windows (PowerShell)
+.\update.ps1
+```
+
+Ready-to-customize config templates also ship in `configs/hydragen-12gb-iq3xxs.json` (Profile A, 12 GB) and `configs/hydragen-24gb-iq3s.json` (Profile B, 24 GB).
+
+### Manual Build from Source
 
 **Linux:**
 
 ```bash
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
 python3 -m venv .venv
-.venv/bin/pip install -U pip -r engine/requirements.txt -r engine/requirements-build.txt
+.venv/bin/pip install -U pip -r engine/requirements.txt -r engine/requirements-monitor.txt -r engine/requirements-build.txt
 
-cmake -S engine -B build -G Ninja \
+.venv/bin/cmake -S engine -B build-release -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON \
   -DHYDRAGEN_V2_KERNELS=ON \
+  -DSTRATA_WINDOW_MAX_T=16 \
+  -DGGML_AVX=ON -DGGML_AVX2=ON \
   -DSTRATA_BUILD_TESTS=ON \
   -DSTRATA_WERROR=OFF \
-  -DCMAKE_CUDA_ARCHITECTURES="86"   # 86=RTX 30, 89=RTX 40, 120=RTX 50
+  -DCMAKE_CUDA_ARCHITECTURES="86-real"   # 86-real=RTX 30, 89-real=RTX 40, 120-real=RTX 50
 
-cmake --build build --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
+.venv/bin/cmake --build build-release --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
 ```
 
 **Windows (x64 Native Tools / `vcvars64.bat` environment):**
@@ -76,24 +102,25 @@ cmake --build build --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
 ```bat
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
 py -3 -m venv .venv
-.venv\Scripts\pip install -U pip -r engine\requirements.txt -r engine\requirements-build.txt
+.venv\Scripts\pip install -U pip -r engine\requirements.txt -r engine\requirements-monitor.txt -r engine\requirements-build.txt
 
-cmake -S engine -B build -G Ninja ^
+.venv\Scripts\cmake.exe -S engine -B build-release -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DGGML_AVX=ON -DGGML_AVX2=ON ^
   -DSTRATA_ENABLE_CUDA=ON ^
   -DHYDRAGEN_V2_KERNELS=ON ^
+  -DSTRATA_WINDOW_MAX_T=16 ^
   -DSTRATA_BUILD_TESTS=OFF ^
   -DSTRATA_WERROR=OFF ^
-  -DCMAKE_CUDA_ARCHITECTURES=86
+  -DCMAKE_CUDA_ARCHITECTURES=86-real
 
-cmake --build build --target hydragen_serve hydragen_v2_core_test --parallel
+.venv\Scripts\cmake.exe --build build-release --target hydragen_serve hydragen_v2_core_test --parallel
 ```
 
 Verify the engine unit suite (requires an idle GPU or ≥ 2 GiB free VRAM):
 
 ```bash
-./build/hydragen_v2_core_test --unit
+./build-release/hydragen_v2_core_test --unit
 ```
 
 ### 2. Fetch Model Weights & Build Pack

@@ -1024,26 +1024,32 @@ class ParkDiskLog:
 
     @staticmethod
     def _scan_dir(root: str) -> tuple[int, int, int, int]:
-        """Lightweight count of .bin files and sizes in <root>/ckpt (manifests) and <root>/pages (page blobs)."""
-        def _count_bin(subdir: str) -> tuple[int, int]:
+        """Lightweight count of .bin files and sizes in <root>/ckpt (flat manifests) and <root>/pages
+        (2-hex sharded <root>/pages/<hh>/<hash>_L<layer>.bin blobs, plus any flat .bin files)."""
+        def _count_bin(subdir: str, descend: bool = False) -> tuple[int, int]:
             n, total = 0, 0
             try:
                 with os.scandir(subdir) as it:
                     for entry in it:
-                        if not entry.name.endswith(".bin"):
-                            continue
                         try:
-                            if entry.is_file():
+                            if descend and entry.is_dir(follow_symlinks=False):
+                                sub_n, sub_total = _count_bin(entry.path, descend=False)
+                                n += sub_n
+                                total += sub_total
+                                continue
+                            if not entry.name.endswith(".bin"):
+                                continue
+                            if entry.is_file(follow_symlinks=False):
                                 n += 1
-                                total += entry.stat().st_size
+                                total += entry.stat(follow_symlinks=False).st_size
                         except OSError:
                             continue
             except OSError:
                 return 0, 0
             return n, total
 
-        entries, ckpt_bytes = _count_bin(os.path.join(root, "ckpt"))
-        chunks, chunk_bytes = _count_bin(os.path.join(root, "pages"))
+        entries, ckpt_bytes = _count_bin(os.path.join(root, "ckpt"), descend=False)
+        chunks, chunk_bytes = _count_bin(os.path.join(root, "pages"), descend=True)
         return entries, ckpt_bytes, chunks, chunk_bytes
 
     def poll(self, path, start, *, park_dir: str | None = None, park_budget_mib: int | None = None) -> dict:

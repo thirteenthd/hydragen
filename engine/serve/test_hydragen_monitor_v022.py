@@ -54,12 +54,16 @@ class ParkDiskAndConvCacheBootTests(unittest.TestCase):
             root = Path(td)
             park_dir = root / "park-disk"
             (park_dir / "ckpt").mkdir(parents=True)
-            (park_dir / "pages").mkdir(parents=True)
+            (park_dir / "pages" / "a3").mkdir(parents=True)
+            (park_dir / "pages" / "ff").mkdir(parents=True)
             (park_dir / "ckpt" / "a.bin").write_bytes(b"x" * 1024)
             (park_dir / "ckpt" / "b.bin").write_bytes(b"y" * 2048)
             (park_dir / "ckpt" / "ignore.tmp").write_bytes(b"z" * 9999)
-            (park_dir / "pages" / "p1.bin").write_bytes(b"p" * 4096)
-            (park_dir / "pages" / "p2.bin").write_bytes(b"q" * 8192)
+            # Real StateIOService::page_file_path writes 2-hex sharded pages/<hh>/<hash>_L<layer>.bin
+            (park_dir / "pages" / "a3" / "a300000000000001_L0.bin").write_bytes(b"p" * 4096)
+            (park_dir / "pages" / "ff" / "ff00000000000002_L1.bin").write_bytes(b"q" * 8192)
+            (park_dir / "pages" / "ff" / "skip.tmp").write_bytes(b"t" * 777)
+            # Flat fixture files directly in pages/ are also counted
             (park_dir / "pages" / "p3.bin").write_bytes(b"r" * 4096)
 
             log = root / "hydragen-serve.log"
@@ -108,8 +112,9 @@ class ParkDiskAndConvCacheBootTests(unittest.TestCase):
                 self.assertEqual(pd["chunk_bytes"], 16384)
                 self.assertEqual(pd["bytes"], 1024 + 2048 + 16384)
 
-                # Adding a new page blob shows up on next scan (TTL expired)
-                (park_dir / "pages" / "p4.bin").write_bytes(b"s" * 2048)
+                # Adding a new sharded page blob shows up on next scan (TTL expired)
+                (park_dir / "pages" / "00").mkdir(parents=True)
+                (park_dir / "pages" / "00" / "0000000000000004_L2.bin").write_bytes(b"s" * 2048)
                 with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
                     pd2 = json.loads(r.read())["park_disk"]
                 self.assertEqual(pd2["chunks"], 4)

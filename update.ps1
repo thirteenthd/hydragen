@@ -1,0 +1,230 @@
+<#
+.SYNOPSIS
+HydraGen in-place updater (Windows 10/11, NVIDIA CUDA).
+
+.DESCRIPTION
+Updates the checkout to the latest semantic release tag (v*) by default (or -Main / -Tag),
+updates .venv requirements, preserves existing STRATA_WINDOW_MAX_T=16 and
+CMAKE_CUDA_ARCHITECTURES from build-release\CMakeCache.txt, and builds
+build-release\hydragen_serve.exe without touching untracked hydragen.json, park-disk\,
+logs\, or models\.
+
+.EXAMPLE
+.\update.ps1
+.\update.ps1 -Tag v0.2.2
+.\update.ps1 -Main -ForceRebuild
+.\update.ps1 -DryRun
+#>
+param(
+  [switch]$Main,
+  [string]$Tag = "",
+  [switch]$ForceRebuild,
+  [switch]$NoRestart,
+  [switch]$DryRun,
+  [switch]$SkipFetch
+)
+
+$ErrorActionPreference = "Stop"
+$RepoDir = $PSScriptRoot
+Set-Location $RepoDir
+
+if ($Main -and $Tag) {
+  Write-Error "update.ps1: -Main and -Tag are mutually exclusive"
+}
+
+# ------------------------------------------------------------------ safety: dirty tracked files
+$dirty = git status --porcelain --untracked-files=no
+if ($dirty) {
+  Write-Error ("update.ps1: tracked files have uncommitted changes; refusing to update:`n" + ($dirty -join "`n"))
+}
+
+# ------------------------------------------------------------------ fetch & resolve target
+if ((-not $SkipFetch) -and ($env:HYDRAGEN_UPDATE_SKIP_FETCH -ne "1")) {
+  if ($DryRun) {
+    git fetch origin --tags --prune 2>$null | Out-Null
+  } else {
+    git fetch origin --tags --prune
+    if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: git fetch failed" }
+  }
+}
+
+$TargetRef = ""
+$TargetKind = "tag"
+if ($Main) {
+  $TargetRef = "origin/main"
+  $TargetKind = "main"
+} elseif ($Tag) {
+  $TargetRef = $Tag
+  $TargetKind = "tag"
+} else {
+  $latest = git tag -l "v*" --sort=-v:refname | Select-Object -First 1
+  if ($latest) {
+    $TargetRef = $latest.Trim()
+    $TargetKind = "tag"
+  } else {
+    $TargetRef = "origin/main"
+    $TargetKind = "main"
+  }
+}
+
+$TargetSha = (git rev-parse --verify "$TargetRef^{commit}" 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $TargetSha) {
+  Write-Error "update.ps1: target ref '$TargetRef' could not be resolved"
+}
+$TargetSha = $TargetSha.Trim()
+$CurSha = (git rev-parse HEAD).Trim()
+$ShortSha = (git rev-parse --short $TargetSha).Trim()
+
+$BuildDir = Join-Path $RepoDir "build-release"
+$BinPath = Join-Path $BuildDir "hydragen_serve.exe"
+
+# ------------------------------------------------------------------ up-to-date short-circuit
+if (($CurSha -eq $TargetSha) -and (Test-Path $BinPath) -and (-not $ForceRebuild)) {
+  Write-Host "HydraGen is already up to date at $TargetRef ($ShortSha)"
+  exit 0
+}
+
+# ------------------------------------------------------------------ preserve CMake settings
+$CacheFile = Join-Path $BuildDir "CMakeCache.txt"
+$Arch = ""
+$WindowMaxT = "16"
+$tLine = $null
+if (Test-Path $CacheFile) {
+  $cacheLines = Get-Content $CacheFile
+  $archLine = $cacheLines | Where-Object { $_ -match '^CMAKE_CUDA_ARCHITECTURES:[^=]*=' } | Select-Object -First 1
+  if ($archLine) { $Arch = ($archLine -split '=', 2)[1].Trim() }
+  $tLine = $cacheLines | Where-Object { $_ -match '^STRATA_WINDOW_MAX_T:[^=]*=' } | Select-Object -First 1
+  if ($tLine) { $WindowMaxT = ($tLine -split '=', 2)[1].Trim() }
+}
+if (-not $Arch) {
+  if ($env:HYDRAGEN_CUDA_ARCH) {
+    $Arch = $env:HYDRAGEN_CUDA_ARCH
+  } else {
+    $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if (-not $smi) { $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue }
+    $cc = if ($smi) { (& $smi.Source --query-gpu=compute_cap --format=csv,noheader,nounits 2>$null | Select-Object -First 1) } else { "" }
+    $cc = if ($cc) { $cc.Trim() } else { "" }
+    switch ($cc) {
+      "8.0"  { $Arch = "80-real" }
+      "8.6"  { $Arch = "86-real" }
+      "8.9"  { $Arch = "89-real" }
+      "9.0"  { $Arch = "90-real" }
+      "12.0" { $Arch = "120-real" }
+      default { $Arch = "86-real" }
+    }
+  }
+}
+
+function Find-CudaToolkit {
+  $cands = @()
+  if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH "bin\nvcc.exe"))) { $cands += $env:CUDA_PATH }
+  $pf = ${env:ProgramFiles}
+  if ($pf) {
+    $cudaRoot = Join-Path $pf "NVIDIA GPU Computing Toolkit\CUDA"
+    if (Test-Path $cudaRoot) {
+      $cands += (Get-ChildItem $cudaRoot -Directory |
+        Where-Object { Test-Path (Join-Path $_.FullName "bin\nvcc.exe") } |
+        Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+    }
+  }
+  if (-not $cands) {
+    $nv = Get-Command nvcc.exe -ErrorAction SilentlyContinue
+    if ($nv) { $cands += (Split-Path (Split-Path $nv.Source)) }
+  }
+  if ($cands) { return $cands[0] }
+  return $null
+}
+
+$CudaDir = Find-CudaToolkit
+$NvccPath = if ($CudaDir) { Join-Path $CudaDir "bin\nvcc.exe" } else { "nvcc.exe" }
+$VenvPy = Join-Path $RepoDir ".venv\Scripts\python.exe"
+$VenvCmake = Join-Path $RepoDir ".venv\Scripts\cmake.exe"
+$VenvNinja = Join-Path $RepoDir ".venv\Scripts\ninja.exe"
+
+$CmakeConfigureArgs = @(
+  "-S", (Join-Path $RepoDir "engine"),
+  "-B", $BuildDir,
+  "-G", "Ninja",
+  "-DCMAKE_BUILD_TYPE=Release",
+  "-DSTRATA_ENABLE_CUDA=ON",
+  "-DHYDRAGEN_V2_KERNELS=ON",
+  "-DSTRATA_WINDOW_MAX_T=$WindowMaxT",
+  "-DGGML_AVX=ON",
+  "-DGGML_AVX2=ON",
+  "-DSTRATA_BUILD_TESTS=OFF",
+  "-DSTRATA_WERROR=OFF",
+  "-DCMAKE_CUDA_ARCHITECTURES=$Arch",
+  "-DCMAKE_CUDA_COMPILER=$NvccPath",
+  "-DCMAKE_MAKE_PROGRAM=$VenvNinja"
+)
+$CmakeBuildArgs = @(
+  "--build", $BuildDir,
+  "--target", "hydragen_serve",
+  "--parallel", "$(([Environment]::ProcessorCount))"
+)
+
+# ------------------------------------------------------------------ dry-run exit
+if ($DryRun) {
+  Write-Host "=== DRY RUN (no git checkout, no build) ==="
+  Write-Host "Current HEAD: $CurSha"
+  Write-Host "Target ref:   $TargetRef ($ShortSha, kind=$TargetKind)"
+  Write-Host "CMake flags:  STRATA_WINDOW_MAX_T=$WindowMaxT CMAKE_CUDA_ARCHITECTURES=$Arch"
+  Write-Host ("CMake configure: `"{0}`" {1}" -f $VenvCmake, ($CmakeConfigureArgs -join " "))
+  Write-Host ("CMake build: `"{0}`" {1}" -f $VenvCmake, ($CmakeBuildArgs -join " "))
+  exit 0
+}
+
+# ------------------------------------------------------------------ checkout target ref
+Write-Host "update.ps1: Updating $CurSha -> $TargetRef ($ShortSha) ..."
+if ($TargetKind -eq "main") {
+  $curBranch = (git symbolic-ref --short -q HEAD 2>$null)
+  if ($curBranch -and $curBranch.Trim() -eq "main") {
+    git merge --ff-only origin/main
+  } else {
+    git checkout -B main origin/main
+  }
+} else {
+  git checkout --detach $TargetRef
+}
+if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: git checkout failed" }
+
+# ------------------------------------------------------------------ .venv update
+if (-not (Test-Path $VenvPy)) {
+  $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+  if ($pyCmd) { & $pyCmd.Source -3 -m venv (Join-Path $RepoDir ".venv") }
+  else { & python -m venv (Join-Path $RepoDir ".venv") }
+  if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: venv creation failed" }
+}
+& $VenvPy -m pip -q install `
+  -r (Join-Path $RepoDir "engine\requirements.txt") `
+  -r (Join-Path $RepoDir "engine\requirements-monitor.txt") `
+  -r (Join-Path $RepoDir "engine\requirements-build.txt")
+if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: pip install failed" }
+
+# ------------------------------------------------------------------ MSVC activation & build
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+  $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
+  if ($vsPath) {
+    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+    if (Test-Path $vcvars) {
+      cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+        if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
+      }
+    }
+  }
+}
+
+if ((-not (Test-Path $CacheFile)) -or (-not $tLine) -or $ForceRebuild) {
+  if (-not $CudaDir) { Write-Error "update.ps1: no nvcc.exe found; set CUDA_PATH or install CUDA toolkit" }
+  & $VenvCmake @CmakeConfigureArgs
+  if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake configure failed" }
+}
+& $VenvCmake @CmakeBuildArgs
+if ($LASTEXITCODE -ne 0) { Write-Error "update.ps1: CMake build failed" }
+if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $BinPath is missing" }
+
+Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
+if (-not $NoRestart) {
+  Write-Host "update.ps1: If HydraGen is running, restart your server process to load the updated binary."
+}
