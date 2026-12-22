@@ -38,6 +38,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 
+#include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/window_limits.hpp"
 
@@ -200,7 +201,7 @@ bool takes_value(const std::string& f) {
         "--prefill-until", "--pcie-frac", "--adapt-swaps", "--expert-cache-cpu-order", "--mtp-gguf",
         "--dflash2-gguf", "--draft-conf", "--draft-vocab", "--prompt-cache", "--conversation-cache",
         "--park", "--park-budget", "--park-min-tokens", "--epoch-cache", "--gdn-state", "--expert-profile",
-        "--pack", "--native", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
+        "--pack", "--native", "--gguf", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
         "--logits-out", "--threads", "--reserve", "--gpus", "--layer-split", "--vision-engine",
         "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed",
         "--vram-reserve-mib", "--eos-ids", "--max-new", "--mtp", "--mtp-gguf", "--spec-min-p",
@@ -219,7 +220,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         auto take = [&](const char* name) { if (v.empty()) { err = std::string(name) + " wants a value"; return false; } return true; };
         if (a == "--serve") continue;
         else if (a == "--pack") { if (!take("--pack")) return false; o.pack_dir = v; i += 1; }
-        else if (a == "--native") { if (!take("--native")) return false; o.native_gguf = v; i += 1; }
+        else if (a == "--native" || a == "--gguf") { if (!take(a.c_str())) return false; o.native_gguf = v; i += 1; }
         else if (a == "--ple" || a == "--ple-gguf") { if (!take("--ple")) return false; o.ple_gguf = v; i += 1; }
         else if (a == "--expert-profile") { if (!take("--expert-profile")) return false; o.expert_profile = v; i += 1; }
         else if (a == "--gdn-state") { if (!take("--gdn-state")) return false; o.gdn_state = v; i += 1; }
@@ -351,7 +352,8 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // a bare token list or a stray positional: serve takes none, so it is noted, not guessed at
         else o.ignored.push_back(a);
     }
-    if (o.pack_dir.empty() || o.native_gguf.empty()) { err = "--pack and --native are required"; return false; }
+    // M10-A2: --pack is optional when --gguf / --native is provided (direct GGUF loading).
+    if (o.native_gguf.empty()) { err = "--gguf (or --native) is required"; return false; }
     if (o.batch < 1) o.batch = 1;
     if (o.batch > (int) strata::kernels::kWindowMaxT) o.batch = (int) strata::kernels::kWindowMaxT;
     if (o.max_context < 512) o.max_context = 512;
@@ -4846,8 +4848,18 @@ int main(int argc, char** argv) {
 
     ModelCore::Config mc;
     mc.pack_dir = o.pack_dir;
-    mc.native_shards = {o.native_gguf};
-    if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
+    if (o.pack_dir.empty() && o.ple_gguf.empty()) {
+        try {
+            mc.native_shards = strata::gguf_split_paths(o.native_gguf);
+            if (mc.native_shards.size() > 1) o.ple_gguf = mc.native_shards.back();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERR shard discovery: %s\n", e.what());
+            return 3;
+        }
+    } else {
+        mc.native_shards = {o.native_gguf};
+        if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
+    }
     mc.expert_profile = o.expert_profile;
     // §355 M2-C: the host expert tier posture.  HG_HOST_EXPERT_MODE defaults to `arena` - the
     // shipped posture, where the FileExpertSource is never even constructed.  An unknown value REFUSES the

@@ -782,11 +782,13 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
     people closed the window thinking it had hung.  The warning comes at that step, not after it."""
     gb = 0.0
-    if "--native" in args:                              # about the size of the experts it will read
-        try:
-            gb = os.path.getsize(args[args.index("--native") + 1]) / 1e9
-        except (OSError, IndexError):
-            pass
+    for _flag in ("--gguf", "--native"):
+        if _flag in args:                               # about the size of the experts it will read
+            try:
+                gb = os.path.getsize(args[args.index(_flag) + 1]) / 1e9
+                break
+            except (OSError, IndexError):
+                pass
     size = f"about {gb:.0f} GB" if gb >= 1 else "tens of GB"
     loading = experts_loading_words(args, size)
     t0 = last = time.time()
@@ -1539,8 +1541,8 @@ class StrataEngine:
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
-        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--gguf", "--native", "--pack")}
+        self.model_path = paths.get("--gguf") or paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
@@ -10633,6 +10635,84 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 pass
 
 
+def _gguf_path_from_cfg(cfg: dict | None) -> Path | None:
+    """M10-A2: find a direct GGUF shard path from cfg['gguf'] or cfg['args'] (--gguf / --native)."""
+    if not cfg:
+        return None
+    cwd = cfg.get("cwd") or "."
+    raw = cfg.get("gguf")
+    if not raw:
+        args = cfg.get("args") or []
+        for flag in ("--gguf", "--native"):
+            if flag in args:
+                idx = args.index(flag)
+                if idx + 1 < len(args):
+                    raw = args[idx + 1]
+                    break
+    if not raw or not isinstance(raw, str):
+        return None
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path(cwd) / p
+    return p if p.is_file() else None
+
+
+def load_tokenizer_and_template(
+    tokenizer_path: str | Path,
+    cfg: dict | None = None,
+    *,
+    default_template_path: Path | None = None,
+    require_model_tokenizer: bool = False,
+) -> tuple[object, dict, ChatTemplate]:
+    """Load tokenizer + ChatTemplate from exported pack `tokenizer/` OR directly from embedded GGUF metadata (M10-A2)."""
+    tpath = Path(tokenizer_path)
+    default_tpl = default_template_path or (ROOT / "serve/chat_template.jinja")
+    tcfg: dict = {}
+    if (tpath / "vocab.json").exists():
+        import strata_tokenizer as ST
+        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for t, i in vocab.items():
+            tokens[i] = t
+        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+        types = json.loads((tpath / "token_type.json").read_text())
+        try:                                            # the pack's pre-tokenizer name and special ids
+            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+        tpl_file = tpath / "chat_template.jinja"
+        tpl = ChatTemplate(tpl_file if tpl_file.exists() else default_tpl)
+        return tok, tcfg, tpl
+
+    # M10-A2: Direct GGUF fallback — read embedded tokenizer + chat_template directly from the GGUF header.
+    gguf_file = tpath if (tpath.is_file() and tpath.suffix.lower() == ".gguf") else _gguf_path_from_cfg(cfg)
+    if gguf_file is not None and gguf_file.is_file():
+        import strata_tokenizer as ST
+        import gguf_reader as G
+        tok = ST.Tokenizer.from_gguf(gguf_file)
+        g = G.GGUFFile(gguf_file)
+        tpl_src = g.metadata.get("tokenizer.chat_template")
+        tpl = ChatTemplate.from_source(tpl_src) if isinstance(tpl_src, str) and tpl_src.strip() else ChatTemplate(default_tpl)
+        return tok, tcfg, tpl
+
+    if require_model_tokenizer:
+        _fix = ""
+        if tpath.name == "tokenizer" and len(tpath.parents) >= 3:
+            _pack_dir = tpath.parent
+            if os.name == "nt":
+                _fix = ("  the tokenizer is exported when the pack is built: run  cmd /c engine\\SETUP.bat"
+                        " --model <QUANT> --data-dir " + str(tpath.parents[2]) + "  (resumable; re-runs are cheap)."
+                        "  Or pass --gguf <model.gguf> to load the embedded GGUF tokenizer directly.")
+            else:
+                _fix = ("  the tokenizer is exported when the pack is built: run  ./engine/SETUP.sh"
+                        " --model <QUANT> --data-dir " + str(tpath.parents[2]) + "  (resumable; re-runs are cheap)."
+                        "  Or pass --gguf <model.gguf> to load the embedded GGUF tokenizer directly.")
+        raise FileNotFoundError("the model's tokenizer is missing (" + str(tpath / "vocab.json") + ");" + _fix)
+
+    return ByteTokenizer(), tcfg, ChatTemplate(default_tpl)
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -10846,40 +10926,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(listen_problem(a.host, a.port, e))
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
-    tok = ByteTokenizer()
-    tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        _fix = ""
-        if tpath.name == "tokenizer" and len(tpath.parents) >= 3:
-            _pack_dir = tpath.parent
-            if os.name == "nt":
-                _fix = ("  the tokenizer is exported when the pack is built: run  cmd /c engine\\SETUP.bat"
-                        " --model <QUANT> --data-dir " + str(tpath.parents[2]) + "  (resumable; re-runs are cheap)."
-                        "  If the pack is already complete, export just the tokenizer:"
-                        "  .venv\\Scripts\\python.exe engine\\tools\\strata_tokenizer.py --gguf <model shard-1 .gguf> --out " + str(_pack_dir))
-            else:
-                _fix = ("  the tokenizer is exported when the pack is built: run  ./engine/SETUP.sh"
-                        " --model <QUANT> --data-dir " + str(tpath.parents[2]) + "  (resumable; re-runs are cheap)."
-                        "  If the pack is already complete, export just the tokenizer:"
-                        "  .venv/bin/python engine/tools/strata_tokenizer.py --gguf <model shard-1 .gguf> --out " + str(_pack_dir))
-        ap.error("the model's tokenizer is missing (" + str(tpath / "vocab.json") + ");" + _fix)
-    if (tpath / "vocab.json").exists():
+    try:
+        tok, tcfg, chat_template = load_tokenizer_and_template(
+            tpath,
+            cfg if a.engine == "strata" else None,
+            default_template_path=ROOT / "serve/chat_template.jinja",
+            require_model_tokenizer=(a.engine == "strata"),
+        )
+    except FileNotFoundError as e:
+        ap.error(str(e))
+    except Exception as e:
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
-        except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
+        if isinstance(e, ST.UnknownPreTokenizer):
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+        raise
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -10995,9 +11056,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    # the model's own chat template (exported with its tokenizer or embedded in GGUF), else the original model's
+    svc = Service(engine, tok, chat_template,
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

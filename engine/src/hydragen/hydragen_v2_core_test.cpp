@@ -3934,6 +3934,199 @@ static void test_m10_runtime_and_update_pages() {
     OK("M10-A1: has_indexer=false + StreamStateSpec total=0 + batched async pinned update_pages/basin verified");
 }
 
+// v0.3.0 M10-A2: Direct GGUF loader (expert_layout_load_from_gguf + WeightTable::pool_bytes_gguf / load_gguf)
+// vs offline --pack (expert_layout_load + WeightTable::pool_bytes / load): bit-exact dense tensors + identical layout.
+static void test_m10_direct_gguf() {
+    sync_check("[m10 direct_gguf]");
+    std::printf("[m10 direct_gguf]\n");
+    std::string err;
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hg_m10_direct_gguf_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+    const std::filesystem::path gguf_path = tmp / "synth.gguf";
+    const std::filesystem::path pack_dir = tmp / "pack";
+    std::filesystem::create_directories(pack_dir, ec);
+
+    // Deterministic synthetic tensor payloads covering every FORM conversion path:
+    //   1. blk.0.attn_q_norm.weight : F32 -> F32 (16 floats)
+    //   2. blk.0.ffn_gate_inp.weight: BF16 -> BF16 (64 elems = 16x4)
+    //   3. blk.0.hc_attn_down.weight: F32 (exact BF16 values) -> BF16 (64 elems = 16x4)
+    //   4. blk.1.ple_conv1d.weight  : F32 -> F16 (16 floats)
+    //   5. blk.0.attn_q.weight      : Q8_0 (quantized, skipped -> metadata-only WeightRef)
+    //   6. blk.0.ffn_{gate,up,down}_exps.weight : Q2_0 (type 42), shape [2048, 1024, 1] / [1024, 2048, 1]
+    std::vector<float> t_norm(16), t_hc_f32(64), t_ple_f32(16);
+    std::vector<uint16_t> t_router_bf16(64), t_hc_bf16(64);
+    for (size_t i = 0; i < 16; ++i) {
+        t_norm[i] = 0.25f * (float) (i + 1) - 1.5f;
+        t_ple_f32[i] = 0.125f * (float) i - 0.5f;
+    }
+    for (size_t i = 0; i < 64; ++i) {
+        const float v = (float) ((int) i - 32) * 0.25f;
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u &= 0xffff0000u;  // exact BF16 value in F32 container
+        std::memcpy(&t_hc_f32[i], &u, 4);
+        t_hc_bf16[i] = (uint16_t) (u >> 16);
+        t_router_bf16[i] = (uint16_t) (0x3f80u + (i % 16));
+    }
+    std::vector<uint8_t> t_q8(34 * 4, 0x2a);              // 4 blocks of Q8_0 = [32, 4]
+    const size_t exp_bytes = (size_t) (2048ull * 1024ull / 64ull * 18ull);  // Q2_0: 589,824 B per expert
+    std::vector<uint8_t> t_exp_g(exp_bytes, 0x11), t_exp_u(exp_bytes, 0x22), t_exp_d(exp_bytes, 0x33);
+
+    struct SynthTensor {
+        std::string name;
+        std::vector<uint64_t> shape;
+        uint32_t type;
+        const uint8_t* bytes;
+        size_t nbytes;
+        uint64_t rel_off = 0;
+    };
+    std::vector<SynthTensor> tensors = {
+        {"blk.0.attn_q_norm.weight",    {16},            0,  (const uint8_t*) t_norm.data(),        t_norm.size() * 4},
+        {"blk.0.ffn_gate_inp.weight",   {16, 4},         30, (const uint8_t*) t_router_bf16.data(), t_router_bf16.size() * 2},
+        {"blk.0.hc_attn_down.weight",   {16, 4},         0,  (const uint8_t*) t_hc_f32.data(),      t_hc_f32.size() * 4},
+        {"blk.1.ple_conv1d.weight",     {16},            0,  (const uint8_t*) t_ple_f32.data(),     t_ple_f32.size() * 4},
+        {"blk.0.attn_q.weight",         {32, 4},         8,  t_q8.data(),                           t_q8.size()},
+        {"blk.0.ffn_gate_exps.weight",  {2048, 1024, 1}, 42, t_exp_g.data(),                        t_exp_g.size()},
+        {"blk.0.ffn_up_exps.weight",    {2048, 1024, 1}, 42, t_exp_u.data(),                        t_exp_u.size()},
+        {"blk.0.ffn_down_exps.weight",  {1024, 2048, 1}, 42, t_exp_d.data(),                        t_exp_d.size()},
+    };
+
+    auto align32 = [](uint64_t v) -> uint64_t { return (v + 31ull) & ~31ull; };
+    uint64_t rel = 0;
+    for (auto& st : tensors) { st.rel_off = rel; rel += align32(st.nbytes); }
+
+    // Write GGUF v3 file
+    uint64_t data_start = 0;
+    {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* p, size_t n) {
+            const uint8_t* b = (const uint8_t*) p;
+            buf.insert(buf.end(), b, b + n);
+        };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_str = [&](const std::string& s) { put_u64(s.size()); put(s.data(), s.size()); };
+        put_u32(0x46554747u);
+        put_u32(3u);
+        put_u64(tensors.size());
+        put_u64(1ull);  // 1 KV: general.alignment
+        put_str("general.alignment");
+        put_u32(4u);    // MetaType::U32
+        put_u32(32u);
+        for (const auto& st : tensors) {
+            put_str(st.name);
+            put_u32((uint32_t) st.shape.size());
+            for (uint64_t d : st.shape) put_u64(d);
+            put_u32(st.type);
+            put_u64(st.rel_off);
+        }
+        data_start = align32(buf.size());
+        buf.resize((size_t) data_start, 0);
+        for (const auto& st : tensors) {
+            const size_t at = (size_t) (data_start + st.rel_off);
+            if (buf.size() < at + st.nbytes) buf.resize(at + st.nbytes, 0);
+            std::memcpy(buf.data() + at, st.bytes, st.nbytes);
+        }
+        std::ofstream f(gguf_path, std::ios::binary);
+        f.write((const char*) buf.data(), (std::streamsize) buf.size());
+        CHECK((bool) f, "write synthetic GGUF");
+    }
+
+    // Write matching synthetic --pack (dense.bin + index.txt + native_experts.txt)
+    {
+        std::vector<uint8_t> dense;
+        auto append_dense = [&](const void* p, size_t n) -> uint64_t {
+            const uint64_t off = dense.size();
+            const uint8_t* b = (const uint8_t*) p;
+            dense.insert(dense.end(), b, b + n);
+            return off;
+        };
+        const uint64_t o_norm = append_dense(t_norm.data(), t_norm.size() * 4);
+        const uint64_t o_rout = append_dense(t_router_bf16.data(), t_router_bf16.size() * 2);
+        const uint64_t o_hc   = append_dense(t_hc_f32.data(), t_hc_f32.size() * 4);
+        const uint64_t o_ple  = append_dense(t_ple_f32.data(), t_ple_f32.size() * 4);
+        std::ofstream df(pack_dir / "dense.bin", std::ios::binary);
+        df.write((const char*) dense.data(), (std::streamsize) dense.size());
+        CHECK((bool) df, "write synthetic dense.bin");
+
+        const uint64_t pool_sz = 256 * 4;
+        std::ofstream ix(pack_dir / "index.txt");
+        ix << "# align 256 pool " << pool_sz << " tensors 5\n";
+        // name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits bias grp cb has_off cb_b sb_b ob_b sfp16 act
+        ix << "blk.0.attn_q_norm.weight 0 2 " << o_norm << " 64 0 64 16 1 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.ffn_gate_inp.weight 0 4 " << o_rout << " 128 256 128 16 4 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.hc_attn_down.weight 0 1 " << o_hc << " 256 512 128 16 4 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.1.ple_conv1d.weight 0 3 " << o_ple << " 64 768 32 16 1 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.attn_q.weight 0 0 0 0 0 0 32 4 8 0 32 0 0 0 0 0 0 0\n";
+        CHECK((bool) ix, "write synthetic index.txt");
+
+        const uint64_t blob_b = exp_bytes * 3;
+        std::ofstream ne(pack_dir / "native_experts.txt");
+        ne << "# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off (n_expert 1)\n";
+        ne << "0 42 42 0 " << blob_b << " "
+           << (data_start + tensors[5].rel_off) << " "
+           << (data_start + tensors[6].rel_off) << " "
+           << (data_start + tensors[7].rel_off) << "\n";
+        CHECK((bool) ne, "write synthetic native_experts.txt");
+    }
+
+    // 1. Compare expert_layout_load_from_gguf vs expert_layout_load
+    CHECK(strata::kernels::cpu::expert_layout_load(pack_dir.string(), 1, 1, err),
+          "expert_layout_load: %s", err.c_str());
+    const auto lay_pack = strata::kernels::cpu::expert_layout();
+    CHECK(strata::kernels::cpu::expert_layout_load_from_gguf({gguf_path.string()}, 1, 1, err),
+          "expert_layout_load_from_gguf: %s", err.c_str());
+    const auto lay_gguf = strata::kernels::cpu::expert_layout();
+    CHECK(lay_gguf.native == lay_pack.native && lay_gguf.total == lay_pack.total &&
+          lay_gguf.max_blob == lay_pack.max_blob && lay_gguf.bytes == lay_pack.bytes &&
+          lay_gguf.offset == lay_pack.offset && lay_gguf.gguf_off == lay_pack.gguf_off &&
+          lay_gguf.fmt[0].gu_type == lay_pack.fmt[0].gu_type && lay_gguf.fmt[0].d_type == lay_pack.fmt[0].d_type,
+          "direct GGUF ExpertLayout disagrees with native_experts.txt");
+
+    // 2. Compare WeightTable::pool_bytes_gguf / load_gguf vs WeightTable::pool_bytes / load bit-for-bit
+    std::set<std::string> skip = {"blk.0.attn_q.weight"};
+    uint64_t pb_pack = 0, pb_gguf = 0;
+    CHECK(strata::core::WeightTable::pool_bytes(pack_dir.string(), pb_pack, err, &skip), "pool_bytes: %s", err.c_str());
+    CHECK(strata::core::WeightTable::pool_bytes_gguf({gguf_path.string()}, pb_gguf, err, &skip),
+          "pool_bytes_gguf: %s", err.c_str());
+    CHECK(pb_gguf == pb_pack && pb_gguf == 1024, "pool_bytes mismatch: gguf=%llu pack=%llu",
+          (unsigned long long) pb_gguf, (unsigned long long) pb_pack);
+
+    void *dev_pack = nullptr, *dev_gguf = nullptr;
+    CHECK(cudaMalloc(&dev_pack, pb_pack) == cudaSuccess && cudaMalloc(&dev_gguf, pb_gguf) == cudaSuccess,
+          "cudaMalloc arenas");
+    strata::core::WeightTable wt_pack, wt_gguf;
+    CHECK(wt_pack.load(pack_dir.string(), dev_pack, pb_pack, err, &skip), "wt_pack.load: %s", err.c_str());
+    CHECK(wt_gguf.load_gguf({gguf_path.string()}, dev_gguf, pb_gguf, err, &skip), "wt_gguf.load_gguf: %s", err.c_str());
+
+    for (const char* name : {"blk.0.attn_q_norm.weight", "blk.0.ffn_gate_inp.weight",
+                             "blk.0.hc_attn_down.weight", "blk.1.ple_conv1d.weight"}) {
+        const auto* rp = wt_pack.find(name);
+        const auto* rg = wt_gguf.find(name);
+        CHECK(rp && rg && rp->resident && rg->resident && rp->bytes == rg->bytes && rp->kind == rg->kind &&
+              rp->ne0 == rg->ne0 && rp->ne1 == rg->ne1, "WeightRef metadata mismatch for %s", name);
+        if (rp && rg && rp->bytes == rg->bytes) {
+            std::vector<uint8_t> bp((size_t) rp->bytes), bg((size_t) rg->bytes);
+            CHECK(cudaMemcpy(bp.data(), rp->data, bp.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(bg.data(), rg->data, bg.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "readback %s", name);
+            CHECK(std::memcmp(bp.data(), bg.data(), bp.size()) == 0,
+                  "bit-exact mismatch between --gguf and --pack for %s", name);
+        }
+    }
+    const auto* rq = wt_gguf.find("blk.0.attn_q.weight");
+    CHECK(rq != nullptr && !rq->resident && rq->quantized() && rq->ne0 == 32 && rq->ne1 == 4,
+          "skipped quantized metadata ref mismatch");
+
+    cudaFree(dev_pack);
+    cudaFree(dev_gguf);
+    std::filesystem::remove_all(tmp, ec);
+    OK("M10-A2: direct GGUF ExpertLayout + WeightTable load_gguf bit-exact (0.000e+00) vs --pack");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3972,6 +4165,7 @@ int unit_tests() {
     test_m10_arch_adapter();
     test_m12_layer_schedule();
     test_m10_runtime_and_update_pages();
+    test_m10_direct_gguf();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

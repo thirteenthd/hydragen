@@ -42,7 +42,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -52,9 +52,18 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        if source is not None:
+            self.source = source
+        elif path is not None:
+            self.source = Path(path).read_text(encoding="utf-8")
+        else:
+            raise ValueError("ChatTemplate requires either path or source")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+
+    @classmethod
+    def from_source(cls, source: str) -> "ChatTemplate":
+        return cls(path=None, source=source)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:

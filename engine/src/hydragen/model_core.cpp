@@ -82,15 +82,28 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     }
 
     // ---- 1. the expert layout, then the dense weights ---------------------------------------
-    // The layout comes first because the skip set depends on it: a native pack (native_experts.txt) keeps each
-    // expert's raw GGUF slices AND serves some dense tensors in GGUF form only, so the loader has to be told
-    // which rows to leave out before it sizes the arena.
-    if (!strata::kernels::cpu::expert_layout_load(cfg.pack_dir, g_.n_layers, g_.n_expert, err)) {
+    // M10-A2: when pack_dir is empty, load directly from the GGUF shards (zero offline --pack).
+    const bool direct_gguf = cfg.pack_dir.empty();
+    std::vector<std::string> shards = cfg.native_shards;
+    if (direct_gguf && shards.size() == 1) {
+        try {
+            shards = strata::gguf_split_paths(shards[0]);
+        } catch (const std::exception& e) {
+            err = std::string("ModelCore: direct GGUF shard discovery: ") + e.what();
+            return false;
+        }
+    }
+    if (direct_gguf) {
+        if (!strata::kernels::cpu::expert_layout_load_from_gguf(shards, g_.n_layers, g_.n_expert, err)) {
+            err = "ModelCore: direct GGUF expert layout: " + err;
+            return false;
+        }
+    } else if (!strata::kernels::cpu::expert_layout_load(cfg.pack_dir, g_.n_layers, g_.n_expert, err)) {
         err = "ModelCore: expert layout: " + err;
         return false;
     }
     std::set<std::string> skip;
-    if (!strata::core::NativeDense::served_names(cfg.native_shards, cfg.include_ple_key, skip, err)) {
+    if (!strata::core::NativeDense::served_names(shards, cfg.include_ple_key, skip, err)) {
         err = "ModelCore: native projection survey: " + err;
         return false;
     }
@@ -101,21 +114,36 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     skip.insert("output.weight");
     if (!native_pack) skip.erase("blk.1.ple_key.weight");
-    if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(cfg.pack_dir, skip, err)) {
+    if (direct_gguf) {
+        // Check directly from GGUF whether blk.1.ple_key.weight is unquantized float (F32/F16/BF16).
+        try {
+            strata::GgufModel gm(shards);
+            if (const strata::TensorInfo* pt = gm.find("blk.1.ple_key.weight")) {
+                if (pt->type == 0 || pt->type == 1 || pt->type == 30) skip.erase("blk.1.ple_key.weight");
+            }
+        } catch (const std::exception& e) {
+            err = std::string("ModelCore: direct GGUF PLE key survey: ") + e.what();
+            return false;
+        }
+    } else if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(cfg.pack_dir, skip, err)) {
         err = "ModelCore: PLE key survey: " + err;
         return false;
     }
     if (native_pack) skip.insert("token_embd.weight");
-    if (strata::core::NativeDense::hc_q8_requested()) strata::core::NativeDense::add_hc_skip(cfg.pack_dir, skip);
+    if (!direct_gguf && strata::core::NativeDense::hc_q8_requested())
+        strata::core::NativeDense::add_hc_skip(cfg.pack_dir, skip);
 
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(cfg.pack_dir, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    const bool sized_ok = direct_gguf
+        ? strata::core::WeightTable::pool_bytes_gguf(shards, pool_bytes, err, skip.empty() ? nullptr : &skip)
+        : strata::core::WeightTable::pool_bytes(cfg.pack_dir, pool_bytes, err, skip.empty() ? nullptr : &skip);
+    if (!sized_ok) {
         err = "ModelCore: arena size: " + err;
         return false;
     }
     {
         int64_t fb = 0, tb = 0;
-        const cudaError_t ce = cudaMalloc(&weight_arena_, pool_bytes);
+        const cudaError_t ce = pool_bytes > 0 ? cudaMalloc(&weight_arena_, pool_bytes) : cudaSuccess;
         if (ce != cudaSuccess) {
             weight_arena_ = nullptr;
             cudaGetLastError();
@@ -125,11 +153,14 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
         }
     }
     weight_arena_bytes_ = pool_bytes;
-    if (!wt_.load(cfg.pack_dir, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    const bool loaded_wt = direct_gguf
+        ? wt_.load_gguf(shards, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip)
+        : wt_.load(cfg.pack_dir, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip);
+    if (!loaded_wt) {
         err = "ModelCore: weights: " + err;
         return false;
     }
-    if (!dense_.load(cfg.native_shards, wt_, err, cfg.include_ple_key)) {
+    if (!dense_.load(shards, wt_, err, cfg.include_ple_key)) {
         err = "ModelCore: native projections: " + err;
         return false;
     }
@@ -193,12 +224,12 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     }
 
     // ---- 3. embed + head --------------------------------------------------------------------
-    if (!embed_.load(cfg.native_shards, g_.n_embd, g_.n_vocab, err)) {
+    if (!embed_.load(shards, g_.n_embd, g_.n_vocab, err)) {
         err = "ModelCore: token embedding: " + err;
         return false;
     }
     strata::core::set_native_embed(&embed_);
-    if (!head_.load(cfg.native_shards, g_.n_embd, g_.n_vocab, err)) {
+    if (!head_.load(shards, g_.n_embd, g_.n_vocab, err)) {
         err = "ModelCore: output projection: " + err;
         return false;
     }
