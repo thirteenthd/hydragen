@@ -1,4 +1,23 @@
-# HydraGen `v0.2.0` Benchmarks & Verification
+# HydraGen `v0.2.1` Benchmarks & Verification
+
+## Measured `v0.2.1` Targeted Fixes & `>24K` Prefill Deltas (`F1`–`F5`)
+
+Measured on `ms01` (NVIDIA GeForce RTX 3080 Ti 12 GB @ `260.00 W` enforced power limit, Qwen3.8-Flash-Next IQ3_XXS, `T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full details in [report-v021-fixes.md](reports/report-v021-fixes.md)):
+
+| Fix / Metric | `v0.2.0` (or `F5=0`) | `v0.2.1` (`F5=1` default ON) | Delta / Reference |
+|---|---|---|---|
+| **`F5` `64K` cold pure prefill** (`C=1`, 2-rep avg) | `1,631.8 tok/s` | **`2,131.8 tok/s`** | **`+30.6%`** (`+20.8%` vs fresh Strata `7c98495a` `1,765 tok/s`) |
+| **`F5` `64K` warm `~2.8K`-delta TTFT** (`C=1`, 2-rep avg) | `3.371 s` | **`2.036 s`** | **`-39.6%`** |
+| **`F5` `126K` cold pure prefill** (`C=1`) | `1,341.6 tok/s` (`82.15 s`) | **`2,014.8 tok/s`** (`54.70 s`) | **`+50.2%`** (`+8.4%` vs fresh Strata `7c98495a` `1,859 tok/s`) |
+| **`F5` parity, VRAM, needles & leaks** | `11,907 MiB` peak | **`0`-bit diff (`64K`/`126K`), `+0 MiB` VRAM, `12/12` `18K–128K` needles, `0` leaks** | `128K` needle walls `109/100/100 s → 69/40/39 s` |
+| **`F1` `BGEN` warm reuse (`growth-16k-C4`)** | `0.0%` (`~5.5k` phantom prefill) | **`73.14%` `cache_hit_rate`**, physical **`1,396.4 tok/s`** prefill | `BGEN` field 8 emits `r.adopted_cells` |
+| **`F2` `/v1/models` `context_length` (`fixed-128k-C1`)** | `ctx=None`, `42.9%` HTTP `400`s | **`ctx=131072`**, **`0%` errors**, `context_guard_stops=1`, `needle=1/1` | Top-level `context_length` + `meta.n_ctx` fallback |
+| **`F3` pure active / fleet decode split** | Wall-contaminated `decode_tok_s` | `BDONE` appends `active_decode_ms` & `fleet_decode_ms`; `decode_tok_s = 18.40` on `growth-16k-C4` | Backwards-compatible 5/6/7-field `BDONE` |
+| **`F4a` auto `--prefix-cache-entries`** | `12` conversations | **`16` conversations** under `--batch auto` | Explicit CLI / `HG_PREFIX_ENTRIES` wins verbatim |
+
+*(Note: experimental `F4b` `HG_V021_C4_COALESCE` won `growth-4k-C4` `tpot_p50 -16.8%` but regressed `growth-16k-C4` `ttft_p50 +22.5%..+29.0%` and was archived to `origin/exp/v021-f4b-c4-coalesce` rather than shipped on `main`.)*
+
+---
 
 ## Measured `v0.2.0` Full `4K–128K` Agentic Benchmark Board
 
@@ -199,6 +218,6 @@ python -m unittest discover -s serve -t . -p "test_*.py"
 
 ## Milestone Verification Reports & Archives
 
-- **Per-milestone `v0.1.0` & `v0.2.0` verification packets:** [docs/reports/](reports/) (including [report-m9s-stability.md](reports/report-m9s-stability.md), [report-m7c-queue-rename.md](reports/report-m7c-queue-rename.md), [report-m9b-basinkv.md](reports/report-m9b-basinkv.md), [report-m6-release.md](reports/report-m6-release.md), and [report-m6-windows.md](reports/report-m6-windows.md)).
+- **Per-milestone `v0.1.0`, `v0.2.0` & `v0.2.1` verification packets:** [docs/reports/](reports/) (including [report-v021-fixes.md](reports/report-v021-fixes.md), [report-m9s-stability.md](reports/report-m9s-stability.md), [report-m7c-queue-rename.md](reports/report-m7c-queue-rename.md), [report-m9b-basinkv.md](reports/report-m9b-basinkv.md), [report-m6-release.md](reports/report-m6-release.md), and [report-m6-windows.md](reports/report-m6-windows.md)).
 - **Full notarized experiment ledger:** [docs/CHANGES.md](CHANGES.md).
 - **Historical `v0.0.2` (Strata-fork era) benchmark tables:** [docs/archive/BENCHMARKS-v0.0.2.md](archive/BENCHMARKS-v0.0.2.md) and [docs/archive/FINAL_REPORT-2026-11-12.md](archive/FINAL_REPORT-2026-11-12.md).

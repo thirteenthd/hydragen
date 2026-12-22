@@ -205,6 +205,17 @@ def prefill_decode_split(totals_delta: dict | None):
     return out
 
 
+def apply_split_to_summary(summary: dict, split: dict) -> dict:
+    """Copy prefill/decode split fields into a cell summary dict (serialized to *.summary.json)."""
+    summary["prefill_tok_s"] = split.get("prefill_tok_s")
+    summary["decode_tok_s"] = split.get("decode_tok_s")
+    summary["split_source"] = split.get("source")
+    for k in ("decode_fleet_tok_s", "decode_wall_tok_s", "bulk_pause_ms", "reused_tokens"):
+        if split.get(k) is not None:
+            summary[k] = split[k]
+    return summary
+
+
 def client_side_split(records: list):
     """Fallback split when /metrics is unavailable: decode = output tokens over the
     post-TTFT time; prefill approximated by TTFT itself (an upper bound on prefill time).

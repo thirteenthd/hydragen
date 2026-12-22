@@ -2465,60 +2465,29 @@ class StrataEngine:
             self._slot_back()   # §487 M7-C: the engine has room again: the queue's head may go
             self.slot_cv.notify_all()
 
-    def _est_delta_tokens(self, prompt: list[int]) -> int:
-        """v0.2.1 F4b (caller holds slot_cv): estimate uncached delta tokens for `prompt` against held slot histories."""
-        best = 0
-        plen = len(prompt)
-        for h in self.slot_held:
-            if not h:
-                continue
-            hi = min(len(h), plen)
-            if hi <= best:
-                continue
-            if h[:best] != prompt[:best]:
-                continue
-            lo = best
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            if lo > best:
-                best = lo
-        return max(64, plen - best)
-
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
         picked = []
-        c4_on = hg_env.v021_c4_coalesce()
-        min_reqs = 2 if c4_on else COALESCE_MIN_REQS
-        wait_ms = COALESCE_WAIT_MS
-        if c4_on and wait_ms <= 0:
-            with self.slot_cv:
-                if any(self.slot_busy):
-                    wait_ms = hg_env.v021_c4_wait_ms()
+        total = len(lead_prompt)
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
         recent = seen()
-        if recent < min_reqs and wait_ms > 0:
-            time.sleep(min(0.010, wait_ms / 1000.0)) # (the first request of a burst holds the lines before its neighbours have arrived)
+        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
-        if recent < min_reqs:
+        if recent < COALESCE_MIN_REQS:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if wait_ms > 0:
-            time.sleep(wait_ms / 1000.0)             # the requests of a burst reach the server a few ms apart
+        if COALESCE_WAIT_MS > 0:
+            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
             if self.engine_full or self.full_q:
                 return      # §487 M7-C: the engine has refused admissions and requests are queued behind that:
                 #           pre-filling would hand slots to requests behind the queue's head and read prompts the
                 #           engine's own gate is refusing anyway
-            lead_cost = self._est_delta_tokens(lead_prompt) if c4_on else len(lead_prompt)
-            total = lead_cost
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2526,8 +2495,7 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
-                cost = self._est_delta_tokens(prompt) if c4_on else len(prompt)
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + cost > COALESCE_TOKENS:
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
@@ -2537,13 +2505,13 @@ class StrataEngine:
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
                 rq._strata_co = True
-                total += cost
+                total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
             self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
         if picked:
-            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - lead_cost} tokens) read with this "
-                  f"request's {lead_cost}", flush=True)
+            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
+                  f"request's {len(lead_prompt)}", flush=True)
 
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
@@ -2764,9 +2732,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                co_prompt = (prompt if (hg_env.v021_c4_coalesce() and COALESCE_PREFILL > 1
-                                                        and not embeddings) else None)
-                                ok = yield from self._take_control(cancel, len(prompt), prompt=co_prompt)
+                                ok = yield from self._take_control(cancel, len(prompt))
                                 if not ok:
                                     return
                                 holding, born = True, self.gen

@@ -1,6 +1,6 @@
 # v0.2.1 (`0.2.x` Fix Series) — Post-`v0.2.0` Benchmark Fixes & Pure Prefill/Decode Dip Polish (`F1 → F5`)
 
-**Status:** Scheduled by owner (`2026-12-21`), sequenced immediately after **`v0.2.0`** tags (`Item #4`) and ahead of **`v0.3.0`** (`Item #5`), with zero disruption to `bot:Tester`'s active `v0.2.0` `4K–128K` release benchmark.
+**Status:** **SHIPPED IN `v0.2.1` RC** (`feat/v021-post-bench-fixes`, Phase 2 disposition approved `msg_e66150af75d1`): `F1`, `F2`, `F3`, `F4a`, and `F5` (`HG_V021_PF_STAGE_BASIN=1` default ON: `+30.6%` 64K cold prefill, `-39.6%` 64K warm TTFT, `+50.2%` 126K cold prefill, `0`-bit diff, `+0 MiB` VRAM, `12/12` needles) ship in `v0.2.1`; experimental `F4b` (`HG_V021_C4_COALESCE`) won `growth-4k-C4` (`tpot_p50 -16.8%`) but regressed `growth-16k-C4` `ttft_p50` (`+22.5%..+29.0%`) and was archived to `origin/exp/v021-f4b-c4-coalesce` (zero dead lever code on `main`). Full evidence in `docs/reports/report-v021-fixes.md`.
 
 **Origin:** Live `v020-rc` (`dd5560d7`, `md5 35381b88`) `4K–128K` `bench/agentic/` trace & source audit uncovering two protocol/accounting bugs and three pure-prefill / pure-decode stage dips across `C=1..16`. *(Any additional anomalies surfaced as the remaining `128K` `C=4..16` / `growth` cells finish will be appended here before `v0.2.1` arms.)*
 

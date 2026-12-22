@@ -30,9 +30,9 @@ from . import canaries as can
 from . import workload as wl
 from .client import Client, Outcome
 from .config import BenchConfig
-from .metrics import (MetricsSampler, RecordStore, capability_curve, client_side_split,
-                      evaluate_slo, find_knee, median_of_summaries, prefill_decode_split,
-                      summarize)
+from .metrics import (MetricsSampler, RecordStore, apply_split_to_summary, capability_curve,
+                      client_side_split, evaluate_slo, find_knee, median_of_summaries,
+                      prefill_decode_split, summarize)
 from .tokenizer_bridge import messages_token_count
 
 _seq = itertools.count(1)
@@ -206,9 +206,7 @@ class Orchestrator:
         summary["server_metrics"] = sampler.summarize()
         totals_delta = sampler.totals_delta(t_cell0, time.time())
         split = prefill_decode_split(totals_delta) or client_side_split(steady)
-        summary["prefill_tok_s"] = split.get("prefill_tok_s")
-        summary["decode_tok_s"] = split.get("decode_tok_s")
-        summary["split_source"] = split.get("source")
+        apply_split_to_summary(summary, split)
         # growth-mode context distribution (fixed mode records a constant by construction)
         if mode == "growth":
             ctxs = [r.get("prompt_tokens") for r in steady if r.get("prompt_tokens")]

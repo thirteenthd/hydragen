@@ -9,8 +9,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agentic_bench.config import BenchConfig, SLOConfig
-from agentic_bench.metrics import (MetricsSampler, RecordStore, capability_curve,
-                                   client_side_split, evaluate_slo, find_knee,
+from agentic_bench.metrics import (MetricsSampler, RecordStore, apply_split_to_summary,
+                                   capability_curve, client_side_split, evaluate_slo, find_knee,
                                    median_of_summaries, percentile, prefill_decode_split,
                                    summarize)
 from agentic_bench.mock_server import make_server
@@ -141,6 +141,16 @@ class Splits(unittest.TestCase):
         self.assertAlmostEqual(s["decode_fleet_tok_s"], 100.0)
         self.assertAlmostEqual(s["decode_wall_tok_s"], 20.0)
         self.assertAlmostEqual(s["bulk_pause_ms"], 8000.0)
+        # Forwarded into *.summary.json via apply_split_to_summary
+        summ = {}
+        apply_split_to_summary(summ, s)
+        self.assertAlmostEqual(summ["prefill_tok_s"], 2000.0)
+        self.assertAlmostEqual(summ["decode_tok_s"], 25.0)
+        self.assertAlmostEqual(summ["decode_fleet_tok_s"], 100.0)
+        self.assertAlmostEqual(summ["decode_wall_tok_s"], 20.0)
+        self.assertAlmostEqual(summ["bulk_pause_ms"], 8000.0)
+        self.assertEqual(summ["reused_tokens"], 6000)
+        self.assertEqual(summ["split_source"], "server-totals")
 
     def test_server_totals_missing_degrades(self):
         self.assertIsNone(prefill_decode_split(None))

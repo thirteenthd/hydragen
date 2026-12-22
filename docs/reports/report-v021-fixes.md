@@ -117,3 +117,13 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
 - `growth-4k-C4` (2-rep avg): `tpot_p50` `122.85 → 102.16 ms` (`-16.8%`), `tok/s` `22.27 → 24.54` (`+10.2%`), `ttft_p50` `1.980 → 2.024 s` (`+2.2%`) — clears on `4k`.
 - `growth-16k-C4`: `ttft_p50` regressed **`+29.0%`** r0 (`3.011 → 3.883 s`) and **`+22.5%`** r1 (`0.759 → 0.930 s`), violating the `<= +10%` TTFT p50 bar, with `cache_hit_rate` dropping `-4.9 pp` / `-7.4 pp` and `tpot_p95` rising `+4.4%` / `+59.2%`.
 - **Proposed disposition:** Flip **`F5` (`HG_V021_PF_STAGE_BASIN`) DEFAULT ON**, keep **`F1` + `F2` + `F3` + `F4a`**, archive **`F4b` (`HG_V021_C4_COALESCE`)** to `exp/v021-f4b-c4-coalesce` and revert `F4b` from `feat/v021-post-bench-fixes` (zero dead lever code on `main`), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate (`W1-Rel` + `ms01` `G1`/default-ON `G2` + `126K` quick parity/perf confirm), merge `--no-ff` to `main`, and tag `v0.2.1`.
+
+---
+
+## 6. Phase 3 `v0.2.1` RC Cut (Architect `msg_e66150af75d1`)
+
+- **Archived `F4b` (`HG_V021_C4_COALESCE`):** Pushed `1922c283` to `origin/exp/v021-f4b-c4-coalesce` + bundle `C:/DevOps/HydraGen-archive/578-f4b/v021-f4b-578.bundle` (`32,006 B`), and reverted all `F4b` symbols from `feat/v021-post-bench-fixes` (`0` `v021_c4_` / `HG_V021_C4_` matches in `engine/` and `bench/`).
+- **Flipped `F5` (`HG_V021_PF_STAGE_BASIN`) DEFAULT ON:** `hg_env.hpp` default `false → true` (preserving `=0` kill-switch), graded in both `[m6 hg_env]` and `[v021 f4_f5]`.
+- **Forwarded `F3` split fields to `*.summary.json`:** `apply_split_to_summary()` in `bench/agentic/agentic_bench/metrics.py` & `orchestrator.py` (with unit coverage in `bench/agentic/tests/test_metrics.py`).
+- **Version bump:** `HYDRAGEN_VERSION` `"0.2.0" → "0.2.1"` in `engine/CMakeLists.txt`, `hydragen_serve.cpp`, and `hydragen_v2_core_test.cpp` (`STRATA_VERSION` untouched).
+- **Docs updated:** `README.md`, `docs/BENCHMARKS.md`, `docs/TUNING.md`, `docs/ARCHITECTURE.md`, `doc/designs/v021-post-bench-fixes.md`, `docs/reports/report-v021-fixes.md`.
