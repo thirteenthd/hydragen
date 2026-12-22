@@ -2289,6 +2289,7 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     }
     c.pages_seen = pages;
     c.basin_spilled = 0;      // §353: the shipped table form has no host page, so this stream's pools stay pure
+    c.basin_host_slots.clear();
     const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
@@ -2341,6 +2342,7 @@ bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<Pa
     int64_t n_host = 0;
     for (int32_t h : host_slots) if (h >= 0) ++n_host;
     c.basin_spilled = n_host;      // §353: the per-stream test basin_pools reads; 0 keeps the shipped kernels
+    c.basin_host_slots = host_slots;
     const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);

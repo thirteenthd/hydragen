@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.2.0` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.2.1` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -16,7 +16,7 @@ Running a 100B-class MoE model on a 12 GB–24 GB GPU has two bottlenecks:
 HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_serve`) built for automatic, memory-aware concurrency:
 
 - **Automatic Concurrency Batching — Just Set Your Context Window:** With `--batch auto` enabled by default, the **only sizing parameter you need to pick is `--max-context`** (e.g., `131072`). HydraGen automatically derives safe concurrency up to 16 active slots from your GPU's available VRAM, calibrates an admission floor, guards bulk-prefill headroom (`--prefill-chunk 7168` default), coalesces arriving prefills (`HG_COALESCE_PREFILL=4`), switches into 2-lane CUDA-graphed ping-pong decode when 4+ streams run concurrently (`HG_PINGPONG=1`), and latches HTTP requests in an engine-driven FIFO queue (`engine_full`) with zero `503` refusal storms under sustained load.
-- **Elastic VRAM, Paged KV & End-to-End `BasinKV` Dedup (`VramPool` + `PagedKV` + `BasinKV` + `StateIO`):** Full 131k-token contexts per stream with default-ON content-addressed host KV deduplication (`HG_M9B_BASIN_DEDUP=1`, `18–36×` D2H reduction, `3.99×` active-spill host RAM), hybrid VRAM+host deep checkpointing past 24K (`HG_M9B_BASIN_CKPT=1`, `99.96%` warm-turn reuse up to 126K), and direct `--park` hybrid disk restore (`HG_M9B_BASIN_HYBRID_RESTORE=1`).
+- **Elastic VRAM, Paged KV & End-to-End `BasinKV` Dedup + Prefill Staging (`VramPool` + `PagedKV` + `BasinKV` + `StateIO`):** Full 131k-token contexts per stream with default-ON content-addressed host KV deduplication (`HG_M9B_BASIN_DEDUP=1`, `18–36×` D2H reduction, `3.99×` active-spill host RAM), hybrid VRAM+host deep checkpointing past 24K (`HG_M9B_BASIN_CKPT=1`, `99.96%` warm-turn reuse up to 126K), direct `--park` hybrid disk restore (`HG_M9B_BASIN_HYBRID_RESTORE=1`), and default-ON single-layer `BasinKV` VRAM staging during bulk prefill (`HG_V021_PF_STAGE_BASIN=1`, `+30.6%` 64K / `+50.2%` 126K cold prefill, `-39.6%` 64K warm-turn TTFT, `+0 MiB` VRAM, bit-exact).
 - **Speculative Decoding:** Native DFlash2 drafter integration (`--draft dflash2 --draft-model <pack>`) with graphed verification.
 - **Cross-Platform & Hybrid-CPU Aware:** Full CUDA-graph decode/verify support on both Linux and Windows, automatic P-core affinity and worker sizing on hybrid CPUs (`--pool-affinity auto`, `--threads` / `HG_POOL_THREADS`), and an opt-in hybrid pinned-hot + mmap-cold host expert tier (`HG_HOST_EXPERT_MODE=hybrid`) for memory-constrained hosts.
 - **Configuration & Live Telemetry:** Clean `HG_*` environment controls, OpenAI-compatible HTTP API, live Monitor dashboard (`/`), `/metrics` JSON, `/health`, and Prometheus export.
@@ -29,9 +29,12 @@ HydraGen solves this with a clean-sheet C++/CUDA serving core (`hydragen_serve`)
 > - **All 6 stages (`4k`, `8k`, `16k`, `32k`, `64k`, `128k` × `fixed`+`growth` × `C=1..16`) completed (`rc=0`, 80 matrix cell runs + 12 warm-cold, 5,078 requests):** **`0` `refusals_503` and `0` `refusals_429`** (down from **`4,392` `refusals_503`** in `v0.1.0`), **`0`** `OVERLOADED`/`cuBLAS`/livelock/abort lines across 607,740 server log lines, and **`0` empty outputs** everywhere.
 > - **SLO (`P95 TTFT < 2.0 s` ≤32k / `< 8.0 s` 128k, `P95 TPOT < 50 ms`, `err < 0.1%`):** **`growth-C1` PASSES at EVERY size `4k → 128k`** (8/80 cell runs: TTFT p95 `1.88–1.91 s`, TPOT p95 `27.6–28.8 ms`, pure decode `42.2–42.8 tok/s`, vs 2 cells in `v0.1.0`).
 > - **`128k` fully unlocked:** `128k` canary battery **`1.00` at every C (`5/5` through `80/80`)** (up from `0.20` prefill-abort in `v0.1.0`); `fixed-C1` TTFT p95 improved **`-20%` to `-34%`** (`32k`: `23.74 s → 15.71 s`); batch invariance **`0/64` divergent (`sim 1.000`) at `4k–64k` `C=16`**.
-> - **Honest `v0.2.0` limits (all tracked for `v0.2.1` `F1`–`F5`):** high-concurrency pure decode runs `~7–16 tok/s` at `C≥8` (`growth-4k-C8/C16` `12.4 tok/s`, `TTFT p95 66.7/116.1 s`, `err 0%`), `fixed-64k C≥4` queues down to `0.3–0.5 tok/s` (`TPOT p95 3.5–4.0 s`), `fixed-128k` hits 13 clean HTTP `400` context-window boundary rejects per cell (`131,039` prompt tokens vs `131,072` window, `ctx=None` suite guard bug), and `128k C=16` invariance saw 13/16 deadline-abandoned lanes under ~30 min full-window queueing (`23/64` divergent).
+> - **`v0.2.1` targeted fixes (`F1`–`F5`, verified on `ms01` RTX 3080 Ti 12 GB @ 260 W):**
+>   - **`F5` (`HG_V021_PF_STAGE_BASIN=1`, default ON):** stages each QSA layer's spilled `BasinKV` pages into idle `ST_QSA` transient VRAM slack (`+0 MiB` peak VRAM, `0`-bit diff at `64K` & `126K`, `12/12` `18K–128K` needles, `0` leaks) — lifting `64K` cold pure prefill **`+30.6%`** (`1,631.8 → 2,131.8 tok/s`), cutting `64K` warm `~2.8K`-delta TTFT **`-39.6%`** (`3.37 s → 2.04 s`), and lifting `126K` cold pure prefill **`+50.2%`** (`1,341.6 → 2,014.8 tok/s`).
+>   - **`F1`/`F2`/`F3`/`F4a`:** `BGEN` warm admissions now report real `cached_tokens` (`73.14%` on `growth-16k-C4` vs `0.0%` in `v0.2.0`) and physical `prefill_tok_s` (`1,396 tok/s`); `/v1/models` exposes top-level `"context_length"` (`0%` HTTP `400` errors on `fixed-128k-C1` vs `42.9%` in `v0.2.0`); `BDONE` & `/metrics` separate pure active decode, fleet decode share, and peer `bulk_prefill` pauses; `--batch auto` auto-scales `--prefix-cache-entries` to `16`.
+> - **Remaining limits (tracked for `v0.4.0` `M13`):** high-concurrency pure decode under interleaved multi-slot bulk prefills (`fixed-64k C≥4`, `growth C≥8`) requires chunk-sliced prefill/decode interleaving (`M13`).
 >
-> Full `4K–128K` capability curves (wall-to-wall + pure engine-side), `v0.2.0` vs `v0.1.0` deltas, hardware fingerprint, anomalies, and reproduction: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Per-milestone engineering reports (`M9-S`, `M7-C`, `M9-A`, `M9-B`, `M9-C`, `M9-D`) live in [docs/reports/](docs/reports/).
+> Full `v0.2.0` `4K–128K` capability curves, `v0.2.1` targeted `F1–F5` deltas, hardware fingerprint, and reproduction: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Per-milestone engineering reports (`M9-S`, `M7-C`, `M9-A`, `M9-B`, `M9-C`, `M9-D`, `v0.2.1`) live in [docs/reports/](docs/reports/).
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verification commands, and links to per-milestone engineering reports (`docs/reports/`) and archived `v0.0.2` measurements (`docs/archive/`).
 
@@ -39,7 +42,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 
 ## Quick Start (Build from Source)
 
-> **Note:** Use the source build below for `v0.2.0`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
+> **Note:** Use the source build below for `v0.2.1`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
 
 ### Requirements
 

@@ -150,4 +150,13 @@ inline bool hg_m9b_basin_ckpt() { return hg_env_bool("HG_M9B_BASIN_CKPT", true);
 // arena (oldest pages) and fresh VRAM pages (hot tail) instead of being refused on a 12 GB card.
 inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYBRID_RESTORE", true); }
 
+// ------------------------------------------------------------------ v0.2.1 (F5, default ON)
+// Declared HERE so the engine and the [m6 hg_env] / [v021 f4_f5] unit arms grade the same predicate.
+//
+// F5: single-layer BasinKV H2D staging into the idle ST_QSA transient arena slack during bulk_prefill so
+// >24K QSA prompt attention reads spilled KV pages from VRAM instead of random-gathering over PCIe
+// (v0.2.1 Phase 2: +30.6% 64K cold prefill, -39.6% 64K warm TTFT, +50.2% 126K cold prefill, 0-bit diff,
+// +0 MiB VRAM delta, 12/12 needles).  Explicit HG_V021_PF_STAGE_BASIN=0 restores the un-staged PCIe path.
+inline bool hg_v021_pf_stage_basin() { return hg_env_bool("HG_V021_PF_STAGE_BASIN", true); }
+
 }  // namespace hydragen

@@ -167,6 +167,8 @@ public:
 
     /// The device-addressable base of one (layer, component) arena: what the kernels' host fields point at.
     void* dev_base(int layer, KvComp comp) const;
+    /// v0.2.1 F5: the pinned host-side base of one (layer, component) arena for explicit H2D staging.
+    void* host_base(int layer, KvComp comp) const;
     const int8_t* dev_k_q(int layer) const { return (const int8_t*) dev_base(layer, kCompK); }
     const int8_t* dev_v_q(int layer) const { return (const int8_t*) dev_base(layer, kCompV); }
     const uint16_t* dev_k_scale(int layer) const { return (const uint16_t*) dev_base(layer, kCompKS); }

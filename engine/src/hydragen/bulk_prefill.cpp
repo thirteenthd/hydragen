@@ -31,6 +31,7 @@
 // into a small ring (two halves, so the next wave's copies run beside the current wave's compute).
 
 #include "hydragen/composition.hpp"
+#include "hydragen/basin_kv.hpp"    // v0.2.1 F5: BasinKvHostArena::host_base / valid / geometry
 #include "hydragen/hg_env.hpp"      // M6 (§357): unified env lookup (HG_* > HYDRAGEN_V2_* > STRATA_*)
 
 #include <algorithm>
@@ -411,6 +412,129 @@ int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set
     return env_set ? env_mib : v2_auto_admit_min_tier_mib(boot_tier_mib);
 }
 
+/// v0.2.1 F4a: under `--batch auto`, scale `--prefix-cache-entries` up to at least `max(16, batch_slots)`
+/// so C=16 active sessions do not self-evict each other's checkpoints.  An explicit CLI flag or
+/// `HG_PREFIX_ENTRIES` env var always wins verbatim, and fixed numeric `--batch N` keeps `cur` untouched.
+int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto, bool explicit_set) {
+    if (explicit_set || !batch_auto) return cur;
+    return std::max(cur, std::max<int64_t>(16, batch_slots));
+}
+
+/// v0.2.1 F5: stage one QSA layer's BasinKV host-spilled pages into an existing idle VRAM scratch region
+/// (0 extra cudaMalloc) and build a remapped granule page_table into a caller-owned PINNED host slice
+/// `pinned_pt_host[0..n_granules-1]` for genuinely non-blocking cudaMemcpyAsync.
+/// Returns true and updates `pools` when staging fits in `slack_bytes` and `pinned_pt_host` is valid;
+/// returns false (leaving `pools` untouched, graceful fallback to PCIe HOST=true reads) otherwise.
+bool v2_stage_basin_layer_qsa(const BasinKvHostArena& basin, const PagedKvPool& kv, int qsa_i, int64_t n_qsa,
+                              const std::vector<PageId>& pages_seen, const std::vector<int32_t>& host_slots,
+                              int64_t n_granules, int64_t page_size, uint8_t* slack_base, int64_t slack_bytes,
+                              int32_t* pinned_pt_host, int64_t pinned_pt_cap,
+                              cudaStream_t s, sk::QsaAttnPools& pools) {
+    if (!basin.on() || !slack_base || slack_bytes <= 0 || n_qsa <= 0 || page_size <= 0 || n_granules <= 0)
+        return false;
+    if (!pinned_pt_host || n_granules > pinned_pt_cap)
+        return false;
+    if (!pools.host_k_q || !pools.host_v_q || !pools.host_k_scale || !pools.host_v_scale)
+        return false;
+    const KvPageGeometry& geo = basin.geometry();
+    if (qsa_i < 0 || qsa_i >= geo.n_qsa_layers) return false;
+    const int64_t n_logical = (int64_t) pages_seen.size() / n_qsa;
+    const int64_t gpp = geo.page_tokens / page_size;
+    if (n_logical <= 0 || gpp <= 0 || n_logical * gpp > n_granules) return false;
+
+    std::vector<int32_t> uniq;
+    uniq.reserve(host_slots.size());
+    for (int64_t i = 0; i < n_logical && i < (int64_t) host_slots.size(); ++i) {
+        const int32_t h = host_slots[(size_t) i];
+        if (h >= 0) {
+            if (!basin.valid(h)) return false;
+            uniq.push_back(h);
+        }
+    }
+    if (uniq.empty()) return false;
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+
+    const int64_t M = (int64_t) uniq.size();
+    auto align256 = [](int64_t x) -> int64_t { return (x + 255ll) & ~255ll; };
+    const int64_t sz_k  = M * geo.comp_stride[kCompK];
+    const int64_t sz_v  = M * geo.comp_stride[kCompV];
+    const int64_t sz_ks = M * geo.comp_stride[kCompKS];
+    const int64_t sz_vs = M * geo.comp_stride[kCompVS];
+    const int64_t sz_pt = n_granules * (int64_t) sizeof(int32_t);
+    const int64_t off_k  = 0;
+    const int64_t off_v  = off_k  + align256(sz_k);
+    const int64_t off_ks = off_v  + align256(sz_v);
+    const int64_t off_vs = off_ks + align256(sz_ks);
+    const int64_t off_pt = off_vs + align256(sz_vs);
+    const int64_t total_need = off_pt + align256(sz_pt);
+    if (total_need > slack_bytes) return false;
+
+    uint8_t* dst_k  = slack_base + off_k;
+    uint8_t* dst_v  = slack_base + off_v;
+    uint8_t* dst_ks = slack_base + off_ks;
+    uint8_t* dst_vs = slack_base + off_vs;
+    int32_t* dst_pt = (int32_t*) (slack_base + off_pt);
+
+    const uint8_t* src_ptrs[4] = {
+        (const uint8_t*) basin.host_base(qsa_i, kCompK),
+        (const uint8_t*) basin.host_base(qsa_i, kCompV),
+        (const uint8_t*) basin.host_base(qsa_i, kCompKS),
+        (const uint8_t*) basin.host_base(qsa_i, kCompVS),
+    };
+    uint8_t* dst_ptrs[4] = { dst_k, dst_v, dst_ks, dst_vs };
+    const int64_t strides[4] = {
+        geo.comp_stride[kCompK], geo.comp_stride[kCompV],
+        geo.comp_stride[kCompKS], geo.comp_stride[kCompVS],
+    };
+    for (int c = 0; c < 4; ++c) {
+        if (!src_ptrs[c]) return false;
+        int64_t idx = 0;
+        while (idx < M) {
+            int64_t run = 1;
+            while (idx + run < M && uniq[(size_t) (idx + run)] == uniq[(size_t) idx] + (int32_t) run)
+                ++run;
+            const uint8_t* src = src_ptrs[c] + (size_t) uniq[(size_t) idx] * (size_t) strides[c];
+            uint8_t* dst = dst_ptrs[c] + (size_t) idx * (size_t) strides[c];
+            if (cudaMemcpyAsync(dst, src, (size_t) run * (size_t) strides[c],
+                                cudaMemcpyHostToDevice, s) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            idx += run;
+        }
+    }
+
+    std::fill_n(pinned_pt_host, (size_t) n_granules, -1);
+    for (int64_t i = 0; i < n_logical; ++i) {
+        const int32_t h = i < (int64_t) host_slots.size() ? host_slots[(size_t) i] : -1;
+        if (h >= 0) {
+            auto it = std::lower_bound(uniq.begin(), uniq.end(), h);
+            const int32_t local_h = (int32_t) (it - uniq.begin());
+            for (int64_t g = 0; g < gpp; ++g)
+                pinned_pt_host[(size_t) i * (size_t) gpp + (size_t) g] =
+                    -((local_h * (int32_t) gpp + (int32_t) g) + 2);
+            continue;
+        }
+        const PageId pg = pages_seen[(size_t) i * (size_t) n_qsa + (size_t) qsa_i];
+        if (pg == kNoPage) continue;
+        const int32_t slot = (int32_t) kv.slot_local(pg);
+        for (int64_t g = 0; g < gpp; ++g)
+            pinned_pt_host[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
+    }
+    if (cudaMemcpyAsync(dst_pt, pinned_pt_host, (size_t) sz_pt, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+
+    pools.page_table   = dst_pt;
+    pools.host_k_q     = (const int8_t*) dst_k;
+    pools.host_v_q     = (const int8_t*) dst_v;
+    pools.host_k_scale = (const uint16_t*) dst_ks;
+    pools.host_v_scale = (const uint16_t*) dst_vs;
+    return true;
+}
+
 // ------------------------------------------------------------------ open / allocation ------------------------------------------------------
 
 bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
@@ -418,6 +542,7 @@ bool CompositionHook::bulk_open(int64_t max_rows, std::string& err) {
     pf_dbg_ = pf_env_on("HG_PF_DEBUG", false);
     pf_probe_ = pf_env_on("HG_PF_PROBE", false);
     pf_stage_ = pf_env_on("HG_PF_STAGE", false);   // §328 B3: record-only stage spans
+    pf_stage_basin_ = hg_v021_pf_stage_basin();    // v0.2.1 F5: stage BasinKV spilled pages into ST_QSA slack (default OFF)
     pf_alloc_census_ = pf_env_on("HG_PF_ALLOC", false);   // §329: per-buffer footprint census
     pf_skip_h2d_ = pf_probe_ && pf_env_on("HG_PF_SKIP_H2D", false);
     pf_skip_ffn_ = pf_probe_ && pf_env_on("HG_PF_SKIP_FFN", false);
@@ -849,6 +974,12 @@ void CompositionHook::bulk_free_buffers() {
     // §336-B1: every entry in the plan points into the Pf block that just went away.
     pf_reqs_.clear();
     pf_plan_rows_ = -1;
+    pf_qsa_slack_base_ = nullptr;
+    pf_qsa_slack_bytes_ = 0;
+    if (pf_stage_pt_host_) cudaFreeHost(pf_stage_pt_host_);
+    pf_stage_pt_host_ = nullptr;
+    pf_stage_pt_granules_ = 0;
+    pf_stage_pt_max_segs_ = 0;
 }
 
 // §336-A VRAM headroom guard.  The prefix fix raises the expert hit rate, and the §331 residency law reads a
@@ -1499,6 +1630,10 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             err = "bulk borrow: the pass's plan does not fit the borrowed tier tail";
             return false;
         }
+        // v0.2.1 F5: idle VRAM slack during ST_QSA (past the kPfQsa footprint, all the way to the borrowed
+        // tail's end).  Zero extra VRAM allocated; cleared in bulk_free_buffers().
+        pf_qsa_slack_base_ = arena + off[kPfQsa];
+        pf_qsa_slack_bytes_ = (int64_t) ((pf_borrow_base_ + pf_borrow_bytes_) - pf_qsa_slack_base_);
     } else {
         auto dev = [&](void** dst, size_t bytes, const char* what) {
             pf_alloc_dev_ += (int64_t) bytes;
@@ -1506,6 +1641,28 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             if (cudaMalloc(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: ") + what + " failed"; ok = false; }
         };
         for (const PfReq& r : pf_reqs_) dev(r.dst, r.bytes, r.what);
+        // v0.2.1 F5: when PF_BORROW=0, p.dm (kPfMoe) is 100% idle during ST_QSA.
+        const int64_t pf_f_rows = pf_fring_slots_ ? (pf_rows_ * K) : pf_wave_entries_;
+        pf_qsa_slack_base_ = (ok && p.dm) ? (uint8_t*) p.dm : nullptr;
+        pf_qsa_slack_bytes_ = (ok && p.dm) ? (int64_t) pf_f_rows * g.n_embd * 4 : 0;
+    }
+    // v0.2.1 Phase 1b: persistent pinned host staging for F5 remapped granule page tables (0 B when OFF).
+    // Disjoint slice per (qsa_i, seg_idx) so cudaMemcpyAsync stays genuinely non-blocking across all 12 QSA
+    // layers and all segments without host sync or aliasing.  Non-fatal on failure (falls back to HOST=true).
+    if (pf_stage_pt_host_) { cudaFreeHost(pf_stage_pt_host_); pf_stage_pt_host_ = nullptr; }
+    pf_stage_pt_granules_ = 0;
+    pf_stage_pt_max_segs_ = 0;
+    if (ok && pf_stage_basin_ && n_qsa_ > 0 && sh_.page_size > 0 && cfg_.max_cells > 0) {
+        const int max_segs = 4;
+        const int64_t max_gran = (cfg_.max_cells + sh_.page_size - 1) / sh_.page_size;
+        const size_t pt_bytes = (size_t) n_qsa_ * (size_t) max_segs * (size_t) max_gran * sizeof(int32_t);
+        if (cudaHostAlloc((void**) &pf_stage_pt_host_, pt_bytes, cudaHostAllocDefault) == cudaSuccess) {
+            pf_stage_pt_granules_ = max_gran;
+            pf_stage_pt_max_segs_ = max_segs;
+        } else {
+            cudaGetLastError();
+            pf_stage_pt_host_ = nullptr;
+        }
     }
     if (ok) {
         cublasHandle_t ch = nullptr;
@@ -2623,6 +2780,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
             if (pf_dbg_) { tend(&t_q4, "q4"); cudaEventRecord(p.te0, s); }
+            auto staged_attn_pools = [&](sc::QsaState& sx, StreamCtx& c, size_t seg_idx) {
+                sk::QsaAttnPools ap = attn_pools(sx, c, qsa_i);
+                if (pf_stage_basin_ && basin_ != nullptr && c.basin_spilled > 0 &&
+                    pf_stage_pt_host_ != nullptr && (int) seg_idx < pf_stage_pt_max_segs_) {
+                    int32_t* pt_slice = pf_stage_pt_host_ +
+                        ((size_t) qsa_i * (size_t) pf_stage_pt_max_segs_ + seg_idx) * (size_t) pf_stage_pt_granules_;
+                    v2_stage_basin_layer_qsa(*basin_, *kv_, (int) qsa_i, n_qsa_,
+                                             c.pages_seen, c.basin_host_slots,
+                                             sx.n_pages, sh_.page_size,
+                                             pf_qsa_slack_base_, pf_qsa_slack_bytes_,
+                                             pt_slice, pf_stage_pt_granules_, s, ap);
+                }
+                return ap;
+            };
             if (segs.size() == 1) {
                 if (pf_env_on("HG_PF_ATTN_OLD", false)) {
                     for (int64_t t0 = 0; t0 < n; t0 += 32) {
@@ -2632,7 +2803,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                                       (int) cap_, sh_, attn_scratch_, p.attn + (size_t) t0 * NH * HD, nb,
                                                       (void*) s);
                     }
-                } else if (!sk::qsa_prompt_attn_batch(p.qcur, attn_pools(sx0, *segs[0].c, qsa_i), p.sel, p.step, (int) cap_, sh_, p.attn,
+                } else if (!sk::qsa_prompt_attn_batch(p.qcur, staged_attn_pools(sx0, *segs[0].c, 0), p.sel, p.step, (int) cap_, sh_, p.attn,
                                                       (int) n, (void*) s)) {
                     err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
                 }
@@ -2641,9 +2812,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 // same prompt-attention kernel once per segment over its own rows.  The rows are independent
                 // (p.step/p.sel carry each row's visible blocks), so this is the shipped kernel at a smaller n;
                 // the coalesced parity bar is rel_L2, not bits.
-                for (PfSeg& sg : segs) {
+                for (size_t seg_idx = 0; seg_idx < segs.size(); ++seg_idx) {
+                    PfSeg& sg = segs[seg_idx];
                     sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
-                    if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, attn_pools(sx, *sg.c, qsa_i),
+                    if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, staged_attn_pools(sx, *sg.c, seg_idx),
                                                    p.sel + (size_t) sg.off * cap_, p.step + sg.off * sk::kStepCount,
                                                    (int) cap_, sh_, p.attn + (size_t) sg.off * NH * HD,
                                                    (int) sg.n, (void*) s)) {

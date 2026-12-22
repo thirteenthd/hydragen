@@ -2137,9 +2137,15 @@ class StrataEngine:
         return None
 
     def _apply_bdone(self, f: list[str]) -> None:
-        """`BDONE <slot> <produced> <finish> <ms>` into this request's figures."""
+        """`BDONE <slot> <produced> <finish> <ms> [active_decode_ms [fleet_decode_ms]]` into this request's figures."""
         if len(f) >= 5 and isinstance(self.last, dict):
-            self.last = {**self.last, "finish": f[3], "decode_ms": float(f[4]),
+            decode_ms = float(f[4])
+            active_decode_ms = float(f[5]) if len(f) >= 6 else decode_ms
+            fleet_decode_ms = float(f[6]) if len(f) >= 7 else active_decode_ms
+            self.last = {**self.last, "finish": f[3], "decode_ms": decode_ms,
+                         "active_decode_ms": active_decode_ms,
+                         "fleet_decode_ms": fleet_decode_ms,
+                         "bulk_pause_ms": max(0.0, decode_ms - active_decode_ms),
                          "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
@@ -5358,6 +5364,7 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
+                       "active_decode_ms": 0.0, "fleet_decode_ms": 0.0, "bulk_pause_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
@@ -7139,6 +7146,9 @@ class Service:
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
+                                "active_decode_ms": last.get("active_decode_ms"),
+                                "fleet_decode_ms": last.get("fleet_decode_ms"),
+                                "bulk_pause_ms": last.get("bulk_pause_ms"),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
@@ -7153,7 +7163,13 @@ class Service:
                                 t["reused"] += last.get("reused") or 0
                                 t["output_tokens"] += n
                                 t["prompt_ms"] += last.get("prompt_ms") or 0.0
-                                t["decode_ms"] += last.get("decode_ms") or 0.0
+                                dec_ms = float(last.get("decode_ms") or 0.0)
+                                act_ms = float(last["active_decode_ms"]) if last.get("active_decode_ms") is not None else dec_ms
+                                flt_ms = float(last["fleet_decode_ms"]) if last.get("fleet_decode_ms") is not None else act_ms
+                                t["decode_ms"] += dec_ms
+                                t["active_decode_ms"] += act_ms
+                                t["fleet_decode_ms"] += flt_ms
+                                t["bulk_pause_ms"] += float(last["bulk_pause_ms"]) if last.get("bulk_pause_ms") is not None else max(0.0, dec_ms - act_ms)
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
@@ -7266,7 +7282,15 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 def carry_leg(carry: dict, leg: dict) -> None:
     """#1869: a request that decoded in a batch slot and went back to the solo path ends with the solo path's DONE, which
     replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
-    carry["decode_ms"] = carry.get("decode_ms", 0.0) + float(leg.get("decode_ms") or 0.0)
+    dec_ms = float(leg.get("decode_ms") or 0.0)
+    act_ms = float(leg["active_decode_ms"]) if leg.get("active_decode_ms") is not None else dec_ms
+    flt_ms = float(leg["fleet_decode_ms"]) if leg.get("fleet_decode_ms") is not None else act_ms
+    pause_ms = float(leg["bulk_pause_ms"]) if leg.get("bulk_pause_ms") is not None else max(0.0, dec_ms - act_ms)
+    carry["decode_ms"] = carry.get("decode_ms", 0.0) + dec_ms
+    if leg.get("active_decode_ms") is not None or "active_decode_ms" in carry:
+        carry["active_decode_ms"] = carry.get("active_decode_ms", 0.0) + act_ms
+        carry["fleet_decode_ms"] = carry.get("fleet_decode_ms", 0.0) + flt_ms
+        carry["bulk_pause_ms"] = carry.get("bulk_pause_ms", 0.0) + pause_ms
     carry["generated"] = carry.get("generated", 0) + int(leg.get("generated") or 0)
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
@@ -7276,9 +7300,17 @@ def carry_leg(carry: dict, leg: dict) -> None:
 def add_carry(carry: dict, last: dict) -> dict:
     """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
     that read the prompt (the solo continuation reads next to nothing)."""
-    out = {**last, "decode_ms": float(last.get("decode_ms") or 0.0) + carry.get("decode_ms", 0.0),
+    dec_ms = float(last.get("decode_ms") or 0.0)
+    out = {**last, "decode_ms": dec_ms + carry.get("decode_ms", 0.0),
            "generated": int(last.get("generated") or 0) + carry.get("generated", 0),
            "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
+    if "active_decode_ms" in carry or last.get("active_decode_ms") is not None:
+        act_last = float(last["active_decode_ms"]) if last.get("active_decode_ms") is not None else dec_ms
+        flt_last = float(last["fleet_decode_ms"]) if last.get("fleet_decode_ms") is not None else act_last
+        pause_last = float(last["bulk_pause_ms"]) if last.get("bulk_pause_ms") is not None else max(0.0, dec_ms - act_last)
+        out["active_decode_ms"] = act_last + carry.get("active_decode_ms", 0.0)
+        out["fleet_decode_ms"] = flt_last + carry.get("fleet_decode_ms", 0.0)
+        out["bulk_pause_ms"] = pause_last + carry.get("bulk_pause_ms", 0.0)
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
     return out
@@ -7332,10 +7364,15 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    for key in ("prompt_ms", "decode_ms", "active_decode_ms", "fleet_decode_ms", "bulk_pause_ms",
+                "generated", "drafts_offered", "drafts_accepted",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
         if any(segment.get(key) is not None for segment in segments):
-            result[key] = sum(segment.get(key) or 0 for segment in segments)
+            if key in ("active_decode_ms", "fleet_decode_ms"):
+                result[key] = sum(segment.get(key) if segment.get(key) is not None else (segment.get("decode_ms") or 0)
+                                  for segment in segments)
+            else:
+                result[key] = sum(segment.get(key) or 0 for segment in segments)
     return result
 
 
@@ -8619,6 +8656,7 @@ def make_handler(svc: Service):
                 if self._authorized():
                     loaded = svc.loaded()
                     model = {"id": svc.model, "object": "model", "status": {"value": "loaded"},
+                             "context_length": svc.reported_ctx(),
                              "meta": {"n_ctx": svc.reported_ctx()},
                              "architecture": {"input_modalities": ["text", "image"] if svc.vision is not None else ["text"],
                                               "output_modalities": ["text"]}}

@@ -92,6 +92,7 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto, bool explicit_set);
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168) lives with the other bulk constants
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
@@ -160,6 +161,7 @@ struct Options {
     // (touch / chunk-save / no-reown / touch-owner) armed, the wider cache converts reuse into hits instead of
     // thrash.  --prefix-cache-entries or HG_PREFIX_ENTRIES=4 restores the pre-flip budget exactly.
     int64_t prefix_cache_entries = 12, prefix_cache_tokens = 65536;
+    bool prefix_entries_explicit = false;  // v0.2.1 F4a: CLI or HG_PREFIX_ENTRIES overrides --batch auto scaling
     // How many page boundaries of ONE conversation stay cached.  The next turn's prompt is the conversation so
     // far, and adoption may not adopt the prompt's last page (the answer token is that page's logits), so the
     // boundary the next turn needs is the one BELOW the deepest.  One boundary and every turn after the first
@@ -298,6 +300,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--prefix-cache-entries") {
             if (!take("--prefix-cache-entries")) return false;
             o.prefix_cache_entries = atoll(v.c_str());
+            o.prefix_entries_explicit = true;
             i += 1;
         }
         else if (a == "--prefix-cache-tokens") {
@@ -428,6 +431,9 @@ struct Slot {
     // request does; only the tokens after that travel as BT/BDONE.  The wrapper's batch path is built on that.
     bool admission_done = false;
     double t_admission = 0;
+    // v0.2.1 F3: pure active decode timing separated from peer bulk_prefill pauses and concurrent fleet share.
+    double bulk_pause_ms = 0.0;
+    double fleet_decode_ms = 0.0;
     // the sampling the request asked for
     double temperature = 0.0;
     int top_k = -1;
@@ -2397,8 +2403,14 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
                     (long long) r.adopted_cells,
                     hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
     } else if (announce) {
-        std::printf("BDONE %d %lld %s %.1f\n", r.id, (long long) r.produced, finish,
-                    (double) (now_ms() - (r.t_admission ? r.t_admission : r.t_start)));
+        // v0.2.1 F3: keep f[4] as wall-clock decode ms for backwards compatibility, and append pure active decode
+        // ms (excluding peer bulk_prefill + bulk_close pauses) and non-overlapping fleet share ms.
+        const double wall_ms = (double) (now_ms() - (r.t_admission ? r.t_admission : r.t_start));
+        const double active_decode_ms = std::max(0.0, wall_ms - r.bulk_pause_ms);
+        const double fleet_decode_ms =
+            r.fleet_decode_ms > 0.0 ? std::min(active_decode_ms, r.fleet_decode_ms) : active_decode_ms;
+        std::printf("BDONE %d %lld %s %.1f %.1f %.1f\n", r.id, (long long) r.produced, finish,
+                    wall_ms, active_decode_ms, fleet_decode_ms);
     }
     std::fflush(stdout);
     // §331d: attribute this request's tier counters to its wave bucket BEFORE the stream is unbound - the counters
@@ -3981,6 +3993,7 @@ int run_spec_window_multi(Engine& E) {
     // ---- rows in CANONICAL descending-k_i order (load-bearing: the §344 spec-graph key names the
     // per-row group id by first appearance, so the C! row permutations of one k-multiset must collapse
     // to one key).
+    const double f3_spec_t0 = now_ms();
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
     int row_of[4];
@@ -4010,6 +4023,22 @@ int run_spec_window_multi(Engine& E) {
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
     if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync"; return -1; }
+    // v0.2.1 Phase 1b F3: mirror run_window's 1/C fleet_decode_ms credit for multi-slot speculative windows.
+    {
+        const double f3_spec_ms = now_ms() - f3_spec_t0;
+        if (f3_spec_ms > 0.0 && C > 0) {
+            int n_dec = 0;
+            for (int oi = 0; oi < C; ++oi)
+                if (act[pl.order[oi]]->active && act[pl.order[oi]]->admission_done) ++n_dec;
+            if (n_dec > 0) {
+                const double share_ms = f3_spec_ms / (double) n_dec;
+                for (int oi = 0; oi < C; ++oi) {
+                    Slot& sr = *act[pl.order[oi]];
+                    if (sr.active && sr.admission_done) sr.fleet_decode_ms += share_ms;
+                }
+            }
+        }
+    }
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;
@@ -4350,6 +4379,7 @@ bool run_window(Engine& E) {
             E.df_inflight_slot = -1;
         }
     }
+    const double f3_win_t0 = now_ms();
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
     int n_feeding = 0;
@@ -4602,6 +4632,30 @@ bool run_window(Engine& E) {
         std::fflush(stdout);
     }
 
+    // v0.2.1 F3: credit each already-admitted decoding slot in this window with its 1/k share of the
+    // non-overlapping engine decode window time so summing fleet_decode_ms over completed requests gives
+    // exact total engine decode wall time.
+    {
+        const double f3_win_ms = now_ms() - f3_win_t0;
+        if (f3_win_ms > 0.0) {
+            bool dec_seen[64] = {};
+            int n_dec = 0;
+            for (const auto& w : wrows) {
+                const size_t sid = (size_t) w.stream_id;
+                if (sid < E.slots.size() && sid < 64 && !dec_seen[sid] &&
+                    E.slots[sid].active && E.slots[sid].admission_done) {
+                    dec_seen[sid] = true;
+                    ++n_dec;
+                }
+            }
+            if (n_dec > 0) {
+                const double share_ms = f3_win_ms / (double) n_dec;
+                for (size_t sid = 0; sid < E.slots.size() && sid < 64; ++sid)
+                    if (dec_seen[sid]) E.slots[sid].fleet_decode_ms += share_ms;
+            }
+        }
+    }
+
     const int64_t n_vocab = kCompiledGeometry.n_vocab;
     std::vector<float> row((size_t) n_vocab);
     const bool prd = prime_diag();   // §336-C1 (5): the prime breakdown's tail/head spans
@@ -4701,8 +4755,11 @@ bool run_window(Engine& E) {
                     const long long hit_e = (long long) (hs.hit_entries - r.start_stats.hit_entries);
                     const long long look = (long long) ((hs.hit_entries + hs.miss_entries) -
                                                         (r.start_stats.hit_entries + r.start_stats.miss_entries));
-                    std::printf("DONE 1 %lld %lld 0 length 0 0 0 %lld %lld %lld %lld 0 %lld\n",
+                    // v0.2.1 F1: emit r.adopted_cells in field 8 (`reused`), matching solo DONE at :2397, so BGEN
+                    // warm admissions report real cached_tokens and never inflate server-totals prefill_tok_s.
+                    std::printf("DONE 1 %lld %lld 0 length 0 0 %lld %lld %lld %lld %lld 0 %lld\n",
                                 (long long) r.prompt_tokens, (long long) r.prompt_ms,
+                                (long long) r.adopted_cells,
                                 hit_e, look, (long long) 0, (long long) 0, (long long) r.prompt_tokens);
                     r.admission_done = true;
                     r.t_admission = now_ms();
@@ -4752,7 +4809,15 @@ int main(int argc, char** argv) {
     // --prefix-cache-tokens, so the entry cap (4 conversations x 3 boundaries) and the pinned-token budget both
     // ride their defaults.  These keys price a change without moving a shipped default (rule #4402); the config
     // echo below prints the effective values, so a board cannot be misread as a default board.
-    o.prefix_cache_entries = env_i64("HG_PREFIX_ENTRIES", o.prefix_cache_entries);
+    {
+        const char* v = hg_env("HG_PREFIX_ENTRIES");
+        if (v && *v) {
+            o.prefix_cache_entries = std::atoll(v);
+            o.prefix_entries_explicit = true;
+        }
+    }
+    o.prefix_cache_entries = v2_auto_prefix_entries(o.prefix_cache_entries, (int64_t) o.batch,
+                                                    o.batch_auto, o.prefix_entries_explicit);
     o.prefix_cache_depth = env_i64("HG_PREFIX_DEPTH", o.prefix_cache_depth);
     o.prefix_cache_tokens = env_i64("HG_PREFIX_TOKENS", o.prefix_cache_tokens);
     Engine E;
@@ -5293,13 +5358,13 @@ int main(int argc, char** argv) {
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        // v0.2.0 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
+        // v0.2.1 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
         // (add_compile_definitions); the fallback keeps a hand-compiled TU honest to the same figure.  The
         // INFO line is the protocol surface server.py parses (INFO key=value -> self.info, engine= wins for
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.2.0"
+#define HYDRAGEN_VERSION "0.2.1"
 #endif
         const char* draft_mode = o.draft.empty() ? "none" : o.draft.c_str();
         const long long co_n = hg_coalesce_prefill_n();
@@ -5393,6 +5458,7 @@ int main(int argc, char** argv) {
                     if (r.co_hold || r.co_staged) any_co = true;
                 }
             }
+            const double f3_bulk_t0 = pend.empty() ? 0.0 : now_ms();
             if (any_co || (co_defer_on() && pend.size() >= 2)) {
                 // §347 round 5 (A3, ledger 7499feaf): with the defer guard on, >= 2 slots released together
                 // ride ONE shared wave even when none is BCO-staged - the wave predicate no longer depends
@@ -5443,6 +5509,13 @@ int main(int argc, char** argv) {
                 if (!okc) {
                     std::fprintf(stderr, "hydragen serve bulk: bulk_close failed: %s\n", cerr.c_str());
                     std::fflush(stderr);
+                }
+                // v0.2.1 F3: charge the full bulk_prefill + bulk_close stall to every already-admitted slot
+                // that sat paused while peers ran prefill.
+                const double f3_bulk_wall = now_ms() - f3_bulk_t0;
+                if (f3_bulk_wall > 0.0) {
+                    for (auto& s_r : E.slots)
+                        if (s_r.active && s_r.admission_done) s_r.bulk_pause_ms += f3_bulk_wall;
                 }
             }
             // §347 round 5 (A1, ledger 7499feaf): with the defer guard on, a pass that bulked anything ends

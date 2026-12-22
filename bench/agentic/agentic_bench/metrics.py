@@ -184,16 +184,36 @@ def prefill_decode_split(totals_delta: dict | None):
         return None
     prompt_s = (totals_delta.get("prompt_ms") or 0) / 1000.0
     decode_s = (totals_delta.get("decode_ms") or 0) / 1000.0
+    active_decode_s = (totals_delta.get("active_decode_ms") or 0) / 1000.0
+    fleet_decode_s = (totals_delta.get("fleet_decode_ms") or 0) / 1000.0
     pt = totals_delta.get("prompt_tokens") or 0
     ot = totals_delta.get("output_tokens") or 0
     reused = totals_delta.get("reused") or 0
     out = {"source": "server-totals"}
     out["prefill_tok_s"] = ((pt - reused) / prompt_s) if prompt_s > 0 else None
-    out["decode_tok_s"] = (ot / decode_s) if decode_s > 0 else None
+    pure_s = active_decode_s if active_decode_s > 0 else decode_s
+    out["decode_tok_s"] = (ot / pure_s) if pure_s > 0 else None
+    if active_decode_s > 0:
+        out["decode_wall_tok_s"] = (ot / decode_s) if decode_s > 0 else None
+    if fleet_decode_s > 0:
+        out["decode_fleet_tok_s"] = ot / fleet_decode_s
+    if totals_delta.get("bulk_pause_ms") is not None:
+        out["bulk_pause_ms"] = totals_delta["bulk_pause_ms"]
     out["prompt_tokens"] = pt
     out["output_tokens"] = ot
     out["reused_tokens"] = reused
     return out
+
+
+def apply_split_to_summary(summary: dict, split: dict) -> dict:
+    """Copy prefill/decode split fields into a cell summary dict (serialized to *.summary.json)."""
+    summary["prefill_tok_s"] = split.get("prefill_tok_s")
+    summary["decode_tok_s"] = split.get("decode_tok_s")
+    summary["split_source"] = split.get("source")
+    for k in ("decode_fleet_tok_s", "decode_wall_tok_s", "bulk_pause_ms", "reused_tokens"):
+        if split.get(k) is not None:
+            summary[k] = split[k]
+    return summary
 
 
 def client_side_split(records: list):
@@ -374,7 +394,8 @@ class MetricsSampler:
         if hi is None:
             hi = samples[-1]["totals"]
         delta = {}
-        for k in ("prompt_tokens", "output_tokens", "reused", "prompt_ms", "decode_ms", "requests"):
+        for k in ("prompt_tokens", "output_tokens", "reused", "prompt_ms", "decode_ms",
+                  "active_decode_ms", "fleet_decode_ms", "bulk_pause_ms", "requests"):
             a, b = _num(lo.get(k)), _num(hi.get(k))
             if a is not None and b is not None and b >= a:
                 delta[k] = b - a

@@ -257,5 +257,29 @@ class ErrorPaths(unittest.TestCase):
         self.assertIsNone(c.get_json("/metrics"))
 
 
+class ProbeContextFallback(unittest.TestCase):
+    """v0.2.1 F2: Client.probe() reads top-level context_length, max_context, OR meta.n_ctx."""
+
+    def test_probe_meta_n_ctx_fallback(self):
+        c = Client("http://127.0.0.1:1")
+        # Legacy HydraGen v0.2.0 /v1/models shape: context nested under meta.n_ctx only
+        c.get_json = lambda path, timeout_s=10.0: (
+            {"status": "ok"} if path == "/health"
+            else {"data": [{"id": "m", "meta": {"n_ctx": 131072}}]}
+        )
+        p = c.probe()
+        self.assertTrue(p["reachable"])
+        self.assertEqual(p["context_length"], 131072)
+
+    def test_probe_top_level_context_length_wins(self):
+        c = Client("http://127.0.0.1:1")
+        c.get_json = lambda path, timeout_s=10.0: (
+            {"status": "ok"} if path == "/health"
+            else {"data": [{"id": "m", "context_length": 65536, "meta": {"n_ctx": 131072}}]}
+        )
+        p = c.probe()
+        self.assertEqual(p["context_length"], 65536)
+
+
 if __name__ == "__main__":
     unittest.main()
