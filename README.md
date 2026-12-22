@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.2.1` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.2.2` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -42,7 +42,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 
 ## Quick Start (Build from Source)
 
-> **Note:** Use the source build below for `v0.2.1`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
+> **Note:** Use the source build below for `v0.2.2`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
 
 ### Requirements
 
@@ -164,8 +164,7 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 
 ## Roadmap
 
-- **`v0.2.0` (current):** `M9-S` stability & `128K` KV fixes (`0` `503` refusals vs `4,392` in `v0.1.0`, `128K` canary `1.00`), `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` CUDA error & `DFlash2` UAF hygiene, and `M9-B` default-ON end-to-end `BasinKV` deduplication (`18–36×` D2H), `>24K` hybrid checkpointing (`99.96%` warm reuse), and `--park` hybrid disk restore.
-- **`v0.2.1` (next patch series):** Post-benchmark accounting fixes (`BGEN` `cached_tokens`, `/v1/models` `context_length`, pure active decode `/metrics`), auto-scaled `--prefix-cache-entries` + `C=4` decode-inversion audit, and `>24K` `BasinKV` prefill/warm-TTFT optimization (`F1`–`F5`).
+- **`v0.2.0` / `v0.2.1` / `v0.2.2` (current):** `v0.2.0` (`M9-S` stability & `128K` KV fixes, `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` hygiene, `M9-B` default-ON `BasinKV` dedup / `>24K` hybrid checkpointing / `--park` disk restore), `v0.2.1` (`F1`–`F5` post-benchmark fixes & default-ON `BasinKV` prefill staging `+30.6%` 64K / `+50.2%` 126K cold prefill), and `v0.2.2` (`U1`–`U3` Monitor dashboard & `/metrics` live `park_disk` / `conversation_cache` / HydraGen card header & boot-counter fixes).
 - **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families + direct GGUF loading, pluggable `IDrafterAdapter` including `DFlash2` `S1`/`S2` and zero-VRAM `NgramSuffixAdapter`, and modular looping / LoRA execution).
 - **`v0.4.0` (planned):** Chunk-sliced prefill/decode interleaving (`M13`), `INT8`/`K8V4` quantized PagedKV (`M14`), and high-VRAM (`>= 16–24 GB`) auto-tiered fast paths (`M15`).
 

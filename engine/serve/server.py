@@ -837,8 +837,15 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    V2PREFIX = re.compile(r"(?:hydragen |v2 )serve prefix cache: (\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
-                          r"saves (?P<saves>\d+) evicts (?P<evicts>\d+) entries (?P<entries>\d+)")
+    V2PREFIX = re.compile(r"(?:hydragen |v2 )serve prefix cache: (?P<state>\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
+                          r"saves (?P<saves>\d+) evicts (?P<evicts>\d+) entries (?P<entries>\d+)"
+                          r"(?:.*?pinned_kv_tokens (?P<pinned_tok>\d+))?")
+    V2PREFIX_BOOT = re.compile(
+        r"prefix cache:\s*(?P<state>on|off)\b"
+        r"(?:\s*\(?(?P<entries>\d+)\s+conversations,\s*(?P<depth>\d+)\s+boundaries each,\s*"
+        r"(?P<pinned_tok>\d+)\s+pinned KV tokens)?"
+    )
+    V2STATE_ARM = re.compile(r"(?:hydragen |v2 )serve state_io(?: arm)?: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+)")
     # §487 M7-C (Card 1.5): the serve binary's banners dropped the "v2" ("hydragen serve prefix cache:"); the older
     # spelling stays in the alternation so a log written by a v0.1.1 engine still feeds the same card.
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
@@ -850,7 +857,10 @@ class ConvCacheLog:
 
     def reset(self):
         self.state: dict[str, object] = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0,
-                                         "last_event": None, "last_tokens": None, "last_at": None}
+                                         "last_event": None, "last_tokens": None, "last_at": None,
+                                         "hydragen": False, "pinned_kv_tokens": None,
+                                         "v2_prefix_on": None, "v2_slots": None,
+                                         "v2_state_io_on": None, "v2_host_mib": None}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -879,21 +889,40 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "conversation cache:" not in line and "serve prefix cache:" not in line:
+            if ("conversation cache:" not in line and "prefix cache:" not in line
+                    and "serve state_io" not in line):
                 continue
+            st = self.state
             m = self.V2PREFIX.search(line)
             if m:
                 # M6 (§436) 4b: the hydragen v2 engine's conversation cache is its prefix cache; its census
                 # line ("v2 serve prefix cache: on hits H cells C saves S evicts E entries N ...") feeds the
                 # same card.  Census figures are cumulative for the run, so the newest line wins.
-                st = self.state
+                st["hydragen"] = True
+                st["v2_prefix_on"] = m.group("state") == "on"
                 st["parked"], st["evictions"] = int(m.group("entries")), int(m.group("evicts"))
                 st["parks"], st["restores"] = int(m.group("saves")), int(m.group("hits"))
                 st["last_tokens"], st["last_event"], st["last_at"] = int(m.group("cells")), "prefix census", now
+                if m.group("pinned_tok") is not None and st.get("pinned_kv_tokens") is None:
+                    st["pinned_kv_tokens"] = int(m.group("pinned_tok"))
+                continue
+            m = self.V2PREFIX_BOOT.search(line)
+            if m and "serve prefix cache:" not in line:
+                st["hydragen"] = True
+                st["v2_prefix_on"] = m.group("state") == "on"
+                if m.group("entries") is not None:
+                    st["v2_slots"] = int(m.group("entries"))
+                if m.group("pinned_tok") is not None:
+                    st["pinned_kv_tokens"] = int(m.group("pinned_tok"))
+                continue
+            m = self.V2STATE_ARM.search(line)
+            if m:
+                st["hydragen"] = True
+                st["v2_state_io_on"] = m.group("on") == "1"
+                st["v2_host_mib"] = int(m.group("host_mib"))
                 continue
             m = self.EVENT.search(line)
             if m:
-                st = self.state
                 st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
                 if m.group(5) is not None:
                     st["evictions"] = int(m.group(5))
@@ -905,6 +934,50 @@ class ConvCacheLog:
             if m:
                 self.state["parked"] = int(m.group(1))
         return dict(self.state)
+
+
+def park_disk_config(engine) -> tuple[str | None, int | None]:
+    """v0.2.2 U1: extract HydraGen --park <dir> (or HG_PARK_DISK env fallback) and --park-budget <bytes>
+    (converted to MiB when > 0) from the engine's spawn arguments and environment."""
+    spawn = getattr(engine, "spawn", None)
+    args = list(spawn[1]) if isinstance(spawn, tuple) and len(spawn) >= 2 and isinstance(spawn[1], (list, tuple)) else []
+    env = spawn[4] if isinstance(spawn, tuple) and len(spawn) >= 5 and isinstance(spawn[4], dict) else None
+    park_dir: str | None = None
+    budget_mib: int | None = None
+    i = 0
+    while i < len(args):
+        a = str(args[i])
+        if a == "--park" and i + 1 < len(args):
+            park_dir = str(args[i + 1]).strip() or None
+            i += 2
+            continue
+        if a.startswith("--park="):
+            park_dir = a.split("=", 1)[1].strip() or None
+            i += 1
+            continue
+        if a == "--park-budget" and i + 1 < len(args):
+            try:
+                raw = int(str(args[i + 1]).strip())
+                budget_mib = (raw // (1 << 20)) if raw > 0 else None
+            except ValueError:
+                budget_mib = None
+            i += 2
+            continue
+        if a.startswith("--park-budget="):
+            try:
+                raw = int(a.split("=", 1)[1].strip())
+                budget_mib = (raw // (1 << 20)) if raw > 0 else None
+            except ValueError:
+                budget_mib = None
+            i += 1
+            continue
+        i += 1
+    if not park_dir:
+        src_env = env if env is not None else os.environ
+        env_dir = (src_env.get("HG_PARK_DISK") or "").strip()
+        if env_dir:
+            park_dir = env_dir
+    return park_dir, budget_mib
 
 
 class ParkDiskLog:
@@ -924,6 +997,8 @@ class ParkDiskLog:
     REFUSE = re.compile(r"park disk: (?:index )?refuse ")
     FAIL = re.compile(r"park disk: spill failed")
     V2 = re.compile(r"park disk: v2 dedup tier active \(store (\d+) chunks, ([\d.]+) GiB\)")
+    V2ARM = re.compile(r"(?:hydragen |v2 )serve state_io arm: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) "
+                       r"disk=(?P<disk>\d+) park_min_tokens=(?P<min_tok>\d+)")
     V2STATE = re.compile(r"(?:hydragen |v2 )serve state_io: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+) disk=(?P<disk>\d+).*?"
                          r"spills_host=(?P<spills_host>\d+) spills_disk=(?P<spills_disk>\d+) "
                          r"restores_host=(?P<restores_host>\d+) restores_disk=(?P<restores_disk>\d+).*?"
@@ -931,6 +1006,7 @@ class ParkDiskLog:
     DEDUP = re.compile(r"park disk: dedup: ([\d.]+) GiB skipped as existing chunks \(store (\d+) chunks, ([\d.]+) GiB\)")
     SWEPT = re.compile(r"park disk: swept (\d+) orphan chunk file")
     READ_MAX = 1 << 20
+    SCAN_TTL_S = 3.0
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -938,17 +1014,43 @@ class ParkDiskLog:
         self.reset()
 
     def reset(self):
+        self._log_bytes = 0
+        self._scan_cache: tuple[str, float, int, int, int, int] | None = None
         self.state: dict[str, object] = {"enabled": False, "dir": None, "entries": 0, "bytes": 0, "budget_mib": None,
                       "min_free_mib": None, "refused": 0, "spills": 0, "restores": 0, "drops": 0,
                       "skips": 0, "refuses": 0, "fails": 0, "last_event": None, "last_tokens": None,
-                      "v2": False, "chunks": 0, "chunk_bytes": 0, "saved_mib": 0, "swept": 0,
+                      "v2": False, "hydragen": False, "chunks": 0, "chunk_bytes": 0, "saved_mib": 0, "swept": 0,
                       "last_mib": None, "last_ms": None, "last_at": None}
 
-    def poll(self, path, start) -> dict:
-        with self.lock:
-            return self._poll(path, start)
+    @staticmethod
+    def _scan_dir(root: str) -> tuple[int, int, int, int]:
+        """Lightweight count of .bin files and sizes in <root>/ckpt (manifests) and <root>/pages (page blobs)."""
+        def _count_bin(subdir: str) -> tuple[int, int]:
+            n, total = 0, 0
+            try:
+                with os.scandir(subdir) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".bin"):
+                            continue
+                        try:
+                            if entry.is_file():
+                                n += 1
+                                total += entry.stat().st_size
+                        except OSError:
+                            continue
+            except OSError:
+                return 0, 0
+            return n, total
 
-    def _poll(self, path, start) -> dict:
+        entries, ckpt_bytes = _count_bin(os.path.join(root, "ckpt"))
+        chunks, chunk_bytes = _count_bin(os.path.join(root, "pages"))
+        return entries, ckpt_bytes, chunks, chunk_bytes
+
+    def poll(self, path, start, *, park_dir: str | None = None, park_budget_mib: int | None = None) -> dict:
+        with self.lock:
+            return self._poll(path, start, park_dir=park_dir, park_budget_mib=park_budget_mib)
+
+    def _poll(self, path, start, *, park_dir: str | None = None, park_budget_mib: int | None = None) -> dict:
         if not path or start is None:
             return dict(self.state)
         if self.key != (path, start):                   # another start of the engine: the tier rescans
@@ -969,17 +1071,27 @@ class ParkDiskLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "park disk:" not in line and "serve state_io:" not in line:
+            if ("park disk:" not in line and "serve state_io:" not in line
+                    and "serve state_io arm:" not in line):
                 continue
             st = self.state
+            m = self.V2ARM.search(line)
+            if m:
+                st["enabled"] = m.group("on") == "1" and m.group("disk") == "1"
+                st["v2"] = True
+                st["hydragen"] = True
+                continue
             m = self.V2STATE.search(line)
             if m:
                 # M6 (§436) 4b: the v2 engine's disk tier is the StateIOService one; its census line feeds this
                 # card (cumulative for the run: the newest line wins).  The host tier rides in the census block.
-                st["enabled"] = m.group("on") == "1"
+                st["enabled"] = m.group("on") == "1" and m.group("disk") == "1"
                 st["v2"] = True
-                st["spills"], st["restores"] = int(m.group("spills_disk")), int(m.group("restores_disk"))
-                st["bytes"] = round(float(m.group("dw")) * (1 << 20))
+                st["hydragen"] = True
+                st["spills"] = max(int(st["spills"]), int(m.group("spills_disk")))
+                st["restores"] = max(int(st["restores"]), int(m.group("restores_disk")))
+                self._log_bytes = max(self._log_bytes, round(float(m.group("dw")) * (1 << 20)))
+                st["bytes"] = max(int(st["bytes"]), self._log_bytes)
                 st["last_mib"], st["last_at"] = float(m.group("dw")), now
                 continue
             m = self.ON.search(line)
@@ -1031,7 +1143,26 @@ class ParkDiskLog:
                 st["refuses"] += 1
             elif self.FAIL.search(line):
                 st["fails"] += 1
-        return dict(self.state)
+        st = self.state
+        if st["hydragen"] and st["enabled"]:
+            if park_dir and st["dir"] is None:
+                st["dir"] = park_dir
+            if park_budget_mib is not None and st["budget_mib"] is None:
+                st["budget_mib"] = park_budget_mib
+            scan_root = st["dir"]
+            if isinstance(scan_root, str) and scan_root and os.path.isdir(scan_root):
+                mono = time.monotonic()
+                cache = self._scan_cache
+                if cache is None or cache[0] != scan_root or (mono - cache[1]) >= self.SCAN_TTL_S:
+                    entries, ckpt_bytes, chunks, chunk_bytes = self._scan_dir(scan_root)
+                    self._scan_cache = (scan_root, mono, entries, ckpt_bytes, chunks, chunk_bytes)
+                else:
+                    _, _, entries, ckpt_bytes, chunks, chunk_bytes = cache
+                st["entries"] = entries
+                st["chunks"] = chunks
+                st["chunk_bytes"] = chunk_bytes
+                st["bytes"] = max(self._log_bytes, ckpt_bytes + chunk_bytes)
+        return dict(st)
 
 
 class V2CensusLog:
@@ -1045,6 +1176,9 @@ class V2CensusLog:
     (mode=arena) stays a string.  A block appears only once its line has been seen; the OFF posture is on=0
     inside the line, not a missing block, so an arm proves its own posture."""
     LINE = re.compile(r"(?:hydragen |v2 )serve (basinkv|pingpong|coalesce|admit|host_experts|state_io)( arm)?: (.*)$")
+    PINGPONG_BOOT = re.compile(
+        r"(?:hydragen |v2 )serve:.*ping-pong ON\s*-\s*min_t\s+(?P<min_t>\d+),.*?hookb_vram_mib\s+(?P<hookb>[\d.]+)"
+    )
     KV = re.compile(r"([a-z_][a-z0-9_]*)[= ](\S+)")
     READ_MAX = 1 << 20
 
@@ -1092,12 +1226,21 @@ class V2CensusLog:
         self.pos += end
         for line in data[:end].decode("utf-8", "replace").splitlines():
             m = self.LINE.search(line)
-            if not m:
+            if m:
+                vals = {}
+                for k, v in self.KV.findall(m.group(3)):
+                    vals[k] = self._value(v)
+                self.state[m.group(1)] = vals           # census lines are cumulative: the newest wins
                 continue
-            vals = {}
-            for k, v in self.KV.findall(m.group(3)):
-                vals[k] = self._value(v)
-            self.state[m.group(1)] = vals               # census lines are cumulative: the newest wins
+            m = self.PINGPONG_BOOT.search(line)
+            if m:
+                self.state["pingpong"] = {
+                    "on": 1,
+                    "min_t": int(m.group("min_t")),
+                    "windows": 0,
+                    "capture_serial": 0,
+                    "hookb_vram_mib": float(m.group("hookb")),
+                }
         return {b: dict(v) for b, v in self.state.items()}
 
 
@@ -1114,13 +1257,44 @@ def conversation_slots(engine) -> int | None:
     return slots if isinstance(slots, int) else None
 
 
-def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
-    """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
-    --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
-    mib = info.get("conversation_cache_mib")
+def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict, census: dict | None = None) -> dict:
+    """#596 / v0.2.2 U2: the Monitor's Conversation cache card: the parked conversations (legacy Strata's
+    --conversation-cache-mib or HydraGen's prefix cache + StateIO RAM tier) and prompt reuse totals."""
+    parked_clean = dict(parked)
+    v2_prefix_on = parked_clean.pop("v2_prefix_on", None)
+    v2_slots = parked_clean.pop("v2_slots", None)
+    v2_state_io_on = parked_clean.pop("v2_state_io_on", None)
+    v2_host_mib = parked_clean.pop("v2_host_mib", None)
+    is_hydragen = bool(parked_clean.get("hydragen")) or any(
+        k in info for k in ("basinkv", "state_io", "batch_auto")
+    )
+    parked_clean["hydragen"] = is_hydragen
+
+    if v2_prefix_on is not None:
+        enabled = bool(v2_prefix_on)
+        slots = v2_slots if isinstance(v2_slots, int) else info.get("conversation_cache_slots")
+        sio_block = (census or {}).get("state_io") if isinstance(census, dict) else None
+        if v2_state_io_on is None and isinstance(sio_block, dict):
+            v2_state_io_on = sio_block.get("on") == 1
+            v2_host_mib = sio_block.get("host_mib")
+        if v2_state_io_on and isinstance(v2_host_mib, int) and v2_host_mib > 0:
+            budget_mib: int | None = v2_host_mib
+        elif enabled:
+            pinned_tok = parked_clean.get("pinned_kv_tokens")
+            bkv_block = (census or {}).get("basinkv") if isinstance(census, dict) else None
+            slot_mib = float(bkv_block["slot_mib"]) if isinstance(bkv_block, dict) and isinstance(bkv_block.get("slot_mib"), (int, float)) else 0.82
+            budget_mib = max(1, round((int(pinned_tok) / 64.0) * slot_mib)) if isinstance(pinned_tok, int) and pinned_tok > 0 else None
+        else:
+            budget_mib = None
+    else:
+        mib = info.get("conversation_cache_mib")
+        enabled = isinstance(mib, int) and mib > 0
+        budget_mib = mib if isinstance(mib, int) else None
+        slots = info.get("conversation_cache_slots")
+
     last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+    return {"enabled": enabled, "budget_mib": budget_mib,
+            "slots": slots, **parked_clean,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,
@@ -6223,7 +6397,9 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        disk = self.pd_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        park_dir, park_budget_mib = park_disk_config(self.engine)
+        disk = self.pd_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None),
+                                park_dir=park_dir, park_budget_mib=park_budget_mib)
         # M6 (§436) 4c: the five M-series telemetry blocks.  The engine's census lines are the source (they
         # print at the end of a run, and the state_io arm line at its start); the posture keys ride in from
         # the INFO line; the HTTP refusal counts are this server's own admission answers.  A v2 engine that
@@ -6237,7 +6413,7 @@ class Service:
                                                        "spec_pilot") if k in engine},
                     "census": census, "http_refusals": refusals}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "conversation_cache": conversation_cache_view(engine, hist, totals, parked, census=census),
                 "park_disk": disk, "hydragen": hydragen,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":

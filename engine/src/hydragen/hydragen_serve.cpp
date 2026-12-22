@@ -5358,13 +5358,13 @@ int main(int argc, char** argv) {
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        // v0.2.1 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
+        // v0.2.2 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
         // (add_compile_definitions); the fallback keeps a hand-compiled TU honest to the same figure.  The
         // INFO line is the protocol surface server.py parses (INFO key=value -> self.info, engine= wins for
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.2.1"
+#define HYDRAGEN_VERSION "0.2.2"
 #endif
         const char* draft_mode = o.draft.empty() ? "none" : o.draft.c_str();
         const long long co_n = hg_coalesce_prefill_n();

@@ -1,4 +1,4 @@
-# HydraGen `v0.2.1` Tuning & Configuration Reference
+# HydraGen `v0.2.2` Tuning & Configuration Reference
 
 ## 1. Automatic Concurrency Batching (Only `--max-context` Required)
 
@@ -17,9 +17,9 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 
 ---
 
-## 2. Shipped `v0.2.1` Default Posture
+## 2. Shipped `v0.2.2` Default Posture
 
-| Knob | Default (`v0.2.1`) | Effect |
+| Knob | Default (`v0.2.2`) | Effect |
 |---|---|---|
 | `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with `server.py` `engine_full` FIFO queue latch, auto-scaled `--prefix-cache-entries >= max(16, batch_slots)`, and HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
 | `--prefill-chunk` | `7168` | Default bulk-prefill chunk width (~2k tok/s on 12 GB); engages `BulkPrefillPass` automatically without needing an explicit flag. |
@@ -53,9 +53,9 @@ HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 \
 
 ### Profile A — 12 GB NVIDIA GPU + 64 GB+ Host RAM (Reference: RTX 3080 Ti)
 
-Use the shipped `v0.2.1` defaults directly:
+Use the shipped `v0.2.2` defaults directly:
 - `--max-context 131072 --batch auto --vram-reserve-mib 1536`
-  (`--prefill-chunk 7168`, auto `--prefix-cache-entries=16`, `HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE=1`, and `HG_V021_PF_STAGE_BASIN=1` are all default-ON in `v0.2.1`; `1536` is the certified 12 GB reserve.)
+  (`--prefill-chunk 7168`, auto `--prefix-cache-entries=16`, `HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE=1`, and `HG_V021_PF_STAGE_BASIN=1` are all default-ON in `v0.2.1+`; `1536` is the certified 12 GB reserve.)
 - `HG_HOST_EXPERT_MODE=arena` (default)
 - Optional disk parking for deep fleets: `--park ./park-disk --park-budget 68719476736` (64 GiB)
 
