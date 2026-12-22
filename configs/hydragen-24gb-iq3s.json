@@ -1,0 +1,31 @@
+{
+  "exe": "./build-release/hydragen_serve",
+  "args": [
+    "--pack", "./models/packs/iq3_s",
+    "--native", "./models/models/IQ3_S/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "--ple-gguf", "./models/models/IQ3_S/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+    "--expert-profile", "./engine/data/expert-profile.bin",
+    "--max-context", "131072",
+    "--batch", "auto",
+    "--vram-reserve-mib", "512",
+    "--prefill-chunk", "7168",
+    "--park", "./park-disk",
+    "--park-budget", "17179869184"
+  ],
+  "cwd": ".",
+  "tokenizer": "./models/packs/iq3_s/tokenizer",
+  "model_name": "qwen3.8-flash-next-iq3_s",
+  "aliases": [
+    "qwen3.8-flash-next",
+    "hydragen",
+    "default"
+  ],
+  "log": "./logs/hydragen-serve.log",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "gpu": 0,
+  "open_browser": false,
+  "env": {
+    "CUDA_MODULE_LOADING": "LAZY"
+  }
+}

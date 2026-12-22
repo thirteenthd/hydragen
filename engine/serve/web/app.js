@@ -386,28 +386,39 @@ function renderConvCache(c) {
   const pct = (a, b) => (b ? `${Math.min(100, (100 * a) / b)}%` : "0%");
   $("cc-bars").hidden = !c.enabled;
   if (c.enabled) {
-    $("cc-slots-text").textContent = `${fmt(c.parked)} / ${fmt(c.slots)}`;
-    $("cc-slots-bar").style.width = pct(c.parked, c.slots);
-    const budget = c.budget_mib * 1048576;
-    $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
-    $("cc-mem-bar").style.width = pct(c.bytes, budget);
+    $("cc-slots-text").textContent = `${fmt(c.parked ?? 0)} / ${fmt(c.slots)}`;
+    $("cc-slots-bar").style.width = pct(c.parked ?? 0, c.slots);
+    const budget = c.budget_mib ? c.budget_mib * 1048576 : 0;
+    $("cc-mem-text").textContent = budget ? `${gb(c.bytes ?? 0)} / ${gb(budget)} GB` : `${gb(c.bytes ?? 0)} GB`;
+    $("cc-mem-bar").style.width = pct(c.bytes ?? 0, budget);
   }
   $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
   const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
-  const event = c.last_event ? `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
+  const event = c.last_event
+    ? (c.last_event === "prefix census"
+        ? `Prefix census (${fmt(c.last_tokens)} cells), ${since(c.last_at)}`
+        : `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}`)
+    : null;
   facts($("cc-facts"), [
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Parked / restored", c.enabled ? `${fmt(c.parks)} / ${fmt(c.restores)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
+    ["Pinned KV budget", c.enabled && c.hydragen && c.pinned_kv_tokens ? `${fmt(c.pinned_kv_tokens)} tokens` : null],
+    ["Parked / restored", c.enabled ? `${fmt(c.parks ?? 0)} / ${fmt(c.restores ?? 0)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
     ["Last switch", c.enabled ? event : null],
   ]);
-  $("cc-note").textContent = c.enabled
-    ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
-    : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+  if (c.hydragen) {
+    $("cc-note").textContent = c.enabled
+      ? "Active VRAM prefix cache + StateIO host RAM tier: follow-up turns adopt sealed page boundaries without re-prefilling, and evicted checkpoints spill into the RAM tier automatically (docs/TUNING.md)."
+      : "Prefix cache is off (--no-prefix-cache). Remove --no-prefix-cache and keep HG_STATE_IO enabled to reuse prefixes and spill evicted conversations to host RAM (docs/TUNING.md).";
+  } else {
+    $("cc-note").textContent = c.enabled
+      ? "A request that continues a parked conversation gets its state back instead of reading it again; the oldest goes when the slots or the memory are full."
+      : "The engine keeps the last conversation's state, so a follow-up reads only what is new. To keep several conversations (agents taking turns), add \"--conversation-cache-mib\", \"8192\" to the run config's args (docs/DETAILS.md).";
+  }
 }
 
-// M-C3a: the parked conversations' disk tier ("STRATA_PARK_DISK"): what the RAM cache spilled to disk, what
-// came back, and what the folder costs.  The engine logs the truth; serve counts the lines into m.park_disk.
+// M-C3a: the parked conversations' disk tier ("STRATA_PARK_DISK" / HydraGen "--park"): what the RAM cache spilled
+// to disk, what came back, and what the folder costs.  The engine logs the truth; serve counts the lines into m.park_disk.
 function renderParkDisk(d) {
   $("pd-card").hidden = !d;
   if (!d) return;                                  // an older server
@@ -415,26 +426,33 @@ function renderParkDisk(d) {
   $("pd-bars").hidden = !d.enabled;
   if (d.enabled) {
     const cap = d.budget_mib ? d.budget_mib * 1048576 : 0;
-    $("pd-mem-text").textContent = cap ? `${gb(d.bytes)} / ${gb(cap)} GB` : `${gb(d.bytes)} GB (free space only)`;
-    $("pd-mem-bar").style.width = cap ? pct(d.bytes, cap) : "100%";
+    $("pd-mem-text").textContent = cap ? `${gb(d.bytes ?? 0)} / ${gb(cap)} GB` : `${gb(d.bytes ?? 0)} GB (free space only)`;
+    $("pd-mem-bar").style.width = cap ? pct(d.bytes ?? 0, cap) : "100%";
   }
   $("pd-sum").textContent = d.enabled
-    ? `${fmt(d.entries)} conversation image${d.entries === 1 ? "" : "s"} on disk` : "off";
-  const fell = d.skips + d.refuses + d.fails;
+    ? `${fmt(d.entries ?? 0)} conversation image${d.entries === 1 ? "" : "s"} on disk` : "off";
+  const fell = (d.skips || 0) + (d.refuses || 0) + (d.fails || 0);
   const event = d.last_tokens != null
     ? `${d.last_event === "spilled" ? "Spilled" : "Read back"} ${fmt(d.last_tokens)} tokens, ` +
       `${fmt(d.last_mib)} MiB in ${fmt(d.last_ms)} ms, ${since(d.last_at)}` : null;
+  const savedPart = (!d.hydragen || d.saved_mib) ? ` · ${gb((d.saved_mib || 0) * 1048576)} GB saved` : "";
   facts($("pd-facts"), [
-    ["Spilled / dropped", d.enabled ? `${fmt(d.spills)} / ${fmt(d.drops)}` : null],
-    ["Read back", d.enabled ? `${fmt(d.restores)}${fell ? ` · ${fmt(fell)} fell back to a prompt read` : ""}` : null],
-    ["Block store", d.enabled && d.v2 ? `${fmt(d.chunks)} chunks · ${gb(d.chunk_bytes)} GB · ${gb(d.saved_mib * 1048576)} GB saved` : null],
+    ["Spilled / dropped", d.enabled ? `${fmt(d.spills ?? 0)} / ${fmt(d.drops ?? 0)}` : null],
+    ["Read back", d.enabled ? `${fmt(d.restores ?? 0)}${fell ? ` · ${fmt(fell)} fell back to a prompt read` : ""}` : null],
+    ["Block store", d.enabled && d.v2 ? `${fmt(d.chunks ?? 0)} chunks · ${gb(d.chunk_bytes ?? 0)} GB${savedPart}` : null],
     ["Budget", d.enabled ? (d.budget_mib ? `${gb(d.budget_mib * 1048576)} GB` : "free space")
       + (d.min_free_mib ? ` · keep-free ${gb(d.min_free_mib * 1048576)} GB` : "") : null],
     ["Last switch", d.enabled ? event : null],
   ]);
-  $("pd-note").textContent = d.enabled
-    ? "When the RAM cache has no room, a parked conversation is written whole to disk before its memory goes; a request returning to it reads the image back in a second instead of re-reading its whole prompt. The oldest files go first."
-    : "Off: a conversation that leaves the RAM cache is rebuilt from its prompt next time. To keep it on disk instead, add \"STRATA_PARK_DISK\": \"<folder>\" to the run config's env (docs/DETAILS.md).";
+  if (d.hydragen) {
+    $("pd-note").textContent = d.enabled
+      ? "StateIO disk park tier active: evicted KV checkpoints and page blobs spill to --park on disk and restore across turns or restarts without re-prefilling the prompt (docs/TUNING.md)."
+      : "Off: a conversation that leaves the RAM tier is rebuilt from its prompt next time. To keep it on disk instead, add \"--park\", \"<folder>\" to the run config's args (docs/TUNING.md).";
+  } else {
+    $("pd-note").textContent = d.enabled
+      ? "When the RAM cache has no room, a parked conversation is written whole to disk before its memory goes; a request returning to it reads the image back in a second instead of re-reading its whole prompt. The oldest files go first."
+      : "Off: a conversation that leaves the RAM cache is rebuilt from its prompt next time. To keep it on disk instead, add \"STRATA_PARK_DISK\": \"<folder>\" to the run config's env (docs/DETAILS.md).";
+  }
 }
 
 // M6 (§436) 4c: the five M-series telemetry blocks.  The v2 engine prints its census lines to the log
@@ -459,29 +477,29 @@ function renderHydraGen(hg) {
     if (s) s.textContent = sum ? sum(c) : "";
   };
   card("basinkv", (c) => [
-    ["Posture", `${on(c.on) ? "on" : "off"} · host ${fmt(c.host_mib)} MiB · hot ${fmt(c.hot_tok)} tok · spill after ${fmt(c.spill_after)}`],
-    ["Spilled", `${fmt(c.streams_spilled)} streams · ${fmt(c.pages_spilled)} pages`],
-    ["Peaks", `${fmt(c.peak_vram_kv_mib)} MiB VRAM KV · ${fmt(c.peak_host_kv_mib)} MiB host KV`],
+    ["Posture", `${on(c.on) ? "on" : "off"} · host ${fmt(c.host_mib ?? 0)} MiB · hot ${fmt(c.hot_tok ?? 0)} tok · spill after ${fmt(c.spill_after ?? 0)}`],
+    ["Spilled", `${fmt(c.streams_spilled ?? 0)} streams · ${fmt(c.pages_spilled ?? 0)} pages`],
+    ["Peaks", `${fmt(c.peak_vram_kv_mib ?? 0)} MiB VRAM KV · ${fmt(c.peak_host_kv_mib ?? 0)} MiB host KV`],
   ], (c) => on(c.on) ? "on" : "off");
   card("pingpong", (c) => [
-    ["Posture", `${on(c.on) ? "on" : "off"} · min_t ${fmt(c.min_t)}`],
-    ["Windows", `${fmt(c.windows)} (${fmt(c.capture_serial)} captured serially)`],
-    ["Hook-B lane", `${fmt(c.hookb_vram_mib)} MiB held`],
+    ["Posture", `${on(c.on) ? "on" : "off"} · min_t ${fmt(c.min_t ?? 0)}`],
+    ["Windows", `${fmt(c.windows ?? 0)} (${fmt(c.capture_serial ?? 0)} captured serially)`],
+    ["Hook-B lane", `${fmt(c.hookb_vram_mib ?? 0, 1)} MiB held`],
   ], (c) => on(c.on) ? "on" : "off");
   card("coalesce", (c) => [
-    ["BCO commands", `${fmt(c.bco_cmds)} (${fmt(c.bco_adopted_full)} adopted whole)`],
-    ["Coalesced passes", `${fmt(c.coalesce_passes)} passes · ${fmt(c.coalesce_segs)} segments`],
-    ["Rows", `${fmt(c.coalesce_rows)} rows · ${fmt(c.coprefill_dedup_tokens)} tokens deduplicated`],
+    ["BCO commands", `${fmt(c.bco_cmds ?? 0)} (${fmt(c.bco_adopted_full ?? 0)} adopted whole)`],
+    ["Coalesced passes", `${fmt(c.coalesce_passes ?? 0)} passes · ${fmt(c.coalesce_segs ?? 0)} segments`],
+    ["Rows", `${fmt(c.coalesce_rows ?? 0)} rows · ${fmt(c.coprefill_dedup_tokens ?? 0)} tokens deduplicated`],
   ]);
   card("host_experts", (c) => [
-    ["Mode", `${c.mode} · pin budget ${fmt(c.pin_budget_mib)} MiB`],
-    ["Pinned", `${fmt(c.pinned_mib)} MiB pinned · ${fmt(c.rss_anon_mib)} MiB RssAnon`],
-    ["Reads", `${fmt(c.ram_reads)} RAM · ${fmt(c.file_reads)} file (${fmt(c.file_read_mib)} MiB)`],
-  ], (c) => c.mode);
+    ["Mode", `${c.mode ?? "–"} · pin budget ${fmt(c.pin_budget_mib ?? 0)} MiB`],
+    ["Pinned", `${fmt(c.pinned_mib ?? 0)} MiB pinned · ${fmt(c.rss_anon_mib ?? 0)} MiB RssAnon`],
+    ["Reads", `${fmt(c.ram_reads ?? 0)} RAM · ${fmt(c.file_reads ?? 0)} file (${fmt(c.file_read_mib ?? 0, 1)} MiB)`],
+  ], (c) => c.mode ?? "");
   card("admit", (c) => [
-    ["Refused", `${fmt(c.refused_sla)} SLA · ${fmt(c.refused_vram)} VRAM · ${fmt(c.refused_bulk)} bulk headroom`],
+    ["Refused", `${fmt(c.refused_sla ?? 0)} SLA · ${fmt(c.refused_vram ?? 0)} VRAM · ${fmt(c.refused_bulk ?? 0)} bulk headroom`],
     ["HTTP refusals", `${fmt(refusals["429"] || 0)} × 429 · ${fmt(refusals["503"] || 0)} × 503`],
-    ["Decode EWMA", `${fmt(c.dec_ewma_ms, 1)} ms`],
+    ["Decode EWMA", `${fmt(c.dec_ewma_ms ?? 0, 1)} ms`],
   ]);
 }
 
@@ -514,7 +532,7 @@ function calcConcurrencyAndQueue(live, eng, hw) {
 }
 
 function renderConcurrency(live, eng, hw) {
-  const { curConcurrency, maxSlots, queuedCount, slots } = calcConcurrencyAndQueue(live, eng, hw);
+  const { curConcurrency, maxSlots, queuedCount, slots, inSlotsCount } = calcConcurrencyAndQueue(live, eng, hw);
   const activeGeneratingSlots = slots.filter((s) => s && (s.state === "generating" || s.state === "decoding"));
 
   const slotsGrid = $("slots-bars-grid");
@@ -524,6 +542,7 @@ function renderConcurrency(live, eng, hw) {
     for (let i = 0; i < maxSlots; i++) {
       const tile = document.createElement("div");
       tile.className = "slot-tile is-idle";
+      tile.hidden = true;
       tile.dataset.slot = `${i}`;
       tile.innerHTML = `
         <div class="slot-tile__top">
@@ -557,6 +576,7 @@ function renderConcurrency(live, eng, hw) {
     const qTile = document.createElement("div");
     qTile.className = "slot-tile slot-tile--queue is-idle";
     qTile.id = "slot-queue-tile";
+    qTile.hidden = true;
     qTile.innerHTML = `
       <div class="slot-tile__top">
         <div class="slot-tile__header">
@@ -582,13 +602,18 @@ function renderConcurrency(live, eng, hw) {
     slotsGrid.appendChild(qTile);
   }
 
+  let shownCount = 0;
   for (let i = 0; i < maxSlots; i++) {
     const tile = slotsGrid.children[i];
     if (!tile) continue;
     const sInfo = slots[i] || {};
-    const isBusy = (sInfo.state && sInfo.state !== "idle") || (curConcurrency > i);
+    const hasSlotState = Boolean(sInfo.state && sInfo.state !== "idle");
+    const isBusy = hasSlotState || (inSlotsCount === 0 && curConcurrency > i);
+    const isUtilized = isBusy || ((sInfo.held_tokens || 0) > 0);
+    tile.hidden = !isUtilized;
+    if (isUtilized) shownCount++;
     let sState = "idle";
-    if (sInfo.state && sInfo.state !== "idle") {
+    if (hasSlotState) {
       sState = (sInfo.state === "decoding" || sInfo.state === "generating") ? "generating" : "reading";
     } else if (isBusy) {
       sState = (live && live.state === "reading") ? "reading" : "generating";
@@ -643,6 +668,8 @@ function renderConcurrency(live, eng, hw) {
   const qTile = $("slot-queue-tile");
   if (qTile) {
     const isQActive = queuedCount > 0;
+    qTile.hidden = !isQActive;
+    if (isQActive) shownCount++;
     qTile.className = `slot-tile slot-tile--queue ${isQActive ? "is-queued has-queue" : "is-idle"}`;
     const qBadge = $("queue-tile-badge");
     if (qBadge) {
@@ -656,6 +683,9 @@ function renderConcurrency(live, eng, hw) {
     const qPhase = $("queue-tile-phase");
     if (qPhase) qPhase.textContent = isQActive ? `${queuedCount} ${queuedCount === 1 ? "request" : "requests"} waiting` : "Direct admission";
   }
+  slotsGrid.hidden = shownCount === 0;
+  const slotsCard = $("slots-dashboard-card");
+  if (slotsCard) slotsCard.classList.toggle("is-idle-compact", shownCount === 0);
 
   const stateBadge = $("slots-state-badge");
   if (stateBadge) {

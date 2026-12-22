@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.2.1` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.2.2` is a clean-sheet C++/CUDA serving engine (`hydragen_serve`) built to run massive routed-expert MoE models (100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 
@@ -40,35 +40,61 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the test methodology, verificat
 
 ---
 
-## Quick Start (Build from Source)
-
-> **Note:** Use the source build below for `v0.2.1`; the legacy root installer scripts (`install.sh` / `install.ps1`) still reference the archived `v0.0.2` binary.
+## Quick Start
 
 ### Requirements
 
 - **GPU:** NVIDIA Ampere (`sm_80` / `sm_86`) or newer with **12 GB+ VRAM** (tested on RTX 3080 Ti 12 GB and RTX 3090 24 GB).
-- **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM can opt into `HG_HOST_EXPERT_MODE=hybrid` with `HG_HOST_EXPERT_PIN_MIB=24576` (see [docs/TUNING.md](docs/TUNING.md)).
+- **Host RAM:** **64 GB+** recommended for the default full-arena host expert tier (`HG_HOST_EXPERT_MODE=arena`); hosts with less RAM (`32–48 GB`) are auto-configured with `HG_HOST_EXPERT_MODE=hybrid` by the installer (see [docs/TUNING.md](docs/TUNING.md)).
 - **Storage:** NVMe SSD (~160 GB free for GGUFs + built pack + optional drafter).
-- **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), CMake, Ninja, Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows).
+- **Toolchain:** CUDA Toolkit 12/13 (`nvcc`), Python 3.10+, and GCC/Clang (Linux) or Visual Studio 2022 Build Tools / MSVC (Windows). `cmake` and `ninja` are installed automatically inside `.venv`.
 
-### 1. Build `hydragen_serve`
+### One-Command Install & In-Place Update
+
+**First-time install** (creates self-contained `.venv`, builds canonical `T=16` `build-release/hydragen_serve`, auto-sizes GPU VRAM / CUDA arch / host RAM, creates `logs/` & `park-disk/`, and writes `hydragen.json`):
+
+```bash
+# Linux (add --download-models to fetch weights, --lan for 0.0.0.0, --install-service for systemd)
+git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
+./install.sh --model IQ3_XXS --model-dir ./models
+
+# Windows (PowerShell)
+git clone https://github.com/thirteenthd/hydragen.git; cd hydragen
+.\install.ps1 -Model IQ3_XXS -ModelDir .\models
+```
+
+**In-place update** (fetches latest release tag `v*` by default, or pass `--main` / `--tag vX.Y.Z`; builds `build-release/hydragen_serve` before restarting any running `hydragen.service`, never overwriting `hydragen.json`, `park-disk/`, or `models/`):
+
+```bash
+# Linux
+./update.sh
+
+# Windows (PowerShell)
+.\update.ps1
+```
+
+Ready-to-customize config templates also ship in `configs/hydragen-12gb-iq3xxs.json` (Profile A, 12 GB) and `configs/hydragen-24gb-iq3s.json` (Profile B, 24 GB).
+
+### Manual Build from Source
 
 **Linux:**
 
 ```bash
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
 python3 -m venv .venv
-.venv/bin/pip install -U pip -r engine/requirements.txt -r engine/requirements-build.txt
+.venv/bin/pip install -U pip -r engine/requirements.txt -r engine/requirements-monitor.txt -r engine/requirements-build.txt
 
-cmake -S engine -B build -G Ninja \
+.venv/bin/cmake -S engine -B build-release -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON \
   -DHYDRAGEN_V2_KERNELS=ON \
+  -DSTRATA_WINDOW_MAX_T=16 \
+  -DGGML_AVX=ON -DGGML_AVX2=ON \
   -DSTRATA_BUILD_TESTS=ON \
   -DSTRATA_WERROR=OFF \
-  -DCMAKE_CUDA_ARCHITECTURES="86"   # 86=RTX 30, 89=RTX 40, 120=RTX 50
+  -DCMAKE_CUDA_ARCHITECTURES="86-real"   # 86-real=RTX 30, 89-real=RTX 40, 120-real=RTX 50
 
-cmake --build build --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
+.venv/bin/cmake --build build-release --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
 ```
 
 **Windows (x64 Native Tools / `vcvars64.bat` environment):**
@@ -76,24 +102,25 @@ cmake --build build --target hydragen_serve hydragen_v2_core_test -j "$(nproc)"
 ```bat
 git clone https://github.com/thirteenthd/hydragen.git && cd hydragen
 py -3 -m venv .venv
-.venv\Scripts\pip install -U pip -r engine\requirements.txt -r engine\requirements-build.txt
+.venv\Scripts\pip install -U pip -r engine\requirements.txt -r engine\requirements-monitor.txt -r engine\requirements-build.txt
 
-cmake -S engine -B build -G Ninja ^
+.venv\Scripts\cmake.exe -S engine -B build-release -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DGGML_AVX=ON -DGGML_AVX2=ON ^
   -DSTRATA_ENABLE_CUDA=ON ^
   -DHYDRAGEN_V2_KERNELS=ON ^
+  -DSTRATA_WINDOW_MAX_T=16 ^
   -DSTRATA_BUILD_TESTS=OFF ^
   -DSTRATA_WERROR=OFF ^
-  -DCMAKE_CUDA_ARCHITECTURES=86
+  -DCMAKE_CUDA_ARCHITECTURES=86-real
 
-cmake --build build --target hydragen_serve hydragen_v2_core_test --parallel
+.venv\Scripts\cmake.exe --build build-release --target hydragen_serve hydragen_v2_core_test --parallel
 ```
 
 Verify the engine unit suite (requires an idle GPU or ≥ 2 GiB free VRAM):
 
 ```bash
-./build/hydragen_v2_core_test --unit
+./build-release/hydragen_v2_core_test --unit
 ```
 
 ### 2. Fetch Model Weights & Build Pack
@@ -164,8 +191,7 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 
 ## Roadmap
 
-- **`v0.2.0` (current):** `M9-S` stability & `128K` KV fixes (`0` `503` refusals vs `4,392` in `v0.1.0`, `128K` canary `1.00`), `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` CUDA error & `DFlash2` UAF hygiene, and `M9-B` default-ON end-to-end `BasinKV` deduplication (`18–36×` D2H), `>24K` hybrid checkpointing (`99.96%` warm reuse), and `--park` hybrid disk restore.
-- **`v0.2.1` (next patch series):** Post-benchmark accounting fixes (`BGEN` `cached_tokens`, `/v1/models` `context_length`, pure active decode `/metrics`), auto-scaled `--prefix-cache-entries` + `C=4` decode-inversion audit, and `>24K` `BasinKV` prefill/warm-TTFT optimization (`F1`–`F5`).
+- **`v0.2.0` / `v0.2.1` / `v0.2.2` (current):** `v0.2.0` (`M9-S` stability & `128K` KV fixes, `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` hygiene, `M9-B` default-ON `BasinKV` dedup / `>24K` hybrid checkpointing / `--park` disk restore), `v0.2.1` (`F1`–`F5` post-benchmark fixes & default-ON `BasinKV` prefill staging `+30.6%` 64K / `+50.2%` 126K cold prefill), and `v0.2.2` (`U1`–`U4` Monitor dashboard & `/metrics` live `park_disk` / `conversation_cache` / HydraGen cards / dynamic utilized-only slot tiles + clean `install.{sh,ps1}` & `update.{sh,ps1}` + `configs/`).
 - **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families + direct GGUF loading, pluggable `IDrafterAdapter` including `DFlash2` `S1`/`S2` and zero-VRAM `NgramSuffixAdapter`, and modular looping / LoRA execution).
 - **`v0.4.0` (planned):** Chunk-sliced prefill/decode interleaving (`M13`), `INT8`/`K8V4` quantized PagedKV (`M14`), and high-VRAM (`>= 16–24 GB`) auto-tiered fast paths (`M15`).
 
