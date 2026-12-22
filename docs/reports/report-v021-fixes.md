@@ -127,3 +127,18 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
 - **Forwarded `F3` split fields to `*.summary.json`:** `apply_split_to_summary()` in `bench/agentic/agentic_bench/metrics.py` & `orchestrator.py` (with unit coverage in `bench/agentic/tests/test_metrics.py`).
 - **Version bump:** `HYDRAGEN_VERSION` `"0.2.0" → "0.2.1"` in `engine/CMakeLists.txt`, `hydragen_serve.cpp`, and `hydragen_v2_core_test.cpp` (`STRATA_VERSION` untouched).
 - **Docs updated:** `README.md`, `docs/BENCHMARKS.md`, `docs/TUNING.md`, `docs/ARCHITECTURE.md`, `doc/designs/v021-post-bench-fixes.md`, `docs/reports/report-v021-fixes.md`.
+
+### 6.1 Dual-Platform `v0.2.1` RC Gate Scorecard (Pinned Code Tip `04707110a7ac9a29d57a6b1f3a8a4a34937a81d3`)
+
+- **Windows `W1-Rel` (`C:\DevOps\HydraGen\build-v021-win-rel`, VS2022 MSVC 14.44, CUDA 13.5, `sm_86`):**
+  - `BUILD_RC = 0`; **0 warnings** across all 7 touched production files; **0 new warnings** in `hydragen_v2_core_test.cpp`; `dumpbin /dependents` **0 `nvcuda` / 0 `strata_engine`**.
+  - `hydragen_serve.exe` MD5: `299D39BE2E6F5F886EDF98535EEC259C`; `hydragen_v2_core_test.exe` MD5: `0C22AA3FA3CB16369C016DD6EB631769`.
+  - `hydragen_v2_core_test.exe --unit`: **`UNIT_RC = 0`** (`0` failures, `[m6 hg_env]` `0.2.1` + `F5` default ON, `[v021 f4_f5]` `0.000e+00`, `:8080` untouched).
+  - Python: `bench/agentic` **`175/175 OK` (`RC = 0`)**; `engine/serve` `test_v021_fixes` **`3/3 OK` (`RC = 0`)**, full discovery `1,553` tests exact parity vs `main @ 7f463637` (`NEW=[] GONE=[]`).
+- **Linux `ms01` Canonical `T=16` (`/var/tmp/hydragen-v021/build-v021-tests`, `-DSTRATA_WINDOW_MAX_T=16`, CUDA 13.1, Ninja, `sm_86-real`):**
+  - `hydragen_serve`: MD5 `a6e209b0ec8c5be367ea87b324a56aff`, SHA256 `a2f87274f3b3470d43b7845b9182763fc627cf2c1d3a9c7a425a7d0e226ba725` (`md5_before == md5_after`).
+  - `hydragen_v2_core_test`: MD5 `90e84ae8e70b7a4288a589b949b2dadf`, SHA256 `0a4c253a24613069afb8052a2774ac785b0554f286476a562861bfce2be6313d`.
+  - **Gate 1:** **PASS (`RC = 0`)** — `280` registered (`passA=28`, `passB=236`, 120s), exact failing set `{cuda_spill_guard, ple_parity}`; `--unit` `r1=r2=0` (`rep-diff 0`).
+  - **Default-ON Gate 2 (`HG_V021_PF_STAGE_BASIN` unset):** **PASS `8/8`** exact vs `8c14097c`/`5994c3dc`, `r1==r2 × 4`, `INFO engine=0.2.1` banner verified, `0` leaks.
+  - **Default-ON `126K` confirm (`0` env overrides, `/proc/*/environ` clean):** `engine=0.2.1`, `entries 16`, `/v1/models` `context_length=131072`, `116,017` cold prompt tokens in `58.283 s` = **`1,990.6 tok/s`** pure prefill (`F5` active by default), **`0` leaks** across `census` / `state_io` / `basinkv`.
+  - **Rig clean:** `boot_id = ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp `260.00 W` read-only, GPU `9 MiB / 0%`, port `8181` & `/var/tmp/bench.lock` free.
