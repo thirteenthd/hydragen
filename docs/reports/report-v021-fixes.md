@@ -80,3 +80,40 @@ All three Architect line-by-line review fixups were applied offline on `feat/v02
 - **Fresh MD5s:** `hydragen_serve.exe` = `30814CD4C57FEA73900CCF90193A00F8`; `hydragen_v2_core_test.exe` = `B96C0357324C59C740CE0FF6D4A0285D`.
 - **`hydragen_v2_core_test.exe --unit`:** **`UNIT_RC = 0`**, `== unit: PASS (0 failures) ==`, `[v021 f4_f5]` verbatim: `ok  v0.2.1 F4a/F5 unit checks passed (F5 pinned async staged vs PCIe bit-exact 0.000e+00)` (`7395 / 24576 MiB` free, `:8080` untouched).
 - **Python suites:** `bench/agentic` **`175/175 PASS` (`RC = 0`)**; `engine/serve` targeted (`test_v021_fixes`, `test_hg_env`, `test_monitor`, `test_prometheus`, `test_request_accounting`, `test_parallel`, `test_server`) **`465` run, `462` passed, `0` failed, `0` errors, `3` skipped (`RC = 0`)**, `test_v021_fixes` **`4/4 PASS`**.
+
+---
+
+## 5. Phase 2 Live Verification & A/B Results (`ms01`, Frozen Binary `5f743fed`)
+
+**Provenance (asserted before & after every stage):**
+- **Tree:** `/var/tmp/hydragen-v021` @ `7757d24b31b518f31c9221749cb7743de43aaf2f` (clean, 0 source edits)
+- **Build:** `build-v021-tests` (`-DSTRATA_WINDOW_MAX_T=16`, CUDA 13.1, Ninja, `Release`, `sm_86-real`)
+- **`hydragen_serve`:** md5 `5f743fed8aac89fd120e0cd1fa1edbde`, sha256 `b5edb7b3d1d25d03d698a9b0bf4e0d85d73eaf47c732093ccb573366762a3c46`
+- **`hydragen_v2_core_test`:** md5 `c374e1efdb9cc61ac3b8d9944dcf8633`, sha256 `4cb8ccef12095bbe1ef0705b8997724e4bc216f1645f197b0dd1c31bfa6124e0`
+- **Rig:** `boot_id = ea653ca2-4f60-4d21-9244-87ba70c4d001`, clamp `260.00 W` read-only, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified unset in `/proc/<pid>/environ` on every boot, `/var/tmp/v021-phase2/`.
+
+### 5.1 Gate 1 & Gate 2 (`F4b=0, F5=0`)
+- **Gate 1:** **PASS (`RC=0`)** — `280` registered (`passA=28` 45s, `passB=236` 90s), exact failing set `{cuda_spill_guard, ple_parity}`; `hydragen_v2_core_test --unit` `r1=r2=0` (`rep-diff 0`), `[v021 f4_f5]` `F5 pinned async staged vs PCIe bit-exact 0.000e+00`.
+- **Gate 2:** **PASS (`8/8` exact)** — `bx_pin/bl_pin = 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (4/4), `bx_up/bl_up = 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (4/4), `r1==r2 × 4`, `leaks=0`.
+
+### 5.2 Leg A — `F1`, `F2`, `F3`, `F4a` Live Verification (`F4b=0, F5=0`)
+- **`F4a`:** Boot banner confirms `prefix cache: on (16 conversations, 3 boundaries each, 65536 pinned KV tokens...)` under `--batch auto` (**PASS**).
+- **`F2`:** `GET /v1/models` returns top-level `"context_length": 131072` alongside `"meta": {"n_ctx": 131072}`; `run_suite.py` probes `ctx=131072` (was `None` in `v0.2.0`). Targeted `fixed-128k-C1-closed`: `context_guard_stops=1`, **`errors=0`** (vs `42.9%` in `v0.2.0` and `88.5%` in fresh Strata), `refusals_503=0`, `needle=1/1`, `input_tokens=131036` (**PASS**).
+- **`F1` + `F3`:** `growth-16k-C4-closed` (20 steady + 4 warmup): **`cache_hit_rate = 73.14%`** (`143,744 / 196,543`, vs `0.0%` in `v0.2.0`), physical `prefill_tok_s = 1,396.42` (vs phantom `~5.5k`), pure active `decode_tok_s = 18.40`, `throughput_tok_s = 22.80`, `needle = 6/6`, `errors = 0`, `refusals_503 = 0`, exit census `leaks = 0` across all 3 pools (**PASS**).
+
+### 5.3 Leg B — `F5` Live A/B (`HG_V021_PF_STAGE_BASIN=0` vs `=1`) — **STRONG PASS**
+- **Parity (`HG_RES_ASYNC=0`, `--residency-swaps 0 --residency-break-swaps -1`, `temp=0.0`, `max_tokens=96`):**
+  - `64K` (`65,280` tok): `e4a9fb1cb35d3f38...` **EXACT 0-bit diff** (`56.42 s → 44.55 s`, `-21.0%`)
+  - `126K` (`126,000` tok, `2,030.3 MiB` spilled): `f968e75dd5a2d9f7...` **EXACT 0-bit diff** (`125.44 s → 86.09 s`, `-31.4%`)
+  - Peak GPU VRAM: `11,907 MiB` vs `11,907 MiB` (**`+0 MiB` delta**); `leaks = 0`.
+- **Perf (shipped `HG_RES_ASYNC=1`, fresh boot per arm):**
+  - `64K` cold pure prefill (2-rep avg): `1,631.75 → 2,131.75 tok/s` (**`+30.6%`**, bar `>= +15%` ✅; beats fresh Strata `1,765 tok/s` by `+20.8%`).
+  - `64K` warm `~2.8K`-delta TTFT (2-rep avg): `3.371 s → 2.036 s` (**`-39.6%`**, bar `>= -25%` ✅).
+  - `126K` cold pure prefill: `1,341.6 → 2,014.8 tok/s` (`82.15 s → 54.70 s`, **`+50.2%`**, bar `>= +15%` ✅; beats fresh Strata `1,859 tok/s` by `+8.4%`).
+  - `18K–128K` needle check (`f5=1`): **`12/12 FOUND`** (`128K` 10/50/90% wall `69s/40s/39s` vs `109s/100s/100s` in `v0.2.0`), `0` leaks.
+
+### 5.4 Leg C — `F4b` Live A/B (`HG_V021_C4_COALESCE=0` vs `=1`, `F5=0`) — **MIXED / DOES NOT CLEAR BAR**
+- BCO engagement confirmed: `[strata] coalesce:` `4 → 8` (`2×`), `bco_adopted_full` `2 → 8` (`4×`), `coprefill_dedup_tokens` `3,968 → 15,872` (`4×`), `0` leaks.
+- `growth-4k-C4` (2-rep avg): `tpot_p50` `122.85 → 102.16 ms` (`-16.8%`), `tok/s` `22.27 → 24.54` (`+10.2%`), `ttft_p50` `1.980 → 2.024 s` (`+2.2%`) — clears on `4k`.
+- `growth-16k-C4`: `ttft_p50` regressed **`+29.0%`** r0 (`3.011 → 3.883 s`) and **`+22.5%`** r1 (`0.759 → 0.930 s`), violating the `<= +10%` TTFT p50 bar, with `cache_hit_rate` dropping `-4.9 pp` / `-7.4 pp` and `tpot_p95` rising `+4.4%` / `+59.2%`.
+- **Proposed disposition:** Flip **`F5` (`HG_V021_PF_STAGE_BASIN`) DEFAULT ON**, keep **`F1` + `F2` + `F3` + `F4a`**, archive **`F4b` (`HG_V021_C4_COALESCE`)** to `exp/v021-f4b-c4-coalesce` and revert `F4b` from `feat/v021-post-bench-fixes` (zero dead lever code on `main`), bump `HYDRAGEN_VERSION → "0.2.1"`, re-gate (`W1-Rel` + `ms01` `G1`/default-ON `G2` + `126K` quick parity/perf confirm), merge `--no-ff` to `main`, and tag `v0.2.1`.
