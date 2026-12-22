@@ -70,11 +70,10 @@ bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t ch
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
 int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto, bool explicit_set);
-bool v2_c4_coalesce_defer(int n_decoding, int n_bulk_ready, bool any_near_done_wide,
-                          double oldest_wait_ms, int64_t arrival_hold_ms, int64_t wide_hold_ms);
 bool v2_stage_basin_layer_qsa(const BasinKvHostArena& basin, const PagedKvPool& kv, int qsa_i, int64_t n_qsa,
                               const std::vector<PageId>& pages_seen, const std::vector<int32_t>& host_slots,
                               int64_t n_granules, int64_t page_size, uint8_t* slack_base, int64_t slack_bytes,
+                              int32_t* pinned_pt_host, int64_t pinned_pt_cap,
                               cudaStream_t s, strata::kernels::QsaAttnPools& pools);
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168)
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
@@ -3251,16 +3250,14 @@ static void test_m6win4_pool_threads() {
        "verbatim, explicit counts verbatim");
 }
 
-// v0.2.1 F4a / F4b / F5 unit tests:
+// v0.2.1 F4a / F5 unit tests:
 //  - F4a: v2_auto_prefix_entries scaling under --batch auto vs explicit CLI/env vs fixed --batch N
-//  - F4b: HG_V021_C4_COALESCE default-OFF + v2_c4_coalesce_defer wave decision table
 //  - F5:  HG_V021_PF_STAGE_BASIN default-OFF + bit-exact (0.000e+00) qsa_prompt_attn_batch comparison
-//         between unstaged PCIe BasinKV reads and v2_stage_basin_layer_qsa VRAM staging (including
-//         non-contiguous host slot IDs and graceful fallback when slack_bytes is insufficient).
+//         between unstaged PCIe BasinKV reads and v2_stage_basin_layer_qsa pinned async VRAM staging
+//         (including non-contiguous host slot IDs, null pinned buffer fallback, and insufficient-slack fallback).
 static void test_v021_f4_f5() {
     std::printf("[v021 f4_f5]\n");
     using hydragen::v2_auto_prefix_entries;
-    using hydragen::v2_c4_coalesce_defer;
     using hydragen::v2_stage_basin_layer_qsa;
 
     // ---- F4a: auto prefix-cache-entries scaling
@@ -3272,22 +3269,7 @@ static void test_v021_f4_f5() {
     CHECK(v2_auto_prefix_entries(4, 16, true, true) == 4, "explicit 4 wins verbatim");
     CHECK(v2_auto_prefix_entries(12, 16, false, false) == 12, "fixed numeric --batch leaves entries untouched");
 
-    // ---- F4b: default-OFF env + C=4 coalescing defer decision table
-    unsetenv("HG_V021_C4_COALESCE");
-    CHECK(!hydragen::hg_v021_c4_coalesce(), "HG_V021_C4_COALESCE defaults OFF");
-    setenv("HG_V021_C4_COALESCE", "1", 1);
-    CHECK(hydragen::hg_v021_c4_coalesce(), "HG_V021_C4_COALESCE=1 turns ON");
-    unsetenv("HG_V021_C4_COALESCE");
-
-    CHECK(!v2_c4_coalesce_defer(1, 1, true, 0.0, 500, 1500), "C=1 never defers");
-    CHECK(!v2_c4_coalesce_defer(3, 0, true, 0.0, 500, 1500), "0 bulk-ready never defers");
-    CHECK(v2_c4_coalesce_defer(3, 1, false, 100.0, 500, 1500), "single arrival with >=2 decoding holds <500ms");
-    CHECK(!v2_c4_coalesce_defer(3, 1, false, 500.0, 500, 1500), "arrival hold expires at 500ms");
-    CHECK(!v2_c4_coalesce_defer(2, 2, false, 100.0, 500, 1500), "2 bulk-ready release immediately when none near-done");
-    CHECK(v2_c4_coalesce_defer(2, 2, true, 600.0, 500, 1500), "near-done wide peer holds up to 1500ms");
-    CHECK(!v2_c4_coalesce_defer(2, 2, true, 1500.0, 500, 1500), "wide hold expires at 1500ms");
-
-    // ---- F5: default-OFF env + bit-exact VRAM staging vs PCIe BasinKV reads
+    // ---- F5: default-OFF env + bit-exact pinned async VRAM staging vs PCIe BasinKV reads
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN defaults OFF");
     setenv("HG_V021_PF_STAGE_BASIN", "1", 1);
@@ -3406,18 +3388,27 @@ static void test_v021_f4_f5() {
     ref_pools.host_k_scale = basin.dev_k_scale(qsa_i);
     ref_pools.host_v_scale = basin.dev_v_scale(qsa_i);
 
-    // (a) Graceful fallback when slack_bytes is too small: returns false and leaves pools completely unchanged.
+    int32_t* h_pt_pin = nullptr;
+    CHECK(cudaHostAlloc((void**) &h_pt_pin, (size_t) n_granules * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess,
+          "f5 pinned pt host");
+
+    // (a) Graceful fallback when pinned buffer is null or slack_bytes is too small: leaves pools unchanged.
     strata::kernels::QsaAttnPools fb_pools = ref_pools;
     CHECK(!v2_stage_basin_layer_qsa(basin, kv, qsa_i, Q, pages, host_slots, n_granules, sh.page_size,
-                                    d_slack, 1024, nullptr, fb_pools),
+                                    d_slack, slack_bytes, nullptr, 0, nullptr, fb_pools),
+          "f5 null pinned pt buffer falls back cleanly");
+    CHECK(fb_pools.host_k_q == ref_pools.host_k_q && fb_pools.page_table == ref_pools.page_table,
+          "f5 null pinned fallback leaves pools untouched");
+    CHECK(!v2_stage_basin_layer_qsa(basin, kv, qsa_i, Q, pages, host_slots, n_granules, sh.page_size,
+                                    d_slack, 1024, h_pt_pin, n_granules, nullptr, fb_pools),
           "f5 insufficient slack falls back cleanly");
     CHECK(fb_pools.host_k_q == ref_pools.host_k_q && fb_pools.page_table == ref_pools.page_table,
-          "f5 fallback leaves pools untouched");
+          "f5 slack fallback leaves pools untouched");
 
-    // (b) Stage into VRAM slack and run qsa_prompt_attn_batch on both ref (PCIe) and staged (VRAM).
+    // (b) Stage into VRAM slack using pinned host pt slice and run qsa_prompt_attn_batch on both ref (PCIe) and staged (VRAM).
     strata::kernels::QsaAttnPools stg_pools = ref_pools;
     CHECK(v2_stage_basin_layer_qsa(basin, kv, qsa_i, Q, pages, host_slots, n_granules, sh.page_size,
-                                   d_slack, slack_bytes, nullptr, stg_pools),
+                                   d_slack, slack_bytes, h_pt_pin, n_granules, nullptr, stg_pools),
           "f5 stage succeeds inside 2 MiB slack");
     CHECK(stg_pools.host_k_q != ref_pools.host_k_q && stg_pools.page_table != ref_pools.page_table,
           "f5 staged pools point into VRAM slack");
@@ -3441,6 +3432,7 @@ static void test_v021_f4_f5() {
     CHECK(max_abs == 0.0f && bit_diffs == 0,
           "f5 staged vs PCIe attention must be bit-exact (max_abs=%.6e bit_diffs=%d)", max_abs, bit_diffs);
 
+    cudaFreeHost(h_pt_pin);
     cudaFree(d_q); cudaFree(d_out_ref); cudaFree(d_out_stg);
     cudaFree(d_ids); cudaFree(d_steps); cudaFree(d_pt_orig); cudaFree(d_slack);
     basin.release(h0); basin.release(h_gap); basin.release(h2);
@@ -3448,7 +3440,7 @@ static void test_v021_f4_f5() {
     CHECK(basin.close() == 0, "f5 basin leaks == 0");
     CHECK(kv.close() == 0, "f5 kv leaks == 0");
     CHECK(pool.close() == 0, "f5 pool leaks == 0");
-    OK("v0.2.1 F4a/F4b/F5 unit checks passed (F5 staged vs PCIe bit-exact 0.000e+00)");
+    OK("v0.2.1 F4a/F5 unit checks passed (F5 pinned async staged vs PCIe bit-exact 0.000e+00)");
 }
 
 int unit_tests() {

@@ -73,3 +73,13 @@ def env_int(name: str, default: int = 0) -> int:
 def env_float(name: str, default: float = 0.0) -> float:
     v = env(name)
     return float(v) if v not in (None, "") else default
+
+
+def v021_c4_coalesce() -> bool:
+    """v0.2.1 F4b: pair coalescing, delta-token COALESCE_TOKENS pricing, and bounded busy wait (default OFF)."""
+    return env_bool("HG_V021_C4_COALESCE", False)
+
+
+def v021_c4_wait_ms() -> int:
+    """v0.2.1 F4b: bounded arrival-coalescing wait in ms when HG_V021_C4_COALESCE=1 and a slot is busy."""
+    return max(0, env_int("HG_V021_C4_WAIT_MS", 25))

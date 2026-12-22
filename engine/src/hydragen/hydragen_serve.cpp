@@ -93,8 +93,6 @@ bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t ch
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
 int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto, bool explicit_set);
-bool v2_c4_coalesce_defer(int n_decoding, int n_bulk_ready, bool any_near_done_wide,
-                          double oldest_wait_ms, int64_t arrival_hold_ms, int64_t wide_hold_ms);
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168) lives with the other bulk constants
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
@@ -3201,31 +3199,17 @@ bool co_deferred(const Engine& E, const Slot& r) {
     // is exactly the split this fix removes.
     const int64_t budget = env_i64("HG_COALESCE_DEFER_TOKS", 32);
     const int64_t ms = env_i64("HG_COALESCE_DEFER_MS", 1500);
-    const bool c4_on = hg_v021_c4_coalesce();
-    const int64_t wide_budget = c4_on ? env_i64("HG_V021_C4_DEFER_TOKS", 96) : 0;
-    const int64_t arrival_ms = c4_on ? env_i64("HG_V021_C4_COALESCE_MS", 500) : 0;
-    bool any_near_done = false, any_near_done_wide = false, all_within = true;
-    int n_decoding = 0, n_bulk_ready = 0;
-    double oldest_wait_ms = 0.0;
-    const double now = now_ms();
+    bool any_near_done = false, all_within = true;
     for (const auto& p : E.slots) {
         if (!p.active) continue;
         if (p.pos >= p.prompt_tokens) {
-            ++n_decoding;
             if (p.max_new - p.produced <= budget) any_near_done = true;
-            if (c4_on && p.max_new - p.produced <= wide_budget) any_near_done_wide = true;
         } else if (p.prompt_tokens - p.pos > 256 && p.pos % E.geo.page_tokens == 0 && p.cur.empty()) {
-            ++n_bulk_ready;
             const double since = p.t_admission ? p.t_admission : p.t_start;
-            const double waited = now - since;
-            if (waited >= ms) all_within = false;
-            if (waited > oldest_wait_ms) oldest_wait_ms = waited;
+            if (now_ms() - since >= ms) all_within = false;
         }
     }
-    if (any_near_done && all_within) return true;
-    if (c4_on && v2_c4_coalesce_defer(n_decoding, n_bulk_ready, any_near_done_wide, oldest_wait_ms, arrival_ms, ms))
-        return true;
-    return false;
+    return any_near_done && all_within;
 }
 
 // §349 M3-3 (ruling 360): `announce` is v2_wave_may_announce() for the wave this chunk belongs to.  A
@@ -4009,6 +3993,7 @@ int run_spec_window_multi(Engine& E) {
     // ---- rows in CANONICAL descending-k_i order (load-bearing: the §344 spec-graph key names the
     // per-row group id by first appearance, so the C! row permutations of one k-multiset must collapse
     // to one key).
+    const double f3_spec_t0 = now_ms();
     std::vector<CompositionHook::WindowRow> wrows;
     std::vector<StepRow> srows;
     int row_of[4];
@@ -4038,6 +4023,22 @@ int run_spec_window_multi(Engine& E) {
     if (!E.ex.run(batch, StreamDeviceTable{}, st, E.err)) { std::printf("ERR run: %s\n", E.err.c_str()); return -1; }
     if (!E.hook.finish_window(wrows, E.ex.stream(), E.err)) { std::printf("ERR finish_window: %s\n", E.err.c_str()); return -1; }
     if (cudaStreamSynchronize(E.ex.stream()) != cudaSuccess) { E.err = "ex sync"; return -1; }
+    // v0.2.1 Phase 1b F3: mirror run_window's 1/C fleet_decode_ms credit for multi-slot speculative windows.
+    {
+        const double f3_spec_ms = now_ms() - f3_spec_t0;
+        if (f3_spec_ms > 0.0 && C > 0) {
+            int n_dec = 0;
+            for (int oi = 0; oi < C; ++oi)
+                if (act[pl.order[oi]]->active && act[pl.order[oi]]->admission_done) ++n_dec;
+            if (n_dec > 0) {
+                const double share_ms = f3_spec_ms / (double) n_dec;
+                for (int oi = 0; oi < C; ++oi) {
+                    Slot& sr = *act[pl.order[oi]];
+                    if (sr.active && sr.admission_done) sr.fleet_decode_ms += share_ms;
+                }
+            }
+        }
+    }
     ++E.windows;
     E.rows_total += (int64_t) wrows.size();
     E.ms_window_sum += st.ms_window;

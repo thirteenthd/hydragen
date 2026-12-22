@@ -1481,10 +1481,16 @@ private:
     int64_t pf_borrow_bytes_ = 0;    ///< the borrowed tail's bytes
     uint8_t* pf_borrow_base_ = nullptr;
     // v0.2.1 F5 (HG_V021_PF_STAGE_BASIN, default OFF): idle VRAM slack during ST_QSA (tail of the borrowed
-    // arena past kPfQsa, or p.dm when PF_BORROW=0) used to H2D-stage one QSA layer's BasinKV spilled pages.
+    // arena past kPfQsa, or p.dm when PF_BORROW=0) used to H2D-stage one QSA layer's BasinKV spilled pages,
+    // plus a persistent pinned host table buffer [n_qsa_ * pf_stage_pt_max_segs_ * pf_stage_pt_granules_]
+    // allocated in bulk_alloc (ONLY when pf_stage_basin_ is ON) and freed in bulk_free_buffers so every
+    // (qsa_i, seg_idx) slice has disjoint pinned memory for genuinely non-blocking cudaMemcpyAsync.
     bool pf_stage_basin_ = false;
     uint8_t* pf_qsa_slack_base_ = nullptr;
     int64_t pf_qsa_slack_bytes_ = 0;
+    int32_t* pf_stage_pt_host_ = nullptr;
+    int64_t pf_stage_pt_granules_ = 0;
+    int pf_stage_pt_max_segs_ = 0;
     Pf* pf_ = nullptr;
     bool tier_released_ = false;
     int64_t tier_kept_slots_ = 0;   ///< slots a partial §329 release left mapped (0 = full §325 release)          ///< bulk_open released the expert tier's physical segments (shrink(0))

@@ -4,10 +4,15 @@ and F3 (BDONE pure active_decode_ms / fleet_decode_ms / bulk_pause_ms separation
     python -m unittest serve.test_v021_fixes -v
 """
 import json
+import os
+import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
+from serve import hg_env
 from serve.frontend import ChatTemplate
 from serve.server import (
     ByteTokenizer,
@@ -168,6 +173,67 @@ class V021FixesTest(unittest.TestCase):
         self.assertAlmostEqual(combined["active_decode_ms"], 2300.0)
         self.assertAlmostEqual(combined["fleet_decode_ms"], 800.0)
         self.assertAlmostEqual(combined["bulk_pause_ms"], 3000.0)
+
+    # ---- F4b: server.py:_coalesce pair coalescing & delta-token pricing behind default-OFF HG_V021_C4_COALESCE
+    def test_f4b_c4_coalesce_delta_pricing_and_pair_bco(self):
+        def make_eng(hist_a, hist_b, follow_prompt):
+            eng = object.__new__(StrataEngine)
+            eng.slot_cv = threading.Condition()
+            eng.slot_order = [0, 1, 2, 3]
+            eng.slot_busy = [False, False, True, False]
+            eng.slot_claims = {2}
+            eng.slot_held = [list(hist_a), list(hist_b), [1, 2, 3], []]
+            eng.slot_used = [0.0, 0.0, 0.0, 0.0]
+            eng.slot_gs = 0
+            eng.arrivals = []
+            eng.engine_full = False
+            eng.full_q = []
+            follow_cancel = threading.Event()
+            eng.wait_lens = [[len(follow_prompt), time.monotonic(), True, follow_prompt, follow_cancel]]
+            sent = []
+            eng._send = sent.append
+            return eng, follow_cancel, sent
+
+        # Two 32K-history multi-turn prompts each adding 3,000 fresh delta tokens (total 35,768 > COALESCE_TOKENS=16384)
+        hist_a = [100 + (i % 97) for i in range(32768)]
+        hist_b = [200 + (i % 89) for i in range(32768)]
+        lead_prompt = hist_a + [5000 + i for i in range(3000)]
+        follow_prompt = hist_b + [9000 + i for i in range(3000)]
+        lead_cancel = threading.Event()
+
+        # (a) Default OFF (unset / "0"): does NOT coalesce (both min_reqs=3 and full len > 16384 block it)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HG_V021_C4_COALESCE", None)
+            self.assertFalse(hg_env.v021_c4_coalesce())
+            eng, fc, sent = make_eng(hist_a, hist_b, follow_prompt)
+            eng._coalesce(lead_cancel, lead_prompt)
+            self.assertEqual(sent, [])
+            self.assertIsNone(getattr(fc, "_strata_preslot", None))
+
+        with mock.patch.dict(os.environ, {"HG_V021_C4_COALESCE": "0"}, clear=False):
+            self.assertFalse(hg_env.v021_c4_coalesce())
+            eng, fc, sent = make_eng(hist_a, hist_b, follow_prompt)
+            eng._coalesce(lead_cancel, lead_prompt)
+            self.assertEqual(sent, [])
+
+        # (b) Armed (HG_V021_C4_COALESCE=1): pairs the two 32K-history / 3K-delta turns into BCO + BGEN
+        with mock.patch.dict(os.environ, {"HG_V021_C4_COALESCE": "1", "HG_V021_C4_WAIT_MS": "0"}, clear=False):
+            self.assertTrue(hg_env.v021_c4_coalesce())
+            eng, fc, sent = make_eng(hist_a, hist_b, follow_prompt)
+            eng._coalesce(lead_cancel, lead_prompt)
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0].startswith("BCO 1 "), sent[0][:32])
+            self.assertEqual(getattr(fc, "_strata_preslot", None), 1)
+            self.assertTrue(getattr(fc, "_strata_co", False))
+
+        # (c) Armed on cold prompts whose uncached deltas genuinely exceed COALESCE_TOKENS (12K + 12K > 16384): no BCO
+        cold_lead = [10 + i for i in range(12000)]
+        cold_follow = [50000 + i for i in range(12000)]
+        with mock.patch.dict(os.environ, {"HG_V021_C4_COALESCE": "1", "HG_V021_C4_WAIT_MS": "0"}, clear=False):
+            eng, fc, sent = make_eng([], [], cold_follow)
+            eng._coalesce(lead_cancel, cold_lead)
+            self.assertEqual(sent, [])
+            self.assertIsNone(getattr(fc, "_strata_preslot", None))
 
 
 if __name__ == "__main__":
