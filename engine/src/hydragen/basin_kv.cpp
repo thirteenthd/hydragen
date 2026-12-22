@@ -41,6 +41,7 @@ bool BasinKvHostArena::open(const KvPageGeometry& geo, int64_t budget_bytes, std
     for (int64_t l = 0; l < geo_.n_qsa_layers; ++l)
         for (int c = 0; c < kCompCount; ++c) {
             off_[(size_t) l * kCompCount + (size_t) c] = run;
+            if (!geo_.comp_active(c)) continue;
             run += max_pages_ * geo_.comp_stride[c];
         }
     total_bytes_ = run;
@@ -270,6 +271,7 @@ bool BasinKvHostArena::pack_layer_page(long long h, uint64_t expected_gen, int l
     if (dedup_ && (refs_[(size_t) h] == 0 || slot_gen_[(size_t) h] != expected_gen)) return false;
     int64_t off = 0;
     for (int c = 0; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c)) continue;
         const uint8_t* src = host_ + offset(layer, (KvComp) c) + (size_t) h * geo_.comp_stride[c];
         std::memcpy(dst + off, src, (size_t) geo_.comp_stride[c]);
         off += geo_.comp_stride[c];
@@ -283,6 +285,7 @@ bool BasinKvHostArena::populate_layer_page(long long h, int layer, const uint8_t
     if (dedup_ && refs_[(size_t) h] == 0) return false;        // fill a slot somebody is actually holding
     int64_t off = 0;
     for (int c = 0; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c)) continue;
         uint8_t* dst = host_ + offset(layer, (KvComp) c) + (size_t) h * geo_.comp_stride[c];
         std::memcpy(dst, src + off, (size_t) geo_.comp_stride[c]);
         off += geo_.comp_stride[c];
@@ -298,12 +301,12 @@ int64_t BasinKvHostArena::offset(int layer, KvComp comp) const {
 }
 
 void* BasinKvHostArena::dev_base(int layer, KvComp comp) const {
-    if (!on_ || layer < 0 || layer >= (int64_t) geo_.n_qsa_layers) return nullptr;
+    if (!on_ || layer < 0 || layer >= (int64_t) geo_.n_qsa_layers || !geo_.comp_active(comp)) return nullptr;
     return dev_ + offset(layer, comp);
 }
 
 void* BasinKvHostArena::host_base(int layer, KvComp comp) const {
-    if (!on_ || layer < 0 || layer >= (int64_t) geo_.n_qsa_layers) return nullptr;
+    if (!on_ || layer < 0 || layer >= (int64_t) geo_.n_qsa_layers || !geo_.comp_active(comp)) return nullptr;
     return host_ + offset(layer, comp);
 }
 
@@ -317,6 +320,7 @@ bool BasinKvHostArena::copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, 
         if (pg == kNoPage) continue;               // already host-resident or never mapped: nothing to copy
         if (!kv.is_mapped(pg)) { err = "basinkv: a spilled page's VRAM slot is not mapped"; return false; }
         for (int c = 0; c < kCompCount; ++c) {
+            if (!geo_.comp_active(c)) continue;
             const void* src = kv.comp_addr(pg, c);
             if (!src) { err = "basinkv: a component address is null"; return false; }
             uint8_t* dst = host_ + offset((int) l, (KvComp) c) + h * geo_.comp_stride[c];

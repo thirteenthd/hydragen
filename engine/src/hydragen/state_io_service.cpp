@@ -347,7 +347,7 @@ bool StateIOService::spill_checkpoint(PagedKvPool& kv, cudaStream_t compute_stre
     // from the first line to the last: every rejection below frees them, so a caller that handed blocks in
     // never frees them and never uses them again, whatever the return value says.
     auto free_hb = [&](const std::vector<uint8_t*>& v) { for (uint8_t* hb : v) std::free(hb); };
-    if (!open_ || !cfg_.enabled || !io_stream_ || !state_block || state_bytes <= 0) {
+    if (!open_ || !cfg_.enabled || !io_stream_ || state_bytes < 0 || (state_bytes > 0 && !state_block)) {
         free_hb(host_blocks); return false;
     }
     const int64_t Q = n_qsa_;
@@ -525,6 +525,7 @@ bool StateIOService::process_job(SpillJob& job) {
                 uint8_t* slot = ring_ + (int64_t) s * packed;
                 int64_t off = 0;
                 for (int c = 0; c < kCompCount; ++c) {
+                    if (!geo_.comp_active(c)) continue;
                     const void* src = kv.comp_addr(p, c);
                     if (!src || cudaMemcpyAsync(slot + off, src, (size_t) geo_.comp_stride[c],
                                                 cudaMemcpyDeviceToHost, io_stream_) != cudaSuccess) {
@@ -666,13 +667,14 @@ bool StateIOService::write_manifest_file(uint64_t key, int64_t pos_next,
     h.state_bytes = state_bytes;
     const uint64_t sum = fnv64(&h, (int64_t) sizeof h,
                                fnv64(page_keys.data(), (int64_t) page_keys.size() * 8,
-                                     fnv64(state, state_bytes)));
+                                     state_bytes > 0 ? fnv64(state, state_bytes) : 1469598103934665603ull));
     const std::string path = ckpt_file_path(key);
     // The body is keys then state: build one buffer so a single atomic write carries it.
     std::vector<uint8_t> body((size_t) (page_keys.size() * 8 + state_bytes));
     if (!page_keys.empty())
         std::memcpy(body.data(), page_keys.data(), (size_t) page_keys.size() * 8);
-    std::memcpy(body.data() + page_keys.size() * 8, state, (size_t) state_bytes);
+    if (state_bytes > 0 && state)
+        std::memcpy(body.data() + page_keys.size() * 8, state, (size_t) state_bytes);
     if (!write_atomic(path, &h, (int64_t) sizeof h, body.data(), (int64_t) body.size(),
                       &sum, (int64_t) sizeof sum))
         return false;
@@ -727,14 +729,15 @@ void StateIOService::remember_manifest(uint64_t key, int64_t pos_next,
         manifest_bytes_held_ -= (int64_t) (it->second.page_keys.size() * 8 + it->second.state.size());
         it->second.pos_next = pos_next;
         it->second.page_keys = page_keys;
-        it->second.state.assign(state, state + state_bytes);
+        if (state_bytes > 0 && state) it->second.state.assign(state, state + state_bytes);
+        else it->second.state.clear();
         manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
         return;
     }
     RamManifest m;
     m.pos_next = pos_next;
     m.page_keys = page_keys;
-    m.state.assign(state, state + state_bytes);
+    if (state_bytes > 0 && state) m.state.assign(state, state + state_bytes);
     m.seq = ++manifest_seq_;
     manifest_bytes_held_ += (int64_t) (page_keys.size() * 8 + state_bytes);
     manifests_.emplace(key, std::move(m));
@@ -803,7 +806,8 @@ bool StateIOService::read_manifest(const std::string& path, uint64_t expect_key,
         if (ok) {
             const uint64_t want = fnv64(&h, (int64_t) sizeof h,
                                         fnv64(page_keys.data(), (int64_t) page_keys.size() * 8,
-                                              fnv64(state.data(), (int64_t) state.size())));
+                                              state.empty() ? 1469598103934665603ull
+                                                            : fnv64(state.data(), (int64_t) state.size())));
             if (want != sum) ok = false;
         }
     } else {
@@ -954,6 +958,7 @@ bool StateIOService::restore_pages(PagedKvPool& kv, const Restore& r, cudaStream
         }
         bool ok = true;
         for (int c = 0; c < kCompCount && ok; ++c) {
+            if (!geo_.comp_active(c)) continue;
             ok = cudaMemcpyAsync((void*) kv.comp_addr(p, c), src + comp_off[c],
                                  (size_t) geo_.comp_stride[c], cudaMemcpyHostToDevice,
                                  dst_stream) == cudaSuccess;

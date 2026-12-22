@@ -40,11 +40,12 @@ KvPageGeometry KvPageGeometry::for_model(const strata::core::ModelGeometry& g, i
     s.page_tokens = page_tokens;
     if (g.qsa_interval <= 0) { err = "KvPageGeometry: the model has no QSA layers"; return s; }
     s.n_qsa_layers = g.n_layers / g.qsa_interval;
+    s.has_indexer = g.has_indexer();
     const int64_t kv_cells = g.n_head_kv * g.head_dim;                 // 2 x 256 = 512 values per token, PER TENSOR
     s.kv_codes_bytes = page_tokens * kv_cells * 2;                     // INT8 codes: K and V
     s.kv_scale_bytes = page_tokens * (kv_cells * 2 / 64) * 2;          // one FP16 scale per 64 values
     const int64_t idx_cells = g.idx_key_dim;                           // one pooled row per block, NOT per head
-    s.idx_key_bytes = (page_tokens / s.native_granule) * idx_cells * 2;  // FP16 rows, one per granule
+    s.idx_key_bytes = s.has_indexer ? (page_tokens / s.native_granule) * idx_cells * 2 : 0;  // FP16 rows, one per granule
     s.page_bytes = s.kv_codes_bytes + s.kv_scale_bytes + s.idx_key_bytes;
     const uint64_t G = VramPool::granularity();
     if (G == 0) { err = "KvPageGeometry: CUDA VMM is unavailable"; return s; }
@@ -54,19 +55,76 @@ KvPageGeometry KvPageGeometry::for_model(const strata::core::ModelGeometry& g, i
         err = buf;
         return s;
     }
-    // The kernel stride law, per component.  Each must divide the chunk exactly, or the arena would carry slack
-    // the kernels cannot address - refused loudly rather than silently mis-addressed.
+    // The kernel stride law, per component.  Each active component must divide the chunk exactly, or the arena
+    // would carry slack the kernels cannot address - refused loudly rather than silently mis-addressed.
     s.comp_stride[kCompK]  = page_tokens * kv_cells;                    // INT8 codes: 1 B each
     s.comp_stride[kCompV]  = page_tokens * kv_cells;
     s.comp_stride[kCompKS] = page_tokens * (kv_cells / 64) * 2;         // FP16 scales
     s.comp_stride[kCompVS] = page_tokens * (kv_cells / 64) * 2;
-    s.comp_stride[kCompIdx] = s.idx_key_bytes;
+    s.comp_stride[kCompIdx] = s.has_indexer ? s.idx_key_bytes : 0;
     s.pages_per_chunk = 0;
     for (int c = 0; c < kCompCount; ++c) {
+        if (c == kCompIdx && !s.has_indexer) {
+            s.comp_ppc[c] = 0;
+            continue;
+        }
         if (s.comp_stride[c] <= 0 || G % (uint64_t) s.comp_stride[c] != 0) {
             char buf[192];
             std::snprintf(buf, sizeof buf, "KvPageGeometry: component %d's stride (%lld B) does not divide the 2 MiB "
                                            "chunk - the kernels could not address the arena", c, (long long) s.comp_stride[c]);
+            err = buf;
+            return s;
+        }
+        s.comp_ppc[c] = (int64_t) (G / (uint64_t) s.comp_stride[c]);
+        if (c == kCompK || c == kCompV)
+            s.pages_per_chunk = s.pages_per_chunk == 0 ? s.comp_ppc[c]
+                                                       : std::min(s.pages_per_chunk, s.comp_ppc[c]);
+    }
+    return s;
+}
+
+KvPageGeometry KvPageGeometry::from_spec(const KvPageSpec& spec, std::string& err) {
+    KvPageGeometry s;
+    if (spec.page_tokens <= 0 || spec.native_granule <= 0 || spec.n_kv_layers <= 0 || spec.page_bytes <= 0) {
+        err = "KvPageGeometry::from_spec: incomplete KvPageSpec";
+        return s;
+    }
+    if (spec.page_tokens % spec.native_granule != 0) {
+        err = "KvPageGeometry::from_spec: page_tokens is not a multiple of native_granule";
+        return s;
+    }
+    s.native_granule = spec.native_granule;
+    s.page_tokens = spec.page_tokens;
+    s.n_qsa_layers = spec.n_kv_layers;
+    s.has_indexer = spec.has_indexer;
+    s.kv_codes_bytes = spec.kv_codes_bytes;
+    s.kv_scale_bytes = spec.kv_scale_bytes;
+    s.idx_key_bytes = spec.has_indexer ? spec.idx_key_bytes : 0;
+    s.page_bytes = spec.page_bytes;
+    const uint64_t G = VramPool::granularity();
+    if (G == 0) { err = "KvPageGeometry::from_spec: CUDA VMM is unavailable"; return s; }
+    if ((uint64_t) s.page_bytes > G) {
+        char buf[192];
+        std::snprintf(buf, sizeof buf, "KvPageGeometry::from_spec: a page (%lld B) exceeds the 2 MiB physical chunk",
+                      (long long) s.page_bytes);
+        err = buf;
+        return s;
+    }
+    s.comp_stride[kCompK]   = spec.kv_codes_bytes / 2;
+    s.comp_stride[kCompV]   = spec.kv_codes_bytes / 2;
+    s.comp_stride[kCompKS]  = spec.kv_scale_bytes / 2;
+    s.comp_stride[kCompVS]  = spec.kv_scale_bytes / 2;
+    s.comp_stride[kCompIdx] = spec.has_indexer ? spec.idx_key_bytes : 0;
+    s.pages_per_chunk = 0;
+    for (int c = 0; c < kCompCount; ++c) {
+        if (c == kCompIdx && !s.has_indexer) {
+            s.comp_ppc[c] = 0;
+            continue;
+        }
+        if (s.comp_stride[c] <= 0 || G % (uint64_t) s.comp_stride[c] != 0) {
+            char buf[192];
+            std::snprintf(buf, sizeof buf, "KvPageGeometry::from_spec: component %d's stride (%lld B) does not divide "
+                                           "the 2 MiB chunk", c, (long long) s.comp_stride[c]);
             err = buf;
             return s;
         }
@@ -104,10 +162,11 @@ bool PagedKvPool::open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pa
     group_slots_ = geo_.comp_ppc[kCompK];                  // the backing unit: one 2 MiB codes chunk's slots
     n_groups_ = (max_slots_per_layer_ + group_slots_ - 1) / group_slots_;
     for (int c = 0; c < kCompCount; ++c)
-        n_frac_[c] = (max_slots_per_layer_ + geo_.comp_ppc[c] - 1) / geo_.comp_ppc[c];
+        n_frac_[c] = geo_.comp_active(c) ? (max_slots_per_layer_ + geo_.comp_ppc[c] - 1) / geo_.comp_ppc[c] : 0;
     comp_ranges_.resize((size_t) geo_.n_qsa_layers * kCompCount);
     for (int64_t l = 0; l < geo_.n_qsa_layers; ++l) {
         for (int c = 0; c < kCompCount; ++c) {
+            if (!geo_.comp_active(c)) continue;
             auto r = std::make_unique<VmmRange>();
             if (!r->reserve((uint64_t) n_frac_[c] * G)) {
                 err = "PagedKvPool::open: the driver refused the arena's virtual address space";
@@ -125,7 +184,8 @@ bool PagedKvPool::open(const KvPageGeometry& geo, VramPool& pool, int64_t max_pa
     // Fractional-chunk refcounts cover the scale and indexer components (K/V chunks are whole-group and tracked
     // by group_mapped_).
     int64_t frac_per_layer = 0;
-    for (int c = 0; c < kCompCount; ++c) if (c != kCompK && c != kCompV) frac_per_layer += n_frac_[c];
+    for (int c = 0; c < kCompCount; ++c)
+        if (c != kCompK && c != kCompV && geo_.comp_active(c)) frac_per_layer += n_frac_[c];
     frac_base_ = frac_per_layer;
     frac_refs_.assign((size_t) frac_per_layer * geo_.n_qsa_layers, 0);
     next_local_.assign((size_t) geo_.n_qsa_layers, 0);
@@ -155,11 +215,13 @@ int64_t PagedKvPool::close() {
 // The fractional (scale / indexer) chunk of component `comp` covering `group`'s slots, as a global frac ordinal.
 int64_t PagedKvPool::frac_ordinal(int64_t layer, int comp, int64_t group) const {
     int64_t comp_off = 0;
-    for (int c = 0; c < comp; ++c) if (c != kCompK && c != kCompV) comp_off += n_frac_[c];
+    for (int c = 0; c < comp; ++c)
+        if (c != kCompK && c != kCompV && geo_.comp_active(c)) comp_off += n_frac_[c];
     return layer * frac_base_ + comp_off + (group * group_slots_) / geo_.comp_ppc[comp];
 }
 
 bool PagedKvPool::map_frac(int64_t layer, int comp, int64_t group) {
+    if (!geo_.comp_active(comp)) return true;
     const int64_t go = frac_ordinal(layer, comp, group);
     if (frac_refs_[go]++ > 0) return true;                       // already mapped by a sibling group
     const int64_t chunk = (group * group_slots_) / geo_.comp_ppc[comp];
@@ -174,6 +236,7 @@ bool PagedKvPool::map_frac(int64_t layer, int comp, int64_t group) {
 }
 
 void PagedKvPool::unmap_frac(int64_t layer, int comp, int64_t group) {
+    if (!geo_.comp_active(comp)) return;
     const int64_t go = frac_ordinal(layer, comp, group);
     if (frac_refs_[go] <= 0) return;
     if (--frac_refs_[go] != 0) return;                           // a sibling group still needs it
@@ -183,6 +246,7 @@ void PagedKvPool::unmap_frac(int64_t layer, int comp, int64_t group) {
 
 void PagedKvPool::unmap_group_components(int64_t layer, int64_t group) {
     for (int c = 0; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c)) continue;
         if (c == kCompK || c == kCompV)
             pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + c)], group, Consumer::Kv);
         else
@@ -207,8 +271,10 @@ bool PagedKvPool::ensure_group_backed(int64_t layer, int64_t group) {
         }
     }
     for (int c = kCompKS; c < kCompCount; ++c) {
+        if (!geo_.comp_active(c)) continue;
         if (!map_frac(layer, c, group)) {
             for (int d = kCompK; d < c; ++d) {                     // unwind what this group just mapped
+                if (!geo_.comp_active(d)) continue;
                 if (d == kCompK || d == kCompV)
                     pool_->unmap(*comp_ranges_[(size_t) (layer * kCompCount + d)], group, Consumer::Kv);
                 else
@@ -306,17 +372,19 @@ bool PagedKvPool::is_mapped(PageId id) const {
 }
 
 uint8_t* PagedKvPool::comp_addr(PageId id, int comp) const {
-    if (!open_ || id < 0 || id >= (int64_t) slot_state_.size() || comp < 0 || comp >= kCompCount) return nullptr;
+    if (!open_ || id < 0 || id >= (int64_t) slot_state_.size() || !geo_.comp_active(comp)) return nullptr;
+    const auto& r = comp_ranges_[(size_t) (layer_of(id) * kCompCount + comp)];
+    if (!r) return nullptr;
     const int64_t local = local_of(id);
     // The kernel's own addressing: slot L at L * stride inside its component's contiguous arena.
-    return comp_ranges_[(size_t) (layer_of(id) * kCompCount + comp)]->base()
-           + (uint64_t) local * (uint64_t) geo_.comp_stride[comp];
+    return r->base() + (uint64_t) local * (uint64_t) geo_.comp_stride[comp];
 }
 
 void* PagedKvPool::arena_base(int layer, KvComp comp) const {
-    if (!open_ || layer < 0 || (size_t) layer * kCompCount >= comp_ranges_.size() || comp < 0 || comp >= kCompCount)
+    if (!open_ || layer < 0 || (size_t) layer * kCompCount >= comp_ranges_.size() || !geo_.comp_active(comp))
         return nullptr;
-    return comp_ranges_[(size_t) layer * kCompCount + (size_t) comp]->base();
+    const auto& r = comp_ranges_[(size_t) layer * kCompCount + (size_t) comp];
+    return r ? r->base() : nullptr;
 }
 
 int64_t PagedKvPool::evict_cached(int64_t pages_wanted) {
@@ -414,9 +482,9 @@ int64_t PrefixRadixIndex::lookup_prefix(PagedKvPool& pool, const std::vector<int
         const uint64_t key = page_hash(parent, tokens.data() + off, P);
         // A logical page is only reusable when EVERY QSA layer's page for it is here and mapped: a partial hit
         // would hand the attention half a prefix, which is the wrong-logits failure mode in another costume.
-        PageId hit[16];
         const int64_t Q = pool.geometry().n_qsa_layers;
-        if (Q > 16) return cells;                                   // the staging is a fixed array on purpose
+        if (Q <= 0) return cells;
+        std::vector<PageId> hit((size_t) Q, kNoPage);
         bool ok = true;
         for (int64_t l = 0; l < Q; ++l) {
             Hash64PageKey k{key, (int32_t) l};
@@ -490,9 +558,9 @@ int64_t PrefixRadixIndex::prune(PagedKvPool& pool) {
 
 StreamStateBytes StreamStateBytes::for_model(const strata::core::ModelGeometry& g, bool gdn_bf16) {
     StreamStateBytes b;
-    b.n_gdn_layers = g.n_layers - g.n_layers / g.qsa_interval;        // the non-QSA layers run GDN
+    b.n_gdn_layers = g.qsa_interval > 0 ? (g.n_layers - g.n_layers / g.qsa_interval) : 0;  // the non-QSA layers run GDN
     b.state_floats_per_layer = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    b.conv_floats_per_layer = g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    b.conv_floats_per_layer = g.ssm_conv_channels * (g.ssm_d_conv > 0 ? (g.ssm_d_conv - 1) : 0);
     b.gdn_floats_per_layer = b.state_floats_per_layer + b.conv_floats_per_layer;   // session.cpp `gdn_state_floats`
     // §308: the recurrent state is BF16 by default (FP32 inner accumulation happens inside the kernels); the
     // conv history stays FP32 in both modes.  fp32 mode is the oracle/debug form, bit-identical to build-303.
@@ -502,16 +570,41 @@ StreamStateBytes StreamStateBytes::for_model(const strata::core::ModelGeometry& 
     b.conv_bytes = b.n_gdn_layers * b.conv_floats_per_layer * 4;
     b.gdn_bytes = b.state_bytes + b.conv_bytes;
     // The PLE history: the n-gram window of `hc_dim`-wide embeddings, FP32 (conversation_park_disk.cpp layout).
+    // M10-A: gated on has_hyper_connections() so non-PLE families (e.g., qwen35moe / pure-attention MoE) get 0.
     const int64_t ple_rows = 128;
-    b.ple_bytes = ple_rows * (g.hc > 0 ? g.hc : 4) * g.n_embd * 4;
+    b.ple_bytes = g.has_hyper_connections() ? (ple_rows * g.hc * g.n_embd * 4) : 0;
     b.total = b.gdn_bytes + b.ple_bytes;
+    return b;
+}
+
+StreamStateBytes StreamStateBytes::from_spec(const RuntimeGeometry& rg, const StreamStateSpec& spec) {
+    StreamStateBytes b;
+    b.n_gdn_layers = spec.n_gdn_layers;
+    b.state_floats_per_layer = rg.gdn_state_floats_per_layer;
+    b.conv_floats_per_layer = rg.gdn_conv_floats_per_layer;
+    b.gdn_floats_per_layer = b.state_floats_per_layer + b.conv_floats_per_layer;
+    b.gdn_bf16 = spec.gdn_bf16;
+    b.state_bytes = spec.state_bytes;
+    b.conv_bytes = spec.conv_bytes;
+    b.gdn_bytes = spec.gdn_bytes;
+    b.ple_bytes = spec.ple_bytes;
+    b.total = spec.total_bytes;
     return b;
 }
 
 bool StreamStatePool::open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16) {
     if (open_) { err = "StreamStatePool::open: already open"; return false; }
     bytes_ = StreamStateBytes::for_model(g, gdn_bf16);
-    if (bytes_.total <= 0) { err = "StreamStatePool::open: the model has no GDN state"; return false; }
+    if (bytes_.total < 0) { err = "StreamStatePool::open: invalid state size"; return false; }
+    pool_ = &pool;
+    open_ = true;
+    return true;
+}
+
+bool StreamStatePool::open(const RuntimeGeometry& rg, const StreamStateSpec& spec, VramPool& pool, std::string& err) {
+    if (open_) { err = "StreamStatePool::open: already open"; return false; }
+    bytes_ = StreamStateBytes::from_spec(rg, spec);
+    if (bytes_.total < 0) { err = "StreamStatePool::open: invalid StreamStateSpec"; return false; }
     pool_ = &pool;
     open_ = true;
     return true;
@@ -538,6 +631,14 @@ int64_t StreamStatePool::close() {
 StreamStatePool::Handle StreamStatePool::acquire(int64_t stream_id) {
     Handle h;
     if (!open_) return h;
+    // M10-A: pure-attention families have 0 B recurrent state (total == 0) - valid handle, 0 VRAM chunks.
+    if (bytes_.total == 0) {
+        h.stream_id = stream_id;
+        active_ranges_[stream_id] = nullptr;
+        ++active_;
+        if (active_ > peak_active_) peak_active_ = active_;
+        return h;
+    }
     const uint64_t G = VramPool::granularity();
     auto r = std::make_unique<VmmRange>();
     if (!r->reserve((uint64_t) ((bytes_.total + (int64_t) G - 1) / G) * G)) return h;
@@ -549,9 +650,9 @@ StreamStatePool::Handle StreamStatePool::acquire(int64_t stream_id) {
         return h;
     }
     h.stream_id = stream_id;
-    h.gdn_state = r->base();                                   // (n_gdn, state_floats) BF16 or FP32
-    h.gdn_conv = r->base() + (uint64_t) bytes_.state_bytes;    // (n_gdn, conv_floats) FP32, always
-    h.ple_hist = r->base() + (uint64_t) bytes_.gdn_bytes;
+    h.gdn_state = bytes_.state_bytes > 0 ? r->base() : nullptr;                                       // (n_gdn, state_floats) BF16 or FP32
+    h.gdn_conv = bytes_.conv_bytes > 0 ? (r->base() + (uint64_t) bytes_.state_bytes) : nullptr;       // (n_gdn, conv_floats) FP32, always
+    h.ple_hist = bytes_.ple_bytes > 0 ? (r->base() + (uint64_t) bytes_.gdn_bytes) : nullptr;
     h.chunks = need;
     active_ranges_[stream_id] = std::move(r);      // the range outlives the handle; release() unmaps exactly it
     ++active_;
@@ -562,8 +663,9 @@ StreamStatePool::Handle StreamStatePool::acquire(int64_t stream_id) {
 bool StreamStatePool::release(Handle& h) {
     if (!open_ || h.stream_id < 0) return false;
     auto it = active_ranges_.find(h.stream_id);
-    if (it == active_ranges_.end() || !it->second) return false;
-    for (int64_t i = 0; i < it->second->chunks(); ++i) pool_->unmap(*it->second, i, Consumer::StreamState);
+    if (it == active_ranges_.end()) return false;
+    if (it->second)
+        for (int64_t i = 0; i < it->second->chunks(); ++i) pool_->unmap(*it->second, i, Consumer::StreamState);
     active_ranges_.erase(it);
     h = Handle{};
     --active_;
@@ -572,15 +674,23 @@ bool StreamStatePool::release(Handle& h) {
 
 int64_t StreamStatePool::save_checkpoint(uint64_t node_key, const Handle& h, void* /*stream*/) {
     if (!open_ || h.stream_id < 0) return -1;
+    if (bytes_.total == 0) {
+        auto& slot = checkpoints_[node_key];
+        slot.range.reset();
+        slot.refs = 1;
+        return 0;
+    }
     auto r = std::make_unique<VmmRange>();
     const uint64_t G = VramPool::granularity();
     if (!r->reserve((uint64_t) ((bytes_.total + (int64_t) G - 1) / G) * G)) return -1;
     if (!pool_->map_range(*r, 0, r->chunks(), Consumer::StreamState)) return -1;
-    if (cudaMemcpy(r->base(), h.gdn_state, (size_t) bytes_.gdn_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+    if (bytes_.gdn_bytes > 0 &&
+        cudaMemcpy(r->base(), h.gdn_state, (size_t) bytes_.gdn_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
         for (int64_t i = 0; i < r->chunks(); ++i) pool_->unmap(*r, i, Consumer::StreamState);
         return -1;
     }
-    if (cudaMemcpy(r->base() + (uint64_t) bytes_.gdn_bytes, h.ple_hist, (size_t) bytes_.ple_bytes,
+    if (bytes_.ple_bytes > 0 &&
+        cudaMemcpy(r->base() + (uint64_t) bytes_.gdn_bytes, h.ple_hist, (size_t) bytes_.ple_bytes,
                    cudaMemcpyDeviceToDevice) != cudaSuccess) {
         for (int64_t i = 0; i < r->chunks(); ++i) pool_->unmap(*r, i, Consumer::StreamState);
         return -1;
@@ -596,10 +706,14 @@ int64_t StreamStatePool::save_checkpoint(uint64_t node_key, const Handle& h, voi
 int64_t StreamStatePool::load_checkpoint(uint64_t node_key, Handle& h, void* /*stream*/) const {
     if (!open_ || h.stream_id < 0) return -1;
     auto it = checkpoints_.find(node_key);
-    if (it == checkpoints_.end() || !it->second.range) return -1;
-    if (cudaMemcpy(h.gdn_state, it->second.range->base(), (size_t) bytes_.gdn_bytes, cudaMemcpyDeviceToDevice)
+    if (it == checkpoints_.end()) return -1;
+    if (bytes_.total == 0) return 0;
+    if (!it->second.range) return -1;
+    if (bytes_.gdn_bytes > 0 &&
+        cudaMemcpy(h.gdn_state, it->second.range->base(), (size_t) bytes_.gdn_bytes, cudaMemcpyDeviceToDevice)
             != cudaSuccess) return -1;
-    if (cudaMemcpy(h.ple_hist, it->second.range->base() + (uint64_t) bytes_.gdn_bytes, (size_t) bytes_.ple_bytes,
+    if (bytes_.ple_bytes > 0 &&
+        cudaMemcpy(h.ple_hist, it->second.range->base() + (uint64_t) bytes_.gdn_bytes, (size_t) bytes_.ple_bytes,
                    cudaMemcpyDeviceToDevice) != cudaSuccess) return -1;
     return 0;
 }

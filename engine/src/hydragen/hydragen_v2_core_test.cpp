@@ -3752,6 +3752,188 @@ static void test_m12_layer_schedule() {
        "invalid segments rejected");
 }
 
+// v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)
+// and batched async pinned page-table uploads (PinnedPageTableStaging + fill_page_tables_host).
+static void test_m10_runtime_and_update_pages() {
+    sync_check("[m10 update_pages]");
+    std::printf("[m10 update_pages]\n");
+    std::string err;
+
+    // 1. Qwen3.5-MoE (has_indexer == false) + pure-attention MoE (StreamStateSpec::total_bytes == 0)
+    strata::core::ModelGeometry g_pure = kCompiledGeometry;
+    g_pure.family = strata::ModelFamily::Qwen35Moe;
+    g_pure.n_layers = 4;
+    g_pure.qsa_interval = 1;       // pure attention -> n_gdn_layers == 0
+    g_pure.hc = 0;
+    g_pure.hc_lr = 0;
+    g_pure.idx_q_heads = 0;
+    g_pure.idx_key_dim = 0;
+    auto adapter = ArchAdapterRegistry::create_for_arch("qwen35moe");
+    CHECK(adapter != nullptr, "ArchAdapterRegistry::create_for_arch(qwen35moe) returned null");
+    RuntimeGeometry rg;
+    CHECK(adapter->derive_geometry(g_pure, rg, err), "derive_geometry(qwen35moe pure-attn): %s", err.c_str());
+    CHECK(!rg.has_indexer && !rg.has_hc && !rg.has_ple && rg.n_gdn_layers == 0 && rg.n_kv_layers == 4,
+          "pure-attn RuntimeGeometry flags mismatch");
+    const KvPageSpec kv_spec = adapter->kv_page_spec(rg, 64, err);
+    CHECK(err.empty() && !kv_spec.has_indexer && kv_spec.idx_key_bytes == 0 && kv_spec.vmm_2mib_aligned(),
+          "qwen35moe kv_page_spec failed: %s", err.c_str());
+    const KvPageGeometry geo_noidx = KvPageGeometry::from_spec(kv_spec, err);
+    CHECK(err.empty() && !geo_noidx.has_indexer && !geo_noidx.comp_active(kCompIdx) && geo_noidx.comp_active(kCompK),
+          "KvPageGeometry::from_spec(!has_indexer) failed: %s", err.c_str());
+    const StreamStateSpec ss_spec = adapter->stream_state_spec(rg, true);
+    CHECK(!ss_spec.has_recurrent_state() && ss_spec.total_bytes == 0, "pure-attn StreamStateSpec != 0 B");
+
+    VramPool pool;
+    CHECK(pool.open(128 * MiB, 0, err), "pool.open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo_noidx, pool, 128, err), "kv.open(!has_indexer): %s", err.c_str());
+    for (int l = 0; l < 4; ++l) {
+        CHECK(kv.arena_base(l, kCompK) != nullptr && kv.arena_base(l, kCompV) != nullptr, "K/V base null");
+        CHECK(kv.arena_base(l, kCompIdx) == nullptr, "kCompIdx base non-null when !has_indexer");
+    }
+    StreamStatePool states;
+    CHECK(states.open(rg, ss_spec, pool, err), "states.open(total==0): %s", err.c_str());
+    const int64_t chunks_before = pool.stats().mapped_chunks;
+    auto h0 = states.acquire(42);
+    CHECK(h0.stream_id == 42 && h0.chunks == 0 && h0.gdn_state == nullptr && h0.ple_hist == nullptr,
+          "acquire(total==0) allocated chunks or invalid handle");
+    CHECK(pool.stats().mapped_chunks == chunks_before, "acquire(total==0) mapped VRAM chunks");
+    CHECK(states.save_checkpoint(0x1234ull, h0, nullptr) == 0, "save_checkpoint(total==0) failed");
+    CHECK(states.load_checkpoint(0x1234ull, h0, nullptr) == 0, "load_checkpoint(total==0) failed");
+    CHECK(states.drop_checkpoint(0x1234ull) == 1, "drop_checkpoint(total==0) failed");
+    CHECK(states.release(h0) && states.active() == 0, "release(total==0) failed");
+
+    // BasinKV + StateIOService with !has_indexer and state_bytes == 0
+    BasinKvHostArena basin;
+    CHECK(basin.open(geo_noidx, 8 * MiB, err, true), "basin.open(!has_indexer): %s", err.c_str());
+    CHECK(basin.dev_idx(0) == nullptr && basin.dev_k_q(0) != nullptr, "basin dev_idx not null when !has_indexer");
+    std::vector<PageId> pages(4);
+    for (int l = 0; l < 4; ++l) {
+        pages[(size_t) l] = kv.alloc_page(l);
+        CHECK(pages[(size_t) l] != kNoPage && kv.comp_addr(pages[(size_t) l], kCompIdx) == nullptr,
+              "alloc_page(!has_indexer)");
+        std::vector<uint8_t> pat((size_t) geo_noidx.comp_stride[kCompK], (uint8_t) (0x30 + l));
+        CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) l], kCompK), pat.data(), pat.size(),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "seed K page");
+    }
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create non-blocking stream");
+    long long bh = basin.alloc();
+    CHECK(bh >= 0, "basin.alloc");
+    CHECK(basin.copy_page_from_kv(kv, pages.data(), bh, (void*) st, err), "basin copy(!has_indexer): %s", err.c_str());
+    std::vector<uint8_t> packed((size_t) geo_noidx.page_bytes, 0);
+    CHECK(basin.pack_layer_page(bh, basin.slot_gen(bh), 0, packed.data()), "pack_layer_page(!has_indexer)");
+    CHECK(packed[0] == 0x30 && packed[(size_t) geo_noidx.comp_stride[kCompK] - 1] == 0x30, "packed K mismatch");
+    basin.release(bh);
+
+    StateIOService sio;
+    StateIOService::Config sc;
+    sc.enabled = true;
+    sc.host_budget_bytes = 8 * MiB;
+    sc.park_min_tokens = 64;
+    CHECK(sio.open(geo_noidx, sc, err), "sio.open(!has_indexer): %s", err.c_str());
+    std::vector<int32_t> toks = make_tokens(64, 9090);
+    const uint64_t pkey = PrefixRadixIndex::seal_key(0, toks.data(), 64);
+    std::vector<uint64_t> pkeys(4, pkey);
+    CHECK(sio.spill_checkpoint(kv, st, pages, pkeys, 64, nullptr, 0, false, 64),
+          "spill_checkpoint(state_bytes==0, !has_indexer) failed");
+    sio.drain();
+    auto ret = sio.take_retired();
+    for (PageId p : ret.pages) kv.release_page(p);
+    StateIOService::Restore rst;
+    CHECK(sio.lookup_prefix(toks, 64, rst) && rst.logical_pages == 1 && rst.state_block.empty(),
+          "lookup_prefix(state_bytes==0) failed");
+    std::vector<PageId> restored;
+    CHECK(sio.restore_pages(kv, rst, st, restored) && restored.size() == 4, "restore_pages(!has_indexer) failed");
+    std::vector<uint8_t> back((size_t) geo_noidx.comp_stride[kCompK], 0);
+    CHECK(cudaMemcpy(back.data(), kv.comp_addr(restored[0], kCompK), back.size(),
+                     cudaMemcpyDeviceToHost) == cudaSuccess, "readback restored K");
+    CHECK(back[0] == 0x30 && back.back() == 0x30, "restored K content mismatch");
+    for (PageId p : restored) kv.release_page(p);
+    for (PageId p : pages) kv.release_page(p);
+    sio.close();
+    CHECK(basin.close() == 0, "basin leaks");
+    CHECK(states.close() == 0, "states leaks");
+    CHECK(kv.close() == 0, "kv leaks");
+
+    // 2. Batched async pinned page-table uploads (PinnedPageTableStaging + fill_page_tables_host)
+    const KvPageGeometry geo_q4 = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "geo_q4: %s", err.c_str());
+    PagedKvPool kv2;
+    CHECK(kv2.open(geo_q4, pool, 64, err), "kv2.open: %s", err.c_str());
+    const int64_t Q = geo_q4.n_qsa_layers;
+    const int64_t gpp = geo_q4.page_tokens / geo_q4.native_granule;  // 16
+    const int64_t granules = 128;
+    const int64_t slot_slots = 10;
+    const size_t total_elems = (size_t) Q * (size_t) (granules + slot_slots);
+    std::vector<PageId> lp((size_t) (3 * Q));
+    for (int64_t i = 0; i < 3; ++i)
+        for (int64_t q = 0; q < Q; ++q) {
+            lp[(size_t) (i * Q + q)] = kv2.alloc_page((int) q);
+            CHECK(lp[(size_t) (i * Q + q)] != kNoPage, "alloc page %lld/%lld", (long long) i, (long long) q);
+        }
+    int32_t* tables_dev = nullptr;
+    CHECK(cudaMalloc((void**) &tables_dev, total_elems * sizeof(int32_t)) == cudaSuccess, "cudaMalloc tables_dev");
+    PinnedPageTableStaging stage;
+    CHECK(stage.ensure(total_elems, err), "stage.ensure: %s", err.c_str());
+
+    // Pass A: pure VRAM pages uploaded in ONE cudaMemcpyAsync on non-blocking stream `st`
+    fill_page_tables_host(stage.host, Q, granules, slot_slots, gpp, kv2, lp, nullptr);
+    CHECK(stage.upload_async(tables_dev, total_elems, st, err), "upload_async A: %s", err.c_str());
+    CHECK(stage.uploads == 1 && stage.pending_event() != nullptr, "upload A tracking");
+    std::vector<int32_t> readback(total_elems, -999);
+    CHECK(cudaMemcpyAsync(readback.data(), tables_dev, total_elems * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, st) == cudaSuccess, "readback A");
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync A");
+    for (int64_t q = 0; q < Q; ++q) {
+        const int32_t* gt = readback.data() + (size_t) q * (size_t) granules;
+        const int32_t* stab = readback.data() + (size_t) Q * (size_t) granules + (size_t) q * (size_t) slot_slots;
+        for (int64_t i = 0; i < 3; ++i) {
+            const int32_t slot = (int32_t) kv2.slot_local(lp[(size_t) (i * Q + q)]);
+            CHECK(stab[i] == slot, "A slot_tab[%lld][%lld] = %d want %d", (long long) q, (long long) i, stab[i], slot);
+            for (int64_t g = 0; g < gpp; ++g)
+                CHECK(gt[i * gpp + g] == slot * (int32_t) gpp + (int32_t) g, "A gt mismatch");
+        }
+        CHECK(stab[3] == -1 && gt[3 * gpp] == -1, "A tail not -1");
+    }
+
+    // Pass B: mixed VRAM + BasinKV host slots reusing the same pinned buffer after event sync
+    std::vector<int32_t> hslots = {7, -1, 13};
+    std::vector<PageId> lp_b = lp;
+    for (int64_t q = 0; q < Q; ++q) {
+        lp_b[(size_t) (0 * Q + q)] = kNoPage;
+        lp_b[(size_t) (2 * Q + q)] = kNoPage;
+    }
+    CHECK(stage.wait_idle(err), "stage.wait_idle: %s", err.c_str());
+    fill_page_tables_host(stage.host, Q, granules, slot_slots, gpp, kv2, lp_b, &hslots);
+    CHECK(stage.upload_async(tables_dev, total_elems, st, err), "upload_async B: %s", err.c_str());
+    CHECK(stage.uploads == 2, "upload B count");
+    CHECK(cudaMemcpyAsync(readback.data(), tables_dev, total_elems * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, st) == cudaSuccess, "readback B");
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync B");
+    for (int64_t q = 0; q < Q; ++q) {
+        const int32_t* gt = readback.data() + (size_t) q * (size_t) granules;
+        const int32_t* stab = readback.data() + (size_t) Q * (size_t) granules + (size_t) q * (size_t) slot_slots;
+        CHECK(stab[0] == -(7 + 2), "B host slot 0 encoding");
+        CHECK(stab[2] == -(13 + 2), "B host slot 2 encoding");
+        const int32_t s1 = (int32_t) kv2.slot_local(lp_b[(size_t) (1 * Q + q)]);
+        CHECK(stab[1] == s1, "B VRAM slot 1 encoding");
+        for (int64_t g = 0; g < gpp; ++g) {
+            CHECK(gt[0 * gpp + g] == -((7 * (int32_t) gpp + (int32_t) g) + 2), "B host gt[0]");
+            CHECK(gt[1 * gpp + g] == s1 * (int32_t) gpp + (int32_t) g, "B VRAM gt[1]");
+            CHECK(gt[2 * gpp + g] == -((13 * (int32_t) gpp + (int32_t) g) + 2), "B host gt[2]");
+        }
+    }
+
+    stage.close();
+    cudaFree(tables_dev);
+    cudaStreamDestroy(st);
+    for (PageId p : lp) kv2.release_page(p);
+    CHECK(kv2.close() == 0, "kv2 leaks");
+    pool.close();
+    OK("M10-A1: has_indexer=false + StreamStateSpec total=0 + batched async pinned update_pages/basin verified");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3789,6 +3971,7 @@ int unit_tests() {
     test_v021_f4_f5();
     test_m10_arch_adapter();
     test_m12_layer_schedule();
+    test_m10_runtime_and_update_pages();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

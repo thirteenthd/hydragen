@@ -50,18 +50,36 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     if (loaded_) { err = "ModelCore::open: already loaded"; return false; }
     if (cfg.native_shards.empty()) { err = "ModelCore::open: no model shards given"; return false; }
 
-    // ---- 0. geometry, from the model file itself ----------------------------------------------
-    // A model of another shape must be refused by name here; every kernel downstream pins these numbers.
+    // ---- 0. geometry & architecture adapter, from the model file itself -----------------------
+    // M10-A: resolve the IModelArchAdapter and RuntimeGeometry ONCE at load time (zero-tax law).
+    std::string general_arch;
     try {
         strata::GgufFile f(cfg.native_shards[0]);
         const std::string gerr = strata::read_geometry(f, g_);
         if (!gerr.empty()) { err = "ModelCore: geometry: " + gerr; return false; }
+        if (const strata::MetaValue* v = f.get("general.architecture")) general_arch = v->s;
     } catch (const std::exception& e) {
         err = std::string("ModelCore: cannot read the model header ") + cfg.native_shards[0] + ": " + e.what();
         return false;
     }
     const std::string unsup = strata::geometry_unsupported(g_);
     if (!unsup.empty()) { err = "ModelCore: unsupported geometry: " + unsup; return false; }
+    adapter_ = ArchAdapterRegistry::create_for_arch(general_arch);
+    if (!adapter_) {
+        const ArchFamily fam = g_.family == strata::ModelFamily::Qwen4Exp ? ArchFamily::kQwen4Exp
+                             : g_.family == strata::ModelFamily::Qwen35Moe ? ArchFamily::kQwen35Moe
+                             : ArchFamily::kUnknown;
+        adapter_ = ArchAdapterRegistry::create(fam);
+    }
+    if (!adapter_) {
+        err = "ModelCore: no IModelArchAdapter registered for architecture '" + general_arch + "'";
+        return false;
+    }
+    if (!adapter_->derive_geometry(g_, rg_, err)) {
+        err = "ModelCore: adapter derive_geometry: " + err;
+        adapter_.reset();
+        return false;
+    }
 
     // ---- 1. the expert layout, then the dense weights ---------------------------------------
     // The layout comes first because the skip set depends on it: a native pack (native_experts.txt) keeps each
@@ -530,6 +548,8 @@ void ModelCore::close() {
     if (weight_arena_) { cudaFree(weight_arena_); weight_arena_ = nullptr; }
     weight_arena_bytes_ = 0;
     fixed_bytes_ = 0;
+    adapter_.reset();
+    rg_ = RuntimeGeometry{};
     loaded_ = false;
 }
 

@@ -104,6 +104,33 @@ inline cudaError_t hg_query_take(cudaError_t q) {
     return q;
 }
 
+/// M10-A: persistent pinned host staging + event-synchronized single-H2D uploader for per-stream QSA page tables
+/// (`page_table` + `slot_tab` across all KV layers).  Replaces the 24x legacy stream-0 synchronous `cudaMemcpy`
+/// calls in `CompositionHook::update_pages` / `update_pages_basin` with ONE `cudaMemcpyAsync` on the execution
+/// stream.  Zero-tax: allocated once per hook (lazy-grown if max_cells increases), freed in `close()`.
+struct PinnedPageTableStaging {
+    int32_t* host = nullptr;
+    size_t cap = 0;                 ///< capacity in int32_t elements
+    cudaEvent_t ev = nullptr;       ///< disable-timing event recorded after each async H2D
+    bool pending = false;           ///< true while a prior async H2D may still be reading `host`
+    int64_t uploads = 0;            ///< total batched async uploads issued (census / unit tests)
+
+    bool ensure(size_t elems, std::string& err);
+    bool wait_idle(std::string& err);
+    bool upload_async(int32_t* dst_dev, size_t elems, cudaStream_t stream, std::string& err);
+    cudaEvent_t pending_event() const { return pending ? ev : nullptr; }
+    void close();
+};
+
+/// M10-A: pure host-side page-table layout filler shared by `update_pages`, `update_pages_basin`, and unit tests.
+/// Layout of contiguous buffer `dst` (`n_qsa * (granules + slot_slots)` int32_t elements):
+///   [0 .. n_qsa * granules)                          -> per-layer granule page_tables (`QsaState::page_table`)
+///   [n_qsa * granules .. n_qsa * (granules + slots)) -> per-layer page slot_tabs (`StreamCtx::slot_tab`)
+/// When `host_slots != nullptr`, entries with `host_slots[i] >= 0` use the §372 BasinKV negative encoding.
+void fill_page_tables_host(int32_t* dst, int64_t n_qsa, int64_t granules, int64_t slot_slots, int64_t gpp,
+                           const PagedKvPool& kv, const std::vector<PageId>& pages,
+                           const std::vector<int32_t>* host_slots = nullptr);
+
 class CompositionHook : public LayerHook {
     // §351 (351 M5-A2): forward declaration only.  Config::shared_streams borrows a map of these, and the
     // definition stays private below (composition.hpp: StreamCtx) - a caller outside the class can take a
@@ -207,7 +234,15 @@ public:
     /// grows.  A stream that has not run yet passes an empty list and a fresh state handle.
     bool bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err);
     void unbind_stream(int64_t stream_id);
-    bool update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err);
+    /// M10-A: bind the execution stream used by batched async `update_pages` / `update_pages_basin` uploads.
+    /// Null keeps synchronous stream-0 ordering for standalone callers/tests that do not pass an explicit stream.
+    void set_exec_stream(cudaStream_t s) { table_stream_ = s; }
+    /// M10-A: non-null when an async page-table H2D is pending on `table_stream_` so secondary non-blocking
+    /// streams (e.g., ping-pong lane B) can issue `cudaStreamWaitEvent(sB, ev, 0)` without host blocking.
+    cudaEvent_t table_upload_event() const { return table_stage_.pending_event(); }
+    int64_t page_table_uploads() const { return table_stage_.uploads; }
+    bool update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err,
+                      cudaStream_t stream = nullptr);
     /// §353 M2-B BasinKV: the spilled-page form of `update_pages`.  `pages` is the same per-QSA-layer
     /// interleaved logical list, carrying `kNoPage` where a page has moved to the host arena; `host_slots[i]`
     /// >= 0 says logical page i lives in BasinKV host slot `host_slots[i]`, whose table entries are encoded
@@ -216,7 +251,8 @@ public:
     /// `update_pages` does; it is only ever called when an arena is wired, and the spill rewrites these
     /// tables OUTSIDE the captured graph, so no graph is re-captured and no spin node enters it.
     bool update_pages_basin(int64_t stream_id, const std::vector<PageId>& pages,
-                            const std::vector<int32_t>& host_slots, std::string& err);
+                            const std::vector<int32_t>& host_slots, std::string& err,
+                            cudaStream_t stream = nullptr);
     /// §353 M2-B BasinKV: wire (or unwire) the mapped-pinned host arenas.  Null is the shipped posture: the
     /// hook allocates nothing, its pools' host fields stay null, and `update_pages_basin` is never called.
     void set_basin_kv(BasinKvHostArena* arena) { basin_ = arena; }
@@ -882,7 +918,9 @@ private:
         // per-QSA-layer states, wired onto the paged arenas
         std::vector<strata::core::QsaState> qsa;
         std::vector<int64_t> qsa_layers;        ///< the layer index behind each QsaState
-        std::vector<int32_t*> slot_tab;         ///< per QSA ordinal: 64-cell page -> SLOT id (-1: absent)
+        int32_t* tables_dev = nullptr;          ///< M10-A: single contiguous device block for all page_table + slot_tab
+        int64_t tables_granules = 0;            ///< per-layer granule count inside tables_dev
+        std::vector<int32_t*> slot_tab;         ///< per QSA ordinal: sub-slices inside tables_dev (64-cell page -> slot)
         int64_t slot_slots = 0;
         /// §353 M2-B BasinKV: how many of this stream's logical pages currently live in the host arena.  Set by
         /// `update_pages_basin` and cleared by `update_pages`, so it is exactly the count of `<= -2` entries the
@@ -968,6 +1006,8 @@ private:
     PagedKvPool* kv_ = nullptr;
     StreamStatePool* states_ = nullptr;
     BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
+    PinnedPageTableStaging table_stage_{}; // M10-A: persistent pinned staging for batched async update_pages
+    cudaStream_t table_stream_ = nullptr;  // M10-A: execution stream bound via set_exec_stream()
     unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
     unsigned long long* basin_idx_reads_ = nullptr;  // §375 (2): probe-only indexer host-hit counter
     /// §385 (Option D): this hook's decode graphs have already been rebuilt HOST=true.  False until the arena's
