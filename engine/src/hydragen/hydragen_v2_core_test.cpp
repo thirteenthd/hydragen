@@ -19,6 +19,7 @@
 #include "hydragen/v2_kernels.hpp"
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -68,6 +69,13 @@ int64_t v2_pf_borrow_want_open(int64_t want_open, int64_t tier_bytes);
 bool v2_bulk_kv_chunk_trip(int64_t active_non_hold, int64_t free_mib, int64_t chunk_kv_mib);
 int64_t v2_auto_admit_min_tier_mib(int64_t boot_tier_mib);
 int64_t v2_auto_admit_floor(int64_t boot_tier_mib, int64_t env_mib, bool env_set);
+int64_t v2_auto_prefix_entries(int64_t cur, int64_t batch_slots, bool batch_auto, bool explicit_set);
+bool v2_c4_coalesce_defer(int n_decoding, int n_bulk_ready, bool any_near_done_wide,
+                          double oldest_wait_ms, int64_t arrival_hold_ms, int64_t wide_hold_ms);
+bool v2_stage_basin_layer_qsa(const BasinKvHostArena& basin, const PagedKvPool& kv, int qsa_i, int64_t n_qsa,
+                              const std::vector<PageId>& pages_seen, const std::vector<int32_t>& host_slots,
+                              int64_t n_granules, int64_t page_size, uint8_t* slack_base, int64_t slack_bytes,
+                              cudaStream_t s, strata::kernels::QsaAttnPools& pools);
 int64_t v2_default_prefill_chunk();   // §472 fix 1: the omitted-flag default (7168)
 bool v2_total_is_12gib(size_t total_b);                                  // §472 fix 3: the 12 GB restore pre-check
 bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, int64_t driver_free_mib);
@@ -3243,6 +3251,206 @@ static void test_m6win4_pool_threads() {
        "verbatim, explicit counts verbatim");
 }
 
+// v0.2.1 F4a / F4b / F5 unit tests:
+//  - F4a: v2_auto_prefix_entries scaling under --batch auto vs explicit CLI/env vs fixed --batch N
+//  - F4b: HG_V021_C4_COALESCE default-OFF + v2_c4_coalesce_defer wave decision table
+//  - F5:  HG_V021_PF_STAGE_BASIN default-OFF + bit-exact (0.000e+00) qsa_prompt_attn_batch comparison
+//         between unstaged PCIe BasinKV reads and v2_stage_basin_layer_qsa VRAM staging (including
+//         non-contiguous host slot IDs and graceful fallback when slack_bytes is insufficient).
+static void test_v021_f4_f5() {
+    std::printf("[v021 f4_f5]\n");
+    using hydragen::v2_auto_prefix_entries;
+    using hydragen::v2_c4_coalesce_defer;
+    using hydragen::v2_stage_basin_layer_qsa;
+
+    // ---- F4a: auto prefix-cache-entries scaling
+    CHECK(v2_auto_prefix_entries(12, 16, true, false) == 16, "--batch auto T=16 scales 12 -> 16");
+    CHECK(v2_auto_prefix_entries(12, 24, true, false) == 24, "--batch auto T=24 scales 12 -> 24");
+    CHECK(v2_auto_prefix_entries(12, 8, true, false) == 16, "--batch auto floor is >= 16");
+    CHECK(v2_auto_prefix_entries(20, 16, true, false) == 20, "--batch auto preserves higher default");
+    CHECK(v2_auto_prefix_entries(12, 16, true, true) == 12, "explicit CLI/env wins verbatim");
+    CHECK(v2_auto_prefix_entries(4, 16, true, true) == 4, "explicit 4 wins verbatim");
+    CHECK(v2_auto_prefix_entries(12, 16, false, false) == 12, "fixed numeric --batch leaves entries untouched");
+
+    // ---- F4b: default-OFF env + C=4 coalescing defer decision table
+    unsetenv("HG_V021_C4_COALESCE");
+    CHECK(!hydragen::hg_v021_c4_coalesce(), "HG_V021_C4_COALESCE defaults OFF");
+    setenv("HG_V021_C4_COALESCE", "1", 1);
+    CHECK(hydragen::hg_v021_c4_coalesce(), "HG_V021_C4_COALESCE=1 turns ON");
+    unsetenv("HG_V021_C4_COALESCE");
+
+    CHECK(!v2_c4_coalesce_defer(1, 1, true, 0.0, 500, 1500), "C=1 never defers");
+    CHECK(!v2_c4_coalesce_defer(3, 0, true, 0.0, 500, 1500), "0 bulk-ready never defers");
+    CHECK(v2_c4_coalesce_defer(3, 1, false, 100.0, 500, 1500), "single arrival with >=2 decoding holds <500ms");
+    CHECK(!v2_c4_coalesce_defer(3, 1, false, 500.0, 500, 1500), "arrival hold expires at 500ms");
+    CHECK(!v2_c4_coalesce_defer(2, 2, false, 100.0, 500, 1500), "2 bulk-ready release immediately when none near-done");
+    CHECK(v2_c4_coalesce_defer(2, 2, true, 600.0, 500, 1500), "near-done wide peer holds up to 1500ms");
+    CHECK(!v2_c4_coalesce_defer(2, 2, true, 1500.0, 500, 1500), "wide hold expires at 1500ms");
+
+    // ---- F5: default-OFF env + bit-exact VRAM staging vs PCIe BasinKV reads
+    unsetenv("HG_V021_PF_STAGE_BASIN");
+    CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN defaults OFF");
+    setenv("HG_V021_PF_STAGE_BASIN", "1", 1);
+    CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=1 turns ON");
+    unsetenv("HG_V021_PF_STAGE_BASIN");
+
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "f5 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t NL = 4;                  // 4 logical pages = 256 tokens (pages 0,2 spilled non-contiguously; 1,3 in VRAM)
+    const int qsa_i = 0;
+    const strata::kernels::QsaShapes sh = strata::kernels::qsa_real_shapes();
+    const int64_t gpp = geo.page_tokens / sh.page_size;   // 64 / 4 = 16 granules per logical page
+    const int64_t n_granules = NL * gpp;                  // 64 granules
+
+    VramPool pool;
+    CHECK(pool.open(64ll << 20, 0, err), "f5 vram pool: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 1024, err), "f5 kv pool: %s", err.c_str());
+    BasinKvHostArena basin;
+    CHECK(basin.open(geo, 16 * geo.page_bytes * Q, err, true), "f5 basin open: %s", err.c_str());
+
+    // Allocate 4 logical pages in VRAM and fill layer qsa_i with deterministic non-zero INT8 K/V and FP16 scales.
+    std::vector<PageId> pages((size_t) NL * (size_t) Q, kNoPage);
+    std::vector<int32_t> host_slots((size_t) NL, -1);
+    std::mt19937 rng(0x2021F5u);
+    for (int64_t i = 0; i < NL; ++i) {
+        const PageId p = kv.alloc_page(qsa_i);
+        CHECK(p != kNoPage, "f5 alloc page %lld", (long long) i);
+        pages[(size_t) i * (size_t) Q + (size_t) qsa_i] = p;
+        // Fill K and V with deterministic int8 in [-60, 60]
+        for (int comp : {kCompK, kCompV}) {
+            std::vector<int8_t> buf((size_t) geo.comp_stride[comp]);
+            for (size_t j = 0; j < buf.size(); ++j)
+                buf[j] = (int8_t) ((int) (rng() % 121) - 60);
+            CHECK(cudaMemcpy(kv.comp_addr(p, comp), buf.data(), buf.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "f5 fill kv comp");
+        }
+        // Fill KS and VS with valid positive FP16 scales (0x3800 = 0.5, 0x3400 = 0.25)
+        for (int comp : {kCompKS, kCompVS}) {
+            std::vector<uint16_t> sbuf((size_t) geo.comp_stride[comp] / 2);
+            for (size_t j = 0; j < sbuf.size(); ++j)
+                sbuf[j] = (j & 1) ? 0x3800u : 0x3400u;
+            CHECK(cudaMemcpy(kv.comp_addr(p, comp), sbuf.data(), sbuf.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess,
+                  "f5 fill scale comp");
+        }
+    }
+
+    // Spill logical pages 0 and 2 into non-contiguous BasinKV slots (allocate dummy slot in between to force a gap!).
+    const long long h0 = basin.alloc();
+    const long long h_gap = basin.alloc();
+    const long long h2 = basin.alloc();
+    CHECK(h0 >= 0 && h_gap >= 0 && h2 > h0 + 1, "f5 non-contiguous host slots (%lld, %lld, %lld)", h0, h_gap, h2);
+    CHECK(basin.copy_page_from_kv(kv, &pages[0], h0, nullptr, err), "f5 spill page 0: %s", err.c_str());
+    CHECK(basin.copy_page_from_kv(kv, &pages[2 * Q], h2, nullptr, err), "f5 spill page 2: %s", err.c_str());
+    kv.release_page(pages[0]); pages[0] = kNoPage; host_slots[0] = (int32_t) h0;
+    kv.release_page(pages[2 * Q]); pages[2 * Q] = kNoPage; host_slots[2] = (int32_t) h2;
+
+    // Build original granule page table (matching update_pages_basin).
+    std::vector<int32_t> gt_orig((size_t) n_granules, -1);
+    for (int64_t i = 0; i < NL; ++i) {
+        const int32_t h = host_slots[(size_t) i];
+        if (h >= 0) {
+            for (int64_t g = 0; g < gpp; ++g)
+                gt_orig[(size_t) i * (size_t) gpp + (size_t) g] = -((h * (int32_t) gpp + (int32_t) g) + 2);
+        } else {
+            const int32_t slot = (int32_t) kv.slot_local(pages[(size_t) i * (size_t) Q + (size_t) qsa_i]);
+            for (int64_t g = 0; g < gpp; ++g)
+                gt_orig[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
+        }
+    }
+
+    // Device fixtures for qsa_prompt_attn_batch: 4 queries attending over all 256 cells (mix of spilled & VRAM pages).
+    const int n_q = 4;
+    const int cap = (int) (NL * geo.page_tokens);   // 256 cells
+    const size_t q_floats = (size_t) n_q * (size_t) sh.n_head * (size_t) sh.head_dim;
+    std::vector<float> h_q(q_floats);
+    for (size_t i = 0; i < q_floats; ++i)
+        h_q[i] = ((float) ((int) (rng() % 2001) - 1000)) * 0.001f;
+    std::vector<int32_t> h_ids((size_t) n_q * (size_t) cap);
+    std::vector<int32_t> h_steps((size_t) n_q * (size_t) strata::kernels::kStepCount, 0);
+    for (int qi = 0; qi < n_q; ++qi) {
+        for (int c = 0; c < cap; ++c) h_ids[(size_t) qi * (size_t) cap + (size_t) c] = c;
+        h_steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepPos] = cap - 1;
+        h_steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepNKv] = cap;
+        h_steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepWidth] = cap;
+    }
+
+    float *d_q = nullptr, *d_out_ref = nullptr, *d_out_stg = nullptr;
+    int32_t *d_ids = nullptr, *d_steps = nullptr, *d_pt_orig = nullptr;
+    uint8_t* d_slack = nullptr;
+    const int64_t slack_bytes = 2ll << 20;
+    CHECK(cudaMalloc(&d_q, q_floats * sizeof(float)) == cudaSuccess, "f5 d_q");
+    CHECK(cudaMalloc(&d_out_ref, q_floats * sizeof(float)) == cudaSuccess, "f5 d_out_ref");
+    CHECK(cudaMalloc(&d_out_stg, q_floats * sizeof(float)) == cudaSuccess, "f5 d_out_stg");
+    CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "f5 d_ids");
+    CHECK(cudaMalloc(&d_steps, h_steps.size() * sizeof(int32_t)) == cudaSuccess, "f5 d_steps");
+    CHECK(cudaMalloc(&d_pt_orig, gt_orig.size() * sizeof(int32_t)) == cudaSuccess, "f5 d_pt_orig");
+    CHECK(cudaMalloc(&d_slack, (size_t) slack_bytes) == cudaSuccess, "f5 d_slack");
+    CHECK(cudaMemcpy(d_q, h_q.data(), q_floats * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "f5 copy q");
+    CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "f5 copy ids");
+    CHECK(cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "f5 copy steps");
+    CHECK(cudaMemcpy(d_pt_orig, gt_orig.data(), gt_orig.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "f5 copy pt");
+
+    strata::kernels::QsaAttnPools ref_pools{};
+    ref_pools.k_q = (const int8_t*) kv.arena_base(qsa_i, kCompK);
+    ref_pools.v_q = (const int8_t*) kv.arena_base(qsa_i, kCompV);
+    ref_pools.k_scale = (const uint16_t*) kv.arena_base(qsa_i, kCompKS);
+    ref_pools.v_scale = (const uint16_t*) kv.arena_base(qsa_i, kCompVS);
+    ref_pools.page_table = d_pt_orig;
+    ref_pools.host_k_q = basin.dev_k_q(qsa_i);
+    ref_pools.host_v_q = basin.dev_v_q(qsa_i);
+    ref_pools.host_k_scale = basin.dev_k_scale(qsa_i);
+    ref_pools.host_v_scale = basin.dev_v_scale(qsa_i);
+
+    // (a) Graceful fallback when slack_bytes is too small: returns false and leaves pools completely unchanged.
+    strata::kernels::QsaAttnPools fb_pools = ref_pools;
+    CHECK(!v2_stage_basin_layer_qsa(basin, kv, qsa_i, Q, pages, host_slots, n_granules, sh.page_size,
+                                    d_slack, 1024, nullptr, fb_pools),
+          "f5 insufficient slack falls back cleanly");
+    CHECK(fb_pools.host_k_q == ref_pools.host_k_q && fb_pools.page_table == ref_pools.page_table,
+          "f5 fallback leaves pools untouched");
+
+    // (b) Stage into VRAM slack and run qsa_prompt_attn_batch on both ref (PCIe) and staged (VRAM).
+    strata::kernels::QsaAttnPools stg_pools = ref_pools;
+    CHECK(v2_stage_basin_layer_qsa(basin, kv, qsa_i, Q, pages, host_slots, n_granules, sh.page_size,
+                                   d_slack, slack_bytes, nullptr, stg_pools),
+          "f5 stage succeeds inside 2 MiB slack");
+    CHECK(stg_pools.host_k_q != ref_pools.host_k_q && stg_pools.page_table != ref_pools.page_table,
+          "f5 staged pools point into VRAM slack");
+
+    CHECK(strata::kernels::qsa_prompt_attn_batch(d_q, ref_pools, d_ids, d_steps, cap, sh, d_out_ref, n_q, nullptr),
+          "f5 ref qsa_prompt_attn_batch launch");
+    CHECK(strata::kernels::qsa_prompt_attn_batch(d_q, stg_pools, d_ids, d_steps, cap, sh, d_out_stg, n_q, nullptr),
+          "f5 staged qsa_prompt_attn_batch launch");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "f5 cudaDeviceSynchronize");
+
+    std::vector<float> h_ref(q_floats), h_stg(q_floats);
+    CHECK(cudaMemcpy(h_ref.data(), d_out_ref, q_floats * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "f5 read ref");
+    CHECK(cudaMemcpy(h_stg.data(), d_out_stg, q_floats * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "f5 read stg");
+    float max_abs = 0.0f;
+    int bit_diffs = 0;
+    for (size_t i = 0; i < q_floats; ++i) {
+        const float d = std::fabs(h_ref[i] - h_stg[i]);
+        if (d > max_abs) max_abs = d;
+        if (std::memcmp(&h_ref[i], &h_stg[i], sizeof(float)) != 0) ++bit_diffs;
+    }
+    CHECK(max_abs == 0.0f && bit_diffs == 0,
+          "f5 staged vs PCIe attention must be bit-exact (max_abs=%.6e bit_diffs=%d)", max_abs, bit_diffs);
+
+    cudaFree(d_q); cudaFree(d_out_ref); cudaFree(d_out_stg);
+    cudaFree(d_ids); cudaFree(d_steps); cudaFree(d_pt_orig); cudaFree(d_slack);
+    basin.release(h0); basin.release(h_gap); basin.release(h2);
+    for (PageId p : pages) if (p != kNoPage) kv.release_page(p);
+    CHECK(basin.close() == 0, "f5 basin leaks == 0");
+    CHECK(kv.close() == 0, "f5 kv leaks == 0");
+    CHECK(pool.close() == 0, "f5 pool leaks == 0");
+    OK("v0.2.1 F4a/F4b/F5 unit checks passed (F5 staged vs PCIe bit-exact 0.000e+00)");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3277,6 +3485,7 @@ int unit_tests() {
         test_pf_gdn_tiling();
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
+    test_v021_f4_f5();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

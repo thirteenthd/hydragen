@@ -302,6 +302,11 @@ void* BasinKvHostArena::dev_base(int layer, KvComp comp) const {
     return dev_ + offset(layer, comp);
 }
 
+void* BasinKvHostArena::host_base(int layer, KvComp comp) const {
+    if (!on_ || layer < 0 || layer >= (int64_t) geo_.n_qsa_layers) return nullptr;
+    return host_ + offset(layer, comp);
+}
+
 bool BasinKvHostArena::copy_page_from_kv(PagedKvPool& kv, const int32_t* pages, long long h, void* s,
                                          std::string& err) {
     if (!on_ || !valid(h)) { err = "basinkv: the host slot is not held"; return false; }

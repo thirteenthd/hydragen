@@ -150,4 +150,16 @@ inline bool hg_m9b_basin_ckpt() { return hg_env_bool("HG_M9B_BASIN_CKPT", true);
 // arena (oldest pages) and fresh VRAM pages (hot tail) instead of being refused on a 12 GB card.
 inline bool hg_m9b_basin_hybrid_restore() { return hg_env_bool("HG_M9B_BASIN_HYBRID_RESTORE", true); }
 
+// ------------------------------------------------------------------ v0.2.1 (F4b / F5, default OFF pending ms01 A/B)
+// Declared HERE so the engine and the [v021 ...] unit arms grade the same predicates.
+//
+// F4b: bounded arrival-coalescing + wider finishing-peer defer window when >=2 peers are actively decoding,
+// targeting the C=4 staggered single-slot bulk_prefill inversion.  Default OFF (0-diff vs v0.2.0).
+inline bool hg_v021_c4_coalesce() { return hg_env_bool("HG_V021_C4_COALESCE", false); }
+
+// F5: single-layer BasinKV H2D staging into the idle ST_QSA transient arena slack during bulk_prefill so
+// >24K QSA prompt attention reads spilled KV pages from VRAM instead of random-gathering over PCIe.
+// Zero extra VRAM, bit-exact with OFF, graceful fallback if slack is insufficient.  Default OFF.
+inline bool hg_v021_pf_stage_basin() { return hg_env_bool("HG_V021_PF_STAGE_BASIN", false); }
+
 }  // namespace hydragen

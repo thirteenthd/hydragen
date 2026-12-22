@@ -100,7 +100,9 @@ class Client:
             data = models.get("data") or []
             if data and isinstance(data[0], dict):
                 out["model_id"] = data[0].get("id")
-                out["context_length"] = data[0].get("context_length") or data[0].get("max_context")
+                out["context_length"] = (data[0].get("context_length")
+                                         or data[0].get("max_context")
+                                         or (data[0].get("meta") or {}).get("n_ctx"))
             out["reachable"] = True
         return out
 

@@ -129,6 +129,19 @@ class Splits(unittest.TestCase):
         self.assertEqual(s["prefill_tok_s"], (10000 - 2000) / 2.0)
         self.assertEqual(s["decode_tok_s"], 500 / 1.0)
 
+    def test_server_totals_split_pure_active_and_fleet_decode(self):
+        # v0.2.1 F3: 4 concurrent slots generate 800 tokens total across 40 s wall
+        # (32 s active decode + 8 s peer bulk_prefill pauses), 8 s non-overlapping fleet decode.
+        delta = {"prompt_tokens": 10000, "output_tokens": 800, "reused": 6000,
+                 "prompt_ms": 2000.0, "decode_ms": 40000.0,
+                 "active_decode_ms": 32000.0, "fleet_decode_ms": 8000.0, "bulk_pause_ms": 8000.0}
+        s = prefill_decode_split(delta)
+        self.assertAlmostEqual(s["prefill_tok_s"], 2000.0)
+        self.assertAlmostEqual(s["decode_tok_s"], 25.0)
+        self.assertAlmostEqual(s["decode_fleet_tok_s"], 100.0)
+        self.assertAlmostEqual(s["decode_wall_tok_s"], 20.0)
+        self.assertAlmostEqual(s["bulk_pause_ms"], 8000.0)
+
     def test_server_totals_missing_degrades(self):
         self.assertIsNone(prefill_decode_split(None))
         self.assertIsNone(prefill_decode_split({}))
