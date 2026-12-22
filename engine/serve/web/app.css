@@ -402,6 +402,15 @@ main { flex: 1; min-height: 0; display: flex; }
   gap: var(--st-s-3);
 }
 
+.slots-bars-grid[hidden],
+.slot-tile[hidden] {
+  display: none !important;
+}
+
+.slots-dashboard-card.is-idle-compact .slots-dashboard__head {
+  margin-bottom: 0;
+}
+
 .slot-tile {
   background: var(--st-surface-2);
   border: 1px solid var(--st-line);

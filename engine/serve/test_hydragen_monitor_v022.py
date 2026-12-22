@@ -377,6 +377,131 @@ console.log('NODE_RENDER_OK');
         self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
         self.assertIn("NODE_RENDER_OK", res.stdout)
 
+    def test_u4_concurrency_dynamic_slot_tiles_and_css(self):
+        css = (Path(__file__).parent / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertIn(".slots-bars-grid[hidden]", css)
+        self.assertIn(".slot-tile[hidden]", css)
+        self.assertIn("display: none !important;", css)
+        self.assertIn(".slots-dashboard-card.is-idle-compact .slots-dashboard__head", css)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        app_js = Path(__file__).parent / "web" / "app.js"
+        chk = subprocess.run([node, "--check", str(app_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        driver = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const els = {};
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add(c) { s.add(c); },
+    remove(c) { s.delete(c); },
+    contains(c) { return s.has(c); },
+    toggle(c, force) {
+      if (force === undefined) { if (s.has(c)) s.delete(c); else s.add(c); return s.has(c); }
+      if (force) s.add(c); else s.delete(c);
+      return Boolean(force);
+    },
+  };
+};
+const makeEl = (id = '') => {
+  const el = {
+    id, hidden: false, textContent: '', _innerHTML: '', style: {}, dataset: {},
+    className: '', children: [], classList: makeClassList(),
+    appendChild(child) {
+      this.children.push(child);
+      if (child.id) els[child.id] = child;
+      return child;
+    },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(v) {
+      this._innerHTML = String(v);
+      if (this._innerHTML === '') this.children = [];
+      for (const m of this._innerHTML.matchAll(/id="([^"]+)"/g)) {
+        if (!els[m[1]]) els[m[1]] = makeEl(m[1]);
+      }
+    },
+  };
+  if (id) els[id] = el;
+  return el;
+};
+const $ = (id) => (els[id] || makeEl(id));
+const document = { createElement: () => makeEl() };
+const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? '–' : Number(n).toLocaleString('en-US', {maximumFractionDigits: d, minimumFractionDigits: d}));
+const extractFn = (name) => {
+  const re = new RegExp(`function ${name}\\([^)]*\\)\\s*\\{`);
+  const m = re.exec(src);
+  if (!m) throw new Error('missing ' + name);
+  let i = m.index + m[0].length, depth = 1;
+  while (i < src.length && depth > 0) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(m.index, i);
+};
+const sandbox = { $, document, fmt, Math, Number, Boolean, Object, Array, String };
+vm.createContext(sandbox);
+for (const fn of ['calcConcurrencyAndQueue', 'renderConcurrency']) {
+  vm.runInContext(extractFn(fn), sandbox);
+}
+
+const idleSlots = Array.from({ length: 16 }, () => ({ state: 'idle', held_tokens: 0 }));
+const eng = { batch_slots: 16, batch_auto: 1, free_mib: 1410 };
+
+// 1. All 16 slots idle (queued=0)
+sandbox.renderConcurrency({ state: 'idle', running: 0, queued: 0, waiting: 0, slots: idleSlots }, eng, {});
+const grid = $('slots-bars-grid');
+const card = $('slots-dashboard-card');
+const qTile = $('slot-queue-tile');
+if (grid.hidden !== true) throw new Error('idle: grid must be hidden');
+if (!card.classList.contains('is-idle-compact')) throw new Error('idle: card must have is-idle-compact');
+for (let i = 0; i < 16; i++) {
+  if (grid.children[i].hidden !== true) throw new Error('idle: slot ' + i + ' must be hidden');
+}
+if (qTile.hidden !== true) throw new Error('idle: queue tile must be hidden');
+const badge = $('slots-active-badge').textContent;
+if (badge !== '0 active · auto (cap 16) · 1,410 MiB headroom') throw new Error('bad idle badge: ' + badge);
+
+// 2. Non-contiguous active slots: Slot 1 reading, Slot 4 generating, queued=0 (Slot 0 must stay hidden!)
+const twoActive = idleSlots.map((s, i) => (
+  i === 1 ? { state: 'reading', prompt_total: 1000, prompt_read: 400 } :
+  i === 4 ? { state: 'generating', generated: 12, tok_s: 42.5 } : { ...s }
+));
+sandbox.renderConcurrency({ state: 'generating', running: 2, queued: 0, waiting: 0, slots: twoActive }, eng, {});
+if (grid.hidden !== false) throw new Error('active: grid must be visible');
+if (card.classList.contains('is-idle-compact')) throw new Error('active: card must not have is-idle-compact');
+for (let i = 0; i < 16; i++) {
+  const wantHidden = !(i === 1 || i === 4);
+  if (grid.children[i].hidden !== wantHidden) {
+    throw new Error(`active: slot ${i} hidden=${grid.children[i].hidden}, want ${wantHidden}`);
+  }
+}
+if (qTile.hidden !== true) throw new Error('active (queued=0): queue tile must stay hidden');
+
+// 3. Queue active (queued=3 with active slots)
+const allBusy = Array.from({ length: 16 }, () => ({ state: 'generating', generated: 5 }));
+sandbox.renderConcurrency({ state: 'generating', running: 16, queued: 3, waiting: 0, slots: allBusy }, eng, {});
+if (grid.hidden !== false) throw new Error('queued: grid must be visible');
+if (qTile.hidden !== false) throw new Error('queued: queue tile must be visible');
+if ($('queue-tile-badge').textContent !== '3 Queued') throw new Error('bad queue badge: ' + $('queue-tile-badge').textContent);
+
+// 4. Return to idle -> collapses cleanly
+sandbox.renderConcurrency({ state: 'idle', running: 0, queued: 0, waiting: 0, slots: idleSlots }, eng, {});
+if (grid.hidden !== true || !card.classList.contains('is-idle-compact') || qTile.hidden !== true) {
+  throw new Error('return-to-idle collapse failed');
+}
+console.log('U4_CONCURRENCY_OK');
+"""
+        res = subprocess.run([node, "-e", driver, str(app_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("U4_CONCURRENCY_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

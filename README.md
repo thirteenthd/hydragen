@@ -191,7 +191,7 @@ To enable DFlash2 speculative decoding, add `--draft dflash2 --draft-model <path
 
 ## Roadmap
 
-- **`v0.2.0` / `v0.2.1` / `v0.2.2` (current):** `v0.2.0` (`M9-S` stability & `128K` KV fixes, `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` hygiene, `M9-B` default-ON `BasinKV` dedup / `>24K` hybrid checkpointing / `--park` disk restore), `v0.2.1` (`F1`–`F5` post-benchmark fixes & default-ON `BasinKV` prefill staging `+30.6%` 64K / `+50.2%` 126K cold prefill), and `v0.2.2` (`U1`–`U3` Monitor dashboard & `/metrics` live `park_disk` / `conversation_cache` / HydraGen card header & boot-counter fixes).
+- **`v0.2.0` / `v0.2.1` / `v0.2.2` (current):** `v0.2.0` (`M9-S` stability & `128K` KV fixes, `M7-C` `hydragen_serve` rename & `engine_full` HTTP FIFO queue latch, `M9-A` hygiene, `M9-B` default-ON `BasinKV` dedup / `>24K` hybrid checkpointing / `--park` disk restore), `v0.2.1` (`F1`–`F5` post-benchmark fixes & default-ON `BasinKV` prefill staging `+30.6%` 64K / `+50.2%` 126K cold prefill), and `v0.2.2` (`U1`–`U4` Monitor dashboard & `/metrics` live `park_disk` / `conversation_cache` / HydraGen cards / dynamic utilized-only slot tiles + clean `install.{sh,ps1}` & `update.{sh,ps1}` + `configs/`).
 - **`v0.3.0` (planned):** Modular architecture adapters (`IModelArchAdapter` for additional MoE model families + direct GGUF loading, pluggable `IDrafterAdapter` including `DFlash2` `S1`/`S2` and zero-VRAM `NgramSuffixAdapter`, and modular looping / LoRA execution).
 - **`v0.4.0` (planned):** Chunk-sliced prefill/decode interleaving (`M13`), `INT8`/`K8V4` quantized PagedKV (`M14`), and high-VRAM (`>= 16–24 GB`) auto-tiered fast paths (`M15`).
 

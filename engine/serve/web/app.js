@@ -532,7 +532,7 @@ function calcConcurrencyAndQueue(live, eng, hw) {
 }
 
 function renderConcurrency(live, eng, hw) {
-  const { curConcurrency, maxSlots, queuedCount, slots } = calcConcurrencyAndQueue(live, eng, hw);
+  const { curConcurrency, maxSlots, queuedCount, slots, inSlotsCount } = calcConcurrencyAndQueue(live, eng, hw);
   const activeGeneratingSlots = slots.filter((s) => s && (s.state === "generating" || s.state === "decoding"));
 
   const slotsGrid = $("slots-bars-grid");
@@ -542,6 +542,7 @@ function renderConcurrency(live, eng, hw) {
     for (let i = 0; i < maxSlots; i++) {
       const tile = document.createElement("div");
       tile.className = "slot-tile is-idle";
+      tile.hidden = true;
       tile.dataset.slot = `${i}`;
       tile.innerHTML = `
         <div class="slot-tile__top">
@@ -575,6 +576,7 @@ function renderConcurrency(live, eng, hw) {
     const qTile = document.createElement("div");
     qTile.className = "slot-tile slot-tile--queue is-idle";
     qTile.id = "slot-queue-tile";
+    qTile.hidden = true;
     qTile.innerHTML = `
       <div class="slot-tile__top">
         <div class="slot-tile__header">
@@ -600,13 +602,18 @@ function renderConcurrency(live, eng, hw) {
     slotsGrid.appendChild(qTile);
   }
 
+  let shownCount = 0;
   for (let i = 0; i < maxSlots; i++) {
     const tile = slotsGrid.children[i];
     if (!tile) continue;
     const sInfo = slots[i] || {};
-    const isBusy = (sInfo.state && sInfo.state !== "idle") || (curConcurrency > i);
+    const hasSlotState = Boolean(sInfo.state && sInfo.state !== "idle");
+    const isBusy = hasSlotState || (inSlotsCount === 0 && curConcurrency > i);
+    const isUtilized = isBusy || ((sInfo.held_tokens || 0) > 0);
+    tile.hidden = !isUtilized;
+    if (isUtilized) shownCount++;
     let sState = "idle";
-    if (sInfo.state && sInfo.state !== "idle") {
+    if (hasSlotState) {
       sState = (sInfo.state === "decoding" || sInfo.state === "generating") ? "generating" : "reading";
     } else if (isBusy) {
       sState = (live && live.state === "reading") ? "reading" : "generating";
@@ -661,6 +668,8 @@ function renderConcurrency(live, eng, hw) {
   const qTile = $("slot-queue-tile");
   if (qTile) {
     const isQActive = queuedCount > 0;
+    qTile.hidden = !isQActive;
+    if (isQActive) shownCount++;
     qTile.className = `slot-tile slot-tile--queue ${isQActive ? "is-queued has-queue" : "is-idle"}`;
     const qBadge = $("queue-tile-badge");
     if (qBadge) {
@@ -674,6 +683,9 @@ function renderConcurrency(live, eng, hw) {
     const qPhase = $("queue-tile-phase");
     if (qPhase) qPhase.textContent = isQActive ? `${queuedCount} ${queuedCount === 1 ? "request" : "requests"} waiting` : "Direct admission";
   }
+  slotsGrid.hidden = shownCount === 0;
+  const slotsCard = $("slots-dashboard-card");
+  if (slotsCard) slotsCard.classList.toggle("is-idle-compact", shownCount === 0);
 
   const stateBadge = $("slots-state-badge");
   if (stateBadge) {
