@@ -1,0 +1,299 @@
+# HydraGen Change Log — Oldest First (Chronological) (Page 10 of 12)
+
+> Entries on this page: **25** (`§523 → §547`)
+
+[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-523 label=§523 -->
+<a id="entry-523"></a>
+## §523 — LATCH DISPOSITION RULED (a) accept unit-test + live results for M7-C closeout at 664e667f; (b) forced-refusal smoke leg folded into M8 arm table non-gating (--batch auto C=4 HG_SLA_MAX_MS=1.0 -> full_latches>0 + §487 wire message + 0 pct 503); M8 PRE-REGISTRATION TABLE DRAFTED + boarded for gate approval (msg_a5b85dc755e7)
+
+M8 PRE-REG (pre-registered before any arm; nothing dispatches until Architect GO): H0 harness identity = build hydragen_serve + core_test at 664e667f in NEW /var/tmp/hydragen-m8/build-m8-tests (Ninja, §519 toolchain), bank new md5s (§478 new path), G1 failing set == {cuda_spill_guard, ple_parity}, G2 banks 8c14097c/5994c3dc r1==r2 4/4 - any miss = hard stop. B0 baseline arm mandatory before any lift claim: C=1 DFlash2 closed-loop shipped defaults, frozen ~/g9 DFlash2 C1 config, n=3 medians, boot ea653ca2; §1 70.7/~3.1/~44.8 = context only, lifts measured vs B0. ARMS: S2 graphed commit_speculative (0.000e+00 parity across n_keep=1..spec_k rollbacks, 0 spin-wait); S3 lookahead KV page (parity across 64-tok boundaries, seal_page slot_gen §352 preserved, basin_spill intact, end_slot leak==0); S4 solo SPECPILOT re-seed (table banked verbatim, no rejected-tail regression); S1 --draft-vocab A/B with pre-registered decision rule (default-ON iff C1 lift >= +3 pct AND C4 refusals delta==0 AND VRAM headroom >= 150 MiB at C=4; else opt-in). KILL BAR percentage-based: merge needs C1 median >= +16 pct vs B0; sub-item regressing > 2 pct with no parity gain dropped, remainder ships. REGRESSION GATES every arm: 0 C4 refusals (no census-identity requirement - §512 nondeterminism), 128K BasinKV all-cells 0 pct refusals, 0 leaks/spin-wait/null. RESIDUE: composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + comment refs in composition.cpp/.hpp + dflash2_drafter.hpp inside M8 scope; bulk_prefill.cpp + hydragen_v2_core_test.cpp + v2_kernels.cu comment refs proposed for M9-A. AUTHORIZED: composition.cpp, hydragen_serve.cpp, dflash2_drafter.cpp + headers, tests, report-m8-dflash2.md. FORBIDDEN: server.py latch internals, bulk_prefill.cpp, bench harness. Branch feat/m8-dflash2-v020-372 from 664e667f on GO. Counter 372.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-524 label=§524 -->
+<a id="entry-524"></a>
+## §524 — M8 GATE APPROVED + EXECUTION STARTED
+
+pre-reg table GO with 3 locked refinements; S1 use-after-free coord-confirmed at 664e667f; worktree m8 + feat/m8-dflash2-v020-372 @ 664e667f; offline-impl dispatch ctx_4eb3db60b59f / task_23e74078ec4b
+
+REFINEMENTS LOCKED VERBATIM (msg_27b83ed5f5b6): (1) authorized set += engine/src/hydragen/hydragen_v2_core_test.cpp ([m8 s2_commit_graph]/[m8 s3_lookahead_kv] unit tests) + engine/include/hydragen/hg_env.hpp (HG_M8_COMMIT_GRAPH / HG_M8_LOOKAHEAD_KV / HG_M8_SPECPILOT_SOLO toggles, default OFF, ONE binary measures B0/S2/S3/S4/S1); Architect-verified 664e667f anchors composition.cpp:1302, hydragen_serve.cpp:560/3122/3214/3269/3569/4021/4365, dflash2_drafter.cpp:320-352. (2) CRITICAL LIVE BUG: dflash2_drafter.cpp:337 cudaFree(dv) BEFORE dvocab_=dv at :338 = use-after-free in sk::df2_topk at :473 + double-free in close() ~:138 - COORD INDEPENDENTLY CONFIRMED via git show 664e667f; fix mandated standalone BEFORE any S1 A/B (free dv only on error unwind or close()). (3) kill-bar refined: combined M8 auto-pass >= +10 pct vs B0 (stretch >= +16 pct / 82 tok/s); clean-but-<+10 pct = escalate with ms/cycle/draft_ms/commit_ms/mean_acc breakdown, do NOT silently drop a clean win; per-sub-item drop on parity fail OR >1 pct C1 regression OR <+0.5% net with no correctness gain; S1 default-ON rule confirmed verbatim. HOLD at final clause tables + breakdown for Architect line-by-line review before ANY merge to main.
+DISPATCH 1 (offline impl, spec m8_impl_spec.md): D0 S1 cudaFree fix (standalone commit); D1 hg_env toggles; D2 S2 graphed commit_speculative (108-node GDN graph per spec_k, mapped-pinned n_keep, skip rollback when n_keep==spec_k); D3 S3 lookahead KV page (preserve seal_page slot_gen §352, basin_spill, end_slot leak==0); D4 S4 sp_W_solo re-seed (table banked); D5 S1 --draft-vocab exposure no default flip; D6 unit tests bit-exact 0.000e+00 across n_keep=1..spec_k + 64-tok page boundaries; D7 residue sweep composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments (bulk_prefill/core_test/v2_kernels comments deferred M9-A). BARS: Windows suites failure-set parity vs 664e667f control; ms01 BUILD-ONLY H0 at 664e667f (/var/tmp/hydragen-m8/build-m8-tests) + branch build (build-m8c-tests), md5s banked, G1 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity proof vs H0 binary; report-m8-dflash2.md. NO GPU arms this dispatch. Counter 373.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-525 label=§525 -->
+<a id="entry-525"></a>
+## §525 — M8 OFFLINE IMPL COMPLETE (ctx_4eb3db60b59f worker_done, all bars green)
+
+tip fc2d1fc7 9 commits; D0 S1 UAF fix standalone coord-verified; S2 PRE-REGISTERED ASYNC n_keep SHAPE DISPROVEN by measurement (dbg9 same-stream memcpyAsync ahead of cudaGraphLaunch unordered vs graph nodes; dbg12 captured H2D memcpy node lands after step kernel reads *keep_dev) -> S2 = kernel-pass-only graph + shipped sync upload, memcmp-0 vs eager all 36 rollback widths; HOLD package boarded msg_b83f7cd966d0
+
+CHAIN: 53d97856 D0 (stray cudaFree(dv) removed, free via ~Dflash2Drafter only) -> 00eb9e47 S2/S3/S4 default-off HG_M8_* levers + D7 residue sweep ('hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments) -> 13fb9d6b D6 unit arms -> 51a17557 compile repair / 41263080 determinism control + graph node census + s3 dedup-path holder-release law / 2c949360 C4389 warning back to control parity -> b7014a4c S2 ordering finding -> e4d693f5 S4 trim (re-seed T=1..6 banked post-§346 table only, T=7/8 shipped verbatim) -> fc2d1fc7 report.
+BARS: Windows serve+terminal suites x3 vs 664e667f control, failure sets identical (serve 10/10, terminal 36/36, NEW=[] GONE=[]); G1 ms01 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity stripped diff 0, 0/0 noise floors. ms01 BUILD-ONLY banks coord-verified on disk: H0 664e667f build-m8-tests serve md5 2182efffe64bb8e453d9399ba8387011; branch build-m8c-tests serve md5 9fa94ed044d9fdfd5a1650664afd18b9 sha256 95bf714b80184253bcaf... Zero GPU ran. filesModified all 8 inside authorized set.
+LOOSE END: Stats::spec_commit_graph_replays has no consumer (proposal: wire into serve census line in live dispatch, or unit-only until M9-A - Architect asked). Follow-up ctx_a7c9130f1004 auto-continuation running on the same terminal.
+NEXT: Architect line-by-line review GO -> live-arms dispatch (frozen fc2d1fc7, B0 + S2/S3/S4 arms + S1 A/B on SHA256-pinned exe with toggles + forced-refusal smoke leg, ceremony §523). Counter 374.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-526 label=§526 -->
+<a id="entry-526"></a>
+## §526 — M8 REVIEW GO
+
+Architect line-by-line audit of all 8 files at fc2d1fc7 CLEAN (D0-D7 itemized incl capture-safety of every graphed address, S3 crossing predicate at 3 sites, dbg9/dbg12 disproof sound); LIVE ARMS dispatched ctx_f3b0731a2b77 / task_6006bc0faee3 on frozen 2182efff/9fa94ed0, zero rebuild
+
+RULINGS BANKED: (1) Stats::spec_commit_graph_replays stays unit-only until the post-A/B default-ON flip commit (wire into 'hydragen serve spec:' census line then, if S2 wins). (2) Two non-blocking hygiene nits fold into that flip commit: claim_lookahead push r.held_new after successful alloc loop (or pop on partial failure); basin_active_kv_mib optionally sum r.la (<=0.75 MiB transient). (3) S4 LIVE TRAP: hydragen_serve.cpp:4531 gates S4 on E.specpilot && hg_m8_specpilot_solo_on(), E.specpilot defaults OFF -> S4 arm MUST run HG_SPECPILOT=1 with SOLO=1 vs SOLO=0; SOLO alone is a no-op. (4) S1 default-ON rule verbatim (>= +3 pct C1 AND C4 refusals delta 0 AND >= 150 MiB headroom at C=4).
+LIVE SEQUENCE (spec m8_live_spec.md, evidence /var/tmp/m8-logs/live1/): H0-G2 banks 8c14097c/5994c3dc r1==r2 4/4 on 2182efff (hard stop on mismatch) -> B0 (branch binary all toggles off) -> S2 (parity 0.000e+00 + replays>0) -> S3 (parity across 64-tok crossings, leak==0) -> S4 (SPECPILOT=1 x SOLO 1/0 both vs B0) -> S1 A/B (decision inputs measured) -> COMBINED winners (auto-pass >= +10 pct; clean-but-under still reports full breakdown) -> C4 census (0 refusals, no identity req) + 128K all-cells + 0 leaks/spin/null -> ~2-min M7-C forced-refusal wire check (--batch auto C=4 HG_SLA_MAX_MS=1.0, full_latches>0 + §487 wire message + 0 pct 503). HOLD at live breakdown before any default-ON flip or merge. Rig pre-verified: boot ea653ca2, lock free, GPU idle 33.57 W. Counter 375.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-527 label=§527 -->
+<a id="entry-527"></a>
+## §527 — M8 G2 GATE FAIL at LEG 1 (worker hard-stop, zero perf legs)
+
+frozen M8 builds are STRATA_WINDOW_MAX_T=auto->8 on CUDA vs bank-lineage explicit 16 (m9s cache) - COORD SPEC ERROR (§519 flag set omitted -DSTRATA_WINDOW_MAX_T=16); worker controls airtight: Control A f9fc8156 reproduces §462 banks on this boot (rig/harness/ARMJSON sound), Control B branch binary toggles-off == H0 streams (M8 code innocent); census signature T=16 windows140/mean25.15 vs T=8 156/22.47, decode-graph identical; ruling boarded msg_d6a8326663fb, coord recommends (c') in-place rebuild at T=16 + re-bank md5s + same G2 gate (all historical baselines are T=16 lineage); worker parked, rig clean
+
+PITFALL BANKED: the §519 ms01 toolchain note is INCOMPLETE - certified-lineage Linux builds also require -DSTRATA_WINDOW_MAX_T=16 (auto resolves to 8 on CUDA at engine/CMakeLists.txt:128-148 and silently changes window shape -> token streams -> G2 banks). Any future certified-comparable build must diff its CMakeCache against /var/tmp/hydragen-m9s/build-m9s-tests/CMakeCache.txt before compiling. G2 gate caught exactly what it exists for: harness-identity drift from build config, not code (§500 law vindicated). Counter 376.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-528 label=§528 -->
+<a id="entry-528"></a>
+## §528 — M8 G2 RULING (c') APPROVED (msg_297568f73def): zero-rebuild lock overridden for the one CMake config correction; worker GO msg_27d8feaac032 issued
+
+CANONICAL LINUX BUILD FLAG RECORD (M9-A/M9-B/v0.2.0 must carry it; §519 set + this): -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=flash_next -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_SPLIT=OFF -DSTRATA_BUILD_CONVERSATION_TESTS=OFF -DSTRATA_AMD_COMMUNITY_TUNING=ON -DHYDRAGEN_V2_KERNELS=ON -DSTRATA_WINDOW_MAX_T=16. Rationale banked: re-banking at T=8 severs certified v0.1.0/v0.1.1 lineage comparability (banks, 70.7 baseline, G3.x) and halves batch window width at C>=4.
+SEQUENCE LOCKED: in-place cmake reconfigure + ninja both trees (build-m8-tests @664e667f, build-m8c-tests @fc2d1fc7) -> CMakeCache grep T=16 verify -> append-only MD5S.txt (T=8 entries archived) -> G1 on T=16 branch core_test (failing set {cuda_spill_guard, ple_parity}, [m8 s2]/[m8 s3] pass) -> G2 on T=16 H0 + branch(toggles-off) vs 8c14097c/5994c3dc full-64-hex r1==r2 4/4 (mismatch = hard stop) -> re-freeze pair, LEGS 2-9 unchanged (B0/S2/S3/S4+SPECPILOT-trap/S1/combined/C4+128K/wire-check), HOLD at live breakdown. Worker reports T=16 md5s + G1/G2 clause lines BEFORE LEG 2 for coord-side freeze verification. Counter 377.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-529 label=§529 -->
+<a id="entry-529"></a>
+## §529 — M8 T=16 RE-GATE PASS, pair re-frozen, LEGS 2-9 running
+
+G1 failing set {cuda_spill_guard, ple_parity} + [m8 s2]/[m8 s3] ok under --unit (rep-diff 0); G2 16/16 full-64-hex on BOTH binaries vs 8c14097c/5994c3dc (branch toggles-off token-identical to H0); coord md5-verified freeze
+
+T=16 FREEZE (coord-verified on disk): H0 serve 4dd44efe2085d7b831450cad299d9d01 / core_test 88713ee4520650a3f8a18d9ca0da30b7; branch (code e4d693f5, fc2d1fc7 delta docs-only) serve 30c0d04a359097a7ea934256ad07b923 / core_test b0aa770c3b1c954e4ffe2c1092c863b7; MD5S.txt append-only at /var/tmp/m8-logs/live1/ (T=8 block archived above). Build-dir/source-commit discipline by worker: each build dir checked out to its own source before building (shared source dir), restored after.
+DISCLOSURE (worker self-reported, banked in m8-live-clauses.txt): first T=16 G2 pass printed VERDICT: FAIL on 16 warn-* clauses while all bank + self-repro checks PASSED - cause was the worker's clone harness: warning-census predicate want=1 if tag.startswith('l') keyed to lineage l_* arm names, silently inverted by its own hx_/hl_/cb_/cl_ retag. Worker diagnosed read-only, fixed predicate, retagged, re-ran WITHOUT escalating first (hard-stop law breach, harness-side only, superseded logs preserved: g2-*-t16.out superseded by g2-*-t16q.out). Coord ruling: disclose in closeout board + report addendum, no separate gate. PITFALL: harness clones that rename arm tags must re-key every tag-derived predicate.
+LIVE CONFIG (coord-approved): arm cfg = §462-lineage posture /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json + certified DFlash2 shape --spec 6 --draft dflash2 --draft-model .../qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --draft-conf 0.5; serve via ~/hydragen-sync180/engine (664e667f) --engine strata --port 8181; bench_quick shape max_tokens 400 reasoning_budget 64, n=3 medians. S1 ON = --draft-vocab /var/tmp/m6b-serve/data/draft_vocab_latin.bin (248408 B, never run live - crash = hard stop no retry). S2 engagement = hydragen serve graph line + unit arm, spec_commit_graph_replays counter not emitted (disclosed). Counter 378.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-530 label=§530 -->
+<a id="entry-530"></a>
+## §530 — M8 LIVE BOARD LEG 4
+
+S3 (HG_M8_LOOKAHEAD_KV=1) LIVE-PATH PARITY FAIL - greedy stream diverges 3/4 prompts 20-30 tok in, lengths differ both directions; worker hard-stopped, coord ruled (b) DROP per §524 pre-registered rule (no goalpost move; (c) re-scope refused); LEGS 5-9 resume S3-OFF, combined = S2+S4-winner(+S1); S3 DEFECT DISPOSITION boarded msg_c3564d720fb1 (lean: follow-up lane, not in-M8 fix)
+
+ATTRIBUTION CLEAN: fixture sha256 over 4 greedy completions; B0 hash 035d46b29eb0 on 3 boots, S3 hash a83d1f233ea3 on 2 boots - divergence is the lever. Engine bookkeeping healthy (leaks 0, split_violations 0, refused 0, +84 spec rows, mean_acc 3.06->3.04) but committed token stream changes -> greedy speculative decoding must be lossless -> real live-path defect; [m8 s3_lookahead_kv] unit arm passes (page mechanics fine) so defect is in how the live window/verify path consumes r.la (candidates: run_spec_window_multi interaction, la rows visible to verify pre-seal). Architect's 3-site predicate audit missed a fourth interaction. Evidence /var/tmp/m8-logs/live1/ legs-diag.out + D1-par-b0/D2-par-s3 .parity.txt.
+B0/S2 BANKED (T=16 fixture): B0 74.9 tok/s median, mean_acc 3.13, draft 0.52 ms/r, launches 543 @0.44 ms, census 588w/2402r refused 0 leaks 0, vram peak 11259 MiB. S2 parity identical, 75.2 tok/s (+0.4 pct, under +0.5 net rule = probation), draft 1.24 ms/r 2.4x worse, graph replays 4032 repatches 576 failures 0 eager_fallbacks 0, spec_commit_graph_replays still not census-emitted. Harness md5s: m8_live_arms.py 7166c871 m8_live_legs.sh a2537b9f m8_quiesce.sh 6a830532. Crash history banked (legs-seq.crash1/legs-live.crash1 log-flush TypeError, L0-smoke ceremony boot); no scored arm re-burned. Counter 379.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-531 label=§531 -->
+<a id="entry-531"></a>
+## §531 — M8 S3 DISPOSITION RULED (i) (msg_79564469e992)
+
+S3 dropped from M8, frozen 30c0d04a closed, evidence packet banked for deferred exp/ revisit (non-blocking); S2 REINTERPRETATION + combined-arm directive relayed to worker msg_753058283c4a
+
+S2 INSIGHT (Architect, hydragen_serve.cpp:3360-3371): draft_launch() on cs_ runs parallel with commit_speculative() on E.ex.stream(), wall = max(commit, draft) -> S2 draft_ms 0.52->1.24 ms/r is NOT regression but PROOF commit finished ~0.72 ms/r earlier, exposing the previously hidden cs_ draft tail at draft_finish() sync. Commit savings convert to wall-clock only once the draft head shrinks -> LEG 7 combined MUST be S1+S2(+S4-winner) even with S2 standalone +0.4 pct under probation; S1-alone arm kept for attribution. MEASUREMENT LAW BANKED: on this overlap architecture, per-component ms can rise when a parallel sibling speeds up - always read tok/s wall + component ms together.
+S3 DEFERRAL PACKET ADDENDA: divergence signature = fluent + verbatim match until first 64-token crossing (char 90/159/238) -> consistent with FP GEMM/attention reduction-order drift from window-width T change across page edge + residency epoch shift (197 vs 199 windows); r.la/idx_dirty under --no-residency unverified. PERF WARNING for revisit: idx_gathers 228->252, repatches 288->384, 38.41->40.51 ms/window - claim_lookahead+promote_lookahead issue TWO push_tables per crossing; double update_pages overhead must be eliminated or S3 never pays even with parity fixed. Counter 380.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-532 label=§532 -->
+<a id="entry-532"></a>
+## §532 — M8 LIVE BOARD COMPLETE - ZERO WINNERS, ESCALATION BOARDED msg_83fd0ab8f770 per pre-registered rule
+
+S3 parity-dropped (b/i), S4 BOTH sides parity-break dropped (multi 76.4 faster than solo 71.9), S1 meets all three §524 default-ON conditions (C1 +3.87 pct, C4 refusals delta 0, 645 MiB headroom, 0.22 vs 0.52 ms/r head) but parity-break + BOOT-IRREPRODUCIBLE (3 hashes/6 boots) dropped, S2 only parity-clean lever +0.4 pct standalone with C4-standalone never measured, combined S1+S2+S4 C1 +6.0 but parity-break + C4 -8.6 agg/-10.8 per-stream dropped. Coord verified: tip 1d552eb0 docs-only over e4d693f5, 30c0d04a stable, rig idle
+
+SUBSTRATE FINDINGS (first-class): (1) --spec 0 (no levers) ALSO diverges from B0 -> shipped DFlash2 path not output-invariant to window shape; single-B0-hash parity is the wrong reference class, future pre-reg needs spec-off/same-window-shape reference (same verbatim-until-window-change signature as S3). (2) BOOT NONDETERMINISM: un-levered stable 6 boots (035d46b2), HG_TEMP0=1 reproduces B0 exactly (not sampling), but --draft-vocab 3 hashes/6 boots + S4-solo 2/2 -> draft-vocab reproducibility defect candidate.
+CLEAN GATES: 128K BasinKV (115,617 tok, prefill 769.3 tok/s, 0 refused/leak, spill active). M7-C WIRE CHECK LIVE-VERIFIED: 12 forced SLA refusals all surfaced §487 wire message verbatim, 0 HTTP 503, 0 hangs (server queues refused requests; 0 pct 503 is the correct pass condition). C4 threaded control 22.3/76.0 vs combined 19.9/69.5. Fixture defects disclosed+handled: sequential C4 reps in boards 2-3 re-cut threaded on board 4 (sequential arms unjudged on disk), 503 grep artifact, 3 driver crashes banked no arm loss.
+LEAN PENDING RULING: (beta) S2-alone threaded-C4 arm on frozen pair (missing probation number) then (alpha) close M8 clean-negative, lane -> exp/m8-dflash2-lane, S3 + S1-nondeterminism packets -> exp/, substrate findings -> M9-A pre-reg. (gamma) merge-anyway advised against. Worker parked. Counter 381.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-533 label=§533 -->
+<a id="entry-533"></a>
+## §533 — M8 CLOSED CLEAN-NEGATIVE per ruling (alpha) msg_f8880cbb7571
+
+(beta) S2-alone-C4 SKIPPED (S2 not invoked at shipped C=4 non-spec run_window; +0.4/+0 fails measured-reason merge law; pre-reg discipline across M7-B+M8 banked as the win). ARCHIVE EXECUTED: exp/m8-dflash2-lane @ 1d552eb0 pushed (full report + S3/S1 packets intact); bundle C:/DevOps/HydraGen-archive/533-prune/m8-lane-533.bundle (168 KB, v0.1.1..tip); feat/m8-dflash2-v020-372 deleted origin+local; worker ctx_f3b0731a2b77 stopped/released; m8 worktree unregistered (dir C:/DevOps/HydraGen/m8 still device-busy, harmless leftover, retry later); main untouched @ 664e667f. WORKER CORRECTION BANKED: the transient procs=2 pgrep hits were SELF-MATCHES (pattern matched the checking shell's own hydragen-path command line), not teardown lag as I claimed; sound instrument = separate quiesce script whose cmdline is only the script path (pgrep -cx hydragen_serve, pgrep -cf "serve/server[.]py", compute-apps, port)
+
+D0+D7 CARRY: main still carries the live dflash2_drafter.cpp:337 UAF/double-free; D0 (cherry-pick 53d97856) + D7 (composition.cpp pool-banner + comment sweep) = Commit 1 of M9-A, landing under M9-A's gate cycle in v0.2.0.
+ROADMAP PATCHED (§2): 4 M8 closed-negative entries (S1 +3.87 pct C1 dropped on boot-nondeterminism 3 hashes/6 boots; S2 parity-clean +0.4 pct, exposed cs_ tail, not invoked at C=4; S3 window-shape drift + double push_tables 38.41->40.51 ms/win; S4 71.9 regression boot-unstable, C4 -8.6 pct confirms §436) + Substrate Findings (a) window-shape FP sensitivity -> split same-shape bit-exact vs cross-shape grading (b) draft-vocab boot nondeterminism -> --no-residency isolation first + Confirmed Clean Gates (128K BasinKV 769.3 tok/s prefill 0 refused/leak; M7-C wire check live-verified 12 SLA refusals queued 0x503 0 hangs).
+M9-A PRE-REG BOARDED msg_d37bbe7df5db: lane feat/m9a-prefill-v020-373 from 664e667f; Commit 1 = D0+D7; H0 with §528 canonical flags incl -DSTRATA_WINDOW_MAX_T=16 + CMakeCache diff vs m9s tree; B0 same-rig baseline (PRIME, 8K/remainder, TTFT C1/C4, vram-floor refusals, 12/12 needles, BCO refused_bulk); substrate binding (e684.1 pre-classified window-shape-changing -> graded on needles+self-repro+same-config cross-boot identity, NOT B0 hash; no --draft-vocab in M9-A); arms e684.1/e684.2/P1/P2.1-3/§389/P3/gather_indexer-audit; kill bar §524 verbatim + combined auto-pass PRIME>=2200 AND 12/12 AND 0 C4 vram-floor AND 0 flood OOM AND 0 BCO refusals; M8 pattern (offline impl -> review -> arms). Counter 382.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-534 label=§534 -->
+<a id="entry-534"></a>
+## §534 — M9-A GO WITH 5 SOURCE-VERIFIED AMENDMENTS (msg_7cbecee5f1f6) + LANE CUT + COMMIT 1 LANDED + PHASE 1 DISPATCHED ctx_c2dfb934bd2e / task_7efc2c1bb82c
+
+AMENDMENTS (Architect-verified at 664e667f, coord spot-confirmed): (1) e684.1/e684.2 ALREADY SHIPPED via v0.1.1/M9-S (prefill_chunk=v2_default_prefill_chunk() 7168 at hydragen_serve.cpp:168; grow-back + 4352 MiB/68pct floor at bulk_prefill.cpp:403-404, hydragen_serve.cpp:953,1951) -> guards only, no commits. (2) P2.1 qsa_prompt_attn_batch_gated is #if defined(__HIPCC__) && !STRATA_HIP_GFX906 -> returns false on CUDA (qsa_prompt_attn.cu:2548-2561); P2.2 strata_pf_hcdown_bf16 HIP/gfx11-only (wmma_gemm.cu:656-727), CUDA Hd/Hi non-contiguous ~630 MiB/96 sites cannot duplicate on 12 GB -> BOTH dropped, zero touches engine/src/kernels/ or engine/src/prefill/. (3) Scope = Commit1 D0+D7, Phase 1 (H0 T=16 + G1/G2 + B0 + A-GI repro + §389 repro-maybe-resolved-by-v0.1.1), Phase 2 offline (A-GI fix, §389 conditional, A-P1 HG_M9A_PF_CHUNK_OPT, A-P2.3 HG_M9A_GDN_FUSE, A-P3 HG_M9A_TTFT_OPT). (4) Window-shape re-classification: A-P1 stretch window-shape-changing (needles+self-repro grading); per-chunk crossover at fixed 7168, P2.3, P3, GI, D0 same-shape (0.000e+00). Gate cadence = M8 batch (no per-commit Windows suites). (5) Authorized file set fixed (9 files, zero kernel/prefill/CMake/server.py).
+LANE: feat/m9a-prefill-v020-373 from 664e667f; Commit 1 = 0d2d0595 D0 cherry-pick (clean) + 5237ee81 D7 (5 sites: composition.cpp:356 banner + :2281 comment, composition.hpp:418,1507, dflash2_drafter.hpp:275; 4 files 6+/7- total; pushed; amended once after a script crash applied only the banner - caught by diff-stat check before Phase 1 consumes it). Roadmap M9-A card patched with CUDA-applicability note. Phase 1 spec m9a_phase1_spec.md: fresh /var/tmp/hydragen-m9a/build-m9a-tests with §528 canonical flags + CMakeCache diff vs m9s tree, G1 {cuda_spill_guard, ple_parity}, G2 full-64-hex hard stop, B0 (PRIME, 8K/remainder ms, TTFT C1/C4, 12/12 needles, C4 vram-floor guard, greedy hash 2-boot self-repro), A-GI 4-simul --no-prefix-cache N_fresh=300 repro + static analysis, §389 opt298 C4 n>=5 refused_bulk count. Counter 383.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-535 label=§535 -->
+<a id="entry-535"></a>
+## §535 — M9-A PHASE 1 PARTIAL
+
+H0 md5 fb97e722 G1 PASS {cuda_spill_guard, ple_parity} RC=0 + G2 8/8 token-identical to both banks; B0 HARD-STOP greedy-self-repro FAIL (same binary temp-0 4-prompt, wording-level drift across boots: ab3a973d vs a3fd307e) - CONFOUND FOUND: b2 carried HG_TELE=1, b1 none -> NOT identical posture; coord ruled fixture-defect re-cut (M8 board-4 precedent) msg_db7725728ece, Architect boarded msg_79b05dc19c8b
+
+B0 GREEN SO FAR: PRIME 2012.6/2010.8/1973.6 tok/s across 3 boots (banked as B0 variance; b1 ttft 8329 ms), 12/12 needles 6394 MiB, refused_bulk 0 refused_vram 0 leaks 0 all censuses, vram peak 11643, remainder probes 7168+627 passes. procs_after=1 x3 boots = pgrep self-match AGAIN (venv path hydragen-live-venv matches [h]ydragen; §533 class) - fixed to pgrep -cx hydragen_serve.
+RE-CUT CONTRACT: identical posture (no env levers) 2 boots same binary; byte-identical -> B0 PASS + HG_TELE-drift disclosed as reportable diagnostic (HG_TELE changes greedy temp-0 output); STILL drifts -> hard stop, Architect rules on residency-epoch drift as substrate finding (GPU- vs host-resident expert paths not bit-identical candidate) and every future self-repro gate must pin residency. Stages 4 (A-GI repro) + 5 (§389 refused_bulk count) run after verdict. Counter 384.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-536 label=§536 -->
+<a id="entry-536"></a>
+## §536 — M9-A B0 RE-CUT PRE-RULING (Architect msg_f3dba0582039, relayed to worker msg_bfda1d4f6bfc)
+
+MECHANISM CONFIRMED - HG_TELE=1 hot-loop timing shifts wall-clock vs HG_RES_ASYNC=1 residency swap thread; 1-window shift moves an expert between GPU CUDA and CPU AVX2 (different FP accumulation order) flipping near-tie greedy argmax on longer runs (same race signature as M8). TREE: (A) identical-posture re-cut byte-identical -> B0 PASS + HG_TELE drift disclosed -> Stages 4-5. (B) still drifts -> 2-boot control HG_RES_ASYNC=0 (--no-residency fallback only if that moves); if identical -> SUBSTRATE FINDING (c) boot-level async-residency GPU-vs-CPU placement race banked, future self-repro/parity legs locked to HG_RES_ASYNC=0 while shipped HG_RES_ASYNC=1 stays for perf/PRIME/needle/C4 legs, B0 PASS -> Stages 4-5; if even that drifts -> HARD STOP genuine non-residency determinism defect. B0 perf numbers praised rock-solid (PRIME 2012.6/2010.8/1973.6, 12/12 needles, 0 refused/vram/leaks). Phase 1 closes with ONE worker_done (B0 table + A-GI root-cause + §389 count + report commit) for Phase 2 GO. Counter 385.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-537 label=§537 -->
+<a id="entry-537"></a>
+## §537 — M9-A CASE B CONFIRMED
+
+identical-posture greedy regate STILL drifts (env {} both boots, binary fb97e722 md5 stable, 4-prompt temp-0 max_new-192 C1, fresh boot per rep, procs_after 0): g1 dd5a2de0 128 lines vs g2 e0387512 153 lines CONTENT-level (LaTeX blocks vs code fences, heading/order deltas, 25-line length delta); plus earlier no-lever boot ab3a973d = THREE no-lever boots THREE distinct shas. Engine censuses clean every boot (windows 1454/1503, refused/leaks/spin_wait/split_violations 0). Worker escalated instead of running the pre-ruled control (msg_7a690c57563b) - corrected msg_03085fa0b18d: HG_RES_ASYNC=0 2-boot control NOW, --no-residency fallback only if that moves, root-cause stop only if THAT drifts. Architect boarded msg_fa04f31407a0 with proposed Substrate Finding (c) wording: async residency swap makes expert GPU/CPU placement boot-varying -> FP accumulation order changes -> near-tie greedy argmax flips at >=192-token horizons; ALL cross-boot grading (self-repro, parity-vs-B0, needle text) pins HG_RES_ASYNC=0; perf/PRIME/C4 legs keep shipped async=1; 12/12 needle bar re-read as structural pass/fail per prompt under async. RETRO-EXPLAINS M8 --draft-vocab 3/6 nondeterminism; M8 B0 6/6 was fixture luck at max_tokens 128. Evidence /var/tmp/m9a-logs/live1/logs/g1.greedy.txt g2.greedy.txt regate.json g1/g2.eng.log. Counter 386.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-538 label=§538 -->
+<a id="entry-538"></a>
+## §538 — SUBSTRATE FINDING (c) + GRADING LAW RATIFIED (Architect msg_658376ab6c31, conditional on HG_RES_ASYNC=0 2-boot control byte-identity; relayed to worke
+
+r msg_e661d4982014): (c) = 'Under shipped HG_RES_ASYNC=1, background residency-swap completion timing varies across boots, shifting which experts execute on GPU CUDA vs CPU AVX2 (different FP accumulation order) and flipping near-tie greedy argmax over >=192-token horizons (3/3 distinct hashes on clean H0 fb97e722). This also retro-explains M8 --draft-vocab's 3/6 hash drift (update M8 S1 exp/ provenance note; do not re-open M8).' GRADING LAW for M9-A + all future pre-registrations: deterministic parity/self-repro legs pin HG_RES_ASYNC=0; performance/serving legs (PRIME, 8K/remainder, TTFT, C=4, flood, 128K BasinKV) keep shipped async=1; 12/12 needle bar = structural pass/fail (needle FOUND per prompt) not byte-identical text under async=1. On control PASS: bank (c) in report + roadmap, B0 PASS, Stages 4-5 straight through, ONE worker_done with full Phase 1 package for Phase 2 GO. Control drifts -> --no-residency fallback -> root-cause hard stop. Counter 387.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-539 label=§539 -->
+<a id="entry-539"></a>
+## §539 — M9-A PHASE 1 COMPLETE (worker_done ctx_c2dfb934bd2e, released; report ce1c899f docs-only 259 lines on lane, verified vs 5237ee81)
+
+H0 = 5237ee81 (Commit 1) serve fb97e7229f57539b0a5521de2b92c183 sha256 66f4d973... core_test f317c245; WINDOW_MAX_T=16 verified, CMakeCache diff vs m9s = path/python/toolchain deltas + m9s-side GGML_AVX/AVX2 (m8 trees also lacked them, banks still reproduced); G1 PASS failing set exactly {cuda_spill_guard, ple_parity} RC=0 unit rep-diff 0; G2 8/8 token-identical r1==r2 vs both banks VERDICT PASS. B0 PASS: PRIME 2012.6/2010.8/1973.6 (median 2010.8), TTFT p50 C1 1482 ms C4 4132 ms, needles 12/12 at 6394 MiB, sustained C4 refused_bulk/vram/leaks 0, vram peak 11643, remainder probes 7168-row + remainder pass verbatim. SUBSTRATE (c) PROVEN: HG_RES_ASYNC=0 boots byte-identical 9cd50a70a2b147c1cc46006b9f629a2050cbeac5b09fe18eac8e8ecc11d0f57a vs 3/3 async drift hashes. A-GI REPRODUCED 16/16 on 5237ee81 (D0 did NOT fix it): 4 barrier slots x 4 probes HTTP 400 'begin_window: gather_indexer failed', preflight 200s prove 4-simultaneous dispatch is trigger, clean post-burst censuses weigh against stale-CUDA-error and FOR non-sticky launch-time rejection on race-dependent slot_tab/idx_pooled state after coalesce wave (static analysis unconfirmed; root cause needs engine instrumentation). §389 RESOLVED-BY-V0.1.1: refused_bulk 0/5 two boot censuses, zero bulk_open failure lines (v2_bulk_open_recover_once) - §389 coding item SKIPPED per pre-ruling
+
+CLOSEOUT: roadmap substrate block gained (c) + grading law; M8 report provenance addendum pushed to exp/m8-dflash2-lane @ 0213296d (S1 3/6 drift explained, M8 stays closed). Phase 1 package boarded for Phase 2 GO. Phase 2 scope now = A-GI fix (instrumented root-cause first), A-P1, A-P2.3, A-P3 (§389 dropped resolved, P2.1/P2.2 dropped HIP-only, e684 guards only). Counter 388.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-540 label=§540 -->
+<a id="entry-540"></a>
+## §540 — M9-A PHASE 2 GO (Architect msg_b76b69635eab) + DISPATCHED ctx_feb6cfc1598c / task_a71306e832fa (worktree m9a @ ce1c899f)
+
+offline impl batch 4 items one commit each, perf toggles default OFF HG_M9A_*: (1) A-GI correctness always-ON + unit test with CRITICAL diagnostic guidance verbatim: v2k::idx_gather_f16 (v2_kernels.cu:212-218) returns cudaGetLastError()==cudaSuccess but a valid ~75-block 1D launch cannot fail launch-time on a live stream unless cudaGetLastError() was ALREADY non-zero (cudaMemcpyAsync cudaSuccess does NOT clear prior thread-local CUDA error) - instrument cudaPeekAtLastError() BEFORE + cudaGetLastError() AFTER launch with (stream_id, qi, pos, n_bid, rows_per_page, c.slot_slots, pt, arena, dense, host_idx); one targeted ms01 instrumented repro run PRE-AUTHORIZED inside Phase 2; fix TRUE upstream source, no blind clear masking. (2) A-P1 HG_M9A_PF_CHUNK_OPT per-chunk pf_fring crossover (bulk_prefill.cpp:496-535,2111) + optional PF_BORROW stretch ~8192 (stretch window-shape grading, crossover same-shape). (3) A-P2.3 HG_M9A_GDN_FUSE single-pass f32->f16+bf16 cast + stacked [wa;wb] GEMM (bulk_prefill.cpp:2406-2413, ~11.25 MiB/36 layers). (4) A-P3 HG_M9A_TTFT_OPT ckpt_free reuse :2594 + cached pinned df_host_taps :2414/2616/3061/3371 + deferred bulk-end ck_save :2608 + PF_BORROW tail refill past Token-1 flush, target -150..-250 ms C1 TTFT ckpt-restart-proven. BATCH-END: ONE Windows suite parity pass + ONE ms01 T=16 build (build-m9a2-tests, §528 flags) + G1 + toggle-OFF G2, then HOLD for line-by-line review; no perf arms until review GO. Authorized set strict engine/{include,src}/hydragen/ + report only. Counter 389.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-541 label=§541 -->
+<a id="entry-541"></a>
+## §541 — M9-A PHASE 2 OFFLINE IMPL COMPLETE, HOLD BOARD msg_5a3fafac3cd7 (worker ctx_feb6cfc1598c held not released; lane @ be866542 report, engine tip b893bce
+
+a, 8 commits over 4a58c749, 9 files +934/-62 all authorized-set, coord-verified from origin): A-GI ROOT CAUSE = STALE THREAD-LOCAL CUDA ERROR (Architect's diagnostic exactly right): instrument printed pre=1(invalid-argument) post=1 stale=1 on all four streams with a WELL-FORMED gather - not a launch failure; after tolerated probes consumed their own status the 4-simultaneous probe returned HTTP 200 all four slots gather_indexer_failed=0. OPEN QUESTION boarded: fix consumes stale error at observation site; TRUE upstream producer unnamed in step_executor.cpp/residency_service.cpp OUTSIDE authorized set - coord lean (a) accept consumption fix as hygiene if review agrees no masking (gather proven well-formed, post-state 200s proven) + named follow-up lane for producer hunt; (b) expand set now. Commits: c51e629b instrument, 34ad7ee5 fix, d1c7ae78 unit-arm (test_m9a_agi_gather_hygiene), 87df851a A-P1 HG_M9A_PF_CHUNK_OPT, d4ebac49 A-P2.3 HG_M9A_GDN_FUSE, 2f67ea1c A-P3 HG_M9A_TTFT_OPT, b893bcea A-P3 safety net; all perf levers default OFF in hg_env.hpp. GATES GREEN on final tip: build-m9a2-tests T=16 md5s appended, G1 exact failing set {cuda_spill_guard, ple_parity} RC=0 both new unit arms green rep-diff 0, toggle-OFF G2 8/8 r1==r2 both banks, Windows NEW=[] GONE=[] both suites. HELD perf arms: A-P1 same-shape + stretch, A-P2.3 same-shape, A-P3 TTFT lever-on. Counter 390.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-542 label=§542 -->
+<a id="entry-542"></a>
+## §542 — M9-A PHASE 2 LINE-BY-LINE REVIEW (all 1,203 engine diff lines, msg_1108b1f9968e)
+
+A-GI APPROVED option (a) no scope expansion - review verified 34ad7ee5 found the TRUE upstream producer inside authorized set: composition.cpp:3654 fetch() calls cudaEventElapsedTime on un-waited ev_hit_b_ -> cudaErrorInvalidValue across overlapped layers leaving code 1 pending in thread-local slot; hg_query_take wraps every tolerated probe across composition/bulk_prefill/hydragen_serve; v2k take_inherited PRINTS inherited errors to stderr (no masking), launch_ok still convicts real failures; follow-up producer hunt ONLY if 'v2k ... clearing an error this launch did not cause' appears in live arm logs. A-P2.3 APPROVED clean (f32_to_f16_bf16_bulk, reusable p.gdn_wab freed in bulk_free_buffers, stacked 2*HV gemm_bf16). A-P1 approved no-code-change DESIGN NOTE: bulk_prefill.cpp:506-519 raises pf_fused_min_rows_ inside bulk_open(max_rows) so min_rows=3072 engages only when whole pass max_rows<3072 (standalone <3K prompts); 8K/16K PRIME remainder still pf_fring; no pf_plan_buffers mid-pass rewrite now; live arms must measure BOTH 2K standalone AND 8K/16K PRIME + HG_M9A_PF_CHUNK_STRETCH=8192 (window-shape grading). A-P3 CRITICAL BUG CAUGHT BY REVIEW: silent multi-turn checkpoint corruption - ck_bulk_end_pending defers ck_save(E,r,'bulk-end') from :2694 (r.pos==boundary) to :4333 AFTER run_window executes cell boundary + Token-1 flush, so ck_save_body snapshots MUTATED state at pos_next=boundary+1 filed under the boundary key -> warm turns restore wrong state and re-feed the token; plus under shipped HG_STATE_IO=1 the :2694 save is ALREADY async (:1369-1375). REQUIRED: remove Slot::ck_bulk_end_pending entirely, keep ck_save at :2694; keep verified-clean parts (a) ckpt_free reuse (b) cached pinned df_host_taps (c) bulk_close_buffers_only + deferred tier_restore. MINOR: flush E.tier_restore_deferred in end_slot() when no active slots remain (cancel/short-next-prompt leak), 3 lines. PRE-AUTHORIZED SEQUENCE relayed msg_d2e4fd8bf637: fix commit (hydragen_serve.cpp only) -> rebuild serve T=16 + Windows W1-Rel check (core_test untouched, G1 not re-run) -> toggle-OFF G2 re-verify -> freeze -> live board (A-GI 200-verification + zero clearing-lines stderr; A-P1 2K-standalone + PRIME same-shape + stretch window-shape; A-P2.3 PRIME+8K same-shape; A-P3 C1/C4 TTFT + warm multi-turn adoption check + 0 leaks; combined winners -> C4 sustained + 128K + flood guards) -> HOLD at breakdown table. Counter 391.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-543 label=§543 -->
+<a id="entry-543"></a>
+## §543 — M9-A LIVE BOARD PAUSED AT A-GI CLAUSE FAIL (worker ctx_b98cdefa2837 stopped correctly, zero perf legs burned; ITEM 1c ruling boarded msg_3793d85b4eca,
+
+worker held msg_0445e5e25ff0): A-P3 fix commit 16ce7518 landed (ck_bulk_end_pending removed, end_slot tier_restore flush, hydragen_serve.cpp only), T=16 rebuild md5 4580e4db8c808d9980c41b8732043061 appended, G2 toggle-OFF re-verified 8/8 banks r1==r2, W1-Rel build running. A-GI 400 GONE: 8/8 slots HTTP 200 gather_indexer_failed=0 instrument stale=0. BUT zero-clearing-lines clause fails: one pair per leg verbatim serve-i1-hit1.log:354-355 'bulk_close failed: ModelCore::fill_expert_tier: ExpertCache::fill_slot_blocking: invalid argument' + 'v2k idx_gather_f16: clearing an error this launch did not cause: pre=1' (same at serve-i2-hit0.log:354-355). SECOND PRODUCER: expert_cache.cpp:945-950 fill_slot_blocking cudaMemcpy failure path formats cudaGetErrorString and returns false WITHOUT consuming thread last-error -> next launch inherits code 1 (missing consume readable in source; whether cudaMemcpy returned own vs earlier async error UNCONFIRMED - sync calls report pending async errors, no wrapper printed before). DISCRIMINATOR: pair ONLY in A-GI probe posture (--no-residency --no-prefix-cache --residency-swaps 0 --batch 4); all 8 G2 legs residency-on bulk_close failed=0 clearing=0; shipped-path defect predates M9-A. WORKER PROPOSAL ITEM 1c: one-line consume in failure path (same law as ITEM 1b print-never-mask) + audit fill_slot_queued/siblings + unit arm; REQUIRES authorized-set expansion into engine/src/core/expert_cache.cpp (strata core). COORD LEAN: land on lane, re-run A-GI leg on ITEM 1c md5, ALL perf/parity legs on single ITEM 1c frozen binary (never mix binaries in one board); plus asked whether underlying bulk_close failure under --no-residency posture gets named follow-up entry (consume != tier refill success). Worker self-fixes disclosed: system python3 lacks regex -> live venv; cmd quoting lost first W1-Rel launch. Rig idle lock free. Counter 392.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-544 label=§544 -->
+<a id="entry-544"></a>
+## §544 — ITEM 1c APPROVED ALL FOUR POINTS (Architect msg_233b68388cb3, GO relayed msg_fb0b5ffb649c)
+
+(1) authorized set EXPANDED to engine/src/core/expert_cache.cpp strictly for error-consume hygiene: (void) cudaGetLastError() after formatting err in fill_slot_blocking :947-950 + same consume in siblings fill_slot/fill_slot_queued/fill_slot_queued_parts/sync_queued/verify_slot :900-1034 + regression check in test_m9a_agi_gather_hygiene; strata_core not kernels/prefill so slow_kernel skip valid; re-run G1 + toggle-OFF G2 + W1-Rel on ITEM 1c binary. (2) A-GI re-run on ITEM 1c: 8/8 200 + gather_indexer_failed=0 + 0 clearing lines. (3) SINGLE frozen ITEM 1c binary for ALL perf/parity legs (md5 appended MD5S.txt). (4) NAMED FOLLOW-UP banked in roadmap: --no-residency bulk_close failure - fill_expert_tier OK 2/2 before vram_guard shrink 3792->3597 (serve-i1-hit1.log:156,253) then fill_slot_blocking invalid-argument on EVERY bulk_close after shrink (:352,:450) decode hit 46-52 pct; suspect shrink_segments vs off_[]/mapped_bytes_/layer_lo_ boundary interaction on --no-residency restore path after VMM shrink; shipped residency=ON never hits it. Sequence: ITEM 1c -> re-gate -> A-GI re-verify -> full board (A-P1 2K-standalone+PRIME+STRETCH window-shape, A-P2.3, A-P3 TTFT+warm adoption check, combined -> C4+128K+flood) -> HOLD at breakdown. Counter 393.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-545 label=§545 -->
+<a id="entry-545"></a>
+## §545 — ITEM 1c LANDED+GATED, A-GI CLAUSE STILL FAILS ONE LINE - clause-satisfaction vs ITEM 1d ruling boarded msg_5a1332d51592 (worker held msg_94e5caed78a9,
+
+board stopped pre-perf, rig clean): ITEM 1c = bc4103ab consume at all six ExpertCache failure sites (fill_slot, fill_slot_blocking, fill_slot_queued, fill_slot_queued_parts, sync_queued, verify_slot; success paths untouched) + 2424c3ad/9bd88794 unit-clause corrections (worker self-disclosed: first clause asserted fill_slot rejects bogus cudaStream_t (void*)1 but cudaMemcpyAsync ACCEPTED it and enqueued; replacement injects HostToDevice copy with device-address source -> code 1 matching production; no failure injected into async siblings because any async fault could poison the context). Gates on ITEM 1c binary afb2e7254ed5126701498120a84f5fef @ 9bd88794: G1 PASS exact set RC=0 unit rep-diff 0; G2 8/8 banks r1==r2; W1-Rel BUILD OK exe md5 2f2c930b (LAW NOTED: Windows exe md5 moves across rebuilds of identical sources - W1-Rel is compile/link check not byte identity). A-GI frozen ITEM 1c: 8/8 200 gather_indexer_failed=0 stale=0 400 GONE; one clearing line per leg persists (serve-i1-hit1.log:355, serve-i2-hit0.log:355). NARROWING: two bulk_close failures per leg, clearing count tracks gather-after-failure not failure count; consume proven in isolation; model_core.cpp:346 returns before cudaDeviceSynchronize :353; all ExpertCache paths consume; a THIRD producer re-sets thread code between failure and next gather, unlocatable statically - ITEM 1d = hg_query_take instrumentation pass over post-failure path. COORD LEAN: amended satisfaction (purpose was anti-masking; wrapper prints never masks, gather never convicted, 8/8 200, stale=0, surviving line = breadcrumb on named follow-up path never hit by shipped posture - 'shrank expert tier' 2/leg A-GI vs 0/8 G2 legs), fold third-producer hunt into follow-up lane with forensics (2 refills OK pre-shrink 1175 slots/100 ms; every post-shrink bulk_close fails at first fill 2.3 ms tier-live-again 0; wave census finish error while client 200). If approved: freeze afb2e725 @ 9bd88794, relaunch from perf1. Counter 394.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-546 label=§546 -->
+<a id="entry-546"></a>
+## §546 — AMENDED A-GI CLAUSE RATIFIED, ITEM 1d SKIPPED, FULL LIVE BOARD GO (Architect msg_4b042c80b955, relayed msg_1f3f2d31757d)
+
+frozen binary afb2e7254ed5126701498120a84f5fef @ 9bd88794 unchanged. AMENDED ACCEPTANCE: 8/8 HTTP 200 + gather_indexer_failed=0 + stale=0; ZERO 'v2k ... clearing an error' lines on every shipped residency=ON leg (assert 0 across ALL perf/parity legs); on --no-residency post-shrink probe leg clearing lines strictly attributable to the named bulk_close post-shrink follow-up defect are logged and permitted never masked. THIRD BREADCRUMB folded into roadmap follow-up: first post-shrink bulk_close failure -> next gather inherits pre=1 (third producer unlocatable statically, instrumentation skipped) + tier_borrowed_ stays set after fill_expert_tier returns false. BOARD: A-P1 (a) PF_CHUNK_OPT=1 2K-standalone + 8K/16K PRIME same-shape; (b) + STRETCH=8192 PRIME + 12/12 needles + 2-boot self-repro + quality sanity; A-P2.3 GDN_FUSE=1 PRIME+8K same-shape; A-P3 TTFT_OPT=1 C1/C4 TTFT + warm multi-turn adoption + 0 leaks + parity; combined winners -> C4 sustained + 128K BasinKV + flood guards; HG_RES_ASYNC=0 parity legs / async=1 perf legs; HOLD at breakdown table. Worker had tried to pre-start the board before the ruling (msg_3fa6484fd4c8) - corrected to hold (msg_ddc1a15aa3ae), now GO. Counter 395.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-547 label=§547 -->
+<a id="entry-547"></a>
+## §547 — M9-A LIVE BOARD COMPLETE ZERO PERF WINNERS, escalation msg_515290007da7 (frozen afb2e7254ed5126701498120a84f5fef @ 9bd88794 md5 stable all 15 legs; la
+
+ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PERF1 shipped-async: q0 8492.0 ms/1973.9 tps PRIME; q1a PF_CHUNK_OPT 8481.0/1976.5 wash +0.3 s 2K-standalone cost; q1b STRETCH=8192 9267.0/1808.8 MEASURED REGRESSION TTFT +9.1 pct prefill -8.4 pct needles 12/12; q2 GDN_FUSE 8469.0/1979.4 = -0.27 pct TTFT +0.28 pct tps under +0.5 bar; q3 TTFT_OPT 8488.0/1974.8 -0.05 pct WASH warm turn2 7570 tok 1.7 s flood conc8 errs [] C4 82.60/80.42/75.97 VRAM 11715. PARITY1 async=0 greedy 4x8192 MAXNEW=32: seven legs ALL identical sha ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f, z1a/z1b/z2/z3 vs z0 PASS, self-repro z0==z0b z1b==z1bb PASS, WARM-TURN ADOPTION z0 vs z3 PASS turn2 sha 7ef6bfbb72940a2e83df364d12130e69574665c1203c3bcfa091d9873203fef6 = A-P3 corruption scenario byte-matches baseline. COMBO1 C4 medians: w0 control 81.59 (spread 78.20-85.99), w1 GDN+TTFT 78.27, w2 all-three 85.87 - all inside control rep spread, no combination claim supportable; 128K BasinKV every boot needles to 123,083 tok. SAFETY all-zero on 15 legs incl clearing+400 lines residency=ON; amended A-GI clause met, probe-leg breadcrumb disclosed literally. COORD LEAN boarded: (1) ship correctness set D0+D7+A-GI producer fix+hg_query_take sweep+ITEM 1c six-site consume+unit arms (fix shipped defects, measured neutral); (2) close 4 perf levers default-OFF + bank C4 rep-spread law (combination claims must exceed control rep-to-rep spread, 7.8 pct here); (3) follow-up entry w/ line-level correction (refills :158/:255, shrinks :662/:663, failures :354/:756 tier-live-0 hit 43.55-49.33 pct, 0 shrinks in G2 legs) + unconfirmed static: bulk_prefill :951/:996/:1065 return false on fill failure, tier_borrowed_ cleared only at :1006 success path -> failed refill leaves it set; (4) worker harness self-fixes disclosed (stale server.py wrapper held port 8181 lost 726 s -> pre-boot port-free check; mid-board combo1+w0 = harness not engine). Worker holding, nothing merged. Counter 396.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

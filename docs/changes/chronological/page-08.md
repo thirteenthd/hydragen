@@ -1,0 +1,302 @@
+# HydraGen Change Log — Oldest First (Chronological) (Page 8 of 12)
+
+> Entries on this page: **25** (`§472 → §497`)
+
+[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-472 label=§472 -->
+<a id="entry-472"></a>
+## §472 — OWNER GO e726 BANKED
+
+Part 1 docs-only v0.1.0 agentic baseline publication on hydragen-v2 + Part 2 Stage M9-S (§365) v0.2.0 four baseline stability fixes on feat/v020-stability-m9s-365 - GATE TABLE PRE-REGISTERED VERBATIM BEFORE ARMING
+
+Part 1 (coord, docs-only, zero GPU): README quick-start gets --prefill-chunk 7168 (+ --vram-reserve-mib 1536 note on 12 GB); README Benchmarks placeholder replaced with honest v0.1.0 summary (growth-8k-C1 18.9 tok/s TTFTp95 1.90s TPOTp95 28.6ms 0err; growth-16k-C1 21.9/1.92/28.2/0; 4k-64k canaries 100pct; degeneracy.empty=0; 4k C=16 invariance 2/64 divergent 0.969 similarity; honest limits: sustained C>=4 503 VRAM-floor refusals 25-95pct 4,492 total via vram_elastic grow-back latch, 32k-128k multi-turn blocked by StateIOService restore-unwind livelock, 128k solo KV exhaustion at 78.8k under reserve 1536); docs/BENCHMARKS.md full locked table from Tester's locked summary (verbatim, provenance bd3bc573 + binary 8030f9c4257dfbee466d66f5732e594c, RTX 3080 Ti, Qwen3.8-Flash-Next IQ3_XXS, --prefill-chunk 7168 --vram-reserve-mib 1536 --prefix-cache-tokens 65536 --batch auto, zero HG_*); TUNING CLI table + 12 GB profile get --prefill-chunk 7168 (default 16 when omitted in v0.1.0). Tester PR #6 (1dcc2917, client SSE errors = refusals) already merged, bench-only.
+Part 2 M9-S: branch feat/v020-stability-m9s-365 from hydragen-v2 (>=1dcc2917), worktree C:/DevOps/HydraGen/m9s, ms01 paths /var/tmp/hydragen-m9s, /var/tmp/m9s-logs, /var/tmp/opt365, slugs g365-*. AUTHORIZED SET (strict): paged_kv.hpp/.cpp, state_io_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, report-m9s-stability.md. FORBIDDEN: kernels/, prefill/, core/, serve/, sycl/. MSVC /W4-clean zero hydragen warnings + unit coverage mandatory per fix. FIX 1 prefill_chunk default 16->7168 (serve.cpp:165). FIX 2 vram_elastic grow-back when active<=1 OR mapped<admit floor with refcount-0-only reclaim before try_grow + 12 GB auto admit floor 75pct->68pct (4,352 MiB on 6,394; floor >=4352, cap <=boot-512; >7680 keeps 75pct; HG_ADMIT_MIN_TIER_MIB wins) + [m9s auto_floor] units. FIX 3 kill 26,385-cycle SIO-restore livelock: state_io_adopt pre-checks pool+driver headroom (skip VRAM-only restore when logical_pages*page_tokens>basin_spill_after on 12 GB or pool cannot fund restore leaving >=512 MiB driver headroom until M9-B hybrid restore); on restore_pages false immediately radix.prune+evict_cached(slots_free_cached)+release_free so card free never traps 0 MiB; adopt attempted at most once per request; bulk_open non-headroom failure (cublasCreate) -> driver-visible reclaim + ONE retry -> structured ERR OVERLOADED bulk headroom (bulk open) + refused/refused_bulk, NEVER return true into fallback loop. FIX 4 128k solo KV exhaustion 78,848/130,880 + post-error isolation: alloc_page reuses slot_state==3 (cached+unmapped) via ensure_group_backed before advancing into virgin groups (basin_spill must not monotonically burn new groups/fractional chunks); verify 131,072-token solo prefill under reserve 1536 batch auto STATE_IO=1 BASINKV=1 = 0 refusals 0 leaks; audit end_slot(error) dirty state (r.cur/held_new/sealed/basin_host, hook tables, radix, kv) so post-error follow-ups are bit-clean (fixes 3/4 QA canary corruption after failed 128k in Tester Stage 2).
+GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-strike power law): G1 clean tests-ON ms01 build + Windows W1-Rel zero-warning + kernel/prefill libs byte-unchanged + fast Gate1 + core_unit PASS incl new [m9s] tests. G2 explicit-OFF byte-parity both banked 64-hex hashes (8c14097c.../5994c3dc...). G3 targeted proof on pure v0.2.0 defaults (--vram-reserve-mib 1536 --batch auto --max-context 131072 --prefix-cache-tokens 65536, ZERO HG_*): G3.1 no --prefill-chunk -> boot logs prompt chunk 7168, 4k cold TTFT <=2.5s; G3.2 128k C=1 canary battery 1.00 (5/5), 0 pool-refused, 0 leaks; G3.3 fixed-32k-C2 + 32k C=2 canary + growth-32k-C4 (min_steady=20 warmup=4 r=1) clean, 0 SIO RESTORE livelock, 0 cublasCreate failed, 0 hangs, 0 leaks; G3.4 fixed-4k-C4 + growth-8k-C4 (r=1 warmup=10 min_steady=40) refusals_503 <=10pct (vs locked 11-81pct/74.9pct), 0 permanent latch, 100pct canary recall. G4 no v0.1.0 regressions: M6-B3 board (PRIME >=1911.7, fleet >=74.0, dec >=78.0, canary 5/5, refused_bulk 0) + needle 12/12 + flood structured 503 0 OOM. HOLD at final report commit for Architect review before merge; post-merge rebase feat/m7-decode-v020-362 onto it, then M7->M8->M9-A/B. Counter 322.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-473 label=§473 -->
+<a id="entry-473"></a>
+## §473 — Part 1 LANDED
+
+locked v0.1.0 agentic baseline published on hydragen-v2 at 5214f491 (docs-only 3 files 115+/12-); Tester correction banked - refusals_503 grand total 4,392 (4k 2,722 + 8k 910 + 16k 758 + 32k 2), NOT the 4,492 quoted in the §472 GO handoff text; 4k SLO 0 of 30 cells
+
+Tester verbatim tables received (msg_d612b9debab1, re-verified 2026-12-18 against 30 matrix summary JSONs on ms01). README: honest measured summary + quick-start now --prefill-chunk 7168 + --vram-reserve-mib 1536 (certified 12 GB posture) + note that v0.1.0 default 16 caps prefill ~124 tok/s. BENCHMARKS.md: full locked tables (4k C1..16 medians, 8k/16k all arms, 32k fixed C1/C2 partial), SLO verdict (PASS only growth-8k-C1 18.9/1.90s/28.6ms and growth-16k-C1 21.9/1.92s/28.2ms via prefix-cache reuse; knee C=1), refusal breakdown by cell with 429=0 everywhere, warm-cold deltas, canaries (4k 100pct every C; 128k=0.20 RECLASSIFIED as KV-pool exhaustion at 78,848/130,880 tokens not recall collapse; in-cell needle dips = workload artifact tool-instruction-after-ask), degeneracy empty=0 everywhere, 4k invariance 2/64 divergent 0.969, Known v0.1.0 Limits section pointing at v0.2.0 M9-S fixes, reproduction paths (20261218-054834_v010-baseline-4k-honest + 20261218-084106_v010-baseline-8k-128k-honest partial; superseded 20261218-025730 not citable). Provenance line: bd3bc573 + suite fixes 5d0220e7 (PR #5) + 1dcc2917 (PR #6), binary 8030f9c4257dfbee466d66f5732e594c, seed 1234, zero HG_*. Part 2 M9-S worker ctx_785b3a5b4ab0 in flight on feat/v020-stability-m9s-365. Counter 323.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-474 label=§474 -->
+<a id="entry-474"></a>
+## §474 — BRANCH FLIP: hydragen-v2 renamed to main (GitHub default), stale v0.0.x main archived as archive/main-20261130 at d5f968e9
+
+Owner directive: the v2 label is misleading, main should be the landing line. Sequence: pushed archive branch archive/main-20261130 at old main d5f968e9 (full v0.0.x history, also reachable from v0.0.1 tag); gh default-branch retargeted hydragen-v2 then main; old main deleted from origin; hydragen-v2 pushed as main (b0c5af8b); remote hydragen-v2 deleted. Local platy worktree branch renamed hydragen-v2->main tracking origin/main; stale local main (67c1cd4d, verified ancestor of the archive - nothing unique) deleted. ms01 ~/hydragen-sync180: local branch renamed to main, ff to b0c5af8b, tracks github/main, v0.1.0 tag present. v0.1.0 tag unaffected (commit-based). All future lane branches cut from main; gate1 --base-ref anchors are commit hashes, unchanged. GitHub default branch now main. Counter 324.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-475 label=§475 -->
+<a id="entry-475"></a>
+## §475 — OWNER DIRECTIVE: cut v0.1.1 after M9-S lands (stability fixes ship as a patch, not v0.2.0); scope question sent to Architect pre-arm
+
+Landing chain updated: M9-S strict zero-fail + Architect review -> merge-window law -> --no-ff merge into main -> annotated tag v0.1.1 on the merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 onto new tip. Version string is compile-defined at engine/CMakeLists.txt:38 (HYDRAGEN_VERSION 0.1.0, read at serve.cpp:4759-4765 INFO line); v0.1.1 requires the one-line bump, which moves the serve binary md5, so the scope amendment (engine/CMakeLists.txt only) + a G3.1 clause (boot INFO line engine=0.1.1) went to the Architect as a question BEFORE any gate boots; worker ctx_785b3a5b4ab0 still coding, un-armed. If approved, directive lands via handoff before harness staging so one binary carries the whole G1-G4 chain and tagged tree == gated binary. Branch label v020 kept (semantic prefix rule); ledger records M9-S lands as v0.1.1. Counter 325.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-476 label=§476 -->
+<a id="entry-476"></a>
+## §476 — ARCHITECT APPROVED v0.1.1 scope pre-arm
+
+CMakeLists.txt:38 one-line HYDRAGEN_VERSION 0.1.0->0.1.1 authorized (sole build-file edit, STRATA_VERSION untouched); G3.1 clause engine=0.1.1 added; two mandatory in-set catches core_test.cpp:1045 assertion and serve.cpp:4653 fallback define; directive delivered to worker msg_28209346d27d while live and un-armed
+
+Architect verified engine/serve/server.py parses INFO engine= dynamically (zero hardcoded 0.1.0), Python serve tests use fixture dicts - no serve/ edits. Census consequence banked: gated serve binary md5 differs from any pre-bump build; gated binary built only after the bump commit is pushed; post-bump md5 re-banked. All other G1-G4 bars verbatim per §472. Lineage correction to the ruling's point 4: origin/hydragen-v2 was DELETED in the §474 flip - main is the sole landing branch (b0c5af8b), no lockstep ff needed; Tester PRs and the feat/m7-decode-v020-362 rebase target main. v0.1.1 tag chain: strict zero-fail + Architect review -> merge-window law -> --no-ff into main -> annotated tag v0.1.1 on merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> m7 rebase. Counter 326.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-477 label=§477 -->
+<a id="entry-477"></a>
+## §477 — RACE CONTAINED
+
+Tester PR #7 (canary-hang watchdog) merged to the deleted hydragen-v2 at 16:52:40Z - GitHub resurrected the base ref at d12098f8; ff'd main to d12098f8, re-deleted hydragen-v2, ms01 verified at d12098f8
+
+Architect caught the race. Delta b0c5af8b..d12098f8 verified bench-only: 5 files all under bench/agentic/ (orchestrator.py, report.py, run_suite.py, README.md, tests/test_canary_hang.py), non-bench count 0, zero engine files. main ff'd b0c5af8b->d12098f8 and pushed; origin/hydragen-v2 deleted again (ls-remote: only main + archive + lanes); ms01 ~/hydragen-sync180 main already at d12098f8 (Tester synced during PR work), verified. v0.1.1 merge chain base is now d12098f8. Lesson banked: after deleting a base branch, watch for GitHub resurrection via in-flight PR merges - re-check ls-remote for the deleted name before any later merge-window ancestry proof. Tester FYI'd by Architect that bench PRs target main. Counter 327.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-478 label=§478 -->
+<a id="entry-478"></a>
+## §478 — M9-S session 1 partial
+
+4 fixes pushed bf06dd09/55f02dcd/19ef94ad (exactly 4 in-set engine files; kernel/prefill/include diff 0; helper run_parity_after_gate1.sh added-then-dropped, tree clean at tip); G1+G2 provisional PASS on 0.1.0 binary ae07790c; v0.1.1 bump MISSED (directive crossed in flight); follow-up msg_12fb57c0723a ordered
+
+Follow-up scope: land the three version edits citing the Architect ruling, rebuild gated binary from pushed tip + re-bank, re-run G1 fast + --unit + G2 full-64-hex on the POST-BUMP binary, re-point g357b lineage to m9s (g365-*, harness md5 disclosures), run G3.1 (incl engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, report + HOLD. Gate-evidence deviation disclosed to Architect pre-verdict: libstrata_kernels.a/libstrata_prefill.a md5s differ from cdae88d0/d17545a8 because nvcc embeds absolute build paths (new directory); source diff vs certified tree EMPTY (coord-verified) and compile commands identical; §464-era byte equality held only because that rebuild reused the same directory. G1 libs-byte-unchanged clause treated as satisfied by source identity unless Architect rules otherwise. Counter 328.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-479 label=§479 -->
+<a id="entry-479"></a>
+## §479 — LEDGER BRANCH RENAMED: dev/v0.0.3-pipeline-rewrite -> dev/campaign-ledger (owner: stale v0.0.3 label); pushed, old remote ref deleted, ms01 pruned
+
+Same-day follow-on to the §474 flip. Root worktree branch renamed, upstream set to origin/dev/campaign-ledger (tip 0537ba00 at rename), origin/dev/v0.0.3-pipeline-rewrite deleted, ms01 acceptance tree fetch --prune dropped the stale tracking ref. All future ledger commits land on dev/campaign-ledger. Counter 329.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-480 label=§480 -->
+<a id="entry-480"></a>
+## §480 — M9-S follow-up session (ctx_675a8d19574a, silent follow-up spawn of ctx_785b3a5b4ab0)
+
+v0.1.1 bump landed 6aa252bb (3 files 5+/5-: CMakeLists:38, core_test:1048, serve:4765), G1+G2 re-run GREEN on post-bump binary serve b983e664a3921bc616d30ed2259aca91, banner engine=0.1.1, both banked hashes full 64 hex; board GO sent
+
+.a md5 deviation root-caused better than session 1's explanation: HYDRAGEN_VERSION is a GLOBAL compile definition, the bump recompiled 434 TUs, so libstrata_kernels.a/libstrata_prefill.a legitimately moved (cab27aee/6b138094 vs banked cdae88d0/d17545a8) with ZERO kernel/prefill source change (coord-verified empty diff). Coord verification: branch tip 6aa252bb, ms01 pinned same, MD5S.txt has b983e664 twice, LOCK_FREE, zero serve procs, only untracked item is build-m9s-tests/. Board GO msg to ctx_675a8d19574a: rebase onto origin/main d12098f8 first (PR #7 canary-hang watchdog makes G3.2/G3.3 hang accounting report instead of n/a; bench-only delta, engine tree byte-identical proof required, no rebuild, force-with-lease own tip), then G3.1 (7168 default + engine=0.1.1 clause) G3.2 G3.3 G3.4 + G4, strict zero-fail, report-m9s-stability.md, HOLD. Counter 330.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-481 label=§481 -->
+<a id="entry-481"></a>
+## §481 — PRUNE PASS EXECUTED (§470 plan)
+
+40 local-only commits bundled, 18 stale local branches + 6 absorbed exp/* remotes deleted, 5 merged worktrees removed, ms01 acceptance tree down to main only, platy scratch archived
+
+Bundles (permanent copies) at C:/DevOps/HydraGen-archive/481-prune/: hydra-stale-locals-481.bundle (40 commits unreachable from origin, verified), ms01-stale-locals-481.bundle (verified 8 tips), platy-scratch-481.tgz (64 §333-334-era harness scratch files from the platy worktree, owner's post-M6 cleanup ask). Deleted locals: fix/agentic-canary-hang, thirteenthd/{makara,m2b,m3c,agentic-gate-fix,decode-cost,prefill-329,pubwait-333,refill-fix}, feat/m2b-basinkv-353, feat/gap-diag-335p2b, chore/test-infra-fold-354, dev/v0.0.2, docs/{311-m1a-regate,318-m1b-bulk-prefill,328a-decode-cost,329a-decode-bank}, backup/prefix-adopt-fix-334-pre-rebase, exp/cudagraph-334. Deleted origin refs: exp/{cudagraph-334,serve-bulk-331,kvreclaim-334,t1-probe-332,cadence-332,h0-294}. KEPT: exp/prefix-332-trim-unit (v0.2.x candidate), exp/m5b-lookahead-probe-356 (parked bank), exp/pubwait-333 (until M7-B live cert). Worktrees removed: agentic-canary-hang, makara, m2b, m2c, t1; remaining: root (ledger), platy (main), m5b, m7, m9s, m10. ms01: junk branches deleted after bundling (one misfire: bundle command broke on the + worktree prefix and three unreachable tips were deleted un-bundled - recovered from live objects by recorded SHA (ae255af5, 81be080f, a4d55468), re-bundled, then deleted; lesson: use for-each-ref, never parse git branch output, in scripts). ms01 now has exactly one branch: main. Worktree prune cleared 3 dead ms01 worktrees. Counter 331.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-482 label=§482 -->
+<a id="entry-482"></a>
+## §482 — v0.2.0 MILESTONE CARDS PRE-SCOPED BY ARCHITECT (msg_06ee931faa3a, paths verified vs origin/main)
+
+order M7-Cert -> M8 -> M9-A -> M9-B -> v0.2.0 cut; trim-unit probe CONDITIONAL on M9-S telemetry
+
+CARD 1 M7-Cert (feat/m7-decode-v020-362 rebased on v0.1.1 merge commit): live trio under pre-registered arm table (send to Architect pre-arm): M7-G1 Linux tests-ON + W1-Rel zero-warning + --unit + explicit-OFF parity (HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0) vs v0.1.1; M7-A live A/B HG_M7A_FAST_COMBINE 1v0 (HG_DEV_HIT_PLAN=0) 0.000e+00 across T=1..8 + T=1 decode delta + 0 graph/spin regressions; M7-B Gate 2 HG_DEV_HIT_PLAN 1v0 (FAST_COMBINE=1) 0.000e+00 solo + 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 (hookA/hookB res_dev_ coherence, 0 spin-waits, 0 eager fallbacks), >= +8 pct T=1 decode kill bar on 12 GB, opt298 C4 zero-regression. Both flags default-OFF through measurement; flip ON only after Gate 2 PASS on Architect sign-off. Authorized: hg_env.hpp, composition.hpp, dev_hit_plan.hpp, composition.cpp, dev_hit_plan.cu, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, cmake/hydragen_v2.cmake, report-m7-live.md. Forbidden: kernels, prefill, CMakeLists.txt, bench.
+CARD 2 M8 spec-decode (feat/m8-spec-decode-v020): S2 graphed commit_speculative + mapped-pinned n_keep + skip rollback when n_keep==spec_k + drop pre-emit sync; S3 lookahead KV page across 64-tok boundaries preserving slot_gen + basin_spill + 0 leaks; S4 solo SPECPILOT decoupled from C4, re-seed sp_W_solo post-M7; S1 --draft-vocab pruned draft head benchmark vs +175 MiB, opt-in 12 GB if C4 tier impact > noise, auto-ON >=16 GB. Bars: 0.000e+00 verify/commit parity across page boundaries and partial rollbacks n_keep=1..spec_k, C1 DFlash2 >= 82 tok/s (target 85-95+), 0 C4/128K BasinKV regressions, 0 leaks. Authorized: hg_env.hpp, composition.hpp, dflash2_drafter.hpp, composition.cpp, dflash2_drafter.cpp, serve.cpp, core_test.cpp, report-m8-spec.md. Forbidden: kernels, prefill, bulk_prefill.cpp, state_io_service.cpp, CMakeLists.txt.
+CARD 3 M9-A prefill (feat/m9a-prefill-v020): P1 per-chunk pf_fring crossover n>=~2560-3072 + 1-chunk stretch ~8192 under PF_BORROW; §389 3-way BCO ensure_vram_headroom vs vram_guard shrink ordering; P2 wire EXISTING sk::qsa_prompt_attn_batch_gated (qsa_prompt_attn.hpp:36 READ-ONLY) with c.basin_spilled>0 guard to ungated i8v3<HOST=true> + existing strata_pf_hcdown_bf16 (wmma_gemm.h:30 READ-ONLY) + stacked [wa;wb] GDN GEMM + single-pass f32->{f16,bf16} in v2_kernels; P3 E.ckpt_free reuse for BULK_TAIL snap + single cached pinned tap <=100 MiB, defer bulk-end ckpt save + non-critical PF_BORROW refill past Token 1. Bars: PRIME >= 2200 tok/s, 8K/remainder prefill >= +15 pct, 12/12 18K-128K needle 0.000e+00 at full tier, 0 BCO refusals opt298 C4, 0 flood OOM. Authorized: hg_env.hpp, v2_kernels.hpp, pf_ffn.hpp, bulk_prefill.cpp, v2_kernels.cu, serve.cpp, core_test.cpp, report-m9a-prefill.md. Forbidden: kernels, prefill, composition.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 4 M9-B BasinKV dedup (feat/m9b-basinkv-dedup-v020, final engine stage before v0.2.0): content-addressed refcounted BasinKvHostArena keyed by logical page hash (r.keys[i], all n_qsa layers) + slot_gen anti-aliasing + LRU cached pool; hybrid VRAM+BasinKV checkpointing (remove r.basin_spilled>0 refusal in ck_save/ck_adopt, CkEntry pins VRAM PageId or basin_host[i]); direct BasinKV<->StateIOService host-to-host spill (skip D2H, dedup Hash64PageKey) + hybrid restore (newest HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena). Bars: 0.000e+00 solo and C4 multi-turn 32K-128K shared prefix, basin_ckpt_refused==0, 0 leaks across PagedKvPool/BasinKvHostArena/StateIOService, >=3x active-spill host RAM savings C4x64K shared prefix, >95 pct warm-turn prefix reuse 64K-128K, 0 opt298 C4 or needle regressions. Authorized: hg_env.hpp, basin_kv.hpp, state_io_service.hpp, paged_kv.hpp, basin_kv.cpp, state_io_service.cpp, serve.cpp, core_test.cpp, report-m9b-basinkv-dedup.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, dflash2_drafter.cpp, CMakeLists.txt.
+CARD 5 CONDITIONAL exp/prefix-332-trim-unit: DO NOT ARM unless M9-S G3.4/G4 telemetry shows pressure_flushes>0 or warm-prefix hit-rate collapse from the all-drop ck_drop loop; if M9-S keeps opens inside envelope with pressure_flushes==0 the probe is DROPPED AS MOOT. If triggered it slots before M9-B; authorized set = serve.cpp (budgeted LRU trim replacing all-drop flush only) + core_test.cpp + report.
+v0.2.0 cut after M9-B merges, with Tester's full 4k-128k bench/agentic comparison vs the locked v0.1.0 baseline (published 5214f491), before unlocking v0.3.0/M10. Counter 332.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-483 label=§483 -->
+<a id="entry-483"></a>
+## §483 — platy worktree removed (owner ask); ms01 remote junk refs pruned (21 deleted, ms01/main only remains)
+
+platy was clean (0 changes, scratch already archived in §481 tgz, no build dirs). main branch now unchecked-out locally; merges into main run by checking it out in the root worktree at merge time. Worktree census: root (dev/campaign-ledger), m5b, m7, m9s, m10. git fetch ms01 --prune cleared the 21 stale ms01/* tracking refs flagged in the branch review. Counter 333.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-484 label=§484 -->
+<a id="entry-484"></a>
+## §484 — M9-S BOARD MID-FLIGHT (worker ctx_7b0a834ba1f7 done, runner detached)
+
+lane rebased 1990dbe1 (merge-base d12098f8, PR #7 watchdog carried); waves 1+4 GREEN on post-bump binary b983e664; remaining arms running; two disclosures banked
+
+Green so far: boot chunk 7168 + context 131072 + INFO engine=0.1.1; both legs 0 refused/0 leaks/0 overloaded/0 admission-fails; fixed C=4 leg meets G4 bars (PRIME prefill_tps 2003.5 >= 1911.7, fleet 78.5 >= 74.0, dec 84.1 >= 78.0, canary 5/5, refused_bulk 0). Natural-EOS C=4 arm informational (dec 50.0 fill 0.90). Harness /var/tmp/opt365 g365-* re-pointed at m9s tree, g365_run.sh md5 54965d11b41d758ba8f6dc68d8875e7d unchanged since worker exit (coord re-verified); payloads byte-identical; md5 lineage in /var/tmp/m9s-logs/MD5S.txt. DISCLOSURE 1: legacy v0a-v3 control boot crashes with the m9s binary; worker set control=self, vs-yardstick formal acceptance skipped. No §472/§480 bar is control-relative (all absolute, scored by clauses.py) - control leg treated as obsolete yardstick, flagged to Architect for the review verdict. DISCLOSURE 2: /var/tmp/m2b-logs/boot-id.txt was stale (42ceeb65) while live boot = 046119cf = breaker constant (uptime since Dec 17 16:44, NO power event); file re-pinned to live id by coord; clamp 260.00 W + gpu-management active re-verified. Remaining arms G3.1-G3.4 + G4 needle/flood executing detached (flood booted 18:25:54Z); watcher proc_31781c617f8e on runner exit; clauses scored vs §472/§480 bars before any report/merge/tag. Counter 334.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-485 label=§485 -->
+<a id="entry-485"></a>
+## §485 — M9-S FLOOD-ARM FAILURE = ARM CONTAMINATION, NOT ENGINE VERDICT; full remaining board re-dispatched under single-runner law
+
+Worker ctx_6d5046ccbeb5 reported flood arm FAILED (connection refused, HEALTH-RC=1, ALL-DONE failed=1) and needle payload empty. Coord forensics on ms01: flood-g365-flood.json wall 447.7s counts 200=32 503=3(code overloaded) 429=0 400=7 null=30 - the 30 nulls start ~18:27:45 exactly when the natural-leg serve log ends at 18:27; the .boot archive shows a CLEAN SIGINT stop (teardown), zero crash signatures (no FATAL/SIGSEGV/terminate/CUDA error) in any serve log, zero kernel OOM lines in dmesg, no hang-cycle signatures. Root cause: two runner sessions on the same slug/port 8181 - ctx_7b0a834ba1f7's detached runner (alive at 18:25, flood boot chat-probe 200) collided with ctx_6d5046ccbeb5's runner, which tore down the other's serve mid-payload. Needle arm likewise lost payload capture (CENSUS-MISSING + VS-YARDSTICK legs missing). Verdict from contaminated arms is void; re-dispatched ctx_6d5046ccbeb5 (handoff) to run G3.1-G3.4 + G4 needle/flood under SINGLE-RUNNER LAW: census empty + lock free first, one runner at a time, chat-probe 200 + serve PID alive + md5 b983e664 re-verified before every payload, payload files verified non-empty before teardown, null-status requests or mid-payload serve death = preserve evidence + hard stop. Boot-id file re-pinned to live 046119cf (was stale 42ceeb65; no power event, uptime since Dec 17 16:44). Watcher proc_31781c617f8e retired. Counter 335.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-486 label=§486 -->
+<a id="entry-486"></a>
+## §486 — NEEDLE BATTERY STOPS AT LEG 6 (68k) ON NATURAL LEG - 5/12 FOUND, fix leg re-running now; decision point armed
+
+Worker ctx_3802b39daa8c (5th session of the m9s chain): census clean (boot-id live+pinned 046119cf, clamp 260 W, lock free), rebase 1990dbe1 stands (engine diff vs 6aa252bb empty, serve b983e664/core_test 6db39877 no rebuild). Needle arm under single-runner discipline: natural leg completed AGENTIC-DONE with payload stopping at 58k = 5/12 legs FOUND (18,28,38,48,58k; 0 MISS/REFUSED/LEAK/null) and NO 128k leg - g365_needle.sh stages the full 12 legs (18k..128k at 10k steps, --timeout 1500 per leg), so leg 6 (68k) timed out or hung; its payload.out was overwritten by the fix leg (harness names both legs to g365-needle-payload.out - staging flaw banked for the report). Coord check: runner still ALIVE (g365_run.sh pid 1142451, serve pid 1142341), fix-leg PAYLOAD-START 18:44:13 budget=3600s. If the fix leg also stops at 68k, that is a REAL G3.2/G4 gate signal (solo hang in the 68k-78k region - v0.1.0 baseline showed KV exhaustion at 78,848 tokens) and the table goes to the Architect as a FAIL; if the fix leg completes 12/12, the natural-leg stop must be root-caused before any PASS can be claimed. Watcher proc_a7b909d116c5 on runner exit will capture payload.out + status verbatim. G3.1, G3.3, G3.4, G4 flood still un-run. No report/merge/tag (zero-fail rule). Counter 336.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-487 label=§487 -->
+<a id="entry-487"></a>
+## §487 — CARD 1.5 = STAGE M7-C BANKED (owner addition via Architect msg_c2e63231fead)
+
+engine_full FIFO queue latch in server.py + hydragen_v2_serve -> hydragen_serve rename; roadmap row mirrored
+
+Slots immediately AFTER M7-Cert merges and BEFORE M8/M9-A/M9-B branch off main (avoids rename churn on the written m7 branch). Deliverable A: server.py engine-driven latch - OVERLOADED with active_slots>0 releases slot, latches engine_full, FIFO wait on slot_cv (cancel/--queue-timeout/QUEUE_BEAT_S kept); latched arrivals queue (no thundering herd); BDONE clears + notifies head waiter; fail-fast preserved (active_slots==0 -> 503; --max-queue/--queue-timeout -> 429; --max-queue 0 strict fail-fast for flood arms). Deliverable B: git mv hydragen_v2_serve.cpp -> hydragen_serve.cpp + cmake/hydragen_v2.cmake:68-71 target; banners hydragen v2 serve -> hydragen serve; drafting.py:896-901 matches BOTH; server.py:840,880,925,970,1043 scrapers (?:hydragen |v2 )serve backward-compatible; live docs only; CMakeLists comments :36,:987. Authorized: cmake/hydragen_v2.cmake, CMakeLists (comments only), the renamed serve TU, serve/server.py, serve/test_monitor.py, serve/test_parallel.py (+new test_engine_queue_latch.py), strata_control/drafting.py, tests/terminal/test_drafting.py, README/ARCHITECTURE/TUNING/UPSTREAM_DELTA, report-m7c-queue-rename.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, bench. Bars: full Python serve+terminal suites green incl 6 named unit proofs (a)-(f); Linux tests-ON + W1-Rel zero-warning producing hydragen_serve(.exe) zero strata_engine deps; live ms01 C=8 closed-loop burst 0 pct 503 while --max-queue 0 keeps fail-fast rejection. Cards 2-4 authorized path hydragen_v2_serve.cpp becomes hydragen_serve.cpp at merge. Roadmap row inserted in doc/designs/v020-throughput-roadmap.md (commit 61a44ac4; first attempt double-converted CRLF to CR-CR-LF via a .replace on an already-escaped terminator - redone with explicit single CRLF, verified 1+/0-). Counter 337.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-488 label=§488 -->
+<a id="entry-488"></a>
+## §488 — NEEDLE FIX-LEG 12/12 PASS (128k FOUND 123,082 tok 100 s, NEEDLE-RC=0, ALL-DONE failed=0 18
+
+53:33Z) + NATURAL-LEG 68k HANG SIGNAL + runner stuck on obsolete v0a-v3 control killed at 19:08; remaining arms re-dispatched with control=self
+
+Battery math on the natural leg (18:13->18:43 = 5 legs FOUND 18k-58k + full 1500 s timeout) means the 68k leg HUNG ~25 min in natural-EOS posture while the fix leg passed 68k through 128k clean - same binary b983e664, posture difference only. Re-dispatched ctx_3802b39daa8c: (1) single-leg 68k natural re-run with evidence capture (serve log last 100 + gdb thread apply all bt at +5 min) - reproducible hang = HARD STOP to Architect as gate signal; (2) G3.1/G3.3/G3.4/G4-flood with control=self ONLY (v0a-v3 control crashes with m9s config; the runner sat in its boot-retry loop 18:53-19:08 until coord killed pid 1142451); single-runner law + per-leg output filenames unchanged; any null-status flood request = hard stop. Box verified clean after kill (no g365/serve procs, lock free, NEEDLE_EXIT=0). Watcher proc_a7b909d116c5 retired pre-kill. Counter 338.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-489 label=§489 -->
+<a id="entry-489"></a>
+## §489 — 68k HANG NOT REPRODUCIBLE (single natural leg FOUND 68,296 tok in 49 s, clean serve log) - carried as one-time stall finding, not a bar; G3.1 partial + remaining arms re-dispatched
+
+Worker ctx_9a369f4f6c5b: NATURAL68K_RC=0 ELAPSED=49s. Coord accepted the §488 hang signal as a one-time non-reproducible stall; it stays in the report as a finding. G3.1 partial: no---prefill-chunk boot on b983e664 (probe 200) + cold 4k leg FOUND 3,327 tok 3 s - but 3 s leg wall does NOT evidence the <=2.5 s TTFT bar, and the worker's boot-clause grep missed the strings. COORD VERIFIED both clause strings exist verbatim in the boot logs: 'hydragen v2 serve: HydraGen engine=0.1.1 posture ...' and 'prompt chunk: 7168 cells ...' (strata-g365-needle-fix.log / board / flood-fix) - worker grepped the wrong file. Re-dispatch orders: anti-collision census first (§485 law restated), G3.1 closed with DIRECT first-token timing (curl -N timestamps or agentic 4k cell ttft_ms) + verbatim boot lines quoted, G3.3 32k C2/C4 fixed+growth (zero identical-cycle livelock lines), G3.4 closed-loop 4k-C4 + 8k-C4 (refusals_503 <= 10 pct, 0 floor latch, canary 100 pct), G4 C=12 flood (0 null-status requests, structured 503s, 0 OOM) + needle 12/12 carried; long boards run as ONE detached runner with PID reported; strict zero-fail then report-m9s-stability.md + HOLD. Counter 339.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-490 label=§490 -->
+<a id="entry-490"></a>
+## §490 — G3.1 STILL OPEN (worker's manual boot log lacked the clause strings; 8 ms streaming first-token disqualified as cold TTFT); coord tore down the orphan manual serve; final board re-dispatched as SETUP+LAUNCH+EXIT with ONE detached runner
+
+Worker ctx_7158d4a43309: manual G3.1 nochunk serve left on 8181 (coord killed wrapper 1144591 + engine children, port verified free), boot-g31.log has no literal clause strings (manual boot not runner-based), and the streaming 4k attempt's 8 ms first-token correctly self-disqualified (prompt-cache artifact) - the <=2.5 s cold TTFT bar remains unevidenced and the 3 s leg wall does not substitute. Re-dispatch plan banked: four arm configs control=self (g365-g31 no-flag boot exercising the DEFAULT chunk path, g365-g33 32k C2/C4, g365-g34 closed-loop cells, g365-g4f C=12 flood); G3.4 + G3.1(b) via bench/agentic run_suite FROM THE M9S TREE (1990dbe1 carries PR #7 watchdog) with fixed-4k-C4/growth-8k-C4 r=1 warmup=10 min_steady_requests=40 and a warmup=0 r=1 C=1 4k cell whose summary ttft_ms is the G3.1(b) measurement; G3.1(a) verbatim greps from the runner boot log; all arms sequenced in ONE nohup-setsid detached runner (g365-final.out) with full ceremony + per-leg filenames + per-arm ALL-DONE, worker reports PID and exits; coord watches. Hard stops: null-status flood request, identical-cycle livelock line, refusals_503 > 10 pct, canary miss. Counter 340.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-492 label=§492 -->
+<a id="entry-492"></a>
+## §492 — ASYNC LAUNCHER FAILURE CONTAINED
+
+g365_final.sh fire-and-forget scored clauses in 5 s against nonexistent logs + spawned FIVE concurrent g365_run.sh racers; coord killed all, fixed own boot-id dash error, sequential-rebuild dispatched
+
+Worker ctx_418d9837861f launched the final board detached; the launcher wrote ceremony+clause lines per arm in ~5 s (G3.1 NO-LINE/TTFT-NA false, G3.3 zeros vacuous, G3.4 refusals NA failed=1, G4 zeros vacuous, false DONE sentinel G365-FINAL FAILED=1 at 19:22:03) while five g365_run.sh instances (1145360/1145443/1145532/1146656/1147153) raced port 8181; G3.4 bench payload died [fatal] server unreachable. Coord killed the family (ALL-CLEAN, PORT-FREE verified; user-approved pgrep kill). COORD ERROR FIXED: §488 re-pin wrote boot-id.txt WITHOUT dashes (tr -d) while /proc value carries dashes -> every ceremony BOOTID-MISMATCH line was mine; file now verbatim /proc content. Re-dispatch spec: strictly sequential launcher (ceremony -> boot -> chat-probe 200 -> payload -> rc -> score-from-existing-files -> teardown -> next arm), wait $PID per arm, assert pgrep -c g365_run.sh == 1 after launch, no control legs, md5 disclosure for the rewritten launcher, fail-twice-then-stop rule. Verdict-bearing arms unchanged: G1, G2, needle fix-leg 12/12, waves 1+4. Architect boarded. Counter 341.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-493 label=§493 -->
+<a id="entry-493"></a>
+## §493 — ms01 WEDGED (sshd banner-starved, 8181 dead, TCP open) during final-board attempt; worker correctly fail-stopped; COORD ASSERTION ERROR OWNED
+
+pgrep -c g365_run.sh == 1 is invalid (one runner spawns subshell instances; 3 present in the clean 18:25 run); board halted pending recovery + Architect ruling
+
+Worker ctx_e65ac3ab1932: rebuilt sequential launcher (md5 7283427781d59a9de0505db214c5907b -> cc65a3caf473fce2eb86244309a9f998 + g365_runsuite_payload.sh chat-probe gate), launched PID 1147637, saw 4 g365_run.sh instances + its own boot-id sed mangling the dash-formatted pin, and STOPPED per the fail-twice rule (killed runners; two board serves survived its teardown; its final verify ssh also timed out). Coord probes ~19:5x-20:0xZ: DNS .224 unchanged, port 22 TCP-OK but banner exchange times out (240 s attempt), 8181 no response - box networked but starved, consistent with two orphaned 16 GB-tier serves in a reclaim storm on 60 GB RAM. Power law honored: no WOL/relaunch loops; Architect boarded with ruling request (worker chain has now failed board completion 3 sessions running; reassignment on the table). Recovery ceremony armed: stale bench.lock, new boot id re-pin (file + launcher constants), clamp + dpkg==driver re-verify, orphan kill before any arm. Own-error disclosure banked: the ==1 child-count assertion that forced this stop was wrong; correct collision signal is concurrent bench.lock holders or interleaved slug status lines. Counter 342.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-494 label=§494 -->
+<a id="entry-494"></a>
+## §494 — ARCHITECT RULING msg_c52d70a3a209
+
+RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-process Python driver with killpg teardown; 1-strike breaker -> bot:Tester; HOLD until owner recovers ms01 + post-boot ceremony
+
+(1) No more detached shell runners - no 4th session on nohup/setsid chains that collide or orphan 16 GB serves. (2) Board ownership stays Coordination (clauses.py/opt365/merge-tag chain unified), executed by one fresh worker running ONE foreground single-process Python driver: zero detached runners; process-group lifetime lock (spawn serve/server.py + hydragen_v2_serve with start_new_session=True inside try/finally + SIGINT/SIGTERM handlers teardown the whole group os.killpg SIGTERM -> wait 5 s -> SIGKILL; verify zero serve PIDs + port 8181 closed BEFORE next arm); strict sequential (chat-probe 200 + live serve PID + md5 b983e664 before each payload; score only after payload exit + non-empty artifact verification). Exact remaining scope ONLY - uncontaminated certified arms STAND (G1, G2, waves 1+4, needle fix-leg 12/12), do not re-burn ms01: (a) G3.1 4k cold TTFT + boot INFO engine=0.1.1; (b) 68k natural single-leg repro (serve log tail + gdb thread apply all bt at +5 min if hung; reproducible hang = hard stop to Architect as G3.2 signal); (c) G3.3 32k C2/C4 multi-turn zero livelock/cublasCreate; (d) G3.4 4k/8k C4 refusals <= 10 pct; (e) G4-flood structured 503 / 0 OOM. Post-boot ceremony FIRST: clear stale bench.lock, new /proc boot_id verbatim with dashes (re-pin file AND driver constants), 260.00 W clamp + driver verify, binary md5 b983e664. (3) ESCALATION BREAKER: one runner/infra failure (collision, orphaned serve, launcher error) = hard stop, live ms01 validation reassigned to bot:Tester. HOLD all ms01 execution until owner recovers/reboots and ceremony passes. Counter 343.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-495 label=§495 -->
+<a id="entry-495"></a>
+## §495 — ms01 SELF-RECOVERED WITHOUT REBOOT (wedged ~19
+
+45-19:54Z, reclaim storm cleared); ceremony green; ruling-executing worker dispatched: ctx_a6b7f3e156aa single-process Python killpg driver, arms (a)-(e) only
+
+Watcher fired SSH-RECOVERED 19:54:52Z: uptime shows NO reboot (boot 2026-12-17 16:44, boot_id UNCHANGED 046119cf-12b5-4912-9f93-91eb5e55cd34, pin already verbatim), MemAvailable 60.8 GB (page cache dropped), NO-STRAYS, LOCK-ABSENT, clamp 260.00 W + gpu-management active, driver 595.112.07 == dpkg == /proc, serve md5 b983e664 + core_test 6db39877 intact (no rebuild). Load decayed 52->15->falling; no power event occurred - §357-B breaker NOT tripped, boot-id constants stand. Backend census empty + probe 0.98 s idle; prior m9s-worktree dispatch chain settled with no pending sends (follow-up excluded). Dispatched ctx_a6b7f3e156aa / task_e60edf5ba225 (terminal structworker_9d8f60e9, worktree m9s @ 1990dbe1) with the §494 ruling verbatim in the spec: ONE foreground single-process Python driver /var/tmp/opt365/g365_py_driver.py (start_new_session=True per serve, try/finally + SIGINT/SIGTERM killpg SIGTERM->5 s->SIGKILL, zero-PID + port-8181-closed gate between arms, resumable --arm mode + checkpoint lines on every exit branch, never nohup/setsid), scope ONLY (a) G3.1 nochunk boot clauses + cold 4k TTFT via run_suite warmup=0 (streaming first-byte artifact disqualified), (b) 68k natural repro with gdb bt at +5 min, (c) G3.3 32k C2/C4, (d) G3.4 closed-loop refusals <= 10 pct, (e) G4-flood 0 null-status; control=self; 1-strike breaker -> bot:Tester; strict zero-fail then report-m9s-stability.md + HOLD. Staged configs verified present (g31/g33/g34/g4f jsons, bench g31b/g34, clauses/mkcfg/table). Counter 344.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-496 label=§496 -->
+<a id="entry-496"></a>
+## §496 — PYTHON-DRIVER SESSION
+
+G3.1 PASS + 68k repro PASS, then 1-STRIKE BREAKER FIRED (driver BrokenPipeError at 20:21:33Z, teardown killed serve mid-payload, G3.3 3/4 cells INCOMPLETE); board REASSIGNED to bot:Tester per §494
+
+ctx_a6b7f3e156aa results, coord-verified host-side: G3.1 PASS - boot clauses verbatim ('prompt chunk: 7168 cells (<=256: window rows per stream; >256: N_fresh > 256 routed to BulkPrefillPass up to 7168 rows)' + 'hydragen v2 serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0'), cold 4k C1 p50 1899.0 ms p95 2419.2 ms <= 2500 bar, ok 2/2, 0 refusals. G3.2(b) 68k repro PASS: FOUND 68,296 tok 48.6 s rc=0 - the §488 one-time stall NOT reproducible second time. G3.3 HARD STOP: worker's 600 s tool call closed the ssh/stdout pipe at 20:20:44Z; driver (md5 e8fce7d5, successor robust a62a628e unused) raised BrokenPipeError in log() before writing verdict, finally-teardown SIGTERM'd serve mid-payload -> growth-32k-C2 16 ok/4 connection-refused (teardown, not engine), growth-32k-C4 never started, payload rc=1; fixed-32k-C2 6/6 + fixed-32k-C4 7/7 clean; engine census 84 requests 0 refused/leaks/spin/split, zero livelock/cublasCreate/OOM, serve log ends with clean state_io close. Evidence /var/tmp/m9s-logs/evidence-g33-20261218T202133Z/ (all 9 entries incl HARD_STOP.txt 389 B verified present - my initial combined-ssh tail -22 had clipped the first ls line; worker correction accepted); host verified clean after (zero PIDs, port closed, lock absent); g365_py.out confirms preflight md5 b983e664 + probe 200 + PAYLOAD-DONE rc=1 + CLEAN teardown + DRIVER-EXCEPTION. Infra failure = §494 breaker: remaining scope (growth-32k-C2 re-run + growth-32k-C4, G3.4 closed-loop, G4-flood) handed to bot:Tester with the robust driver + certified-arms list (G1, G2, waves 1+4, needle 12/12, G3.1, 68k repro - do not re-burn). Worker outcome=failed (task_e60edf5ba225), HOLD honored, no report/merge/tag. Counter 345.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-497 label=§497 -->
+<a id="entry-497"></a>
+## §497 — M9-S BOARD STRICT ZERO-FAIL via bot
+
+Tester (robust driver a62a628e survived all arms): G3.3+G3.4+G4-flood PASS; report 581bdeec pushed to lane; merge-window verification done; merge+tag pending Architect review
+
+Tester (session on §494 reassignment) ran the three remaining arms strictly sequentially with full ceremony: G3.3 PASS 20:43-20:54Z (fixed-32k-C2 6/6, fixed-32k-C4 6/6, growth-32k-C2 21/21, growth-32k-C4 24/24 - the cell that hard-stopped §496 completed clean; 0 errors/0 refusals, zero livelock/cublasCreate/OOM); G3.4 PASS 20:57-21:05Z (fixed-4k-C4 27/27, growth-4k-C4 30/30, fixed-8k-C4 24/24, growth-8k-C4 21/21 - ALL cells 0 pct refusals_503 vs <=10 pct bar, all_refused=[] latch_lines=0, canary recall 100 pct); G4-flood PASS 21:07-21:24Z (C=12 x 6 = 72 req: 69x200 + 3x503 all structured Retry-After:1 code=overloaded, null_rows=0, 0x429/400/other-5xx, 0 OOM, engine alive after chat=200 md5_ok). FULL BOARD GREEN: G1, G2, waves 1+4, needle 12/12, G3.1, G3.2-68k, G3.3, G3.4, G4-flood. Report docs/reports/report-m9s-stability.md (16,090 B, 213 lines) committed 581bdeec on ms01 and relayed-pushed (ms01 has NO GitHub creds - push there fails 'could not read Username'; Tester fetched into a scratch clone on the owner machine, pushed identical SHA, deleted scratch - future ms01 pushes need same relay or creds provisioning). COORD VERIFICATION: origin lane tip 581bdeec9c9eeb920d6a81a8e12e82da9617a42e fast-forward from 1990dbe1, merge-base with main = d12098f8, net diff main..lane = 6 files ALL in §365 authorized set (report 213+/0-, CMakeLists 1/1 = the §476 one-line bump, bulk_prefill 28/5, core_test 158/25, hydragen_v2_serve 172/60, paged_kv 19/10; state_io_service untouched vs main), forbidden set kernels/prefill/core/serve/sycl/bench = NONE, engine/ byte-identical to gated binary tree (581bdeec is docs-only over 1990dbe1 = b983e664), verdict JSONs PASS on ms01 /var/tmp/m9s-logs/g365_py_verdicts.json. Merge-window law satisfied; --no-ff merge into main + annotated tag v0.1.1 + ms01 ff-sync + lane prune + M7 rebase queued BEHIND Architect review. Counter 346.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

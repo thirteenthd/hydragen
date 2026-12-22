@@ -1,0 +1,307 @@
+# HydraGen Change Log — Newest First (Page 4 of 12)
+
+> Entries on this page: **25** (`§509 → §484`)
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-509 label=§509 -->
+<a id="entry-509"></a>
+## §509 — Architect ruling on ARM 1 FAIL
+
+NO engine bug - probe artifact (Qwen3.8 thinking tokens truncated at max_tokens=128, probe discarded reasoning_content) + known RES_ASYNC=1/arrival-jitter swap drift (§431 class); ARM 1b already PASSED by legA/legA2; GO ARM 1a deterministic identity -> ARM 2 -> ARM 3, dispatched ctx_046fc20311d1
+
+Ruling grounded in live2 artifacts + static audit of 6ef16d45:composition.cpp (all 457 diff lines): hookB owns private hit_out_/plan_dev_/res_dev_/slot_off_dev_/all_hit_flag_dev_; begin_window forces res_dirty_=true every window when dev_hit_plan_ ON; at n=2 v0.1.0 already ran fused_hits, M7-A only adds all_hit_combine on hookB-private hit_out_ - no shared-state race exists. Expert-line drift across legs (hit 165020/164569/164773, fused_t1_layers 288/384/288) = async cudaEventQuery window flip + HTTP arrival jitter, the known ~1e-3 FP class that flips near-tie think tokens. COORD SPOT-CHECK: saved artifacts show finish_reason=length at ct=128 with zero reasoning_content/think tags in probe output (consistent with probe discarding them); the exact 7-vs-121 token split is the Architect's read of live responses, not re-verifiable from saved JSON - mechanism consistent with observable shape. RULINGS: (a) no bisect, no rebuild; ARM 1b (stability/coherence under PINGPONG+RES_ASYNC) PASSED via legA/legA2 (5424 replays, 357 res_refreshes, 6432 dev_plan_layers, 0 spin/eager/leaks); ARM 1a = deterministic 2-lane identity with PINGPONG=1 RES_ASYNC=0 --residency-swaps 0 + thinking suppression (enable_thinking=false proven by pre-flight, else compare content+reasoning concatenated), bar 0 diffs 4/4 slots + r1==r2. (b) M7-A concurrency clause NOT needed. (c) GO finish on frozen b112777f: 1a then 2 (kill bar) then 3 (B-C4), HOLD at final table for sign-off. DISPATCH: follow-up reopened same worker (ctx_046fc20311d1 followUpOf ctx_1a68517334d7, terminal structworker_f03ad15e, spec m7cert_finish_spec.md). Counter 358.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-508 label=§508 -->
+<a id="entry-508"></a>
+## §508 — M7-Cert ARM 1 GATE 2 FAIL
+
+FAST_COMBINE=1 x pingpong control leg (HIT_PLAN=0) unstable - intermittent empty completions + non-self-identical; HIT_PLAN=1 deterministic; ARM 2/3 unrun; Architect ruling asked
+
+Worker ctx_1a68517334d7 executed ARM 1 (server.py HTTP C=4 greedy temp=0 seed=42 max_new=128, PINGPONG=1 RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0) on frozen b112777f with full ceremony (boot ea653ca2, clamp 260 W, per-launch md5, lock/quiesce/port-clean, m9s restored f9fc8156 md5-verified). Clause table 5 PASS / 1 FAIL: identity byte-identical across legs FAIL (4/4 slots differ: r1s0 195v94, r1s1 49v145, r1s2 197v0, r1s3 127v116 chars). Determinism matrix (NEW disclosed probes m7_c1_identity.py/diag_leg.sh/cmp_arm1.py, separate processes): HIT_PLAN=1 leg byte-identical across runs (deterministic, dev_plan_active=1 layers=6432 all_hit_skips=1702); HIT_PLAN=0 leg NOT self-identical - 3 diffs incl INTERMITTENT EMPTY COMPLETIONS (ct=128 content="") - control-leg instability. Census clean both legs (hookB ran: replays 5424 res_refreshes 357/356, 0 spin/eager/leaks/refused, repatch_failures 0) - not resource pressure. COORD READING: defect lives in FAST_COMBINE=1 x pingpong/2-lane path when HIT_PLAN=0; single-stream parity battery a1 could not expose it (graph_b never runs there); empty-128-token completions smell like res-buffer/KV race under RES_ASYNC=1 + fast combine on graph B. Inversion noted: HIT_PLAN=1 is the STABLE leg. ARM 2 kill bar + ARM 3 C4 NOT RUN (meaningless pre-resolution). 1-strike hard stop correct; HOLD stands (no flip/commits/merge). M7-Cert live tally: a1+bsol certified, ARM 1 FAIL, 3 unrun. Asks to Architect: (a) static review vs targeted bisect arms (FAST_COMBINE=1 PINGPONG=1 RES_ASYNC=0; FAST_COMBINE=0 PINGPONG=1 RES_ASYNC=1) ~10 min to localize; (b) concurrency clause addition to M7-A certification pre-arm; (c) lane status call. Evidence /var/tmp/m7-logs/live2/ (arm1-report.md, arm1-leg{-A,A2,-B,B2}-*.json, arm1-clauses.txt, diag-ceremony.txt). Host clean, lock free. Counter 357.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-507 label=§507 -->
+<a id="entry-507"></a>
+## §507 — OWNER CLEARED RESUME despite unexplained hard cut; PIN_BOOT re-pinned with disclosure; remaining M7-Cert arms dispatched ctx_1a68517334d7
+
+Owner directive 'Go ahead and try again' = explicit clearance to resume GPU arms after §506 forensics (stop executed and boarded; owner accepts the PSU risk with eyes open - if the box dies AGAIN mid-run the worker has IMMEDIATE-STOP instructions, no relaunch). HARNESS MUTATION DISCLOSED (coord-executed, §505 pre-approval): /var/tmp/opt365/g365_clamp.sh:8 PIN_BOOT 046119cf... -> ea653ca2-4f60-4d21-9244-87ba70c4d001; md5 before b34982a48ee29341ad1ff7dbaa08e7b5 (backup g365_clamp.sh.pre506.bak) after 098d7c14600e2e752ab3db00374b9352; breaker re-run exit 0 'CLAMP launch: OK'. Host re-verified pre-dispatch: boot still ea653ca2 (no second death since 01:31:52Z), lock free, zero procs. DISPATCH ctx_1a68517334d7 (task_5e3bf6d397f9, structworker_f03ad15e, m7 worktree, spec m7cert_remaining_spec.md): frozen b112777f zero rebuild; a1+bsol NOT re-run; m7_multit_probe RETIRED; ARM 1 = single server.py HTTP C=4 greedy temp=0 seed=42 HG_PINGPONG=1 HG_RES_ASYNC=1 FAST_COMBINE=1, HIT_PLAN 1 vs 0: exact token identity + hookB proof (graph_b_captures/replays>0, res_refreshes>0, dev_plan_active=1) + 0 spin/eager/leaks; ARM 2 = B-perf kill bar (undrafted C=1 ignore_eos=1 >=256 tok n=3, RES_ASYNC=1 BULK_TAIL=1, configs 1/1 vs 1/0 vs 0/0, full breakdown, >= +8 pct vs 1/0, hard-stop if short); ARM 3 = B-C4 fixed-4k-C4 + growth-8k-C4 via run_suite.py robust driver vs v0.1.1 board. Worker-built harness files b2lane_check.py 863fd4b9 / perf_check.py b72c0506 / g34-m7 config cd92fbb4 allowed after md5 re-verify + read. HOLD at clause table for Architect sign-off; no flip/commits/merge. Counter 356.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-506 label=§506 -->
+<a id="entry-506"></a>
+## §506 — POWER EVENT FORENSICS
+
+UNEXPLAINED hard cut under load - owner did NOT touch the box; journal mid-stream death, zero software markers; GPU arms HOLD pending owner hardware check
+
+Owner states the 2026-12-19T01:31:52Z reboot was NOT them. Journal forensics (coord, boot -1 = 046119cf): last entry 01:27:00Z 'Started session-1126.scope' (worker ssh session establishing, multi-T BGEN probe stage under GPU+CPU load) then SILENCE mid-stream; no shutdown/reboot/panic/MCE/thermal/watchdog/NVIDIA-Xid entries anywhere in boot -1; cold kernel boot 01:31:53Z (gap 4m53s = PSU protection trip + recovery or AC interruption). The only kernel fault trace in boot -1 (Dec 18 19:31:13Z exc_page_fault) is the OOM killer of the KNOWN starvation episode (bash invoked oom-killer, systemd-resolved/journald memory-pressure flushes - the two orphaned 16 GB-tier serves), unrelated to the death. Pattern matches the standing Dec law: hard cuts, no MCE/Xid markers. Rig: 5900X + 3080 Ti FTW3 on 750 W SFX PSU - multi-T T=8 probe = simultaneous GPU+CPU transient spike, classic degraded-PSU OCP trip scenario. POWER LAW ESCALATION TRIGGERED: 'another death = stop for owner PSU/outlet' - GPU arms HOLD beyond owner-ack; §505 resume gate now = owner hardware clearance (outlet/PDU/UPS line, PSU health/RMA, BIOS restore-on-AC state; apt-mark hold STILL unset owner-side). Architect boarded. Counter 355.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-505 label=§505 -->
+<a id="entry-505"></a>
+## §505 — Architect power-event rulings banked
+
+clamp intact (see §504 retraction); resume gated ONLY on owner ack of the 01:31:52Z event; PIN_BOOT re-pin approved; m7_multit_probe RETIRED, remaining M7 arms re-scoped
+
+(1) RE-ARM SEQUENCE: honor 1-strike law - HOLD GPU arms until owner acknowledges the 2026-12-19T01:31:52Z power event; then proceed on boot ea653ca2 with ZERO rebuild; do NOT re-run certified M7-A a1 (FAST_COMBINE=1) or M7-B solo bsol (HIT_PLAN=1) - both proven full-64-hex banks with dev_plan_layers=5952 dev_plan_all_hit_skips=2695.
+(2) PIN_BOOT RE-PIN APPROVED (post owner-ack): /var/tmp/opt365/g365_clamp.sh:8 046119cf... -> ea653ca2-4f60-4d21-9244-87ba70c4d001, before/after md5 disclosed (before b34982a48ee29341ad1ff7dbaa08e7b5).
+(3) MULTI-T METHOD: m7_multit_probe.py (572b9fd7) RETIRED COMPLETELY (~50 min burned, 16+ launches, BADM 0 1 errors pre-reboot). Kernel/graph bit-exactness T=1..8 ALREADY proven by core_test --unit suites ([m7a combine_guard]/[m7b dev_hit_plan]/[m7b integration_invariants] in G1a); solo end-to-end 64-hex identity ALREADY proven by a1+bsol. Remaining M7-B (ii) becomes ONE standard HTTP test via server.py: C=4 concurrent greedy temperature=0 seed=42 with HG_PINGPONG=1 HG_RES_ASYNC=1, HIT_PLAN=1 vs 0: exact token identity, graph_b_replays>0, res_refreshes>0, dev_plan_active=1, 0 spin/eager/leaks. Then ONLY B-perf (undrafted C=1 ignore_eos=1 >=256 tokens n=3, shipped RES_ASYNC=1 BULK_TAIL=1, configs 1/1 vs 1/0 vs 0/0, full gpu_hit/pool/overlapped/ms-per-window breakdown, kill bar >= +8 pct vs 1/0, hard-stop with breakdown if short) and B-C4 (fixed-4k-C4 + growth-8k-C4 closed-loop via run_suite.py under robust driver). No custom raw-BGEN scripts, no T=8 stress storm.
+Counter 354.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-504 label=§504 -->
+<a id="entry-504"></a>
+## §504 — POWER EVENT ms01 2026-12-19T01
+
+31:52Z mid-M7-live-A/B: 1-strike HARD STOP executed; M7-A battery (FAST_COMBINE=1) + M7-B solo (HIT_PLAN=1) certified PASS full-64-hex before event; clamp ceiling 1650 MISSING post-boot (max.sm 2100); re-arm blocked pending owner clamp restore + Architect ruling
+
+Live A/B worker ctx_dcbd260139cf (spec m7cert_live_ab_spec.md, frozen binary b112777f zero rebuild) hard-stopped correctly on boot-id mismatch mid multi-T stage. COORD HOST-VERIFIED: boot 01:31:52Z, live boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, boot-id.txt re-pinned 01:32:35Z by worker (md5 disclosure owed - carried as open item); host clean (lock free, zero procs, port 8181 closed); harness exe restored f9fc8156 md5-verified; M7 binary b112777f preserved /var/tmp/hydragen-m7/build-m7-tests/; driver dpkg 595.112.07-0ubuntu0.26.04.1 == /proc/driver/nvidia/version (no mismatch); no readable Xid/MCE markers (consistent with prior Dec deaths; standing pattern = owner power button). CLAMP DEVIATION CLAIM RETRACTED (coord field misread, Architect caught it): nvidia-smi clocks.max.sm reports the card hardware max capability, NOT the lgc lock state. journalctl -u gpu-management.service at boot 01:31:59Z verbatim: 'Power limit for GPU 00000000:0B:00.0 was set to 260.00 W from 400.00 W.' + 'Locked GPU clocks to [210, 1650] MHz' + CPU balance_power on 24 CPUs - clamp survived the reboot cleanly, coord re-verified the journal lines directly, no owner-side clamp intervention needed. Coord did NOT run -pl/-lgc (rig law held). CERTIFIED PRE-EVENT (per-leg md5 b112777f, banks full 64 hex): M7-A battery FAST_COMBINE=1/HIT_PLAN=0 PASS + M7-B solo battery FAST_COMBINE=1/HIT_PLAN=1 PASS. NOT RUN: T=1..8 multi-T identity (BGEN probe unstable/slow at T=8 pre-reboot - method ruling asked: core_test m7a/m7b suites vs redesigned probe), B-2lane coherence, B-perf kill bar, B-C4 zero-regression. g365_clamp.sh:8 PIN_BOOT still 046119cf (md5 b34982a48ee29341ad1ff7dbaa08e7b5) - breaker exits 3 until re-pinned; re-pin needs Architect approval, before/after md5 disclosure. Architect boarded (3 asks: re-arm sequence w/ clamp restore first, PIN_BOOT re-pin approval, multi-T method). Worker dispatch ended after escalation; reply bounced dispatch_inactive - record settled here (precedent §496). OWNER-SIDE OPEN: confirm power cause (PSU/outlet if repeat) - clamp restore NOT needed (see retraction). Power law stands: another death = stop for owner PSU/outlet. RE-RUN HARNESS INVENTORY on ms01 /var/tmp/opt365/ (worker-built, unverified until re-arm; md5 banked): g365_py_driver_m7.py dbc4dff42e0f87923005a553fd19682f (50,708 B patched B-C4 driver), m7_multit_probe.py 572b9fd74208ca94cbb53ba9dda63d37 (the unstable-at-T=8 BGEN probe), m7_2lane_probe.py daae0a5fe0a514a2bb8b8897cccf5529, m7_slot_probe.py da105ef6cf842cee812240e36dd0f667, b2lane_check.py 863fd4b9aef958c11fc2e8a8b4dd836f, perf_check.py b72c0506f53c225765bda5577df6fe09, arm config strata-...-g365-g34-m7.json cd92fbb4f02c682c38e0826c83a571b4. Re-use requires Architect approval + md5 re-verification at arm time. Counter 353.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-503 label=§503 -->
+<a id="entry-503"></a>
+## §503 — M7-Cert ARM M7-G1a + M7-G1b STRICT PASS on 6ef16d45 (worker ctx_57ee8bb6f8f1); M7 binary banked b112777f/02747e8d; live A/B awaiting Architect + quiet-GPU window
+
+G1a: Windows W1-Rel build OK (build-m7-rel.cmd md5 49eec3173cfe3d35742526c414ba12e2, 151/151 rc0); ms01 fresh tree /var/tmp/hydragen-m7 @ 6ef16d45 tests-ON (151/151 then 556/556 rc0); md5s banked MD5S.txt §M7: hydragen_v2_serve b112777f397e729dd1f0361c07491650 + hydragen_v2_core_test 02747e8d21e17f6fbbfa12bd1825a81e; --unit rc 0 0 failures with [m7a combine_guard]/[m7b dev_hit_plan]/[m7b integration_invariants] ok; full 280-label partition failing set EXACTLY {cuda_spill_guard, ple_parity}. WARNING-BASELINE CORRECTION: the '13 pre-existing hydragen-TU warnings' figure does NOT reproduce on either tree - both the certified m9s clean build and the m7 build measure 240 nvcc #177-D warnings across 16 TUs, IDENTICAL sets, and diff 4e00dafc..6ef16d45 vs those TUs is empty, so zero-new holds under the identical-set criterion (the 13 figure likely counted MSVC-only warnings in the fix worker's report; recorded not hidden).
+G1b: banked harness g365_parity.py md5 d786dab4 UNMODIFIED (deviation accepted: harness hardcodes HOLDER=g365-parity, not task's g365-parity-m7 - worker correctly refused to edit away from the md5 gate); M7 binary staged at the harness-hardcoded exe path /var/tmp/hydragen-m9s/build-m9s-tests/hydragen_v2_serve with per-leg md5 b112777f proof, f9fc8156 RESTORED md5-verified post-run (coord re-verified on host). HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0 proven in all 8 legs via 'hydragen v2 composition: 452 M7 switches - M7A_FAST_COMBINE 0 DEV_HIT_PLAN 0' lines (g1b-flagproof.txt). ALL FOUR ARMS x_pin/x_up/l_pin/l_up r1==r2, banks 8c14097c.../5994c3dc... FULL 64 hex, n_T 128 prompts 4 nan 0 errored [], VERDICT: PASS rc 0. Census clean all legs (refused 0 spin 0 split 0 leaks 0, repatch_failures 0 eager_fallbacks 0). Expert line on pin legs reproduces certified lineage exactly (hit 163109 89.42 pct swaps 13875) - confirms ARMJSON lineage restore held. Evidence /var/tmp/m7-logs/ (g2-parity-m7.out/.rc=0, logs-m7/ 16 files, parity-m6b.json, g1a-unit.out, g1a-full.out, g1b-flagproof.txt, g1b-ceremony.txt, build logs). Coord verified host-side: md5s, evidence, flagproof, host clean (lock free, no strays, m9s binary f9fc8156), m7 worktree clean at 6ef16d45, zero source edits.
+NEXT: results sent to Architect per §502 sequencing; live A/B (M7-A/M7-B) arms await his GO + quiet-GPU window on ms01. Counter 352.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-502 label=§502 -->
+<a id="entry-502"></a>
+## §502 — M7-Cert PRE-REGISTRATION TABLE BANKED + Architect APPROVED with 3 locked clarifications; ARM M7-G1a + M7-G1b dispatched
+
+BASE feat/m7-decode-v020-362 @ 6ef16d45 (rebased onto v0.1.1 62252446); baseline = v0.1.1 binary f9fc8156 + §497/§500 board numbers. GATES (bars verbatim from §482 CARD 1, Architect-approved msg_cd53205bf072):
+ARM M7-G1a BUILD (no live-GPU A/B): ms01 Linux tests-ON build of 6ef16d45 (new md5s banked MD5S.txt §M7); Windows W1-Rel zero hydragen-TU warnings; hydragen_v2_core_test --unit rc 0; full-partition failing set stays EXACTLY {cuda_spill_guard, ple_parity}.
+ARM M7-G1b EXPLICIT-OFF PARITY: explicit HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0, restored opt328 ARMJSON harness (g365_parity.py md5 d786dab4, .predrift law), 4 legs x_pin/x_up/l_pin/l_up: banks 8c14097c.../5994c3dc... FULL 64 hex, r1==r2 all arms, n_T 128, 0 NaN, posture census clean.
+ARM M7-A LIVE A/B (FAST_COMBINE, same binary): FAST_COMBINE=1 vs 0 (HIT_PLAN=0 fixed): exact 64-hex sha256_T match 1==0==banks on opt328 battery PLUS multi-T T=1..8 exact 0.000e+00 check; 0 eager_fallbacks / 0 spin_wait_nodes / 0 repatch_failures / 0 leaks both legs; T=1 decode tok/s delta REPORTED (no bar).
+ARM M7-B GATE 2 (HIT_PLAN=1 vs 0, FAST_COMBINE=1): (i) solo parity 64-hex banks match + T=1..8 0.000e+00; (ii) 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 at C>=4 (hookB executes at T>=4): 0.000e+00 token identity 1 vs 0, hookA/hookB res_dev_ coherent, 0 spin_wait_nodes, 0 eager_fallbacks, 0 leaks; (iii) KILL BAR: undrafted C=1 decode (ignore_eos=1, >=256 tokens, n=3 repeats) HIT_PLAN=1 vs 0 both FAST_COMBINE=1, plus 0/0 reference for total M7 lift; >= +8 pct T=1 decode on 12 GB; full breakdown reported (decode_tok_s, ms/window, gpu_hit ms, pool ms, overlapped/hit_layers, replays); if parity+coherence+C4 clean but lift < +8 pct, HARD STOP to Architect for ruling before any default flip; (iv) C4 zero-regression: fixed-4k-C4 + growth-8k-C4 closed-loop (r=1 warmup=10 min_steady_requests=40) vs v0.1.1 board (0.0 pct refusals, dec/fleet within noise band, 0 leaks).
+FLAG LAW LOCKED (Architect verified 6ef16d45:engine/include/hydragen/hg_env.hpp:141,146): HG_M7A_FAST_COMBINE is ALREADY default-ON (true) on the lane; HG_DEV_HIT_PLAN default-OFF (false). NO extra commit to flip FAST_COMBINE off - explicit env HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0 in G1b all legs + M7-A control leg. Only HIT_PLAN flips default-ON after Gate 2 PASS on Architect sign-off (#4402).
+RIG LAW: ceremony per launch (bench.lock, quiesce load<5+GPU idle, boot-id 046119cf-12b5-4912-9f93-91eb5e55cd34 verbatim, clamp 260.00 W never -pl/-lgc, md5 at ARM line), single runner, robust driver, per-leg filenames, control=self, 1-strike breaker -> bot:Tester. ARMJSON-identity law (§500) applies to every parity arm.
+SEQUENCING: G1a+G1b now (build+parity); results to Architect BEFORE arming live A/B timing (M7-A/M7-B need quiet-GPU window). Counter 351.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-501 label=§501 -->
+<a id="entry-501"></a>
+## §501 — v0.1.1 SHIPPED
+
+Tester strict zero-fail on f9fc8156 (G2 banks full-64-hex r1==r2 all 4 arms, G3.1 p95 2392.9 ms, 68k FOUND 48.6 s); --no-ff merge 62252446 + annotated tag v0.1.1 + ms01 ff-sync + lane bundle+prune + M7 rebase to 6ef16d45
+
+Tester §500 follow-up all-PASS clause table (19 rows): ARMJSON restore (md5 711134cb -> d786dab4, .predrift backup, line-29-only diff); G2 x_pin/x_up/l_pin/l_up all r1==r2 + banks 8c14097c/5994c3dc FULL 64 hex on f9fc8156; 8 legs clean (n_T 128, prompts 4, nan 0); VERDICT: PASS rc 0 (g2-parity-500.out); G3.1 boot chunk:7168 + engine=0.1.1 verbatim, 1 cell 4096/C1, p50=p95=2392.9 ms <= 2500, ok 1/1 0 errors; G3.2 68k rc=0 48.6 s FOUND 68,296 tok; no-rebuild md5 verified per ARM line; ceremony+rig-safety all arms; addendum f47e1044 docs-only (92 insertions, report only) pushed (origin tip verified, 26,302 B). §498 addendum causality reading SUPERSEDED (harness drift, not the fix). Card 5 DROPPED recorded. COORD EXECUTED PRE-AUTHORIZED CHAIN (§500 GO, conditions a-d verified): merge-window law first (merge-base d12098f8; full diff main..lane = 6 files all §365-authorized: report 375+/0-, CMakeLists exactly the §476 one-line bump, bulk_prefill 28/5, core_test 207/25, hydragen_v2_serve 172/60, paged_kv 30/11; forbidden set none; 4f87526e..f47e1044 = report only); --no-ff merge -> main @ 62252446 pushed; annotated tag v0.1.1 at 62252446 (message carries gated md5s f9fc8156/65088277 + full gate summary) pushed; ms01 ~/hydragen-sync180 ff-synced via github remote (git describe = v0.1.1); lane bundle-then-delete: 43 MB bundle at C:/DevOps/HydraGen-archive/501-prune/lane-v020-stability-m9s-365-501.bundle (--branches=feat full-history; range-spec bundle quirked 'empty' twice despite rev-list 8 - wrapper arg issue, content verified: f47e1044 is ancestor of m7 tip 6ef16d45 inside the bundle); origin + local branch feat/v020-stability-m9s-365 deleted, m9s worktree removed; feat/m7-decode-v020-362 rebased --onto 62252446 (5 commits, clean) 4e00dafc -> 6ef16d45, force-with-lease pushed. Origin now 8 branches + v0.1.1 tag. exp/prefix-332-trim-unit left in place (Card 5 dropped but branch not deleted - no ruling to delete). M7-Cert pre-registration arm table sent to Architect before arming (per §500). COUNTER-CHAIN HOUSEKEEPING: §501 was briefly mis-committed to local main (2481b6bb) when a checkout aborted mid-chain; discarded via reset --hard 62252446 BEFORE any push - origin main never saw it; re-banked here on dev/campaign-ledger. Counter 350.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-500 label=§500 -->
+<a id="entry-500"></a>
+## §500 — G2 FAIL ROOT-CAUSED BY ARCHITECT + COORD-VERIFIED
+
+HARNESS CONFIG DRIFT, not the §498 fix; banks stand; conditional merge GO pre-authorized; execution handed to bot:Tester
+
+Architect root cause (msg_ca87233d0ce8), coord-verified verbatim on ms01: the §498 fix NEVER EXECUTED in G2 (x_pin-r1.err vram pool line: gives 128 = 4 prompts x 32 StreamState chunks, releases 0, evict_cached 0 calls, pass-1 want_state==3 0 calls). What changed between §480 G2 PASS (17:41-17:49Z) and §498 G2 FAIL (22:15Z) is /var/tmp/opt365/g365_parity.py:29 re-pointed at 17:53:34.5Z (mtime verified) from certified ARMJSON /var/tmp/opt328/strata-iq3xxs-m25-0213-ctx131k-lan-s180-v2-331f-fix.json (lineage g353_parity.py:14 + g357b_parity.py:29; --residency-epoch 32 --residency-swaps 400; §480 leg hit 163109 89.42 pct swaps 13875) to /var/tmp/opt365/strata-iq3xxs-m25-0213-ctx131k-lan-s180-g365-board.json (--residency-epoch 8 --residency-swaps 2048; fail-leg log verbatim 'L4 epoch swap every 8 windows' + 'swaps_per_epoch 2048'; hit 163827 89.82 pct swaps 14038) - different expert-residency churn after prompt 1 window 32 -> prompts 2-4 diverge deterministically from token index 33. g365_parity.py md5 at drift 711134cb2837ce1fc028cbe16e112222. RULING: DO NOT re-bank (8c14097c/5994c3dc stand); restore ARMJSON to opt328; re-run G2 on ALREADY-BUILT f9fc8156 (zero rebuild); smoke G3.1 + G3.2-68k on f9fc8156; Card 5 DROPPED banked (pressure_flushes 0 across g33/g34/g2 legs). CONDITIONAL PRE-AUTHORIZED GO (no extra review round-trip) iff strict zero-fail: (a) no engine/build edits beyond 4f87526e (W1-Rel zero-new verified by fix worker: 13 pre-existing hydragen-TU warnings before/after), (b) G2 on f9fc8156 with restored opt328 ARMJSON matches BOTH banks FULL 64 hex + r1==r2 all 4 arms, (c) G3.1+68k smoke PASS, (d) final addendum docs-only on the lane - THEN Coordination executes immediately: --no-ff merge into main -> annotated tag v0.1.1 -> ms01 ff-sync -> bundle+prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 (4e00dafc) onto the merge commit, and M7-Cert pre-registration arm table to Architect before arming. Any clause fail = hard stop back to Architect. Execution handed to bot:Tester (§494 breaker stands for live ms01 runs). HARNESS LAW BANKED: parity harness ARMJSON is part of the certified measurement identity - any re-point is a harness mutation requiring before/after md5 + lineage check; the 17:53Z re-point was made by a board session for arm configs and silently changed the G2 measurement identity. Counter 349.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-499 label=§499 -->
+<a id="entry-499"></a>
+## §499 — §498 FIX LANDED (4f87526e) + G1 PASS, but G2 PARITY FAILS on the fix build; coord PROVENANCE finding refutes the worker's corrupted-bank theory; Architect ruling requested; smoke unrun
+
+Fix worker ctx_57f2f750c181 landed the §498 surgical fix (4f87526e: evict_cached ++slot_gen_ on 2->3; alloc_page pass-1 sibling promotion 3->2 post-ensure_group_backed, free_cached_ untouched; regression test in test_m9s_paged_kv_reuse asserting gen bump + pages_hit==0 + census + leaks==0) - implementation coord-verified byte-faithful to the Architect spec; W1-Rel zero new warnings; ms01 rebuild md5s f9fc81560afe7aa9523dd5e92fc89cf8 serve / 650882777ad71b5148644e444f94df1a core_test banked in MD5S.txt (was b983e664/6db39877). G1 PASS (g1-unit-498.log rc 0, 0 FAIL, new test included). G2 HARD STOP: new binary reproduces ITSELF (r1==r2 all 4 legs, n_T 128, 0 errors/NaN, posture PASS) but NOT the banks: pinned 6e8412523ab9839d52b20abef82507733d387ec4f026a7fda3fca0ac5e61c1de / unset 31fe9f295726bce8e51af47fa042f45b5c59957323fa3d381bce7d1dc90ab559 vs banks 8c14097c/5994c3dc; token diff prompt 1 exact, prompts 2-4 from index 33, 63/128 lines. Worker theory 'banks encode the stale-gen corruption' REFUTED BY COORD: banks established §336-B1 flip f5554ec8 (2026-12-08, 'env-unset == 36dfb22a-at-arm-3 8c14097c pinned / 5994c3dc unset') - v0.1.0-lineage family predating Fix 4; every merged tip since reproduced them INCLUDING b983e664 (fix-4 ON) per §480. Therefore the §498 fix moves G2 output on a path where pre-fix behavior was v0.1.0-clean; re-banking would mask the regression class G2 exists to catch. Post-fix census (evidence-g2-498-fail/l_pin-r1.err): prefix cache hits 0 saves 12 evicts 0 pressure_flushes 0; pre-fix g365-parity.out (older script) emits no prefix line so pre-fix hits unrecorded. Both hunks conditional on evict_cached/state-3; pinned leg has state_io OFF, so evict_cached ran in G2 (conv-cache churn, kv_slots_held 6156) and the gen bump moved the stream; exact mechanism (what adoption the bump invalidated vs promotion-hunk allocation-order change) unresolved - ruled by Architect (ask: investigate via 581bdeec rebuild + current-script parity ~15 min, vs re-bank; coord recommends investigate). Disclosed: robust driver re-banked constants-only (.pre498 backup; a62a628e superseded); pressure_flushes 0 across g33/g34/g2 legs CONFIRMS Card 5 stays dropped. Lane tip 76aa4757 (addendum with G1 PASS + G2 FAIL packet). Worker HOLD, no smoke, no merge. Counter 348.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-498 label=§498 -->
+<a id="entry-498"></a>
+## §498 — ARCHITECT HOLDS v0.1.1 MERGE
+
+real silent KV-corruption bug in Fix 4 caught in line-by-line review; surgical 2-file fix + regression test + minimal re-gate ordered; board otherwise ACCEPTED; Card 5 DROPPED
+
+Bug (coord premise-verified verbatim at 581bdeec): alloc_page pass 1 (paged_kv.cpp:247-248) reuses slot_state==3 via ensure_group_backed (remaps+ZEROS the whole group) bumping ++slot_gen_[id] for the ALLOCATED slot only; evict_cached (:326) flips 2->3 with NO ++slot_gen_. Chain: convs A,B sealed in E.radix gen=1 same group G, released, pressure reclaim prunes BEFORE evict_cached (all 5 call sites hydragen_v2_serve.cpp:887/1613/1952/2252/2440) so radix keeps {id,gen:1}; evict unmaps G, slots->3 gen unchanged; Fix 4 pass 1 remaps G zeroing all bytes; sibling slot 1 now is_mapped()==TRUE with slot_gen(1)==1 -> A.attach_prefix pool.claim(1) silently adopts ALL-ZERO KV as valid prefix hit. Secondary: siblings left at state 3 while group_mapped==1 misreport census slots_cached_mapped/unmapped and later evict_cached under-counts (only checks state==2). FIX (both files already in §365 authorized set): (1) evict_cached bumps ++slot_gen_[id] on 2->3; (2) alloc_page pass 1 after ensure_group_backed when want_state==3 promotes sibling state-3 slots to state 2 (no free_cached_ change - both counted), then allocate id as today; (3) regression test in test_m9s_paged_kv_reuse: alloc slots 0+1 same group, seal slot 1 in radix, release both, evict_cached WITHOUT radix.prune, alloc_page(0); assert slot_gen(1) bumped, attach_prefix pages_hit==0, siblings report cached_mapped not unmapped, leaks==0. MINIMAL RE-GATE (no full board re-burn): fix commit on lane above 581bdeec, Windows W1-Rel zero-warning + ms01 tests-ON rebuild, bank new md5, then ONLY G1 (--unit incl new test) + G2 (explicit-OFF full-64-hex parity) + ~3-4 min live smoke G3.1 (engine=0.1.1 + chunk 7168 + 4k C1 TTFT<=2500) + G3.2 68k single-leg; report addendum with new md5 + PASS lines; Architect GO then merge/tag/ff-sync/prune/M7-rebase. ACCEPTED: Fix 1-3, version bump, all G1-G4 board evidence, G3.3 60s-window variation, ms01 relay-push, v0a-v3 obsolete control. CARD 5 (exp/prefix-332-trim-unit) DROPPED as moot (G3.4 0.0 pct refusals, 0 latches) unless G3.3/G3.4 serve logs show nonzero pressure_flushes - confirm in addendum. Counter 347.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-497 label=§497 -->
+<a id="entry-497"></a>
+## §497 — M9-S BOARD STRICT ZERO-FAIL via bot
+
+Tester (robust driver a62a628e survived all arms): G3.3+G3.4+G4-flood PASS; report 581bdeec pushed to lane; merge-window verification done; merge+tag pending Architect review
+
+Tester (session on §494 reassignment) ran the three remaining arms strictly sequentially with full ceremony: G3.3 PASS 20:43-20:54Z (fixed-32k-C2 6/6, fixed-32k-C4 6/6, growth-32k-C2 21/21, growth-32k-C4 24/24 - the cell that hard-stopped §496 completed clean; 0 errors/0 refusals, zero livelock/cublasCreate/OOM); G3.4 PASS 20:57-21:05Z (fixed-4k-C4 27/27, growth-4k-C4 30/30, fixed-8k-C4 24/24, growth-8k-C4 21/21 - ALL cells 0 pct refusals_503 vs <=10 pct bar, all_refused=[] latch_lines=0, canary recall 100 pct); G4-flood PASS 21:07-21:24Z (C=12 x 6 = 72 req: 69x200 + 3x503 all structured Retry-After:1 code=overloaded, null_rows=0, 0x429/400/other-5xx, 0 OOM, engine alive after chat=200 md5_ok). FULL BOARD GREEN: G1, G2, waves 1+4, needle 12/12, G3.1, G3.2-68k, G3.3, G3.4, G4-flood. Report docs/reports/report-m9s-stability.md (16,090 B, 213 lines) committed 581bdeec on ms01 and relayed-pushed (ms01 has NO GitHub creds - push there fails 'could not read Username'; Tester fetched into a scratch clone on the owner machine, pushed identical SHA, deleted scratch - future ms01 pushes need same relay or creds provisioning). COORD VERIFICATION: origin lane tip 581bdeec9c9eeb920d6a81a8e12e82da9617a42e fast-forward from 1990dbe1, merge-base with main = d12098f8, net diff main..lane = 6 files ALL in §365 authorized set (report 213+/0-, CMakeLists 1/1 = the §476 one-line bump, bulk_prefill 28/5, core_test 158/25, hydragen_v2_serve 172/60, paged_kv 19/10; state_io_service untouched vs main), forbidden set kernels/prefill/core/serve/sycl/bench = NONE, engine/ byte-identical to gated binary tree (581bdeec is docs-only over 1990dbe1 = b983e664), verdict JSONs PASS on ms01 /var/tmp/m9s-logs/g365_py_verdicts.json. Merge-window law satisfied; --no-ff merge into main + annotated tag v0.1.1 + ms01 ff-sync + lane prune + M7 rebase queued BEHIND Architect review. Counter 346.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-496 label=§496 -->
+<a id="entry-496"></a>
+## §496 — PYTHON-DRIVER SESSION
+
+G3.1 PASS + 68k repro PASS, then 1-STRIKE BREAKER FIRED (driver BrokenPipeError at 20:21:33Z, teardown killed serve mid-payload, G3.3 3/4 cells INCOMPLETE); board REASSIGNED to bot:Tester per §494
+
+ctx_a6b7f3e156aa results, coord-verified host-side: G3.1 PASS - boot clauses verbatim ('prompt chunk: 7168 cells (<=256: window rows per stream; >256: N_fresh > 256 routed to BulkPrefillPass up to 7168 rows)' + 'hydragen v2 serve: HydraGen engine=0.1.1 posture batch_auto=0 pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4 draft_mode=none spec_pilot=0'), cold 4k C1 p50 1899.0 ms p95 2419.2 ms <= 2500 bar, ok 2/2, 0 refusals. G3.2(b) 68k repro PASS: FOUND 68,296 tok 48.6 s rc=0 - the §488 one-time stall NOT reproducible second time. G3.3 HARD STOP: worker's 600 s tool call closed the ssh/stdout pipe at 20:20:44Z; driver (md5 e8fce7d5, successor robust a62a628e unused) raised BrokenPipeError in log() before writing verdict, finally-teardown SIGTERM'd serve mid-payload -> growth-32k-C2 16 ok/4 connection-refused (teardown, not engine), growth-32k-C4 never started, payload rc=1; fixed-32k-C2 6/6 + fixed-32k-C4 7/7 clean; engine census 84 requests 0 refused/leaks/spin/split, zero livelock/cublasCreate/OOM, serve log ends with clean state_io close. Evidence /var/tmp/m9s-logs/evidence-g33-20261218T202133Z/ (all 9 entries incl HARD_STOP.txt 389 B verified present - my initial combined-ssh tail -22 had clipped the first ls line; worker correction accepted); host verified clean after (zero PIDs, port closed, lock absent); g365_py.out confirms preflight md5 b983e664 + probe 200 + PAYLOAD-DONE rc=1 + CLEAN teardown + DRIVER-EXCEPTION. Infra failure = §494 breaker: remaining scope (growth-32k-C2 re-run + growth-32k-C4, G3.4 closed-loop, G4-flood) handed to bot:Tester with the robust driver + certified-arms list (G1, G2, waves 1+4, needle 12/12, G3.1, 68k repro - do not re-burn). Worker outcome=failed (task_e60edf5ba225), HOLD honored, no report/merge/tag. Counter 345.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-495 label=§495 -->
+<a id="entry-495"></a>
+## §495 — ms01 SELF-RECOVERED WITHOUT REBOOT (wedged ~19
+
+45-19:54Z, reclaim storm cleared); ceremony green; ruling-executing worker dispatched: ctx_a6b7f3e156aa single-process Python killpg driver, arms (a)-(e) only
+
+Watcher fired SSH-RECOVERED 19:54:52Z: uptime shows NO reboot (boot 2026-12-17 16:44, boot_id UNCHANGED 046119cf-12b5-4912-9f93-91eb5e55cd34, pin already verbatim), MemAvailable 60.8 GB (page cache dropped), NO-STRAYS, LOCK-ABSENT, clamp 260.00 W + gpu-management active, driver 595.112.07 == dpkg == /proc, serve md5 b983e664 + core_test 6db39877 intact (no rebuild). Load decayed 52->15->falling; no power event occurred - §357-B breaker NOT tripped, boot-id constants stand. Backend census empty + probe 0.98 s idle; prior m9s-worktree dispatch chain settled with no pending sends (follow-up excluded). Dispatched ctx_a6b7f3e156aa / task_e60edf5ba225 (terminal structworker_9d8f60e9, worktree m9s @ 1990dbe1) with the §494 ruling verbatim in the spec: ONE foreground single-process Python driver /var/tmp/opt365/g365_py_driver.py (start_new_session=True per serve, try/finally + SIGINT/SIGTERM killpg SIGTERM->5 s->SIGKILL, zero-PID + port-8181-closed gate between arms, resumable --arm mode + checkpoint lines on every exit branch, never nohup/setsid), scope ONLY (a) G3.1 nochunk boot clauses + cold 4k TTFT via run_suite warmup=0 (streaming first-byte artifact disqualified), (b) 68k natural repro with gdb bt at +5 min, (c) G3.3 32k C2/C4, (d) G3.4 closed-loop refusals <= 10 pct, (e) G4-flood 0 null-status; control=self; 1-strike breaker -> bot:Tester; strict zero-fail then report-m9s-stability.md + HOLD. Staged configs verified present (g31/g33/g34/g4f jsons, bench g31b/g34, clauses/mkcfg/table). Counter 344.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-494 label=§494 -->
+<a id="entry-494"></a>
+## §494 — ARCHITECT RULING msg_c52d70a3a209
+
+RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-process Python driver with killpg teardown; 1-strike breaker -> bot:Tester; HOLD until owner recovers ms01 + post-boot ceremony
+
+(1) No more detached shell runners - no 4th session on nohup/setsid chains that collide or orphan 16 GB serves. (2) Board ownership stays Coordination (clauses.py/opt365/merge-tag chain unified), executed by one fresh worker running ONE foreground single-process Python driver: zero detached runners; process-group lifetime lock (spawn serve/server.py + hydragen_v2_serve with start_new_session=True inside try/finally + SIGINT/SIGTERM handlers teardown the whole group os.killpg SIGTERM -> wait 5 s -> SIGKILL; verify zero serve PIDs + port 8181 closed BEFORE next arm); strict sequential (chat-probe 200 + live serve PID + md5 b983e664 before each payload; score only after payload exit + non-empty artifact verification). Exact remaining scope ONLY - uncontaminated certified arms STAND (G1, G2, waves 1+4, needle fix-leg 12/12), do not re-burn ms01: (a) G3.1 4k cold TTFT + boot INFO engine=0.1.1; (b) 68k natural single-leg repro (serve log tail + gdb thread apply all bt at +5 min if hung; reproducible hang = hard stop to Architect as G3.2 signal); (c) G3.3 32k C2/C4 multi-turn zero livelock/cublasCreate; (d) G3.4 4k/8k C4 refusals <= 10 pct; (e) G4-flood structured 503 / 0 OOM. Post-boot ceremony FIRST: clear stale bench.lock, new /proc boot_id verbatim with dashes (re-pin file AND driver constants), 260.00 W clamp + driver verify, binary md5 b983e664. (3) ESCALATION BREAKER: one runner/infra failure (collision, orphaned serve, launcher error) = hard stop, live ms01 validation reassigned to bot:Tester. HOLD all ms01 execution until owner recovers/reboots and ceremony passes. Counter 343.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-493 label=§493 -->
+<a id="entry-493"></a>
+## §493 — ms01 WEDGED (sshd banner-starved, 8181 dead, TCP open) during final-board attempt; worker correctly fail-stopped; COORD ASSERTION ERROR OWNED
+
+pgrep -c g365_run.sh == 1 is invalid (one runner spawns subshell instances; 3 present in the clean 18:25 run); board halted pending recovery + Architect ruling
+
+Worker ctx_e65ac3ab1932: rebuilt sequential launcher (md5 7283427781d59a9de0505db214c5907b -> cc65a3caf473fce2eb86244309a9f998 + g365_runsuite_payload.sh chat-probe gate), launched PID 1147637, saw 4 g365_run.sh instances + its own boot-id sed mangling the dash-formatted pin, and STOPPED per the fail-twice rule (killed runners; two board serves survived its teardown; its final verify ssh also timed out). Coord probes ~19:5x-20:0xZ: DNS .224 unchanged, port 22 TCP-OK but banner exchange times out (240 s attempt), 8181 no response - box networked but starved, consistent with two orphaned 16 GB-tier serves in a reclaim storm on 60 GB RAM. Power law honored: no WOL/relaunch loops; Architect boarded with ruling request (worker chain has now failed board completion 3 sessions running; reassignment on the table). Recovery ceremony armed: stale bench.lock, new boot id re-pin (file + launcher constants), clamp + dpkg==driver re-verify, orphan kill before any arm. Own-error disclosure banked: the ==1 child-count assertion that forced this stop was wrong; correct collision signal is concurrent bench.lock holders or interleaved slug status lines. Counter 342.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-492 label=§492 -->
+<a id="entry-492"></a>
+## §492 — ASYNC LAUNCHER FAILURE CONTAINED
+
+g365_final.sh fire-and-forget scored clauses in 5 s against nonexistent logs + spawned FIVE concurrent g365_run.sh racers; coord killed all, fixed own boot-id dash error, sequential-rebuild dispatched
+
+Worker ctx_418d9837861f launched the final board detached; the launcher wrote ceremony+clause lines per arm in ~5 s (G3.1 NO-LINE/TTFT-NA false, G3.3 zeros vacuous, G3.4 refusals NA failed=1, G4 zeros vacuous, false DONE sentinel G365-FINAL FAILED=1 at 19:22:03) while five g365_run.sh instances (1145360/1145443/1145532/1146656/1147153) raced port 8181; G3.4 bench payload died [fatal] server unreachable. Coord killed the family (ALL-CLEAN, PORT-FREE verified; user-approved pgrep kill). COORD ERROR FIXED: §488 re-pin wrote boot-id.txt WITHOUT dashes (tr -d) while /proc value carries dashes -> every ceremony BOOTID-MISMATCH line was mine; file now verbatim /proc content. Re-dispatch spec: strictly sequential launcher (ceremony -> boot -> chat-probe 200 -> payload -> rc -> score-from-existing-files -> teardown -> next arm), wait $PID per arm, assert pgrep -c g365_run.sh == 1 after launch, no control legs, md5 disclosure for the rewritten launcher, fail-twice-then-stop rule. Verdict-bearing arms unchanged: G1, G2, needle fix-leg 12/12, waves 1+4. Architect boarded. Counter 341.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-490 label=§490 -->
+<a id="entry-490"></a>
+## §490 — G3.1 STILL OPEN (worker's manual boot log lacked the clause strings; 8 ms streaming first-token disqualified as cold TTFT); coord tore down the orphan manual serve; final board re-dispatched as SETUP+LAUNCH+EXIT with ONE detached runner
+
+Worker ctx_7158d4a43309: manual G3.1 nochunk serve left on 8181 (coord killed wrapper 1144591 + engine children, port verified free), boot-g31.log has no literal clause strings (manual boot not runner-based), and the streaming 4k attempt's 8 ms first-token correctly self-disqualified (prompt-cache artifact) - the <=2.5 s cold TTFT bar remains unevidenced and the 3 s leg wall does not substitute. Re-dispatch plan banked: four arm configs control=self (g365-g31 no-flag boot exercising the DEFAULT chunk path, g365-g33 32k C2/C4, g365-g34 closed-loop cells, g365-g4f C=12 flood); G3.4 + G3.1(b) via bench/agentic run_suite FROM THE M9S TREE (1990dbe1 carries PR #7 watchdog) with fixed-4k-C4/growth-8k-C4 r=1 warmup=10 min_steady_requests=40 and a warmup=0 r=1 C=1 4k cell whose summary ttft_ms is the G3.1(b) measurement; G3.1(a) verbatim greps from the runner boot log; all arms sequenced in ONE nohup-setsid detached runner (g365-final.out) with full ceremony + per-leg filenames + per-arm ALL-DONE, worker reports PID and exits; coord watches. Hard stops: null-status flood request, identical-cycle livelock line, refusals_503 > 10 pct, canary miss. Counter 340.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-489 label=§489 -->
+<a id="entry-489"></a>
+## §489 — 68k HANG NOT REPRODUCIBLE (single natural leg FOUND 68,296 tok in 49 s, clean serve log) - carried as one-time stall finding, not a bar; G3.1 partial + remaining arms re-dispatched
+
+Worker ctx_9a369f4f6c5b: NATURAL68K_RC=0 ELAPSED=49s. Coord accepted the §488 hang signal as a one-time non-reproducible stall; it stays in the report as a finding. G3.1 partial: no---prefill-chunk boot on b983e664 (probe 200) + cold 4k leg FOUND 3,327 tok 3 s - but 3 s leg wall does NOT evidence the <=2.5 s TTFT bar, and the worker's boot-clause grep missed the strings. COORD VERIFIED both clause strings exist verbatim in the boot logs: 'hydragen v2 serve: HydraGen engine=0.1.1 posture ...' and 'prompt chunk: 7168 cells ...' (strata-g365-needle-fix.log / board / flood-fix) - worker grepped the wrong file. Re-dispatch orders: anti-collision census first (§485 law restated), G3.1 closed with DIRECT first-token timing (curl -N timestamps or agentic 4k cell ttft_ms) + verbatim boot lines quoted, G3.3 32k C2/C4 fixed+growth (zero identical-cycle livelock lines), G3.4 closed-loop 4k-C4 + 8k-C4 (refusals_503 <= 10 pct, 0 floor latch, canary 100 pct), G4 C=12 flood (0 null-status requests, structured 503s, 0 OOM) + needle 12/12 carried; long boards run as ONE detached runner with PID reported; strict zero-fail then report-m9s-stability.md + HOLD. Counter 339.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-488 label=§488 -->
+<a id="entry-488"></a>
+## §488 — NEEDLE FIX-LEG 12/12 PASS (128k FOUND 123,082 tok 100 s, NEEDLE-RC=0, ALL-DONE failed=0 18
+
+53:33Z) + NATURAL-LEG 68k HANG SIGNAL + runner stuck on obsolete v0a-v3 control killed at 19:08; remaining arms re-dispatched with control=self
+
+Battery math on the natural leg (18:13->18:43 = 5 legs FOUND 18k-58k + full 1500 s timeout) means the 68k leg HUNG ~25 min in natural-EOS posture while the fix leg passed 68k through 128k clean - same binary b983e664, posture difference only. Re-dispatched ctx_3802b39daa8c: (1) single-leg 68k natural re-run with evidence capture (serve log last 100 + gdb thread apply all bt at +5 min) - reproducible hang = HARD STOP to Architect as gate signal; (2) G3.1/G3.3/G3.4/G4-flood with control=self ONLY (v0a-v3 control crashes with m9s config; the runner sat in its boot-retry loop 18:53-19:08 until coord killed pid 1142451); single-runner law + per-leg output filenames unchanged; any null-status flood request = hard stop. Box verified clean after kill (no g365/serve procs, lock free, NEEDLE_EXIT=0). Watcher proc_a7b909d116c5 retired pre-kill. Counter 338.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-487 label=§487 -->
+<a id="entry-487"></a>
+## §487 — CARD 1.5 = STAGE M7-C BANKED (owner addition via Architect msg_c2e63231fead)
+
+engine_full FIFO queue latch in server.py + hydragen_v2_serve -> hydragen_serve rename; roadmap row mirrored
+
+Slots immediately AFTER M7-Cert merges and BEFORE M8/M9-A/M9-B branch off main (avoids rename churn on the written m7 branch). Deliverable A: server.py engine-driven latch - OVERLOADED with active_slots>0 releases slot, latches engine_full, FIFO wait on slot_cv (cancel/--queue-timeout/QUEUE_BEAT_S kept); latched arrivals queue (no thundering herd); BDONE clears + notifies head waiter; fail-fast preserved (active_slots==0 -> 503; --max-queue/--queue-timeout -> 429; --max-queue 0 strict fail-fast for flood arms). Deliverable B: git mv hydragen_v2_serve.cpp -> hydragen_serve.cpp + cmake/hydragen_v2.cmake:68-71 target; banners hydragen v2 serve -> hydragen serve; drafting.py:896-901 matches BOTH; server.py:840,880,925,970,1043 scrapers (?:hydragen |v2 )serve backward-compatible; live docs only; CMakeLists comments :36,:987. Authorized: cmake/hydragen_v2.cmake, CMakeLists (comments only), the renamed serve TU, serve/server.py, serve/test_monitor.py, serve/test_parallel.py (+new test_engine_queue_latch.py), strata_control/drafting.py, tests/terminal/test_drafting.py, README/ARCHITECTURE/TUNING/UPSTREAM_DELTA, report-m7c-queue-rename.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, bench. Bars: full Python serve+terminal suites green incl 6 named unit proofs (a)-(f); Linux tests-ON + W1-Rel zero-warning producing hydragen_serve(.exe) zero strata_engine deps; live ms01 C=8 closed-loop burst 0 pct 503 while --max-queue 0 keeps fail-fast rejection. Cards 2-4 authorized path hydragen_v2_serve.cpp becomes hydragen_serve.cpp at merge. Roadmap row inserted in doc/designs/v020-throughput-roadmap.md (commit 61a44ac4; first attempt double-converted CRLF to CR-CR-LF via a .replace on an already-escaped terminator - redone with explicit single CRLF, verified 1+/0-). Counter 337.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-486 label=§486 -->
+<a id="entry-486"></a>
+## §486 — NEEDLE BATTERY STOPS AT LEG 6 (68k) ON NATURAL LEG - 5/12 FOUND, fix leg re-running now; decision point armed
+
+Worker ctx_3802b39daa8c (5th session of the m9s chain): census clean (boot-id live+pinned 046119cf, clamp 260 W, lock free), rebase 1990dbe1 stands (engine diff vs 6aa252bb empty, serve b983e664/core_test 6db39877 no rebuild). Needle arm under single-runner discipline: natural leg completed AGENTIC-DONE with payload stopping at 58k = 5/12 legs FOUND (18,28,38,48,58k; 0 MISS/REFUSED/LEAK/null) and NO 128k leg - g365_needle.sh stages the full 12 legs (18k..128k at 10k steps, --timeout 1500 per leg), so leg 6 (68k) timed out or hung; its payload.out was overwritten by the fix leg (harness names both legs to g365-needle-payload.out - staging flaw banked for the report). Coord check: runner still ALIVE (g365_run.sh pid 1142451, serve pid 1142341), fix-leg PAYLOAD-START 18:44:13 budget=3600s. If the fix leg also stops at 68k, that is a REAL G3.2/G4 gate signal (solo hang in the 68k-78k region - v0.1.0 baseline showed KV exhaustion at 78,848 tokens) and the table goes to the Architect as a FAIL; if the fix leg completes 12/12, the natural-leg stop must be root-caused before any PASS can be claimed. Watcher proc_a7b909d116c5 on runner exit will capture payload.out + status verbatim. G3.1, G3.3, G3.4, G4 flood still un-run. No report/merge/tag (zero-fail rule). Counter 336.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-485 label=§485 -->
+<a id="entry-485"></a>
+## §485 — M9-S FLOOD-ARM FAILURE = ARM CONTAMINATION, NOT ENGINE VERDICT; full remaining board re-dispatched under single-runner law
+
+Worker ctx_6d5046ccbeb5 reported flood arm FAILED (connection refused, HEALTH-RC=1, ALL-DONE failed=1) and needle payload empty. Coord forensics on ms01: flood-g365-flood.json wall 447.7s counts 200=32 503=3(code overloaded) 429=0 400=7 null=30 - the 30 nulls start ~18:27:45 exactly when the natural-leg serve log ends at 18:27; the .boot archive shows a CLEAN SIGINT stop (teardown), zero crash signatures (no FATAL/SIGSEGV/terminate/CUDA error) in any serve log, zero kernel OOM lines in dmesg, no hang-cycle signatures. Root cause: two runner sessions on the same slug/port 8181 - ctx_7b0a834ba1f7's detached runner (alive at 18:25, flood boot chat-probe 200) collided with ctx_6d5046ccbeb5's runner, which tore down the other's serve mid-payload. Needle arm likewise lost payload capture (CENSUS-MISSING + VS-YARDSTICK legs missing). Verdict from contaminated arms is void; re-dispatched ctx_6d5046ccbeb5 (handoff) to run G3.1-G3.4 + G4 needle/flood under SINGLE-RUNNER LAW: census empty + lock free first, one runner at a time, chat-probe 200 + serve PID alive + md5 b983e664 re-verified before every payload, payload files verified non-empty before teardown, null-status requests or mid-payload serve death = preserve evidence + hard stop. Boot-id file re-pinned to live 046119cf (was stale 42ceeb65; no power event, uptime since Dec 17 16:44). Watcher proc_31781c617f8e retired. Counter 335.
+
+<!-- entry:end -->
+
+---
+
+<!-- entry:start id=entry-484 label=§484 -->
+<a id="entry-484"></a>
+## §484 — M9-S BOARD MID-FLIGHT (worker ctx_7b0a834ba1f7 done, runner detached)
+
+lane rebased 1990dbe1 (merge-base d12098f8, PR #7 watchdog carried); waves 1+4 GREEN on post-bump binary b983e664; remaining arms running; two disclosures banked
+
+Green so far: boot chunk 7168 + context 131072 + INFO engine=0.1.1; both legs 0 refused/0 leaks/0 overloaded/0 admission-fails; fixed C=4 leg meets G4 bars (PRIME prefill_tps 2003.5 >= 1911.7, fleet 78.5 >= 74.0, dec 84.1 >= 78.0, canary 5/5, refused_bulk 0). Natural-EOS C=4 arm informational (dec 50.0 fill 0.90). Harness /var/tmp/opt365 g365-* re-pointed at m9s tree, g365_run.sh md5 54965d11b41d758ba8f6dc68d8875e7d unchanged since worker exit (coord re-verified); payloads byte-identical; md5 lineage in /var/tmp/m9s-logs/MD5S.txt. DISCLOSURE 1: legacy v0a-v3 control boot crashes with the m9s binary; worker set control=self, vs-yardstick formal acceptance skipped. No §472/§480 bar is control-relative (all absolute, scored by clauses.py) - control leg treated as obsolete yardstick, flagged to Architect for the review verdict. DISCLOSURE 2: /var/tmp/m2b-logs/boot-id.txt was stale (42ceeb65) while live boot = 046119cf = breaker constant (uptime since Dec 17 16:44, NO power event); file re-pinned to live id by coord; clamp 260.00 W + gpu-management active re-verified. Remaining arms G3.1-G3.4 + G4 needle/flood executing detached (flood booted 18:25:54Z); watcher proc_31781c617f8e on runner exit; clauses scored vs §472/§480 bars before any report/merge/tag. Counter 334.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
