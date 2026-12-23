@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **5** (`§598 → §602`)
+> Entries on this page: **6** (`§598 → §603`)
 
-[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -57,5 +57,15 @@ Completed HydraGen v0.3.2 Phase 1 offline on origin/feat/v032-monitor-live-censu
 
 ---
 
-[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-603 label=§603 -->
+<a id="entry-603"></a>
+## §603 — 2026-12-23, HYDRAGEN v0.3.2 RELEASED, TAGGED & DEPLOYED LIVE ON ms01:8080: Live runtime census & Monitor Conversation Cache occupancy bars (U5 + U6) certified 100%, merged (d0af589a), tagged v0.3.2, and upgraded via ./update.sh (Architect handoff msg_5a1b97c23023)
+
+Completed HydraGen v0.3.2 Phase 2 live ms01 T=16 certification (code pin b85de664932a007110e123973bf100902fc90b32, 0 code edits after Phase 1), Stage 3 release merge/tag/archive/prune, and live ms01:8080 production upgrade. Certified on ONE frozen ms01 T=16 test build (/var/tmp/hydragen-v032/build-v032-tests, RTX 3080 Ti 12 GB @ 260.00 W read-only clamp, gpu-management.service=active, boot_id ea653ca2-4f60-4d21-9244-87ba70c4d001, STRATA_WINDOW_MAX_T:STRING=16, sm_86, .venv/bin off PATH at configure, HYDRAGEN_V2_RES_VERIFY & HG_RES_VERIFY unset on every boot, hydragen_serve 83,461,648 B MD5 1da41c5ef4e2fee950679e3d7c4207a7 / SHA256 7a5212e785a3dd8a4dac98f885e0510d84d903881816a27d37208b60fcca5e9d, hydragen_v2_core_test 84,745,208 B MD5 6bdb70ea248e1cdef590d3fa57487492 / SHA256 c3c95c2e76ce6e581ae60e60f086d1f5cb5bac5f2a91019fabd96da1e18a07d5, MD5 asserted unchanged before & after every stage): Stage 1 PASS (2x hydragen_v2_core_test --unit R1=0 58s / R2=0 60s 0 failures with [v032 state_io_live_stats] & HYDRAGEN_VERSION==0.3.2 PASS; Gate 1 tools/gate1_run.sh --base-ref cfe76251 G1_RC=0 280 tests 192s exact {cuda_spill_guard, ple_parity}; Gate 2 8/8 on Qwen3.8-Flash-Next PASS exact banked hashes 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d / 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae, r1==r2 x4, 0 leaks); Stage 2 PASS (live running-process :8181/metrics on Qwen3.8-Flash-Next --batch auto BEFORE shutdown while hydragen_serve PID 4097493 remained alive: Turn 1 289 prompt tok -> Turn 2 318 prompt tok / 256 cached tok, engine.version=0.3.2, conversation_cache.enabled=true, parked=2, entries=2, bytes=132628624, parks=2, restores=1, pinned_kv_live_tokens=320, pinned_kv_tokens=65536, hydragen.census.basinkv.mode=adaptive & slot_mib=0.82 preserved across live updates, live M-series census blocks populated, graceful SIGTERM shutdown leaks=0 across all 13 census lines). Stage 3: appended Phase 2 receipts to docs/reports/report-v032-monitor-live-census.md (4c15d782, 0 engine bytes changed since b85de664), merged feat/v032-monitor-live-census --no-ff onto origin/main @ d0af589a8c32023db1b6de2131c2a886b4b2839c, pushed annotated tag v0.3.2 carrying both Linux T=16 and Windows W1-Rel hashes (c331e566 / 8ce8b7ed), archived & verified C:/DevOps/HydraGen-archive/603-prune/v032-monitor-603.bundle (20,581 B, verify OK), removed C:/DevOps/HydraGen/v032 worktree & build-v032-win-rel, pruned local+remote feat/v032-monitor-live-census, fast-forwarded ms01 ~/hydragen-sync180 to v0.3.2 (d0af589a), removed /var/tmp/hydragen-v032 & /var/tmp/v032-{logs,park}, and upgraded live production /home/thirteenthd/hydragen (ms01:8080 hydragen.service) from v0.3.1 -> v0.3.2 via ./update.sh (STRATA_WINDOW_MAX_T:STRING=16, build-release/hydragen_serve 56,149,520 B MD5 e0f380d7e32404ac35bd18672049274c / SHA256 94c84208a929ea400c7cf5abea151f086f044f2ec1453b788023258d090f6bde): hydragen.service active & enabled (PIDs 4099656 / 4099667), /health 200 OK (engine=0.3.2, loaded=true), /v1/models context_length=131072, live 2-turn chat smoke (Turn 1 237 tok 3.44s -> Turn 2 265 tok / 192 cached 1.11s) populated live :8080/metrics with engine=0.3.2, conversation_cache.enabled=true, parked=2, entries=4, bytes=265257248, parks=4, restores=1, pinned_kv_live_tokens=256, pinned_kv_tokens=65536, basinkv.mode=adaptive, park_disk.enabled=true (258 entries, 17.1 GB), http_refusals 429=0 / 503=0, 0 journal errors, RES_VERIFY unset in both PIDs, /var/tmp/bench.lock FREE, 260.00 W clamp intact, df / 47% (50G free), df /home 95% (24G free). HydraGen v0.3.2 RELEASE COMPLETE. Counter 451.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§603)](../newest/page-01.md#entry-603) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

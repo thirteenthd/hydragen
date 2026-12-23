@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§602 → §578`)
+> Entries on this page: **25** (`§603 → §579`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-603 label=§603 -->
+<a id="entry-603"></a>
+## §603 — 2026-12-23, HYDRAGEN v0.3.2 RELEASED, TAGGED & DEPLOYED LIVE ON ms01:8080: Live runtime census & Monitor Conversation Cache occupancy bars (U5 + U6) certified 100%, merged (d0af589a), tagged v0.3.2, and upgraded via ./update.sh (Architect handoff msg_5a1b97c23023)
+
+Completed HydraGen v0.3.2 Phase 2 live ms01 T=16 certification (code pin b85de664932a007110e123973bf100902fc90b32, 0 code edits after Phase 1), Stage 3 release merge/tag/archive/prune, and live ms01:8080 production upgrade. Certified on ONE frozen ms01 T=16 test build (/var/tmp/hydragen-v032/build-v032-tests, RTX 3080 Ti 12 GB @ 260.00 W read-only clamp, gpu-management.service=active, boot_id ea653ca2-4f60-4d21-9244-87ba70c4d001, STRATA_WINDOW_MAX_T:STRING=16, sm_86, .venv/bin off PATH at configure, HYDRAGEN_V2_RES_VERIFY & HG_RES_VERIFY unset on every boot, hydragen_serve 83,461,648 B MD5 1da41c5ef4e2fee950679e3d7c4207a7 / SHA256 7a5212e785a3dd8a4dac98f885e0510d84d903881816a27d37208b60fcca5e9d, hydragen_v2_core_test 84,745,208 B MD5 6bdb70ea248e1cdef590d3fa57487492 / SHA256 c3c95c2e76ce6e581ae60e60f086d1f5cb5bac5f2a91019fabd96da1e18a07d5, MD5 asserted unchanged before & after every stage): Stage 1 PASS (2x hydragen_v2_core_test --unit R1=0 58s / R2=0 60s 0 failures with [v032 state_io_live_stats] & HYDRAGEN_VERSION==0.3.2 PASS; Gate 1 tools/gate1_run.sh --base-ref cfe76251 G1_RC=0 280 tests 192s exact {cuda_spill_guard, ple_parity}; Gate 2 8/8 on Qwen3.8-Flash-Next PASS exact banked hashes 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d / 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae, r1==r2 x4, 0 leaks); Stage 2 PASS (live running-process :8181/metrics on Qwen3.8-Flash-Next --batch auto BEFORE shutdown while hydragen_serve PID 4097493 remained alive: Turn 1 289 prompt tok -> Turn 2 318 prompt tok / 256 cached tok, engine.version=0.3.2, conversation_cache.enabled=true, parked=2, entries=2, bytes=132628624, parks=2, restores=1, pinned_kv_live_tokens=320, pinned_kv_tokens=65536, hydragen.census.basinkv.mode=adaptive & slot_mib=0.82 preserved across live updates, live M-series census blocks populated, graceful SIGTERM shutdown leaks=0 across all 13 census lines). Stage 3: appended Phase 2 receipts to docs/reports/report-v032-monitor-live-census.md (4c15d782, 0 engine bytes changed since b85de664), merged feat/v032-monitor-live-census --no-ff onto origin/main @ d0af589a8c32023db1b6de2131c2a886b4b2839c, pushed annotated tag v0.3.2 carrying both Linux T=16 and Windows W1-Rel hashes (c331e566 / 8ce8b7ed), archived & verified C:/DevOps/HydraGen-archive/603-prune/v032-monitor-603.bundle (20,581 B, verify OK), removed C:/DevOps/HydraGen/v032 worktree & build-v032-win-rel, pruned local+remote feat/v032-monitor-live-census, fast-forwarded ms01 ~/hydragen-sync180 to v0.3.2 (d0af589a), removed /var/tmp/hydragen-v032 & /var/tmp/v032-{logs,park}, and upgraded live production /home/thirteenthd/hydragen (ms01:8080 hydragen.service) from v0.3.1 -> v0.3.2 via ./update.sh (STRATA_WINDOW_MAX_T:STRING=16, build-release/hydragen_serve 56,149,520 B MD5 e0f380d7e32404ac35bd18672049274c / SHA256 94c84208a929ea400c7cf5abea151f086f044f2ec1453b788023258d090f6bde): hydragen.service active & enabled (PIDs 4099656 / 4099667), /health 200 OK (engine=0.3.2, loaded=true), /v1/models context_length=131072, live 2-turn chat smoke (Turn 1 237 tok 3.44s -> Turn 2 265 tok / 192 cached 1.11s) populated live :8080/metrics with engine=0.3.2, conversation_cache.enabled=true, parked=2, entries=4, bytes=265257248, parks=4, restores=1, pinned_kv_live_tokens=256, pinned_kv_tokens=65536, basinkv.mode=adaptive, park_disk.enabled=true (258 entries, 17.1 GB), http_refusals 429=0 / 503=0, 0 journal errors, RES_VERIFY unset in both PIDs, /var/tmp/bench.lock FREE, 260.00 W clamp intact, df / 47% (50G free), df /home 95% (24G free). HydraGen v0.3.2 RELEASE COMPLETE. Counter 451.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ Reclaimed /var/tmp campaign clutter on ms01 (bench.lock free, 0 bench/serve proc
 
 ---
 
-<!-- entry:start id=entry-578 label=§578 -->
-<a id="entry-578"></a>
-## §578 — v0.2.1 RC CUT & DUAL-PLATFORM ZERO-FAIL GATED (Architect msg_e66150af75d1, HOLD FOR FINAL SIGN-OFF)
-
-Archived F4b (HG_V021_C4_COALESCE, 1922c283) to origin/exp/v021-f4b-c4-coalesce + bundle C:/DevOps/HydraGen-archive/578-f4b/v021-f4b-578.bundle (32,006 B) and reverted all F4b code/tests from feat/v021-post-bench-fixes (0 residue in engine/ & bench/). Cut v0.2.1 RC on origin/feat/v021-post-bench-fixes: code+docs 04707110a7ac9a29d57a6b1f3a8a4a34937a81d3, final report tip 2bb4080df71cc1198f8cdc529ed1f0569898ca58 (22 files vs main, +981/-50): F5 (HG_V021_PF_STAGE_BASIN) flipped DEFAULT ON (=0 kill-switch preserved, graded in [m6 hg_env] & [v021 f4_f5]), F3 split fields forwarded to *.summary.json via apply_split_to_summary(), HYDRAGEN_VERSION bumped 0.2.0->0.2.1 (CMakeLists.txt, hydragen_serve.cpp, hydragen_v2_core_test.cpp; STRATA_VERSION untouched), README/BENCHMARKS/TUNING/ARCHITECTURE/v021-post-bench-fixes/report-v021-fixes updated. Dual-platform RC gates ALL PASS on 04707110: (1) Windows W1-Rel (build-v021-win-rel): BUILD_RC=0, 0 warnings in all 7 touched prod files, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 299D39BE2E6F5F886EDF98535EEC259C, hydragen_v2_core_test.exe md5 0C22AA3FA3CB16369C016DD6EB631769, --unit UNIT_RC=0 (0 failures, :8080 untouched), bench/agentic 175/175 OK (RC=0), engine/serve test_v021_fixes 3/3 OK & full 1,553 exact parity vs main @ 7f463637. (2) ms01 canonical T=16 (build-v021-tests, -DSTRATA_WINDOW_MAX_T=16, clamp 260.00 W read-only, boot-id ea653ca2, RES_VERIFY unset): hydragen_serve md5 a6e209b0ec8c5be367ea87b324a56aff / sha256 a2f87274f3b3470d43b7845b9182763fc627cf2c1d3a9c7a425a7d0e226ba725, hydragen_v2_core_test md5 90e84ae8e70b7a4288a589b949b2dadf / sha256 0a4c253a24613069afb8052a2774ac785b0554f286476a562861bfce2be6313d, G1 PASS RC=0 exact {cuda_spill_guard, ple_parity} + --unit r1=r2=0 rep-diff 0, default-ON G2 PASS 8/8 exact 8c14097c/5994c3dc with INFO engine=0.2.1 banner, default-ON 126K confirm (0 env overrides, /proc/*/environ clean): engine=0.2.1, entries 16, /v1/models context_length=131072, 116,017 cold prompt tok in 58.283 s = 1,990.6 tok/s pure prefill, 0 leaks across all 3 pools. ms01 verified clean. Holding at 2bb4080d for final Architect RC sign-off before --no-ff merge to main & v0.2.1 tag. Counter 427.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

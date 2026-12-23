@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§426 → §402`)
+> Entries on this page: **25** (`§427 → §403`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-427 label=§427 -->
+<a id="entry-427"></a>
+## §427 — Architect RULING on §426 board
+
+APPROVE Option (2) straight (graph-compatible per-hook pinned staging buffer), SKIP Option (1) eager diagnostic to conserve rig cycles; ALL M5-B work HELD until owner answers Bot Item 1 (resume-M5B / skip-to-M6 / keep-paused)
+
+OPTION (2) DESIGN REQUIREMENTS (inside §416 5-file set, zero serve.cpp edits): (a) PER-HOOK not process-static fixed pinned host staging buffers - each CompositionHook (hookA/hookB independently) allocates its own [n_layers * max_T * K] ids + w (~60 KB/hook), eliminating the two-lane cursor race entirely. (b) Graph-captured memcpy reads fixed addresses hook->pin_stage_ids_ + layer*(n*K) / pin_stage_w_ + layer*(n*K); finish_window() synchronizes the lane stream before next begin_window(), so refilling that hook's buffer before each window's launches is race-free with DEC_GRAPH=1 (shipped posture preserved). (c) NON-VACUOUS end-to-end verification in fetch(): after each layer's graph executes, compare GPU-published h_ids_ against hook->pin_stage_ids_ + layer*(n*K) to compute oracle_route_match/pin_over_ - impossible to pass vacuously on a frozen capture-time slice. (d) pin_stage_ids_ == nullptr by default: shipped paths zero-allocation inert, serve.o .text/.rodata identity unchanged.
+CONFIRMED RECOVERY & RE-ARM SEQUENCE (ONLY AFTER OWNER GO ON ITEM 1): (1) post-outage recovery law first (re-pin new boot id, clear stale ~/g9/bench.lock with disclosure, git fsck rig trees, verify clamp 210-1650/260 W + driver health, freeze-relocate partial Gate 2B evidence). (2) Implement Option (2) in-set, push, rebuild, re-bank core_test md5 + serve.o identity. (3) Fast Gate 1, Gate 2B from scratch (oracle_route_match==1.0000 non-vacuous via fetch() h_ids_ comparison + mechanism/integrity + rel_L2 <= 2e-2); Gate 2A PASS STANDS if unpinned RES_ASYNC=0 path untouched (verify pin_stage_ids_==nullptr branch; re-run 2A only if touched). (4) Step 3a preview (288 windows, RES_ASYNC=1, trace-pinned, 5 pp2x2 arms + u4 base/both), HOLD for kill-bar ruling. Worker held cleanly meanwhile so zero cycles spent if owner elects skip-to-M6. Counter 277.
+
+<!-- entry:end -->
 
 ---
 
@@ -325,21 +338,5 @@ EVIDENCE: g3-phase2-freeze-manifest.txt sha256 026415b292658fa856273c9785b699155
 
 ---
 
-<!-- entry:start id=entry-402 label=§402 -->
-<a id="entry-402"></a>
-## §402 — M2-C (§355) combined-patch staging banked pre-ARM
-
-FINAL TIP 31cded3ddcd18fbd74b88927ec83f84d04c39051 (chain 761d066b -> 13c63410 -> e9ef3aa7 §400 -> 31cded3d §401), Coordination-verified drop_cached_pages present in diff (3 occurrences), Gate 1 PASS 127 s at tip, binary + harness md5s frozen, ARM GO G2 -> G3 -> G4 issued
-
-VERIFIED BY COORDINATION AT ORIGIN: 6 files +774/-21 all inside §396 set; git diff 13c63410..31cded3d contains drop_cached_pages (bounce of the §400-only staging at e9ef3aa7 was correct and is on record). §401 call site: ModelCore::pin_host_expert_tier() immediately after pin_cache_complement success, before #577 recheck, keep = !pinned; pages_released_mib disclosed on serve census + probe arm lines; zero expert_source.cpp edits.
-BINARIES (build-m2c at 31cded3d, binary-md5-401.txt): serve 6f9011ae974d093061c8234961ea4e26; core_test 2d95fe734f54ba8987a1f032c6e897a6; libhydragen_v2_core.a 83945c689079866a7ab4df5d398aa7f2.
-HARNESS: CHANGED g355_gate3_core.sh 92f5ef3b7b0d8ecb981749d80d4f0a32 (NaN scan nan [1-9][0-9]*|nan detected); g355_g3_launch.sh 94b13b8f691edff45565702cf1dd9952; g355_parity_check.py 43b22ed010d4123a021f49ab2b74d50e (new fields disclosed-unbound); g355_clauses.py acc6632de5dba2db43de5d0f1144b7c5 (armB rss_anon_mib<=30,000 pre-close replaces peak_rss<=31,000; >=12,288 MiB saving vs armA own rss_anon). UNCHANGED: build e50a1e11, gate1 51a7f274, buildctl 192fe1fb, quiesce 024729ce, parity 75a7afd8, run 0e4955c2, mkcfg 93fa8fb3, g2_launch 8749c2b3, g4_launch e7bd67ca, mk355 f462500d.
-GATE 1 at 31cded3d: PASS rc=0 wall 127 s fast path; labels 280=118/162 slow_kernel=16; passA=28 passB=236; UNIT-RC=0 [m2c host_experts] incl rss_anon>0 + vm_hwm>=rss_anon; NM 0 forbidden symbols; ENGAGE literals present. Comparator tree untouched at 5afb601e.
-ARM GO: G2 parity (re-run vs fresh comparator at new binaries: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, host_experts one mode=arena all-zero + new disclosed fields, CTL none) -> G3 g3.1/g3.2/g3.3 with §400 bars + pages_released_mib disclosed -> G4 paired board (§396 posture, armB §400/§402 bars). Sequential, R1 quiesce + bench.lock, report each verbatim as it closes, refusal = hard stop, power law stands. Counter 252.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

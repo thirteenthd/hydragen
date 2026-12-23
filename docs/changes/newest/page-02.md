@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§577 → §553`)
+> Entries on this page: **25** (`§578 → §554`)
 
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-578 label=§578 -->
+<a id="entry-578"></a>
+## §578 — v0.2.1 RC CUT & DUAL-PLATFORM ZERO-FAIL GATED (Architect msg_e66150af75d1, HOLD FOR FINAL SIGN-OFF)
+
+Archived F4b (HG_V021_C4_COALESCE, 1922c283) to origin/exp/v021-f4b-c4-coalesce + bundle C:/DevOps/HydraGen-archive/578-f4b/v021-f4b-578.bundle (32,006 B) and reverted all F4b code/tests from feat/v021-post-bench-fixes (0 residue in engine/ & bench/). Cut v0.2.1 RC on origin/feat/v021-post-bench-fixes: code+docs 04707110a7ac9a29d57a6b1f3a8a4a34937a81d3, final report tip 2bb4080df71cc1198f8cdc529ed1f0569898ca58 (22 files vs main, +981/-50): F5 (HG_V021_PF_STAGE_BASIN) flipped DEFAULT ON (=0 kill-switch preserved, graded in [m6 hg_env] & [v021 f4_f5]), F3 split fields forwarded to *.summary.json via apply_split_to_summary(), HYDRAGEN_VERSION bumped 0.2.0->0.2.1 (CMakeLists.txt, hydragen_serve.cpp, hydragen_v2_core_test.cpp; STRATA_VERSION untouched), README/BENCHMARKS/TUNING/ARCHITECTURE/v021-post-bench-fixes/report-v021-fixes updated. Dual-platform RC gates ALL PASS on 04707110: (1) Windows W1-Rel (build-v021-win-rel): BUILD_RC=0, 0 warnings in all 7 touched prod files, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 299D39BE2E6F5F886EDF98535EEC259C, hydragen_v2_core_test.exe md5 0C22AA3FA3CB16369C016DD6EB631769, --unit UNIT_RC=0 (0 failures, :8080 untouched), bench/agentic 175/175 OK (RC=0), engine/serve test_v021_fixes 3/3 OK & full 1,553 exact parity vs main @ 7f463637. (2) ms01 canonical T=16 (build-v021-tests, -DSTRATA_WINDOW_MAX_T=16, clamp 260.00 W read-only, boot-id ea653ca2, RES_VERIFY unset): hydragen_serve md5 a6e209b0ec8c5be367ea87b324a56aff / sha256 a2f87274f3b3470d43b7845b9182763fc627cf2c1d3a9c7a425a7d0e226ba725, hydragen_v2_core_test md5 90e84ae8e70b7a4288a589b949b2dadf / sha256 0a4c253a24613069afb8052a2774ac785b0554f286476a562861bfce2be6313d, G1 PASS RC=0 exact {cuda_spill_guard, ple_parity} + --unit r1=r2=0 rep-diff 0, default-ON G2 PASS 8/8 exact 8c14097c/5994c3dc with INFO engine=0.2.1 banner, default-ON 126K confirm (0 env overrides, /proc/*/environ clean): engine=0.2.1, entries 16, /v1/models context_length=131072, 116,017 cold prompt tok in 58.283 s = 1,990.6 tok/s pure prefill, 0 leaks across all 3 pools. ms01 verified clean. Holding at 2bb4080d for final Architect RC sign-off before --no-ff merge to main & v0.2.1 tag. Counter 427.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ ip 56d26831, worker ctx_c135cbae1db2 holding; Architect boarded msg_26f3d998dcdb
 
 ---
 
-<!-- entry:start id=entry-553 label=§553 -->
-<a id="entry-553"></a>
-## §553 — M9-B PHASE 1 ACCEPTED + PHASE 2 DISPATCHED + OWNER ROADMAP ADDITION STAGE M9-C (Architect msg_6ac6cb8d4e06; Phase 2 worker ctx_c135cbae1db2 / task_72d
-
-f4e317813 on feat/m9b-basinkv-v020-374 @ f96d6bdc worktree m9b): PHASE 1 ACCEPTED verbatim (H0 361bc1e2/567f0daf WINDOW_MAX_T=16, G1/G2 PASS, B0 PRIME 1971.8 / C1 TTFT 1784 / C4 TTFT 5414 / C4 rep spread 8.86 = 11.6 pct / parity seed ecf23bde, R2 NOT-REPRODUCED, R3 CLEAN 5/5+20/20). B1 DENOMINATOR CONFIRMED: >=3x active-spill host RAM bar grades BasinKvHostArena active-spill peak_host_kv_mib (C=4 concurrently holding active 64K shared prefix across spill band) + bytes_d2h_mib, NOT whole-process VmRSS (~45.1 GiB mmap expert pack). PHASE 2 SPEC INVARIANTS LOCKED (authorized set unchanged: basin_kv/state_io_service/hg_env/hydragen_serve/hydragen_v2_core_test/report; zero touches bulk_prefill/paged_kv/vram_pool/kernels/prefill/CMakeLists/server.py; 1 commit/item B1-B4 default-OFF HG_M9B_*): (i) B1 HG_M9B_BASIN_DEDUP: key by r.keys[i], skip copy_page_from_kv on hit (++dup_avoided, 0 D2H), LRU evict refcount==0 bumping ++slot_gen_, publish key ONLY after copy_page_from_kv succeeds; (ii) CRITICAL §385 GRAPH-POSTURE CATCH (Architect): B3 direct StateIO->BasinKV population MUST mark BasinKvHostArena::ever_spilled() true even on a fresh boot with 0 copy_page_from_kv calls, AND B2 ck_adopt / B3 state_io_adopt MUST set r.basin_spilled = n_host_adopted (>0) BEFORE push_tables(E, r) runs; (iii) COORD B2 ck_adopt WALK CATCH: spilled pages were released from E.radix so E.radix.lookup_prefix can return 0 -> B2 ck_adopt probes E.ckpt via token-chain seal_key up to cap; (iv) :1312 VRAM-only prefix-cache budget law + slot_gen_ checks + clean unpin across ck_drop/ck_trim/supersede/end_slot/shutdown (leaks==0 all 3 pools); batch-end Windows W1-Rel + suite parity vs b076e979 + ms01 T=16 G1 + toggle-OFF G2 -> HOLD line-by-line review. OWNER ROADMAP ADDITION BANKED IN doc/designs/v020-throughput-roadmap.md (2026-12-20, zero code work until M9-B closes): v0.2.1 pulled into v0.2.0 as Stage M9-C immediately after M9-B and BEFORE cutting v0.2.0 — Whole-Step Conditional CUDA Graph (IF (n_misses > 0)) + cuStreamWaitValue32 Decode Fast Path (all 48 layers in 1 graph via M7-B 1-warp build_dev_hit_plan_cuda + CUDA 12.4+ cudaGraphConditionalTypeIf; ~47 pct all-hit layers ~1 us skip 0 host syncs; miss layers mapped-pinned doorbell + cuStreamWaitValue32 0 SM occupancy preserving HG_PINGPONG on Linux; bounded solo fallback on Windows WDDM if CAN_USE_STREAM_MEM_OPS_V1==0; eliminates 10.09 ms/tok 48x cudaEventSynchronize wall at 0 extra VRAM). Counter 402.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§603)](page-01.md#entry-603) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
