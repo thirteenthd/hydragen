@@ -328,8 +328,22 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
 
     n_qsa_ = 0; n_gdn_ = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l)
-        if (sc::is_qsa_layer(g, l)) ++n_qsa_; else ++n_gdn_;
+    gdn_norm_w_.clear();
+    qsa_knorm_w_.clear();
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        if (sc::is_qsa_layer(g, l)) {
+            ++n_qsa_;
+            if (g.has_indexer()) {
+                const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
+                qsa_knorm_w_.push_back(wikn ? (const float*) wikn->data : nullptr);
+            }
+        } else {
+            ++n_gdn_;
+            const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
+            gdn_norm_w_.push_back(wnm ? (const float*) wnm->data : nullptr);
+        }
+    }
     topk_ = g.n_expert_used;
 
     // The CPU expert pool: the same adapter the shipped drive uses, minus the tier (parity: no cache, no
@@ -803,6 +817,7 @@ void CompositionHook::close() {
     ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
     taps_on_ = false; tap_ref_mode_ = 0;
     tap_layers_.clear(); tap_slot_.clear();
+    gdn_norm_w_.clear(); qsa_knorm_w_.clear();
     win_spec_ = false; win_spec_streams_.clear();
     free_window();
     // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
@@ -1237,7 +1252,8 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
         return false;
     }
     cudaMemset(tap_dev_, 0, (size_t) tap_bytes_);
-    if (cudaMalloc((void**) &tap_scratch_, (size_t) g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {
+    const int64_t tap_hc = g.hc > 0 ? g.hc : 1;
+    if (cudaMalloc((void**) &tap_scratch_, (size_t) tap_hc * (size_t) g.n_embd * sizeof(float)) != cudaSuccess) {
         cudaFree(tap_dev_); tap_dev_ = nullptr; tap_scratch_ = nullptr; tap_bytes_ = 0;
         tap_layers_.clear(); tap_slot_.clear();
         err = "enable_taps: the tap reference scratch could not be allocated";
@@ -1269,11 +1285,14 @@ const float* CompositionHook::tap_row(size_t wi) const {
 // addressed by window row, because a captured memcpy node bakes its destination and a per-stream destination
 // cannot be repatched.  What stays here is per-stream by nature: the PLE history block and the indexer tails.
 bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
-    if (c.ple_hist_snap) return true;
+    // M11-A1 Catch A: guard on c.keep_dev (always allocated), NOT c.ple_hist_snap (pb == 0 on models without
+    // PLE like Qwen3.6-35B-A3B, where cudaMalloc(&p, 0) returns cudaSuccess with nullptr and would re-enter
+    // every window, leaking c.keep_dev and shifting its device address under captured S2 commit graphs).
+    if (c.keep_dev) return true;
     const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), cfg_.gdn_bf16);
-    const int64_t pb = sb.ple_bytes;                                            // the hist block (5.24 MB here)
-    const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos
-    if (cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess ||
+    const int64_t pb = sb.ple_bytes;                                            // 0 when model has no PLE
+    const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos (0 when no indexer)
+    if ((pb > 0 && cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess) ||
         (ib > 0 && cudaMalloc((void**) &c.idx_snap, (size_t) ib) != cudaSuccess) ||
         cudaMalloc((void**) &c.keep_dev, sizeof(int32_t)) != cudaSuccess) {
         free_spec_snap(c);
@@ -1285,6 +1304,12 @@ bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
 }
 
 void CompositionHook::free_spec_snap(StreamCtx& c) {
+    for (int k = 0; k <= kSpecMaxK; ++k) {
+        if (c.commit_graph[k]) {
+            cudaGraphExecDestroy(c.commit_graph[k]);
+            c.commit_graph[k] = nullptr;
+        }
+    }
     if (c.ple_hist_snap) cudaFree(c.ple_hist_snap);
     if (c.idx_snap) cudaFree(c.idx_snap);
     if (c.keep_dev) cudaFree(c.keep_dev);
@@ -1344,43 +1369,112 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
         return false;
     }
     const sc::ModelGeometry& g = model_->geometry();
-    constexpr float EPS = 1e-6f;   // the same constant execute_pre_body uses (verify.cpp:111)
+    const float EPS = (float) g.rms_eps;
+    const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
     const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    // M11-A1 (M8 S2 b7014a4c law): n_keep ALWAYS rides the synchronous 4-byte upload ahead of cudaGraphLaunch.
+    // M8 dbg9/dbg12 proved same-stream async H2D / captured memcpy nodes can race against graph kernel reads on ms01.
     if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "commit_speculative: the keep count could not be uploaded";
         return false;
     }
 
-    // ---- GDN: the commit halves, one launch pair per GDN layer -------------------------------------
+    // ---- GDN: the commit halves, one launch triple per GDN layer (3 * n_gdn_ nodes) ----------------
     // The conv history and the recurrent state still hold the PRE-window values (the verify half never wrote
     // them), so gdn_conv_commit folds the kept prefix into the history and gdn_step_norm_multi with a real
     // keep-row runs the kept prefix and writes the state - the same arithmetic, in the same order, as the
     // single-token path would have run for those tokens.
-    int64_t gi = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (sc::is_qsa_layer(g, l)) continue;
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
-        if (!wnm) { err = "commit_speculative: " + bp + "ssm_norm.weight is not in the dense table"; return false; }
+    if (n_gdn_ > 0) {
+        if ((int64_t) gdn_norm_w_.size() != n_gdn_) {
+            err = "commit_speculative: pre-resolved GDN norm weights do not match n_gdn_";
+            return false;
+        }
+        for (int64_t gi = 0; gi < n_gdn_; ++gi) {
+            if (!gdn_norm_w_[(size_t) gi]) {
+                err = "commit_speculative: a GDN layer is missing ssm_norm.weight";
+                return false;
+            }
+        }
         const size_t r0 = (size_t) first_row;
-        float* qkv = qkv_L_ + (size_t) gi * MT_ * C + r0 * C;
-        float* hb = h_L_ + (size_t) gi * MT_ * C + r0 * C;
-        float* gate = gate_L_ + (size_t) gi * MT_ * HV + r0 * HV;
-        float* beta = beta_L_ + (size_t) gi * MT_ * HV + r0 * HV;
-        // z_ is a WINDOW buffer, so at commit time it names the LAST GDN layer's projection.  The spec path
-        // copies each layer's z into z_spec_ as it goes; that copy is issued only for spec windows.
-        float* zz = z_spec_ + (size_t) gi * MT_ * ZV + r0 * ZV;
-        float* cx = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
-        sk::gdn_conv_commit(cx, qkv, (int) C, c.keep_dev, (void*) s);
-        float* stx = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
-        sk::gdn_step_norm_multi(stx, hb, (int) C, gate, beta, zz, (const float*) wnm->data, EPS,
-                                y_ + r0 * ZV, (int) HK, (int) HV, c.spec_k, c.keep_dev, (void*) s, 0);
-        if (!gdn_state_out(c, gi, s)) { err = "commit_speculative: gdn_state_out failed"; return false; }
-        ++gi;
+        auto run_gdn_commit_pass = [&](std::string& lerr) -> bool {
+            for (int64_t gi = 0; gi < n_gdn_; ++gi) {
+                float* qkv = qkv_L_ + (size_t) gi * MT_ * C + r0 * C;
+                float* hb = h_L_ + (size_t) gi * MT_ * C + r0 * C;
+                float* gate = gate_L_ + (size_t) gi * MT_ * HV + r0 * HV;
+                float* beta = beta_L_ + (size_t) gi * MT_ * HV + r0 * HV;
+                float* zz = z_spec_ + (size_t) gi * MT_ * ZV + r0 * ZV;
+                float* cx = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
+                sk::gdn_conv_commit(cx, qkv, (int) C, c.keep_dev, (void*) s);
+                float* stx = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
+                sk::gdn_step_norm_multi(stx, hb, (int) C, gate, beta, zz, gdn_norm_w_[(size_t) gi], EPS,
+                                        y_ + r0 * ZV, (int) HK, (int) HV, c.spec_k, c.keep_dev, (void*) s, 0,
+                                        nullptr, gdn_silu);
+                if (!gdn_state_out(c, gi, s)) { lerr = "commit_speculative: gdn_state_out failed"; return false; }
+            }
+            return true;
+        };
+
+        bool gdn_replayed = false;
+        const bool cg_on = hg_commit_graph_on();
+        if (cg_on && first_row == 0 && c.spec_k >= 1 && c.spec_k <= kSpecMaxK) {
+            cudaGraphExec_t& gx = c.commit_graph[c.spec_k];
+            if (!gx) {
+                cudaGraph_t graph = nullptr;
+                const cudaError_t beg = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if (beg == cudaSuccess) {
+                    std::string cerr;
+                    const bool ok = run_gdn_commit_pass(cerr);   // launches are RECORDED, not run
+                    const cudaError_t end_err = cudaStreamEndCapture(s, &graph);
+                    if (!ok || end_err != cudaSuccess || graph == nullptr) {
+                        (void) cudaGetLastError();
+                        if (graph) cudaGraphDestroy(graph);
+                    } else {
+                        size_t n_nodes = 0;
+                        int64_t wait_nodes = 0;
+                        if (cudaGraphGetNodes(graph, nullptr, &n_nodes) == cudaSuccess && n_nodes > 0) {
+                            std::vector<cudaGraphNode_t> nodes(n_nodes);
+                            if (cudaGraphGetNodes(graph, nodes.data(), &n_nodes) == cudaSuccess) {
+                                for (cudaGraphNode_t nd : nodes) {
+                                    cudaGraphNodeType ty{};
+                                    if (cudaGraphNodeGetType(nd, &ty) == cudaSuccess) {
+                                        const int raw = (int) ty;
+                                        if (raw == 0x07 || raw == 0x08 || raw == 0x0c) ++wait_nodes;
+                                    }
+                                }
+                            }
+                        }
+                        if (cudaGraphInstantiate(&gx, graph, 0ULL) == cudaSuccess) {
+                            ++st_.spec_commit_graph_captures;
+                            st_.spec_commit_graph_nodes += (int64_t) n_nodes;
+                            st_.spec_commit_graph_spin_wait_nodes += wait_nodes;
+                        } else {
+                            gx = nullptr;
+                            (void) cudaGetLastError();
+                        }
+                        cudaGraphDestroy(graph);
+                        // M8 dbg11 (41263080): clear any sticky runtime flag left by stream capture on Windows/Linux.
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (gx) {
+                if (cudaGraphLaunch(gx, s) == cudaSuccess) {
+                    gdn_replayed = true;
+                    ++st_.spec_commit_graph_replays;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (!gdn_replayed) {
+            std::string lerr;
+            if (!run_gdn_commit_pass(lerr)) { err = lerr; return false; }
+        }
     }
-    if (gi != n_gdn_) { err = "commit_speculative: the GDN layer count moved between the window and the commit"; return false; }
 
     // ---- PLE: restore the history, then replay the kept advances ------------------------------------
     // ple_history_advance has no non-mutating form, so the pre-window hist was snapshotted at begin_window and
@@ -1393,11 +1487,12 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 err = "commit_speculative: the PLE history could not be restored";
                 return false;
             }
+            const size_t hc_dim = (size_t) g.hc_dim();
             for (int j = 0; j < n_keep; ++j) {
                 // §344 M4-3A: the normalized rows live in ONE hook-level buffer, addressed by WINDOW ROW
                 // (row first_row + j of the window that verified this run), not by run index inside a
                 // per-stream buffer.  Same bytes, and now the copy node that wrote them has a fixed address.
-                sk::ple_history_advance(c.ple.hist, ple_norm_snap_ + (size_t) (first_row + j) * sk::NG_HC_DIM,
+                sk::ple_history_advance(c.ple.hist, ple_norm_snap_ + (size_t) (first_row + j) * hc_dim,
                                         (void*) s);
                 ++st_.spec_replay_rows;
             }
@@ -1418,9 +1513,13 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     int64_t qi = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!sc::is_qsa_layer(g, l)) continue;
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
-        if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
+        const float* ikn_w = ((size_t) qi < qsa_knorm_w_.size()) ? qsa_knorm_w_[(size_t) qi] : nullptr;
+        if (!ikn_w) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
+            if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
+            ikn_w = (const float*) wikn->data;
+        }
         sc::QsaState& sx = c.qsa[(size_t) qi];
         if (n_keep < c.spec_k) {
             char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
@@ -1435,7 +1534,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
                 sk::native_qsa_indexer_append(raw + (size_t) j * ID,
                                               step_dev_ + (size_t) (first_row + j) * sk::kStepCount + sk::kStepPos, 0,
-                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                                              ikn_w, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
                 ++st_.spec_replay_rows;
             }
         }
@@ -3135,8 +3234,9 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 // §344 M4-3A: the destination is row t of the HOOK-LEVEL snapshot, not slot j of the stream's
                 // own buffer.  A captured graph bakes this address, so it has to be one the next window - with
                 // other streams in these rows - shares.  commit_speculative reads the same rows by index.
-                if (cudaMemcpyAsync(ple_norm_snap_ + (size_t) t * sk::NG_HC_DIM, po.normalized,
-                                    (size_t) sk::NG_HC_DIM * sizeof(float), cudaMemcpyDeviceToDevice,
+                const size_t hc_dim = (size_t) g.hc_dim();
+                if (cudaMemcpyAsync(ple_norm_snap_ + (size_t) t * hc_dim, po.normalized,
+                                    hc_dim * sizeof(float), cudaMemcpyDeviceToDevice,
                                     s) != cudaSuccess) {
                     failed_ = true; err_ = "execute PLE: the normalized-row snapshot failed"; perr_ok = false;
                 }

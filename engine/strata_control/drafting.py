@@ -1545,14 +1545,16 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2")
     form = engine_form(engine)
     if form == FORM_HYDRAGEN:
-        # M6-Win2 (§443): a HydraGen v2 serve binary takes the DFlash2 flags natively (`--draft dflash2
-        # --draft-model PACK --draft-vocab FILE --spec N --draft-conf C`) and does NOT accept the legacy
-        # `--draft-fallback` as a valued flag. Its drafting is its own business: the arguments pass through
-        # untouched - never strip --draft/--draft-model/--draft-vocab/--spec/--draft-conf, never inject
-        # --draft-fallback - and the engine's own INFO draft_mode= line (serve/server.py) says what runs.
+        # M6-Win2 (§443) / M11-B: a HydraGen v2 serve binary takes drafter flags natively (`--drafter|--draft
+        # dflash2|ngram|none`, `--draft-model`, `--draft-vocab`, `--spec`, `--draft-conf`) and does NOT accept
+        # legacy `--draft-fallback`. Its arguments pass through untouched and INFO draft_mode= reports what runs.
         asked = normalize(cfg.get("drafting"))
-        if _flag_value(args, "--draft") == "dflash2" or asked == "dflash2":
+        cli_draft = (_flag_value(args, "--drafter") or _flag_value(args, "--draft") or "").strip().lower()
+        raw_cfg_draft = str(cfg.get("drafting") or "").strip().lower()
+        if cli_draft == "dflash2" or (not cli_draft and asked == "dflash2"):
             return Decision(asked, "dflash2")
+        if cli_draft == "ngram" or (not cli_draft and raw_cfg_draft == "ngram"):
+            return Decision(asked, "ngram")
         return Decision(asked, "off")
     name = cfg.get("model_name")
     fit = ""
@@ -1694,13 +1696,19 @@ def take_note() -> str:
 
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
-    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft dflash2`` without ``--mtp``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | ngram | off) and ``drafting_note`` (plain words, or ""): the one drafter this
+    start loads (``--draft|--drafter dflash2|ngram`` without ``--mtp``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
-    asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
+    cli_draft = ""
+    for i in range(len(items) - 1):
+        if items[i] in ("--draft", "--drafter"):
+            cli_draft = items[i + 1].strip().lower()
+    asked_dflash2 = cli_draft == "dflash2"
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
     if asked_dflash2 and not fell_back:
         drafter = "dflash2"
+    elif cli_draft == "ngram":
+        drafter = "ngram"
     text = fell_back or (line(drafter, note) if note else "")
     return {"drafting": drafter, "drafting_note": text}

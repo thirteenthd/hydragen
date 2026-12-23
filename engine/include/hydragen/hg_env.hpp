@@ -165,4 +165,15 @@ inline bool hg_v021_pf_stage_basin() { return hg_env_bool("HG_V021_PF_STAGE_BASI
 // Setting HG_PARK_WRITE_THROUGH=1 opts back into immediate eager write-through on every spill.
 inline bool hg_park_write_through() { return hg_env_bool("HG_PARK_WRITE_THROUGH", false); }
 
+// ------------------------------------------------------------------ v0.3.0 M11-A1 (M8 S2 GDN commit CUDA graph)
+// Captures the n_gdn_ layers' commit pass (gdn_conv_commit + gdn_step_norm_multi + gdn_state_out) in
+// CompositionHook::commit_speculative into per-stream commit_graph[spec_k], keeping synchronous H2D
+// upload of keep_dev ahead of cudaGraphLaunch (M8 b7014a4c law). Default ON; HG_COMMIT_GRAPH=0 (or legacy
+// HG_M8_COMMIT_GRAPH=0 when HG_COMMIT_GRAPH is unset) restores the eager commit loop cleanly.
+inline bool hg_commit_graph_on() {
+    if (const char* v = hg_env("HG_COMMIT_GRAPH")) return v[0] != '0';
+    if (const char* v = hg_env("HG_M8_COMMIT_GRAPH")) return v[0] != '0';
+    return true;
+}
+
 }  // namespace hydragen

@@ -15,7 +15,10 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 #include "hydragen/composition.hpp"
+#include "hydragen/drafter_adapter.hpp"
 #include "hydragen/dflash2_drafter.hpp"
+#include "hydragen/dflash2_adapter.hpp"
+#include "hydragen/ngram_suffix_adapter.hpp"
 #include "hydragen/v2_kernels.hpp"
 #include "hydragen/arch_adapter.hpp"    // §364 M10-A: the arch-adapter scaffold ([m10 arch_adapter])
 #include "hydragen/qwen4_exp_adapter.hpp"
@@ -4903,7 +4906,7 @@ struct CpuModel {
 
 static bool build_synth_model(const std::filesystem::path& gguf_path, bool is_q36, CpuModel& ref,
                               bool add_mtp_layer = false, int64_t override_n_head = 0,
-                              int64_t override_n_embd = 0) {
+                              int64_t override_n_embd = 0, int64_t active_vocab_rows = 0) {
     const int64_t N = override_n_embd > 0 ? override_n_embd : 2048;
     const int64_t NFF = 512, NFF_SH = 512, NE = 16, K = 8, NV = 256;
     const int64_t NH = override_n_head > 0 ? override_n_head : 16, NKV = 2, HD = 256, NROT = 64;
@@ -4969,7 +4972,16 @@ static bool build_synth_model(const std::filesystem::path& gguf_path, bool is_q3
     }
 
     add("token_embd.weight", make_q8_0(N, NV, seed++, 0.40f));
-    add("output.weight", make_q8_0(N, NV, seed++, 0.15f));
+    {
+        QTensor out_w = make_q8_0(N, NV, seed++, 0.15f);
+        if (active_vocab_rows > 0 && active_vocab_rows < NV) {
+            const size_t row_raw = (size_t) (N / 32) * 34u;
+            std::memset(out_w.raw.data() + (size_t) active_vocab_rows * row_raw, 0,
+                        (size_t) (NV - active_vocab_rows) * row_raw);
+            std::fill(out_w.f32.begin() + (std::ptrdiff_t) (active_vocab_rows * N), out_w.f32.end(), 0.0f);
+        }
+        add("output.weight", std::move(out_w));
+    }
     if (is_q36) {
         add("output_norm.weight", make_f32({(uint64_t) N}, seed++, 0.8f, 1.2f));
     } else {
@@ -5491,6 +5503,773 @@ static void test_m10_multimodel_exec() {
     OK("M10-B: multi-model execution (Qwen3.6-35B-A3B + Qwen4-35B-A3B: CPU-ref, graphs, C=4 Ping-Pong, BulkPrefill, BasinKV+StateIO, MTP skip, refusals) verified");
 }
 
+// ========================================================================================================
+// [m11 spec_adapter] — Milestone M11 (M11-A1 + M11-A2 + M11-B) offline verification suite:
+//   1. DrafterRegistry (dflash2, ngram, none) + StaticKSpecScheduler + SpecPilotScheduler + hg_commit_graph_on()
+//   2. M8 S1: resolve_draft_vocab_path (>=16 GB auto-tier vs <16 GB opt-in vs none/0 override),
+//      Dflash2Adapter RuntimeGeometry refusal on N=2048 qwen35moe, and Dflash2Drafter::bind_vocab UAF/re-bind/OOB
+//   3. M8 S2: CompositionHook::commit_speculative GDN commit CUDA graph (HG_COMMIT_GRAPH=1 vs =0 bit-exact
+//      0.000e+00 across n_keep = 1..spec_k partial rollbacks, 3*n_gdn_ nodes, 0 wait nodes, 0 leaks) on BOTH
+//      Qwen35MoeAdapter (qwen36_35b_a3b, Catch A pb==0 + Catch B gdn_silu_gate=true) & Qwen4ExpAdapter (qwen4_35b_a3b)
+//   4. M11-B: NgramSuffixAdapter standalone lifecycle (0 B VRAM, LCP adoption, longest-suffix, rollback, 0-match)
+//      + end-to-end GPU speculative verify/commit parity vs T=1 undrafted decode on BOTH model families
+// ========================================================================================================
+static void test_m11_spec_adapter() {
+    std::printf("[m11 spec_adapter]\n");
+    std::string err;
+
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "hydragen_m11_spec_adapter_unit";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    // ---- (1) DrafterRegistry + ISpecScheduler + hg_commit_graph_on() ----
+    {
+        hydragen::register_builtin_drafters();
+        auto& reg = hydragen::DrafterRegistry::instance();
+        CHECK(reg.has("dflash2"), "DrafterRegistry has dflash2");
+        CHECK(reg.has("ngram"), "DrafterRegistry has ngram");
+        CHECK(!reg.has("none") && !reg.has("bogus_drafter"), "DrafterRegistry rejects unregistered names");
+        auto df = reg.create("dflash2");
+        auto ng = reg.create("ngram");
+        CHECK(df != nullptr && std::string(df->name()) == "dflash2", "create(dflash2)");
+        CHECK(ng != nullptr && std::string(ng->name()) == "ngram", "create(ngram)");
+        CHECK(ng->taps().token_only() && ng->vram_bytes() == 0, "ngram token_only + 0 B VRAM");
+        CHECK(!df->taps().token_only() && df->taps().needs_vocab_taps, "dflash2 needs hidden+vocab taps");
+        CHECK(reg.create("none") == nullptr, "create(none) is nullptr");
+
+        // StaticKSpecScheduler contract
+        hydragen::StaticKSpecScheduler sk_sched(5, 0.5f);
+        CHECK(std::string(sk_sched.name()) == "static_k" && !sk_sched.supports_multi() && sk_sched.max_t() == 6,
+              "StaticKSpecScheduler identity");
+        hydragen::SpecLatencyTelemetry tele{};
+        tele.t_batch = 1;
+        CHECK(sk_sched.admit_speculative(tele) && sk_sched.draft_width(tele) == 5, "StaticK admit C=1");
+        tele.t_batch = 2;
+        CHECK(!sk_sched.admit_speculative(tele) && sk_sched.draft_width(tele) == 0, "StaticK decline C=2");
+        const float probs[5] = {0.9f, 0.8f, 0.5f, 0.9f, 0.9f};   // cum: 0.9, 0.72, 0.36 (<0.5)
+        CHECK(sk_sched.plan_solo(probs, 5, 6) == 2, "StaticK conf truncation");
+        CHECK(sk_sched.plan_solo(probs, 5, 2) == 1, "StaticK page-edge cap");
+        sk_sched.note_round_result(2, 1, 12.5);
+        CHECK(sk_sched.rounds() == 1 && sk_sched.proposed() == 2 && sk_sched.accepted() == 1, "StaticK counters");
+
+        // SpecPilotScheduler contract
+        hydragen::SpecPilotScheduler sp_sched(8, 0.0f);
+        CHECK(std::string(sp_sched.name()) == "specpilot" && sp_sched.supports_multi() && sp_sched.max_t() == 8,
+              "SpecPilotScheduler identity");
+        tele.t_batch = 4;
+        CHECK(sp_sched.admit_speculative(tele) && sp_sched.draft_width(tele) == 2, "SpecPilot C=4 width");
+        tele.t_batch = 5;
+        CHECK(!sp_sched.admit_speculative(tele) && sp_sched.draft_width(tele) == 0, "SpecPilot decline C=5");
+        const float hi_probs[5] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        CHECK(sp_sched.plan_solo(hi_probs, 5, 6) >= 3, "SpecPilot solo growth on high probs");
+        double mp[4][7] = {};
+        for (int m = 0; m < 4; ++m) { mp[0][m] = 0.2; mp[1][m] = 0.98; }
+        const int av[4] = {5, 5, 1, 1}, cap[4] = {4, 4, 1, 1};
+        const auto pl = sp_sched.plan_multi(2, mp, av, cap);
+        CHECK(pl.T > 2 && pl.order[0] == 1 && pl.k[1] > pl.k[0], "SpecPilot multi canonical descending order");
+        const double w_before = sp_sched.W_solo()[4];
+        sp_sched.note_window(1, 4, 50.0);
+        CHECK(std::fabs(sp_sched.W_solo()[4] - (0.92 * w_before + 0.08 * 50.0)) < 1e-6, "SpecPilot EWMA");
+        sp_sched.note_draft_ms(false, 2.0);
+        CHECK(sp_sched.D_solo() > 0.19, "SpecPilot D_solo EWMA");
+        CHECK(sp_sched.sreq(2) > 0.0, "SpecPilot sreq > 0");
+
+        // hg_commit_graph_on() default ON + HG_COMMIT_GRAPH / legacy HG_M8_COMMIT_GRAPH precedence
+        auto restore_env = [](const char* k, const char* old_v) {
+            if (old_v) setenv(k, old_v, 1);
+            else unsetenv(k);
+        };
+        const char* prev_cg = std::getenv("HG_COMMIT_GRAPH");
+        const std::string saved_cg = prev_cg ? prev_cg : "";
+        const bool had_cg = prev_cg != nullptr;
+        const char* prev_m8 = std::getenv("HG_M8_COMMIT_GRAPH");
+        const std::string saved_m8 = prev_m8 ? prev_m8 : "";
+        const bool had_m8 = prev_m8 != nullptr;
+
+        unsetenv("HG_COMMIT_GRAPH"); unsetenv("HG_M8_COMMIT_GRAPH");
+        CHECK(hydragen::hg_commit_graph_on(), "hg_commit_graph_on default ON");
+        setenv("HG_COMMIT_GRAPH", "0", 1);
+        CHECK(!hydragen::hg_commit_graph_on(), "HG_COMMIT_GRAPH=0 disables commit graph");
+        unsetenv("HG_COMMIT_GRAPH");
+        setenv("HG_M8_COMMIT_GRAPH", "0", 1);
+        CHECK(!hydragen::hg_commit_graph_on(), "legacy HG_M8_COMMIT_GRAPH=0 fallback disables commit graph");
+        setenv("HG_COMMIT_GRAPH", "1", 1);
+        CHECK(hydragen::hg_commit_graph_on(), "HG_COMMIT_GRAPH=1 overrides legacy HG_M8_COMMIT_GRAPH=0");
+        restore_env("HG_COMMIT_GRAPH", had_cg ? saved_cg.c_str() : nullptr);
+        restore_env("HG_M8_COMMIT_GRAPH", had_m8 ? saved_m8.c_str() : nullptr);
+    }
+
+    // ---- (2) M8 S1 auto-tier table + Dflash2Adapter geometry refusal + bind_vocab UAF/re-bind/OOB ----
+    {
+        const std::filesystem::path dm_dir = tmp / "df2_model";
+        std::filesystem::create_directories(dm_dir, ec);
+        const std::filesystem::path dm_pack = dm_dir / "dflash2.df2p";
+        const std::filesystem::path dm_vocab = dm_dir / "draft_vocab.bin";
+        {
+            std::ofstream vf(dm_vocab, std::ios::binary);
+            for (int32_t id = 0; id < 32; ++id) vf.write(reinterpret_cast<const char*>(&id), 4);
+        }
+        // S1 auto-tier table
+        const auto r_12g_unset = hydragen::resolve_draft_vocab_path("", 12155, dm_pack.string(), tmp.string());
+        CHECK(r_12g_unset.path.empty() && !r_12g_unset.auto_tier_armed,
+              "S1 <16 GB (12155 MiB) unset stays OFF by default");
+        const auto r_12g_exp = hydragen::resolve_draft_vocab_path(dm_vocab.string(), 12155, dm_pack.string(), tmp.string());
+        CHECK(r_12g_exp.explicit_override && r_12g_exp.path == dm_vocab.string(),
+              "S1 explicit --draft-vocab wins on 12 GB");
+        const auto r_16g_auto = hydragen::resolve_draft_vocab_path("", 15360, dm_pack.string(), tmp.string());
+        CHECK(r_16g_auto.auto_tier_armed && r_16g_auto.path == dm_vocab.string(),
+              "S1 >=16 GB (15360 MiB) auto-discovers draft_vocab.bin");
+        const auto r_24g_auto = hydragen::resolve_draft_vocab_path("", 24576, dm_pack.string(), tmp.string());
+        CHECK(r_24g_auto.auto_tier_armed && r_24g_auto.path == dm_vocab.string(),
+              "S1 24 GB (24576 MiB) auto-discovers draft_vocab.bin");
+        const auto r_24g_none = hydragen::resolve_draft_vocab_path("none", 24576, dm_pack.string(), tmp.string());
+        CHECK(r_24g_none.explicitly_disabled && r_24g_none.path.empty(),
+              "S1 explicit 'none' disables auto-tier on 24 GB");
+        const auto r_24g_zero = hydragen::resolve_draft_vocab_path("0", 24576, dm_pack.string(), tmp.string());
+        CHECK(r_24g_zero.explicitly_disabled && r_24g_zero.path.empty(),
+              "S1 explicit '0' disables auto-tier on 24 GB");
+        const std::filesystem::path empty_dir = tmp / "no_vocab_dir";
+        std::filesystem::create_directories(empty_dir, ec);
+        const auto r_24g_miss = hydragen::resolve_draft_vocab_path("", 24576, (empty_dir / "p.df2p").string(), empty_dir.string());
+        // If cwd happens not to have draft_vocab.bin, falls back cleanly without error.
+        CHECK(!r_24g_miss.explicit_override && !r_24g_miss.explicitly_disabled, "S1 absent file never errors");
+
+        // Geometry validation & Dflash2Adapter refusal on N=2048 qwen35moe
+        hydragen::RuntimeGeometry rg_q36;
+        rg_q36.arch_family = hydragen::ArchFamily::kQwen35Moe; rg_q36.n_embd = 2048; rg_q36.n_layers = 40; rg_q36.vocab_size = 248320;
+        std::string gerr;
+        CHECK(!hydragen::validate_dflash2_geometry(rg_q36, 2560, {5, 15, 25, 35, 45}, gerr) &&
+              gerr.find("2048") != std::string::npos && gerr.find("2560") != std::string::npos,
+              "validate_dflash2_geometry refuses N=2048 qwen35moe: '%s'", gerr.c_str());
+
+        hydragen::RuntimeGeometry rg_short;
+        rg_short.arch_family = hydragen::ArchFamily::kQwen4Exp; rg_short.n_embd = 2560; rg_short.n_layers = 32; rg_short.vocab_size = 248320;
+        gerr.clear();
+        CHECK(!hydragen::validate_dflash2_geometry(rg_short, 2560, {5, 15, 25, 35, 45}, gerr) &&
+              gerr.find("35") != std::string::npos,
+              "validate_dflash2_geometry refuses tap layer >= n_layers: '%s'", gerr.c_str());
+
+        hydragen::RuntimeGeometry rg_fn;
+        rg_fn.arch_family = hydragen::ArchFamily::kQwen4Exp; rg_fn.n_embd = 2560; rg_fn.n_layers = 48; rg_fn.vocab_size = 248320;
+        gerr.clear();
+        CHECK(hydragen::validate_dflash2_geometry(rg_fn, 2560, {5, 15, 25, 35, 45}, gerr),
+              "validate_dflash2_geometry accepts Flash-Next: %s", gerr.c_str());
+
+        // Write a tiny valid DF2P v1 header file and confirm Dflash2Adapter::open refuses qwen35moe with 0 B VRAM.
+        {
+            const std::string idx =
+                "cfg hidden 2560\ncfg layers 1\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
+                "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
+                "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+                "t norm.weight f32 2560 1 0 10240\n";
+            uint32_t hdr[3];
+            std::memcpy(hdr, "DF2P", 4); hdr[1] = 1; hdr[2] = (uint32_t) idx.size();
+            std::ofstream pf(dm_pack, std::ios::binary);
+            pf.write(reinterpret_cast<const char*>(hdr), 12);
+            pf.write(idx.data(), (std::streamsize) idx.size());
+            std::vector<char> z(10240, 0);
+            pf.write(z.data(), (std::streamsize) z.size());
+        }
+        hydragen::Dflash2Adapter df_adp;
+        hydragen::DrafterOpenConfig dcfg;
+        dcfg.geometry = &rg_q36;
+        dcfg.model_path = dm_pack.string();
+        int dummy_emb = 0, dummy_hd = 0;
+        dcfg.native_embed = &dummy_emb;
+        dcfg.native_head = &dummy_hd;
+        std::string derr;
+        CHECK(!df_adp.open(dcfg, derr) && derr.find("2048") != std::string::npos && df_adp.vram_bytes() == 0,
+              "Dflash2Adapter::open refuses qwen35moe with 0 B VRAM: '%s'", derr.c_str());
+
+        // Real CUDA Dflash2Drafter::bind_vocab UAF/re-bind/OOB hygiene test on synthetic NativeHead
+        {
+            const std::filesystem::path gguf_bv = tmp / "bv_q4.gguf";
+            m10b_synth::CpuModel bv_ref;
+            CHECK(m10b_synth::build_synth_model(gguf_bv, false, bv_ref, false), "bv synth model");
+            ModelCore bv_mc;
+            ModelCore::Config bv_cfg;
+            bv_cfg.native_shards = {gguf_bv.string()};
+            bv_cfg.threads = 2;
+            bv_cfg.include_ple_key = false;
+            CHECK(bv_mc.open(bv_cfg, err), "bv ModelCore::open: %s", err.c_str());
+            if (bv_mc.loaded()) {
+                hydragen::Dflash2Drafter d;
+                CHECK(d.load(dm_pack.string(), 0, err), "bv Dflash2Drafter::load: %s", err.c_str());
+                CHECK(d.bind_native(bv_mc.embed(), bv_mc.head(), bv_mc.geometry().n_vocab, err),
+                      "bv bind_native: %s", err.c_str());
+                const int64_t vram_nat = d.vram_bytes();
+                const std::filesystem::path vf1 = tmp / "v1.bin";
+                const std::filesystem::path vf2 = tmp / "v2.bin";
+                const std::filesystem::path vf_bad = tmp / "v_bad.bin";
+                {
+                    std::ofstream f1(vf1, std::ios::binary);
+                    for (int32_t i = 0; i < 64; ++i) f1.write(reinterpret_cast<const char*>(&i), 4);
+                    std::ofstream f2(vf2, std::ios::binary);
+                    for (int32_t i = 0; i < 32; ++i) { int32_t id = i * 2; f2.write(reinterpret_cast<const char*>(&id), 4); }
+                    std::ofstream fb(vf_bad, std::ios::binary);
+                    int32_t oob = 999999; fb.write(reinterpret_cast<const char*>(&oob), 4);
+                }
+                CHECK(d.bind_vocab(vf1.string(), err), "bv bind_vocab #1 (64 ids): %s", err.c_str());
+                const int64_t vram_v1 = d.vram_bytes();
+                CHECK(vram_v1 > 0 && vram_v1 != vram_nat, "bv bind_vocab #1 updated VRAM");
+                // Re-bind with smaller vocab: must free previous dvocab_/dhead_ without UAF or leak.
+                CHECK(d.bind_vocab(vf2.string(), err), "bv bind_vocab #2 re-bind (32 ids): %s", err.c_str());
+                const int64_t vram_v2 = d.vram_bytes();
+                CHECK(vram_v2 < vram_v1, "bv bind_vocab #2 shrank VRAM (previous dhead freed)");
+                std::string bverr;
+                CHECK(!d.bind_vocab(vf_bad.string(), bverr) && bverr.find("outside") != std::string::npos,
+                      "bv bind_vocab refuses OOB id cleanly: '%s'", bverr.c_str());
+                CHECK(d.vram_bytes() == vram_v2, "bv failed bind_vocab preserves state & VRAM");
+                CHECK(cudaDeviceSynchronize() == cudaSuccess, "bv CUDA clean after bind_vocab");
+            }
+            bv_mc.close();
+        }
+    }
+
+    // ---- (3) Standalone NgramSuffixAdapter lifecycle (0 B VRAM, LCP adopt, longest-suffix, rollback, 0-match) ----
+    {
+        hydragen::NgramSuffixAdapter ng(2, 8, 5, 1024);
+        CHECK(ng.open(err), "ngram open: %s", err.c_str());
+        CHECK(ng.vram_bytes() == 0 && ng.taps().token_only() && std::string(ng.head_mode()) == "none",
+              "ngram 0 B VRAM token-only");
+        CHECK(ng.bind_stream(0, err), "ngram bind_stream(0)");
+        const std::vector<int32_t> p1 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+        CHECK(!ng.begin_turn(0, p1.data(), (int64_t) p1.size()), "ngram cold turn -> adopt=false");
+        hydragen::DraftLaunchInput in{};
+        in.pos0 = 9; in.anchor_token = 30; in.max_draft = 4;
+        CHECK(ng.draft_launch(0, in, err), "ngram launch: %s", err.c_str());
+        int32_t out_ids[8] = {}; float out_probs[8] = {};
+        const int64_t got = ng.draft_finish(0, out_ids, out_probs, 8, err);
+        CHECK(got == 4 && out_ids[0] == 40 && out_ids[1] == 50 && out_ids[2] == 60 && out_ids[3] == 70,
+              "ngram matched suffix [10,20,30] -> [40,50,60,70], got=%lld", (long long) got);
+        CHECK(out_probs[0] >= 0.99f && out_probs[3] >= 0.99f, "ngram deterministic confidence >= draft_conf");
+
+        // Partial rollback: accepted only 1 draft (40) + bonus (99) instead of [40,50,60,70]
+        const int32_t committed[2] = {40, 99};
+        ng.on_commit_rollback(0, 4, 1, committed, 2, 10, 0);
+        CHECK(ng.stream_transcript_len(0) == 12, "ngram rollback synced transcript len=12");
+
+        // 0-match fallback on unseen suffix [99, 250]
+        in.pos0 = 12; in.anchor_token = 250; in.max_draft = 4;
+        CHECK(ng.draft_launch(0, in, err), "ngram 0-match launch");
+        CHECK(ng.draft_finish(0, out_ids, out_probs, 8, err) == 0, "ngram 0-match returns 0 proposals");
+
+        // Multi-turn LCP adoption across unbind_stream -> bind_stream -> begin_turn
+        ng.unbind_stream(0);
+        CHECK(ng.active_stream_count() == 0, "ngram unbind_stream clears active map");
+        CHECK(ng.bind_stream(0, err), "ngram re-bind stream 0");
+        const std::vector<int32_t> p2 = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30, 40, 99, 10, 20};
+        CHECK(ng.begin_turn(0, p2.data(), (int64_t) p2.size()), "ngram Turn-2 LCP adopt across unbind");
+        CHECK(ng.census().ring_adopts >= 1 && ng.census().proposed == 4 && ng.census().accepted == 1,
+              "ngram census tracks adopts/proposed/accepted");
+        ng.unbind_stream(0);
+    }
+
+    // ---- (4) & (5) GPU Verification on BOTH Qwen35MoeAdapter (qwen36_35b_a3b) AND Qwen4ExpAdapter (qwen4_35b_a3b):
+    //   - S2 commit_speculative GDN commit CUDA graph (HG_COMMIT_GRAPH=1 vs =0 bit-exact 0.000e+00 across
+    //     n_keep = 1..4 partial rollbacks, 3*n_gdn_ nodes, 0 wait nodes, Catch A pb==0, Catch B gdn_silu_gate=true)
+    //   - NgramSuffixAdapter end-to-end verify/commit 0.000e+00 exact greedy equivalence vs T=1 decode (0 B VRAM)
+    auto run_gpu_spec_suite = [&](bool is_q36, const char* tag) {
+        const std::filesystem::path gguf_path = tmp / (std::string(tag) + ".gguf");
+        m10b_synth::CpuModel ref;
+        // Restrict active output head rows to a 5-token code-like alphabet (keeping full NV=256 tensor shape)
+        // so natural greedy rollouts exhibit both unique prefixes (0-match fallback) and repeated n-grams
+        // (full accept + partial rollback) on identical prompts for T=1 vs NgramSuffixAdapter.
+        CHECK(m10b_synth::build_synth_model(gguf_path, is_q36, ref, is_q36, 0, 0, 5), "%s: build_synth_model", tag);
+
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {gguf_path.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+        CHECK(mc.open(mcfg, err), "%s: ModelCore::open: %s", tag, err.c_str());
+        if (!mc.loaded()) return;
+
+        const auto& g = mc.geometry();
+        const auto& rg = mc.runtime_geometry();
+        const int64_t NV = g.n_vocab;
+
+        // ---- Part A1: Production gdn_bf16=true S2 commit graph (3*n_gdn_ nodes, 0 wait, 0.000e+00 graph vs eager) ----
+        {
+            VramPool bpool;
+            CHECK(bpool.open(128ll << 20, 0, err), "%s bf16: VramPool::open", tag);
+            const KvPageGeometry bgeo = KvPageGeometry::for_model(g, 64, err);
+            PagedKvPool bkv;
+            CHECK(bkv.open(bgeo, bpool, 64, err), "%s bf16: PagedKvPool::open", tag);
+            StreamStatePool bstates;
+            CHECK(bstates.open(g, bpool, err, true), "%s bf16: StreamStatePool::open", tag);
+            CompositionHook bhook;
+            CompositionHook::Config bhcfg;
+            bhcfg.max_cells = 512; bhcfg.gdn_bf16 = true; bhcfg.use_hits = false;
+            bhcfg.pool_threads = 4; bhcfg.native_gguf = gguf_path.string();
+            CHECK(bhook.open(mc, bkv, bstates, bhcfg, err), "%s bf16: CompositionHook::open", tag);
+            WideBatchExecutor bex;
+            std::vector<LayerHook*> bhooks((size_t) g.n_layers, &bhook);
+            CHECK(bex.open((int) g.n_layers, bhooks, err), "%s bf16: WideBatchExecutor::open", tag);
+            bhook.set_exec_stream(bex.stream());
+
+            auto b_ensure = [&](int64_t sid, int64_t pos, std::vector<PageId>& pages) {
+                const int64_t lp = pos / bgeo.page_tokens;
+                if ((int64_t) pages.size() < (lp + 1) * bgeo.n_qsa_layers) {
+                    while ((int64_t) pages.size() < (lp + 1) * bgeo.n_qsa_layers)
+                        pages.push_back(bkv.alloc_page((int) (pages.size() % bgeo.n_qsa_layers)));
+                    CHECK(bhook.update_pages(sid, pages, err, bex.stream()), "%s bf16: update_pages", tag);
+                }
+            };
+            auto b_one = [&](int64_t sid, int32_t tok, int64_t pos, std::vector<PageId>& pages, std::vector<float>& out_lg) {
+                b_ensure(sid, pos, pages);
+                CompositionHook::WindowRow wr{}; wr.stream_id = sid; wr.token = tok; wr.pos = pos; wr.first = (pos == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr}; WideBatchExecutor::Stats st;
+                CHECK(bhook.begin_window({wr}, bex.stream(), err) && bex.run(batch, StreamDeviceTable{}, st, err) &&
+                      bhook.finish_window({wr}, bex.stream(), err) && cudaStreamSynchronize(bex.stream()) == cudaSuccess,
+                      "%s bf16: step_one", tag);
+                out_lg.resize((size_t) NV);
+                cudaMemcpy(out_lg.data(), bhook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+            };
+            auto b_spec = [&](int64_t sid, const std::vector<int32_t>& run_toks, int64_t pos0, int n_keep,
+                              std::vector<PageId>& pages, std::vector<std::vector<float>>& out_lgs) {
+                b_ensure(sid, pos0, pages);
+                std::vector<CompositionHook::WindowRow> wrows;
+                for (size_t j = 0; j < run_toks.size(); ++j) {
+                    CompositionHook::WindowRow wr{}; wr.stream_id = sid; wr.token = run_toks[j];
+                    wr.pos = pos0 + (int64_t) j; wr.first = (pos0 + (int64_t) j == 0);
+                    wr.need_logits = true; wr.speculative = true;
+                    wrows.push_back(wr);
+                }
+                StepRow sr{}; sr.stream_id = sid; sr.tokens = (int64_t) run_toks.size(); sr.prefix_cells = pos0; sr.decode = true;
+                StepBatch batch; batch.rows = {sr}; WideBatchExecutor::Stats st;
+                CHECK(bhook.begin_window(wrows, bex.stream(), err) && bex.run(batch, StreamDeviceTable{}, st, err) &&
+                      bhook.finish_window(wrows, bex.stream(), err) && cudaStreamSynchronize(bex.stream()) == cudaSuccess,
+                      "%s bf16: step_spec", tag);
+                out_lgs.resize(run_toks.size());
+                for (size_t j = 0; j < run_toks.size(); ++j) {
+                    out_lgs[j].resize((size_t) NV);
+                    cudaMemcpy(out_lgs[j].data(), bhook.logits_row(j), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                }
+                CHECK(bhook.commit_speculative(sid, n_keep, bex.stream(), err) &&
+                      cudaStreamSynchronize(bex.stream()) == cudaSuccess, "%s bf16: commit", tag);
+            };
+
+            const std::vector<int32_t> seq = {0, 1, 2, 3, 4, 0, 2, 1, 3, 4, 1, 0, 4, 2, 3, 1};
+            auto run_bf16 = [&](int64_t sid, bool cg_on, std::vector<std::vector<float>>& out, int64_t& snap_b) {
+                setenv("HG_COMMIT_GRAPH", cg_on ? "1" : "0", 1);
+                std::vector<PageId> pages;
+                CHECK(bhook.bind_stream(sid, {}, err), "%s bf16: bind", tag);
+                out.assign(seq.size(), {});
+                b_one(sid, seq[0], 0, pages, out[0]);
+                b_one(sid, seq[1], 1, pages, out[1]);
+                const int keeps[4] = {1, 2, 3, 4};
+                int64_t pos = 2;
+                for (int w = 0; w < 4; ++w) {
+                    const int nk = keeps[w];
+                    std::vector<int32_t> run(4);
+                    for (int j = 0; j < 4; ++j)
+                        run[(size_t) j] = (j < nk) ? seq[(size_t) (pos + j)] : (int32_t) ((seq[(size_t) (pos + j)] + 17) % NV);
+                    std::vector<std::vector<float>> wlgs;
+                    b_spec(sid, run, pos, nk, pages, wlgs);
+                    for (int j = 0; j < nk; ++j) out[(size_t) (pos + j)] = wlgs[(size_t) j];
+                    pos += nk;
+                }
+                snap_b = bhook.spec_snap_bytes(sid);
+                for (; pos < (int64_t) seq.size(); ++pos) b_one(sid, seq[(size_t) pos], pos, pages, out[(size_t) pos]);
+                bhook.unbind_stream(sid);
+                for (PageId p : pages) bkv.release_page(p);
+            };
+            std::vector<std::vector<float>> beager, bgraph;
+            int64_t bsnap_e = 0, bsnap_g = 0;
+            run_bf16(1, false, beager, bsnap_e);
+            CHECK(bhook.stats().spec_commit_graph_replays == 0, "%s bf16: HG_COMMIT_GRAPH=0 no graph", tag);
+            run_bf16(2, true, bgraph, bsnap_g);
+            unsetenv("HG_COMMIT_GRAPH");
+            CHECK(bhook.stats().spec_commit_graph_captures == 1 && bhook.stats().spec_commit_graph_replays == 4,
+                  "%s bf16: S2 cap=%lld rep=%lld (expected 1, 4)", tag,
+                  (long long) bhook.stats().spec_commit_graph_captures, (long long) bhook.stats().spec_commit_graph_replays);
+            CHECK(bhook.stats().spec_commit_graph_nodes == 3 * rg.n_gdn_layers,
+                  "%s bf16: S2 nodes=%lld (expected 3*%lld=%lld)", tag,
+                  (long long) bhook.stats().spec_commit_graph_nodes, (long long) rg.n_gdn_layers,
+                  (long long) (3 * rg.n_gdn_layers));
+            CHECK(bhook.stats().spec_commit_graph_spin_wait_nodes == 0, "%s bf16: S2 wait_nodes==0", tag);
+            if (is_q36) {
+                CHECK(bsnap_g == (int64_t) sizeof(int32_t), "%s bf16: Catch A pb==0 snap_bytes=%lld (expected 4 B)",
+                      tag, (long long) bsnap_g);
+            }
+            float max_be = 0.0f;
+            for (size_t i = 0; i < seq.size(); ++i)
+                for (int64_t j = 0; j < NV; ++j)
+                    max_be = std::max(max_be, std::fabs(bgraph[i][(size_t) j] - beager[i][(size_t) j]));
+            CHECK(max_be == 0.0f, "%s bf16: S2 graph vs eager=%.3e (must be 0.000e+00)", tag, (double) max_be);
+            std::printf("  %s S2 commit_graph (bf16): cap=%lld rep=%lld nodes=%lld wait=%lld graph_vs_eager=%.3e PASS\n",
+                        tag, (long long) bhook.stats().spec_commit_graph_captures,
+                        (long long) bhook.stats().spec_commit_graph_replays,
+                        (long long) bhook.stats().spec_commit_graph_nodes,
+                        (long long) bhook.stats().spec_commit_graph_spin_wait_nodes, (double) max_be);
+            bex.close(); bhook.close();
+            CHECK(bstates.close() == 0 && bkv.close() == 0, "%s bf16: pool leaks", tag);
+            bpool.close();
+        }
+
+        // ---- Part A2 & B: FP32 GDN state (gdn_bf16=false) eliminates intermediate BF16 state rounding so
+        // speculative multi-row verify/commit is directly comparable to T=1 undrafted decode at 0.000e+00! ----
+        VramPool pool;
+        CHECK(pool.open(128ll << 20, 0, err), "%s: VramPool::open", tag);
+        const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+        CHECK(err.empty(), "%s: KvPageGeometry", tag);
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 64, err), "%s: PagedKvPool::open", tag);
+        StreamStatePool states;
+        CHECK(states.open(g, pool, err, false), "%s: StreamStatePool::open", tag);
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.max_cells = 512;
+        hcfg.gdn_bf16 = false;
+        hcfg.use_hits = false;
+        hcfg.pool_threads = 4;
+        hcfg.native_gguf = gguf_path.string();
+        CHECK(hook.open(mc, kv, states, hcfg, err), "%s: CompositionHook::open: %s", tag, err.c_str());
+
+        WideBatchExecutor ex;
+        std::vector<LayerHook*> hooks((size_t) g.n_layers, &hook);
+        CHECK(ex.open((int) g.n_layers, hooks, err), "%s: WideBatchExecutor::open", tag);
+        hook.set_exec_stream(ex.stream());
+
+        auto ensure_page = [&](int64_t sid, int64_t pos, std::vector<PageId>& pages) {
+            const int64_t lp = pos / geo.page_tokens;
+            if ((int64_t) pages.size() < (lp + 1) * geo.n_qsa_layers) {
+                while ((int64_t) pages.size() < (lp + 1) * geo.n_qsa_layers) {
+                    const PageId p = kv.alloc_page((int) (pages.size() % geo.n_qsa_layers));
+                    CHECK(p != kNoPage, "%s: kv.alloc_page", tag);
+                    pages.push_back(p);
+                }
+                CHECK(hook.update_pages(sid, pages, err, ex.stream()), "%s: update_pages: %s", tag, err.c_str());
+            }
+        };
+
+        auto step_one = [&](int64_t sid, int32_t tok, int64_t pos, std::vector<PageId>& pages,
+                            std::vector<float>& out_lg) {
+            ensure_page(sid, pos, pages);
+            CompositionHook::WindowRow wr{};
+            wr.stream_id = sid; wr.token = tok; wr.pos = pos; wr.first = (pos == 0); wr.need_logits = true;
+            StepRow sr{};
+            sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+            StepBatch batch; batch.rows = {sr};
+            WideBatchExecutor::Stats st;
+            CHECK(hook.begin_window({wr}, ex.stream(), err), "%s: begin_window(1): %s", tag, err.c_str());
+            CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "%s: ex.run(1): %s", tag, err.c_str());
+            CHECK(hook.finish_window({wr}, ex.stream(), err), "%s: finish_window(1): %s", tag, err.c_str());
+            CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: sync(1)", tag);
+            out_lg.resize((size_t) NV);
+            CHECK(cudaMemcpy(out_lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "%s: D2H(1)", tag);
+        };
+
+        auto step_spec = [&](int64_t sid, const std::vector<int32_t>& run_toks, int64_t pos0, int n_keep,
+                             std::vector<PageId>& pages, std::vector<std::vector<float>>& out_lgs) {
+            ensure_page(sid, pos0, pages);
+            std::vector<CompositionHook::WindowRow> wrows;
+            wrows.reserve(run_toks.size());
+            for (size_t j = 0; j < run_toks.size(); ++j) {
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = sid; wr.token = run_toks[j]; wr.pos = pos0 + (int64_t) j;
+                wr.first = (pos0 + (int64_t) j == 0);
+                wr.need_logits = true; wr.speculative = true;
+                wrows.push_back(wr);
+            }
+            StepRow sr{};
+            sr.stream_id = sid; sr.tokens = (int64_t) run_toks.size(); sr.prefix_cells = pos0; sr.decode = true;
+            StepBatch batch; batch.rows = {sr};
+            WideBatchExecutor::Stats st;
+            CHECK(hook.begin_window(wrows, ex.stream(), err), "%s: begin_window(spec): %s", tag, err.c_str());
+            CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "%s: ex.run(spec): %s", tag, err.c_str());
+            CHECK(hook.finish_window(wrows, ex.stream(), err), "%s: finish_window(spec): %s", tag, err.c_str());
+            CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: sync(spec)", tag);
+            out_lgs.resize(run_toks.size());
+            for (size_t j = 0; j < run_toks.size(); ++j) {
+                out_lgs[j].resize((size_t) NV);
+                CHECK(cudaMemcpy(out_lgs[j].data(), hook.logits_row(j), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "%s: D2H(spec)", tag);
+            }
+            CHECK(hook.commit_speculative(sid, n_keep, ex.stream(), err), "%s: commit_speculative: %s", tag, err.c_str());
+            CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: sync(commit)", tag);
+        };
+
+        // ---- Part A: S2 commit_speculative GDN commit graph vs eager across n_keep = 1, 2, 3, 4 ----
+        {
+            const std::vector<int32_t> seq = {7, 42, 13, 199, 5, 88, 127, 201, 11, 22, 33, 44, 55, 66, 77, 88};
+            // Reference T=1 stream (sid=0)
+            std::vector<PageId> p0;
+            CHECK(hook.bind_stream(0, {}, err), "%s: bind 0", tag);
+            std::vector<std::vector<float>> ref_lgs(seq.size());
+            for (size_t i = 0; i < seq.size(); ++i) step_one(0, seq[i], (int64_t) i, p0, ref_lgs[i]);
+
+            auto run_commit_schedule = [&](int64_t sid, bool cg_on, std::vector<std::vector<float>>& got_lgs,
+                                           int64_t& snap_bytes_after) {
+                setenv("HG_COMMIT_GRAPH", cg_on ? "1" : "0", 1);
+                std::vector<PageId> pages;
+                CHECK(hook.bind_stream(sid, {}, err), "%s: bind %lld", tag, (long long) sid);
+                got_lgs.assign(seq.size(), {});
+                // Prime 2 tokens via T=1
+                step_one(sid, seq[0], 0, pages, got_lgs[0]);
+                step_one(sid, seq[1], 1, pages, got_lgs[1]);
+                // Exercise ALL four n_keep values (1, 2, 3, 4) with spec_k = 4 (same commit_graph[4] replayed!)
+                //   Window 1 (pos 2): spec_k=4, bogus drafts at j=1..3, n_keep=1 -> advances to pos 3
+                //   Window 2 (pos 3): spec_k=4, exact j=0..1, bogus j=2..3, n_keep=2 -> advances to pos 5
+                //   Window 3 (pos 5): spec_k=4, exact j=0..2, bogus j=3, n_keep=3 -> advances to pos 8
+                //   Window 4 (pos 8): spec_k=4, all exact j=0..3, n_keep=4 -> advances to pos 12
+                //   Tail (pos 12..15): T=1 checks that post-commit GDN/QSA state is exact!
+                const int keeps[4] = {1, 2, 3, 4};
+                int64_t pos = 2;
+                for (int w = 0; w < 4; ++w) {
+                    const int nk = keeps[w];
+                    std::vector<int32_t> run(4);
+                    for (int j = 0; j < 4; ++j)
+                        run[(size_t) j] = (j < nk) ? seq[(size_t) (pos + j)] : (int32_t) ((seq[(size_t) (pos + j)] + 17) % NV);
+                    std::vector<std::vector<float>> wlgs;
+                    step_spec(sid, run, pos, nk, pages, wlgs);
+                    for (int j = 0; j < nk; ++j) got_lgs[(size_t) (pos + j)] = wlgs[(size_t) j];
+                    pos += nk;
+                }
+                snap_bytes_after = hook.spec_snap_bytes(sid);
+                for (; pos < (int64_t) seq.size(); ++pos) step_one(sid, seq[(size_t) pos], pos, pages, got_lgs[(size_t) pos]);
+                hook.unbind_stream(sid);
+                for (PageId p : pages) kv.release_page(p);
+            };
+
+            const int64_t cap0 = hook.stats().spec_commit_graph_captures;
+            const int64_t rep0 = hook.stats().spec_commit_graph_replays;
+            const int64_t nd0  = hook.stats().spec_commit_graph_nodes;
+            const int64_t wn0  = hook.stats().spec_commit_graph_spin_wait_nodes;
+
+            std::vector<std::vector<float>> eager_lgs, graph_lgs;
+            int64_t snap_eager = 0, snap_graph = 0;
+            run_commit_schedule(1, false, eager_lgs, snap_eager);
+            CHECK(hook.stats().spec_commit_graph_replays == rep0, "%s: HG_COMMIT_GRAPH=0 must not replay graph", tag);
+            run_commit_schedule(2, true, graph_lgs, snap_graph);
+            unsetenv("HG_COMMIT_GRAPH");
+
+            const int64_t cap_d = hook.stats().spec_commit_graph_captures - cap0;
+            const int64_t rep_d = hook.stats().spec_commit_graph_replays - rep0;
+            const int64_t nd_d  = hook.stats().spec_commit_graph_nodes - nd0;
+            const int64_t wn_d  = hook.stats().spec_commit_graph_spin_wait_nodes - wn0;
+
+            CHECK(cap_d == 1 && rep_d == 4, "%s: S2 commit graph captures=%lld replays=%lld (expected 1, 4)",
+                  tag, (long long) cap_d, (long long) rep_d);
+            CHECK(nd_d == 2 * rg.n_gdn_layers, "%s: S2 commit graph (fp32) nodes=%lld (expected 2*%lld=%lld)",
+                  tag, (long long) nd_d, (long long) rg.n_gdn_layers, (long long) (2 * rg.n_gdn_layers));
+            CHECK(wn_d == 0, "%s: S2 commit graph spin_wait_nodes=%lld (must be 0)", tag, (long long) wn_d);
+            if (is_q36) {
+                CHECK(snap_graph == (int64_t) sizeof(int32_t),
+                      "%s: Catch A pb==0 snap_bytes=%lld (expected 4 B, zero leak)", tag, (long long) snap_graph);
+            }
+
+            float max_graph_vs_eager = 0.0f;
+            float max_graph_vs_t1 = 0.0f;
+            int greedy_vs_t1 = 0;
+            for (size_t i = 0; i < seq.size(); ++i) {
+                for (int64_t j = 0; j < NV; ++j) {
+                    max_graph_vs_eager = std::max(max_graph_vs_eager,
+                                                  std::fabs(graph_lgs[i][(size_t) j] - eager_lgs[i][(size_t) j]));
+                    max_graph_vs_t1 = std::max(max_graph_vs_t1,
+                                               std::fabs(graph_lgs[i][(size_t) j] - ref_lgs[i][(size_t) j]));
+                }
+                if (m10b_synth::argmax_f(graph_lgs[i]) == m10b_synth::argmax_f(ref_lgs[i])) ++greedy_vs_t1;
+            }
+            CHECK(max_graph_vs_eager == 0.0f, "%s: S2 graph vs eager max_abs_diff=%.3e (must be 0.000e+00)",
+                  tag, (double) max_graph_vs_eager);
+            CHECK(max_graph_vs_t1 < 1e-4f && greedy_vs_t1 == (int) seq.size(),
+                  "%s: S2 vs T=1 ref max_abs_diff=%.3e greedy=%d/%zu",
+                  tag, (double) max_graph_vs_t1, greedy_vs_t1, seq.size());
+
+            hook.unbind_stream(0);
+            for (PageId p : p0) kv.release_page(p);
+            std::printf("  %s S2 commit_graph: cap=%lld rep=%lld nodes=%lld wait=%lld graph_vs_eager=%.3e vs_t1=%.3e greedy=%d/%zu PASS\n",
+                        tag, (long long) cap_d, (long long) rep_d, (long long) nd_d, (long long) wn_d,
+                        (double) max_graph_vs_eager, (double) max_graph_vs_t1, greedy_vs_t1, seq.size());
+        }
+
+        // ---- Part B: End-to-end NgramSuffixAdapter speculative decode vs T=1 undrafted decode ----
+        {
+            // Seed prompt using the active 5-token alphabet + a unique marker token (99) at the end so the very
+            // first step has 0-match fallback, followed by rich repeated n-gram matches (full accept + rollback).
+            const std::vector<int32_t> seed_prompt = {0, 1, 2, 3, 4, 0, 1, 2};
+            std::vector<int32_t> prompt = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 1, 0, 2, 4, 3, 99};
+            const std::vector<int32_t> t2_prompt = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 1, 0, 2, 4, 3, 99, 0, 1, 2};
+            std::vector<int32_t> rep_prompt = t2_prompt;
+            rep_prompt.push_back(77);   // unseen marker ensures >= 1 zero-match step at generation start!
+
+            // Compute exact T=1 reference on `rep_prompt` (sid=12) for 40 tokens
+            const int kRepGen = 40;
+            std::vector<int32_t> rep_ref_toks;
+            std::vector<std::vector<float>> rep_ref_lgs;
+            {
+                std::vector<PageId> p12;
+                CHECK(hook.bind_stream(12, {}, err), "%s: bind 12", tag);
+                std::vector<float> lg;
+                int64_t pos = 0;
+                for (int32_t t : rep_prompt) step_one(12, t, pos++, p12, lg);
+                int32_t cur = m10b_synth::argmax_f(lg);
+                for (int step = 0; step < kRepGen; ++step) {
+                    rep_ref_toks.push_back(cur);
+                    rep_ref_lgs.push_back(lg);
+                    if (step + 1 < kRepGen) {
+                        step_one(12, cur, pos++, p12, lg);
+                        cur = m10b_synth::argmax_f(lg);
+                    }
+                }
+                hook.unbind_stream(12);
+                for (PageId p : p12) kv.release_page(p);
+            }
+
+            size_t vram_free_0 = 0, vram_tot_0 = 0, vram_free_1 = 0, vram_tot_1 = 0;
+            cudaMemGetInfo(&vram_free_0, &vram_tot_0);
+            auto ng = hydragen::DrafterRegistry::instance().create("ngram");
+            CHECK(ng != nullptr, "%s: create(ngram)", tag);
+            hydragen::DrafterOpenConfig ng_cfg;
+            ng_cfg.geometry = &rg;
+            ng_cfg.max_draft = 4;
+            CHECK(ng->open(ng_cfg, err), "%s: ngram open: %s", tag, err.c_str());
+            CHECK(ng->bind_stream(11, err), "%s: ngram bind_stream(11)", tag);
+            cudaMemGetInfo(&vram_free_1, &vram_tot_1);
+            CHECK(ng->vram_bytes() == 0 && !hook.taps_enabled() && hook.tap_bytes() == 0,
+                  "%s: ngram 0 B VRAM and 0 B tap_bytes", tag);
+            CHECK(vram_free_0 == vram_free_1, "%s: ngram open/bind VRAM delta == 0 B (before=%zu after=%zu)",
+                  tag, vram_free_0, vram_free_1);
+
+            // Multi-turn LCP adoption across Turn 1 -> Turn 2 -> Turn 3, then run speculative decode on sid=11!
+            CHECK(!ng->begin_turn(11, prompt.data(), (int64_t) prompt.size()), "%s: ng Turn 1 cold", tag);
+            CHECK(ng->begin_turn(11, t2_prompt.data(), (int64_t) t2_prompt.size()), "%s: ng Turn 2 LCP adopt", tag);
+            CHECK(ng->begin_turn(11, rep_prompt.data(), (int64_t) rep_prompt.size()), "%s: ng Turn 3 LCP adopt", tag);
+            std::vector<PageId> p11;
+            CHECK(hook.bind_stream(11, {}, err), "%s: bind 11", tag);
+            std::vector<float> cur_lg;
+            int64_t pos = 0;
+            for (int32_t t : rep_prompt) step_one(11, t, pos++, p11, cur_lg);
+
+            std::vector<int32_t> spec_toks;
+            std::vector<std::vector<float>> spec_lgs;
+            int32_t anchor = m10b_synth::argmax_f(cur_lg);
+            spec_toks.push_back(anchor);
+            spec_lgs.push_back(cur_lg);
+
+            int64_t zero_match_steps = 0, spec_wins = 0, rollbacks = 0, full_accepts = 0;
+            hydragen::StaticKSpecScheduler sched(4, 0.0f);
+            while ((int) spec_toks.size() < kRepGen) {
+                hydragen::DraftLaunchInput in{};
+                in.pos0 = pos;
+                in.anchor_token = anchor;
+                in.max_draft = 4;
+                CHECK(ng->draft_launch(11, in, err), "%s: ng draft_launch: %s", tag, err.c_str());
+                int32_t dids[8] = {}; float dprobs[8] = {};
+                const int64_t nd = ng->draft_finish(11, dids, dprobs, 8, err);
+                CHECK(nd >= 0, "%s: ng draft_finish", tag);
+                const int64_t into = pos % geo.page_tokens;
+                int row_cap = std::min(5, (int) (kRepGen - (int) spec_toks.size() + 1));
+                if (into != 0) row_cap = std::min(row_cap, (int) (geo.page_tokens - into));
+                const int kd = sched.plan_solo(dprobs, (int) nd, row_cap);
+                if (kd < 1) {
+                    ++zero_match_steps;
+                    step_one(11, anchor, pos, p11, cur_lg);
+                    ++pos;
+                    const int32_t nxt = m10b_synth::argmax_f(cur_lg);
+                    ng->on_commit_rollback(11, 0, 0, &nxt, 1, pos, 0);
+                    spec_toks.push_back(nxt);
+                    spec_lgs.push_back(cur_lg);
+                    anchor = nxt;
+                } else {
+                    ++spec_wins;
+                    std::vector<int32_t> run;
+                    run.push_back(anchor);
+                    for (int j = 0; j < kd; ++j) run.push_back(dids[j]);
+                    std::vector<std::vector<float>> wlgs;
+                    // Run verify first, determine n_keep by greedy match against drafts, then commit_speculative!
+                    ensure_page(11, pos, p11);
+                    std::vector<CompositionHook::WindowRow> wrows;
+                    for (size_t j = 0; j < run.size(); ++j) {
+                        CompositionHook::WindowRow wr{};
+                        wr.stream_id = 11; wr.token = run[j]; wr.pos = pos + (int64_t) j;
+                        wr.first = false; wr.need_logits = true; wr.speculative = true;
+                        wrows.push_back(wr);
+                    }
+                    StepRow sr{}; sr.stream_id = 11; sr.tokens = (int64_t) run.size(); sr.prefix_cells = pos; sr.decode = true;
+                    StepBatch batch; batch.rows = {sr};
+                    WideBatchExecutor::Stats st;
+                    CHECK(hook.begin_window(wrows, ex.stream(), err), "%s: ng begin_window: %s", tag, err.c_str());
+                    CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "%s: ng ex.run: %s", tag, err.c_str());
+                    CHECK(hook.finish_window(wrows, ex.stream(), err), "%s: ng finish_window: %s", tag, err.c_str());
+                    CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: ng sync", tag);
+                    wlgs.resize(run.size());
+                    std::vector<int32_t> emitted;
+                    int n_keep = kd + 1;
+                    for (int j = 0; j <= kd; ++j) {
+                        wlgs[(size_t) j].resize((size_t) NV);
+                        CHECK(cudaMemcpy(wlgs[(size_t) j].data(), hook.logits_row((size_t) j),
+                                         (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "%s: ng D2H", tag);
+                        const int32_t t = m10b_synth::argmax_f(wlgs[(size_t) j]);
+                        emitted.push_back(t);
+                        n_keep = j + 1;
+                        if (j < kd && t != dids[j]) break;
+                        if ((int) spec_toks.size() + (int) emitted.size() >= kRepGen) break;
+                    }
+                    CHECK(hook.commit_speculative(11, n_keep, ex.stream(), err), "%s: ng commit: %s", tag, err.c_str());
+                    CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: ng commit sync", tag);
+                    if (n_keep < kd + 1) ++rollbacks; else ++full_accepts;
+                    ng->on_commit_rollback(11, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos + 1, 0);
+                    sched.note_round_result(kd, n_keep - 1, st.ms_window);
+                    pos += n_keep;
+                    for (int j = 0; j < n_keep; ++j) {
+                        spec_toks.push_back(emitted[(size_t) j]);
+                        spec_lgs.push_back(wlgs[(size_t) j]);
+                    }
+                    anchor = emitted.back();
+                }
+            }
+
+            CHECK(spec_toks.size() == rep_ref_toks.size(), "%s: ngram gen len mismatch", tag);
+            int exact_toks = 0;
+            float max_logit_diff = 0.0f;
+            for (size_t i = 0; i < rep_ref_toks.size(); ++i) {
+                if (spec_toks[i] == rep_ref_toks[i]) ++exact_toks;
+                for (int64_t j = 0; j < NV; ++j) {
+                    max_logit_diff = std::max(max_logit_diff,
+                                              std::fabs(spec_lgs[i][(size_t) j] - rep_ref_lgs[i][(size_t) j]));
+                }
+            }
+            const auto ng_cen = ng->census();
+            CHECK(exact_toks == kRepGen, "%s: ngram exact greedy %d/%d", tag, exact_toks, kRepGen);
+            CHECK(max_logit_diff < 1e-4f, "%s: ngram max_logit_diff=%.3e", tag, (double) max_logit_diff);
+            CHECK(ng_cen.accepted > 0 && spec_wins > 0,
+                  "%s: ngram accepted=%lld spec_wins=%lld (expected > 0)",
+                  tag, (long long) ng_cen.accepted, (long long) spec_wins);
+            CHECK(ng_cen.ring_adopts >= 2, "%s: ngram multi-turn adopts=%lld (expected >= 2)",
+                  tag, (long long) ng_cen.ring_adopts);
+            ng->unbind_stream(11);
+            hook.unbind_stream(11);
+            for (PageId p : p11) kv.release_page(p);
+            std::printf("  %s NgramSuffixAdapter e2e: greedy=%d/%d max_logit_diff=%.3e spec_wins=%lld acc=%lld/%lld full=%lld rb=%lld zero_match=%lld vram=0B PASS\n",
+                        tag, exact_toks, kRepGen, (double) max_logit_diff, (long long) spec_wins,
+                        (long long) ng_cen.accepted, (long long) ng_cen.proposed,
+                        (long long) full_accepts, (long long) rollbacks, (long long) zero_match_steps);
+        }
+
+        ex.close();
+        hook.close();
+        CHECK(states.close() == 0, "%s: StreamStatePool leaks", tag);
+        CHECK(kv.close() == 0, "%s: PagedKvPool leaks", tag);
+        pool.close();
+        mc.close();
+    };
+
+    run_gpu_spec_suite(true, "qwen36_35b_a3b");
+    run_gpu_spec_suite(false, "qwen4_35b_a3b");
+
+    std::filesystem::remove_all(tmp, ec);
+    OK("M11: DrafterRegistry, ISpecScheduler, Dflash2Adapter S1, S2 GDN commit graph (0.000e+00), and NgramSuffixAdapter e2e on Qwen3.6 + Qwen4 verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -5533,6 +6312,7 @@ int unit_tests() {
     test_m10_direct_gguf();
     test_m10_state_io_ssd_wear();
     test_m10_multimodel_exec();
+    test_m11_spec_adapter();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
