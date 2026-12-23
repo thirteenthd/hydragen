@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§570 → §546`)
+> Entries on this page: **25** (`§571 → §547`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-571 label=§571 -->
+<a id="entry-571"></a>
+## §571 — ROADMAP UPDATES BANKED ON dev/campaign-ledger (Architect handoff msg_b4b7e8c1d725, zero disruption to active v0.2.0 bench or feat/v020-release-cut @ dd5560d7)
+
+(1) Updated doc/designs/v030-modular-architecture.md: added M10-A batched async pinned update_pages (replacing 24x stream-0 sync cudaMemcpy every 64 tokens at composition.cpp:2308,2364 with 1 persistent pinned staging buffer + cudaMemcpyAsync on E.ex.stream()) and M11-A Dflash2Adapter S1 (--draft-vocab pruned head, +3.87 pct C=1, auto-ON >=16 GB, opt-in 12 GB) + S2 (108-node GDN commit graph from exp/m8-dflash2-lane @ 0213296d) certified under §538 HG_RES_ASYNC=0 alongside M11-B NgramSuffixAdapter; (2) Added doc/designs/v040-throughput-latency-roadmap.md (M13 chunk-sliced bulk_prefill<->decode interleaving + async inter-token & BasinKV miss-spill turnaround; M14 INT8/K8V4 quantized PagedKvPool+BasinKV+StateIO reclaiming ~0.5-1.5 GiB VRAM into ExpertCache; M15 >=16-24 GB auto-tiered M7-A zero-copy combine + D3 1-thread SM-wait whole-step graph from exp/m7b-dev-hit-plan @ b77c7f78 & exp/m9d-ws-sm-wait @ e2dda128). Fold into main right after v0.2.0 tags. Counter 420.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PER
 
 ---
 
-<!-- entry:start id=entry-546 label=§546 -->
-<a id="entry-546"></a>
-## §546 — AMENDED A-GI CLAUSE RATIFIED, ITEM 1d SKIPPED, FULL LIVE BOARD GO (Architect msg_4b042c80b955, relayed msg_1f3f2d31757d)
-
-frozen binary afb2e7254ed5126701498120a84f5fef @ 9bd88794 unchanged. AMENDED ACCEPTANCE: 8/8 HTTP 200 + gather_indexer_failed=0 + stale=0; ZERO 'v2k ... clearing an error' lines on every shipped residency=ON leg (assert 0 across ALL perf/parity legs); on --no-residency post-shrink probe leg clearing lines strictly attributable to the named bulk_close post-shrink follow-up defect are logged and permitted never masked. THIRD BREADCRUMB folded into roadmap follow-up: first post-shrink bulk_close failure -> next gather inherits pre=1 (third producer unlocatable statically, instrumentation skipped) + tier_borrowed_ stays set after fill_expert_tier returns false. BOARD: A-P1 (a) PF_CHUNK_OPT=1 2K-standalone + 8K/16K PRIME same-shape; (b) + STRETCH=8192 PRIME + 12/12 needles + 2-boot self-repro + quality sanity; A-P2.3 GDN_FUSE=1 PRIME+8K same-shape; A-P3 TTFT_OPT=1 C1/C4 TTFT + warm multi-turn adoption + 0 leaks + parity; combined winners -> C4 sustained + 128K BasinKV + flood guards; HG_RES_ASYNC=0 parity legs / async=1 perf legs; HOLD at breakdown table. Worker had tried to pre-start the board before the ruling (msg_3fa6484fd4c8) - corrected to hold (msg_ddc1a15aa3ae), now GO. Counter 395.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

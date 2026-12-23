@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§419 → §395`)
+> Entries on this page: **25** (`§420 → §396`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-420 label=§420 -->
+<a id="entry-420"></a>
+## §420 — M5-B (§356) discriminator loader fix + RE-BANK at tip a2c1ec1e6b614748c80dbc56da5d7aa107b61bf7; per-stream divergence facts banked
+
+First discriminator run INCONCLUSIVE (worker self-caught, disclosed): --m5b-replay-only failed inside m5b_load_trace (fscanf literal S/T format chars do not skip the newline after the M5BDUMP header), script mislabelled the rc=2 load failure as replay-mismatch. Fix = core_test.cpp only +2/-2 (whitespace in format). Dump format validated end-to-end via Python mirror of the loader against the real file: 4 streams x 73 tokens, 72 windows x 48 layers, 138,240 routed entries, all tokens consumed.
+FACTS from the dump run (in-process, valid): capture 72 windows/138,240 entries OK; base in-process replay MISMATCH 166/292; per-stream first divergence stream0 window 33 (40 mismatched windows), stream1 window 13 (57), stream3 window 4 (69), stream2 EXACT (0). Different windows per stream with one stream fully clean argues against global run-to-run nondeterminism and toward per-stream carryover - fresh-process discriminator decides.
+RE-BANK (coordination-verified at origin): a2c1ec1e (parent e0c38d26) touches ONLY core_test.cpp +2/-2; full diff af06395f..a2c1ec1e = exactly 5 authorized files +955/-21; forbidden grep 0. BINARIES: core_test de45b08cdbc596ec0305ad36d1695e48 (was 1f114bff), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd. Gate 1 PASS at e0c38d26 on record (loader fix is probe-harness only; Gate 1 re-run at a2c1ec1e required before Step 3a arms since core_test feeds the unit binary - discriminator run itself may proceed now). Rig: boot 42ceeb65, lock free between runs. Counter 270.
+
+<!-- entry:end -->
 
 ---
 
@@ -340,21 +352,5 @@ MERGE PRE-AUTH: strict zero-FAIL Gates 1-4 -> --no-ff merge into hydragen-v2 wit
 
 ---
 
-<!-- entry:start id=entry-395 label=§395 -->
-<a id="entry-395"></a>
-## §395 — T1 (§354) CLOSED AND MERGED into hydragen-v2 at 5afb601e
-
-live G3 PASS rc=0 wall 126 s vs 180 s bar; full gate table green; default Gate 1 now 126 s vs 1,052 s baseline (8.3x); branch pruned, ms01 ff-synced
-
-G3 LIVE ARM (driver 25d5e31de316bae292ae35ae9fb3d264, 17:43:51Z-17:46:19Z, holder t1-g3): gate1 rc=0 wall=126s vs bar 180. Diff-trigger both ways inside the arm: vs 32c61511 6 files trigger none fast path; vs 32c61511^1 19 files trigger ON on both qsa kernels. selected passA=28 (44 serial - 16 slow_kernel) passB=236; failing names exactly {cuda_spill_guard ple_parity} via ctest -N; hydragen_v2_core_unit Passed 0.34 s in serial Pass A; slow_kernel=OFF/ON tokens driver-asserted; zero orphans (survivor scan + pgrep census), lock released, boot 42ceeb65, no power event. Label times: passA gpu 44.07 sec*proc/28; passB parallel 361.23/236 (cpu 256.07/162 + gpu 105.16/74) wall 73 s at -j 8.
-LOG-CONTINUITY NOTE (worker-disclosed): G3 reused default log names gate1-passA/B.log; G2-era bytes preserved as sha256s in g2-freeze-manifest.txt + rescore-g2.out record; G3-era snapshots g3-passA.log 88d078f4cd965f7ca655f5633b955783, g3-passB.log 0d33f92a445407e5b6dd39359a9a452f, g23.status.final 3ac025ab10576a59eeb60a439578213c.
-FINAL GATE TABLE: G1 PASS (22/22 core objects byte-identical, 4 section md5s equal, 3 whole-artifact md5s equal, no rebuild after runner fix); G2 PASS wall 843 s vs 850 s (read-only re-score RESCORE_RC=0, live rc=1 record left unedited with :237 disclosure); G3 PASS wall 126 s vs 180 s; diff-trigger PASS both directions.
-MERGE (Coordination, pre-authorized §393): --no-ff merge of origin/chore/test-infra-fold-354 tip 0548a727289958cc89e363543fb5f4fd87bd2679 into hydragen-v2 at 32c61511 -> MERGE COMMIT 5afb601e592c31250f4e1896a09fac367903263a, pushed 32c61511..5afb601e. 6 files +1014/-57 (engine/CMakeLists.txt, cmake/backends/cuda.cmake, native_expert_parity.cpp, tests/cuda/prefill_fused_iq_test.cpp, tools/gate1_run.sh, docs/reports/report-t1.md) - inside the authorized 10, zero production engine/kernel/server edits. Remote branch chore/test-infra-fold-354 pruned. ms01 ~/hydragen-sync180 ff-synced to 5afb601e.
-PAYOFF: standardized tools/gate1_run.sh diff-triggered Gate 1 = 126 s default (was 1,052 s full-serial, 8.3x), full-slow path 843 s when production kernels change, partition invariants enforced pre-flight, zero-orphan teardown per §365. Worker ctx_89b54c10435a released after worker_done. Counter 245.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

@@ -1,9 +1,29 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **23** (`§355 → §331m`)
+> Entries on this page: **24** (`§356 → §331m`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-356 label=§356 -->
+<a id="entry-356"></a>
+## 356. 349 S3 clone rescore closes Gate 3; Gate 4 harness armed; md5 chain banked; ARM GO
+
+S3 EXECUTED (zero GPU): flood 1-field edit m3c_flood.py e449fdb47cd5782b7a4a631a9da78011 -> 6edc8fa63be5967aa5a923cb09f5874e (choices[0].finish_reason on HTTP 200 only, finish_reason_unparsed fallback, no clause reads it). S3 clone scorer m3c_clauses_s3.py built from armed be5ed239, md5 4cc766a593b695f395c769600d09812d, 251 -> 321 lines, exactly four hunks (header lineage, one helper block, gate3 fill emit, gate4b fill emit); strict expression s["fill_200"] == 1.0 appears ZERO times in the clone (verified by coordination grep); every other clause line byte-identical. Carve-out implementation (adopted from worker log-artifact facts, written into the file for audit): the #606 guard line lives ONLY in the .boot log (arm_paths fourth element); boot log has no request id so the 1-to-1 match is positional-plus-arithmetic - guard line adjacent to its done: N tokens (length, cancel=False) line within 3 boot lines, multiset of paired N equals multiset of short completion_tokens exactly, unpaired guard excuses nothing, boot warmup done: 1 tokens never pairs; every non-#606 200 still exact at max_tokens. finish_reason records length on a guard cut so it is diagnosis-only, never the discriminator.
+
+RESCORE OUTPUT: /var/tmp/m3c-logs/clauses-m3c-board2-s3.txt md5 604728d035aa2c49a749c4ef786dfb03, 52 clause lines, 0 FAILING, RC=0. gate3-calib fill-200 PASS via carve-out (5 of 6 exact at 512; short [346]; guard lines 1 paired 1-to-1 as [346]; unpaired 0); gate3-q429 fill-200 PASS 6 of 6 exact. Banked originals untouched (m3c_clauses.py still be5ed239, prior clause outputs unchanged). GATE 3 CLOSED under S3.
+
+HARNESS PATH EDITS (disclosed, posture/slug/threshold/clause text untouched): m3c_board1.sh cca60a2d -> 4814ddc1b812033713b4231adc34da48 (line 210 only) and m3c_board3.sh ca5932e7 -> 2dcb3650f55bb49800c83906bae925d0 (line 157 only) - both boards re-score banked board2 artifacts internally and would hard-stop Gate 4 on the clause S3 already closed, so their scorer path now points at the clone. Gate 4 driver m3c_gate4_r1.sh md5 b6c0879ca7529531adc056a42d56cea5 = m3c_chain_r1.sh lines 59-75 verbatim, R1 quiesce at pre-gate4/pre-board3/every arm(), ramwatch ensured, boot-id breaker unchanged, QUIESCE_SETTLE_S=20.
+
+PROCESS NOTE: worker announced launching Gate 4 on receipt of the ruling GO, before coordination bank of the S3 chain; coordination probe found NO live runner, NO lock, GPU idle, so bank-then-arm was restored without lost work: all md5s above verified by coordination hands on ms01, this section banked, then explicit ARM GO issued. Deviation recorded, no GPU spend occurred before the bank.
+
+PRE-REGISTERED WATCH (worker pre-emptive disclosure, no action): gate4a wave-C6/C8 clause falls back to counting ERR OVERLOADED in the engine log when errs > 0, and that text never reaches the engine log (grep -c OVERLOADED = 0 in both r2 arm logs; refusals observable only in HTTP body, finish error tele, census refused_bulk). If C6/C8 shows errs > 0 with fill under 1.00 the clause FAILs on the log-absence technicality despite the census carrying the refusals; worker will hard-stop and board with census numbers, no unilateral clause change. Ruling owed only if it binds.
+
+Pre-arm state verified by coordination: boot id aad5bb3d unchanged, no lock, zero engines, GPU 9 MiB 0 pct, four scored binaries byte-identical (53e6280e/d2d499b0/97f8e669/8c3f4b5c), server.py c68d2c5c both trees. ARM GO for Gate 4 with g349-coal, g349-auto-scale, g349-auto-flood issued. counter 314.
+
+<!-- entry:end -->
 
 ---
 
@@ -2498,5 +2518,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

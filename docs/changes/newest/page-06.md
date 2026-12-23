@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§469 → §445`)
+> Entries on this page: **25** (`§470 → §446`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-470 label=§470 -->
+<a id="entry-470"></a>
+## §470 — PENCILLED
+
+closed-probe dispositions + post-v0.1.0 prune plan (owner review 2026-12-17); PR #4 agentic-bench confirmed owner-side, bench-only, rides into v0.1.0
+
+Probe viability audit vs shipped mainline: ABSORBED (prune after v0.1.0 merge) = exp/cudagraph-334 (spin-free per-layer graph executor shipped as DEC_GRAPH), exp/serve-bulk-331 (ring geometry promoted §336-B1 PF_FRING 512; fold null, yield unsafe), exp/kvreclaim-334 (driver-bytes mechanism shipped twice: §336-B2 release_free+elasticity, §466 Fix 2; slot-floor goal measured NEG §334-B1b/B1c), exp/t1-probe-332 (diagnostic; ev_pub_ 36pct finding consumed by graph work), exp/cadence-332 (wrong-direction hard stop), exp/h0-294 (pre-rewrite era). SUPERSEDED-BY-LANE: exp/pubwait-333 device hit-plan = the v0.2.0 HG_DEV_HIT_PLAN line (§363); prune once M7-B live gates certify. KEEP FOR v0.2.x SCOPING: exp/prefix-332-trim-unit (entry-granular ck_trim LRU) - newly attractive because §466 Fix 2 Stage 2 drops ALL checkpoints on persistent bulk trip: coarsest eviction in the engine, on the C4 hot path; fine-grained reclaim candidate. KEEP: exp/m5b-lookahead-probe-356 (Option (c) bank). Prune mechanics: patch-bundle the 26 unique commits from stale local branches (backup/prefix-adopt-fix-334-pre-rebase 9, thirteenthd/refill-fix 5, docs/328a + thirteenthd/decode-cost 3 each, docs/311 + thirteenthd/prefill-329 2, pubwait-333/gap-diag-335p2b/docs/318 1 each) into ledger lineage before deleting locals; ms01 junk refs cleaned at next ff-sync. PR #4 (a01bc6e9, 56e6b670-era, 26 files +6164) verified bench-only zero engine files; hydragen-v2 lineage af06395f -> a01bc6e9 clean; v0.1.0 merge lands on top; release notes get a bench-suite line. Counter 320.
+
+<!-- entry:end -->
 
 ---
 
@@ -359,20 +371,5 @@ GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.
 
 ---
 
-<!-- entry:start id=entry-445 label=§445 -->
-<a id="entry-445"></a>
-## §445 — M6-Win2 (§359) LIVE RTX 3090 VERIFICATION PASS (Architect ran on this Windows box, SHA256-pinned Release+AVX2 exes 6da87316..1dce / 2b9b0cda..88e3)
-
-CUDA graphs + DFlash2 passthrough CERTIFIED on feat/m6-v010-release-357 @ e5e90501; Strata :8080 restored loaded=true; holding for owner decision on Item 1, no new worker dispatch until owner rules
-
-PRE-RESULT: hydragen_v2_core_test.exe --unit live PASS 0 failures zero rm stderr (earlier pause: Hermes gateway pid 27296 auto-reloads Strata on :8080 immediately after POST /unload; resolved by owner-side quiet window; Strata verified healthy throughout).
-ARM 1 ALL-ON NO DRAFTER: DEC_GRAPH captures=4 replays=26496 repatches=480 repatch_failures=0 eager_fallbacks=0 spin_wait_nodes=0; pingpong capture_serial=1/227 (was 228/228 serial) graph_b_captures=1 graph_b_replays=10896 eager=0; mean 33.15 ms/window vs 58.53 eager baseline (-43.4 pct); C=1 37.6 tok/s (was 28.7, +31.0 pct); C=4 fleet 53.9 (+31.8 pct) agg_dec 58.9 (+35.1 pct) avg_ttft 5069 ms (20 pct faster than Strata 0.1.67 6309 ms); canary 1/1 + 4/4 leaks 0 refusals 0; drafting_note='Drafting: off' (server.py sync live-verified).
-ARM 2 ALL-ON + NATIVE DFLASH2 (ZERO split_engine_note workaround): launched --draft dflash2 --draft-model ... --draft-vocab ... --spec 4 with ZERO --draft-fallback injection (drafting.py FORM_HYDRAGEN live-verified); /metrics draft_mode=dflash2 drafting=dflash2 drafting_note='Drafting: DFlash2'; DEC_GRAPH captures=3 replays=13152; SPEC_GRAPH captures=3 replays=5760 repatches=108 repatch_failures=0 eager_fallbacks=0; pingpong capture_serial=1/219 graph_b_replays=10512; DF2 mean_acc=2.39 (0.11 ms/round); C=1 51.0 tok/s (was 48.0); C=4 fleet 45.8 (+27.2 pct) agg_dec 51.4 (+29.5 pct) per-stream 21.5 (+65.4 pct); canary 1/1 + 4/4 leaks 0.
-MEANING: §359 goals fully proven - nvcuda.dll CgDriver delivers non-serial captures on WDDM (the 6 guard flips + LoadLibrary path work), DFlash2 launches natively through drafting.py with no legacy stripping/injection, drafting_note never stale. Windows build path is release-relevant for v0.1.0 packaging (post-tag hand-off per §357 item 6); Linux M6-B1/B2/B3 remain the binding merge gates, still HELD on ms01 hardware repair. Producer: Architect (measured on this box, not read from worker logs). Counter 295.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

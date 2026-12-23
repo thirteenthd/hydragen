@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§595 → §571`)
+> Entries on this page: **25** (`§596 → §572`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-596 label=§596 -->
+<a id="entry-596"></a>
+## §596 — 2026-12-23, MILESTONE M12 COMPLETE: Stage M12 merged --no-ff to main (55d30d40), lane pruned, and final v0.3.0 RC stage (M11-C HybridDrafter + Adaptive BasinKV + v0.3.0 cut) kicked off (Architect handoff msg_7c75f01d49f1)
+
+Merged origin/feat/m12-loop-lora-v030 (efa0016572a1f8a2fc147db30c74de7d875b17f1, code pin 4c9d08876b8af869bfe04ea1b266f4e2da090084, Linux T=16 hydragen_serve MD5 44827a183aef1356e323731f6d15cf06, Win W1-Rel MD5 400e451fcc3e6b04eaa08487bc9ebed3) --no-ff onto main @ 55d30d40e3e99d37191a8b8a3126f32f9f76f256 and pushed origin/main (no release tag yet — v0.3.0 tags after the final M11-C + Adaptive BasinKV RC stage). Fast-forwarded ms01 ~/hydragen-sync180 to 55d30d40 and removed /var/tmp/hydragen-m12 + /var/tmp/m12*logs* (df / 47% / 50G free; Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22G retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m12-loop-lora-v030 to C:/DevOps/HydraGen-archive/596-prune/m12-loop-lora-596.bundle (64,251 B, git bundle verify OK) and pruned m12 worktree + local/origin branch. Banked single-launch fused A+B & QKV-batched Multi-LoRA kernels into doc/designs/v040-throughput-latency-roadmap.md (M15). Cut feat/v030-hybrid-release from 55d30d40 in worktree C:/DevOps/HydraGen/v030 for final v0.3.0 RC Phase 1 offline implementation (M11-C HybridDrafterAdapter --drafter hybrid|auto, Adaptive Byte-Budget BasinKV thresholds, HYDRAGEN_VERSION 0.3.0 bump & docs, ZERO ms01 touches during Phase 1). Counter 444.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ Added doc/designs/v021-post-bench-fixes.md scheduling v0.2.1 immediately after v
 
 ---
 
-<!-- entry:start id=entry-571 label=§571 -->
-<a id="entry-571"></a>
-## §571 — ROADMAP UPDATES BANKED ON dev/campaign-ledger (Architect handoff msg_b4b7e8c1d725, zero disruption to active v0.2.0 bench or feat/v020-release-cut @ dd5560d7)
-
-(1) Updated doc/designs/v030-modular-architecture.md: added M10-A batched async pinned update_pages (replacing 24x stream-0 sync cudaMemcpy every 64 tokens at composition.cpp:2308,2364 with 1 persistent pinned staging buffer + cudaMemcpyAsync on E.ex.stream()) and M11-A Dflash2Adapter S1 (--draft-vocab pruned head, +3.87 pct C=1, auto-ON >=16 GB, opt-in 12 GB) + S2 (108-node GDN commit graph from exp/m8-dflash2-lane @ 0213296d) certified under §538 HG_RES_ASYNC=0 alongside M11-B NgramSuffixAdapter; (2) Added doc/designs/v040-throughput-latency-roadmap.md (M13 chunk-sliced bulk_prefill<->decode interleaving + async inter-token & BasinKV miss-spill turnaround; M14 INT8/K8V4 quantized PagedKvPool+BasinKV+StateIO reclaiming ~0.5-1.5 GiB VRAM into ExpertCache; M15 >=16-24 GB auto-tiered M7-A zero-copy combine + D3 1-thread SM-wait whole-step graph from exp/m7b-dev-hit-plan @ b77c7f78 & exp/m9d-ws-sm-wait @ e2dda128). Fold into main right after v0.2.0 tags. Counter 420.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

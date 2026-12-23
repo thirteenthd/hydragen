@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§369 → §381`)
+> Entries on this page: **25** (`§370 → §382`)
 
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-370-2 label=§370 -->
+<a id="entry-370-2"></a>
+## §370 — 352 Round-4 Gate 4 STRICT ZERO-FAIL
+
+DONE-M2A-BOARD 13:36Z, 69 clauses 0 FAIL on unchanged 43775f79 pair; merge pre-authorization live; report-m2a.md ordered pre-merge
+
+BOARD: launched 13:20:42Z amended g352_board.sh 3dc502d5 (run 171c631c, clauses b019c8b5, aggregate b56606fa), lock-take md5s serve d7f0aa504e333cab88bbfb92ccb01b2d / core_test cf42c29e4363bc1be65276a99e4596b4 at 43775f79, quiesce OK, boot-id 1ff9ca65, fresh g352r4-* slugs, park dirs verified 0 files at launch. DONE-M2A-BOARD (PASS sentinel) 13:36Z; clauses-g352-board.txt 69 lines, FAIL count 0 (verified by me on the rig; binaries re-verified identical at board end).
+SCOREBOARD (my rig read, verbatim clause lines): armA-ctl PRIME 2023.1 (>=1980) | C1 dec 51.9 | C4 dec 80.3 fleet 75.3 wall 108.8 | ck_save_ms 8.7 | fills [1.0,1.0] | MISMATCH 0 | on=0 posture. armB-io census on=1 host_mib=2048 disk=1 ck_async_saves=171 ck_save_ms=6.1 | PRIME-paired 2021.5 (>=1992.8) | C4-dec-paired 79.7 (>= ctl 80.3 - 2.5 = 77.8) | C4-fleet 74.8 (>=73.8) | C4-wall 109.6 (<=111.3) | ck-save-ms I4-alt 6.1 (<=25.0). armC workload-prompt-tokens [18835,17855,18480,19907,17166,15903] sum 108,146 (>=100,000); churn-ctl CHURN-SUMMARY conversations=6 ttft 7636.3..8353.9 CHURN-RC=0; churn-io conversations=6 ttft 449.2..1024.1 CHURN-RC=0 (turn-1 restore 7.4-18.6x faster than cold ctl).
+DISCLOSURE: armB C4-dec 79.7 vs ctl 80.3 = delta 0.6 - Round-4 clears BOTH the pre-arm -2.5 bar AND the original -2.0 bar (78.3); the §368 bar move was insurance for the R3 0.1-miss band, not needed by R4's actual numbers.
+MERGE WINDOW: pre-authorization live (§368 item 6). Branch tip 43775f79e3e22de2d7f64964d353266356a183bb on origin; worker ordered to write docs/reports/report-m2a.md (authorized file, part of the §368 merge payload) + complete r4-board archive with MANIFEST.md5, then hold pushes; Coordination executes --no-ff merge into hydragen-v2, prunes branch local+origin, ff-syncs ms01 ~/hydragen-sync180, closes ledger, releases worker.
+
+<!-- entry:end -->
 
 ---
 
@@ -342,17 +357,5 @@ STAGE & MERGE SEQUENCE: (1) worker clones the Round-2 scorer with exactly the th
 
 ---
 
-<!-- entry:start id=entry-381 label=§381 -->
-<a id="entry-381"></a>
-## 381. §351: Gate 3 live smoke GREEN (ping-pong runs clean in live serve); Gate 4 Round-1 board FAIL 3-of-76 - one real decode miss (Arm B 80.6 vs 85.0; fleet 75.5 PASSED, first >=75 in campaign), two scorer-vs-semantics clause defects
-
-Gate 3 live smoke 15:22:09Z, slug g351-smoke: DONE-M5A2-SMOKE, 0 FAILs on all ten §377 clauses with denominators. Census verbatim from /var/tmp/opt351/logs/strata-g351-smoke-fix.log: 'v2 serve pingpong: on=1 min_t=4 windows=1969 capture_serial=1 rows_a=3938 rows_b=3938 hookb_vram_mib=20.0 graph_b_captures=1 graph_b_replays=94512 graph_b_eager=0 graph_b_repatch_fail=0 graph_b_spin=0 res_refreshes=6025'. capture_serial=1 is the designed capture-safety path (exactly one serial window so cudaStreamBeginCapture never overlapped). Smoke launcher g351_smoke.sh md5 0faafe90317ca8dc851193ac89360963: new one-shot file, arm body and clause helpers sed-extracted VERBATIM from banked g351_board.sh 5e4dd039 and g351_clauses.py b08b8058 (ARM-VERBATIM-OK diff-verified); no banked file touched; ruled in order by Coordination before launch.
-
-Gate 4 Round-1 board 15:47:37Z on the §380-frozen harness (all seven md5s re-verified at launch), slugs g351-{ctl,pp,pp-scale,pp-draft}: DONE-M5A2-BOARD-FAIL, GATE-CLAUSES 76 lines 3 failing. Arm A ctl baseline: PRIME 2021.8, C1 dec 50.9, C4 dec 73.9, C4 fleet 69.6, C4 wall 117.7, on=0 windows=0, integrity all PASS. Arm B pp: FAIL C4-dec-paired 80.6 vs max(85.0, 1.12*73.9=82.77) = 85.00 (short 4.4; +9.1 pct over ctl); PASS PRIME 2016.5, C1 dec 51.5, C4 FLEET 75.5 vs max(75.0, 69.6+3.5) - first >=75.0 fleet measured in the campaign - and C4 wall 108.5 vs 109.5; integrity fully green (on=1 windows 1976 capture_serial 1 hookb 20.0 MiB replays 94848 spin/eager/repatch 0, canary 5/5 cross_leaks 0, fills 1.00, mismatch 0, plan_rejects 0, leaks 0, NaN 0, starts 1). Arm C pp-scale: FAIL engaged-at-T6 - SCORER-VS-SEMANTICS DEFECT: the proxy demands a T=6 tele line, but the split law sends engaged C6 windows to 3+3 lanes which emit T=3 lines, so T=6 exists only for NON-engaged full-width C6; verified counts T=2 25, T=3 18, T=4 22, T=5 18, T=6 ZERO, T=7 22, T=8 10. Arm C engagement itself clean: on=1 windows 2941 replays 141168 rows_a 7254 rows_b 6804, five waves fill 1.00, cross_leaks 0, canary 8/21 vs ref 9/21 report-only, mismatch/plan_rejects/leaks/NaN/OOM 0, starts 1; per-wave dec C1 51.9 C2 60.1 C4 80.0 C6 64.3 C8 61.9 vs refs 76.1/72.2/50.5 report-only. Arm D pp-draft: FAIL solo-spec-win - FIELD DEFECT: solo_spec_win lives in the SpecPilot census and the posture runs specpilot off ('v2 serve specpilot: off solo_spec_win 0'), structurally unsatisfiable as written; the draft demonstrably ran: 'v2 serve draft: mode dflash2 vram_mib 417 rounds 640 proposed 1808 accepted 1957 mean_acc 3.06 spec_windows 640 spec_rollbacks 281', pingpong on=1 windows 1973, C1 dec 70.6 vs ctl 50.9, all other Arm D clauses PASS. Classification (Coordination-verified): FAIL 1 genuine post-arm numeric miss; FAIL 2/3 §373/§378-class scorer proxies contradicting engine semantics. Round-1 records preserved untouched: clauses-g351-board.txt, table-g351-board.txt, status-g351-board.txt, arm-g351-*.log, /var/tmp/opt351/logs/strata-g351-*-fix.log. counter 339.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

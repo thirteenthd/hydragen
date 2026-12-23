@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **23** (`§573 → §595`)
+> Entries on this page: **24** (`§573 → §596`)
 
-[Jump to latest (§595)](../newest/page-01.md#entry-595) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -231,5 +231,15 @@ Completed Stage M12 Phase 2 + Phase 2b surgical fixup (4c9d08876b8af869bfe04ea1b
 
 ---
 
-[Jump to latest (§595)](../newest/page-01.md#entry-595) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-596 label=§596 -->
+<a id="entry-596"></a>
+## §596 — 2026-12-23, MILESTONE M12 COMPLETE: Stage M12 merged --no-ff to main (55d30d40), lane pruned, and final v0.3.0 RC stage (M11-C HybridDrafter + Adaptive BasinKV + v0.3.0 cut) kicked off (Architect handoff msg_7c75f01d49f1)
+
+Merged origin/feat/m12-loop-lora-v030 (efa0016572a1f8a2fc147db30c74de7d875b17f1, code pin 4c9d08876b8af869bfe04ea1b266f4e2da090084, Linux T=16 hydragen_serve MD5 44827a183aef1356e323731f6d15cf06, Win W1-Rel MD5 400e451fcc3e6b04eaa08487bc9ebed3) --no-ff onto main @ 55d30d40e3e99d37191a8b8a3126f32f9f76f256 and pushed origin/main (no release tag yet — v0.3.0 tags after the final M11-C + Adaptive BasinKV RC stage). Fast-forwarded ms01 ~/hydragen-sync180 to 55d30d40 and removed /var/tmp/hydragen-m12 + /var/tmp/m12*logs* (df / 47% / 50G free; Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22G retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m12-loop-lora-v030 to C:/DevOps/HydraGen-archive/596-prune/m12-loop-lora-596.bundle (64,251 B, git bundle verify OK) and pruned m12 worktree + local/origin branch. Banked single-launch fused A+B & QKV-batched Multi-LoRA kernels into doc/designs/v040-throughput-latency-roadmap.md (M15). Cut feat/v030-hybrid-release from 55d30d40 in worktree C:/DevOps/HydraGen/v030 for final v0.3.0 RC Phase 1 offline implementation (M11-C HybridDrafterAdapter --drafter hybrid|auto, Adaptive Byte-Budget BasinKV thresholds, HYDRAGEN_VERSION 0.3.0 bump & docs, ZERO ms01 touches during Phase 1). Counter 444.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
