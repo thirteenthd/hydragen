@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§490 → §466`)
+> Entries on this page: **25** (`§492 → §467`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-492 label=§492 -->
+<a id="entry-492"></a>
+## §492 — ASYNC LAUNCHER FAILURE CONTAINED
+
+g365_final.sh fire-and-forget scored clauses in 5 s against nonexistent logs + spawned FIVE concurrent g365_run.sh racers; coord killed all, fixed own boot-id dash error, sequential-rebuild dispatched
+
+Worker ctx_418d9837861f launched the final board detached; the launcher wrote ceremony+clause lines per arm in ~5 s (G3.1 NO-LINE/TTFT-NA false, G3.3 zeros vacuous, G3.4 refusals NA failed=1, G4 zeros vacuous, false DONE sentinel G365-FINAL FAILED=1 at 19:22:03) while five g365_run.sh instances (1145360/1145443/1145532/1146656/1147153) raced port 8181; G3.4 bench payload died [fatal] server unreachable. Coord killed the family (ALL-CLEAN, PORT-FREE verified; user-approved pgrep kill). COORD ERROR FIXED: §488 re-pin wrote boot-id.txt WITHOUT dashes (tr -d) while /proc value carries dashes -> every ceremony BOOTID-MISMATCH line was mine; file now verbatim /proc content. Re-dispatch spec: strictly sequential launcher (ceremony -> boot -> chat-probe 200 -> payload -> rc -> score-from-existing-files -> teardown -> next arm), wait $PID per arm, assert pgrep -c g365_run.sh == 1 after launch, no control legs, md5 disclosure for the rewritten launcher, fail-twice-then-stop rule. Verdict-bearing arms unchanged: G1, G2, needle fix-leg 12/12, waves 1+4. Architect boarded. Counter 341.
+
+<!-- entry:end -->
 
 ---
 
@@ -287,19 +299,5 @@ RECOVERY (ruling msg_d346281b2391): fresh worker stopped+released (zero ms01 con
 
 ---
 
-<!-- entry:start id=entry-466 label=§466 -->
-<a id="entry-466"></a>
-## §466 — §357-B ARCHITECT RULING msg_6c7ba77d6cfd
-
-OPTION (1) RELEASE-BLOCKING SURGICAL ENGINE FIX on feat/m6-v010-release-357, zero bar relaxation, v0.1.0 held until fix passes B1+B2+ALL 5 B3 arms; fix worker re-armed via follow-up of ctx_903f0cced379
-
-ROOT CAUSE (Architect source-verified, hydragen_v2_serve.cpp): all-ON posture shaves ~100 MiB off idle free VRAM, crossing the 384+chunk_kv_mib admission line by ~10 MiB, exposing two latent bugs: (1) run_bulk_prefill_slot (:2209-2217) lacks the pre-bulk_open ensure_vram_headroom((512<<20)+kv_need)+pp_refresh_b guard that run_bulk_prefill_coalesce (:2708-2722) has (ensure_vram_headroom is a no-op once bulk_open sets tier_borrowed_ :2690); (2) pressure-reclaim at :2308-2321 on v2_bulk_kv_chunk_trip calls ck_drop+ckpt.clear then re-queries cudaMemGetInfo WITHOUT state_io drain/reap and WITHOUT unmapping refcount-0 cached KV / returning parked chunks to the driver (vram_pool.hpp:84-88 parked chunks invisible to cudaMemGetInfo) - 394->394 MiB, checkpoints destroyed for nothing, 3/4 C4 streams refused.
-AUTHORIZED FIX SCOPE: engine/src/hydragen/hydragen_v2_serve.cpp ONLY, cross-platform MSVC /W4-clean zero warnings, zero kernel/prefill/core/serve.py edits. Fix 1: pre-bulk_open guard when vram_guard() && active_non_hold>=2 (solo C1 untouched): pool_free=ps.free_chunks*ps.chunk_bytes; kv_need=max(0,min(want_open,need+rem)*bytes_per_token_all_layers-pool_free); ensure_vram_headroom((512ll<<20)+kv_need,gerr)+pp_refresh_b(E) BEFORE v2_pf_borrow_want_open+bulk_open. Fix 2: two-stage reclaim on chunk trip: Stage 1 non-destructive (state_io_reap; radix.prune; kv.evict_cached(slots_free_cached); pool.release_free(free_chunks*chunk_bytes); re-query) keeps checkpoints; Stage 2 only if still tripping (drop all ckpt_lru+clear+++prefix_pressure; state_io.drain+reap if on; same unmap chain; re-query); ERR OVERLOADED + refused/refused_bulk only if STILL tripping after Stage 2 (flood 503 safety preserved).
-PRE-REGISTERED RE-VERIFICATION GATES (binding, banked pre-ARM): push fix commit on branch; rebuild serve+core_test, re-bank md5s (append), verify kernel/prefill lib md5s UNCHANGED vs census. B1 FAST: gate1 fast mode + hydragen_v2_core_unit PASS (slow_kernel already certified at fe0012dc with untouched kernels - proven by lib md5s). B2 HARD MERGE GATE: full 4-leg protocol, both banked 64-hex hashes byte-identical + deprecation name->count=1. B3 ALL 5 ARMS on new binary, §438 bars VERBATIM zero relaxation: board all-ON C4 (PRIME >= 1911.7, fleet >= 74.0, dec >= 78.0, canary 5/5, refused_bulk == 0), churn 6/6, needle 12/12, flood structured-503 0-OOM (proves Stage1/2 reclaim does not weaken flood protection), health/metrics/prometheus. TAG HOLD: on strict zero-fail, worker commits report-m6-release.md + pushes + HOLDS; Coordination then lands staged docs/v010-readme refresh + Windows MSVC rebuild check of the 1-file edit BEFORE creating v0.1.0 tag. Counter 316.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

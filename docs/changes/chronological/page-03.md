@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§383 → §371`)
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
 
 ---
@@ -357,5 +357,5 @@ DISCLOSURES: Round-1 15-fail / Round-2 11-fail (stride typo) / Round-3 6-fail (h
 
 ---
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§422 → §446`)
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
 
 ---
@@ -372,5 +372,5 @@ GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.
 
 ---
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

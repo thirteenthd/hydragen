@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§440 → §416`)
+> Entries on this page: **25** (`§441 → §417`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-441 label=§441 -->
+<a id="entry-441"></a>
+## §441 — M6-Win (§358) FINAL PACKET at feat/m6-v010-release-357 tip 13cf4f4a (4 commits on 23bee451)
+
+W1 PASS per §440, W2 PARTIAL with two disclosures, W3 GREEN; coordination origin verification CLEAN; HOLD for Architect review; zero ms01 contact throughout
+
+COORDINATION VERIFICATION: 4 commits (df0318b3 _WIN32 shims -> 0df10fa2 /W4 warning-clean pass -> 319b3003 last three sites -> 13cf4f4a report); 13 files +400/-80 ALL in authorized scope (engine/CMakeLists.txt if(MSVC)-gated + engine/{include,src}/hydragen/* + report); forbidden grep 0.
+W1 (amended §440): clean rebuild 150/150 edges zero errors; hydragen_v2_core.lib + hydragen_v2_serve.exe + hydragen_v2_core_test.exe built in C:/DevOps/HydraGen/build-m6-win; zero-warning proof grep over hydragen/ TUs = 0 (errors 0; total warning C = 433 all out-of-scope); out-of-scope inventory verbatim in report §3 (46 unique sites: expert.hpp C4244/C4324, pool.hpp C4324, ngram C4244/C4458, fused_gr.cu/i8_expert.cuh/verify_kernels.cu/expert_source.cpp C4127, six .cu C4244, C4100 x2, ple.cu C4189, tq_avx2.cpp C4068 (unicode comment), iq_kernels.cu C4459, sampler.cu C4702 + C4211 nvcc-stub class 243 occ/162 lines); ZERO strata_engine dependency (no reference in build statements, lib not produced, dumpbin /dependents = cublas64_13/KERNEL32/ADVAPI32/MSVCP140D/VCRUNTIME*/ucrtbased only).
+W2 PARTIAL: (a) hydragen_v2_serve.exe has NO --help/--version (unknown flags -> o.ignored; 0.1.0 banner prints only after model open = after GPU load); verbatim './hydragen_v2_serve.exe --version' -> 'ERR --pack and --native are required' exit 2; adding the flag would change Linux-visible behavior (parity invariant) so DISCLOSED not patched - banner sub-gate unsatisfiable as written, Architect ruling owed. (b) core_test --unit SKIPPED: nvidia-smi memory.free 1188 MiB < 2 GiB gate (hermes backend holds ~23 GiB) - LOCAL-GPU SAFETY LAW honored, nothing evicted; hydragen_v2_core_unit ctest label registered for a later idle-backend run.
+W3 GREEN: every C++ edit _WIN32-guarded or warning-only identical values; CMake if(MSVC)-gated; Python 3.12.10 suites test_hg_env 6 OK, test_monitor 13 OK, test_prometheus 8 OK.
+DEVIATIONS BANKED: serve --help/--version absent (see W2a); unit smoke VRAM-gated; build type Debug (project default, same as M6-A3 harness); 278 ctest labels registered (pack arena-load + iq_parity not registered on this box); two latent printf argument bugs in core_test fixed under C4473 (test-only output text); vcvars64 benign vswhere line from bash-spawned cmd. Worker ctx_49bb6a99fad3 HOLD for Architect review; no merge, no tag; ms01 Phase B stays gated on hardware repair. Counter 291.
+
+<!-- entry:end -->
 
 ---
 
@@ -336,22 +352,5 @@ COORDINATION-VERIFIED at origin: git diff af06395f..694ecc7c = exactly the autho
 
 ---
 
-<!-- entry:start id=entry-416 label=§416 -->
-<a id="entry-416"></a>
-## §416 — Stage M5-B (§356) CONTRACT banked verbatim pre-dispatch (Owner GO e518)
-
-Betelgeuse L3-resident INT8 tap-driven lookahead + tail residency hint - PHASE-1 ORACLE UPPER-BOUND MICRO-PROBE FIRST, exp/ branch, kill bar >= +5.0 pct net C4 decode on pp2x2
-
-BASE origin/hydragen-v2 @ af06395f (M2-C certified). BRANCH exp/m5b-lookahead-probe-356 (exp/ = gated research probe; kept exp/ if killed; promoted only if Phase 2 clears >=+5.0 pct C4 kill bar). Worktree C:/DevOps/HydraGen/m5b. Worker local hermes qwen3.8-flash-next-iq3_s xhigh (drift-check host config; NEVER bazzite/opencode2 for this contract). Rig /var/tmp/hydragen-m5b + build, /var/tmp/m5b-logs, /var/tmp/opt356, slugs g356-*, R1 quiesce + bench.lock + boot-id breaker 42ceeb65 + 260W/1650MHz clamp + one-more-power-death stop. Bank-then-arm: this contract on dev BEFORE dispatch; worker stages + HOLDS for ARM GO.
-PREMISES (Architect source-verified @ af06395f): legacy RouterLookahead (expert_source.hpp:307-374, .cpp:3084-3260) warms file-tier pages only - ArenaExpertSource::warms() FALSE so it no-ops on default arena; CompositionHook::set_tap_layers()/tap_dev_ (composition.cpp:1119,:3568-3599) already writes DFlash2 residual taps without altering arithmetic; plan_adapt_law (residency_service.cpp:333-470) ranks victims/candidates purely reactively (adapt_law=1 decay=0.97 floor=2.0 gain=1.5 cadence=1); core_test has --m5a-pingpong-probe/--m5a-parity (:6197,:8813-8855) ctx=8192 288 timed windows pp2x2+u4.
-TWO-PHASE ORACLE-FIRST (don't-tax kill ladder): Phase 1 measures 100 pct-accurate zero-compute ORACLE ceiling (mode=arena default): (i) L3 CPU prefetch of next-layer CPU-miss blobs + (ii) ResidencyService lookahead hints (victim protect + bounded promotion within max_swaps_per_epoch=400). If NO oracle arm reaches >=+5.0 pct net C4 decode on pp2x2 (ratio >=1.050), KILL GATE FIRES AT PHASE 1 - zero MLP training spend. Phase 2 (real <=9 MiB L3-resident INT8 2-layer MLP on L25/L35 tap_dev_, held-out prompts) ONLY if Phase 1 clears with n=3 confirmation.
-AUTHORIZED 5-FILE SET: residency_service.hpp/.cpp, composition.hpp/.cpp, hydragen_v2_core_test.cpp. FORBIDDEN zero edits: hydragen_v2_serve.cpp, expert_source.cpp, kernels/*, prefill/*, server.py, all legacy Strata (generate/verify/dflash2/mtp/strata_engine).
-SPEC: (a) ResidencyService LookaheadHint hook default-null: protect_mask (no-evict for predicted upcoming-window routings in [hint_layer_lo,hi]) + boost_score (bounded bonus ~adapt_gain+adapt_floor to predicted non-resident, still bounded by 400-swap budget + size-class legality); default-null = exact shipped path zero extra alloc; counters hints_received/victims_protected/bonus_promoted + per-layer hit rates (overall + L42-47 tail). (b) CompositionHook optional CPU-prefetch callback default-nullptr: prefetch predicted next-layer CPU-miss blobs (host_res<0) via blob_stable into L3 with _mm_prefetch T0/T1 on dedicated aux_cpus helper thread (never GPU launch thread, never the 11 MoE pool threads); counters l3_prefetched_blobs/l3_prefetch_bytes_mib/l3_prefetch_skipped; nullptr = zero overhead zero threads. (c) CLI: unit [m5b lookahead] (protection, bounded promotion, zero plan_rejects, default-OFF no-op identity); --m5b-parity non-vacuous (NEVER disjoint stream IDs) 256/256 exact tokens + logits 0.000e+00 base vs every oracle arm; --m5b-lookahead-probe reuses exact §350 4-stream ctx=8192 288-window adapt_law=1 gpu_topk=1 pp2x2 (+u4 diagnostic), ground-truth routed trace captured/replayed OUTSIDE timed windows, one arm per process: base / l3 / res-tail (L42-47 only, matching L25/L35 tap reach) / res-all (48 layers, absolute residency upper bound) / both; base+both on u4.
-GATES: G1 fast gate1_run.sh --base-ref af06395f PASS ~2.1 min (slow_kernel skipped, zero kernel edits), failing set exact {ple_parity, cuda_spill_guard}, unit PASS, zero forbidden edits, hydragen_v2_serve .text/.rodata byte-identical to af06395f. G2 non-vacuous bit-exact parity all 5 arms 256/256 + 0.000e+00 + zero NaN/IMA/leaks/spin. G3 Step 3a 1-pair preview pp2x2 (all 5 arms + u4 base/both): hard mechanism bindings per arm (plan_rejects==0, adapt_law==1, live_slots equal across arms, l3_prefetched_blobs>0 on l3/both, victims_protected+bonus_promoted>0 on res arms, zero leaks/NaN/IMA/spin); DECISION: ANY arm ratio >=1.040 -> n=3 paired confirmation, binding kill bar MEDIAN >=1.050 AND all 3 pairs >=1.030 -> PASS authorizes Phase 2; ALL four oracle arms <1.040 -> full telemetry report -> KILL-AND-BANK ruling, straight to Stage M6 v0.1.0 cut. NEVER merge exp/m5b-lookahead-probe-356 in Phase 1. Counter 266.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

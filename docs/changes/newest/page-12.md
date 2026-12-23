@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **19** (`§351 → §331m`)
+> Entries on this page: **20** (`§352 → §331m`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-352 label=§352 -->
+<a id="entry-352"></a>
+## 352. 349 R1 md5 correction (worker self-disclosed, supersedes the chain-driver md5 in 351)
+
+m3c_chain_r1.sh staged FINAL md5 is e96ede49ab2b88fca75424c6f8417420, not 777df65f8c16bb279116b2dda5db91cf banked in 351; progression for the record: 4327f262315182ee5e3f702711245730 (prepared draft, proposed thresholds) -> 777df65f8c16bb279116b2dda5db91cf (spec-aligned) -> e96ede49ab2b88fca75424c6f8417420 (final, settle-20 export). All other 351 md5s unchanged and confirmed: quiesce e24bf31b, gate1 68dfa128, parity2 58e76e3f, board1 cca60a2d, board2 998d0f28, board3 ca5932e7, crashcap 3eb07241. Alignment verified point by point: used<=512 MiB AND util<=5 pct (GPU_FREE_MIN_MIB draft gone), MemAvailable >= 41943040 kB exact, per-leg quiesce in parity2 leg loop with leg-loop break on gate failure, QUIESCE_SETTLE_S=20 exported by chain, ramwatch auto-ensure, boot-id breaker RC=3. Live armed harness re-checked byte-unchanged pre-arm. Packet 5f at 169eacbc. ARM GO re-issued against this final chain. counter 310.
+
+<!-- entry:end -->
 
 ---
 
@@ -2442,5 +2452,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

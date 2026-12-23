@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§541 → §517`)
+> Entries on this page: **25** (`§542 → §518`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-542 label=§542 -->
+<a id="entry-542"></a>
+## §542 — M9-A PHASE 2 LINE-BY-LINE REVIEW (all 1,203 engine diff lines, msg_1108b1f9968e)
+
+A-GI APPROVED option (a) no scope expansion - review verified 34ad7ee5 found the TRUE upstream producer inside authorized set: composition.cpp:3654 fetch() calls cudaEventElapsedTime on un-waited ev_hit_b_ -> cudaErrorInvalidValue across overlapped layers leaving code 1 pending in thread-local slot; hg_query_take wraps every tolerated probe across composition/bulk_prefill/hydragen_serve; v2k take_inherited PRINTS inherited errors to stderr (no masking), launch_ok still convicts real failures; follow-up producer hunt ONLY if 'v2k ... clearing an error this launch did not cause' appears in live arm logs. A-P2.3 APPROVED clean (f32_to_f16_bf16_bulk, reusable p.gdn_wab freed in bulk_free_buffers, stacked 2*HV gemm_bf16). A-P1 approved no-code-change DESIGN NOTE: bulk_prefill.cpp:506-519 raises pf_fused_min_rows_ inside bulk_open(max_rows) so min_rows=3072 engages only when whole pass max_rows<3072 (standalone <3K prompts); 8K/16K PRIME remainder still pf_fring; no pf_plan_buffers mid-pass rewrite now; live arms must measure BOTH 2K standalone AND 8K/16K PRIME + HG_M9A_PF_CHUNK_STRETCH=8192 (window-shape grading). A-P3 CRITICAL BUG CAUGHT BY REVIEW: silent multi-turn checkpoint corruption - ck_bulk_end_pending defers ck_save(E,r,'bulk-end') from :2694 (r.pos==boundary) to :4333 AFTER run_window executes cell boundary + Token-1 flush, so ck_save_body snapshots MUTATED state at pos_next=boundary+1 filed under the boundary key -> warm turns restore wrong state and re-feed the token; plus under shipped HG_STATE_IO=1 the :2694 save is ALREADY async (:1369-1375). REQUIRED: remove Slot::ck_bulk_end_pending entirely, keep ck_save at :2694; keep verified-clean parts (a) ckpt_free reuse (b) cached pinned df_host_taps (c) bulk_close_buffers_only + deferred tier_restore. MINOR: flush E.tier_restore_deferred in end_slot() when no active slots remain (cancel/short-next-prompt leak), 3 lines. PRE-AUTHORIZED SEQUENCE relayed msg_d2e4fd8bf637: fix commit (hydragen_serve.cpp only) -> rebuild serve T=16 + Windows W1-Rel check (core_test untouched, G1 not re-run) -> toggle-OFF G2 re-verify -> freeze -> live board (A-GI 200-verification + zero clearing-lines stderr; A-P1 2K-standalone + PRIME same-shape + stretch window-shape; A-P2.3 PRIME+8K same-shape; A-P3 C1/C4 TTFT + warm multi-turn adoption check + 0 leaks; combined winners -> C4 sustained + 128K + flood guards) -> HOLD at breakdown table. Counter 391.
+
+<!-- entry:end -->
 
 ---
 
@@ -306,17 +316,5 @@ NEXT: Architect asked for ARM GO on the live C=8 burst arm (follow-up on ctx_cca
 
 ---
 
-<!-- entry:start id=entry-517 label=§517 -->
-<a id="entry-517"></a>
-## §517 — M7-C DISPATCH CRASH-LOOP ROOT-CAUSED
-
-host hermes config drift model.default -> upstage/solar-mini-4-5:free provider nous (not logged in) = admitted_turn_failed on every NEW worker session; coord fixed to local-server qwen3.8-flash-next-iq3_s @ 127.0.0.1:8080; retry-3 ctx_ccade40f999a / task_11f85e8428ce healthy
-
-TWO dispatches (ctx_b8289d202e98, ctx_1279f9236abf) died identically on first turn with assistant text 'Hermes is not logged into Nous Portal' -> admitted_turn_failed; worktree clean at 62252446 both times (zero work lost). ROOT CAUSE: model block in C:/Users/thirt/AppData/Local/hermes/config.yaml pointed at provider nous / model upstage/solar-mini-4-5:free / base_url inference-api.nousresearch.com - even the 20261218-163944 'good' backup carries it, so drift predates that save; existing sessions (coord included) keep spawn-time model and never noticed, only NEW worker sessions resolve model.default and crash. providers.local-server block was intact throughout. FIX (coord, disclosed): backup config.yaml.pre-driftfix-20261219, then hermes config set model.default=qwen3.8-flash-next-iq3_s, model.provider=local-server, model.base_url=http://127.0.0.1:8080/v1 (set of model.provider auto-cleared the nous base_url/api_mode route). RETRY-3 dispatched on same worktree m7c (feat/m7c-queue-v020-365 @ 62252446): ctx_ccade40f999a / task_11f85e8428ce - worker-read shows normal reasoning output, no portal error. LAW BANKED: before EVERY hermes worker-start, probe model.default/provider/base_url for drift (CONFIG DRIFT BITTEN 2026-12-11 recurrence, new failure signature = 'not logged into Nous Portal' + admitted_turn_failed on first turn); a fresh worker-start beats steering a session whose provider is dead. Counter 366.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

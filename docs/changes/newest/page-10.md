@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§365 → §377`)
+> Entries on this page: **25** (`§366 → §378`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-366-2 label=§366 -->
+<a id="entry-366-2"></a>
+## §366 — 352 Round-3 Gates 1+3+2 PASS (Gate 1 re-run on class-wide amended scorer a829ba7f, aggregate 8456f3c3); ctl full-ON oscillation = premise anomaly banked, NOT a stop; Gate 4 GO
+
+GATE 1 RE-RUN (amended scorer g352_gate1.sh a829ba7f9c329f8549fccbed71d2ce16, five cudaMemGetInfo-reading tests promoted to serial Pass A in one stroke per §365 + Architect concurrence; pre-amendment archived at r1-archive/g352_gate1.sh.pre-amendment-2): DONE-M2A-GATE1-RUN 0 at 12:17:02Z; PARTITION passA=54 passB=285 total=339 PASS; REGISTERED-MAP exactly {142#ple_parity, 338#cuda_spill_guard}; CTEST/UNIT/NM/ENGAGE all PASS; GATE1-VERDICT PASS. All five promoted class tests passed serial in Pass A - class ended as ruled. 20-file aggregate re-banked 8456f3c3de17fd8d96772a07d1d64d8a.
+GATE 3: DONE-M2A-GATE3CORE 0 at 12:23:38Z, probe rc=0 md5 cf42c29e, clause-fail-lines=0, verdict-pass-line=1, M2A STATEIO PROBE PASS (clause failures 0); one SIO RESTORE FAIL diagnostic (branch=read cf_delta=1) as designed.
+GATE 2: VERDICT PASS (frozen g352_parity.py). Byte-identity contract exact: pinned 8c14097c and unset 5994c3dc, ctl==cand0==cand1, all census clauses PASS. PREMISE ANOMALY (banked, disclosed, corrects my own GO wording): the full-ON arm's CTL side oscillates across boots between two attractors - comparator binary c82edaadb889 with env {} gave c9f9a30bb8b8a3aa (R1), 3ed1fef76760fe91 (R2), c9f9a30bb8b8a3aa (R3); the CANDIDATE side is stable at 3ed1fef76760fe91 across three different §352 binaries (ee839717, 73fe76f9, d7f0aa50). So the R2 full-ON ctl==cand identity was a favorable attractor draw, not a law; the frozen instrument scores the full arm census-only and PASSes. Baseline full-ON posture is boot-nondeterministic on the comparator; §352 byte-identity (STATE_IO OFF vs comparator, pinned+unset) is exact and unaffected. Future gate wording will state full-ON as census-only + candidate-side stability, not ctl identity.
+GATE 4 GO issued on the same frozen pair d7f0aa50/cf42c29e at 43775f79, §352+§353+§354+§358 clauses and bars verbatim, r3-board archive current (23 files + MANIFEST.md5).
+
+<!-- entry:end -->
 
 ---
 
@@ -344,29 +357,5 @@ EFORE ARM GO per pre-registration law; §377 text left unedited, this entry supe
 
 ---
 
-<!-- entry:start id=entry-377 label=§377 -->
-<a id="entry-377"></a>
-## 377. 350 CLOSED CERTIFIED GO TO M5-A2; 351 PRE-REGISTERED: production serve integration of 2-lane graphed ping-pong (gate table verbatim, branch feat/m5a2-pingpong-serve-351 from c3886d07)
-
-350 CLOSURE (Architect ruling msg_ae40cd085c3a): n=3 verdict ACCEPTED (0 FAILs; raw pp2x2/u4 1.2272/1.2098/1.1890 median 1.2098; pool_adj 1.1962/1.1938/1.1890 median 1.1938; all pairs >= 1.15; Gate 2 256/256 + 0.000e+00 fp32+bf16 with denominator assertions; Gate 3 20.0 MiB / 0 lost / 0 spin / 0 eager; plan_rejects 0 all arms). m5a_pairs.sh chain-resume scope note ACCEPTED for the record. exp/m5a-pingpong-probe-350 (c3886d07) NOT merged: hydragen-v2 stays at certified M3 tip b8ffec2b until M5-A2 clears serve Gate 2 byte-identity + opt298 acceptance. Branch pruned only at the 351 merge. 350 worker released cleanly.
-
-351 PRE-REGISTRATION (banked BEFORE any GPU arm; full implementation spec rides the worker spec verbatim, ruling msg_ae40cd085c3a). Branch feat/m5a2-pingpong-serve-351 cut from exp/m5a-pingpong-probe-350 @ c3886d07 (inherits verified borrow primitives + report-m5a.md). AUTHORIZED FILE SET (5 ONLY, zero server.py/legacy edits): engine/include/hydragen/composition.hpp, engine/src/hydragen/composition.cpp, engine/src/hydragen/hydragen_v2_serve.cpp, engine/src/hydragen/hydragen_v2_core_test.cpp, docs/reports/report-m5a2.md. Rig hygiene: R1 quiesce before every launch, 1-strike breaker, 260 W + 1650 MHz clamp untouched, zero orphaned watchers, fresh trees /var/tmp/hydragen-m5a2 + build-m5a2 + /var/tmp/m5a2-logs + /var/tmp/opt351, slugs g351-*. Two-pass ctest (369 Proposal 1) authorized for Gate 1.
-IMPLEMENTATION SHAPE (opt-in law #4402: HYDRAGEN_V2_PINGPONG default 0 = shipped serve byte-identical, 0 B for hook_b when OFF): (1) zero-copy shared_streams borrow on CompositionHook (Config.shared_streams nullptr default; streams_map() getter; close() never frees borrowed); graph_ready(t) + residency_async_pending() probes; unit test for non-owning posture. (2) serve env knobs HYDRAGEN_V2_PINGPONG (default 0), HYDRAGEN_V2_PINGPONG_MIN_T (default 4, clamp >= 2, never splits C=1..3); hook_b opened after E.hook.open borrowing pool/rope/ple/res_svc/streams, window_max_t=4, residency.enabled=false; non-blocking pp streams + timing events; hookb_vram_mib via cudaMemGetInfo delta. (3) run_window dynamic pure-decode split: engage IFF pingpong && hook_b_open && !(draft_on && specpilot) && n >= min_t && n <= 2*window_cap && pure decode (w.pos >= prompt_tokens, distinct stream ids); nA=(n+1)/2, nB=n-nA (C4->2+2 ... C8->4+4, within kGraphMaxT=8); CAPTURE-SAFETY LAW: if either lane lacks graph_ready(nLane), run that ONE window serially (pp_capture_serial++) so cudaStreamBeginCapture never overlaps; else the exact 350 single-thread layer ping-pong with cudaStreamQuery flushes; sampling reads rows 0..nA-1 from hook, nA..n-1 from hook_b (row_idx = wi - nA). (4) race-free residency: finish Lane B + record pp_ev_b_done_ + wait E.ex.stream() on it BEFORE hook.finish_window (orders ev_res_start_ after BOTH lanes read); hook_b.refresh_residency() after finish_window on res advance/async launch, after begin_window on commit_async publish, and after bulk_close/ensure_vram_headroom/try_grow_expert_tier; res_refreshes counted; plan_rejects == 0 every arm. (5) exit census line v2 serve pingpong: on/min_t/windows/capture_serial/rows_a/rows_b/hookb_vram_mib/graph_b_captures/replays/eager/repatch_fail/spin/res_refreshes.
-
-GATE TABLE (VERBATIM, binding):
-Gate 1 (Build, Units, Clean-Sheet): two-pass ctest (Proposal 1, partition completeness verified) failing set EXACTLY {#142, #338}; new unit tests PASS (shared_streams non-owning posture, split math C=4..8, PINGPONG=0 inertness); nm -C on hydragen_v2_serve and hydragen_v2_core_test: 0 forbidden legacy symbols.
-Gate 2 (Byte-Identity Parity at HYDRAGEN_V2_PINGPONG=0 - HARD GATE): byte-cloned proven parity driver (m3a_parity.py lineage) comparing candidate serve (PINGPONG=0) vs frozen b8ffec2b comparator: pinned family == 8c14097c, unset family == 5994c3dc (both GPU_TOPK=0 and =1); candidate census v2 serve pingpong: on=0 ... windows=0 ... hookb_vram_mib=0.0, refused=0, leaks=0, spin=0.
-Gate 3 (Shared-Streams Parity & Serve Smoke at HYDRAGEN_V2_PINGPONG=1): core_test shared-streams parity test (hookB borrowing hookA.streams_map(), 4 streams at >= 4K context, 64 decode steps, static tier): 256/256 exact tokens AND max_abs_diff == 0.000e+00 vs serial 2xT=2 in BOTH fp32 and bf16 (non-vacuous denominator assertions tokens_compared == 256, streams_compared == 4/4), 0 leaks, 0 NaN. Live serve C=4 smoke with PINGPONG=1, STRATA_COALESCE_PREFILL=4, HYDRAGEN_V2_RES_ASYNC=1: on=1, windows > 0, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_eager == 0, graph_b_repatch_fail == 0, plan_rejects == 0, leaks == 0, NaN == 0, starts == 1.
-Gate 4 (opt298 Full Serving Acceptance Board on ms01 under R1 - Paired Same-Binary):
-  Arm A (g351-ctl, Shipped Control: PINGPONG=0, STRATA_COALESCE_PREFILL=4, exact g349-coal opt298 posture): same-day paired PRIME, C1 dec, C4 wall, C4 fleet, C4 dec baseline. Binding sanity: PRIME >= 1980, canary 5/5, fills == 1.00, mismatch == 0, starts == 1, leaks == 0, plan_rejects == 0, pingpong: on=0 windows=0.
-  Arm B (g351-pp, Treatment: PINGPONG=1, identical posture to Arm A): binding mechanism/integrity: on=1, windows >= 500, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_repatch_fail == 0, plan_rejects == 0, leaks == 0, NaN == 0, starts == 1, canary 5/5, fills == 1.00, mismatch == 0. Binding performance: PRIME >= max(1980.0, 0.985 * ArmA_PRIME); C1_dec >= ArmA_C1_dec - 1.5; C4_dec >= max(85.0, 1.12 * ArmA_C4_dec); C4_fleet >= max(75.0, ArmA_C4_fleet + 3.5) (clears the v007 >= 75 fleet bar); C4_wall <= min(109.5, ArmA_C4_wall - 5.0).
-  Arm C (g351-pp-scale, --batch auto C1..C8 scaling board, PINGPONG=1, matching g349-auto-scale posture): binding: fill == 1.00 all waves (C1,C2,C4,C6,C8), canary 21/21, 0 OOM, starts == 1, plan_rejects == 0, spin == 0, leaks == 0, pingpong windows > 0 across C4/C6/C8. Report per-wave tok/s vs g349-auto-scale reference (C4 76.1, C6 72.2, C8 50.5).
-  Arm D (g351-pp-draft, Compatibility: PINGPONG=1 + DFlash2 solo C1 draft ON + STRATA_COALESCE_PREFILL=4): binding integrity only: starts == 1, canary 5/5, fills == 1.00, mismatch == 0, leaks == 0, NaN == 0, plan_rejects == 0, pingpong windows > 0, solo_spec_win > 0. Performance report-only (C1 DFlash2 ~70 + C4 ping-pong ~85-100 coexist in one process).
-MERGE AUTHORIZATION: pre-authorized on STRICT ZERO-FAIL FULL PASS (Gates 1-4 all PASS, zero binding FAILs, zero clause amendments): merge feat/m5a2-pingpong-serve-351 --no-ff into hydragen-v2 (full disclosure message), prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin), ff-sync ms01 ~/hydragen-sync180, close ledger on dev, hand back merged hash + final scoreboard (including whether to flip HYDRAGEN_V2_PINGPONG default ON in a follow-up). Hard-stop and board to Architect on ANY binding Gate 1-4 FAIL or premise anomaly. counter 335.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

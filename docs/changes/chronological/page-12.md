@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **19** (`§573 → §591`)
+> Entries on this page: **20** (`§573 → §592`)
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -191,5 +191,15 @@ Implemented Stage M11 (M11-A1 + M11-A2 + M11-B) offline on origin/feat/m11-spec-
 
 ---
 
-[Jump to latest (§591)](../newest/page-01.md#entry-591) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-592 label=§592 -->
+<a id="entry-592"></a>
+## §592 — 2026-12-23, v0.3.0 Stage M11 (M11-A + M11-B) Phase 2 live ms01 T=16 Stages 1-3 FULL PASS — HOLD for Architect merge GO
+
+Executed Stage M11 Phase 2 live verification on ms01 (boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W read-only clamp intact, hydragen.service inactive & untouched at v0.2.2 00746f0b, RES_VERIFY unset in /proc/*/environ on every boot, /var/tmp/bench.lock free on exit) on ONE frozen canonical T=16 binary (/var/tmp/hydragen-m11/build-m11-tests, STRATA_WINDOW_MAX_T:STRING=16 asserted, hydragen_serve MD5 2aacd6d230ec0f9dcec029290530d47d / SHA256 74062ce7..., hydragen_v2_core_test MD5 30c2b3282defab37ac5cd8477d4fe262; 1-line GCC 15.2 #include <cstring> fix in dflash2_adapter.cpp committed on origin/feat/m11-spec-adapter-v030 and re-gated on Windows W1-Rel BUILD_RC=0 / 0 warnings / UNIT_RC=0 / hydragen_serve.exe MD5 161806BB6B8A7D281B8367A186F41382). (1) Stage 1 PASS: Gate 1 G1_RC=0 (280 tests, slow_kernel=16, unlabeled=0, exact {cuda_spill_guard, ple_parity}); 2x --unit R1=R2=0 DIFF_LINES=0 ([m11 spec_adapter] 0.000e+00 on sm_86); Gate 2 8/8 SPEC-OFF PASS exact 8c14097c/5994c3dc banks, tap_bytes=0, 0 leaks/refusals. (2) Stage 2 Live Dflash2Adapter (M11-A) on Qwen3.8-Flash-Next PASS: 12 GB S1 tier rule verified (unset -> head=native 417 MiB; explicit --draft-vocab -> head=vocab 592 MiB); §538 S2 deterministic parity HG_RES_ASYNC=0 3/3 byte-exact (88e9ca6d/cd8b3c1c/74d6109b, spec_commit_graph_replays 94 vs 0, wait_nodes=0, 0 leaks); C=1 3-rep median dec_tps Arm A none 49.79 -> Arm B S1=0/S2=0 74.12 (+48.9%, mean_acc=4.39) -> Arm C S1=1/S2=1 71.83 (+44.3%, mean_acc=4.23, empirically confirming S1 opt-in on 12 GB GPUs where +175 MiB trims hot expert slots); C=4 coexistence 4/4 HTTP 200, 0 refusals/leaks. (3) Stage 3 Live Zero-VRAM NgramSuffixAdapter (M11-B, --drafter ngram --spec 6, vram=0 MiB, tap_bytes=0, draft_ms=0.00 ms/r) PASS on BOTH models: Qwen3.8-Flash-Next code_refactor 50.42->79.97 dec_tps (+58.6%), json_update 51.72->95.71 (+85.1%), mean_acc=5.18, S2 replays=227, turn_adopts=10, C=4 4/4 HTTP 200, 3/3 byte-exact parity (code 54865c28, json 6e772563, residency-pinned prose_nomatch 68e7721f with 23 rollbacks & 23 S2 replays); real published Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf (Direct --gguf) code_refactor 100.57->203.75 dec_tps (+102.6%), json_update 104.18->251.90 (+141.8%), mean_acc=5.18, S2 replays=227 (30-GDN SiLU live), turn_adopts=10 (t2=252.06 tok/s), C=4 4/4 HTTP 200, 3/3 byte-exact parity (code 54865c28, json 6e772563, residency-pinned prose_nomatch b30f668e with 17 rollbacks & 17 S2 replays), 0 leaks across all pools. Report appended and pushed on origin/feat/m11-spec-adapter-v030; holding for Architect final --no-ff merge GO to main ahead of Milestone M12. Counter 440.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

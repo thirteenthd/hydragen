@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§591 → §567`)
+> Entries on this page: **25** (`§592 → §568`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-592 label=§592 -->
+<a id="entry-592"></a>
+## §592 — 2026-12-23, v0.3.0 Stage M11 (M11-A + M11-B) Phase 2 live ms01 T=16 Stages 1-3 FULL PASS — HOLD for Architect merge GO
+
+Executed Stage M11 Phase 2 live verification on ms01 (boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W read-only clamp intact, hydragen.service inactive & untouched at v0.2.2 00746f0b, RES_VERIFY unset in /proc/*/environ on every boot, /var/tmp/bench.lock free on exit) on ONE frozen canonical T=16 binary (/var/tmp/hydragen-m11/build-m11-tests, STRATA_WINDOW_MAX_T:STRING=16 asserted, hydragen_serve MD5 2aacd6d230ec0f9dcec029290530d47d / SHA256 74062ce7..., hydragen_v2_core_test MD5 30c2b3282defab37ac5cd8477d4fe262; 1-line GCC 15.2 #include <cstring> fix in dflash2_adapter.cpp committed on origin/feat/m11-spec-adapter-v030 and re-gated on Windows W1-Rel BUILD_RC=0 / 0 warnings / UNIT_RC=0 / hydragen_serve.exe MD5 161806BB6B8A7D281B8367A186F41382). (1) Stage 1 PASS: Gate 1 G1_RC=0 (280 tests, slow_kernel=16, unlabeled=0, exact {cuda_spill_guard, ple_parity}); 2x --unit R1=R2=0 DIFF_LINES=0 ([m11 spec_adapter] 0.000e+00 on sm_86); Gate 2 8/8 SPEC-OFF PASS exact 8c14097c/5994c3dc banks, tap_bytes=0, 0 leaks/refusals. (2) Stage 2 Live Dflash2Adapter (M11-A) on Qwen3.8-Flash-Next PASS: 12 GB S1 tier rule verified (unset -> head=native 417 MiB; explicit --draft-vocab -> head=vocab 592 MiB); §538 S2 deterministic parity HG_RES_ASYNC=0 3/3 byte-exact (88e9ca6d/cd8b3c1c/74d6109b, spec_commit_graph_replays 94 vs 0, wait_nodes=0, 0 leaks); C=1 3-rep median dec_tps Arm A none 49.79 -> Arm B S1=0/S2=0 74.12 (+48.9%, mean_acc=4.39) -> Arm C S1=1/S2=1 71.83 (+44.3%, mean_acc=4.23, empirically confirming S1 opt-in on 12 GB GPUs where +175 MiB trims hot expert slots); C=4 coexistence 4/4 HTTP 200, 0 refusals/leaks. (3) Stage 3 Live Zero-VRAM NgramSuffixAdapter (M11-B, --drafter ngram --spec 6, vram=0 MiB, tap_bytes=0, draft_ms=0.00 ms/r) PASS on BOTH models: Qwen3.8-Flash-Next code_refactor 50.42->79.97 dec_tps (+58.6%), json_update 51.72->95.71 (+85.1%), mean_acc=5.18, S2 replays=227, turn_adopts=10, C=4 4/4 HTTP 200, 3/3 byte-exact parity (code 54865c28, json 6e772563, residency-pinned prose_nomatch 68e7721f with 23 rollbacks & 23 S2 replays); real published Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf (Direct --gguf) code_refactor 100.57->203.75 dec_tps (+102.6%), json_update 104.18->251.90 (+141.8%), mean_acc=5.18, S2 replays=227 (30-GDN SiLU live), turn_adopts=10 (t2=252.06 tok/s), C=4 4/4 HTTP 200, 3/3 byte-exact parity (code 54865c28, json 6e772563, residency-pinned prose_nomatch b30f668e with 17 rollbacks & 17 S2 replays), 0 leaks across all pools. Report appended and pushed on origin/feat/m11-spec-adapter-v030; holding for Architect final --no-ff merge GO to main ahead of Milestone M12. Counter 440.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ M9-C CLOSEOUT: feat/m9c-cond-graph-v020-375 tip 1d5fb11a pushed to origin/exp/m9
 
 ---
 
-<!-- entry:start id=entry-567 label=§567 -->
-<a id="entry-567"></a>
-## §567 — M9-C PHASE 3 LIVE A/B COMPLETE ON FROZEN 8f0face2: 100 PCT BIT-EXACT PARITY PASS, HONEST PERF NEGATIVE (-5.87 PCT C=1 / -1.96 PCT DFLASH2) -> BOARDED FOR CLOSEOUT RULING (origin/feat/m9c-cond-graph-v020-375 report P3 pushed, engine unchanged @ 4bbcdbee, 13 armed boots md5_before==md5_after==8f0face2bdef99591b2fc0173f808c78, rig clean LOCK_FREE)
-
-PARITY & SAFETY ALL 100 PCT PASS: (1) Armed G2 (HG_M9C_WHOLE_STEP_GRAPH=1) 8/8 EXACT vs 8c14097c/5994c3dc r1==r2 x4, every leg replays=124 repatches=3 repatch_failures=0 fallbacks=0 leaks=0 refused=0 spin=0 split=0; (2) Armed C=1 HG_RES_ASYNC=0 parity EXACT vs B0 anchors: undrafted e18581ee91a49fc5 (replays=380 all_hit=8399 miss=9841) AND DFlash2 fb4f50324cf07916 (keys=6 captures=6); (3) Canonical coexistence PASS: pp_windows=1752 graph_b_replays=84096, §385 BasinKV ever_spilled() whole-step destroy/re-capture proven live (captures=5 keys=1 replays=1646 repatch_failures=0 fallbacks=0), 12/12 18K-128K needles, 5/5 canary, 0 leaks all 3 pools; (4) Footprint: 0 MiB VRAM delta (free_mib=1490 vs B0 1490, tier_mib=6394). Windows RTX 3090 live smoke skipped (local :8080 held 16.9/24 GiB VRAM); W1-Rel --unit already verified 48L conditional IF/ELSE + dynamic memop on RTX 3090 WDDM. PERF KILL BARS HONEST NEGATIVE: C=1 undrafted B0 50.75 -> M9-C 47.77 tok/s (-5.87 pct vs +10 pct bar); C=1 DFlash2 B0 66.21 -> M9-C 64.91 tok/s (-1.96 pct vs +8 pct bar); PRIME 1,955.2 vs 1,953.5 (wash), C=1 dec 48.8 vs 49.2, C=4 fleet 57.7 vs 60.2 (itl 39.2 vs 39.2). EXACT PHYSICS ROOT CAUSE PROVEN BY HG_DECODE_TELE=1 (T=1 n=541): B0 host 18.88 ms vs gpu 18.19 ms leaves only 0.69 ms (3.6 pct) total non-GPU gap — B0's 10.56 ms pub_wait was CPU waiting on the RTX 3080 Ti's 18.19 ms of real bandwidth-bound GPU compute, NOT host-sync tax idling the GPU. M9-C cut pub_wait 10.56 -> 0.62 ms and CPU pool 4.06 -> 3.40 ms (-0.66 ms via 44.8 pct all-hit skip, 26,394/58,944 layers), but pool was already hidden behind GPU in B0, while single-stream shared_expert_multi serialization + 48x(plan+memop+cond) + 96 KiB res_dev H2D added +0.49 ms to gpu (18.19 -> 18.68 ms) and +0.79 ms to host (18.88 -> 19.67 ms). Amdahl ceiling on ms01 is 18.88/18.19 = +3.8 pct max (physically below +10 pct bar). RECOMMENDED DISPOSITION (M9-A precedent): do NOT flip default-ON, do NOT merge dead lever code to main; archive feat/m9c-cond-graph-v020-375 to exp/m9c-cond-graph, bank Closed Negative + 0.69 ms Amdahl finding in roadmap §2, prune lane/worktree, and cut v0.2.0 on main @ 9db1b16f. Holding for Architect ruling. Counter 416.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

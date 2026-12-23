@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§390 → §366`)
+> Entries on this page: **25** (`§391 → §367`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-391 label=§391 -->
+<a id="entry-391"></a>
+## §391 — T1 (§354) PRE-ARM amendment per Architect ruling on the three boarded items
+
+G2 full bar restated 480->850 s; G3 fast bar KEPT 180 s with Pass A/B partition law clarified + native_expert_parity sharded; label law honest-documented. Banked pre-ARM, nothing measured under any bar yet
+
+STATE AT BOARDING: tip 8d813721b2b5102b3a6aab17cc0fa49a540ded86, 6 files inside the authorized 10, G1 purity PASS (serve .text 769e36cad28709d1fb0bb8680cef3009 .rodata 83cac75b9231a1b7fe618bc5d910fd05; core_test .text 5b776262c97234dd80c01481f6f69e01 .rodata 845745acf0dd4c69bdeb15b004c589b5; 22/22 archive members byte-identical), census 276 = 118 gpu XOR 158 cpu, 0 unlabeled, 16 slow_kernel, coverage unchanged (61 pairs / 6 format groups / 10 variant postures). Staged t1_g2_full.sh 6a564c3ebe2d3c95aeae9cb4c505a1ad, t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264. Baseline arithmetic from §389 logs: 1052 s = passA 1013.1 + passB 39.5; slow families 851.5 s serial.
+RULING 1 (G2 wall bar): APPROVE option (a) - restate --full-slow-kernel wall <= 480 s to <= 850 s PRE-ARM (strictly below 1052 s baseline, zero coverage dropped, no -j 2 slow_kernel contention). With Ruling 2, G2 expected well under 750 s.
+RULING 2 (G3): KEEP <= 180 s verbatim; RECLASSIFY ~75 tiny synthetic CUDA parity tests into parallel Pass B -j 8. CLARIFIED PARTITION LAW (document in engine/CMakeLists.txt + report-t1.md): Pass A serial-exclusive = cudaMemGetInfo callers (incl conversation_copy_streams_test, expert_cache_segmented_test), real-model loaders, large-VRAM allocators, hydragen_v2_core_unit, slow_kernel (~50 tests, ~45 s non-slow); Pass B parallel = pure-CPU (pool_determinism, ple_reader_stress, quant_parity) PLUS tiny synthetic CUDA parity tests with zero cudaMemGetInfo and small VRAM footprints proven -j 8 safe across §350-§353. Partition invariant count(A)+count(B)==total, intersection 0 unchanged. SHARDING: 61 native_expert_parity pairs into 6-8 balanced sweeps (~8-10 pairs, ~25-30 s each) so -j 8 wall ~30-35 s; G3 projected 85-110 s.
+RULING 3 (native_expert_parity label): keep in Pass B under the clarified law (zero cudaMemGetInfo, tiny synthetic allocations, contention-free in Pass B across §350-§353); document honestly in CMakeLists + report-t1.md that it calls cudaMalloc/cudaMemcpy and is Pass B because -j 8-safe, NOT because CUDA-free.
+PROCESS: worker updates label lists + sharding strictly within the same 6 files, re-verifies G1 purity (0 production diff), re-banks tip + driver md5s + this amendment, then Coordination issues ARM GO for G2 and G3 under R1 quiesce + ~/g9/bench.lock. Counter 241.
+
+<!-- entry:end -->
 
 ---
 
@@ -380,18 +396,5 @@ STATE: r3-board archive + MANIFEST.md5 (worker reports current); rig lock free, 
 
 ---
 
-<!-- entry:start id=entry-366-2 label=§366 -->
-<a id="entry-366-2"></a>
-## §366 — 352 Round-3 Gates 1+3+2 PASS (Gate 1 re-run on class-wide amended scorer a829ba7f, aggregate 8456f3c3); ctl full-ON oscillation = premise anomaly banked, NOT a stop; Gate 4 GO
-
-GATE 1 RE-RUN (amended scorer g352_gate1.sh a829ba7f9c329f8549fccbed71d2ce16, five cudaMemGetInfo-reading tests promoted to serial Pass A in one stroke per §365 + Architect concurrence; pre-amendment archived at r1-archive/g352_gate1.sh.pre-amendment-2): DONE-M2A-GATE1-RUN 0 at 12:17:02Z; PARTITION passA=54 passB=285 total=339 PASS; REGISTERED-MAP exactly {142#ple_parity, 338#cuda_spill_guard}; CTEST/UNIT/NM/ENGAGE all PASS; GATE1-VERDICT PASS. All five promoted class tests passed serial in Pass A - class ended as ruled. 20-file aggregate re-banked 8456f3c3de17fd8d96772a07d1d64d8a.
-GATE 3: DONE-M2A-GATE3CORE 0 at 12:23:38Z, probe rc=0 md5 cf42c29e, clause-fail-lines=0, verdict-pass-line=1, M2A STATEIO PROBE PASS (clause failures 0); one SIO RESTORE FAIL diagnostic (branch=read cf_delta=1) as designed.
-GATE 2: VERDICT PASS (frozen g352_parity.py). Byte-identity contract exact: pinned 8c14097c and unset 5994c3dc, ctl==cand0==cand1, all census clauses PASS. PREMISE ANOMALY (banked, disclosed, corrects my own GO wording): the full-ON arm's CTL side oscillates across boots between two attractors - comparator binary c82edaadb889 with env {} gave c9f9a30bb8b8a3aa (R1), 3ed1fef76760fe91 (R2), c9f9a30bb8b8a3aa (R3); the CANDIDATE side is stable at 3ed1fef76760fe91 across three different §352 binaries (ee839717, 73fe76f9, d7f0aa50). So the R2 full-ON ctl==cand identity was a favorable attractor draw, not a law; the frozen instrument scores the full arm census-only and PASSes. Baseline full-ON posture is boot-nondeterministic on the comparator; §352 byte-identity (STATE_IO OFF vs comparator, pinned+unset) is exact and unaffected. Future gate wording will state full-ON as census-only + candidate-side stability, not ctl identity.
-GATE 4 GO issued on the same frozen pair d7f0aa50/cf42c29e at 43775f79, §352+§353+§354+§358 clauses and bars verbatim, r3-board archive current (23 files + MANIFEST.md5).
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

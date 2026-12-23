@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§415 → §391`)
+> Entries on this page: **25** (`§416 → §392`)
 
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-416 label=§416 -->
+<a id="entry-416"></a>
+## §416 — Stage M5-B (§356) CONTRACT banked verbatim pre-dispatch (Owner GO e518)
+
+Betelgeuse L3-resident INT8 tap-driven lookahead + tail residency hint - PHASE-1 ORACLE UPPER-BOUND MICRO-PROBE FIRST, exp/ branch, kill bar >= +5.0 pct net C4 decode on pp2x2
+
+BASE origin/hydragen-v2 @ af06395f (M2-C certified). BRANCH exp/m5b-lookahead-probe-356 (exp/ = gated research probe; kept exp/ if killed; promoted only if Phase 2 clears >=+5.0 pct C4 kill bar). Worktree C:/DevOps/HydraGen/m5b. Worker local hermes qwen3.8-flash-next-iq3_s xhigh (drift-check host config; NEVER bazzite/opencode2 for this contract). Rig /var/tmp/hydragen-m5b + build, /var/tmp/m5b-logs, /var/tmp/opt356, slugs g356-*, R1 quiesce + bench.lock + boot-id breaker 42ceeb65 + 260W/1650MHz clamp + one-more-power-death stop. Bank-then-arm: this contract on dev BEFORE dispatch; worker stages + HOLDS for ARM GO.
+PREMISES (Architect source-verified @ af06395f): legacy RouterLookahead (expert_source.hpp:307-374, .cpp:3084-3260) warms file-tier pages only - ArenaExpertSource::warms() FALSE so it no-ops on default arena; CompositionHook::set_tap_layers()/tap_dev_ (composition.cpp:1119,:3568-3599) already writes DFlash2 residual taps without altering arithmetic; plan_adapt_law (residency_service.cpp:333-470) ranks victims/candidates purely reactively (adapt_law=1 decay=0.97 floor=2.0 gain=1.5 cadence=1); core_test has --m5a-pingpong-probe/--m5a-parity (:6197,:8813-8855) ctx=8192 288 timed windows pp2x2+u4.
+TWO-PHASE ORACLE-FIRST (don't-tax kill ladder): Phase 1 measures 100 pct-accurate zero-compute ORACLE ceiling (mode=arena default): (i) L3 CPU prefetch of next-layer CPU-miss blobs + (ii) ResidencyService lookahead hints (victim protect + bounded promotion within max_swaps_per_epoch=400). If NO oracle arm reaches >=+5.0 pct net C4 decode on pp2x2 (ratio >=1.050), KILL GATE FIRES AT PHASE 1 - zero MLP training spend. Phase 2 (real <=9 MiB L3-resident INT8 2-layer MLP on L25/L35 tap_dev_, held-out prompts) ONLY if Phase 1 clears with n=3 confirmation.
+AUTHORIZED 5-FILE SET: residency_service.hpp/.cpp, composition.hpp/.cpp, hydragen_v2_core_test.cpp. FORBIDDEN zero edits: hydragen_v2_serve.cpp, expert_source.cpp, kernels/*, prefill/*, server.py, all legacy Strata (generate/verify/dflash2/mtp/strata_engine).
+SPEC: (a) ResidencyService LookaheadHint hook default-null: protect_mask (no-evict for predicted upcoming-window routings in [hint_layer_lo,hi]) + boost_score (bounded bonus ~adapt_gain+adapt_floor to predicted non-resident, still bounded by 400-swap budget + size-class legality); default-null = exact shipped path zero extra alloc; counters hints_received/victims_protected/bonus_promoted + per-layer hit rates (overall + L42-47 tail). (b) CompositionHook optional CPU-prefetch callback default-nullptr: prefetch predicted next-layer CPU-miss blobs (host_res<0) via blob_stable into L3 with _mm_prefetch T0/T1 on dedicated aux_cpus helper thread (never GPU launch thread, never the 11 MoE pool threads); counters l3_prefetched_blobs/l3_prefetch_bytes_mib/l3_prefetch_skipped; nullptr = zero overhead zero threads. (c) CLI: unit [m5b lookahead] (protection, bounded promotion, zero plan_rejects, default-OFF no-op identity); --m5b-parity non-vacuous (NEVER disjoint stream IDs) 256/256 exact tokens + logits 0.000e+00 base vs every oracle arm; --m5b-lookahead-probe reuses exact §350 4-stream ctx=8192 288-window adapt_law=1 gpu_topk=1 pp2x2 (+u4 diagnostic), ground-truth routed trace captured/replayed OUTSIDE timed windows, one arm per process: base / l3 / res-tail (L42-47 only, matching L25/L35 tap reach) / res-all (48 layers, absolute residency upper bound) / both; base+both on u4.
+GATES: G1 fast gate1_run.sh --base-ref af06395f PASS ~2.1 min (slow_kernel skipped, zero kernel edits), failing set exact {ple_parity, cuda_spill_guard}, unit PASS, zero forbidden edits, hydragen_v2_serve .text/.rodata byte-identical to af06395f. G2 non-vacuous bit-exact parity all 5 arms 256/256 + 0.000e+00 + zero NaN/IMA/leaks/spin. G3 Step 3a 1-pair preview pp2x2 (all 5 arms + u4 base/both): hard mechanism bindings per arm (plan_rejects==0, adapt_law==1, live_slots equal across arms, l3_prefetched_blobs>0 on l3/both, victims_protected+bonus_promoted>0 on res arms, zero leaks/NaN/IMA/spin); DECISION: ANY arm ratio >=1.040 -> n=3 paired confirmation, binding kill bar MEDIAN >=1.050 AND all 3 pairs >=1.030 -> PASS authorizes Phase 2; ALL four oracle arms <1.040 -> full telemetry report -> KILL-AND-BANK ruling, straight to Stage M6 v0.1.0 cut. NEVER merge exp/m5b-lookahead-probe-356 in Phase 1. Counter 266.
+
+<!-- entry:end -->
 
 ---
 
@@ -352,21 +369,5 @@ PROJECTIONS (§389 per-test times, not T1 measurements): G3 130-150 s (Pass A 45
 
 ---
 
-<!-- entry:start id=entry-391 label=§391 -->
-<a id="entry-391"></a>
-## §391 — T1 (§354) PRE-ARM amendment per Architect ruling on the three boarded items
-
-G2 full bar restated 480->850 s; G3 fast bar KEPT 180 s with Pass A/B partition law clarified + native_expert_parity sharded; label law honest-documented. Banked pre-ARM, nothing measured under any bar yet
-
-STATE AT BOARDING: tip 8d813721b2b5102b3a6aab17cc0fa49a540ded86, 6 files inside the authorized 10, G1 purity PASS (serve .text 769e36cad28709d1fb0bb8680cef3009 .rodata 83cac75b9231a1b7fe618bc5d910fd05; core_test .text 5b776262c97234dd80c01481f6f69e01 .rodata 845745acf0dd4c69bdeb15b004c589b5; 22/22 archive members byte-identical), census 276 = 118 gpu XOR 158 cpu, 0 unlabeled, 16 slow_kernel, coverage unchanged (61 pairs / 6 format groups / 10 variant postures). Staged t1_g2_full.sh 6a564c3ebe2d3c95aeae9cb4c505a1ad, t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264. Baseline arithmetic from §389 logs: 1052 s = passA 1013.1 + passB 39.5; slow families 851.5 s serial.
-RULING 1 (G2 wall bar): APPROVE option (a) - restate --full-slow-kernel wall <= 480 s to <= 850 s PRE-ARM (strictly below 1052 s baseline, zero coverage dropped, no -j 2 slow_kernel contention). With Ruling 2, G2 expected well under 750 s.
-RULING 2 (G3): KEEP <= 180 s verbatim; RECLASSIFY ~75 tiny synthetic CUDA parity tests into parallel Pass B -j 8. CLARIFIED PARTITION LAW (document in engine/CMakeLists.txt + report-t1.md): Pass A serial-exclusive = cudaMemGetInfo callers (incl conversation_copy_streams_test, expert_cache_segmented_test), real-model loaders, large-VRAM allocators, hydragen_v2_core_unit, slow_kernel (~50 tests, ~45 s non-slow); Pass B parallel = pure-CPU (pool_determinism, ple_reader_stress, quant_parity) PLUS tiny synthetic CUDA parity tests with zero cudaMemGetInfo and small VRAM footprints proven -j 8 safe across §350-§353. Partition invariant count(A)+count(B)==total, intersection 0 unchanged. SHARDING: 61 native_expert_parity pairs into 6-8 balanced sweeps (~8-10 pairs, ~25-30 s each) so -j 8 wall ~30-35 s; G3 projected 85-110 s.
-RULING 3 (native_expert_parity label): keep in Pass B under the clarified law (zero cudaMemGetInfo, tiny synthetic allocations, contention-free in Pass B across §350-§353); document honestly in CMakeLists + report-t1.md that it calls cudaMalloc/cudaMemcpy and is Pass B because -j 8-safe, NOT because CUDA-free.
-PROCESS: worker updates label lists + sharding strictly within the same 6 files, re-verifies G1 purity (0 production diff), re-banks tip + driver md5s + this amendment, then Coordination issues ARM GO for G2 and G3 under R1 quiesce + ~/g9/bench.lock. Counter 241.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
