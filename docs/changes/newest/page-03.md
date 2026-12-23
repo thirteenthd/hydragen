@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§548 → §524`)
+> Entries on this page: **25** (`§549 → §525`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-549 label=§549 -->
+<a id="entry-549"></a>
+## §549 — M9-A CORRECTNESS-ONLY MERGE LANDED, COORD-VERIFIED FROM ORIGIN (merge-chain worker ctx_bf6f84243bca succeeded, released)
+
+**main 664e667f -> b076e9790936b353930c0c480be6eb35409dd1b5** (--no-ff merge of feat/m9a-correctness-v020-373 tip 222c9bee = 8 cherry-picked correctness commits D0 0d2d0595, D7 5237ee81, A-GI c51e629b+34ad7ee5+d1c7ae78, ITEM 1c bc4103ab+2424c3ad+9bd88794 + report 144782cf/222c9bee with archived-levers note). COORD VERIFICATION: git diff 664e667f..origin/main engine-side banned-symbol scan = ZERO hits (HG_M9A_PF_CHUNK/GDN_FUSE/TTFT_OPT, gdn_wab, bulk_close_buffers_only, tier_restore_deferred, df_taps_cap, f32_to_f16_bf16_bulk, v2_ckpt_block_fits, test_m9a_ckpt_free_reuse, ck_bulk_end_pending); 10 files +1007/-41; origin lane branch gone, exp/m9a-prefill-levers @ 94f18e55 kept; bundle C:/DevOps/HydraGen-archive/548-prune/m9a-lane-548.bundle 43,254,989 B on disk; m9a worktree removed, m9a-corr kept on main. Re-gates strict zero-fail on 222c9bee: W1-Rel rc=0; ms01 T=16 canonical build WINDOW_MAX_T=16 asserted serve md5 03eb36fa07b97457642df07bee22fff8; G1 exact set {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 8/8 banks 8c14097c/5994c3dc PASS. ms01 hydragen-sync180 ff-synced to b076e979. INCIDENT disclosed and clean: first chain launch fetched range bundle with HEAD refspec (range bundles do not carry HEAD) -> tree stayed 664e667f and ninja began building main bytes; killed, wiped build dir, added fetch + tip-equality asserts (expected 222c9bee), re-ran; ALL reported gate results from corrected run only, no GPU leg on wrong bytes. main now carries D0 UAF fix + A-GI producer fix + hg_query_take sweep + ExpertCache six-site consume = shipped-defect fixes live. NEXT: M9-B (Card 4) pre-registration table to Architect. Counter 398.
+
+<!-- entry:end -->
 
 ---
 
@@ -282,18 +292,5 @@ NEXT: Architect line-by-line review GO -> live-arms dispatch (frozen fc2d1fc7, B
 
 ---
 
-<!-- entry:start id=entry-524 label=§524 -->
-<a id="entry-524"></a>
-## §524 — M8 GATE APPROVED + EXECUTION STARTED
-
-pre-reg table GO with 3 locked refinements; S1 use-after-free coord-confirmed at 664e667f; worktree m8 + feat/m8-dflash2-v020-372 @ 664e667f; offline-impl dispatch ctx_4eb3db60b59f / task_23e74078ec4b
-
-REFINEMENTS LOCKED VERBATIM (msg_27b83ed5f5b6): (1) authorized set += engine/src/hydragen/hydragen_v2_core_test.cpp ([m8 s2_commit_graph]/[m8 s3_lookahead_kv] unit tests) + engine/include/hydragen/hg_env.hpp (HG_M8_COMMIT_GRAPH / HG_M8_LOOKAHEAD_KV / HG_M8_SPECPILOT_SOLO toggles, default OFF, ONE binary measures B0/S2/S3/S4/S1); Architect-verified 664e667f anchors composition.cpp:1302, hydragen_serve.cpp:560/3122/3214/3269/3569/4021/4365, dflash2_drafter.cpp:320-352. (2) CRITICAL LIVE BUG: dflash2_drafter.cpp:337 cudaFree(dv) BEFORE dvocab_=dv at :338 = use-after-free in sk::df2_topk at :473 + double-free in close() ~:138 - COORD INDEPENDENTLY CONFIRMED via git show 664e667f; fix mandated standalone BEFORE any S1 A/B (free dv only on error unwind or close()). (3) kill-bar refined: combined M8 auto-pass >= +10 pct vs B0 (stretch >= +16 pct / 82 tok/s); clean-but-<+10 pct = escalate with ms/cycle/draft_ms/commit_ms/mean_acc breakdown, do NOT silently drop a clean win; per-sub-item drop on parity fail OR >1 pct C1 regression OR <+0.5% net with no correctness gain; S1 default-ON rule confirmed verbatim. HOLD at final clause tables + breakdown for Architect line-by-line review before ANY merge to main.
-DISPATCH 1 (offline impl, spec m8_impl_spec.md): D0 S1 cudaFree fix (standalone commit); D1 hg_env toggles; D2 S2 graphed commit_speculative (108-node GDN graph per spec_k, mapped-pinned n_keep, skip rollback when n_keep==spec_k); D3 S3 lookahead KV page (preserve seal_page slot_gen §352, basin_spill, end_slot leak==0); D4 S4 sp_W_solo re-seed (table banked); D5 S1 --draft-vocab exposure no default flip; D6 unit tests bit-exact 0.000e+00 across n_keep=1..spec_k + 64-tok page boundaries; D7 residue sweep composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments (bulk_prefill/core_test/v2_kernels comments deferred M9-A). BARS: Windows suites failure-set parity vs 664e667f control; ms01 BUILD-ONLY H0 at 664e667f (/var/tmp/hydragen-m8/build-m8-tests) + branch build (build-m8c-tests), md5s banked, G1 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity proof vs H0 binary; report-m8-dflash2.md. NO GPU arms this dispatch. Counter 373.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

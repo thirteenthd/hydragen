@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§397 → §373`)
+> Entries on this page: **25** (`§398 → §374`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-398 label=§398 -->
+<a id="entry-398"></a>
+## §398 — M2-C (§355) Gate 2
+
+PARITY PASS verbatim (pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1 vs fresh 5afb601e comparator; host_experts one mode=arena all-zero line on CAND absent on CTL; refused/leaks/spin 0); worker's census scorer two premise defects ruled SCORER-DEFECT CORRECTION per §393 precedent (Architect, pre-re-score): read-only re-score of frozen logs, zero GPU, no G2 re-arm
+
+(A) basinkv zero-want dict over-bound config defaults hot_tok=16384/spill_after=24576 which hydragen_v2_serve.cpp prints even at on=0 (certified §353 cand log /var/tmp/m2b-logs/logs/m_cand0_pin.err prints identically); §372 verbatim binds only on=0 pages_spilled=0 leaks=0 - all PASS every arm. Fix: drop the two config defaults, keep on=0 + all dynamic/leak counters strictly 0.
+(B) state_io whole-line identity impossible by construction: line carries live-measured ck_save_ms even at on=0, varies per boot (this arm 33.5-22.6; §353 logs 31.6 cand vs 32.7 ctl). Fix: mask ck_save_ms, strictly assert on=0 + every state_io counter field == 0 across all 8 arms (all 0 measured).
+SEQUENCE (binding): amend g355_parity_check.py scorer-only, mail new md5 + sha256 freeze manifest of the frozen G2 logs, Coordination banks, read-only re-score confirms rc=0, then ARM GO G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3) and G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576) under R1 quiesce + bench.lock. Parity binding evidence already proved verbatim; production clean throughout; boot 42ceeb65. Counter 248.
+
+<!-- entry:end -->
 
 ---
 
@@ -384,21 +398,5 @@ PROCESS (bank-then-arm, §352 precedent): worker implements fix + counter + prob
 
 ---
 
-<!-- entry:start id=entry-373-2 label=§373 -->
-<a id="entry-373-2"></a>
-## §373 — 353 M2-B bank-then-arm checkpoint
-
-implementation complete + unit PASS + harness staged (AGG-ARMED a463fa05 independently reproduced); Architect CONCUR on the (a) spill-trigger amendment and (d)/(e)/(f) scorer mappings; Round-1 ARM GO issued
-
-WORKER CHECKPOINT (ctx_7d5c9dd143e2): branch feat/m2b-basinkv-353 chain 3a5abea0 -> ceefd3f3 (13 files +1404/-44, exactly the authorized set; worker mail omitted 1582166a - corrected to full chain ceefd3f3 -> dc07458d -> 1582166a -> 15d2dac3) -> dc07458d (component-major offset law fix, test-only) -> 1582166a -> 15d2dac3 (negative-encoding clause (g), test-only). Rig /var/tmp/hydragen-m2b @ 15d2dac3 BUILD-RC=0 [150/150]; binaries VERIFIED by Coordination: serve e639d2b352fe81e85c2041b6e22d350b / core_test 4bb4072a7a1d12fbb456920e52e5cde3; unit 18:35:18Z QUIESCE OK + '== unit: PASS (0 failures) ==' UNIT-RC=0. Harness staged /var/tmp/m2b-logs MANIFEST-g353-harness.md5 15 entries; AGG-ARMED a463fa05d004802a3591a4ddd617633b reproduced by Coordination as md5 of sorted hash column; AGG-STAGING 927d25114cbd23f66f049455ff50be3f. bench.lock intentionally released for the hold (worker), re-acquisition ordered at gate start.
-(a) SPILL-TRIGGER AMENDMENT (Architect-ruled, PRE-ARM, amends §372 implementation line verbatim): spill iff n_logical * page_tokens > HYDRAGEN_V2_BASINKV_SPILL_AFTER; the card_free < 768 MiB pressure escape is REMOVED. Rationale (Architect verified at source on 15d2dac3): at TIER_MIB=6394 on 12 GB, card_free routinely < 768 MiB during normal opt298 traffic, so a pressure escape would silently push short Arm B streams onto PCIe reads the bars do not price; VRAM pressure stays with pool LRU/eviction + P3 guard. No gate outcome changes (Arm B bk streams < 24K tokens never spill; 128K needle spills via spill_after). DISCLOSURE: a stale 768 MiB comment remains above main() env parsing in hydragen_v2_serve.cpp - cosmetic, DO NOT edit or rebuild; staged 15d2dac3 binaries + AGG a463fa05 stay frozen.
-(d)/(e)/(f) SCORER MAPPINGS CONFIRMED (Coordination, Architect CONCUR): live_slots >= 3,700 scored as expert_slots from v2 serve geometry at tier 6394 (~3,790 projected) with boot-line expert cache slots captured alongside; needle battery 12 legs 18,28,...,128k depth 50 one leg per length, 12/12 FOUND binding, 128k leg server-reported prompt_tokens >= 120,000; Gate 2 comparator rebuilt at 3a5abea0 with basinkv-string purity count 0 (state_io strings expected present), N4 census clause CAND exactly one all-zero basinkv line / CTL none.
-RIG BUILD LAW (banked): m2b configure requires -DHYDRAGEN_V2_KERNELS=ON and -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc - without them CMake silently skips the CUDA kernel libraries and failure surfaces only as link error (collect2, strata::kernels::native_*). Pinned in /var/tmp/m2b_build.sh md5 26e0da498fc5d1718f33fc38cf8dc7da.
-ROUND-1 ARM GO (issued this section): order Gate 1 (two-pass ctest, failing set EXACTLY {#142,#338}) -> Gate 3 core probe (3.1/3.2/3.3) -> buildctl (3a5abea0 comparator) -> Gate 2 parity -> Gate 4 board (g353r1-ctl BASINKV unset / g353r1-bk BASINKV=1 opt298 waves 1,4 + g353r1-needle BASINKV=1 SKIP_BENCH waves 1; churn pair and park-du dropped per §372). All Gates 1-4 bars verbatim from §372. R1 quiesce before every launch, boot-id breaker 1ff9ca65, clamp untouched, lock re-acquired at gate start. Hard-stop on any binding FAIL or premise anomaly; archive before re-run.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

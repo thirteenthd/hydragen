@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§472 → §448`)
+> Entries on this page: **25** (`§473 → §449`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-473 label=§473 -->
+<a id="entry-473"></a>
+## §473 — Part 1 LANDED
+
+locked v0.1.0 agentic baseline published on hydragen-v2 at 5214f491 (docs-only 3 files 115+/12-); Tester correction banked - refusals_503 grand total 4,392 (4k 2,722 + 8k 910 + 16k 758 + 32k 2), NOT the 4,492 quoted in the §472 GO handoff text; 4k SLO 0 of 30 cells
+
+Tester verbatim tables received (msg_d612b9debab1, re-verified 2026-12-18 against 30 matrix summary JSONs on ms01). README: honest measured summary + quick-start now --prefill-chunk 7168 + --vram-reserve-mib 1536 (certified 12 GB posture) + note that v0.1.0 default 16 caps prefill ~124 tok/s. BENCHMARKS.md: full locked tables (4k C1..16 medians, 8k/16k all arms, 32k fixed C1/C2 partial), SLO verdict (PASS only growth-8k-C1 18.9/1.90s/28.6ms and growth-16k-C1 21.9/1.92s/28.2ms via prefix-cache reuse; knee C=1), refusal breakdown by cell with 429=0 everywhere, warm-cold deltas, canaries (4k 100pct every C; 128k=0.20 RECLASSIFIED as KV-pool exhaustion at 78,848/130,880 tokens not recall collapse; in-cell needle dips = workload artifact tool-instruction-after-ask), degeneracy empty=0 everywhere, 4k invariance 2/64 divergent 0.969, Known v0.1.0 Limits section pointing at v0.2.0 M9-S fixes, reproduction paths (20261218-054834_v010-baseline-4k-honest + 20261218-084106_v010-baseline-8k-128k-honest partial; superseded 20261218-025730 not citable). Provenance line: bd3bc573 + suite fixes 5d0220e7 (PR #5) + 1dcc2917 (PR #6), binary 8030f9c4257dfbee466d66f5732e594c, seed 1234, zero HG_*. Part 2 M9-S worker ctx_785b3a5b4ab0 in flight on feat/v020-stability-m9s-365. Counter 323.
+
+<!-- entry:end -->
 
 ---
 
@@ -348,21 +360,5 @@ GATES (worker local, offline, ZERO GPU load): W1-Rel clean Release+AVX2 build in
 
 ---
 
-<!-- entry:start id=entry-448 label=§448 -->
-<a id="entry-448"></a>
-## §448 — M6-Win3 (§360) LIVE RTX 3090 VERIFICATION PASS (Architect, SHA256-pinned exes 39ef9cdb..a5cd / 959795b7..6551; Strata
-
-8080 restored loaded=true): tier-keep auto-sizing + P-core affinity CERTIFIED; feat/m6-v010-release-357 @ 69204c61 now v0.1.0-rc; §447 stderr parity QUESTION RESOLVED by Architect ruling; holding for owner decision on Item 1
-
-LIVE --unit: PASS 0 failures incl [m6win3 tier_keep+pool_affinity] ok, clean stderr.
-ARM 1 ALL-ON NO DRAFTER: pool log workers=11 affinity=auto hybrid=1 (p=8 e=12); tier keep ask 16299 MiB (auto); PRIME borrow 2083/8352 slots (6269 warm kept, tier hits 6269 vs 2288, refill 118.0 ms vs 630.4 ms); 768-row borrow 303-317 slots refill 1.8-1.9 ms vs 497 ms (265x); PRIME 1371.9 tok/s (5744 vs 6733 ms); C=1 42.0 tok/s (+11.7 pct vs e5e90501, +46.3 pct vs 13cf4f4a); C=4 fleet 59.4 agg_dec 64.8 (+10.0 pct vs e5e90501, +48.6 pct vs 13cf4f4a) wall 17.24 s avg_ttft 4968 ms (-21 pct vs Strata 6309); residency host total 464.6 ms (was 1400.8, 3x); DEC_GRAPH 4/26736 0 fail; pingpong capture_serial 1/220; canary 1/1+4/4 leaks 0 refusals 0.
-ARM 2 ALL-ON + NATIVE DFLASH2 (zero workarounds): PRIME 1488.1 tok/s (+24.9 pct); C=1 51.4 tok/s (wall 6.35 s ttft 1371 vs 2536 ms); C=4 fleet 59.0 (+28.8 pct vs e5e90501, +63.9 pct vs 13cf4f4a) agg_dec 64.8 (+26.1/+63.2 - ZERO C=4 penalty from enabling DFlash2) wall 17.35 s avg_ttft 5164 ms (-44.1 pct vs 9235); 768-row refill 2.0-3.1 ms vs 507; residency host total 446.2 ms vs 3349.7 (7.5x); DEC_GRAPH 4/13248 SPEC_GRAPH 3/6048 pingpong 1/214 0 failures; canary 1/1+4/4 leaks 0.
-ARCHITECT RULING (§447 parity question): M6-B2 parity hashes ONLY stdout generated outputs (m_cand*_*.out); diagnostic stderr (m_cand*_*.err) already carries additive startup lines from M2-A/M2-B/M2-C/M6 without affecting stdout hashes. The hydragen v2 pool startup stderr line STAYS - zero Phase-B M6-B2 impact.
-MEANING: cumulative Windows-path gain vs 13cf4f4a pre-M6-Win2: C=4 fleet +63.9 pct with DFlash2, TTFT -44 pct, residency host 7.5x. Branch certified as v0.1.0-rc pending: (a) owner Item 1 decision, (b) ms01 repair -> M6-B1/B2/B3 Linux merge gates -> merge + tag v0.1.0. Producer: Architect (measured on this box). Counter 298.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

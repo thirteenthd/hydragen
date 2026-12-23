@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§598 → §574`)
+> Entries on this page: **25** (`§599 → §575`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-599 label=§599 -->
+<a id="entry-599"></a>
+## §599 — 2026-12-23, DOCS-ONLY ROADMAP BANK: Expanded v0.4.0 roadmap (M13 -> M16) with M16 Intra-Window DFlash2/MTP -> ngram Tail Chaining & Dynamic 4-Ring SpecPilot (C=1..3 -> C>=4 Ping-Pong Handoff) (Architect handoff msg_ca596c01b954)
+
+Docs-only planning update on `origin/dev/campaign-ledger` (ZERO touches to `main @ v0.3.0` `d3aa7da3` or live `ms01:8080` `hydragen.service`). Expanded `doc/designs/v040-throughput-latency-roadmap.md` (`M13 -> M16`, Item #17) per owner approval with **M16 — Intra-Window `DFlash2`/MTP -> `ngram` Tail Chaining & Dynamic `SpecPilot` (`C=1..3` -> `C>=4` Ping-Pong Handoff)**: (1) **Intra-Window Neural -> Suffix Tail Chaining** (`hybrid_drafter_adapter.{hpp,cpp}`, `HG_HYBRID_LOOKUP_CHAIN=1`), querying `NgramSuffixAdapter` over `[committed_tail || m_0 .. m_{k_neural-1}]` (`>= HG_HYBRID_CHAIN_MIN_MATCH=3`) whenever `Dflash2Adapter` (truncated by confidence / `SpecPilot` after `1 <= k_neural < max_draft` tokens) or a future built-in `1-3`-token `MtpAdapter` leaves verify-window headroom, appending up to `max_draft - k_neural` zero-cost suffix tokens (`prob = 1.0f`) onto the tail of the same verify window; (2) **Dynamic 4-Ring `SpecPilot`** (`drafter_adapter.hpp`, `hydragen_serve.cpp`), replacing `run_spec_window_multi`'s static `slot_id < 4` ring index with a dynamic `4`-ring LRU mapper across all slots `0..15` (and all `16` slots at `0 B` VRAM under `ngram`) and using `SpecPilotScheduler` (`W_solo` / `W_multi` EWMA cost pricing + `sp_cool` cooldown) to eliminate `C=1` low-acceptance prose over-drafting (`>= 99%` of `--drafter none` floor while keeping `105+ tok/s` on code/JSON), accelerate the un-overlapped `C=2..3` concurrency gap (`>= +15%` on code/assistant workloads), and hand `C >= 4` (`min_t=4`) cleanly over to `2-Lane Ping-Pong` (backed on `12 GB` by `M14`'s `~0.5-1.5 GiB` quantized KV VRAM savings). Counter 447.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ Implemented v0.2.1 F1-F5 on feat/v021-post-bench-fixes (cut from origin/main @ 7
 
 ---
 
-<!-- entry:start id=entry-574 label=§574 -->
-<a id="entry-574"></a>
-## §574 — HYDRAGEN v0.2.0 RELEASED & TAGGED ON origin/main (Architect final sign-off msg_7ad26da724ff)
-
---no-ff merge feat/v020-release-cut (ab945ad5) -> main @ f83fbc4f1e0a1490928c439ff348797f53e7da0c; annotated tag v0.2.0 (tag obj 18ad23cc928bb6cf2e7f37b6f1c2c9c1637497df -> commit f83fbc4f1e0a1490928c439ff348797f53e7da0c) created & pushed to origin (carrying gated Linux T=16 hydragen_serve md5 35381b887c1f6bc529dfbca0f0d84610 / sha256 308441bfa0546a7e671333f13e030c679413ee41450249d2ba96a2a002478c0b and Windows W1-Rel hydragen_serve.exe md5 3eb009adf305ca9f876e12d954702961). Post-tag roadmap fold onto main @ 7f463637350410f4be6d97bb2e895b55d36d9858 (doc/designs/{v020-throughput-roadmap,v021-post-bench-fixes,v030-modular-architecture,v040-throughput-latency-roadmap}.md pushed to origin/main, keeping tag v0.2.0 strictly pinned at audited release merge f83fbc4f). ms01 ~/hydragen-sync180 fast-forwarded to 7f463637 (v0.2.0-1-g7f463637) with tag v0.2.0; archive bundle C:/DevOps/HydraGen-archive/574-prune/v020-release-574.bundle (13,161 B); feat/v020-release-cut deleted (origin+local) and v020 worktree removed. Counter 423.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)

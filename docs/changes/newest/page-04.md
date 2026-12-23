@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§523 → §499`)
+> Entries on this page: **25** (`§524 → §500`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-524 label=§524 -->
+<a id="entry-524"></a>
+## §524 — M8 GATE APPROVED + EXECUTION STARTED
+
+pre-reg table GO with 3 locked refinements; S1 use-after-free coord-confirmed at 664e667f; worktree m8 + feat/m8-dflash2-v020-372 @ 664e667f; offline-impl dispatch ctx_4eb3db60b59f / task_23e74078ec4b
+
+REFINEMENTS LOCKED VERBATIM (msg_27b83ed5f5b6): (1) authorized set += engine/src/hydragen/hydragen_v2_core_test.cpp ([m8 s2_commit_graph]/[m8 s3_lookahead_kv] unit tests) + engine/include/hydragen/hg_env.hpp (HG_M8_COMMIT_GRAPH / HG_M8_LOOKAHEAD_KV / HG_M8_SPECPILOT_SOLO toggles, default OFF, ONE binary measures B0/S2/S3/S4/S1); Architect-verified 664e667f anchors composition.cpp:1302, hydragen_serve.cpp:560/3122/3214/3269/3569/4021/4365, dflash2_drafter.cpp:320-352. (2) CRITICAL LIVE BUG: dflash2_drafter.cpp:337 cudaFree(dv) BEFORE dvocab_=dv at :338 = use-after-free in sk::df2_topk at :473 + double-free in close() ~:138 - COORD INDEPENDENTLY CONFIRMED via git show 664e667f; fix mandated standalone BEFORE any S1 A/B (free dv only on error unwind or close()). (3) kill-bar refined: combined M8 auto-pass >= +10 pct vs B0 (stretch >= +16 pct / 82 tok/s); clean-but-<+10 pct = escalate with ms/cycle/draft_ms/commit_ms/mean_acc breakdown, do NOT silently drop a clean win; per-sub-item drop on parity fail OR >1 pct C1 regression OR <+0.5% net with no correctness gain; S1 default-ON rule confirmed verbatim. HOLD at final clause tables + breakdown for Architect line-by-line review before ANY merge to main.
+DISPATCH 1 (offline impl, spec m8_impl_spec.md): D0 S1 cudaFree fix (standalone commit); D1 hg_env toggles; D2 S2 graphed commit_speculative (108-node GDN graph per spec_k, mapped-pinned n_keep, skip rollback when n_keep==spec_k); D3 S3 lookahead KV page (preserve seal_page slot_gen §352, basin_spill, end_slot leak==0); D4 S4 sp_W_solo re-seed (table banked); D5 S1 --draft-vocab exposure no default flip; D6 unit tests bit-exact 0.000e+00 across n_keep=1..spec_k + 64-tok page boundaries; D7 residue sweep composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + composition.hpp/dflash2_drafter.hpp comments (bulk_prefill/core_test/v2_kernels comments deferred M9-A). BARS: Windows suites failure-set parity vs 664e667f control; ms01 BUILD-ONLY H0 at 664e667f (/var/tmp/hydragen-m8/build-m8-tests) + branch build (build-m8c-tests), md5s banked, G1 failing set == {cuda_spill_guard, ple_parity}; toggle-off identity proof vs H0 binary; report-m8-dflash2.md. NO GPU arms this dispatch. Counter 373.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,15 +323,5 @@ Architect root cause (msg_ca87233d0ce8), coord-verified verbatim on ms01: the §
 
 ---
 
-<!-- entry:start id=entry-499 label=§499 -->
-<a id="entry-499"></a>
-## §499 — §498 FIX LANDED (4f87526e) + G1 PASS, but G2 PARITY FAILS on the fix build; coord PROVENANCE finding refutes the worker's corrupted-bank theory; Architect ruling requested; smoke unrun
-
-Fix worker ctx_57f2f750c181 landed the §498 surgical fix (4f87526e: evict_cached ++slot_gen_ on 2->3; alloc_page pass-1 sibling promotion 3->2 post-ensure_group_backed, free_cached_ untouched; regression test in test_m9s_paged_kv_reuse asserting gen bump + pages_hit==0 + census + leaks==0) - implementation coord-verified byte-faithful to the Architect spec; W1-Rel zero new warnings; ms01 rebuild md5s f9fc81560afe7aa9523dd5e92fc89cf8 serve / 650882777ad71b5148644e444f94df1a core_test banked in MD5S.txt (was b983e664/6db39877). G1 PASS (g1-unit-498.log rc 0, 0 FAIL, new test included). G2 HARD STOP: new binary reproduces ITSELF (r1==r2 all 4 legs, n_T 128, 0 errors/NaN, posture PASS) but NOT the banks: pinned 6e8412523ab9839d52b20abef82507733d387ec4f026a7fda3fca0ac5e61c1de / unset 31fe9f295726bce8e51af47fa042f45b5c59957323fa3d381bce7d1dc90ab559 vs banks 8c14097c/5994c3dc; token diff prompt 1 exact, prompts 2-4 from index 33, 63/128 lines. Worker theory 'banks encode the stale-gen corruption' REFUTED BY COORD: banks established §336-B1 flip f5554ec8 (2026-12-08, 'env-unset == 36dfb22a-at-arm-3 8c14097c pinned / 5994c3dc unset') - v0.1.0-lineage family predating Fix 4; every merged tip since reproduced them INCLUDING b983e664 (fix-4 ON) per §480. Therefore the §498 fix moves G2 output on a path where pre-fix behavior was v0.1.0-clean; re-banking would mask the regression class G2 exists to catch. Post-fix census (evidence-g2-498-fail/l_pin-r1.err): prefix cache hits 0 saves 12 evicts 0 pressure_flushes 0; pre-fix g365-parity.out (older script) emits no prefix line so pre-fix hits unrecorded. Both hunks conditional on evict_cached/state-3; pinned leg has state_io OFF, so evict_cached ran in G2 (conv-cache churn, kv_slots_held 6156) and the gen bump moved the stream; exact mechanism (what adoption the bump invalidated vs promotion-hunk allocation-order change) unresolved - ruled by Architect (ask: investigate via 581bdeec rebuild + current-script parity ~15 min, vs re-bank; coord recommends investigate). Disclosed: robust driver re-banked constants-only (.pre498 backup; a62a628e superseded); pressure_flushes 0 across g33/g34/g2 legs CONFIRMS Card 5 stays dropped. Lane tip 76aa4757 (addendum with G1 PASS + G2 FAIL packet). Worker HOLD, no smoke, no merge. Counter 348.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

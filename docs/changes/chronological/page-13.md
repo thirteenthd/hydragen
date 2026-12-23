@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **1** (`§598 → §598`)
+> Entries on this page: **2** (`§598 → §599`)
 
-[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -17,5 +17,15 @@ Completed Stage M11-C Phase 2b surgical two-threshold consensus fixup (1b80c16b6
 
 ---
 
-[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-599 label=§599 -->
+<a id="entry-599"></a>
+## §599 — 2026-12-23, DOCS-ONLY ROADMAP BANK: Expanded v0.4.0 roadmap (M13 -> M16) with M16 Intra-Window DFlash2/MTP -> ngram Tail Chaining & Dynamic 4-Ring SpecPilot (C=1..3 -> C>=4 Ping-Pong Handoff) (Architect handoff msg_ca596c01b954)
+
+Docs-only planning update on `origin/dev/campaign-ledger` (ZERO touches to `main @ v0.3.0` `d3aa7da3` or live `ms01:8080` `hydragen.service`). Expanded `doc/designs/v040-throughput-latency-roadmap.md` (`M13 -> M16`, Item #17) per owner approval with **M16 — Intra-Window `DFlash2`/MTP -> `ngram` Tail Chaining & Dynamic `SpecPilot` (`C=1..3` -> `C>=4` Ping-Pong Handoff)**: (1) **Intra-Window Neural -> Suffix Tail Chaining** (`hybrid_drafter_adapter.{hpp,cpp}`, `HG_HYBRID_LOOKUP_CHAIN=1`), querying `NgramSuffixAdapter` over `[committed_tail || m_0 .. m_{k_neural-1}]` (`>= HG_HYBRID_CHAIN_MIN_MATCH=3`) whenever `Dflash2Adapter` (truncated by confidence / `SpecPilot` after `1 <= k_neural < max_draft` tokens) or a future built-in `1-3`-token `MtpAdapter` leaves verify-window headroom, appending up to `max_draft - k_neural` zero-cost suffix tokens (`prob = 1.0f`) onto the tail of the same verify window; (2) **Dynamic 4-Ring `SpecPilot`** (`drafter_adapter.hpp`, `hydragen_serve.cpp`), replacing `run_spec_window_multi`'s static `slot_id < 4` ring index with a dynamic `4`-ring LRU mapper across all slots `0..15` (and all `16` slots at `0 B` VRAM under `ngram`) and using `SpecPilotScheduler` (`W_solo` / `W_multi` EWMA cost pricing + `sp_cool` cooldown) to eliminate `C=1` low-acceptance prose over-drafting (`>= 99%` of `--drafter none` floor while keeping `105+ tok/s` on code/JSON), accelerate the un-overlapped `C=2..3` concurrency gap (`>= +15%` on code/assistant workloads), and hand `C >= 4` (`min_t=4`) cleanly over to `2-Lane Ping-Pong` (backed on `12 GB` by `M14`'s `~0.5-1.5 GiB` quantized KV VRAM savings). Counter 447.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

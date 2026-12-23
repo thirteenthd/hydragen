@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§573 → §549`)
+> Entries on this page: **25** (`§574 → §550`)
 
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-574 label=§574 -->
+<a id="entry-574"></a>
+## §574 — HYDRAGEN v0.2.0 RELEASED & TAGGED ON origin/main (Architect final sign-off msg_7ad26da724ff)
+
+--no-ff merge feat/v020-release-cut (ab945ad5) -> main @ f83fbc4f1e0a1490928c439ff348797f53e7da0c; annotated tag v0.2.0 (tag obj 18ad23cc928bb6cf2e7f37b6f1c2c9c1637497df -> commit f83fbc4f1e0a1490928c439ff348797f53e7da0c) created & pushed to origin (carrying gated Linux T=16 hydragen_serve md5 35381b887c1f6bc529dfbca0f0d84610 / sha256 308441bfa0546a7e671333f13e030c679413ee41450249d2ba96a2a002478c0b and Windows W1-Rel hydragen_serve.exe md5 3eb009adf305ca9f876e12d954702961). Post-tag roadmap fold onto main @ 7f463637350410f4be6d97bb2e895b55d36d9858 (doc/designs/{v020-throughput-roadmap,v021-post-bench-fixes,v030-modular-architecture,v040-throughput-latency-roadmap}.md pushed to origin/main, keeping tag v0.2.0 strictly pinned at audited release merge f83fbc4f). ms01 ~/hydragen-sync180 fast-forwarded to 7f463637 (v0.2.0-1-g7f463637) with tag v0.2.0; archive bundle C:/DevOps/HydraGen-archive/574-prune/v020-release-574.bundle (13,161 B); feat/v020-release-cut deleted (origin+local) and v020 worktree removed. Counter 423.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ a: source survey on b076e979 before drafting (M9-A lesson applied): basin_kv.hpp
 
 ---
 
-<!-- entry:start id=entry-549 label=§549 -->
-<a id="entry-549"></a>
-## §549 — M9-A CORRECTNESS-ONLY MERGE LANDED, COORD-VERIFIED FROM ORIGIN (merge-chain worker ctx_bf6f84243bca succeeded, released)
-
-**main 664e667f -> b076e9790936b353930c0c480be6eb35409dd1b5** (--no-ff merge of feat/m9a-correctness-v020-373 tip 222c9bee = 8 cherry-picked correctness commits D0 0d2d0595, D7 5237ee81, A-GI c51e629b+34ad7ee5+d1c7ae78, ITEM 1c bc4103ab+2424c3ad+9bd88794 + report 144782cf/222c9bee with archived-levers note). COORD VERIFICATION: git diff 664e667f..origin/main engine-side banned-symbol scan = ZERO hits (HG_M9A_PF_CHUNK/GDN_FUSE/TTFT_OPT, gdn_wab, bulk_close_buffers_only, tier_restore_deferred, df_taps_cap, f32_to_f16_bf16_bulk, v2_ckpt_block_fits, test_m9a_ckpt_free_reuse, ck_bulk_end_pending); 10 files +1007/-41; origin lane branch gone, exp/m9a-prefill-levers @ 94f18e55 kept; bundle C:/DevOps/HydraGen-archive/548-prune/m9a-lane-548.bundle 43,254,989 B on disk; m9a worktree removed, m9a-corr kept on main. Re-gates strict zero-fail on 222c9bee: W1-Rel rc=0; ms01 T=16 canonical build WINDOW_MAX_T=16 asserted serve md5 03eb36fa07b97457642df07bee22fff8; G1 exact set {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 8/8 banks 8c14097c/5994c3dc PASS. ms01 hydragen-sync180 ff-synced to b076e979. INCIDENT disclosed and clean: first chain launch fetched range bundle with HEAD refspec (range bundles do not carry HEAD) -> tree stayed 664e667f and ninja began building main bytes; killed, wiped build dir, added fetch + tip-equality asserts (expected 222c9bee), re-ran; ALL reported gate results from corrected run only, no GPU leg on wrong bytes. main now carries D0 UAF fix + A-GI producer fix + hg_query_take sweep + ExpertCache six-site consume = shipped-defect fixes live. NEXT: M9-B (Card 4) pre-registration table to Architect. Counter 398.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
