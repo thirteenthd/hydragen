@@ -38,6 +38,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 
+#include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/window_limits.hpp"
 
@@ -101,7 +102,6 @@ bool v2_sio_restore_fundable_bytes(int64_t need_bytes, int64_t pool_free_bytes, 
 namespace {
 
 using namespace hydragen;
-using strata::core::kCompiledGeometry;
 
 std::atomic<bool> g_stop_run{false};
 void on_signal(int) { g_stop_run = true; }
@@ -201,7 +201,7 @@ bool takes_value(const std::string& f) {
         "--prefill-until", "--pcie-frac", "--adapt-swaps", "--expert-cache-cpu-order", "--mtp-gguf",
         "--dflash2-gguf", "--draft-conf", "--draft-vocab", "--prompt-cache", "--conversation-cache",
         "--park", "--park-budget", "--park-min-tokens", "--epoch-cache", "--gdn-state", "--expert-profile",
-        "--pack", "--native", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
+        "--pack", "--native", "--gguf", "--ple", "--ple-gguf", "--tokens-file", "--max-new", "--max-tokens",
         "--logits-out", "--threads", "--reserve", "--gpus", "--layer-split", "--vision-engine",
         "--prompt-chunk", "--reserve-vram-mib", "--slot-ckpt-pool", "--dec-batch", "--seed",
         "--vram-reserve-mib", "--eos-ids", "--max-new", "--mtp", "--mtp-gguf", "--spec-min-p",
@@ -220,7 +220,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         auto take = [&](const char* name) { if (v.empty()) { err = std::string(name) + " wants a value"; return false; } return true; };
         if (a == "--serve") continue;
         else if (a == "--pack") { if (!take("--pack")) return false; o.pack_dir = v; i += 1; }
-        else if (a == "--native") { if (!take("--native")) return false; o.native_gguf = v; i += 1; }
+        else if (a == "--native" || a == "--gguf") { if (!take(a.c_str())) return false; o.native_gguf = v; i += 1; }
         else if (a == "--ple" || a == "--ple-gguf") { if (!take("--ple")) return false; o.ple_gguf = v; i += 1; }
         else if (a == "--expert-profile") { if (!take("--expert-profile")) return false; o.expert_profile = v; i += 1; }
         else if (a == "--gdn-state") { if (!take("--gdn-state")) return false; o.gdn_state = v; i += 1; }
@@ -352,7 +352,8 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // a bare token list or a stray positional: serve takes none, so it is noted, not guessed at
         else o.ignored.push_back(a);
     }
-    if (o.pack_dir.empty() || o.native_gguf.empty()) { err = "--pack and --native are required"; return false; }
+    // M10-A2: --pack is optional when --gguf / --native is provided (direct GGUF loading).
+    if (o.native_gguf.empty()) { err = "--gguf (or --native) is required"; return false; }
     if (o.batch < 1) o.batch = 1;
     if (o.batch > (int) strata::kernels::kWindowMaxT) o.batch = (int) strata::kernels::kWindowMaxT;
     if (o.max_context < 512) o.max_context = 512;
@@ -534,6 +535,7 @@ struct Engine {
     CompositionHook hook;
     WideBatchExecutor ex;
     std::vector<Slot> slots;
+    RuntimeGeometry rg{};
     KvPageGeometry geo{};
     int64_t n_qsa = 0;
     std::vector<int64_t> eos_ids;
@@ -3739,7 +3741,7 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.  Stop at the first
     // row whose sample disagrees with the draft: rows 0..j ran on correct inputs, and row j's own sample is
     // the bonus token that replaces the bad draft, so n_keep = j + 1 rows commit.
-    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    const int64_t n_vocab = E.rg.vocab_size;
     std::vector<float> row((size_t) n_vocab), first_row;
     // §346 M4-4A: the GPU Top-64 posture of the parity instrument - the first row's pairs, when the lever is on.
     const bool gtopk = E.hook.gpu_topk_enabled();
@@ -4049,7 +4051,7 @@ int run_spec_window_multi(Engine& E) {
     // ---- verify per stream, in canonical order: read each row's OWN logits and sample with the slot's
     // own sampler and rng - the exact k=1 sampler - so the emitted sequence follows the target model's
     // distribution at every temperature and stays seed-reproducible against the k=1 arm.
-    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    const int64_t n_vocab = E.rg.vocab_size;
     std::vector<float> row((size_t) n_vocab), first_row;
     // §346 M4-4A: the GPU Top-64 posture of the parity instrument - the first row's pairs, when the lever is on.
     const bool gtopk = E.hook.gpu_topk_enabled();
@@ -4168,7 +4170,7 @@ int run_spec_window_multi(Engine& E) {
 bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows,
                          size_t nA, double& ms_out) {
     const double t0 = now_ms();
-    const int L = (int) kCompiledGeometry.n_layers;
+    const int L = (int) E.rg.n_layers;
     const std::vector<CompositionHook::WindowRow> rowsA(wrows.begin(),
                                                         wrows.begin() + (std::ptrdiff_t) nA);
     const std::vector<CompositionHook::WindowRow> rowsB(wrows.begin() + (std::ptrdiff_t) nA,
@@ -4176,6 +4178,8 @@ bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow
     const size_t nB = rowsB.size();
     const StreamDeviceTable tbl{};   // the paged path reads the per-stream tables, not this one
     const cudaStream_t sA = E.ex.stream(), sB = E.pp_stream_b_;
+    // M10-A: async update_pages runs on sA; order sB behind any pending page-table upload without host sync.
+    if (cudaEvent_t tev = E.hook.table_upload_event()) cudaStreamWaitEvent(sB, tev, 0);
 
     if (!E.hook.graph_ready((int) nA) || !E.hook_b.graph_ready((int) nB)) {
         // One serial warmup/capture window.  Lane A captures its (nA, layer) keys on stream A, then lane B
@@ -4656,7 +4660,7 @@ bool run_window(Engine& E) {
         }
     }
 
-    const int64_t n_vocab = kCompiledGeometry.n_vocab;
+    const int64_t n_vocab = E.rg.vocab_size;
     std::vector<float> row((size_t) n_vocab);
     const bool prd = prime_diag();   // §336-C1 (5): the prime breakdown's tail/head spans
     for (size_t wi = 0; wi < wrows.size(); ++wi) {
@@ -4844,8 +4848,18 @@ int main(int argc, char** argv) {
 
     ModelCore::Config mc;
     mc.pack_dir = o.pack_dir;
-    mc.native_shards = {o.native_gguf};
-    if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
+    if (o.pack_dir.empty() && o.ple_gguf.empty()) {
+        try {
+            mc.native_shards = strata::gguf_split_paths(o.native_gguf);
+            if (mc.native_shards.size() > 1) o.ple_gguf = mc.native_shards.back();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERR shard discovery: %s\n", e.what());
+            return 3;
+        }
+    } else {
+        mc.native_shards = {o.native_gguf};
+        if (!o.ple_gguf.empty()) mc.native_shards.push_back(o.ple_gguf);
+    }
     mc.expert_profile = o.expert_profile;
     // §355 M2-C: the host expert tier posture.  HG_HOST_EXPERT_MODE defaults to `arena` - the
     // shipped posture, where the FileExpertSource is never even constructed.  An unknown value REFUSES the
@@ -4915,6 +4929,9 @@ int main(int argc, char** argv) {
         }
     }
     if (!E.mc.open(mc, E.err)) { std::fprintf(stderr, "ERR model load: %s\n", E.err.c_str()); return 3; }
+    E.rg = E.mc.runtime_geometry();
+    const IModelArchAdapter* arch_adapter = E.mc.adapter();
+    if (!arch_adapter) { std::fprintf(stderr, "ERR model load: missing arch adapter\n"); return 3; }
 
     // §343 M4-2: the DFlash2 drafter, opened BEFORE the free-VRAM query and the expert tier, so its ~445 MiB
     // (324 MiB pack blob + 84.5 MiB K/V rings + scratch/logits) is priced into the 12 GB tier budget instead
@@ -4933,7 +4950,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERR drafter load: %s\n", E.err.c_str());
             return 3;
         }
-        if (!E.drafter.bind_native(E.mc.embed(), E.mc.head(), (int64_t) kCompiledGeometry.n_vocab, E.err)) {
+        if (!E.drafter.bind_native(E.mc.embed(), E.mc.head(), E.rg.vocab_size, E.err)) {
             std::fprintf(stderr, "ERR drafter bind: %s\n", E.err.c_str());
             return 3;
         }
@@ -4971,16 +4988,24 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
     }
 
-    E.geo = KvPageGeometry::for_model(kCompiledGeometry, 64, E.err);
-    E.n_qsa = kCompiledGeometry.n_qsa_layers();
+    {
+        const KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.err);
+        if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_spec: %s\n", E.err.c_str()); return 3; }
+        E.geo = KvPageGeometry::from_spec(kv_spec, E.err);
+        if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_geometry: %s\n", E.err.c_str()); return 3; }
+    }
+    E.n_qsa = E.rg.n_kv_layers;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     g_reserve_mib = o.reserve_mib;
     const int64_t reserve = o.reserve_mib * (1 << 20);
     if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::fprintf(stderr, "ERR pool open: %s\n", E.err.c_str()); return 3; }
     if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
-    if (!E.states.open(kCompiledGeometry, E.pool, E.err, o.gdn_state != "fp32"))
-        { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
+    {
+        const StreamStateSpec ss_spec = arch_adapter->stream_state_spec(E.rg, o.gdn_state != "fp32");
+        if (!E.states.open(E.rg, ss_spec, E.pool, E.err))
+            { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
+    }
 
     // §352 M2-A: the StateIOService tier, gated STRICTLY by HG_STATE_IO (default ON since the M6 §436 cut;
     // HG_STATE_IO=0 restores the inert arm exactly).  --park,
@@ -5002,6 +5027,7 @@ int main(int argc, char** argv) {
         sc.host_budget_bytes = host_bytes;
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
+        sc.write_through = hg_park_write_through();
         if (!E.state_io.open(E.geo, sc, E.err))
             { std::fprintf(stderr, "ERR state_io open: %s\n", E.err.c_str()); return 3; }
         std::fprintf(stderr, "hydragen serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
@@ -5216,8 +5242,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERR enable_taps: %s\n", E.err.c_str());
         return 3;
     }
-    std::vector<LayerHook*> hs((size_t) kCompiledGeometry.n_layers, &E.hook);
-    if (!E.ex.open((int) kCompiledGeometry.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
+    std::vector<LayerHook*> hs((size_t) E.rg.n_layers, &E.hook);
+    if (!E.ex.open((int) E.rg.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
+    // M10-A: bind execution stream so update_pages / update_pages_basin use batched async pinned H2D on E.ex.stream().
+    E.hook.set_exec_stream(E.ex.stream());
 
     // §351 (351 M5-A2): the second lane.  M6 (§436) flips HG_PINGPONG to default ON (min_t 4, the g351
     // validated posture); an explicit HG_PINGPONG=0 (env_bool, so =0 really turns it off) restores the arm

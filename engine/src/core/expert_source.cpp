@@ -1490,8 +1490,8 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
             return false;
         }
     }
-    const std::string path = pack_dir + "/experts.bin";
-    if (layout.native && !gguf_.empty() && !std::filesystem::exists(path)) {
+    const std::string path = pack_dir.empty() ? std::string() : (pack_dir + "/experts.bin");
+    if (layout.native && !gguf_.empty() && (pack_dir.empty() || !std::filesystem::exists(path))) {
         // CS-T: no experts.bin - the model's GGUF shards, read in place
         blobs_ = (int64_t) blob_count;
         n_layers_ = n_layers;
@@ -5943,7 +5943,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                              std::string& err, uint64_t max_pinned_bytes,
                              const std::string& shared_arena_file) {
     close();
-    const std::string path = pack_dir + "/experts.bin";
+    const std::string path = pack_dir.empty() ? std::string() : (pack_dir + "/experts.bin");
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
@@ -5953,8 +5953,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const int64_t blob = (int64_t) lay.max_blob;
     const uint64_t want = lay.total;
 
-    // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
-    const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
+    // plan v0.3 P6 + M10-A2: no experts.bin (or direct-GGUF with empty pack_dir) -> straight from GGUF
+    const bool from_gguf = (pack_dir.empty() || !std::ifstream(path, std::ios::binary)) && lay.native &&
+                           !lay.gguf_off.empty() && !gguf_.empty();
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     if (from_gguf) {

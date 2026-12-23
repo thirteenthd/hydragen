@@ -2830,32 +2830,34 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
             if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
-            if (pf_batch_scatter_) {
-                // §335-P2A: the chunk's sealed indexer rows go back in ONE launch per QSA layer (was one per
-                // sealed block: 1,792 launches per 7,168-row chunk, 21,504 per pass).  Same homes, same bytes:
-                // the rows are independent, so the loop's per-block launches and this grid write identical
-                // (slot, row) cells.  b_first/b_last are the loop's b = (pos + 1) / idx_block - 1 at the
-                // chunk's first and last sealed positions.
-                // §347 M3-1: each stream's pooled rows and page table are its own, so the launch is per segment
-                // with the segment's own position window.
-                for (PfSeg& sg : segs) {
-                    const int64_t b_first = (sg.pos0 + sh_.idx_block) / sh_.idx_block - 1;
-                    const int64_t b_last = (sg.pos0 + sg.n) / sh_.idx_block - 1;
-                    if (b_last >= b_first) {
-                        const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
-                        if (!v2k::idx_scatter_batch_f16((const uint16_t*) sg.c->qsa[(size_t) qsa_i].idx_pooled,
-                                                        (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx),
-                                                        sg.c->slot_tab[(size_t) qsa_i], (int) b_first,
-                                                        (int) (b_last - b_first + 1),
-                                                        (int) sh_.idx_dim, (int) rows_per_page, s)) {
-                            err = "bulk: idx_scatter_batch failed"; return false;
+            if (kv_->geometry().comp_active(kCompIdx) && sh_.idx_dim > 0) {
+                if (pf_batch_scatter_) {
+                    // §335-P2A: the chunk's sealed indexer rows go back in ONE launch per QSA layer (was one per
+                    // sealed block: 1,792 launches per 7,168-row chunk, 21,504 per pass).  Same homes, same bytes:
+                    // the rows are independent, so the loop's per-block launches and this grid write identical
+                    // (slot, row) cells.  b_first/b_last are the loop's b = (pos + 1) / idx_block - 1 at the
+                    // chunk's first and last sealed positions.
+                    // §347 M3-1: each stream's pooled rows and page table are its own, so the launch is per segment
+                    // with the segment's own position window.
+                    for (PfSeg& sg : segs) {
+                        const int64_t b_first = (sg.pos0 + sh_.idx_block) / sh_.idx_block - 1;
+                        const int64_t b_last = (sg.pos0 + sg.n) / sh_.idx_block - 1;
+                        if (b_last >= b_first) {
+                            const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;
+                            if (!v2k::idx_scatter_batch_f16((const uint16_t*) sg.c->qsa[(size_t) qsa_i].idx_pooled,
+                                                            (uint16_t*) kv_->arena_base((int) qsa_i, kCompIdx),
+                                                            sg.c->slot_tab[(size_t) qsa_i], (int) b_first,
+                                                            (int) (b_last - b_first + 1),
+                                                            (int) sh_.idx_dim, (int) rows_per_page, s)) {
+                                err = "bulk: idx_scatter_batch failed"; return false;
+                            }
                         }
                     }
+                } else {
+                    for (PfSeg& sg : segs)
+                        for (int64_t pos = sg.pos0; pos < sg.pos0 + sg.n; ++pos)
+                            if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(*sg.c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
                 }
-            } else {
-                for (PfSeg& sg : segs)
-                    for (int64_t pos = sg.pos0; pos < sg.pos0 + sg.n; ++pos)
-                        if ((pos + 1) % sh_.idx_block == 0 && !scatter_indexer(*sg.c, qsa_i, pos, s)) { err = "bulk: scatter_indexer failed"; return false; }
             }
             st_end(ST_QSA);
             if (pf_dbg_) { tend(&t_q5, "q5"); cudaEventRecord(p.te0, s); }

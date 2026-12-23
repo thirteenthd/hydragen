@@ -13,6 +13,7 @@
 // expert cache at chunk granularity, through VramPool.
 #pragma once
 
+#include "hydragen/arch_adapter.hpp"
 #include "hydragen/vram_pool.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -41,6 +42,7 @@ struct KvPageGeometry {
     int64_t native_granule = 4;   ///< QSA's native KV granule in cells (one indexer block, qsa_real_shapes)
     int64_t page_tokens = 64;     ///< the dedup page, a whole multiple of the native granule
     int64_t n_qsa_layers = 12;
+    bool has_indexer = true;      ///< M10-A: false for dense-GQA families (idx_key_bytes == 0, kCompIdx inactive)
     int64_t kv_codes_bytes = 0;   ///< one page, one layer: INT8 K and V codes
     int64_t kv_scale_bytes = 0;   ///< FP16 scales, one per 64 values
     int64_t idx_key_bytes = 0;    ///< the co-paged pooled FP16 indexer rows for the same page (one per idx_block cells)
@@ -53,9 +55,14 @@ struct KvPageGeometry {
     int64_t comp_stride[kCompCount] = {};
     int64_t comp_ppc[kCompCount] = {};
 
+    /// M10-A: whether component `c` is present for this model family (false for kCompIdx when !has_indexer).
+    bool comp_active(int c) const { return c >= 0 && c < kCompCount && comp_stride[c] > 0; }
+
     static KvPageGeometry for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err);
+    /// M10-A: construct directly from an IModelArchAdapter's declarative KvPageSpec (supports has_indexer == false).
+    static KvPageGeometry from_spec(const KvPageSpec& spec, std::string& err);
     /// Bytes of KV+indexer one token costs across all QSA layers (the accounting the gates quote).
-    int64_t bytes_per_token_all_layers() const { return n_qsa_layers * page_bytes / page_tokens; }
+    int64_t bytes_per_token_all_layers() const { return page_tokens > 0 ? n_qsa_layers * page_bytes / page_tokens : 0; }
     std::string describe() const;
 };
 
@@ -226,6 +233,8 @@ struct StreamStateBytes {
     bool gdn_bf16 = true;               ///< §308: bf16 default; fp32 = the oracle/debug mode
     int64_t total = 0;
     static StreamStateBytes for_model(const strata::core::ModelGeometry& g, bool gdn_bf16 = true);
+    /// M10-A: construct directly from an IModelArchAdapter's StreamStateSpec (supports total == 0).
+    static StreamStateBytes from_spec(const RuntimeGeometry& rg, const StreamStateSpec& spec);
 };
 
 class StreamStatePool {
@@ -239,6 +248,8 @@ public:
     };
 
     bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16 = true);
+    /// M10-A: open directly from RuntimeGeometry + StreamStateSpec (supports total_bytes == 0 with 0 VRAM).
+    bool open(const RuntimeGeometry& rg, const StreamStateSpec& spec, VramPool& pool, std::string& err);
     int64_t close();                                   ///< returns the number of still-active handles
 
     /// Mint a state for a new active stream (null handle: refused by the pool's floor/budget).

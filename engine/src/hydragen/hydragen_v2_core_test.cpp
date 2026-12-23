@@ -17,8 +17,13 @@
 #include "hydragen/composition.hpp"
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/v2_kernels.hpp"
+#include "hydragen/arch_adapter.hpp"    // §364 M10-A: the arch-adapter scaffold ([m10 arch_adapter])
+#include "hydragen/qwen4_exp_adapter.hpp"
+#include "hydragen/qwen35_moe_adapter.hpp"
+#include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime_api.h>
@@ -42,6 +47,7 @@
 #include <random>
 #include <limits>
 #include <chrono>
+#include <filesystem>
 
 #ifdef _WIN32
 // M6-Win (§358): MSVC has no setenv/unsetenv.  _putenv_s(name, value) is the setenv(..., ..., 1)
@@ -49,10 +55,6 @@
 // [m6 hg_env] / [m3 batch_auto_guard] bodies below stay byte-identical on both platforms.
 static inline int setenv(const char* n, const char* v, int) { return _putenv_s(n, v); }
 static inline int unsetenv(const char* n) { return _putenv_s(n, ""); }
-// M6-Win2 (§443): the --unit park dir has no /tmp on Windows - it lives under the OS temp folder,
-// and std::filesystem::remove_all replaces the `rm -rf` the POSIX branch runs.  Guarded include:
-// the Linux token stream is untouched.
-#include <filesystem>
 #endif
 
 // §349 M3-3: the --batch auto floor and the P3 bulk-open headroom predicates live in bulk_prefill.cpp
@@ -2657,6 +2659,7 @@ static void test_m9b_basin_park_disk() {
     c.host_budget_bytes = 64 * packed;
     c.park_budget_bytes = 0;                 // unbounded disk tier: the artifacts, not their budget, are graded
     c.park_min_tokens = 1;
+    c.write_through = true;                  // M10-A3: explicitly grade immediate write-through (HG_PARK_WRITE_THROUGH=1)
     CHECK(sio.open(geo, c, err), "park-disk service: %s", err.c_str());
     CHECK(sio.disk_on(), "the park dir arms the disk tier");
 
@@ -3451,6 +3454,850 @@ static void test_v021_f4_f5() {
     OK("v0.2.1 F4a/F5 unit checks passed (F5 pinned async staged vs PCIe bit-exact 0.000e+00)");
 }
 
+// ---------------------------------------------------------------- §364 M10-A: [m10 arch_adapter]
+//
+// Pure CPU: the adapter classes are host-side data arithmetic (zero CUDA, zero pool), so this unit grades the
+// shipped adapter TUs linked into hydragen_v2_core.  The reference byte formulas below are transcribed
+// VERBATIM from paged_kv.cpp:29-48 (KvPageGeometry::for_model) and paged_kv.cpp:472-490
+// (StreamStateBytes::for_model) - the same transcription the zero-CUDA probe grades
+// (docs/reports/report-m10-scaffold.md section 2).  KvPageGeometry::for_model itself is not called: its
+// granularity query reaches the CUDA driver (vram_pool.cpp:12), which the zero-GPU law keeps untouched.
+
+/// The reference KV page: paged_kv.cpp:29-48 arithmetic, verbatim (the 2 MiB driver checks at :49-77 are
+/// graded separately by vmm_2mib_aligned against the constant chunk).
+static KvPageSpec m10_ref_kv(const ModelGeometry& g, int64_t page_tokens) {
+    KvPageSpec s;
+    s.native_granule = g.idx_block > 0 ? g.idx_block : 4;                 // :31
+    if (page_tokens <= 0) page_tokens = 64;                               // :32
+    s.page_tokens = page_tokens;                                          // :40
+    s.n_kv_layers = g.n_layers / g.qsa_interval;                          // :42
+    s.has_indexer = g.has_indexer();
+    const int64_t kv_cells = g.n_head_kv * g.head_dim;                    // :43
+    s.kv_codes_bytes = page_tokens * kv_cells * 2;                        // :44
+    s.kv_scale_bytes = page_tokens * (kv_cells * 2 / 64) * 2;             // :45
+    const int64_t idx_cells = g.idx_key_dim;                              // :46
+    s.idx_key_bytes = (page_tokens / s.native_granule) * idx_cells * 2;   // :47
+    s.page_bytes = s.kv_codes_bytes + s.kv_scale_bytes + s.idx_key_bytes; // :48
+    return s;
+}
+
+/// The reference stream state: paged_kv.cpp:472-490 arithmetic, verbatim.
+static StreamStateSpec m10_ref_state(const ModelGeometry& g, bool gdn_bf16) {
+    StreamStateSpec b;
+    b.n_gdn_layers = g.n_layers - g.n_layers / g.qsa_interval;            // :474
+    const int64_t state_floats = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;   // :475
+    const int64_t conv_floats = g.ssm_conv_channels * (g.ssm_d_conv - 1);               // :476
+    const int64_t esz = gdn_bf16 ? 2 : 4;                                 // :480
+    b.gdn_bf16 = gdn_bf16;
+    b.state_bytes = b.n_gdn_layers * state_floats * esz;                  // :482
+    b.conv_bytes = b.n_gdn_layers * conv_floats * 4;                      // :483
+    b.gdn_bytes = b.state_bytes + b.conv_bytes;                           // :484
+    const int64_t ple_rows = 128;                                         // :486
+    b.ple_bytes = ple_rows * (g.hc > 0 ? g.hc : 4) * g.n_embd * 4;        // :487
+    b.total_bytes = b.gdn_bytes + b.ple_bytes;                            // :488
+    return b;
+}
+
+static void test_m10_arch_adapter() {
+    std::printf("[m10 arch_adapter]\n");
+    std::string err;
+
+    // (a) Qwen3.8-Flash-Next (kCompiledGeometry = ModelGeometry defaults): adapter == reference byte-for-byte.
+    const ModelGeometry gfn{};
+    Qwen4ExpAdapter q4;
+    RuntimeGeometry rg;
+    CHECK(q4.derive_geometry(gfn, rg, err), "qwen4exp derive_geometry refused a Flash-Next geometry: %s",
+          err.c_str());
+    CHECK(rg.n_layers == 48 && rg.n_kv_layers == 12 && rg.n_gdn_layers == 36,
+          "Flash-Next layer split 48/12/36, got %lld/%lld/%lld", (long long) rg.n_layers,
+          (long long) rg.n_kv_layers, (long long) rg.n_gdn_layers);
+    CHECK(rg.layer_attn.size() == 48 && rg.layer_attn_kind(0) == LayerAttnKind::kGdn &&
+          rg.layer_attn_kind(3) == LayerAttnKind::kQsa && rg.layer_attn_kind(47) == LayerAttnKind::kQsa,
+          "layer_attn must mark 3:1 (layer 3, 7, ... 47 QSA)");
+    CHECK(rg.has_hc && rg.has_ple && rg.has_indexer && rg.residual_kind == ResidualKind::kHyperConnPle,
+          "Flash-Next residual/indexer flags");
+    // The lossless round-trip (report section 2.1 fidelity fields).
+    const ModelGeometry back = rg.to_model_geometry();
+    CHECK(back.n_embd == gfn.n_embd && back.n_layers == gfn.n_layers && back.qsa_interval == gfn.qsa_interval &&
+          back.n_vocab == gfn.n_vocab && back.rms_eps == gfn.rms_eps &&
+          back.ssm_state_size == gfn.ssm_state_size && back.ssm_k_heads == gfn.ssm_k_heads &&
+          back.ssm_v_heads == gfn.ssm_v_heads && back.ssm_d_conv == gfn.ssm_d_conv &&
+          back.ssm_conv_channels == gfn.ssm_conv_channels && back.ssm_value_dim == gfn.ssm_value_dim &&
+          back.n_head == gfn.n_head && back.n_head_kv == gfn.n_head_kv && back.head_dim == gfn.head_dim &&
+          back.n_rot == gfn.n_rot && back.idx_q_heads == gfn.idx_q_heads && back.idx_key_dim == gfn.idx_key_dim &&
+          back.idx_block == gfn.idx_block && back.idx_top_k == gfn.idx_top_k && back.hc == gfn.hc &&
+          back.hc_lr == gfn.hc_lr && back.n_expert == gfn.n_expert && back.n_expert_used == gfn.n_expert_used &&
+          back.n_ff == gfn.n_ff && back.n_ff_shexp == gfn.n_ff_shexp && back.family == gfn.family &&
+          back.n_mtp_layers == gfn.n_mtp_layers,
+          "RuntimeGeometry round-trip lost a ModelGeometry field");
+
+    for (const int64_t page : {64LL, 128LL, 32LL}) {
+        const KvPageSpec got = q4.kv_page_spec(rg, page, err);
+        const KvPageSpec ref = m10_ref_kv(gfn, page);
+        CHECK(err.empty() && got.native_granule == ref.native_granule && got.page_tokens == ref.page_tokens &&
+              got.n_kv_layers == ref.n_kv_layers && got.kv_codes_bytes == ref.kv_codes_bytes &&
+              got.kv_scale_bytes == ref.kv_scale_bytes && got.idx_key_bytes == ref.idx_key_bytes &&
+              got.page_bytes == ref.page_bytes,
+              "qwen4exp kv_page_spec(page=%lld) != KvPageGeometry::for_model arithmetic: %s", (long long) page,
+              err.c_str());
+        CHECK(got.bytes_per_token_all_layers() == ref.n_kv_layers * ref.page_bytes / ref.page_tokens,
+              "bytes_per_token_all_layers(page=%lld) mismatch", (long long) page);
+    }
+    {   // The §456 gate numbers for the shipped page (report section 2.2).
+        const KvPageSpec s = q4.kv_page_spec(rg, 64, err);
+        CHECK(s.kv_codes_bytes == 65536 && s.kv_scale_bytes == 2048 && s.idx_key_bytes == 4096 &&
+              s.page_bytes == 71680 && s.bytes_per_token_all_layers() == 13440,
+              "Flash-Next page: want 65,536/2,048/4,096/71,680 B and 13,440 B/token, got %lld/%lld/%lld/%lld "
+              "and %lld", (long long) s.kv_codes_bytes, (long long) s.kv_scale_bytes, (long long) s.idx_key_bytes,
+              (long long) s.page_bytes, (long long) s.bytes_per_token_all_layers());
+        CHECK(s.vmm_2mib_aligned(), "Flash-Next page must satisfy the 2 MiB stride law (paged_kv.cpp:57-77)");
+    }
+    for (const bool bf16 : {true, false}) {
+        const StreamStateSpec got = q4.stream_state_spec(rg, bf16);
+        const StreamStateSpec ref = m10_ref_state(gfn, bf16);
+        CHECK(got.n_gdn_layers == ref.n_gdn_layers && got.state_bytes == ref.state_bytes &&
+              got.conv_bytes == ref.conv_bytes && got.gdn_bytes == ref.gdn_bytes && got.ple_bytes == ref.ple_bytes &&
+              got.total_bytes == ref.total_bytes && got.gdn_bf16 == bf16,
+              "qwen4exp stream_state_spec(bf16=%d) != StreamStateBytes::for_model arithmetic", (int) bf16);
+    }
+    {   // The §456 gate numbers for the BF16 default (report section 2.3; paged_kv.hpp:216 "63.2 MiB").
+        const StreamStateSpec s = q4.stream_state_spec(rg, true);
+        CHECK(s.state_bytes == 56623104 && s.conv_bytes == 4423680 && s.gdn_bytes == 61046784 &&
+              s.ple_bytes == 5242880 && s.total_bytes == 66289664,
+              "Flash-Next BF16 stream state: want 56,623,104/4,423,680/61,046,784/5,242,880/66,289,664 B, got "
+              "%lld/%lld/%lld/%lld/%lld", (long long) s.state_bytes, (long long) s.conv_bytes,
+              (long long) s.gdn_bytes, (long long) s.ple_bytes, (long long) s.total_bytes);
+        CHECK(s.has_recurrent_state(), "Flash-Next has GDN + PLE state");
+    }
+    {   // Error paths mirror paged_kv.cpp:33-39 (page not a whole multiple of the granule).
+        std::string e2;
+        q4.kv_page_spec(rg, 66, e2);
+        CHECK(!e2.empty(), "page 66 (not a multiple of granule 4) must be refused");
+    }
+    OK("Flash-Next: kv_page_spec == KvPageGeometry::for_model and stream_state_spec == "
+       "StreamStateBytes::for_model byte-for-byte (pages 32/64/128, bf16+fp32); round-trip lossless");
+
+    // (b) Qwen4-35B-A3B on the SAME adapter instance (M10-B same-size proof): the repo's 35B-A3B-class shape
+    // (geometries/q4_lite.hpp: 40 layers = 30 GDN + 10 QSA, n_embd 2048, 16:2 heads, 32 GDN value heads,
+    // 256 experts top-8, ff 512).  No recompile, no second class.
+    ModelGeometry g35{};
+    g35.n_embd = 2048; g35.n_layers = 40; g35.n_head = 16; g35.n_head_kv = 2;
+    g35.ssm_v_heads = 32; g35.ssm_conv_channels = 2 * g35.ssm_state_size * g35.ssm_k_heads + g35.ssm_state_size * g35.ssm_v_heads;
+    g35.ssm_value_dim = g35.ssm_state_size * g35.ssm_v_heads;
+    g35.hc_lr = 256; g35.n_expert = 256; g35.n_expert_used = 8; g35.n_ff = 512; g35.n_ff_shexp = 512;
+    RuntimeGeometry rg35;
+    CHECK(q4.derive_geometry(g35, rg35, err), "qwen4exp refused the 35B-A3B shape: %s", err.c_str());
+    CHECK(rg35.n_layers == 40 && rg35.n_kv_layers == 10 && rg35.n_gdn_layers == 30,
+          "35B-A3B layer split 40/10/30, got %lld/%lld/%lld", (long long) rg35.n_layers,
+          (long long) rg35.n_kv_layers, (long long) rg35.n_gdn_layers);
+    {
+        const KvPageSpec got = q4.kv_page_spec(rg35, 64, err);
+        const KvPageSpec ref = m10_ref_kv(g35, 64);
+        CHECK(err.empty() && got.page_bytes == ref.page_bytes && got.page_bytes == 71680 &&
+              got.n_kv_layers == 10 && got.bytes_per_token_all_layers() == 11200 && got.vmm_2mib_aligned(),
+              "35B-A3B page: want 71,680 B/page over 10 layers (11,200 B/token), got %lld over %lld (%s)",
+              (long long) got.page_bytes, (long long) got.n_kv_layers, err.c_str());
+        const StreamStateSpec got2 = q4.stream_state_spec(rg35, true);
+        const StreamStateSpec ref2 = m10_ref_state(g35, true);
+        CHECK(got2.total_bytes == ref2.total_bytes && got2.total_bytes == 38600704,
+              "35B-A3B BF16 stream state: want 38,600,704 B, got %lld", (long long) got2.total_bytes);
+    }
+    OK("Qwen4-35B-A3B (40 = 30 + 10) derives cleanly on the same compiled Qwen4ExpAdapter");
+
+    // (c) Qwen35MoeAdapter: Qwen3.6-35B-A3B (pre-norm, dense GQA, GDN) + a pure-attention MoE.
+    Qwen35MoeAdapter q35;
+    ModelGeometry g36{};   // representative shape (report section 2.5): 40 layers at interval 4, hc/idx forced
+                           // to 0 by family_layout.hpp:65-66, Flash-Next's ssm/head widths (model_family.hpp:4)
+    g36.family = strata::ModelFamily::Qwen35Moe;
+    g36.n_layers = 40; g36.n_embd = 2048; g36.n_head = 16; g36.n_head_kv = 2;
+    g36.hc = 0; g36.hc_lr = 0; g36.idx_q_heads = 0; g36.idx_key_dim = 0;
+    g36.n_expert = 256; g36.n_expert_used = 8; g36.n_ff = 512; g36.n_ff_shexp = 512;
+    RuntimeGeometry rg36;
+    CHECK(q35.derive_geometry(g36, rg36, err), "qwen35moe refused the 3.6-35B-A3B shape: %s", err.c_str());
+    CHECK(!rg36.has_indexer && !rg36.has_hc && !rg36.has_ple && rg36.residual_kind == ResidualKind::kPreNorm,
+          "qwen35moe must be pre-norm, no HC/PLE, no indexer");
+    CHECK(rg36.layer_attn_kind(3) == LayerAttnKind::kGqa && rg36.layer_attn_kind(0) == LayerAttnKind::kGdn,
+          "qwen35moe full-attention layers are dense GQA (kGqa), not QSA");
+    {
+        const KvPageSpec s = q35.kv_page_spec(rg36, 64, err);
+        CHECK(err.empty() && s.has_indexer == false && s.idx_key_bytes == 0 && s.page_bytes == 67584 &&
+              s.n_kv_layers == 10 && s.bytes_per_token_all_layers() == 10560 && s.vmm_2mib_aligned(),
+              "3.6-35B-A3B page: want idx 0 / 67,584 B / 10 layers / 10,560 B/token, got idx %lld / %lld B / "
+              "%lld layers (%s)", (long long) s.idx_key_bytes, (long long) s.page_bytes,
+              (long long) s.n_kv_layers, err.c_str());
+        const StreamStateSpec st = q35.stream_state_spec(rg36, true);
+        CHECK(st.ple_bytes == 0 && st.n_gdn_layers == 30 && st.total_bytes == 50872320 &&
+              st.has_recurrent_state(),
+              "3.6-35B-A3B state: want ple 0 / 30 GDN / 50,872,320 B, got ple %lld / %lld GDN / %lld B",
+              (long long) st.ple_bytes, (long long) st.n_gdn_layers, (long long) st.total_bytes);
+    }
+    {   // Pure-attention MoE: qsa_interval 1 -> no GDN, no PLE -> total_bytes == 0 (§456).
+        ModelGeometry gpa{};
+        gpa.family = strata::ModelFamily::Qwen35Moe;
+        gpa.n_layers = 32; gpa.qsa_interval = 1; gpa.n_embd = 2048; gpa.n_head = 16; gpa.n_head_kv = 2;
+        gpa.hc = 0; gpa.hc_lr = 0; gpa.idx_q_heads = 0; gpa.idx_key_dim = 0;
+        RuntimeGeometry rgpa;
+        CHECK(q35.derive_geometry(gpa, rgpa, err), "qwen35moe refused the pure-attention shape: %s", err.c_str());
+        CHECK(rgpa.n_gdn_layers == 0 && rgpa.n_kv_layers == 32, "pure-attention split 0 GDN / 32 KV layers");
+        const StreamStateSpec st = q35.stream_state_spec(rgpa, true);
+        CHECK(st.total_bytes == 0 && !st.has_recurrent_state(),
+              "pure-attention MoE stream state must be 0 B, got %lld", (long long) st.total_bytes);
+        const KvPageSpec s = q35.kv_page_spec(rgpa, 64, err);
+        CHECK(err.empty() && s.n_kv_layers == 32 && s.idx_key_bytes == 0, "pure-attention page over 32 layers");
+    }
+    {   // required_dense_tensors: the shipped names, and the family rules (no indexer.* / no hc_* for
+        // qwen35moe; indexer.* present for qwen4exp QSA; routed ffn_*_exps never listed).
+        const std::vector<std::string> q4gdn = q4.required_dense_tensors(rg, 0);
+        const std::vector<std::string> q4qsa = q4.required_dense_tensors(rg, 3);
+        CHECK(q4gdn.size() == 22 && q4qsa.size() == 23,
+              "qwen4exp dense counts: want 22 (GDN) / 23 (QSA), got %zu / %zu", q4gdn.size(), q4qsa.size());
+        bool q4_has_indexer = false, any_exps = false;
+        for (const std::string& n : q4qsa) {
+            if (n.find("indexer.") != std::string::npos) q4_has_indexer = true;
+            if (n.find("_exps.") != std::string::npos) any_exps = true;
+        }
+        for (const std::string& n : q4gdn)
+            if (n.find("_exps.") != std::string::npos) any_exps = true;
+        CHECK(q4_has_indexer && !any_exps, "qwen4exp QSA layer names the indexer tensors and never ffn_*_exps");
+        const std::vector<std::string> g36gdn = q35.required_dense_tensors(rg36, 0);
+        const std::vector<std::string> g36gqa = q35.required_dense_tensors(rg36, 3);
+        bool idx_name = false, hc_name = false, norm_name = false;
+        for (const std::string& n : g36gqa) {
+            if (n.find("indexer.") != std::string::npos) idx_name = true;
+            if (n.find("hc_") != std::string::npos) hc_name = true;
+            if (n.find("attn_norm.weight") != std::string::npos) norm_name = true;
+        }
+        CHECK(g36gdn.size() == 16 && g36gqa.size() == 13 && !idx_name && !hc_name && norm_name,
+              "qwen35moe dense names: want 16 (GDN) / 13 (GQA), pre-norm names, no indexer.*/hc_*; got "
+              "%zu / %zu (idx %d hc %d norm %d)", g36gdn.size(), g36gqa.size(), (int) idx_name, (int) hc_name,
+              (int) norm_name);
+    }
+    OK("qwen35moe: pre-norm + dense GQA (idx_key_bytes 0, ple 0), pure-attention total 0, shipped tensor names");
+
+    // (d) The registry: known arch strings resolve, unknown yields null.
+    for (const char* arch : {"qwen4exp", "qwen3_8_flash_next", "qwen4_moe"}) {
+        const std::unique_ptr<IModelArchAdapter> a = ArchAdapterRegistry::create_for_arch(arch);
+        CHECK(a && a->family() == ArchFamily::kQwen4Exp, "create_for_arch(\"%s\") must yield kQwen4Exp", arch);
+    }
+    for (const char* arch : {"qwen35moe", "qwen3_6_moe", "qwen3moe"}) {
+        const std::unique_ptr<IModelArchAdapter> a = ArchAdapterRegistry::create_for_arch(arch);
+        CHECK(a && a->family() == ArchFamily::kQwen35Moe, "create_for_arch(\"%s\") must yield kQwen35Moe", arch);
+    }
+    CHECK(!ArchAdapterRegistry::create_for_arch("llama"), "create_for_arch(\"llama\") must be null");
+    CHECK(!ArchAdapterRegistry::create_for_arch(""), "create_for_arch(\"\") must be null");
+    CHECK(!ArchAdapterRegistry::create(ArchFamily::kUnknown), "create(kUnknown) must be null");
+    CHECK(ArchAdapterRegistry::create(ArchFamily::kQwen4Exp) && ArchAdapterRegistry::create(ArchFamily::kQwen35Moe),
+          "create(family) must yield the adapter");
+    OK("registry: 6 known arch strings + 2 families resolve; unknown name/family -> nullptr");
+}
+
+// ---------------------------------------------------------------- §364 M12: [m12 layer_schedule]
+
+static void test_m12_layer_schedule() {
+    std::printf("[m12 layer_schedule]\n");
+    std::string err;
+
+    // LinearLayerSchedule: the identity default (visit -> visit).
+    LinearLayerSchedule lin(48);
+    CHECK(lin.validate(err) && lin.n_visits() == 48 && lin.n_phys_layers() == 48, "linear 48 validates");
+    bool lin_ok = true;
+    for (int64_t v = 0; v < 48; ++v) {
+        if (lin.weight_layer(v) != v) lin_ok = false;
+        if (lin.visit_count(v) != 1) lin_ok = false;
+    }
+    CHECK(lin_ok, "linear schedule: weight_layer(v) == v and visit_count == 1 everywhere");
+    CHECK(lin.weight_layer(48) == -1 && lin.visit_count(48) == 0, "linear out-of-range -> -1 / 0");
+    LinearLayerSchedule bad(0);
+    CHECK(!bad.validate(err) && !err.empty(), "linear schedule with 0 layers is rejected");
+
+    // LoopedCoreSchedule: the §456 shape 0..5, (6..17)x3, 18..23 over 24 physical layers.
+    LoopedCoreSchedule loop(24, {{0, 5, 1}, {6, 17, 3}, {18, 23, 1}});
+    CHECK(loop.validate(err), "looped schedule must validate: %s", err.c_str());
+    CHECK(loop.n_visits() == 48 && loop.n_phys_layers() == 24,
+          "48 visits over 24 physical layers, got %lld / %lld", (long long) loop.n_visits(),
+          (long long) loop.n_phys_layers());
+    bool vc_ok = true;
+    for (int64_t p = 0; p < 24; ++p) {
+        const int64_t want = (p >= 6 && p <= 17) ? 3 : 1;
+        if (loop.visit_count(p) != want) vc_ok = false;
+    }
+    CHECK(vc_ok, "visit_count: 3 for 6..17, 1 for 0..5 and 18..23");
+    int64_t sum = 0;
+    for (int64_t p = 0; p < 24; ++p) sum += loop.visit_count(p);
+    CHECK(sum == loop.n_visits(), "visit counts must sum to n_visits (%lld vs %lld)", (long long) sum,
+          (long long) loop.n_visits());
+    // The visit table: head 0..5, then three whole passes of 6..17 (pass-major), then tail 18..23.
+    bool tbl_ok = true;
+    for (int64_t v = 0; v <= 5; ++v) tbl_ok = tbl_ok && loop.weight_layer(v) == v;
+    for (int64_t pass = 0; pass < 3; ++pass)
+        for (int64_t l = 6; l <= 17; ++l)
+            tbl_ok = tbl_ok && loop.weight_layer(6 + pass * 12 + (l - 6)) == l;
+    for (int64_t v = 42; v <= 47; ++v) tbl_ok = tbl_ok && loop.weight_layer(v) == v - 24;
+    CHECK(tbl_ok, "visit table: 0..5, (6..17)x3 pass-major, 18..23");
+    CHECK(loop.weight_layer(48) == -1 && loop.visit_count(24) == 0, "looped out-of-range -> -1 / 0");
+
+    // Invalid segments are rejected with a message (each law in validate()).
+    LoopedCoreSchedule zero_rep(24, {{0, 5, 1}, {6, 17, 0}});
+    CHECK(!zero_rep.validate(err) && !err.empty(), "repeats 0 rejected");
+    LoopedCoreSchedule oor(24, {{0, 5, 1}, {6, 24, 2}});
+    CHECK(!oor.validate(err) && !err.empty(), "segment past the physical range rejected");
+    LoopedCoreSchedule empty_seg(24, {{10, 4, 1}});
+    CHECK(!empty_seg.validate(err) && !err.empty(), "empty segment (first > last) rejected");
+    LoopedCoreSchedule gap(24, {{0, 5, 1}, {18, 23, 1}});
+    CHECK(!gap.validate(err) && !err.empty(), "a physical layer no segment visits is rejected");
+    LoopedCoreSchedule nophys(0, {{0, 5, 1}});
+    CHECK(!nophys.validate(err) && !err.empty(), "0 physical layers rejected");
+    OK("linear identity + looped 0..5,(6..17)x3,18..23 -> 48 visits/24 layers, pass-major table, "
+       "invalid segments rejected");
+}
+
+// v0.3.0 M10-A1: RuntimeGeometry + IModelArchAdapter plumbing (has_indexer == false, StreamStateSpec::total == 0)
+// and batched async pinned page-table uploads (PinnedPageTableStaging + fill_page_tables_host).
+static void test_m10_runtime_and_update_pages() {
+    sync_check("[m10 update_pages]");
+    std::printf("[m10 update_pages]\n");
+    std::string err;
+
+    // 1. Qwen3.5-MoE (has_indexer == false) + pure-attention MoE (StreamStateSpec::total_bytes == 0)
+    strata::core::ModelGeometry g_pure = kCompiledGeometry;
+    g_pure.family = strata::ModelFamily::Qwen35Moe;
+    g_pure.n_layers = 4;
+    g_pure.qsa_interval = 1;       // pure attention -> n_gdn_layers == 0
+    g_pure.hc = 0;
+    g_pure.hc_lr = 0;
+    g_pure.idx_q_heads = 0;
+    g_pure.idx_key_dim = 0;
+    auto adapter = ArchAdapterRegistry::create_for_arch("qwen35moe");
+    CHECK(adapter != nullptr, "ArchAdapterRegistry::create_for_arch(qwen35moe) returned null");
+    RuntimeGeometry rg;
+    CHECK(adapter->derive_geometry(g_pure, rg, err), "derive_geometry(qwen35moe pure-attn): %s", err.c_str());
+    CHECK(!rg.has_indexer && !rg.has_hc && !rg.has_ple && rg.n_gdn_layers == 0 && rg.n_kv_layers == 4,
+          "pure-attn RuntimeGeometry flags mismatch");
+    const KvPageSpec kv_spec = adapter->kv_page_spec(rg, 64, err);
+    CHECK(err.empty() && !kv_spec.has_indexer && kv_spec.idx_key_bytes == 0 && kv_spec.vmm_2mib_aligned(),
+          "qwen35moe kv_page_spec failed: %s", err.c_str());
+    const KvPageGeometry geo_noidx = KvPageGeometry::from_spec(kv_spec, err);
+    CHECK(err.empty() && !geo_noidx.has_indexer && !geo_noidx.comp_active(kCompIdx) && geo_noidx.comp_active(kCompK),
+          "KvPageGeometry::from_spec(!has_indexer) failed: %s", err.c_str());
+    const StreamStateSpec ss_spec = adapter->stream_state_spec(rg, true);
+    CHECK(!ss_spec.has_recurrent_state() && ss_spec.total_bytes == 0, "pure-attn StreamStateSpec != 0 B");
+
+    VramPool pool;
+    CHECK(pool.open(128 * MiB, 0, err), "pool.open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo_noidx, pool, 128, err), "kv.open(!has_indexer): %s", err.c_str());
+    for (int l = 0; l < 4; ++l) {
+        CHECK(kv.arena_base(l, kCompK) != nullptr && kv.arena_base(l, kCompV) != nullptr, "K/V base null");
+        CHECK(kv.arena_base(l, kCompIdx) == nullptr, "kCompIdx base non-null when !has_indexer");
+    }
+    StreamStatePool states;
+    CHECK(states.open(rg, ss_spec, pool, err), "states.open(total==0): %s", err.c_str());
+    const int64_t chunks_before = pool.stats().outstanding;
+    auto h0 = states.acquire(42);
+    CHECK(h0.stream_id == 42 && h0.chunks == 0 && h0.gdn_state == nullptr && h0.ple_hist == nullptr,
+          "acquire(total==0) allocated chunks or invalid handle");
+    CHECK(pool.stats().outstanding == chunks_before, "acquire(total==0) mapped VRAM chunks");
+    CHECK(states.save_checkpoint(0x1234ull, h0, nullptr) == 0, "save_checkpoint(total==0) failed");
+    CHECK(states.load_checkpoint(0x1234ull, h0, nullptr) == 0, "load_checkpoint(total==0) failed");
+    CHECK(states.drop_checkpoint(0x1234ull) == 1, "drop_checkpoint(total==0) failed");
+    CHECK(states.release(h0) && states.active() == 0, "release(total==0) failed");
+
+    // BasinKV + StateIOService with !has_indexer and state_bytes == 0
+    BasinKvHostArena basin;
+    CHECK(basin.open(geo_noidx, 8 * MiB, err, true), "basin.open(!has_indexer): %s", err.c_str());
+    CHECK(basin.dev_idx(0) == nullptr && basin.dev_k_q(0) != nullptr, "basin dev_idx not null when !has_indexer");
+    std::vector<PageId> pages(4);
+    for (int l = 0; l < 4; ++l) {
+        pages[(size_t) l] = kv.alloc_page(l);
+        CHECK(pages[(size_t) l] != kNoPage && kv.comp_addr(pages[(size_t) l], kCompIdx) == nullptr,
+              "alloc_page(!has_indexer)");
+        std::vector<uint8_t> pat((size_t) geo_noidx.comp_stride[kCompK], (uint8_t) (0x30 + l));
+        CHECK(cudaMemcpy(kv.comp_addr(pages[(size_t) l], kCompK), pat.data(), pat.size(),
+                         cudaMemcpyHostToDevice) == cudaSuccess, "seed K page");
+    }
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create non-blocking stream");
+    long long bh = basin.alloc();
+    CHECK(bh >= 0, "basin.alloc");
+    CHECK(basin.copy_page_from_kv(kv, pages.data(), bh, (void*) st, err), "basin copy(!has_indexer): %s", err.c_str());
+    std::vector<uint8_t> packed((size_t) geo_noidx.page_bytes, 0);
+    CHECK(basin.pack_layer_page(bh, basin.slot_gen(bh), 0, packed.data()), "pack_layer_page(!has_indexer)");
+    CHECK(packed[0] == 0x30 && packed[(size_t) geo_noidx.comp_stride[kCompK] - 1] == 0x30, "packed K mismatch");
+    basin.release(bh);
+
+    StateIOService sio;
+    StateIOService::Config sc;
+    sc.enabled = true;
+    sc.host_budget_bytes = 8 * MiB;
+    sc.park_min_tokens = 64;
+    CHECK(sio.open(geo_noidx, sc, err), "sio.open(!has_indexer): %s", err.c_str());
+    std::vector<int32_t> toks = make_tokens(64, 9090);
+    const uint64_t pkey = PrefixRadixIndex::seal_key(0, toks.data(), 64);
+    std::vector<uint64_t> pkeys(4, pkey);
+    CHECK(sio.spill_checkpoint(kv, st, pages, pkeys, 64, nullptr, 0, false, 64),
+          "spill_checkpoint(state_bytes==0, !has_indexer) failed");
+    sio.drain();
+    std::vector<PageId> rpages;
+    std::vector<StateIOService::RetiredBlock> rblks;
+    sio.take_retired(rpages, rblks);
+    for (PageId p : rpages) kv.release_page(p);
+    StateIOService::Restore rst;
+    CHECK(sio.lookup_prefix(toks, 64, rst) && rst.logical_pages == 1 && rst.state_block.empty(),
+          "lookup_prefix(state_bytes==0) failed");
+    std::vector<PageId> restored;
+    CHECK(sio.restore_pages(kv, rst, st, restored) && restored.size() == 4, "restore_pages(!has_indexer) failed");
+    std::vector<uint8_t> back((size_t) geo_noidx.comp_stride[kCompK], 0);
+    CHECK(cudaMemcpy(back.data(), kv.comp_addr(restored[0], kCompK), back.size(),
+                     cudaMemcpyDeviceToHost) == cudaSuccess, "readback restored K");
+    CHECK(back[0] == 0x30 && back.back() == 0x30, "restored K content mismatch");
+    for (PageId p : restored) kv.release_page(p);
+    for (PageId p : pages) kv.release_page(p);
+    sio.close();
+    CHECK(basin.close() == 0, "basin leaks");
+    CHECK(states.close() == 0, "states leaks");
+    CHECK(kv.close() == 0, "kv leaks");
+
+    // 2. Batched async pinned page-table uploads (PinnedPageTableStaging + fill_page_tables_host)
+    const KvPageGeometry geo_q4 = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "geo_q4: %s", err.c_str());
+    PagedKvPool kv2;
+    CHECK(kv2.open(geo_q4, pool, 64, err), "kv2.open: %s", err.c_str());
+    const int64_t Q = geo_q4.n_qsa_layers;
+    const int64_t gpp = geo_q4.page_tokens / geo_q4.native_granule;  // 16
+    const int64_t granules = 128;
+    const int64_t slot_slots = 10;
+    const size_t total_elems = (size_t) Q * (size_t) (granules + slot_slots);
+    std::vector<PageId> lp((size_t) (3 * Q));
+    for (int64_t i = 0; i < 3; ++i)
+        for (int64_t q = 0; q < Q; ++q) {
+            lp[(size_t) (i * Q + q)] = kv2.alloc_page((int) q);
+            CHECK(lp[(size_t) (i * Q + q)] != kNoPage, "alloc page %lld/%lld", (long long) i, (long long) q);
+        }
+    int32_t* tables_dev = nullptr;
+    CHECK(cudaMalloc((void**) &tables_dev, total_elems * sizeof(int32_t)) == cudaSuccess, "cudaMalloc tables_dev");
+    PinnedPageTableStaging stage;
+    CHECK(stage.ensure(total_elems, err), "stage.ensure: %s", err.c_str());
+
+    // Pass A: pure VRAM pages uploaded in ONE cudaMemcpyAsync on non-blocking stream `st`
+    fill_page_tables_host(stage.host, Q, granules, slot_slots, gpp, kv2, lp, nullptr);
+    CHECK(stage.upload_async(tables_dev, total_elems, st, err), "upload_async A: %s", err.c_str());
+    CHECK(stage.uploads == 1 && stage.pending_event() != nullptr, "upload A tracking");
+    std::vector<int32_t> readback(total_elems, -999);
+    CHECK(cudaMemcpyAsync(readback.data(), tables_dev, total_elems * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, st) == cudaSuccess, "readback A");
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync A");
+    for (int64_t q = 0; q < Q; ++q) {
+        const int32_t* gt = readback.data() + (size_t) q * (size_t) granules;
+        const int32_t* stab = readback.data() + (size_t) Q * (size_t) granules + (size_t) q * (size_t) slot_slots;
+        for (int64_t i = 0; i < 3; ++i) {
+            const int32_t slot = (int32_t) kv2.slot_local(lp[(size_t) (i * Q + q)]);
+            CHECK(stab[i] == slot, "A slot_tab[%lld][%lld] = %d want %d", (long long) q, (long long) i, stab[i], slot);
+            for (int64_t g = 0; g < gpp; ++g)
+                CHECK(gt[i * gpp + g] == slot * (int32_t) gpp + (int32_t) g, "A gt mismatch");
+        }
+        CHECK(stab[3] == -1 && gt[3 * gpp] == -1, "A tail not -1");
+    }
+
+    // Pass B: mixed VRAM + BasinKV host slots reusing the same pinned buffer after event sync
+    std::vector<int32_t> hslots = {7, -1, 13};
+    std::vector<PageId> lp_b = lp;
+    for (int64_t q = 0; q < Q; ++q) {
+        lp_b[(size_t) (0 * Q + q)] = kNoPage;
+        lp_b[(size_t) (2 * Q + q)] = kNoPage;
+    }
+    CHECK(stage.wait_idle(err), "stage.wait_idle: %s", err.c_str());
+    fill_page_tables_host(stage.host, Q, granules, slot_slots, gpp, kv2, lp_b, &hslots);
+    CHECK(stage.upload_async(tables_dev, total_elems, st, err), "upload_async B: %s", err.c_str());
+    CHECK(stage.uploads == 2, "upload B count");
+    CHECK(cudaMemcpyAsync(readback.data(), tables_dev, total_elems * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, st) == cudaSuccess, "readback B");
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync B");
+    for (int64_t q = 0; q < Q; ++q) {
+        const int32_t* gt = readback.data() + (size_t) q * (size_t) granules;
+        const int32_t* stab = readback.data() + (size_t) Q * (size_t) granules + (size_t) q * (size_t) slot_slots;
+        CHECK(stab[0] == -(7 + 2), "B host slot 0 encoding");
+        CHECK(stab[2] == -(13 + 2), "B host slot 2 encoding");
+        const int32_t s1 = (int32_t) kv2.slot_local(lp_b[(size_t) (1 * Q + q)]);
+        CHECK(stab[1] == s1, "B VRAM slot 1 encoding");
+        for (int64_t g = 0; g < gpp; ++g) {
+            CHECK(gt[0 * gpp + g] == -((7 * (int32_t) gpp + (int32_t) g) + 2), "B host gt[0]");
+            CHECK(gt[1 * gpp + g] == s1 * (int32_t) gpp + (int32_t) g, "B VRAM gt[1]");
+            CHECK(gt[2 * gpp + g] == -((13 * (int32_t) gpp + (int32_t) g) + 2), "B host gt[2]");
+        }
+    }
+
+    stage.close();
+    cudaFree(tables_dev);
+    cudaStreamDestroy(st);
+    for (PageId p : lp) kv2.release_page(p);
+    CHECK(kv2.close() == 0, "kv2 leaks");
+    pool.close();
+    OK("M10-A1: has_indexer=false + StreamStateSpec total=0 + batched async pinned update_pages/basin verified");
+}
+
+// v0.3.0 M10-A2: Direct GGUF loader (expert_layout_load_from_gguf + WeightTable::pool_bytes_gguf / load_gguf)
+// vs offline --pack (expert_layout_load + WeightTable::pool_bytes / load): bit-exact dense tensors + identical layout.
+static void test_m10_direct_gguf() {
+    sync_check("[m10 direct_gguf]");
+    std::printf("[m10 direct_gguf]\n");
+    std::string err;
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hg_m10_direct_gguf_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+    const std::filesystem::path gguf_path = tmp / "synth.gguf";
+    const std::filesystem::path pack_dir = tmp / "pack";
+    std::filesystem::create_directories(pack_dir, ec);
+
+    // Deterministic synthetic tensor payloads covering every FORM conversion path:
+    //   1. blk.0.attn_q_norm.weight : F32 -> F32 (16 floats)
+    //   2. blk.0.ffn_gate_inp.weight: BF16 -> BF16 (64 elems = 16x4)
+    //   3. blk.0.hc_attn_down.weight: F32 (exact BF16 values) -> BF16 (64 elems = 16x4)
+    //   4. blk.1.ple_conv1d.weight  : F32 -> F16 (16 floats)
+    //   5. blk.0.attn_q.weight      : Q8_0 (quantized, skipped -> metadata-only WeightRef)
+    //   6. blk.0.ffn_{gate,up,down}_exps.weight : Q2_0 (type 42), shape [2048, 1024, 1] / [1024, 2048, 1]
+    std::vector<float> t_norm(16), t_hc_f32(64), t_ple_f32(16);
+    std::vector<uint16_t> t_router_bf16(64), t_hc_bf16(64);
+    for (size_t i = 0; i < 16; ++i) {
+        t_norm[i] = 0.25f * (float) (i + 1) - 1.5f;
+        t_ple_f32[i] = 0.125f * (float) i - 0.5f;
+    }
+    for (size_t i = 0; i < 64; ++i) {
+        const float v = (float) ((int) i - 32) * 0.25f;
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u &= 0xffff0000u;  // exact BF16 value in F32 container
+        std::memcpy(&t_hc_f32[i], &u, 4);
+        t_hc_bf16[i] = (uint16_t) (u >> 16);
+        t_router_bf16[i] = (uint16_t) (0x3f80u + (i % 16));
+    }
+    std::vector<uint8_t> t_q8(34 * 4, 0x2a);              // 4 blocks of Q8_0 = [32, 4]
+    const uint64_t exp_h = (uint64_t) strata::kernels::cpu::H;
+    const uint64_t exp_ff = (uint64_t) strata::kernels::cpu::FF;
+    const size_t exp_bytes = (size_t) (exp_h * exp_ff / 64ull * 18ull);  // Q2_0 per role
+    std::vector<uint8_t> t_exp_g(exp_bytes, 0x11), t_exp_u(exp_bytes, 0x22), t_exp_d(exp_bytes, 0x33);
+
+    struct SynthTensor {
+        std::string name;
+        std::vector<uint64_t> shape;
+        uint32_t type;
+        const uint8_t* bytes;
+        size_t nbytes;
+        uint64_t rel_off = 0;
+    };
+    std::vector<SynthTensor> tensors = {
+        {"blk.0.attn_q_norm.weight",    {16},             0,  (const uint8_t*) t_norm.data(),        t_norm.size() * 4},
+        {"blk.0.ffn_gate_inp.weight",   {16, 4},          30, (const uint8_t*) t_router_bf16.data(), t_router_bf16.size() * 2},
+        {"blk.0.hc_attn_down.weight",   {16, 4},          0,  (const uint8_t*) t_hc_f32.data(),      t_hc_f32.size() * 4},
+        {"blk.1.ple_conv1d.weight",     {16},             0,  (const uint8_t*) t_ple_f32.data(),     t_ple_f32.size() * 4},
+        {"blk.0.attn_q.weight",         {32, 4},          8,  t_q8.data(),                           t_q8.size()},
+        {"blk.0.ffn_gate_exps.weight",  {exp_h, exp_ff, 1}, 42, t_exp_g.data(),                      t_exp_g.size()},
+        {"blk.0.ffn_up_exps.weight",    {exp_h, exp_ff, 1}, 42, t_exp_u.data(),                      t_exp_u.size()},
+        {"blk.0.ffn_down_exps.weight",  {exp_ff, exp_h, 1}, 42, t_exp_d.data(),                      t_exp_d.size()},
+    };
+
+    auto align32 = [](uint64_t v) -> uint64_t { return (v + 31ull) & ~31ull; };
+    uint64_t rel = 0;
+    for (auto& st : tensors) { st.rel_off = rel; rel += align32(st.nbytes); }
+
+    // Write GGUF v3 file
+    uint64_t data_start = 0;
+    {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* p, size_t n) {
+            const uint8_t* b = (const uint8_t*) p;
+            buf.insert(buf.end(), b, b + n);
+        };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_str = [&](const std::string& s) { put_u64(s.size()); put(s.data(), s.size()); };
+        put_u32(0x46554747u);
+        put_u32(3u);
+        put_u64(tensors.size());
+        put_u64(1ull);  // 1 KV: general.alignment
+        put_str("general.alignment");
+        put_u32(4u);    // MetaType::U32
+        put_u32(32u);
+        for (const auto& st : tensors) {
+            put_str(st.name);
+            put_u32((uint32_t) st.shape.size());
+            for (uint64_t d : st.shape) put_u64(d);
+            put_u32(st.type);
+            put_u64(st.rel_off);
+        }
+        data_start = align32(buf.size());
+        buf.resize((size_t) data_start, 0);
+        for (const auto& st : tensors) {
+            const size_t at = (size_t) (data_start + st.rel_off);
+            if (buf.size() < at + st.nbytes) buf.resize(at + st.nbytes, 0);
+            std::memcpy(buf.data() + at, st.bytes, st.nbytes);
+        }
+        std::ofstream f(gguf_path, std::ios::binary);
+        f.write((const char*) buf.data(), (std::streamsize) buf.size());
+        CHECK((bool) f, "write synthetic GGUF");
+    }
+
+    // Write matching synthetic --pack (dense.bin + index.txt + native_experts.txt)
+    {
+        std::vector<uint8_t> dense;
+        auto append_dense = [&](const void* p, size_t n) -> uint64_t {
+            const uint64_t off = dense.size();
+            const uint8_t* b = (const uint8_t*) p;
+            dense.insert(dense.end(), b, b + n);
+            return off;
+        };
+        const uint64_t o_norm = append_dense(t_norm.data(), t_norm.size() * 4);
+        const uint64_t o_rout = append_dense(t_router_bf16.data(), t_router_bf16.size() * 2);
+        const uint64_t o_hc   = append_dense(t_hc_f32.data(), t_hc_f32.size() * 4);
+        const uint64_t o_ple  = append_dense(t_ple_f32.data(), t_ple_f32.size() * 4);
+        std::ofstream df(pack_dir / "dense.bin", std::ios::binary);
+        df.write((const char*) dense.data(), (std::streamsize) dense.size());
+        CHECK((bool) df, "write synthetic dense.bin");
+
+        const uint64_t pool_sz = 256 * 4;
+        std::ofstream ix(pack_dir / "index.txt");
+        ix << "# align 256 pool " << pool_sz << " tensors 5\n";
+        // name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits bias grp cb has_off cb_b sb_b ob_b sfp16 act
+        ix << "blk.0.attn_q_norm.weight 0 2 " << o_norm << " 64 0 64 16 1 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.ffn_gate_inp.weight 0 4 " << o_rout << " 128 256 128 16 4 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.hc_attn_down.weight 0 1 " << o_hc << " 256 512 128 16 4 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.1.ple_conv1d.weight 0 3 " << o_ple << " 64 768 32 16 1 0 0 0 0 0 0 0 0 0 0\n";
+        ix << "blk.0.attn_q.weight 0 0 0 0 0 0 32 4 8 0 32 0 0 0 0 0 0 0\n";
+        CHECK((bool) ix, "write synthetic index.txt");
+
+        const uint64_t blob_b = exp_bytes * 3;
+        std::ofstream ne(pack_dir / "native_experts.txt");
+        ne << "# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off (n_expert 1)\n";
+        ne << "0 42 42 0 " << blob_b << " "
+           << (data_start + tensors[5].rel_off) << " "
+           << (data_start + tensors[6].rel_off) << " "
+           << (data_start + tensors[7].rel_off) << "\n";
+        CHECK((bool) ne, "write synthetic native_experts.txt");
+    }
+
+    // 1. Compare expert_layout_load_from_gguf vs expert_layout_load
+    CHECK(strata::kernels::cpu::expert_layout_load(pack_dir.string(), 1, 1, err),
+          "expert_layout_load: %s", err.c_str());
+    const auto lay_pack = strata::kernels::cpu::expert_layout();
+    CHECK(strata::kernels::cpu::expert_layout_load_from_gguf({gguf_path.string()}, 1, 1, err),
+          "expert_layout_load_from_gguf: %s", err.c_str());
+    const auto lay_gguf = strata::kernels::cpu::expert_layout();
+    CHECK(!lay_gguf.fmt.empty() && !lay_pack.fmt.empty() &&
+          lay_gguf.native == lay_pack.native && lay_gguf.total == lay_pack.total &&
+          lay_gguf.max_blob == lay_pack.max_blob && lay_gguf.bytes == lay_pack.bytes &&
+          lay_gguf.offset == lay_pack.offset && lay_gguf.gguf_off == lay_pack.gguf_off &&
+          lay_gguf.fmt[0].gu_type == lay_pack.fmt[0].gu_type && lay_gguf.fmt[0].d_type == lay_pack.fmt[0].d_type,
+          "direct GGUF ExpertLayout disagrees with native_experts.txt");
+
+    // 2. Compare WeightTable::pool_bytes_gguf / load_gguf vs WeightTable::pool_bytes / load bit-for-bit
+    std::set<std::string> skip = {"blk.0.attn_q.weight"};
+    uint64_t pb_pack = 0, pb_gguf = 0;
+    CHECK(strata::core::WeightTable::pool_bytes(pack_dir.string(), pb_pack, err, &skip), "pool_bytes: %s", err.c_str());
+    CHECK(strata::core::WeightTable::pool_bytes_gguf({gguf_path.string()}, pb_gguf, err, &skip),
+          "pool_bytes_gguf: %s", err.c_str());
+    CHECK(pb_gguf == pb_pack && pb_gguf == 1024, "pool_bytes mismatch: gguf=%llu pack=%llu",
+          (unsigned long long) pb_gguf, (unsigned long long) pb_pack);
+
+    void *dev_pack = nullptr, *dev_gguf = nullptr;
+    CHECK(cudaMalloc(&dev_pack, pb_pack) == cudaSuccess && cudaMalloc(&dev_gguf, pb_gguf) == cudaSuccess,
+          "cudaMalloc arenas");
+    strata::core::WeightTable wt_pack, wt_gguf;
+    CHECK(wt_pack.load(pack_dir.string(), dev_pack, pb_pack, err, &skip), "wt_pack.load: %s", err.c_str());
+    CHECK(wt_gguf.load_gguf({gguf_path.string()}, dev_gguf, pb_gguf, err, &skip), "wt_gguf.load_gguf: %s", err.c_str());
+
+    for (const char* name : {"blk.0.attn_q_norm.weight", "blk.0.ffn_gate_inp.weight",
+                             "blk.0.hc_attn_down.weight", "blk.1.ple_conv1d.weight"}) {
+        const auto* rp = wt_pack.find(name);
+        const auto* rg = wt_gguf.find(name);
+        CHECK(rp && rg && rp->resident && rg->resident && rp->bytes == rg->bytes && rp->kind == rg->kind &&
+              rp->ne0 == rg->ne0 && rp->ne1 == rg->ne1, "WeightRef metadata mismatch for %s", name);
+        if (rp && rg && rp->bytes == rg->bytes) {
+            std::vector<uint8_t> bp((size_t) rp->bytes), bg((size_t) rg->bytes);
+            CHECK(cudaMemcpy(bp.data(), rp->data, bp.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(bg.data(), rg->data, bg.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "readback %s", name);
+            CHECK(std::memcmp(bp.data(), bg.data(), bp.size()) == 0,
+                  "bit-exact mismatch between --gguf and --pack for %s", name);
+        }
+    }
+    const auto* rq = wt_gguf.find("blk.0.attn_q.weight");
+    CHECK(rq != nullptr && !rq->resident && rq->quantized() && rq->ne0 == 32 && rq->ne1 == 4,
+          "skipped quantized metadata ref mismatch");
+
+    cudaFree(dev_pack);
+    cudaFree(dev_gguf);
+    std::filesystem::remove_all(tmp, ec);
+    OK("M10-A2: direct GGUF ExpertLayout + WeightTable load_gguf bit-exact (0.000e+00) vs --pack");
+}
+
+// v0.3.0 M10-A3: StateIOService --park SSD-wear minimization:
+//   (1) lazy NVMe write-back default (0 B disk writes while resident in RAM)
+//   (2) eviction-triggered NVMe write-back when HostPagePool overflows host_budget_bytes
+//   (3) graceful close() flush + cross-boot index & byte-exact restore
+//   (4) cross-boot skip-if-exists (0 B rewrites on reopened park-disk)
+//   (5) >24K BasinKV host_blocks disk-dedup skip (0 B rewrite on repeated hybrid evictions)
+static void test_m10_state_io_ssd_wear() {
+    sync_check("[m10 state_io_ssd_wear]");
+    std::printf("[m10 state_io_ssd_wear]\n");
+    std::string err;
+
+    CHECK(!hg_park_write_through(), "HG_PARK_WRITE_THROUGH default must be false (lazy write-back)");
+
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "ssd_wear geometry: %s", err.c_str());
+    const int64_t Q = geo.n_qsa_layers;
+    const int64_t packed = geo.page_bytes;
+
+    const std::filesystem::path park = std::filesystem::temp_directory_path() / "hg_m10_ssd_wear_park";
+    std::error_code ec;
+    std::filesystem::remove_all(park, ec);
+
+    VramPool pool;
+    CHECK(pool.open(256 * MiB, 0, err), "ssd_wear pool: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 128, err), "ssd_wear kv: %s", err.c_str());
+
+    // Build two distinct 1-page boundaries A and B (each Q QSA layer-pages).
+    const std::vector<int32_t> toksA = make_tokens(geo.page_tokens, 0xA101ull);
+    const std::vector<int32_t> toksB = make_tokens(geo.page_tokens, 0xB202ull);
+    const uint64_t keyA = PrefixRadixIndex::seal_key(0, toksA.data(), geo.page_tokens);
+    const uint64_t keyB = PrefixRadixIndex::seal_key(0, toksB.data(), geo.page_tokens);
+    std::vector<uint64_t> keysA((size_t) Q, keyA), keysB((size_t) Q, keyB);
+
+    auto make_host_blocks = [&](uint8_t seed) {
+        std::vector<uint8_t*> hb((size_t) Q, nullptr);
+        for (int64_t q = 0; q < Q; ++q) {
+            hb[(size_t) q] = (uint8_t*) std::malloc((size_t) packed);
+            std::memset(hb[(size_t) q], (int) (seed + q), (size_t) packed);
+        }
+        return hb;
+    };
+    std::vector<PageId> holes((size_t) Q, kNoPage);
+
+    // (1)+(2)+(3): Tight RAM budget = exactly 1 logical page (Q * packed), lazy write-back default.
+    {
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.park_dir = park.string();
+        c.host_budget_bytes = Q * packed;   // fits 1 logical page in RAM; 2nd page triggers LRU eviction
+        c.park_budget_bytes = 0;
+        c.park_min_tokens = 1;
+        c.write_through = false;
+        CHECK(sio.open(geo, c, err), "sio1 open: %s", err.c_str());
+
+        char* stA = (char*) std::malloc(128);
+        std::memset(stA, 0xAA, 128);
+        CHECK(sio.spill_checkpoint(kv, nullptr, holes, keysA, geo.page_tokens, stA, 128, false,
+                                   geo.page_tokens, make_host_blocks(0x20)), "spill A");
+        sio.drain();
+        // (1) Fits in RAM -> ZERO bytes written to SSD!
+        CHECK(sio.census().disk_write_bytes == 0 && sio.census().spills_disk == 0,
+              "lazy write-back wrote %lld B eagerly on RAM-fit spill",
+              (long long) sio.census().disk_write_bytes);
+        StateIOService::Restore rA;
+        CHECK(sio.lookup_prefix(toksA, geo.page_tokens, rA) && rA.from_host_pages == Q && rA.from_disk_pages == 0,
+              "A must be served from RAM before eviction");
+
+        // (2) Spill B -> overflows 1-page HostPagePool budget -> evicts A's pages to park-disk!
+        char* stB = (char*) std::malloc(128);
+        std::memset(stB, 0xBB, 128);
+        CHECK(sio.spill_checkpoint(kv, nullptr, holes, keysB, geo.page_tokens, stB, 128, false,
+                                   geo.page_tokens, make_host_blocks(0x60)), "spill B");
+        sio.drain();
+        const int64_t bytes_after_evict = sio.census().disk_write_bytes;
+        CHECK(bytes_after_evict > 0 && sio.census().spills_disk >= 1,
+              "HostPagePool eviction did not flush A to park-disk (disk_write_bytes=%lld)",
+              (long long) bytes_after_evict);
+        // B's pages are still in RAM, so B's page files should NOT exist on disk yet!
+        {
+            std::ifstream fB(sio.page_file_path(keyB, 0), std::ios::binary);
+            CHECK(!fB.good(), "B's page was eagerly written to disk before eviction or close()");
+        }
+        // A's evicted pages MUST exist on disk now!
+        {
+            std::ifstream fA(sio.page_file_path(keyA, 0), std::ios::binary);
+            CHECK(fA.good(), "A's evicted page missing from park-disk");
+        }
+
+        // (3) Graceful close() flushes remaining RAM pages (B) + manifests (A & B) to park-disk.
+        sio.close();
+        CHECK(sio.census().leaks == 0, "sio1 close leaks=%lld", (long long) sio.census().leaks);
+        CHECK(sio.census().disk_write_bytes > bytes_after_evict,
+              "close() did not flush remaining RAM pages/manifests to park-disk");
+    }
+
+    // (4)+(5): Reopen fresh service on same park_dir with write_through=true.
+    // Boot index must discover all A+B pages & manifests, restore byte-exact, and incur 0 B SSD writes on re-spill!
+    {
+        StateIOService sio2;
+        StateIOService::Config c2;
+        c2.enabled = true;
+        c2.park_dir = park.string();
+        c2.host_budget_bytes = 4 * Q * packed;
+        c2.park_budget_bytes = 0;
+        c2.park_min_tokens = 1;
+        c2.write_through = true;
+        CHECK(sio2.open(geo, c2, err), "sio2 open: %s", err.c_str());
+
+        StateIOService::Restore rA, rB;
+        CHECK(sio2.lookup_prefix(toksA, geo.page_tokens, rA) && rA.from_disk_pages == Q,
+              "post-restart lookup A failed");
+        CHECK(sio2.lookup_prefix(toksB, geo.page_tokens, rB) && rB.from_disk_pages == Q,
+              "post-restart lookup B failed");
+        std::vector<uint8_t> got((size_t) packed, 0);
+        bool from_disk = false;
+        CHECK(sio2.fetch_packed_page(keyA, 0, got.data(), from_disk) && from_disk && got[0] == 0x20 && got.back() == 0x20,
+              "post-restart A page bytes mismatch");
+        CHECK(sio2.fetch_packed_page(keyB, 0, got.data(), from_disk) && from_disk && got[0] == 0x60 && got.back() == 0x60,
+              "post-restart B page bytes mismatch");
+
+        // Re-spill A (BasinKV host_blocks) with write_through=true -> boot index + skip-if-exists => 0 B SSD writes!
+        char* stA2 = (char*) std::malloc(128);
+        std::memset(stA2, 0xAA, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysA, geo.page_tokens, stA2, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x20)), "re-spill A");
+        sio2.drain();
+        CHECK(sio2.census().disk_write_bytes == 0,
+              "cross-boot re-spill rewrote %lld B to SSD (expected 0 B)",
+              (long long) sio2.census().disk_write_bytes);
+        CHECK(sio2.census().pages_dedup_host >= Q,
+              "host_blocks disk-dedup skip did not fire (dedup=%lld)",
+              (long long) sio2.census().pages_dedup_host);
+
+        // Spill a brand-new hybrid boundary C twice under write_through=true:
+        // 1st spill writes Q pages + 1 manifest; 2nd spill writes 0 B additional!
+        const std::vector<int32_t> toksC = make_tokens(geo.page_tokens, 0xC303ull);
+        const uint64_t keyC = PrefixRadixIndex::seal_key(0, toksC.data(), geo.page_tokens);
+        std::vector<uint64_t> keysC((size_t) Q, keyC);
+        char* stC1 = (char*) std::malloc(128);
+        std::memset(stC1, 0xCC, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysC, geo.page_tokens, stC1, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x90)), "spill C #1");
+        sio2.drain();
+        const int64_t bytes_c1 = sio2.census().disk_write_bytes;
+        CHECK(bytes_c1 > 0, "first write-through spill of C wrote 0 B");
+
+        char* stC2 = (char*) std::malloc(128);
+        std::memset(stC2, 0xCC, 128);
+        CHECK(sio2.spill_checkpoint(kv, nullptr, holes, keysC, geo.page_tokens, stC2, 128, false,
+                                    geo.page_tokens, make_host_blocks(0x90)), "spill C #2");
+        sio2.drain();
+        CHECK(sio2.census().disk_write_bytes == bytes_c1,
+              "repeated hybrid spill C rewrote %lld B (expected 0 B delta)",
+              (long long) (sio2.census().disk_write_bytes - bytes_c1));
+
+        sio2.close();
+        CHECK(sio2.census().leaks == 0, "sio2 close leaks=%lld", (long long) sio2.census().leaks);
+    }
+
+    CHECK(kv.close() == 0, "ssd_wear kv leaks");
+    pool.close();
+    std::filesystem::remove_all(park, ec);
+    OK("M10-A3: lazy write-back + eviction flush + close flush + cross-boot index/skip + host_blocks dedup verified");
+}
+
 int unit_tests() {
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
@@ -3486,6 +4333,11 @@ int unit_tests() {
     test_m6win3_tier_keep_affinity();
     test_m6win4_pool_threads();
     test_v021_f4_f5();
+    test_m10_arch_adapter();
+    test_m12_layer_schedule();
+    test_m10_runtime_and_update_pages();
+    test_m10_direct_gguf();
+    test_m10_state_io_ssd_wear();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

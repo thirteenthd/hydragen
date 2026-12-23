@@ -779,6 +779,8 @@ void CompositionHook::close() {
         for (auto& e : streams_) free_stream(e.second);
         streams_.clear();
     }
+    table_stage_.close();
+    table_stream_ = nullptr;
     // §342 M4-A: the tap capture buffer belongs to enable_taps, not to open() - with the taps never asked for
     // these are already null and this costs nothing.  The per-stream rollback buffers went with free_stream.
     if (tap_dev_) cudaFree(tap_dev_);
@@ -848,9 +850,18 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     // table entry for granule j is `slot_local * 16 + (j % 16)`, and the arena's per-slot byte layout
     // ([slot][granule][head][cell]) matches the kernel's row arithmetic exactly: 16 granules x kv_heads x 4 x
     // head_dim = comp_stride[kCompK].  A second, slot-granular table feeds the indexer gather/scatter.
+    const int64_t page_tokens = kv_->geometry().page_tokens > 0 ? kv_->geometry().page_tokens : 64;
     const int64_t granules = cfg_.max_cells / sh_.page_size;          // 4-cell entries, the kernel's table
-    c.slot_slots = cfg_.max_cells / 64 + 2;                           // 64-cell pool pages
-    const int64_t pooled_rows = cfg_.max_cells / sh_.idx_block + 2;
+    c.slot_slots = cfg_.max_cells / page_tokens + 2;                  // pool pages (default 64 cells)
+    c.tables_granules = granules;
+    const size_t total_table_elems = (size_t) n_qsa_ * (size_t) (granules + c.slot_slots);
+    if (total_table_elems > 0 &&
+        cudaMalloc((void**) &c.tables_dev, total_table_elems * sizeof(int32_t)) != cudaSuccess) {
+        err = "CompositionHook: contiguous page-table allocation failed";
+        free_stream(c);
+        return false;
+    }
+    const int64_t pooled_rows = sh_.idx_block > 0 ? (cfg_.max_cells / sh_.idx_block + 2) : 0;
     std::vector<int64_t> qsa_layers;
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (sc::is_qsa_layer(g, l)) qsa_layers.push_back(l);
@@ -865,28 +876,26 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
             err = "CompositionHook: the paged arena has no base for QSA ordinal " + std::to_string(qi);
             free_stream(c); return false;
         }
-        int32_t* slot_tab = nullptr;
-        if (cudaMalloc((void**) &st.page_table, (size_t) granules * 4) != cudaSuccess ||
-            cudaMalloc((void**) &slot_tab, (size_t) c.slot_slots * 4) != cudaSuccess ||
-            cudaMalloc((void**) &st.idx_tail, (size_t) (sh_.idx_block - 1) * sh_.idx_dim * 4) != cudaSuccess ||
-            cudaMalloc((void**) &st.idx_dead, (size_t) sh_.idx_dim * 4) != cudaSuccess ||
-            cudaMalloc((void**) &st.idx_pooled, (size_t) pooled_rows * sh_.idx_dim * 2) != cudaSuccess ||
-            cudaMalloc((void**) &st.idx_block_pos, 4) != cudaSuccess ||
+        st.page_table = c.tables_dev + qi * granules;
+        int32_t* slot_tab = c.tables_dev + n_qsa_ * granules + qi * c.slot_slots;
+        const bool has_idx = kv_->geometry().comp_active(kCompIdx) && sh_.idx_dim > 0 && sh_.idx_block > 0;
+        if ((has_idx && (cudaMalloc((void**) &st.idx_tail, (size_t) (sh_.idx_block - 1) * sh_.idx_dim * 4) != cudaSuccess ||
+                         cudaMalloc((void**) &st.idx_dead, (size_t) sh_.idx_dim * 4) != cudaSuccess ||
+                         cudaMalloc((void**) &st.idx_pooled, (size_t) pooled_rows * sh_.idx_dim * 2) != cudaSuccess ||
+                         cudaMalloc((void**) &st.idx_block_pos, 4) != cudaSuccess)) ||
             cudaMalloc((void**) &st.step, (size_t) sk::kStepCount * 4) != cudaSuccess ||
             cudaMalloc((void**) &st.attention_status, 4) != cudaSuccess ||
             cudaMalloc((void**) &st.pos_dev, (size_t) g.n_head * 4) != cudaSuccess) {
             err = "CompositionHook: per-state staging failed"; free_stream(c); return false;
         }
-        cudaMemset(st.idx_tail, 0, (size_t) (sh_.idx_block - 1) * sh_.idx_dim * 4);
-        cudaMemset(st.idx_dead, 0, (size_t) sh_.idx_dim * 4);
-        cudaMemset(st.idx_pooled, 0, (size_t) pooled_rows * sh_.idx_dim * 2);
-        // §334-B3 defect 3: idx_block_pos is the indexer's cursor - how many pooled rows this stream has written.
-        // The other three indexer buffers are zeroed here and this one was not, so a fresh stream starts from
-        // whatever the allocator left in those four bytes, and native_qsa_indexer_append pools the next block key
-        // into an arbitrary row of idx_pooled and scores the window against it.  Zero it on bind.
-        cudaMemset(st.idx_block_pos, 0, 4);
-        std::vector<int32_t> pt((size_t) granules, -1);
-        cudaMemcpy(st.page_table, pt.data(), (size_t) granules * 4, cudaMemcpyHostToDevice);
+        if (has_idx) {
+            cudaMemset(st.idx_tail, 0, (size_t) (sh_.idx_block - 1) * sh_.idx_dim * 4);
+            cudaMemset(st.idx_dead, 0, (size_t) sh_.idx_dim * 4);
+            cudaMemset(st.idx_pooled, 0, (size_t) pooled_rows * sh_.idx_dim * 2);
+            // §334-B3 defect 3: idx_block_pos is the indexer's cursor - how many pooled rows this stream has written.
+            // Zero it on bind.
+            cudaMemset(st.idx_block_pos, 0, 4);
+        }
         st.n_pages = granules;
         st.max_cells = cfg_.max_cells;
         st.idx_pooled_rows = pooled_rows;
@@ -954,8 +963,16 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
 }
 
 void CompositionHook::free_stream(StreamCtx& c) {
+    // M10-A: drain any in-flight async page-table H2D before releasing c.tables_dev.
+    if (c.tables_dev) {
+        std::string ignore_err;
+        (void) table_stage_.wait_idle(ignore_err);
+        cudaFree(c.tables_dev);
+        c.tables_dev = nullptr;
+    }
+    c.tables_granules = 0;
     for (auto& st : c.qsa) {
-        if (st.page_table) cudaFree(st.page_table);
+        st.page_table = nullptr;   // sub-slice of c.tables_dev (freed above)
         if (st.idx_tail) cudaFree(st.idx_tail);
         if (st.idx_dead) cudaFree(st.idx_dead);
         if (st.idx_pooled) cudaFree(st.idx_pooled);
@@ -965,8 +982,7 @@ void CompositionHook::free_stream(StreamCtx& c) {
         if (st.pos_dev) cudaFree(st.pos_dev);
     }
     c.qsa.clear();
-    for (int32_t* t : c.slot_tab) if (t) cudaFree(t);
-    c.slot_tab.clear();
+    c.slot_tab.clear();   // sub-slices of c.tables_dev (freed above)
     if (c.gdn_state_f32 && cfg_.gdn_bf16) cudaFree(c.gdn_state_f32);   // fp32 mode: owned by the state pool
     c.gdn_state_f32 = nullptr;
     if (c.ple_token_host) cudaFreeHost(c.ple_token_host);
@@ -2268,19 +2284,125 @@ bool CompositionHook::stream_expert_stats(int64_t stream_id, int64_t& hit, int64
     return true;
 }
 
-bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err) {
+bool PinnedPageTableStaging::ensure(size_t elems, std::string& err) {
+    if (elems == 0) return true;
+    if (!ev) {
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "PinnedPageTableStaging: cudaEventCreateWithFlags failed";
+            return false;
+        }
+    }
+    if (elems <= cap && host != nullptr) return true;
+    if (!wait_idle(err)) return false;
+    if (host) {
+        cudaFreeHost(host);
+        host = nullptr;
+        cap = 0;
+    }
+    if (cudaHostAlloc((void**) &host, elems * sizeof(int32_t), cudaHostAllocDefault | cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        host = nullptr;
+        err = "PinnedPageTableStaging: cudaHostAlloc failed";
+        return false;
+    }
+    cap = elems;
+    return true;
+}
+
+bool PinnedPageTableStaging::wait_idle(std::string& err) {
+    if (!pending || !ev) return true;
+    if (cudaEventSynchronize(ev) != cudaSuccess) {
+        cudaGetLastError();
+        err = "PinnedPageTableStaging: cudaEventSynchronize failed";
+        return false;
+    }
+    pending = false;
+    return true;
+}
+
+bool PinnedPageTableStaging::upload_async(int32_t* dst_dev, size_t elems, cudaStream_t stream, std::string& err) {
+    if (elems == 0) return true;
+    if (!host || elems > cap || !dst_dev) {
+        err = "PinnedPageTableStaging: upload_async called with unready staging or null dst";
+        return false;
+    }
+    if (cudaMemcpyAsync(dst_dev, host, elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        cudaGetLastError();
+        err = "PinnedPageTableStaging: cudaMemcpyAsync failed";
+        return false;
+    }
+    if (ev) {
+        if (cudaEventRecord(ev, stream) != cudaSuccess) {
+            cudaGetLastError();
+            err = "PinnedPageTableStaging: cudaEventRecord failed";
+            return false;
+        }
+        pending = true;
+    }
+    ++uploads;
+    // Standalone / stream-0 callers without a bound non-blocking execution stream keep synchronous visibility.
+    if (stream == nullptr) {
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            cudaGetLastError();
+            err = "PinnedPageTableStaging: cudaStreamSynchronize(0) failed";
+            return false;
+        }
+        pending = false;
+    }
+    return true;
+}
+
+void PinnedPageTableStaging::close() {
+    std::string ignore_err;
+    (void) wait_idle(ignore_err);
+    if (host) { cudaFreeHost(host); host = nullptr; }
+    if (ev) { cudaEventDestroy(ev); ev = nullptr; }
+    cap = 0;
+    pending = false;
+    uploads = 0;
+}
+
+void fill_page_tables_host(int32_t* dst, int64_t n_qsa, int64_t granules, int64_t slot_slots, int64_t gpp,
+                           const PagedKvPool& kv, const std::vector<PageId>& pages,
+                           const std::vector<int32_t>* host_slots) {
+    const size_t total = (size_t) n_qsa * (size_t) (granules + slot_slots);
+    std::fill_n(dst, total, int32_t(-1));
+    if (n_qsa <= 0 || pages.empty()) return;
+    const int64_t n_logical = (int64_t) pages.size() / n_qsa;
+    int32_t* gt_base = dst;
+    int32_t* st_base = dst + (size_t) n_qsa * (size_t) granules;
+    for (int64_t qi = 0; qi < n_qsa; ++qi) {
+        int32_t* gt = gt_base + (size_t) qi * (size_t) granules;
+        int32_t* st_tab = st_base + (size_t) qi * (size_t) slot_slots;
+        for (int64_t i = 0; i < n_logical; ++i) {
+            if (host_slots) {
+                const int32_t h = i < (int64_t) host_slots->size() ? (*host_slots)[(size_t) i] : -1;
+                if (h >= 0) {
+                    st_tab[(size_t) i] = -(h + 2);
+                    for (int64_t g = 0; g < gpp; ++g)
+                        gt[(size_t) i * (size_t) gpp + (size_t) g] = -((h * (int32_t) gpp + (int32_t) g) + 2);
+                    continue;
+                }
+            }
+            const PageId pg = pages[(size_t) i * (size_t) n_qsa + (size_t) qi];
+            if (pg == kNoPage) continue;
+            const int32_t slot = (int32_t) kv.slot_local(pg);
+            st_tab[(size_t) i] = slot;
+            for (int64_t g = 0; g < gpp; ++g)
+                gt[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
+        }
+    }
+}
+
+bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>& pages, std::string& err,
+                                   cudaStream_t stream) {
     auto it = sm().find(stream_id);
     if (it == sm().end()) { err = "update_pages: unknown stream"; return false; }
     StreamCtx& c = it->second;
-    const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
+    const int64_t n_logical = n_qsa_ > 0 ? (int64_t) pages.size() / n_qsa_ : 0;
     if (n_logical > c.slot_slots) { err = "update_pages: the slot table overflowed"; return false; }
-    // §337 (1): the dense `idx_pooled` copy holds the arena rows these tables NAME.  Two moves make it stale.
-    // (i) A page index that was already mapped now names a DIFFERENT page - rows gathered long ago moved.
-    // (ii) The list GREW.  A plain append is safe on its own (this stream processed those tokens, and
-    // `native_qsa_indexer_append` wrote their pooled rows as it went), but a radix DEDUP appends the OWNER's id
-    // for a page this stream never processed (hydragen_serve.cpp:470: `if (deduped) ... p = owner;`), and
-    // those rows exist only in the arena.  The prefix compare cannot see a change at the tail, so a length
-    // change dirties on its own.  The cost is one gather per claimed page (12 launches), not one per window.
+    // §337 (1): the dense `idx_pooled` copy holds the arena rows these tables NAME.
     {
         const size_t common = std::min(c.pages_seen.size(), pages.size());
         if (common != pages.size() || common != c.pages_seen.size()) c.idx_dirty = true;
@@ -2290,47 +2412,24 @@ bool CompositionHook::update_pages(int64_t stream_id, const std::vector<PageId>&
     c.pages_seen = pages;
     c.basin_spilled = 0;      // §353: the shipped table form has no host page, so this stream's pools stay pure
     c.basin_host_slots.clear();
-    const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
-    for (int64_t qi = 0; qi < n_qsa_; ++qi) {
-        std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
-        std::vector<int32_t> st_tab((size_t) c.slot_slots, -1);
-        for (int64_t i = 0; i < n_logical; ++i) {
-            const PageId pg = pages[(size_t) i * (size_t) n_qsa_ + (size_t) qi];
-            const int32_t slot = (int32_t) kv_->slot_local(pg);
-            st_tab[(size_t) i] = slot;
-            for (int64_t g = 0; g < gpp; ++g) gt[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
-        }
-        // §334-B3 defect 2: these uploads go on the legacy default stream while every window kernel runs on
-        // E.ex.stream(), which is cudaStreamNonBlocking (step_executor.cpp) - a non-blocking stream has no
-        // implicit ordering with stream 0, so a window launched right after a claim can gather against the OLD
-        // page_table/slot_tab.  The staging vectors are pageable, which makes cudaMemcpyAsync host-synchronous
-        // in practice, but that is an allocator accident, not a law: upload synchronously and the table is
-        // provably in place before the caller launches the window that needs it.
-        if (cudaMemcpy(c.qsa[(size_t) qi].page_table, gt.data(), (size_t) c.qsa[(size_t) qi].n_pages * 4,
-                       cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(c.slot_tab[(size_t) qi], st_tab.data(), (size_t) c.slot_slots * 4,
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "update_pages: a table upload failed"; return false;
-        }
-    }
-    return true;
+    const int64_t page_tokens = kv_->geometry().page_tokens > 0 ? kv_->geometry().page_tokens : 64;
+    const int64_t gpp = page_tokens / sh_.page_size;            // granules per pool page (16)
+    const size_t total_elems = (size_t) n_qsa_ * (size_t) (c.tables_granules + c.slot_slots);
+    if (!table_stage_.ensure(total_elems, err) || !table_stage_.wait_idle(err)) return false;
+    fill_page_tables_host(table_stage_.host, n_qsa_, c.tables_granules, c.slot_slots, gpp, *kv_, pages, nullptr);
+    const cudaStream_t target_stream = stream ? stream : table_stream_;
+    return table_stage_.upload_async(c.tables_dev, total_elems, target_stream, err);
 }
 
-// §353 M2-B BasinKV: the spilled-page form of `update_pages`.  One logical page at a time is either a VRAM
-// page (exactly `update_pages`' law) or a host page: its VRAM slot was copied out and released back to the
-// pool, its entry in `pages` is kNoPage, and its table entries carry the §372 encoding - `-(h + 2)` in
-// `slot_tab` (the indexer gather's page-level table) and `-((h * gpp + g) + 2)` in `QsaState::page_table`
-// (the attention kernels' granule-level table), where `h` is the host slot and `gpp` the granules per pool
-// page.  The §337(1) dirty law and the §334-B3 defect-2 synchronous-upload law are the same laws, so this
-// body is deliberately a near-copy rather than a shared helper: the shipped `update_pages` keeps its exact
-// instruction stream, which is what Gate 2's byte-identity bar reads.
+// §353 M2-B BasinKV + M10-A batched async pinned upload: the spilled-page form of `update_pages`.
 bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<PageId>& pages,
-                                         const std::vector<int32_t>& host_slots, std::string& err) {
+                                         const std::vector<int32_t>& host_slots, std::string& err,
+                                         cudaStream_t stream) {
     auto it = sm().find(stream_id);
     if (it == sm().end()) { err = "update_pages_basin: unknown stream"; return false; }
     if (basin_ == nullptr || !basin_->on()) { err = "update_pages_basin: no host arena is wired"; return false; }
     StreamCtx& c = it->second;
-    const int64_t n_logical = (int64_t) pages.size() / n_qsa_;
+    const int64_t n_logical = n_qsa_ > 0 ? (int64_t) pages.size() / n_qsa_ : 0;
     if (n_logical > c.slot_slots) { err = "update_pages_basin: the slot table overflowed"; return false; }
     {
         const size_t common = std::min(c.pages_seen.size(), pages.size());
@@ -2343,34 +2442,13 @@ bool CompositionHook::update_pages_basin(int64_t stream_id, const std::vector<Pa
     for (int32_t h : host_slots) if (h >= 0) ++n_host;
     c.basin_spilled = n_host;      // §353: the per-stream test basin_pools reads; 0 keeps the shipped kernels
     c.basin_host_slots = host_slots;
-    const int64_t gpp = 64 / sh_.page_size;                    // granules per pool page (16)
-    for (int64_t qi = 0; qi < n_qsa_; ++qi) {
-        std::vector<int32_t> gt((size_t) c.qsa[(size_t) qi].n_pages, -1);
-        std::vector<int32_t> st_tab((size_t) c.slot_slots, -1);
-        for (int64_t i = 0; i < n_logical; ++i) {
-            const int32_t h = i < (int64_t) host_slots.size() ? host_slots[(size_t) i] : -1;
-            if (h >= 0) {                                      // spilled: the host encoding, both tables
-                st_tab[(size_t) i] = -(h + 2);
-                for (int64_t g = 0; g < gpp; ++g)
-                    gt[(size_t) i * (size_t) gpp + (size_t) g] = -((h * (int32_t) gpp + (int32_t) g) + 2);
-                continue;
-            }
-            const PageId pg = pages[(size_t) i * (size_t) n_qsa_ + (size_t) qi];
-            if (pg == kNoPage) continue;                       // a hole keeps the -1 mask it was staged with
-            const int32_t slot = (int32_t) kv_->slot_local(pg);
-            st_tab[(size_t) i] = slot;
-            for (int64_t g = 0; g < gpp; ++g) gt[(size_t) i * (size_t) gpp + (size_t) g] = slot * (int32_t) gpp + (int32_t) g;
-        }
-        // §334-B3 defect 2 (see update_pages): upload synchronously, so the table is provably in place before
-        // the caller launches the window that reads it.
-        if (cudaMemcpy(c.qsa[(size_t) qi].page_table, gt.data(), (size_t) c.qsa[(size_t) qi].n_pages * 4,
-                       cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(c.slot_tab[(size_t) qi], st_tab.data(), (size_t) c.slot_slots * 4,
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "update_pages_basin: a table upload failed"; return false;
-        }
-    }
-    return true;
+    const int64_t page_tokens = kv_->geometry().page_tokens > 0 ? kv_->geometry().page_tokens : 64;
+    const int64_t gpp = page_tokens / sh_.page_size;            // granules per pool page (16)
+    const size_t total_elems = (size_t) n_qsa_ * (size_t) (c.tables_granules + c.slot_slots);
+    if (!table_stage_.ensure(total_elems, err) || !table_stage_.wait_idle(err)) return false;
+    fill_page_tables_host(table_stage_.host, n_qsa_, c.tables_granules, c.slot_slots, gpp, *kv_, pages, &host_slots);
+    const cudaStream_t target_stream = stream ? stream : table_stream_;
+    return table_stage_.upload_async(c.tables_dev, total_elems, target_stream, err);
 }
 
 // §353 M2-B BasinKV: the attention pools' host fields.  A null arena (or a closed arena) leaves them null, as
@@ -2663,6 +2741,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
 
 bool CompositionHook::gather_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s,
                                      int64_t stream_id) {
+    if (!kv_->geometry().comp_active(kCompIdx) || sh_.idx_dim <= 0 || sh_.idx_block <= 0) return true;
     const int64_t n_bid = pos / sh_.idx_block;          // sealed blocks behind this token
     if (n_bid <= 0) return true;
     // The slot table is 64-CELL granular, one entry per pool page, and the co-paged IDX arena strides by the
@@ -2717,6 +2796,7 @@ bool CompositionHook::idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t blo
     const int64_t page = block / rpp;
     if (page >= c.slot_slots) return false;      // slot_tab holds exactly slot_slots entries
     if (slot == nullptr || idx_dim == nullptr || rows_per_page == nullptr) return false;
+    if (cudaEvent_t tev = table_stage_.pending_event()) (void) cudaEventSynchronize(tev);
     if (cudaMemcpy(slot, c.slot_tab[(size_t) qsa_i] + page, sizeof(int32_t),
                    cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     const uint16_t* dense = (const uint16_t*) c.qsa[(size_t) qsa_i].idx_pooled + block * sh_.idx_dim;
@@ -2731,6 +2811,7 @@ bool CompositionHook::idx_row_view(int64_t stream_id, int64_t qsa_i, int64_t blo
 }
 
 bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, cudaStream_t s) {
+    if (!kv_->geometry().comp_active(kCompIdx) || sh_.idx_dim <= 0 || sh_.idx_block <= 0) return true;
     if ((pos + 1) % sh_.idx_block != 0) return true;    // no block sealed on this token
     const int64_t b = (pos + 1) / sh_.idx_block - 1;    // the row indexer_key_append just wrote
     const int64_t rows_per_page = kv_->geometry().page_tokens / sh_.idx_block;   // see gather_indexer

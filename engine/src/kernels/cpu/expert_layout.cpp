@@ -1,11 +1,13 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -647,6 +649,92 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     }
     g_layout = L;
     return true;
+#endif
+}
+
+bool expert_layout_load_from_gguf(const std::vector<std::string>& shards, int64_t n_layers, int64_t n_expert,
+                                  std::string& err) {
+#if !defined(STRATA_NATIVE_EXPERTS)
+    (void) shards; (void) n_layers; (void) n_expert;
+    err = "direct GGUF expert layout requires STRATA_NATIVE_EXPERTS";
+    return false;
+#else
+    if (shards.empty()) { err = "expert_layout_load_from_gguf: no GGUF shards provided"; return false; }
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "expert_layout_load_from_gguf: invalid layer/expert counts";
+        return false;
+    }
+    try {
+        strata::GgufModel gm(shards);
+        if (gm.meta().get("prism.hadamard.version") != nullptr) {
+            err = "direct GGUF loader does not yet handle prism.hadamard Hadamard-folded experts; pass --pack for this model";
+            return false;
+        }
+        ExpertLayout L;
+        L.native = true;
+        L.version = 4;
+        L.n_layers = n_layers;
+        L.n_expert = n_expert;
+        L.fmt.resize((size_t) n_layers);
+        L.offset.assign((size_t) n_layers, 0);
+        L.bytes.assign((size_t) n_layers, 0);
+        L.gguf_off.assign((size_t) (3 * n_layers), 0);
+        L.gguf_file.assign((size_t) (3 * n_layers), std::string());
+        L.max_blob = 0;
+
+        static const char* const kRoles[3] = {"gate", "up", "down"};
+        uint64_t at = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const strata::TensorInfo* ti[3] = {nullptr, nullptr, nullptr};
+            size_t sh[3] = {0, 0, 0};
+            for (int r = 0; r < 3; ++r) {
+                const std::string tname = "blk." + std::to_string(l) + ".ffn_" + kRoles[r] + "_exps.weight";
+                ti[r] = gm.find(tname, &sh[r]);
+                if (!ti[r]) {
+                    err = "direct GGUF expert layout: missing tensor " + tname;
+                    return false;
+                }
+                if (!gm.in_bounds(*ti[r], sh[r])) {
+                    err = "direct GGUF expert layout: tensor out of bounds: " + tname;
+                    return false;
+                }
+                if (ti[r]->shape.size() != 3 || (int64_t) ti[r]->shape[2] != n_expert) {
+                    err = "direct GGUF expert layout: unexpected shape for " + tname;
+                    return false;
+                }
+                L.gguf_off[(size_t) (3 * l + r)] = gm.shard(sh[r]).data_start() + ti[r]->offset;
+                if (sh[r] != 0) {
+                    L.gguf_file[(size_t) (3 * l + r)] = std::filesystem::path(gm.shard(sh[r]).path()).filename().string();
+                }
+            }
+            if (ti[0]->type != ti[1]->type) {
+                err = "direct GGUF expert layout: layer " + std::to_string(l) + " gate/up types disagree";
+                return false;
+            }
+            const int64_t n_embd = (int64_t) ti[0]->shape[0];
+            const int64_t n_ff = (int64_t) ti[0]->shape[1];
+            if ((int64_t) ti[1]->shape[0] != n_embd || (int64_t) ti[1]->shape[1] != n_ff ||
+                (int64_t) ti[2]->shape[0] != n_ff || (int64_t) ti[2]->shape[1] != n_embd) {
+                err = "direct GGUF expert layout: layer " + std::to_string(l) + " gate/up/down dimensions disagree";
+                return false;
+            }
+            NativeFmt f;
+            if (!native_fmt((int) ti[0]->type, (int) ti[2]->type, n_embd, n_ff, f, err)) return false;
+            f.layer = (int) l;
+            L.fmt[(size_t) l] = f;
+            L.offset[(size_t) l] = at;
+            L.bytes[(size_t) l] = f.bytes;
+            if (f.bytes > L.max_blob) L.max_blob = f.bytes;
+            at += f.bytes * (uint64_t) n_expert;
+        }
+        L.total = at;
+        hadamard_set({});
+        g_layout = std::move(L);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("expert_layout_load_from_gguf: ") + e.what();
+        return false;
+    }
 #endif
 }
 

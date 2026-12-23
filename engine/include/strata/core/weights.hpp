@@ -119,6 +119,12 @@ public:
     static bool pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
                            const std::set<std::string>* skip = nullptr);
 
+    /// M10-A2 (v0.3.0 direct GGUF loader): size the compacted dense-weight VRAM arena directly from GGUF shard
+    /// headers (no `<pack_dir>/index.txt` or `dense.bin`).  Skips routed experts, the PLE table, quantized native
+    /// projections, and any names in `skip`; aligns each kept float tensor to 256 bytes in engine form.
+    static bool pool_bytes_gguf(const std::vector<std::string>& shards, uint64_t& out, std::string& err,
+                                const std::set<std::string>* skip = nullptr);
+
     /// The `code_bits` field of one row of `<pack_dir>/index.txt`, readable WITHOUT loading anything (0 = the
     /// pack stores the tensor unquantized, e.g. a --compat-bf16 key; -1 = no such row).  #326: the loader has
     /// to know this before it builds the skip set.
@@ -133,6 +139,12 @@ public:
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
+
+    /// M10-A2 (v0.3.0 direct GGUF loader): load dense float weights straight from GGUF shards into `arena_base`,
+    /// converting into engine form (BF16/F16/F32 matching `iq_pack.py` FORM rules) and recording metadata-only
+    /// WeightRef rows (`resident == false`, `data == nullptr`) for skipped / native-served tensors.
+    bool load_gguf(const std::vector<std::string>& shards, void* arena_base, uint64_t arena_bytes, std::string& err,
+                   const std::set<std::string>* skip = nullptr);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).

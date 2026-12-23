@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "hydragen/arch_adapter.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/geometry.hpp"
@@ -63,6 +64,9 @@ public:
     void close();
 
     const strata::core::ModelGeometry& geometry() const { return g_; }
+    /// M10-A: architecture-agnostic runtime geometry & adapter resolved once at ModelCore::open().
+    const RuntimeGeometry& runtime_geometry() const { return rg_; }
+    const IModelArchAdapter* adapter() const { return adapter_.get(); }
     bool loaded() const { return loaded_; }
 
     strata::core::WeightTable& weights() { return wt_; }
@@ -145,6 +149,8 @@ public:
 
 private:
     strata::core::ModelGeometry g_;
+    std::unique_ptr<IModelArchAdapter> adapter_;
+    RuntimeGeometry rg_{};
     strata::core::WeightTable wt_;
     strata::core::NativeDense dense_;
     // §355 M2-C: the host expert source is polymorphic.  Exactly one of the two is built, by
