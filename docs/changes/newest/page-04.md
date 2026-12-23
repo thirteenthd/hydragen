@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§521 → §497`)
+> Entries on this page: **25** (`§522 → §498`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-522 label=§522 -->
+<a id="entry-522"></a>
+## §522 — M7-C CLOSED
+
+live ms01 C=8 burst bar BOTH LEGS PASS (leg1 0.00 pct 503 88/88 ok; leg2 --max-queue 0: 202/224 429 admission_full, 0 pct 503; leg2b flood+sanity: engine alive, 2/2 probes 200 'Mars'/'still here'); MERGE CHAIN EXECUTED per pre-auth: main 62252446 -> 664e667f --no-ff, ms01 ~/hydragen-sync180 ff-synced via bundle relay, branch bundled+pruned, Cards 2-4 re-pointed to hydragen_serve.cpp (9 refs)
+
+LIVE ARMS (ctx_ca4498c151b9, evidence /var/tmp/m7-logs/live6/, binary 04482a70 md5-verified before/after each leg, boot ea653ca2, clamp read-only, lock released 10:19:44Z, rig idle): LEG 1 latch ON --max-queue unset: 0.00 pct 503, banner 'hydragen serve: ... posture batch_auto=0' live 0 old-name lines, 0 OOM (word-boundary grep), 0 leaks (GPU back to 9 MiB, host 61.9 GB), 0 null rows, engine alive RSS 51.31 GB (expert tier warming), census in_flight 0..8 serving [4]. LEG 2 --max-queue 0: 90.18 pct structured 429 {code: admission_full}, 0 pct 503, 0 OOM/null. LEG 2b 300 s flood: 87.95 pct 429, engine alive post-flood, sanity 200 x2.
+LATCH-NOT-FIRED FINDING (disclosed, NOT a bar failure): engine_full latch fired 0 times in all live legs - with --max-queue unset the SERVER queue absorbs C=8 overflow so the engine never emits ERR OVERLOADED; 503-storm bar met as absolute (0 pct under sustained C=8 + flood); latch branch proven by unit tests only (7 tests). Live proof of the engine-driven branch would need an engine-side refusal (interactive-SLA guard / VRAM floor) via HG_*/flag override the card forbade. Worker deferred the supplemental-arm question to Architect.
+DISCLOSED DEVIATIONS (worker): frozen g34-m7 arm config carries parallel=4 -> server translates to --batch 4 (banner batch_auto=0), config unchanged; HG_M7A_FAST_COMBINE/HG_DEV_HIT_PLAN pins dropped for legs (shipped defaults per card); tree synced by git archive de11d7d6 while binary built from 5b733e71 TU - VALID because de11d7d6..5b733e71 touches only hydragen_serve.cpp (C++) and W1-Rel proved byte-identical binaries; Python identical across de11d7d6/5b733e71/9e105ece.
+MERGE CHAIN (coord, per msg_120dfdb36869 pre-auth): --no-ff merge feat/m7c-queue-v020-365 (tip d913698b) into main = 664e667f pushed; ms01 ~/hydragen-sync180 ff-synced to 664e667f via bundle relay (no GitHub creds on ms01; bundle v0.1.1..main scp'd, fetch relay/main, merge --ff-only); branch bundled C:/DevOps/HydraGen-archive/522-prune/m7c-lane-522.bundle then deleted from origin + local; worktrees m7c + main-merge removed; roadmap Cards 2-4 hydragen_v2_serve.cpp -> hydragen_serve.cpp (9 refs, byte-level, M7-C card title left historical). m9s certified binary tree untouched. Counter 371.
+
+<!-- entry:end -->
 
 ---
 
@@ -307,17 +322,5 @@ Bug (coord premise-verified verbatim at 581bdeec): alloc_page pass 1 (paged_kv.c
 
 ---
 
-<!-- entry:start id=entry-497 label=§497 -->
-<a id="entry-497"></a>
-## §497 — M9-S BOARD STRICT ZERO-FAIL via bot
-
-Tester (robust driver a62a628e survived all arms): G3.3+G3.4+G4-flood PASS; report 581bdeec pushed to lane; merge-window verification done; merge+tag pending Architect review
-
-Tester (session on §494 reassignment) ran the three remaining arms strictly sequentially with full ceremony: G3.3 PASS 20:43-20:54Z (fixed-32k-C2 6/6, fixed-32k-C4 6/6, growth-32k-C2 21/21, growth-32k-C4 24/24 - the cell that hard-stopped §496 completed clean; 0 errors/0 refusals, zero livelock/cublasCreate/OOM); G3.4 PASS 20:57-21:05Z (fixed-4k-C4 27/27, growth-4k-C4 30/30, fixed-8k-C4 24/24, growth-8k-C4 21/21 - ALL cells 0 pct refusals_503 vs <=10 pct bar, all_refused=[] latch_lines=0, canary recall 100 pct); G4-flood PASS 21:07-21:24Z (C=12 x 6 = 72 req: 69x200 + 3x503 all structured Retry-After:1 code=overloaded, null_rows=0, 0x429/400/other-5xx, 0 OOM, engine alive after chat=200 md5_ok). FULL BOARD GREEN: G1, G2, waves 1+4, needle 12/12, G3.1, G3.2-68k, G3.3, G3.4, G4-flood. Report docs/reports/report-m9s-stability.md (16,090 B, 213 lines) committed 581bdeec on ms01 and relayed-pushed (ms01 has NO GitHub creds - push there fails 'could not read Username'; Tester fetched into a scratch clone on the owner machine, pushed identical SHA, deleted scratch - future ms01 pushes need same relay or creds provisioning). COORD VERIFICATION: origin lane tip 581bdeec9c9eeb920d6a81a8e12e82da9617a42e fast-forward from 1990dbe1, merge-base with main = d12098f8, net diff main..lane = 6 files ALL in §365 authorized set (report 213+/0-, CMakeLists 1/1 = the §476 one-line bump, bulk_prefill 28/5, core_test 158/25, hydragen_v2_serve 172/60, paged_kv 19/10; state_io_service untouched vs main), forbidden set kernels/prefill/core/serve/sycl/bench = NONE, engine/ byte-identical to gated binary tree (581bdeec is docs-only over 1990dbe1 = b983e664), verdict JSONs PASS on ms01 /var/tmp/m9s-logs/g365_py_verdicts.json. Merge-window law satisfied; --no-ff merge into main + annotated tag v0.1.1 + ms01 ff-sync + lane prune + M7 rebase queued BEHIND Architect review. Counter 346.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

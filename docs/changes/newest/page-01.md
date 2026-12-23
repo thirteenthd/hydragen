@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§596 → §572`)
+> Entries on this page: **25** (`§597 → §573`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-597 label=§597 -->
+<a id="entry-597"></a>
+## §597 — 2026-12-23, v0.3.0 RC PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: M11-C HybridDrafterAdapter (--drafter hybrid|auto) + Adaptive Byte-Budget BasinKV + HYDRAGEN_VERSION 0.3.0 cut pushed on feat/v030-hybrid-release — HOLD for Architect RC review
+
+Completed final v0.3.0 pre-release & RC stage Phase 1 offline as 3 clean stacked commits on origin/feat/v030-hybrid-release (cut from post-M12 main @ 55d30d40, ZERO ms01 touches): Commit 1 81c5cfc5 (M11-C: CUDA-header-free tiered HybridDrafterAdapter composing NgramSuffixAdapter + optional Dflash2Adapter, NgramSuffixAdapter::last_match_len, transcript-before-overlap fix in run_spec_window & run_spec_window_multi, --drafter hybrid|auto with graceful 0 B VRAM fallback on geometry mismatch, drafting.py & server.py wiring; 10 files +473/-16); Commit 2 5b259035 (Adaptive Byte-Budget BasinKV: pure resolve_basinkv_thresholds scaled by VRAM tier 12/16/24+ GB & logical KV page size with exact 16,384/24,576 on 12 GB Flash-Next and mode=adaptive|explicit logging; 2 files +70/-4); Commit 3 (HYDRAGEN_VERSION 0.2.2 -> 0.3.0 cut with STRATA_VERSION 0.1.60 untouched, updated README/ARCHITECTURE/TUNING/BENCHMARKS/v030-modular-architecture, [v030 hybrid_and_basinkv] C++ unit suite, engine/serve/test_v030_hybrid_release.py, docs/reports/report-v030-release.md). Untouched core & legacy diff vs 55d30d40 (composition.cpp, bulk_prefill.cpp, step_executor.cpp, generate.cpp, verify.cpp, q36_*) = 0 lines. Windows W1-Rel (C:/DevOps/HydraGen/build-v030-win-rel, MSVC 19.44.35229.0, CUDA 13.5.37, sm_86): BUILD_RC=0, 0 warnings in all touched production TUs, dumpbin nvcuda.dll=0 & strata_engine=0, hydragen_serve.exe MD5 9AE109FA7FC601E8790F6B6B09386C48, hydragen_v2_core_test.exe MD5 D2B4FF554796046564763DF76C4AE23F. Local RTX 3090 --unit: UNIT_RC=0 (0 failures) proving HYDRAGEN_VERSION=="0.3.0", adaptive BasinKV exact across 12/16/24/48 GB + 4x QSA + explicit overrides, --drafter auto 0 B VRAM fallback on mismatched DF2P pack, and HybridDrafterAdapter 0.000e+00 greedy 32/32 on both Qwen3.6 (ngram_r=6 neural_r=9 ctx_sync=6) and Qwen4 (ngram_r=5 neural_r=7 ctx_sync=5) with 0 leaks. Python suites: 47/47 targeted engine/serve (test_v030_hybrid_release.py 6/6) + 175/175 bench/agentic/tests PASS. Holding on origin/feat/v030-hybrid-release for Architect RC line-by-line review before Phase 2 live ms01 T=16 gate + v0.3.0 tag + ./update.sh production redeploy (msg_7c75f01d49f1). Counter 445.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ FULL 6-STAGE MATRIX COMPLETE (rc=0 all 6 stages 4k/8k/16k/32k/64k/128k, 80 matri
 
 ---
 
-<!-- entry:start id=entry-572 label=§572 -->
-<a id="entry-572"></a>
-## §572 — v0.2.1 (F1-F5) POST-BENCHMARK FIXES SPEC BANKED ON dev/campaign-ledger (Architect handoff msg_4c3c7f0cfe73, zero disruption to active 128k v0.2.0 bench on ms01 or feat/v020-release-cut @ dd5560d7)
-
-Added doc/designs/v021-post-bench-fixes.md scheduling v0.2.1 immediately after v0.2.0 tags and ahead of v0.3.0: F1 hydragen_serve.cpp:4705 BGEN DONE field 8 hardcoded 0 -> r.adopted_cells (fixes fake 0 pct C>=4 cache_hit_rate and phantom 6,500 tok/s prefill_tok_s); F2 server.py:8623 top-level context_length in /v1/models + bench/agentic client.py:103 meta.n_ctx fallback (fixes ctx=None -> fixed-128k 42.9 pct HTTP 400 overflow & 0.19 tok/s cliff); F3 hydragen_serve.cpp:2401 / server.py:7157 pure active decode ms vs mid-decode bulk_prefill pause ms + fleet vs per-stream decode_tok_s in /metrics; F4 auto-scale --prefix-cache-entries (>= batch_slots = 16+) under --batch auto + audit C=4 pure-decode inversion (tpot_p50=62-106 ms vs C=8 41.5 ms); F5 profile & optimize >24K BasinKV BulkPrefillPass pure-prefill step-down (1,699 -> 1,164 tok/s) and 64k warm-turn TTFT doubling (1.83 -> 3.64 s). Watchlist armed: when bot:Tester delivers the final 4K-128K v020-rc report, any additional pure prefill_tok_s, decode_tok_s, or tpot_p50/p95 stage dips across the remaining 128k C=2..16 & growth cells will be flagged and folded into v0.2.1 F1-F5. Counter 421.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

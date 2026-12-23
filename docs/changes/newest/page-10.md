@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§370 → §382`)
+> Entries on this page: **25** (`§371 → §383`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-371-2 label=§371 -->
+<a id="entry-371-2"></a>
+## §371 — 352 M2-A StateIOService CLOSED AND MERGED into hydragen-v2 at 3a5abea07975 after Round-4 STRICT ZERO-FAIL; branch pruned; ms01 acceptance tree ff-synced; worker release ordered
+
+MERGE (pre-authorized §368 item 6, executed by Coordination): feat/m2a-state-io-service-352 tip 5157d0a6f2cfb29b166c1f6851064a2690185754 (docs-only delta over code tip 43775f79e3e22de2d7f64964d353266356a183bb, verified 70+/1- report-m2a.md only) merged --no-ff into hydragen-v2: b68aa22b -> 3a5abea07975..., pushed to origin. Branch pruned origin + local (m2a worktree deregistered; leftover directory held by a lingering handle, cosmetic). ms01 acceptance tree ~/hydragen-sync180 ff-synced to 3a5abea0 (remote github).
+FINAL GATE TABLE (all on ms01 RTX 3080 Ti clamped 260 W / 210-1650 MHz, boot id 1ff9ca65): Gate 1 PASS (Round-3 re-run, class-wide Pass A isolation scorer a829ba7f, exact failing set {#142 ple_parity, #338 cuda_spill_guard}, partition 54+285=339, UNIT/NM/ENGAGE PASS). Gate 2 PASS (byte-identity STATE_IO OFF: pinned 8c14097c... unset 5994c3dc... ctl==cand0==cand1 vs b68aa22b comparator; full-ON census-only with comparator-side attractor oscillation disclosed §366). Gate 3 PASS (probe g3.1-g3.5 all green, M2A STATEIO PROBE PASS clause failures 0, corruption path fires as designed). Gate 4 Round-4 STRICT ZERO-FAIL (68 clauses 0 failing, DONE-M2A-BOARD 13:36:07Z): armA PRIME 2023.1 C4 dec 80.3 fleet 75.3 wall 108.8 ck_save_ms 8.7; armB io PRIME-paired 2021.5 C1-dec 51.6 C4-dec 79.7 (clears -2.5 AND original -2.0 bars) fleet 74.8 wall 109.6 ck_save_ms 6.1 census on=1 ck_async_saves=171 checksum_fails 0 leaks 0; armC churn 6/6 both arms CHURN-RC=0 workload sum 108,146, io turn1 TTFT 449.2-1024.1 ms vs ctl 7636.3-8353.9 ms = 7.4-18.6x restore speedup, io census pages_spilled 20280 pages_restored 20256 checksum_fails 0 leaks 0, GEMM 0 refused 0 OOM 0 M-D2 0.
+THESIS DELIVERED: off-lane host/disk state IO at serving scale - ck_save_ms 6.1 (Round-1 31.2 -> fix (d) 6.2 -> R4 6.1, bar <= 25.0) with decode/fleet/wall within paired non-regression bars, and churn-scale conversation restore 7.4-18.6x faster than cold re-prefill, byte-identical at STATE_IO OFF (pinned+unset), zero checksum failures, zero leaks across every arm.
+CAMPAIGN FIXES LANDED: (a) GDN tail-tile balance + :2205 consumer stride fix (43775f79) + stride-law unit cases; (b) paged_kv slot_gen anti-aliasing + Gate 3.5 cross-boot adopt regression; (c/e) retired-queues main-thread reap; (d) ck_drop spill-only-on-whole-eviction (the ck_save_ms fix); (f) churn wall-clock bound. HARNESS LEGACY: class-wide cudaMemGetInfo Pass A isolation, scorer blind-spot mapping (UNMAPPED#n), truncate-not-append payload semantics, fresh-slug-per-round law, natural-EOS fill clause, pre-arm bar moves only (Architect).
+DISCLOSURES: Round-1 15-fail / Round-2 11-fail (stride typo) / Round-3 6-fail (harness artifacts) all banked verbatim §357/§362/§367; §368 bar move C4_dec -2.5 pre-arm, R4 numbers clear both bars; rig driver-mismatch outage (unattended-upgrades) + owner reboot banked §359, apt-mark hold STILL NOT SET (owner-side); power-off hardware investigation still open owner-side. Records: /var/tmp/opt352/r1-archive + r2-board + r3-board (34 files) + r4-board (66 records + MANIFEST.md5). report-m2a.md 282 lines with full R1-R4 arc merged. Worker ctx_bdf508331862 release ordered. Ledger counter 352 CLOSED.
+
+<!-- entry:end -->
 
 ---
 
@@ -343,19 +357,5 @@ READ-ONLY FAIL-LOUD PROOF (§382 step 1, before any r2 arm): slug-renamed valida
 
 ---
 
-<!-- entry:start id=entry-382 label=§382 -->
-<a id="entry-382"></a>
-## 382. §351 Round-2 Gate 4 pre-registration (Architect ruling, VERBATIM): fresh paired g351r2-* board on UNCHANGED d8b6e4f0 / e4903460 / 9c52d462 bytes; Arm B decode bar re-anchored to measured 83 pct-hit GPU-bandwidth physics; Arm C/D engagement clauses re-specified to engine census fields; merge PRE-AUTHORIZED on strict zero-fail Round-2 PASS
-
-PHYSICS VERIFICATION (Architect, verified in /var/tmp/opt351/logs/strata-g351-{ctl,pp,pp-scale,pp-draft}-fix.log): Arm B hit 83.03 pct expert residency (ctl 82.50). At 83 pct hit rate, T=4 ctl runs 44.76 ms/window (pool 23.48 ms) while 2xT=2 pp runs 39.17 ms/window (hookA pool 11.50 + hookB pool 11.26 = 22.76 ms, pub_wait 5.73 ms/lane) = +14.3 pct pure window speedup. Unlike the §350 probe (58 pct hit, pool 50.5 ms >> GPU), at 83 pct serving hit rate 2x dense-weight GPU bandwidth (~30-34 ms) becomes the physical ceiling rather than CPU pool, translating to +9.1 pct C4 dec (73.9 -> 80.6), -9.2 s C4 wall (117.7 -> 108.5), +5.9 tok/s C4 fleet (69.6 -> 75.5, first >=75.0 in the campaign). At C=8, where pool >> GPU again, ping-pong jumped +22.6 pct (50.5 -> 61.9 tok/s). RULING: do NOT waive FAIL 1 post-arm, do NOT kill the verified win; fresh pre-registered round.
-
-ROUND-2 GATE TABLE (binding; Gates 1, 2, 3 STAND verbatim on unchanged d8b6e4f0 / serve e4903460 / core_test 9c52d462 - no re-run): fresh paired board, slugs g351r2-ctl, g351r2-pp, g351r2-pp-scale, g351r2-pp-draft (all four arms fresh so Arm A/B stay paired in one session). Arm B (g351r2-pp) decode bar re-anchored pre-arm: C4_dec >= max(79.0, 1.07 * ArmA_C4_dec); C4_fleet >= max(75.0, ArmA_C4_fleet + 3.5) UNCHANGED; C4_wall <= min(109.5, ArmA_C4_wall - 5.0) UNCHANGED; PRIME >= max(1980.0, 0.985 * ArmA_PRIME) and C1_dec >= ArmA_C1_dec - 1.5 UNCHANGED; all Arm B mechanism/integrity clauses UNCHANGED (on=1, windows >= 500, hookb_vram_mib <= 30.0, graph_b_spin == 0, graph_b_repatch_fail == 0, plan_rejects == 0, leaks == 0, NaN == 0, starts == 1, canary 5/5, fills == 1.00, mismatch == 0). Arm C (g351r2-pp-scale) engagement clause REPLACES the unsatisfiable T=6 tele proxy: binding v2 serve pingpong on=1, windows >= 1000, rows_a > 0, rows_b > 0, graph_b_captures >= 2 (multiple distinct lane-B split widths captured and replayed), graph_b_spin == 0, graph_b_repatch_fail == 0, plus all §378 clauses (fill == 1.00 all 5 waves, cross_leaks == 0, mismatch == 0, 0 OOM, starts == 1, plan_rejects == 0, leaks == 0); per-wave tok/s and own_canary_t4 report-only. Arm D (g351r2-pp-draft) draft-engagement clause REPLACES the SpecPilot-only solo_spec_win: binding v2 serve draft spec_windows > 0 AND rounds > 0, v2 serve pingpong on=1 AND windows > 0, starts == 1, canary 5/5, fills == 1.00, mismatch == 0, leaks == 0, NaN == 0, plan_rejects == 0; performance report-only.
-
-STAGE & MERGE SEQUENCE: (1) worker clones the Round-2 scorer with exactly the three verbatim edits, disclosing before/after scorer md5s, and validates READ-ONLY against the Round-1 logs first - the amended scorer must show 0 FAILs on the Round-1 logs before Round 2 arms (fail-loud proof of the amendments); (2) Round-2 pre-registration + updated scorer md5s banked on dev BEFORE launching g351r2-*; (3) fresh paired board under the R1 quiesce gate, boot-id breaker, 260 W clamp; (4) PRE-AUTHORIZED MERGE ON STRICT ZERO-FAIL ROUND-2 PASS: merge feat/m5a2-pingpong-serve-351 --no-ff into hydragen-v2 carrying the Round-1 3-FAIL disclosure, the 83 pct-hit physics derivation, the Round-2 clean scoreboard and docs/reports/report-m5a2.md; prune BOTH feat/m5a2-pingpong-serve-351 and exp/m5a-pingpong-probe-350 (local + origin); ff-sync ms01 ~/hydragen-sync180; close ledger on dev; release worker; hand back merged hash + final scoreboard. Hard stop and board on any Round-2 binding FAIL. counter 340.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

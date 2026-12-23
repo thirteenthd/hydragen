@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§496 → §471`)
+> Entries on this page: **25** (`§497 → §472`)
 
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-497 label=§497 -->
+<a id="entry-497"></a>
+## §497 — M9-S BOARD STRICT ZERO-FAIL via bot
+
+Tester (robust driver a62a628e survived all arms): G3.3+G3.4+G4-flood PASS; report 581bdeec pushed to lane; merge-window verification done; merge+tag pending Architect review
+
+Tester (session on §494 reassignment) ran the three remaining arms strictly sequentially with full ceremony: G3.3 PASS 20:43-20:54Z (fixed-32k-C2 6/6, fixed-32k-C4 6/6, growth-32k-C2 21/21, growth-32k-C4 24/24 - the cell that hard-stopped §496 completed clean; 0 errors/0 refusals, zero livelock/cublasCreate/OOM); G3.4 PASS 20:57-21:05Z (fixed-4k-C4 27/27, growth-4k-C4 30/30, fixed-8k-C4 24/24, growth-8k-C4 21/21 - ALL cells 0 pct refusals_503 vs <=10 pct bar, all_refused=[] latch_lines=0, canary recall 100 pct); G4-flood PASS 21:07-21:24Z (C=12 x 6 = 72 req: 69x200 + 3x503 all structured Retry-After:1 code=overloaded, null_rows=0, 0x429/400/other-5xx, 0 OOM, engine alive after chat=200 md5_ok). FULL BOARD GREEN: G1, G2, waves 1+4, needle 12/12, G3.1, G3.2-68k, G3.3, G3.4, G4-flood. Report docs/reports/report-m9s-stability.md (16,090 B, 213 lines) committed 581bdeec on ms01 and relayed-pushed (ms01 has NO GitHub creds - push there fails 'could not read Username'; Tester fetched into a scratch clone on the owner machine, pushed identical SHA, deleted scratch - future ms01 pushes need same relay or creds provisioning). COORD VERIFICATION: origin lane tip 581bdeec9c9eeb920d6a81a8e12e82da9617a42e fast-forward from 1990dbe1, merge-base with main = d12098f8, net diff main..lane = 6 files ALL in §365 authorized set (report 213+/0-, CMakeLists 1/1 = the §476 one-line bump, bulk_prefill 28/5, core_test 158/25, hydragen_v2_serve 172/60, paged_kv 19/10; state_io_service untouched vs main), forbidden set kernels/prefill/core/serve/sycl/bench = NONE, engine/ byte-identical to gated binary tree (581bdeec is docs-only over 1990dbe1 = b983e664), verdict JSONs PASS on ms01 /var/tmp/m9s-logs/g365_py_verdicts.json. Merge-window law satisfied; --no-ff merge into main + annotated tag v0.1.1 + ms01 ff-sync + lane prune + M7 rebase queued BEHIND Architect review. Counter 346.
+
+<!-- entry:end -->
 
 ---
 
@@ -286,15 +298,5 @@ GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-stri
 
 ---
 
-<!-- entry:start id=entry-471 label=§471 -->
-<a id="entry-471"></a>
-## §471 — v0.1.0 RELEASE CUT CLOSED: strict zero-fail certified, merged --no-ff at bd3bc573, annotated tag v0.1.0 pushed, ms01 ff-synced, branch pruned
-
-§466 fix certified on 493165ca (serve 8030f9c4257dfbee466d66f5732e594c, core_test 4be17b42, kernel/prefill libs cdae88d0/d17545a8 UNCHANGED). Gates on ms01 per §438+§466 bars, all PASS: B1-FAST 23:21-23:23Z (gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}, unit rc=0 3x unit lines); B2 23:29Z (4 legs x2 self-reproduce, banks byte-identical FULL 64-hex 8c14097c.../5994c3dc..., dep census x_pin=5 x_up=4 l_pin=9 l_up=8); B3 all 5 arms 00:04:30-00:32:19Z: board PRIME 2010.4 (>=1911.7), C4 wall 105.6 fleet 77.6 dec 82.9, canary 5/5 cross_leaks=0, refused_bulk 0 (pre-fix 9), reclaim close line never printed (Fix 1 alone keeps C4 in envelope; pressure_flushes 0, checkpoints intact), churn 6/6+6/6 ck_save_ms 7.5, needle 12/12 peak_vram_kv_mib 210.0 tier 6394, flood n200=19 n503=53 n429=0 zero-oom structured-503 intact, health/metrics/prometheus PASS; clauses-final-466.txt VERDICT PASS FAIL=0 on §466 bars (scorer-path gap disclosed: 00:32Z auto-score used stale 4f440f3f clauses file, verdict unaffected, re-staged 3528797a and re-scored same logs). Coord merge-window law executed: net delta fe0012dc..8983dbb5 = hydragen_v2_serve.cpp 75+/9- + report 216+, forbidden grep 0; report-only over fix verified; tag-hold conditions landed (staged docs/v010-readme merged 3a96bc34 + bench-suite status line + certified Windows 24GB posture --tier-mib 16384 --vram-reserve-mib 1536 --draft dflash2 --spec 6 --draft-conf 0.50 in TUNING.md, e2952b8d; Windows W1-Rel from-scratch 150/150 zero hydragen warnings, serve.exe sha256 1aada000...d30). MERGED --no-ff into hydragen-v2 (over owner PR #4 a01bc6e9 agentic bench, bench-only verified) = bd3bc573; merged tree engine-identical to release branch; annotated tag v0.1.0 pushed; ms01 ~/hydragen-sync180 ff-synced to bd3bc573 + tag (remote name on ms01 is github); feat/m6-v010-release-357 pruned local+origin, worktrees m6+docs-v010 removed. Worker ctx_02d40fba3f7d released. v0.1.0 SHIPS. Counter 321.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§596)](page-01.md#entry-596) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

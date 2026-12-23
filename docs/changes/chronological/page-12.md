@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **24** (`§573 → §596`)
+> Entries on this page: **25** (`§573 → §597`)
 
-[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -241,5 +241,15 @@ Merged origin/feat/m12-loop-lora-v030 (efa0016572a1f8a2fc147db30c74de7d875b17f1,
 
 ---
 
-[Jump to latest (§596)](../newest/page-01.md#entry-596) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-597 label=§597 -->
+<a id="entry-597"></a>
+## §597 — 2026-12-23, v0.3.0 RC PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: M11-C HybridDrafterAdapter (--drafter hybrid|auto) + Adaptive Byte-Budget BasinKV + HYDRAGEN_VERSION 0.3.0 cut pushed on feat/v030-hybrid-release — HOLD for Architect RC review
+
+Completed final v0.3.0 pre-release & RC stage Phase 1 offline as 3 clean stacked commits on origin/feat/v030-hybrid-release (cut from post-M12 main @ 55d30d40, ZERO ms01 touches): Commit 1 81c5cfc5 (M11-C: CUDA-header-free tiered HybridDrafterAdapter composing NgramSuffixAdapter + optional Dflash2Adapter, NgramSuffixAdapter::last_match_len, transcript-before-overlap fix in run_spec_window & run_spec_window_multi, --drafter hybrid|auto with graceful 0 B VRAM fallback on geometry mismatch, drafting.py & server.py wiring; 10 files +473/-16); Commit 2 5b259035 (Adaptive Byte-Budget BasinKV: pure resolve_basinkv_thresholds scaled by VRAM tier 12/16/24+ GB & logical KV page size with exact 16,384/24,576 on 12 GB Flash-Next and mode=adaptive|explicit logging; 2 files +70/-4); Commit 3 (HYDRAGEN_VERSION 0.2.2 -> 0.3.0 cut with STRATA_VERSION 0.1.60 untouched, updated README/ARCHITECTURE/TUNING/BENCHMARKS/v030-modular-architecture, [v030 hybrid_and_basinkv] C++ unit suite, engine/serve/test_v030_hybrid_release.py, docs/reports/report-v030-release.md). Untouched core & legacy diff vs 55d30d40 (composition.cpp, bulk_prefill.cpp, step_executor.cpp, generate.cpp, verify.cpp, q36_*) = 0 lines. Windows W1-Rel (C:/DevOps/HydraGen/build-v030-win-rel, MSVC 19.44.35229.0, CUDA 13.5.37, sm_86): BUILD_RC=0, 0 warnings in all touched production TUs, dumpbin nvcuda.dll=0 & strata_engine=0, hydragen_serve.exe MD5 9AE109FA7FC601E8790F6B6B09386C48, hydragen_v2_core_test.exe MD5 D2B4FF554796046564763DF76C4AE23F. Local RTX 3090 --unit: UNIT_RC=0 (0 failures) proving HYDRAGEN_VERSION=="0.3.0", adaptive BasinKV exact across 12/16/24/48 GB + 4x QSA + explicit overrides, --drafter auto 0 B VRAM fallback on mismatched DF2P pack, and HybridDrafterAdapter 0.000e+00 greedy 32/32 on both Qwen3.6 (ngram_r=6 neural_r=9 ctx_sync=6) and Qwen4 (ngram_r=5 neural_r=7 ctx_sync=5) with 0 leaks. Python suites: 47/47 targeted engine/serve (test_v030_hybrid_release.py 6/6) + 175/175 bench/agentic/tests PASS. Holding on origin/feat/v030-hybrid-release for Architect RC line-by-line review before Phase 2 live ms01 T=16 gate + v0.3.0 tag + ./update.sh production redeploy (msg_7c75f01d49f1). Counter 445.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
