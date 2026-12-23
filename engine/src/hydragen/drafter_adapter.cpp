@@ -1,5 +1,6 @@
 // engine/src/hydragen/drafter_adapter.cpp - DrafterRegistry & built-in drafter registration (M11-A1).
 #include "hydragen/drafter_adapter.hpp"
+#include "hydragen/dflash2_adapter.hpp"
 
 #include <cctype>
 #include <mutex>
@@ -51,7 +52,7 @@ std::vector<std::string> DrafterRegistry::names() const {
 void register_builtin_drafters() {
     static std::once_flag once;
     std::call_once(once, []() {
-        // Concrete adapters (Dflash2Adapter in M11-A2, NgramSuffixAdapter in M11-B) register here.
+        register_dflash2_drafter();
     });
 }
 

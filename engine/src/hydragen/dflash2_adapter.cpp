@@ -1,0 +1,341 @@
+// engine/src/hydragen/dflash2_adapter.cpp - Dflash2Adapter + M8 S1 auto-tier policy (M11-A2).
+#include "hydragen/dflash2_adapter.hpp"
+#include "hydragen/dflash2_drafter.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <unordered_set>
+
+namespace hydragen {
+
+namespace {
+
+std::string lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) ch = (char) std::tolower((unsigned char) ch);
+    return out;
+}
+
+const char* arch_family_str(ArchFamily f) {
+    switch (f) {
+        case ArchFamily::kQwen4Exp:  return "qwen4exp";
+        case ArchFamily::kQwen35Moe: return "qwen35moe";
+        default:                     return "unknown";
+    }
+}
+
+bool regular_file_exists(const std::filesystem::path& p) {
+    std::error_code ec;
+    return !p.empty() && std::filesystem::is_regular_file(p, ec);
+}
+
+bool vocab_file_fits_target(const std::string& path, int64_t vocab_size) {
+    if (vocab_size <= 0) return true;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    int32_t v = 0;
+    size_t count = 0;
+    bool ok = true;
+    while (std::fread(&v, 4, 1, f) == 1) {
+        if (v < 0 || (int64_t) v >= vocab_size) { ok = false; break; }
+        ++count;
+    }
+    std::fclose(f);
+    return ok && count > 0;
+}
+
+}  // namespace
+
+DraftVocabResolution resolve_draft_vocab_path(const std::string& explicit_arg,
+                                              int64_t total_vram_mib,
+                                              const std::string& draft_model_path,
+                                              const std::string& exe_dir) {
+    DraftVocabResolution res;
+    if (!explicit_arg.empty()) {
+        const std::string low = lower_ascii(explicit_arg);
+        if (low == "none" || low == "0" || low == "off" || low == "false") {
+            res.explicitly_disabled = true;
+            return res;
+        }
+        res.path = explicit_arg;
+        res.explicit_override = true;
+        return res;
+    }
+    // S1 auto-tier threshold: >= 16 GB GPUs (15360 MiB to account for driver-reported VRAM on 16 GB cards).
+    // < 16 GB GPUs (e.g. 12 GB RTX 3080 Ti at ~12155 MiB) keep --draft-vocab OFF by default (opt-in).
+    constexpr int64_t kAutoTierMinVramMib = 15360;
+    if (total_vram_mib < kAutoTierMinVramMib) return res;
+
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    if (!draft_model_path.empty()) {
+        const fs::path dm(draft_model_path);
+        if (dm.has_parent_path()) candidates.push_back(dm.parent_path() / "draft_vocab.bin");
+    }
+    candidates.push_back(fs::path("engine") / "data" / "draft_vocab.bin");
+    candidates.push_back(fs::path("data") / "draft_vocab.bin");
+    if (!exe_dir.empty()) {
+        const fs::path ed(exe_dir);
+        candidates.push_back(ed / "draft_vocab.bin");
+        candidates.push_back(ed / "data" / "draft_vocab.bin");
+        candidates.push_back(ed / "engine" / "data" / "draft_vocab.bin");
+        candidates.push_back(ed / ".." / "data" / "draft_vocab.bin");
+        candidates.push_back(ed / ".." / "engine" / "data" / "draft_vocab.bin");
+    }
+    for (const auto& c : candidates) {
+        if (regular_file_exists(c)) {
+            res.path = c.string();
+            res.auto_tier_armed = true;
+            return res;
+        }
+    }
+    return res;
+}
+
+bool validate_dflash2_geometry(const RuntimeGeometry& rg,
+                               int64_t draft_hidden,
+                               const std::vector<int>& tap_layers,
+                               std::string& err) {
+    if (rg.n_embd <= 0 || rg.n_layers <= 0) {
+        err = "dflash2 adapter: invalid target RuntimeGeometry (n_embd=" + std::to_string(rg.n_embd) +
+              ", n_layers=" + std::to_string(rg.n_layers) + ")";
+        return false;
+    }
+    if (draft_hidden > 0 && rg.n_embd != draft_hidden) {
+        err = "dflash2 adapter: target n_embd=" + std::to_string(rg.n_embd) +
+              " does not match DFlash2 pack hidden=" + std::to_string(draft_hidden) +
+              " (family '" + std::string(arch_family_str(rg.arch_family)) + "' is incompatible with this DF2P pack)";
+        return false;
+    }
+    for (int l : tap_layers) {
+        if (l < 0 || (int64_t) l >= rg.n_layers) {
+            err = "dflash2 adapter: tap layer " + std::to_string(l) +
+                  " is out of range for target n_layers=" + std::to_string(rg.n_layers) +
+                  " (family '" + std::string(arch_family_str(rg.arch_family)) + "')";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Dflash2Adapter::Impl {
+    Dflash2Drafter drafter;
+    std::unordered_set<int64_t> streams;
+};
+
+Dflash2Adapter::Dflash2Adapter() : impl_(std::make_unique<Impl>()) {}
+Dflash2Adapter::~Dflash2Adapter() = default;
+
+TapSpec Dflash2Adapter::taps() const {
+    TapSpec ts;
+    ts.hidden_states = true;
+    ts.needs_vocab_taps = true;
+    ts.max_rings = Dflash2Drafter::kRings;
+    ts.supports_async_overlap = true;
+    if (open_) {
+        for (int l : impl_->drafter.tap_layers()) ts.layers.push_back((int64_t) l);
+        ts.max_draft_tokens = impl_->drafter.ndraft();
+        ts.ctx_window = impl_->drafter.ctx_window();
+        ts.tap_row_floats = impl_->drafter.tap_row_floats();
+    }
+    return ts;
+}
+
+bool Dflash2Adapter::open(const DrafterOpenConfig& cfg, std::string& err) {
+    if (cfg.model_path.empty()) {
+        err = "dflash2 adapter: --draft-model <DF2P pack> is required";
+        return false;
+    }
+    if (!cfg.geometry) {
+        err = "dflash2 adapter: target RuntimeGeometry is required";
+        return false;
+    }
+    if (!cfg.native_embed || !cfg.native_head) {
+        err = "dflash2 adapter: target NativeEmbed and NativeHead handles are required";
+        return false;
+    }
+    // Validate geometry against the DF2P v1 pack header (12 B + index_len) before uploading weights to VRAM,
+    // so an incompatible target model (e.g. N=2048 qwen35moe) fails immediately with 0 B VRAM allocated.
+    {
+        Df2PackIndex probe_idx;
+        std::string perr;
+        std::FILE* pf = std::fopen(cfg.model_path.c_str(), "rb");
+        if (pf) {
+            uint8_t hdr[12] = {};
+            const size_t got = std::fread(hdr, 1, sizeof(hdr), pf);
+            if (got == 12 && std::memcmp(hdr, "DF2P", 4) == 0) {
+                uint32_t idx_len = 0;
+                std::memcpy(&idx_len, hdr + 8, 4);
+                if (idx_len > 0 && idx_len < (1u << 24)) {
+                    std::vector<uint8_t> buf(12u + (size_t) idx_len);
+                    std::memcpy(buf.data(), hdr, 12);
+                    if (std::fread(buf.data() + 12, 1, idx_len, pf) == idx_len &&
+                        df2_parse_index(buf.data(), buf.size(), probe_idx, perr)) {
+                        std::fclose(pf);
+                        pf = nullptr;
+                        if (!validate_dflash2_geometry(*cfg.geometry, probe_idx.N, probe_idx.taps, err)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (pf) std::fclose(pf);
+        }
+    }
+    if (!impl_->drafter.load(cfg.model_path, cfg.device, err)) return false;
+    if (!validate_dflash2_geometry(*cfg.geometry, impl_->drafter.hidden(), impl_->drafter.tap_layers(), err)) {
+        return false;
+    }
+    auto* embed = static_cast<strata::core::NativeEmbed*>(cfg.native_embed);
+    const auto* head = static_cast<const strata::core::NativeHead*>(cfg.native_head);
+    if (!impl_->drafter.bind_native(*embed, *head, cfg.geometry->vocab_size, err)) return false;
+
+    const DraftVocabResolution vres =
+        resolve_draft_vocab_path(cfg.vocab_path, cfg.total_vram_mib, cfg.model_path, cfg.exe_dir);
+    vocab_head_active_ = false;
+    if (!vres.path.empty()) {
+        if (vres.explicit_override) {
+            if (!impl_->drafter.bind_vocab(vres.path, err)) return false;
+            vocab_head_active_ = true;
+        } else if (vres.auto_tier_armed) {
+            std::string verr;
+            if (vocab_file_fits_target(vres.path, cfg.geometry->vocab_size) &&
+                impl_->drafter.bind_vocab(vres.path, verr)) {
+                vocab_head_active_ = true;
+                std::fprintf(stderr, "[dflash2_adapter] S1 auto-tier (>=16 GB, %lld MiB): armed %s\n",
+                             (long long) cfg.total_vram_mib, vres.path.c_str());
+            } else {
+                std::fprintf(stderr, "[dflash2_adapter] S1 auto-tier skipped %s (%s); keeping native head\n",
+                             vres.path.c_str(), verr.empty() ? "vocab range mismatch" : verr.c_str());
+            }
+        }
+    }
+
+    if (!impl_->drafter.prepare(err)) return false;
+    if (cfg.multi_mode_support && !impl_->drafter.prepare_multi(err)) return false;
+    open_ = true;
+    return true;
+}
+
+bool Dflash2Adapter::bind_stream(int64_t stream_id, std::string&) {
+    impl_->streams.insert(stream_id);
+    return true;
+}
+
+void Dflash2Adapter::unbind_stream(int64_t stream_id) {
+    impl_->streams.erase(stream_id);
+}
+
+bool Dflash2Adapter::begin_turn(int64_t, const int32_t* prompt_tokens, int64_t n_tokens, int ring) {
+    if (!open_) return false;
+    return impl_->drafter.begin_turn(prompt_tokens, n_tokens, ring);
+}
+
+bool Dflash2Adapter::on_prefill_taps(int64_t, const int32_t*, int64_t n_tokens, int64_t pos0,
+                                     const float* tap_rows, std::string& err, int ring) {
+    if (!open_ || !tap_rows || n_tokens <= 0) return true;
+    return impl_->drafter.context_from_host(tap_rows, n_tokens, pos0, err, ring);
+}
+
+bool Dflash2Adapter::on_window_context(int64_t, const void* dev_tap_rows, const int32_t* token_ids,
+                                       int64_t n_tokens, int64_t pos0, std::string& err, int ring) {
+    if (!open_ || n_tokens <= 0) return true;
+    if (dev_tap_rows != nullptr) {
+        if (!impl_->drafter.context_from_dev(static_cast<const float*>(dev_tap_rows), n_tokens, pos0, err, ring))
+            return false;
+    }
+    if (token_ids != nullptr) {
+        impl_->drafter.note_tokens(token_ids, n_tokens, pos0, ring);
+    }
+    return true;
+}
+
+void Dflash2Adapter::set_multi_mode(bool multi) {
+    if (open_) impl_->drafter.set_multi_mode(multi);
+}
+
+void Dflash2Adapter::set_ring_owner(int ring, int64_t stream_id) {
+    if (open_) impl_->drafter.set_ring_owner(ring, (int) stream_id);
+}
+
+void Dflash2Adapter::invalidate_stream(int64_t stream_id) {
+    if (!open_) return;
+    if (impl_->drafter.multi_mode() && stream_id >= 0 && stream_id < Dflash2Drafter::kRings) {
+        impl_->drafter.invalidate_ring((int) stream_id);
+    } else {
+        impl_->drafter.invalidate_ring(0);
+    }
+}
+
+void Dflash2Adapter::invalidate_all() {
+    if (open_) impl_->drafter.invalidate_ring(0);
+}
+
+bool Dflash2Adapter::draft_launch(int64_t, const DraftLaunchInput& in, std::string& err) {
+    if (!open_) { err = "dflash2 adapter: not open"; return false; }
+    if (!in.dev_tap_row || in.n_new < 1) { err = "dflash2 adapter: missing tap row"; return false; }
+    return impl_->drafter.draft_launch(static_cast<const float*>(in.dev_tap_row), (int) in.n_new,
+                                       in.pos0, in.anchor_token, err, in.ring);
+}
+
+int64_t Dflash2Adapter::draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t out_cap,
+                                     std::string& err) {
+    if (!open_) { err = "dflash2 adapter: not open"; return -1; }
+    int32_t tmp_ids[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    float tmp_probs[8] = {};
+    if (!impl_->drafter.draft_finish(tmp_ids, tmp_probs, err)) return -1;
+    const int64_t lim = std::min<int64_t>(out_cap, impl_->drafter.ndraft());
+    int64_t count = 0;
+    for (int64_t j = 0; j < lim; ++j) {
+        if (tmp_ids[j] < 0) break;
+        if (out_ids) out_ids[j] = tmp_ids[j];
+        if (out_probs) out_probs[j] = tmp_probs[j];
+        ++count;
+    }
+    return count;
+}
+
+void Dflash2Adapter::on_commit_rollback(int64_t, int64_t proposed, int64_t accepted,
+                                        const int32_t* committed_tokens, int64_t n_committed,
+                                        int64_t pos_first_emitted, int ring) {
+    proposed_total_ += proposed;
+    accepted_total_ += accepted;
+    if (open_ && committed_tokens && n_committed > 0) {
+        impl_->drafter.note_tokens(committed_tokens, n_committed, pos_first_emitted, ring);
+    }
+}
+
+uint64_t Dflash2Adapter::vram_bytes() const {
+    return open_ ? impl_->drafter.vram_bytes() : 0;
+}
+
+SpecCensus Dflash2Adapter::census() const {
+    SpecCensus c;
+    c.proposed = proposed_total_;
+    c.accepted = accepted_total_;
+    c.vocab_head_active = vocab_head_active_;
+    if (open_) {
+        c.rounds = impl_->drafter.rounds;
+        c.ring_adopts = impl_->drafter.turn_adopts;
+        c.turn_resets = impl_->drafter.turn_resets;
+        c.ring_invalidations = impl_->drafter.ring_invalidations;
+        c.ctx_rows = impl_->drafter.ctx_rows;
+        c.graph_nodes = impl_->drafter.graph_nodes;
+        c.graph_wait_nodes = impl_->drafter.graph_wait_nodes;
+        c.ms_draft = impl_->drafter.ms_draft;
+        c.ms_ctx = impl_->drafter.ms_ctx;
+        c.ms_capture = impl_->drafter.ms_capture;
+        c.hidden_dim = impl_->drafter.hidden();
+    }
+    return c;
+}
+
+void register_dflash2_drafter() {
+    DrafterRegistry::instance().register_drafter("dflash2", []() {
+        return std::make_unique<Dflash2Adapter>();
+    });
+}
+
+}  // namespace hydragen

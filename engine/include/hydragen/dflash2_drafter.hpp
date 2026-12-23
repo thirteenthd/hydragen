@@ -226,11 +226,14 @@ private:
     // bound head / embed
     EmbedFn embed_;
     const void* head_w_ = nullptr;
+    const void* native_head_w_ = nullptr;          // full target head (retained so bind_vocab re-bind gathers cleanly)
+    int64_t native_n_vocab_ = 0;                   // full target vocab size (for bounds validation in bind_vocab)
     int head_type_ = -1;
     size_t head_row_bytes_ = 0;
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;                    // the vocab subset's id map (null: the full head)
     uint8_t* dhead_ = nullptr;                     // its gathered rows (null: the target's own head)
+    uint64_t dvocab_vram_ = 0;                     // tracked VRAM of dvocab_ + dhead_ for clean re-bind accounting
     int ndraft_ = kDrafts;
     bool bound_ = false;
 

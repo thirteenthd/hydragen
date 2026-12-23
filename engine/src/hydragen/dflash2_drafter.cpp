@@ -292,6 +292,8 @@ bool Dflash2Drafter::bind_native(strata::core::NativeEmbed& embed, const strata:
     const OnDevice on_device(device_);
     embed_.e = &embed;
     head_w_ = head.weights();
+    native_head_w_ = head.weights();
+    native_n_vocab_ = n_vocab;
     head_type_ = head.type();
     head_row_bytes_ = head.row_bytes();
     n_dvocab_ = n_vocab;
@@ -308,7 +310,7 @@ bool Dflash2Drafter::bind_native(strata::core::NativeEmbed& embed, const strata:
 
 bool Dflash2Drafter::bind_vocab(const std::string& vocab_file, std::string& err) {
     if (!bound_) { err = "dflash2 drafter: bind the native head first"; return false; }
-    if (head_row_bytes_ == 0) { err = "dflash2 drafter: the bound head exposes no row stride"; return false; }
+    if (head_row_bytes_ == 0 || !native_head_w_) { err = "dflash2 drafter: the bound head exposes no row stride"; return false; }
     const OnDevice on_device(device_);
     std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
     if (!f) { err = "dflash2 drafter: cannot open " + vocab_file; return false; }
@@ -317,35 +319,58 @@ bool Dflash2Drafter::bind_vocab(const std::string& vocab_file, std::string& err)
     while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v);
     std::fclose(f);
     if (ids.empty()) { err = "dflash2 drafter: " + vocab_file + " holds no token ids"; return false; }
-    // Gather the subset's head rows out of the bound head once (the same GGUF blocks native_mmvq
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] < 0 || (native_n_vocab_ > 0 && (int64_t) ids[i] >= native_n_vocab_)) {
+            err = "dflash2 drafter: " + vocab_file + " id[" + std::to_string(i) + "]=" + std::to_string(ids[i]) +
+                  " is outside target vocab 0.." + std::to_string(native_n_vocab_ - 1);
+            return false;
+        }
+    }
+    // Gather the subset's head rows out of the full native head once (the same GGUF blocks native_mmvq
     // consumes, so a pruned row is bitwise the full head's row), and run the draft head over those.
     int32_t* dv = nullptr;
     uint8_t* dh = nullptr;
     if (cudaMalloc((void**) &dv, ids.size() * 4) != cudaSuccess ||
         cudaMalloc((void**) &dh, (size_t) ids.size() * head_row_bytes_) != cudaSuccess) {
         if (dv) cudaFree(dv);
+        if (dh) cudaFree(dh);
         err = "dflash2 drafter: the draft vocabulary's head rows do not fit";
         return false;
     }
-    cudaMemcpy(dv, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
-    sk::gather_rows((const uint8_t*) head_w_, head_row_bytes_, dv, (int64_t) ids.size(), dh, nullptr);
+    if (cudaMemcpy(dv, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(dv); cudaFree(dh);
+        err = "dflash2 drafter: the draft vocabulary ids could not be uploaded";
+        return false;
+    }
+    sk::gather_rows((const uint8_t*) native_head_w_, head_row_bytes_, dv, (int64_t) ids.size(), dh, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         cudaFree(dv); cudaFree(dh);
         err = "dflash2 drafter: the draft vocabulary's row gather";
         return false;
     }
-    dvocab_ = dv;   // the top-k maps its columns back through this (freed only in ~Dflash2Drafter)
-    dhead_ = dh;
-    head_w_ = dhead_;
-    const int64_t old_rows = n_dvocab_;
-    n_dvocab_ = (int64_t) ids.size();
-    // the logits shrink with the head: re-allocate and re-account
-    if (logits_) { cudaFree(logits_); vram_ -= (uint64_t) kDrafts * (uint64_t) old_rows * 4; logits_ = nullptr; }
-    if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) {
+    const int64_t new_rows = (int64_t) ids.size();
+    float* new_logits = nullptr;
+    if (cudaMalloc((void**) &new_logits, (size_t) kDrafts * (size_t) new_rows * 4) != cudaSuccess) {
+        cudaFree(dv); cudaFree(dh);
         err = "dflash2 drafter: the pruned draft logits do not fit";
         return false;
     }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4 + (uint64_t) ids.size() * 4 + (uint64_t) ids.size() * head_row_bytes_;
+    // All new allocations succeeded: now release any previous pruned vocab & old logits cleanly (no UAF/leak).
+    if (dvocab_) { cudaFree(dvocab_); dvocab_ = nullptr; }
+    if (dhead_) { cudaFree(dhead_); dhead_ = nullptr; }
+    if (dvocab_vram_ > 0) { vram_ -= dvocab_vram_; dvocab_vram_ = 0; }
+    if (logits_) {
+        cudaFree(logits_);
+        vram_ -= (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+        logits_ = nullptr;
+    }
+    dvocab_ = dv;   // M8 D0 fix: top-k maps columns back through dvocab_ (freed only on re-bind or ~Dflash2Drafter)
+    dhead_ = dh;
+    head_w_ = dhead_;
+    logits_ = new_logits;
+    n_dvocab_ = new_rows;
+    dvocab_vram_ = (uint64_t) ids.size() * 4 + (uint64_t) ids.size() * head_row_bytes_;
+    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4 + dvocab_vram_;
     std::fprintf(stderr, "[dflash2_drafter] head vocab: %lld rows gathered (%.1f MiB), drafter %.0f MiB of VRAM\n",
                  (long long) n_dvocab_, (double) ((int64_t) ids.size() * head_row_bytes_) / 1048576.0, (double) vram_ / 1048576.0);
     return true;
