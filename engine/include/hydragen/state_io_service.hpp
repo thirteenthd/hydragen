@@ -149,6 +149,20 @@ public:
     cudaStream_t io_stream() const { return io_stream_; }
     uint64_t geo_hash() const { return geo_hash_; }
 
+    /// v0.3.2 U5: lightweight thread-safe live RAM-tier occupancy getters (zero I/O, zero GPU sync).
+    int64_t host_pages_held() const { return (open_ && cfg_.enabled) ? host_.pages() : 0; }
+    int64_t host_bytes_held() const { return (open_ && cfg_.enabled) ? host_.bytes_held() : 0; }
+    int64_t ram_manifests_held() const {
+        if (!open_ || !cfg_.enabled) return 0;
+        std::lock_guard<std::mutex> lk(manifest_mu_);
+        return (int64_t) manifests_.size();
+    }
+    int64_t ram_manifest_bytes_held() const {
+        if (!open_ || !cfg_.enabled) return 0;
+        std::lock_guard<std::mutex> lk(manifest_mu_);
+        return manifest_bytes_held_;
+    }
+
     /// Hot-lane entry, called by the eviction site BEFORE it releases the checkpoint's page pins.
     /// `pages`/`keys` are the CkEntry's per-QSA-layer interleaved lists.  For every page not already
     /// held: claim it, allocate its host block, and hand the job to the worker, which waits the fork
@@ -284,7 +298,7 @@ private:
     int64_t disk_bytes_held_ = 0;
 
     // RAM manifests (guarded by manifest_mu_).
-    std::mutex manifest_mu_;
+    mutable std::mutex manifest_mu_;
     std::unordered_map<uint64_t, RamManifest> manifests_;
     std::deque<uint64_t> manifest_lru_;
     int64_t manifest_bytes_held_ = 0;

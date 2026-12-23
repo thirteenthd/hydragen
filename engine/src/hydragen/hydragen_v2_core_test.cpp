@@ -1226,7 +1226,7 @@ static void test_m6_hg_env() {
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
     // (4) the version cut the serve INFO line prints (engine=0.3.1): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.1", "HYDRAGEN_VERSION is the v0.3.1 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.2", "HYDRAGEN_VERSION is the v0.3.2 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -8702,6 +8702,184 @@ static void test_v031_qwen4_direct_gguf() {
     OK("v0.3.1: published 2-shard Qwen4-35B-A3B direct-GGUF (MTP=1, len-41 compress_ratios, merged+quantized tensors, GPU IQ3_XXS/IQ3_S & IQ4_XS/Q4_K down, head_dim=128 PLE, runtime 2048x4 dims, Q4_K/Q8_0 ple_key, NgramSuffixAdapter, 0.000e+00 bit-exact, 0 leaks) verified");
 }
 
+// v0.3.2 U5: StateIOService live RAM occupancy getters across spill, dedup, page/manifest eviction, and close().
+static void test_v032_state_io_live_stats() {
+    std::printf("[v032 state_io_live_stats]\n");
+    std::string err;
+    const KvPageGeometry geo = KvPageGeometry::for_model(kCompiledGeometry, 64, err);
+    CHECK(err.empty(), "v032 geometry: %s", err.c_str());
+    if (!err.empty()) return;
+    const int64_t Q = geo.n_qsa_layers;
+    int64_t packed = 0;
+    for (int cc = 0; cc < kCompCount; ++cc) packed += geo.comp_stride[cc];
+
+    // 1. Disabled posture: all 4 live getters stay 0.
+    {
+        StateIOService off;
+        CHECK(off.open(geo, StateIOService::Config{}, err), "v032 disabled open: %s", err.c_str());
+        CHECK(off.host_pages_held() == 0 && off.host_bytes_held() == 0 &&
+              off.ram_manifests_held() == 0 && off.ram_manifest_bytes_held() == 0,
+              "v032 disabled live getters must all be 0");
+        off.close();
+    }
+
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    VramPool pool;
+    CHECK(pool.open((int64_t) free_b - 640 * (1 << 20), 0, err), "v032 pool open: %s", err.c_str());
+    PagedKvPool kv;
+    CHECK(kv.open(geo, pool, 65536, err), "v032 kv open: %s", err.c_str());
+
+    auto make_spill_pages = [&](int64_t L, uint64_t seed, std::vector<PageId>& pages,
+                                std::vector<uint64_t>& keys) -> bool {
+        pages.clear();
+        keys.clear();
+        const std::vector<int32_t> toks = make_tokens(L * geo.page_tokens, seed);
+        uint64_t parent = 0;
+        for (int64_t i = 0; i < L; ++i) {
+            parent = PrefixRadixIndex::seal_key(parent, toks.data() + i * geo.page_tokens, geo.page_tokens);
+            for (int64_t q = 0; q < Q; ++q) {
+                const PageId p = kv.alloc_page((int) q);
+                if (p == kNoPage) return false;
+                pages.push_back(p);
+                keys.push_back(parent);
+            }
+        }
+        return true;
+    };
+
+    auto reap_sio = [&](StateIOService& sio) {
+        std::vector<PageId> rpages;
+        std::vector<StateIOService::RetiredBlock> rblocks;
+        if (sio.take_retired(rpages, rblocks)) {
+            for (PageId p : rpages) if (p != kNoPage) kv.release_page(p);
+            for (const auto& b : rblocks) {
+                if (b.pinned) cudaFreeHost(b.p); else std::free(b.p);
+            }
+        }
+    };
+
+    // 2. Spill -> dedup -> page eviction -> close() == 0.
+    {
+        const int64_t L = 2;
+        const int64_t page_cap = L * Q + 2;                  // holds spill 1 whole; spill 2 forces LRU page eviction
+        const int64_t st_sz = 256;
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.host_budget_bytes = page_cap * packed;
+        c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "v032 sio open: %s", err.c_str());
+        CHECK(sio.host_pages_held() == 0 && sio.host_bytes_held() == 0 &&
+              sio.ram_manifests_held() == 0 && sio.ram_manifest_bytes_held() == 0,
+              "v032 fresh open starts at 0");
+
+        std::vector<PageId> p1;
+        std::vector<uint64_t> k1;
+        CHECK(make_spill_pages(L, 0x3201ull, p1, k1), "v032 alloc p1");
+        char* b1 = (char*) std::malloc((size_t) st_sz);
+        std::memset(b1, 0x11, (size_t) st_sz);
+        CHECK(sio.spill_checkpoint(kv, nullptr, p1, k1, L * geo.page_tokens, b1, st_sz, false,
+                                   L * geo.page_tokens), "v032 spill 1");
+        sio.drain();
+        reap_sio(sio);
+        const int64_t want_m1 = (int64_t) k1.size() * 8 + st_sz;
+        CHECK(sio.host_pages_held() == L * Q, "v032 spill 1 host_pages_held=%lld want %lld",
+              (long long) sio.host_pages_held(), (long long) (L * Q));
+        CHECK(sio.host_bytes_held() == L * Q * packed, "v032 spill 1 host_bytes_held=%lld want %lld",
+              (long long) sio.host_bytes_held(), (long long) (L * Q * packed));
+        CHECK(sio.ram_manifests_held() == 1, "v032 spill 1 ram_manifests_held=%lld want 1",
+              (long long) sio.ram_manifests_held());
+        CHECK(sio.ram_manifest_bytes_held() == want_m1, "v032 spill 1 ram_manifest_bytes_held=%lld want %lld",
+              (long long) sio.ram_manifest_bytes_held(), (long long) want_m1);
+
+        // Re-spill identical keys (dedup): page/byte/manifest counts stay exact.
+        char* b1_dup = (char*) std::malloc((size_t) st_sz);
+        std::memset(b1_dup, 0x11, (size_t) st_sz);
+        CHECK(sio.spill_checkpoint(kv, nullptr, p1, k1, L * geo.page_tokens, b1_dup, st_sz, false,
+                                   L * geo.page_tokens), "v032 dedup spill");
+        sio.drain();
+        reap_sio(sio);
+        CHECK(sio.host_pages_held() == L * Q && sio.host_bytes_held() == L * Q * packed,
+              "v032 dedup keeps host pages/bytes exact (%lld / %lld)",
+              (long long) sio.host_pages_held(), (long long) sio.host_bytes_held());
+        CHECK(sio.ram_manifests_held() == 1 && sio.ram_manifest_bytes_held() == want_m1,
+              "v032 dedup keeps manifest count/bytes exact (%lld / %lld)",
+              (long long) sio.ram_manifests_held(), (long long) sio.ram_manifest_bytes_held());
+
+        // Spill distinct boundary 2: exceeds page_cap, triggers HostPagePool LRU eviction.
+        std::vector<PageId> p2;
+        std::vector<uint64_t> k2;
+        CHECK(make_spill_pages(L, 0x3202ull, p2, k2), "v032 alloc p2");
+        char* b2 = (char*) std::malloc((size_t) st_sz);
+        std::memset(b2, 0x22, (size_t) st_sz);
+        CHECK(sio.spill_checkpoint(kv, nullptr, p2, k2, L * geo.page_tokens, b2, st_sz, false,
+                                   L * geo.page_tokens), "v032 spill 2");
+        sio.drain();
+        reap_sio(sio);
+        CHECK(sio.host_pages_held() == page_cap && sio.host_bytes_held() == page_cap * packed,
+              "v032 page LRU eviction bounds host tier (%lld / %lld)",
+              (long long) sio.host_pages_held(), (long long) sio.host_bytes_held());
+        CHECK(sio.ram_manifests_held() == 2 && sio.ram_manifest_bytes_held() == 2 * want_m1,
+              "v032 two manifests held (%lld / %lld)",
+              (long long) sio.ram_manifests_held(), (long long) sio.ram_manifest_bytes_held());
+
+        for (PageId p : p1) kv.release_page(p);
+        for (PageId p : p2) kv.release_page(p);
+        sio.close();
+        CHECK(sio.host_pages_held() == 0 && sio.host_bytes_held() == 0 &&
+              sio.ram_manifests_held() == 0 && sio.ram_manifest_bytes_held() == 0,
+              "v032 close() zeroes all 4 live getters (%lld, %lld, %lld, %lld)",
+              (long long) sio.host_pages_held(), (long long) sio.host_bytes_held(),
+              (long long) sio.ram_manifests_held(), (long long) sio.ram_manifest_bytes_held());
+        CHECK(sio.census().leaks == 0, "v032 sio leaks=%lld", (long long) sio.census().leaks);
+    }
+
+    // 3. Manifest LRU eviction under tight host_budget_bytes.
+    {
+        const int64_t L = 1;
+        const int64_t st_sz = packed;                        // 1 manifest ~= packed + Q*8; budget = 2*packed holds 1
+        StateIOService sio;
+        StateIOService::Config c;
+        c.enabled = true;
+        c.host_budget_bytes = 2 * packed;
+        c.park_min_tokens = 1;
+        CHECK(sio.open(geo, c, err), "v032 tight sio open: %s", err.c_str());
+
+        std::vector<PageId> p1, p2;
+        std::vector<uint64_t> k1, k2;
+        CHECK(make_spill_pages(L, 0x3211ull, p1, k1), "v032 tight alloc p1");
+        CHECK(make_spill_pages(L, 0x3212ull, p2, k2), "v032 tight alloc p2");
+        char* b1 = (char*) std::malloc((size_t) st_sz);
+        char* b2 = (char*) std::malloc((size_t) st_sz);
+        std::memset(b1, 0x33, (size_t) st_sz);
+        std::memset(b2, 0x44, (size_t) st_sz);
+        CHECK(sio.spill_checkpoint(kv, nullptr, p1, k1, L * geo.page_tokens, b1, st_sz, false,
+                                   L * geo.page_tokens), "v032 tight spill 1");
+        CHECK(sio.spill_checkpoint(kv, nullptr, p2, k2, L * geo.page_tokens, b2, st_sz, false,
+                                   L * geo.page_tokens), "v032 tight spill 2");
+        sio.drain();
+        reap_sio(sio);
+        const int64_t single_m = (int64_t) k2.size() * 8 + st_sz;
+        CHECK(sio.ram_manifests_held() == 1 && sio.ram_manifest_bytes_held() == single_m,
+              "v032 manifest LRU eviction kept 1 manifest (%lld, %lld vs %lld)",
+              (long long) sio.ram_manifests_held(), (long long) sio.ram_manifest_bytes_held(),
+              (long long) single_m);
+        for (PageId p : p1) kv.release_page(p);
+        for (PageId p : p2) kv.release_page(p);
+        sio.close();
+        CHECK(sio.host_pages_held() == 0 && sio.host_bytes_held() == 0 &&
+              sio.ram_manifests_held() == 0 && sio.ram_manifest_bytes_held() == 0,
+              "v032 tight close() zeroes all 4 live getters");
+        CHECK(sio.census().leaks == 0, "v032 tight sio leaks=%lld", (long long) sio.census().leaks);
+    }
+
+    CHECK(kv.census().leaks == 0, "v032 kv leaks=%lld", (long long) kv.census().leaks);
+    kv.close();
+    pool.close();
+    OK("v0.3.2: StateIOService live RAM occupancy getters (disabled, spill, dedup, page/manifest LRU eviction, close()==0, 0 leaks) verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -8748,6 +8926,7 @@ int unit_tests() {
     test_m12_loop_lora();
     test_v030_hybrid_and_basinkv();
     test_v031_qwen4_direct_gguf();
+    test_v032_state_io_live_stats();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

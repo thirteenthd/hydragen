@@ -842,12 +842,21 @@ class ConvCacheLog:
     V2PREFIX = re.compile(r"(?:hydragen |v2 )serve prefix cache: (?P<state>\S+) hits (?P<hits>\d+) cells (?P<cells>\d+) "
                           r"saves (?P<saves>\d+) evicts (?P<evicts>\d+) entries (?P<entries>\d+)"
                           r"(?:.*?pinned_kv_tokens (?P<pinned_tok>\d+))?")
+    V2PREFIX_EXTRA = re.compile(
+        r"\bconversations (?P<convs>\d+)\s+ckpt_ram_bytes (?P<ckpt_ram_bytes>\d+)\s+"
+        r"pinned_kv_bytes (?P<pinned_kv_bytes>\d+)"
+    )
     V2PREFIX_BOOT = re.compile(
         r"prefix cache:\s*(?P<state>on|off)\b"
         r"(?:\s*\(?(?P<entries>\d+)\s+conversations,\s*(?P<depth>\d+)\s+boundaries each,\s*"
         r"(?P<pinned_tok>\d+)\s+pinned KV tokens)?"
     )
     V2STATE_ARM = re.compile(r"(?:hydragen |v2 )serve state_io(?: arm)?: on=(?P<on>\d+) host_mib=(?P<host_mib>\d+)")
+    V2STATE_LIVE = re.compile(
+        r"\bhost_pages_live=(?P<hp>\d+)\s+host_bytes_live=(?P<hb>\d+)\s+"
+        r"ram_manifests_live=(?P<rm>\d+)\s+ram_manifest_bytes_live=(?P<rmb>\d+)"
+    )
+    V2STATE_IO_COUNTS = re.compile(r"\bspills_host=(?P<sh>\d+)\b.*?\brestores_host=(?P<rh>\d+)\b")
     # §487 M7-C (Card 1.5): the serve binary's banners dropped the "v2" ("hydragen serve prefix cache:"); the older
     # spelling stays in the alternation so a log written by a v0.1.1 engine still feeds the same card.
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
@@ -861,8 +870,28 @@ class ConvCacheLog:
         self.state: dict[str, object] = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0,
                                          "last_event": None, "last_tokens": None, "last_at": None,
                                          "hydragen": False, "pinned_kv_tokens": None,
+                                         "pinned_kv_budget_tokens": None, "pinned_kv_live_tokens": 0,
+                                         "entries": 0,
                                          "v2_prefix_on": None, "v2_slots": None,
                                          "v2_state_io_on": None, "v2_host_mib": None}
+        self._v2_vram_convs = 0
+        self._v2_ckpt_ram_bytes = 0
+        self._v2_pinned_kv_bytes = 0
+        self._v2_host_bytes_live = 0
+        self._v2_ram_manifests_live = 0
+        self._v2_ram_manifest_bytes_live = 0
+        self._v2_has_live_fields = False
+
+    def _recompute_v2(self):
+        st = self.state
+        if not self._v2_has_live_fields:
+            return
+        st["parked"] = self._v2_vram_convs + self._v2_ram_manifests_live
+        if st.get("v2_state_io_on") is False:
+            st["bytes"] = self._v2_pinned_kv_bytes + self._v2_ckpt_ram_bytes
+        else:
+            st["bytes"] = (self._v2_ckpt_ram_bytes + self._v2_host_bytes_live
+                           + self._v2_ram_manifest_bytes_live)
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -897,16 +926,30 @@ class ConvCacheLog:
             st = self.state
             m = self.V2PREFIX.search(line)
             if m:
-                # M6 (§436) 4b: the hydragen v2 engine's conversation cache is its prefix cache; its census
-                # line ("v2 serve prefix cache: on hits H cells C saves S evicts E entries N ...") feeds the
-                # same card.  Census figures are cumulative for the run, so the newest line wins.
+                # M6 (§436) 4b / v0.3.2 U6: the hydragen v2 engine's conversation cache is its prefix cache; its
+                # census line ("hydragen serve prefix cache: on hits H cells C saves S evicts E entries N ...")
+                # feeds the same card.  Census figures are cumulative for the run, so the newest line wins.
                 st["hydragen"] = True
                 st["v2_prefix_on"] = m.group("state") == "on"
-                st["parked"], st["evictions"] = int(m.group("entries")), int(m.group("evicts"))
+                entries = int(m.group("entries"))
+                st["entries"] = entries
+                st["evictions"] = int(m.group("evicts"))
                 st["parks"], st["restores"] = int(m.group("saves")), int(m.group("hits"))
                 st["last_tokens"], st["last_event"], st["last_at"] = int(m.group("cells")), "prefix census", now
-                if m.group("pinned_tok") is not None and st.get("pinned_kv_tokens") is None:
-                    st["pinned_kv_tokens"] = int(m.group("pinned_tok"))
+                if m.group("pinned_tok") is not None:
+                    live_tok = int(m.group("pinned_tok"))
+                    st["pinned_kv_live_tokens"] = live_tok
+                    if st.get("pinned_kv_tokens") is None:
+                        st["pinned_kv_tokens"] = live_tok
+                me = self.V2PREFIX_EXTRA.search(line)
+                if me:
+                    self._v2_vram_convs = int(me.group("convs"))
+                    self._v2_ckpt_ram_bytes = int(me.group("ckpt_ram_bytes"))
+                    self._v2_pinned_kv_bytes = int(me.group("pinned_kv_bytes"))
+                    self._v2_has_live_fields = True
+                    self._recompute_v2()
+                else:
+                    st["parked"] = entries
                 continue
             m = self.V2PREFIX_BOOT.search(line)
             if m and "serve prefix cache:" not in line:
@@ -915,13 +958,26 @@ class ConvCacheLog:
                 if m.group("entries") is not None:
                     st["v2_slots"] = int(m.group("entries"))
                 if m.group("pinned_tok") is not None:
-                    st["pinned_kv_tokens"] = int(m.group("pinned_tok"))
+                    budget_tok = int(m.group("pinned_tok"))
+                    st["pinned_kv_budget_tokens"] = budget_tok
+                    st["pinned_kv_tokens"] = budget_tok
                 continue
             m = self.V2STATE_ARM.search(line)
             if m:
                 st["hydragen"] = True
                 st["v2_state_io_on"] = m.group("on") == "1"
                 st["v2_host_mib"] = int(m.group("host_mib"))
+                ml = self.V2STATE_LIVE.search(line)
+                if ml:
+                    self._v2_host_bytes_live = int(ml.group("hb"))
+                    self._v2_ram_manifests_live = int(ml.group("rm"))
+                    self._v2_ram_manifest_bytes_live = int(ml.group("rmb"))
+                    self._v2_has_live_fields = True
+                mc = self.V2STATE_IO_COUNTS.search(line)
+                if mc:
+                    st["state_io_spills_host"] = int(mc.group("sh"))
+                    st["state_io_restores_host"] = int(mc.group("rh"))
+                self._recompute_v2()
                 continue
             m = self.EVENT.search(line)
             if m:
@@ -1238,7 +1294,9 @@ class V2CensusLog:
                 vals = {}
                 for k, v in self.KV.findall(m.group(3)):
                     vals[k] = self._value(v)
-                self.state[m.group(1)] = vals           # census lines are cumulative: the newest wins
+                prev = dict(self.state.get(m.group(1), {}))
+                prev.update(vals)
+                self.state[m.group(1)] = prev           # census lines are cumulative: newest wins while preserving boot arm metadata
                 continue
             m = self.PINGPONG_BOOT.search(line)
             if m:

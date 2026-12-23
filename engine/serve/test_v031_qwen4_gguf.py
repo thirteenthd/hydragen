@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import struct
 import sys
 import tempfile
@@ -113,12 +114,14 @@ class Qwen4DirectGgufTests(unittest.TestCase):
 
     def test_v031_version_cut_and_strata_version_untouched(self):
         cm = (ENGINE_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.3.1")', cm)
+        m = re.search(r'set\(HYDRAGEN_VERSION "(0\.3\.\d+)"\)', cm)
+        self.assertIsNotNone(m, "HYDRAGEN_VERSION 0.3.x missing from CMakeLists.txt")
+        ver = m.group(1)
         self.assertIn("project(strata VERSION 0.1.60", cm)
         serve_cpp = (ENGINE_DIR / "src" / "hydragen" / "hydragen_serve.cpp").read_text(encoding="utf-8")
-        self.assertIn('#define HYDRAGEN_VERSION "0.3.1"', serve_cpp)
+        self.assertIn(f'#define HYDRAGEN_VERSION "{ver}"', serve_cpp)
         core_test = (ENGINE_DIR / "src" / "hydragen" / "hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
-        self.assertIn('std::string(HYDRAGEN_VERSION) == "0.3.1"', core_test)
+        self.assertIn(f'std::string(HYDRAGEN_VERSION) == "{ver}"', core_test)
 
     def test_qwen4_generation_jinja_tag(self):
         """v0.3.1 Catch #6: published Qwen4-35B-A3B chat_template uses {% generation %}...{% endgeneration %}."""

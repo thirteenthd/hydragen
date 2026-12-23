@@ -402,7 +402,11 @@ function renderConvCache(c) {
   facts($("cc-facts"), [
     ["Last request", c.last_prompt != null ? `${fmt(c.last_reused || 0)} of ${fmt(c.last_prompt)} prompt tokens reused` : null],
     ["Reused since start", c.requests ? `${fmt(c.reused_tokens)} tokens${share}` : null],
-    ["Pinned KV budget", c.enabled && c.hydragen && c.pinned_kv_tokens ? `${fmt(c.pinned_kv_tokens)} tokens` : null],
+    ["Pinned KV budget", c.enabled && c.hydragen && c.pinned_kv_tokens
+      ? (c.pinned_kv_live_tokens != null
+          ? `${fmt(c.pinned_kv_live_tokens)} / ${fmt(c.pinned_kv_tokens)} tokens`
+          : `${fmt(c.pinned_kv_tokens)} tokens`)
+      : null],
     ["Parked / restored", c.enabled ? `${fmt(c.parks ?? 0)} / ${fmt(c.restores ?? 0)}${c.evictions ? ` · ${fmt(c.evictions)} evicted` : ""}` : null],
     ["Last switch", c.enabled ? event : null],
   ]);
