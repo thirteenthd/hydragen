@@ -15,7 +15,8 @@
 namespace hydragen {
 
 bool Qwen4ExpAdapter::arch_matches(const std::string& arch) {
-    return arch == "qwen4exp" || arch == "qwen3_8_flash_next" || arch == "qwen4_moe";
+    return arch == "qwen4exp" || arch == "qwen4" || arch == "qwen4moe" ||
+           arch == "qwen3_8_flash_next" || arch == "qwen4_moe";
 }
 
 bool Qwen4ExpAdapter::derive_geometry(const strata::core::ModelGeometry& g, RuntimeGeometry& out,

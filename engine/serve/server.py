@@ -10648,6 +10648,16 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 pass
 
 
+def _resolve_gguf_shard1(p: Path) -> Path:
+    """v0.3.1: if `p` is a non-first split shard (`...-NNNNN-of-MMMMM.gguf`), resolve to shard 00001 beside it."""
+    m = re.match(r"^(.*-)(\d{5})(-of-\d{5}\.gguf)$", p.name, re.IGNORECASE)
+    if m and m.group(2) != "00001":
+        cand = p.with_name(m.group(1) + "00001" + m.group(3))
+        if cand.is_file():
+            return cand
+    return p
+
+
 def _gguf_path_from_cfg(cfg: dict | None) -> Path | None:
     """M10-A2: find a direct GGUF shard path from cfg['gguf'] or cfg['args'] (--gguf / --native)."""
     if not cfg:
@@ -10667,7 +10677,9 @@ def _gguf_path_from_cfg(cfg: dict | None) -> Path | None:
     p = Path(raw)
     if not p.is_absolute():
         p = Path(cwd) / p
-    return p if p.is_file() else None
+    if not p.is_file():
+        return None
+    return _resolve_gguf_shard1(p)
 
 
 def load_tokenizer_and_template(
@@ -10693,13 +10705,16 @@ def load_tokenizer_and_template(
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-        tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+        tok = ST.Tokenizer(
+            tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None,
+            ignore_merges=tcfg.get("ignore_merges") if "ignore_merges" in tcfg else None,
+        )
         tpl_file = tpath / "chat_template.jinja"
         tpl = ChatTemplate(tpl_file if tpl_file.exists() else default_tpl)
         return tok, tcfg, tpl
 
-    # M10-A2: Direct GGUF fallback — read embedded tokenizer + chat_template directly from the GGUF header.
-    gguf_file = tpath if (tpath.is_file() and tpath.suffix.lower() == ".gguf") else _gguf_path_from_cfg(cfg)
+    # M10-A2 / v0.3.1: Direct GGUF fallback — read embedded tokenizer + chat_template from shard 1 header.
+    gguf_file = _resolve_gguf_shard1(tpath) if (tpath.is_file() and tpath.suffix.lower() == ".gguf") else _gguf_path_from_cfg(cfg)
     if gguf_file is not None and gguf_file.is_file():
         import strata_tokenizer as ST
         import gguf_reader as G

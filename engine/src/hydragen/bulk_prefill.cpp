@@ -1990,7 +1990,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     if (cudaMemcpyAsync(p.tok, p.h_tok, (size_t) n * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(p.step, p.h_step, (size_t) n * sk::kStepCount * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(p.pos, p.h_pos, (size_t) n * POSW * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-        (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * sk::NG_N_EMBD * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
+        (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * (size_t) N * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
     }
     const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
@@ -2554,10 +2554,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             } else if (batched) {
                 if (pw0.key_bf16)
-                    bfmm(p.ple, N, pw0.key_bf16, p.head_key, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n);
+                    bfmm(p.ple, N, pw0.key_bf16, p.head_key, HC * N, N, HC * N, n);
                 else {
                     quant_in(p.ple, (int) N, (int) n);
-                    mm_raw(pw0.key_native_type, pw0.key_native_data, p.head_key, (int) N, (int) sk::NG_HC_DIM, n);
+                    mm_raw(pw0.key_native_type, pw0.key_native_data, p.head_key, (int) N, (int) (HC * N), n);
                 }
                 bfmm(p.ple, N, pw0.value_bf16, p.head_val, N, N, N, n);
             }
@@ -2590,23 +2590,24 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         po.result = p.R + (size_t) row * HC * N;
                         float* hist = sg.c->ple.hist;
                         sk::ple_block_projected(p.head_key + (size_t) row * HC * N, p.head_val + (size_t) row * N,
-                                                po.result, hist, pw, po, p.ple_scratch, (void*) s);
-                        sk::ple_history_advance(hist, po.normalized, (void*) s);
+                                                po.result, hist, pw, po, p.ple_scratch, (void*) s, (int) N, (int) HC);
+                        sk::ple_history_advance(hist, po.normalized, (void*) s, (int) (HC * N));
                     }
                     return true;
                 }
                 for (int64_t t = r0; t < r0 + rows; ++t) {
                     sk::PleWeights pw = sg.c->ple.w;
                     if (batched) {
-                        pw.pre_key = p.head_key + (size_t) t * sk::NG_HC_DIM;
+                        pw.pre_key = p.head_key + (size_t) t * (size_t) (HC * N);
                         pw.pre_value = p.head_val + (size_t) t * N;
                     }
                     sk::PleOut po{};
                     po.normalized = (float*) ((uint8_t*) p.ple_scratch + sk::ple_block_scratch_bytes());
                     po.result = p.R + (size_t) t * HC * N;
                     float* hist = sg.c->ple.hist;
-                    sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s);
-                    sk::ple_history_advance(hist, po.normalized, (void*) s);
+                    sk::ple_block(p.ple + (size_t) t * N, po.result, hist, pw, po, p.ple_scratch, (void*) s,
+                                  (int) N, (int) HC);
+                    sk::ple_history_advance(hist, po.normalized, (void*) s, (int) (HC * N));
                 }
                 return true;
             };

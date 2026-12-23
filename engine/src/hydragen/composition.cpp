@@ -296,7 +296,8 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     if (!cfg_.native_gguf.empty()) {
         try {
             strata::GgufFile mg(cfg_.native_gguf);
-            const std::string pfx = std::string(strata::model_family_arch(g.family)) + ".";
+            const strata::MetaValue* av = mg.get("general.architecture");
+            const std::string pfx = (av && !av->s.empty() ? av->s : std::string(strata::model_family_arch(g.family))) + ".";
             if (const strata::MetaValue* v = mg.get(pfx + "rope.freq_base")) rope_.freq_base = v->num();
             if (const strata::MetaValue* v = mg.get(pfx + "rope.scaling.type")) {
                 const std::string t = v->s;
@@ -324,6 +325,9 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
                           ((a1 && a2 && a3) ? perr : std::string("one of the three arrays is missing"));
                     return false;
                 }
+            }
+            if (const strata::MetaValue* v = mg.get(pfx + "ple.eos_token_id")) {
+                if (v->is_num() && (int64_t) v->u > 0) ple_consts_.eos_token_id = (int32_t) v->u;
             }
         } catch (const std::exception& e) { err = std::string("CompositionHook: metadata shard: ") + e.what(); return false; }
     }
@@ -559,6 +563,29 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
             if (owns_pool_) delete pool_;
             pool_ = nullptr;
             return false;
+        }
+    }
+    if (model_->runtime_geometry().has_ple) {
+        const sk::PleTable* pt_chk = owns_ple_ ? &ple_table_ : cfg_.shared_ple;
+        if (pt_chk && pt_chk->is_open()) {
+            if ((int64_t) pt_chk->head_dim() * sk::PLE_N_HEADS != g.n_embd) {
+                err = "CompositionHook: PLE table head_dim (" + std::to_string(pt_chk->head_dim()) + ") * " +
+                      std::to_string(sk::PLE_N_HEADS) + " != n_embd (" + std::to_string(g.n_embd) + ")";
+                if (owns_ple_) ple_table_.close();
+                if (owns_pool_) { delete pool_; pool_ = nullptr; }
+                return false;
+            }
+            for (int h = 0; h < sk::PLE_N_HEADS; ++h) {
+                if (ple_consts_.offset[h] > pt_chk->rows() ||
+                    ple_consts_.vocab[h] > pt_chk->rows() - ple_consts_.offset[h]) {
+                    err = "CompositionHook: PLE head " + std::to_string(h) + " range [" +
+                          std::to_string(ple_consts_.offset[h]) + ", +" + std::to_string(ple_consts_.vocab[h]) +
+                          ") exceeds PLE table rows (" + std::to_string(pt_chk->rows()) + ")";
+                    if (owns_ple_) ple_table_.close();
+                    if (owns_pool_) { delete pool_; pool_ = nullptr; }
+                    return false;
+                }
+            }
         }
     }
 
@@ -1078,10 +1105,10 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         c.ple.hist = (float*) c.handle.ple_hist;
         if (!host_pin((void**) &c.ple_token_host, 4, "ple_token", err) ||
             !host_pin((void**) &c.ple_prev_host, 8, "ple_prev", err) ||
-            !host_pin((void**) &c.ple_emb_host, (size_t) sk::NG_N_EMBD * 4, "ple_emb", err)) {
+            !host_pin((void**) &c.ple_emb_host, (size_t) g.n_embd * 4, "ple_emb", err)) {
             free_stream(c); return false;
         }
-        cudaMemset(c.ple.hist, 0, (size_t) sk::NG_HIST * sk::NG_HC_DIM * 4);
+        cudaMemset(c.ple.hist, 0, (size_t) sk::NG_HIST * (size_t) g.hc_dim() * 4);
         c.ple.token = c.ple_token_host;
         c.ple.prev = c.ple_prev_host;
         c.ple.emb_host = c.ple_emb_host;
@@ -1602,7 +1629,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
                 // (row first_row + j of the window that verified this run), not by run index inside a
                 // per-stream buffer.  Same bytes, and now the copy node that wrote them has a fixed address.
                 sk::ple_history_advance(c.ple.hist, ple_norm_snap_ + (size_t) (first_row + j) * hc_dim,
-                                        (void*) s);
+                                        (void*) s, (int) hc_dim);
                 ++st_.spec_replay_rows;
             }
         }
@@ -2856,9 +2883,9 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             // §334-B2 BUG 2: the collect lands in this row's own pinned buffer.  c.ple_emb_host is one buffer per
             // stream, so with a multi-row window the next row's collect overwrote it while this row's upload was
             // still in flight on the window stream - the PLE row and therefore ple_hist for that row was garbage.
-            float* ple_row_host = ple_emb_rows_ + (size_t) t * sk::NG_N_EMBD;
+            float* ple_row_host = ple_emb_rows_ + (size_t) t * (size_t) g.n_embd;
             if (!ple_table_.collect(ple_row_host, err)) { err = "begin_window PLE: the table collect failed"; return false; }
-            if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, ple_row_host, (size_t) sk::NG_N_EMBD * 4,
+            if (cudaMemcpyAsync(ple_win_ + t * g.n_embd, ple_row_host, (size_t) g.n_embd * 4,
                                 cudaMemcpyHostToDevice, s) != cudaSuccess) {
                 err = "begin_window PLE: the row upload failed"; return false;
             }
@@ -3332,11 +3359,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.value_bf16, z_, N, N, N, n, (void*) s);
         } else if (batched) {
             if (pw0.key_bf16)
-                sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.key_bf16, ple_key_win_, sk::NG_HC_DIM, N, sk::NG_HC_DIM, n,
+                sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.key_bf16, ple_key_win_, HC * N, N, HC * N, n,
                                               (void*) s);
             else {
                 sk::native_quantize_q8_1(ple_win_, xq_, (int) N, n, (void*) s);
-                sk::native_mmvq(pw0.key_native_type, pw0.key_native_data, xq_, ple_key_win_, (int) N, (int) sk::NG_HC_DIM,
+                sk::native_mmvq(pw0.key_native_type, pw0.key_native_data, xq_, ple_key_win_, (int) N, (int) (HC * N),
                                 n, (void*) s);
             }
             sk::bf16_gemv_fp32_mmvf_multi(ple_win_, N, pw0.value_bf16, ple_val_win_, N, N, N, n, (void*) s);
@@ -3345,7 +3372,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             StreamCtx& c = sm().at(rows_[t].stream_id);
             sk::PleWeights pw = c.ple.w;
             if (batched) {
-                pw.pre_key = ple_key_win_ + (size_t) t * sk::NG_HC_DIM;
+                pw.pre_key = ple_key_win_ + (size_t) t * (size_t) (HC * N);
                 pw.pre_value = ple_val_win_ + (size_t) t * N;
             }
             if (!multi_write)
@@ -3357,9 +3384,10 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             float* hist = c.ple.hist;
             if (ple_batch_kv)
                 sk::ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, po.result, hist, pw, po,
-                                        ple_scratch_win_, (void*) s);
+                                        ple_scratch_win_, (void*) s, (int) N, (int) HC);
             else
-                sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s);
+                sk::ple_block(ple_win_ + (size_t) t * N, po.result, hist, pw, po, ple_scratch_win_, (void*) s,
+                              (int) N, (int) HC);
             if (rows_[t].speculative && ple_norm_snap_) {
                 // §342 M4-A: ple_history_advance is in place and ple_scratch_win_ is row-aliased, so the row
                 // this advance consumes is copied out before the advance runs.  A rollback puts the history back
@@ -3374,7 +3402,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                     failed_ = true; err_ = "execute PLE: the normalized-row snapshot failed"; perr_ok = false;
                 }
             }
-            sk::ple_history_advance(hist, po.normalized, (void*) s);
+            sk::ple_history_advance(hist, po.normalized, (void*) s, (int) (HC * N));
         }
         (void) perr_ok;
     }

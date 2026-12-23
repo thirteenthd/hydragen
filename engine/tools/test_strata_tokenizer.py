@@ -391,23 +391,21 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PreTokenizerType(unittest.TestCase):
-    """P4 (Qwen4 prep): an unknown tokenizer.ggml.pre is refused, never split with another model's rule.  The types that were
-    accepted before (qwen35, an empty one, anything starting with deepseek) still build and split exactly as they did."""
+    """P4 / v0.3.1: an unknown tokenizer.ggml.pre is refused, never split with another model's rule.  The known types
+    (qwen35, qwen4, an empty one, anything starting with deepseek) build and split cleanly, with qwen4 setting
+    ignore_merges=True (matching llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges=true)."""
 
     def test_known_types(self):
         self.assertEqual(ST.pre_tokenizer_kind("qwen35"), "qwen35")
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen4")
         self.assertEqual(ST.pre_tokenizer_kind(None), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
             self.assertEqual(ST.pre_tokenizer_kind(p), "deepseek3", p)
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen2", "qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen2", "qwen3", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35", "Qwen4"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -417,12 +415,10 @@ class PreTokenizerType(unittest.TestCase):
 
     def test_from_gguf_refuses_an_unknown_type(self):
         import tempfile
-        import struct
-        from gguf_reader import GGUF_MAGIC
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen3")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -434,7 +430,29 @@ class PreTokenizerType(unittest.TestCase):
             w.add("tokenizer.ggml.merges", ["a b"], "array:string")
             ok = ST.Tokenizer.from_gguf(w.write(Path(d) / "y.gguf"))
             self.assertEqual(ok.pre, "qwen35")
+            self.assertFalse(ok.ignore_merges)
             self.assertEqual(ok.encode("ab"), [2])
+            w.add("tokenizer.ggml.pre", "qwen4")
+            ok4 = ST.Tokenizer.from_gguf(w.write(Path(d) / "z.gguf"))
+            self.assertEqual(ok4.pre, "qwen4")
+            self.assertTrue(ok4.ignore_merges)
+            self.assertEqual(ok4.encode("ab"), [2])
+
+    def test_qwen4_ignore_merges(self):
+        # Vocab contains whole piece "abc" (id 4) without any merge producing "abc", while "a b" -> "ab" exists.
+        # Under qwen35 (ignore_merges=False), BPE merges "a"+"b"->"ab" and emits [3, 2].
+        # Under qwen4  (ignore_merges=True), whole-piece vocab lookup matches "abc" directly -> [4],
+        # while non-vocab piece "abd" falls back to _bpe -> [3, 5].
+        vocab = ["a", "b", "c", "ab", "abc", "d"]
+        merges = ["a b"]
+        t35 = ST.Tokenizer(vocab, merges, None, "qwen35")
+        t4 = ST.Tokenizer(vocab, merges, None, "qwen4")
+        self.assertFalse(t35.ignore_merges)
+        self.assertTrue(t4.ignore_merges)
+        self.assertEqual(t35.encode("abc"), [3, 2])
+        self.assertEqual(t4.encode("abc"), [4])
+        self.assertEqual(t4.encode("abd"), [3, 5])
+        self.assertEqual(t35.encode("abd"), [3, 5])
 
     def test_accepted_types_split_as_before(self):
         rnd = random.Random(7)
@@ -442,9 +460,14 @@ class PreTokenizerType(unittest.TestCase):
         text = "".join(rnd.choice(toks) for _ in range(400)) + "Hello, World 123 你好\n\n  x_y"
         a = ST.Tokenizer(toks, [], None, "qwen35")
         self.assertEqual(a._split(text), ST.regex.compile(ST.QWEN35_PATTERN).findall(text))
+        self.assertEqual(ST.Tokenizer(toks, [], None, "qwen4")._split(text), a._split(text))
         self.assertEqual(ST.Tokenizer(toks, [], None, None)._split(text), a._split(text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "")._split(text), a._split(text))
         d = ST.Tokenizer(toks, [], None, "deepseek3")
         seq = [ST.regex.compile(x) for x in ST.DEEPSEEK3_PATTERNS]
         self.assertEqual(d._split(text), ST._sequence_findall(seq, text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "deepseek-v3")._split(text), d._split(text))
+
+
+if __name__ == "__main__":
+    unittest.main()

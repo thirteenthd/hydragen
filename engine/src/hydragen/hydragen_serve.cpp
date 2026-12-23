@@ -4882,14 +4882,20 @@ int main(int argc, char** argv) {
 
     ModelCore::Config mc;
     mc.pack_dir = o.pack_dir;
-    if (o.pack_dir.empty() && o.ple_gguf.empty()) {
+    if (o.pack_dir.empty()) {
         try {
             mc.native_shards = strata::gguf_split_paths(o.native_gguf);
-            // M10-B2: only auto-bind last shard as PLE if the shard actually carries per_layer_token_embd.weight
-            // (a multi-shard qwen35moe GGUF has no PLE table!).
-            if (mc.native_shards.size() > 1) {
-                strata::GgufFile last_f(mc.native_shards.back());
-                if (last_f.find("per_layer_token_embd.weight") != nullptr) o.ple_gguf = mc.native_shards.back();
+            if (!mc.native_shards.empty()) o.native_gguf = mc.native_shards[0];
+            // M10-B2 / v0.3.1: auto-bind whichever shard holds per_layer_token_embd.weight across
+            // single-shard or multi-shard GGUFs (a qwen35moe GGUF has no PLE table -> stays empty).
+            if (o.ple_gguf.empty()) {
+                for (const std::string& sp : mc.native_shards) {
+                    strata::GgufFile sf(sp);
+                    if (sf.find("per_layer_token_embd.weight") != nullptr) {
+                        o.ple_gguf = sp;
+                        break;
+                    }
+                }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "ERR shard discovery: %s\n", e.what());
@@ -5579,13 +5585,13 @@ int main(int argc, char** argv) {
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        // v0.3.0 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
+        // v0.3.1 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
         // (add_compile_definitions); the fallback keeps a hand-compiled TU honest to the same figure.  The
         // INFO line is the protocol surface server.py parses (INFO key=value -> self.info, engine= wins for
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.3.0"
+#define HYDRAGEN_VERSION "0.3.1"
 #endif
         const char* draft_mode = (E.draft_on && E.drafter) ? E.drafter->name() : "none";
         const long long co_n = hg_coalesce_prefill_n();
