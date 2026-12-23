@@ -31,6 +31,7 @@
 #include "hydragen/composition.hpp"
 #include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup + v0.1.0 default-posture predicates
 #include "hydragen/drafter_adapter.hpp"
+#include "hydragen/layer_schedule.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/basin_kv.hpp"
@@ -184,6 +185,7 @@ struct Options {
     std::string park_dir;
     int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
     int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
+    std::string loop_schedule;           // M12-A: --loop-schedule <spec> (e.g. "0..5:1,6..17:3,18..23:1")
     std::vector<std::string> ignored;
 };
 
@@ -210,7 +212,7 @@ bool takes_value(const std::string& f) {
         "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
-        "--kv-resident", "--pool-affinity"};
+        "--kv-resident", "--pool-affinity", "--loop-schedule"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -329,6 +331,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
+        else if (a == "--loop-schedule") { if (!take("--loop-schedule")) return false; o.loop_schedule = v; i += 1; }
         // §352 M2-A: --park is claimed ONLY under HG_STATE_IO=1.  With the switch unset or =0 the
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
@@ -540,6 +543,9 @@ struct Engine {
     RuntimeGeometry rg{};
     KvPageGeometry geo{};
     int64_t n_qsa = 0;
+    std::unique_ptr<ILayerSchedule> schedule;
+    int64_t n_visits = 0;
+    uint64_t schedule_seed = 0;
     std::vector<int64_t> eos_ids;
     // telemetry
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
@@ -794,9 +800,15 @@ bool claim_page(Engine& E, Slot& r) {
     return true;
 }
 
+// M12-A: prefix-cache root seed (0ull for identity linear schedule, preserving exact shipped Hash64PageKeys).
+uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
+    (void) r;
+    return combine_prefix_seed(E.schedule_seed, 0ull);
+}
+
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
     const int32_t* toks = r.toks.data() + logical * E.geo.page_tokens;
-    const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+    const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
     const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, E.geo.page_tokens);
     r.keys.push_back(key);
     for (int64_t q = 0; q < E.n_qsa; ++q) {
@@ -1771,7 +1783,8 @@ bool state_io_adopt(Engine& E, Slot& r) {
     r.sio_adopt_attempted = true;   // §472 fix 3: one adopt attempt per request, before any lookup or page mint
     state_io_reap(E);                                   // §358 (c): pool work first, then the restore claims
     StateIOService::Restore rs;
-    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs)) {
+    const uint64_t root_seed = slot_prefix_seed(E, r);
+    if (!E.state_io.lookup_prefix(r.toks, r.prompt_tokens, rs, root_seed)) {
         if (prefix_trace())
             std::fprintf(stderr, "prefix sio-refuse lookup: slot %lld prompt %lld disk %d\n",
                          (long long) r.id, (long long) r.prompt_tokens, (int) E.state_io.disk_on());
@@ -1963,7 +1976,7 @@ bool state_io_adopt(Engine& E, Slot& r) {
     // through the arena instead).  With n_host == 0 this is the shipped size.
     std::vector<PageId> pages((size_t) (rs.logical_pages * Q), kNoPage);
     std::vector<uint64_t> keys(pages.size(), 0);
-    uint64_t parent = 0;
+    uint64_t parent = root_seed;
     int64_t sealed_n = 0;
     int64_t fresh_n = 0;                      // fresh[] entries seal_page has taken charge of
     auto reclaim_card = [&]() {
@@ -2137,7 +2150,8 @@ bool ck_adopt(Engine& E, Slot& r) {
     const bool hybrid = E.basin_on && basin_ckpt_on();  // M9-B B2: off = the shipped walk, byte for byte
     std::vector<PageId> pages;
     std::vector<uint64_t> keys;
-    const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys);
+    const uint64_t root_seed = slot_prefix_seed(E, r);
+    const int64_t cells = E.radix.lookup_prefix(E.kv, r.toks, r.prompt_tokens, pages, keys, root_seed);
     // M9-B fix 3: a hybrid boundary's page 0 can live in the BasinKV host arena, where the VRAM radix has
     // nothing to match - cells == 0 is exactly the shape B2's chain walk exists for.  With HG_STATE_IO off and
     // HG_M9B_BASIN_CKPT on, the walk below is the only path that can find the record, so this early exit must
@@ -2176,7 +2190,7 @@ bool ck_adopt(Engine& E, Slot& r) {
     if (hybrid && cap >= 1) {
         const int64_t P = E.geo.page_tokens;
         std::vector<uint64_t> chain((size_t) cap, 0);
-        uint64_t parent = 0;
+        uint64_t parent = root_seed;
         for (int64_t k = 1; k <= cap; ++k) {
             parent = PrefixRadixIndex::seal_key(parent, r.toks.data() + (size_t) (k - 1) * (size_t) P, P);
             chain[(size_t) k - 1] = parent;
@@ -3082,7 +3096,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         for (int64_t j = 0; j < n_pages; ++j) {
             const int64_t logical = pos / pt + j;
             const int32_t* toks = r.toks.data() + logical * pt;
-            const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+            const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
             const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
             r.keys.push_back(key);
             for (int64_t q = 0; q < E.n_qsa; ++q) {
@@ -3317,7 +3331,7 @@ bool co_chunk(Engine& E, std::vector<Slot*>& chunk, const std::vector<int64_t>& 
         for (int64_t j = 0; j < n_pages; ++j) {
             const int64_t logical = pos / pt + j;
             const int32_t* toks = r.toks.data() + logical * pt;
-            const uint64_t parent = r.keys.empty() ? 0 : r.keys[(size_t) logical - 1];
+            const uint64_t parent = r.keys.empty() ? slot_prefix_seed(E, r) : r.keys[(size_t) logical - 1];
             const uint64_t key = PrefixRadixIndex::seal_key(parent, toks, pt);
             r.keys.push_back(key);
             for (int64_t q = 0; q < E.n_qsa; ++q) {
@@ -4181,7 +4195,7 @@ int run_spec_window_multi(Engine& E) {
 bool run_window_pingpong(Engine& E, const std::vector<CompositionHook::WindowRow>& wrows,
                          size_t nA, double& ms_out) {
     const double t0 = now_ms();
-    const int L = (int) E.rg.n_layers;
+    const int L = (int) E.n_visits;
     const std::vector<CompositionHook::WindowRow> rowsA(wrows.begin(),
                                                         wrows.begin() + (std::ptrdiff_t) nA);
     const std::vector<CompositionHook::WindowRow> rowsB(wrows.begin() + (std::ptrdiff_t) nA,
@@ -4991,12 +5005,39 @@ int main(int argc, char** argv) {
     }
 
     {
-        const KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.err);
+        // M12-A: resolve ILayerSchedule (default LinearLayerSchedule; CLI --loop-schedule or HG_LOOP_SCHEDULE).
+        std::string lspec = o.loop_schedule;
+        if (lspec.empty()) {
+            const char* ev = hg_env("HG_LOOP_SCHEDULE");
+            if (ev && *ev) lspec = ev;
+        }
+        if (!lspec.empty()) {
+            E.schedule = parse_loop_schedule(E.rg.n_layers, lspec, E.err);
+            if (!E.schedule) { std::fprintf(stderr, "ERR --loop-schedule: %s\n", E.err.c_str()); return 3; }
+        } else {
+            E.schedule = std::make_unique<LinearLayerSchedule>(E.rg.n_layers);
+            if (!E.schedule->validate(E.err)) { std::fprintf(stderr, "ERR layer_schedule: %s\n", E.err.c_str()); return 3; }
+        }
+        E.n_visits = E.schedule->n_visits();
+        E.schedule_seed = schedule_fingerprint(*E.schedule);
+        if (!schedule_is_identity(*E.schedule)) {
+            std::fprintf(stderr, "hydragen serve loop-schedule: phys=%lld visits=%lld seed=0x%016llx spec=%s\n",
+                         (long long) E.schedule->n_phys_layers(), (long long) E.n_visits,
+                         (unsigned long long) E.schedule_seed, lspec.c_str());
+            std::fflush(stderr);
+        }
+    }
+    int64_t n_qsa_visits = 0, n_gdn_visits = 0;
+    schedule_kv_gdn_counts(*E.schedule, [&](int64_t p) { return strata::core::is_qsa_layer(E.mc.geometry(), p); },
+                           n_qsa_visits, n_gdn_visits);
+    {
+        KvPageSpec kv_spec = arch_adapter->kv_page_spec(E.rg, 64, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_spec: %s\n", E.err.c_str()); return 3; }
+        kv_spec.n_kv_layers = n_qsa_visits;
         E.geo = KvPageGeometry::from_spec(kv_spec, E.err);
         if (!E.err.empty()) { std::fprintf(stderr, "ERR kv_page_geometry: %s\n", E.err.c_str()); return 3; }
     }
-    E.n_qsa = E.rg.n_kv_layers;
+    E.n_qsa = E.geo.n_qsa_layers;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     g_reserve_mib = o.reserve_mib;
@@ -5004,7 +5045,15 @@ int main(int argc, char** argv) {
     if (!E.pool.open((int64_t) free_b - reserve, 0, E.err)) { std::fprintf(stderr, "ERR pool open: %s\n", E.err.c_str()); return 3; }
     if (!E.kv.open(E.geo, E.pool, 65536, E.err)) { std::fprintf(stderr, "ERR kv open: %s\n", E.err.c_str()); return 3; }
     {
-        const StreamStateSpec ss_spec = arch_adapter->stream_state_spec(E.rg, o.gdn_state != "fp32");
+        StreamStateSpec ss_spec = arch_adapter->stream_state_spec(E.rg, o.gdn_state != "fp32");
+        if (ss_spec.n_gdn_layers != n_gdn_visits) {
+            const int64_t esz = ss_spec.gdn_bf16 ? 2 : 4;
+            ss_spec.n_gdn_layers = n_gdn_visits;
+            ss_spec.state_bytes = n_gdn_visits * E.rg.gdn_state_floats_per_layer * esz;
+            ss_spec.conv_bytes = n_gdn_visits * E.rg.gdn_conv_floats_per_layer * 4;
+            ss_spec.gdn_bytes = ss_spec.state_bytes + ss_spec.conv_bytes;
+            ss_spec.total_bytes = ss_spec.gdn_bytes + ss_spec.ple_bytes;
+        }
         if (!E.states.open(E.rg, ss_spec, E.pool, E.err))
             { std::fprintf(stderr, "ERR states open: %s\n", E.err.c_str()); return 3; }
     }
@@ -5030,6 +5079,7 @@ int main(int argc, char** argv) {
         sc.park_budget_bytes = o.park_budget;
         sc.park_min_tokens = o.park_min_tokens;
         sc.write_through = hg_park_write_through();
+        sc.schedule_seed = E.schedule_seed;
         if (!E.state_io.open(E.geo, sc, E.err))
             { std::fprintf(stderr, "ERR state_io open: %s\n", E.err.c_str()); return 3; }
         std::fprintf(stderr, "hydragen serve state_io arm: on=%d host_mib=%lld disk=%d park_min_tokens=%lld\n",
@@ -5084,6 +5134,7 @@ int main(int argc, char** argv) {
     hc.gpu_topk = env_bool("HG_GPU_TOPK", true);
     hc.ple_gguf = E.rg.has_ple ? o.ple_gguf : std::string();
     hc.native_gguf = o.native_gguf;
+    hc.schedule = E.schedule.get();
     // §446 (M6-Win3): the owning pool's hybrid-core placement.  Precedence CLI --pool-affinity (validated
     // at parse) > env HG_POOL_AFFINITY > default auto.  An unparseable ENV value warns and falls back to
     // auto rather than killing the boot; the CLI form errors cleanly at parse_args.  Hook B (the ping-pong
@@ -5221,7 +5272,10 @@ int main(int argc, char** argv) {
     if (o.hits) {
         const int64_t budget = o.tier_mib > 0 ? o.tier_mib * (1 << 20)
                                               : ((int64_t) free_b - reserve);
-        if (!E.mc.open_expert_tier(budget, reserve, E.err, o.tier_rebalance, o.tier_min_slots))
+        std::vector<int64_t> phys_visits((size_t) E.rg.n_layers, 1);
+        for (int64_t p = 0; p < E.rg.n_layers; ++p) phys_visits[(size_t) p] = E.schedule->visit_count(p);
+        if (!E.mc.open_expert_tier(budget, reserve, E.err, o.tier_rebalance, o.tier_min_slots,
+                                   schedule_is_identity(*E.schedule) ? nullptr : &phys_visits))
             { std::fprintf(stderr, "ERR expert tier: %s\n", E.err.c_str()); return 3; }
         if (!E.mc.fill_expert_tier(E.err))
             { std::fprintf(stderr, "ERR expert tier fill: %s\n", E.err.c_str()); return 3; }
@@ -5244,8 +5298,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERR enable_taps: %s\n", E.err.c_str());
         return 3;
     }
-    std::vector<LayerHook*> hs((size_t) E.rg.n_layers, &E.hook);
-    if (!E.ex.open((int) E.rg.n_layers, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
+    std::vector<LayerHook*> hs((size_t) E.n_visits, &E.hook);
+    if (!E.ex.open((int) E.n_visits, hs, E.err)) { std::fprintf(stderr, "ERR executor open: %s\n", E.err.c_str()); return 3; }
     // M10-A: bind execution stream so update_pages / update_pages_basin use batched async pinned H2D on E.ex.stream().
     E.hook.set_exec_stream(E.ex.stream());
 

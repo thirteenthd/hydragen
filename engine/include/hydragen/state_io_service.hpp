@@ -120,6 +120,7 @@ public:
         int64_t park_budget_bytes = 0;     // --park-budget (disk bytes, LRU file eviction); 0 = unbounded
         int64_t park_min_tokens = 1024;    // --park-min-tokens: skip spilling boundaries below this
         bool write_through = false;        // M10-A3: false = lazy write-back (eviction + close); true = HG_PARK_WRITE_THROUGH=1
+        uint64_t schedule_seed = 0;        // M12-A: 0 for identity schedule (unchanged geo_hash); non-zero for looped schedules
     };
 
     /// The census, printed verbatim on the serve's exit line (all zeros when enabled == false).
@@ -175,7 +176,7 @@ public:
         std::vector<uint8_t> state_block;
         int64_t from_host_pages = 0, from_disk_pages = 0;
     };
-    bool lookup_prefix(const std::vector<int32_t>& tokens, int64_t upto, Restore& out);
+    bool lookup_prefix(const std::vector<int32_t>& tokens, int64_t upto, Restore& out, uint64_t root_seed = 0);
 
     /// Mint one fresh VRAM slot per page key and queue the H2D of its packed bytes on dst_stream (from
     /// host RAM, or from a verified disk read into a temporary block).  out_pages is parallel to

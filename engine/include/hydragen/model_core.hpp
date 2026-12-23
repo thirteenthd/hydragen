@@ -94,7 +94,8 @@ public:
     ///                        (best mass-per-byte first) instead of the equal `q` per layer.  Off by default.
     /// @param min_slots_per_layer §328f: the floor `rebalance` leaves every layer, hot or cold.
     bool open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err,
-                          bool rebalance = false, int min_slots_per_layer = 16);
+                          bool rebalance = false, int min_slots_per_layer = 16,
+                          const std::vector<int64_t>* visit_weights = nullptr);
 
     /// Fill the open tier from the profile ranking: admit + copy the hottest blobs into slots (the shipped
     /// drive's profile fill, generate.cpp:9100-9125, same law: one slot per ranked pair until the tier is

@@ -328,21 +328,64 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
 
     n_qsa_ = 0; n_gdn_ = 0;
+    n_phys_layers_ = g.n_layers;
+    if (cfg_.schedule != nullptr) {
+        if (!cfg_.schedule->validate(err)) {
+            err = "CompositionHook: invalid layer schedule: " + err;
+            return false;
+        }
+        if (cfg_.schedule->n_phys_layers() != g.n_layers) {
+            err = "CompositionHook: schedule n_phys_layers (" + std::to_string(cfg_.schedule->n_phys_layers()) +
+                  ") != model n_layers (" + std::to_string(g.n_layers) + ")";
+            return false;
+        }
+        sched_ = cfg_.schedule;
+        default_sched_.reset();
+    } else {
+        default_sched_ = std::make_unique<LinearLayerSchedule>(g.n_layers);
+        sched_ = default_sched_.get();
+    }
+    n_visits_ = sched_->n_visits();
+    visit_phys_.resize((size_t) n_visits_);
+    visit_is_qsa_.resize((size_t) n_visits_);
+    visit_qsa_ord_.assign((size_t) n_visits_, -1);
+    visit_gdn_ord_.assign((size_t) n_visits_, -1);
+    qsa_visit_phys_.clear();
+    gdn_visit_phys_.clear();
+    phys_visit_count_.assign((size_t) n_phys_layers_, 0);
+    for (int64_t p = 0; p < n_phys_layers_; ++p) phys_visit_count_[(size_t) p] = sched_->visit_count(p);
+    if (res_owner_) res_svc_.set_visit_weights(phys_visit_count_);
     gdn_norm_w_.clear();
     qsa_knorm_w_.clear();
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        if (sc::is_qsa_layer(g, l)) {
-            ++n_qsa_;
+    for (int64_t v = 0; v < n_visits_; ++v) {
+        const int64_t phys = sched_->weight_layer(v);
+        visit_phys_[(size_t) v] = phys;
+        const bool is_q = sc::is_qsa_layer(g, phys);
+        visit_is_qsa_[(size_t) v] = is_q ? 1 : 0;
+        const std::string bp = "blk." + std::to_string(phys) + ".";
+        if (is_q) {
+            visit_qsa_ord_[(size_t) v] = n_qsa_++;
+            qsa_visit_phys_.push_back(phys);
             if (g.has_indexer()) {
                 const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
                 qsa_knorm_w_.push_back(wikn ? (const float*) wikn->data : nullptr);
             }
         } else {
-            ++n_gdn_;
+            visit_gdn_ord_[(size_t) v] = n_gdn_++;
+            gdn_visit_phys_.push_back(phys);
             const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
             gdn_norm_w_.push_back(wnm ? (const float*) wnm->data : nullptr);
         }
+    }
+    if (kv_->geometry().n_qsa_layers < n_qsa_) {
+        err = "CompositionHook: PagedKvPool n_qsa_layers (" + std::to_string(kv_->geometry().n_qsa_layers) +
+              ") < schedule QSA visits (" + std::to_string(n_qsa_) + ")";
+        return false;
+    }
+    if (states_->bytes().n_gdn_layers < n_gdn_) {
+        err = "CompositionHook: StreamStatePool n_gdn_layers (" + std::to_string(states_->bytes().n_gdn_layers) +
+              ") < schedule GDN visits (" + std::to_string(n_gdn_) + ")";
+        return false;
     }
     topk_ = g.n_expert_used;
 
@@ -841,6 +884,16 @@ void CompositionHook::close() {
     if (owns_pool_) delete pool_;
     pool_ = nullptr;
     disp_ = sc::ExpertDispatch{};
+    default_sched_.reset();
+    sched_ = nullptr;
+    n_visits_ = n_phys_layers_ = 0;
+    visit_phys_.clear();
+    visit_is_qsa_.clear();
+    visit_qsa_ord_.clear();
+    visit_gdn_ord_.clear();
+    qsa_visit_phys_.clear();
+    gdn_visit_phys_.clear();
+    phys_visit_count_.clear();
     open_ = false;
 }
 
@@ -856,7 +909,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     // The GDN running state: the StreamStatePool block is the durable copy.  Mode A (fp32) runs the kernels
     // directly on it; Mode B (bf16, §308 default) keeps the durable block bf16 and runs the kernels on an fp32
     // scratch slice, swapped around each GDN layer - the toggle changes the STORED precision, not the math.
-    const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     if (cfg_.gdn_bf16 && n_gdn_ > 0 && sb.state_floats_per_layer > 0) {
         if (cudaMalloc((void**) &c.gdn_state_f32, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4) != cudaSuccess) {
             err = "CompositionHook: the GDN fp32 scratch failed"; free_stream(c); return false;
@@ -886,9 +939,6 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         return false;
     }
     const int64_t pooled_rows = sh_.idx_block > 0 ? (cfg_.max_cells / sh_.idx_block + 2) : 0;
-    std::vector<int64_t> qsa_layers;
-    for (int64_t l = 0; l < g.n_layers; ++l)
-        if (sc::is_qsa_layer(g, l)) qsa_layers.push_back(l);
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         sc::QsaState st{};
         st.kv_int8 = true;
@@ -931,7 +981,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         st.host = {};
         c.qsa.push_back(st);
         c.slot_tab.push_back(slot_tab);
-        c.qsa_layers.push_back(qsa_layers[(size_t) qi]);
+        c.qsa_layers.push_back(qsa_visit_phys_[(size_t) qi]);
     }
 
     // PLE: the durable history lives in the state handle; the staging is per stream at fixed addresses.
@@ -1133,9 +1183,8 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
     const sc::ModelGeometry& g = model_->geometry();
     DynPtrs d;
     d.ple_hist = c.ple.hist;
-    if (sc::is_qsa_layer(g, layer)) {
-        int64_t qi = 0;
-        for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi;
+    if (visit_is_qsa_[(size_t) layer]) {
+        const int64_t qi = visit_qsa_ord_[(size_t) layer];
         const sc::QsaState& st = c.qsa[(size_t) qi];
         d.qsa_page_table = st.page_table;
         d.qsa_idx_tail = st.idx_tail;
@@ -1145,9 +1194,8 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
         d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
         d.max_cells = g.has_indexer() ? st.max_cells : 0;   // by-value at composition.cpp:1868; 0 when no indexer
     } else {
-        int64_t gi = 0;
-        for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
-        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        const int64_t gi = visit_gdn_ord_[(size_t) layer];
+        const StreamStateBytes& sb = states_->bytes();
         d.gdn_conv = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
         if (cfg_.gdn_bf16) {
             d.gdn_state = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
@@ -1174,10 +1222,10 @@ int64_t CompositionHook::graph_active_keys() const {
 // scratch node list per graph.
 CompositionHook::Census CompositionHook::census() const {
     Census c;
-    const int64_t n_layers = model_->geometry().n_layers;
+    const int64_t n_layers = n_visits_;
     for (int t = 1; t <= kGraphMaxT; ++t) {
         if (!graph_[t].valid) continue;
-        for (int64_t l = 0; l < n_layers; ++l) {
+        for (int64_t l = 0; l < n_layers && l < (int64_t) graph_[t].layer.size(); ++l) {
             const cudaGraph_t gr = graph_[t].layer[l].graph;
             if (!gr) continue;
             ++c.live_graphs;
@@ -1236,12 +1284,12 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
     if (layers.empty()) { err = "enable_taps: the layer list is empty"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
     for (int l : layers)
-        if (l < 0 || l >= (int) g.n_layers) {
-            err = "enable_taps: layer " + std::to_string(l) + " is outside 0.." + std::to_string(g.n_layers - 1);
+        if (l < 0 || l >= (int) n_visits_) {
+            err = "enable_taps: layer " + std::to_string(l) + " is outside 0.." + std::to_string(n_visits_ - 1);
             return false;
         }
     tap_layers_ = layers;
-    tap_slot_.assign((size_t) g.n_layers, -1);
+    tap_slot_.assign((size_t) n_visits_, -1);
     for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
     // (MT_, n_taps, n_embd) f32: 16 x 5 x 2560 x 4 B = 800 KB at this geometry.  The row stride is n_taps*N so
     // one df2_tap_gr launch fills this layer's slot for every row of the window, exactly as verify.cpp:2488 does.
@@ -1289,7 +1337,7 @@ bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
     // PLE like Qwen3.6-35B-A3B, where cudaMalloc(&p, 0) returns cudaSuccess with nullptr and would re-enter
     // every window, leaking c.keep_dev and shifting its device address under captured S2 commit graphs).
     if (c.keep_dev) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     const int64_t pb = sb.ple_bytes;                                            // 0 when model has no PLE
     const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos (0 when no indexer)
     if ((pb > 0 && cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess) ||
@@ -1373,7 +1421,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
-    const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     // M11-A1 (M8 S2 b7014a4c law): n_keep ALWAYS rides the synchronous 4-byte upload ahead of cudaGraphLaunch.
     // M8 dbg9/dbg12 proved same-stream async H2D / captured memcpy nodes can race against graph kernel reads on ms01.
     if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -1510,12 +1558,11 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     if (g.has_indexer() && sh_.idx_block > 0 && sh_.idx_dim > 0) {
     const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
-    int64_t qi = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (!sc::is_qsa_layer(g, l)) continue;
+    for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+        const int64_t phys = qsa_visit_phys_[(size_t) qi];
         const float* ikn_w = ((size_t) qi < qsa_knorm_w_.size()) ? qsa_knorm_w_[(size_t) qi] : nullptr;
         if (!ikn_w) {
-            const std::string bp = "blk." + std::to_string(l) + ".";
+            const std::string bp = "blk." + std::to_string(phys) + ".";
             const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
             if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
             ikn_w = (const float*) wikn->data;
@@ -1543,9 +1590,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
             const int64_t pos = c.spec_first + j;
             if (!scatter_indexer(c, qi, pos, s)) { err = "commit_speculative: scatter_indexer failed"; return false; }
         }
-        ++qi;
     }
-    if (qi != n_qsa_) { err = "commit_speculative: the QSA layer count moved between the window and the commit"; return false; }
     }
 
     // ---- the stream's own position ------------------------------------------------------------------
@@ -1690,7 +1735,7 @@ void CompositionHook::graph_window_state(int t) {
 // Capture every layer of this window's block front, inspect every node, build the edit table, instantiate.  On
 // any failure the partial key is dropped and the caller falls back to eager for this T, permanently.
 bool CompositionHook::capture_graph_key(int t, cudaStream_t s) {
-    const int L = (int) model_->geometry().n_layers;
+    const int L = (int) n_visits_;
     if (L <= 0) return false;
     graph_[t] = GraphKey{};
     graph_[t].layer.resize((size_t) L);
@@ -2091,7 +2136,7 @@ int CompositionHook::spec_graph_new_key(int t) {
         k.group[(size_t) r] = (int8_t) win_row_group_[(size_t) r];
         k.spec[(size_t) r] = (int8_t) (rows_[(size_t) r].speculative ? 1 : 0);
     }
-    k.layer.assign((size_t) model_->geometry().n_layers, GraphLayer{});
+    k.layer.assign((size_t) n_visits_, GraphLayer{});
     spec_keys_.push_back(std::move(k));
     return (int) spec_keys_.size() - 1;
 }
@@ -2120,7 +2165,7 @@ bool CompositionHook::spec_graph_dyn(int layer, std::vector<void*>& dyn) const {
 bool CompositionHook::capture_spec_graph_key(int ki, cudaStream_t s) {
     if (ki < 0 || ki >= (int) spec_keys_.size()) return false;
     SpecGraphKey& k = spec_keys_[(size_t) ki];
-    const int L = (int) model_->geometry().n_layers;
+    const int L = (int) n_visits_;
     if (L <= 0 || k.layer.size() != (size_t) L) return false;
     for (int l = 0; l < L; ++l) {
         if (!capture_spec_graph_layer(ki, l, s)) {
@@ -2671,7 +2716,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                 }
                 ple_norm_snap_bytes_ = nb;
             }
-            const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+            const StreamStateBytes& sb = states_->bytes();
             if (ple_table_.is_open() &&
                 cudaMemcpyAsync(c.ple_hist_snap, c.ple.hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                 err = "begin_window: the PLE history snapshot failed";
@@ -2947,7 +2992,7 @@ bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, 
 
 bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
+    const StreamStateBytes& sb = states_->bytes();
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -2955,7 +3000,7 @@ bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) 
 
 bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
+    const StreamStateBytes& sb = states_->bytes();
     return v2k::cvt_f32_to_bf16(c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -3063,16 +3108,14 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     const bool has_hc = g.has_hyper_connections();
     const bool has_idx = g.has_indexer();
     const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
-    const bool qsa = sc::is_qsa_layer(g, layer);
-    int64_t qsa_i = -1, gdn_i = -1;
-    {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < layer; ++l)
-            if (sc::is_qsa_layer(g, l)) ++qi; else ++gi;
-        qsa_i = qsa ? qi : -1;
-        gdn_i = qsa ? -1 : gi;
+    if (layer < 0 || layer >= (int) n_visits_) {
+        failed_ = true; err_ = "execute: visit " + std::to_string(layer) + " is out of range"; return;
     }
-    const std::string bp = "blk." + std::to_string(layer) + ".";
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
+    const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
+    const int64_t gdn_i = visit_gdn_ord_[(size_t) layer];
+    const std::string bp = "blk." + std::to_string(phys) + ".";
     auto need = [&](const char* name) -> const sc::WeightRef* {
         const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
         if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
@@ -3268,7 +3311,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         float* hb = h_L_ + (size_t) gdn_i * MT_ * C;
         float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
         float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
-        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        const StreamStateBytes& sb = states_->bytes();
         if (!q8_attn) quant_in(mixed_, (int) N);
         mm(wqkv, qkv, (int) N, (int) C);
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
@@ -3544,7 +3587,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // here on purpose: a memcpy whose HOST-side fill runs only during capture would replay stale bytes.
         // With the switch off this is the 811df2e1 per-layer site, unchanged.
         if (!idx_lazy_gather_ && res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
-        sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
+        sk::route_prior_top10(router_logits_, res_dev_ + (size_t) phys * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
     }
 
@@ -3573,7 +3616,8 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
 
     // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
     // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
-    const std::string bp = "blk." + std::to_string(layer) + ".";
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const std::string bp = "blk." + std::to_string(phys) + ".";
     auto need = [&](const char* name) -> const sc::WeightRef* {
         const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
         if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
@@ -3687,9 +3731,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, K = topk_;
-    const bool qsa = sc::is_qsa_layer(g, layer);
-    int64_t qsa_i = -1;
-    if (qsa) { int64_t qi = 0; for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi; qsa_i = qi; }
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
+    const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
 
     // The publish event: a CPU wait, never a GPU one.
     {
@@ -3709,7 +3753,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     int n_hit_rows = 0;
     if (hits_on) {
         const auto& lay = sk::cpu::expert_layout();
-        const auto& f = lay.fmt[(size_t) layer];
+        const auto& f = lay.fmt[(size_t) phys];
         const float* xsrc = mixed_;
         if (f.had_gu && had_gu_any_) {
             sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
@@ -3721,7 +3765,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // zero the resident rows first.  The count still runs: it is the same residency lookup the pool makes,
         // and the residency table is static, so a row counted here is exactly a row the plan will list.
         for (int i = 0; i < n * (int) K; ++i)
-            if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
+            if (res_[(size_t) phys * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
                 if (!dec_fast_) std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
                 ++n_hit_rows;
             }
@@ -3732,7 +3776,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // The single-token `expert_pool_dispatch` REFUSES native packs (plan v0.3 P6); calling it left every layer's
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
-    disp_.layers = layer;
+    disp_.layers = (int) phys;
     // §342 M4-A: a speculative window must give a token the same expert row it would get in a single-row window.
     // Under Default the pool picks row arithmetic from the job's token count - ggml-cpu's singleton dot at nt == 1,
     // Strata's multi-token IQ kernels at nt >= 2 (native_expert.cpp:493/505/553) - and that 1-ULP difference flips
@@ -3750,7 +3794,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    res_svc_p_->note((int) phys, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3810,9 +3854,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 it->second.exp_look += (int64_t) K;
             }
         }
-        if (tele_.on && layer >= 0 && layer < kTeleMaxLayers) {
-            tele_.layer_hit[layer] += pub_entries_ - pcie_now;
-            tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_ + pcie_now;
+        if (tele_.on && phys >= 0 && phys < kTeleMaxLayers) {
+            tele_.layer_hit[phys] += pub_entries_ - pcie_now;
+            tele_.layer_miss[phys] += (int64_t) n * K - pub_entries_ + pcie_now;
             tele_.hit_since_restore += pub_entries_ - pcie_now;
             tele_.look_since_restore += (int64_t) n * K;
         }
@@ -3947,7 +3991,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
-    if (layer == (int) g.n_layers - 1) {
+    if (layer == (int) n_visits_ - 1) {
         if (!g.has_hyper_connections()) {
             sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
         } else {

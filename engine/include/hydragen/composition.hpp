@@ -33,6 +33,7 @@
 // There is no `doorbell_wait` kernel and no batch-memop anywhere in this hook - the census proves it.
 #pragma once
 
+#include "hydragen/layer_schedule.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/step_executor.hpp"
@@ -218,6 +219,9 @@ public:
         strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
         std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
+        /// M12-A: optional logical-visit -> physical-layer schedule (null = LinearLayerSchedule(g.n_layers)).
+        /// Caller owns the pointee for the hook's lifetime when non-null.
+        const ILayerSchedule* schedule = nullptr;
     };
 
     CompositionHook() = default;
@@ -627,6 +631,11 @@ public:
     /// the GGUF can disagree (48 layers / interval 4 here is 36 GDN + 12 QSA, not 48 + 12).
     int64_t n_gdn_layers() const { return n_gdn_; }
     int64_t n_qsa_layers() const { return n_qsa_; }
+    int64_t n_visits() const { return n_visits_; }
+    int64_t n_phys_layers() const { return n_phys_layers_; }
+    int64_t visit_phys(int64_t visit) const {
+        return (visit >= 0 && visit < n_visits_) ? visit_phys_[(size_t) visit] : -1;
+    }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
     /// HG_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two
@@ -880,7 +889,7 @@ public:
     // a counter: no arithmetic in the composition changes, and with the env off the only cost is one static
     // bool per layer-window.  This is a probe, not a feature: it is gated so a gate arm can run without it.
     static constexpr int kTeleMaxT = 17;           // window rows 0..kWindowMaxT
-    static constexpr int kTeleMaxLayers = 64;      // the widest layer count any supported family has
+    static constexpr int kTeleMaxLayers = 256;     // M12-A Catch #2: physical layer telemetry slots
     struct Tele {
         bool on = false;
         // host-side phase walls inside one layer-window (summed over the window's layers)
@@ -1052,6 +1061,17 @@ private:
     strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;
     int64_t n_qsa_ = 0, n_gdn_ = 0;
+    // M12-A: flat O(1) schedule lookup tables resolved once in open() (never a virtual call in the hot loop).
+    std::unique_ptr<LinearLayerSchedule> default_sched_;
+    const ILayerSchedule* sched_ = nullptr;
+    int64_t n_visits_ = 0, n_phys_layers_ = 0;
+    std::vector<int64_t> visit_phys_;
+    std::vector<uint8_t> visit_is_qsa_;
+    std::vector<int64_t> visit_qsa_ord_;
+    std::vector<int64_t> visit_gdn_ord_;
+    std::vector<int64_t> qsa_visit_phys_;
+    std::vector<int64_t> gdn_visit_phys_;
+    std::vector<int64_t> phys_visit_count_;
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
 
@@ -1491,9 +1511,9 @@ private:
         // and so changes what they measure; these only record, and the elapsed times are read once after the
         // chunk's own sync.  Buckets are named in bulk_prefill.cpp's stage table.
         static constexpr int pf_n_stage_ = 9;        ///< span buckets
-        static constexpr int pf_stage_slots_ = 50;   ///< spans per bucket per chunk (48 layers + slack)
-        cudaEvent_t st_a[pf_n_stage_][pf_stage_slots_] = {};   ///< span starts
-        cudaEvent_t st_b[pf_n_stage_][pf_stage_slots_] = {};   ///< span ends
+        int pf_stage_slots = 0;                      ///< M12-A Catch #2: max(50, 2*n_visits + 4)
+        std::vector<cudaEvent_t> st_a[pf_n_stage_];  ///< span starts
+        std::vector<cudaEvent_t> st_b[pf_n_stage_];  ///< span ends
         int st_n[pf_n_stage_] = {};                  ///< spans recorded in this chunk
         double st_ms[pf_n_stage_] = {};              ///< summed GPU ms per bucket, this chunk
     };

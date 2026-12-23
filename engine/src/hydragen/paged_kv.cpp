@@ -26,7 +26,8 @@ using strata::core::VmmRange;
 
 // ---------------------------------------------------------------- geometry
 
-KvPageGeometry KvPageGeometry::for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err) {
+KvPageGeometry KvPageGeometry::for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err,
+                                         const ILayerSchedule* sched) {
     KvPageGeometry s;
     s.native_granule = g.idx_block > 0 ? g.idx_block : 4;      // the QSA native granule IS one indexer block
     if (page_tokens <= 0) page_tokens = 64;
@@ -39,7 +40,16 @@ KvPageGeometry KvPageGeometry::for_model(const strata::core::ModelGeometry& g, i
     }
     s.page_tokens = page_tokens;
     if (g.qsa_interval <= 0) { err = "KvPageGeometry: the model has no QSA layers"; return s; }
-    s.n_qsa_layers = g.n_layers / g.qsa_interval;
+    if (sched != nullptr) {
+        int64_t nq = 0;
+        for (int64_t v = 0; v < sched->n_visits(); ++v) {
+            if (strata::core::is_qsa_layer(g, sched->weight_layer(v))) ++nq;
+        }
+        if (nq <= 0) { err = "KvPageGeometry: schedule has no QSA visits"; return s; }
+        s.n_qsa_layers = nq;
+    } else {
+        s.n_qsa_layers = g.n_layers / g.qsa_interval;
+    }
     s.has_indexer = g.has_indexer();
     const int64_t kv_cells = g.n_head_kv * g.head_dim;                 // 2 x 256 = 512 values per token, PER TENSOR
     s.kv_codes_bytes = page_tokens * kv_cells * 2;                     // INT8 codes: K and V
@@ -435,13 +445,14 @@ uint64_t PrefixRadixIndex::page_hash(uint64_t parent, const int32_t* tokens, int
 
 PrefixRadixIndex::AttachResult PrefixRadixIndex::attach_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens,
                                                                int64_t upto, std::vector<PageId>& out_pages,
-                                                               std::vector<uint64_t>& out_keys) {
+                                                               std::vector<uint64_t>& out_keys,
+                                                               uint64_t root_seed) {
     AttachResult r;
     const int64_t P = pool.geometry().page_tokens;
     if (upto > (int64_t) tokens.size()) upto = (int64_t) tokens.size();
     out_pages.clear();
     out_keys.clear();
-    uint64_t parent = 0;
+    uint64_t parent = root_seed;
     for (int64_t off = 0; off + P <= upto; off += P) {
         const uint64_t key = page_hash(parent, tokens.data() + off, P);
         for (int64_t l = 0; l < pool.geometry().n_qsa_layers; ++l) {
@@ -471,12 +482,13 @@ PrefixRadixIndex::AttachResult PrefixRadixIndex::attach_prefix(PagedKvPool& pool
 }
 
 int64_t PrefixRadixIndex::lookup_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
-                                        std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys) {
+                                        std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys,
+                                        uint64_t root_seed) {
     const int64_t P = pool.geometry().page_tokens;
     if (upto > (int64_t) tokens.size()) upto = (int64_t) tokens.size();
     out_pages.clear();
     out_keys.clear();
-    uint64_t parent = 0;
+    uint64_t parent = root_seed;
     int64_t cells = 0;
     for (int64_t off = 0; off + P <= upto; off += P) {
         const uint64_t key = page_hash(parent, tokens.data() + off, P);
@@ -556,9 +568,18 @@ int64_t PrefixRadixIndex::prune(PagedKvPool& pool) {
 
 // ---------------------------------------------------------------- StreamStatePool
 
-StreamStateBytes StreamStateBytes::for_model(const strata::core::ModelGeometry& g, bool gdn_bf16) {
+StreamStateBytes StreamStateBytes::for_model(const strata::core::ModelGeometry& g, bool gdn_bf16,
+                                             const ILayerSchedule* sched) {
     StreamStateBytes b;
-    b.n_gdn_layers = g.qsa_interval > 0 ? (g.n_layers - g.n_layers / g.qsa_interval) : 0;  // the non-QSA layers run GDN
+    if (sched != nullptr) {
+        int64_t ng = 0;
+        for (int64_t v = 0; v < sched->n_visits(); ++v) {
+            if (!strata::core::is_qsa_layer(g, sched->weight_layer(v))) ++ng;
+        }
+        b.n_gdn_layers = ng;
+    } else {
+        b.n_gdn_layers = g.qsa_interval > 0 ? (g.n_layers - g.n_layers / g.qsa_interval) : 0;  // the non-QSA layers run GDN
+    }
     b.state_floats_per_layer = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     b.conv_floats_per_layer = g.ssm_conv_channels * (g.ssm_d_conv > 0 ? (g.ssm_d_conv - 1) : 0);
     b.gdn_floats_per_layer = b.state_floats_per_layer + b.conv_floats_per_layer;   // session.cpp `gdn_state_floats`
@@ -592,9 +613,10 @@ StreamStateBytes StreamStateBytes::from_spec(const RuntimeGeometry& rg, const St
     return b;
 }
 
-bool StreamStatePool::open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16) {
+bool StreamStatePool::open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16,
+                           const ILayerSchedule* sched) {
     if (open_) { err = "StreamStatePool::open: already open"; return false; }
-    bytes_ = StreamStateBytes::for_model(g, gdn_bf16);
+    bytes_ = StreamStateBytes::for_model(g, gdn_bf16, sched);
     if (bytes_.total < 0) { err = "StreamStatePool::open: invalid state size"; return false; }
     pool_ = &pool;
     open_ = true;
