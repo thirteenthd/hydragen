@@ -29,6 +29,8 @@
 // memset.  set_multi_mode(bool) bumps every ring's epoch and clears its bookkeeping in O(1).
 #pragma once
 
+#include "hydragen/drafter_adapter.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -271,113 +273,7 @@ private:
     uint64_t vram_ = 0;
 };
 
-// ---- §345 M4-3B: SpecPilot's pure allocation decision ---------------------------------------------------
-// The scheduler itself lives in hydragen_serve.cpp (it owns the streams, the windows and the rings);
-// what lives HERE is the two decisions that must be identical in the serve and in the gate-1
-// [specpilot_alloc] unit test: the shared-budget greedy marginal allocator, and the canonical
-// descending-k_i row ordering the §344 spec-graph key collapse depends on.  Header-inline, no GPU,
-// no allocation - the unit test and the serve call the same code.
-//
-// The law (ledger 345 ROUND 2, Architect ruling msg_3d21f0c07720, verbatim): k_i is the ROW count on
-// stream i and starts at 1 - one anchor row, zero drafts - which IS the per-stream spec disable;
-// k_i = 0 would starve a stream of its committed row and is never used.  While the window's row count
-// T = sum(k_i) is below T_cap, take the candidate draft with the highest marginal acceptance
-// S* = prod p_{i,m} (depth j = k_i - 1 on stream i*) and accept it iff
-//     S* > E * (dW + (j == 0 && C > 1 ? D_launch : 0)) / W_tot(T)   AND   S* >= conf_floor,
-// with the monotonic marginal step dW = max(5.0, W[T+1] - W[T]) (2a) and
-// W_tot(T) = W[T] + (C > 1 ? n_drafting * D_launch : 0) - the current step's cost INCLUDING the draft
-// launches already paid for (2b).  D_launch is the online EWMA of one draft launch+finish wall time
-// (solo/multi separate); at C == 1 it is ~0.06 ms and excluded from the rule.  conf_floor =
-// o.draft_conf when > 0, else 0.0: with --draft-conf 0.0 the marginal formula governs.
-struct SpecPilotPlan {
-    int C = 0;
-    int k[4] = {0, 0, 0, 0};        ///< rows per stream (1 = anchor only = the per-stream disable)
-    int order[4] = {0, 1, 2, 3};    ///< canonical row order: stream indices, k descending, ties by index
-    int T = 0;                      ///< window rows = sum(k_i)
-    double expected = 0.0;          ///< expected committed tokens at the chosen posture
-};
-
-/// The per-stream row ceiling from the concurrency (the ledger's k_max rule; rows, anchor included).
-inline int specpilot_kmax(int C, int T_cap) {
-    if (C <= 1) return T_cap;
-    if (C == 2) return std::min(4, T_cap - 1);
-    return std::min(3, T_cap - C + 1);
-}
-
-/// Fold one window's measured cost into the EWMA table (alpha 0.08, ledger 345).  W[1..8]; a sample
-/// outside the table or non-positive is ignored.
-inline void specpilot_note_window(double W[9], int T, double ms) {
-    if (T < 1 || T > 8 || ms <= 0.0) return;
-    W[T] = 0.92 * W[T] + 0.08 * ms;
-}
-
-/// The honest cooldown threshold (2c): the marginal acceptance S* the FIRST draft of a C-row step must
-/// beat to justify growing to C+1 rows at all - E = C anchors, no draft launch paid yet, dW the
-/// monotonic step.  When the best first-draft confidence p_0 sits below this, a full draft round
-/// cannot pay for itself: skip the launch and feed the committed row instead.
-inline double specpilot_sreq(int C, const double W[9], double D_launch) {
-    if (C < 1 || C > 7 || W[C] <= 0.0) return 0.0;
-    const double dW = std::max(5.0, W[C + 1] - W[C]);
-    return (double) C * (dW + (C > 1 ? D_launch : 0.0)) / W[C];
-}
-
-/// p[i][m] is the drafter's own confidence for stream i's draft m (m = 0..avail[i)-1, in order).
-/// avail[i] counts the rows stream i can hold INCLUDING its anchor (collected drafts + 1); cap_in[i]
-/// is the per-stream row ceiling already clamped by the page-edge law (k_i <= 64 - (pos_i % 64)
-/// mid-page, the 334-B3 law), the remaining max_new and the max-context headroom.  W[1..8] is the EWMA
-/// table for this concurrency class (W_solo at C==1, W_multi at C>1).  Streams are indices 0..C-1 in
-/// the caller's slot order.
-inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
-                                        const int cap_in[4], const double W[9],
-                                        int T_cap, double conf_floor, double D_launch) {
-    SpecPilotPlan pl;
-    pl.C = C;
-    int cap[4];
-    double cum[4][7];
-    int ndraft = 0;
-    for (int i = 0; i < C; ++i) {
-        cap[i] = std::min(cap_in[i], avail[i]);
-        if (cap[i] < 1) cap[i] = 1;                    // the anchor row is never negotiable
-        double c = 1.0;
-        for (int m = 0; m < 7; ++m) { c *= p[i][m]; cum[i][m] = c; }
-        pl.k[i] = 1;                                   // start DISABLED: anchor row only
-    }
-    for (int i = 0; i < C; ++i) {
-        pl.T += pl.k[i];
-        pl.expected += 1.0;                                   // the anchor row's token always commits
-        for (int m = 0; m < pl.k[i] - 1; ++m) pl.expected += cum[i][m];
-    }
-    while (pl.T < T_cap) {
-        int best = -1;
-        double bestS = 0.0;
-        for (int i = 0; i < C; ++i) {
-            if (pl.k[i] >= cap[i]) continue;
-            const double S = cum[i][pl.k[i] - 1];             // the draft at depth j = k_i - 1
-            if (S > bestS) { bestS = S; best = i; }
-        }
-        if (best < 0) break;
-        const double w0 = W[pl.T] > 0.0 ? W[pl.T] : 1.0;
-        const double dW = std::max(5.0, W[pl.T + 1] - W[pl.T]);
-        const bool first_draft = (pl.k[best] == 1);
-        const double add = dW + (first_draft && C > 1 ? D_launch : 0.0);
-        const double W_tot = w0 + (C > 1 ? (double) ndraft * D_launch : 0.0);
-        if (!(bestS > pl.expected * add / W_tot && bestS >= conf_floor)) break;
-        pl.k[best]++;
-        pl.T++;
-        pl.expected += bestS;
-        if (first_draft) ++ndraft;
-    }
-    for (int i = 0; i < 4; ++i) pl.order[i] = i;
-    // Canonical DESCENDING-k_i ordering (load-bearing for the spec_graph key collapse): sort the C
-    // stream indices by k descending, ties by stream index ascending.  Every permutation of the same
-    // k multiset lands on one structural key.
-    for (int a = 1; a < C; ++a)
-        for (int b = a; b > 0; --b) {
-            const int x = pl.order[b - 1], y = pl.order[b];
-            if (pl.k[x] > pl.k[y] || (pl.k[x] == pl.k[y] && x < y)) break;
-            pl.order[b - 1] = y; pl.order[b] = x;
-        }
-    return pl;
-}
+// §345 M4-3B / M11-A1: SpecPilotPlan & specpilot_* live in hydragen/drafter_adapter.hpp (included above)
+// so CPU-only schedulers, registries, serve, and unit tests share one CUDA-free definition.
 
 }  // namespace hydragen

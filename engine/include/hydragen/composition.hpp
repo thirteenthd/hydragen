@@ -715,6 +715,11 @@ public:
         int64_t spec_graph_nodes = 0;
         int64_t spec_graph_spin_wait_nodes = 0;
         int64_t spec_graph_active_keys_at_close = 0;
+        /// M11-A1 (M8 S2): per-stream GDN commit CUDA graph census (3 * n_gdn_ kernel nodes, 0 wait/spin nodes).
+        int64_t spec_commit_graph_captures = 0;
+        int64_t spec_commit_graph_replays = 0;
+        int64_t spec_commit_graph_nodes = 0;
+        int64_t spec_commit_graph_spin_wait_nodes = 0;
     };
     const Stats& stats() const { return st_; }
 
@@ -972,6 +977,7 @@ private:
         // different baked destination, so the second stream's replay would write the first stream's rows.
         float* idx_snap = nullptr;        ///< n_qsa_ * (idx_dim + 2) floats: tail, dead, block_pos
         int32_t* keep_dev = nullptr;      ///< one int32: the n_keep the commit kernels read
+        cudaGraphExec_t commit_graph[kSpecMaxK + 1] = {};   ///< M11-A1 (M8 S2): captured GDN commit pass for first_row == 0
         int64_t spec_first = -1;          ///< the run's first cell
         int32_t spec_k = 0;               ///< the run's length (1..8)
         bool spec_pending = false;        ///< the run awaits its commit
@@ -1102,6 +1108,8 @@ private:
     /// floats, 10.2 MB here), null - and never touched - otherwise.
     float* z_spec_ = nullptr;
     int64_t z_spec_bytes_ = 0;
+    std::vector<const float*> gdn_norm_w_;        ///< M11-A1: pre-resolved blk.<l>.ssm_norm.weight per GDN layer
+    std::vector<const float*> qsa_knorm_w_;       ///< M11-A1: pre-resolved blk.<l>.indexer.k_norm.weight per QSA layer (if has_indexer)
     bool ensure_spec_snap(StreamCtx& c, std::string& err);   ///< allocate a stream's rollback buffers
     void free_spec_snap(StreamCtx& c);                       ///< release them (free_stream / close)
     // pinned staging: window inputs down, the publish spans and the pool's parts up (fixed addresses)

@@ -1,46 +1,95 @@
-// engine/include/hydragen/drafter_adapter.hpp - the v0.3.0 M11 speculative-decoding contracts (§364/§456
-// deliverable 4; doc/designs/v030-modular-architecture.md section 2).  INTERFACE ONLY at this scaffold stage:
-// zero implementation coupling - Dflash2Adapter / NgramSuffixAdapter / SpecPilot porting is M11-A/B work.
+// engine/include/hydragen/drafter_adapter.hpp - the v0.3.0 M11 speculative-decoding contracts
+// (doc/designs/v030-modular-architecture.md section 2).
 //
-// The zero-tax law applies here too: a drafter is dispatched at round boundaries (launch/finish/commit), never
-// from inside a captured graph node.  The types below are host-side descriptors and opaque device handles -
-// this header includes no CUDA, so CPU code (tests, the registry, the scheduler) can hold an IDrafterAdapter.
-//
-// Lifecycle per the design doc: open -> bind_stream / unbind_stream per stream; on_prefill_taps feeds the
-// prompt's taps; draft_launch / draft_finish run one draft round beside the verifier; on_commit_rollback
-// reconciles the drafter's context with what the verifier accepted; census reports the round counters.
-// TapSpec declares what the drafter consumes from the target: empty for token-only drafters (n-gram/suffix),
-// hidden taps for DFlash2/EAGLE/MTP.
+// ZERO-TAX & CUDA-FREE HEADER LAW:
+//   - Adapter dispatch happens strictly at round boundaries (draft_launch, draft_finish, on_commit_rollback),
+//     NEVER inside GPU kernels or captured CUDA graphs.
+//   - This header includes NO CUDA headers, so CPU code (tests, the registry, token-only drafters, and
+//     schedulers) can hold IDrafterAdapter / ISpecScheduler cleanly.
+//   - Device pointers cross the interface only as opaque const void* / void*.
 #pragma once
 
+#include "hydragen/arch_adapter.hpp"
+
+#include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace hydragen {
 
-/// What a drafter consumes from the target model.  `layers` empty == token-only (zero-VRAM n-gram/suffix);
-/// hidden-tap drafters (DFlash2/EAGLE/MTP) name the target layers whose activations they read.
+/// What a drafter consumes from the target model. `layers` empty && !hidden_states == token-only
+/// (zero-VRAM n-gram/suffix); hidden-tap drafters (DFlash2/EAGLE/MTP) name the target layers they read.
 struct TapSpec {
-    std::vector<int64_t> layers;    ///< target layer indices whose hidden activations feed the drafter
-    bool hidden_states = false;     ///< true: tap rows are hidden activations; false: token ids only
-    int64_t max_draft_tokens = 0;   ///< the drafter's block ceiling (0: the scheduler picks the width)
-    bool needs_vocab_taps = false;  ///< true: the drafter also binds the target's embed/head (DFlash2 does)
+    std::vector<int64_t> layers;      ///< target layer indices whose hidden activations feed the drafter
+    bool hidden_states = false;       ///< true: tap rows are hidden activations; false: token ids only
+    int64_t max_draft_tokens = 0;     ///< the drafter's block ceiling (0: the scheduler picks the width)
+    bool needs_vocab_taps = false;    ///< true: the drafter also binds the target's embed/head (DFlash2)
+    int64_t ctx_window = 0;           ///< prompt tap context window (for bulk-prefill host tap capture)
+    int64_t tap_row_floats = 0;       ///< floats per captured tap row (n_taps * n_embd; 0 for token-only)
+    int max_rings = 0;                ///< ring capacity in multi mode (0 = unbounded per-stream)
+    bool supports_async_overlap = false;  ///< true: draft_launch may overlap commit_speculative asynchronously
 
-    /// Token-only drafter: no taps at all (the NgramSuffixAdapter posture).
+    /// Token-only drafter: no taps at all (zero tap VRAM, zero bulk-prefill host tap staging).
     bool token_only() const { return layers.empty() && !hidden_states; }
+
+    /// Convenience conversion to int layer indices for CompositionHook::enable_taps.
+    std::vector<int> layer_ints() const {
+        std::vector<int> out;
+        out.reserve(layers.size());
+        for (int64_t l : layers) out.push_back((int) l);
+        return out;
+    }
 };
 
-/// The round counters every drafter reports (the `census` lifecycle step; the serve census lines print it).
+/// The round & lifecycle counters every drafter reports (serve exit census + unit verification).
 struct SpecCensus {
-    int64_t rounds = 0;         ///< draft rounds run
-    int64_t proposed = 0;       ///< draft tokens proposed across rounds
-    int64_t accepted = 0;       ///< draft tokens the verifier accepted
-    int64_t ring_adopts = 0;    ///< turns that adopted the drafter's context ring (epoch kept)
+    int64_t rounds = 0;               ///< draft rounds run
+    int64_t proposed = 0;             ///< draft tokens proposed across rounds
+    int64_t accepted = 0;             ///< draft tokens the verifier accepted
+    int64_t ring_adopts = 0;          ///< turns that adopted the drafter's context ring / transcript
+    int64_t turn_resets = 0;          ///< turns that reset the drafter's context
+    int64_t ring_invalidations = 0;   ///< explicit ring invalidations (e.g. C1->C4 transition)
+    int64_t ctx_rows = 0;             ///< context rows ingested
+    int64_t graph_nodes = 0;          ///< captured drafter CUDA graph nodes (0 for CPU drafters)
+    int64_t graph_wait_nodes = 0;     ///< wait-class nodes inside captured drafter graphs (must stay 0)
+    double ms_draft = 0.0;            ///< cumulative drafter execution ms
+    double ms_ctx = 0.0;              ///< cumulative context-feed ms
+    double ms_capture = 0.0;          ///< startup graph capture ms
+    int64_t hidden_dim = 0;           ///< drafter hidden dimension (0 for token-only)
+    bool vocab_head_active = false;   ///< true when S1 pruned draft-vocab head is armed
 };
 
-/// The drafter lifecycle (M11).  Device pointers are OPAQUE (a cudaStream_t / device buffer as void*): the
-/// interface never names a CUDA type, so the core, the tests and a CPU-only drafter share it.
+/// Open-time configuration passed from serve (or tests) into IDrafterAdapter::open().
+/// CUDA-free: target embed/head pointers are passed opaquely when taps().needs_vocab_taps is true.
+struct DrafterOpenConfig {
+    const RuntimeGeometry* geometry = nullptr;
+    std::string model_path;           ///< --draft-model / --dflash2-gguf (unused by token-only drafters)
+    std::string vocab_path;           ///< --draft-vocab / HG_DRAFT_VOCAB ("none"/"0" disables auto-tier)
+    std::string exe_dir;              ///< directory of the running binary (for S1 auto-discovery)
+    int device = 0;                   ///< CUDA device ordinal
+    int64_t total_vram_mib = 0;       ///< total GPU VRAM in MiB (S1 >= 16 GB auto-tier decision)
+    int64_t max_draft = 5;            ///< min(7, max(0, spec - 1))
+    bool multi_mode_support = false;  ///< prepare multi-stream structures (SpecPilot)
+    void* native_embed = nullptr;     ///< opaque strata::core::NativeEmbed* (optional)
+    const void* native_head = nullptr;///< opaque const strata::core::NativeHead* (optional)
+};
+
+/// Per-round inputs for IDrafterAdapter::draft_launch().
+struct DraftLaunchInput {
+    const void* dev_tap_row = nullptr;///< opaque device tap pointer (E.hook.tap_row), nullptr for token-only
+    int64_t n_new = 0;                ///< committed rows since last draft
+    int64_t pos0 = 0;                 ///< starting cell of those rows (or anchor position for token-only)
+    int32_t anchor_token = -1;        ///< token at the current decode position
+    int64_t max_draft = 0;            ///< maximum drafts requested for this round (0 = adapter ceiling)
+    int ring = 0;                     ///< ring slot (0 in solo mode, slot_id in multi mode)
+    void* device_stream = nullptr;    ///< opaque cudaStream_t (optional)
+};
+
+/// Uniform drafter lifecycle contract (M11). All device pointers are opaque so CPU drafters, schedulers,
+/// the registry, and unit tests stay completely CUDA-header-free.
 class IDrafterAdapter {
 public:
     virtual ~IDrafterAdapter() = default;
@@ -48,55 +97,365 @@ public:
     virtual const char* name() const = 0;
     virtual TapSpec taps() const = 0;
 
-    /// One-time setup (load weights / capture graphs); false with `err` on failure.
-    virtual bool open(std::string& err) = 0;
+    /// One-time setup & RuntimeGeometry validation; false with `err` on failure.
+    virtual bool open(const DrafterOpenConfig& cfg, std::string& err) = 0;
+
+    /// Convenience open for token-only drafters / simple unit harnesses.
+    bool open(std::string& err) { return open(DrafterOpenConfig{}, err); }
 
     /// Attach / detach one conversation stream's drafter context (rings, transcripts).
     virtual bool bind_stream(int64_t stream_id, std::string& err) = 0;
     virtual void unbind_stream(int64_t stream_id) = 0;
 
-    /// Feed the prompt/committed context for a turn.  `token_ids` are host ids; `tap_rows` (host, row-major,
-    /// taps x n_tokens x n_embd) is null for a token-only drafter.
-    virtual void on_prefill_taps(int64_t stream_id, const int32_t* token_ids, int64_t n_tokens, int64_t pos0,
-                                 const float* tap_rows) = 0;
+    /// Begin a turn with `prompt_tokens[0..n_tokens-1]`. Returns true when an existing context prefix was adopted.
+    virtual bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) {
+        (void) stream_id; (void) prompt_tokens; (void) n_tokens; (void) ring;
+        return false;
+    }
 
-    /// Launch one draft round for `stream_id` beside the verifier.  `device_stream` is the opaque stream
-    /// handle; `max_draft` is the width the ISpecScheduler chose for this round.
-    virtual bool draft_launch(int64_t stream_id, void* device_stream, int64_t max_draft, std::string& err) = 0;
+    /// Feed prompt/prefill host taps (or tokens). `tap_rows` is null for token-only drafters.
+    virtual bool on_prefill_taps(int64_t stream_id, const int32_t* token_ids, int64_t n_tokens, int64_t pos0,
+                                 const float* tap_rows, std::string& err, int ring = 0) {
+        (void) stream_id; (void) token_ids; (void) n_tokens; (void) pos0;
+        (void) tap_rows; (void) err; (void) ring;
+        return true;
+    }
 
-    /// Wait for the round and read the proposed ids (host copy; count returned, ids into `out_ids`).
-    virtual int64_t draft_finish(int64_t stream_id, int32_t* out_ids, int64_t out_cap) = 0;
+    /// Feed committed standard-window rows (device taps and/or token IDs) so the drafter context stays continuous.
+    virtual bool on_window_context(int64_t stream_id, const void* dev_tap_rows, const int32_t* token_ids,
+                                   int64_t n_tokens, int64_t pos0, std::string& err, int ring = 0) {
+        (void) stream_id; (void) dev_tap_rows; (void) token_ids; (void) n_tokens;
+        (void) pos0; (void) err; (void) ring;
+        return true;
+    }
 
-    /// Reconcile the drafter's context after the verifier committed `accepted` of `proposed` drafts (the
-    /// rollback half of the generic verify/commit contract).
-    virtual void on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted) = 0;
+    /// Multi-stream ring management (no-ops for stateless / unbounded per-stream drafters).
+    virtual void set_multi_mode(bool multi) { (void) multi; }
+    virtual void set_ring_owner(int ring, int64_t stream_id) { (void) ring; (void) stream_id; }
+    virtual void invalidate_stream(int64_t stream_id) { (void) stream_id; }
+    virtual void invalidate_all() {}
 
+    /// Launch one draft round for `stream_id` beside the verifier.
+    virtual bool draft_launch(int64_t stream_id, const DraftLaunchInput& in, std::string& err) = 0;
+
+    /// Collect the proposed token IDs (and optional per-draft probabilities into `out_probs` if non-null).
+    /// Returns count >= 0 of valid drafts, or -1 on error (setting `err`).
+    virtual int64_t draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs, int64_t out_cap,
+                                 std::string& err) = 0;
+
+    /// Reconcile the drafter's context after the verifier committed `committed_tokens[0..n_committed-1]`
+    /// (anchor + `accepted` surviving drafts) out of `proposed` drafts, starting at `pos_first_emitted`.
+    virtual void on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
+                                    const int32_t* committed_tokens, int64_t n_committed,
+                                    int64_t pos_first_emitted, int ring = 0) = 0;
+
+    /// Convenience rollback overload (for unit callers without a token buffer).
+    void on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted) {
+        on_commit_rollback(stream_id, proposed, accepted, nullptr, 0, 0, 0);
+    }
+
+    virtual uint64_t vram_bytes() const { return 0; }
+    virtual const char* head_mode() const { return "none"; }
     virtual SpecCensus census() const = 0;
 };
 
-/// The draft-width / admission policy (M11).  Reads live per-T latency telemetry from the wide-batch executor
-/// and answers the two window-setup questions: run speculation at all this window, and how wide.
+// ------------------------------------------------------------------ DrafterRegistry
+
+/// Singleton factory registry for IDrafterAdapter implementations (mirrors ArchRegistry in arch_adapter.hpp).
+class DrafterRegistry {
+public:
+    using Factory = std::function<std::unique_ptr<IDrafterAdapter>()>;
+
+    static DrafterRegistry& instance();
+
+    void register_drafter(const std::string& name, Factory fn);
+    bool has(const std::string& name) const;
+    std::unique_ptr<IDrafterAdapter> create(const std::string& name) const;
+    std::vector<std::string> names() const;
+
+private:
+    struct Entry {
+        std::string name;
+        Factory fn;
+    };
+    std::vector<Entry> entries_;
+};
+
+/// Idempotently registers all compiled-in M11 drafter adapters with DrafterRegistry.
+void register_builtin_drafters();
+
+// ------------------------------------------------------------------ SpecPilot pure allocator (M4-3B / M11)
+//
+// Single pure-CPU definition shared by SpecPilotScheduler, dflash2_drafter.hpp, hydragen_serve.cpp, and
+// [m4 specpilot] / [m11 spec_adapter] unit tests.
+
+struct SpecPilotPlan {
+    int C = 0;
+    int k[4] = {0, 0, 0, 0};        ///< rows per stream (1 = anchor only = the per-stream disable)
+    int order[4] = {0, 1, 2, 3};    ///< canonical row order: stream indices, k descending, ties by index
+    int T = 0;                      ///< window rows = sum(k_i)
+    double expected = 0.0;          ///< expected committed tokens at the chosen posture
+};
+
+/// The per-stream row ceiling from the concurrency (rows, anchor included).
+inline int specpilot_kmax(int C, int T_cap) {
+    if (C <= 1) return T_cap;
+    if (C == 2) return std::min(4, T_cap - 1);
+    return std::min(3, T_cap - C + 1);
+}
+
+/// Fold one window's measured cost into the EWMA table (alpha 0.08).
+inline void specpilot_note_window(double W[9], int T, double ms) {
+    if (T < 1 || T > 8 || ms <= 0.0) return;
+    W[T] = 0.92 * W[T] + 0.08 * ms;
+}
+
+/// Cooldown threshold S_req for growing a C-row step to C+1 rows.
+inline double specpilot_sreq(int C, const double W[9], double D_launch) {
+    if (C < 1 || C > 7 || W[C] <= 0.0) return 0.0;
+    const double dW = std::max(5.0, W[C + 1] - W[C]);
+    return (double) C * (dW + (C > 1 ? D_launch : 0.0)) / W[C];
+}
+
+/// Greedy marginal-utility allocation over C streams (1..4).
+inline SpecPilotPlan specpilot_allocate(int C, const double p[4][7], const int avail[4],
+                                        const int cap_in[4], const double W[9],
+                                        int T_cap, double conf_floor, double D_launch) {
+    SpecPilotPlan pl;
+    pl.C = C;
+    int cap[4];
+    double cum[4][7];
+    int ndraft = 0;
+    for (int i = 0; i < C; ++i) {
+        cap[i] = std::min(cap_in[i], avail[i]);
+        if (cap[i] < 1) cap[i] = 1;
+        double c = 1.0;
+        for (int m = 0; m < 7; ++m) { c *= p[i][m]; cum[i][m] = c; }
+        pl.k[i] = 1;
+    }
+    for (int i = 0; i < C; ++i) {
+        pl.T += pl.k[i];
+        pl.expected += 1.0;
+        for (int m = 0; m < pl.k[i] - 1; ++m) pl.expected += cum[i][m];
+    }
+    while (pl.T < T_cap) {
+        int best = -1;
+        double bestS = 0.0;
+        for (int i = 0; i < C; ++i) {
+            if (pl.k[i] >= cap[i]) continue;
+            const double S = cum[i][pl.k[i] - 1];
+            if (S > bestS) { bestS = S; best = i; }
+        }
+        if (best < 0) break;
+        const double w0 = W[pl.T] > 0.0 ? W[pl.T] : 1.0;
+        const double dW = std::max(5.0, W[pl.T + 1] - W[pl.T]);
+        const bool first_draft = (pl.k[best] == 1);
+        const double add = dW + (first_draft && C > 1 ? D_launch : 0.0);
+        const double W_tot = w0 + (C > 1 ? (double) ndraft * D_launch : 0.0);
+        if (!(bestS > pl.expected * add / W_tot && bestS >= conf_floor)) break;
+        pl.k[best]++;
+        pl.T++;
+        pl.expected += bestS;
+        if (first_draft) ++ndraft;
+    }
+    for (int i = 0; i < 4; ++i) pl.order[i] = i;
+    for (int a = 1; a < C; ++a)
+        for (int b = a; b > 0; --b) {
+            const int x = pl.order[b - 1], y = pl.order[b];
+            if (pl.k[x] > pl.k[y] || (pl.k[x] == pl.k[y] && x < y)) break;
+            pl.order[b - 1] = y; pl.order[b] = x;
+        }
+    return pl;
+}
+
+// ------------------------------------------------------------------ ISpecScheduler
+
+/// Live per-T latency & acceptance telemetry read by ISpecScheduler.
 struct SpecLatencyTelemetry {
-    int64_t t_batch = 0;            ///< the window's token count (the per-T latency key)
+    int64_t t_batch = 0;            ///< active decoding streams / window token count
     double decode_ms_per_tok = 0.0; ///< recent decode latency at this T
     double verify_ms = 0.0;         ///< recent verify cost at this T
     double accept_rate = 0.0;       ///< drafter accept rate over the recent window
 };
 
+/// Draft-width & admission policy contract (M11).
 class ISpecScheduler {
 public:
     virtual ~ISpecScheduler() = default;
 
     virtual const char* name() const = 0;
 
-    /// Whether to run speculation for a window of `tele.t_batch` tokens (admission policy).
+    /// True if this scheduler governs multi-stream (C=2..4) speculative windows.
+    virtual bool supports_multi() const { return false; }
+
+    /// Maximum total verify rows T (anchor + drafts) allowed by this policy.
+    virtual int max_t() const = 0;
+
+    /// Whether to run speculation for a window with telemetry `tele`.
     virtual bool admit_speculative(const SpecLatencyTelemetry& tele) = 0;
 
     /// The draft width k for the next round (0: skip this round).
     virtual int64_t draft_width(const SpecLatencyTelemetry& tele) = 0;
 
-    /// Feed the finished round back in (the telemetry the policy steers on).
+    /// Plan solo draft count kd (0..nd) given drafter probabilities `probs[0..nd-1]` and row cap `row_cap`
+    /// (anchor included, already clamped by page edge, max_new, and max_context).
+    virtual int plan_solo(const float* probs, int nd, int row_cap) = 0;
+
+    /// Plan multi-stream speculative allocation for C in 2..4 streams.
+    virtual SpecPilotPlan plan_multi(int C, const double p[4][7], const int avail_rows[4],
+                                     const int cap_rows[4]) = 0;
+
+    /// Selective-draft cooldown threshold S_req(C); 0.0 when no cooldown applies.
+    virtual double sreq(int C) const { (void) C; return 0.0; }
+
+    /// Feed measured window latency (ms) for concurrency class `conc_class` (1=solo, >1=multi) and width `rows`.
+    virtual void note_window(int conc_class, int rows, double ms_window) {
+        (void) conc_class; (void) rows; (void) ms_window;
+    }
+
+    /// Feed one draft round's wall time (ms) into the launch-cost EWMA.
+    virtual void note_draft_ms(bool multi, double dt_ms) { (void) multi; (void) dt_ms; }
+
+    /// Feed finished round counts back into the scheduler.
     virtual void note_round_result(int64_t proposed, int64_t accepted, double round_ms) = 0;
+};
+
+/// Static-K / confidence-truncated solo scheduler (default M4-3A / --draft posture when HG_SPECPILOT=0).
+class StaticKSpecScheduler final : public ISpecScheduler {
+public:
+    StaticKSpecScheduler(int k_draft_max, float draft_conf)
+        : k_draft_max_(std::max(0, std::min(7, k_draft_max))), draft_conf_(draft_conf) {}
+
+    const char* name() const override { return "static_k"; }
+    bool supports_multi() const override { return false; }
+    int max_t() const override { return k_draft_max_ + 1; }
+
+    bool admit_speculative(const SpecLatencyTelemetry& tele) override {
+        return k_draft_max_ > 0 && tele.t_batch <= 1;
+    }
+
+    int64_t draft_width(const SpecLatencyTelemetry& tele) override {
+        return admit_speculative(tele) ? (int64_t) k_draft_max_ : 0;
+    }
+
+    int plan_solo(const float* probs, int nd, int row_cap) override {
+        int kd = std::min(k_draft_max_, std::max(0, nd));
+        if (row_cap < 2) return 0;
+        kd = std::min(kd, row_cap - 1);
+        if (draft_conf_ > 0.0f && probs != nullptr) {
+            double cum = 1.0;
+            for (int j = 0; j < kd; ++j) {
+                cum *= (double) probs[j];
+                if (cum < (double) draft_conf_) { kd = j; break; }
+            }
+        }
+        return std::max(0, kd);
+    }
+
+    SpecPilotPlan plan_multi(int C, const double[4][7], const int[4], const int[4]) override {
+        SpecPilotPlan pl;
+        pl.C = C;
+        for (int i = 0; i < C && i < 4; ++i) { pl.k[i] = 1; pl.order[i] = i; }
+        pl.T = C;
+        pl.expected = (double) C;
+        return pl;
+    }
+
+    void note_round_result(int64_t proposed, int64_t accepted, double round_ms) override {
+        ++rounds_;
+        proposed_ += proposed;
+        accepted_ += accepted;
+        ms_total_ += round_ms;
+    }
+
+    int64_t rounds() const { return rounds_; }
+    int64_t proposed() const { return proposed_; }
+    int64_t accepted() const { return accepted_; }
+
+private:
+    int k_draft_max_ = 5;
+    float draft_conf_ = 0.0f;
+    int64_t rounds_ = 0, proposed_ = 0, accepted_ = 0;
+    double ms_total_ = 0.0;
+};
+
+/// Adaptive SpecPilot scheduler (M4-3B / M11-A1) wrapping specpilot_allocate / specpilot_note_window / sreq.
+class SpecPilotScheduler final : public ISpecScheduler {
+public:
+    SpecPilotScheduler(int max_t, float draft_conf)
+        : max_t_(std::max(1, std::min(8, max_t))), draft_conf_(draft_conf) {}
+
+    const char* name() const override { return "specpilot"; }
+    bool supports_multi() const override { return true; }
+    int max_t() const override { return max_t_; }
+
+    bool admit_speculative(const SpecLatencyTelemetry& tele) override {
+        return max_t_ >= 2 && tele.t_batch >= 1 && tele.t_batch <= 4;
+    }
+
+    int64_t draft_width(const SpecLatencyTelemetry& tele) override {
+        if (!admit_speculative(tele)) return 0;
+        const int c = (int) std::max<int64_t>(1, std::min<int64_t>(4, tele.t_batch));
+        return std::max<int64_t>(0, (int64_t) specpilot_kmax(c, max_t_) - 1);
+    }
+
+    int plan_solo(const float* probs, int nd, int row_cap) override {
+        const int T_cap = std::min(max_t_, 8);
+        if (row_cap < 2 || nd <= 0) return 0;
+        double sp_p[4][7] = {};
+        int sp_avail[4] = {1, 1, 1, 1};
+        int sp_cap[4] = {1, 1, 1, 1};
+        const int lim = std::min(nd, 7);
+        for (int m = 0; m < lim; ++m) sp_p[0][m] = probs ? (double) probs[m] : 1.0;
+        sp_avail[0] = lim + 1;
+        sp_cap[0] = std::max(1, std::min(T_cap, row_cap));
+        const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
+        const SpecPilotPlan pl =
+            specpilot_allocate(1, sp_p, sp_avail, sp_cap, W_solo_, T_cap, conf_floor, D_solo_);
+        return std::max(0, pl.k[0] - 1);
+    }
+
+    SpecPilotPlan plan_multi(int C, const double p[4][7], const int avail_rows[4],
+                             const int cap_rows[4]) override {
+        const int T_cap = std::min(max_t_, 8);
+        const double conf_floor = draft_conf_ > 0.0f ? (double) draft_conf_ : 0.0;
+        return specpilot_allocate(C, p, avail_rows, cap_rows, W_multi_, T_cap, conf_floor, D_multi_);
+    }
+
+    double sreq(int C) const override {
+        return specpilot_sreq(C, C <= 1 ? W_solo_ : W_multi_, C <= 1 ? D_solo_ : D_multi_);
+    }
+
+    void note_window(int conc_class, int rows, double ms_window) override {
+        specpilot_note_window(conc_class <= 1 ? W_solo_ : W_multi_, rows, ms_window);
+    }
+
+    void note_draft_ms(bool multi, double dt_ms) override {
+        if (multi) D_multi_ = 0.9 * D_multi_ + 0.1 * dt_ms;
+        else D_solo_ = 0.9 * D_solo_ + 0.1 * dt_ms;
+    }
+
+    void note_round_result(int64_t proposed, int64_t accepted, double round_ms) override {
+        ++rounds_;
+        proposed_ += proposed;
+        accepted_ += accepted;
+        ms_total_ += round_ms;
+    }
+
+    const double* W_solo() const { return W_solo_; }
+    const double* W_multi() const { return W_multi_; }
+    double D_solo() const { return D_solo_; }
+    double D_multi() const { return D_multi_; }
+
+private:
+    int max_t_ = 8;
+    float draft_conf_ = 0.0f;
+    double W_solo_[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
+    double W_multi_[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
+    double D_solo_ = 0.0;
+    double D_multi_ = 0.0;
+    int64_t rounds_ = 0, proposed_ = 0, accepted_ = 0;
+    double ms_total_ = 0.0;
 };
 
 }  // namespace hydragen
