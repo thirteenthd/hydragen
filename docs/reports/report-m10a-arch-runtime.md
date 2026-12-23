@@ -91,9 +91,58 @@ Eliminates eager and redundant NVMe writes while preserving cross-boot durabilit
 
 ---
 
-## 3. Planned Phase 2 Verification on `ms01` (Awaiting Architect Line-by-Line Review GO)
-1. Stop `ms01:8080` (`systemctl --user stop hydragen.service`, per owner authorization) and verify boot-id + `260.00 W` read-only clamp.
-2. Build canonical `T=16` tree on `ms01` from the approved `feat/m10a-arch-runtime-v030` commit; bank MD5/SHA256.
-3. Run `G1` (`RC=0`, exact known failing set `{cuda_spill_guard, ple_parity}`) + `2x --unit` (`rep-diff 0`) + `G2 8/8` (`8c14097c`/`5994c3dc` bit-exact).
-4. Live `ms01` Direct-GGUF (`--gguf` without `--pack`) vs `--pack` bit-exact parity (`0.000e+00` / identical greedy SHA + timings) and live `StateIOService --park` lazy write-back (`0 B` on transient RAM spills, cross-boot skip-if-exists `0 B` rewrite, graceful shutdown persistence).
-5. Present Phase 2 receipt for Architect merge GO to `main` ahead of `M10-B` (`Qwen3.5/3.6-MoE` end-to-end serving).
+## 3. Phase 2 Live Verification Receipts on `ms01` (`PASS` Across All 5 Stages)
+
+- **Rig Provenance:** `modelserver01.chung.lan` (RTX 3080 Ti `sm_86`) · `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across all 5 stages) · power clamp `260.00 W` verified read-only (`gpu-management.service=active`, never touched `-pl`/`-lgc`) · `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset on every boot · zero engine edits · `hydragen.service` stopped cleanly and left stopped per owner ruling · `/var/tmp/bench.lock` released · `/var/tmp/m10a-park-test` removed.
+
+### 3.1 Stage 1 — Canonical `T=16` Build (`/var/tmp/hydragen-m10a/build-m10a-tests`)
+- **Tree:** `origin/feat/m10a-arch-runtime-v030 @ 78799b350a5ceb4e76971150a3ed6b2606bbbdac` (code tip `ed53edd33d2c3b27c6459bf8e0bcdf278cc7e784`)
+- **CMakeCache Assertions:** `CMAKE_BUILD_TYPE=Release`, `CMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=86-real`, `HYDRAGEN_V2_KERNELS=ON`, `STRATA_BUILD_TESTS=ON`, **`STRATA_WINDOW_MAX_T:STRING=16`**, `GGML_AVX=ON`, `GGML_AVX2=ON` (`RC=0`, `5m7s`).
+- **Frozen Binary Pins (asserted identical before/after every stage):**
+  - `hydragen_serve`: MD5 `fe5659839bd45363934649aaaca4e599` · SHA256 `455547cd1249c2188f648f0c69cb249199f259ece65ece949b8d6fabcd42f5ec`
+  - `hydragen_v2_core_test`: MD5 `78850e0ffb3e1e889ce88e2f9cb7c5b8` · SHA256 `f1c02f21c0097d63672e5f816980b9b4bd7ae3c48deff00e4c53724291edf1cf`
+
+### 3.2 Stage 2 — Gates `G1` + `2x --unit` + `G2 8/8`
+- **Gate 1 (`tools/gate1_run.sh --base-ref 00746f0b`):** **`GATE1 PASS`** (`G1_RC=0`, `registered=280`, `gpu=118`, `cpu=162`, `slow_kernel=16` INCLUDED via `expert_layout.cpp` trigger, `passA=659s passB=90s total=749s`, failing set **exact** `{cuda_spill_guard, ple_parity}`).
+- **`2x ./hydragen_v2_core_test --unit`:** `U1_RC=0`, `U2_RC=0` (`== unit: PASS (0 failures) ==`), **`UNIT_REP_DIFF=0`**. All 7 key suites verified passing on `ms01` `sm_86`: `[m10 arch_adapter]`, `[m12 layer_schedule]`, `[m10 update_pages]`, `[m10 direct_gguf]`, `[m10 state_io_ssd_wear]`, `[m9b_basin_park]`, `[v021 f4_f5]`.
+- **Gate 2 (`8/8` full 64-hex banks):** **`G2-VERDICT: PASS (8/8)`** (`G2_DRIVER_RC=0`, `r1==r2 x4`, `0` leaks/refusals/clearing, `n_T=128`, `nan=0`):
+  - `x_pin` / `l_pin`: `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (exact)
+  - `x_up` / `l_up`: `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (exact)
+
+### 3.3 Stage 3 — Zero-Tax Performance Gate vs `v0.2.2` (`00746f0b`, `<= 1%` Law)
+Back-to-back under identical `ms01` shipped posture (`--max-context 131072 --batch auto --vram-reserve-mib 1536 --prefill-chunk 7168`, undrafted, `RES_VERIFY` unset, `temp=0`, `ignore_eos=true`):
+
+| Metric (3-rep median) | `v0.2.2` (`00746f0b`, MD5 `bd49253f`) | `M10-A` (`78799b35`, MD5 `fe565983`) | Delta | Verdict |
+|---|---:|---:|---:|---|
+| READY wall (`s`) | 24.02 | 22.01 | -2.01 s | PASS |
+| `PRIME` (`16,763` tok) `prefill_tps` | 2,204.00 | 2,202.30 | **-0.08%** | PASS (`<= 1%`) |
+| `PRIME` (`16,763` tok) `ttft_ms` | 7,605.80 | 7,611.70 | **+0.08%** | PASS (`<= 1%`) |
+| `C=1` raw decode `dec_tps` | 46.97 | 47.39 | **+0.89%** | PASS |
+| `C=1` raw decode `wall_tps` | 43.55 | 43.87 | **+0.73%** | PASS |
+| `C=4` concurrent `fleet_tps` | 65.95 | 66.50 | **+0.83%** | PASS |
+| `C=4` `med_stream_dec_tps` | 18.64 | 18.79 | **+0.80%** | PASS |
+
+### 3.4 Stage 4 — Live Direct-GGUF (`--gguf` Only) vs `--pack` Bit-Exactness (`PASS 3/3`)
+Both boots on frozen `fe565983` + `server.py --engine hydragen`, `HG_RES_ASYNC=0`, `temp=0`, `max_tokens=128`, `enable_thinking=false`:
+- **Control (`--pack`):** `--pack .../packs/iq3_xxs --native .../00001-of-00002.gguf --ple-gguf .../00002-of-00002.gguf` + exported `tokenizer/`. **READY: `22.02 s`**.
+- **Direct GGUF (`--gguf` ONLY):** `--gguf .../00001-of-00002.gguf` only (**NO `--pack`, NO `--ple-gguf`, `--tokenizer /var/tmp/nonexistent-m10a-tokenizer-dir`**). **READY: `24.01 s` (`+1.99 s`)**. Confirmed `gguf_split_paths` auto-discovered shard 2 (`ple`), `expert_layout_load_from_gguf` + `WeightTable::load_gguf` loaded cleanly, and `server.py` loaded embedded GGUF tokenizer + `tokenizer.chat_template` end-to-end.
+- **3/3 Byte-Identical Greedy Replies (`0` diffs, `0` leaks, identical `minted=92/kv=60` pool census):**
+  - `p0` (`pt=34, ct=89`): `79bb787085e1616abe55c43b141856ef9c18a8073568160ab6684c2e3abb73fd` (**EXACT**)
+  - `p1` (`pt=33, ct=106`): `54a5bbf46daca2cd5878f18d3e305ff221f20d5e502d199ab0fb8b3c8fa93c4d` (**EXACT**)
+  - `p2` (`pt=33, ct=128`): `40f83b7cab9360f24b0173c6b13011d0a38511fd62c71a67f9557d61d4ffeca1` (**EXACT**)
+
+### 3.5 Stage 5 — Live `--park` Lazy Write-Back & Cross-Boot `0 B` Rewrite Proof (`PASS`)
+Tested with fresh `--park /var/tmp/m10a-park-test`, `HG_PARK_WRITE_THROUGH` **UNSET** (default lazy write-back), `--prefix-cache-entries 1`, `HG_PREFIX_DEPTH=1`, `HG_BASINKV_SPILL_AFTER=1024`, `HG_BASINKV_HOT_TOKENS=1024`:
+- **Boot 1:**
+  - `Conv1` cold (`pt=2953`, `sha=3098d1bc7e1db58f`) -> `Conv2` evicts `Conv1` into `StateIOService` RAM -> **disk live check: `bins=0, ckpts=0, pages=0` (`0 B` SSD writes!)** -> `Conv1` warm RAM restore (`cached=2944`, `sha=3098d1bc7e1db58f` exact match) -> **disk live check pre-shutdown: `bins=0, ckpts=0, pages=0`**.
+  - Graceful shutdown flushed `553` files (`1` ckpt + `552` sharded pages): `spills_host=1 spills_disk=1 restores_host=1 restores_disk=0 pages_spilled=552 bytes_d2h_mib=13.1 bytes_direct_host_mib=24.6 disk_write_mib=101.0 disk_read_mib=0.0 checksum_fails=0 leaks=0`.
+- **Boot 2 (Fresh Process on Same `/var/tmp/m10a-park-test`):**
+  - `index_park_dir()` discovered all `553` files on boot -> `Conv1` warm disk restore (`cached=2944`, `sha=3098d1bc7e1db58f` — **3-way byte-identical: B1 cold == B1 RAM restore == B2 disk restore!**) -> `Conv2` re-evicts `Conv1` -> graceful shutdown:
+  - **Disk diff post-Boot-2 vs pre-Boot-2:** **`new_files=0, modified_files=0`**.
+  - Exit census: `spills_host=0 spills_disk=0 restores_host=0 restores_disk=1 pages_spilled=0 pages_restored=192 restored_host_arena=360 bytes_host_arena_mib=24.6 disk_write_mib=0.0 disk_read_mib=37.7 checksum_fails=0 leaks=0` (**exact `0.0 MiB` SSD rewrites on Boot 2!**).
+- **Supplementary Default-Band Proof (`HG_BASINKV_SPILL_AFTER=24576`):** Boot 1 wrote `0` live `.bin` files and flushed `1,118` files (`202.8 MiB`, `leaks=0`) at shutdown; Boot 2 with a modified follow-up wrote only `13` new files (`1` ckpt + `12` layers for 1 new page) with **`modified_files=0`** (`540/552` pages dedup-skipped), and Boot 2 with identical prompts wrote **`new_files=0, modified_files=0, disk_write_mib=0.0`**.
+
+---
+
+## 4. Merge Disposition
+All Phase 1 (Windows `W1-Rel` + `--unit` + Python) and Phase 2 (`ms01` `T=16` `G1`, `2x --unit`, `G2 8/8`, `<= 1%` zero-tax perf gate vs `v0.2.2`, live Direct-GGUF `3/3` byte-exact, live `--park` lazy write-back & cross-boot `0 B` rewrite) gates are **PASS** with `0` leaks. **HOLDING for Architect merge GO (`--no-ff` to `main`) ahead of Stage `M10-B`.**
