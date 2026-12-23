@@ -1,6 +1,7 @@
 // engine/src/hydragen/drafter_adapter.cpp - DrafterRegistry & built-in drafter registration (M11-A1).
 #include "hydragen/drafter_adapter.hpp"
 #include "hydragen/dflash2_adapter.hpp"
+#include "hydragen/hybrid_drafter_adapter.hpp"
 #include "hydragen/ngram_suffix_adapter.hpp"
 
 #include <cctype>
@@ -55,6 +56,7 @@ void register_builtin_drafters() {
     std::call_once(once, []() {
         register_dflash2_drafter();
         register_ngram_suffix_drafter();
+        register_hybrid_drafter();
     });
 }
 

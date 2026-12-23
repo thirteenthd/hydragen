@@ -1545,16 +1545,20 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2")
     form = engine_form(engine)
     if form == FORM_HYDRAGEN:
-        # M6-Win2 (§443) / M11-B: a HydraGen v2 serve binary takes drafter flags natively (`--drafter|--draft
-        # dflash2|ngram|none`, `--draft-model`, `--draft-vocab`, `--spec`, `--draft-conf`) and does NOT accept
+        # M6-Win2 (§443) / M11-B / M11-C: a HydraGen v2 serve binary takes drafter flags natively (`--drafter|--draft
+        # dflash2|ngram|hybrid|auto|none`, `--draft-model`, `--draft-vocab`, `--spec`, `--draft-conf`) and does NOT accept
         # legacy `--draft-fallback`. Its arguments pass through untouched and INFO draft_mode= reports what runs.
         asked = normalize(cfg.get("drafting"))
         cli_draft = (_flag_value(args, "--drafter") or _flag_value(args, "--draft") or "").strip().lower()
         raw_cfg_draft = str(cfg.get("drafting") or "").strip().lower()
         if cli_draft == "dflash2" or (not cli_draft and asked == "dflash2"):
             return Decision(asked, "dflash2")
+        if cli_draft == "hybrid" or (not cli_draft and raw_cfg_draft == "hybrid"):
+            return Decision(asked, "hybrid")
         if cli_draft == "ngram" or (not cli_draft and raw_cfg_draft == "ngram"):
             return Decision(asked, "ngram")
+        if cli_draft == "auto":
+            return Decision(asked, "auto")
         return Decision(asked, "off")
     name = cfg.get("model_name")
     fit = ""
@@ -1696,8 +1700,8 @@ def take_note() -> str:
 
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
-    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | ngram | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft|--drafter dflash2|ngram`` without ``--mtp``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | ngram | hybrid | auto | off) and ``drafting_note`` (plain words, or ""): the one drafter this
+    start loads (``--draft|--drafter dflash2|ngram|hybrid|auto`` without ``--mtp``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     cli_draft = ""
     for i in range(len(items) - 1):
@@ -1708,7 +1712,7 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     drafter = "mtp" if "--mtp" in items else "off"
     if asked_dflash2 and not fell_back:
         drafter = "dflash2"
-    elif cli_draft == "ngram":
-        drafter = "ngram"
+    elif cli_draft in ("ngram", "hybrid", "auto"):
+        drafter = cli_draft
     text = fell_back or (line(drafter, note) if note else "")
     return {"drafting": drafter, "drafting_note": text}

@@ -60,6 +60,8 @@ struct SpecCensus {
     double ms_capture = 0.0;          ///< startup graph capture ms
     int64_t hidden_dim = 0;           ///< drafter hidden dimension (0 for token-only)
     bool vocab_head_active = false;   ///< true when S1 pruned draft-vocab head is armed
+    int64_t hybrid_ngram_rounds = 0;  ///< M11-C: hybrid rounds served by zero-cost n-gram tier
+    int64_t hybrid_neural_rounds = 0; ///< M11-C: hybrid rounds served by secondary neural tier
 };
 
 /// Open-time configuration passed from serve (or tests) into IDrafterAdapter::open().
@@ -75,6 +77,7 @@ struct DrafterOpenConfig {
     bool multi_mode_support = false;  ///< prepare multi-stream structures (SpecPilot)
     void* native_embed = nullptr;     ///< opaque strata::core::NativeEmbed* (optional)
     const void* native_head = nullptr;///< opaque const strata::core::NativeHead* (optional)
+    bool allow_neural_fallback = false; ///< M11-C (--drafter auto): gracefully fall back to zero-VRAM ngram if neural pack is incompatible
 };
 
 /// Per-round inputs for IDrafterAdapter::draft_launch().

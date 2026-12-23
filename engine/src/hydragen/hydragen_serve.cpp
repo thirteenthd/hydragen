@@ -3816,6 +3816,12 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     // nodes copy them into its own landing buffer, so the next window cannot touch the tap buffer before
     // draft_finish has synced cs_ (the engage collect, or the drain on a non-draft window).  A round whose
     // slot ends below is drained and discarded.
+    // M11-C: update drafter transcript/commit state BEFORE Fix B async overlap draft_launch so both
+    // NgramSuffixAdapter and Dflash2Adapter (and HybridDrafterAdapter's per-round source tracking) hold
+    // the exact newly-committed [pos0+1..pos0+n_keep] tokens before the next draft round kicks.
+    // (on_commit_rollback is pure CPU bookkeeping with zero GPU sync.)
+    if (E.drafter)
+        E.drafter->on_commit_rollback(r.id, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos0 + 1, 0);
     const bool df_ends = r.stop_req ||
         (!r.ignore_eos && std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end()) ||
         r.produced + (int64_t) emitted.size() >= r.max_new;
@@ -3849,8 +3855,6 @@ bool run_spec_window(Engine& E, Slot& r, const int32_t* drafts, int kd) {
     E.df_accepted += n_keep;
     r.df_offered += kd;
     r.df_taken += n_keep - 1;
-    if (E.drafter)
-        E.drafter->on_commit_rollback(r.id, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos0 + 1, 0);
     if (E.spec_sched) E.spec_sched->note_round_result(kd, n_keep - 1, st.ms_window);
     r.pos = pos0 + n_keep;
     r.df_src_row = 0; r.df_src_n = n_keep; r.df_src_pos = pos0;
@@ -4135,6 +4139,9 @@ int run_spec_window_multi(Engine& E) {
             if (r.produced + (int64_t) emitted.size() >= r.max_new) break;
         }
         const bool eos = std::find(E.eos_ids.begin(), E.eos_ids.end(), emitted.back()) != E.eos_ids.end();
+        // M11-C: reconcile drafter transcript/commit state BEFORE Fix B overlap draft_launch (pure CPU, 0 sync).
+        E.drafter->on_commit_rollback(r.id, k, k >= 1 ? (n_keep - 1) : 0, emitted.data(),
+                                      (int64_t) emitted.size(), pos0 + 1, r.id);
         // Overlap the NEXT round for the last continuing stream only (one mapped output buffer): kick it
         // on cs_ before the commit/flush below, exactly as the solo Fix B kick does.  Its taps (this
         // window's rows base..base+n_keep-1) are device-synced above.
@@ -4170,8 +4177,6 @@ int run_spec_window_multi(Engine& E) {
             ++E.sp_multi_rounds; E.sp_multi_proposed += k; E.sp_multi_accepted += n_keep;
             E.spec_sched->note_round_result(k, n_keep - 1, st.ms_window);
         }
-        E.drafter->on_commit_rollback(r.id, k, k >= 1 ? (n_keep - 1) : 0, emitted.data(),
-                                      (int64_t) emitted.size(), pos0 + 1, r.id);
         r.pos = pos0 + n_keep;
         r.df_src_row = base; r.df_src_n = n_keep; r.df_src_pos = pos0;
         // Emit, in order, exactly the k=1 protocol.
@@ -4973,6 +4978,30 @@ int main(int argc, char** argv) {
     hydragen::register_builtin_drafters();
     std::string draft_req = o.draft;
     for (char& ch : draft_req) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+    bool allow_neural_fallback = false;
+    if (draft_req.empty() && !o.draft_model.empty()) {
+        // Backward-compatible: --draft-model alone selects dflash2; unset with no --draft-model stays SPEC-OFF.
+        draft_req = "dflash2";
+    } else if (draft_req == "auto") {
+        // M11-C: model-variance-aware --drafter auto resolution.
+        if (o.spec <= 1) {
+            draft_req = "none";
+        } else if (!o.draft_model.empty()) {
+            draft_req = "hybrid";
+            allow_neural_fallback = true;
+        } else if (E.rg.n_mtp_layers > 0 && hydragen::DrafterRegistry::instance().has("mtp")) {
+            draft_req = "hybrid";
+            allow_neural_fallback = true;
+        } else {
+            if (E.rg.n_mtp_layers > 0) {
+                std::fprintf(stderr, "hydragen serve draft auto: model reports n_mtp_layers=%lld "
+                                     "(built-in mtp drafter not registered); selecting zero-VRAM ngram\n",
+                             (long long) E.rg.n_mtp_layers);
+                std::fflush(stderr);
+            }
+            draft_req = "ngram";
+        }
+    }
     if (!draft_req.empty() && draft_req != "none" && draft_req != "off") {
         E.drafter = hydragen::DrafterRegistry::instance().create(draft_req);
         if (!E.drafter) {
@@ -4982,7 +5011,7 @@ int main(int argc, char** argv) {
                 avail_str += nm;
             }
             if (!avail_str.empty()) avail_str += '|';
-            avail_str += "none";
+            avail_str += "auto|none";
             std::fprintf(stderr, "ERR --drafter/--draft '%s': unknown drafter (registered: %s)\n",
                          o.draft.c_str(), avail_str.c_str());
             return 3;
@@ -5004,6 +5033,7 @@ int main(int argc, char** argv) {
         dcfg.multi_mode_support = hg_specpilot_on();
         dcfg.native_embed = (void*) &E.mc.embed();
         dcfg.native_head = (const void*) &E.mc.head();
+        dcfg.allow_neural_fallback = allow_neural_fallback;
         if (!E.drafter->open(dcfg, E.err)) {
             std::fprintf(stderr, "ERR drafter open (%s): %s\n", draft_req.c_str(), E.err.c_str());
             return 3;
@@ -6006,11 +6036,13 @@ int main(int argc, char** argv) {
                      (long long) E.df_launches,
                      E.df_launches ? E.df_ms / (double) E.df_launches : 0.0);
         std::fprintf(stderr, "hydragen serve draft2: turn_adopts %lld turn_resets %lld ring_invalidations %lld "
-                             "ctx_rows %lld graphs %lld wait_nodes %lld multi_slot_spec_windows %lld\n",
+                             "ctx_rows %lld graphs %lld wait_nodes %lld multi_slot_spec_windows %lld "
+                             "hybrid_ngram_rounds %lld hybrid_neural_rounds %lld\n",
                      (long long) dcen.ring_adopts, (long long) dcen.turn_resets,
                      (long long) dcen.ring_invalidations, (long long) dcen.ctx_rows,
                      (long long) dcen.graph_nodes, (long long) dcen.graph_wait_nodes,
-                     (long long) E.df_multi_windows);
+                     (long long) E.df_multi_windows,
+                     (long long) dcen.hybrid_ngram_rounds, (long long) dcen.hybrid_neural_rounds);
         {
             static constexpr double kDefSolo[9]  = {0.0, 19.5, 26.0, 32.2, 38.4, 44.5, 52.2, 60.5, 69.0};
             static constexpr double kDefMulti[9] = {0.0, 20.0, 29.0, 38.0, 46.5, 55.8, 64.5, 73.0, 81.3};
