@@ -1,4 +1,19 @@
-# HydraGen `v0.2.1` Benchmarks & Verification
+# HydraGen `v0.3.0` Benchmarks & Verification
+
+## Measured `v0.3.0` Modular Adapter Highlights (`M10 → M12`, `ms01` RTX 3080 Ti 12 GB @ `260.00 W`)
+
+Certified across `M10-A`, `M10-B`, `M11` (`M11-A`/`M11-B`/`M11-C`), and `M12` (`M12-A`/`M12-B`) on `ms01` (`T=16`, `HYDRAGEN_V2_RES_VERIFY` / `HG_RES_VERIFY` unset, full milestone reports in [report-m10a-arch-runtime.md](reports/report-m10a-arch-runtime.md), [report-m10b-multimodel.md](reports/report-m10b-multimodel.md), [report-m11-spec-adapter.md](reports/report-m11-spec-adapter.md), [report-m12-loop-lora.md](reports/report-m12-loop-lora.md), and [report-v030-release.md](reports/report-v030-release.md)):
+
+| Capability / Stage | Workload & Model | Certified Result |
+|---|---|---|
+| **Zero-Tax Reference (`Qwen4ExpAdapter`)** | `Qwen3.8-Flash-Next` IQ3_XXS (`--drafter none`) | Gate 2 **8/8** exact banks (`8c14097c`/`5994c3dc`), `C=1` **`50.3 tok/s`** (`+1.02%` vs post-M11), `C=4` Ping-Pong **`66.31 fleet_tps`**, `0` leaks, `0` stream-0 `update_pages` stalls |
+| **Direct `--gguf` Cross-Family (`Qwen35MoeAdapter`)** | `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (direct GGUF, zero `--pack`) | **`100.2–104.2 tok/s`** undrafted `C=1`, `C=4` Ping-Pong `4/4` HTTP 200, `0` leaks |
+| **`M11-A` `Dflash2Adapter` (`S1` + `S2`)** | `Qwen3.8-Flash-Next` IQ3_XXS (`--drafter dflash2 --spec 6`) | **`74.12 tok/s`** (`+48.9%` vs `49.79` undrafted, `mean_acc=4.39`, `0.10 ms/r`), `§538` `S2` commit graph **3/3 byte-exact** (`0` wait nodes), `12 GB` `S1` opt-in policy verified |
+| **`M11-B` Zero-VRAM `NgramSuffixAdapter`** | `--drafter ngram --spec 6` (`0 MiB` VRAM, `0.00 ms/r`) | `Qwen3.8-Flash-Next`: **`79.97–95.71 tok/s`** (`+58.6%..+85.1%`); `Qwen3.6-35B-A3B`: **`203.75–251.90 tok/s`** (`+102.6%..+141.8%`); **3/3 byte-exact** greedy parity |
+| **`M12-A` `LoopedCoreSchedule`** | `Qwen3.6-35B-A3B` `--loop-schedule 0..15:1,16..19:2,20..39:1` (`40→44` visits) | `4,401` visit-weighted single-pin slots, 2-boot `HG_RES_ASYNC=0` byte-exact, `C=4` Ping-Pong `4/4`, `0` leaks |
+| **`M12-B` Multi-LoRA & `--visit-lora`** | `Qwen3.6-35B-A3B` rank-16 GGUF LoRAs (`130` & `250` dense pairs) | **100% bit-exact** `no_lora == base == omit` even with `ffn_*_shexp` loaded, `C=4` mixed `[base, lora1, lora2, lora1]` Ping-Pong + prefix-cache isolation (`1,344` HIT vs `0` cross-LoRA), `93.8 tok/s` (`+0.57 ms/tok` Ampere launch floor on `130`-pair Attn+GDN, `0` graph breaks) |
+
+---
 
 ## Measured `v0.2.1` Targeted Fixes & `>24K` Prefill Deltas (`F1`–`F5`)
 
