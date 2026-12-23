@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§398 → §374`)
+> Entries on this page: **25** (`§399 → §375`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-399 label=§399 -->
+<a id="entry-399"></a>
+## §399 — M2-C (§355) Gate 2 CLOSED PASS
+
+scorer amended per §398 (new md5 3d0bd14d07e9b19232838b17a0ed560d), frozen-log re-score RESCORE-RC=0 CENSUS-VERDICT PASS with integrity chain; G3+G4 ARM GO issued
+
+FREEZE CHAIN: /var/tmp/m2c-logs/g2-freeze-manifest.txt sha256 491b5907f35b3ac0b246f265e55cb5eb16283023961436fc226d52562725e2da (boot 42ceeb65, tip 13c63410, ctl 5afb601e, old scorer 4aa68b53, parity driver 75a7afd8); all 12 frozen artifacts re-verified sha256sum -c OK before re-score; manifest + arm logs chmod a-w throughout.
+AMEND (scorer-only, header note N5 banks §398): hot_tok/spill_after dropped from basinkv zero-want (on=0 + dynamic/leak counters strictly 0 kept); ck_save_ms masked in state_io identity; state_io zero checks on all 8 arms incl bytes_d2h_mib/bytes_h2d_mib/disk_write_mib/disk_read_mib.
+RE-SCORE (read-only, scorer sourced at run time, md5 inside record): /var/tmp/m2c-logs/rescore-355.txt md5 6210064721366cbd9f673e2c8079fae0, RESCORE-RC=0, CENSUS-VERDICT PASS: pingpong/state-io/basinkv identity 8 arms distinct=1 each; host_experts exactly one mode=arena all-zero-tier line on 4 CAND arms, none on CTL; refused/leaks/spin 0. peak_rss_mib 42948 on arena CAND (unbound at G2; anchors the ~44 GiB arena figure armB's <=31,000 saving clause is measured against). Zero GPU, no re-arm.
+GATE 2 VERDICT: PASS (parity byte-identity §398 + census PASS this entry). G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3 via g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1) + G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576 via g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8 + frozen g355 harness) ARM GO under R1 quiesce + bench.lock sequential, report each verbatim as it closes, refusal = hard stop per §387 precedent. Counter 249.
+
+<!-- entry:end -->
 
 ---
 
@@ -382,21 +397,5 @@ PROCESS: fix-verify runs are not gate scores; after the ruling, engine fix + reb
 
 ---
 
-<!-- entry:start id=entry-374-2 label=§374 -->
-<a id="entry-374-2"></a>
-## §374 — 353 Round-2 PRE-REGISTRATION (Architect source-pinned root cause + mandated fix, banked PRE-ARM)
-
-Gate 3 core R1 FAIL (A) = CUDA graph baked HOST=false before spill, spilled pages silently masked to weight 0; (B) = g3.2 probe shape could never spill; full Gates 1-4 re-run on new binaries after fix-verify
-
-R1 RECORD (archived /var/tmp/m2b-logs/archive-r1-gate3fail-20261214T194218Z): Gate 1 PASS (exact {#142,#338}, FULL-NINJA 556/556, binaries unchanged). Gate 3 core FAIL 4 clauses: g3.1 spilled decode tokens 0/32 max_abs_diff 3.828e+01 rel_L2 1.211 nan 0; g3.2 moved 0 pages (vacuous 32/32); g3.3 all-ok but unproven (no host-read counter).
-(A) ROOT CAUSE (Architect source-verified, Coordination concurs): composition.cpp:2278-2280 basin_pools() early-returns when c.basin_spilled==0 leaving p.host_* null; g3.1's unspilled reference decode captures the T=1 CUDA graph with attn_chunk_kernel<1,false,false,false,HOST=false> baked in (hydragen_v2_core_test.cpp:7962-7974); neither graph_shape() (composition.cpp:1426-1449) nor graph_sig() (:1392-1420) includes basin_spilled and the edit table patches only page_table - so post-spill replays run the HOST=false kernel where page <= -2 falls through if (page >= 0) with r = -1, SILENTLY MASKED TO WEIGHT 0. Explains g3.1 0/32, g3.3 unproven, and would corrupt long serve streams whenever an unspilled stream captured T=1..8 first.
-MANDATED FIX (zero graph breaks/recaptures/eager fallbacks; do NOT add basin_spilled to graph_shape): split decode vs prompt in basin_pools via require_spilled. DECODE (composition.cpp execute_pre_body -> qsa_decode_attn_batch): wire p.host_* = basin_->dev_*(qsa_i) whenever basin_ != nullptr && basin_->on() - dev_* are hook-lifetime constant so the single T=1..8 graph captures HOST=true ONCE; unspilled streams take the VRAM path with zero PCIe reads and bit-exact math; spilled/mixed batches work with no graph break; HOST=false byte-identical when HYDRAGEN_V2_BASINKV=0. BULK PROMPT (bulk_prefill.cpp -> qsa_prompt_attn_batch): keep require_spilled = c.basin_spilled > 0 (bulk never graphed; unspilled stays on SM80+ cp.async i8v3, switches to v1 register-load only when pages actually spilled). HOST-READ PROOF COUNTER: optional unsigned long long* host_reads = nullptr on QsaAttnPools (nullptr in serve = zero cost; device counter in probe), incremented in HOST=true lookup when page <= -2. Probe asserts: g3.1 ref decode_host_reads==0; g3.1 spilled decode_host_reads>0 AND graph_eager_fallbacks==0; g3.2 prompt_host_reads>0 AND decode_host_reads>0; g3.3 prompt_host_reads>0 (decode_host_reads reported).
-(B) g3.2 SHAPE FIX (Architect verified passing --m2b-spill-after 8192 alone would STILL move 0 pages: at chunk-2 end page 127 still open so n_logical=127 <= 8192-guard, and default hot 16,384 = 256 pages > 127 zeroes spill_policy; also prefill() :7887 calls push_tables BEFORE spill_policy): parameterize spill_policy(eff_spill_after, eff_hot_tokens) + prefill(...) with them, call spill_policy BEFORE push_tables (push again if moved>0); g3.2 runs eff_spill_after=3072 eff_hot_tokens=2048 (spills 31 pages after chunk 1, 95 after chunk 2, HOST=true prompt in chunks 2-3); g3.3 keeps CLI defaults 24576/16384; g3.1 calls push_tables() explicitly after spill_pages(0,128). All edits inside the §372 13-file set.
-PROCESS (bank-then-arm, §352 precedent): worker implements fix + counter + probe-shape corrections, rebuilds BOTH binaries, runs unit + Gate 3 core as FIX-VERIFY (non-gate), reports new md5s and holds; Coordination banks new pair + harness AGG, then issues Round-2 ARM GO for FULL Gates 1-4 (the ARMed Gate 3 core is the binding verdict; the fix-verify run is not a gate score). Bars unchanged verbatim from §372; R1 quiesce, boot-id breaker 1ff9ca65, lock noclobber at gate start.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

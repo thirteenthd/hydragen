@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **2** (`§598 → §599`)
+> Entries on this page: **3** (`§598 → §600`)
 
-[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -27,5 +27,15 @@ Docs-only planning update on `origin/dev/campaign-ledger` (ZERO touches to `main
 
 ---
 
-[Jump to latest (§599)](../newest/page-01.md#entry-599) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-600 label=§600 -->
+<a id="entry-600"></a>
+## §600 — 2026-12-23, HYDRAGEN v0.3.1 PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: Direct 2-shard GGUF adaptation for published unsloth/Qwen4-35B-A3B-GGUF pushed on feat/v031-qwen4-35b-a3b (31b1d482) — HOLD for Architect review (Architect handoff msg_53bcc4e479a4)
+
+Completed HydraGen v0.3.1 Phase 1 offline on origin/feat/v031-qwen4-35b-a3b (cut from v0.3.0 main @ d3aa7da3; code commit 31b1d482cebeffb21461440c276c96fae8c0b26c, 23 files +1753/-232, ZERO ms01 touches, local :8080 untouched, ZERO bytes changed in legacy generate.cpp / verify.cpp / src/qwen35/ / gguf_reader.hpp / model_family.hpp / STRATA_VERSION 0.1.60). Implemented all 5 pre-flight surgical catches: (1) Catch 1 (`family_layout.hpp`, `qwen4_exp_adapter.cpp`, `model_core.cpp`, `hydragen_serve.cpp`): `parse_model_family` aliases (`qwen4exp`/`qwen4`/`qwen4moe`/`qwen4_moe`), `Qwen4Exp` `nextn_predict_layers` subtraction (`41->40` trunk layers skipping `blk.40.*`), `compress_ratios` length `n_layers` or `n_layers+n_mtp_layers`, shard-1 discovery before geometry read + all-shard auto-PLE discovery; (2) Catch 2 (`weights.cpp`, `native_dense.cpp`): zero-re-quantization row-slice split of `attn_qkv_gate.weight` into virtual `attn_qkv`/`attn_gate` in `NativeDense`+`WeightTable`, split + CPU row-dequantization (`strata/artifact/dequant.hpp` -> `bf16_rne_from_f32`) of `hc_{attn,ffn}_down_inject.weight` / `ssm_beta_alpha.weight` / quantized `hc_*_up` / `output_hc_*` / `ple_value` / non-native `ple_key` into `WeightKind::Bf16InF32` (leaving Flash-Next native `Q8_0`/`Q2_0`/`IQ4_XS` `ple_key` 100% bit-exact); (3) Catch 3 (`ngram.hpp`, `ngram.cpp`): runtime `PleTable::head_dim()` (`32 <= head_dim <= 160`, `head_dim=128` `72 B/row` `IQ4_NL` + all formats) and optional `PleConsts::eos_token_id` while preserving `PLE_HEAD_DIM=160` free-function defaults; (4) Catch 4 (`ple.hpp`, `ple.cu`, `composition.cpp`, `bulk_prefill.cpp`): runtime `hc_dim` in `ple_history_advance` and `(n_embd, hc)` in `ple_block`/`ple_block_projected` forwarding into `native_ple_postops`, replacing every hardcoded `NG_N_EMBD`/`NG_HC_DIM` site in `composition.cpp` and `bulk_prefill.cpp` + `CompositionHook::open` `head_dim*16==n_embd` & head-bounds check; (5) Catch 5 (`strata_tokenizer.py`, `server.py`, `test_strata_tokenizer.py`, `test_tool_format.py`, `test_v031_qwen4_gguf.py`): `tokenizer.ggml.pre == "qwen4"` (`QWEN35_PATTERN` + `ignore_merges=True` whole-piece vocab lookup before BPE) + split shard-1 auto-resolution; plus `HYDRAGEN_VERSION "0.3.0" -> "0.3.1"` (`CMakeLists.txt`, `hydragen_serve.cpp`, `hydragen_v2_core_test.cpp`) and `README.md`/`docs/ARCHITECTURE.md`/`docs/TUNING.md` updates. Windows W1-Rel (`C:/DevOps/HydraGen/build-v031-win-rel`, MSVC 14.44.35207, CUDA 13.5, `sm_86`, `STRATA_WINDOW_MAX_T=16`): `BUILD_RC=0`, 0 new warnings in touched production TUs, `dumpbin /dependents` 0 `nvcuda.dll` & 0 `strata_engine`, `hydragen_serve.exe` MD5 `b4ef8b31048c9e7c44efdaab5a42f83d` / SHA256 `e4cee66342e937b4eaffdc74fc4765fd76d197c1dee7d46d32f4396851c73c3f`, `hydragen_v2_core_test.exe` MD5 `4ddd0e86e32edccc23f0e832847fc2e0` / SHA256 `9fa783c6fdbe86ce1932ec6990616290ba466ec696b23f55c87636efdd785815`. Local RTX 3090 `hydragen_v2_core_test.exe --unit`: `UNIT_RC=0` (`0` failures) proving `[v031 qwen4_direct_gguf]` `0.000e+00` bit-exact equivalence between 2-shard Unsloth merged/quantized GGUF vs pre-split reference across `BulkPrefillPass` (70 tok), `CompositionHook` decode (6 steps), shard-2 entry, `Q4_K` & `Q8_0` `ple_key`, `head_dim=128` `PleTable`, and `NgramSuffixAdapter` speculative verify+rollback with `0` leaks across all 4 pools. CPU tests: `model_family_test.exe` RC=0 (`ALL PASSED`), `gguf_geometry_test.exe` RC=0 (`all passed`). Python suites: `test_strata_tokenizer.py` 16/16 OK (13 passed, 3 skipped, all 5 `PreTokenizerType` incl. `test_qwen4_ignore_merges` PASS), targeted `engine/serve` (`test_v031_qwen4_gguf` 3/3 + `test_v030_hybrid_release` 6/6 + `test_tool_format` 12/12 + `test_m10_direct_gguf` 4/4) 25/25 PASS, `serve.test_images` 44/44 PASS, `bench/agentic/tests` 175/175 PASS. Report committed in `docs/reports/report-v031-qwen4-35b-a3b.md`; holding on `origin/feat/v031-qwen4-35b-a3b` for Architect Phase 1 line-by-line review. Counter 448.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

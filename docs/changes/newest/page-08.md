@@ -1,9 +1,20 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§423 → §399`)
+> Entries on this page: **25** (`§424 → §400`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-424 label=§424 -->
+<a id="entry-424"></a>
+## §424 — M5-B (§356) §422 trace-pinned implementation RE-BANKED at tip 7b2fc3f14f38cd1983e297b2641645d9a28ea5a8 + clock-clamp disclosure RESOLVED (1650 lock IS active this boot; worker read the wrong field)
+
+TIP CHAIN: ff32b6e5 (§422 trace-pinned oracle replay: capture-once fresh-process + default-null routing pin) + 7b2fc3f1 (define CompositionHook::pin_over() declared-but-undefined at link). COORDINATION-VERIFIED at origin: a2c1ec1e..7b2fc3f1 = 3 files +138/-9 (composition.hpp 24, composition.cpp 51, core_test 72); full diff af06395f..7b2fc3f1 = exactly 5 authorized files +1086/-23; forbidden grep 0; no new files. CODE SHAPE (worker-reported): capture tap in fetch() records ids+weights per (window,layer), capture process returns before any timed arm; every timed arm fresh-process via --m5b-replay-only; process-static default-null pin overwrites ids_dev_ AND w_dev_ on-device right after router before publish, so residency lookup/pool plan/grouped launch/combine/census all consume identical routing under real RES_ASYNC=1; harness teacher-forces input tokens from trace (sample_lane pushes captured token); oracle_route_match==1.0000 + pin_over==0 are integrity bindings. MD5s: core_test 89fc4caa15a5011daf1626eaab5761b4; serve.cpp.o c1a95a484dd1214e049311a1ab35d1b6 BYTE-IDENTICAL to banked base (§422(c) proof; new members are static data + non-inline methods so sizeof(CompositionHook) and implicit ctor untouched); serve BINARY 0be2aff80949884d25f56bca652ea827 changed from 6ea69bc9 - expected, composition.cpp.o links via libhydragen_v2_core.a and inert symbols move the link; identity bound per §383 law on serve.cpp.o + purity + functional output (Gate 2A bit-exactness), not binary md5. Harness scripts unchanged (gate1 0becd88f, build_tests 9672df32, parity 8ea4aee9, probe c9057dc3, quiesce dc08fc49).
+CLOCK DISCLOSURE RESOLVED by coordination on the rig: worker reported clocks.max.sm=2100 + nvidia-power-tune.service disabled and asked for owner sudo -lgc. Coordination check: gpu-management.service is ENABLED and active since this boot 07:07:40 with ExecStart gpu-management.py --power-limit 260 --min-clock 210 --max-clock 1650 (applies nvidia-smi -lgc 210,1650 at start per script L115-121); live query reads clocks.sm=1650 MHz, power.limit 260.00 W. clocks.max.sm=2100 is the hardware max field, not lock state; nvidia-power-tune.service is a legacy disabled unit. NO owner action needed; Step 3a proceeds under the active 260 W + 210-1650 clamp. Rig: boot 42ceeb65, lock free, GPU idle, driver 595.112.07 pkg==module. Authorized next: fast Gate 1 re-run at 7b2fc3f1 -> Gate 2A (RES_ASYNC=0 fresh processes: base run-1 vs run-2 256/256 + 0.000e+00 final logits; base vs arm-L3 bit-exact) -> Gate 2B (trace-pinned res arms mechanism+integrity + teacher-forced rel_L2 <= 2e-2 disclosed) -> Step 3a preview per §422. Counter 274.
+
+<!-- entry:end -->
 
 ---
 
@@ -331,20 +342,5 @@ SEQUENCE: fix Gate 3 NaN grep false-positive (match non-zero NaN counts/error li
 
 ---
 
-<!-- entry:start id=entry-399 label=§399 -->
-<a id="entry-399"></a>
-## §399 — M2-C (§355) Gate 2 CLOSED PASS
-
-scorer amended per §398 (new md5 3d0bd14d07e9b19232838b17a0ed560d), frozen-log re-score RESCORE-RC=0 CENSUS-VERDICT PASS with integrity chain; G3+G4 ARM GO issued
-
-FREEZE CHAIN: /var/tmp/m2c-logs/g2-freeze-manifest.txt sha256 491b5907f35b3ac0b246f265e55cb5eb16283023961436fc226d52562725e2da (boot 42ceeb65, tip 13c63410, ctl 5afb601e, old scorer 4aa68b53, parity driver 75a7afd8); all 12 frozen artifacts re-verified sha256sum -c OK before re-score; manifest + arm logs chmod a-w throughout.
-AMEND (scorer-only, header note N5 banks §398): hot_tok/spill_after dropped from basinkv zero-want (on=0 + dynamic/leak counters strictly 0 kept); ck_save_ms masked in state_io identity; state_io zero checks on all 8 arms incl bytes_d2h_mib/bytes_h2d_mib/disk_write_mib/disk_read_mib.
-RE-SCORE (read-only, scorer sourced at run time, md5 inside record): /var/tmp/m2c-logs/rescore-355.txt md5 6210064721366cbd9f673e2c8079fae0, RESCORE-RC=0, CENSUS-VERDICT PASS: pingpong/state-io/basinkv identity 8 arms distinct=1 each; host_experts exactly one mode=arena all-zero-tier line on 4 CAND arms, none on CTL; refused/leaks/spin 0. peak_rss_mib 42948 on arena CAND (unbound at G2; anchors the ~44 GiB arena figure armB's <=31,000 saving clause is measured against). Zero GPU, no re-arm.
-GATE 2 VERDICT: PASS (parity byte-identity §398 + census PASS this entry). G3 (--m2c-host-tier-probe g3.1/g3.2/g3.3 via g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1) + G4 (opt298 paired armA-ctl vs armB-hybrid PIN_MIB=24576 via g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8 + frozen g355 harness) ARM GO under R1 quiesce + bench.lock sequential, report each verbatim as it closes, refusal = hard stop per §387 precedent. Counter 249.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

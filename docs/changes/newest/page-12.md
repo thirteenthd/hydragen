@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§359 → §332`)
+> Entries on this page: **25** (`§360 → §332-P1`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-360 label=§360 -->
+<a id="entry-360"></a>
+## 360. 349 RULING: wedge = BCO stdout-protocol desync (336-A shrink hypothesis SUPERSEDED); fix ordered; re-gate sequence set
+
+ARCHITECT CORRECTION ADOPTED: the 359 static shrink/grow-oscillation hypothesis (mine, marked unconfirmed) is DISPROVED by raw logs - the engine sat idle waiting for stdin 26 min at 0 pct / 210 MHz and exited clean (census printed, leaks 0); an oscillation would spin GPU/CPU. REAL CAUSE, coordination-verified on ms01: BCO/BGEN stdout-protocol desync. hydragen_v2_serve.cpp:1568-1594 - the 348 admission gates (sla_trip, vram_trip) print ERR OVERLOADED to stdout and ++refused on ANY request line including rq.co==true (BCO), which server.py sends fire-and-forget expecting ZERO stdout reply (server.py:2526-2528: _coalesce staging immediately before the BGEN send). The unsolicited ERR shifts server.py _control() reply stream by 1: server.py mistakes BCO's ERR for BGEN's refusal, releases slot_A while the engine decodes slot_A, two requests collide on one slot (verified: boot:1124 done: 1023 tokens in 62 s on a max 512 request), and 6 server.py threads deadlock forever on sq[slot]/self.ctl (boot:1128-1134). boot:796-797 shows the coalesce waiting-prompt line immediately followed by the OVERLOADED vram floor tier=4647 min=4735 refusal for a BCO.
+
+ORDERED FIX (hydragen_v2_serve.cpp + hydragen_v2_core_test.cpp, authorized files): (1) PROTOCOL INVARIANT - rq.co==true (BCO) MUST NEVER emit ERR or BADM on stdout nor increment refused/refused_sla/refused_vram; in handle_line (:1523-1635), when rq.co is true and any refusal triggers (slot out-of-range/busy, sla_trip, vram_trip, prompt > context), silently skip staging (return true, zero stdout); the waiting follower's real BGEN later evaluates the admission gate normally and emits its single matched reply. (2) run_coalesce_wave / co_chunk: emit std::printf ERR OVERLOADED only if at least one slot in pend is non-co_hold (a live BGEN waiting on _control()); all-co_hold pend drops silently. (3) Add [m3_batch_auto_guard] check verifying BCO-never-emits-stdout-refusal. (4) DO NOT clamp 336-A ensure_vram_headroom - innocent; clamping would starve card-free headroom below 512 MiB.
+
+RULING 2 APPROVED: re-measure 4C on the rebuilt binary as g349r2-coal under R1 (~5 min, inside the banked 2.8 pct variance band). RULING 3 APPROVED: arm the ratified s3b census clone (refused_vram + refused_bulk from v2 serve admit: census, md5 chain disclosed) for ALL Gate 4 arms; per-arm bench runner timeout APPROVED (e.g. 900 s, md5 disclosed); operator SIGTERM of wedged pid 18836 RATIFIED.
+
+RE-GATE SEQUENCE UNDER R1 (single-binary cleanliness): rebuild on the serve.cpp BCO fix -> Gate 1 C++ (updated [m3_batch_auto_guard] + [m3_admit_graph8]) + py_compile/test_batch_auto_349 -> Gate 2 (8/8 parity) -> Gate 3 (g349r3-p3-calib / g349r3-p3-q429 under s3b, ~7 min single-binary proof) -> Gate 4 (g349r2-coal, g349r2-auto-scale, g349-auto-flood under s3b). Pre-authorized --no-ff merge into hydragen-v2, branch prune, ms01 ff-sync, ledger closure fire automatically on FULL PASS, carrying the BCO desync fix + S3 #606 disclosure + R1 quiesce disclosure + server.py ignore_eos fix verbatim. Banked before arming per law. counter 318.
+
+<!-- entry:end -->
 
 ---
 
@@ -1254,40 +1270,5 @@ VERDICT: cadence lever DEAD for C1 — the residency pass is ~1.9 ms of an 18.7 
 
 ---
 
-<!-- entry:start id=entry-332 label=§332 -->
-<a id="entry-332"></a>
-## §332 (counter 283): prefix-cache re-prefill fix (Track B, 332-P0) + C1 cadence close (Track A, 332-P1) — PRE-REGISTERED GATES
-
-Base: hydragen-v2 @ 401b2087 (merge of thirteenthd/hit-rate-331 @ 2732f381 per Architect §331f ruling:
-global size-class pool + profile prior + cadence-1 0.97f adapt law + seat_only + route_prior wiring
-opt-in default OFF + per-wave hit counters + RES_VERIFY stride; cover_live retired).
-Evidence banked at §331f: hit 90.29 census (C1-wave 91.04, per-turn 4-turn mean 92.43 vs v0a-v3 79.7),
-C4 90.07 vs 76.1, churn 125,664 MiB PASS, T=4 40.43 ms/win pool 13.38 (beats v0a-v3 46.28/20.15).
-
-FROZEN GATES (verbatim, scored per arm):
-- 332-P0 (Track B, prefix cache): C4 prefix-cache request hits >= 18/20 (target ~20/20); C4 bulk rows
-  <= 60,000 (from 301,504); C4 bulk wall <= 45,000 ms (from 212,358.9); C4 decode >= 72 tok/s AND
-  C4 fleet >= 75 tok/s; per-request time_in_gaps < 12% binding (wall informational); ttftT1 p50
-  reported (from 40-53 s). No regression vs 331f on hit >= 85% census or churn <= 127,645 MiB.
-- 332-P1 (Track A, cadence 4/8 with decay 0.97f/window + STRATA_ROUTE_PRIOR=0.8 kept): C1 decode
-  >= 54.45 tok/s; T=4 <= 45 ms/window; churn <= 127,645 MiB (target < 100 GB); census hit >= 85%
-  maintained; residency pass host ms/window reported (from 1.91 at cadence 1).
-- STANDING INVARIANTS both arms: RES_VERIFY 0 mismatches (stride 32), resident == live_slots on every
-  restore, plan_rejects == 0, canary reported (echo-miss caveat; prior-inert control 1/5 on record),
-  units 337/339 control-identical, fill=1.000, failed/leaks/cross_leaks/spin_wait_nodes/#2065 == 0,
-  >= 3,200 live slots, STRATA_WINDOW_MAX_T=16, zero strata_engine link, bench.lock serialized,
-  canonical serve DOWN, opt-in defaults byte-identical when unset.
-- FILE DISJOINTNESS: Track B owns prefix-cache/serve-config surface, MUST NOT touch
-  residency_service.cpp/.hpp; Track A owns residency_service.cpp/.hpp, MUST NOT touch prefix cache.
-- Hard stop on any gate FAIL: release lock, push branches, report verbatim, no merge.
-- Deferred by ruling: LEG A lambda sweep (0.4/0.6/0.8) + natural canary root-cause before final M1b
-  certification; accept gate not runnable on v2 (no routedump-ts).
-
----
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

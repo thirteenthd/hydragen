@@ -1,9 +1,44 @@
 # HydraGen Change Log — Newest First (Page 13 of 13)
 
-> Entries on this page: **2** (`§331h → §331m`)
+> Entries on this page: **3** (`§332 → §331m`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-332 label=§332 -->
+<a id="entry-332"></a>
+## §332 (counter 283): prefix-cache re-prefill fix (Track B, 332-P0) + C1 cadence close (Track A, 332-P1) — PRE-REGISTERED GATES
+
+Base: hydragen-v2 @ 401b2087 (merge of thirteenthd/hit-rate-331 @ 2732f381 per Architect §331f ruling:
+global size-class pool + profile prior + cadence-1 0.97f adapt law + seat_only + route_prior wiring
+opt-in default OFF + per-wave hit counters + RES_VERIFY stride; cover_live retired).
+Evidence banked at §331f: hit 90.29 census (C1-wave 91.04, per-turn 4-turn mean 92.43 vs v0a-v3 79.7),
+C4 90.07 vs 76.1, churn 125,664 MiB PASS, T=4 40.43 ms/win pool 13.38 (beats v0a-v3 46.28/20.15).
+
+FROZEN GATES (verbatim, scored per arm):
+- 332-P0 (Track B, prefix cache): C4 prefix-cache request hits >= 18/20 (target ~20/20); C4 bulk rows
+  <= 60,000 (from 301,504); C4 bulk wall <= 45,000 ms (from 212,358.9); C4 decode >= 72 tok/s AND
+  C4 fleet >= 75 tok/s; per-request time_in_gaps < 12% binding (wall informational); ttftT1 p50
+  reported (from 40-53 s). No regression vs 331f on hit >= 85% census or churn <= 127,645 MiB.
+- 332-P1 (Track A, cadence 4/8 with decay 0.97f/window + STRATA_ROUTE_PRIOR=0.8 kept): C1 decode
+  >= 54.45 tok/s; T=4 <= 45 ms/window; churn <= 127,645 MiB (target < 100 GB); census hit >= 85%
+  maintained; residency pass host ms/window reported (from 1.91 at cadence 1).
+- STANDING INVARIANTS both arms: RES_VERIFY 0 mismatches (stride 32), resident == live_slots on every
+  restore, plan_rejects == 0, canary reported (echo-miss caveat; prior-inert control 1/5 on record),
+  units 337/339 control-identical, fill=1.000, failed/leaks/cross_leaks/spin_wait_nodes/#2065 == 0,
+  >= 3,200 live slots, STRATA_WINDOW_MAX_T=16, zero strata_engine link, bench.lock serialized,
+  canonical serve DOWN, opt-in defaults byte-identical when unset.
+- FILE DISJOINTNESS: Track B owns prefix-cache/serve-config surface, MUST NOT touch
+  residency_service.cpp/.hpp; Track A owns residency_service.cpp/.hpp, MUST NOT touch prefix cache.
+- Hard stop on any gate FAIL: release lock, push branches, report verbatim, no merge.
+- Deferred by ruling: LEG A lambda sweep (0.4/0.6/0.8) + natural canary root-cause before final M1b
+  certification; accept gate not runnable on v2 (no routedump-ts).
+
+---
+
+<!-- entry:end -->
 
 ---
 
@@ -1286,5 +1321,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

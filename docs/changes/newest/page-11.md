@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 11 of 13)
 
-> Entries on this page: **25** (`§384 → §360`)
+> Entries on this page: **25** (`§385 → §361`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-385 label=§385 -->
+<a id="entry-385"></a>
+## 385. §351 Round-3 harness banked; both read-only proofs PASS (arithmetic reproduces R1/R2 paired deltas exactly; n-guard refuses verdict at n=2 with rc=1); ARM GO issued for the final 6-arm paired board
+
+Stage 1 rig-verified by Coordination (all 13 md5s exact, frozen set untouched: g351_clauses.py b08b8058, g351_board.sh 5e4dd039, g351r2_clauses.py b023607af, g351r2_board.sh 2de46645, run deba1a7d, quiesce 5853082c, mkcfg a9a8a654, table 863f9505, prompts 5913aba8). New: transform mk351r3.py 9e84fe473cf4fa6ac8985c8ef3fa06af (asserts pattern occurrence counts); scorer g351r3_clauses.py beb32498bf9a9b905e8d0b4a27977bb7 - helper block VERBATIM extraction from frozen g351r2_clauses.py lines 25-136 (HELPERS-VERBATIM-OK empty diff), body per the §384 n=3 table: per-arm integrity on all six arms (common_integrity zero-defect set carried verbatim from R1/R2, disclosed as carried law not new clause, plus the §384 explicit list), per-pair binding floors (dec strictly positive, fleet delta >= +2.0, wall delta <= -3.0), median binding bars (PRIME ratio >= 0.985, C1 delta >= -1.5, dec ratio >= 1.05, fleet delta >= +3.0, wall delta <= -4.5), absolute v007 75.0/109.5/85.0 and raw readings REPORT-only. Driver g351r3_board.sh 3a40bfcd8e13db181c505057fdeb45c2 (clone of frozen g351r2_board.sh, named changes R3a-R3f: six paired arm lines with each pp immediately after its own ctl in-session, Arm C/D lines removed per scope economy citing STAND verdicts e33bd189/348d5b33, r3 status/table/scorer files, sentinel DONE-M5A2R3-BOARD[-FAIL], scorer-rc assert inherited); diff banked board-clone-diff-r3.txt 88 lines; bash -n OK.
+
+READ-ONLY PROOFS (validation copy g351r3_clauses_r12val.py aba7b5df15ec91b06fb6bcacd93bb88b on banked R1+R2 artifacts, zero GPU): (a) ARITHMETIC - pair1 reproduces fleet +5.9 (75.5-69.6) wall -9.2 (108.5-117.7) dec ratio 1.0907 (80.6/73.9); pair2 fleet +3.7 (74.5-70.8) wall -5.7 (109.9-115.6) dec ratio 1.0571 (79.6/75.3) - exact to printed precision, all per-pair floors PASS; (b) N-GUARD - at n=2 the scorer prints FAIL n-guard paired-bars-missing, COMPLETE-PAIRS: 2 (pre-registered n=3), prints NO median bars, exits rc=1: GATE-CLAUSES 79 lines 1 failing, the lone FAIL the n-guard itself (clauses-r12val-r3.txt). Binaries re-asserted unchanged: serve e4903460168377e19e1ad83699ba93c4, core_test 9c52d4629c8a843be975560ea791dbf9. ARM GO issued: g351r3-p{1,2,3}-{ctl,pp} under R1 quiesce, boot-id breaker, 260 W clamp, per-lock-take binary asserts, scorer rc to sentinel. Strict zero-fail PASS -> §384 merge window; any binding FAIL -> KILL-and-bank per ruling, no Round 4. counter 343.
+
+<!-- entry:end -->
 
 ---
 
@@ -395,21 +407,5 @@ BOARDED TO ARCHITECT: the C6 predicate question, with the sequencing observation
 
 ---
 
-<!-- entry:start id=entry-360 label=§360 -->
-<a id="entry-360"></a>
-## 360. 349 RULING: wedge = BCO stdout-protocol desync (336-A shrink hypothesis SUPERSEDED); fix ordered; re-gate sequence set
-
-ARCHITECT CORRECTION ADOPTED: the 359 static shrink/grow-oscillation hypothesis (mine, marked unconfirmed) is DISPROVED by raw logs - the engine sat idle waiting for stdin 26 min at 0 pct / 210 MHz and exited clean (census printed, leaks 0); an oscillation would spin GPU/CPU. REAL CAUSE, coordination-verified on ms01: BCO/BGEN stdout-protocol desync. hydragen_v2_serve.cpp:1568-1594 - the 348 admission gates (sla_trip, vram_trip) print ERR OVERLOADED to stdout and ++refused on ANY request line including rq.co==true (BCO), which server.py sends fire-and-forget expecting ZERO stdout reply (server.py:2526-2528: _coalesce staging immediately before the BGEN send). The unsolicited ERR shifts server.py _control() reply stream by 1: server.py mistakes BCO's ERR for BGEN's refusal, releases slot_A while the engine decodes slot_A, two requests collide on one slot (verified: boot:1124 done: 1023 tokens in 62 s on a max 512 request), and 6 server.py threads deadlock forever on sq[slot]/self.ctl (boot:1128-1134). boot:796-797 shows the coalesce waiting-prompt line immediately followed by the OVERLOADED vram floor tier=4647 min=4735 refusal for a BCO.
-
-ORDERED FIX (hydragen_v2_serve.cpp + hydragen_v2_core_test.cpp, authorized files): (1) PROTOCOL INVARIANT - rq.co==true (BCO) MUST NEVER emit ERR or BADM on stdout nor increment refused/refused_sla/refused_vram; in handle_line (:1523-1635), when rq.co is true and any refusal triggers (slot out-of-range/busy, sla_trip, vram_trip, prompt > context), silently skip staging (return true, zero stdout); the waiting follower's real BGEN later evaluates the admission gate normally and emits its single matched reply. (2) run_coalesce_wave / co_chunk: emit std::printf ERR OVERLOADED only if at least one slot in pend is non-co_hold (a live BGEN waiting on _control()); all-co_hold pend drops silently. (3) Add [m3_batch_auto_guard] check verifying BCO-never-emits-stdout-refusal. (4) DO NOT clamp 336-A ensure_vram_headroom - innocent; clamping would starve card-free headroom below 512 MiB.
-
-RULING 2 APPROVED: re-measure 4C on the rebuilt binary as g349r2-coal under R1 (~5 min, inside the banked 2.8 pct variance band). RULING 3 APPROVED: arm the ratified s3b census clone (refused_vram + refused_bulk from v2 serve admit: census, md5 chain disclosed) for ALL Gate 4 arms; per-arm bench runner timeout APPROVED (e.g. 900 s, md5 disclosed); operator SIGTERM of wedged pid 18836 RATIFIED.
-
-RE-GATE SEQUENCE UNDER R1 (single-binary cleanliness): rebuild on the serve.cpp BCO fix -> Gate 1 C++ (updated [m3_batch_auto_guard] + [m3_admit_graph8]) + py_compile/test_batch_auto_349 -> Gate 2 (8/8 parity) -> Gate 3 (g349r3-p3-calib / g349r3-p3-q429 under s3b, ~7 min single-binary proof) -> Gate 4 (g349r2-coal, g349r2-auto-scale, g349-auto-flood under s3b). Pre-authorized --no-ff merge into hydragen-v2, branch prune, ms01 ff-sync, ledger closure fire automatically on FULL PASS, carrying the BCO desync fix + S3 #606 disclosure + R1 quiesce disclosure + server.py ignore_eos fix verbatim. Banked before arming per law. counter 318.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 13** · [Next ›](page-12.md) · [Last »](page-13.md)

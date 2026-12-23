@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§373 → §385`)
+> Entries on this page: **25** (`§374 → §386`)
 
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-374-2 label=§374 -->
+<a id="entry-374-2"></a>
+## §374 — 353 Round-2 PRE-REGISTRATION (Architect source-pinned root cause + mandated fix, banked PRE-ARM)
+
+Gate 3 core R1 FAIL (A) = CUDA graph baked HOST=false before spill, spilled pages silently masked to weight 0; (B) = g3.2 probe shape could never spill; full Gates 1-4 re-run on new binaries after fix-verify
+
+R1 RECORD (archived /var/tmp/m2b-logs/archive-r1-gate3fail-20261214T194218Z): Gate 1 PASS (exact {#142,#338}, FULL-NINJA 556/556, binaries unchanged). Gate 3 core FAIL 4 clauses: g3.1 spilled decode tokens 0/32 max_abs_diff 3.828e+01 rel_L2 1.211 nan 0; g3.2 moved 0 pages (vacuous 32/32); g3.3 all-ok but unproven (no host-read counter).
+(A) ROOT CAUSE (Architect source-verified, Coordination concurs): composition.cpp:2278-2280 basin_pools() early-returns when c.basin_spilled==0 leaving p.host_* null; g3.1's unspilled reference decode captures the T=1 CUDA graph with attn_chunk_kernel<1,false,false,false,HOST=false> baked in (hydragen_v2_core_test.cpp:7962-7974); neither graph_shape() (composition.cpp:1426-1449) nor graph_sig() (:1392-1420) includes basin_spilled and the edit table patches only page_table - so post-spill replays run the HOST=false kernel where page <= -2 falls through if (page >= 0) with r = -1, SILENTLY MASKED TO WEIGHT 0. Explains g3.1 0/32, g3.3 unproven, and would corrupt long serve streams whenever an unspilled stream captured T=1..8 first.
+MANDATED FIX (zero graph breaks/recaptures/eager fallbacks; do NOT add basin_spilled to graph_shape): split decode vs prompt in basin_pools via require_spilled. DECODE (composition.cpp execute_pre_body -> qsa_decode_attn_batch): wire p.host_* = basin_->dev_*(qsa_i) whenever basin_ != nullptr && basin_->on() - dev_* are hook-lifetime constant so the single T=1..8 graph captures HOST=true ONCE; unspilled streams take the VRAM path with zero PCIe reads and bit-exact math; spilled/mixed batches work with no graph break; HOST=false byte-identical when HYDRAGEN_V2_BASINKV=0. BULK PROMPT (bulk_prefill.cpp -> qsa_prompt_attn_batch): keep require_spilled = c.basin_spilled > 0 (bulk never graphed; unspilled stays on SM80+ cp.async i8v3, switches to v1 register-load only when pages actually spilled). HOST-READ PROOF COUNTER: optional unsigned long long* host_reads = nullptr on QsaAttnPools (nullptr in serve = zero cost; device counter in probe), incremented in HOST=true lookup when page <= -2. Probe asserts: g3.1 ref decode_host_reads==0; g3.1 spilled decode_host_reads>0 AND graph_eager_fallbacks==0; g3.2 prompt_host_reads>0 AND decode_host_reads>0; g3.3 prompt_host_reads>0 (decode_host_reads reported).
+(B) g3.2 SHAPE FIX (Architect verified passing --m2b-spill-after 8192 alone would STILL move 0 pages: at chunk-2 end page 127 still open so n_logical=127 <= 8192-guard, and default hot 16,384 = 256 pages > 127 zeroes spill_policy; also prefill() :7887 calls push_tables BEFORE spill_policy): parameterize spill_policy(eff_spill_after, eff_hot_tokens) + prefill(...) with them, call spill_policy BEFORE push_tables (push again if moved>0); g3.2 runs eff_spill_after=3072 eff_hot_tokens=2048 (spills 31 pages after chunk 1, 95 after chunk 2, HOST=true prompt in chunks 2-3); g3.3 keeps CLI defaults 24576/16384; g3.1 calls push_tables() explicitly after spill_pages(0,128). All edits inside the §372 13-file set.
+PROCESS (bank-then-arm, §352 precedent): worker implements fix + counter + probe-shape corrections, rebuilds BOTH binaries, runs unit + Gate 3 core as FIX-VERIFY (non-gate), reports new md5s and holds; Coordination banks new pair + harness AGG, then issues Round-2 ARM GO for FULL Gates 1-4 (the ARMed Gate 3 core is the binding verdict; the fix-verify run is not a gate score). Bars unchanged verbatim from §372; R1 quiesce, boot-id breaker 1ff9ca65, lock noclobber at gate start.
+
+<!-- entry:end -->
 
 ---
 
@@ -353,17 +369,5 @@ MERGE WINDOW OPENS per §384 pre-authorization: worker drafts docs/reports/repor
 
 ---
 
-<!-- entry:start id=entry-385 label=§385 -->
-<a id="entry-385"></a>
-## 385. §351 Round-3 harness banked; both read-only proofs PASS (arithmetic reproduces R1/R2 paired deltas exactly; n-guard refuses verdict at n=2 with rc=1); ARM GO issued for the final 6-arm paired board
-
-Stage 1 rig-verified by Coordination (all 13 md5s exact, frozen set untouched: g351_clauses.py b08b8058, g351_board.sh 5e4dd039, g351r2_clauses.py b023607af, g351r2_board.sh 2de46645, run deba1a7d, quiesce 5853082c, mkcfg a9a8a654, table 863f9505, prompts 5913aba8). New: transform mk351r3.py 9e84fe473cf4fa6ac8985c8ef3fa06af (asserts pattern occurrence counts); scorer g351r3_clauses.py beb32498bf9a9b905e8d0b4a27977bb7 - helper block VERBATIM extraction from frozen g351r2_clauses.py lines 25-136 (HELPERS-VERBATIM-OK empty diff), body per the §384 n=3 table: per-arm integrity on all six arms (common_integrity zero-defect set carried verbatim from R1/R2, disclosed as carried law not new clause, plus the §384 explicit list), per-pair binding floors (dec strictly positive, fleet delta >= +2.0, wall delta <= -3.0), median binding bars (PRIME ratio >= 0.985, C1 delta >= -1.5, dec ratio >= 1.05, fleet delta >= +3.0, wall delta <= -4.5), absolute v007 75.0/109.5/85.0 and raw readings REPORT-only. Driver g351r3_board.sh 3a40bfcd8e13db181c505057fdeb45c2 (clone of frozen g351r2_board.sh, named changes R3a-R3f: six paired arm lines with each pp immediately after its own ctl in-session, Arm C/D lines removed per scope economy citing STAND verdicts e33bd189/348d5b33, r3 status/table/scorer files, sentinel DONE-M5A2R3-BOARD[-FAIL], scorer-rc assert inherited); diff banked board-clone-diff-r3.txt 88 lines; bash -n OK.
-
-READ-ONLY PROOFS (validation copy g351r3_clauses_r12val.py aba7b5df15ec91b06fb6bcacd93bb88b on banked R1+R2 artifacts, zero GPU): (a) ARITHMETIC - pair1 reproduces fleet +5.9 (75.5-69.6) wall -9.2 (108.5-117.7) dec ratio 1.0907 (80.6/73.9); pair2 fleet +3.7 (74.5-70.8) wall -5.7 (109.9-115.6) dec ratio 1.0571 (79.6/75.3) - exact to printed precision, all per-pair floors PASS; (b) N-GUARD - at n=2 the scorer prints FAIL n-guard paired-bars-missing, COMPLETE-PAIRS: 2 (pre-registered n=3), prints NO median bars, exits rc=1: GATE-CLAUSES 79 lines 1 failing, the lone FAIL the n-guard itself (clauses-r12val-r3.txt). Binaries re-asserted unchanged: serve e4903460168377e19e1ad83699ba93c4, core_test 9c52d4629c8a843be975560ea791dbf9. ARM GO issued: g351r3-p{1,2,3}-{ctl,pp} under R1 quiesce, boot-id breaker, 260 W clamp, per-lock-take binary asserts, scorer rc to sentinel. Strict zero-fail PASS -> §384 merge window; any binding FAIL -> KILL-and-bank per ruling, no Round 4. counter 343.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§599)](page-01.md#entry-599) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
