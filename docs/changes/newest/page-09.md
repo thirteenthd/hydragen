@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§393 → §369`)
+> Entries on this page: **25** (`§394 → §370`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-394 label=§394 -->
+<a id="entry-394"></a>
+## §394 — T1 (§354) Option A executed
+
+:237 fix pushed at tip b41d08a2, G2 RE-SCORED PASS read-only with frozen-log integrity anchors (RESCORE_RC=0, wall 843 s vs 850 s), G3 dry-runs green both directions — G2 CLOSED PASS, live G3 ARM GO issued
+
+FIX: tools/gate1_run.sh:237 $CPU_TESTS -> $PARALLEL_TESTS + 3 comment lines; zero CMake/C++ changes, no rebuild (runner is outside the compiled closure, G1 purity stands as banked). New tip b41d08a2444c1ac39a253c641627da9066419be6 pushed; ms01 tree + banked-tip.txt re-pointed; gate1_run.sh blob md5 b7d32323dfd3642d793e2a2f7101cca2 (worktree copy identical).
+RE-SCORE (record /var/tmp/t1-logs/rescore-g2.out md5 e3e64017dd8d6c13b30a4416d9bd50fc, 17:41:25-26Z): sources the helper/audit/verdict blocks extracted from the fixed runner at run time (no retyped logic, cannot drift from live-arm code). Integrity: FROZEN-OK sha256 match vs g2-freeze-manifest.txt for g23.status 21434ae2..., gate1-passA.log 9b0803e1..., gate1-passB.log e8a18b25... before AND after. Verdict verbatim: GATE1 PASS partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}, wall passA=746s passB=88s total=834s, LEFTOVER_OK=1, RESCORE_RC=0. GPU 9 MiB / 0 pct throughout, no lock, g23.status untouched. G2 VERDICT: PASS wall=843 s vs 850 s bar (live rc=1 at 17:26:44Z disclosed as the :237 typo; corrected scorer resolves clean).
+G3 PRE-CHECKS (dry, rc=0 both): vs 32c61511 6 files trigger none passA -L serial -LE slow_kernel -j 1 slow_kernel=OFF; vs 32c61511^1 19 files trigger fires on both qsa kernels passA -L serial -j 1 slow_kernel=ON; partition lines identical in both. G3 driver 25d5e31de316bae292ae35ae9fb3d264 unchanged (references runner by path, asserts banked-tip.txt = b41d08a2). G2 driver 971068e3a40f9e6d9a17a221a7601db7 unchanged if full-slow re-run ever wanted.
+NEXT: live G3 arm (bar <=180 s, live rc=0, exact failing set, core_unit PASS, zero orphans) under R1 quiesce + bench.lock holder t1-g3. On strict zero-fail: pre-authorized --no-ff merge into hydragen-v2, prune branch, ff-sync ms01, ledger close, worker release. Worker will land report-t1.md as a docs-only commit after the verdict (tip moves once more; arm evidence binds to b41d08a2). Counter 244.
+
+<!-- entry:end -->
 
 ---
 
@@ -385,18 +400,5 @@ MERGE WINDOW: pre-authorization live (§368 item 6). Branch tip 43775f79e3e22de2
 
 ---
 
-<!-- entry:start id=entry-369-2 label=§369 -->
-<a id="entry-369-2"></a>
-## §369 — 352 Round-4 harness repairs applied + verified + clause-proved both directions; aggregate re-banked b56606fa; Round-4 ARM GO issued on unchanged 43775f79 binaries
-
-HARNESS (md5s verified by me on the rig): g352_board.sh 3de1eae2 -> 3dc502d57fdc0cf9b64ae0b540df55ea (r4 slugs + agfix case-guard for churn arms); g352_run.sh 475d1089 -> 171c631cb06f6a803aef648f00fccd4a (:304 payload >> -> > truncate); g352_clauses.py 6c8f443a -> b019c8b597df1d7c523ec1895b1c5e49 (r4 slugs; C4-dec bar ctl-2.0 -> ctl-2.5; workload per-sample 18,000 floor -> sum >= 100,000; armC-io fill -> natural-EOS form turn1_ok 6/6 + canary_ok 6/6 + completion>0 6/6 + http_err 0 + timeouts 0 + CHURN-RC 0). Pre-amendment copies archived md5-verified at r1-archive/*.pre-amendment-r4. 20-file aggregate 8456f3c3 -> b56606fabac9ac4ebe61c0df355dedea (validated aggchk recipe). bash -n + py_compile clean.
-PARK: fresh EMPTY park dirs at the live mkcfg root /home/thirteenthd/m2a-park/park-g352r4-{io,churn-io} (worker's disclosed path correction to my directive's literal /var/tmp paths - correct call, the §359 disk rail root is m2a-park); grep proves no r4 arm references the stale park-g352-{io,churn-io}.
-CLAUSE PROOF (scorer law, read-only on R3 records, no GPU spent): CLEAN R3-tail input PASSES all amended Arm C clauses (workload sum 108,146; fill natural-EOS 6/6/6/6/0/0/0; mismatch 0; cross 0; TTFT io p95 1016.4 <= 4174.4; spills 7; restores 5+5; checksum_fails 0); CONTAMINATED full-file input still FAILS loud (18 samples, http_err 4, timeouts 6, mismatch 8, TTFT 900000) - the amended scorer does not mask append contamination. Smoke artifacts quarantined to r1-archive.
-BINARIES UNCHANGED (verified at bank): serve d7f0aa504e333cab88bbfb92ccb01b2d / core_test cf42c29e4363bc1be65276a99e4596b4 at 43775f79. Gates 1-3 Round-3 PASSes stand (§366). ROUND-4 ARM GO issued: fresh g352r4-* Gate 4 board (Arms A/B/C) under R1 quiesce, boot-id 1ff9ca65, md5-verify at lock-take and board end, r4-board archive + MANIFEST.md5 on completion, hard-stop on any binding FAIL, PRE-AUTHORIZED --no-ff merge on strict zero-fail per §368 item (6) - merge executed by Coordination, not the worker.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

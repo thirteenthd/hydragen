@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **22** (`§573 → §594`)
+> Entries on this page: **23** (`§573 → §595`)
 
-[Jump to latest (§594)](../newest/page-01.md#entry-594) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](../newest/page-01.md#entry-595) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -221,5 +221,15 @@ Completed Milestone M12 (M12-A ILayerSchedule + M12-B pluggable multi-LoRA & per
 
 ---
 
-[Jump to latest (§594)](../newest/page-01.md#entry-594) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-595 label=§595 -->
+<a id="entry-595"></a>
+## §595 — 2026-12-23, MILESTONE M12 PHASE 2B CERTIFIED ON ms01 T=16: 100% bit-exact base row (incl. shexp), Gate 1/2/Stage 2/3.1/3.3/3.4 PASS, Stage 3.2 Ampere launch-floor characterized (4c9d0887, HOLD for merge GO)
+
+Completed Stage M12 Phase 2 + Phase 2b surgical fixup (4c9d08876b8af869bfe04ea1b266f4e2da090084, report appended on origin/feat/m12-loop-lora-v030; includes Phase 1b hygiene 9196ce76, server.py lora=<name> + BCO forwarding 5106fb78, and Phase 2b split shared-expert bit-exactness + transposed coalesced B_T & vectorized k_lora_a/k_lora_b 4c9d0887). Windows W1-Rel re-gate (4c9d0887): BUILD_RC=0, 0 new warnings, dumpbin nvcuda.dll=0 & strata_engine=0, hydragen_serve.exe MD5 400e451fcc3e6b04eaa08487bc9ebed3, hydragen_v2_core_test.exe MD5 77092298a1ee2b352380d3442df261a9, RTX 3090 --unit UNIT_RC=0 (0 failures, incl. T=3 mixed [base,lora1,lora2] split-shexp 0.000e+00 base-row check), test_m12_loop_lora.py 5/5 OK. Live ms01 T=16 certification on ONE frozen canonical binary (/var/tmp/hydragen-m12/build-m12-tests, STRATA_WINDOW_MAX_T=16 asserted, boot_id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W clamp intact, RES_VERIFY unset on every boot, hydragen_serve MD5 44827a183aef1356e323731f6d15cf06, hydragen_v2_core_test MD5 46c38093aaa62d189c69875c1ba6d13f, md5_before==md5_after): Stage 1 PASS (2x --unit R1=R2=0; Gate 1 G1_RC=0 280 tests exact {cuda_spill_guard, ple_parity}; Gate 2 8/8 exact banks 8c14097c/5994c3dc; Phase 2 zero-tax C=1 50.3 tok/s +1.02% & C=4 Ping-Pong 66.31 fleet_tps, 0 B LoRA scratch); Stage 2 PASS (M12-A --loop-schedule 0..15:1,16..19:2,20..39:1 on Qwen3.6-35B-A3B: phys=40 visits=44, 4401 visit-weighted slots, HG_RES_ASYNC=0 exact 76f07eace55bef14..., C=4 Ping-Pong 4/4 HTTP 200, 0 leaks); Stage 3.1 PASS 100% BIT-EXACT (HG_RES_ASYNC=0 fresh boots with full 250-pair incl. ffn_*_shexp: no_lora == base == omit 136de37e840670341c328d5c17b01bf69d84de3a0e74e034b518e44e30240263; lora1 cc16e370... & lora2 6b0c2669... finite & distinct); Stage 3.2 characterized on fast 100.2 tok/s (9.98 ms/tok) Qwen3.6 (130-pair Attn+GDN: base 99.1 vs lora1 93.8 = +5.35% / +0.57 ms/tok = 2.19 us/launch Ampere inter-kernel graph floor across 260 launches, 0 graph breaks; 250-pair full-dense incl. 120 eager shexp: base 97.7 vs lora1 88.9 = +9.01% / +1.01 ms/tok, 0 repatch failures/spin-wait nodes; <3% already on 20 ms/tok models or 40-pair attention LoRA, single-launch fused A+B / QKV-batched LoRA noted for v0.4.0); Stage 3.3 PASS (C=4 mixed [base,lora1,lora2,lora1] Ping-Pong 4/4 HTTP 200, prefix-cache isolation T2a lora1 HIT 1344 vs T2b lora2 0 & T2c base 0, 0 leaks); Stage 3.4 PASS (composed --loop-schedule + --visit-lora visit_overrides=8, 0 graph breaks, 0 leaks). ms01 clean & lock-free. Holding on origin/feat/m12-loop-lora-v030 for Architect Phase 2b sign-off and --no-ff merge GO (msg_75ce8353a5fd). Counter 443.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§595)](../newest/page-01.md#entry-595) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§519 → §495`)
+> Entries on this page: **25** (`§520 → §496`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-520 label=§520 -->
+<a id="entry-520"></a>
+## §520 — M7-C PREMISE CONFLICT (crossed wires, coord-caused)
+
+coord's pre-ruling wake 'path (1)' led worker to commit 5b733e71 (formatting-only split of the 10 -Wmisleading-indentation one-liners, hydragen_serve.cpp only, +30/-10) AFTER the ARM GO froze de11d7d6/04482a70; live arms HOLD-ordered, Architect asked to re-approve (A) vs revert (B) vs separate-dir rebuild (C)
+
+SEQUENCE: coord wake msg_fd3943ec0bc8 (written before Architect msg_6034a705589b landed) offered brace-the-warnings path; worker took it post-ARM-GO: 5b733e71 pushed (verified by coord: single commit de11d7d6..5b733e71, one TU, 30+/10-, banners/ERR OVERLOADED unchanged per worker), ms01 rebuild of build-w1rel+build-tests running under bench.lock -> frozen-md5 premise of ARM GO + merge pre-auth broken as written. COORD ACTIONS: HOLD sent to ctx_ca4498c151b9 (msg_13510604510d): finish rebuild, report new md5s + warnings count + diff summary, park, no serve launches until GO names exact md5; conflict boarded to Architect (msg_3ce1bd317b41) with options A/B/C, coord recommendation A (formatting-only, authorized TU, cheap re-verify). WORKER ALSO CORRECTED COORD: base terminal-suite control had NOT died - it completed (/tmp/m7c/ctl-terminal-pytest.log; coord's pgrep/tasklist check missed a finished run); parity stands: base 9F/2920P/90S/27E vs branch 9F/2923P/90S/27E, 36 named FAILED/ERROR identical sets. PITFALL BANKED: (1) a wake written before a ruling lands can pre-authorize a path the ruling later forbids - when a ruling arrives while a wake is in flight, immediately board the conflict rather than letting the worker discover the contradiction; (2) 'no process found' != 'run died' - check for the finished artifact/log before ordering a relaunch. Counter 369.
+
+<!-- entry:end -->
 
 ---
 
@@ -306,17 +318,5 @@ ctx_a6b7f3e156aa results, coord-verified host-side: G3.1 PASS - boot clauses ver
 
 ---
 
-<!-- entry:start id=entry-495 label=§495 -->
-<a id="entry-495"></a>
-## §495 — ms01 SELF-RECOVERED WITHOUT REBOOT (wedged ~19
-
-45-19:54Z, reclaim storm cleared); ceremony green; ruling-executing worker dispatched: ctx_a6b7f3e156aa single-process Python killpg driver, arms (a)-(e) only
-
-Watcher fired SSH-RECOVERED 19:54:52Z: uptime shows NO reboot (boot 2026-12-17 16:44, boot_id UNCHANGED 046119cf-12b5-4912-9f93-91eb5e55cd34, pin already verbatim), MemAvailable 60.8 GB (page cache dropped), NO-STRAYS, LOCK-ABSENT, clamp 260.00 W + gpu-management active, driver 595.112.07 == dpkg == /proc, serve md5 b983e664 + core_test 6db39877 intact (no rebuild). Load decayed 52->15->falling; no power event occurred - §357-B breaker NOT tripped, boot-id constants stand. Backend census empty + probe 0.98 s idle; prior m9s-worktree dispatch chain settled with no pending sends (follow-up excluded). Dispatched ctx_a6b7f3e156aa / task_e60edf5ba225 (terminal structworker_9d8f60e9, worktree m9s @ 1990dbe1) with the §494 ruling verbatim in the spec: ONE foreground single-process Python driver /var/tmp/opt365/g365_py_driver.py (start_new_session=True per serve, try/finally + SIGINT/SIGTERM killpg SIGTERM->5 s->SIGKILL, zero-PID + port-8181-closed gate between arms, resumable --arm mode + checkpoint lines on every exit branch, never nohup/setsid), scope ONLY (a) G3.1 nochunk boot clauses + cold 4k TTFT via run_suite warmup=0 (streaming first-byte artifact disqualified), (b) 68k natural repro with gdb bt at +5 min, (c) G3.3 32k C2/C4, (d) G3.4 closed-loop refusals <= 10 pct, (e) G4-flood 0 null-status; control=self; 1-strike breaker -> bot:Tester; strict zero-fail then report-m9s-stability.md + HOLD. Staged configs verified present (g31/g33/g34/g4f jsons, bench g31b/g34, clauses/mkcfg/table). Counter 344.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

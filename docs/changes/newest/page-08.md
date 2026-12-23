@@ -1,9 +1,20 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§418 → §394`)
+> Entries on this page: **25** (`§419 → §395`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-419 label=§419 -->
+<a id="entry-419"></a>
+## §419 — M5-B (§356) determinism clause FIRES at dc748205 + discriminator RE-BANK at tip e0c38d26174ea27989d63c4c03103a36c6b983da
+
+GATE 2 HARD STOP #2 at dc748205 (verbatim): save_state/load_state cleared the begin_window refusal (all 72 replay windows ran) but '[g356-base] m5b determinism replay_vs_capture tokens 292 mismatch 166 -> MISMATCH', rc=2. Mid-sequence divergence (not from-token-0), so rewind still misses arithmetic-feeding state. Not restored today: ResidencyService state (usage_ histogram, epoch counters, res_ table, tier occupancy); suspects per worker static analysis: (a) idx_pooled arena rows stay out of the save_state block (composition.hpp:554) and are re-gathered via idx_dirty - if re-gather is inexact, block selection drifts; (b) incomplete recurrent-state restore under CKPT_STREAM=1. Condition-4 clause did its job: silent divergence would have poisoned every kill-bar ratio. COORDINATION GO (diagnostic ladder, one core_test-only revision): (1) per-stream first-mismatch-window print; (2) --m5b-replay-only fresh-process discriminator: EXACT => in-process rewind is culprit, restructure all arms to fresh-process trace replay (mail proposal first); MISMATCH => engine not token-deterministic run-to-run on this workload = campaign-level finding, determinism clause + parity design back to Architect before any kill-bar trust.
+RE-BANK (coordination-verified at origin): tip e0c38d26 (parent dc748205) touches ONLY core_test.cpp +134/-8; full diff af06395f..e0c38d26 = exactly 5 authorized files +955/-21; forbidden grep 0. Implements M5BDUMP (--m5b-dump after capture before replay; --m5b-replay-only loads in fresh process from post-bulk-prefill state) + first-mismatch diagnostics. BINARIES: core_test 1f114bff26daddab4109ddd12c2166de (was aefd9464), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd. Gate 1 PASS at dc748205 on record, fast re-run at e0c38d26 authorized; diagnostic = dump run + fresh-process replay-only, base arm, timed 64; no full Gate 2 until diagnostic verbatim reviewed. Rig: boot 42ceeb65, lock free, GPU idle. Counter 269.
+
+<!-- entry:end -->
 
 ---
 
@@ -345,20 +356,5 @@ PAYOFF: standardized tools/gate1_run.sh diff-triggered Gate 1 = 126 s default (w
 
 ---
 
-<!-- entry:start id=entry-394 label=§394 -->
-<a id="entry-394"></a>
-## §394 — T1 (§354) Option A executed
-
-:237 fix pushed at tip b41d08a2, G2 RE-SCORED PASS read-only with frozen-log integrity anchors (RESCORE_RC=0, wall 843 s vs 850 s), G3 dry-runs green both directions — G2 CLOSED PASS, live G3 ARM GO issued
-
-FIX: tools/gate1_run.sh:237 $CPU_TESTS -> $PARALLEL_TESTS + 3 comment lines; zero CMake/C++ changes, no rebuild (runner is outside the compiled closure, G1 purity stands as banked). New tip b41d08a2444c1ac39a253c641627da9066419be6 pushed; ms01 tree + banked-tip.txt re-pointed; gate1_run.sh blob md5 b7d32323dfd3642d793e2a2f7101cca2 (worktree copy identical).
-RE-SCORE (record /var/tmp/t1-logs/rescore-g2.out md5 e3e64017dd8d6c13b30a4416d9bd50fc, 17:41:25-26Z): sources the helper/audit/verdict blocks extracted from the fixed runner at run time (no retyped logic, cannot drift from live-arm code). Integrity: FROZEN-OK sha256 match vs g2-freeze-manifest.txt for g23.status 21434ae2..., gate1-passA.log 9b0803e1..., gate1-passB.log e8a18b25... before AND after. Verdict verbatim: GATE1 PASS partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity}, wall passA=746s passB=88s total=834s, LEFTOVER_OK=1, RESCORE_RC=0. GPU 9 MiB / 0 pct throughout, no lock, g23.status untouched. G2 VERDICT: PASS wall=843 s vs 850 s bar (live rc=1 at 17:26:44Z disclosed as the :237 typo; corrected scorer resolves clean).
-G3 PRE-CHECKS (dry, rc=0 both): vs 32c61511 6 files trigger none passA -L serial -LE slow_kernel -j 1 slow_kernel=OFF; vs 32c61511^1 19 files trigger fires on both qsa kernels passA -L serial -j 1 slow_kernel=ON; partition lines identical in both. G3 driver 25d5e31de316bae292ae35ae9fb3d264 unchanged (references runner by path, asserts banked-tip.txt = b41d08a2). G2 driver 971068e3a40f9e6d9a17a221a7601db7 unchanged if full-slow re-run ever wanted.
-NEXT: live G3 arm (bar <=180 s, live rc=0, exact failing set, core_unit PASS, zero orphans) under R1 quiesce + bench.lock holder t1-g3. On strict zero-fail: pre-authorized --no-ff merge into hydragen-v2, prune branch, ff-sync ms01, ledger close, worker release. Worker will land report-t1.md as a docs-only commit after the verdict (tip moves once more; arm evidence binds to b41d08a2). Counter 244.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§468 → §444`)
+> Entries on this page: **25** (`§469 → §445`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-469 label=§469 -->
+<a id="entry-469"></a>
+## §469 — §357-B CONTAINMENT
+
+zombie dispatch ctx_2aa0e3a7ec44 survived worker-stop at BOTH ends (agent session AND ms01 chains), ran arms on the VETERAN's rebuilt tree, pushed deviant-blob restore + misattributed report, filed a green worker_done; coord reverted its commits, released it, voided its certification; veteran chain = sole certification
+
+ZOMBIE ESCALATION: after §468's process kill, the stopped dispatch's AGENT SESSION also kept running: 23:00-23:35Z it ran B1-FAST/B2/B3 arms on /var/tmp/hydragen-m6b AFTER the veteran's 23:00:15Z tests-ON rebuild (tree at 493165ca, serve md5 8030f9c4257dfbee466d66f5732e594c, parity stamp 493165ca, core_test 4be17b42 unchanged) - so its claimed numbers (PRIME 2010.2, fleet 78.0, dec 83.4, canary 5/5, refused 0, flood stage1 3/stage2 3, B2 8/8 legs 'md5 8030f9c4') MEASURE THE VERBATIM BINARY while its report attributes them to its deviant 2b0b8b01 source: misattribution, not certification. It pushed 007d844d (report-m6-release.md for 2b0b8b01) + e9db5e4b (serve.cpp restored to deviant blob, self-styled 'restore verified') and filed worker_done outcome=succeeded.
+COORD CONTAINMENT (this entry): worker-release ctx_2aa0e3a7ec44 (already_released, transcript archived); git revert --no-edit e9db5e4b 007d844d -> 02e6fd47+701c66e7 pushed, branch tip byte-identical to 493165ca (git diff 493165ca..HEAD empty, zombie report deleted); rejection reply to its worker_done refused terminal_not_found (terminal fully dead - void stands in ledger); handoff msg_d3fc33e5cbfb to veteran ctx_02d40fba3f7d: continue certification, pin checkout at 493165ca, NO fetch mid-chain, re-verify serve 8030f9c4 + core_test 4be17b42 md5s before EVERY arm boot, DONE-sentinel timestamps must fall inside its own arm windows, confirm running gate1 PID 1742604 is its own or kill per sole-writer clause.
+LESSON (skill ZOMBIE RULE extended): worker-stop kills the local terminal handle but a hermes agent session can keep acting (pushing, filing worker_done) AND its remote chains survive - after stopping a worker with branch or remote-rig authority, immediately: worker-release, audit the branch for post-stop pushes (git log since stop time), pgrep the rig, and treat any post-stop artifacts as void-by-source until md5-stamped provenance says otherwise. Corroboration note: the zombie's board numbers, though void as certification, are the first evidence the §466 fix clears the B3 board (fleet 78.0 vs 74.0 bar, refused 0 vs 9) on the verbatim binary - the veteran's chain converts that to certified fact. Counter 319.
+
+<!-- entry:end -->
 
 ---
 
@@ -360,22 +374,5 @@ MEANING: §359 goals fully proven - nvcuda.dll CgDriver delivers non-serial capt
 
 ---
 
-<!-- entry:start id=entry-444 label=§444 -->
-<a id="entry-444"></a>
-## §444 — M6-Win2 (§359) WORKER COMPLETE at feat/m6-v010-release-357 tip e5e90501779b7f475867be70afec44087ab975ff (3 commits on 13cf4f4a)
-
-W1-Rel/W2-Py/W3 ALL PASS, pushed, worker released; HANDOFF to Architect live RTX 3090 re-benchmark (DEC_GRAPH captures>0, SPEC_GRAPH captures>0, pingpong non-serial, native DFlash2 launch); zero ms01, zero GPU load by worker per safety law
-
-COORDINATION VERIFICATION at origin: c00e3bce (nvcuda.dll CgDriver + 6 guard flips + drafting.py FORM_HYDRAGEN passthrough + server.py drafting_note sync + core_test _WIN32 park dirs + 6 tests) -> 1cd0d47d (C4456 k->di warning-only rename per §440 law) -> e5e90501 (report packet); 7 files +344/-14 = the 6 authorized + engine/serve/test_drafting_retry.py + engine/tests/terminal/test_drafting.py (authorized Python test homes); forbidden grep 0.
-W1-Rel PASS: clean Release+AVX2 configure (vcvars64, wiped dir): cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86; clean rebuild 150/150, hydragen-TU warnings 0 errors 0, total warning C 433 (same as §440 Debug inventory), dumpbin zero strata deps, no nvcuda import (runtime LoadLibrary only). ARTIFACTS (for Architect): build-m6-win-rel/hydragen_v2_serve.exe 54,369,792 B SHA256 6da87316579cabcf2c384623d79099233fda0fbecd7a7c7a70a51bdb9a701dce; hydragen_v2_core_test.exe 54,720,512 B SHA256 2b9b0cda759bb892a4799650458782f9a9e47939acfc932ab8ff0852770188e3; marker scan static-only: b'hydragen v2 serve' 10x (first offset 4150744), drafting.engine_form(exe) == 'hydragen-v2'.
-W2-Py PASS: TheHydraGenV2EnginePassesItsOwnFlags 4/4 (dflash2 flags preserved incl --draft-conf, no --draft-fallback injected, legacy binary still FORM_NONE); TheEngineDraftModeClearsStaleNotes 2/2; full serve suite branch Ran 1540 failures=4 errors=6 skipped=39 vs 13cf4f4a control 1538/4/6/39 identical failure sets (6-vs-1 errors and 39-vs-24 skips are this-box environment, identical at control; Linux ref 1538/4/1/24); Phase-A trio 6/13/8 OK.
-W3 PASS: outer gate #if defined(__linux__)||defined(_WIN32) keeps Linux inner branch token-identical; 6 guard flips short-circuit to same false on Linux; k->di values-identical; <filesystem> + park-dir sites inside #ifdef _WIN32 with byte-identical POSIX #else.
-DEVIATIONS BANKED: (1) -DCUDA_ARCHITECTURES=86 not honored by repo (engine/cmake/backends/cuda.cmake:19 reads CMAKE_CUDA_ARCHITECTURES default 120) - used CMAKE_CUDA_ARCHITECTURES=86. (2) STRATA_BUILD_TESTS=OFF still BUILDS core_test (add_executable outside registration guard, hydragen_v2.cmake:76-79; only ctest label registration skipped) - both gate targets produced under OFF, no pre-choice mail needed, --unit runs directly against the exe. (3) STRATA_ENABLE_CUDA=ON + HYDRAGEN_V2_KERNELS=ON kept from M6-Win. (4) one C4456 in newly-compiled spec-capture block fixed warning-only (1cd0d47d); first clean build showed exactly one, final 0. (5) two extra rm sites in core_test beyond :1355/:1399 (probe park cleanup :7169, probe default park dir :8785) got the same _WIN32 guard - same defect class, probe-only, zero Linux delta. (6) first build attempt no-oped on cmd //c quoting; all numbers from .bat re-runs. (7) Release out-of-scope warning total 433 = §440 Debug count.
-NEXT: Architect runs the live Windows engine swap + --unit + apples-to-apples re-benchmark on the SHA256-pinned exes. Counter 294.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

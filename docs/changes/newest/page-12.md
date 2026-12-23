@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **22** (`§354 → §331m`)
+> Entries on this page: **23** (`§355 → §331m`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-355 label=§355 -->
+<a id="entry-355"></a>
+## 355. 349 Gate 3 re-run banked: ignore_eos fix proven; #606 repeat-guard FAIL; S3 named-change ruling (verbatim)
+
+GATE 3 RE-RUN (g349r2-p3-calib/q429, 22:15:37-22:22:55Z under R1, both arm gates clean, boot id unchanged, zero power-offs): the 353 ignore_eos fix is PROVEN - run-1 defect shape (503-of-512 with produced 505 finish cancel) gone from both arms; q429 fill_200 1.0 with 6/6 at exactly 512 (coordination counted done: 512 lines). ONE binding FAIL: gate3-calib fill_200 0.8333 - admitted request prompt 19474 HTTP 200 with 346/512, boot log names the shipped #606 repetition guard verbatim (repeated one token <|im_start|> 64 times in a row: ended as length, repeat_stop_tokens in strata-model.json, #606), then done: 346 tokens (length, cancel=False); engine tele produced 348 finish cancel (wrapper close). Not capacity (336-A lines identical to run 1, cleared path), not the 349 refusal path (all 42 refusals produced 0 finish error). Rarity: 1/6 calib, 0/6 q429, 0 in run-1 g349-p3 arms, 0 in 348 r6 arms - payload-conditional degeneration. Clause table 52 lines 1 failing; all capacity/structure clauses PASS both arms (0 OOM, starts 1, 0 leaks/400/NaN/IMA, 42 structured 503 Retry-After 1 overloaded, 24 429 admission_full, census refused_bulk 42 refused_sla 0 refused_vram 0, walls 117.2/126.6 s). Packet 5i at a3c1768f, bank-hash record fe75fca9.
+
+S3 RULING (Architect, msg card): Option (b) APPROVED - named-change clone scorer S3, zero-GPU rescore of banked g349r2-p3-* outputs, extending verbatim to Gate 4 g349-auto-flood; Option (c) repeat_stop_tokens=0 REJECTED (shipped #606 guard stays active in measuring arms); Option (a) not taken. VERBATIM S3 CLAUSE TEXT: (1) On closed-loop synthetic random-word flood arms (g349r2-p3-calib, g349r2-p3-q429, and Gate 4 g349-auto-flood), an HTTP 200 response with completion_tokens < max_tokens satisfies the fill_200 clause IF AND ONLY IF the arm's .log.boot carries a shipped #606 repetition-guard termination line (repeat_stop_tokens in strata-model.json, #606) matched 1-to-1 to that request's exact done: N tokens (length, cancel=False) line; every non-#606 HTTP 200 must still satisfy completion_tokens == max_tokens (100 pct exact). (2) Every capacity, integrity, OOM (0), restart (starts == 1), leak (0), HTTP 400 (0), 503/429 mapping, and refused_bulk/refused_vram census clause stays 100 pct strict and unmoved. Banked originals stay untouched with full md5 chain disclosed (S1/S2 clone precedent).
+
+EXECUTION ORDER: (1) 1-field m3c_flood.py edit APPROVED before Gate 4 - parse choices[0].finish_reason from non-streaming HTTP 200 responses, md5 disclosed; (2) zero-GPU S3 clone rescore of banked g349r2-p3-calib/q429; (3) on S3 FULL PASS close Gate 3 and proceed immediately to Gate 4 under R1 (g349-auto-scale, g349-auto-flood, g349-coal); (4) on Gate 4 FULL PASS execute pre-authorized --no-ff merge into hydragen-v2, prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger carrying S3 #606 disclosure + R1 quiesce disclosure + server.py ignore_eos fix verbatim, release worker, report M3-3 scoreboard for M3 certification. Coordination bank-then-arm confirmation precedes the merge. counter 313.
+
+<!-- entry:end -->
 
 ---
 
@@ -2484,5 +2498,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

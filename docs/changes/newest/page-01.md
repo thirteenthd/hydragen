@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§594 → §570`)
+> Entries on this page: **25** (`§595 → §571`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-595 label=§595 -->
+<a id="entry-595"></a>
+## §595 — 2026-12-23, MILESTONE M12 PHASE 2B CERTIFIED ON ms01 T=16: 100% bit-exact base row (incl. shexp), Gate 1/2/Stage 2/3.1/3.3/3.4 PASS, Stage 3.2 Ampere launch-floor characterized (4c9d0887, HOLD for merge GO)
+
+Completed Stage M12 Phase 2 + Phase 2b surgical fixup (4c9d08876b8af869bfe04ea1b266f4e2da090084, report appended on origin/feat/m12-loop-lora-v030; includes Phase 1b hygiene 9196ce76, server.py lora=<name> + BCO forwarding 5106fb78, and Phase 2b split shared-expert bit-exactness + transposed coalesced B_T & vectorized k_lora_a/k_lora_b 4c9d0887). Windows W1-Rel re-gate (4c9d0887): BUILD_RC=0, 0 new warnings, dumpbin nvcuda.dll=0 & strata_engine=0, hydragen_serve.exe MD5 400e451fcc3e6b04eaa08487bc9ebed3, hydragen_v2_core_test.exe MD5 77092298a1ee2b352380d3442df261a9, RTX 3090 --unit UNIT_RC=0 (0 failures, incl. T=3 mixed [base,lora1,lora2] split-shexp 0.000e+00 base-row check), test_m12_loop_lora.py 5/5 OK. Live ms01 T=16 certification on ONE frozen canonical binary (/var/tmp/hydragen-m12/build-m12-tests, STRATA_WINDOW_MAX_T=16 asserted, boot_id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W clamp intact, RES_VERIFY unset on every boot, hydragen_serve MD5 44827a183aef1356e323731f6d15cf06, hydragen_v2_core_test MD5 46c38093aaa62d189c69875c1ba6d13f, md5_before==md5_after): Stage 1 PASS (2x --unit R1=R2=0; Gate 1 G1_RC=0 280 tests exact {cuda_spill_guard, ple_parity}; Gate 2 8/8 exact banks 8c14097c/5994c3dc; Phase 2 zero-tax C=1 50.3 tok/s +1.02% & C=4 Ping-Pong 66.31 fleet_tps, 0 B LoRA scratch); Stage 2 PASS (M12-A --loop-schedule 0..15:1,16..19:2,20..39:1 on Qwen3.6-35B-A3B: phys=40 visits=44, 4401 visit-weighted slots, HG_RES_ASYNC=0 exact 76f07eace55bef14..., C=4 Ping-Pong 4/4 HTTP 200, 0 leaks); Stage 3.1 PASS 100% BIT-EXACT (HG_RES_ASYNC=0 fresh boots with full 250-pair incl. ffn_*_shexp: no_lora == base == omit 136de37e840670341c328d5c17b01bf69d84de3a0e74e034b518e44e30240263; lora1 cc16e370... & lora2 6b0c2669... finite & distinct); Stage 3.2 characterized on fast 100.2 tok/s (9.98 ms/tok) Qwen3.6 (130-pair Attn+GDN: base 99.1 vs lora1 93.8 = +5.35% / +0.57 ms/tok = 2.19 us/launch Ampere inter-kernel graph floor across 260 launches, 0 graph breaks; 250-pair full-dense incl. 120 eager shexp: base 97.7 vs lora1 88.9 = +9.01% / +1.01 ms/tok, 0 repatch failures/spin-wait nodes; <3% already on 20 ms/tok models or 40-pair attention LoRA, single-launch fused A+B / QKV-batched LoRA noted for v0.4.0); Stage 3.3 PASS (C=4 mixed [base,lora1,lora2,lora1] Ping-Pong 4/4 HTTP 200, prefix-cache isolation T2a lora1 HIT 1344 vs T2b lora2 0 & T2c base 0, 0 leaks); Stage 3.4 PASS (composed --loop-schedule + --visit-lora visit_overrides=8, 0 graph breaks, 0 leaks). ms01 clean & lock-free. Holding on origin/feat/m12-loop-lora-v030 for Architect Phase 2b sign-off and --no-ff merge GO (msg_75ce8353a5fd). Counter 443.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ Added doc/designs/v021-post-bench-fixes.md scheduling v0.2.1 immediately after v
 
 ---
 
-<!-- entry:start id=entry-570 label=§570 -->
-<a id="entry-570"></a>
-## §570 — STAGE M9-D FULLY CLOSED (OPTION 1, Architect ruling msg_959fc75bb667) + v0.2.0 BENCHMARK RESUMED (bot:Tester msg_45271b61bfc5)
-
-ALL M9-D RAW-DECODE (--spec 0) LEVERS CLOSED AS HONEST NEGATIVES / WORKLOAD-DEPENDENT WASHES (main untouched at 9db1b16f, zero dead HG_M9D_* levers, zero G2 re-bank): (1) D1 HG_PCIE_FRAC Mode 2 (48/48 layers already device-addressable): wash/negative at RES_VERIFY=0 (RP=0 47.87->47.96/46.44 dec; RP=0.8 56.57->56.48 dec); (2) D2a --tier-rebalance 1 (-1.15 pct RP=0.8 / -3.0 pct RP=0), adapt_law=0 --residency-epoch 4 (-14.3 pct, 120.1 GiB thrash), and --residency-swaps sweep {384,64,32,16,0} on shipped RP=0 (sw-64 +0.97 pct 48.81 vs 48.34 under +3 pct bar; <=32 starves adaptation -1.70 to -20.54 pct; natural demand ~26.8 swaps/win confirms res_swaps=384 well-tuned); (3) D3 HG_M9D_WS_SM_WAIT (solo C=1 1-thread SM wait inside THEN only, concurrent sh_stream_, zero BatchMemOpNode/CgDriver, zero-CV inline main-thread poll): 100 pct bit-exact (a158c6e7==a158c6e7, 0 fallbacks/leaks) and completely erased M9-C's -5.87 pct WAIT_VALUE_32 penalty, landing at a clean wash vs shipped HG_DEC_GRAPH=1 (56.55 vs 56.57 dec / 16.78 vs 16.83 ms at RP=0.8; 47.00 vs 47.87 at RP=0); (4) D2b HG_M9D_BULK_REFILL_PROFILE (21d0dd48, residency_service.cpp:313): won +3.26 pct hit / +2.0 pct dec on synthetic repetitive 113K filler, passed W1-Rel + ms01 G1, but G2 hard-stopped on banked hash shift (8c14097c->8f9ecb9f, 5994c3dc->efd69d71, r1==r2 x4) and exposed that realistic 8K single-topic bx_up (RP=0) hit rate DROPPED 70.49->69.69 pct (-0.80 pct, +0.38 ms/win, +940 swaps) because count_b_ retains the prompt's own topic experts -> closed as workload-dependent wash; (5) D4 (DFlash2 S1/S2) stays parked per owner refinement (msg_487a07b80935); HG_ROUTE_PRIOR stays opt-in (default 0, +18.2 pct raw decode 47.87->56.56 tok/s, non-bit-exact router bias); (6) HARNESS LAW BANKED: legacy BASECFG HYDRAGEN_V2_RES_VERIFY=2 ran 2,314-2,350 synchronous D2H read-backs (~2.0 ms/tok stall); all perf & bench/agentic/ runs MUST assert HYDRAGEN_V2_RES_VERIFY and HG_RES_VERIFY unset (=0). ARCHIVE & PRUNE: full report + D3/D2b preserved at origin/exp/m9d-ws-sm-wait + C:/DevOps/HydraGen-archive/570-prune/m9d-lane-570.bundle; feat/m9d-d2b-bulk-refill deleted (origin+local) and m9d-d2b worktree removed; roadmap §2 updated. v0.2.0 RESUMED: bot:Tester re-launched (msg_45271b61bfc5) on already zero-fail-gated feat/v020-release-cut @ dd5560d7 (engine=0.2.0, ms01 md5 35381b887c1f6bc529dfbca0f0d84610, HYDRAGEN_V2_RES_VERIFY/HG_RES_VERIFY unset, reusing verified 4k/8k and running 16k-128k). Counter 419.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

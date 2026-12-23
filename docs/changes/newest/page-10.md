@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§368 → §380`)
+> Entries on this page: **25** (`§369 → §381`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-369-2 label=§369 -->
+<a id="entry-369-2"></a>
+## §369 — 352 Round-4 harness repairs applied + verified + clause-proved both directions; aggregate re-banked b56606fa; Round-4 ARM GO issued on unchanged 43775f79 binaries
+
+HARNESS (md5s verified by me on the rig): g352_board.sh 3de1eae2 -> 3dc502d57fdc0cf9b64ae0b540df55ea (r4 slugs + agfix case-guard for churn arms); g352_run.sh 475d1089 -> 171c631cb06f6a803aef648f00fccd4a (:304 payload >> -> > truncate); g352_clauses.py 6c8f443a -> b019c8b597df1d7c523ec1895b1c5e49 (r4 slugs; C4-dec bar ctl-2.0 -> ctl-2.5; workload per-sample 18,000 floor -> sum >= 100,000; armC-io fill -> natural-EOS form turn1_ok 6/6 + canary_ok 6/6 + completion>0 6/6 + http_err 0 + timeouts 0 + CHURN-RC 0). Pre-amendment copies archived md5-verified at r1-archive/*.pre-amendment-r4. 20-file aggregate 8456f3c3 -> b56606fabac9ac4ebe61c0df355dedea (validated aggchk recipe). bash -n + py_compile clean.
+PARK: fresh EMPTY park dirs at the live mkcfg root /home/thirteenthd/m2a-park/park-g352r4-{io,churn-io} (worker's disclosed path correction to my directive's literal /var/tmp paths - correct call, the §359 disk rail root is m2a-park); grep proves no r4 arm references the stale park-g352-{io,churn-io}.
+CLAUSE PROOF (scorer law, read-only on R3 records, no GPU spent): CLEAN R3-tail input PASSES all amended Arm C clauses (workload sum 108,146; fill natural-EOS 6/6/6/6/0/0/0; mismatch 0; cross 0; TTFT io p95 1016.4 <= 4174.4; spills 7; restores 5+5; checksum_fails 0); CONTAMINATED full-file input still FAILS loud (18 samples, http_err 4, timeouts 6, mismatch 8, TTFT 900000) - the amended scorer does not mask append contamination. Smoke artifacts quarantined to r1-archive.
+BINARIES UNCHANGED (verified at bank): serve d7f0aa504e333cab88bbfb92ccb01b2d / core_test cf42c29e4363bc1be65276a99e4596b4 at 43775f79. Gates 1-3 Round-3 PASSes stand (§366). ROUND-4 ARM GO issued: fresh g352r4-* Gate 4 board (Arms A/B/C) under R1 quiesce, boot-id 1ff9ca65, md5-verify at lock-take and board end, r4-board archive + MANIFEST.md5 on completion, hard-stop on any binding FAIL, PRE-AUTHORIZED --no-ff merge on strict zero-fail per §368 item (6) - merge executed by Coordination, not the worker.
+
+<!-- entry:end -->
 
 ---
 
@@ -341,25 +354,5 @@ Gate 4 Round-1 board 15:47:37Z on the §380-frozen harness (all seven md5s re-ve
 
 ---
 
-<!-- entry:start id=entry-380 label=§380 -->
-<a id="entry-380"></a>
-## 380. §351 M5-A2: Gate 1 re-run + Gate 3 core + Gate 2 serve parity ALL PASS at tip d8b6e4f0; full harness md5 set banked; ARM GO issued for Gate 3 live smoke and the Gate 4 opt298 board (first acceptance spend)
-
-Chain at feat/m5a2-pingpong-serve-351 tip d8b6e4f047dca68016aaf2dc2ec32dc21eef378f (d0b52fdd -> 2879fc56 §379 fix -> 784a634e print-atomicity -> d8b6e4f0 fflush pair). Binaries: candidate serve e4903460168377e19e1ad83699ba93c4 (N4 BUILD1 assert hard-FAILs on drift from the 2879fc56 value - serve never changed across the two probe-only fixes), core_test 9c52d4629c8a843be975560ea791dbf9; comparator (b8ffec2b buildctl) serve 9b197dfac3a027991cd588cd7525847a + core_test b7298b8e5cece1070e936fb95f435702.
-
-Gate 1 full two-pass re-run PASS (DONE-M5A2-GATE1-RUN 0): partition 48+291=339, CTEST-CLAUSE PASS with failing set exactly {#142 ple_parity, #338 cuda_spill_guard} by registered number/name, UNIT/NM/ENGAGE PASS. The targeted byte-identity re-verdict was attempted first and its clause FAILED with 31 of 266 executables changed while libhydragen_v2_core.a was unchanged and serve relinked byte-identical: the build system relinks every test executable each build and those links are not byte-deterministic. Lesson banked: byte-identity clauses must bind on link inputs (static lib md5 + git blob), not test executables; the pre-registered fallback (full two-pass re-run) executed verbatim, no escalation.
-
-Print-atomicity saga closed: the census-line truncation was a stdout block-buffer boundary collision with the engine's unbuffered fprintf(stderr) storm print (bulk_prefill.cpp:371) landing between split write() calls - not a cross-thread cout race, not engine corruption. Evidence: the cut MOVED between runs (batch_memop_nod -> batch_memop in bf16) and differed between gdns when only the print mechanism changed. The single-fwrite fix (784a634e) was mechanically insufficient (glibc xsputn fills remaining buffer space, flushes mid-block, continues - one fwrite is still multiple write() calls); the fflush(stdout)-before-and-after pair (d8b6e4f0, 9 insertions, same census_line lambda, text/values byte-identical) makes the line one contiguous write. gate3core then fully green: GATE2 0 clause(s) not PASS (core_test parity 14/14 both gdns, 256/256 exact, max_abs_diff 0.000e+00, denominators 256/4) and GATE3 0 clause(s) not PASS, census lines intact verbatim in both gdns (batch_memop_nodes(0x0c) 0 other_nodes 0).
-
-Gate 2 SERVE PARITY PASS (DONE-M5A2-PARITY-LAUNCH 0 at 14:03:48Z, 8 legs, VERDICT PASS): pinned family m_ctl_pin == m_cand0_pin == m_cand1_pin sha256_T 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d byte-identical, matching the banked 8c14097c PASS; unset family all three 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae, matching the banked 5994c3dc PASS; n_T=128 nan=0 errored=[] on every leg, both GPU_TOPK postures. Serve-side pingpong census clause scored read-only (g351_parity_check.py CENSUS-VERDICT PASS rc=0): every candidate arm carries exactly one line, verbatim 'v2 serve pingpong: on=0 min_t=4 windows=0 capture_serial=0 rows_a=0 rows_b=0 hookb_vram_mib=0.0' with graph_b_* all zero - feature OFF allocates nothing and never fires; every ctl arm carries NO pingpong line (b8ffec2b has no such print, correct). THE §351 DESIGN LAW - shipped serve byte-identical with HYDRAGEN_V2_PINGPONG unset - is now measured, not intended.
-
-REPORT-ONLY disclosure (evidence, not a clause): the full-switch leg (SKIP_PROMPT_LOGITS=1 BULK_TAIL=1 RES_ASYNC=1) hashes ctl c9f9a30bb8b8a3aa vs cand 377eb67b929417d4, not byte-equal. Consistent with the banked RES_ASYNC=1 nondeterminism precedent (§349/§350, C4 spread 2.8 pct): the two legs differ exactly along the residency-async axes (expert hit 44410/72.28 pct/swaps 14485 vs 44220/71.97 pct/swaps 14641) while the candidate census shows on=0 windows=0 - the pingpong mechanism never executed on that leg. §377 pins only the pinned and unset families; no clause touched.
-
-Harness md5 set banked (rig-verified by Coordination against the worker disclosure, all 18 exact): g351_board.sh 5e4dd039bc2892411e61f0c616096d3e, g351_build1.sh 8374de2a0ab6afe7606ca8d166a0a517 (N4 serve-identity assert), g351_buildctl.sh 3c45b11bd30b8060d396bdbf1bca8757, g351_clauses.py b08b8058d6ce71165949722a3bd1dd9d (§378 Arm C amendment), g351_gate1.sh 4336325f8bfd95bfb84d49ead158def5, g351_gate1_rescore.sh f23d70949c9e70472a766f49ab908479, g351_gate1_run.sh 9ba1f0eb66fd7c6d3f65bb10bb8d3bbe, g351_gate1_targeted.sh 6b8068a501c23bf6365ac8c9fecf0f4b, g351_gate3_core.sh b2526ff9ec9b9f487476140e9f463786, g351_mkcfg.py a9a8a654c48471b796142c6074e14895, g351_parity.py 1bd71330904ee7f9466106d1fcedd9b4, g351_parity_check.py 9e6928b3cdd64751cf6aadc8a954da67, g351_parity_launch.sh c5ba1527311cbbe50e1c258a3fa834b1 (N6: sentinel prefix case-match - the exact-match bug would have hung a GREEN probe run to the 6 h launcher timeout; FAIL branch untouched), g351_prompts.py 5913aba8621f970c1a5f39f7fd793a6c, g351_quiesce.sh 5853082c1ed636815d5bec7bece7f145, g351_run.sh deba1a7df0244e914a6ae3faf0b03bab, g351_score.py b0dc9f38d195d9c29fd0e364e32cb6bb. ARM GO issued to the §351 worker for the Gate 3 live-serve smoke and the Gate 4 opt298 board (Arms A/B/D per §377, Arm C per §378), R1 quiesce gate before every engine launch, 260 W + 1650 MHz clamp untouched, boot-id breaker armed. This is the first acceptance-board spend of §351. counter 338.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§443 → §419`)
+> Entries on this page: **25** (`§444 → §420`)
 
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-444 label=§444 -->
+<a id="entry-444"></a>
+## §444 — M6-Win2 (§359) WORKER COMPLETE at feat/m6-v010-release-357 tip e5e90501779b7f475867be70afec44087ab975ff (3 commits on 13cf4f4a)
+
+W1-Rel/W2-Py/W3 ALL PASS, pushed, worker released; HANDOFF to Architect live RTX 3090 re-benchmark (DEC_GRAPH captures>0, SPEC_GRAPH captures>0, pingpong non-serial, native DFlash2 launch); zero ms01, zero GPU load by worker per safety law
+
+COORDINATION VERIFICATION at origin: c00e3bce (nvcuda.dll CgDriver + 6 guard flips + drafting.py FORM_HYDRAGEN passthrough + server.py drafting_note sync + core_test _WIN32 park dirs + 6 tests) -> 1cd0d47d (C4456 k->di warning-only rename per §440 law) -> e5e90501 (report packet); 7 files +344/-14 = the 6 authorized + engine/serve/test_drafting_retry.py + engine/tests/terminal/test_drafting.py (authorized Python test homes); forbidden grep 0.
+W1-Rel PASS: clean Release+AVX2 configure (vcvars64, wiped dir): cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86; clean rebuild 150/150, hydragen-TU warnings 0 errors 0, total warning C 433 (same as §440 Debug inventory), dumpbin zero strata deps, no nvcuda import (runtime LoadLibrary only). ARTIFACTS (for Architect): build-m6-win-rel/hydragen_v2_serve.exe 54,369,792 B SHA256 6da87316579cabcf2c384623d79099233fda0fbecd7a7c7a70a51bdb9a701dce; hydragen_v2_core_test.exe 54,720,512 B SHA256 2b9b0cda759bb892a4799650458782f9a9e47939acfc932ab8ff0852770188e3; marker scan static-only: b'hydragen v2 serve' 10x (first offset 4150744), drafting.engine_form(exe) == 'hydragen-v2'.
+W2-Py PASS: TheHydraGenV2EnginePassesItsOwnFlags 4/4 (dflash2 flags preserved incl --draft-conf, no --draft-fallback injected, legacy binary still FORM_NONE); TheEngineDraftModeClearsStaleNotes 2/2; full serve suite branch Ran 1540 failures=4 errors=6 skipped=39 vs 13cf4f4a control 1538/4/6/39 identical failure sets (6-vs-1 errors and 39-vs-24 skips are this-box environment, identical at control; Linux ref 1538/4/1/24); Phase-A trio 6/13/8 OK.
+W3 PASS: outer gate #if defined(__linux__)||defined(_WIN32) keeps Linux inner branch token-identical; 6 guard flips short-circuit to same false on Linux; k->di values-identical; <filesystem> + park-dir sites inside #ifdef _WIN32 with byte-identical POSIX #else.
+DEVIATIONS BANKED: (1) -DCUDA_ARCHITECTURES=86 not honored by repo (engine/cmake/backends/cuda.cmake:19 reads CMAKE_CUDA_ARCHITECTURES default 120) - used CMAKE_CUDA_ARCHITECTURES=86. (2) STRATA_BUILD_TESTS=OFF still BUILDS core_test (add_executable outside registration guard, hydragen_v2.cmake:76-79; only ctest label registration skipped) - both gate targets produced under OFF, no pre-choice mail needed, --unit runs directly against the exe. (3) STRATA_ENABLE_CUDA=ON + HYDRAGEN_V2_KERNELS=ON kept from M6-Win. (4) one C4456 in newly-compiled spec-capture block fixed warning-only (1cd0d47d); first clean build showed exactly one, final 0. (5) two extra rm sites in core_test beyond :1355/:1399 (probe park cleanup :7169, probe default park dir :8785) got the same _WIN32 guard - same defect class, probe-only, zero Linux delta. (6) first build attempt no-oped on cmd //c quoting; all numbers from .bat re-runs. (7) Release out-of-scope warning total 433 = §440 Debug count.
+NEXT: Architect runs the live Windows engine swap + --unit + apples-to-apples re-benchmark on the SHA256-pinned exes. Counter 294.
+
+<!-- entry:end -->
 
 ---
 
@@ -349,16 +366,5 @@ RE-BANK (coordination-verified at origin): a2c1ec1e (parent e0c38d26) touches ON
 
 ---
 
-<!-- entry:start id=entry-419 label=§419 -->
-<a id="entry-419"></a>
-## §419 — M5-B (§356) determinism clause FIRES at dc748205 + discriminator RE-BANK at tip e0c38d26174ea27989d63c4c03103a36c6b983da
-
-GATE 2 HARD STOP #2 at dc748205 (verbatim): save_state/load_state cleared the begin_window refusal (all 72 replay windows ran) but '[g356-base] m5b determinism replay_vs_capture tokens 292 mismatch 166 -> MISMATCH', rc=2. Mid-sequence divergence (not from-token-0), so rewind still misses arithmetic-feeding state. Not restored today: ResidencyService state (usage_ histogram, epoch counters, res_ table, tier occupancy); suspects per worker static analysis: (a) idx_pooled arena rows stay out of the save_state block (composition.hpp:554) and are re-gathered via idx_dirty - if re-gather is inexact, block selection drifts; (b) incomplete recurrent-state restore under CKPT_STREAM=1. Condition-4 clause did its job: silent divergence would have poisoned every kill-bar ratio. COORDINATION GO (diagnostic ladder, one core_test-only revision): (1) per-stream first-mismatch-window print; (2) --m5b-replay-only fresh-process discriminator: EXACT => in-process rewind is culprit, restructure all arms to fresh-process trace replay (mail proposal first); MISMATCH => engine not token-deterministic run-to-run on this workload = campaign-level finding, determinism clause + parity design back to Architect before any kill-bar trust.
-RE-BANK (coordination-verified at origin): tip e0c38d26 (parent dc748205) touches ONLY core_test.cpp +134/-8; full diff af06395f..e0c38d26 = exactly 5 authorized files +955/-21; forbidden grep 0. Implements M5BDUMP (--m5b-dump after capture before replay; --m5b-replay-only loads in fresh process from post-bulk-prefill state) + first-mismatch diagnostics. BINARIES: core_test 1f114bff26daddab4109ddd12c2166de (was aefd9464), serve UNCHANGED 6ea69bc9ecf45197cca9948f6251fcfd. Gate 1 PASS at dc748205 on record, fast re-run at e0c38d26 authorized; diagnostic = dump run + fresh-process replay-only, base arm, timed 64; no full Gate 2 until diagnostic verbatim reviewed. Rig: boot 42ceeb65, lock free, GPU idle. Counter 269.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§595)](page-01.md#entry-595) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
