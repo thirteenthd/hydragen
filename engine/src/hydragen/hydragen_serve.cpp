@@ -705,7 +705,19 @@ struct Engine {
     bool state_io_on = false;
     StateIOService state_io;
     int64_t ck_async_saves = 0;
+    // v0.3.2 U5: throttled zero-sync live runtime census for the Monitor dashboard.
+    double last_live_census_ms = 0.0;
+    bool live_census_dirty = false;
+    int64_t live_census_emits = 0;
 };
+
+// v0.3.2 U5: throttled zero-sync live runtime census helpers (defined below prefix_touch_owner).
+double live_census_interval_ms();
+bool live_census_due(const Engine& E, double min_interval_ms = -1.0);
+void ckpt_live_stats(const Engine& E, int64_t& convs, int64_t& ram_bytes);
+void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t ck_convs, int64_t ck_ram_bytes);
+void emit_runtime_census(Engine& E);
+void maybe_emit_live_census(Engine& E, double min_interval_ms = -1.0, bool force_first = false);
 
 // §351 (351 M5-A2): tier-mutation refresh for the borrowing lane; defined next to run_window_pingpong,
 // declared here so the admission/coalesce/grow-back sites can call it.
@@ -970,6 +982,7 @@ int64_t basin_spill(Engine& E, Slot& r) {
     if (post > E.basin_peak_vram_mib) E.basin_peak_vram_mib = post;
     const int64_t pool = basin_kv_mib(E);
     if (pool > E.basin_pool_kv_mib) E.basin_pool_kv_mib = pool;
+    E.live_census_dirty = true;
     return moved;
 }
 
@@ -1230,6 +1243,7 @@ void ck_drop(Engine& E, uint64_t key, bool spill = false) {
         if (s.ckpt_keep == key) s.ckpt_keep = 0;
         if (s.adopted_key == key) s.adopted_key = 0;   // §336-A: a dead key must leave the adopted marker too
     }
+    E.live_census_dirty = true;
 }
 
 // Give back every boundary one conversation holds.  The budget is priced per conversation, not per entry: at C4
@@ -1639,6 +1653,8 @@ void ck_save(Engine& E, Slot& r, const char* site, char* pre = nullptr, int64_t 
         if (!retired) break;              // everything still held is protected
     }
     ck_trim(E);
+    E.live_census_dirty = true;
+    maybe_emit_live_census(E);
 }
 
 // §332-P0: the prefix-cache levers, all opt-in.  With these keys unset the path below is the shipped path
@@ -1675,6 +1691,154 @@ bool prefix_no_reown() {
 bool prefix_touch_owner() {
     static const bool on = env_bool("HG_PREFIX_TOUCH_OWNER", true);
     return on;
+}
+
+// v0.3.2 U5: throttled zero-sync live runtime census for the Monitor dashboard.
+// HG_LIVE_CENSUS_MS controls the minimum interval between periodic runtime emissions (default 1500 ms;
+// <= 0 disables periodic runtime emission and keeps only the unconditional shutdown census).
+double live_census_interval_ms() {
+    static const double ms = (double) env_i64("HG_LIVE_CENSUS_MS", 1500);
+    return ms;
+}
+
+bool live_census_due(const Engine& E, double min_interval_ms) {
+    const double base = live_census_interval_ms();
+    if (base <= 0.0) return false;
+    const double iv = min_interval_ms > 0.0 ? min_interval_ms : base;
+    return (now_ms() - E.last_live_census_ms) >= iv;
+}
+
+void ckpt_live_stats(const Engine& E, int64_t& convs, int64_t& ram_bytes) {
+    std::unordered_set<int64_t> owners;
+    owners.reserve(E.ckpt.size());
+    ram_bytes = 0;
+    for (const auto& kv : E.ckpt) {
+        owners.insert(kv.second.owner);
+        if (kv.second.block) ram_bytes += kv.second.block_bytes;
+    }
+    convs = (int64_t) owners.size();
+}
+
+void emit_runtime_census(Engine& E, int64_t ck_entries, int64_t ck_pins, int64_t ck_convs, int64_t ck_ram_bytes) {
+    const auto kc = E.kv.census();
+    const int64_t pinned_kv_tokens = ck_pins / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens;
+    const int64_t pinned_kv_bytes = ck_pins * E.geo.page_bytes;
+    std::fprintf(stderr, "hydragen serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
+                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
+                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld "
+                "state_free_blocks %zu state_free_bytes %lld state_blocks_freed %lld "
+                "conversations %lld ckpt_ram_bytes %lld pinned_kv_bytes %lld\n",
+                E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
+                (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries,
+                (long long) E.prefix_pressure,
+                (long long) pinned_kv_tokens,
+                (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
+                (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
+                (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
+                (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
+                (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed,
+                (long long) ck_convs, (long long) ck_ram_bytes, (long long) pinned_kv_bytes);
+    {
+        const auto sio = E.state_io.census();
+        std::fprintf(stderr, "hydragen serve state_io: on=%d host_mib=%lld disk=%d ck_async_saves=%lld "
+                             "ck_save_ms=%.1f spills_host=%lld spills_disk=%lld restores_host=%lld "
+                             "restores_disk=%lld pages_spilled=%lld pages_restored=%lld pages_dedup_host=%lld "
+                             "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
+                             "checksum_fails=%lld leaks=%lld spilled_direct_host=%lld "
+                             "bytes_direct_host_mib=%.1f restored_host_arena=%lld bytes_host_arena_mib=%.1f "
+                             "host_pages_live=%lld host_bytes_live=%lld ram_manifests_live=%lld "
+                             "ram_manifest_bytes_live=%lld\n",
+                     (int) E.state_io_on,
+                     (long long) (E.state_io.config().host_budget_bytes >> 20),
+                     (int) E.state_io.disk_on(),
+                     (long long) E.ck_async_saves,
+                     E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
+                     (long long) sio.spills_host, (long long) sio.spills_disk,
+                     (long long) sio.restores_host, (long long) sio.restores_disk,
+                     (long long) sio.pages_spilled, (long long) sio.pages_restored,
+                     (long long) sio.pages_dedup_host,
+                     sio.bytes_d2h / (1024.0 * 1024.0), sio.bytes_h2d / (1024.0 * 1024.0),
+                     sio.disk_write_bytes / (1024.0 * 1024.0), sio.disk_read_bytes / (1024.0 * 1024.0),
+                     (long long) sio.checksum_fails, (long long) sio.leaks,
+                     (long long) sio.pages_spilled_direct_host,
+                     sio.bytes_direct_host / (1024.0 * 1024.0),
+                     (long long) sio.pages_restored_host_arena,
+                     sio.bytes_host_arena / (1024.0 * 1024.0),
+                     (long long) E.state_io.host_pages_held(),
+                     (long long) E.state_io.host_bytes_held(),
+                     (long long) E.state_io.ram_manifests_held(),
+                     (long long) E.state_io.ram_manifest_bytes_held());
+    }
+    {
+        const auto bk = E.basin.census();
+        std::fprintf(stderr, "hydragen serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
+                             "streams_spilled=%lld pages_spilled=%lld bytes_d2h_mib=%.1f "
+                             "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f pool_kv_mib=%.1f peak_host_kv_mib=%.1f "
+                             "ckpt_refused=%lld copy_fails=%lld slots_live=%lld leaks=%lld "
+                             "hits=%lld dup_avoided=%lld evictions=%lld cached_pages=%lld\n",
+                     (int) E.basin_on, (long long) (bk.host_budget_bytes >> 20),
+                     (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
+                     (long long) bk.streams_spilled, (long long) bk.pages_spilled,
+                     bk.bytes_d2h / (1024.0 * 1024.0),
+                     (double) E.basin_peak_vram_mib, (double) E.basin_pre_kv_mib,
+                     (double) E.basin_pool_kv_mib,
+                     bk.peak_host_bytes / (1024.0 * 1024.0),
+                     (long long) E.basin_ckpt_refused, (long long) E.basin_copy_fail,
+                     (long long) bk.in_use, (long long) bk.leaks,
+                     (long long) bk.hits, (long long) bk.dup_avoided,
+                     (long long) bk.evictions, (long long) bk.cached_pages);
+    }
+    {
+        const auto hc2 = E.mc.host_expert_census();
+        std::fprintf(stderr, "hydragen serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
+                             "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
+                             "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld "
+                             "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld pages_released_mib=%lld\n",
+                     host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
+                     (long long) (hc2.pinned_bytes >> 20),
+                     (int) hc2.complement_pinned, (int) hc2.gguf_mode,
+                     (long long) hc2.ram_reads, (long long) hc2.file_reads,
+                     hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib(),
+                     (long long) hc2.rss_anon_mib, (long long) hc2.rss_file_mib,
+                     (long long) hc2.vm_lck_mib, (long long) hc2.pages_released_mib);
+    }
+    std::fprintf(stderr, "hydragen serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "
+                         "coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld\n",
+                 (long long) E.co_bco_cmds, (long long) E.co_adopted_full, (long long) E.co_dedup_tokens,
+                 (long long) E.co_passes, (long long) E.co_segs, (long long) E.co_rows);
+    std::fprintf(stderr, "hydragen serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f refused_bulk %lld\n",
+                 (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms,
+                 (long long) E.refused_bulk);
+    {
+        const CompositionHook::Census bc =
+            E.hook_b_open ? E.hook_b.census() : CompositionHook::Census{};
+        std::fprintf(stderr, "hydragen serve pingpong: on=%d min_t=%d windows=%lld capture_serial=%lld "
+                             "rows_a=%lld rows_b=%lld hookb_vram_mib=%.1f graph_b_captures=%lld "
+                             "graph_b_replays=%lld graph_b_eager=%lld graph_b_repatch_fail=%lld "
+                             "graph_b_spin=%lld res_refreshes=%lld\n",
+                     (int) E.pingpong, E.pp_min_t, (long long) E.pp_windows,
+                     (long long) E.pp_capture_serial, (long long) E.pp_rows_a,
+                     (long long) E.pp_rows_b, E.hookb_vram_mib,
+                     (long long) bc.captures, (long long) bc.replays,
+                     (long long) bc.eager_fallbacks, (long long) bc.repatch_failures,
+                     (long long) bc.spin_wait_nodes_at_capture, (long long) E.pp_res_refreshes);
+    }
+    std::fflush(stderr);
+}
+
+void emit_runtime_census(Engine& E) {
+    int64_t convs = 0, ram_bytes = 0;
+    ckpt_live_stats(E, convs, ram_bytes);
+    emit_runtime_census(E, (int64_t) E.ckpt.size(), E.ck_pages, convs, ram_bytes);
+    E.last_live_census_ms = now_ms();
+    E.live_census_dirty = false;
+    ++E.live_census_emits;
+}
+
+void maybe_emit_live_census(Engine& E, double min_interval_ms, bool force_first) {
+    const double base = live_census_interval_ms();
+    if (base <= 0.0) return;
+    if (force_first || live_census_due(E, min_interval_ms)) emit_runtime_census(E);
 }
 
 // §334-B3: a natural stop has to name the id that caused it.  Every canary failure in the §334-B2 sweep was a
@@ -2104,6 +2268,8 @@ bool state_io_adopt(Engine& E, Slot& r) {
                      "from_host %lld from_disk %lld\n",
                      (long long) r.id, (long long) r.prompt_tokens, (long long) rs.logical_pages,
                      (long long) r.pos, (long long) rs.from_host_pages, (long long) rs.from_disk_pages);
+    E.live_census_dirty = true;
+    maybe_emit_live_census(E);
     return true;
 }
 
@@ -2344,6 +2510,8 @@ bool ck_adopt(Engine& E, Slot& r) {
     give_back(hybrid_entry ? (size_t) 0 : (size_t) (take * Q));
     ++E.prefix_hits;
     E.prefix_cells += r.pos;
+    E.live_census_dirty = true;
+    maybe_emit_live_census(E);
     return true;
 }
 
@@ -2524,6 +2692,12 @@ void end_slot(Engine& E, Slot& r, const char* finish, bool announce = true) {
                 pp_refresh_b(E);   // §351 refresh point (c): grow-back moved the owner's residency map
             }
         }
+    if (announce) {
+        E.live_census_dirty = true;
+        const double iv = live_census_interval_ms();
+        maybe_emit_live_census(E, iv > 0.0 ? std::min(1000.0, iv) : iv,
+                               E.requests == 1 || E.live_census_emits == 0);
+    }
 }
 
 // ------------------------------------------------------------------ stdin
@@ -2708,7 +2882,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             if (v2_line_may_reply(rq.co)) {
                 std::printf("ERR OVERLOADED interactive sla (ewma=%.1fms > max=%.1fms active=%d)\n",
                             E.dec_ewma_ms, E.sla_max_ms, active_non_hold);
-                std::fflush(stdout); ++E.refused_sla; ++E.refused;
+                std::fflush(stdout); ++E.refused_sla; ++E.refused; E.live_census_dirty = true;
             }
             return true;
         }
@@ -2730,7 +2904,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
                 if (v2_line_may_reply(rq.co)) {
                     std::printf("ERR OVERLOADED vram floor (tier=%lldMiB min=%lldMiB need=%lldMiB)\n",
                                 (long long) (tier_b >> 20), (long long) E.admit_min_tier_mib, (long long) (need_b >> 20));
-                    std::fflush(stdout); ++E.refused_vram; ++E.refused;
+                    std::fflush(stdout); ++E.refused_vram; ++E.refused; E.live_census_dirty = true;
                 }
                 return true;
             }
@@ -2929,7 +3103,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
             trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
             std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
             std::fflush(stdout);
-            ++E.refused; ++E.refused_bulk;
+            ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
             return false;
         }
     }
@@ -2946,7 +3120,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
         std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
                     f_h >> 20, (long long) need_mib);
         std::fflush(stdout);
-        ++E.refused; ++E.refused_bulk;
+        ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 return false;
             }
             const int64_t max_chunk = (std::min<int64_t>(E.o.prefill_chunk, E.hook.bulk_rows()) / pt) * pt;
@@ -3052,7 +3226,7 @@ bool run_bulk_prefill_slot(Engine& E, Slot& r) {
                         std::printf("ERR OVERLOADED bulk headroom (free=%zuMiB need=%lldMiB)\n",
                                     f_k >> 20, (long long) (chunk_kv_mib + 384));
                         std::fflush(stdout);
-                        ++E.refused; ++E.refused_bulk;
+                        ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                         return false;
                     }
                 }
@@ -3488,7 +3662,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
                 trace_in("out ERR OVERLOADED bulk headroom (bulk open)", "");
                 std::printf("ERR OVERLOADED bulk headroom (bulk open)\n");
                 std::fflush(stdout);
-                ++E.refused; ++E.refused_bulk;
+                ++E.refused; ++E.refused_bulk; E.live_census_dirty = true;
                 for (Slot* r : pend) r->co_staged = false;
                 return false;
             }
@@ -5585,13 +5759,13 @@ int main(int argc, char** argv) {
     {
         size_t f0 = 0, t0 = 0;
         cudaMemGetInfo(&f0, &t0);
-        // v0.3.1 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
+        // v0.3.2 release cut: HYDRAGEN_VERSION comes from engine/CMakeLists.txt
         // (add_compile_definitions); the fallback keeps a hand-compiled TU honest to the same figure.  The
         // INFO line is the protocol surface server.py parses (INFO key=value -> self.info, engine= wins for
         // the version at server.py), and the posture keys carry the flipped defaults' engagement into the
         // wrapper and the Monitor without a second census read.
 #ifndef HYDRAGEN_VERSION
-#define HYDRAGEN_VERSION "0.3.1"
+#define HYDRAGEN_VERSION "0.3.2"
 #endif
         const char* draft_mode = (E.draft_on && E.drafter) ? E.drafter->name() : "none";
         const long long co_n = hg_coalesce_prefill_n();
@@ -5630,6 +5804,7 @@ int main(int argc, char** argv) {
     std::thread(reader_loop, std::ref(src)).detach();
     std::mt19937_64 rng(0x9e3779b97f4a7c15ull);
     double last_beat = now_ms();
+    E.last_live_census_ms = last_beat;
 
     while (!g_stop_run) {
         // Is anything decoding?  This decides whether the loop may idle at all.
@@ -5657,6 +5832,11 @@ int main(int argc, char** argv) {
                 end_slot(E, r, "co-stale", false);   // silent: no BGEN was ever answered on this slot
 
         if (!any) {
+            // v0.3.2 U5: settle any burst-deferred runtime census once the engine goes idle.
+            if (E.live_census_dirty && live_census_due(E)) {
+                state_io_reap(E);
+                emit_runtime_census(E);
+            }
             // The heartbeat only prints with nothing in flight: server.py's batch-slot reader treats
             // an unrecognised line as the engine answering out of step, so a BSTAT that landed between
             // a BGEN and its BDONE would fail the request.  Idle is the only safe place for it.
@@ -5744,6 +5924,8 @@ int main(int argc, char** argv) {
                     for (auto& s_r : E.slots)
                         if (s_r.active && s_r.admission_done) s_r.bulk_pause_ms += f3_bulk_wall;
                 }
+                E.live_census_dirty = true;
+                if (live_census_due(E)) emit_runtime_census(E);
             }
             // §347 round 5 (A1, ledger 7499feaf): with the defer guard on, a pass that bulked anything ends
             // here - the shipped fall-through into run_window dripped prompt cells from the slots that were
@@ -5764,6 +5946,8 @@ int main(int argc, char** argv) {
             for (auto& r : E.slots) if (r.active) end_slot(E, r, "error");
             continue;
         }
+        E.live_census_dirty = true;
+        if (live_census_due(E)) emit_runtime_census(E);
     }
 
     for (auto& r : E.slots) if (r.active) end_slot(E, r, "stop");
@@ -5772,6 +5956,8 @@ int main(int argc, char** argv) {
     // cache was holding at close, so snapshot it on the way out.
     const int64_t ck_entries_at_close = (int64_t) E.ckpt.size();
     const int64_t ck_pins_at_close = E.ck_pages;
+    int64_t ck_convs_at_close = 0, ck_ram_bytes_at_close = 0;
+    ckpt_live_stats(E, ck_convs_at_close, ck_ram_bytes_at_close);
     while (!E.ckpt_lru.empty()) ck_drop(E, E.ckpt_lru.front());   // shutdown drain: no future reader, no spill
     E.ckpt.clear();
     // §352 M2-A: the drop-all above may have handed every last boundary to the off-lane tier;
@@ -5806,22 +5992,9 @@ int main(int argc, char** argv) {
                      (long long) ps.takes, (long long) ps.gives, (long long) ps.double_gives,
                      (long long) ps.refused_floor, (long long) ps.refused_budget, (long long) ps.releases);
     }
-    // The conversation cache's own line: a hit is prompt read NOT done, so `cells` over `rows` is the share of
-    // the arm's prompt work the cache carried.  `pinned` is the KV window the cache is holding out of reach of
-    // the running streams, which is the price of those cells.
-    std::fprintf(stderr, "hydragen serve prefix cache: %s hits %lld cells %lld saves %lld evicts %lld entries %lld "
-                "pressure_flushes %lld pinned_kv_tokens %lld kv_slots_held %lld touch %d chunk_save %d no_reown %d "
-                "touch_owner %d depth_trim_unlinks %lld depth_trim_drops %lld state_block_bytes_high %lld "
-                "state_free_blocks %zu state_free_bytes %lld state_blocks_freed %lld\n",
-                E.o.prefix_cache ? "on" : "off", (long long) E.prefix_hits, (long long) E.prefix_cells,
-                (long long) E.prefix_saves, (long long) E.prefix_evicts, (long long) ck_entries_at_close,
-                (long long) E.prefix_pressure,
-                (long long) (ck_pins_at_close / std::max<int64_t>(1, E.n_qsa) * E.geo.page_tokens),
-                (long long) (kc.slots_live + kc.slots_cached_mapped + kc.slots_cached_unmapped),
-                (int) prefix_touch_on_adopt(), (int) prefix_chunk_save(), (int) prefix_no_reown(),
-                (int) prefix_touch_owner(), (long long) E.prefix_trim_unlinks,
-                (long long) E.prefix_trim_drops, (long long) E.ckpt_bytes,
-                (size_t) E.ckpt_free.size(), (long long) E.ckpt_free_bytes, (long long) E.ck_blocks_freed);
+    // v0.3.2 U5: emit the 7 Monitor-scraped census lines via the shared helper so shutdown and live
+    // snapshots carry the exact same schema and field order.
+    emit_runtime_census(E, ck_entries_at_close, ck_pins_at_close, ck_convs_at_close, ck_ram_bytes_at_close);
     // §466 fix 2 telemetry (coord-accepted): printed ONLY when a reclaim fired, so a run that never trips
     // the chunk guard leaves the shipped close surface byte-identical.  stage1/stage2 beside refused_bulk
     // is the before/after census the §466 report requires.
@@ -5829,103 +6002,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "hydragen serve bulk reclaim: stage1 %lld stage2 %lld refused_bulk %lld\n",
                      (long long) E.bulk_reclaim_stage1, (long long) E.bulk_reclaim_stage2,
                      (long long) E.refused_bulk);
-    // §352 M2-A: the StateIOService's own line, printed UNCONDITIONALLY - all zeros when on=0, which is the
-    // shipped posture (Gate 2 pins this line's zeros against the b68aa22b comparator run).  `ck_save_ms` is
-    // the same hot-lane wall the `v2 tele ckpt:` line prices: under the async posture it measures only the
-    // enqueue, because the copy itself runs off-lane on the io stream.
-    {
-        const auto sio = E.state_io.census();
-        std::fprintf(stderr, "hydragen serve state_io: on=%d host_mib=%lld disk=%d ck_async_saves=%lld "
-                             "ck_save_ms=%.1f spills_host=%lld spills_disk=%lld restores_host=%lld "
-                             "restores_disk=%lld pages_spilled=%lld pages_restored=%lld pages_dedup_host=%lld "
-                             "bytes_d2h_mib=%.1f bytes_h2d_mib=%.1f disk_write_mib=%.1f disk_read_mib=%.1f "
-                             "checksum_fails=%lld leaks=%lld spilled_direct_host=%lld "
-                             "bytes_direct_host_mib=%.1f restored_host_arena=%lld bytes_host_arena_mib=%.1f\n",
-                     (int) E.state_io_on,
-                     (long long) (E.state_io.config().host_budget_bytes >> 20),
-                     (int) E.state_io.disk_on(),
-                     (long long) E.ck_async_saves,
-                     E.ck_save_n ? E.ck_save_ms / (double) E.ck_save_n : 0.0,
-                     (long long) sio.spills_host, (long long) sio.spills_disk,
-                     (long long) sio.restores_host, (long long) sio.restores_disk,
-                     (long long) sio.pages_spilled, (long long) sio.pages_restored,
-                     (long long) sio.pages_dedup_host,
-                     sio.bytes_d2h / (1024.0 * 1024.0), sio.bytes_h2d / (1024.0 * 1024.0),
-                     sio.disk_write_bytes / (1024.0 * 1024.0), sio.disk_read_bytes / (1024.0 * 1024.0),
-                     (long long) sio.checksum_fails, (long long) sio.leaks,
-                     // M9-B B3 (HG_M9B_BASIN_HYBRID_RESTORE): the two halves of the hybrid path.  Appended at
-                     // the end so every shipped field keeps its position, and both are 0 with the lever off.
-                     (long long) sio.pages_spilled_direct_host,
-                     sio.bytes_direct_host / (1024.0 * 1024.0),
-                     (long long) sio.pages_restored_host_arena,
-                     sio.bytes_host_arena / (1024.0 * 1024.0));
-    }
-
-    // §353 M2-B BasinKV: the spill's own line, printed UNCONDITIONALLY - all zeros when on=0, the shipped
-    // posture (Gate 2 pins this line's zeros against the 3a5abea0 comparator run).  `peak_vram_kv_mib` is the
-    // ACTIVE-STREAM post-spill KV high-water (Gate 3.3's <= 450 MiB bar, §380 semantics); `pool_kv_mib` is the
-    // whole-pool high-water at the same samples, including idle pinned checkpoints and mapped-cached groups;
-    // `pre_kv_mib` is the all-in-VRAM counterfactual at
-    // the same points, i.e. what the same stream held before any page moved.  `ckpt_refused` counts the
-    // checkpoint saves BasinKV declined over a spilled slot - the price of the spill, printed not hidden.
-    {
-        const auto bk = E.basin.census();
-        std::fprintf(stderr, "hydragen serve basinkv: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
-                             "streams_spilled=%lld pages_spilled=%lld bytes_d2h_mib=%.1f "
-                             "peak_vram_kv_mib=%.1f pre_kv_mib=%.1f pool_kv_mib=%.1f peak_host_kv_mib=%.1f "
-                             "ckpt_refused=%lld copy_fails=%lld slots_live=%lld leaks=%lld "
-                             "hits=%lld dup_avoided=%lld evictions=%lld cached_pages=%lld\n",
-                     (int) E.basin_on, (long long) (bk.host_budget_bytes >> 20),
-                     (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
-                     (long long) bk.streams_spilled, (long long) bk.pages_spilled,
-                     bk.bytes_d2h / (1024.0 * 1024.0),
-                     (double) E.basin_peak_vram_mib, (double) E.basin_pre_kv_mib,
-                     (double) E.basin_pool_kv_mib,
-                     bk.peak_host_bytes / (1024.0 * 1024.0),
-                     (long long) E.basin_ckpt_refused, (long long) E.basin_copy_fail,
-                     (long long) bk.in_use, (long long) bk.leaks,
-                     // M9-B B1 (HG_M9B_BASIN_DEDUP): appended at the END, so every field a shipped parser
-                     // reads keeps its position.  All four are 0 unless the dedup posture was armed.
-                     (long long) bk.hits, (long long) bk.dup_avoided,
-                     (long long) bk.evictions, (long long) bk.cached_pages);
-        std::fflush(stderr);
-    }
-
-    // §355 M2-C: the host expert tier's own line, printed UNCONDITIONALLY - mode=arena with all-zero tier
-    // fields is the shipped posture (the FileExpertSource does not exist there), and Gate 2 pins that shape
-    // against the 5afb601e comparator.  `pinned_mib` is the kHybrid complement's registered prefix.
-    // §400: `peak_rss_mib` stays disclosed (VmHWM is a process-lifetime latch), and the line adds the
-    // LIVE fields - rss_anon (the pinned complement and the arena are anonymous pages), rss_file (the
-    // mapped expert files' touched pages), vm_lck (the page-locked footprint).  This block runs after
-    // the serving work and strictly before E.mc.close(): the sampling law.
-    {
-        const auto hc2 = E.mc.host_expert_census();
-        std::fprintf(stderr, "hydragen serve host_experts: mode=%s pin_budget_mib=%lld pinned_mib=%lld "
-                             "complement_pinned=%d gguf_mode=%d ram_reads=%lld "
-                             "file_reads=%lld file_read_mib=%.1f peak_rss_mib=%lld "
-                             "rss_anon_mib=%lld rss_file_mib=%lld vm_lck_mib=%lld pages_released_mib=%lld\n",
-                     host_expert_mode_name(hc2.mode), (long long) (hc2.pin_budget_bytes >> 20),
-                     (long long) (hc2.pinned_bytes >> 20),
-                     (int) hc2.complement_pinned, (int) hc2.gguf_mode,
-                     (long long) hc2.ram_reads, (long long) hc2.file_reads,
-                     hc2.file_read_bytes / (1024.0 * 1024.0), (long long) process_peak_rss_mib(),
-                     (long long) hc2.rss_anon_mib, (long long) hc2.rss_file_mib,
-                     (long long) hc2.vm_lck_mib, (long long) hc2.pages_released_mib);
-        std::fflush(stderr);
-    }
-
-    // §347 M3-1: the coalesce census.  Every figure is zero unless a BCO line arrived, so the COALESCE=0
-    // parity arm proves its own posture from this line.
-    std::fprintf(stderr, "hydragen serve coalesce: bco_cmds %lld bco_adopted_full %lld coprefill_dedup_tokens %lld "
-                         "coalesce_passes %lld coalesce_segs %lld coalesce_rows %lld\n",
-                 (long long) E.co_bco_cmds, (long long) E.co_adopted_full, (long long) E.co_dedup_tokens,
-                 (long long) E.co_passes, (long long) E.co_segs, (long long) E.co_rows);
-    // §348 M3-2: the admission census, its own line (the existing census formats are untouched).  Zero on
-    // every unset-knob arm; the 4B proof arms read their refusals off this line, and dec_ewma_ms shows
-    // the estimate the SLA predicate was pricing against at the last admission.
-    std::fprintf(stderr, "hydragen serve admit: refused_sla %lld refused_vram %lld dec_ewma_ms %.2f refused_bulk %lld\n",
-                 (long long) E.refused_sla, (long long) E.refused_vram, E.dec_ewma_ms,
-                 (long long) E.refused_bulk);
     // §328: the expert tier's own line.  The census above never carried the hit rate, which is why a decode
     // wall of 140 ms could not be read off a run's log.  `rate` is the share of routed entries the GPU
     // computed from a resident slot; `pool` is the CPU pool's wall, the term the residency exists to shrink.
@@ -5986,27 +6062,7 @@ int main(int argc, char** argv) {
                      (long long) hstats.graph_repatches, (long long) hstats.graph_repatch_failures,
                      (long long) hstats.graph_eager_fallbacks, (long long) hstats.graph_nodes,
                      (long long) hstats.graph_spin_wait_nodes, (long long) hstats.idx_gathers);
-        // §351 (351 M5-A2): the ping-pong's own census line, a SIBLING of the graph line above and never
-        // folded into it, so a PINGPONG=0 run's numbers cannot move.  With the knob off every field prints 0
-        // and hookb_vram_mib prints 0.0 - lane B was never opened and allocated nothing.  `windows` counts the
-        // windows that actually ping-ponged; `capture_serial` the windows that ran serially under the
-        // capture-safety law (one per new lane width, then zero); the graph_b_* fields are hook B's own
-        // census - graph_b_spin and graph_b_eager must be 0 on the live-smoke clause; res_refreshes counts
-        // lane B's residency reloads (the coherence law's visible cost).
-        {
-            const CompositionHook::Census bc =
-                E.hook_b_open ? E.hook_b.census() : CompositionHook::Census{};
-            std::fprintf(stderr, "hydragen serve pingpong: on=%d min_t=%d windows=%lld capture_serial=%lld "
-                                 "rows_a=%lld rows_b=%lld hookb_vram_mib=%.1f graph_b_captures=%lld "
-                                 "graph_b_replays=%lld graph_b_eager=%lld graph_b_repatch_fail=%lld "
-                                 "graph_b_spin=%lld res_refreshes=%lld\n",
-                         (int) E.pingpong, E.pp_min_t, (long long) E.pp_windows,
-                         (long long) E.pp_capture_serial, (long long) E.pp_rows_a,
-                         (long long) E.pp_rows_b, E.hookb_vram_mib,
-                         (long long) bc.captures, (long long) bc.replays,
-                         (long long) bc.eager_fallbacks, (long long) bc.repatch_failures,
-                         (long long) bc.spin_wait_nodes_at_capture, (long long) E.pp_res_refreshes);
-        }
+        // §351 (351 M5-A2): `hydragen serve pingpong:` is emitted via emit_runtime_census() above.
         // §344 M4-3A: the speculative-window graph's own census, a SIBLING of the line above and never folded
         // into it, so a non-spec window's numbers cannot move.  Every field is 0 with SPEC OFF: no spec window
         // exists, so no spec graph is captured, replayed or patched.  `spec_repatches` counts the LAYERS whose

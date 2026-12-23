@@ -487,6 +487,12 @@ void StateIOService::close() {
     if (ring_) { cudaFreeHost(ring_); ring_ = nullptr; }
     if (io_stream_) { cudaStreamDestroy(io_stream_); io_stream_ = nullptr; }
     host_.close();
+    {
+        std::lock_guard<std::mutex> lk(manifest_mu_);
+        manifests_.clear();
+        manifest_lru_.clear();
+        manifest_bytes_held_ = 0;
+    }
     census_.leaks = outstanding_claims_.load();       // must be 0: every temporary claim went back
     if (census_.leaks < 0) census_.leaks = 0;
 }
