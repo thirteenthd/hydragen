@@ -19,6 +19,7 @@
 #include "hydragen/dflash2_drafter.hpp"
 #include "hydragen/dflash2_adapter.hpp"
 #include "hydragen/ngram_suffix_adapter.hpp"
+#include "hydragen/hybrid_drafter_adapter.hpp"
 #include "hydragen/v2_kernels.hpp"
 #include "hydragen/arch_adapter.hpp"    // §364 M10-A: the arch-adapter scaffold ([m10 arch_adapter])
 #include "hydragen/qwen4_exp_adapter.hpp"
@@ -1220,9 +1221,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.2.2): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.0): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.2.2", "HYDRAGEN_VERSION is the v0.2.2 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.0", "HYDRAGEN_VERSION is the v0.3.0 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -7520,6 +7521,513 @@ static void test_m12_loop_lora() {
     OK("M12: LoopedCoreSchedule (Qwen3.6+Qwen4 0.000e+00 decode/bulk/spec), Multi-LoRA T=3 single-graph, Visit-LoRA, GGUF loader, and prefix/coalesce isolation verified");
 }
 
+// ============================================================ [v030 hybrid_and_basinkv]
+// v0.3.0 RC verification:
+//   (1) Adaptive byte-budget BasinKV thresholds across 12 GB, 16 GB, 24 GB, 48 GB, denser 4x QSA visits, and overrides.
+//   (2) M11-C HybridDrafterAdapter: registry, zero-VRAM fallback on --drafter auto geometry mismatch, and end-to-end
+//       tiered n-gram + secondary neural arbitration with dual-transcript sync and 0.000e+00 greedy equivalence on
+//       synthetic Qwen3.6 + Qwen4 GPU models.
+void test_v030_hybrid_and_basinkv() {
+    std::printf("[v030 hybrid_and_basinkv]\n");
+    using namespace hydragen;
+    register_builtin_drafters();
+
+    // ---- (1) Adaptive Byte-Budget BasinKV Thresholds ----
+    {
+        // Flash-Next reference geometry: 12 QSA layers, 71,680 B/page, 64 tok/page => 860,160 B/logical page.
+        std::string gerr;
+        KvPageGeometry fn_geo = KvPageGeometry::for_model(strata::core::kCompiledGeometry, 64, gerr);
+        CHECK(gerr.empty() && fn_geo.n_qsa_layers == 12 && fn_geo.page_bytes == 71680 && fn_geo.page_tokens == 64,
+              "Flash-Next reference KvPageGeometry check: %s", gerr.c_str());
+
+        // 12 GB tier (ms01 12,155 MiB): must reproduce exact certified 16,384 / 24,576.
+        const auto t12 = resolve_basinkv_thresholds(fn_geo, 12155, 131072, 0, 0);
+        CHECK(t12.adaptive && t12.hot_budget_mib == 210 && t12.hot_tokens == 16384 && t12.spill_after == 24576,
+              "12 GB Flash-Next adaptive: got hot=%lld spill=%lld budget=%lld (want 16384/24576/210)",
+              (long long) t12.hot_tokens, (long long) t12.spill_after, (long long) t12.hot_budget_mib);
+
+        // 16 GB tier (16,384 MiB): 336 MiB budget -> 409 pages = 26,176 hot / 613 pages = 39,232 spill.
+        const auto t16 = resolve_basinkv_thresholds(fn_geo, 16384, 131072, 0, 0);
+        CHECK(t16.adaptive && t16.hot_budget_mib == 336 && t16.hot_tokens == 26176 && t16.spill_after == 39232,
+              "16 GB Flash-Next adaptive: got hot=%lld spill=%lld budget=%lld",
+              (long long) t16.hot_tokens, (long long) t16.spill_after, (long long) t16.hot_budget_mib);
+
+        // 24 GB tier (24,576 MiB): 525 MiB budget -> 640 pages = 40,960 hot / 960 pages = 61,440 spill.
+        const auto t24 = resolve_basinkv_thresholds(fn_geo, 24576, 131072, 0, 0);
+        CHECK(t24.adaptive && t24.hot_budget_mib == 525 && t24.hot_tokens == 40960 && t24.spill_after == 61440,
+              "24 GB Flash-Next adaptive: got hot=%lld spill=%lld budget=%lld (want 40960/61440/525)",
+              (long long) t24.hot_tokens, (long long) t24.spill_after, (long long) t24.hot_budget_mib);
+
+        // 48 GB tier (49,152 MiB): scales linearly -> 1,050 MiB budget -> 81,920 / 122,880.
+        const auto t48 = resolve_basinkv_thresholds(fn_geo, 49152, 131072, 0, 0);
+        CHECK(t48.adaptive && t48.hot_budget_mib == 1050 && t48.hot_tokens == 81920 && t48.spill_after == 122880,
+              "48 GB Flash-Next adaptive: got hot=%lld spill=%lld budget=%lld",
+              (long long) t48.hot_tokens, (long long) t48.spill_after, (long long) t48.hot_budget_mib);
+
+        // Denser / looped KV (4x QSA visits = 48 QSA layers on 12 GB): 64 pages = 4,096 hot / 96 pages = 6,144 spill.
+        KvPageGeometry dense_geo = fn_geo;
+        dense_geo.n_qsa_layers = 48;
+        const auto tdense = resolve_basinkv_thresholds(dense_geo, 12155, 131072, 0, 0);
+        CHECK(tdense.adaptive && tdense.hot_tokens == 4096 && tdense.spill_after == 6144,
+              "4x dense QSA adaptive: got hot=%lld spill=%lld (want 4096/6144)",
+              (long long) tdense.hot_tokens, (long long) tdense.spill_after);
+
+        // Explicit HG_BASINKV_HOT_TOKENS / HG_BASINKV_SPILL_AFTER overrides always win verbatim.
+        const auto texp = resolve_basinkv_thresholds(fn_geo, 24576, 131072, 8192, 12288);
+        CHECK(!texp.adaptive && texp.hot_tokens == 8192 && texp.spill_after == 12288,
+              "Explicit override failed: got hot=%lld spill=%lld adaptive=%d",
+              (long long) texp.hot_tokens, (long long) texp.spill_after, (int) texp.adaptive);
+    }
+
+    // ---- (2) HybridDrafterAdapter Registry, Zero-Neural, and --drafter auto Fallback ----
+    {
+        CHECK(DrafterRegistry::instance().has("hybrid") &&
+              DrafterRegistry::instance().has("ngram") &&
+              DrafterRegistry::instance().has("dflash2"),
+              "DrafterRegistry must register hybrid, ngram, and dflash2");
+
+        std::string err;
+        auto hy0 = DrafterRegistry::instance().create("hybrid");
+        CHECK(hy0 != nullptr, "create(hybrid)");
+        DrafterOpenConfig cfg0;
+        cfg0.max_draft = 4;
+        CHECK(hy0->open(cfg0, err), "hybrid zero-neural open: %s", err.c_str());
+        CHECK(hy0->taps().token_only() && hy0->vram_bytes() == 0 && std::string(hy0->name()) == "hybrid",
+              "hybrid zero-neural posture check");
+
+        // Write a tiny valid DF2P v1 header whose hidden dim N=2560 mismatches Qwen3.6 N=2048.
+        const std::filesystem::path tmp_df = std::filesystem::temp_directory_path() / "hydragen_v030_mismatch.df2p";
+        {
+            const std::string idx_json = "{\"N\":2560,\"n_vocab\":151936,\"n_layers\":5,\"tap_layers\":[1,12,23,34,45]}";
+            std::ofstream f(tmp_df, std::ios::binary | std::ios::trunc);
+            const char magic[4] = {'D', 'F', '2', 'P'};
+            const uint32_t ver = 1u;
+            const uint32_t ilen = (uint32_t) idx_json.size();
+            f.write(magic, 4);
+            f.write(reinterpret_cast<const char*>(&ver), 4);
+            f.write(reinterpret_cast<const char*>(&ilen), 4);
+            f.write(idx_json.data(), (std::streamsize) idx_json.size());
+        }
+        RuntimeGeometry q36_rg{};
+        q36_rg.n_embd = 2048;
+        q36_rg.n_layers = 40;
+        DrafterOpenConfig mismatch_cfg;
+        mismatch_cfg.geometry = &q36_rg;
+        mismatch_cfg.model_path = tmp_df.string();
+        mismatch_cfg.max_draft = 4;
+
+        // Explicit --drafter hybrid must fail loudly with 0 B VRAM.
+        {
+            HybridDrafterAdapter hy_strict;
+            mismatch_cfg.allow_neural_fallback = false;
+            std::string merr;
+            CHECK(!hy_strict.open(mismatch_cfg, merr) && hy_strict.vram_bytes() == 0,
+                  "explicit hybrid must refuse mismatched DF2P pack with 0 B VRAM");
+        }
+        // --drafter auto (allow_neural_fallback = true) must fall back cleanly to zero-VRAM ngram.
+        {
+            HybridDrafterAdapter hy_auto;
+            mismatch_cfg.allow_neural_fallback = true;
+            std::string merr;
+            CHECK(hy_auto.open(mismatch_cfg, merr), "auto hybrid fallback failed: %s", merr.c_str());
+            CHECK(!hy_auto.neural_active() && hy_auto.taps().token_only() && hy_auto.vram_bytes() == 0 &&
+                  std::string(hy_auto.name()) == "ngram",
+                  "auto hybrid fallback must report ngram with 0 B VRAM (got name=%s vram=%llu)",
+                  hy_auto.name(), (unsigned long long) hy_auto.vram_bytes());
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmp_df, ec);
+    }
+
+    // ---- (3) End-to-End Tiered Arbitration + Dual-Transcript Sync + 0.000e+00 Greedy Equivalence on GPU ----
+    {
+        struct MockNeuralCounters {
+            int64_t draft_launches = 0;
+            int64_t ctx_syncs = 0;
+            int64_t commit_calls = 0;
+            int64_t last_committed_len = 0;
+            std::vector<int32_t> transcript;
+        };
+
+        class MockNeuralDrafter final : public IDrafterAdapter {
+        public:
+            explicit MockNeuralDrafter(MockNeuralCounters* ctr) : ctr_(ctr) {}
+            const char* name() const override { return "mock_neural"; }
+            TapSpec taps() const override {
+                TapSpec ts;
+                ts.layers = {0};
+                ts.hidden_states = true;
+                ts.max_draft_tokens = 4;
+                ts.supports_async_overlap = true;
+                return ts;
+            }
+            bool open(const DrafterOpenConfig&, std::string&) override { return true; }
+            bool bind_stream(int64_t, std::string&) override { return true; }
+            void unbind_stream(int64_t) override {}
+            bool begin_turn(int64_t, const int32_t* toks, int64_t n, int) override {
+                ctr_->transcript.assign(toks, toks + n);
+                return false;
+            }
+            bool on_window_context(int64_t, const void*, const int32_t*, int64_t n_tokens, int64_t, std::string&, int) override {
+                if (n_tokens > 0) ++ctr_->ctx_syncs;
+                return true;
+            }
+            bool draft_launch(int64_t, const DraftLaunchInput& in, std::string&) override {
+                ++ctr_->draft_launches;
+                staged_.clear();
+                const int64_t k = std::min<int64_t>(in.max_draft > 0 ? in.max_draft : 4, 4);
+                for (int64_t j = 0; j < k; ++j) staged_.push_back((int32_t) ((in.anchor_token + j + 1) % 5));
+                return true;
+            }
+            int64_t draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t out_cap, std::string&) override {
+                const int64_t n = std::min<int64_t>(out_cap, (int64_t) staged_.size());
+                for (int64_t j = 0; j < n; ++j) {
+                    if (out_ids) out_ids[j] = staged_[(size_t) j];
+                    if (out_probs) out_probs[j] = 0.9f;
+                }
+                return n;
+            }
+            void on_commit_rollback(int64_t, int64_t, int64_t, const int32_t* toks, int64_t n_committed,
+                                    int64_t pos_first, int) override {
+                ++ctr_->commit_calls;
+                ctr_->last_committed_len = n_committed;
+                if (toks && n_committed > 0 && pos_first >= 0) {
+                    if ((size_t) pos_first <= ctr_->transcript.size()) {
+                        ctr_->transcript.resize((size_t) pos_first);
+                        ctr_->transcript.insert(ctr_->transcript.end(), toks, toks + n_committed);
+                    }
+                }
+            }
+            SpecCensus census() const override {
+                SpecCensus c;
+                c.rounds = ctr_->draft_launches;
+                c.ctx_rows = ctr_->ctx_syncs;
+                return c;
+            }
+        private:
+            MockNeuralCounters* ctr_;
+            std::vector<int32_t> staged_;
+        };
+
+        const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hydragen_v030_hybrid_gpu";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        std::filesystem::create_directories(tmp, ec);
+
+        for (int fam = 0; fam < 2; ++fam) {
+            const bool is_q36 = (fam == 0);
+            const char* tag = is_q36 ? "qwen36_hybrid" : "qwen4_hybrid";
+            const std::filesystem::path gguf_path = tmp / (std::string(tag) + ".gguf");
+            m10b_synth::CpuModel ref;
+            CHECK(m10b_synth::build_synth_model(gguf_path, is_q36, ref, false, 0, 0, 5),
+                  "%s: build_synth_model", tag);
+
+            std::string err;
+            ModelCore mc;
+            ModelCore::Config mcfg;
+            mcfg.native_shards = {gguf_path.string()};
+            mcfg.threads = 4;
+            mcfg.include_ple_key = false;
+            mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+            CHECK(mc.open(mcfg, err), "%s: mc.open: %s", tag, err.c_str());
+            if (!mc.loaded()) continue;
+            const auto& g = mc.geometry();
+            const RuntimeGeometry rg = mc.runtime_geometry();
+            const int64_t NV = g.n_vocab;
+
+            VramPool pool;
+            CHECK(pool.open(128ll << 20, 0, err), "%s: pool.open: %s", tag, err.c_str());
+            const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+            CHECK(err.empty(), "%s: KvPageGeometry: %s", tag, err.c_str());
+            PagedKvPool kv;
+            CHECK(kv.open(geo, pool, 64, err), "%s: kv.open: %s", tag, err.c_str());
+            StreamStatePool states;
+            CHECK(states.open(g, pool, err, false), "%s: states.open: %s", tag, err.c_str());
+
+            CompositionHook::Config hc;
+            hc.max_cells = 512;
+            hc.gdn_bf16 = false;
+            hc.use_hits = false;
+            hc.residency.enabled = false;
+            hc.pool_threads = 4;
+            hc.native_gguf = gguf_path.string();
+            CompositionHook hook;
+            CHECK(hook.open(mc, kv, states, hc, err), "%s: hook.open: %s", tag, err.c_str());
+            CHECK(hook.enable_taps({0}, err), "%s: enable_taps: %s", tag, err.c_str());
+            WideBatchExecutor ex;
+            std::vector<LayerHook*> hs((size_t) rg.n_layers, &hook);
+            CHECK(ex.open((int) rg.n_layers, hs, err), "%s: ex.open: %s", tag, err.c_str());
+            hook.set_exec_stream(ex.stream());
+
+            auto ensure_page = [&](int64_t sid, int64_t p, std::vector<PageId>& pages) {
+                const int64_t need = (p / geo.page_tokens) + 1;
+                while ((int64_t) pages.size() < need * geo.n_qsa_layers) {
+                    for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) {
+                        const PageId pg = kv.alloc_page((int) qi);
+                        CHECK(pg != kNoPage, "%s: alloc_page", tag);
+                        pages.push_back(pg);
+                    }
+                    CHECK(hook.update_pages(sid, pages, err), "%s: update_pages", tag);
+                }
+            };
+            auto step_one = [&](int64_t sid, int32_t tok, int64_t p, std::vector<PageId>& pages, std::vector<float>& lg) {
+                ensure_page(sid, p, pages);
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = sid; wr.token = tok; wr.pos = p; wr.first = (p == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = p; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window({wr}, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window({wr}, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "%s: step_one: %s", tag, err.c_str());
+                lg.resize((size_t) NV);
+                CHECK(cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "%s: step_one D2H", tag);
+            };
+
+            // Prompt ends with unique token 77 (forces neural fallback first), followed by repeated 0..4 cycles
+            // so HybridDrafterAdapter must exercise BOTH neural fallback AND >=3-token n-gram hits!
+            const std::vector<int32_t> prompt = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 1, 0, 2, 4, 3, 77};
+            const int kGen = 32;
+            std::vector<int32_t> ref_toks;
+            std::vector<std::vector<float>> ref_lgs;
+            {
+                std::vector<PageId> p0;
+                CHECK(hook.bind_stream(0, {}, err), "%s: bind 0", tag);
+                std::vector<float> lg;
+                int64_t pos = 0;
+                for (int32_t t : prompt) step_one(0, t, pos++, p0, lg);
+                int32_t cur = m10b_synth::argmax_f(lg);
+                for (int s = 0; s < kGen; ++s) {
+                    ref_toks.push_back(cur);
+                    ref_lgs.push_back(lg);
+                    if (s + 1 < kGen) {
+                        step_one(0, cur, pos++, p0, lg);
+                        cur = m10b_synth::argmax_f(lg);
+                    }
+                }
+                hook.unbind_stream(0);
+                for (PageId p : p0) kv.release_page(p);
+            }
+
+            MockNeuralCounters ctr;
+            HybridDrafterAdapter hybrid(std::make_unique<MockNeuralDrafter>(&ctr),
+                                        /*min_match_len=*/3, /*skip_min_len=*/4);
+            DrafterOpenConfig hcfg;
+            hcfg.geometry = &rg;
+            hcfg.max_draft = 4;
+            CHECK(hybrid.open(hcfg, err) && hybrid.neural_active(), "%s: hybrid open: %s", tag, err.c_str());
+            CHECK(hybrid.bind_stream(1, err), "%s: hybrid bind_stream", tag);
+            hybrid.begin_turn(1, prompt.data(), (int64_t) prompt.size(), 0);
+
+            std::vector<PageId> p1;
+            CHECK(hook.bind_stream(1, {}, err), "%s: bind 1", tag);
+            std::vector<float> cur_lg;
+            int64_t pos = 0;
+            for (int32_t t : prompt) step_one(1, t, pos++, p1, cur_lg);
+
+            std::vector<int32_t> hy_toks;
+            std::vector<std::vector<float>> hy_lgs;
+            int32_t anchor = m10b_synth::argmax_f(cur_lg);
+            hy_toks.push_back(anchor);
+            hy_lgs.push_back(cur_lg);
+            hybrid.on_commit_rollback(1, 0, 0, &anchor, 1, pos, 0);
+
+            int64_t src_pos = pos - 1;
+            int64_t src_n = 1;
+            while ((int) hy_toks.size() < kGen) {
+                DraftLaunchInput in{};
+                in.dev_tap_row = (const void*) hook.tap_row(0);
+                in.n_new = src_n;
+                in.pos0 = src_pos;
+                in.anchor_token = anchor;
+                in.max_draft = std::min<int64_t>(4, (int64_t) (kGen - (int) hy_toks.size()));
+                in.ring = 0;
+                CHECK(hybrid.draft_launch(1, in, err), "%s: hybrid draft_launch: %s", tag, err.c_str());
+                int32_t dids[8] = {}; float dprobs[8] = {};
+                const int64_t nd = hybrid.draft_finish(1, dids, dprobs, 8, err);
+                CHECK(nd > 0, "%s: hybrid draft_finish expected >0 (got %lld)", tag, (long long) nd);
+                const int64_t into = pos % geo.page_tokens;
+                int kd = (int) std::min<int64_t>(nd, (int64_t) (kGen - (int) hy_toks.size()));
+                if (into != 0 && kd + 1 > (int) (geo.page_tokens - into)) {
+                    kd = std::max(0, (int) (geo.page_tokens - into) - 1);
+                }
+                if (kd < 1) {
+                    step_one(1, anchor, pos, p1, cur_lg);
+                    src_pos = pos; src_n = 1; ++pos;
+                    const int32_t nxt = m10b_synth::argmax_f(cur_lg);
+                    hybrid.on_commit_rollback(1, 0, 0, &nxt, 1, pos, 0);
+                    hy_toks.push_back(nxt);
+                    hy_lgs.push_back(cur_lg);
+                    anchor = nxt;
+                    continue;
+                }
+                ensure_page(1, pos, p1);
+                std::vector<CompositionHook::WindowRow> wrows;
+                for (int j = 0; j <= kd; ++j) {
+                    CompositionHook::WindowRow wr{};
+                    wr.stream_id = 1; wr.token = (j == 0) ? anchor : dids[j - 1];
+                    wr.pos = pos + j; wr.first = false; wr.need_logits = true; wr.speculative = true;
+                    wrows.push_back(wr);
+                }
+                StepRow sr{}; sr.stream_id = 1; sr.tokens = kd + 1; sr.prefix_cells = pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window(wrows, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window(wrows, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "%s: hybrid verify: %s", tag, err.c_str());
+                std::vector<int32_t> emitted;
+                std::vector<std::vector<float>> wlgs((size_t) (kd + 1));
+                int n_keep = kd + 1;
+                for (int j = 0; j <= kd; ++j) {
+                    wlgs[(size_t) j].resize((size_t) NV);
+                    CHECK(cudaMemcpy(wlgs[(size_t) j].data(), hook.logits_row((size_t) j),
+                                     (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "%s: hybrid D2H", tag);
+                    const int32_t t = m10b_synth::argmax_f(wlgs[(size_t) j]);
+                    emitted.push_back(t);
+                    n_keep = j + 1;
+                    if (j < kd && t != dids[j]) break;
+                    if ((int) hy_toks.size() + (int) emitted.size() >= kGen) break;
+                }
+                // Transcript-before-overlap order: reconcile before next round!
+                hybrid.on_commit_rollback(1, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), pos + 1, 0);
+                CHECK(hook.commit_speculative(1, n_keep, ex.stream(), err) &&
+                      cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: hybrid commit", tag);
+                for (int j = 0; j < (int) emitted.size(); ++j) {
+                    hy_toks.push_back(emitted[(size_t) j]);
+                    hy_lgs.push_back(std::move(wlgs[(size_t) j]));
+                }
+                src_pos = pos; src_n = n_keep;
+                pos += n_keep;
+                anchor = emitted.back();
+            }
+
+            float max_diff = 0.0f;
+            int exact_greedy = 0;
+            CHECK(hy_toks.size() == ref_toks.size(), "%s: token count mismatch", tag);
+            for (size_t i = 0; i < ref_toks.size(); ++i) {
+                if (hy_toks[i] == ref_toks[i]) ++exact_greedy;
+                for (size_t j = 0; j < ref_lgs[i].size(); ++j)
+                    max_diff = std::max(max_diff, std::fabs(hy_lgs[i][j] - ref_lgs[i][j]));
+            }
+            const SpecCensus hcen = hybrid.census();
+            CHECK(exact_greedy == kGen && max_diff == 0.0f,
+                  "%s: hybrid vs T=1 greedy=%d/%d max_diff=%.3e (want 0.000e+00)",
+                  tag, exact_greedy, kGen, (double) max_diff);
+            CHECK(hcen.hybrid_neural_rounds > 0 && hcen.hybrid_ngram_rounds > 0 && ctr.ctx_syncs > 0,
+                  "%s: expected both tiers active + neural ctx syncs (ngram=%lld neural=%lld ctx=%lld)",
+                  tag, (long long) hcen.hybrid_ngram_rounds, (long long) hcen.hybrid_neural_rounds,
+                  (long long) ctr.ctx_syncs);
+            CHECK(ctr.transcript.size() == prompt.size() + hy_toks.size(),
+                  "%s: neural transcript drifted (%zu vs %zu)",
+                  tag, ctr.transcript.size(), prompt.size() + hy_toks.size());
+
+            std::printf("  %s: greedy=%d/%d max_diff=%.3e ngram_r=%lld neural_r=%lld ctx_sync=%lld PASS\n",
+                        tag, exact_greedy, kGen, (double) max_diff,
+                        (long long) hcen.hybrid_ngram_rounds, (long long) hcen.hybrid_neural_rounds,
+                        (long long) ctr.ctx_syncs);
+
+            hybrid.unbind_stream(1);
+            hook.unbind_stream(1);
+            for (PageId p : p1) kv.release_page(p);
+            ex.close(); hook.close();
+            CHECK(kv.close() == 0 && pool.leak_count() == 0, "%s: leaks", tag);
+            states.close(); pool.close(); mc.close();
+        }
+        std::filesystem::remove_all(tmp, ec);
+
+        // ---- (4) Two-Threshold First-Token Consensus Unit Proof (3 <= match_len < skip_min=8) ----
+        // Verify:
+        //   (a) Agreeing first token (ngram_ids[0] == neural_ids[0]): accepts full ngram continuation (prob=1.0f),
+        //       hybrid_ngram_rounds == 1, hybrid_neural_rounds == 0, ctx_syncs == 0 (neural graph ran async!).
+        //   (b) Disagreeing first token (ngram_ids[0] != neural_ids[0]): rejects ngram false positive and returns
+        //       neural_ids untouched, hybrid_neural_rounds == 1, hybrid_ngram_rounds == 0, ctx_syncs == 0.
+        {
+            class ScriptedNeuralDrafter final : public IDrafterAdapter {
+            public:
+                ScriptedNeuralDrafter(std::vector<int32_t> reply, int64_t* ctx_syncs, int64_t* launches)
+                    : reply_(std::move(reply)), ctx_syncs_(ctx_syncs), launches_(launches) {}
+                const char* name() const override { return "scripted_neural"; }
+                TapSpec taps() const override {
+                    TapSpec ts; ts.layers = {0}; ts.hidden_states = true; ts.max_draft_tokens = 4;
+                    ts.supports_async_overlap = true; return ts;
+                }
+                bool open(const DrafterOpenConfig&, std::string&) override { return true; }
+                bool bind_stream(int64_t, std::string&) override { return true; }
+                void unbind_stream(int64_t) override {}
+                bool on_window_context(int64_t, const void*, const int32_t*, int64_t n, int64_t, std::string&, int) override {
+                    if (n > 0) ++(*ctx_syncs_);
+                    return true;
+                }
+                bool draft_launch(int64_t, const DraftLaunchInput&, std::string&) override {
+                    ++(*launches_);
+                    return true;
+                }
+                int64_t draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t cap, std::string&) override {
+                    const int64_t n = std::min<int64_t>(cap, (int64_t) reply_.size());
+                    for (int64_t j = 0; j < n; ++j) {
+                        if (out_ids) out_ids[j] = reply_[(size_t) j];
+                        if (out_probs) out_probs[j] = 0.85f;
+                    }
+                    return n;
+                }
+                void on_commit_rollback(int64_t, int64_t, int64_t, const int32_t*, int64_t, int64_t, int) override {}
+                SpecCensus census() const override { return SpecCensus{}; }
+            private:
+                std::vector<int32_t> reply_;
+                int64_t* ctx_syncs_;
+                int64_t* launches_;
+            };
+
+            // Prompt has a 4-token suffix [10, 20, 30, 40] that previously appeared followed by [50, 60, 70, 80].
+            // With min_match=3 and skip_min=8, match_len==4 falls strictly in Tier 2 (Async Neural Consensus).
+            const std::vector<int32_t> cprompt = {1, 2, 10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40};
+            std::string cerr;
+
+            // (a) Consensus AGREE: neural proposes [50, 111, 222] -> ngram_ids[0]==50 == neural_ids[0] -> adopt ngram [50,60,70,80]!
+            {
+                int64_t cs = 0, nl = 0;
+                HybridDrafterAdapter hy(std::make_unique<ScriptedNeuralDrafter>(std::vector<int32_t>{50, 111, 222}, &cs, &nl), 3, 8);
+                DrafterOpenConfig cfg; cfg.max_draft = 4;
+                CHECK(hy.open(cfg, cerr) && hy.bind_stream(0, cerr), "consensus-agree open/bind");
+                hy.begin_turn(0, cprompt.data(), (int64_t) cprompt.size(), 0);
+                DraftLaunchInput in{}; in.dev_tap_row = (const void*) 0x1; in.n_new = 1;
+                in.pos0 = (int64_t) cprompt.size() - 2; in.anchor_token = 40; in.max_draft = 4;
+                CHECK(hy.draft_launch(0, in, cerr), "consensus-agree launch");
+                int32_t got_ids[8] = {}; float got_probs[8] = {};
+                const int64_t nd = hy.draft_finish(0, got_ids, got_probs, 8, cerr);
+                CHECK(nd == 4 && got_ids[0] == 50 && got_ids[1] == 60 && got_ids[2] == 70 && got_ids[3] == 80 &&
+                      got_probs[0] == 1.0f && nl == 1 && cs == 0 &&
+                      hy.ngram_rounds() == 1 && hy.neural_rounds() == 0,
+                      "consensus-agree failed: nd=%lld ids=[%d,%d,%d,%d] nl=%lld cs=%lld ng_r=%lld nn_r=%lld",
+                      (long long) nd, got_ids[0], got_ids[1], got_ids[2], got_ids[3],
+                      (long long) nl, (long long) cs, (long long) hy.ngram_rounds(), (long long) hy.neural_rounds());
+            }
+
+            // (b) Consensus DISAGREE: neural proposes [555, 666, 777] -> ngram_ids[0]==50 != 555 -> keep neural [555,666,777]!
+            {
+                int64_t cs = 0, nl = 0;
+                HybridDrafterAdapter hy(std::make_unique<ScriptedNeuralDrafter>(std::vector<int32_t>{555, 666, 777}, &cs, &nl), 3, 8);
+                DrafterOpenConfig cfg; cfg.max_draft = 4;
+                CHECK(hy.open(cfg, cerr) && hy.bind_stream(0, cerr), "consensus-disagree open/bind");
+                hy.begin_turn(0, cprompt.data(), (int64_t) cprompt.size(), 0);
+                DraftLaunchInput in{}; in.dev_tap_row = (const void*) 0x1; in.n_new = 1;
+                in.pos0 = (int64_t) cprompt.size() - 2; in.anchor_token = 40; in.max_draft = 4;
+                CHECK(hy.draft_launch(0, in, cerr), "consensus-disagree launch");
+                int32_t got_ids[8] = {}; float got_probs[8] = {};
+                const int64_t nd = hy.draft_finish(0, got_ids, got_probs, 8, cerr);
+                CHECK(nd == 3 && got_ids[0] == 555 && got_ids[1] == 666 && got_ids[2] == 777 &&
+                      nl == 1 && cs == 0 && hy.ngram_rounds() == 0 && hy.neural_rounds() == 1,
+                      "consensus-disagree failed: nd=%lld ids=[%d,%d,%d] nl=%lld cs=%lld ng_r=%lld nn_r=%lld",
+                      (long long) nd, got_ids[0], got_ids[1], got_ids[2],
+                      (long long) nl, (long long) cs, (long long) hy.ngram_rounds(), (long long) hy.neural_rounds());
+            }
+        }
+    }
+
+    OK("v0.3.0: adaptive byte-budget BasinKV (12/16/24/48 GB + 4x QSA + override) and M11-C HybridDrafterAdapter (0.000e+00 + two-threshold consensus + auto fallback) verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -7564,6 +8072,7 @@ int unit_tests() {
     test_m10_multimodel_exec();
     test_m11_spec_adapter();
     test_m12_loop_lora();
+    test_v030_hybrid_and_basinkv();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

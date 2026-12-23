@@ -30,6 +30,7 @@
 // Threading: the spill path runs on the serve main lane only (the same lane that seals and pushes tables),
 // so the arena holds no lock and no worker thread.  Nothing else touches it.
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -39,6 +40,61 @@
 #include "hydragen/paged_kv.hpp"
 
 namespace hydragen {
+
+/// Result of resolving adaptive byte-budget BasinKV spillover thresholds (v0.3.0).
+struct AdaptiveBasinThresholds {
+    int64_t hot_tokens = 16384;
+    int64_t spill_after = 24576;
+    int64_t hot_budget_mib = 210;
+    bool adaptive = true;   ///< false when explicit_hot_tokens > 0 or explicit_spill_after > 0
+};
+
+/// Pure byte-budget threshold law for BasinKV (v0.3.0):
+///   - Explicit overrides (> 0) always win verbatim.
+///   - When unset (<= 0), allocates a VRAM-tier per-stream hot KV byte budget (210 MiB on <16 GB,
+///     336 MiB on 16 GB, linear >=525 MiB on >=24 GB) divided by logical page size
+///     (`geo.n_qsa_layers * geo.page_bytes`), with a 1.5x hysteresis band (`spill_after`).
+///   - On 12 GB Qwen3.8-Flash-Next (12 QSA layers * 71,680 B = 860,160 B/page), yields exactly
+///     256 pages = 16,384 hot_tokens and 384 pages = 24,576 spill_after.
+inline AdaptiveBasinThresholds resolve_basinkv_thresholds(const KvPageGeometry& geo,
+                                                          int64_t total_vram_mib,
+                                                          int64_t max_context,
+                                                          int64_t explicit_hot_tokens,
+                                                          int64_t explicit_spill_after) {
+    AdaptiveBasinThresholds out;
+    const int64_t pt = geo.page_tokens > 0 ? geo.page_tokens : 64;
+    int64_t hot_mib = 210;
+    if (total_vram_mib >= 22528) {
+        hot_mib = std::max<int64_t>(525, (total_vram_mib * 525) / 24576);
+    } else if (total_vram_mib >= 15360) {
+        hot_mib = 336;
+    }
+    out.hot_budget_mib = hot_mib;
+
+    const int64_t bytes_per_logical_page = geo.n_qsa_layers * geo.page_bytes;
+    int64_t hot_pages = 256;
+    if (bytes_per_logical_page > 0) {
+        hot_pages = std::max<int64_t>(16, (hot_mib * (1ll << 20)) / bytes_per_logical_page);
+    }
+    const int64_t spill_pages = hot_pages + std::max<int64_t>(8, hot_pages / 2);
+
+    int64_t hot_tok = hot_pages * pt;
+    int64_t spill_tok = spill_pages * pt;
+    if (max_context > 0) {
+        const int64_t max_aligned = (max_context / pt) * pt;
+        if (max_aligned > 0 && hot_tok > max_aligned) hot_tok = max_aligned;
+        if (max_aligned > 0 && spill_tok > max_aligned) spill_tok = max_aligned;
+    }
+
+    const bool has_exp_hot = explicit_hot_tokens > 0;
+    const bool has_exp_spill = explicit_spill_after > 0;
+    out.adaptive = !(has_exp_hot || has_exp_spill);
+    out.hot_tokens = has_exp_hot ? explicit_hot_tokens : hot_tok;
+    out.spill_after = has_exp_spill ? explicit_spill_after : spill_tok;
+    if (out.hot_tokens < pt) out.hot_tokens = pt;
+    if (out.spill_after < 0) out.spill_after = 0;
+    return out;
+}
 
 class BasinKvHostArena {
 public:

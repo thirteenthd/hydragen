@@ -55,9 +55,10 @@ public:
     const char* head_mode() const override { return "none"; }
     SpecCensus census() const override;
 
-    /// Read-only inspection helper for unit tests.
+    /// Read-only inspection helpers (used by HybridDrafterAdapter and unit tests).
     size_t active_stream_count() const { return streams_.size(); }
     int64_t stream_transcript_len(int64_t stream_id) const;
+    int64_t last_match_len(int64_t stream_id) const;
 
 private:
     struct StreamTranscript {
@@ -65,6 +66,7 @@ private:
         int64_t base_pos = 0;
         std::vector<int32_t> staged_ids;
         std::vector<float> staged_probs;
+        int64_t last_match_len = 0;
     };
 
     void append_at(StreamTranscript& st, const int32_t* toks, int64_t count, int64_t pos0);

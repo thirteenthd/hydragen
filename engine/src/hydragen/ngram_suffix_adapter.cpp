@@ -83,6 +83,7 @@ bool NgramSuffixAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tok
     StreamTranscript& st = streams_[stream_id];
     st.staged_ids.clear();
     st.staged_probs.clear();
+    st.last_match_len = 0;
     if (!prompt_tokens || n_tokens <= 0) {
         st.tokens.clear();
         st.base_pos = 0;
@@ -175,6 +176,7 @@ void NgramSuffixAdapter::invalidate_stream(int64_t stream_id) {
         it->second.base_pos = 0;
         it->second.staged_ids.clear();
         it->second.staged_probs.clear();
+        it->second.last_match_len = 0;
     }
     ++ring_invalidations_;
 }
@@ -185,6 +187,7 @@ void NgramSuffixAdapter::invalidate_all() {
         kv.second.base_pos = 0;
         kv.second.staged_ids.clear();
         kv.second.staged_probs.clear();
+        kv.second.last_match_len = 0;
     }
     cached_transcripts_.clear();
     ++ring_invalidations_;
@@ -196,6 +199,7 @@ bool NgramSuffixAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput&
     StreamTranscript& st = streams_[stream_id];
     st.staged_ids.clear();
     st.staged_probs.clear();
+    st.last_match_len = 0;
 
     // Synchronize anchor token at logical position in.pos0 so the suffix ending with anchor_token is present.
     if (in.anchor_token >= 0) {
@@ -241,6 +245,7 @@ bool NgramSuffixAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput&
                     st.staged_ids.push_back(tok);
                     st.staged_probs.push_back(1.0f);
                 }
+                st.last_match_len = (int64_t) n;
                 matched = true;
                 break;
             }
@@ -303,6 +308,11 @@ SpecCensus NgramSuffixAdapter::census() const {
 int64_t NgramSuffixAdapter::stream_transcript_len(int64_t stream_id) const {
     auto it = streams_.find(stream_id);
     return it == streams_.end() ? 0 : (int64_t) it->second.tokens.size();
+}
+
+int64_t NgramSuffixAdapter::last_match_len(int64_t stream_id) const {
+    auto it = streams_.find(stream_id);
+    return it == streams_.end() ? 0 : it->second.last_match_len;
 }
 
 void register_ngram_suffix_drafter() {

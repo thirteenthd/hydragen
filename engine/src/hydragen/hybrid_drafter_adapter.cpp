@@ -1,0 +1,350 @@
+// engine/src/hydragen/hybrid_drafter_adapter.cpp - Tiered HybridDrafterAdapter (M11-C, v0.3.0).
+#include "hydragen/hybrid_drafter_adapter.hpp"
+#include "hydragen/hg_env.hpp"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace hydragen {
+
+HybridDrafterAdapter::HybridDrafterAdapter(std::unique_ptr<IDrafterAdapter> neural_override,
+                                           int64_t min_match_len,
+                                           int64_t skip_min_len)
+    : neural_(std::move(neural_override)),
+      neural_injected_(neural_ != nullptr),
+      min_match_override_(min_match_len),
+      skip_min_override_(skip_min_len) {}
+
+TapSpec HybridDrafterAdapter::taps() const {
+    if (neural_active_ && neural_) return neural_->taps();
+    return ngram_.taps();
+}
+
+bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) {
+    open_ = false;
+    neural_active_ = false;
+    fell_back_to_ngram_ = false;
+    streams_.clear();
+    ngram_rounds_ = 0;
+    neural_rounds_ = 0;
+    proposed_total_ = 0;
+    accepted_total_ = 0;
+
+    if (min_match_override_ > 0) {
+        min_match_len_ = std::max<int64_t>(2, min_match_override_);
+    } else {
+        min_match_len_ = std::max<int64_t>(2, hg_env_i64("HG_HYBRID_NGRAM_MIN_MATCH", 3));
+    }
+    if (skip_min_override_ >= 0) {
+        skip_min_len_ = skip_min_override_;
+    } else {
+        skip_min_len_ = std::max<int64_t>(0, hg_env_i64("HG_HYBRID_NGRAM_SKIP_MIN", 8));
+    }
+
+    if (!ngram_.open(cfg, err)) return false;
+
+    const bool want_neural = neural_injected_ || !cfg.model_path.empty();
+    if (want_neural) {
+        if (!neural_) {
+            neural_ = DrafterRegistry::instance().create("dflash2");
+        }
+        if (!neural_) {
+            if (cfg.allow_neural_fallback) {
+                std::fprintf(stderr, "hydragen serve hybrid: neural drafter unavailable in registry; "
+                                     "falling back to zero-VRAM ngram\n");
+                std::fflush(stderr);
+                fell_back_to_ngram_ = true;
+            } else {
+                err = "hybrid drafter: secondary 'dflash2' drafter is not registered";
+                return false;
+            }
+        } else {
+            std::string nerr;
+            if (neural_->open(cfg, nerr)) {
+                neural_active_ = true;
+            } else if (cfg.allow_neural_fallback) {
+                std::fprintf(stderr, "hydragen serve hybrid: neural drafter incompatible/unavailable (%s); "
+                                     "falling back to zero-VRAM ngram (0 B VRAM)\n", nerr.c_str());
+                std::fflush(stderr);
+                neural_.reset();
+                neural_active_ = false;
+                fell_back_to_ngram_ = true;
+            } else {
+                err = nerr;
+                return false;
+            }
+        }
+    }
+
+    open_ = true;
+    return true;
+}
+
+bool HybridDrafterAdapter::bind_stream(int64_t stream_id, std::string& err) {
+    if (!open_) { err = "hybrid drafter: not open"; return false; }
+    streams_[stream_id] = StreamState{};
+    if (!ngram_.bind_stream(stream_id, err)) return false;
+    if (neural_active_ && neural_) {
+        if (!neural_->bind_stream(stream_id, err)) {
+            ngram_.unbind_stream(stream_id);
+            streams_.erase(stream_id);
+            return false;
+        }
+    }
+    return true;
+}
+
+void HybridDrafterAdapter::unbind_stream(int64_t stream_id) {
+    streams_.erase(stream_id);
+    ngram_.unbind_stream(stream_id);
+    if (neural_active_ && neural_) neural_->unbind_stream(stream_id);
+}
+
+bool HybridDrafterAdapter::begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring) {
+    StreamState& st = streams_[stream_id];
+    st.source = RoundSource::kNone;
+    st.ngram_ids.clear();
+    st.ngram_probs.clear();
+    const bool g_adopted = ngram_.begin_turn(stream_id, prompt_tokens, n_tokens, ring);
+    if (neural_active_ && neural_) {
+        // Return the neural adapter's adoption status so serve never skips prompt tap backfill
+        // when ngram adopted a cached transcript that the neural context ring does not hold.
+        return neural_->begin_turn(stream_id, prompt_tokens, n_tokens, ring);
+    }
+    return g_adopted;
+}
+
+bool HybridDrafterAdapter::on_prefill_taps(int64_t stream_id, const int32_t* token_ids, int64_t n_tokens,
+                                           int64_t pos0, const float* tap_rows, std::string& err, int ring) {
+    if (!ngram_.on_prefill_taps(stream_id, token_ids, n_tokens, pos0, nullptr, err, ring)) return false;
+    if (neural_active_ && neural_) {
+        return neural_->on_prefill_taps(stream_id, token_ids, n_tokens, pos0, tap_rows, err, ring);
+    }
+    return true;
+}
+
+bool HybridDrafterAdapter::on_window_context(int64_t stream_id, const void* dev_tap_rows, const int32_t* token_ids,
+                                             int64_t n_tokens, int64_t pos0, std::string& err, int ring) {
+    if (!ngram_.on_window_context(stream_id, nullptr, token_ids, n_tokens, pos0, err, ring)) return false;
+    if (neural_active_ && neural_) {
+        return neural_->on_window_context(stream_id, dev_tap_rows, token_ids, n_tokens, pos0, err, ring);
+    }
+    return true;
+}
+
+void HybridDrafterAdapter::set_multi_mode(bool multi) {
+    ngram_.set_multi_mode(multi);
+    if (neural_active_ && neural_) neural_->set_multi_mode(multi);
+}
+
+void HybridDrafterAdapter::set_ring_owner(int ring, int64_t stream_id) {
+    ngram_.set_ring_owner(ring, stream_id);
+    if (neural_active_ && neural_) neural_->set_ring_owner(ring, stream_id);
+}
+
+void HybridDrafterAdapter::invalidate_stream(int64_t stream_id) {
+    auto it = streams_.find(stream_id);
+    if (it != streams_.end()) {
+        it->second.source = RoundSource::kNone;
+        it->second.ngram_ids.clear();
+        it->second.ngram_probs.clear();
+    }
+    ngram_.invalidate_stream(stream_id);
+    if (neural_active_ && neural_) neural_->invalidate_stream(stream_id);
+}
+
+void HybridDrafterAdapter::invalidate_all() {
+    for (auto& kv : streams_) {
+        kv.second.source = RoundSource::kNone;
+        kv.second.ngram_ids.clear();
+        kv.second.ngram_probs.clear();
+    }
+    ngram_.invalidate_all();
+    if (neural_active_ && neural_) neural_->invalidate_all();
+}
+
+bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInput& in, std::string& err) {
+    if (!open_) { err = "hybrid drafter: not open"; return false; }
+    StreamState& st = streams_[stream_id];
+    st.source = RoundSource::kNone;
+    st.ngram_ids.clear();
+    st.ngram_probs.clear();
+
+    if (!neural_active_ || !neural_) {
+        if (!ngram_.draft_launch(stream_id, in, err)) return false;
+        int32_t tmp_ids[8] = {};
+        float tmp_probs[8] = {};
+        const int64_t got = ngram_.draft_finish(stream_id, tmp_ids, tmp_probs, 8, err);
+        if (got < 0) return false;
+        st.ngram_ids.assign(tmp_ids, tmp_ids + got);
+        st.ngram_probs.assign(tmp_probs, tmp_probs + got);
+        st.source = RoundSource::kNgram;
+        ++ngram_rounds_;
+        return true;
+    }
+
+    // 1. Always try zero-cost CPU NgramSuffixAdapter first (~2 us).
+    DraftLaunchInput ngram_in = in;
+    ngram_in.dev_tap_row = nullptr;
+    ngram_in.pos0 = (in.dev_tap_row != nullptr) ? (in.pos0 + in.n_new) : in.pos0;
+    ngram_in.n_new = 1;
+    if (!ngram_.draft_launch(stream_id, ngram_in, err)) return false;
+
+    int32_t tmp_ids[8] = {};
+    float tmp_probs[8] = {};
+    const int64_t got_ngram = ngram_.draft_finish(stream_id, tmp_ids, tmp_probs, 8, err);
+    if (got_ngram < 0) return false;
+    const int64_t match_len = ngram_.last_match_len(stream_id);
+
+    // 2. Two-threshold arbitration (M11-C Phase 2b):
+    //    - Tier 1 (Fast Skip): match_len >= skip_min_len_ (default 8) -> unmistakable verbatim block repeat;
+    //      skip neural draft launch and keep neural ring warm via on_window_context.
+    //    - Tier 2 (Async Neural Consensus): min_match_len_ <= match_len < skip_min_len_ (default 3..7) ->
+    //      launch neural drafter asynchronously on cs_ (preserving Fix B overlap, 0 sync stall!) and adopt
+    //      the n-gram continuation in draft_finish ONLY if neural's first token agrees (ngram_ids[0] == neural_ids[0]).
+    //    - Tier 3 (Pure Neural): match_len < min_match_len_ or < 2 drafts -> pure neural round.
+    if (skip_min_len_ > 0 && got_ngram >= 2 && match_len >= skip_min_len_) {
+        if (in.dev_tap_row != nullptr && in.n_new > 0) {
+            if (!neural_->on_window_context(stream_id, in.dev_tap_row, nullptr, in.n_new, in.pos0, err, in.ring)) {
+                return false;
+            }
+        }
+        st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
+        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        st.source = RoundSource::kNgram;
+        ++ngram_rounds_;
+        return true;
+    }
+
+    if (got_ngram >= 2 && match_len >= min_match_len_) {
+        st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
+        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
+        if (!neural_->draft_launch(stream_id, in, err)) {
+            st.ngram_ids.clear();
+            st.ngram_probs.clear();
+            return false;
+        }
+        st.source = RoundSource::kConsensus;
+        return true;
+    }
+
+    // Tier 3 — Pure Neural: clear unused n-gram staged buffers and delegate to neural tier.
+    ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
+    if (!neural_->draft_launch(stream_id, in, err)) return false;
+    st.source = RoundSource::kNeural;
+    ++neural_rounds_;
+    return true;
+}
+
+int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs,
+                                           int64_t out_cap, std::string& err) {
+    if (!open_) { err = "hybrid drafter: not open"; return -1; }
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return 0;
+    StreamState& st = it->second;
+    if (st.source == RoundSource::kConsensus && neural_active_ && neural_) {
+        int32_t n_ids[8] = {};
+        float n_probs[8] = {};
+        const int64_t got_neural = neural_->draft_finish(stream_id, n_ids, n_probs, 8, err);
+        if (got_neural < 0) return -1;
+        if (got_neural >= 1 && !st.ngram_ids.empty() && st.ngram_ids[0] == n_ids[0]) {
+            const int64_t count = std::min<int64_t>(out_cap, (int64_t) st.ngram_ids.size());
+            for (int64_t j = 0; j < count; ++j) {
+                if (out_ids) out_ids[j] = st.ngram_ids[(size_t) j];
+                if (out_probs) out_probs[j] = st.ngram_probs[(size_t) j];
+            }
+            st.source = RoundSource::kNgram;
+            ++ngram_rounds_;
+            return count;
+        }
+        const int64_t count = std::min<int64_t>(out_cap, got_neural);
+        for (int64_t j = 0; j < count; ++j) {
+            if (out_ids) out_ids[j] = n_ids[j];
+            if (out_probs) out_probs[j] = n_probs[j];
+        }
+        st.ngram_ids.clear();
+        st.ngram_probs.clear();
+        st.source = RoundSource::kNeural;
+        ++neural_rounds_;
+        return count;
+    }
+    if (st.source == RoundSource::kNgram) {
+        const int64_t count = std::min<int64_t>(out_cap, (int64_t) st.ngram_ids.size());
+        for (int64_t j = 0; j < count; ++j) {
+            if (out_ids) out_ids[j] = st.ngram_ids[(size_t) j];
+            if (out_probs) out_probs[j] = st.ngram_probs[(size_t) j];
+        }
+        return count;
+    }
+    if (st.source == RoundSource::kNeural && neural_active_ && neural_) {
+        return neural_->draft_finish(stream_id, out_ids, out_probs, out_cap, err);
+    }
+    return 0;
+}
+
+void HybridDrafterAdapter::on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
+                                              const int32_t* committed_tokens, int64_t n_committed,
+                                              int64_t pos_first_emitted, int ring) {
+    proposed_total_ += proposed;
+    accepted_total_ += accepted;
+    auto it = streams_.find(stream_id);
+    const RoundSource src = (it != streams_.end()) ? it->second.source : RoundSource::kNone;
+    if (it != streams_.end()) {
+        it->second.source = RoundSource::kNone;
+        it->second.ngram_ids.clear();
+        it->second.ngram_probs.clear();
+    }
+
+    if (src == RoundSource::kNeural && neural_active_ && neural_) {
+        neural_->on_commit_rollback(stream_id, proposed, accepted, committed_tokens, n_committed,
+                                    pos_first_emitted, ring);
+        ngram_.on_commit_rollback(stream_id, 0, 0, committed_tokens, n_committed,
+                                  pos_first_emitted, ring);
+    } else {
+        ngram_.on_commit_rollback(stream_id, proposed, accepted, committed_tokens, n_committed,
+                                  pos_first_emitted, ring);
+        if (neural_active_ && neural_) {
+            neural_->on_commit_rollback(stream_id, 0, 0, committed_tokens, n_committed,
+                                        pos_first_emitted, ring);
+        }
+    }
+}
+
+uint64_t HybridDrafterAdapter::vram_bytes() const {
+    return (neural_active_ && neural_) ? neural_->vram_bytes() : 0;
+}
+
+const char* HybridDrafterAdapter::head_mode() const {
+    return (neural_active_ && neural_) ? neural_->head_mode() : "none";
+}
+
+SpecCensus HybridDrafterAdapter::census() const {
+    const SpecCensus gc = ngram_.census();
+    if (!neural_active_ || !neural_) {
+        SpecCensus c = gc;
+        c.rounds = ngram_rounds_;
+        c.proposed = proposed_total_;
+        c.accepted = accepted_total_;
+        c.hybrid_ngram_rounds = ngram_rounds_;
+        c.hybrid_neural_rounds = 0;
+        return c;
+    }
+    const SpecCensus nc = neural_->census();
+    SpecCensus c = nc;
+    c.rounds = ngram_rounds_ + neural_rounds_;
+    c.proposed = proposed_total_;
+    c.accepted = accepted_total_;
+    c.ms_draft = gc.ms_draft + nc.ms_draft;
+    c.hybrid_ngram_rounds = ngram_rounds_;
+    c.hybrid_neural_rounds = neural_rounds_;
+    return c;
+}
+
+void register_hybrid_drafter() {
+    DrafterRegistry::instance().register_drafter("hybrid", []() {
+        return std::make_unique<HybridDrafterAdapter>();
+    });
+}
+
+}  // namespace hydragen

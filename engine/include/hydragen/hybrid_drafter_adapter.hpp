@@ -1,0 +1,105 @@
+// engine/include/hydragen/hybrid_drafter_adapter.hpp - Tiered HybridDrafterAdapter (M11-C, v0.3.0).
+//
+// Composes an always-open zero-VRAM NgramSuffixAdapter with an optional secondary neural IDrafterAdapter
+// (Dflash2Adapter when --draft-model is supplied, extensible to future built-in MTP adapters).
+//
+// ZERO-TAX & CUDA-FREE HEADER LAW:
+//   - Includes NO CUDA headers; all device pointers stay opaque via IDrafterAdapter.
+//   - When no neural drafter is armed (empty model_path, or --drafter auto graceful fallback on
+//     incompatible pack geometry), taps().token_only() == true and vram_bytes() == 0.
+#pragma once
+
+#include "hydragen/drafter_adapter.hpp"
+#include "hydragen/ngram_suffix_adapter.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hydragen {
+
+/// Tiered HybridDrafterAdapter (M11-C): tries zero-cost CPU NgramSuffixAdapter first on each round;
+/// falls through to the secondary neural drafter (DFlash2) when no strong n-gram match (>= min_match_len)
+/// exists, while keeping both adapters' transcripts and context rings synchronized across every round.
+class HybridDrafterAdapter final : public IDrafterAdapter {
+public:
+    explicit HybridDrafterAdapter(std::unique_ptr<IDrafterAdapter> neural_override = nullptr,
+                                  int64_t min_match_len = 0,
+                                  int64_t skip_min_len = -1);
+    ~HybridDrafterAdapter() override = default;
+
+    const char* name() const override { return fell_back_to_ngram_ ? "ngram" : "hybrid"; }
+    TapSpec taps() const override;
+
+    using IDrafterAdapter::open;
+    bool open(const DrafterOpenConfig& cfg, std::string& err) override;
+
+    bool bind_stream(int64_t stream_id, std::string& err) override;
+    void unbind_stream(int64_t stream_id) override;
+
+    bool begin_turn(int64_t stream_id, const int32_t* prompt_tokens, int64_t n_tokens, int ring = 0) override;
+
+    bool on_prefill_taps(int64_t stream_id, const int32_t* token_ids, int64_t n_tokens, int64_t pos0,
+                         const float* tap_rows, std::string& err, int ring = 0) override;
+
+    bool on_window_context(int64_t stream_id, const void* dev_tap_rows, const int32_t* token_ids,
+                           int64_t n_tokens, int64_t pos0, std::string& err, int ring = 0) override;
+
+    void set_multi_mode(bool multi) override;
+    void set_ring_owner(int ring, int64_t stream_id) override;
+    void invalidate_stream(int64_t stream_id) override;
+    void invalidate_all() override;
+
+    bool draft_launch(int64_t stream_id, const DraftLaunchInput& in, std::string& err) override;
+    int64_t draft_finish(int64_t stream_id, int32_t* out_ids, float* out_probs, int64_t out_cap,
+                         std::string& err) override;
+
+    void on_commit_rollback(int64_t stream_id, int64_t proposed, int64_t accepted,
+                            const int32_t* committed_tokens, int64_t n_committed,
+                            int64_t pos_first_emitted, int ring = 0) override;
+
+    uint64_t vram_bytes() const override;
+    const char* head_mode() const override;
+    SpecCensus census() const override;
+
+    /// Inspection helpers for serve banner and unit tests.
+    bool neural_active() const { return neural_active_; }
+    const char* neural_name() const { return (neural_active_ && neural_) ? neural_->name() : "none"; }
+    int64_t min_match_len() const { return min_match_len_; }
+    int64_t skip_min_len() const { return skip_min_len_; }
+    int64_t ngram_rounds() const { return ngram_rounds_; }
+    int64_t neural_rounds() const { return neural_rounds_; }
+
+private:
+    enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2, kConsensus = 3 };
+
+    struct StreamState {
+        RoundSource source = RoundSource::kNone;
+        std::vector<int32_t> ngram_ids;
+        std::vector<float> ngram_probs;
+    };
+
+    NgramSuffixAdapter ngram_;
+    std::unique_ptr<IDrafterAdapter> neural_;
+    bool neural_injected_ = false;
+    bool neural_active_ = false;
+    bool fell_back_to_ngram_ = false;
+    bool open_ = false;
+    int64_t min_match_len_ = 3;
+    int64_t min_match_override_ = 0;
+    int64_t skip_min_len_ = 8;
+    int64_t skip_min_override_ = -1;
+
+    std::unordered_map<int64_t, StreamState> streams_;
+    int64_t ngram_rounds_ = 0;
+    int64_t neural_rounds_ = 0;
+    int64_t proposed_total_ = 0;
+    int64_t accepted_total_ = 0;
+};
+
+/// Registers "hybrid" with DrafterRegistry::instance().
+void register_hybrid_drafter();
+
+}  // namespace hydragen
