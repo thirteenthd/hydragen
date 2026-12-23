@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§592 → §568`)
+> Entries on this page: **25** (`§593 → §569`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-593 label=§593 -->
+<a id="entry-593"></a>
+## §593 — 2026-12-23, MILESTONE M11 COMPLETE: Stage M11 merged --no-ff to main (0bff5e3a), lane pruned, and Milestone M12 (M12-A + M12-B) kicked off (Architect handoff msg_38aa7432f8ab)
+
+Merged origin/feat/m11-spec-adapter-v030 (1d72d800a318ffea91eb5749d9b1f5c29dcf2bba, code pin fa7ee185b19b6363a9914c3d80dcb1ac4a8f1091, Linux T=16 hydragen_serve MD5 2aacd6d230ec0f9dcec029290530d47d, Win W1-Rel MD5 161806BB6B8A7D281B8367A186F41382) --no-ff onto main @ 0bff5e3a95bc04daa41df4eed0a83dd9cf3bf904 and pushed origin/main (no release tag yet — v0.3.0 tags after M12). Fast-forwarded ms01 ~/hydragen-sync180 to 0bff5e3a and removed /var/tmp/hydragen-m11 (df / 47% / 50G free; /home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22,853,663,008 B retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m11-spec-adapter-v030 to C:/DevOps/HydraGen-archive/593-prune/m11-spec-adapter-593.bundle (52,416 B, git bundle verify OK) and pruned m11 worktree + local/origin branch. Milestone M11 (IDrafterAdapter, ISpecScheduler, Dflash2Adapter S1+S2, zero-VRAM NgramSuffixAdapter +58.6%..+141.8% up to 251.90 dec_tps on real Qwen3.6-35B-A3B with 0 MiB VRAM & 3/3 byte-exact parity) is COMPLETE. Cut feat/m12-loop-lora-v030 from 0bff5e3a (worktree C:/DevOps/HydraGen/m12) for Milestone M12 (M12-A ILayerSchedule + M12-B ILoraAdapter) Phase 1 offline implementation. Counter 441.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ HALT & PARK: (1) Sent urgent STOP (msg_ea6938fdd4d9) to bot:Tester to halt the m
 
 ---
 
-<!-- entry:start id=entry-568 label=§568 -->
-<a id="entry-568"></a>
-## §568 — M9-C CLOSED AS HONEST NEGATIVE & ARCHIVED + v0.2.0 RELEASE CUT STARTED (Architect ruling msg_454a8780c91a)
-
-M9-C CLOSEOUT: feat/m9c-cond-graph-v020-375 tip 1d5fb11a pushed to origin/exp/m9c-cond-graph; archive bundle C:/DevOps/HydraGen-archive/568-prune/m9c-lane-568.bundle (33,852 B); feat/m9c-cond-graph-v020-375 deleted origin+local and m9c worktree removed; main untouched at 9db1b16f (zero dead lever code on main); doc/designs/v020-throughput-roadmap.md §2 updated with M9-C Closed Negative + 0.69 ms (3.6 pct) Amdahl law + post-v0.2.0 v0.2.1 decode-polish heads-up (D1 bulk_close refill, D2 entropy tier-rebalance/pool locality, D3 S1+S2 under HG_RES_ASYNC=0). v0.2.0 RELEASE CUT: branch feat/v020-release-cut cut from main @ 9db1b16f in worktree v020; bumping HYDRAGEN_VERSION 0.1.1 -> 0.2.0 (engine/CMakeLists.txt:38, hydragen_serve.cpp:5302, hydragen_v2_core_test.cpp:1204; STRATA_VERSION untouched) + refreshing docs/TUNING.md and docs/ARCHITECTURE.md for v0.2.0 shipped defaults, followed by Windows W1-Rel + serve/terminal parity and ms01 T=16 RC build + G1 + G2 -> bot:Tester 4K-128K benchmark board -> HOLD for final release review before --no-ff merge & annotated v0.2.0 tag. Counter 417.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

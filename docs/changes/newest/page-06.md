@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§466 → §442`)
+> Entries on this page: **25** (`§467 → §443`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-467 label=§467 -->
+<a id="entry-467"></a>
+## §467 — §357-B STAGE 3 DOUBLE-DISPATCH INCIDENT (coord error, corrected)
+
+FIX GO handoff to settled ctx_903f0cced379 DID spawn a late follow-up ctx_02d40fba3f7d on the original terminal acacd477 (handedOnTo never appeared; inbox check at +65 s showed no card), so a fresh dispatch ctx_2aa0e3a7ec44 was also started on the SAME worktree C:/DevOps/HydraGen/m6 - two workers editing hydragen_v2_serve.cpp concurrently
+
+TIMELINE: follow-up worker source-verified every §466-cited site (all match) and applied its Fix 1 ~21:45Z; fresh worker's patch landed over it 21:47:50Z (66+/9-); follow-up's second patch failed to match and it HALTED + escalated (msg_6956c716383e) rather than fighting the concurrent writer - exemplary discipline. Fresh worker had committed 2b0b8b01 '[Engine] §466 FIX GO...' and PUSHED to origin/feat/m6-v010-release-357 (branch tip moved off fe0012dc) plus left a premature untracked report-m6-release.md before the stop. Deviations in 2b0b8b01 vs §466 wording: guard placed AFTER v2_pf_borrow_want_open (ruling says BEFORE; §347 round-7 lesson supports ruling: fit want_open inside PF_BORROW envelope from live tier bytes AFTER payment, matching coalesce block order) and kv_need min(want_open, need+pt+rem) vs ruling min(want_open, need+rem); plus additive bulk_reclaim_stage1/stage2 counters + 'v2 serve bulk reclaim:' close line.
+RECOVERY (ruling msg_d346281b2391): fresh worker stopped+released (zero ms01 contact); premature report moved to coord scratch; worktree verified clean; follow-up ctx_02d40fba3f7d ruled SOLE WRITER with option (2): git revert --no-edit 2b0b8b01 (no history rewrite), then its own §466-verbatim implementation as a new [Engine] commit, push both; additive reclaim counters ACCEPTED (note in report); build-m6-win-rel must be WIPED and rebuilt from scratch (foreign binaries from deviating source may exist); full Stage-3 protocol unchanged (tests-ON rebuild, append-only md5 bank, kernel/prefill lib-unchanged proof, B1-fast, B2 full 4-leg, B3 all 5 arms §438 verbatim, report only on strict zero-fail, HOLD for coord merge/tag). Wake-path law refined AGAIN: handedOnTo field and even inbox checks can BOTH miss a late-spawned follow-up - after any send to a settled dispatch, a fresh worker-start on the same worktree is UNSAFE until the old terminal's follow-up is positively excluded (terminalState=released at send time is the reliable tell: spawn only happens while terminal active). Counter 317.
+
+<!-- entry:end -->
 
 ---
 
@@ -368,19 +381,5 @@ GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.
 
 ---
 
-<!-- entry:start id=entry-442 label=§442 -->
-<a id="entry-442"></a>
-## §442 — M6-Win (§358) CLOSED
-
-Architect ACCEPTS stage COMPLETE on feat/m6-v010-release-357 @ 13cf4f4a; W2 ruled PASS-with-disclosure; Windows unit smoke folds into M6-B1 on ms01; worker released; feat branch stays unmerged; stand by for OWNER GO on Phase B (B1-B3) once ms01 hardware repaired
-
-ARCHITECT RULINGS (on §441 review board): (1) W2 banner sub-gate ACCEPTED as PASS-with-disclosure - worker 100 pct right to refuse --version under the Linux-parity invariant; verified serve.exe loads all Windows/CUDA DLLs, enters main, parses args, exits clean rc=2 'ERR --pack and --native are required'; cross-platform --version DEFERRED to v0.2.0. (2) Windows core_test --unit smoke: primary unit/suite certification FOLDED into M6-B1 on ms01 (authoritative Linux release gate); Windows --unit recorded as OPTIONAL idle-GPU smoke on this box only when 127.0.0.1:8080 is not holding ~23 GiB - never disrupt the local backend to chase a unit test.
-FINAL GATE STATE: W1 PASS per §440 (150/150 edges, zero errors, zero warnings across engine/{include,src}/hydragen/* TUs, 433 out-of-scope legacy warnings verbatim in report §3, zero strata_engine by build-graph + dumpbin); W2 PASS-with-disclosure (launchability verified, VRAM guardrail respected); W3 PASS (13 files +400/-80 authorized, forbidden grep 0, strictly _WIN32-guarded or warning-only incl two C4473 printf fixes in core_test, Python 6/13/8 OK).
-STATE AFTER CLOSE: feat/m6-v010-release-357 unmerged at 13cf4f4a (hydragen-v2 untouched at af06395f); worker chain ctx_49bb6a99fad3 -> ctx_3daced16948d -> ctx_93d4bcc02cc2 released (all succeeded; Orca auto-continuations of the same terminal, no foreign dispatch); build tree C:/DevOps/HydraGen/build-m6-win retained (untracked) for reuse; worktree m6 retained. Phase B (M6-B1/B2/B3 per §438) HELD until owner confirms ms01 hardware repaired. Counter 292.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

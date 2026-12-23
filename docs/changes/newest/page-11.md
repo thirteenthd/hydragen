@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 11 of 12)
 
-> Entries on this page: **25** (`§377 → §353`)
+> Entries on this page: **25** (`§378 → §354`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-378 label=§378 -->
+<a id="entry-378"></a>
+## §378 — 351 PRE-ARM AMENDMENT (Architect, option (a) APPROVED, scoped to Arm C ONLY; Arms A/B/D keep canary 5/5 unchanged). Banked verbatim on dev B
+
+EFORE ARM GO per pre-registration law; §377 text left unedited, this entry supersedes ONLY the Arm C integrity clause for scoring. Defect: §377 Arm C bound canary 21/21 but the g349-auto-scale reference posture logged own_canary_t4 9/21 (/var/tmp/opt349/traces-g349r2-coal-fix.jsonl) and §349 bound cross_leaks == 0, never the self-recall ratio; §331 ruled the canary self-recall count not an integrity signal (4/5 echo-miss: coherent text, cross_leaks 0, checksum clean and load-bearing) and §332 held 4/5 + cross_leaks 0 as PASS. The bench canary is a model-side own-recall ratio; as written Arm C would hard-stop on a metric the reference posture itself never met (same class as the §350 75 pct hit floor re-anchored at §371). Caught pre-arm by the §351 worker; zero GPU acceptance spend at amendment time. VERBATIM AMENDMENT TO LEDGER SECTION 377 (GATE 4 ARM C INTEGRITY CLAUSE):
+
+- Arm C (`g351-pp-scale`, `--batch auto` C1..C8 scaling board with `HYDRAGEN_V2_PINGPONG=1`, `STRATA_COALESCE_PREFILL=4`, matching `g349-auto-scale` posture, amended pre-arm per §331/§332 canary precedent):
+  * Binding: `fill == 1.00` on all waves (C1, C2, C4, C6, C8; all 21/21 streams completed cleanly), `cross_leaks == 0`, `mismatch == 0`, `0` OOM, `starts == 1`, `plan_rejects == 0`, `spin == 0`, `leaks == 0`, `pingpong windows > 0` exercised across C4/C6/C8.
+  * Report-only: print `own_canary_t4` self-recall ratio beside the `g349-auto-scale` reference (`9/21`) and per-wave tok/s (`C1, C2, C4, C6, C8`) beside the `g349-auto-scale` reference (`C4 76.1`, `C6 72.2`, `C8 50.5`).
+§377's MERGE AUTHORIZATION "zero clause amendments" condition refers to amendments made after arms run or against scored results; this pre-arm amendment is Architect-ordered before any Arm C execution and is the binding Arm C clause. counter 336.
+
+<!-- entry:end -->
 
 ---
 
@@ -412,21 +427,5 @@ HARNESS ARMED (ratified path fix then slug-only, coordination-verified md5sums):
 
 ---
 
-<!-- entry:start id=entry-353 label=§353 -->
-<a id="entry-353"></a>
-## 353. 349 Gate 3 hard stop: R1 clean, Gate 2 PASS, P3 class dead; short-fill diagnosed as server.py ignore_eos gap; fix ruling
-
-ARMED RUN 21:10:11Z-21:28:28Z under R1: ten quiesce gates crossed (pre-gate2, 8 parity legs, pre-gate3, 2 board2 arms), zero power-offs, boot id unchanged (aad5bb3d), breaker never tripped - R1 vindicated at the exact boundaries that killed two prior chains. GATE 2 PASS 8/8 (byte-identity 8c14097c.../5994c3dc..., refused 0 all legs, refused_bulk 0 on 4 candidate legs, comparator legs SKIP field per pre-arm). GATE 3 board2 DONE-M3C-BOARD2-FAIL on ONE binding clause: gate3-calib fill_200 0.8333 (5/6). Everything else PASS both arms: 0 iq_embed_rows OOM, starts 1, 0 leaks/400/5xx-other/conn-errors, 42 structured 503 (Retry-After 1, overloaded) with census refused_bulk 42 both arms, 24 structured 429 admission_full on q429. The P3 acceptance goal - kill the ungated closed-loop-flood OOM class - ACHIEVED (r7 reference: 0x200 with 6 engine deaths).
-
-DIAGNOSIS CORRECTED (Architect, verified by coordination at code level): the short-fill is NOT the 336-A tier-shrink path (my board and the worker's log-narrowing were wrong on mechanism - the guard shrink at log L2762 ran at end-of-prefill before token 1, after which the decode ran clean 503 tok at 55.3/s 91 pct hit; .boot:158 done: 503 tokens (stop, cancel=False)). Root cause: server.py:6603 `if t in self.stop_ids: finish=stop; break` plus EOS_IDS checks at :2426/:2624 - 60c97a99 forwarded ignore_eos=1 to the C++ engine (which decoded to 505) but server.py's Python token loop still terminated on the stop token at 503, set finish=stop, gen.close() -> engine tele produced 505 finish cancel. A 3-line §348 forwarding-gap bug, not a capacity-edge defect.
-
-RULING (ordered, engine/serve/server.py ONLY - authorized file, zero C++ edits): (1) gate the stop_ids break at :6603 and the two EOS_IDS checks at :2426/:2624 on not ignore_eos (sampling.get), leaving absent/false ignore_eos 100 pct byte-identical; (2) extend test_batch_auto_349.py: ignore_eos=True mid-stream stop token does NOT terminate (fill to max_tokens), absent/false still terminates finish=stop; (3) re-run py_compile + test_batch_auto_349.py; C++ binaries untouched (cand 53e6280e/d2d499b0, ctl 97f8e669/8c3f4b5c) so Gate 1 C++ and Gate 2 STAND without re-run; (4) re-run Gate 3 under R1 with fresh slugs g349r2-p3-calib / g349r2-p3-q429, strict clauses untouched, zero bar moves; on PASS proceed immediately to Gate 4 (g349-auto-scale, g349-auto-flood, g349-coal) under R1; pre-authorized --no-ff merge fires on FULL PASS.
-
-RATIFIED DISCLOSURES: (i) refused_bulk census scoring on Gate 3 (OVERLOADED text never reaches engine logs; refusal observable via HTTP body + finish-error tele + census field); (ii) m3c_clauses.py O/logs/ path fix b857dae3 -> 6d22ec43 (phantom gate2 parity-json FAILs; zero-GPU rescore 52 lines 1 failing = gate3-calib fill-200 only). Gate scoreboard packets 0b5b64ec, ad4b77e2. counter 311.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)

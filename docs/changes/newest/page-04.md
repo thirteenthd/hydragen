@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§517 → §493`)
+> Entries on this page: **25** (`§518 → §494`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-518 label=§518 -->
+<a id="entry-518"></a>
+## §518 — M7-C IMPLEMENTATION COMPLETE (Card 1.5 §487, offline bars)
+
+ctx_ccade40f999a worker_done ALL PASS on feat/m7c-queue-v020-365 tip de11d7d6 (chain 62252446 -> 3c24a2ba engine impl -> 47fbbe68 seq-number ticket -> de11d7d6 docs); live ms01 C=8 burst bar OPEN pending Architect ARM GO
+
+DELIVERABLES: engine_full FIFO queue latch in engine/serve/server.py (OVERLOADED+active_slots>0 releases+latches, FIFO on slot_cv with sequence-numbered tickets, BDONE wakes head only, 503/429 fail-fast preserved, --max-queue 0 strict) + hydragen_v2_serve.cpp -> hydragen_serve.cpp git mv + cmake target + banners + drafting.py dual-match + server.py scraper backward-compat. NEW engine/serve/test_engine_queue_latch.py six named proofs (a)-(f) all PASS.
+CLAUSE TABLE (worker, coord-verified where independent): A1-A6 PASS; A7 serve suite parity (control 1540 run/4F/6E vs branch 1550/4F/6E, zero new failures); A8 terminal suites parity via pytest 9.1.1 (base 9F/2920P/90S/27E vs branch 9F/2923P/90S/27E, 36 named FAILED/ERROR entries IDENTICAL sets, +3 passes = new rename tests; 28 errors = cp314 numpy under 3.12, pre-existing); B1-B6 PASS (TU diff banner-only: 1 differing line of 5303 vs base blob + 3 banner subs; dual-match proven on real binaries all 4 name/banner combos); C1 tests-ON 150/150 md5 04482a700793edb6a85c1f02424059ec; C2 W1-Rel rc=0 md5 e6d98545520678465ef4c9354ddb53ed with 10 -Wmisleading-indentation warnings at 283-323 PRE-EXISTENCE PROVEN by base-TU rebuild (same 10 at same lines; STRATA_WERROR=ON fails base identically per §440); C3 zero strata_engine deps (identical link line, nm 0 symbols, ldd clean); C4 §478 path-embedding noted, TU blob md5 5280518137d159d445474b718d2fb147 identical across commits.
+COORD VERIFICATION: origin tip de11d7d6 confirmed by ls-remote; diff 62252446..de11d7d6 = 13 files +805/-83, ZERO touches to composition/bulk_prefill/v2_kernels/CHANGES.md; md5s match coord's independent ms01 reads; worker's C2 pre-existence proof SUPERSEDES coord's brace-and-rebuild suggestion (base control rebuild = correct method).
+OPEN: §487 live bar - ms01 C=8 closed-loop burst 0 pct 503 + --max-queue 0 keeps fail-fast rejection (GPU arm, offline dispatch excluded it: unverified not failed). Also noted by worker: composition.cpp:356 'hydragen v2 pool:' banner + comment-only old-name refs in 6 files outside authorized set (candidates for a later docs/comment sweep, NOT this lane).
+NEXT: Architect asked for ARM GO on the live C=8 burst arm (follow-up on ctx_ccade40f999a, same context) + merge disposition after that bar. Counter 367.
+
+<!-- entry:end -->
 
 ---
 
@@ -299,17 +315,5 @@ RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-proces
 
 ---
 
-<!-- entry:start id=entry-493 label=§493 -->
-<a id="entry-493"></a>
-## §493 — ms01 WEDGED (sshd banner-starved, 8181 dead, TCP open) during final-board attempt; worker correctly fail-stopped; COORD ASSERTION ERROR OWNED
-
-pgrep -c g365_run.sh == 1 is invalid (one runner spawns subshell instances; 3 present in the clean 18:25 run); board halted pending recovery + Architect ruling
-
-Worker ctx_e65ac3ab1932: rebuilt sequential launcher (md5 7283427781d59a9de0505db214c5907b -> cc65a3caf473fce2eb86244309a9f998 + g365_runsuite_payload.sh chat-probe gate), launched PID 1147637, saw 4 g365_run.sh instances + its own boot-id sed mangling the dash-formatted pin, and STOPPED per the fail-twice rule (killed runners; two board serves survived its teardown; its final verify ssh also timed out). Coord probes ~19:5x-20:0xZ: DNS .224 unchanged, port 22 TCP-OK but banner exchange times out (240 s attempt), 8181 no response - box networked but starved, consistent with two orphaned 16 GB-tier serves in a reclaim storm on 60 GB RAM. Power law honored: no WOL/relaunch loops; Architect boarded with ruling request (worker chain has now failed board completion 3 sessions running; reassignment on the table). Recovery ceremony armed: stale bench.lock, new boot id re-pin (file + launcher constants), clamp + dpkg==driver re-verify, orphan kill before any arm. Own-error disclosure banked: the ==1 child-count assertion that forced this stop was wrong; correct collision signal is concurrent bench.lock holders or interleaved slug status lines. Counter 342.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

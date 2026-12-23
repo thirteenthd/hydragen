@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§542 → §518`)
+> Entries on this page: **25** (`§543 → §519`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-543 label=§543 -->
+<a id="entry-543"></a>
+## §543 — M9-A LIVE BOARD PAUSED AT A-GI CLAUSE FAIL (worker ctx_b98cdefa2837 stopped correctly, zero perf legs burned; ITEM 1c ruling boarded msg_3793d85b4eca,
+
+worker held msg_0445e5e25ff0): A-P3 fix commit 16ce7518 landed (ck_bulk_end_pending removed, end_slot tier_restore flush, hydragen_serve.cpp only), T=16 rebuild md5 4580e4db8c808d9980c41b8732043061 appended, G2 toggle-OFF re-verified 8/8 banks r1==r2, W1-Rel build running. A-GI 400 GONE: 8/8 slots HTTP 200 gather_indexer_failed=0 instrument stale=0. BUT zero-clearing-lines clause fails: one pair per leg verbatim serve-i1-hit1.log:354-355 'bulk_close failed: ModelCore::fill_expert_tier: ExpertCache::fill_slot_blocking: invalid argument' + 'v2k idx_gather_f16: clearing an error this launch did not cause: pre=1' (same at serve-i2-hit0.log:354-355). SECOND PRODUCER: expert_cache.cpp:945-950 fill_slot_blocking cudaMemcpy failure path formats cudaGetErrorString and returns false WITHOUT consuming thread last-error -> next launch inherits code 1 (missing consume readable in source; whether cudaMemcpy returned own vs earlier async error UNCONFIRMED - sync calls report pending async errors, no wrapper printed before). DISCRIMINATOR: pair ONLY in A-GI probe posture (--no-residency --no-prefix-cache --residency-swaps 0 --batch 4); all 8 G2 legs residency-on bulk_close failed=0 clearing=0; shipped-path defect predates M9-A. WORKER PROPOSAL ITEM 1c: one-line consume in failure path (same law as ITEM 1b print-never-mask) + audit fill_slot_queued/siblings + unit arm; REQUIRES authorized-set expansion into engine/src/core/expert_cache.cpp (strata core). COORD LEAN: land on lane, re-run A-GI leg on ITEM 1c md5, ALL perf/parity legs on single ITEM 1c frozen binary (never mix binaries in one board); plus asked whether underlying bulk_close failure under --no-residency posture gets named follow-up entry (consume != tier refill success). Worker self-fixes disclosed: system python3 lacks regex -> live venv; cmd quoting lost first W1-Rel launch. Rig idle lock free. Counter 392.
+
+<!-- entry:end -->
 
 ---
 
@@ -300,21 +310,5 @@ RESIDUE DISPOSITION: composition.cpp:356 'hydragen v2 pool:' banner + comment-on
 
 ---
 
-<!-- entry:start id=entry-518 label=§518 -->
-<a id="entry-518"></a>
-## §518 — M7-C IMPLEMENTATION COMPLETE (Card 1.5 §487, offline bars)
-
-ctx_ccade40f999a worker_done ALL PASS on feat/m7c-queue-v020-365 tip de11d7d6 (chain 62252446 -> 3c24a2ba engine impl -> 47fbbe68 seq-number ticket -> de11d7d6 docs); live ms01 C=8 burst bar OPEN pending Architect ARM GO
-
-DELIVERABLES: engine_full FIFO queue latch in engine/serve/server.py (OVERLOADED+active_slots>0 releases+latches, FIFO on slot_cv with sequence-numbered tickets, BDONE wakes head only, 503/429 fail-fast preserved, --max-queue 0 strict) + hydragen_v2_serve.cpp -> hydragen_serve.cpp git mv + cmake target + banners + drafting.py dual-match + server.py scraper backward-compat. NEW engine/serve/test_engine_queue_latch.py six named proofs (a)-(f) all PASS.
-CLAUSE TABLE (worker, coord-verified where independent): A1-A6 PASS; A7 serve suite parity (control 1540 run/4F/6E vs branch 1550/4F/6E, zero new failures); A8 terminal suites parity via pytest 9.1.1 (base 9F/2920P/90S/27E vs branch 9F/2923P/90S/27E, 36 named FAILED/ERROR entries IDENTICAL sets, +3 passes = new rename tests; 28 errors = cp314 numpy under 3.12, pre-existing); B1-B6 PASS (TU diff banner-only: 1 differing line of 5303 vs base blob + 3 banner subs; dual-match proven on real binaries all 4 name/banner combos); C1 tests-ON 150/150 md5 04482a700793edb6a85c1f02424059ec; C2 W1-Rel rc=0 md5 e6d98545520678465ef4c9354ddb53ed with 10 -Wmisleading-indentation warnings at 283-323 PRE-EXISTENCE PROVEN by base-TU rebuild (same 10 at same lines; STRATA_WERROR=ON fails base identically per §440); C3 zero strata_engine deps (identical link line, nm 0 symbols, ldd clean); C4 §478 path-embedding noted, TU blob md5 5280518137d159d445474b718d2fb147 identical across commits.
-COORD VERIFICATION: origin tip de11d7d6 confirmed by ls-remote; diff 62252446..de11d7d6 = 13 files +805/-83, ZERO touches to composition/bulk_prefill/v2_kernels/CHANGES.md; md5s match coord's independent ms01 reads; worker's C2 pre-existence proof SUPERSEDES coord's brace-and-rebuild suggestion (base control rebuild = correct method).
-OPEN: §487 live bar - ms01 C=8 closed-loop burst 0 pct 503 + --max-queue 0 keeps fail-fast rejection (GPU arm, offline dispatch excluded it: unverified not failed). Also noted by worker: composition.cpp:356 'hydragen v2 pool:' banner + comment-only old-name refs in 6 files outside authorized set (candidates for a later docs/comment sweep, NOT this lane).
-NEXT: Architect asked for ARM GO on the live C=8 burst arm (follow-up on ctx_ccade40f999a, same context) + merge disposition after that bar. Counter 367.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

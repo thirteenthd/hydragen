@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§366 → §378`)
+> Entries on this page: **25** (`§367 → §379`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-367-2 label=§367 -->
+<a id="entry-367-2"></a>
+## §367 — 352 Round-3 Gate 4 HARD STOP
+
+DONE-M2A-BOARD-FAIL 13:04:36Z, 68 clauses 6 failing (was 11); churn WORKLOAD now completes cleanly on both arms (stride fix validated at board scale) but 5 churn clauses fail on scorer-extraction artifacts (missing agfix.out for churn arms, empty res-sum, zeros/900000 sentinels) + armB-io C4-dec near-miss 77.2 vs bar 77.3; boarded Architect
+
+BOARD: launched 12:49:09Z frozen g352_board.sh, lock-take md5s d7f0aa50/cf42c29e at 43775f79, quiesce OK, boot-id 1ff9ca65, df rails OK. DONE-M2A-BOARD-FAIL 13:04:36Z.
+THE 6 FAILS VERBATIM: (1) armB-io C4-dec-paired :: C4 dec 77.2 (gate: >= ctl 79.3 - 2.0 = 77.3) - 0.1 MISS; (2) armC-ctl workload-prompt-tokens :: turn1 prompt_tokens [18835,17855,0,19907,17166,0,18835,17855,0,19907,17166,0,18835,17855,18480,19907,17...] - zeros in early waves, 18480 present in later wave; (3) armC-io workload-prompt-tokens :: same pattern; (4) armC-io fill :: turn2 completed-with-64-tokens 0/6; (5) armC-io mismatch :: canary mismatches 8; (6) armC-io TTFT-p95-paired (I3) :: io p95 900000 ms (gate <= 0.50*ctl 900000 = 450000) ctl_samples [4.5,5.1,5.2,5.4,9.1,9.3,7602.4,7640.7,7881.4,...].
+WORKLOAD EVIDENCE (rig, my own read): churn-ctl churn-tail CHURN-SUMMARY conversations=6 ttft_samples=8048.5,7881.4,7998.5,8348.8,7640.7,7602.4 CHURN-RC=0; churn-io CHURN-SUMMARY conversations=6 ttft_samples=991.7,459.7,1016.4,462.6,537.2,707.6 CHURN-RC=0 - all six turn1s completed on BOTH arms, io turn1 TTFT 0.46-1.0 s vs ctl 7.6-8.3 s (the M2-A restore thesis at churn scale); GEMM-failed grep 0 matches across ALL churn records; admit-census refused_sla 0 refused_vram 0 refused_bulk 0; oom-lines 0; engine-starts 1. SCORER-SIDE DEFECTS OBSERVED: board greps /var/tmp/opt352/g352-churn-{ctl,io}-agfix.out which DO NOT EXIST (agfix.out exists only for g352-ctl/g352-io Arms A/B) so churn prime/canary extractions are empty; g352-churn-{ctl,io}-res-sum.txt are EMPTY (0 bytes); arm-g352-churn-{ctl,io}.log are 0 bytes. The 900000 sentinels and prompt_tokens zeros coexist with real samples (7602-8348 match CHURN-SUMMARY exactly) = partial extraction from missing/empty per-turn records, not engine timeouts. Round-2 comparison: same zero/sentinel pattern then had a REAL cause (GEMM-killed sessions); now the workload completes and the pattern persists -> extraction artifact.
+OPEN QUESTIONS FOR ARCHITECT: (a) churn scorer extraction: which file is the per-turn record source, why is it empty/missing for churn arms, is fill 0/6 + mismatch 8 + TTFT 900000 fully explained by that; (b) armB-io C4-dec 77.2 vs 77.3 - 0.1 miss with ctl 79.3 (R2 ctl 79.6/io 78.2; R1 ctl 76.8/io 74.8): real regression vs ctl-band variance, and what is the sanctioned disposition (bars are yours, pre-arm only); (c) Round-4 pre-registration.
+STATE: r3-board archive + MANIFEST.md5 (worker reports current); rig lock free, pair d7f0aa50/cf42c29e, harness aggregate 8456f3c3. Gates 1-3 Round-3 PASS stand (§366). NO re-arm, NO merge, worker holding.
+
+<!-- entry:end -->
 
 ---
 
@@ -342,20 +358,5 @@ crashed at 11:30:16Z on d0b52fdd (g3core-bf16 rc=2, HARD-STOP gate3core-bf16-cra
 
 ---
 
-<!-- entry:start id=entry-378 label=§378 -->
-<a id="entry-378"></a>
-## §378 — 351 PRE-ARM AMENDMENT (Architect, option (a) APPROVED, scoped to Arm C ONLY; Arms A/B/D keep canary 5/5 unchanged). Banked verbatim on dev B
-
-EFORE ARM GO per pre-registration law; §377 text left unedited, this entry supersedes ONLY the Arm C integrity clause for scoring. Defect: §377 Arm C bound canary 21/21 but the g349-auto-scale reference posture logged own_canary_t4 9/21 (/var/tmp/opt349/traces-g349r2-coal-fix.jsonl) and §349 bound cross_leaks == 0, never the self-recall ratio; §331 ruled the canary self-recall count not an integrity signal (4/5 echo-miss: coherent text, cross_leaks 0, checksum clean and load-bearing) and §332 held 4/5 + cross_leaks 0 as PASS. The bench canary is a model-side own-recall ratio; as written Arm C would hard-stop on a metric the reference posture itself never met (same class as the §350 75 pct hit floor re-anchored at §371). Caught pre-arm by the §351 worker; zero GPU acceptance spend at amendment time. VERBATIM AMENDMENT TO LEDGER SECTION 377 (GATE 4 ARM C INTEGRITY CLAUSE):
-
-- Arm C (`g351-pp-scale`, `--batch auto` C1..C8 scaling board with `HYDRAGEN_V2_PINGPONG=1`, `STRATA_COALESCE_PREFILL=4`, matching `g349-auto-scale` posture, amended pre-arm per §331/§332 canary precedent):
-  * Binding: `fill == 1.00` on all waves (C1, C2, C4, C6, C8; all 21/21 streams completed cleanly), `cross_leaks == 0`, `mismatch == 0`, `0` OOM, `starts == 1`, `plan_rejects == 0`, `spin == 0`, `leaks == 0`, `pingpong windows > 0` exercised across C4/C6/C8.
-  * Report-only: print `own_canary_t4` self-recall ratio beside the `g349-auto-scale` reference (`9/21`) and per-wave tok/s (`C1, C2, C4, C6, C8`) beside the `g349-auto-scale` reference (`C4 76.1`, `C6 72.2`, `C8 50.5`).
-§377's MERGE AUTHORIZATION "zero clause amendments" condition refers to amendments made after arms run or against scored results; this pre-arm amendment is Architect-ordered before any Arm C execution and is the binding Arm C clause. counter 336.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

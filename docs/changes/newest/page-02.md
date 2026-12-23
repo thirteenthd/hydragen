@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§567 → §543`)
+> Entries on this page: **25** (`§568 → §544`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-568 label=§568 -->
+<a id="entry-568"></a>
+## §568 — M9-C CLOSED AS HONEST NEGATIVE & ARCHIVED + v0.2.0 RELEASE CUT STARTED (Architect ruling msg_454a8780c91a)
+
+M9-C CLOSEOUT: feat/m9c-cond-graph-v020-375 tip 1d5fb11a pushed to origin/exp/m9c-cond-graph; archive bundle C:/DevOps/HydraGen-archive/568-prune/m9c-lane-568.bundle (33,852 B); feat/m9c-cond-graph-v020-375 deleted origin+local and m9c worktree removed; main untouched at 9db1b16f (zero dead lever code on main); doc/designs/v020-throughput-roadmap.md §2 updated with M9-C Closed Negative + 0.69 ms (3.6 pct) Amdahl law + post-v0.2.0 v0.2.1 decode-polish heads-up (D1 bulk_close refill, D2 entropy tier-rebalance/pool locality, D3 S1+S2 under HG_RES_ASYNC=0). v0.2.0 RELEASE CUT: branch feat/v020-release-cut cut from main @ 9db1b16f in worktree v020; bumping HYDRAGEN_VERSION 0.1.1 -> 0.2.0 (engine/CMakeLists.txt:38, hydragen_serve.cpp:5302, hydragen_v2_core_test.cpp:1204; STRATA_VERSION untouched) + refreshing docs/TUNING.md and docs/ARCHITECTURE.md for v0.2.0 shipped defaults, followed by Windows W1-Rel + serve/terminal parity and ms01 T=16 RC build + G1 + G2 -> bot:Tester 4K-128K benchmark board -> HOLD for final release review before --no-ff merge & annotated v0.2.0 tag. Counter 417.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ board stopped pre-perf, rig clean): ITEM 1c = bc4103ab consume at all six Expert
 
 ---
 
-<!-- entry:start id=entry-543 label=§543 -->
-<a id="entry-543"></a>
-## §543 — M9-A LIVE BOARD PAUSED AT A-GI CLAUSE FAIL (worker ctx_b98cdefa2837 stopped correctly, zero perf legs burned; ITEM 1c ruling boarded msg_3793d85b4eca,
-
-worker held msg_0445e5e25ff0): A-P3 fix commit 16ce7518 landed (ck_bulk_end_pending removed, end_slot tier_restore flush, hydragen_serve.cpp only), T=16 rebuild md5 4580e4db8c808d9980c41b8732043061 appended, G2 toggle-OFF re-verified 8/8 banks r1==r2, W1-Rel build running. A-GI 400 GONE: 8/8 slots HTTP 200 gather_indexer_failed=0 instrument stale=0. BUT zero-clearing-lines clause fails: one pair per leg verbatim serve-i1-hit1.log:354-355 'bulk_close failed: ModelCore::fill_expert_tier: ExpertCache::fill_slot_blocking: invalid argument' + 'v2k idx_gather_f16: clearing an error this launch did not cause: pre=1' (same at serve-i2-hit0.log:354-355). SECOND PRODUCER: expert_cache.cpp:945-950 fill_slot_blocking cudaMemcpy failure path formats cudaGetErrorString and returns false WITHOUT consuming thread last-error -> next launch inherits code 1 (missing consume readable in source; whether cudaMemcpy returned own vs earlier async error UNCONFIRMED - sync calls report pending async errors, no wrapper printed before). DISCRIMINATOR: pair ONLY in A-GI probe posture (--no-residency --no-prefix-cache --residency-swaps 0 --batch 4); all 8 G2 legs residency-on bulk_close failed=0 clearing=0; shipped-path defect predates M9-A. WORKER PROPOSAL ITEM 1c: one-line consume in failure path (same law as ITEM 1b print-never-mask) + audit fill_slot_queued/siblings + unit arm; REQUIRES authorized-set expansion into engine/src/core/expert_cache.cpp (strata core). COORD LEAN: land on lane, re-run A-GI leg on ITEM 1c md5, ALL perf/parity legs on single ITEM 1c frozen binary (never mix binaries in one board); plus asked whether underlying bulk_close failure under --no-residency posture gets named follow-up entry (consume != tier refill success). Worker self-fixes disclosed: system python3 lacks regex -> live venv; cmd quoting lost first W1-Rel launch. Rig idle lock free. Counter 392.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

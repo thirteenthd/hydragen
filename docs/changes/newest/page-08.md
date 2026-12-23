@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§416 → §392`)
+> Entries on this page: **25** (`§417 → §393`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-417 label=§417 -->
+<a id="entry-417"></a>
+## §417 — M5-B (§356) Phase-1 STAGED + banked at tip 694ecc7cc1070ec107f14999c7c14601a2549365, ARM GO issued (Gates 1-3 armed, one-shot kill-bar preview)
+
+COORDINATION-VERIFIED at origin: git diff af06395f..694ecc7c = exactly the authorized 5-file set +772/-21 (composition.hpp 45, residency_service.hpp 68, composition.cpp 136, core_test 449, residency_service.cpp 95), zero forbidden edits. BINARIES (ms01 /var/tmp/hydragen-m5b/build-m5b, CUDA 13.1, 86-real, HYDRAGEN_V2_KERNELS=ON, driver 595.112.07): core_test 394e464be4cc21ae43344307ed84d0c6, serve 6ea69bc9ecf45197cca9948f6251fcfd. SERVE BYTE-IDENTITY PROVEN at object level: serve.cpp recompiled alone at af06395f AND tip with build flags - .text 125,486 B identical, .rodata identical, serve.cpp.o md5 c1a95a484dd1214e049311a1ab35d1b6 at BOTH revisions (correct proof given serve.cpp includes the two changed headers). Design (worker): all new state PROCESS-STATIC because serve.cpp embeds two CompositionHook BY VALUE - instance members would grow sizeof and move serve .text; probe runs one arm per process, serve never arms hooks; default path inert (null callback, no thread, one never-taken branch). UNIT: --unit rc=0 PASS under lock+quiesce, new [m5b lookahead] group (protection, bounded promotion, plan_rejects invariant, default-OFF identity). HARNESS md5s (/var/tmp/m5b-logs): build 1c4ecd1a1c473bb9d6ee2015edcccc86, gate1 726cad855ff0d7356b89b9667623d718, parity 8ea4aee92a1e19ee0c8b7aca12af861c, probe c9057dc381881c9cb4204ab8119d3f2f, quiesce dc08fc49a869886072948be687e0e656 (was 2932d718 pre pgrep-launcher-fix, disclosed); prompts reused from §350 corpus (4 md5s banked in worker mail). CLI: --m5b-lookahead-probe --m5b-arm base|l3|res-tail|res-all|both|u4|u4-both --m5b-timed 288; --m5b-parity with shared stream-id block (non-vacuous). Oracle trace captured/replayed OUTSIDE timed windows. Rig: boot 42ceeb65 match, GPU idle, clamp intact, lock free. ARM GO msg pending: G1 gate1_run.sh --base-ref af06395f (failing set exact {ple_parity, cuda_spill_guard}) -> G2 --m5b-parity all 5 arms 256/256 + 0.000e+00 -> G3 Step 3a preview (5 arms pp2x2 + u4 base/both, mechanism bindings per arm); decision rule per §416 (ANY arm >=1.040 -> n=3; ALL <1.040 -> kill-and-bank telemetry). Escalation 'Worker stopped without reporting' resolved as intentional hold (worker correctly refused to answer its own echoed decision_gate). Counter 267.
+
+<!-- entry:end -->
 
 ---
 
@@ -352,22 +362,5 @@ RULING (Option A, binding): one-line fix at :237, ZERO CMake/C++ changes (G1 pur
 
 ---
 
-<!-- entry:start id=entry-392 label=§392 -->
-<a id="entry-392"></a>
-## §392 — T1 (§354) re-staged set BANKED pre-ARM
-
-tip c42b06f2, G1 purity re-verified unchanged, schedule-axis partition 44 serial XOR 236 parallel, 7-way parity sharding, two pre-bank implementation bugs disclosed; G2 850 s bar disclosed reachable-not-assured (worst case ~990 s) BEFORE the arm
-
-TIP c42b06f2056ecca21c0d9b3264bb7097dda0d39e pushed; ms01 /var/tmp/hydragen-t1 pinned via banked-tip.txt, read+asserted by both arm drivers. G1 re-verify (t1_stage3.sh b3caafd138d7f0c17dc7e4baf8751498): serve .text 769e36cad28709d1fb0bb8680cef3009 / .rodata 83cac75b9231a1b7fe618bc5d910fd05, core_test .text 5b776262c97234dd80c01481f6f69e01 / .rodata 845745acf0dd4c69bdeb15b004c589b5, whole f766e4587f214da98dc1148429241bfb / 566593257a4676267f13cfb1075cfced, libhydragen_v2_core.a 51375b2f42f4e01d7d32c2f3b53f6cc4, 22/22 objects byte-identical to 32c61511 baseline manifest.
-CENSUS at tip (ctest -N): 280 registered = gpu 118 XOR cpu 162 (0 unlabeled, intersection 0), slow_kernel 16, hydragen_v2 1; SCHEDULE axis 44 serial XOR 236 parallel (0 unscheduled). Pass A = 44 full / 28 fast; Pass B 236 at -j 8. Serial count below the ruling's ~50 because the ruling counted the §389 rig (six format-pair entries now folded to one; 13 HIP entries unregistered in CUDA configure). Invariants printed + hard-failed by gate1_run.sh pre-flight; parallel list derived from registered list so no test escapes partition.
-SHARDING per §391: 61 pairs -> 7 sweeps (base 9 TIMEOUT 1080; v31 8+8+8 TIMEOUT 1440 ea; new 10+10+8 TIMEOUT 3000/3000/2400) + 2 standalone mode entries; each sweep timeout = sum of replaced per-pair allowances, no pair lost budget.
-BUGS FOUND+FIXED PRE-BANK (worker-disclosed): (1) CMake sweep chunker read if(_sp_left GREATER _chunk) - bare macro param unsubstituted inside if(), comparison always false, all 24 v31 pairs in one TIMEOUT-4320 entry; now ${_chunk}, probe confirms 7 sweeps. (2) gate1_run.sh REPO=$(git rev-parse --show-toplevel || cd .. && pwd): A || B && C groups (A||B)&&C so fallback pwd always ran, REPO two lines, every git -C failed, diff-trigger silently reported none on a diff touching qsa kernels = would have skipped slow_kernel exactly when needed; hardened so an unresolvable diff is a hard GATE1 FAIL. Both dry-run cases now measure correctly (6 files trigger none; 19 files vs 32c61511^1 trigger fires on both qsa kernels).
-DRIVERS STAGED not armed: t1_g2_full.sh 971068e3a40f9e6d9a17a221a7601db7 (bar 850 s per §391), t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264 (bar 180 s verbatim), committed gate1_run.sh blob ee6298d0b5f73e961d8705b5c264da11, full list /var/tmp/t1-logs/md5-drivers.txt.
-PROJECTIONS (§389 per-test times, not T1 measurements): G3 130-150 s (Pass A 45.0 + Pass B 70-90, floor set by pool_determinism 68.9 s) inside 180 bar, above the 85-110 target. G2 770-850 s expected (Pass A 700-760 after <=341.1 s --no-timing credit), worst case ~990 s if the timing share inside the six folded format entries is small - 850 s bar REACHABLE NOT ASSURED, disclosed pre-ARM per pre-registration law. Rig idle, boot 42ceeb65, no lock, no GPU run since §389. Counter 242.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

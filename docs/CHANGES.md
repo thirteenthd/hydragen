@@ -2,9 +2,9 @@
 
 Chronological engineering record of every measurement, decision, gate, and release in the clean-sheet `hydragen_v2` rewrite.
 
-> **Latest change:** **[§592 — Jump to latest change](changes/newest/page-01.md#entry-592)**  
+> **Latest change:** **[§593 — Jump to latest change](changes/newest/page-01.md#entry-593)**  
 > **Ordering & views:** [Newest first (Page 1)](changes/newest/page-01.md) · [Oldest first (Page 1)](changes/chronological/page-01.md) · [Interactive viewer (dynamic sort & search)](changes/index.html)  
-> **Totals:** 295 clean-sheet entries (`§331m` → `§592`), paginated at **25 per page** (12 pages).
+> **Totals:** 296 clean-sheet entries (`§331m` → `§593`), paginated at **25 per page** (12 pages).
 
 *(GitHub renders Markdown statically without JavaScript, so use the one-click **Newest first / Oldest first** links above in GitHub, or open [`docs/changes/index.html`](changes/index.html) in a browser for live dynamic sort toggling and instant search.)*
 
@@ -14,11 +14,11 @@ Chronological engineering record of every measurement, decision, gate, and relea
 
 | Section | Summary | Newest View | Chronological View |
 |---|---|---|---|
+| `§593` | 2026-12-23, MILESTONE M11 COMPLETE: Stage M11 merged --no-ff to main (0bff5e3a), lane pruned, and Milestone M… | [Open](changes/newest/page-01.md#entry-593) | [Page 12](changes/chronological/page-12.md#entry-593) |
 | `§592` | 2026-12-23, v0.3.0 Stage M11 (M11-A + M11-B) Phase 2 live ms01 T=16 Stages 1-3 FULL PASS — HOLD for Architect… | [Open](changes/newest/page-01.md#entry-592) | [Page 12](changes/chronological/page-12.md#entry-592) |
 | `§591` | 2026-12-23, v0.3.0 Stage M11 (M11-A + M11-B) Phase 1 offline implementation & Windows W1-Rel/RTX 3090/Python … | [Open](changes/newest/page-01.md#entry-591) | [Page 12](changes/chronological/page-12.md#entry-591) |
 | `§590` | 2026-12-23, MILESTONE M10 COMPLETE: Stage M10-B merged --no-ff to main (f02a3c2c), lane pruned, and Stage M11… | [Open](changes/newest/page-01.md#entry-590) | [Page 12](changes/chronological/page-12.md#entry-590) |
 | `#292` | C:\Users\thirt\AppData\Roaming\orca\chat-scratch\6ee0a2860a72ac6cb9ba27ad5ce6acb7\ledger_589.md | [Open](changes/newest/page-01.md#entry-292) | [Page 12](changes/chronological/page-12.md#entry-292) |
-| `#291` | C:\Users\thirt\AppData\Roaming\orca\chat-scratch\6ee0a2860a72ac6cb9ba27ad5ce6acb7\ledger_588.md | [Open](changes/newest/page-01.md#entry-291) | [Page 12](changes/chronological/page-12.md#entry-291) |
 
 ---
 
@@ -26,18 +26,18 @@ Chronological engineering record of every measurement, decision, gate, and relea
 
 | Page | Newest-First View | Oldest-First (Chronological) View |
 |---:|---|---|
-| 1 | [Page 1 (`§592` → `§568`, 25)](changes/newest/page-01.md) | [Page 1 (`§331m` → `§357`, 25)](changes/chronological/page-01.md) |
-| 2 | [Page 2 (`§567` → `§543`, 25)](changes/newest/page-02.md) | [Page 2 (`§358` → `§382`, 25)](changes/chronological/page-02.md) |
-| 3 | [Page 3 (`§542` → `§518`, 25)](changes/newest/page-03.md) | [Page 3 (`§383` → `§371`, 25)](changes/chronological/page-03.md) |
-| 4 | [Page 4 (`§517` → `§493`, 25)](changes/newest/page-04.md) | [Page 4 (`§372` → `§396`, 25)](changes/chronological/page-04.md) |
-| 5 | [Page 5 (`§492` → `§467`, 25)](changes/newest/page-05.md) | [Page 5 (`§397` → `§421`, 25)](changes/chronological/page-05.md) |
-| 6 | [Page 6 (`§466` → `§442`, 25)](changes/newest/page-06.md) | [Page 6 (`§422` → `§446`, 25)](changes/chronological/page-06.md) |
-| 7 | [Page 7 (`§441` → `§417`, 25)](changes/newest/page-07.md) | [Page 7 (`§447` → `§471`, 25)](changes/chronological/page-07.md) |
-| 8 | [Page 8 (`§416` → `§392`, 25)](changes/newest/page-08.md) | [Page 8 (`§472` → `§497`, 25)](changes/chronological/page-08.md) |
-| 9 | [Page 9 (`§391` → `§367`, 25)](changes/newest/page-09.md) | [Page 9 (`§498` → `§522`, 25)](changes/chronological/page-09.md) |
-| 10 | [Page 10 (`§366` → `§378`, 25)](changes/newest/page-10.md) | [Page 10 (`§523` → `§547`, 25)](changes/chronological/page-10.md) |
-| 11 | [Page 11 (`§377` → `§353`, 25)](changes/newest/page-11.md) | [Page 11 (`§548` → `§572`, 25)](changes/chronological/page-11.md) |
-| 12 | [Page 12 (`§352` → `§331m`, 20)](changes/newest/page-12.md) | [Page 12 (`§573` → `§592`, 20)](changes/chronological/page-12.md) |
+| 1 | [Page 1 (`§593` → `§569`, 25)](changes/newest/page-01.md) | [Page 1 (`§331m` → `§357`, 25)](changes/chronological/page-01.md) |
+| 2 | [Page 2 (`§568` → `§544`, 25)](changes/newest/page-02.md) | [Page 2 (`§358` → `§382`, 25)](changes/chronological/page-02.md) |
+| 3 | [Page 3 (`§543` → `§519`, 25)](changes/newest/page-03.md) | [Page 3 (`§383` → `§371`, 25)](changes/chronological/page-03.md) |
+| 4 | [Page 4 (`§518` → `§494`, 25)](changes/newest/page-04.md) | [Page 4 (`§372` → `§396`, 25)](changes/chronological/page-04.md) |
+| 5 | [Page 5 (`§493` → `§468`, 25)](changes/newest/page-05.md) | [Page 5 (`§397` → `§421`, 25)](changes/chronological/page-05.md) |
+| 6 | [Page 6 (`§467` → `§443`, 25)](changes/newest/page-06.md) | [Page 6 (`§422` → `§446`, 25)](changes/chronological/page-06.md) |
+| 7 | [Page 7 (`§442` → `§418`, 25)](changes/newest/page-07.md) | [Page 7 (`§447` → `§471`, 25)](changes/chronological/page-07.md) |
+| 8 | [Page 8 (`§417` → `§393`, 25)](changes/newest/page-08.md) | [Page 8 (`§472` → `§497`, 25)](changes/chronological/page-08.md) |
+| 9 | [Page 9 (`§392` → `§368`, 25)](changes/newest/page-09.md) | [Page 9 (`§498` → `§522`, 25)](changes/chronological/page-09.md) |
+| 10 | [Page 10 (`§367` → `§379`, 25)](changes/newest/page-10.md) | [Page 10 (`§523` → `§547`, 25)](changes/chronological/page-10.md) |
+| 11 | [Page 11 (`§378` → `§354`, 25)](changes/newest/page-11.md) | [Page 11 (`§548` → `§572`, 25)](changes/chronological/page-11.md) |
+| 12 | [Page 12 (`§353` → `§331m`, 21)](changes/newest/page-12.md) | [Page 12 (`§573` → `§593`, 21)](changes/chronological/page-12.md) |
 
 ---
 

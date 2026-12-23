@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§441 → §417`)
+> Entries on this page: **25** (`§442 → §418`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-442 label=§442 -->
+<a id="entry-442"></a>
+## §442 — M6-Win (§358) CLOSED
+
+Architect ACCEPTS stage COMPLETE on feat/m6-v010-release-357 @ 13cf4f4a; W2 ruled PASS-with-disclosure; Windows unit smoke folds into M6-B1 on ms01; worker released; feat branch stays unmerged; stand by for OWNER GO on Phase B (B1-B3) once ms01 hardware repaired
+
+ARCHITECT RULINGS (on §441 review board): (1) W2 banner sub-gate ACCEPTED as PASS-with-disclosure - worker 100 pct right to refuse --version under the Linux-parity invariant; verified serve.exe loads all Windows/CUDA DLLs, enters main, parses args, exits clean rc=2 'ERR --pack and --native are required'; cross-platform --version DEFERRED to v0.2.0. (2) Windows core_test --unit smoke: primary unit/suite certification FOLDED into M6-B1 on ms01 (authoritative Linux release gate); Windows --unit recorded as OPTIONAL idle-GPU smoke on this box only when 127.0.0.1:8080 is not holding ~23 GiB - never disrupt the local backend to chase a unit test.
+FINAL GATE STATE: W1 PASS per §440 (150/150 edges, zero errors, zero warnings across engine/{include,src}/hydragen/* TUs, 433 out-of-scope legacy warnings verbatim in report §3, zero strata_engine by build-graph + dumpbin); W2 PASS-with-disclosure (launchability verified, VRAM guardrail respected); W3 PASS (13 files +400/-80 authorized, forbidden grep 0, strictly _WIN32-guarded or warning-only incl two C4473 printf fixes in core_test, Python 6/13/8 OK).
+STATE AFTER CLOSE: feat/m6-v010-release-357 unmerged at 13cf4f4a (hydragen-v2 untouched at af06395f); worker chain ctx_49bb6a99fad3 -> ctx_3daced16948d -> ctx_93d4bcc02cc2 released (all succeeded; Orca auto-continuations of the same terminal, no foreign dispatch); build tree C:/DevOps/HydraGen/build-m6-win retained (untracked) for reuse; worktree m6 retained. Phase B (M6-B1/B2/B3 per §438) HELD until owner confirms ms01 hardware repaired. Counter 292.
+
+<!-- entry:end -->
 
 ---
 
@@ -342,15 +356,5 @@ RE-BANK (coordination-verified at origin): tip dc748205 (parent 694ecc7c) touche
 
 ---
 
-<!-- entry:start id=entry-417 label=§417 -->
-<a id="entry-417"></a>
-## §417 — M5-B (§356) Phase-1 STAGED + banked at tip 694ecc7cc1070ec107f14999c7c14601a2549365, ARM GO issued (Gates 1-3 armed, one-shot kill-bar preview)
-
-COORDINATION-VERIFIED at origin: git diff af06395f..694ecc7c = exactly the authorized 5-file set +772/-21 (composition.hpp 45, residency_service.hpp 68, composition.cpp 136, core_test 449, residency_service.cpp 95), zero forbidden edits. BINARIES (ms01 /var/tmp/hydragen-m5b/build-m5b, CUDA 13.1, 86-real, HYDRAGEN_V2_KERNELS=ON, driver 595.112.07): core_test 394e464be4cc21ae43344307ed84d0c6, serve 6ea69bc9ecf45197cca9948f6251fcfd. SERVE BYTE-IDENTITY PROVEN at object level: serve.cpp recompiled alone at af06395f AND tip with build flags - .text 125,486 B identical, .rodata identical, serve.cpp.o md5 c1a95a484dd1214e049311a1ab35d1b6 at BOTH revisions (correct proof given serve.cpp includes the two changed headers). Design (worker): all new state PROCESS-STATIC because serve.cpp embeds two CompositionHook BY VALUE - instance members would grow sizeof and move serve .text; probe runs one arm per process, serve never arms hooks; default path inert (null callback, no thread, one never-taken branch). UNIT: --unit rc=0 PASS under lock+quiesce, new [m5b lookahead] group (protection, bounded promotion, plan_rejects invariant, default-OFF identity). HARNESS md5s (/var/tmp/m5b-logs): build 1c4ecd1a1c473bb9d6ee2015edcccc86, gate1 726cad855ff0d7356b89b9667623d718, parity 8ea4aee92a1e19ee0c8b7aca12af861c, probe c9057dc381881c9cb4204ab8119d3f2f, quiesce dc08fc49a869886072948be687e0e656 (was 2932d718 pre pgrep-launcher-fix, disclosed); prompts reused from §350 corpus (4 md5s banked in worker mail). CLI: --m5b-lookahead-probe --m5b-arm base|l3|res-tail|res-all|both|u4|u4-both --m5b-timed 288; --m5b-parity with shared stream-id block (non-vacuous). Oracle trace captured/replayed OUTSIDE timed windows. Rig: boot 42ceeb65 match, GPU idle, clamp intact, lock free. ARM GO msg pending: G1 gate1_run.sh --base-ref af06395f (failing set exact {ple_parity, cuda_spill_guard}) -> G2 --m5b-parity all 5 arms 256/256 + 0.000e+00 -> G3 Step 3a preview (5 arms pp2x2 + u4 base/both, mechanism bindings per arm); decision rule per §416 (ANY arm >=1.040 -> n=3; ALL <1.040 -> kill-and-bank telemetry). Escalation 'Worker stopped without reporting' resolved as intentional hold (worker correctly refused to answer its own echoed decision_gate). Counter 267.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

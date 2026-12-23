@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **20** (`§573 → §592`)
+> Entries on this page: **21** (`§573 → §593`)
 
-[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](../newest/page-01.md#entry-593) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -201,5 +201,15 @@ Executed Stage M11 Phase 2 live verification on ms01 (boot-id ea653ca2-4f60-4d21
 
 ---
 
-[Jump to latest (§592)](../newest/page-01.md#entry-592) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-593 label=§593 -->
+<a id="entry-593"></a>
+## §593 — 2026-12-23, MILESTONE M11 COMPLETE: Stage M11 merged --no-ff to main (0bff5e3a), lane pruned, and Milestone M12 (M12-A + M12-B) kicked off (Architect handoff msg_38aa7432f8ab)
+
+Merged origin/feat/m11-spec-adapter-v030 (1d72d800a318ffea91eb5749d9b1f5c29dcf2bba, code pin fa7ee185b19b6363a9914c3d80dcb1ac4a8f1091, Linux T=16 hydragen_serve MD5 2aacd6d230ec0f9dcec029290530d47d, Win W1-Rel MD5 161806BB6B8A7D281B8367A186F41382) --no-ff onto main @ 0bff5e3a95bc04daa41df4eed0a83dd9cf3bf904 and pushed origin/main (no release tag yet — v0.3.0 tags after M12). Fast-forwarded ms01 ~/hydragen-sync180 to 0bff5e3a and removed /var/tmp/hydragen-m11 (df / 47% / 50G free; /home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22,853,663,008 B retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m11-spec-adapter-v030 to C:/DevOps/HydraGen-archive/593-prune/m11-spec-adapter-593.bundle (52,416 B, git bundle verify OK) and pruned m11 worktree + local/origin branch. Milestone M11 (IDrafterAdapter, ISpecScheduler, Dflash2Adapter S1+S2, zero-VRAM NgramSuffixAdapter +58.6%..+141.8% up to 251.90 dec_tps on real Qwen3.6-35B-A3B with 0 MiB VRAM & 3/3 byte-exact parity) is COMPLETE. Cut feat/m12-loop-lora-v030 from 0bff5e3a (worktree C:/DevOps/HydraGen/m12) for Milestone M12 (M12-A ILayerSchedule + M12-B ILoraAdapter) Phase 1 offline implementation. Counter 441.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§593)](../newest/page-01.md#entry-593) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

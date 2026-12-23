@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **20** (`§352 → §331m`)
+> Entries on this page: **21** (`§353 → §331m`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-353 label=§353 -->
+<a id="entry-353"></a>
+## 353. 349 Gate 3 hard stop: R1 clean, Gate 2 PASS, P3 class dead; short-fill diagnosed as server.py ignore_eos gap; fix ruling
+
+ARMED RUN 21:10:11Z-21:28:28Z under R1: ten quiesce gates crossed (pre-gate2, 8 parity legs, pre-gate3, 2 board2 arms), zero power-offs, boot id unchanged (aad5bb3d), breaker never tripped - R1 vindicated at the exact boundaries that killed two prior chains. GATE 2 PASS 8/8 (byte-identity 8c14097c.../5994c3dc..., refused 0 all legs, refused_bulk 0 on 4 candidate legs, comparator legs SKIP field per pre-arm). GATE 3 board2 DONE-M3C-BOARD2-FAIL on ONE binding clause: gate3-calib fill_200 0.8333 (5/6). Everything else PASS both arms: 0 iq_embed_rows OOM, starts 1, 0 leaks/400/5xx-other/conn-errors, 42 structured 503 (Retry-After 1, overloaded) with census refused_bulk 42 both arms, 24 structured 429 admission_full on q429. The P3 acceptance goal - kill the ungated closed-loop-flood OOM class - ACHIEVED (r7 reference: 0x200 with 6 engine deaths).
+
+DIAGNOSIS CORRECTED (Architect, verified by coordination at code level): the short-fill is NOT the 336-A tier-shrink path (my board and the worker's log-narrowing were wrong on mechanism - the guard shrink at log L2762 ran at end-of-prefill before token 1, after which the decode ran clean 503 tok at 55.3/s 91 pct hit; .boot:158 done: 503 tokens (stop, cancel=False)). Root cause: server.py:6603 `if t in self.stop_ids: finish=stop; break` plus EOS_IDS checks at :2426/:2624 - 60c97a99 forwarded ignore_eos=1 to the C++ engine (which decoded to 505) but server.py's Python token loop still terminated on the stop token at 503, set finish=stop, gen.close() -> engine tele produced 505 finish cancel. A 3-line §348 forwarding-gap bug, not a capacity-edge defect.
+
+RULING (ordered, engine/serve/server.py ONLY - authorized file, zero C++ edits): (1) gate the stop_ids break at :6603 and the two EOS_IDS checks at :2426/:2624 on not ignore_eos (sampling.get), leaving absent/false ignore_eos 100 pct byte-identical; (2) extend test_batch_auto_349.py: ignore_eos=True mid-stream stop token does NOT terminate (fill to max_tokens), absent/false still terminates finish=stop; (3) re-run py_compile + test_batch_auto_349.py; C++ binaries untouched (cand 53e6280e/d2d499b0, ctl 97f8e669/8c3f4b5c) so Gate 1 C++ and Gate 2 STAND without re-run; (4) re-run Gate 3 under R1 with fresh slugs g349r2-p3-calib / g349r2-p3-q429, strict clauses untouched, zero bar moves; on PASS proceed immediately to Gate 4 (g349-auto-scale, g349-auto-flood, g349-coal) under R1; pre-authorized --no-ff merge fires on FULL PASS.
+
+RATIFIED DISCLOSURES: (i) refused_bulk census scoring on Gate 3 (OVERLOADED text never reaches engine logs; refusal observable via HTTP body + finish-error tele + census field); (ii) m3c_clauses.py O/logs/ path fix b857dae3 -> 6d22ec43 (phantom gate2 parity-json FAILs; zero-GPU rescore 52 lines 1 failing = gate3-calib fill-200 only). Gate scoreboard packets 0b5b64ec, ad4b77e2. counter 311.
+
+<!-- entry:end -->
 
 ---
 
@@ -2452,5 +2468,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

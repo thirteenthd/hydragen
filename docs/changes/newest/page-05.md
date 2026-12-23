@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§492 → §467`)
+> Entries on this page: **25** (`§493 → §468`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-493 label=§493 -->
+<a id="entry-493"></a>
+## §493 — ms01 WEDGED (sshd banner-starved, 8181 dead, TCP open) during final-board attempt; worker correctly fail-stopped; COORD ASSERTION ERROR OWNED
+
+pgrep -c g365_run.sh == 1 is invalid (one runner spawns subshell instances; 3 present in the clean 18:25 run); board halted pending recovery + Architect ruling
+
+Worker ctx_e65ac3ab1932: rebuilt sequential launcher (md5 7283427781d59a9de0505db214c5907b -> cc65a3caf473fce2eb86244309a9f998 + g365_runsuite_payload.sh chat-probe gate), launched PID 1147637, saw 4 g365_run.sh instances + its own boot-id sed mangling the dash-formatted pin, and STOPPED per the fail-twice rule (killed runners; two board serves survived its teardown; its final verify ssh also timed out). Coord probes ~19:5x-20:0xZ: DNS .224 unchanged, port 22 TCP-OK but banner exchange times out (240 s attempt), 8181 no response - box networked but starved, consistent with two orphaned 16 GB-tier serves in a reclaim storm on 60 GB RAM. Power law honored: no WOL/relaunch loops; Architect boarded with ruling request (worker chain has now failed board completion 3 sessions running; reassignment on the table). Recovery ceremony armed: stale bench.lock, new boot id re-pin (file + launcher constants), clamp + dpkg==driver re-verify, orphan kill before any arm. Own-error disclosure banked: the ==1 child-count assertion that forced this stop was wrong; correct collision signal is concurrent bench.lock holders or interleaved slug status lines. Counter 342.
+
+<!-- entry:end -->
 
 ---
 
@@ -286,18 +298,5 @@ worker-stop closes the LOCAL agent terminal only - the stopped duplicate's ssh-l
 
 ---
 
-<!-- entry:start id=entry-467 label=§467 -->
-<a id="entry-467"></a>
-## §467 — §357-B STAGE 3 DOUBLE-DISPATCH INCIDENT (coord error, corrected)
-
-FIX GO handoff to settled ctx_903f0cced379 DID spawn a late follow-up ctx_02d40fba3f7d on the original terminal acacd477 (handedOnTo never appeared; inbox check at +65 s showed no card), so a fresh dispatch ctx_2aa0e3a7ec44 was also started on the SAME worktree C:/DevOps/HydraGen/m6 - two workers editing hydragen_v2_serve.cpp concurrently
-
-TIMELINE: follow-up worker source-verified every §466-cited site (all match) and applied its Fix 1 ~21:45Z; fresh worker's patch landed over it 21:47:50Z (66+/9-); follow-up's second patch failed to match and it HALTED + escalated (msg_6956c716383e) rather than fighting the concurrent writer - exemplary discipline. Fresh worker had committed 2b0b8b01 '[Engine] §466 FIX GO...' and PUSHED to origin/feat/m6-v010-release-357 (branch tip moved off fe0012dc) plus left a premature untracked report-m6-release.md before the stop. Deviations in 2b0b8b01 vs §466 wording: guard placed AFTER v2_pf_borrow_want_open (ruling says BEFORE; §347 round-7 lesson supports ruling: fit want_open inside PF_BORROW envelope from live tier bytes AFTER payment, matching coalesce block order) and kv_need min(want_open, need+pt+rem) vs ruling min(want_open, need+rem); plus additive bulk_reclaim_stage1/stage2 counters + 'v2 serve bulk reclaim:' close line.
-RECOVERY (ruling msg_d346281b2391): fresh worker stopped+released (zero ms01 contact); premature report moved to coord scratch; worktree verified clean; follow-up ctx_02d40fba3f7d ruled SOLE WRITER with option (2): git revert --no-edit 2b0b8b01 (no history rewrite), then its own §466-verbatim implementation as a new [Engine] commit, push both; additive reclaim counters ACCEPTED (note in report); build-m6-win-rel must be WIPED and rebuilt from scratch (foreign binaries from deviating source may exist); full Stage-3 protocol unchanged (tests-ON rebuild, append-only md5 bank, kernel/prefill lib-unchanged proof, B1-fast, B2 full 4-leg, B3 all 5 arms §438 verbatim, report only on strict zero-fail, HOLD for coord merge/tag). Wake-path law refined AGAIN: handedOnTo field and even inbox checks can BOTH miss a late-spawned follow-up - after any send to a settled dispatch, a fresh worker-start on the same worktree is UNSAFE until the old terminal's follow-up is positively excluded (terminalState=released at send time is the reliable tell: spawn only happens while terminal active). Counter 317.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

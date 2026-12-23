@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§391 → §367`)
+> Entries on this page: **25** (`§392 → §368`)
 
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-392 label=§392 -->
+<a id="entry-392"></a>
+## §392 — T1 (§354) re-staged set BANKED pre-ARM
+
+tip c42b06f2, G1 purity re-verified unchanged, schedule-axis partition 44 serial XOR 236 parallel, 7-way parity sharding, two pre-bank implementation bugs disclosed; G2 850 s bar disclosed reachable-not-assured (worst case ~990 s) BEFORE the arm
+
+TIP c42b06f2056ecca21c0d9b3264bb7097dda0d39e pushed; ms01 /var/tmp/hydragen-t1 pinned via banked-tip.txt, read+asserted by both arm drivers. G1 re-verify (t1_stage3.sh b3caafd138d7f0c17dc7e4baf8751498): serve .text 769e36cad28709d1fb0bb8680cef3009 / .rodata 83cac75b9231a1b7fe618bc5d910fd05, core_test .text 5b776262c97234dd80c01481f6f69e01 / .rodata 845745acf0dd4c69bdeb15b004c589b5, whole f766e4587f214da98dc1148429241bfb / 566593257a4676267f13cfb1075cfced, libhydragen_v2_core.a 51375b2f42f4e01d7d32c2f3b53f6cc4, 22/22 objects byte-identical to 32c61511 baseline manifest.
+CENSUS at tip (ctest -N): 280 registered = gpu 118 XOR cpu 162 (0 unlabeled, intersection 0), slow_kernel 16, hydragen_v2 1; SCHEDULE axis 44 serial XOR 236 parallel (0 unscheduled). Pass A = 44 full / 28 fast; Pass B 236 at -j 8. Serial count below the ruling's ~50 because the ruling counted the §389 rig (six format-pair entries now folded to one; 13 HIP entries unregistered in CUDA configure). Invariants printed + hard-failed by gate1_run.sh pre-flight; parallel list derived from registered list so no test escapes partition.
+SHARDING per §391: 61 pairs -> 7 sweeps (base 9 TIMEOUT 1080; v31 8+8+8 TIMEOUT 1440 ea; new 10+10+8 TIMEOUT 3000/3000/2400) + 2 standalone mode entries; each sweep timeout = sum of replaced per-pair allowances, no pair lost budget.
+BUGS FOUND+FIXED PRE-BANK (worker-disclosed): (1) CMake sweep chunker read if(_sp_left GREATER _chunk) - bare macro param unsubstituted inside if(), comparison always false, all 24 v31 pairs in one TIMEOUT-4320 entry; now ${_chunk}, probe confirms 7 sweeps. (2) gate1_run.sh REPO=$(git rev-parse --show-toplevel || cd .. && pwd): A || B && C groups (A||B)&&C so fallback pwd always ran, REPO two lines, every git -C failed, diff-trigger silently reported none on a diff touching qsa kernels = would have skipped slow_kernel exactly when needed; hardened so an unresolvable diff is a hard GATE1 FAIL. Both dry-run cases now measure correctly (6 files trigger none; 19 files vs 32c61511^1 trigger fires on both qsa kernels).
+DRIVERS STAGED not armed: t1_g2_full.sh 971068e3a40f9e6d9a17a221a7601db7 (bar 850 s per §391), t1_g3_fast.sh 25d5e31de316bae292ae35ae9fb3d264 (bar 180 s verbatim), committed gate1_run.sh blob ee6298d0b5f73e961d8705b5c264da11, full list /var/tmp/t1-logs/md5-drivers.txt.
+PROJECTIONS (§389 per-test times, not T1 measurements): G3 130-150 s (Pass A 45.0 + Pass B 70-90, floor set by pool_determinism 68.9 s) inside 180 bar, above the 85-110 target. G2 770-850 s expected (Pass A 700-760 after <=341.1 s --no-timing credit), worst case ~990 s if the timing share inside the six folded format entries is small - 850 s bar REACHABLE NOT ASSURED, disclosed pre-ARM per pre-registration law. Rig idle, boot 42ceeb65, no lock, no GPU run since §389. Counter 242.
+
+<!-- entry:end -->
 
 ---
 
@@ -380,21 +397,5 @@ COORDINATION NOTE: my Round-2 slug ruling (a) (frozen g352-* slugs) is what crea
 
 ---
 
-<!-- entry:start id=entry-367-2 label=§367 -->
-<a id="entry-367-2"></a>
-## §367 — 352 Round-3 Gate 4 HARD STOP
-
-DONE-M2A-BOARD-FAIL 13:04:36Z, 68 clauses 6 failing (was 11); churn WORKLOAD now completes cleanly on both arms (stride fix validated at board scale) but 5 churn clauses fail on scorer-extraction artifacts (missing agfix.out for churn arms, empty res-sum, zeros/900000 sentinels) + armB-io C4-dec near-miss 77.2 vs bar 77.3; boarded Architect
-
-BOARD: launched 12:49:09Z frozen g352_board.sh, lock-take md5s d7f0aa50/cf42c29e at 43775f79, quiesce OK, boot-id 1ff9ca65, df rails OK. DONE-M2A-BOARD-FAIL 13:04:36Z.
-THE 6 FAILS VERBATIM: (1) armB-io C4-dec-paired :: C4 dec 77.2 (gate: >= ctl 79.3 - 2.0 = 77.3) - 0.1 MISS; (2) armC-ctl workload-prompt-tokens :: turn1 prompt_tokens [18835,17855,0,19907,17166,0,18835,17855,0,19907,17166,0,18835,17855,18480,19907,17...] - zeros in early waves, 18480 present in later wave; (3) armC-io workload-prompt-tokens :: same pattern; (4) armC-io fill :: turn2 completed-with-64-tokens 0/6; (5) armC-io mismatch :: canary mismatches 8; (6) armC-io TTFT-p95-paired (I3) :: io p95 900000 ms (gate <= 0.50*ctl 900000 = 450000) ctl_samples [4.5,5.1,5.2,5.4,9.1,9.3,7602.4,7640.7,7881.4,...].
-WORKLOAD EVIDENCE (rig, my own read): churn-ctl churn-tail CHURN-SUMMARY conversations=6 ttft_samples=8048.5,7881.4,7998.5,8348.8,7640.7,7602.4 CHURN-RC=0; churn-io CHURN-SUMMARY conversations=6 ttft_samples=991.7,459.7,1016.4,462.6,537.2,707.6 CHURN-RC=0 - all six turn1s completed on BOTH arms, io turn1 TTFT 0.46-1.0 s vs ctl 7.6-8.3 s (the M2-A restore thesis at churn scale); GEMM-failed grep 0 matches across ALL churn records; admit-census refused_sla 0 refused_vram 0 refused_bulk 0; oom-lines 0; engine-starts 1. SCORER-SIDE DEFECTS OBSERVED: board greps /var/tmp/opt352/g352-churn-{ctl,io}-agfix.out which DO NOT EXIST (agfix.out exists only for g352-ctl/g352-io Arms A/B) so churn prime/canary extractions are empty; g352-churn-{ctl,io}-res-sum.txt are EMPTY (0 bytes); arm-g352-churn-{ctl,io}.log are 0 bytes. The 900000 sentinels and prompt_tokens zeros coexist with real samples (7602-8348 match CHURN-SUMMARY exactly) = partial extraction from missing/empty per-turn records, not engine timeouts. Round-2 comparison: same zero/sentinel pattern then had a REAL cause (GEMM-killed sessions); now the workload completes and the pattern persists -> extraction artifact.
-OPEN QUESTIONS FOR ARCHITECT: (a) churn scorer extraction: which file is the per-turn record source, why is it empty/missing for churn arms, is fill 0/6 + mismatch 8 + TTFT 900000 fully explained by that; (b) armB-io C4-dec 77.2 vs 77.3 - 0.1 miss with ctl 79.3 (R2 ctl 79.6/io 78.2; R1 ctl 76.8/io 74.8): real regression vs ctl-band variance, and what is the sanctioned disposition (bars are yours, pre-arm only); (c) Round-4 pre-registration.
-STATE: r3-board archive + MANIFEST.md5 (worker reports current); rig lock free, pair d7f0aa50/cf42c29e, harness aggregate 8456f3c3. Gates 1-3 Round-3 PASS stand (§366). NO re-arm, NO merge, worker holding.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§592)](page-01.md#entry-592) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
