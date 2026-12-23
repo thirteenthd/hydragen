@@ -5161,8 +5161,17 @@ int main(int argc, char** argv) {
         int64_t bhost_mib = 2048;                                  // HG_BASINKV_HOST_MIB
         if (const char* m = hg_env("HG_BASINKV_HOST_MIB")) bhost_mib = atoll(m);
         if (bhost_mib < 0) bhost_mib = 0;
-        E.basin_hot_tokens = env_i64("HG_BASINKV_HOT_TOKENS", 16384);
-        E.basin_spill_after = env_i64("HG_BASINKV_SPILL_AFTER", 24576);
+        size_t bf0 = 0, bt0 = 0;
+        cudaMemGetInfo(&bf0, &bt0);
+        const char* env_hot = hg_env("HG_BASINKV_HOT_TOKENS");
+        const char* env_spill = hg_env("HG_BASINKV_SPILL_AFTER");
+        const int64_t exp_hot = (env_hot && *env_hot) ? atoll(env_hot) : 0;
+        const int64_t exp_spill = (env_spill && *env_spill) ? atoll(env_spill) : 0;
+        const AdaptiveBasinThresholds bt = resolve_basinkv_thresholds(
+            E.geo, (int64_t) (bt0 >> 20), o.max_context, exp_hot, exp_spill);
+        E.basin_hot_tokens = bt.hot_tokens;
+        E.basin_spill_after = (env_spill && *env_spill && exp_spill <= 0) ? 0 : bt.spill_after;
+        const bool basin_adaptive = !(env_hot && *env_hot) && !(env_spill && *env_spill);
         if (E.basin_hot_tokens < E.geo.page_tokens) E.basin_hot_tokens = E.geo.page_tokens;
         if (E.basin_spill_after < 0) E.basin_spill_after = 0;
         const int64_t bhost_bytes = E.basin_on ? bhost_mib * (1ll << 20) : 0;   // inert posture: 0 B, no mapping
@@ -5176,10 +5185,11 @@ int main(int argc, char** argv) {
         if (!E.basin.open(E.geo, bhost_bytes, E.err, E.basin_dedup || basin_ckpt_on()))
             { std::fprintf(stderr, "ERR basinkv open: %s\n", E.err.c_str()); return 3; }
         std::fprintf(stderr, "hydragen serve basinkv arm: on=%d host_mib=%lld hot_tok=%lld spill_after=%lld "
-                             "host_slots=%lld slot_mib=%.3f\n",
+                             "host_slots=%lld slot_mib=%.3f mode=%s\n",
                      (int) E.basin_on, (long long) (bhost_bytes >> 20),
                      (long long) E.basin_hot_tokens, (long long) E.basin_spill_after,
-                     (long long) E.basin.max_pages(), E.basin.bytes_per_page() / (1024.0 * 1024.0));
+                     (long long) E.basin.max_pages(), E.basin.bytes_per_page() / (1024.0 * 1024.0),
+                     basin_adaptive ? "adaptive" : "explicit");
         std::fflush(stderr);
     }
 
