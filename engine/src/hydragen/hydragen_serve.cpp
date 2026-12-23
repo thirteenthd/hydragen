@@ -215,7 +215,7 @@ bool takes_value(const std::string& f) {
         "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
-        "--kv-resident", "--pool-affinity", "--loop-schedule", "--lora", "--visit-lora"};
+        "--kv-resident", "--pool-affinity", "--loop-schedule", "--layer-schedule", "--lora", "--visit-lora"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -334,7 +334,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             i += 1;
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
-        else if (a == "--loop-schedule") { if (!take("--loop-schedule")) return false; o.loop_schedule = v; i += 1; }
+        else if (a == "--loop-schedule" || a == "--layer-schedule") { if (!take(a.c_str())) return false; o.loop_schedule = v; i += 1; }
         else if (a == "--lora") { if (!take("--lora")) return false; o.loras.push_back(v); i += 1; }
         else if (a == "--visit-lora") { if (!take("--visit-lora")) return false; o.visit_lora = v; i += 1; }
         // §352 M2-A: --park is claimed ONLY under HG_STATE_IO=1.  With the switch unset or =0 the
@@ -5033,10 +5033,11 @@ int main(int argc, char** argv) {
     }
 
     {
-        // M12-A: resolve ILayerSchedule (default LinearLayerSchedule; CLI --loop-schedule or HG_LOOP_SCHEDULE).
+        // M12-A: resolve ILayerSchedule (default LinearLayerSchedule; CLI --loop-schedule/--layer-schedule or HG_LOOP_SCHEDULE/HG_LAYER_SCHEDULE).
         std::string lspec = o.loop_schedule;
         if (lspec.empty()) {
             const char* ev = hg_env("HG_LOOP_SCHEDULE");
+            if (!ev || !*ev) ev = hg_env("HG_LAYER_SCHEDULE");
             if (ev && *ev) lspec = ev;
         }
         if (!lspec.empty()) {

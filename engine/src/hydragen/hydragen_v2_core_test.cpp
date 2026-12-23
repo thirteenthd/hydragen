@@ -4947,7 +4947,6 @@ static bool build_synth_model(const std::filesystem::path& gguf_path, bool is_q3
         {pfx + "context_length", 4u, 262144u, 0.0f, ""},
     };
     if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, add_mtp_layer ? 1u : 0u, 0.0f, ""});
-    if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, 0u, 0.0f, ""});
     if (!is_q36) {
         kvs.push_back({pfx + "hyper_connection.count", 4u, (uint32_t) HC, 0.0f, ""});
         kvs.push_back({pfx + "hyper_connection.low_rank", 4u, (uint32_t) LR, 0.0f, ""});
@@ -5023,8 +5022,7 @@ static bool build_synth_model(const std::filesystem::path& gguf_path, bool is_q3
             add(bp + "attn_output.weight", make_q8_0(NH * HD, N, seed++, 0.025f));
             add(bp + "attn_q_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
             add(bp + "attn_k_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
-            if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, 0u, 0.0f, ""});
-    if (!is_q36) {
+            if (!is_q36) {
                 add(bp + "indexer.k_proj.weight", make_f32({(uint64_t) N, 128u}, seed++, -0.025f, 0.025f, true));
                 add(bp + "indexer.q_proj.weight", make_f32({(uint64_t) N, 512u}, seed++, -0.025f, 0.025f, true));
                 add(bp + "indexer.k_norm.weight", make_f32({128u}, seed++, 0.8f, 1.2f));
@@ -6380,8 +6378,7 @@ static bool build_mapped_model(const std::filesystem::path& gguf_path, bool is_q
             addp("attn_output.weight", make_q8_0(NH * HD, N, seed++, 0.02f));
             addp("attn_q_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.85f, 1.15f));
             addp("attn_k_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.85f, 1.15f));
-            if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, 0u, 0.0f, ""});
-    if (!is_q36) {
+            if (!is_q36) {
                 addp("indexer.k_proj.weight", make_f32({(uint64_t) N, 128u}, seed++, -0.02f, 0.02f, true));
                 addp("indexer.q_proj.weight", make_f32({(uint64_t) N, 512u}, seed++, -0.02f, 0.02f, true));
                 addp("indexer.k_norm.weight", make_f32({128u}, seed++, 0.85f, 1.15f));
