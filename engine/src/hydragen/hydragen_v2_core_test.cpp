@@ -8174,6 +8174,22 @@ static void test_v031_qwen4_direct_gguf() {
         m.f32.insert(m.f32.end(), b.f32.begin(), b.f32.end());
         return m;
     };
+    auto make_iq_3d = [](uint32_t gguf_type, uint64_t blk_bytes, uint64_t ne0, uint64_t ne1, uint64_t ne2,
+                         uint64_t seed, float d_scale) {
+        m10b_synth::QTensor qt;
+        qt.type = gguf_type;
+        qt.shape = {ne0, ne1, ne2};
+        const size_t n_blk = (size_t) ((ne0 * ne1 * ne2) / 256);
+        qt.raw.resize(n_blk * (size_t) blk_bytes);
+        m10b_synth::Rng rng(seed);
+        for (size_t b = 0; b < n_blk; ++b) {
+            uint8_t* dst = qt.raw.data() + b * (size_t) blk_bytes;
+            const uint16_t dh = m10b_synth::f32_to_f16(d_scale * rng.uniform(0.5f, 1.0f));
+            std::memcpy(dst, &dh, 2);
+            for (size_t j = 2; j < (size_t) blk_bytes; ++j) dst[j] = (uint8_t) (rng.u32() & 0xFFu);
+        }
+        return qt;
+    };
     auto make_ple_iq4nl = [](uint64_t head_dim, uint64_t n_rows, uint64_t seed) {
         m10b_synth::QTensor qt;
         qt.type = 20;  // IQ4_NL
@@ -8301,14 +8317,17 @@ static void test_v031_qwen4_direct_gguf() {
             add1(bp + "ffn_gate_shexp.weight", m10b_synth::make_q8_0(N, NFF_SH, seed++, 0.025f));
             add1(bp + "ffn_up_shexp.weight", m10b_synth::make_q8_0(N, NFF_SH, seed++, 0.025f));
             add1(bp + "ffn_down_shexp.weight", m10b_synth::make_q8_0(NFF_SH, N, seed++, 0.025f));
+            // Catch #7: exercise exact published unsloth/Qwen4-35B-A3B-GGUF UD-IQ3_XXS expert pairs:
+            //   even layers (0, 2): gate/up = IQ3_XXS (18), down = IQ3_S (21)
+            //   odd  layers (1, 3): gate/up = IQ4_XS  (23), down = Q4_K  (12)
             if ((l & 1) == 0) {
-                add1(bp + "ffn_gate_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.025f));
-                add1(bp + "ffn_up_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.025f));
-                add1(bp + "ffn_down_exps.weight", m10b_synth::make_q5_k(NFF, N, NE, seed++, 0.025f));
+                add1(bp + "ffn_gate_exps.weight", make_iq_3d(18u, 98u, N, NFF, NE, seed++, 0.004f));
+                add1(bp + "ffn_up_exps.weight", make_iq_3d(18u, 98u, N, NFF, NE, seed++, 0.004f));
+                add1(bp + "ffn_down_exps.weight", make_iq_3d(21u, 110u, NFF, N, NE, seed++, 0.004f));
             } else {
-                add1(bp + "ffn_gate_exps.weight", m10b_synth::make_q5_k(N, NFF, NE, seed++, 0.025f));
-                add1(bp + "ffn_up_exps.weight", m10b_synth::make_q5_k(N, NFF, NE, seed++, 0.025f));
-                add1(bp + "ffn_down_exps.weight", m10b_synth::make_q6_k(NFF, N, NE, seed++, 0.025f));
+                add1(bp + "ffn_gate_exps.weight", make_iq_3d(23u, 136u, N, NFF, NE, seed++, 0.0005f));
+                add1(bp + "ffn_up_exps.weight", make_iq_3d(23u, 136u, N, NFF, NE, seed++, 0.0005f));
+                add1(bp + "ffn_down_exps.weight", m10b_synth::make_q4_k(NFF, N, NE, seed++, 0.025f));
             }
         }
 
@@ -8437,11 +8456,34 @@ static void test_v031_qwen4_direct_gguf() {
         BasinKvHostArena basin;
         CHECK(basin.open(geo, 16ll << 20, err, true), "%s: BasinKV::open: %s", tag, err.c_str());
 
+        // Catch #7: open & fill GPU VRAM expert tier directly (all 4*16=64 experts GPU-resident) so
+        // native_expert_grouped ACTUALLY executes launch_down<21> (IQ3_S) and launch_down<12> (Q4_K) on GPU!
+        CHECK(mc.open_expert_tier(128ll << 20, 64ll << 20, err), "%s: open_expert_tier: %s", tag, err.c_str());
+        {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            auto& ec = mc.experts();
+            auto& es = mc.expert_source();
+            for (int32_t l = 0; l < (int32_t) g.n_layers; ++l) {
+                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    const int32_t slot = ec.admit(l, e);
+                    if (slot == strata::core::kNotResident) break;
+                    const uint8_t* b = es.blob_stable(l, e);
+                    CHECK(b != nullptr && ec.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(l)),
+                          "%s: fill expert (%d,%d): %s", tag, l, e, err.c_str());
+                }
+            }
+            CHECK(cudaDeviceSynchronize() == cudaSuccess, "%s: expert tier sync", tag);
+        }
+        CHECK(mc.expert_tier_filled() == g.n_layers * g.n_expert,
+              "%s: expected all %lld experts GPU-resident, got %lld",
+              tag, (long long) (g.n_layers * g.n_expert), (long long) mc.expert_tier_filled());
+
         CompositionHook hook;
         CompositionHook::Config hcfg;
         hcfg.max_cells = 512;
         hcfg.gdn_bf16 = true;
-        hcfg.use_hits = false;
+        hcfg.use_hits = true;
+        hcfg.residency.enabled = false;
         hcfg.pool_threads = 4;
         hcfg.native_gguf = discovered[0];
         hcfg.ple_gguf = ple_shard;
@@ -8657,7 +8699,7 @@ static void test_v031_qwen4_direct_gguf() {
     CHECK(pf_max == 0.0f, "Unsloth merged vs pre-split BulkPrefillPass max_abs_diff=%.6e (want 0.000e+00)", pf_max);
     CHECK(dec_max == 0.0f, "Unsloth merged vs pre-split CompositionHook decode max_abs_diff=%.6e (want 0.000e+00)", dec_max);
     CHECK(s2_max == 0.0f, "Shard-2 entry vs Shard-1 entry max_abs_diff=%.6e (want 0.000e+00)", s2_max);
-    OK("v0.3.1: published 2-shard Qwen4-35B-A3B direct-GGUF (MTP=1, len-41 compress_ratios, merged+quantized tensors, head_dim=128 PLE, runtime 2048x4 dims, Q4_K/Q8_0 ple_key, NgramSuffixAdapter, 0.000e+00 bit-exact, 0 leaks) verified");
+    OK("v0.3.1: published 2-shard Qwen4-35B-A3B direct-GGUF (MTP=1, len-41 compress_ratios, merged+quantized tensors, GPU IQ3_XXS/IQ3_S & IQ4_XS/Q4_K down, head_dim=128 PLE, runtime 2048x4 dims, Q4_K/Q8_0 ple_key, NgramSuffixAdapter, 0.000e+00 bit-exact, 0 leaks) verified");
 }
 
 int unit_tests() {
