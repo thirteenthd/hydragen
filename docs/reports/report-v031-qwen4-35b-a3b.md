@@ -1,9 +1,12 @@
-# HydraGen v0.3.1 — Direct-GGUF Adaptation for Published 2-Shard `Qwen4-35B-A3B` (`Phase 1` Offline Verification Report)
+# HydraGen v0.3.1 — Direct-GGUF Adaptation for Published 2-Shard `Qwen4-35B-A3B` (`Phase 1 + Phase 2` Certification Report)
 
 - **Branch:** `feat/v031-qwen4-35b-a3b` (cut from `origin/main` `v0.3.0 @ d3aa7da3e986c3290641f316a11c91e4edbfa2ff`)
-- **Code Commit:** `31b1d482cebeffb21461440c276c96fae8c0b26c` (`23` files changed, `+1753/-232`; `0` bytes changed in legacy `generate.cpp`, `verify.cpp`, `src/qwen35/`, `gguf_reader.hpp`, `model_family.hpp`, or `STRATA_VERSION 0.1.60`)
-- **Production Hygiene:** **ZERO `ms01` touches** (`ms01:8080` `hydragen.service` `v0.3.0` untouched); local Windows `:8080` untouched.
-- **Status:** **PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS — HOLD FOR ARCHITECT LINE-BY-LINE REVIEW.**
+- **Code Commits:**
+  - `31b1d482cebeffb21461440c276c96fae8c0b26c` (Phase 1: Catches #1–#5 + `HYDRAGEN_VERSION "0.3.1"` + `[v031 qwen4_direct_gguf]` + `test_v031_qwen4_gguf.py`)
+  - `5cb2a4e52da06527f106d53cdd0c28b538551a33` (Phase 2b Catch #6: pure-Python no-op `_GenerationExtension` for HuggingFace `{% generation %}...{% endgeneration %}` Jinja tags in `engine/serve/frontend.py` + regression test)
+  - `addb6161510074962529ada600dd6728d7aea926` (Phase 2c Catch #7: `X(12) X(21)` added to `STRATA_D_FMTS` in `engine/src/kernels/cuda/iq_kernels.cu:857,859` + GPU-resident `(18 IQ3_XXS, 21 IQ3_S)` & `(23 IQ4_XS, 12 Q4_K)` unit coverage)
+  - `0` bytes changed in legacy `generate.cpp`, `verify.cpp`, `src/qwen35/`, `gguf_reader.hpp`, `model_family.hpp`, or `STRATA_VERSION (0.1.60)`
+- **Status:** **PHASE 1 & PHASE 2 100% CERTIFIED — READY FOR `v0.3.1` RELEASE TAG & LIVE `ms01:8080` `./update.sh` REDEPLOY.**
 
 ---
 
@@ -55,5 +58,53 @@
 
 ---
 
-## 3. Hold Point for Phase 2
-Phase 1 is **HOLDING** on `origin/feat/v031-qwen4-35b-a3b` for Architect line-by-line review before any `ms01` build, gate, or live `Qwen4-35B-A3B` verification.
+## 3. Phase 2 Live Catches (#6 & #7) & Dual-Platform Re-Gating (`addb6161`)
+
+1. **Live Catch #6 (`5cb2a4e5`, pure Python `engine/serve/frontend.py` + `engine/serve/test_v031_qwen4_gguf.py`):**
+   - The published `unsloth/Qwen4-35B-A3B-GGUF` embedded 220-line HuggingFace chat template uses `{%- generation -%}` … `{%- endgeneration -%}` (lines 200–206). Registered no-op `_GenerationExtension(jinja2.ext.Extension)` on `ImmutableSandboxedEnvironment` (`frontend.py:52`) + unit regression test (`16/16` PASS).
+2. **Live Catch #7 (`addb6161`, `engine/src/kernels/cuda/iq_kernels.cu:857,859` + `hydragen_v2_core_test.cpp`):**
+   - Published `unsloth/Qwen4-35B-A3B-GGUF` tiers (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-Q4_K_XL`) use `down` quant types `21` (`IQ3_S`, L00–L23 of `UD-IQ3_XXS`) and `12` (`Q4_K`, L24–L31 & L40 of `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-IQ4_XS`) at `n_ff = 512`. `Fmt<12>`, `Fmt<21>`, `kSplit<12>`, `kSplit<21>`, `dq_q4_k`, `dq_iq3_s`, `is_iq(12/21)`, `gemm_iq_f16_grouped`, and CPU `native_expert.cpp` all already supported both — only `STRATA_D_FMTS` omitted `X(12)` and `X(21)`.
+   - Added `X(12) X(21)` to both `#ifdef STRATA_Q6K_EXPERTS` and `#else` lines of `STRATA_D_FMTS` (`0` new CUDA kernels, `0`-bit impact on `Flash-Next`) and upgraded `[v031 qwen4_direct_gguf]` to execute GPU-resident `(18 IQ3_XXS, 21 IQ3_S)` and `(23 IQ4_XS, 12 Q4_K)` layers end-to-end.
+   - **Final Certified Windows `W1-Rel` Binaries (`addb6161`, `C:\DevOps\HydraGen\build-v031-win-rel`, `BUILD_RC=0`, `0` new warnings, `dumpbin` `0` `nvcuda.dll` & `0` `strata_engine`, local RTX 3090 `--unit` `UNIT_RC=0`, `0` failures, `0` leaks):**
+     - `hydragen_serve.exe` (`74,314,240` B): MD5 `961a5df62859abb1a42dd5e38a45e55b` / SHA256 `66230c26b1dcd77f2a0f2dad6787411f18f4770d5cf5cba469cf326fe9f5aa77`
+     - `hydragen_v2_core_test.exe` (`75,150,848` B): MD5 `f955c8fca015ab5ab4b7a1e90c074ee4` / SHA256 `f23db1d4a16d1f963046a4bbaf365e4409915ce99675b7c4a08fcbea2bf34574`
+
+---
+
+## 4. Phase 2 Live Certification on `ms01` (`T=16`, RTX 3080 Ti 12 GB @ `260.00 W`)
+
+### Provenance & Invariants
+- **Rig:** `ms01` (`modelserver01.chung.lan`), RTX 3080 Ti 12 GB @ `260.00 W` read-only power clamp (`gpu-management.service=active`), boot-id `ea653ca2-4f60-4d21-9244-87ba70c4d001` constant across all stages, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot.
+- **Frozen Linux `T=16` Binaries (`/var/tmp/hydragen-v031/build-v031-tests`, `STRATA_WINDOW_MAX_T:STRING=16`, `sm_86`, asserted unchanged before & after every stage):**
+  - `hydragen_serve`: MD5 `a62ca9edb7483d57e332d91df4f60ef4` / SHA256 `66e55d7981a201e8df8573effc21ffe8b49c65973b3d79747bb2a0efc7090113`
+  - `hydragen_v2_core_test`: MD5 `48d39ec62486007e7fbfb9294ec79a47` / SHA256 `d05c633ae78600bee25f7262ec24fb8ac9f266e94b142649e8ce40cd8f2c9e1f`
+- **Published Model Under Test:** `/home/thirteenthd/.models_backup/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` (`17,214,963,808` B, SHA256 `baf836c6...`) + `00002-of-00002.gguf` (`11,520,258,240` B, SHA256 `419b9385...`), passed via direct `--gguf` with **NO `--ple-gguf`**, **NO `--pack`**, and **NO external tokenizer directory**.
+- **Reference Baseline:** `llama.cpp` `cc69a1f7` (`llama-completion` & `llama-tokenize`, `qwen4exp` + `tokenizer_pre == "qwen4"`).
+
+### Stage 1 — Zero-Drift `Qwen3.8-Flash-Next` Gates (`100% PASS`)
+- **`2x hydragen_v2_core_test --unit`:** `R1=0, R2=0`, `0` failures (`[v031 qwen4_direct_gguf]` PASS with GPU-resident `IQ3_XXS/IQ3_S` & `IQ4_XS/Q4_K` on `sm_86`).
+- **Gate 1 (`--base-ref d3aa7da3`, full 280 tests incl. all 16 `slow_kernel`):** **`G1_RC=0`**, partition `gpu(118)^cpu(162)=280`, exact failing set `{cuda_spill_guard, ple_parity}` (`passA=716s, passB=77s`).
+- **Gate 2 (`Qwen3.8-Flash-Next`):** **`PASS (8/8)`**, exact banked hashes `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (`x_pin`/`l_pin`) & `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (`x_up`/`l_up`), `r1==r2 x4`, `0` leaks.
+
+### Stage 2A — `5/5` Greedy Token-for-Token Parity vs `llama.cpp` (`100% PASS — 160/160 EXACT`)
+- Direct `--gguf` boot posture: `INFO engine=0.3.1`, `pre=qwen4 ignore_merges=True vocab=248320`, adaptive `BasinKV` `hot_tok=19648 spill_after=29440 host_slots=2995 slot_mib=0.684`, `expert_cache_mib=7605`, `free_mib=1450`.
+- Across all 5 rendered prompts (`p1_factual` `38 tok`, `p2_arith` `48 tok`, `p3_code` `46 tok`, `p4_json` `49 tok`, `p5_chat_cjk` multi-turn contractions/CJK/special tokens `80 tok`):
+  - **Prompt tokenization parity (`strata_tokenizer` vs `llama-tokenize`):** **`261/261` (5/5 EXACT)**.
+  - **Greedy generation parity (`HG_RES_ASYNC=0`, `temp=0`, `--drafter none`, 32 tokens each):** **`160/160` (32/32 × 5 = 100% EXACT)**, `0` leaks across all 4 pools.
+
+### Stage 2B — `C=1` `--drafter none` vs `--drafter auto --spec 6` (`0 MiB` N-gram) (`100% PASS`)
+- `--drafter auto --spec 6` logged verbatim: `model reports n_mtp_layers=1 (built-in mtp drafter not registered); selecting zero-VRAM ngram` (`vram=0 MiB`, `draft_ms=0.01 ms/r`).
+- **Greedy parity:** `json_copy_128` (`--residency-swaps 0`, `29` spec rounds, `mean_acc=4.66`): **`128/128` BYTE-EXACT** (`50e1ed09a3ad2a68`); `json_copy_256` (`HG_RES_ASYNC=1`): **`256/256` BYTE-EXACT** (`b3aa8825ac182668`); `HG_COMMIT_GRAPH=0==1` **`128/128` BYTE-EXACT** on both `json_copy_128` (`50e1ed09a3ad2a68`) and `prose_128` (`ec1391bc433e59d9`).
+- **Throughput (`HG_RES_ASYNC=1`, RTX 3080 Ti @ `260.00 W`):**
+
+| Workload | `--drafter none` | `--drafter auto --spec 6` (`ngram`, `0 MiB`) | Delta |
+|---|---:|---:|---:|
+| **`9.2K` Cold Prefill** (`pt=9251`) | **`2,366.64 tok/s`** (`3.91 s`) | **`2,371.96 tok/s`** (`3.90 s`) | `+0.2%` |
+| **Code/JSON Decode (cold, 256 tok)** | **`71.67 tok/s`** | **`143.61 tok/s`** | **`+100.4%` (`2.00×`)** |
+| **Code/JSON Decode (warm, 256 tok)** | **`74.49 tok/s`** | **`180.04 tok/s`** | **`+141.7%` (`2.42×`)** |
+| **Prose Decode (cold / warm, 256 tok)** | **`72.33 / 72.50 tok/s`** | **`72.66 / 72.71 tok/s`** | `+0.5% / +0.3%` (`0` regression) |
+
+### Stage 2C — `C=4` `2-Lane Ping-Pong` & `35.2K` Adaptive `BasinKV` + `PleTable` Direct-I/O (`100% PASS`)
+- **`C=4` Concurrent Decode (`4 × 160 = 640` tokens in `5.976 s`, `4/4` HTTP 200):** **`107.09 tok/s` aggregate** (`26.77 tok/s`/stream), `pp_windows=143`, `graph_b_replays=5720`, `repatch_failures=0`, `graph_b_repatch_fail=0`, `spin_wait_nodes=0`, `0` errors.
+- **`35,171`-Token Long-Context Needle Pass (crossing adaptive `spill_after=29440`, needle at token `12,121` in spilled cold BasinKV):** **`12.02 s`** total (~`2,926 tok/s` effective prefill), verbatim **`'COBALT-FALCON-9472'` (`100%` recall)**, `streams_spilled=1`, `pages_spilled=242` (`165.4 MiB` D2H), `copy_fails=0`, `ckpt_refused=0`, **`0` leaks across all 4 pools** (`census`, `vram_pool`, `state_io`, `basinkv`).
+

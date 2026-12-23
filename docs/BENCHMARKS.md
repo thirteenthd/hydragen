@@ -1,4 +1,18 @@
-# HydraGen `v0.3.0` Benchmarks & Verification
+# HydraGen `v0.3.1` Benchmarks & Verification
+
+## Measured `v0.3.1` Published 2-Shard `Qwen4-35B-A3B` Direct `--gguf` Highlights (`ms01` RTX 3080 Ti 12 GB @ `260.00 W`)
+
+Certified directly on published `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ3_XXS` (`00001-of-00002.gguf` + `00002-of-00002.gguf`, `26.76 GiB`, **direct `--gguf` with NO `--ple-gguf`, NO `--pack`, and NO external tokenizer directory**, frozen `T=16` binary MD5 `a62ca9edb7483d57e332d91df4f60ef4`, full receipts in [report-v031-qwen4-35b-a3b.md](reports/report-v031-qwen4-35b-a3b.md)):
+
+| Capability / Stage | Workload & Posture | Certified Result |
+|---|---|---|
+| **Zero-Drift Reference (`Qwen3.8-Flash-Next`)** | Stage 1 (`2x --unit`, Gate 1 `280` tests, Gate 2 `8/8`) | `2x --unit` PASS (`0` failures), Gate 1 `G1_RC=0` `{cuda_spill_guard, ple_parity}`, Gate 2 **8/8** exact banks (`8c14097c`/`5994c3dc`), `0` leaks |
+| **`5/5` Greedy Parity vs `llama.cpp` (`cc69a1f7`)** | `HG_RES_ASYNC=0`, `temp=0`, `--drafter none`, 5 prompts (factual, arithmetic, C++17, JSON, multi-turn CJK/contractions) | **`261/261`** prompt tokens exact (`qwen4` `ignore_merges=True` + 220-line `{% generation %}` template) & **`160/160` (32/32 × 5 = 100%)** generated tokens exact, `0` leaks |
+| **`C=1` Prefill & Undrafted Decode** | `--drafter none`, `HG_RES_ASYNC=1` (`7,605 MiB` VRAM expert cache) | **`2,366.6 tok/s`** `9.2K` cold prefill; **`71.7–74.5 tok/s`** undrafted decode (`93.2%` expert cache hit) |
+| **`C=1` `--drafter auto --spec 6` (`0 MiB` `ngram`)** | Auto-selects zero-VRAM `ngram` (`n_mtp_layers=1`), `0.01 ms/r`, `mean_acc=4.62` | Code/JSON: **`143.61 tok/s`** cold (**`+100.4%`** / `2.00×`), **`180.04 tok/s`** warm (**`+141.7%`** / `2.42×`); Prose: **`72.66–72.71 tok/s`** (`+0.3%`, `0` regression); `128/128` & `256/256` byte-exact (`HG_COMMIT_GRAPH=0==1`) |
+| **`C=4` `2-Lane Ping-Pong` & `35.2K` Adaptive `BasinKV`** | `--batch 4` (`hot_tok=19648`, `spill_after=29440`) + `35,171`-tok needle (`#12,121` in cold BasinKV) | `C=4` aggregate **`107.09 tok/s`** (`26.77 tok/s`/stream, `pp_windows=143`, `repatch_failures=0`, `0` errors); `35.2K` needle **`'COBALT-FALCON-9472'` (`100%` recall, `12.02 s`, `242` pages spilled)**, **`0` leaks across all 4 pools** |
+
+---
 
 ## Measured `v0.3.0` Modular Adapter Highlights (`M10 → M12`, `ms01` RTX 3080 Ti 12 GB @ `260.00 W`)
 
