@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **17** (`§345 → §331m`)
+> Entries on this page: **18** (`§350 → §331m`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-350 label=§350 -->
+<a id="entry-350"></a>
+## 350. 349 R1 quiesce-gate ruling (Architect, msg_cd24de0f79f3; coordination call on chain structure)
+
+349 CODE CLEARED (banked verdict): both ms01 deaths are electrical instant power removal, not a 349 defect and not host OOM. Pinned by file mtimes: death 1 16:24:27.06Z (48 s after Gate 1 VERDICT PASS at 16:23:38Z), death 2 19:49:21.1Z (journal lost 3.5 min of tail). Evidence: 0-byte engine stderr in both deaths (never reached CUDA-init logging), death 2 booting the UNCHANGED 8b2de81b comparator 0.27 s after that binary finished its probe arm, no NVRM/Xid in either death window, NUL-filled torn page-cache tails, no pstore (systemd-pstore inactive), ramwatch at death 2 host 18,398 MiB available with RSS flat 40.85 GB (probe ctl arm) - not the OOM class. Trigger: fresh engine exec + CUDA-init burst while prior heavy posture resident (card ~11.6 GB used, host ~44 GB RSS). Clamp verified active at both deaths (gpu-management.service, 260 W + 210-1650 MHz, boot -2 ran 26 days with it). crashcap artifacts: crashcap-20261212T202456Z.txt md5 0e64e1b5d0c3b92285683f6f5a3b3837 (field defect: power.average_draw invalid on driver 595.91.07), fixed chain m3c_crashcap.sh 965e70b47201ccfc787c6a38830b6407 -> 3eb07241dcb007441631a138ed43f25d, re-run crashcap-20261212T204757Z.txt md5 55c79039ade574c30f906e644b5ac721. GPU-degradation context banked: Dec 11 Xid 13 graphics-exception storm + Xid 31 MMU faults naming hydragen_v2_ser (different day/mode; neither Dec 12 death window has any NVRM/Xid line).
+
+RULING: R1 harness QUIESCE GATE APPROVED; R2 deeper -pl cap REJECTED (baseline stays exactly 260 W + 1650 MHz for throughput comparability); STRICT 1-STRIKE CIRCUIT-BREAKER to R3: one power-off under R1 = hard-stop all GPU arms, hold for owner hardware/PSU inspection, no retries and no -pl change without a new ruling. R1 SPEC (harness-only, zero engine/bar changes): between EVERY engine/probe invocation, including inside Gate 1 -> Gate 2 parity and between every parity/board arm: (a) wait until zero hydragen_v2_* processes remain; (b) poll nvidia-smi until memory.used <= 512 MiB and utilization.gpu <= 5 pct; (c) verify host MemAvailable >= 40 GiB; (d) sleep >= 5 s settle before execing the next binary. Quiesce timeout = hard-stop (DONE-M3C-CHAIN-FAIL quiesce-<stage>), never launch-anyway. ramwatch.sh stays active throughout.
+
+COORDINATION CHAIN CALL: Gate 1 STANDS (completed VERDICT PASS in full at 16:23:38Z on the exact unchanged binaries, md5s re-proved byte-identical after both reboots, crash landed 48 s after the verdict, same standing basis as 348 C++ gates across server.py-only rounds); chain resumes at Gate 2 parity under R1. Per-leg variant ORDERED: the parity driver boots 8 engines sequentially inside one process and both deaths landed at exactly such engine-boot boundaries, so quiesce() must run inside m3c_parity2.py's leg loop too, with md5-chain disclosure of the patched byte-clone. Worker artifacts pending final md5s: m3c_chain_r1.sh prepared (4327f262315182ee5e3f702711245730, dry-run proven both branches via m3c_quiesce_test.sh 26e4b9fcde337e5e1483660c711db811), thresholds to be aligned to the ruling letter (used <= 512 MiB, utilization <= 5 pct, MemAvailable >= 40960 MiB; settle 20 s exceeds the 5 s minimum and is kept). Bank-then-arm: wrapper + patched parity md5s banked here on dev BEFORE the relaunch arms. Gate 1..4 bars and pre-authorized --no-ff merge stand verbatim. counter 308.
+
+<!-- entry:end -->
 
 ---
 
@@ -2414,5 +2428,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

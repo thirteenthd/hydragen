@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§564 → §540`)
+> Entries on this page: **25** (`§565 → §541`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-565 label=§565 -->
+<a id="entry-565"></a>
+## §565 — STAGE M9-C PRE-REG APPROVED + LANE CUT (Architect msg_9e695532843c; lane feat/m9c-cond-graph-v020-375 @ 9db1b16f worktree m9c)
+
+DUAL-PLATFORM CAPABILITY MICRO-PROBE RESULTS (ms01 Linux RTX 3080 Ti CUDA 13.1 + Windows WDDM RTX 3090 CUDA 13.5, m9c_cap_probe2.cu): (a) cuGraphAddBatchMemOpNode & cudaGraphAddHostNode inside cudaGraphCondTypeIf child graphs fail cudaGraphInstantiate (invalid argument 1) on both platforms; (b) top-level cuGraphAddBatchMemOpNode (WAIT_VALUE_32/WRITE_VALUE_32 on mapped-pinned host mem) works on BOTH Linux AND Windows WDDM (V1==0 deprecated, 64BIT==1; no separate WDDM fallback needed); (c) Alternative-B 48-layer whole-step conditional graph (plan+signal -> top-level WAIT_VALUE_32 -> kernel-only IF child graph) PASSED 100 pct on both: ms01 Linux 419.55 us/step (0/48 all-hit, 8.74 us/layer) and 563.76 us/step (25/48 mixed, 22.55 us/miss-roundtrip, 5000/5000 exact) vs 10.09 ms/tok 48x cudaEventSynchronize wall; Windows WDDM 1,110.08 us/step (all-hit) and 1,630.78 us/step (25/48 mixed, 65.23 us/miss-roundtrip); (d) dual-stream catch: parked top-level WAIT_VALUE_32 blocks concurrent peer_st (peer_done=0 for 2.0 s) on both platforms -> M9-C strictly gated to !pingpong_active (C=1..3 undrafted + C=1 DFlash2 T=1..8), leaving 2-lane HG_PINGPONG (C>=4) untouched. FIVE ARCHITECT-LOCKED INVARIANTS: (1) IF/ELSE size=2 combine branching (cond==1: miss upload+add+combine; cond==0 ELSE: native_moe_combine_multi(hit_out_,...) M7-A all-hit combine); (2) eliminate sh_stream_ fork/join inside whole-step graph (launch shared_expert_multi on stream s ahead of WAIT_VALUE_32 alongside native_expert_grouped, parallel with CPU miss worker); (3) zero static nvcuda/-lcuda link (resolve cuGraphAddBatchMemOpNode dynamically via cudaGetDriverEntryPointByVersion 12000 per W1-Rel dumpbin law); (4) res_dev_ snapshot coherence (M7-B 11+7 site res_dirty_ discipline, no mid-window res_ mutation) + lockstep doorbell memory ordering (pure CPU worker, zero CUDA calls); (5) VRAM budget <= +2 MiB when armed (0 when =0), host <= +8 MiB. EXECUTION: Phase 1 H0/G1/G2 + B0 on 9db1b16f -> Phase 2 offline impl (HG_M9C_WHOLE_STEP_GRAPH default OFF) + batch gates -> HOLD line-by-line review before Phase 3 live A/B. Counter 414.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ a, 8 commits over 4a58c749, 9 files +934/-62 all authorized-set, coord-verified 
 
 ---
 
-<!-- entry:start id=entry-540 label=§540 -->
-<a id="entry-540"></a>
-## §540 — M9-A PHASE 2 GO (Architect msg_b76b69635eab) + DISPATCHED ctx_feb6cfc1598c / task_a71306e832fa (worktree m9a @ ce1c899f)
-
-offline impl batch 4 items one commit each, perf toggles default OFF HG_M9A_*: (1) A-GI correctness always-ON + unit test with CRITICAL diagnostic guidance verbatim: v2k::idx_gather_f16 (v2_kernels.cu:212-218) returns cudaGetLastError()==cudaSuccess but a valid ~75-block 1D launch cannot fail launch-time on a live stream unless cudaGetLastError() was ALREADY non-zero (cudaMemcpyAsync cudaSuccess does NOT clear prior thread-local CUDA error) - instrument cudaPeekAtLastError() BEFORE + cudaGetLastError() AFTER launch with (stream_id, qi, pos, n_bid, rows_per_page, c.slot_slots, pt, arena, dense, host_idx); one targeted ms01 instrumented repro run PRE-AUTHORIZED inside Phase 2; fix TRUE upstream source, no blind clear masking. (2) A-P1 HG_M9A_PF_CHUNK_OPT per-chunk pf_fring crossover (bulk_prefill.cpp:496-535,2111) + optional PF_BORROW stretch ~8192 (stretch window-shape grading, crossover same-shape). (3) A-P2.3 HG_M9A_GDN_FUSE single-pass f32->f16+bf16 cast + stacked [wa;wb] GEMM (bulk_prefill.cpp:2406-2413, ~11.25 MiB/36 layers). (4) A-P3 HG_M9A_TTFT_OPT ckpt_free reuse :2594 + cached pinned df_host_taps :2414/2616/3061/3371 + deferred bulk-end ck_save :2608 + PF_BORROW tail refill past Token-1 flush, target -150..-250 ms C1 TTFT ckpt-restart-proven. BATCH-END: ONE Windows suite parity pass + ONE ms01 T=16 build (build-m9a2-tests, §528 flags) + G1 + toggle-OFF G2, then HOLD for line-by-line review; no perf arms until review GO. Authorized set strict engine/{include,src}/hydragen/ + report only. Counter 389.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

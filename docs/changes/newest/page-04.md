@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§514 → §489`)
+> Entries on this page: **25** (`§515 → §490`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-515 label=§515 -->
+<a id="entry-515"></a>
+## §515 — Architect KILL ruling M7-B
+
+not merged; branch archived exp/m7b-dev-hit-plan (b77c7f78) + feat/m7-decode-v020-362 pruned (bundle kept); M7-A archived alongside (neutral); ARM 3 CANCELLED; negative levers banked roadmap §2; in-place f9fc8156 rebuild at original path per §478 path-embedding tip; next = Card 1.5 M7-C offline
+
+RULING (msg_2700497be207): (a) M7-B KILL - tele win anatomy: 1/1 saved pool -0.58 ms/win (7,953 all-hit dispatches) but paid pub_wait +0.39 (hadamard/quantize/dev_hit_plan ahead of ev_pub_) + exec +0.65 (eager post_publish grouped launch); gpu_hit ~1.06 ms/win 59 pct overlapped -> unhidden ceiling <2 pct on 12 GB, structurally cannot reach +8 pct. (b) M7-A no standalone merge cycle (bit-exact, upload 0.30->0.14, end-to-end neutral 55.10 vs 55.20) - fold ~45-line helper into M8 later if 24 GB case. (c) ARM 3 CANCELLED (no GPU burn on non-merging branch). EXECUTED BY COORD: final report commit on m7 lane (docs/reports/report-m7cert-v020.md, full gate table + anatomy + incidents) -> branch renamed feat/m7-decode-v020-362 -> exp/m7b-dev-hit-plan @ b77c7f78 pushed; origin feat branch deleted AFTER bundle C:/DevOps/HydraGen-archive/515-prune/m7-lane-515.bundle; m7 worktree now on exp branch. Roadmap §2 gained 2 Closed Negative Lever entries (M7-B eager-post_publish dev_hit_plan on 12 GB; M7-A standalone merge v0.2.0). BINARY RESTORE per Architect tip (§478: nvcc embeds absolute build paths - ~/hydragen-sync180/build-restore514b rebuild cannot reproduce f9fc8156; that build killed): in-place make at /var/tmp/hydragen-m9s/build-m9s-tests (tree f47e1044 = docs-only delta from 4f87526e, engine identical; original CMakeCache intact) RESULT: EXACT MATCH - ninja relink at the original path reproduced hydragen_v2_serve f9fc81560afe7aa9523dd5e92fc89cf8 byte-for-byte; core_test 650882777ad71b5148644e444f94df1a was never clobbered (only the serve binary was overwritten). Harness identity RESTORED, no re-bank. PITFALL BANKED: build-m9s-tests generator is NINJA - plain 'make' there silently says 'Nothing to be done' (matches the file, no rule), and cmake-regen does not add Makefile targets; use .venv-build/bin/ninja. Wasted dirs build-restore514{,b} left in ~/hydragen-sync180 (harmless). NEXT STAGE (IMMEDIATE per Architect): Card 1.5 Stage M7-C (server.py engine_full FIFO queue latch + hydragen_v2_serve -> hydragen_serve V2 scrub) per §487, 100 pct offline, then M8 (DFlash2 +20-35 pct C=1) -> M9-A -> M9-B. No scope-check owed (owner requested nothing beyond §487). M7-Cert CLOSED: G1a/G1b/a1/bsol/ARM1-1a-1b certified, ARM2 kill-bar FAIL -> branch archived unmerged. v0.1.1 remains shipped truth. Counter 364.
+
+<!-- entry:end -->
 
 ---
 
@@ -297,15 +309,5 @@ Worker ctx_7158d4a43309: manual G3.1 nochunk serve left on 8181 (coord killed wr
 
 ---
 
-<!-- entry:start id=entry-489 label=§489 -->
-<a id="entry-489"></a>
-## §489 — 68k HANG NOT REPRODUCIBLE (single natural leg FOUND 68,296 tok in 49 s, clean serve log) - carried as one-time stall finding, not a bar; G3.1 partial + remaining arms re-dispatched
-
-Worker ctx_9a369f4f6c5b: NATURAL68K_RC=0 ELAPSED=49s. Coord accepted the §488 hang signal as a one-time non-reproducible stall; it stays in the report as a finding. G3.1 partial: no---prefill-chunk boot on b983e664 (probe 200) + cold 4k leg FOUND 3,327 tok 3 s - but 3 s leg wall does NOT evidence the <=2.5 s TTFT bar, and the worker's boot-clause grep missed the strings. COORD VERIFIED both clause strings exist verbatim in the boot logs: 'hydragen v2 serve: HydraGen engine=0.1.1 posture ...' and 'prompt chunk: 7168 cells ...' (strata-g365-needle-fix.log / board / flood-fix) - worker grepped the wrong file. Re-dispatch orders: anti-collision census first (§485 law restated), G3.1 closed with DIRECT first-token timing (curl -N timestamps or agentic 4k cell ttft_ms) + verbatim boot lines quoted, G3.3 32k C2/C4 fixed+growth (zero identical-cycle livelock lines), G3.4 closed-loop 4k-C4 + 8k-C4 (refusals_503 <= 10 pct, 0 floor latch, canary 100 pct), G4 C=12 flood (0 null-status requests, structured 503s, 0 OOM) + needle 12/12 carried; long boards run as ONE detached runner with PID reported; strict zero-fail then report-m9s-stability.md + HOLD. Counter 339.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

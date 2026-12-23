@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§388 → §364`)
+> Entries on this page: **25** (`§389 → §365`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-389 label=§389 -->
+<a id="entry-389"></a>
+## §389 — 353 M2-B BasinKV CLOSED AND MERGED into hydragen-v2 at 32c61511
+
+Round-4 board-only re-arm STRICT ZERO-FAIL 61/61 zero refusals, tie-breaker clean; follow-up debt banked
+
+BOARD-ONLY RE-ARM (r17_board.sh e0d5dd4e387a2b974ca6b960d38358e6, B10 standing-record asserts + B11 tie-breaker + B12 naming; generator mk_r17.py e47694aadb16e93d7f14c5f6c639db8d) armed 12:52:30Z closed 13:14:38Z: BOARD rc=0 DONE-M2B-BOARD scorer-crash=0 clause-fails=0; tiebreak-scan arm=ctl refusal-lines=0 overloaded-lines=0 zero-token=0 and arm=bk same zeros. Standing gates re-asserted not re-run (gate1=1 gate3core=1 buildctl=1 parity=1 parity-byteidentity=2) per §388 don't-tax order.
+CLAUSE HIGHLIGHTS verbatim: canary 5/5 both arms; verify-mismatch 0 both; C4-dec-paired bk 80.4 vs bar 76.5; C4-fleet-paired 75.3 vs 72.6; C4-wall-paired 108.8 vs 113.1; armA-needle peak_vram_kv_mib=210 vs 450 (pre_kv 852 disclosed), pages_spilled=10330 streams_spilled=11 bytes_d2h_mib=8473.8 peak_host_kv_mib=1367.5 ckpt_refused=91, expert_slots=3792 at tier 6394, graph captures=2 active_keys=1 = one-time HOST=true upgrade fired exactly once, repatch_failures=0 spin_wait_nodes=0.
+DISCLOSED DEFECT (verdict unaffected): r17 driver sentinel read DONE-M2B-R17-BOARD-FAIL rc-0 because frozen g353_board.sh:165 appends DONE tokens across attempts (tee -a) and the PASS branch grepped the whole file - first PASS path ever exercised. Authoritative per-run records: clauses-g353-board.txt 7eafb3d2ccabd25cd68fce275fdac602 (61/0, mtime 13:14:38Z), table 213ba5ae9dd4d96a09279d4086db8899, BOARD rc=0, clause-fails=0, last-line DONE-M2B-BOARD. No re-arm spent on a cosmetic sentinel (don't-tax). Fix banked not armed: B13 r17_board.sh.b13 eb8c56e43d69443245c148fe73ade91a, mk_r17b.py d0d7eede4fa6402966ef23da4c5e52dc.
+MERGE (Coordination, pre-authorized by §388): --no-ff merge of origin/feat/m2b-basinkv-353 tip 0437846be4b98101399bc8d7ff20ace22521263c into hydragen-v2 at 3a5abea0 -> MERGE COMMIT 32c615110cac9168deb2b0104323ade6595b8d43, pushed 3a5abea0..32c61511. 13 files +1856/-53, exactly the authorized file set + report-m2b.md. HYDRAGEN_V2_BASINKV default OFF; unset/pinned byte-identity proven third time at 8c14097c925655ef / 5994c3dc0af604fc.
+FOLLOW-UP DEBT (non-blocking, per §388): §349 P3 bulk-headroom check vs §336-A v2 vram_guard ORDERING on 3-way BCO coalescing - at wave-4 turn-4 r16, ctl's vram_guard shrank the tier 3x (6274->5320, free back to 589 MiB) before the coalesce while bk shrank only 2x and hit P3 (free=227 < need=436) zeroing one stream; asymmetry is ordering/timing, not a BasinKV property. Price before any future C4+coalescing gate work.
+CLOSURE STATE: pair 8be1b241cfaf836df8dcff147029a896 / 4d5e27439cd0172383d4c7f427bd3762 (parked md5-tagged); comparator anchor 0a8c134f/54bf7a39 tree 3a5abea0 (parked); harness AGG a463fa05 15/15; evidence archive-r17-board-pass-20261215T132359Z 63/63; ms01 boot 42ceeb65 throughout Round-4, no power death with mitigations (settle-60 + partial prewarm) in force. Campaign counter 239.
+
+<!-- entry:end -->
 
 ---
 
@@ -370,20 +387,5 @@ DISPOSITION (pre-registered at §361: "if a future Gate 1 re-run draws a class v
 
 ---
 
-<!-- entry:start id=entry-364-2 label=§364 -->
-<a id="entry-364-2"></a>
-## §364 — 352 R3 fix landed + verified
-
-stride fix 43775f79, new pair d7f0aa50/cf42c29e, single-shot churn verify GREEN - the exact Round-2 18,480-token failure now completes; Round-3 ARM GO issued
-
-FIX + UNITS: commit 43775f79 (verified on origin by me; bulk_prefill.cpp 3+/1- stride fix ONLY, core_test 19+ stride_law(4144)+stride_law(18480) unconditional in [pf_gdn tiling]). Unit suite on new pair: UNIT-RC=0, == unit: PASS (0 failures) == (unit-r7.out).
-HARNESS RE-BANK: g352_build1.sh BOOT_ID constant -> 1ff9ca65 (one line, my GO; pre-amendment archived 35cacad6 at r1-archive), new md5 3cf60d974adf2cc543ecd11ed7b7a32b; 20-file aggregate 2e0a748cda8137f1a564103fa7bcc0c1, recipe (md5 of md5sum over §359-table 20 sorted filenames) VALIDATED by reproducing the prior banked aggregate 453b6b60 byte-for-byte via symlink staging of the pre-amendment file.
-BUILD + VERIFY at 43775f79 (md5s verified by me on the rig): serve d7f0aa504e333cab88bbfb92ccb01b2d / core_test cf42c29e4363bc1be65276a99e4596b4, 0 build errors (build1-r14.out). Single-shot churn-config verify (churn-ctl posture verbatim, state_io strictly OFF, config COPIES, slug g352-r3-verify, new runner files g352_r3_verify.sh 53e25838 + g352_r3_payload.sh c545cd87 reusing the frozen arm() verbatim): the EXACT Round-2 victim conversation c2 (18,480 tokens) completes - turn1_prompt_tokens=18480 turn1_ok=1 wall 9.6 s, prompt walk 14,336 -> 18,479 -> done 14 tokens 51.4 tok/s, expert cache 94.5 pct hit; GEMM failed count 0 in both boot and run logs; boot-errors 0, refused 0, refused_bulk 0, leaks 0, engine-starts 1, ALL-DONE failed=0; all three conversations turn1_ok=1, turn2 canaries ok, CHURN-RC=0. Coverage math: 18,480 = 7,168+7,168+4,144 and the failing 4,144 tail walks 2,048+1,984+112 = 4,144 exactly. Verify log /var/tmp/m2a-logs/g352-r3-verify.log md5 5c524abcecd45895fc56b382a7af591e. Disclosure: first verify run used --convs 1 (tail 4,499 rows, does NOT hit the 48-row trap) - worker flagged it as weak and re-ran with --convs 3 to hit c2; also arm() killed the Round-2 orphaned watchdog (pid 1166413) at lock-take before any engine launch.
-ROUND-3 ARM GO: full Gates 1-4 on the new pair per §363 verbatim (zero bar changes). Slug note: per standing ruling (a) the frozen harness keeps the g352-* slugs (emitting g352r3-* would require scorer edits); Round-2 records are already archived at /var/tmp/opt352/r2-board/ (18 records + MANIFEST.md5), Round-3 records go to /var/tmp/opt352/r3-board/ with md5 manifest on completion.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

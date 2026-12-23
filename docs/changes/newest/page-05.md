@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§488 → §464`)
+> Entries on this page: **25** (`§489 → §465`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-489 label=§489 -->
+<a id="entry-489"></a>
+## §489 — 68k HANG NOT REPRODUCIBLE (single natural leg FOUND 68,296 tok in 49 s, clean serve log) - carried as one-time stall finding, not a bar; G3.1 partial + remaining arms re-dispatched
+
+Worker ctx_9a369f4f6c5b: NATURAL68K_RC=0 ELAPSED=49s. Coord accepted the §488 hang signal as a one-time non-reproducible stall; it stays in the report as a finding. G3.1 partial: no---prefill-chunk boot on b983e664 (probe 200) + cold 4k leg FOUND 3,327 tok 3 s - but 3 s leg wall does NOT evidence the <=2.5 s TTFT bar, and the worker's boot-clause grep missed the strings. COORD VERIFIED both clause strings exist verbatim in the boot logs: 'hydragen v2 serve: HydraGen engine=0.1.1 posture ...' and 'prompt chunk: 7168 cells ...' (strata-g365-needle-fix.log / board / flood-fix) - worker grepped the wrong file. Re-dispatch orders: anti-collision census first (§485 law restated), G3.1 closed with DIRECT first-token timing (curl -N timestamps or agentic 4k cell ttft_ms) + verbatim boot lines quoted, G3.3 32k C2/C4 fixed+growth (zero identical-cycle livelock lines), G3.4 closed-loop 4k-C4 + 8k-C4 (refusals_503 <= 10 pct, 0 floor latch, canary 100 pct), G4 C=12 flood (0 null-status requests, structured 503s, 0 OOM) + needle 12/12 carried; long boards run as ONE detached runner with PID reported; strict zero-fail then report-m9s-stability.md + HOLD. Counter 339.
+
+<!-- entry:end -->
 
 ---
 
@@ -297,15 +307,5 @@ HARNESS DISCLOSURES: board unbound-var abort 20:33Z (no engine launched, lock ha
 
 ---
 
-<!-- entry:start id=entry-464 label=§464 -->
-<a id="entry-464"></a>
-## §464 — §357-B M6-B1 attempt1 HARD STOP = CONTRACT-PREMISE ERROR IN COORD BUILD LINE (authorized fix, gate NOT failed)
-
-§461 canonical line set -DSTRATA_BUILD_TESTS=OFF (Windows-stage convention), but the ctest label block engine/CMakeLists.txt:990-1058 (gpu/cpu/slow_kernel/serial/parallel) is inside if(STRATA_BUILD_TESTS) at :327, so gate1_run.sh's partition law cannot hold: registered=87 all unlabeled, gpu=cpu=slow_kernel=0, GATE1 RC=1 with ZERO tests executed. Worker discipline exemplary: DONE-M6B-GATE1-FAIL sentinel, lock released, quiesce clean, zero GPU work, full archive /var/tmp/m6b-logs/attempt1-gate1-labels-missing/. Coord source-verified the premise (label block + guard lines quoted; last PASS lineage g351_build1.sh:43 built ON). RULING msg_ef1e6bdc236e: rebuild build-m6b with -DSTRATA_BUILD_TESTS=ON, all other flags byte-identical; re-bank md5s (append to MD5S.txt); serve md5 unchanged (c6bc5a1d89b3e3697100b57a723e07f5) -> B1 attempt2 proceeds and B2/B3 keep ARM-GO census, serve md5 moved -> B1 proceeds but STOP before first B2 boot for coord re-confirmation; attempt2 census must show gpu+cpu partition + slow_kernel=16 and report registered count (mail before the 1-2 h serial pass if not 280); unit-name-line clause re-proven with REBUILT core_test (attempt1 unit PASS was the OFF-build binary, does not carry); report records the premise correction with before/after md5s. Counter 314.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

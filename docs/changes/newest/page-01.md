@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`#292 → §565`)
+> Entries on this page: **25** (`§590 → §566`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-590 label=§590 -->
+<a id="entry-590"></a>
+## §590 — 2026-12-23, MILESTONE M10 COMPLETE: Stage M10-B merged --no-ff to main (f02a3c2c), lane pruned, and Stage M11 (M11-A + M11-B) kicked off (Architect handoff msg_0d45e8823f25)
+
+Merged origin/feat/m10b-multimodel-v030 (08e74796acf2ed833ab695aafd9ce2b7e998744b, gated code pin c50ef7b411a156e8caac346299bbf473bfdb097a, Linux T=16 hydragen_serve MD5 78e7baafdcb65e064b4022de41e987e6, Win W1-Rel MD5 FA45E95FDAAE7F7CE2ECB6A22B08D48D) --no-ff onto main @ f02a3c2cd2863059d19665c6db614b89c10e01b6 and pushed origin/main (no release tag yet — v0.3.0 tags after M11 + M12). Fast-forwarded ms01 ~/hydragen-sync180 to f02a3c2c and removed /var/tmp/hydragen-m10b (df / 47% / 50G free; /home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22,853,663,008 B retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m10b-multimodel-v030 to C:/DevOps/HydraGen-archive/590-prune/m10b-multimodel-590.bundle (51,360 B, git bundle verify OK) and pruned m10b worktree + local/origin branch. Milestone M10 (M10-A + M10-B: IModelArchAdapter, RuntimeGeometry, Direct GGUF, StateIOService SSD-wear minimization, Qwen4-35B-A3B & real published Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 5/5 byte-exact llama.cpp parity & 98.16 tok/s C=1 / 157.12 tok/s C=4 / 37.6K BasinKV) is COMPLETE. Cut feat/m11-spec-adapter-v030 from f02a3c2c (worktree C:/DevOps/HydraGen/m11) for Stage M11 (M11-A + M11-B) Phase 1 offline implementation. Counter 438.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ PHASE 1 ON main @ 9db1b16f (ms01 /var/tmp/hydragen-m9c/build-m9c-tests WINDOW_MA
 
 ---
 
-<!-- entry:start id=entry-565 label=§565 -->
-<a id="entry-565"></a>
-## §565 — STAGE M9-C PRE-REG APPROVED + LANE CUT (Architect msg_9e695532843c; lane feat/m9c-cond-graph-v020-375 @ 9db1b16f worktree m9c)
-
-DUAL-PLATFORM CAPABILITY MICRO-PROBE RESULTS (ms01 Linux RTX 3080 Ti CUDA 13.1 + Windows WDDM RTX 3090 CUDA 13.5, m9c_cap_probe2.cu): (a) cuGraphAddBatchMemOpNode & cudaGraphAddHostNode inside cudaGraphCondTypeIf child graphs fail cudaGraphInstantiate (invalid argument 1) on both platforms; (b) top-level cuGraphAddBatchMemOpNode (WAIT_VALUE_32/WRITE_VALUE_32 on mapped-pinned host mem) works on BOTH Linux AND Windows WDDM (V1==0 deprecated, 64BIT==1; no separate WDDM fallback needed); (c) Alternative-B 48-layer whole-step conditional graph (plan+signal -> top-level WAIT_VALUE_32 -> kernel-only IF child graph) PASSED 100 pct on both: ms01 Linux 419.55 us/step (0/48 all-hit, 8.74 us/layer) and 563.76 us/step (25/48 mixed, 22.55 us/miss-roundtrip, 5000/5000 exact) vs 10.09 ms/tok 48x cudaEventSynchronize wall; Windows WDDM 1,110.08 us/step (all-hit) and 1,630.78 us/step (25/48 mixed, 65.23 us/miss-roundtrip); (d) dual-stream catch: parked top-level WAIT_VALUE_32 blocks concurrent peer_st (peer_done=0 for 2.0 s) on both platforms -> M9-C strictly gated to !pingpong_active (C=1..3 undrafted + C=1 DFlash2 T=1..8), leaving 2-lane HG_PINGPONG (C>=4) untouched. FIVE ARCHITECT-LOCKED INVARIANTS: (1) IF/ELSE size=2 combine branching (cond==1: miss upload+add+combine; cond==0 ELSE: native_moe_combine_multi(hit_out_,...) M7-A all-hit combine); (2) eliminate sh_stream_ fork/join inside whole-step graph (launch shared_expert_multi on stream s ahead of WAIT_VALUE_32 alongside native_expert_grouped, parallel with CPU miss worker); (3) zero static nvcuda/-lcuda link (resolve cuGraphAddBatchMemOpNode dynamically via cudaGetDriverEntryPointByVersion 12000 per W1-Rel dumpbin law); (4) res_dev_ snapshot coherence (M7-B 11+7 site res_dirty_ discipline, no mid-window res_ mutation) + lockstep doorbell memory ordering (pure CPU worker, zero CUDA calls); (5) VRAM budget <= +2 MiB when armed (0 when =0), host <= +8 MiB. EXECUTION: Phase 1 H0/G1/G2 + B0 on 9db1b16f -> Phase 2 offline impl (HG_M9C_WHOLE_STEP_GRAPH default OFF) + batch gates -> HOLD line-by-line review before Phase 3 live A/B. Counter 414.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

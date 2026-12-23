@@ -1,9 +1,26 @@
 # HydraGen Change Log — Newest First (Page 11 of 12)
 
-> Entries on this page: **25** (`§374 → §350`)
+> Entries on this page: **25** (`§375 → §351`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-375 label=§375 -->
+<a id="entry-375"></a>
+## 375. 350: Architect verdict rulings banked PRE-ARM (pairs 2-3 ordered; Gate 4 identity clause re-specified with binding pool-adjusted speedup; bonus ctx 2048 x 8 pair) - PAIRS GO
+
+RULING 2 (pair-count): Option (a) APPROVED - run pairs 2 and 3 under R1 with the patched m5a_chain.sh rc-assertion fix (harness md5 disclosed before arming). Pair 1 stands as recorded; pairs 2-3 complete the pre-registered n=3 paired set. (Coordination correction to the ruling text: pair 1 ran on core_test fa1cba6181b120da37f1e69ffc1fed32 from 9083af3b, NOT ff72ca65 which was superseded at the probe fix; pairs 2-3 must run on the identical fa1cba61 bytes.) Scorer prints per-pair ratios (pp2x2/u4, pp2x2/s2x2), per-pair spreads, per-pair ms_pool / ms_pub_wait, and per-pair pool-adjusted ratio.
+RULING 1 (binding identity clause): final GO verdict HELD until pairs 2-3 land. Pre-registered adjudication amendment, VERBATIM clause replacement for Gate 4 cross-arm identity + kill/GO across n=3 pairs:
+  * HARD BINDING on every arm of every pair: plan_rejects == 0, adapt_law == 1, live_slots equal, cadence identity equal, observed_hit_rate >= 55.0 pct, and |hit(pp2x2) - hit(s2x2)| <= 0.5 pp.
+  * |hit(2-lane) - hit(u4)| becomes REPORT-ONLY (printed per pair alongside ms_pool delta), replaced as the anti-confounder rail by the binding pool-adjusted speedup check: per pair, u4_pool_adj_ms = u4_wall_ms - max(0.0, u4_ms_pool_per_win - pp2x2_ms_pool_per_win); pool_adj_ratio = u4_pool_adj_ms / pp2x2_wall_ms.
+  * BINDING GO BAR (n=3 pairs): raw pp2x2_tok_s / u4_tok_s >= 1.15 on median AND on all 3 pairs, AND pool_adj_ratio >= 1.15 on median AND on all 3 pairs. (Mathematically prevents any u4 hit-rate tailwind from creating a false GO.)
+Rationale banked: u4 drifted 58.0556 -> 56.3251 (-1.73 pp) on identical bytes with live_slots/cadence/plan_rejects proving zero posture mismatch; subtracting the entire 1.995 ms/win ms_pool advantage from u4 (78.894 -> 76.899 ms, matching pv-u4 76.902) still yields pool_adj_ratio 1.1962 for pair 1 (+19.62 pct > +15.0).
+RULING 3 (bonus): bank the ctx 4096 x 8 POOL REFUSED result verbatim in report-m5a.md as a 12 GB capacity fact, AND run one report-only ctx 2048 x 8 pair (u8 vs pp2x4, n=1, non-binding) after pairs 2-3 for the 2xT=4 vs T=8 M5-A2 design data point.
+PRE-ARM SCORER VALIDATION (coordination requirement): the amended scorer must reproduce pair 1's numbers read-only on the existing g4 logs INCLUDING pool_adj_ratio = 1.1962 for pair 1 (the Architect's worked value) before pairs 2-3 launch. No auto-merge into hydragen-v2 either way. Board the completed n=3 Gate 1-4 packet + docs/reports/report-m5a.md on verdict for the final M5-A GO -> M5-A2 launch decision. counter 333.
+
+<!-- entry:end -->
 
 ---
 
@@ -397,19 +414,5 @@ SCORED-GATE1 RECORD CORRECTED (worker self-disclosure, adopted): the scored Gate
 
 ---
 
-<!-- entry:start id=entry-350 label=§350 -->
-<a id="entry-350"></a>
-## 350. 349 R1 quiesce-gate ruling (Architect, msg_cd24de0f79f3; coordination call on chain structure)
-
-349 CODE CLEARED (banked verdict): both ms01 deaths are electrical instant power removal, not a 349 defect and not host OOM. Pinned by file mtimes: death 1 16:24:27.06Z (48 s after Gate 1 VERDICT PASS at 16:23:38Z), death 2 19:49:21.1Z (journal lost 3.5 min of tail). Evidence: 0-byte engine stderr in both deaths (never reached CUDA-init logging), death 2 booting the UNCHANGED 8b2de81b comparator 0.27 s after that binary finished its probe arm, no NVRM/Xid in either death window, NUL-filled torn page-cache tails, no pstore (systemd-pstore inactive), ramwatch at death 2 host 18,398 MiB available with RSS flat 40.85 GB (probe ctl arm) - not the OOM class. Trigger: fresh engine exec + CUDA-init burst while prior heavy posture resident (card ~11.6 GB used, host ~44 GB RSS). Clamp verified active at both deaths (gpu-management.service, 260 W + 210-1650 MHz, boot -2 ran 26 days with it). crashcap artifacts: crashcap-20261212T202456Z.txt md5 0e64e1b5d0c3b92285683f6f5a3b3837 (field defect: power.average_draw invalid on driver 595.91.07), fixed chain m3c_crashcap.sh 965e70b47201ccfc787c6a38830b6407 -> 3eb07241dcb007441631a138ed43f25d, re-run crashcap-20261212T204757Z.txt md5 55c79039ade574c30f906e644b5ac721. GPU-degradation context banked: Dec 11 Xid 13 graphics-exception storm + Xid 31 MMU faults naming hydragen_v2_ser (different day/mode; neither Dec 12 death window has any NVRM/Xid line).
-
-RULING: R1 harness QUIESCE GATE APPROVED; R2 deeper -pl cap REJECTED (baseline stays exactly 260 W + 1650 MHz for throughput comparability); STRICT 1-STRIKE CIRCUIT-BREAKER to R3: one power-off under R1 = hard-stop all GPU arms, hold for owner hardware/PSU inspection, no retries and no -pl change without a new ruling. R1 SPEC (harness-only, zero engine/bar changes): between EVERY engine/probe invocation, including inside Gate 1 -> Gate 2 parity and between every parity/board arm: (a) wait until zero hydragen_v2_* processes remain; (b) poll nvidia-smi until memory.used <= 512 MiB and utilization.gpu <= 5 pct; (c) verify host MemAvailable >= 40 GiB; (d) sleep >= 5 s settle before execing the next binary. Quiesce timeout = hard-stop (DONE-M3C-CHAIN-FAIL quiesce-<stage>), never launch-anyway. ramwatch.sh stays active throughout.
-
-COORDINATION CHAIN CALL: Gate 1 STANDS (completed VERDICT PASS in full at 16:23:38Z on the exact unchanged binaries, md5s re-proved byte-identical after both reboots, crash landed 48 s after the verdict, same standing basis as 348 C++ gates across server.py-only rounds); chain resumes at Gate 2 parity under R1. Per-leg variant ORDERED: the parity driver boots 8 engines sequentially inside one process and both deaths landed at exactly such engine-boot boundaries, so quiesce() must run inside m3c_parity2.py's leg loop too, with md5-chain disclosure of the patched byte-clone. Worker artifacts pending final md5s: m3c_chain_r1.sh prepared (4327f262315182ee5e3f702711245730, dry-run proven both branches via m3c_quiesce_test.sh 26e4b9fcde337e5e1483660c711db811), thresholds to be aligned to the ruling letter (used <= 512 MiB, utilization <= 5 pct, MemAvailable >= 40960 MiB; settle 20 s exceeds the 5 s minimum and is kept). Bank-then-arm: wrapper + patched parity md5s banked here on dev BEFORE the relaunch arms. Gate 1..4 bars and pre-authorized --no-ff merge stand verbatim. counter 308.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-10.md) · **Page 11 of 12** · [Next ›](page-12.md) · [Last »](page-12.md)

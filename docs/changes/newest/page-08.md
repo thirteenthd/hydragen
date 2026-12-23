@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§413 → §389`)
+> Entries on this page: **25** (`§414 → §390`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-414 label=§414 -->
+<a id="entry-414"></a>
+## §414 — M2-C (§355) GATE 4 ROUND-4 (FINAL) PASS VERBATIM - GATE4-VERDICT
+
+PASS 2026-12-16T02:43:16Z, 54/54 clauses 0 failing, zero post-arm amendments: §355 GATE TABLE COMPLETE G1 PASS + G2 PASS + G3 PASS + G4 PASS; merge chain pre-authorized per §412
+
+Board 02:22:45-02:43:16Z both arms ALL-DONE failed=0, frozen binaries verified (serve 9ea01a43 / core_test c9f31ff0 at f5c997af), scorer 8fc34d2a mailed pre-arm, boot 42ceeb65, refusals 0 both arms. KEY LINES: PRIME warm 1195.9 vs 1109.4; C1 dec 45.9 vs 44.4 (93.1 pct); C4 dec 70.4 vs 66.7 (90.7 pct); C4 fleet 63.5 vs 60.6 (87.0 pct); C4 wall 129.1 vs <=134.8 (115.0 pct); host-swap-directional PASS (armB 0.35, delta 0.07, armA 0.28 disclosed); non-reclaimable saving 15,797 vs 12,288; rss_anon 1,323 vs 30,000 (armA 41,695, saving 40,372); pinned 24,575 vs 24,640; cold main-slug PRIME disclosed armA 2008 / armB 704.2. armB census: mode=hybrid pinned 24,575 complement_pinned 1 ram_reads 800,706 file_reads 273,236 file_read_mib 672,531.5 peak_rss 50,343 rss_anon 1,323 rss_file 17,287 vm_lck 0 pages_released 24,408. FINAL BANDS post-§406 (4 paired boards + spot): C1 91.8-96.3 pct, C4 dec 88.3-90.7 pct, fleet 84.9-87.0, wall 1.150-1.177x, PRIME warm 1147-1222 (58.6-59.3 pct), non-reclaimable saved 15,780-15,797 MiB, integrity/refusals ZERO across ALL four boards. Evidence frozen g4r4-freeze-manifest.txt sha256 c26a8332187eee1686a1adc2e4a8eab14df63ce367469163e3517a61afec7ce8 (29 artifacts a-w); Round-3 set at frozen-g4r3-412. Worker writing docs/reports/report-m2c.md (complete post-§406 series verbatim) + pushing final tip, then HOLD; Coordination merge --no-ff + prune + ff-sync + release + §355 closure next. Counter 264.
+
+<!-- entry:end -->
 
 ---
 
@@ -362,22 +374,5 @@ MERGE PRE-AUTH: strict zero-FAIL G1-G3 -> --no-ff merge chore/test-infra-fold-35
 
 ---
 
-<!-- entry:start id=entry-389 label=§389 -->
-<a id="entry-389"></a>
-## §389 — 353 M2-B BasinKV CLOSED AND MERGED into hydragen-v2 at 32c61511
-
-Round-4 board-only re-arm STRICT ZERO-FAIL 61/61 zero refusals, tie-breaker clean; follow-up debt banked
-
-BOARD-ONLY RE-ARM (r17_board.sh e0d5dd4e387a2b974ca6b960d38358e6, B10 standing-record asserts + B11 tie-breaker + B12 naming; generator mk_r17.py e47694aadb16e93d7f14c5f6c639db8d) armed 12:52:30Z closed 13:14:38Z: BOARD rc=0 DONE-M2B-BOARD scorer-crash=0 clause-fails=0; tiebreak-scan arm=ctl refusal-lines=0 overloaded-lines=0 zero-token=0 and arm=bk same zeros. Standing gates re-asserted not re-run (gate1=1 gate3core=1 buildctl=1 parity=1 parity-byteidentity=2) per §388 don't-tax order.
-CLAUSE HIGHLIGHTS verbatim: canary 5/5 both arms; verify-mismatch 0 both; C4-dec-paired bk 80.4 vs bar 76.5; C4-fleet-paired 75.3 vs 72.6; C4-wall-paired 108.8 vs 113.1; armA-needle peak_vram_kv_mib=210 vs 450 (pre_kv 852 disclosed), pages_spilled=10330 streams_spilled=11 bytes_d2h_mib=8473.8 peak_host_kv_mib=1367.5 ckpt_refused=91, expert_slots=3792 at tier 6394, graph captures=2 active_keys=1 = one-time HOST=true upgrade fired exactly once, repatch_failures=0 spin_wait_nodes=0.
-DISCLOSED DEFECT (verdict unaffected): r17 driver sentinel read DONE-M2B-R17-BOARD-FAIL rc-0 because frozen g353_board.sh:165 appends DONE tokens across attempts (tee -a) and the PASS branch grepped the whole file - first PASS path ever exercised. Authoritative per-run records: clauses-g353-board.txt 7eafb3d2ccabd25cd68fce275fdac602 (61/0, mtime 13:14:38Z), table 213ba5ae9dd4d96a09279d4086db8899, BOARD rc=0, clause-fails=0, last-line DONE-M2B-BOARD. No re-arm spent on a cosmetic sentinel (don't-tax). Fix banked not armed: B13 r17_board.sh.b13 eb8c56e43d69443245c148fe73ade91a, mk_r17b.py d0d7eede4fa6402966ef23da4c5e52dc.
-MERGE (Coordination, pre-authorized by §388): --no-ff merge of origin/feat/m2b-basinkv-353 tip 0437846be4b98101399bc8d7ff20ace22521263c into hydragen-v2 at 3a5abea0 -> MERGE COMMIT 32c615110cac9168deb2b0104323ade6595b8d43, pushed 3a5abea0..32c61511. 13 files +1856/-53, exactly the authorized file set + report-m2b.md. HYDRAGEN_V2_BASINKV default OFF; unset/pinned byte-identity proven third time at 8c14097c925655ef / 5994c3dc0af604fc.
-FOLLOW-UP DEBT (non-blocking, per §388): §349 P3 bulk-headroom check vs §336-A v2 vram_guard ORDERING on 3-way BCO coalescing - at wave-4 turn-4 r16, ctl's vram_guard shrank the tier 3x (6274->5320, free back to 589 MiB) before the coalesce while bk shrank only 2x and hit P3 (free=227 < need=436) zeroing one stream; asymmetry is ordering/timing, not a BasinKV property. Price before any future C4+coalescing gate work.
-CLOSURE STATE: pair 8be1b241cfaf836df8dcff147029a896 / 4d5e27439cd0172383d4c7f427bd3762 (parked md5-tagged); comparator anchor 0a8c134f/54bf7a39 tree 3a5abea0 (parked); harness AGG a463fa05 15/15; evidence archive-r17-board-pass-20261215T132359Z 63/63; ms01 boot 42ceeb65 throughout Round-4, no power death with mitigations (settle-60 + partial prewarm) in force. Campaign counter 239.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

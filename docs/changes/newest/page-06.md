@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§463 → §439`)
+> Entries on this page: **25** (`§464 → §440`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-464 label=§464 -->
+<a id="entry-464"></a>
+## §464 — §357-B M6-B1 attempt1 HARD STOP = CONTRACT-PREMISE ERROR IN COORD BUILD LINE (authorized fix, gate NOT failed)
+
+§461 canonical line set -DSTRATA_BUILD_TESTS=OFF (Windows-stage convention), but the ctest label block engine/CMakeLists.txt:990-1058 (gpu/cpu/slow_kernel/serial/parallel) is inside if(STRATA_BUILD_TESTS) at :327, so gate1_run.sh's partition law cannot hold: registered=87 all unlabeled, gpu=cpu=slow_kernel=0, GATE1 RC=1 with ZERO tests executed. Worker discipline exemplary: DONE-M6B-GATE1-FAIL sentinel, lock released, quiesce clean, zero GPU work, full archive /var/tmp/m6b-logs/attempt1-gate1-labels-missing/. Coord source-verified the premise (label block + guard lines quoted; last PASS lineage g351_build1.sh:43 built ON). RULING msg_ef1e6bdc236e: rebuild build-m6b with -DSTRATA_BUILD_TESTS=ON, all other flags byte-identical; re-bank md5s (append to MD5S.txt); serve md5 unchanged (c6bc5a1d89b3e3697100b57a723e07f5) -> B1 attempt2 proceeds and B2/B3 keep ARM-GO census, serve md5 moved -> B1 proceeds but STOP before first B2 boot for coord re-confirmation; attempt2 census must show gpu+cpu partition + slow_kernel=16 and report registered count (mail before the 1-2 h serial pass if not 280); unit-name-line clause re-proven with REBUILT core_test (attempt1 unit PASS was the OFF-build binary, does not carry); report records the premise correction with before/after md5s. Counter 314.
+
+<!-- entry:end -->
 
 ---
 
@@ -371,23 +381,5 @@ RULING (option (a) PERMANENT): no global /wd4244 /wd4458 on strata_warnings (wou
 
 ---
 
-<!-- entry:start id=entry-439 label=§439 -->
-<a id="entry-439"></a>
-## §439 — OWNER GO (e537) + §358 CONTRACT BANKED PRE-DISPATCH
-
-Stage M6-Win = Windows MSVC/CUDA Build Bring-Up on feat/m6-v010-release-357 from tip 23bee451 - strictly local Windows, ZERO ms01 contact, BUILD-VERIFICATION AUTHORITY ONLY (Linux Phase-B B1-B3 remain the binding release/merge gates)
-
-GOVERNANCE: branch feat/m6-v010-release-357 continues from 23bee451 (do NOT merge into hydragen-v2); worktree reuse C:/DevOps/HydraGen/m6 (top-level, verified clean at 23bee451 = origin); worker local hermes (qwen3.8-flash-next-iq3_s xhigh, NEVER bazzite/opencode2). STRICT OFFLINE LAW: zero ssh/ping/touch ms01.
-CRITICAL LOCAL-GPU SAFETY LAW: local hermes backend runs on 127.0.0.1:8080 on this Windows box's RTX 3090 (24 GiB) - NEVER kill/restart/starve 127.0.0.1:8080; NEVER load full models or run multi-GB VRAM benchmarks on Windows. Compilation (MSVC+nvcc) is 100 pct CPU; ONLY lightweight unit smoke permitted (hydragen_v2_serve.exe --help; hydragen_v2_core_test.exe --unit AFTER checking free VRAM).
-STRICT LINUX-PARITY INVARIANT: every C++ portability fix strictly #ifdef _WIN32 / #if defined(_WIN32) guarded (or warning-only cross-platform narrowing) so Linux codegen and Phase-B explicit-OFF parity (8c14097c/5994c3dc) stay 100 pct unaffected.
-WINDOWS TOOLCHAIN (verified present): MSVC 2022 BuildTools 14.44.35207 (vcvars64.bat), CUDA 13.5 nvcc, CMake 4.4.3, Ninja, Python 3.12.10, RTX 3090 SM86 driver 621.40.
-AUDITED POSIX SITES @ 23bee451: composition.cpp:230 (setenv -> _putenv_s under _WIN32), :954 (<dlfcn.h> -> LoadLibraryA/GetProcAddress or clean _WIN32 guard); hydragen_v2_serve.cpp:48 (<unistd.h> -> #ifndef _WIN32 / <io.h>; :4064 already guards setenv); hydragen_v2_core_test.cpp:31 (<execinfo.h> -> #ifndef _WIN32), :991-1026 (setenv/unsetenv in [m6 hg_env] -> _putenv_s shim); state_io_service.cpp:6-7 (verify <sys/stat.h>/mkdir/stat on MSVC); model_core.cpp (already #ifdef _WIN32 ProcessMemMiB - verify Psapi link); engine/CMakeLists.txt:290-299 already enforces MSVC /W4 /WX /utf-8.
-AUTHORIZED SCOPE: engine/include/hydragen/*.hpp + engine/src/hydragen/*.cpp + *.cu (strictly _WIN32 portability shims + /W4 /WX fixes, ZERO math/algorithm changes); engine/CMakeLists.txt + engine/cmake/hydragen_v2.cmake (Windows-only link/flag adjustments e.g. psapi; Linux flags identical); docs/reports/report-m6-windows.md (exact CMake/vcvars configure command, itemized fixes, binary + unit logs). FORBIDDEN (HARD STOP + escalate with exact compiler file:line if a blocker hits them): engine/src/core/*, engine/src/kernels/*, engine/src/prefill/*, engine/sycl/*, engine/serve/*, all legacy Strata (generate.cpp, verify.cpp, dflash2.cpp, mtp.cpp, strata_engine).
-GATES: W1 clean MSVC+CUDA 13.5 build - vcvars64 + Ninja + CMake -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=ON, targets hydragen_v2_core/hydragen_v2_serve/hydragen_v2_core_test, build dir OUTSIDE tracked tree (C:/DevOps/HydraGen/build-m6-win), /W4 /WX ZERO errors ZERO warnings, ZERO strata_engine link dependency. W2 lightweight smoke (protecting 127.0.0.1:8080): serve.exe --help/--version clean + HydraGen 0.1.0 banner zero GPU load; nvidia-smi free VRAM check, if >= 2 GiB free run core_test.exe --unit recording full pass/fail incl [m6 hg_env] + all v2 unit sections. W3 Linux-safety & hygiene: forbidden-path grep 0, every C++ edit strictly _WIN32-guarded or warning-clean zero Linux drift, re-verify test_hg_env/test_monitor/test_prometheus PASS, commit+push to feat branch, report-m6-windows.md, HOLD for Architect review (no merge; ms01 Phase B stays gated on hardware repair). Counter 289.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

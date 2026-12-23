@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **17** (`§573 → #292`)
+> Entries on this page: **18** (`§573 → §590`)
 
-[Jump to latest (#292)](../newest/page-01.md#entry-292) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -171,5 +171,15 @@ Executed full 5-stage live verification on ms01 (boot-id ea653ca2-4f60-4d21-9244
 
 ---
 
-[Jump to latest (#292)](../newest/page-01.md#entry-292) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-590 label=§590 -->
+<a id="entry-590"></a>
+## §590 — 2026-12-23, MILESTONE M10 COMPLETE: Stage M10-B merged --no-ff to main (f02a3c2c), lane pruned, and Stage M11 (M11-A + M11-B) kicked off (Architect handoff msg_0d45e8823f25)
+
+Merged origin/feat/m10b-multimodel-v030 (08e74796acf2ed833ab695aafd9ce2b7e998744b, gated code pin c50ef7b411a156e8caac346299bbf473bfdb097a, Linux T=16 hydragen_serve MD5 78e7baafdcb65e064b4022de41e987e6, Win W1-Rel MD5 FA45E95FDAAE7F7CE2ECB6A22B08D48D) --no-ff onto main @ f02a3c2cd2863059d19665c6db614b89c10e01b6 and pushed origin/main (no release tag yet — v0.3.0 tags after M11 + M12). Fast-forwarded ms01 ~/hydragen-sync180 to f02a3c2c and removed /var/tmp/hydragen-m10b (df / 47% / 50G free; /home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 22,853,663,008 B retained; hydragen.service inactive & untouched at v0.2.2 00746f0b). Archived feat/m10b-multimodel-v030 to C:/DevOps/HydraGen-archive/590-prune/m10b-multimodel-590.bundle (51,360 B, git bundle verify OK) and pruned m10b worktree + local/origin branch. Milestone M10 (M10-A + M10-B: IModelArchAdapter, RuntimeGeometry, Direct GGUF, StateIOService SSD-wear minimization, Qwen4-35B-A3B & real published Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf 5/5 byte-exact llama.cpp parity & 98.16 tok/s C=1 / 157.12 tok/s C=4 / 37.6K BasinKV) is COMPLETE. Cut feat/m11-spec-adapter-v030 from f02a3c2c (worktree C:/DevOps/HydraGen/m11) for Stage M11 (M11-A + M11-B) Phase 1 offline implementation. Counter 438.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

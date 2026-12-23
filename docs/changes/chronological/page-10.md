@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§523 → §547`)
 
-[Jump to latest (#292)](../newest/page-01.md#entry-292) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
 
 ---
@@ -295,5 +295,5 @@ ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PER
 
 ---
 
-[Jump to latest (#292)](../newest/page-01.md#entry-292) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](../newest/page-01.md#entry-590) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

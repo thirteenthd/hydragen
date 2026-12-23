@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§363 → §375`)
+> Entries on this page: **25** (`§364 → §376`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-364-2 label=§364 -->
+<a id="entry-364-2"></a>
+## §364 — 352 R3 fix landed + verified
+
+stride fix 43775f79, new pair d7f0aa50/cf42c29e, single-shot churn verify GREEN - the exact Round-2 18,480-token failure now completes; Round-3 ARM GO issued
+
+FIX + UNITS: commit 43775f79 (verified on origin by me; bulk_prefill.cpp 3+/1- stride fix ONLY, core_test 19+ stride_law(4144)+stride_law(18480) unconditional in [pf_gdn tiling]). Unit suite on new pair: UNIT-RC=0, == unit: PASS (0 failures) == (unit-r7.out).
+HARNESS RE-BANK: g352_build1.sh BOOT_ID constant -> 1ff9ca65 (one line, my GO; pre-amendment archived 35cacad6 at r1-archive), new md5 3cf60d974adf2cc543ecd11ed7b7a32b; 20-file aggregate 2e0a748cda8137f1a564103fa7bcc0c1, recipe (md5 of md5sum over §359-table 20 sorted filenames) VALIDATED by reproducing the prior banked aggregate 453b6b60 byte-for-byte via symlink staging of the pre-amendment file.
+BUILD + VERIFY at 43775f79 (md5s verified by me on the rig): serve d7f0aa504e333cab88bbfb92ccb01b2d / core_test cf42c29e4363bc1be65276a99e4596b4, 0 build errors (build1-r14.out). Single-shot churn-config verify (churn-ctl posture verbatim, state_io strictly OFF, config COPIES, slug g352-r3-verify, new runner files g352_r3_verify.sh 53e25838 + g352_r3_payload.sh c545cd87 reusing the frozen arm() verbatim): the EXACT Round-2 victim conversation c2 (18,480 tokens) completes - turn1_prompt_tokens=18480 turn1_ok=1 wall 9.6 s, prompt walk 14,336 -> 18,479 -> done 14 tokens 51.4 tok/s, expert cache 94.5 pct hit; GEMM failed count 0 in both boot and run logs; boot-errors 0, refused 0, refused_bulk 0, leaks 0, engine-starts 1, ALL-DONE failed=0; all three conversations turn1_ok=1, turn2 canaries ok, CHURN-RC=0. Coverage math: 18,480 = 7,168+7,168+4,144 and the failing 4,144 tail walks 2,048+1,984+112 = 4,144 exactly. Verify log /var/tmp/m2a-logs/g352-r3-verify.log md5 5c524abcecd45895fc56b382a7af591e. Disclosure: first verify run used --convs 1 (tail 4,499 rows, does NOT hit the 48-row trap) - worker flagged it as weak and re-ran with --convs 3 to hit c2; also arm() killed the Round-2 orphaned watchdog (pid 1166413) at lock-take before any engine launch.
+ROUND-3 ARM GO: full Gates 1-4 on the new pair per §363 verbatim (zero bar changes). Slug note: per standing ruling (a) the frozen harness keeps the g352-* slugs (emitting g352r3-* would require scorer edits); Round-2 records are already archived at /var/tmp/opt352/r2-board/ (18 records + MANIFEST.md5), Round-3 records go to /var/tmp/opt352/r3-board/ with md5 manifest on completion.
+
+<!-- entry:end -->
 
 ---
 
@@ -354,22 +369,5 @@ PACKET: branch exp/m5a-pingpong-probe-350 tip c3886d07b1b03782fba78f31d477d95a1e
 
 ---
 
-<!-- entry:start id=entry-375 label=§375 -->
-<a id="entry-375"></a>
-## 375. 350: Architect verdict rulings banked PRE-ARM (pairs 2-3 ordered; Gate 4 identity clause re-specified with binding pool-adjusted speedup; bonus ctx 2048 x 8 pair) - PAIRS GO
-
-RULING 2 (pair-count): Option (a) APPROVED - run pairs 2 and 3 under R1 with the patched m5a_chain.sh rc-assertion fix (harness md5 disclosed before arming). Pair 1 stands as recorded; pairs 2-3 complete the pre-registered n=3 paired set. (Coordination correction to the ruling text: pair 1 ran on core_test fa1cba6181b120da37f1e69ffc1fed32 from 9083af3b, NOT ff72ca65 which was superseded at the probe fix; pairs 2-3 must run on the identical fa1cba61 bytes.) Scorer prints per-pair ratios (pp2x2/u4, pp2x2/s2x2), per-pair spreads, per-pair ms_pool / ms_pub_wait, and per-pair pool-adjusted ratio.
-RULING 1 (binding identity clause): final GO verdict HELD until pairs 2-3 land. Pre-registered adjudication amendment, VERBATIM clause replacement for Gate 4 cross-arm identity + kill/GO across n=3 pairs:
-  * HARD BINDING on every arm of every pair: plan_rejects == 0, adapt_law == 1, live_slots equal, cadence identity equal, observed_hit_rate >= 55.0 pct, and |hit(pp2x2) - hit(s2x2)| <= 0.5 pp.
-  * |hit(2-lane) - hit(u4)| becomes REPORT-ONLY (printed per pair alongside ms_pool delta), replaced as the anti-confounder rail by the binding pool-adjusted speedup check: per pair, u4_pool_adj_ms = u4_wall_ms - max(0.0, u4_ms_pool_per_win - pp2x2_ms_pool_per_win); pool_adj_ratio = u4_pool_adj_ms / pp2x2_wall_ms.
-  * BINDING GO BAR (n=3 pairs): raw pp2x2_tok_s / u4_tok_s >= 1.15 on median AND on all 3 pairs, AND pool_adj_ratio >= 1.15 on median AND on all 3 pairs. (Mathematically prevents any u4 hit-rate tailwind from creating a false GO.)
-Rationale banked: u4 drifted 58.0556 -> 56.3251 (-1.73 pp) on identical bytes with live_slots/cadence/plan_rejects proving zero posture mismatch; subtracting the entire 1.995 ms/win ms_pool advantage from u4 (78.894 -> 76.899 ms, matching pv-u4 76.902) still yields pool_adj_ratio 1.1962 for pair 1 (+19.62 pct > +15.0).
-RULING 3 (bonus): bank the ctx 4096 x 8 POOL REFUSED result verbatim in report-m5a.md as a 12 GB capacity fact, AND run one report-only ctx 2048 x 8 pair (u8 vs pp2x4, n=1, non-binding) after pairs 2-3 for the 2xT=4 vs T=8 M5-A2 design data point.
-PRE-ARM SCORER VALIDATION (coordination requirement): the amended scorer must reproduce pair 1's numbers read-only on the existing g4 logs INCLUDING pool_adj_ratio = 1.1962 for pair 1 (the Architect's worked value) before pairs 2-3 launch. No auto-merge into hydragen-v2 either way. Board the completed n=3 Gate 1-4 packet + docs/reports/report-m5a.md on verdict for the final M5-A GO -> M5-A2 launch decision. counter 333.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

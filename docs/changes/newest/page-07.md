@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§438 → §414`)
+> Entries on this page: **25** (`§439 → §415`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-439 label=§439 -->
+<a id="entry-439"></a>
+## §439 — OWNER GO (e537) + §358 CONTRACT BANKED PRE-DISPATCH
+
+Stage M6-Win = Windows MSVC/CUDA Build Bring-Up on feat/m6-v010-release-357 from tip 23bee451 - strictly local Windows, ZERO ms01 contact, BUILD-VERIFICATION AUTHORITY ONLY (Linux Phase-B B1-B3 remain the binding release/merge gates)
+
+GOVERNANCE: branch feat/m6-v010-release-357 continues from 23bee451 (do NOT merge into hydragen-v2); worktree reuse C:/DevOps/HydraGen/m6 (top-level, verified clean at 23bee451 = origin); worker local hermes (qwen3.8-flash-next-iq3_s xhigh, NEVER bazzite/opencode2). STRICT OFFLINE LAW: zero ssh/ping/touch ms01.
+CRITICAL LOCAL-GPU SAFETY LAW: local hermes backend runs on 127.0.0.1:8080 on this Windows box's RTX 3090 (24 GiB) - NEVER kill/restart/starve 127.0.0.1:8080; NEVER load full models or run multi-GB VRAM benchmarks on Windows. Compilation (MSVC+nvcc) is 100 pct CPU; ONLY lightweight unit smoke permitted (hydragen_v2_serve.exe --help; hydragen_v2_core_test.exe --unit AFTER checking free VRAM).
+STRICT LINUX-PARITY INVARIANT: every C++ portability fix strictly #ifdef _WIN32 / #if defined(_WIN32) guarded (or warning-only cross-platform narrowing) so Linux codegen and Phase-B explicit-OFF parity (8c14097c/5994c3dc) stay 100 pct unaffected.
+WINDOWS TOOLCHAIN (verified present): MSVC 2022 BuildTools 14.44.35207 (vcvars64.bat), CUDA 13.5 nvcc, CMake 4.4.3, Ninja, Python 3.12.10, RTX 3090 SM86 driver 621.40.
+AUDITED POSIX SITES @ 23bee451: composition.cpp:230 (setenv -> _putenv_s under _WIN32), :954 (<dlfcn.h> -> LoadLibraryA/GetProcAddress or clean _WIN32 guard); hydragen_v2_serve.cpp:48 (<unistd.h> -> #ifndef _WIN32 / <io.h>; :4064 already guards setenv); hydragen_v2_core_test.cpp:31 (<execinfo.h> -> #ifndef _WIN32), :991-1026 (setenv/unsetenv in [m6 hg_env] -> _putenv_s shim); state_io_service.cpp:6-7 (verify <sys/stat.h>/mkdir/stat on MSVC); model_core.cpp (already #ifdef _WIN32 ProcessMemMiB - verify Psapi link); engine/CMakeLists.txt:290-299 already enforces MSVC /W4 /WX /utf-8.
+AUTHORIZED SCOPE: engine/include/hydragen/*.hpp + engine/src/hydragen/*.cpp + *.cu (strictly _WIN32 portability shims + /W4 /WX fixes, ZERO math/algorithm changes); engine/CMakeLists.txt + engine/cmake/hydragen_v2.cmake (Windows-only link/flag adjustments e.g. psapi; Linux flags identical); docs/reports/report-m6-windows.md (exact CMake/vcvars configure command, itemized fixes, binary + unit logs). FORBIDDEN (HARD STOP + escalate with exact compiler file:line if a blocker hits them): engine/src/core/*, engine/src/kernels/*, engine/src/prefill/*, engine/sycl/*, engine/serve/*, all legacy Strata (generate.cpp, verify.cpp, dflash2.cpp, mtp.cpp, strata_engine).
+GATES: W1 clean MSVC+CUDA 13.5 build - vcvars64 + Ninja + CMake -DSTRATA_ENABLE_CUDA=ON -DHYDRAGEN_V2_KERNELS=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=ON, targets hydragen_v2_core/hydragen_v2_serve/hydragen_v2_core_test, build dir OUTSIDE tracked tree (C:/DevOps/HydraGen/build-m6-win), /W4 /WX ZERO errors ZERO warnings, ZERO strata_engine link dependency. W2 lightweight smoke (protecting 127.0.0.1:8080): serve.exe --help/--version clean + HydraGen 0.1.0 banner zero GPU load; nvidia-smi free VRAM check, if >= 2 GiB free run core_test.exe --unit recording full pass/fail incl [m6 hg_env] + all v2 unit sections. W3 Linux-safety & hygiene: forbidden-path grep 0, every C++ edit strictly _WIN32-guarded or warning-clean zero Linux drift, re-verify test_hg_env/test_monitor/test_prometheus PASS, commit+push to feat branch, report-m6-windows.md, HOLD for Architect review (no merge; ms01 Phase B stays gated on hardware repair). Counter 289.
+
+<!-- entry:end -->
 
 ---
 
@@ -335,17 +353,5 @@ STAGE SUMMARY: opt-in HYDRAGEN_V2_HOST_EXPERT_MODE arena|hybrid|mmap (default ar
 
 ---
 
-<!-- entry:start id=entry-414 label=§414 -->
-<a id="entry-414"></a>
-## §414 — M2-C (§355) GATE 4 ROUND-4 (FINAL) PASS VERBATIM - GATE4-VERDICT
-
-PASS 2026-12-16T02:43:16Z, 54/54 clauses 0 failing, zero post-arm amendments: §355 GATE TABLE COMPLETE G1 PASS + G2 PASS + G3 PASS + G4 PASS; merge chain pre-authorized per §412
-
-Board 02:22:45-02:43:16Z both arms ALL-DONE failed=0, frozen binaries verified (serve 9ea01a43 / core_test c9f31ff0 at f5c997af), scorer 8fc34d2a mailed pre-arm, boot 42ceeb65, refusals 0 both arms. KEY LINES: PRIME warm 1195.9 vs 1109.4; C1 dec 45.9 vs 44.4 (93.1 pct); C4 dec 70.4 vs 66.7 (90.7 pct); C4 fleet 63.5 vs 60.6 (87.0 pct); C4 wall 129.1 vs <=134.8 (115.0 pct); host-swap-directional PASS (armB 0.35, delta 0.07, armA 0.28 disclosed); non-reclaimable saving 15,797 vs 12,288; rss_anon 1,323 vs 30,000 (armA 41,695, saving 40,372); pinned 24,575 vs 24,640; cold main-slug PRIME disclosed armA 2008 / armB 704.2. armB census: mode=hybrid pinned 24,575 complement_pinned 1 ram_reads 800,706 file_reads 273,236 file_read_mib 672,531.5 peak_rss 50,343 rss_anon 1,323 rss_file 17,287 vm_lck 0 pages_released 24,408. FINAL BANDS post-§406 (4 paired boards + spot): C1 91.8-96.3 pct, C4 dec 88.3-90.7 pct, fleet 84.9-87.0, wall 1.150-1.177x, PRIME warm 1147-1222 (58.6-59.3 pct), non-reclaimable saved 15,780-15,797 MiB, integrity/refusals ZERO across ALL four boards. Evidence frozen g4r4-freeze-manifest.txt sha256 c26a8332187eee1686a1adc2e4a8eab14df63ce367469163e3517a61afec7ce8 (29 artifacts a-w); Round-3 set at frozen-g4r3-412. Worker writing docs/reports/report-m2c.md (complete post-§406 series verbatim) + pushing final tip, then HOLD; Coordination merge --no-ff + prune + ff-sync + release + §355 closure next. Counter 264.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

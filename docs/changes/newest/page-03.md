@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§539 → §515`)
+> Entries on this page: **25** (`§540 → §516`)
 
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-540 label=§540 -->
+<a id="entry-540"></a>
+## §540 — M9-A PHASE 2 GO (Architect msg_b76b69635eab) + DISPATCHED ctx_feb6cfc1598c / task_a71306e832fa (worktree m9a @ ce1c899f)
+
+offline impl batch 4 items one commit each, perf toggles default OFF HG_M9A_*: (1) A-GI correctness always-ON + unit test with CRITICAL diagnostic guidance verbatim: v2k::idx_gather_f16 (v2_kernels.cu:212-218) returns cudaGetLastError()==cudaSuccess but a valid ~75-block 1D launch cannot fail launch-time on a live stream unless cudaGetLastError() was ALREADY non-zero (cudaMemcpyAsync cudaSuccess does NOT clear prior thread-local CUDA error) - instrument cudaPeekAtLastError() BEFORE + cudaGetLastError() AFTER launch with (stream_id, qi, pos, n_bid, rows_per_page, c.slot_slots, pt, arena, dense, host_idx); one targeted ms01 instrumented repro run PRE-AUTHORIZED inside Phase 2; fix TRUE upstream source, no blind clear masking. (2) A-P1 HG_M9A_PF_CHUNK_OPT per-chunk pf_fring crossover (bulk_prefill.cpp:496-535,2111) + optional PF_BORROW stretch ~8192 (stretch window-shape grading, crossover same-shape). (3) A-P2.3 HG_M9A_GDN_FUSE single-pass f32->f16+bf16 cast + stacked [wa;wb] GEMM (bulk_prefill.cpp:2406-2413, ~11.25 MiB/36 layers). (4) A-P3 HG_M9A_TTFT_OPT ckpt_free reuse :2594 + cached pinned df_host_taps :2414/2616/3061/3371 + deferred bulk-end ck_save :2608 + PF_BORROW tail refill past Token-1 flush, target -150..-250 ms C1 TTFT ckpt-restart-proven. BATCH-END: ONE Windows suite parity pass + ONE ms01 T=16 build (build-m9a2-tests, §528 flags) + G1 + toggle-OFF G2, then HOLD for line-by-line review; no perf arms until review GO. Authorized set strict engine/{include,src}/hydragen/ + report only. Counter 389.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,17 +320,5 @@ DISPATCH (per Architect IMMEDIATE in msg_2700497be207): worker on frozen v0.1.1 
 
 ---
 
-<!-- entry:start id=entry-515 label=§515 -->
-<a id="entry-515"></a>
-## §515 — Architect KILL ruling M7-B
-
-not merged; branch archived exp/m7b-dev-hit-plan (b77c7f78) + feat/m7-decode-v020-362 pruned (bundle kept); M7-A archived alongside (neutral); ARM 3 CANCELLED; negative levers banked roadmap §2; in-place f9fc8156 rebuild at original path per §478 path-embedding tip; next = Card 1.5 M7-C offline
-
-RULING (msg_2700497be207): (a) M7-B KILL - tele win anatomy: 1/1 saved pool -0.58 ms/win (7,953 all-hit dispatches) but paid pub_wait +0.39 (hadamard/quantize/dev_hit_plan ahead of ev_pub_) + exec +0.65 (eager post_publish grouped launch); gpu_hit ~1.06 ms/win 59 pct overlapped -> unhidden ceiling <2 pct on 12 GB, structurally cannot reach +8 pct. (b) M7-A no standalone merge cycle (bit-exact, upload 0.30->0.14, end-to-end neutral 55.10 vs 55.20) - fold ~45-line helper into M8 later if 24 GB case. (c) ARM 3 CANCELLED (no GPU burn on non-merging branch). EXECUTED BY COORD: final report commit on m7 lane (docs/reports/report-m7cert-v020.md, full gate table + anatomy + incidents) -> branch renamed feat/m7-decode-v020-362 -> exp/m7b-dev-hit-plan @ b77c7f78 pushed; origin feat branch deleted AFTER bundle C:/DevOps/HydraGen-archive/515-prune/m7-lane-515.bundle; m7 worktree now on exp branch. Roadmap §2 gained 2 Closed Negative Lever entries (M7-B eager-post_publish dev_hit_plan on 12 GB; M7-A standalone merge v0.2.0). BINARY RESTORE per Architect tip (§478: nvcc embeds absolute build paths - ~/hydragen-sync180/build-restore514b rebuild cannot reproduce f9fc8156; that build killed): in-place make at /var/tmp/hydragen-m9s/build-m9s-tests (tree f47e1044 = docs-only delta from 4f87526e, engine identical; original CMakeCache intact) RESULT: EXACT MATCH - ninja relink at the original path reproduced hydragen_v2_serve f9fc81560afe7aa9523dd5e92fc89cf8 byte-for-byte; core_test 650882777ad71b5148644e444f94df1a was never clobbered (only the serve binary was overwritten). Harness identity RESTORED, no re-bank. PITFALL BANKED: build-m9s-tests generator is NINJA - plain 'make' there silently says 'Nothing to be done' (matches the file, no rule), and cmake-regen does not add Makefile targets; use .venv-build/bin/ninja. Wasted dirs build-restore514{,b} left in ~/hydragen-sync180 (harmless). NEXT STAGE (IMMEDIATE per Architect): Card 1.5 Stage M7-C (server.py engine_full FIFO queue latch + hydragen_v2_serve -> hydragen_serve V2 scrub) per §487, 100 pct offline, then M8 (DFlash2 +20-35 pct C=1) -> M9-A -> M9-B. No scope-check owed (owner requested nothing beyond §487). M7-Cert CLOSED: G1a/G1b/a1/bsol/ARM1-1a-1b certified, ARM2 kill-bar FAIL -> branch archived unmerged. v0.1.1 remains shipped truth. Counter 364.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
