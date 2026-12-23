@@ -959,6 +959,11 @@ void CompositionHook::bulk_free_buffers() {
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
+    g(p.h_row_lora); p.h_row_lora = nullptr;
+    if (p.row_lora) { cudaFree(p.row_lora); p.row_lora = nullptr; }
+    if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
+    if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
+    if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
     if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
     for (int i = 0; i < pf_plan_depth_; ++i)
@@ -1356,7 +1361,7 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev((void**) &p.sh_h16, (size_t) PF * NFF_SH * 2, "sh_h16");
     // The widest projection input the pass quantizes: n_embd, the GDN value dim, or the attention output
     // (n_head * head_dim).  composition.cpp sizes its window buffers by the same zmax.
-    const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
+    const int64_t zmax = std::max(std::max(N, g.n_ff_shexp), std::max(ZV, NH * HD));
     dev(&p.xq, (size_t) PF * (zmax / 32) * 36, "xq");
     dev(&p.xq_e, (size_t) PF * (N / 32) * 36, "xq_e");
     if (had_gu_any_) dev((void**) &p.xr, (size_t) PF * N * 4, "xr");
@@ -1686,6 +1691,22 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             pf_stage_pt_host_ = nullptr;
         }
     }
+    // M12-B: per-pass LoRA scratch (allocated directly ONLY when lora_->active(), 0 B when OFF).
+    if (ok && lora_ != nullptr && lora_->active()) {
+        const int64_t rmax = std::max<int64_t>(1, lora_->max_rank());
+        const size_t id_bytes = (size_t) std::max<int64_t>(1, n_visits_) * (size_t) pf_rows_ * sizeof(int32_t);
+        const size_t tmp_bytes = (size_t) pf_rows_ * (size_t) rmax * sizeof(float);
+        const size_t moe_tmp_bytes = (size_t) pf_rows_ * (size_t) std::max<int64_t>(1, K) * (size_t) rmax * sizeof(float);
+        if (cudaHostAlloc((void**) &p.h_row_lora, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &p.row_lora, id_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_tmp, tmp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_sh_tmp, tmp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_moe_tmp, moe_tmp_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "bulk: LoRA scratch allocation failed";
+            ok = false;
+        }
+    }
     if (ok) {
         cublasHandle_t ch = nullptr;
         if (cublasCreate(&ch) != CUBLAS_STATUS_SUCCESS) { err = "bulk: cublasCreate failed"; ok = false; }
@@ -1971,6 +1992,21 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         cudaMemcpyAsync(p.pos, p.h_pos, (size_t) n * POSW * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * sk::NG_N_EMBD * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
+    }
+    const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
+    if (lora_active) {
+        for (int64_t v = 0; v < n_visits_; ++v) {
+            int32_t* dst = p.h_row_lora + (size_t) v * (size_t) n;
+            for (const PfSeg& sg : segs) {
+                const int32_t eid = lora_->effective_id(sg.c->lora_id, v);
+                for (int64_t t = 0; t < sg.n; ++t) dst[(size_t) (sg.off + t)] = eid;
+            }
+        }
+        if (cudaMemcpyAsync(p.row_lora, p.h_row_lora,
+                            (size_t) n_visits_ * (size_t) n * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "bulk: LoRA adapter-id upload failed"; return false;
+        }
     }
     if (has_hc) {
         model_->embed().gather_dev(p.tok, n, p.emb, s);
@@ -2451,6 +2487,31 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
         const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
         const int64_t gdn_i = visit_gdn_ord_[(size_t) layer];
+        const int32_t* row_lora_v = lora_active ? (p.row_lora + (size_t) layer * (size_t) n) : nullptr;
+        auto pf_lora_dense = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int n_rows,
+                                 int in_dim, int out_dim) -> bool {
+            if (!lora_active || !lora_->has_dense(phys, tgt)) return true;
+            const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+            if (!lora_k::dense_add_f32(x, y, p.lora_tmp, lora_->dense_descs_dev(), row_lora_v + row_off,
+                                       n_rows, in_dim, out_dim, lora_->max_rank(),
+                                       (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+                err = "bulk: dense LoRA launch failed";
+                return false;
+            }
+            return true;
+        };
+        auto pf_lora_dense_f16 = [&](LoraTarget tgt, const uint16_t* x16, float* y, int64_t row_off, int n_rows,
+                                     int in_dim, int out_dim) -> bool {
+            if (!lora_active || !lora_->has_dense(phys, tgt)) return true;
+            const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+            if (!lora_k::dense_add_f16in(x16, y, p.lora_tmp, lora_->dense_descs_dev(), row_lora_v + row_off,
+                                         n_rows, in_dim, out_dim, lora_->max_rank(),
+                                         (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+                err = "bulk: dense f16-in LoRA launch failed";
+                return false;
+            }
+            return true;
+        };
         const sc::QsaState* st0 = qsa ? &segs[0].c->qsa[(size_t) qsa_i] : nullptr;
         if (qsa && st0->kv_mode != 0) { err = "bulk: KV streaming is not wired in the v2 core"; return false; }
 
@@ -2615,6 +2676,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         !gemm_bf16(p.xbf, (const uint16_t*) wb->data, p.ab + HV, nb, HV, N, 2 * HV)) {
                         err = "bulk: GDN input cuBLAS GEMM failed"; return false;
                     }
+                    if (!pf_lora_dense(LoraTarget::kAttnQkv, xblk, p.qkv, base, (int) nb, (int) N, (int) C) ||
+                        !pf_lora_dense(LoraTarget::kAttnGate, xblk, p.z, base, (int) nb, (int) N, (int) ZV))
+                        return false;
                     v2ffn::gdn_gates(p.ab, (const float*) wdt->data, (const float*) wsa->data,
                                      p.gate, p.beta, nb, (int) HV, s);
                     // §336-C2 (2), amended: the boundary falls inside this block.  Every GEMM above stays on the
@@ -2666,6 +2730,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
                     }
+                    if (!pf_lora_dense_f16(LoraTarget::kSsmOut, (const uint16_t*) p.xh,
+                                           p.bo + (size_t) base * N, base, (int) nb, (int) ZV, (int) N))
+                        return false;
                     base += nb;
                 }
                 invalidate_act_cache();
@@ -2685,6 +2752,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     const int nb = (int) (bend - base);
                     if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                     if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kAttnQkv, p.mixed + (size_t) base * N, p.qkv, base, nb, (int) N, (int) C))
+                        return false;
                     for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
@@ -2703,6 +2772,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                           (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data,
                                           p.gate, p.beta, (int) N, (int) HV, nb, (void*) s);
                     if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kAttnGate, p.mixed + (size_t) base * N, p.z, base, nb, (int) N, (int) ZV))
+                        return false;
                     for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
@@ -2719,6 +2790,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     }
                     quant_in(p.y, (int) ZV, nb);
                     if (!mm(wout, p.bo + (size_t) base * N, (int) ZV, (int) N, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kSsmOut, p.y, p.bo + (size_t) base * N, base, nb, (int) ZV, (int) N))
+                        return false;
                     base = bend;
                 }
             }
@@ -2747,7 +2820,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (!q8_attn) quant_in(p.mixed, (int) N, (int) n);
             if (has_idx) bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
             if (!mm(wk, p.kcur, (int) N, (int) (NKV * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnK, p.mixed, p.kcur, 0, (int) n, (int) N, (int) (NKV * HD))) return false;
             if (!mm(wv, p.vcur, (int) N, (int) (NKV * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnV, p.mixed, p.vcur, 0, (int) n, (int) N, (int) (NKV * HD))) return false;
             norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx0.cos_tab, sx0.sin_tab);
             if (sx0.kv_rot) {
                 sk::fwht256_inplace_cuda(p.kcur, n * NKV, (void*) s);
@@ -2785,6 +2860,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnQ, p.mixed, p.qfull, 0, (int) n, (int) N, (int) (NH * 2 * HD))) return false;
             if (fuse_nr) {
                 for (int64_t r0 = 0; r0 < n * NH; r0 += kNrMaxRows) {
                     const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
@@ -2869,6 +2945,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnO, p.attn32, p.bo, 0, (int) n, (int) (NH * HD), (int) N)) return false;
             if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
             if (kv_->geometry().comp_active(kCompIdx) && sh_.idx_dim > 0) {
@@ -2955,10 +3032,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 !mm_native_f16(wsu, (const uint16_t*) p.xh, p.sh_up, N, NFF_SH, n)) {
                 err = "bulk: shared expert gate/up cuBLAS GEMM failed"; return false;
             }
+            if (!pf_lora_dense(LoraTarget::kShGate, p.mixed, p.sh_gate, 0, (int) n, (int) N, (int) NFF_SH) ||
+                !pf_lora_dense(LoraTarget::kShUp, p.mixed, p.sh_up, 0, (int) n, (int) N, (int) NFF_SH))
+                return false;
             v2ffn::swiglu_pair_f16(p.sh_gate, p.sh_up, p.sh_h16, n, (int) NFF_SH, s);
             if (!mm_native_f16(wsd, p.sh_h16, p.shared, NFF_SH, N, n)) {
                 err = "bulk: shared expert down cuBLAS GEMM failed"; return false;
             }
+            if (!pf_lora_dense_f16(LoraTarget::kShDown, p.sh_h16, p.shared, 0, (int) n, (int) NFF_SH, (int) N))
+                return false;
             bfmm(p.mixed, N, (const uint16_t*) wgi->data, p.sh_g, 1, N, 1, n);
             v2ffn::shared_gate_scale(p.shared, p.sh_g, n, (int) N, s);
         } else {
@@ -2969,11 +3051,43 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             nsw.q8_1 = p.xq;
             if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
                 cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) { err = "bulk: the shared fork failed"; return false; }
-            for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
-                const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
-                sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
-                                        p.sh_gate + (size_t) b * NFF_SH, p.sh_up + (size_t) b * NFF_SH, p.sh_g + b,
-                                        p.shared + (size_t) b * N, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
+            if (lora_active && lora_->has_shared_expert(phys)) {
+                const int stride = (int) lora_->dense_adapter_stride();
+                auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int nb, int in_d, int out_d) -> bool {
+                    if (!lora_->has_dense(phys, tgt)) return true;
+                    const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+                    return lora_k::dense_add_f32(x, y, p.lora_sh_tmp, lora_->dense_descs_dev(),
+                                                 row_lora_v + row_off, nb, in_d, out_d,
+                                                 lora_->max_rank(), stride, toff, (void*) sh_stream_);
+                };
+                for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
+                    const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
+                    const float* xb = p.mixed + (size_t) b * N;
+                    float* gb = p.sh_gate + (size_t) b * NFF_SH;
+                    float* ub = p.sh_up + (size_t) b * NFF_SH;
+                    float* sb = p.shared + (size_t) b * N;
+                    sk::native_quantize_q8_1(xb, p.xq, (int) N, nb, (void*) sh_stream_);
+                    sk::native_mmvq(wsg->native_type, wsg->native_data, p.xq, gb, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShGate, xb, gb, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_gate LoRA failed"; return false; }
+                    sk::native_mmvq(wsu->native_type, wsu->native_data, p.xq, ub, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShUp, xb, ub, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_up LoRA failed"; return false; }
+                    if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
+                    sk::native_quantize_q8_1(gb, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                    sk::native_mmvq(wsd->native_type, wsd->native_data, p.xq, sb, (int) NFF_SH, (int) N, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShDown, gb, sb, b, nb, (int) NFF_SH, (int) N)) { err = "bulk: sh_down LoRA failed"; return false; }
+                    if (nb > 1)
+                        sk::bf16_gemv_fp32_mmvf_multi(xb, N, (const uint16_t*) wgi->data, p.sh_g + b, 1, N, 1, nb, (void*) sh_stream_);
+                    else
+                        sk::bf16_gemv_fp32_mmvf(xb, (const uint16_t*) wgi->data, p.sh_g + b, (int) N, 1, (void*) sh_stream_);
+                    v2ffn::shared_gate_scale(sb, p.sh_g + b, nb, (int) N, sh_stream_);
+                }
+            } else {
+                for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
+                    const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
+                    sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
+                                            p.sh_gate + (size_t) b * NFF_SH, p.sh_up + (size_t) b * NFF_SH, p.sh_g + b,
+                                            p.shared + (size_t) b * N, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
+                }
             }
             if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) { err = "bulk: the shared join failed"; return false; }
         }
@@ -3454,6 +3568,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             err = "bulk: the shared expert could not join"; return false;
         }
         sk::native_moe_combine_multi(p.parts, p.w, p.shared, p.bo, N, K, (int) n, (void*) s);
+        if (lora_active && lora_->has_moe(phys)) {
+            if (!lora_k::moe_post_route_f32(p.mixed, p.ids, p.w, p.bo, p.lora_moe_tmp,
+                                            lora_->moe_descs_dev(), row_lora_v, (int) n, (int) N, (int) K,
+                                            lora_->max_rank(), (int) lora_->moe_adapter_stride(), (int) phys,
+                                            /*accumulate_into_out=*/true, (void*) s)) {
+                err = "bulk: post-routing MoE LoRA launch failed";
+                return false;
+            }
+        }
         if (pf_dbg_) pf_ck("combine");
         nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
         nan_scan(layer, "ffn out", p.bo, (size_t) n * N);

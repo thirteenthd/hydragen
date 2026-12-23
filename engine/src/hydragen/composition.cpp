@@ -65,6 +65,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "hydragen/basin_kv.hpp"      // §353 M2-B BasinKV (the host arenas a wired hook spills into)
+#include "hydragen/pf_ffn.hpp"        // M12-B: v2ffn::shared_gate_scale for split shared-expert LoRA
 #include "hydragen/v2_kernels.hpp"
 
 #include <algorithm>
@@ -862,6 +863,8 @@ void CompositionHook::close() {
     tap_layers_.clear(); tap_slot_.clear();
     gdn_norm_w_.clear(); qsa_knorm_w_.clear();
     win_spec_ = false; win_spec_streams_.clear();
+    free_lora_scratch();
+    lora_ = nullptr;
     free_window();
     // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
     // tracking was drained at the top of this function.
@@ -895,6 +898,64 @@ void CompositionHook::close() {
     gdn_visit_phys_.clear();
     phys_visit_count_.clear();
     open_ = false;
+}
+
+void CompositionHook::free_lora_scratch() {
+    if (h_row_lora_) { cudaFreeHost(h_row_lora_); h_row_lora_ = nullptr; }
+    if (win_lora_ids_dev_) { cudaFree(win_lora_ids_dev_); win_lora_ids_dev_ = nullptr; }
+    if (lora_tmp_dev_) { cudaFree(lora_tmp_dev_); lora_tmp_dev_ = nullptr; }
+    if (lora_sh_tmp_dev_) { cudaFree(lora_sh_tmp_dev_); lora_sh_tmp_dev_ = nullptr; }
+    if (lora_moe_tmp_dev_) { cudaFree(lora_moe_tmp_dev_); lora_moe_tmp_dev_ = nullptr; }
+    if (moe_lora_out_dev_) { cudaFree(moe_lora_out_dev_); moe_lora_out_dev_ = nullptr; }
+    lora_scratch_bytes_ = 0;
+}
+
+bool CompositionHook::set_lora_adapter(const ILoraAdapter* adapter, std::string& err) {
+    const bool was_active = (lora_ != nullptr && lora_->active());
+    const bool now_active = (adapter != nullptr && adapter->active());
+    if (was_active != now_active || (now_active && adapter != lora_)) {
+        destroy_graphs();
+        destroy_spec_graphs();
+    }
+    free_lora_scratch();
+    lora_ = adapter;
+    if (!now_active || !open_) return true;
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t rmax = std::max<int64_t>(1, adapter->max_rank());
+    const int64_t id_elems = std::max<int64_t>(1, n_visits_) * (int64_t) MT_;
+    const size_t id_bytes = (size_t) id_elems * sizeof(int32_t);
+    const size_t tmp_bytes = (size_t) MT_ * (size_t) rmax * sizeof(float);
+    const size_t moe_tmp_bytes = (size_t) MT_ * (size_t) std::max<int64_t>(1, topk_) * (size_t) rmax * sizeof(float);
+    const size_t moe_out_bytes = (size_t) MT_ * (size_t) g.n_embd * sizeof(float);
+    if (cudaHostAlloc((void**) &h_row_lora_, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &win_lora_ids_dev_, id_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_tmp_dev_, tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_sh_tmp_dev_, tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_moe_tmp_dev_, moe_tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &moe_lora_out_dev_, moe_out_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        free_lora_scratch();
+        lora_ = nullptr;
+        err = "CompositionHook::set_lora_adapter: failed to allocate per-hook LoRA scratch";
+        return false;
+    }
+    std::memset(h_row_lora_, 0, id_bytes);
+    cudaMemset(win_lora_ids_dev_, 0, id_bytes);
+    lora_scratch_bytes_ = (int64_t) (id_bytes + tmp_bytes + tmp_bytes + moe_tmp_bytes + moe_out_bytes);
+    return true;
+}
+
+bool CompositionHook::set_stream_lora(int64_t stream_id, int32_t lora_id) {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return false;
+    it->second.lora_id = lora_id;
+    return true;
+}
+
+int32_t CompositionHook::stream_lora(int64_t stream_id) const {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return 0;
+    return it->second.lora_id;
 }
 
 bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err) {
@@ -1698,6 +1759,7 @@ int CompositionHook::graph_shape(int t) const {
     mix(cfg_.gdn_bf16 ? 1ull : 0ull);
     mix(ple_table_.is_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    mix((lora_ && lora_->active()) ? 1ull : 0ull);
     for (int r = 0; r < t; ++r) {
         auto it = sm().find(rows_[(size_t) r].stream_id);
         if (it == sm().end()) return -1;
@@ -2833,6 +2895,22 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                         cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "begin_window: a window upload failed"; return false;
     }
+    if (lora_ && lora_->active() && h_row_lora_ && win_lora_ids_dev_) {
+        // M12-B: upload per-(visit, row) effective adapter ids once per window to fixed device addresses so
+        // captured CUDA graphs mix Base + LoRA-1 + LoRA-2 (and per-visit LoRAs) with zero breaks/recaptures.
+        for (int64_t v = 0; v < n_visits_; ++v) {
+            int32_t* dst = h_row_lora_ + v * (int64_t) MT_;
+            for (int t = 0; t < n; ++t) {
+                const StreamCtx& c = sm().at(rows_[(size_t) t].stream_id);
+                dst[t] = lora_->effective_id(c.lora_id, v);
+            }
+        }
+        if (cudaMemcpyAsync(win_lora_ids_dev_, h_row_lora_,
+                            (size_t) n_visits_ * (size_t) MT_ * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "begin_window: LoRA adapter-id table upload failed"; return false;
+        }
+    }
     // §337 (1): the two host-side bookkeeping steps a window used to repeat move to its front.  The residency
     // mirror is one upload per window when the tier retargeted slots (it was per layer before, and inside a
     // captured layer it would be a graph node).  The indexer gather runs once per DIRTY stream instead of once
@@ -3115,6 +3193,18 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
     const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
     const int64_t gdn_i = visit_gdn_ord_[(size_t) layer];
+    const bool lora_active = (lora_ != nullptr && lora_->active() && win_lora_ids_dev_ != nullptr);
+    const int32_t* row_lora_v = lora_active ? (win_lora_ids_dev_ + (size_t) layer * (size_t) MT_) : nullptr;
+    auto apply_dense_lora = [&](LoraTarget tgt, const float* x, float* y, int in_dim, int out_dim) {
+        if (!lora_active || !lora_->has_dense(phys, tgt)) return;
+        const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+        if (!lora_k::dense_add_f32(x, y, lora_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                   n, in_dim, out_dim, lora_->max_rank(),
+                                   (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+            failed_ = true;
+            err_ = "execute: dense LoRA launch failed at visit " + std::to_string(layer);
+        }
+    };
     const std::string bp = "blk." + std::to_string(phys) + ".";
     auto need = [&](const char* name) -> const sc::WeightRef* {
         const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
@@ -3314,6 +3404,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         const StreamStateBytes& sb = states_->bytes();
         if (!q8_attn) quant_in(mixed_, (int) N);
         mm(wqkv, qkv, (int) N, (int) C);
+        apply_dense_lora(LoraTarget::kAttnQkv, mixed_, qkv, (int) N, (int) C);
+        if (failed_) return;
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
         // §342 M4-A: a speculative run takes ONE launch with commit=false - the history is read, never written,
@@ -3337,6 +3429,9 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
         mm(wg, z_, (int) N, (int) ZV);
+        // M12-B Catch #4: apply attn_gate LoRA BEFORE z_spec_ D2D snapshot so commit_speculative replays LoRA z_.
+        apply_dense_lora(LoraTarget::kAttnGate, mixed_, z_, (int) N, (int) ZV);
+        if (failed_) return;
         if (win_spec_ && z_spec_) {
             // §342 M4-A: z_ names this layer's projection only until the next layer overwrites it, and the
             // commit runs after the window.  One D2D copy per GDN layer of a SPEC window; nothing otherwise.
@@ -3371,6 +3466,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
+        apply_dense_lora(LoraTarget::kSsmOut, y_, bo_, (int) ZV, (int) N);
+        if (failed_) return;
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = sm().at(rows_[r].stream_id);
@@ -3431,7 +3528,10 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                             (int) N, (int) ID, (void*) s);
         }
         mm(wk, kcur_, (int) N, (int) (NKV * HD));
+        apply_dense_lora(LoraTarget::kAttnK, mixed_, kcur_, (int) N, (int) (NKV * HD));
         mm(wv, vcur_, (int) N, (int) (NKV * HD));
+        apply_dense_lora(LoraTarget::kAttnV, mixed_, vcur_, (int) N, (int) (NKV * HD));
+        if (failed_) return;
         if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
         else for (int t = 0; t < n; ++t)
             norm_rope(kcur_ + (size_t) t * NKV * HD, wkn, (int) NKV, (int) HD, pos_dev_ + t * NH);
@@ -3443,6 +3543,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation.
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
+        apply_dense_lora(LoraTarget::kAttnQ, mixed_, qfull_, (int) N, (int) (NH * 2 * HD));
+        if (failed_) return;
         if (qb) {
             if (fuse_nr)
                 sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
@@ -3525,6 +3627,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
+        apply_dense_lora(LoraTarget::kAttnO, attn32_, bo_, (int) (NH * HD), (int) N);
+        if (failed_) return;
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
@@ -3591,6 +3695,20 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                               ids_dev_, w_dev_, n, (void*) s);
     }
 
+    // M12-B: post-routing GPU MoE LoRA runs inside execute_pre_body() (captured inside §337/§344 CUDA graph)
+    // directly over (mixed_, ids_dev_, w_dev_) into moe_lora_out_dev_, bypassing the CPU IQ3 pool completely;
+    // fetch() folds moe_lora_out_dev_ into bo_ right after native_moe_combine.
+    if (lora_active && lora_->has_moe(phys)) {
+        if (!lora_k::moe_post_route_f32(mixed_, ids_dev_, w_dev_, moe_lora_out_dev_, lora_moe_tmp_dev_,
+                                        lora_->moe_descs_dev(), row_lora_v, n, (int) N, (int) K,
+                                        lora_->max_rank(), (int) lora_->moe_adapter_stride(), (int) phys,
+                                        /*accumulate_into_out=*/false, (void*) s)) {
+            failed_ = true;
+            err_ = "execute: post-routing MoE LoRA launch failed at visit " + std::to_string(layer);
+            return;
+        }
+    }
+
 
     // ---- the publish: x/ids/weights to pinned staging, the event marking the crossing.  No GPU wait node
     // anywhere: the host waits on the event in fetch(), the pool runs on the CPU, the GPU goes to the shared
@@ -3651,10 +3769,45 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
         failed_ = true; err_ = "execute: the shared-expert fork could not join"; return;
     }
     try {
-        // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
-        // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
-        sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
-                                shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+        if (lora_ && lora_->active() && lora_->has_shared_expert(phys) && win_lora_ids_dev_ && lora_sh_tmp_dev_) {
+            // M12-B Catch #5: split shared-expert path on sh_stream_ using dedicated lora_sh_tmp_dev_ so LoRA
+            // deltas apply cleanly to gate, up, and down before sigmoid gate scaling.
+            const int32_t* row_lora_v = win_lora_ids_dev_ + (size_t) layer * (size_t) MT_;
+            const int stride = (int) lora_->dense_adapter_stride();
+            auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int in_d, int out_d) -> bool {
+                if (!lora_->has_dense(phys, tgt)) return true;
+                const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+                return lora_k::dense_add_f32(x, y, lora_sh_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                             n, in_d, out_d, lora_->max_rank(), stride, toff, (void*) sh_stream_);
+            };
+            sk::native_quantize_q8_1(mixed_, xq_, (int) N, n, (void*) sh_stream_);
+            sk::native_mmvq(wsg->native_type, wsg->native_data, xq_, sh_gate_, (int) N, (int) NFF, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShGate, mixed_, sh_gate_, (int) N, (int) NFF)) {
+                failed_ = true; err_ = "post_publish: shared gate LoRA failed"; return;
+            }
+            sk::native_mmvq(wsu->native_type, wsu->native_data, xq_, sh_up_, (int) N, (int) NFF, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShUp, mixed_, sh_up_, (int) N, (int) NFF)) {
+                failed_ = true; err_ = "post_publish: shared up LoRA failed"; return;
+            }
+            if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
+                failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+            }
+            sk::native_quantize_q8_1(sh_gate_, xq_, (int) NFF, n, (void*) sh_stream_);
+            sk::native_mmvq(wsd->native_type, wsd->native_data, xq_, shared_, (int) NFF, (int) N, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShDown, sh_gate_, shared_, (int) NFF, (int) N)) {
+                failed_ = true; err_ = "post_publish: shared down LoRA failed"; return;
+            }
+            if (n > 1)
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wgi->data, sh_g_, 1, N, 1, n, (void*) sh_stream_);
+            else
+                sk::bf16_gemv_fp32_mmvf(mixed_, (const uint16_t*) wgi->data, sh_g_, (int) N, 1, (void*) sh_stream_);
+            v2ffn::shared_gate_scale(shared_, sh_g_, n, (int) N, sh_stream_);
+        } else {
+            // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
+            // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
+            sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
+                                    shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+        }
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
     }
@@ -3948,6 +4101,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    if (lora_ && lora_->active() && lora_->has_moe(phys) && moe_lora_out_dev_) {
+        sk::add_inplace(bo_, moe_lora_out_dev_, (int64_t) n * N, (void*) s);
+    }
     if (taps_on_) {
         // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
         // streams - captured for the drafter, right after the combine and before the last layer's final

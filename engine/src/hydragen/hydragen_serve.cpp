@@ -32,6 +32,7 @@
 #include "hydragen/hg_env.hpp"        // M6 (§357): unified env lookup + v0.1.0 default-posture predicates
 #include "hydragen/drafter_adapter.hpp"
 #include "hydragen/layer_schedule.hpp"
+#include "hydragen/lora_adapter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/basin_kv.hpp"
@@ -186,6 +187,8 @@ struct Options {
     int64_t park_budget = 0;             // --park-budget: disk tier bytes, 0 = unbounded
     int64_t park_min_tokens = 1024;      // --park-min-tokens: boundaries below this are never spilled
     std::string loop_schedule;           // M12-A: --loop-schedule <spec> (e.g. "0..5:1,6..17:3,18..23:1")
+    std::vector<std::string> loras;      // M12-B: --lora <name>=<gguf_path> (repeatable)
+    std::string visit_lora;              // M12-B: --visit-lora <spec> (e.g. "0..5:base,6..11:pass1")
     std::vector<std::string> ignored;
 };
 
@@ -212,7 +215,7 @@ bool takes_value(const std::string& f) {
         "--min-p", "--penalty-repeat", "--penalty-freq", "--penalty-presence",
         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-min-free-mib",
         "--expert-profile-save", "--adapt-every", "--adapt-decay", "--adapt-async", "--prefill-until",
-        "--kv-resident", "--pool-affinity", "--loop-schedule"};
+        "--kv-resident", "--pool-affinity", "--loop-schedule", "--lora", "--visit-lora"};
     for (const char* k : kv) if (f == k) return true;
     return false;
 }
@@ -332,6 +335,8 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (a == "--max-new") { if (!take("--max-new")) return false; o.max_new_default = atoll(v.c_str()); i += 1; }
         else if (a == "--loop-schedule") { if (!take("--loop-schedule")) return false; o.loop_schedule = v; i += 1; }
+        else if (a == "--lora") { if (!take("--lora")) return false; o.loras.push_back(v); i += 1; }
+        else if (a == "--visit-lora") { if (!take("--visit-lora")) return false; o.visit_lora = v; i += 1; }
         // §352 M2-A: --park is claimed ONLY under HG_STATE_IO=1.  With the switch unset or =0 the
         // flag falls through to the ignored-flag branch below exactly as it always did: the shipped
         // posture never reads these values and the census stays zero (law #4402).
@@ -379,6 +384,7 @@ struct RequestLine {
     double top_p = 1.0;
     uint64_t seed = 0;
     bool ignore_eos = false;
+    std::string lora_name;
     std::string raw_key_unsupported;
 };
 
@@ -405,6 +411,7 @@ RequestLine parse_request(const std::string& line) {
             else if (eq == "top_p") r.top_p = atof(val.c_str());
             else if (eq == "seed") r.seed = strtoull(val.c_str(), nullptr, 10);
             else if (eq == "ignore_eos") r.ignore_eos = atoi(val.c_str()) != 0;
+            else if (eq == "lora") r.lora_name = val;
             else if (eq == "prefill") { /* prefill=1: prompt only; the answer is the last logit, not a token */ }
             else if (r.raw_key_unsupported.empty()) r.raw_key_unsupported = eq;
             continue;
@@ -426,6 +433,7 @@ struct Slot {
     bool active = false;
     bool solo = false;                 // GEN-origin: T/DONE.  BGEN-origin: BT/BDONE.
     int id = 0;
+    int32_t lora_id = 0;               // M12-B: active LoRA adapter id (0 = base)
     std::vector<int32_t> toks;         // prompt, then every sampled token
     int64_t prompt_tokens = 0;
     int64_t pos = 0;                   // next cell to write
@@ -546,6 +554,8 @@ struct Engine {
     std::unique_ptr<ILayerSchedule> schedule;
     int64_t n_visits = 0;
     uint64_t schedule_seed = 0;
+    GpuLoraAdapter lora;
+    bool lora_on = false;
     std::vector<int64_t> eos_ids;
     // telemetry
     int64_t windows = 0, rows_total = 0, requests = 0, refused = 0;
@@ -800,10 +810,11 @@ bool claim_page(Engine& E, Slot& r) {
     return true;
 }
 
-// M12-A: prefix-cache root seed (0ull for identity linear schedule, preserving exact shipped Hash64PageKeys).
+// M12-A + M12-B: prefix-cache root seed (0ull for identity linear schedule with no active LoRA / visit overrides,
+// preserving exact shipped Hash64PageKeys; distinct non-zero digest for looped schedules or active LoRAs).
 uint64_t slot_prefix_seed(const Engine& E, const Slot& r) {
-    (void) r;
-    return combine_prefix_seed(E.schedule_seed, 0ull);
+    const uint64_t lseed = E.lora_on ? E.lora.prefix_seed(r.lora_id) : 0ull;
+    return combine_prefix_seed(E.schedule_seed, lseed);
 }
 
 void seal_pages(Engine& E, Slot& r, int64_t logical) {
@@ -2623,6 +2634,19 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
                      rq.raw_key_unsupported.empty() ? "" : rq.raw_key_unsupported.c_str());
         std::fflush(stderr);
     }
+    int32_t req_lora_id = 0;
+    if (!rq.lora_name.empty()) {
+        req_lora_id = E.lora_on ? E.lora.find_adapter(rq.lora_name)
+                                : ((rq.lora_name == "base" || rq.lora_name == "none" || rq.lora_name == "0") ? 0 : -1);
+        if (req_lora_id < 0) {
+            if (v2_line_may_reply(rq.co)) {
+                std::printf("ERR unknown lora '%s'\n", rq.lora_name.c_str());
+                std::fflush(stdout);
+                ++E.refused;
+            }
+            return true;
+        }
+    }
     int slot = -1;
     if (rq.is_batch) {
         if (rq.slot < 0 || rq.slot >= (int) E.slots.size()) {
@@ -2637,7 +2661,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
             // already reading (or has read) the prompt, and the decode loop takes over at the page boundary.
             // Different prompt: the pairing is broken; refuse rather than answer someone else's prompt.
             Slot& ar = E.slots[(size_t) rq.slot];
-            if (ar.co_hold && !rq.co && ar.prompt_tokens == (int64_t) rq.ids.size() &&
+            if (ar.co_hold && !rq.co && ar.lora_id == req_lora_id && ar.prompt_tokens == (int64_t) rq.ids.size() &&
                 std::equal(rq.ids.begin(), rq.ids.end(), ar.toks.begin())) {
                 ar.co_hold = false;
                 ar.max_new = rq.max_new > 0 ? rq.max_new
@@ -2730,6 +2754,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
     warn_vram_pressure();
     r.active = true;
     r.id = slot;
+    r.lora_id = req_lora_id;
     // §336-A bug 2: checkpoint ownership is per REQUEST, not per slot.  PRIME, C1 and C4 Agent a3 all ran on
     // slot 0, so ck_trim's owner-based eviction took the fresh Turn-3 checkpoint down with the old C1 entries.
     if (prefix_fix()) r.req_id = E.next_req_id++;
@@ -2765,6 +2790,7 @@ bool handle_line(Engine& E, const std::string& line, std::mt19937_64& rng) {
         r = Slot{};
         return true;
     }
+    E.hook.set_stream_lora(slot, r.lora_id);
     if (E.draft_on && E.drafter && !E.drafter->bind_stream(slot, E.err)) {
         E.hook.unbind_stream(slot);
         if (v2_line_may_reply(rq.co)) {
@@ -3379,6 +3405,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         cs.toks = r->toks.data();
         cs.prompt_tokens = r->prompt_tokens;
         cs.pos = r->pos;
+        cs.prefix_seed = slot_prefix_seed(E, *r);
         ins.push_back(cs);
         const int64_t b = ((r->prompt_tokens - 1) / pt) * pt;
         if (b > r->pos) total_need += b - r->pos;
@@ -3509,7 +3536,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
         if (L->pos == lend && !L->keys.empty()) {
             ck_save(E, *L, "co-dedup");   // the state at the shared boundary, filed under the deepest page key
             for (Slot* f : pend) {
-                if (f == L) continue;
+                if (f == L || f->lora_id != L->lora_id) continue;
                 if (f->pos == 0 && f->keys.empty() && f->cur.empty() && ck_adopt(E, *f) && push_tables(E, *f)) {
                     if (f->pos >= pl.dedup_prefix) {
                         ++E.co_adopted_full;
@@ -3536,6 +3563,7 @@ bool run_coalesce_wave(Engine& E, std::vector<Slot*>& pend) {
             cs.toks = r->toks.data();
             cs.prompt_tokens = r->prompt_tokens;
             cs.pos = r->pos;
+            cs.prefix_seed = slot_prefix_seed(E, *r);
             ins.push_back(cs);
         }
         plan = CompositionHook::coalesce_plan(ins, pt, max_chunk);
@@ -5291,6 +5319,61 @@ int main(int argc, char** argv) {
     // passes null, which is the posture every shipped attention pool already carries (four null host fields,
     // the shipped kernel instantiation).
     E.hook.set_basin_kv(E.basin_on ? &E.basin : nullptr);
+    // M12-B: open & load pluggable GPU LoRA adapter bank (0 B when no --lora is supplied).
+    {
+        std::string vspec = o.visit_lora;
+        if (vspec.empty()) {
+            const char* ev = hg_env("HG_VISIT_LORA");
+            if (ev && *ev) vspec = ev;
+        }
+        if (!o.loras.empty() || !vspec.empty()) {
+            if (!E.lora.open(E.rg.n_layers, E.n_visits, E.err)) {
+                std::fprintf(stderr, "ERR lora open: %s\n", E.err.c_str());
+                return 3;
+            }
+            for (const std::string& spec : o.loras) {
+                std::string name, path;
+                const size_t eq = spec.find('=');
+                if (eq != std::string::npos && eq > 0) {
+                    name = spec.substr(0, eq);
+                    path = spec.substr(eq + 1);
+                } else {
+                    path = spec;
+                    const size_t sl = path.find_last_of("/\\");
+                    const std::string base = (sl == std::string::npos) ? path : path.substr(sl + 1);
+                    const size_t dot = base.find_last_of('.');
+                    name = (dot == std::string::npos || dot == 0) ? base : base.substr(0, dot);
+                }
+                if (E.lora.load_gguf(path, name, E.rg.n_layers, E.rg.n_expert, E.rg.n_embd, E.err) < 0) {
+                    std::fprintf(stderr, "ERR --lora '%s': %s\n", spec.c_str(), E.err.c_str());
+                    return 3;
+                }
+            }
+            if (!vspec.empty() && !E.lora.parse_and_set_visit_loras(vspec, E.err)) {
+                std::fprintf(stderr, "ERR --visit-lora '%s': %s\n", vspec.c_str(), E.err.c_str());
+                return 3;
+            }
+            if (!E.lora.finalize_device(E.err)) {
+                std::fprintf(stderr, "ERR lora finalize: %s\n", E.err.c_str());
+                return 3;
+            }
+            E.lora_on = E.lora.active();
+            if (E.lora_on) {
+                if (!E.hook.set_lora_adapter(&E.lora, E.err)) {
+                    std::fprintf(stderr, "ERR hook set_lora_adapter: %s\n", E.err.c_str());
+                    return 3;
+                }
+                const LoraCensus lc = E.lora.census();
+                std::fprintf(stderr, "hydragen serve lora: adapters=%lld max_rank=%lld dense=%lld moe=%lld "
+                                     "visit_overrides=%lld vram=%.2f MiB scratch=%.2f MiB\n",
+                             (long long) lc.adapters_loaded, (long long) lc.max_rank,
+                             (long long) lc.dense_matrices, (long long) lc.moe_layers,
+                             (long long) lc.visit_overrides, lc.vram_bytes / (1024.0 * 1024.0),
+                             E.hook.lora_scratch_bytes() / (1024.0 * 1024.0));
+                std::fflush(stderr);
+            }
+        }
+    }
     // §343 M4-2 / M11-A1: enable_taps ONLY when the active drafter consumes hidden taps (!token_only()).
     // Token-only drafters (NgramSuffixAdapter) and SPEC-OFF leave tap_bytes == 0.
     if (E.draft_on && E.drafter && !E.drafter->taps().token_only() &&
@@ -5330,6 +5413,7 @@ int main(int argc, char** argv) {
             if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
             if (E.hook_b_open) { E.hook_b.close(); E.hook_b_open = false; }
             E.ex.close(); E.hook.close();
+            if (E.lora_on) { E.lora.close(); E.lora_on = false; }
             if (E.basin_on) { E.basin.close(); E.basin_on = false; }
             E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
             return 3;
@@ -5343,6 +5427,10 @@ int main(int argc, char** argv) {
         // §353 M2-B BasinKV: lane B reads the SAME per-stream page tables hook A owns (§351 shared streams), so
         // a slot that spilled and then runs a window on lane B must see the same host arenas.  Null when off.
         E.hook_b.set_basin_kv(E.basin_on ? &E.basin : nullptr);
+        if (E.lora_on && !E.hook_b.set_lora_adapter(&E.lora, E.err)) {
+            std::fprintf(stderr, "ERR hook_b set_lora_adapter: %s\n", E.err.c_str());
+            return fail_pp();
+        }
         if (cudaStreamCreateWithFlags(&E.pp_stream_b_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&E.pp_side_a_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&E.pp_side_b_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -5998,6 +6086,7 @@ int main(int argc, char** argv) {
     if (E.pp_ev_b_done_)  cudaEventDestroy(E.pp_ev_b_done_);
     step("executor");   E.ex.close();
     step("hook");       E.hook.close();
+    step("lora");       E.lora.close();
     step("kv");         E.kv.close();
     step("states");     E.states.close();
     step("pool");       E.pool.close();
