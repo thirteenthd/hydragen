@@ -14,7 +14,10 @@
 // 48 visits over 24 physical layers, visit_count(6..17) == 3.
 #pragma once
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -175,5 +178,136 @@ private:
     std::vector<int64_t> vcount_;   // physical layer -> visits
     int64_t visits_ = 0;
 };
+
+/// True iff `s` is the identity schedule (n_visits == n_phys_layers and weight_layer(v) == v for all v).
+inline bool schedule_is_identity(const ILayerSchedule& s) {
+    const int64_t nv = s.n_visits();
+    if (nv <= 0 || nv != s.n_phys_layers()) return false;
+    for (int64_t v = 0; v < nv; ++v) {
+        if (s.weight_layer(v) != v) return false;
+    }
+    return true;
+}
+
+/// Deterministic 64-bit schedule fingerprint for prefix-cache / StateIO isolation.
+/// Returns 0ull for the identity schedule so shipped linear models keep bit-identical Hash64PageKeys
+/// and --park disk compatibility; returns a non-zero FNV-1a digest for any non-identity schedule.
+inline uint64_t schedule_fingerprint(const ILayerSchedule& s) {
+    if (schedule_is_identity(s)) return 0ull;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(0x4d31325343484544ull);  // "M12SCHED"
+    mix((uint64_t) s.n_phys_layers());
+    mix((uint64_t) s.n_visits());
+    for (int64_t v = 0; v < s.n_visits(); ++v) {
+        mix((uint64_t) s.weight_layer(v));
+    }
+    return h == 0ull ? 1ull : h;
+}
+
+/// Combine optional schedule and LoRA prefix seeds into a root_seed for PrefixRadixIndex / StateIOService.
+/// Returns 0ull when both are 0 (preserving exact shipped Hash64PageKeys), non-zero otherwise.
+inline uint64_t combine_prefix_seed(uint64_t schedule_seed, uint64_t lora_seed) {
+    if (schedule_seed == 0ull && lora_seed == 0ull) return 0ull;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(0x4d3132524f4f5453ull);  // "M12ROOTS"
+    mix(schedule_seed);
+    mix(lora_seed);
+    return h == 0ull ? 1ull : h;
+}
+
+/// Count logical QSA (KV) and GDN (recurrent) visits induced by `s` given a physical-layer predicate.
+template <typename IsQsaFn>
+inline void schedule_kv_gdn_counts(const ILayerSchedule& s, IsQsaFn is_qsa,
+                                   int64_t& n_qsa_visits, int64_t& n_gdn_visits) {
+    n_qsa_visits = 0;
+    n_gdn_visits = 0;
+    const int64_t nv = s.n_visits();
+    for (int64_t v = 0; v < nv; ++v) {
+        const int64_t p = s.weight_layer(v);
+        if (is_qsa(p)) ++n_qsa_visits;
+        else ++n_gdn_visits;
+    }
+}
+
+/// Parse a CLI `--loop-schedule` spec such as "0..5:1,6..17:3,18..23:1" (also accepts `x` instead of `:`,
+/// optional `:1` omission, and single-layer `0:2`) into a validated LoopedCoreSchedule.
+/// Returns nullptr with `err` populated on any syntax or schedule-law violation.
+inline std::unique_ptr<LoopedCoreSchedule> parse_loop_schedule(int64_t n_phys, const std::string& spec,
+                                                               std::string& err) {
+    err.clear();
+    if (n_phys <= 0) {
+        err = "parse_loop_schedule: physical layer count must be positive";
+        return nullptr;
+    }
+    auto trim = [](const std::string& in) -> std::string {
+        size_t a = 0, b = in.size();
+        while (a < b && std::isspace((unsigned char) in[a])) ++a;
+        while (b > a && std::isspace((unsigned char) in[b - 1])) --b;
+        return in.substr(a, b - a);
+    };
+    auto parse_i64 = [](const std::string& s, int64_t& out) -> bool {
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (!std::isdigit((unsigned char) c)) return false;
+        }
+        char* end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (!end || *end != '\0' || v < 0) return false;
+        out = (int64_t) v;
+        return true;
+    };
+    const std::string trimmed = trim(spec);
+    if (trimmed.empty()) {
+        err = "parse_loop_schedule: empty schedule specification";
+        return nullptr;
+    }
+    std::vector<RepeatSegment> segs;
+    size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        size_t comma = trimmed.find(',', pos);
+        const std::string raw = trim(comma == std::string::npos ? trimmed.substr(pos) : trimmed.substr(pos, comma - pos));
+        if (raw.empty()) {
+            err = "parse_loop_schedule: empty segment in '" + spec + "'";
+            return nullptr;
+        }
+        std::string range_str = raw;
+        int64_t repeats = 1;
+        size_t sep = raw.find(':');
+        if (sep == std::string::npos) sep = raw.find('x');
+        if (sep == std::string::npos) sep = raw.find('X');
+        if (sep != std::string::npos) {
+            range_str = trim(raw.substr(0, sep));
+            const std::string rep_str = trim(raw.substr(sep + 1));
+            if (!parse_i64(rep_str, repeats) || repeats < 1) {
+                err = "parse_loop_schedule: invalid repeat count in segment '" + raw + "'";
+                return nullptr;
+            }
+        }
+        int64_t first = 0, last = 0;
+        const size_t dots = range_str.find("..");
+        if (dots != std::string::npos) {
+            const std::string s0 = trim(range_str.substr(0, dots));
+            const std::string s1 = trim(range_str.substr(dots + 2));
+            if (!parse_i64(s0, first) || !parse_i64(s1, last)) {
+                err = "parse_loop_schedule: invalid layer range in segment '" + raw + "'";
+                return nullptr;
+            }
+        } else {
+            if (!parse_i64(range_str, first)) {
+                err = "parse_loop_schedule: invalid layer index in segment '" + raw + "'";
+                return nullptr;
+            }
+            last = first;
+        }
+        segs.push_back(RepeatSegment{first, last, repeats});
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    auto sched = std::make_unique<LoopedCoreSchedule>(n_phys, std::move(segs));
+    if (!sched->validate(err)) return nullptr;
+    return sched;
+}
 
 }  // namespace hydragen

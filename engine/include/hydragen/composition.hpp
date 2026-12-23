@@ -33,6 +33,8 @@
 // There is no `doorbell_wait` kernel and no batch-memop anywhere in this hook - the census proves it.
 #pragma once
 
+#include "hydragen/layer_schedule.hpp"
+#include "hydragen/lora_adapter.hpp"
 #include "hydragen/model_core.hpp"
 #include "hydragen/paged_kv.hpp"
 #include "hydragen/step_executor.hpp"
@@ -218,6 +220,9 @@ public:
         strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::Auto;
         std::string ple_gguf;          ///< the PLE table shard (the second native GGUF); empty: no PLE
         std::string native_gguf;       ///< the metadata shard (first --native): PLE hash constants + rope config
+        /// M12-A: optional logical-visit -> physical-layer schedule (null = LinearLayerSchedule(g.n_layers)).
+        /// Caller owns the pointee for the hook's lifetime when non-null.
+        const ILayerSchedule* schedule = nullptr;
     };
 
     CompositionHook() = default;
@@ -257,6 +262,13 @@ public:
     /// hook allocates nothing, its pools' host fields stay null, and `update_pages_basin` is never called.
     void set_basin_kv(BasinKvHostArena* arena) { basin_ = arena; }
     BasinKvHostArena* basin_kv() const { return basin_; }
+    /// M12-B: attach (or detach) a pluggable GPU LoRA adapter bank.  Null or inactive leaves 0 B of scratch
+    /// allocated and keeps the zero-LoRA path 0.000e+00 bit-identical.  Caller owns the pointee.
+    bool set_lora_adapter(const ILoraAdapter* adapter, std::string& err);
+    const ILoraAdapter* lora_adapter() const { return lora_; }
+    bool set_stream_lora(int64_t stream_id, int32_t lora_id);
+    int32_t stream_lora(int64_t stream_id) const;
+    int64_t lora_scratch_bytes() const { return lora_scratch_bytes_; }
     /// §374 (A): register the probe's host-read proof counter (a device unsigned long long).  serve never calls
     /// this, so the field stays null and the kernels' increment is a null check that never fires.
     void set_basin_reads(unsigned long long* dev_counter) { basin_reads_ = dev_counter; }
@@ -439,6 +451,7 @@ public:
         const int32_t* toks = nullptr;
         int64_t prompt_tokens = 0;
         int64_t pos = 0;
+        uint64_t prefix_seed = 0;   ///< M12-B: heterogeneous-LoRA segments never share leader_prefix dedup
     };
     struct CoalesceChunk {
         std::vector<int> seg;          ///< indices into the input
@@ -478,6 +491,7 @@ public:
             for (size_t i = 0; i < K; ++i) {
                 if (!live[i]) continue;
                 if (segs[i].pos != pos0) same = false;
+                if (segs[i].prefix_seed != segs[leader].prefix_seed) same = false;
                 bmin = std::min(bmin, boundary[i]);
             }
             if (same && pos0 == 0) {
@@ -627,6 +641,11 @@ public:
     /// the GGUF can disagree (48 layers / interval 4 here is 36 GDN + 12 QSA, not 48 + 12).
     int64_t n_gdn_layers() const { return n_gdn_; }
     int64_t n_qsa_layers() const { return n_qsa_; }
+    int64_t n_visits() const { return n_visits_; }
+    int64_t n_phys_layers() const { return n_phys_layers_; }
+    int64_t visit_phys(int64_t visit) const {
+        return (visit >= 0 && visit < n_visits_) ? visit_phys_[(size_t) visit] : -1;
+    }
     /// §336-C1 (4): `s` is the caller's compute stream (the serve passes `E.ex.stream()`).  With
     /// HG_CKPT_STREAM=1 and a non-null `s`, the copies ride that stream instead of the legacy default
     /// one: the stream is already ordered against the window kernels that produced the state, so the two
@@ -880,7 +899,7 @@ public:
     // a counter: no arithmetic in the composition changes, and with the env off the only cost is one static
     // bool per layer-window.  This is a probe, not a feature: it is gated so a gate arm can run without it.
     static constexpr int kTeleMaxT = 17;           // window rows 0..kWindowMaxT
-    static constexpr int kTeleMaxLayers = 64;      // the widest layer count any supported family has
+    static constexpr int kTeleMaxLayers = 256;     // M12-A Catch #2: physical layer telemetry slots
     struct Tele {
         bool on = false;
         // host-side phase walls inside one layer-window (summed over the window's layers)
@@ -918,6 +937,7 @@ public:
 private:
     struct StreamCtx {
         int64_t id = 0;
+        int32_t lora_id = 0;                       ///< M12-B: stream's active LoRA id (0 = base)
         StreamStatePool::Handle handle{};          ///< the StreamStatePool block (GDN/PLE running state)
 
         // per-QSA-layer states, wired onto the paged arenas
@@ -1012,6 +1032,16 @@ private:
     PagedKvPool* kv_ = nullptr;
     StreamStatePool* states_ = nullptr;
     BasinKvHostArena* basin_ = nullptr;   // §353 M2-B BasinKV; null = not wired (the shipped posture)
+    // M12-B: optional pluggable LoRA adapter bank + private per-hook scratch (0 B when null or inactive).
+    const ILoraAdapter* lora_ = nullptr;
+    int32_t* h_row_lora_ = nullptr;         ///< pinned [n_visits_ * MT_]: per-(visit, row) effective adapter id
+    int32_t* win_lora_ids_dev_ = nullptr;   ///< device [n_visits_ * MT_]: fixed-address table for graphed decode
+    float* lora_tmp_dev_ = nullptr;         ///< device [MT_ * max_rank]: dense projection LoRA scratch on stream `s`
+    float* lora_sh_tmp_dev_ = nullptr;      ///< device [MT_ * max_rank]: dedicated scratch on `sh_stream_` (no race)
+    float* lora_moe_tmp_dev_ = nullptr;     ///< device [MT_ * K * max_rank]: post-routing MoE LoRA scratch
+    float* moe_lora_out_dev_ = nullptr;     ///< device [MT_ * N]: post-routing MoE LoRA delta folded into bo_ in fetch()
+    int64_t lora_scratch_bytes_ = 0;
+    void free_lora_scratch();
     PinnedPageTableStaging table_stage_{}; // M10-A: persistent pinned staging for batched async update_pages
     cudaStream_t table_stream_ = nullptr;  // M10-A: execution stream bound via set_exec_stream()
     unsigned long long* basin_reads_ = nullptr;   // §374 (A): probe-only host-read counter; null in serve
@@ -1052,6 +1082,17 @@ private:
     strata::kernels::RopeScaling rope_{};         ///< resolved from the model file (generate.cpp:5272-5277)
     int64_t topk_ = 0;
     int64_t n_qsa_ = 0, n_gdn_ = 0;
+    // M12-A: flat O(1) schedule lookup tables resolved once in open() (never a virtual call in the hot loop).
+    std::unique_ptr<LinearLayerSchedule> default_sched_;
+    const ILayerSchedule* sched_ = nullptr;
+    int64_t n_visits_ = 0, n_phys_layers_ = 0;
+    std::vector<int64_t> visit_phys_;
+    std::vector<uint8_t> visit_is_qsa_;
+    std::vector<int64_t> visit_qsa_ord_;
+    std::vector<int64_t> visit_gdn_ord_;
+    std::vector<int64_t> qsa_visit_phys_;
+    std::vector<int64_t> gdn_visit_phys_;
+    std::vector<int64_t> phys_visit_count_;
     strata::kernels::QsaShapes sh_{};
     Stats st_{};
 
@@ -1469,6 +1510,12 @@ private:
         int32_t* keep_dev = nullptr;              ///< the GDN keep-row constants (16 ones)
         int32_t* nkeep_dev = nullptr;             ///< device int: the conv commit's row count
         int32_t* h_nkeep = nullptr;               ///< pinned host staging for nkeep_dev
+        // M12-B: per-pass LoRA scratch (allocated directly ONLY when lora_->active(), 0 B when OFF).
+        int32_t* h_row_lora = nullptr;            ///< pinned [n_visits_ * pf_rows_]
+        int32_t* row_lora = nullptr;              ///< device [n_visits_ * pf_rows_]
+        float* lora_tmp = nullptr;                ///< device [pf_rows_ * max_rank]
+        float* lora_sh_tmp = nullptr;             ///< device [pf_rows_ * max_rank] on sh_stream_
+        float* lora_moe_tmp = nullptr;            ///< device [pf_rows_ * K * max_rank]
         void* ple_scratch = nullptr;
         int64_t plan_i32 = 0, ptr_off = 0;
         // §328 B1 anatomy probe (HG_PF_PROBE=1).  Counters and host clocks only: they never change
@@ -1491,9 +1538,9 @@ private:
         // and so changes what they measure; these only record, and the elapsed times are read once after the
         // chunk's own sync.  Buckets are named in bulk_prefill.cpp's stage table.
         static constexpr int pf_n_stage_ = 9;        ///< span buckets
-        static constexpr int pf_stage_slots_ = 50;   ///< spans per bucket per chunk (48 layers + slack)
-        cudaEvent_t st_a[pf_n_stage_][pf_stage_slots_] = {};   ///< span starts
-        cudaEvent_t st_b[pf_n_stage_][pf_stage_slots_] = {};   ///< span ends
+        int pf_stage_slots = 0;                      ///< M12-A Catch #2: max(50, 2*n_visits + 4)
+        std::vector<cudaEvent_t> st_a[pf_n_stage_];  ///< span starts
+        std::vector<cudaEvent_t> st_b[pf_n_stage_];  ///< span ends
         int st_n[pf_n_stage_] = {};                  ///< spans recorded in this chunk
         double st_ms[pf_n_stage_] = {};              ///< summed GPU ms per bucket, this chunk
     };

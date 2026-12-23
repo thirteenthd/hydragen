@@ -275,6 +275,7 @@ bool StateIOService::open(const KvPageGeometry& geo, const Config& cfg, std::str
     if (!cfg_.enabled) return true;                  // inert: 0 B, no stream, no thread
     geo_ = geo;
     geo_hash_ = geometry_hash(geo);
+    if (cfg_.schedule_seed != 0ull) geo_hash_ = fnv64(&cfg_.schedule_seed, (int64_t) sizeof(cfg_.schedule_seed), geo_hash_);
     n_qsa_ = geo.n_qsa_layers > 0 ? geo.n_qsa_layers : 0;
     if (n_qsa_ <= 0) { err = "StateIOService: geometry has no QSA layers"; return false; }
     if (!host_.open(geo, cfg_.host_budget_bytes, err)) return false;
@@ -1095,7 +1096,8 @@ bool StateIOService::page_present(const Hash64PageKey& k) {
     return file_size(page_file_path(k.hash, k.layer), sz);
 }
 
-bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t upto, Restore& out) {
+bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t upto, Restore& out,
+                                   uint64_t root_seed) {
     if (!open_ || !cfg_.enabled) return false;
     const int64_t P = geo_.page_tokens, Q = n_qsa_;
     if (P <= 0 || Q <= 0) return false;
@@ -1106,7 +1108,7 @@ bool StateIOService::lookup_prefix(const std::vector<int32_t>& tokens, int64_t u
     // The exact chain the VRAM radix would build for these tokens.
     std::vector<uint64_t> chain;
     chain.reserve((size_t) max_pages);
-    uint64_t parent = 0;
+    uint64_t parent = root_seed;
     for (int64_t off = 0; off + P <= n; off += P) {
         parent = PrefixRadixIndex::page_hash(parent, tokens.data() + off, P);
         chain.push_back(parent);

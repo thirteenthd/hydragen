@@ -190,6 +190,29 @@ void ResidencyService::open(const Config& cfg, int64_t n_layers, int64_t n_exper
     usage_.clear();
     if (cfg_.enabled && cfg_.adapt_law > 0)
         usage_.assign((size_t) n_layers_ * (size_t) n_expert_, 0.0f);
+    visit_weights_.clear();
+    non_uniform_visits_ = false;
+    total_visits_ = n_layers_;
+}
+
+void ResidencyService::set_visit_weights(const std::vector<int64_t>& visit_counts) {
+    visit_weights_.clear();
+    non_uniform_visits_ = false;
+    total_visits_ = n_layers_;
+    if ((int64_t) visit_counts.size() != n_layers_ || n_layers_ <= 0) return;
+    int64_t mn = visit_counts[0], mx = visit_counts[0], tot = 0;
+    for (int64_t w : visit_counts) {
+        const int64_t cw = w > 0 ? w : 1;
+        if (cw < mn) mn = cw;
+        if (cw > mx) mx = cw;
+        tot += cw;
+    }
+    if (mx <= mn) return;   // uniform (LinearLayerSchedule) -> exact shipped code path
+    visit_weights_.resize((size_t) n_layers_);
+    for (int64_t l = 0; l < n_layers_; ++l) visit_weights_[(size_t) l] = visit_counts[(size_t) l] > 0 ? visit_counts[(size_t) l] : 1;
+    non_uniform_visits_ = true;
+    total_visits_ = tot;
+    prior_.clear();         // re-seed with new weights if prior is armed
 }
 
 void ResidencyService::close() {
@@ -237,6 +260,9 @@ void ResidencyService::close() {
     last_.clear();
     prior_.clear();
     usage_.clear();
+    visit_weights_.clear();
+    non_uniform_visits_ = false;
+    total_visits_ = 0;
     adaptive_ = false;
     n_layers_ = n_expert_ = 0;
     cfg_ = Config{};
@@ -360,7 +386,9 @@ bool ResidencyService::epoch_window_end(sc::ExpertCache& cache, sc::ExpertSource
         plan_global(cache, res, cnt, fallback_ranking, budget, plan);
     }
     else for (int64_t L = 0; L < n_layers_; ++L) {
-        int64_t layer_budget = per_layer;
+        int64_t layer_budget = non_uniform_visits_
+            ? std::max<int64_t>(1, (budget * visit_weights_[(size_t) L]) / std::max<int64_t>(1, total_visits_))
+            : per_layer;
         const uint32_t* c = &cnt[(size_t) L * (size_t) n_expert_];
         int32_t* r = &res[(size_t) L * (size_t) n_expert_];
         int64_t lo = 0, hi = 0;
@@ -918,6 +946,10 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
     //    cover arm failed in exactly this way - it offered slots in pool order, small blobs ate the big classes,
     //    and layers 33-41 finished at 0.14% hit.
     const int64_t per_layer = std::max<int64_t>(1, budget / n_layers_);
+    auto layer_cap_share = [&](int64_t L) -> int64_t {
+        if (!non_uniform_visits_) return per_layer;
+        return std::max<int64_t>(1, (budget * visit_weights_[(size_t) L]) / std::max<int64_t>(1, total_visits_));
+    };
     std::vector<int64_t> taken((size_t) n_layers_, 0);
     std::vector<uint8_t> planned((size_t) n_layers_ * (size_t) n_expert_, 0);
     std::vector<size_t> seat_order(cands.size());
@@ -927,11 +959,16 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         const int64_t bb = (int64_t) lay.blob_bytes(cands[b].layer);
         if (ba != bb) return ba > bb;
         if (cands[a].score != cands[b].score) return cands[a].score > cands[b].score;
+        if (non_uniform_visits_) {
+            const int64_t wa = visit_weights_[(size_t) cands[a].layer];
+            const int64_t wb = visit_weights_[(size_t) cands[b].layer];
+            if (wa != wb) return wa > wb;
+        }
         return cands[a].stamp > cands[b].stamp;
     });
     for (size_t k = 0; k < seat_order.size() && budget > 0; ++k) {
         const Cand& cd = cands[seat_order[k]];
-        const int64_t cap = std::max(per_layer, own_class[(size_t) cd.layer]);
+        const int64_t cap = std::max(layer_cap_share(cd.layer), own_class[(size_t) cd.layer]);
         if (taken[(size_t) cd.layer] >= cap) continue;
         const int64_t need = (int64_t) lay.blob_bytes(cd.layer);
         const int32_t slot = take_slot(need);                  // best-fit, and the size check itself
@@ -944,12 +981,24 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
     // 3b. The profile's own order for whatever is still empty (the shipped leftover law, now global): with the
     //     prior armed every profile pair is already a candidate, so this only runs when the prior is off.
     if (budget > 0 && fallback_ranking) {
-        for (const auto& pr : *fallback_ranking) {
+        std::vector<std::pair<int32_t, int32_t>> weighted_fb;
+        const std::vector<std::pair<int32_t, int32_t>>* fb_use = fallback_ranking;
+        if (non_uniform_visits_) {
+            weighted_fb = *fallback_ranking;
+            std::stable_sort(weighted_fb.begin(), weighted_fb.end(),
+                             [&](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+                                 const int64_t wa = (a.first >= 0 && a.first < n_layers_) ? visit_weights_[(size_t) a.first] : 0;
+                                 const int64_t wb = (b.first >= 0 && b.first < n_layers_) ? visit_weights_[(size_t) b.first] : 0;
+                                 return wa > wb;
+                             });
+            fb_use = &weighted_fb;
+        }
+        for (const auto& pr : *fb_use) {
             if (budget <= 0) break;
             if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
             const size_t at = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
             if (res[at] != sc::kNotResident || planned[at]) continue;
-            const int64_t cap = std::max(per_layer, own_class[(size_t) pr.first]);
+            const int64_t cap = std::max(layer_cap_share(pr.first), own_class[(size_t) pr.first]);
             if (taken[(size_t) pr.first] >= cap) continue;
             const int64_t need = (int64_t) lay.blob_bytes(pr.first);
             const int32_t slot = take_slot(need);
@@ -1024,7 +1073,7 @@ bool ResidencyService::plan_global(sc::ExpertCache& cache, std::vector<int32_t>&
         if (budget <= 0) break;
         const size_t at = (size_t) cd.layer * (size_t) n_expert_ + (size_t) cd.expert;
         if (planned[at]) continue;                                       // already seated this pass
-        const int64_t cap = std::max(per_layer, own_class[(size_t) cd.layer]);
+        const int64_t cap = std::max(layer_cap_share(cd.layer), own_class[(size_t) cd.layer]);
         if (taken[(size_t) cd.layer] >= cap) continue;
         const int64_t need = (int64_t) lay.blob_bytes(cd.layer);
         // The coldest same-layer resident across every class that can physically hold this blob.  Classes are
@@ -1136,7 +1185,8 @@ void ResidencyService::seed_prior(const std::vector<std::pair<int32_t, int32_t>>
         if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
         const int64_t k = rank_in_layer[(size_t) pr.first]++;
         if (k >= n_expert_) continue;                       // a layer has no more experts to rank
-        const double w = 48.0 / (double) (k + 1);
+        const double vw = non_uniform_visits_ ? (double) visit_weights_[(size_t) pr.first] : 1.0;
+        const double w = (48.0 / (double) (k + 1)) * vw;
         prior_[(size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second] = (uint32_t) (w * 1024.0);
     }
 }

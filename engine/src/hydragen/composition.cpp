@@ -65,6 +65,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "hydragen/basin_kv.hpp"      // §353 M2-B BasinKV (the host arenas a wired hook spills into)
+#include "hydragen/pf_ffn.hpp"        // M12-B: v2ffn::shared_gate_scale for split shared-expert LoRA
 #include "hydragen/v2_kernels.hpp"
 
 #include <algorithm>
@@ -328,21 +329,64 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     }
 
     n_qsa_ = 0; n_gdn_ = 0;
+    n_phys_layers_ = g.n_layers;
+    if (cfg_.schedule != nullptr) {
+        if (!cfg_.schedule->validate(err)) {
+            err = "CompositionHook: invalid layer schedule: " + err;
+            return false;
+        }
+        if (cfg_.schedule->n_phys_layers() != g.n_layers) {
+            err = "CompositionHook: schedule n_phys_layers (" + std::to_string(cfg_.schedule->n_phys_layers()) +
+                  ") != model n_layers (" + std::to_string(g.n_layers) + ")";
+            return false;
+        }
+        sched_ = cfg_.schedule;
+        default_sched_.reset();
+    } else {
+        default_sched_ = std::make_unique<LinearLayerSchedule>(g.n_layers);
+        sched_ = default_sched_.get();
+    }
+    n_visits_ = sched_->n_visits();
+    visit_phys_.resize((size_t) n_visits_);
+    visit_is_qsa_.resize((size_t) n_visits_);
+    visit_qsa_ord_.assign((size_t) n_visits_, -1);
+    visit_gdn_ord_.assign((size_t) n_visits_, -1);
+    qsa_visit_phys_.clear();
+    gdn_visit_phys_.clear();
+    phys_visit_count_.assign((size_t) n_phys_layers_, 0);
+    for (int64_t p = 0; p < n_phys_layers_; ++p) phys_visit_count_[(size_t) p] = sched_->visit_count(p);
+    if (res_owner_) res_svc_.set_visit_weights(phys_visit_count_);
     gdn_norm_w_.clear();
     qsa_knorm_w_.clear();
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        if (sc::is_qsa_layer(g, l)) {
-            ++n_qsa_;
+    for (int64_t v = 0; v < n_visits_; ++v) {
+        const int64_t phys = sched_->weight_layer(v);
+        visit_phys_[(size_t) v] = phys;
+        const bool is_q = sc::is_qsa_layer(g, phys);
+        visit_is_qsa_[(size_t) v] = is_q ? 1 : 0;
+        const std::string bp = "blk." + std::to_string(phys) + ".";
+        if (is_q) {
+            visit_qsa_ord_[(size_t) v] = n_qsa_++;
+            qsa_visit_phys_.push_back(phys);
             if (g.has_indexer()) {
                 const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
                 qsa_knorm_w_.push_back(wikn ? (const float*) wikn->data : nullptr);
             }
         } else {
-            ++n_gdn_;
+            visit_gdn_ord_[(size_t) v] = n_gdn_++;
+            gdn_visit_phys_.push_back(phys);
             const sc::WeightRef* wnm = model_->weights().find((bp + "ssm_norm.weight").c_str());
             gdn_norm_w_.push_back(wnm ? (const float*) wnm->data : nullptr);
         }
+    }
+    if (kv_->geometry().n_qsa_layers < n_qsa_) {
+        err = "CompositionHook: PagedKvPool n_qsa_layers (" + std::to_string(kv_->geometry().n_qsa_layers) +
+              ") < schedule QSA visits (" + std::to_string(n_qsa_) + ")";
+        return false;
+    }
+    if (states_->bytes().n_gdn_layers < n_gdn_) {
+        err = "CompositionHook: StreamStatePool n_gdn_layers (" + std::to_string(states_->bytes().n_gdn_layers) +
+              ") < schedule GDN visits (" + std::to_string(n_gdn_) + ")";
+        return false;
     }
     topk_ = g.n_expert_used;
 
@@ -819,6 +863,8 @@ void CompositionHook::close() {
     tap_layers_.clear(); tap_slot_.clear();
     gdn_norm_w_.clear(); qsa_knorm_w_.clear();
     win_spec_ = false; win_spec_streams_.clear();
+    free_lora_scratch();
+    lora_ = nullptr;
     free_window();
     // §336-C2 (3): the residency copy stream and its two events belong to open(), and any batch they were
     // tracking was drained at the top of this function.
@@ -841,7 +887,75 @@ void CompositionHook::close() {
     if (owns_pool_) delete pool_;
     pool_ = nullptr;
     disp_ = sc::ExpertDispatch{};
+    default_sched_.reset();
+    sched_ = nullptr;
+    n_visits_ = n_phys_layers_ = 0;
+    visit_phys_.clear();
+    visit_is_qsa_.clear();
+    visit_qsa_ord_.clear();
+    visit_gdn_ord_.clear();
+    qsa_visit_phys_.clear();
+    gdn_visit_phys_.clear();
+    phys_visit_count_.clear();
     open_ = false;
+}
+
+void CompositionHook::free_lora_scratch() {
+    if (h_row_lora_) { cudaFreeHost(h_row_lora_); h_row_lora_ = nullptr; }
+    if (win_lora_ids_dev_) { cudaFree(win_lora_ids_dev_); win_lora_ids_dev_ = nullptr; }
+    if (lora_tmp_dev_) { cudaFree(lora_tmp_dev_); lora_tmp_dev_ = nullptr; }
+    if (lora_sh_tmp_dev_) { cudaFree(lora_sh_tmp_dev_); lora_sh_tmp_dev_ = nullptr; }
+    if (lora_moe_tmp_dev_) { cudaFree(lora_moe_tmp_dev_); lora_moe_tmp_dev_ = nullptr; }
+    if (moe_lora_out_dev_) { cudaFree(moe_lora_out_dev_); moe_lora_out_dev_ = nullptr; }
+    lora_scratch_bytes_ = 0;
+}
+
+bool CompositionHook::set_lora_adapter(const ILoraAdapter* adapter, std::string& err) {
+    const bool was_active = (lora_ != nullptr && lora_->active());
+    const bool now_active = (adapter != nullptr && adapter->active());
+    if (was_active != now_active || (now_active && adapter != lora_)) {
+        destroy_graphs();
+        destroy_spec_graphs();
+    }
+    free_lora_scratch();
+    lora_ = adapter;
+    if (!now_active || !open_) return true;
+    const sc::ModelGeometry& g = model_->geometry();
+    const int64_t rmax = std::max<int64_t>(1, adapter->max_rank());
+    const int64_t id_elems = std::max<int64_t>(1, n_visits_) * (int64_t) MT_;
+    const size_t id_bytes = (size_t) id_elems * sizeof(int32_t);
+    const size_t tmp_bytes = (size_t) MT_ * (size_t) rmax * sizeof(float);
+    const size_t moe_tmp_bytes = (size_t) MT_ * (size_t) std::max<int64_t>(1, topk_) * (size_t) rmax * sizeof(float);
+    const size_t moe_out_bytes = (size_t) MT_ * (size_t) g.n_embd * sizeof(float);
+    if (cudaHostAlloc((void**) &h_row_lora_, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &win_lora_ids_dev_, id_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_tmp_dev_, tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_sh_tmp_dev_, tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &lora_moe_tmp_dev_, moe_tmp_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &moe_lora_out_dev_, moe_out_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        free_lora_scratch();
+        lora_ = nullptr;
+        err = "CompositionHook::set_lora_adapter: failed to allocate per-hook LoRA scratch";
+        return false;
+    }
+    std::memset(h_row_lora_, 0, id_bytes);
+    cudaMemset(win_lora_ids_dev_, 0, id_bytes);
+    lora_scratch_bytes_ = (int64_t) (id_bytes + tmp_bytes + tmp_bytes + moe_tmp_bytes + moe_out_bytes);
+    return true;
+}
+
+bool CompositionHook::set_stream_lora(int64_t stream_id, int32_t lora_id) {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return false;
+    it->second.lora_id = lora_id;
+    return true;
+}
+
+int32_t CompositionHook::stream_lora(int64_t stream_id) const {
+    auto it = sm().find(stream_id);
+    if (it == sm().end()) return 0;
+    return it->second.lora_id;
 }
 
 bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, std::string& err) {
@@ -856,7 +970,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     // The GDN running state: the StreamStatePool block is the durable copy.  Mode A (fp32) runs the kernels
     // directly on it; Mode B (bf16, §308 default) keeps the durable block bf16 and runs the kernels on an fp32
     // scratch slice, swapped around each GDN layer - the toggle changes the STORED precision, not the math.
-    const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     if (cfg_.gdn_bf16 && n_gdn_ > 0 && sb.state_floats_per_layer > 0) {
         if (cudaMalloc((void**) &c.gdn_state_f32, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4) != cudaSuccess) {
             err = "CompositionHook: the GDN fp32 scratch failed"; free_stream(c); return false;
@@ -886,9 +1000,6 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         return false;
     }
     const int64_t pooled_rows = sh_.idx_block > 0 ? (cfg_.max_cells / sh_.idx_block + 2) : 0;
-    std::vector<int64_t> qsa_layers;
-    for (int64_t l = 0; l < g.n_layers; ++l)
-        if (sc::is_qsa_layer(g, l)) qsa_layers.push_back(l);
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
         sc::QsaState st{};
         st.kv_int8 = true;
@@ -931,7 +1042,7 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
         st.host = {};
         c.qsa.push_back(st);
         c.slot_tab.push_back(slot_tab);
-        c.qsa_layers.push_back(qsa_layers[(size_t) qi]);
+        c.qsa_layers.push_back(qsa_visit_phys_[(size_t) qi]);
     }
 
     // PLE: the durable history lives in the state handle; the staging is per stream at fixed addresses.
@@ -1133,9 +1244,8 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
     const sc::ModelGeometry& g = model_->geometry();
     DynPtrs d;
     d.ple_hist = c.ple.hist;
-    if (sc::is_qsa_layer(g, layer)) {
-        int64_t qi = 0;
-        for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi;
+    if (visit_is_qsa_[(size_t) layer]) {
+        const int64_t qi = visit_qsa_ord_[(size_t) layer];
         const sc::QsaState& st = c.qsa[(size_t) qi];
         d.qsa_page_table = st.page_table;
         d.qsa_idx_tail = st.idx_tail;
@@ -1145,9 +1255,8 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
         d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
         d.max_cells = g.has_indexer() ? st.max_cells : 0;   // by-value at composition.cpp:1868; 0 when no indexer
     } else {
-        int64_t gi = 0;
-        for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
-        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        const int64_t gi = visit_gdn_ord_[(size_t) layer];
+        const StreamStateBytes& sb = states_->bytes();
         d.gdn_conv = (float*) c.handle.gdn_conv + (size_t) gi * sb.conv_floats_per_layer;
         if (cfg_.gdn_bf16) {
             d.gdn_state = c.gdn_state_f32 + (size_t) gi * sb.state_floats_per_layer;
@@ -1174,10 +1283,10 @@ int64_t CompositionHook::graph_active_keys() const {
 // scratch node list per graph.
 CompositionHook::Census CompositionHook::census() const {
     Census c;
-    const int64_t n_layers = model_->geometry().n_layers;
+    const int64_t n_layers = n_visits_;
     for (int t = 1; t <= kGraphMaxT; ++t) {
         if (!graph_[t].valid) continue;
-        for (int64_t l = 0; l < n_layers; ++l) {
+        for (int64_t l = 0; l < n_layers && l < (int64_t) graph_[t].layer.size(); ++l) {
             const cudaGraph_t gr = graph_[t].layer[l].graph;
             if (!gr) continue;
             ++c.live_graphs;
@@ -1236,12 +1345,12 @@ bool CompositionHook::enable_taps(const std::vector<int>& layers, std::string& e
     if (layers.empty()) { err = "enable_taps: the layer list is empty"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
     for (int l : layers)
-        if (l < 0 || l >= (int) g.n_layers) {
-            err = "enable_taps: layer " + std::to_string(l) + " is outside 0.." + std::to_string(g.n_layers - 1);
+        if (l < 0 || l >= (int) n_visits_) {
+            err = "enable_taps: layer " + std::to_string(l) + " is outside 0.." + std::to_string(n_visits_ - 1);
             return false;
         }
     tap_layers_ = layers;
-    tap_slot_.assign((size_t) g.n_layers, -1);
+    tap_slot_.assign((size_t) n_visits_, -1);
     for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
     // (MT_, n_taps, n_embd) f32: 16 x 5 x 2560 x 4 B = 800 KB at this geometry.  The row stride is n_taps*N so
     // one df2_tap_gr launch fills this layer's slot for every row of the window, exactly as verify.cpp:2488 does.
@@ -1289,7 +1398,7 @@ bool CompositionHook::ensure_spec_snap(StreamCtx& c, std::string& err) {
     // PLE like Qwen3.6-35B-A3B, where cudaMalloc(&p, 0) returns cudaSuccess with nullptr and would re-enter
     // every window, leaking c.keep_dev and shifting its device address under captured S2 commit graphs).
     if (c.keep_dev) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     const int64_t pb = sb.ple_bytes;                                            // 0 when model has no PLE
     const int64_t ib = state_idx_bytes();                                       // tail + dead + block_pos (0 when no indexer)
     if ((pb > 0 && cudaMalloc((void**) &c.ple_hist_snap, (size_t) pb) != cudaSuccess) ||
@@ -1373,7 +1482,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads,
                   HK = g.ssm_k_heads, ID = g.idx_key_dim;
-    const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+    const StreamStateBytes& sb = states_->bytes();
     // M11-A1 (M8 S2 b7014a4c law): n_keep ALWAYS rides the synchronous 4-byte upload ahead of cudaGraphLaunch.
     // M8 dbg9/dbg12 proved same-stream async H2D / captured memcpy nodes can race against graph kernel reads on ms01.
     if (cudaMemcpy(c.keep_dev, &n_keep, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -1510,12 +1619,11 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     if (g.has_indexer() && sh_.idx_block > 0 && sh_.idx_dim > 0) {
     const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
-    int64_t qi = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (!sc::is_qsa_layer(g, l)) continue;
+    for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+        const int64_t phys = qsa_visit_phys_[(size_t) qi];
         const float* ikn_w = ((size_t) qi < qsa_knorm_w_.size()) ? qsa_knorm_w_[(size_t) qi] : nullptr;
         if (!ikn_w) {
-            const std::string bp = "blk." + std::to_string(l) + ".";
+            const std::string bp = "blk." + std::to_string(phys) + ".";
             const sc::WeightRef* wikn = model_->weights().find((bp + "indexer.k_norm.weight").c_str());
             if (!wikn) { err = "commit_speculative: " + bp + "indexer.k_norm.weight is not in the dense table"; return false; }
             ikn_w = (const float*) wikn->data;
@@ -1543,9 +1651,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
             const int64_t pos = c.spec_first + j;
             if (!scatter_indexer(c, qi, pos, s)) { err = "commit_speculative: scatter_indexer failed"; return false; }
         }
-        ++qi;
     }
-    if (qi != n_qsa_) { err = "commit_speculative: the QSA layer count moved between the window and the commit"; return false; }
     }
 
     // ---- the stream's own position ------------------------------------------------------------------
@@ -1653,6 +1759,7 @@ int CompositionHook::graph_shape(int t) const {
     mix(cfg_.gdn_bf16 ? 1ull : 0ull);
     mix(ple_table_.is_open() ? 1ull : 0ull);
     mix(route_prior_ > 0.0f ? 1ull : 0ull);
+    mix((lora_ && lora_->active()) ? 1ull : 0ull);
     for (int r = 0; r < t; ++r) {
         auto it = sm().find(rows_[(size_t) r].stream_id);
         if (it == sm().end()) return -1;
@@ -1690,7 +1797,7 @@ void CompositionHook::graph_window_state(int t) {
 // Capture every layer of this window's block front, inspect every node, build the edit table, instantiate.  On
 // any failure the partial key is dropped and the caller falls back to eager for this T, permanently.
 bool CompositionHook::capture_graph_key(int t, cudaStream_t s) {
-    const int L = (int) model_->geometry().n_layers;
+    const int L = (int) n_visits_;
     if (L <= 0) return false;
     graph_[t] = GraphKey{};
     graph_[t].layer.resize((size_t) L);
@@ -2091,7 +2198,7 @@ int CompositionHook::spec_graph_new_key(int t) {
         k.group[(size_t) r] = (int8_t) win_row_group_[(size_t) r];
         k.spec[(size_t) r] = (int8_t) (rows_[(size_t) r].speculative ? 1 : 0);
     }
-    k.layer.assign((size_t) model_->geometry().n_layers, GraphLayer{});
+    k.layer.assign((size_t) n_visits_, GraphLayer{});
     spec_keys_.push_back(std::move(k));
     return (int) spec_keys_.size() - 1;
 }
@@ -2120,7 +2227,7 @@ bool CompositionHook::spec_graph_dyn(int layer, std::vector<void*>& dyn) const {
 bool CompositionHook::capture_spec_graph_key(int ki, cudaStream_t s) {
     if (ki < 0 || ki >= (int) spec_keys_.size()) return false;
     SpecGraphKey& k = spec_keys_[(size_t) ki];
-    const int L = (int) model_->geometry().n_layers;
+    const int L = (int) n_visits_;
     if (L <= 0 || k.layer.size() != (size_t) L) return false;
     for (int l = 0; l < L; ++l) {
         if (!capture_spec_graph_layer(ki, l, s)) {
@@ -2671,7 +2778,7 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                 }
                 ple_norm_snap_bytes_ = nb;
             }
-            const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+            const StreamStateBytes& sb = states_->bytes();
             if (ple_table_.is_open() &&
                 cudaMemcpyAsync(c.ple_hist_snap, c.ple.hist, (size_t) sb.ple_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                 err = "begin_window: the PLE history snapshot failed";
@@ -2787,6 +2894,22 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         (IQ > 0 && cudaMemcpyAsync(pos_dev_ + MT_ * (NH + NKV), h_pos_ + MT_ * (NH + NKV), (size_t) n * IQ * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "begin_window: a window upload failed"; return false;
+    }
+    if (lora_ && lora_->active() && h_row_lora_ && win_lora_ids_dev_) {
+        // M12-B: upload per-(visit, row) effective adapter ids once per window to fixed device addresses so
+        // captured CUDA graphs mix Base + LoRA-1 + LoRA-2 (and per-visit LoRAs) with zero breaks/recaptures.
+        for (int64_t v = 0; v < n_visits_; ++v) {
+            int32_t* dst = h_row_lora_ + v * (int64_t) MT_;
+            for (int t = 0; t < n; ++t) {
+                const StreamCtx& c = sm().at(rows_[(size_t) t].stream_id);
+                dst[t] = lora_->effective_id(c.lora_id, v);
+            }
+        }
+        if (cudaMemcpyAsync(win_lora_ids_dev_, h_row_lora_,
+                            (size_t) n_visits_ * (size_t) MT_ * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "begin_window: LoRA adapter-id table upload failed"; return false;
+        }
     }
     // §337 (1): the two host-side bookkeeping steps a window used to repeat move to its front.  The residency
     // mirror is one upload per window when the tier retargeted slots (it was per layer before, and inside a
@@ -2947,7 +3070,7 @@ bool CompositionHook::scatter_indexer(StreamCtx& c, int64_t qsa_i, int64_t pos, 
 
 bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
+    const StreamStateBytes& sb = states_->bytes();
     return v2k::cvt_bf16_to_f32(c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -2955,7 +3078,7 @@ bool CompositionHook::gdn_state_in(StreamCtx& c, int64_t gdn_i, cudaStream_t s) 
 
 bool CompositionHook::gdn_state_out(StreamCtx& c, int64_t gdn_i, cudaStream_t s) {
     if (!cfg_.gdn_bf16) return true;
-    const StreamStateBytes sb = StreamStateBytes::for_model(model_->geometry(), true);
+    const StreamStateBytes& sb = states_->bytes();
     return v2k::cvt_f32_to_bf16(c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 c.gdn_state_bf16 + (size_t) gdn_i * sb.state_floats_per_layer,
                                 (size_t) sb.state_floats_per_layer, s);
@@ -3063,16 +3186,26 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     const bool has_hc = g.has_hyper_connections();
     const bool has_idx = g.has_indexer();
     const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
-    const bool qsa = sc::is_qsa_layer(g, layer);
-    int64_t qsa_i = -1, gdn_i = -1;
-    {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < layer; ++l)
-            if (sc::is_qsa_layer(g, l)) ++qi; else ++gi;
-        qsa_i = qsa ? qi : -1;
-        gdn_i = qsa ? -1 : gi;
+    if (layer < 0 || layer >= (int) n_visits_) {
+        failed_ = true; err_ = "execute: visit " + std::to_string(layer) + " is out of range"; return;
     }
-    const std::string bp = "blk." + std::to_string(layer) + ".";
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
+    const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
+    const int64_t gdn_i = visit_gdn_ord_[(size_t) layer];
+    const bool lora_active = (lora_ != nullptr && lora_->active() && win_lora_ids_dev_ != nullptr);
+    const int32_t* row_lora_v = lora_active ? (win_lora_ids_dev_ + (size_t) layer * (size_t) MT_) : nullptr;
+    auto apply_dense_lora = [&](LoraTarget tgt, const float* x, float* y, int in_dim, int out_dim) {
+        if (!lora_active || !lora_->has_dense(phys, tgt)) return;
+        const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+        if (!lora_k::dense_add_f32(x, y, lora_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                   n, in_dim, out_dim, lora_->max_rank(),
+                                   (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+            failed_ = true;
+            err_ = "execute: dense LoRA launch failed at visit " + std::to_string(layer);
+        }
+    };
+    const std::string bp = "blk." + std::to_string(phys) + ".";
     auto need = [&](const char* name) -> const sc::WeightRef* {
         const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
         if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
@@ -3268,9 +3401,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         float* hb = h_L_ + (size_t) gdn_i * MT_ * C;
         float* gate = gate_L_ + (size_t) gdn_i * MT_ * HV;
         float* beta = beta_L_ + (size_t) gdn_i * MT_ * HV;
-        const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
+        const StreamStateBytes& sb = states_->bytes();
         if (!q8_attn) quant_in(mixed_, (int) N);
         mm(wqkv, qkv, (int) N, (int) C);
+        apply_dense_lora(LoraTarget::kAttnQkv, mixed_, qkv, (int) N, (int) C);
+        if (failed_) return;
         // The conv: contiguous rows may be proposals for the same slot (the Verifier's batch_rec_ loop); in v2
         // every row is its own slot, so each row advances its own conv history and commits it.
         // §342 M4-A: a speculative run takes ONE launch with commit=false - the history is read, never written,
@@ -3294,6 +3429,9 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         sk::gdn_ab_multi(mixed_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, (void*) s);
         mm(wg, z_, (int) N, (int) ZV);
+        // M12-B Catch #4: apply attn_gate LoRA BEFORE z_spec_ D2D snapshot so commit_speculative replays LoRA z_.
+        apply_dense_lora(LoraTarget::kAttnGate, mixed_, z_, (int) N, (int) ZV);
+        if (failed_) return;
         if (win_spec_ && z_spec_) {
             // §342 M4-A: z_ names this layer's projection only until the next layer overwrites it, and the
             // commit runs after the window.  One D2D copy per GDN layer of a SPEC window; nothing otherwise.
@@ -3328,6 +3466,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
+        apply_dense_lora(LoraTarget::kSsmOut, y_, bo_, (int) ZV, (int) N);
+        if (failed_) return;
         for (size_t r = 0; r < rows_.size(); ++r) {
             if (rows_[r].speculative) continue;   // §342 M4-A: the verify half leaves the durable state alone
             StreamCtx& c = sm().at(rows_[r].stream_id);
@@ -3388,7 +3528,10 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                             (int) N, (int) ID, (void*) s);
         }
         mm(wk, kcur_, (int) N, (int) (NKV * HD));
+        apply_dense_lora(LoraTarget::kAttnK, mixed_, kcur_, (int) N, (int) (NKV * HD));
         mm(wv, vcur_, (int) N, (int) (NKV * HD));
+        apply_dense_lora(LoraTarget::kAttnV, mixed_, vcur_, (int) N, (int) (NKV * HD));
+        if (failed_) return;
         if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
         else for (int t = 0; t < n; ++t)
             norm_rope(kcur_ + (size_t) t * NKV * HD, wkn, (int) NKV, (int) HD, pos_dev_ + t * NH);
@@ -3400,6 +3543,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
         // The queries: the projection, the q|gate split, norm + RoPE, the rotation.
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
+        apply_dense_lora(LoraTarget::kAttnQ, mixed_, qfull_, (int) N, (int) (NH * 2 * HD));
+        if (failed_) return;
         if (qb) {
             if (fuse_nr)
                 sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
@@ -3482,6 +3627,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                                       attn32_ + (size_t) t * NH * HD, (int) NH, (int) HD, (void*) s);
         quant_in(attn32_, (int) (NH * HD));
         mm(wo, bo_, (int) (NH * HD), (int) N);
+        apply_dense_lora(LoraTarget::kAttnO, attn32_, bo_, (int) (NH * HD), (int) N);
+        if (failed_) return;
     }
 
     // ---- the FFN-side read, then the router (verify.cpp:2178-2232).  STRATA_LFUSE default off: the shared
@@ -3544,8 +3691,22 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         // here on purpose: a memcpy whose HOST-side fill runs only during capture would replay stale bytes.
         // With the switch off this is the 811df2e1 per-layer site, unchanged.
         if (!idx_lazy_gather_ && res_dirty_ && !sync_res_dev(s, err_)) { failed_ = true; return; }
-        sk::route_prior_top10(router_logits_, res_dev_ + (size_t) layer * (size_t) NE, route_prior_,
+        sk::route_prior_top10(router_logits_, res_dev_ + (size_t) phys * (size_t) NE, route_prior_,
                               ids_dev_, w_dev_, n, (void*) s);
+    }
+
+    // M12-B: post-routing GPU MoE LoRA runs inside execute_pre_body() (captured inside §337/§344 CUDA graph)
+    // directly over (mixed_, ids_dev_, w_dev_) into moe_lora_out_dev_, bypassing the CPU IQ3 pool completely;
+    // fetch() folds moe_lora_out_dev_ into bo_ right after native_moe_combine.
+    if (lora_active && lora_->has_moe(phys)) {
+        if (!lora_k::moe_post_route_f32(mixed_, ids_dev_, w_dev_, moe_lora_out_dev_, lora_moe_tmp_dev_,
+                                        lora_->moe_descs_dev(), row_lora_v, n, (int) N, (int) K,
+                                        lora_->max_rank(), (int) lora_->moe_adapter_stride(), (int) phys,
+                                        /*accumulate_into_out=*/false, (void*) s)) {
+            failed_ = true;
+            err_ = "execute: post-routing MoE LoRA launch failed at visit " + std::to_string(layer);
+            return;
+        }
     }
 
 
@@ -3573,7 +3734,8 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
 
     // ---- the shared expert (verify.cpp:2270-2312), forked onto its own stream after the publish - the
     // shipped STRATA_SH_FORK_LATE order (publish first, then fork), so the pool's wall time overlaps it.
-    const std::string bp = "blk." + std::to_string(layer) + ".";
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const std::string bp = "blk." + std::to_string(phys) + ".";
     auto need = [&](const char* name) -> const sc::WeightRef* {
         const sc::WeightRef* w = model_->weights().find((bp + name).c_str());
         if (!w && !failed_) { failed_ = true; err_ = "execute layer " + std::to_string(layer) + ": " + bp + name +
@@ -3607,10 +3769,70 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
         failed_ = true; err_ = "execute: the shared-expert fork could not join"; return;
     }
     try {
-        // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
-        // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
-        sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
-                                shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+        bool any_sh_lora_row = false;
+        if (lora_ && lora_->active() && lora_->has_shared_expert(phys) &&
+            h_row_lora_ && win_lora_ids_dev_ && lora_sh_tmp_dev_) {
+            const int32_t* h_row = h_row_lora_ + (size_t) layer * (size_t) MT_;
+            for (int t = 0; t < n; ++t) {
+                if (h_row[t] > 0) { any_sh_lora_row = true; break; }
+            }
+        }
+        if (any_sh_lora_row) {
+            // M12-B Catch #5 + Phase 2b bit-exact base-row law: split shared-expert path on sh_stream_ using
+            // dedicated lora_sh_tmp_dev_.  Uses sk::native_swiglu_quantize_q8_1 (non-mutating on sh_gate_/sh_up_)
+            // and lora_k::sigmoid_scale_rows_f32 (matching shared_expert.cu:186) so lora_id==0 rows stay 0.000e+00
+            // bit-exact to sk::shared_expert_multi even inside mixed [base, lora1] wide batches.
+            static const bool fused_swiglu_q81 = [] {
+                const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            const int32_t* row_lora_v = win_lora_ids_dev_ + (size_t) layer * (size_t) MT_;
+            const int stride = (int) lora_->dense_adapter_stride();
+            auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int in_d, int out_d) -> bool {
+                if (!lora_->has_dense(phys, tgt)) return true;
+                const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+                return lora_k::dense_add_f32(x, y, lora_sh_tmp_dev_, lora_->dense_descs_dev(), row_lora_v,
+                                             n, in_d, out_d, lora_->max_rank(), stride, toff, (void*) sh_stream_);
+            };
+            sk::native_quantize_q8_1(mixed_, xq_, (int) N, n, (void*) sh_stream_);
+            sk::native_mmvq(wsg->native_type, wsg->native_data, xq_, sh_gate_, (int) N, (int) NFF, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShGate, mixed_, sh_gate_, (int) N, (int) NFF)) {
+                failed_ = true; err_ = "post_publish: shared gate LoRA failed"; return;
+            }
+            sk::native_mmvq(wsu->native_type, wsu->native_data, xq_, sh_up_, (int) N, (int) NFF, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShUp, mixed_, sh_up_, (int) N, (int) NFF)) {
+                failed_ = true; err_ = "post_publish: shared up LoRA failed"; return;
+            }
+            if (fused_swiglu_q81) {
+                sk::native_swiglu_quantize_q8_1(sh_gate_, sh_up_, xq_, (int) NFF, n, (void*) sh_stream_);
+                if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                    if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
+                        failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+                    }
+                }
+            } else {
+                if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
+                    failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+                }
+                sk::native_quantize_q8_1(sh_gate_, xq_, (int) NFF, n, (void*) sh_stream_);
+            }
+            sk::native_mmvq(wsd->native_type, wsd->native_data, xq_, shared_, (int) NFF, (int) N, n, (void*) sh_stream_);
+            if (!sh_lora(LoraTarget::kShDown, sh_gate_, shared_, (int) NFF, (int) N)) {
+                failed_ = true; err_ = "post_publish: shared down LoRA failed"; return;
+            }
+            if (n > 1)
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wgi->data, sh_g_, 1, N, 1, n, (void*) sh_stream_);
+            else
+                sk::bf16_gemv_fp32_mmvf(mixed_, (const uint16_t*) wgi->data, sh_g_, (int) N, 1, (void*) sh_stream_);
+            if (!lora_k::sigmoid_scale_rows_f32(shared_, sh_g_, n, (int) N, (void*) sh_stream_)) {
+                failed_ = true; err_ = "post_publish: shared sigmoid scale failed"; return;
+            }
+        } else {
+            // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
+            // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
+            sk::shared_expert_multi(n, mixed_, nullptr, nsw, (const uint16_t*) wgi->data, sh_gate_, sh_up_, sh_g_,
+                                    shared_, N, NFF, (void*) sh_stream_, nullptr, 0);
+        }
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute shared expert layer " + std::to_string(layer) + ": " + e.what(); return;
     }
@@ -3687,9 +3909,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     if (n <= 0 || n > MT_) return;   // execute already latched the failure
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, K = topk_;
-    const bool qsa = sc::is_qsa_layer(g, layer);
-    int64_t qsa_i = -1;
-    if (qsa) { int64_t qi = 0; for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi; qsa_i = qi; }
+    const int64_t phys = visit_phys_[(size_t) layer];
+    const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
+    const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
 
     // The publish event: a CPU wait, never a GPU one.
     {
@@ -3709,7 +3931,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     int n_hit_rows = 0;
     if (hits_on) {
         const auto& lay = sk::cpu::expert_layout();
-        const auto& f = lay.fmt[(size_t) layer];
+        const auto& f = lay.fmt[(size_t) phys];
         const float* xsrc = mixed_;
         if (f.had_gu && had_gu_any_) {
             sk::hadamard_rows(mixed_, nat_xr_win_, n, N, f.had_block, had_sx_, s);
@@ -3721,7 +3943,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         // zero the resident rows first.  The count still runs: it is the same residency lookup the pool makes,
         // and the residency table is static, so a row counted here is exactly a row the plan will list.
         for (int i = 0; i < n * (int) K; ++i)
-            if (res_[(size_t) layer * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
+            if (res_[(size_t) phys * (size_t) g.n_expert + (size_t) h_ids_[i]] >= 0) {
                 if (!dec_fast_) std::memset(h_ymiss_ + (size_t) i * N, 0, (size_t) N * 4);
                 ++n_hit_rows;
             }
@@ -3732,7 +3954,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // The single-token `expert_pool_dispatch` REFUSES native packs (plan v0.3 P6); calling it left every layer's
     // expert parts silently stale (disp_.failed latches and the old code never checked it) - the parity bug.
     // With plan/host_res/peer/fs all null, every entry is a CPU miss: the `--expert-cache-cpu-order` arm.
-    disp_.layers = layer;
+    disp_.layers = (int) phys;
     // §342 M4-A: a speculative window must give a token the same expert row it would get in a single-row window.
     // Under Default the pool picks row arithmetic from the job's token count - ggml-cpu's singleton dot at nt == 1,
     // Strata's multi-token IQ kernels at nt >= 2 (native_expert.cpp:493/505/553) - and that 1-ULP difference flips
@@ -3750,7 +3972,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     st_.ms_pool += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     st_.pool_calls += n;
     st_.routed_entries += (int64_t) n * K;
-    res_svc_p_->note((int) layer, h_ids_, n * K, ResidencyService::Origin::Window);
+    res_svc_p_->note((int) phys, h_ids_, n * K, ResidencyService::Origin::Window);
     /// §328f: the PCIe share's rows.  The pool plans them (kind 1) and the GPU computes them from the arena, but
     /// nobody zeroes the row: the pool SKIPS the host memset for kind 0/1 rows because in the v1 window
     /// `copy_rows_from_mapped_kernel` zeroes them on the device (expert_source.cpp:5331), and the v2 upload is the
@@ -3810,9 +4032,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
                 it->second.exp_look += (int64_t) K;
             }
         }
-        if (tele_.on && layer >= 0 && layer < kTeleMaxLayers) {
-            tele_.layer_hit[layer] += pub_entries_ - pcie_now;
-            tele_.layer_miss[layer] += (int64_t) n * K - pub_entries_ + pcie_now;
+        if (tele_.on && phys >= 0 && phys < kTeleMaxLayers) {
+            tele_.layer_hit[phys] += pub_entries_ - pcie_now;
+            tele_.layer_miss[phys] += (int64_t) n * K - pub_entries_ + pcie_now;
             tele_.hit_since_restore += pub_entries_ - pcie_now;
             tele_.look_since_restore += (int64_t) n * K;
         }
@@ -3904,6 +4126,9 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
         for (int t = 0; t < n; ++t)
             sk::native_moe_combine(parts_dev_ + (size_t) t * K * N, w_dev_ + t * K, shared_ + (size_t) t * N,
                                    bo_ + (size_t) t * N, N, K, (void*) s);
+    if (lora_ && lora_->active() && lora_->has_moe(phys) && moe_lora_out_dev_) {
+        sk::add_inplace(bo_, moe_lora_out_dev_, (int64_t) n * N, (void*) s);
+    }
     if (taps_on_) {
         // §342 M4-A: the layer's completed output - R with this FFN half's write folded in, the mean over the hc
         // streams - captured for the drafter, right after the combine and before the last layer's final
@@ -3947,7 +4172,7 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     }
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
-    if (layer == (int) g.n_layers - 1) {
+    if (layer == (int) n_visits_ - 1) {
         if (!g.has_hyper_connections()) {
             sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
         } else {

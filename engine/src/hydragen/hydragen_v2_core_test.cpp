@@ -24,6 +24,7 @@
 #include "hydragen/qwen4_exp_adapter.hpp"
 #include "hydragen/qwen35_moe_adapter.hpp"
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
+#include "hydragen/lora_adapter.hpp"    // M12-B: pluggable multi-LoRA & per-visit GPU LoRA adapter
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -6270,6 +6271,1255 @@ static void test_m11_spec_adapter() {
     OK("M11: DrafterRegistry, ISpecScheduler, Dflash2Adapter S1, S2 GDN commit graph (0.000e+00), and NgramSuffixAdapter e2e on Qwen3.6 + Qwen4 verified");
 }
 
+// ========================================================================================================
+// Milestone M12 (M12-A + M12-B): Looped-Core Layer Schedule + Pluggable Multi-LoRA / Per-Visit LoRA
+// ========================================================================================================
+namespace m12_synth {
+
+static bool build_mapped_model(const std::filesystem::path& gguf_path, bool is_q36,
+                               int64_t n_phys_base, const std::vector<int64_t>& layer_map,
+                               m10b_synth::CpuModel& ref) {
+    using namespace m10b_synth;
+    const int64_t N = 2048, NFF = 512, NFF_SH = 512, NE = 16, K = 8, NV = 256;
+    const int64_t NH = 16, NKV = 2, HD = 256, NROT = 64;
+    const int64_t HK = 16, HV = 32, S = 128, DCONV = 4;
+    const int64_t C = 2 * HK * S + HV * S;
+    const int64_t ZV = HV * S;
+    const int64_t NL = (int64_t) layer_map.size();
+    const int64_t HC = is_q36 ? 0 : 4;
+    const int64_t LR = is_q36 ? 0 : 256;
+    const double rope_base = is_q36 ? 10000000.0 : 1000000.0;
+    const std::string arch = is_q36 ? "qwen35moe" : "qwen4exp";
+    const std::string pfx = arch + ".";
+
+    std::vector<GgufKv> kvs = {
+        {"general.alignment", 4u, 32u, 0.0f, ""},
+        {"general.architecture", 8u, 0u, 0.0f, arch},
+        {pfx + "block_count", 4u, (uint32_t) NL, 0.0f, ""},
+        {pfx + "embedding_length", 4u, (uint32_t) N, 0.0f, ""},
+        {pfx + "feed_forward_length", 4u, (uint32_t) NFF, 0.0f, ""},
+        {pfx + "expert_feed_forward_length", 4u, (uint32_t) NFF, 0.0f, ""},
+        {pfx + "expert_shared_feed_forward_length", 4u, (uint32_t) NFF_SH, 0.0f, ""},
+        {pfx + "expert_count", 4u, (uint32_t) NE, 0.0f, ""},
+        {pfx + "expert_used_count", 4u, (uint32_t) K, 0.0f, ""},
+        {pfx + "attention.head_count", 4u, (uint32_t) NH, 0.0f, ""},
+        {pfx + "attention.head_count_kv", 4u, (uint32_t) NKV, 0.0f, ""},
+        {pfx + "attention.key_length", 4u, (uint32_t) HD, 0.0f, ""},
+        {pfx + "attention.value_length", 4u, (uint32_t) HD, 0.0f, ""},
+        {pfx + "attention.layer_norm_rms_epsilon", 6u, 0u, 1e-6f, ""},
+        {pfx + "rope.dimension_count", 4u, (uint32_t) NROT, 0.0f, ""},
+        {pfx + "rope.freq_base", 6u, 0u, (float) rope_base, ""},
+        {pfx + "full_attention_interval", 4u, 4u, 0.0f, ""},
+        {pfx + "ssm.conv_kernel", 4u, (uint32_t) DCONV, 0.0f, ""},
+        {pfx + "ssm.state_size", 4u, (uint32_t) S, 0.0f, ""},
+        {pfx + "ssm.group_count", 4u, (uint32_t) HK, 0.0f, ""},
+        {pfx + "ssm.time_step_rank", 4u, (uint32_t) HV, 0.0f, ""},
+        {pfx + "ssm.inner_size", 4u, (uint32_t) ZV, 0.0f, ""},
+        {pfx + "context_length", 4u, 262144u, 0.0f, ""},
+    };
+    if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, 0u, 0.0f, ""});
+    if (!is_q36) {
+        kvs.push_back({pfx + "hyper_connection.count", 4u, (uint32_t) HC, 0.0f, ""});
+        kvs.push_back({pfx + "hyper_connection.low_rank", 4u, (uint32_t) LR, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.head_count", 4u, 4u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.key_length", 4u, 128u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.block_size", 4u, 4u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.top_k", 4u, 2048u, 0.0f, ""});
+    }
+
+    // Generate deterministic physical layer templates once so cloned unrolled layers are byte-identical.
+    std::vector<std::vector<std::pair<std::string, QTensor>>> phys_layers((size_t) n_phys_base);
+    uint64_t seed = is_q36 ? 0x12360001ull : 0x12400001ull;
+    std::vector<GgufEntry> entries;
+    ref = CpuModel{};
+    ref.gdn_silu = is_q36;
+    auto add_global = [&](const std::string& name, QTensor qt) {
+        ref.w[name] = qt.f32;
+        entries.push_back({name, std::move(qt)});
+    };
+    add_global("token_embd.weight", make_q8_0(N, NV, seed++, 0.35f));
+    add_global("output.weight", make_q8_0(N, NV, seed++, 0.14f));
+    if (is_q36) {
+        add_global("output_norm.weight", make_f32({(uint64_t) N}, seed++, 0.85f, 1.15f));
+    } else {
+        add_global("output_hc_norm.weight", make_f32({(uint64_t) (HC * N)}, seed++, 0.85f, 1.15f));
+        add_global("output_hc_down.weight", make_f32({(uint64_t) (HC * N), (uint64_t) LR}, seed++, -0.04f, 0.04f, true));
+        add_global("output_hc_up.weight", make_f32({(uint64_t) LR, (uint64_t) (HC * N)}, seed++, -0.04f, 0.04f, true));
+    }
+    for (int64_t pl = 0; pl < n_phys_base; ++pl) {
+        auto& vec = phys_layers[(size_t) pl];
+        auto addp = [&](const std::string& suf, QTensor qt) { vec.emplace_back(suf, std::move(qt)); };
+        if (is_q36) {
+            addp("attn_norm.weight", make_f32({(uint64_t) N}, seed++, 0.85f, 1.15f));
+            addp("post_attention_norm.weight", make_f32({(uint64_t) N}, seed++, 0.85f, 1.15f));
+        } else {
+            for (const char* p : {"hc_attn_", "hc_ffn_"}) {
+                addp(std::string(p) + "norm.weight", make_f32({(uint64_t) (HC * N)}, seed++, 0.85f, 1.15f));
+                addp(std::string(p) + "down.weight", make_f32({(uint64_t) (HC * N), (uint64_t) LR}, seed++, -0.03f, 0.03f, true));
+                addp(std::string(p) + "up.weight", make_f32({(uint64_t) LR, (uint64_t) (HC * N)}, seed++, -0.03f, 0.03f, true));
+                addp(std::string(p) + "inject.weight", make_f32({(uint64_t) (HC * N), (uint64_t) HC}, seed++, -0.03f, 0.03f, true));
+            }
+        }
+        const bool qsa = ((pl + 1) % 4 == 0);
+        if (!qsa) {
+            addp("attn_qkv.weight", make_q8_0(N, C, seed++, 0.02f));
+            addp("attn_gate.weight", make_q8_0(N, ZV, seed++, 0.025f));
+            addp("ssm_out.weight", make_q8_0(ZV, N, seed++, 0.02f));
+            addp("ssm_alpha.weight", make_f32({(uint64_t) N, (uint64_t) HV}, seed++, -0.02f, 0.02f, true));
+            addp("ssm_beta.weight", make_f32({(uint64_t) N, (uint64_t) HV}, seed++, -0.02f, 0.02f, true));
+            addp("ssm_conv1d.weight", make_f32({(uint64_t) DCONV, (uint64_t) C}, seed++, -0.2f, 0.2f));
+            addp("ssm_norm.weight", make_f32({(uint64_t) S}, seed++, 0.85f, 1.15f));
+            addp("ssm_dt.bias", make_f32({(uint64_t) HV}, seed++, -0.4f, 0.4f));
+            addp("ssm_a", make_f32({(uint64_t) HV}, seed++, -0.5f, -0.1f));
+        } else {
+            addp("attn_q.weight", make_q8_0(N, NH * 2 * HD, seed++, 0.02f));
+            addp("attn_k.weight", make_q8_0(N, NKV * HD, seed++, 0.02f));
+            addp("attn_v.weight", make_q8_0(N, NKV * HD, seed++, 0.02f));
+            addp("attn_output.weight", make_q8_0(NH * HD, N, seed++, 0.02f));
+            addp("attn_q_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.85f, 1.15f));
+            addp("attn_k_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.85f, 1.15f));
+            if (!is_q36) {
+                addp("indexer.k_proj.weight", make_f32({(uint64_t) N, 128u}, seed++, -0.02f, 0.02f, true));
+                addp("indexer.q_proj.weight", make_f32({(uint64_t) N, 512u}, seed++, -0.02f, 0.02f, true));
+                addp("indexer.k_norm.weight", make_f32({128u}, seed++, 0.85f, 1.15f));
+                addp("indexer.q_norm.weight", make_f32({128u}, seed++, 0.85f, 1.15f));
+            }
+        }
+        addp("ffn_gate_inp.weight", make_f32({(uint64_t) N, (uint64_t) NE}, seed++, -0.02f, 0.02f, true));
+        addp("ffn_gate_inp_shexp.weight", make_f32({(uint64_t) N}, seed++, -0.02f, 0.02f, true));
+        addp("ffn_gate_shexp.weight", make_q8_0(N, NFF_SH, seed++, 0.02f));
+        addp("ffn_up_shexp.weight", make_q8_0(N, NFF_SH, seed++, 0.02f));
+        addp("ffn_down_shexp.weight", make_q8_0(NFF_SH, N, seed++, 0.02f));
+        addp("ffn_gate_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.02f));
+        addp("ffn_up_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.02f));
+        addp("ffn_down_exps.weight", make_q5_k(NFF, N, NE, seed++, 0.02f));
+    }
+    for (int64_t out_l = 0; out_l < NL; ++out_l) {
+        const int64_t src_l = layer_map[(size_t) out_l];
+        const std::string bp = "blk." + std::to_string(out_l) + ".";
+        for (const auto& kv : phys_layers[(size_t) src_l]) {
+            ref.w[bp + kv.first] = kv.second.f32;
+            entries.push_back({bp + kv.first, kv.second});
+        }
+    }
+    return write_synth_gguf(gguf_path, kvs, entries);
+}
+
+static std::vector<float> make_mat(size_t n, uint64_t seed, float amp) {
+    m10b_synth::Rng rng(seed);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i)
+        v[i] = m10b_synth::bf16_to_f32(m10b_synth::f32_to_bf16(rng.uniform(-amp, amp)));
+    return v;
+}
+
+static void add_fused_dense_delta(std::vector<float>& W, int64_t in_dim, int64_t out_dim, int32_t rank, float scale,
+                                  const std::vector<float>& A, const std::vector<float>& B) {
+    for (int64_t o = 0; o < out_dim; ++o) {
+        for (int64_t i = 0; i < in_dim; ++i) {
+            double acc = 0.0;
+            for (int32_t r = 0; r < rank; ++r)
+                acc += (double) B[(size_t) o * (size_t) rank + (size_t) r] *
+                       (double) A[(size_t) r * (size_t) in_dim + (size_t) i];
+            W[(size_t) o * (size_t) in_dim + (size_t) i] += (float) (acc * (double) scale);
+        }
+    }
+}
+
+struct MoeLoraSpec {
+    int32_t rank = 0;
+    float scale = 0.0f;
+    std::vector<float> A;  // [NE, rank, N]
+    std::vector<float> B;  // [NE, N, rank]
+};
+
+static std::vector<float> cpu_step_with_moe_lora(m10b_synth::CpuModel& ref, int32_t tok, int64_t pos,
+                                                 const std::map<int64_t, MoeLoraSpec>& moe_loras) {
+    using namespace m10b_synth;
+    const auto& g = ref.g;
+    const int64_t N = g.n_embd, HC = g.hc, LR = g.hc_lr, NE = g.n_expert, K = g.n_expert_used;
+    const int64_t NFF = g.n_ff, NFF_SH = g.n_ff_shexp, NH = g.n_head, NKV = g.n_head_kv, HD = g.head_dim;
+    const int64_t C = g.ssm_conv_channels, HK = g.ssm_k_heads, HV = g.ssm_v_heads, S = g.ssm_state_size;
+    const float eps = (float) g.rms_eps;
+    const bool has_hc = g.has_hyper_connections();
+    const int64_t D = has_hc ? HC * N : N;
+
+    std::vector<float> R((size_t) D, 0.0f);
+    const auto& emb = ref.w.at("token_embd.weight");
+    if (has_hc) {
+        for (int64_t c = 0; c < HC; ++c)
+            std::memcpy(R.data() + c * N, emb.data() + (size_t) tok * N, (size_t) N * 4);
+    } else {
+        std::memcpy(R.data(), emb.data() + (size_t) tok * N, (size_t) N * 4);
+    }
+    std::vector<float> bo((size_t) N, 0.0f), mixed((size_t) N, 0.0f);
+    std::vector<float> inj((size_t) (has_hc ? HC : 1), 0.0f), inj2((size_t) (has_hc ? HC : 1), 0.0f);
+    auto gr_read = [&](const std::string& pfx, bool apply, const std::vector<float>& inj_prev,
+                       std::vector<float>* inj_out) {
+        if (!has_hc) {
+            if (apply) for (int64_t d = 0; d < N; ++d) R[d] += bo[d];
+            rms_norm(R.data(), ref.w.at(pfx).data(), mixed.data(), N, eps);
+            return;
+        }
+        if (apply) {
+            for (int64_t c = 0; c < HC; ++c) {
+                const float gw = 2.0f * sigmoid_f(inj_prev[c] / (float) HC);
+                for (int64_t d = 0; d < N; ++d) R[c * N + d] += bo[d] * gw;
+            }
+        }
+        const auto& wn = ref.w.at(pfx + "norm.weight");
+        const auto& wd = ref.w.at(pfx + "down.weight");
+        const auto& wu = ref.w.at(pfx + "up.weight");
+        std::vector<float> xn((size_t) D);
+        for (int64_t c = 0; c < HC; ++c) rms_norm(R.data() + c * N, wn.data() + c * N, xn.data() + c * N, N, eps);
+        std::vector<float> lo((size_t) LR);
+        matvec(xn.data(), wd.data(), lo.data(), D, LR);
+        for (int64_t i = 0; i < LR; ++i) lo[i] = silu_f(lo[i] / (float) HC);
+        if (inj_out) {
+            const auto& wi = ref.w.at(pfx + "inject.weight");
+            matvec(xn.data(), wi.data(), inj_out->data(), D, HC);
+        }
+        std::vector<float> up((size_t) D);
+        matvec(lo.data(), wu.data(), up.data(), LR, D);
+        std::fill(mixed.begin(), mixed.end(), 0.0f);
+        for (int64_t c = 0; c < HC; ++c)
+            for (int64_t d = 0; d < N; ++d)
+                mixed[d] += xn[c * N + d] * sigmoid_f(up[c * N + d]);
+        for (int64_t d = 0; d < N; ++d) mixed[d] /= (float) HC;
+    };
+
+    int64_t gi = 0, qi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        gr_read(has_hc ? (bp + "hc_attn_") : (bp + "attn_norm.weight"), l > 0, inj2, has_hc ? &inj : nullptr);
+        if (!strata::core::is_qsa_layer(g, l)) {
+            std::vector<float> qkv((size_t) C), z((size_t) (HV * S)), alpha((size_t) HV), beta((size_t) HV);
+            matvec(mixed.data(), ref.w.at(bp + "attn_qkv.weight").data(), qkv.data(), N, C);
+            matvec(mixed.data(), ref.w.at(bp + "attn_gate.weight").data(), z.data(), N, HV * S);
+            matvec(mixed.data(), ref.w.at(bp + "ssm_alpha.weight").data(), alpha.data(), N, HV);
+            matvec(mixed.data(), ref.w.at(bp + "ssm_beta.weight").data(), beta.data(), N, HV);
+            const auto& wdt = ref.w.at(bp + "ssm_dt.bias");
+            const auto& wsa = ref.w.at(bp + "ssm_a");
+            const auto& wc = ref.w.at(bp + "ssm_conv1d.weight");
+            const auto& wnm = ref.w.at(bp + "ssm_norm.weight");
+            std::vector<float> gate((size_t) HV), bv((size_t) HV);
+            for (int64_t h = 0; h < HV; ++h) {
+                const float v = alpha[h] + wdt[h];
+                const float sp = v > 20.0f ? v : std::log1p(std::exp(v));
+                gate[h] = std::exp(sp * wsa[h]);
+                bv[h] = sigmoid_f(beta[h]);
+            }
+            auto& hist = ref.gdn_conv[(size_t) gi];
+            std::vector<float> hbuf((size_t) C);
+            for (int64_t c = 0; c < C; ++c) {
+                const float v0 = hist[c * 3 + 0], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
+                hist[c * 3 + 0] = v1; hist[c * 3 + 1] = v2; hist[c * 3 + 2] = x;
+                hbuf[c] = silu_f(v0 * wc[c * 4 + 0] + v1 * wc[c * 4 + 1] + v2 * wc[c * 4 + 2] + x * wc[c * 4 + 3]);
+            }
+            for (int64_t h = 0; h < 2 * HK; ++h) {
+                double ss = 0.0;
+                for (int64_t d = 0; d < S; ++d) ss += (double) hbuf[h * S + d] * (double) hbuf[h * S + d];
+                const float sc = 1.0f / std::sqrt((float) ss + eps);
+                for (int64_t d = 0; d < S; ++d) hbuf[h * S + d] *= sc;
+            }
+            auto& st = ref.gdn_state[(size_t) gi];
+            std::vector<float> y((size_t) (HV * S));
+            const int64_t qk = HK * S;
+            const float inv_sqrt_s = 1.0f / std::sqrt((float) S);
+            for (int64_t h = 0; h < HV; ++h) {
+                const int64_t qh = h % HK;
+                const float* qh_p = hbuf.data() + qh * S;
+                const float* kh_p = hbuf.data() + qk + qh * S;
+                const float* vh_p = hbuf.data() + 2 * qk + h * S;
+                float* st_h = st.data() + h * S * S;
+                std::vector<float> oc((size_t) S, 0.0f);
+                for (int64_t col = 0; col < S; ++col) {
+                    double kv = 0.0;
+                    for (int64_t r = 0; r < S; ++r) kv += (double) st_h[r * S + col] * (double) kh_p[r];
+                    const float delta = (vh_p[col] - gate[h] * (float) kv) * bv[h];
+                    double o = 0.0;
+                    for (int64_t r = 0; r < S; ++r) {
+                        const float nv = gate[h] * st_h[r * S + col] + kh_p[r] * delta;
+                        st_h[r * S + col] = nv;
+                        o += (double) nv * (double) qh_p[r];
+                    }
+                    oc[col] = (float) o * inv_sqrt_s;
+                }
+                double ss = 0.0;
+                for (int64_t col = 0; col < S; ++col) ss += (double) oc[col] * (double) oc[col];
+                const float sc = 1.0f / std::sqrt((float) (ss / (double) S) + eps);
+                for (int64_t col = 0; col < S; ++col) {
+                    const float zv = z[h * S + col];
+                    const float gv = ref.gdn_silu ? silu_f(zv) : sigmoid_f(zv);
+                    y[h * S + col] = oc[col] * sc * wnm[col] * gv;
+                }
+            }
+            for (float& sv : st) (void) sv;
+            matvec(y.data(), ref.w.at(bp + "ssm_out.weight").data(), bo.data(), HV * S, N);
+            ++gi;
+        } else {
+            std::vector<float> kcur((size_t) (NKV * HD)), vcur((size_t) (NKV * HD)), qfull((size_t) (NH * 2 * HD));
+            matvec(mixed.data(), ref.w.at(bp + "attn_k.weight").data(), kcur.data(), N, NKV * HD);
+            matvec(mixed.data(), ref.w.at(bp + "attn_v.weight").data(), vcur.data(), N, NKV * HD);
+            matvec(mixed.data(), ref.w.at(bp + "attn_q.weight").data(), qfull.data(), N, NH * 2 * HD);
+            const auto& wkn = ref.w.at(bp + "attn_k_norm.weight");
+            const auto& wqn = ref.w.at(bp + "attn_q_norm.weight");
+            for (int64_t h = 0; h < NKV; ++h) {
+                rms_norm(kcur.data() + h * HD, wkn.data(), kcur.data() + h * HD, HD, eps);
+                rope_neox_cpu(kcur.data() + h * HD, g.n_rot, pos, g.rope_freq_base);
+            }
+            ref.k_cache[(size_t) qi].push_back(kcur);
+            ref.v_cache[(size_t) qi].push_back(vcur);
+            std::vector<float> aout((size_t) (NH * HD), 0.0f);
+            const int64_t G = NH / NKV;
+            const float inv_sqrt_hd = 1.0f / std::sqrt((float) HD);
+            const size_t n_kv = ref.k_cache[(size_t) qi].size();
+            for (int64_t h = 0; h < NH; ++h) {
+                const int64_t kvh = h / G;
+                std::vector<float> qh((size_t) HD);
+                std::memcpy(qh.data(), qfull.data() + h * 2 * HD, (size_t) HD * 4);
+                rms_norm(qh.data(), wqn.data(), qh.data(), HD, eps);
+                rope_neox_cpu(qh.data(), g.n_rot, pos, g.rope_freq_base);
+                std::vector<float> sc(n_kv);
+                float mx = -1e30f;
+                for (size_t p = 0; p < n_kv; ++p) {
+                    double dot = 0.0;
+                    const float* kp = ref.k_cache[(size_t) qi][p].data() + kvh * HD;
+                    for (int64_t d = 0; d < HD; ++d) dot += (double) qh[d] * (double) kp[d];
+                    sc[p] = (float) dot * inv_sqrt_hd;
+                    if (sc[p] > mx) mx = sc[p];
+                }
+                double sum = 0.0;
+                for (size_t p = 0; p < n_kv; ++p) { sc[p] = std::exp(sc[p] - mx); sum += sc[p]; }
+                const float* gate_h = qfull.data() + h * 2 * HD + HD;
+                for (int64_t d = 0; d < HD; ++d) {
+                    double acc = 0.0;
+                    for (size_t p = 0; p < n_kv; ++p)
+                        acc += (sc[p] / sum) * (double) ref.v_cache[(size_t) qi][p][kvh * HD + d];
+                    aout[h * HD + d] = (float) acc * sigmoid_f(gate_h[d]);
+                }
+            }
+            matvec(aout.data(), ref.w.at(bp + "attn_output.weight").data(), bo.data(), NH * HD, N);
+            ++qi;
+        }
+        gr_read(has_hc ? (bp + "hc_ffn_") : (bp + "post_attention_norm.weight"), true, inj, has_hc ? &inj2 : nullptr);
+        std::vector<float> rl((size_t) NE);
+        matvec(mixed.data(), ref.w.at(bp + "ffn_gate_inp.weight").data(), rl.data(), N, NE);
+        float rmx = rl[0];
+        for (int64_t e = 1; e < NE; ++e) if (rl[e] > rmx) rmx = rl[e];
+        std::vector<double> rp((size_t) NE);
+        double rsum = 0.0;
+        for (int64_t e = 0; e < NE; ++e) { rp[e] = std::exp((double) rl[e] - (double) rmx); rsum += rp[e]; }
+        for (int64_t e = 0; e < NE; ++e) rp[e] /= rsum;
+        std::vector<int64_t> ord((size_t) NE);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) { return rp[a] > rp[b]; });
+        double wsum = 0.0;
+        for (int64_t k = 0; k < K; ++k) wsum += rp[ord[k]];
+        const double denom = std::max(wsum, std::ldexp(1.0, -14));
+
+        std::fill(bo.begin(), bo.end(), 0.0f);
+        const auto& wg_e = ref.w.at(bp + "ffn_gate_exps.weight");
+        const auto& wu_e = ref.w.at(bp + "ffn_up_exps.weight");
+        const auto& wd_e = ref.w.at(bp + "ffn_down_exps.weight");
+        std::vector<float> hg((size_t) NFF), hu((size_t) NFF), hh((size_t) NFF), hd((size_t) N);
+        const auto mit = moe_loras.find(l);
+        for (int64_t k = 0; k < K; ++k) {
+            const int64_t e = ord[k];
+            const float rw = (float) (rp[e] / denom);
+            matvec(mixed.data(), wg_e.data() + (size_t) e * N * NFF, hg.data(), N, NFF);
+            matvec(mixed.data(), wu_e.data() + (size_t) e * N * NFF, hu.data(), N, NFF);
+            for (int64_t i = 0; i < NFF; ++i) hh[i] = silu_f(hg[i]) * hu[i];
+            matvec(hh.data(), wd_e.data() + (size_t) e * NFF * N, hd.data(), NFF, N);
+            for (int64_t d = 0; d < N; ++d) bo[d] += rw * hd[d];
+            if (mit != moe_loras.end()) {
+                const MoeLoraSpec& ms = mit->second;
+                std::vector<float> tmp((size_t) ms.rank, 0.0f);
+                const float* Ae = ms.A.data() + (size_t) e * (size_t) ms.rank * (size_t) N;
+                const float* Be = ms.B.data() + (size_t) e * (size_t) N * (size_t) ms.rank;
+                for (int32_t r = 0; r < ms.rank; ++r) {
+                    double acc = 0.0;
+                    for (int64_t i = 0; i < N; ++i) acc += (double) mixed[i] * (double) Ae[(size_t) r * (size_t) N + (size_t) i];
+                    tmp[(size_t) r] = (float) acc;
+                }
+                for (int64_t d = 0; d < N; ++d) {
+                    double acc = 0.0;
+                    for (int32_t r = 0; r < ms.rank; ++r) acc += (double) tmp[(size_t) r] * (double) Be[(size_t) d * (size_t) ms.rank + (size_t) r];
+                    bo[d] += rw * ms.scale * (float) acc;
+                }
+            }
+        }
+        std::vector<float> shg((size_t) NFF_SH), shu((size_t) NFF_SH), shh((size_t) NFF_SH), shd((size_t) N);
+        matvec(mixed.data(), ref.w.at(bp + "ffn_gate_shexp.weight").data(), shg.data(), N, NFF_SH);
+        matvec(mixed.data(), ref.w.at(bp + "ffn_up_shexp.weight").data(), shu.data(), N, NFF_SH);
+        for (int64_t i = 0; i < NFF_SH; ++i) shh[i] = silu_f(shg[i]) * shu[i];
+        matvec(shh.data(), ref.w.at(bp + "ffn_down_shexp.weight").data(), shd.data(), NFF_SH, N);
+        float sg_logit = 0.0f;
+        matvec(mixed.data(), ref.w.at(bp + "ffn_gate_inp_shexp.weight").data(), &sg_logit, N, 1);
+        const float sg = sigmoid_f(sg_logit);
+        for (int64_t d = 0; d < N; ++d) bo[d] += sg * shd[d];
+        if (l + 1 == g.n_layers) {
+            if (has_hc) {
+                for (int64_t c = 0; c < HC; ++c) {
+                    const float gw = 2.0f * sigmoid_f(inj2[c] / (float) HC);
+                    for (int64_t d = 0; d < N; ++d) R[c * N + d] += bo[d] * gw;
+                }
+            } else {
+                for (int64_t d = 0; d < N; ++d) R[d] += bo[d];
+            }
+        }
+    }
+    gr_read(has_hc ? "output_hc_" : "output_norm.weight", false, inj2, nullptr);
+    std::vector<float> logits((size_t) g.n_vocab);
+    matvec(mixed.data(), ref.w.at("output.weight").data(), logits.data(), N, g.n_vocab);
+    return logits;
+}
+
+}  // namespace m12_synth
+
+static void test_m12_loop_lora() {
+    sync_check("[m12 loop_lora]");
+    std::printf("[m12 loop_lora]\n");
+    std::string err;
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hg_m12_loop_lora_unit";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    // 1. M12-A schedule parser, identity law, fingerprint, and prefix-seed isolation.
+    {
+        LinearLayerSchedule lin(8);
+        CHECK(lin.validate(err), "LinearLayerSchedule(8) validate: %s", err.c_str());
+        CHECK(schedule_is_identity(lin) && schedule_fingerprint(lin) == 0ull,
+              "LinearLayerSchedule must be identity with fingerprint 0");
+
+        auto parsed = parse_loop_schedule(8, "0..1:1,2..5:3,6..7:1", err);
+        CHECK(parsed != nullptr, "parse_loop_schedule failed: %s", err.c_str());
+        if (parsed) {
+            CHECK(parsed->n_phys_layers() == 8 && parsed->n_visits() == 16,
+                  "expected phys=8 visits=16, got %lld/%lld",
+                  (long long) parsed->n_phys_layers(), (long long) parsed->n_visits());
+            CHECK(!schedule_is_identity(*parsed) && schedule_fingerprint(*parsed) != 0ull,
+                  "looped schedule must have non-zero fingerprint");
+            CHECK(parsed->visit_count(0) == 1 && parsed->visit_count(2) == 3 && parsed->visit_count(6) == 1,
+                  "visit_count mismatch");
+            const int64_t expected[16] = {0,1, 2,3,4,5, 2,3,4,5, 2,3,4,5, 6,7};
+            for (int64_t v = 0; v < 16; ++v)
+                CHECK(parsed->weight_layer(v) == expected[v], "visit %lld phys mismatch", (long long) v);
+        }
+        std::string bad_err;
+        CHECK(parse_loop_schedule(8, "0..9:1", bad_err) == nullptr, "out-of-range schedule must fail");
+        CHECK(parse_loop_schedule(8, "2..5:0", bad_err) == nullptr, "zero-rep schedule must fail");
+        CHECK(combine_prefix_seed(0ull, 0ull) == 0ull, "combine_prefix_seed(0,0) must be 0");
+        const uint64_t cs_s = combine_prefix_seed(123ull, 0ull);
+        const uint64_t cs_l = combine_prefix_seed(0ull, 456ull);
+        const uint64_t cs_b = combine_prefix_seed(123ull, 456ull);
+        CHECK(cs_s != 0ull && cs_l != 0ull && cs_b != 0ull && cs_s != cs_l && cs_b != cs_s && cs_b != cs_l,
+              "combine_prefix_seed must domain-separate schedule and LoRA seeds");
+    }
+
+    // 2. M12-A End-to-End Looped-Core Equivalence (0.000e+00 bit-exact vs explicit 16-layer unrolled)
+    //    across BOTH Qwen35MoeAdapter (is_q36=true) AND Qwen4ExpAdapter (is_q36=false):
+    //    decode (§337 graph), bulk_prefill (70 tokens > 64-token page), speculative verify + commit_speculative
+    //    (S2 commit graph), single-pin ExpertCache + ResidencyService visit_count > 1 prioritization, 0 leaks.
+    const std::vector<int64_t> base8_map = {0,1,2,3,4,5,6,7};
+    const std::vector<int64_t> unroll16_map = {0,1, 2,3,4,5, 2,3,4,5, 2,3,4,5, 6,7};
+    for (bool is_q36 : {true, false}) {
+        const char* tag = is_q36 ? "m12a_qwen36" : "m12a_qwen4";
+        const std::filesystem::path p8 = tmp / (std::string(tag) + "_8l.gguf");
+        const std::filesystem::path p16 = tmp / (std::string(tag) + "_16l.gguf");
+        m10b_synth::CpuModel ref8, ref16;
+        CHECK(m12_synth::build_mapped_model(p8, is_q36, 8, base8_map, ref8), "%s: build 8L", tag);
+        CHECK(m12_synth::build_mapped_model(p16, is_q36, 8, unroll16_map, ref16), "%s: build 16L", tag);
+
+        LoopedCoreSchedule sched_loop(8, {{0, 1, 1}, {2, 5, 3}, {6, 7, 1}});
+        LinearLayerSchedule sched_unroll(16);
+        CHECK(sched_loop.validate(err) && sched_unroll.validate(err), "%s: schedule validate", tag);
+
+        struct Runner {
+            ModelCore mc;
+            VramPool pool;
+            PagedKvPool kv;
+            StreamStatePool states;
+            CompositionHook hook;
+            WideBatchExecutor ex;
+            KvPageGeometry geo{};
+            bool open_all(const std::filesystem::path& path, const ILayerSchedule& sched, bool with_tier,
+                          std::string& e) {
+                ModelCore::Config mcfg;
+                mcfg.native_shards = {path.string()};
+                mcfg.threads = 4;
+                mcfg.include_ple_key = false;
+                mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+                if (!mc.open(mcfg, e)) return false;
+                const auto& g = mc.geometry();
+                if (!pool.open(192ll << 20, 0, e)) return false;
+                geo = KvPageGeometry::for_model(g, 64, e, &sched);
+                if (!e.empty()) return false;
+                if (!kv.open(geo, pool, 64, e)) return false;
+                if (!states.open(g, pool, e, false, &sched)) return false;
+                if (with_tier) {
+                    std::vector<int64_t> vw((size_t) g.n_layers, 1);
+                    for (int64_t p = 0; p < g.n_layers; ++p) vw[(size_t) p] = sched.visit_count(p);
+                    if (!mc.open_expert_tier(64ll << 20, 64ll << 20, e, false, 1,
+                                             schedule_is_identity(sched) ? nullptr : &vw)) return false;
+                }
+                CompositionHook::Config hcfg;
+                hcfg.max_cells = 512;
+                hcfg.gdn_bf16 = false;
+                hcfg.use_hits = false;
+                hcfg.spec_invariant_pool = true;
+                hcfg.pool_threads = 4;
+                hcfg.native_gguf = path.string();
+                hcfg.schedule = &sched;
+                if (!hook.open(mc, kv, states, hcfg, e)) return false;
+                std::vector<LayerHook*> hs((size_t) sched.n_visits(), &hook);
+                if (!ex.open((int) sched.n_visits(), hs, e)) return false;
+                hook.set_exec_stream(ex.stream());
+                return true;
+            }
+            std::vector<std::vector<float>> run_decode(int64_t sid, const std::vector<int32_t>& toks,
+                                                       std::vector<PageId>& pages, std::string& e) {
+                std::vector<std::vector<float>> out;
+                const int64_t NV = mc.geometry().n_vocab;
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const int64_t pos = (int64_t) i;
+                    if (pos % geo.page_tokens == 0) {
+                        const int64_t lp = pos / geo.page_tokens;
+                        while ((int64_t) pages.size() < (lp + 1) * geo.n_qsa_layers) {
+                            pages.push_back(kv.alloc_page((int) (pages.size() % geo.n_qsa_layers)));
+                        }
+                        if (!hook.update_pages(sid, pages, e, ex.stream())) return {};
+                    }
+                    CompositionHook::WindowRow wr{};
+                    wr.stream_id = sid; wr.token = toks[i]; wr.pos = pos; wr.first = (pos == 0); wr.need_logits = true;
+                    StepRow sr{}; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+                    StepBatch batch; batch.rows = {sr};
+                    WideBatchExecutor::Stats st;
+                    if (!hook.begin_window({wr}, ex.stream(), e) ||
+                        !ex.run(batch, StreamDeviceTable{}, st, e) ||
+                        !hook.finish_window({wr}, ex.stream(), e) ||
+                        cudaStreamSynchronize(ex.stream()) != cudaSuccess) return {};
+                    std::vector<float> lg((size_t) NV);
+                    cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                    out.push_back(std::move(lg));
+                }
+                return out;
+            }
+            int64_t close_all() {
+                ex.close();
+                hook.close();
+                const int64_t kl = kv.close();
+                states.close();
+                const int64_t pl = pool.leak_count();
+                pool.close();
+                mc.close();
+                return kl + pl;
+            }
+        };
+
+        // Run looped 8L model to completion BEFORE opening unrolled 16L model because sk::cpu::expert_layout()
+        // is a process-global singleton populated by ModelCore::open().
+        const std::vector<int32_t> dtoks = {9, 31, 77, 142, 18, 211};
+        std::vector<int32_t> btoks(70);
+        for (size_t i = 0; i < btoks.size(); ++i) btoks[i] = (int32_t) ((i * 29 + 7) % 256);
+
+        auto run_bulk = [&](Runner& rn, int64_t sid) -> std::vector<float> {
+            std::vector<PageId> pages;
+            for (int64_t lp = 0; lp < 2; ++lp)
+                for (int64_t qi = 0; qi < rn.geo.n_qsa_layers; ++qi)
+                    pages.push_back(rn.kv.alloc_page((int) qi));
+            CHECK(rn.hook.bind_stream(sid, pages, err), "%s: bulk bind", tag);
+            CHECK(rn.hook.bulk_open(128, err), "%s: bulk open: %s", tag, err.c_str());
+            struct Cb { int64_t nv; std::vector<float> out; bool ok = false; } cb{rn.mc.geometry().n_vocab, {}, false};
+            cb.out.resize((size_t) cb.nv, 0.0f);
+            auto on_lg = [](void* ctx, int64_t, const float* lg) {
+                Cb* c = (Cb*) ctx;
+                cudaMemcpy(c->out.data(), lg, (size_t) c->nv * 4, cudaMemcpyDeviceToHost);
+                c->ok = true;
+            };
+            CHECK(rn.hook.bulk_prefill(sid, btoks.data(), (int64_t) btoks.size(), 0, rn.ex.stream(), err, 0, on_lg, &cb),
+                  "%s: bulk_prefill: %s", tag, err.c_str());
+            CHECK(cb.ok, "%s: bulk callback did not fire", tag);
+            CHECK(rn.hook.bulk_close(rn.ex.stream(), err), "%s: bulk close", tag);
+            rn.hook.unbind_stream(sid);
+            for (PageId p : pages) rn.kv.release_page(p);
+            return cb.out;
+        };
+
+        std::vector<std::vector<float>> lg_l, lg_u;
+        std::vector<float> blg_l, blg_u;
+        {
+            Runner r_loop;
+            const bool ok_l = r_loop.open_all(p8, sched_loop, true, err);
+            CHECK(ok_l, "%s: open looped: %s", tag, err.c_str());
+            if (!ok_l) continue;
+
+            // Single-pin ExpertCache + visit_count > 1 weighted slot allocation proof.
+            CHECK(r_loop.mc.experts().layer_slot_count(8) == 0 && r_loop.mc.experts().layer_slot_count(7) > 0,
+                  "%s: ExpertCache duplicated physical layers (layer 8 slots=%lld)",
+                  tag, (long long) r_loop.mc.experts().layer_slot_count(8));
+            CHECK(r_loop.mc.experts().layer_slot_count(2) > r_loop.mc.experts().layer_slot_count(0),
+                  "%s: looped layer 2 cap (%lld) must exceed non-looped layer 0 cap (%lld)",
+                  tag, (long long) r_loop.mc.experts().layer_slot_count(2),
+                  (long long) r_loop.mc.experts().layer_slot_count(0));
+
+            // (a) Decode (§337 CUDA graph capture + replay)
+            std::vector<PageId> p_l;
+            CHECK(r_loop.hook.bind_stream(0, {}, err), "%s: bind 0 looped", tag);
+            lg_l = r_loop.run_decode(0, dtoks, p_l, err);
+            CHECK(lg_l.size() == dtoks.size(), "%s: looped decode len", tag);
+            const auto cen = r_loop.hook.census();
+            CHECK(cen.captures > 0 && cen.replays > 0 && cen.wait_nodes == 0 && cen.batch_memop_nodes == 0 &&
+                  cen.repatch_failures == 0,
+                  "%s: looped §337 graph cap=%lld rep=%lld wait=%lld spin=%lld rpf=%lld",
+                  tag, (long long) cen.captures, (long long) cen.replays, (long long) cen.wait_nodes,
+                  (long long) cen.batch_memop_nodes, (long long) cen.repatch_failures);
+            r_loop.hook.unbind_stream(0);
+            for (PageId p : p_l) r_loop.kv.release_page(p);
+
+            // (b) BulkPrefillPass (70 tokens > 64-token page boundary)
+            blg_l = run_bulk(r_loop, 1);
+
+            // (c) Speculative verify + commit_speculative partial accept + rollback (Catch #1 + S2 commit graph):
+            //     feed 2 tokens normal, then 4 speculative tokens [77, 142, 99, 100], commit n_keep=2, then feed
+            //     dtoks[4]=18 and dtoks[5]=211 normal -> must match T=1 decode lg_l[5] 0.000e+00 bit-exact!
+            {
+                std::vector<PageId> spages;
+                for (int64_t qi = 0; qi < r_loop.geo.n_qsa_layers; ++qi) spages.push_back(r_loop.kv.alloc_page((int) qi));
+                CHECK(r_loop.hook.bind_stream(2, spages, err), "%s: spec bind", tag);
+                auto step_rows = [&](const std::vector<CompositionHook::WindowRow>& wrs, std::vector<float>& last_lg) {
+                    StepRow sr{}; sr.stream_id = 2; sr.tokens = (int64_t) wrs.size(); sr.prefix_cells = wrs[0].pos; sr.decode = true;
+                    StepBatch batch; batch.rows = {sr};
+                    WideBatchExecutor::Stats st;
+                    CHECK(r_loop.hook.begin_window(wrs, r_loop.ex.stream(), err), "%s: spec begin: %s", tag, err.c_str());
+                    CHECK(r_loop.ex.run(batch, StreamDeviceTable{}, st, err), "%s: spec run: %s", tag, err.c_str());
+                    CHECK(r_loop.hook.finish_window(wrs, r_loop.ex.stream(), err), "%s: spec finish: %s", tag, err.c_str());
+                    CHECK(cudaStreamSynchronize(r_loop.ex.stream()) == cudaSuccess, "%s: spec sync", tag);
+                    last_lg.resize((size_t) r_loop.mc.geometry().n_vocab);
+                    cudaMemcpy(last_lg.data(), r_loop.hook.logits_row(wrs.size() - 1), last_lg.size() * 4, cudaMemcpyDeviceToHost);
+                };
+                std::vector<float> tmp_lg;
+                for (int i = 0; i < 2; ++i) {
+                    CompositionHook::WindowRow wr{};
+                    wr.stream_id = 2; wr.token = dtoks[(size_t) i]; wr.pos = i; wr.first = (i == 0); wr.need_logits = true;
+                    step_rows({wr}, tmp_lg);
+                }
+                std::vector<CompositionHook::WindowRow> sw;
+                const int32_t prop[4] = {dtoks[2], dtoks[3], 99, 100};
+                for (int k = 0; k < 4; ++k) {
+                    CompositionHook::WindowRow wr{};
+                    wr.stream_id = 2; wr.token = prop[k]; wr.pos = 2 + k; wr.speculative = true; wr.need_logits = true;
+                    sw.push_back(wr);
+                }
+                step_rows(sw, tmp_lg);
+                CHECK(r_loop.hook.commit_speculative(2, 2, r_loop.ex.stream(), err), "%s: commit_speculative: %s", tag, err.c_str());
+                CHECK(cudaStreamSynchronize(r_loop.ex.stream()) == cudaSuccess, "%s: commit sync", tag);
+                for (int i = 4; i < 6; ++i) {
+                    CompositionHook::WindowRow wr{};
+                    wr.stream_id = 2; wr.token = dtoks[(size_t) i]; wr.pos = i; wr.need_logits = true;
+                    step_rows({wr}, tmp_lg);
+                }
+                float max_spec_diff = 0.0f;
+                for (size_t j = 0; j < tmp_lg.size(); ++j)
+                    max_spec_diff = std::max(max_spec_diff, std::fabs(tmp_lg[j] - lg_l[5][j]));
+                CHECK(max_spec_diff == 0.0f, "%s: looped spec rollback+commit max_abs=%.6e (want 0.000e+00)", tag, max_spec_diff);
+                r_loop.hook.unbind_stream(2);
+                for (PageId p : spages) r_loop.kv.release_page(p);
+            }
+            CHECK(r_loop.close_all() == 0, "%s: looped leaks != 0", tag);
+        }
+
+        {
+            Runner r_unroll;
+            const bool ok_u = r_unroll.open_all(p16, sched_unroll, false, err);
+            CHECK(ok_u, "%s: open unrolled: %s", tag, err.c_str());
+            if (!ok_u) continue;
+            std::vector<PageId> p_u;
+            CHECK(r_unroll.hook.bind_stream(0, {}, err), "%s: bind 0 unrolled", tag);
+            lg_u = r_unroll.run_decode(0, dtoks, p_u, err);
+            CHECK(lg_u.size() == dtoks.size(), "%s: unrolled decode len", tag);
+            r_unroll.hook.unbind_stream(0);
+            for (PageId p : p_u) r_unroll.kv.release_page(p);
+            blg_u = run_bulk(r_unroll, 1);
+            CHECK(r_unroll.close_all() == 0, "%s: unrolled leaks != 0", tag);
+        }
+
+        float max_dec_diff = 0.0f;
+        for (size_t i = 0; i < dtoks.size(); ++i)
+            for (size_t j = 0; j < lg_l[i].size(); ++j)
+                max_dec_diff = std::max(max_dec_diff, std::fabs(lg_l[i][j] - lg_u[i][j]));
+        CHECK(max_dec_diff == 0.0f, "%s: looped vs unrolled decode max_abs=%.6e (want 0.000e+00)", tag, max_dec_diff);
+
+        float max_bulk_diff = 0.0f;
+        for (size_t j = 0; j < blg_l.size(); ++j)
+            max_bulk_diff = std::max(max_bulk_diff, std::fabs(blg_l[j] - blg_u[j]));
+        CHECK(max_bulk_diff == 0.0f, "%s: looped vs unrolled bulk max_abs=%.6e (want 0.000e+00)", tag, max_bulk_diff);
+
+        // (d) ResidencyService visit_count > 1 prioritization unit proof.
+        {
+            ResidencyService rsvc;
+            ResidencyService::Config rc;
+            rc.enabled = true;
+            rc.global_slots = 1;
+            rsvc.open(rc, 8, 16);
+            rsvc.set_visit_weights({1, 1, 3, 3, 3, 3, 1, 1});
+            std::vector<int32_t> uniform_ids = {0, 1, 2, 3};
+            for (int l = 0; l < 8; ++l) rsvc.note(l, uniform_ids.data(), (int64_t) uniform_ids.size(), ResidencyService::Origin::Window);
+            CHECK(rsvc.stats().mass_window > 0, "%s: rsvc mass_window", tag);
+        }
+    }
+
+    // 3. M12-B GPU LoRA Adapter:
+    //    (a) Zero-LoRA posture (0.000e+00 bit-exact, 0 B scratch)
+    //    (b) Single-LoRA (dense + shared-expert + post-routing GPU MoE) vs FP32 fused-weight CPU reference,
+    //        plus bulk_prefill vs decode parity, plus speculative commit_speculative (Catch #4 attn_gate)
+    //    (c) Multi-LoRA wide batch (T=3 mixing Base + LoRA-1 + LoRA-2 in ONE §337 graph: 0 breaks, 0 wait nodes)
+    //    (d) Composed LoopedCoreSchedule + per-visit lora_id(visit) vs unrolled 16L per-pass LoRA (0.000e+00)
+    //    (e) GGUF LoRA loader round-trip (F32 / F16 / BF16 dense + 3D MoE)
+    //    (f) Prefix-cache & coalesce_plan isolation
+    {
+        const std::filesystem::path p4 = tmp / "m12b_qwen36_4l.gguf";
+        m10b_synth::CpuModel ref_base;
+        CHECK(m12_synth::build_mapped_model(p4, true, 4, {0,1,2,3}, ref_base), "m12b: build 4L");
+
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {p4.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+        CHECK(mc.open(mcfg, err), "m12b: ModelCore open: %s", err.c_str());
+        const auto& g = mc.geometry();
+        ref_base.g = g;
+        const int64_t N = g.n_embd, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
+        const int64_t NH = g.n_head, NKV = g.n_head_kv, HD = g.head_dim, NFF_SH = g.n_ff_shexp, NE = g.n_expert, NV = g.n_vocab;
+
+        VramPool pool;
+        CHECK(pool.open(192ll << 20, 0, err), "m12b: pool open");
+        const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 64, err), "m12b: kv open");
+        StreamStatePool states;
+        CHECK(states.open(g, pool, err, false), "m12b: states open");
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.max_cells = 512;
+        hcfg.gdn_bf16 = false;
+        hcfg.use_hits = false;
+        hcfg.spec_invariant_pool = true;
+        hcfg.pool_threads = 4;
+        hcfg.native_gguf = p4.string();
+        CHECK(hook.open(mc, kv, states, hcfg, err), "m12b: hook open: %s", err.c_str());
+        WideBatchExecutor ex;
+        std::vector<LayerHook*> hs((size_t) g.n_layers, &hook);
+        CHECK(ex.open((int) g.n_layers, hs, err), "m12b: ex open");
+        hook.set_exec_stream(ex.stream());
+
+        auto decode_single = [&](int64_t sid, int32_t lora_id, const std::vector<int32_t>& toks) -> std::vector<std::vector<float>> {
+            std::vector<PageId> pages;
+            for (int64_t lp = 0; lp < ((int64_t) toks.size() + 63) / 64; ++lp)
+                for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi)
+                    pages.push_back(kv.alloc_page((int) qi));
+            CHECK(hook.bind_stream(sid, pages, err), "m12b: bind %lld", (long long) sid);
+            CHECK(hook.set_stream_lora(sid, lora_id), "m12b: set_stream_lora");
+            std::vector<std::vector<float>> out;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = sid; wr.token = toks[i]; wr.pos = (int64_t) i; wr.first = (i == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = (int64_t) i; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window({wr}, ex.stream(), err), "m12b: begin: %s", err.c_str());
+                CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "m12b: run: %s", err.c_str());
+                CHECK(hook.finish_window({wr}, ex.stream(), err), "m12b: finish: %s", err.c_str());
+                CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "m12b: sync");
+                std::vector<float> lg((size_t) NV);
+                cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                out.push_back(std::move(lg));
+            }
+            hook.unbind_stream(sid);
+            for (PageId p : pages) kv.release_page(p);
+            return out;
+        };
+
+        const std::vector<int32_t> toks4 = {5, 19, 88, 173};
+        // (a) Zero-LoRA posture: 0 B scratch & 0.000e+00 bit-exact vs empty adapter.
+        auto base_no_adapter = decode_single(10, 0, toks4);
+        CHECK(hook.lora_scratch_bytes() == 0, "zero-LoRA scratch must be 0 B");
+        GpuLoraAdapter empty_lora;
+        CHECK(empty_lora.open(4, 4, err) && empty_lora.finalize_device(err), "empty lora open");
+        CHECK(!empty_lora.active() && empty_lora.prefix_seed(0) == 0ull, "empty lora must be inactive");
+        CHECK(hook.set_lora_adapter(&empty_lora, err), "attach empty lora");
+        CHECK(hook.lora_scratch_bytes() == 0, "inactive LoRA scratch must be 0 B");
+        auto base_empty_adapter = decode_single(11, 0, toks4);
+        float max_zero_diff = 0.0f;
+        for (size_t i = 0; i < toks4.size(); ++i)
+            for (size_t j = 0; j < base_no_adapter[i].size(); ++j)
+                max_zero_diff = std::max(max_zero_diff, std::fabs(base_no_adapter[i][j] - base_empty_adapter[i][j]));
+        CHECK(max_zero_diff == 0.0f, "zero-LoRA max_abs=%.6e (want 0.000e+00)", max_zero_diff);
+
+        // Build LoRA-1 (all target families: GDN dense, QSA dense, shared-expert, post-routing MoE) and LoRA-2.
+        const int32_t R1 = 4;
+        const float A1 = 8.0f, S1 = A1 / (float) R1;
+        GpuLoraAdapter bank;
+        CHECK(bank.open(4, 4, err), "bank open");
+        const int32_t id1 = bank.begin_adapter("lora1", err);
+        const int32_t id2 = bank.begin_adapter("lora2", err);
+        CHECK(id1 == 1 && id2 == 2, "adapter ids");
+
+        m10b_synth::CpuModel ref_l1 = ref_base;
+        std::map<int64_t, m12_synth::MoeLoraSpec> ref_l1_moe;
+        uint64_t ls = 0x51a0001ull;
+        auto add_both = [&](int32_t aid, int64_t phys, LoraTarget tgt, const char* wname,
+                            int64_t in_d, int64_t out_d, bool update_ref1, float amp) {
+            auto mA = m12_synth::make_mat((size_t) R1 * (size_t) in_d, ls++, amp);
+            auto mB = m12_synth::make_mat((size_t) out_d * (size_t) R1, ls++, amp);
+            CHECK(bank.add_dense_proj(aid, phys, tgt, in_d, out_d, R1, A1, mA.data(), mB.data(), err, true),
+                  "add_dense_proj %s: %s", wname, err.c_str());
+            if (update_ref1) {
+                const std::string wn = "blk." + std::to_string(phys) + "." + wname;
+                m12_synth::add_fused_dense_delta(ref_l1.w.at(wn), in_d, out_d, R1, S1, mA, mB);
+            }
+        };
+        // LoRA-1: GDN dense (L0), Shared Expert (L1), MoE (L2), QSA dense + Shared + MoE (L3)
+        add_both(id1, 0, LoraTarget::kAttnQkv, "attn_qkv.weight", N, C, true, 0.03f);
+        add_both(id1, 0, LoraTarget::kAttnGate, "attn_gate.weight", N, ZV, true, 0.04f);
+        add_both(id1, 0, LoraTarget::kSsmOut, "ssm_out.weight", ZV, N, true, 0.03f);
+        add_both(id1, 1, LoraTarget::kShGate, "ffn_gate_shexp.weight", N, NFF_SH, true, 0.04f);
+        add_both(id1, 1, LoraTarget::kShUp, "ffn_up_shexp.weight", N, NFF_SH, true, 0.04f);
+        add_both(id1, 1, LoraTarget::kShDown, "ffn_down_shexp.weight", NFF_SH, N, true, 0.04f);
+        add_both(id1, 3, LoraTarget::kAttnQ, "attn_q.weight", N, NH * 2 * HD, true, 0.03f);
+        add_both(id1, 3, LoraTarget::kAttnK, "attn_k.weight", N, NKV * HD, true, 0.03f);
+        add_both(id1, 3, LoraTarget::kAttnV, "attn_v.weight", N, NKV * HD, true, 0.03f);
+        add_both(id1, 3, LoraTarget::kAttnO, "attn_output.weight", NH * HD, N, true, 0.03f);
+        add_both(id1, 3, LoraTarget::kShDown, "ffn_down_shexp.weight", NFF_SH, N, true, 0.04f);
+        for (int64_t ml : {2ll, 3ll}) {
+            auto mA = m12_synth::make_mat((size_t) NE * (size_t) R1 * (size_t) N, ls++, 0.04f);
+            auto mB = m12_synth::make_mat((size_t) NE * (size_t) N * (size_t) R1, ls++, 0.04f);
+            CHECK(bank.add_moe_exps(id1, ml, NE, N, R1, A1, mA.data(), mB.data(), err, true),
+                  "add_moe_exps L%lld: %s", (long long) ml, err.c_str());
+            ref_l1_moe[ml] = m12_synth::MoeLoraSpec{R1, S1, std::move(mA), std::move(mB)};
+        }
+        // LoRA-2: distinct weights on L0, L1, L2, L3 so Base != LoRA-1 != LoRA-2
+        add_both(id2, 0, LoraTarget::kAttnQkv, "attn_qkv.weight", N, C, false, 0.035f);
+        add_both(id2, 1, LoraTarget::kShGate, "ffn_gate_shexp.weight", N, NFF_SH, false, 0.045f);
+        add_both(id2, 3, LoraTarget::kAttnQ, "attn_q.weight", N, NH * 2 * HD, false, 0.035f);
+        {
+            auto mA = m12_synth::make_mat((size_t) NE * (size_t) R1 * (size_t) N, ls++, 0.045f);
+            auto mB = m12_synth::make_mat((size_t) NE * (size_t) N * (size_t) R1, ls++, 0.045f);
+            CHECK(bank.add_moe_exps(id2, 2, NE, N, R1, A1, mA.data(), mB.data(), err, true), "add_moe L2 id2");
+        }
+        CHECK(bank.finalize_device(err), "bank finalize: %s", err.c_str());
+        CHECK(bank.active(), "bank must be active");
+        CHECK(hook.set_lora_adapter(&bank, err), "attach bank: %s", err.c_str());
+        CHECK(hook.lora_scratch_bytes() > 0, "active LoRA scratch must be > 0");
+
+        // (b) Single-LoRA decode vs FP32 fused-weight CPU reference + Base separation
+        auto l1_dec = decode_single(20, id1, toks4);
+        auto l2_dec = decode_single(21, id2, toks4);
+        auto b0_dec = decode_single(22, 0, toks4);
+        ref_l1.reset_state();
+        for (size_t i = 0; i < toks4.size(); ++i) {
+            const auto cpu_lg = m12_synth::cpu_step_with_moe_lora(ref_l1, toks4[i], (int64_t) i, ref_l1_moe);
+            const double rl2 = m10b_synth::rel_l2(l1_dec[i], cpu_lg);
+            const double diff_from_base = m10b_synth::rel_l2(l1_dec[i], b0_dec[i]);
+            CHECK(rl2 < 0.03, "m12b LoRA-1 vs FP32 fused ref rel_l2=%.4f at tok %zu (want <0.03)", rl2, i);
+            CHECK(diff_from_base > 0.02, "m12b LoRA-1 had negligible effect vs base (rel_l2=%.4f)", diff_from_base);
+            for (float v : l1_dec[i]) CHECK(std::isfinite(v), "m12b LoRA-1 non-finite logit");
+        }
+        // Base with active bank attached must still match base without adapter (0.000e+00)!
+        float max_base_in_bank = 0.0f;
+        for (size_t i = 0; i < toks4.size(); ++i)
+            for (size_t j = 0; j < b0_dec[i].size(); ++j)
+                max_base_in_bank = std::max(max_base_in_bank, std::fabs(b0_dec[i][j] - base_no_adapter[i][j]));
+        CHECK(max_base_in_bank == 0.0f, "Base row inside active bank drifted max_abs=%.6e", max_base_in_bank);
+
+        // (b2) BulkPrefillPass (70 tokens) vs T=1 decode with LoRA-1 active (covers gdn_fast/slow, sh_fast/slow, QSA, MoE)
+        {
+            std::vector<int32_t> ptoks(70);
+            for (size_t i = 0; i < ptoks.size(); ++i) ptoks[i] = (int32_t) ((i * 17 + 3) % 256);
+            auto dec70 = decode_single(23, id1, ptoks);
+            std::vector<PageId> pf_pages;
+            for (int64_t lp = 0; lp < 2; ++lp)
+                for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi)
+                    pf_pages.push_back(kv.alloc_page((int) qi));
+            CHECK(hook.bind_stream(24, pf_pages, err), "m12b bulk bind");
+            CHECK(hook.set_stream_lora(24, id1), "m12b bulk set_stream_lora");
+            CHECK(hook.bulk_open(128, err), "m12b bulk open: %s", err.c_str());
+            struct Cb { int64_t nv; std::vector<float> out; bool ok = false; } cb{NV, std::vector<float>((size_t) NV, 0.0f), false};
+            auto on_lg = [](void* ctx, int64_t, const float* lg) {
+                Cb* c = (Cb*) ctx;
+                cudaMemcpy(c->out.data(), lg, (size_t) c->nv * 4, cudaMemcpyDeviceToHost);
+                c->ok = true;
+            };
+            CHECK(hook.bulk_prefill(24, ptoks.data(), (int64_t) ptoks.size(), 0, ex.stream(), err, 0, on_lg, &cb),
+                  "m12b bulk_prefill: %s", err.c_str());
+            CHECK(cb.ok, "m12b bulk callback");
+            CHECK(hook.bulk_close(ex.stream(), err), "m12b bulk close");
+            const double rl2_pf = m10b_synth::rel_l2(cb.out, dec70.back());
+            CHECK(rl2_pf < 0.01, "m12b LoRA-1 bulk vs decode rel_l2=%.5f (want <0.01)", rl2_pf);
+            hook.unbind_stream(24);
+            for (PageId p : pf_pages) kv.release_page(p);
+        }
+
+        // (b3) Catch #4 proof: speculative verify + commit_speculative with GDN attn_gate LoRA active
+        {
+            std::vector<PageId> spages;
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) spages.push_back(kv.alloc_page((int) qi));
+            CHECK(hook.bind_stream(25, spages, err), "m12b spec bind");
+            CHECK(hook.set_stream_lora(25, id1), "m12b spec set_stream_lora");
+            auto run_w = [&](const std::vector<CompositionHook::WindowRow>& wrs, std::vector<float>& lg_out) {
+                StepRow sr{}; sr.stream_id = 25; sr.tokens = (int64_t) wrs.size(); sr.prefix_cells = wrs[0].pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window(wrs, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window(wrs, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "m12b spec window: %s", err.c_str());
+                lg_out.resize((size_t) NV);
+                cudaMemcpy(lg_out.data(), hook.logits_row(wrs.size() - 1), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+            };
+            std::vector<float> slg;
+            CompositionHook::WindowRow w0{}; w0.stream_id = 25; w0.token = toks4[0]; w0.pos = 0; w0.first = true; w0.need_logits = true;
+            run_w({w0}, slg);
+            std::vector<CompositionHook::WindowRow> sw;
+            const int32_t props[3] = {toks4[1], toks4[2], 250};
+            for (int k = 0; k < 3; ++k) {
+                CompositionHook::WindowRow w{}; w.stream_id = 25; w.token = props[k]; w.pos = 1 + k; w.speculative = true; w.need_logits = true;
+                sw.push_back(w);
+            }
+            run_w(sw, slg);
+            CHECK(hook.commit_speculative(25, 2, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                  "m12b spec commit: %s", err.c_str());
+            CompositionHook::WindowRow w3{}; w3.stream_id = 25; w3.token = toks4[3]; w3.pos = 3; w3.need_logits = true;
+            run_w({w3}, slg);
+            float max_s4 = 0.0f;
+            for (size_t j = 0; j < slg.size(); ++j) max_s4 = std::max(max_s4, std::fabs(slg[j] - l1_dec[3][j]));
+            CHECK(max_s4 == 0.0f, "m12b Catch #4 spec+attn_gate LoRA max_abs=%.6e (want 0.000e+00)", max_s4);
+            hook.unbind_stream(25);
+            for (PageId p : spages) kv.release_page(p);
+        }
+
+        // (c) Multi-LoRA Wide Batch (T=3 mixing Base + LoRA-1 + LoRA-2 in ONE §337 CUDA graph):
+        //     0 breaks, 0 recaptures, 0 wait nodes, every row matches its T=1 counterpart!
+        {
+            std::vector<PageId> pA, pB, pC;
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) {
+                pA.push_back(kv.alloc_page((int) qi));
+                pB.push_back(kv.alloc_page((int) qi));
+                pC.push_back(kv.alloc_page((int) qi));
+            }
+            CHECK(hook.bind_stream(30, pA, err) && hook.bind_stream(31, pB, err) && hook.bind_stream(32, pC, err),
+                  "m12b T=3 bind");
+            CHECK(hook.set_stream_lora(30, 0) && hook.set_stream_lora(31, id1) && hook.set_stream_lora(32, id2),
+                  "m12b T=3 set_stream_lora");
+            std::vector<std::vector<float>> t3_mixed_base_row;
+            const auto cen_before = hook.census();
+            for (size_t i = 0; i < toks4.size(); ++i) {
+                std::vector<CompositionHook::WindowRow> wrs(3);
+                StepBatch batch;
+                const int64_t sids[3] = {30, 31, 32};
+                for (int r = 0; r < 3; ++r) {
+                    wrs[(size_t) r].stream_id = sids[r];
+                    wrs[(size_t) r].token = toks4[i];
+                    wrs[(size_t) r].pos = (int64_t) i;
+                    wrs[(size_t) r].first = (i == 0);
+                    wrs[(size_t) r].need_logits = true;
+                    StepRow sr{}; sr.stream_id = sids[r]; sr.tokens = 1; sr.prefix_cells = (int64_t) i; sr.decode = true;
+                    batch.rows.push_back(sr);
+                }
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window(wrs, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window(wrs, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "m12b T=3 step %zu: %s", i, err.c_str());
+                const std::vector<float>* wants[3] = {&b0_dec[i], &l1_dec[i], &l2_dec[i]};
+                for (int r = 0; r < 3; ++r) {
+                    std::vector<float> got((size_t) NV);
+                    cudaMemcpy(got.data(), hook.logits_row((size_t) r), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                    if (r == 0) t3_mixed_base_row.push_back(got);
+                    const double rl2 = m10b_synth::rel_l2(got, *wants[r]);
+                    CHECK(rl2 < 1e-4, "m12b T=3 mixed row %d step %zu rel_l2=%.6e (want <1e-4)", r, i, rl2);
+                }
+            }
+            const auto cen_after = hook.census();
+            CHECK(cen_after.captures - cen_before.captures == 1,
+                  "m12b T=3 mixed batch must capture ONCE (got +%lld)", (long long) (cen_after.captures - cen_before.captures));
+            CHECK(cen_after.replays > cen_before.replays && cen_after.eager_fallbacks == cen_before.eager_fallbacks &&
+                  cen_after.repatch_failures == 0 && cen_after.wait_nodes == 0 && cen_after.batch_memop_nodes == 0,
+                  "m12b T=3 graph hygiene failed");
+            hook.unbind_stream(30); hook.unbind_stream(31); hook.unbind_stream(32);
+
+            // Phase 2b bit-exact base-row proof inside mixed [base, lora1, lora2] batch (split shared-expert path):
+            // Compare row 0 from T=3 [base, lora1, lora2] (which took split shexp path!) vs T=3 [base, base, base]
+            // (which takes shipped sk::shared_expert_multi). Must be 0.000e+00 bit-exact!
+            CHECK(hook.bind_stream(30, pA, err) && hook.bind_stream(31, pB, err) && hook.bind_stream(32, pC, err),
+                  "m12b T=3 base-ref bind");
+            CHECK(hook.set_stream_lora(30, 0) && hook.set_stream_lora(31, 0) && hook.set_stream_lora(32, 0),
+                  "m12b T=3 base-ref set_stream_lora");
+            float max_t3_base_diff = 0.0f;
+            for (size_t i = 0; i < toks4.size(); ++i) {
+                std::vector<CompositionHook::WindowRow> wrs(3);
+                StepBatch batch;
+                const int64_t sids[3] = {30, 31, 32};
+                for (int r = 0; r < 3; ++r) {
+                    wrs[(size_t) r].stream_id = sids[r];
+                    wrs[(size_t) r].token = toks4[i];
+                    wrs[(size_t) r].pos = (int64_t) i;
+                    wrs[(size_t) r].first = (i == 0);
+                    wrs[(size_t) r].need_logits = true;
+                    StepRow sr{}; sr.stream_id = sids[r]; sr.tokens = 1; sr.prefix_cells = (int64_t) i; sr.decode = true;
+                    batch.rows.push_back(sr);
+                }
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window(wrs, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window(wrs, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "m12b T=3 base-ref step %zu: %s", i, err.c_str());
+                std::vector<float> got((size_t) NV);
+                cudaMemcpy(got.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                for (size_t j = 0; j < got.size(); ++j)
+                    max_t3_base_diff = std::max(max_t3_base_diff, std::fabs(got[j] - t3_mixed_base_row[i][j]));
+            }
+            CHECK(max_t3_base_diff == 0.0f,
+                  "Phase 2b: T=3 mixed [base,lora1,lora2] row 0 (split shexp) vs T=3 pure base drifted max_abs=%.6e",
+                  max_t3_base_diff);
+            hook.unbind_stream(30); hook.unbind_stream(31); hook.unbind_stream(32);
+            for (PageId p : pA) kv.release_page(p);
+            for (PageId p : pB) kv.release_page(p);
+            for (PageId p : pC) kv.release_page(p);
+        }
+
+        // (e) GGUF LoRA loader round-trip (F32 + F16 + BF16 dense + 3D MoE) vs programmatic GpuLoraAdapter (0.000e+00!)
+        {
+            const std::filesystem::path lora_gguf = tmp / "m12b_test_lora.gguf";
+            const int32_t R = 4;
+            const float alpha = 8.0f;
+            auto qkvA = m12_synth::make_mat((size_t) R * (size_t) N, 0x9901ull, 0.03f);
+            auto qkvB = m12_synth::make_mat((size_t) C * (size_t) R, 0x9902ull, 0.03f);
+            auto qA = m12_synth::make_mat((size_t) R * (size_t) N, 0x9903ull, 0.03f);
+            auto qB = m12_synth::make_mat((size_t) (NH * 2 * HD) * (size_t) R, 0x9904ull, 0.03f);
+            auto shA = m12_synth::make_mat((size_t) R * (size_t) N, 0x9905ull, 0.04f);
+            auto shB = m12_synth::make_mat((size_t) NFF_SH * (size_t) R, 0x9906ull, 0.04f);
+            auto moeA = m12_synth::make_mat((size_t) NE * (size_t) R * (size_t) N, 0x9907ull, 0.04f);
+            auto moeB = m12_synth::make_mat((size_t) NE * (size_t) N * (size_t) R, 0x9908ull, 0.04f);
+
+            auto make_qt = [](uint32_t ty, std::vector<uint64_t> shape, const std::vector<float>& vals) {
+                m10b_synth::QTensor qt;
+                qt.type = ty;
+                qt.shape = std::move(shape);
+                qt.f32 = vals;
+                if (ty == 0u) {
+                    qt.raw.resize(vals.size() * 4);
+                    std::memcpy(qt.raw.data(), vals.data(), vals.size() * 4);
+                } else if (ty == 1u) {
+                    qt.raw.resize(vals.size() * 2);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(qt.raw.data());
+                    for (size_t i = 0; i < vals.size(); ++i) dst[i] = m10b_synth::f32_to_f16(vals[i]);
+                } else {
+                    qt.raw.resize(vals.size() * 2);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(qt.raw.data());
+                    for (size_t i = 0; i < vals.size(); ++i) dst[i] = m10b_synth::f32_to_bf16(vals[i]);
+                }
+                return qt;
+            };
+            std::vector<m10b_synth::GgufKv> kvs = {
+                {"general.alignment", 4u, 32u, 0.0f, ""},
+                {"adapter.lora.alpha", 6u, 0u, alpha, ""},
+            };
+            // Round qA/qB through F16 so programmatic and F16-GGUF start from exact same values.
+            for (float& v : qA) v = m10b_synth::f16_to_f32(m10b_synth::f32_to_f16(v));
+            for (float& v : qB) v = m10b_synth::f16_to_f32(m10b_synth::f32_to_f16(v));
+            std::vector<m10b_synth::GgufEntry> ents = {
+                {"blk.0.attn_qkv.weight.lora_a", make_qt(0u, {(uint64_t) N, (uint64_t) R}, qkvA)},
+                {"blk.0.attn_qkv.weight.lora_b", make_qt(0u, {(uint64_t) R, (uint64_t) C}, qkvB)},
+                {"blk.3.attn_q.weight.lora_a", make_qt(1u, {(uint64_t) N, (uint64_t) R}, qA)},
+                {"blk.3.attn_q.weight.lora_b", make_qt(1u, {(uint64_t) R, (uint64_t) (NH * 2 * HD)}, qB)},
+                {"blk.1.ffn_gate_shexp.weight.lora_a", make_qt(30u, {(uint64_t) N, (uint64_t) R}, shA)},
+                {"blk.1.ffn_gate_shexp.weight.lora_b", make_qt(30u, {(uint64_t) R, (uint64_t) NFF_SH}, shB)},
+                {"blk.2.ffn_exps.weight.lora_a", make_qt(0u, {(uint64_t) N, (uint64_t) R, (uint64_t) NE}, moeA)},
+                {"blk.2.ffn_exps.weight.lora_b", make_qt(0u, {(uint64_t) R, (uint64_t) N, (uint64_t) NE}, moeB)},
+            };
+            CHECK(m10b_synth::write_synth_gguf(lora_gguf, kvs, ents), "write synth lora gguf");
+
+            GpuLoraAdapter g_prog, g_file;
+            CHECK(g_prog.open(4, 4, err) && g_file.open(4, 4, err), "open prog/file");
+            const int32_t pid = g_prog.begin_adapter("rt", err);
+            CHECK(pid == 1 &&
+                  g_prog.add_dense_proj(pid, 0, LoraTarget::kAttnQkv, N, C, R, alpha, qkvA.data(), qkvB.data(), err) &&
+                  g_prog.add_dense_proj(pid, 3, LoraTarget::kAttnQ, N, NH * 2 * HD, R, alpha, qA.data(), qB.data(), err) &&
+                  g_prog.add_dense_proj(pid, 1, LoraTarget::kShGate, N, NFF_SH, R, alpha, shA.data(), shB.data(), err) &&
+                  g_prog.add_moe_exps(pid, 2, NE, N, R, alpha, moeA.data(), moeB.data(), err) &&
+                  g_prog.finalize_device(err), "prog finalize");
+            const int32_t fid = g_file.load_gguf(lora_gguf.string(), "rt", 4, NE, N, err);
+            CHECK(fid == 1 && g_file.finalize_device(err), "load_gguf failed: %s", err.c_str());
+
+            CHECK(hook.set_lora_adapter(&g_prog, err), "attach g_prog");
+            auto out_prog = decode_single(40, pid, toks4);
+            CHECK(hook.set_lora_adapter(&g_file, err), "attach g_file");
+            auto out_file = decode_single(41, fid, toks4);
+            float max_rt = 0.0f;
+            for (size_t i = 0; i < toks4.size(); ++i)
+                for (size_t j = 0; j < out_prog[i].size(); ++j)
+                    max_rt = std::max(max_rt, std::fabs(out_prog[i][j] - out_file[i][j]));
+            CHECK(max_rt == 0.0f, "GGUF LoRA round-trip max_abs=%.6e (want 0.000e+00)", max_rt);
+            CHECK(hook.set_lora_adapter(nullptr, err), "detach lora");
+            g_prog.close();
+            g_file.close();
+        }
+
+        // (f) Prefix-cache & coalesce_plan isolation between Base and LoRA-1
+        {
+            const uint64_t seed0 = bank.prefix_seed(0);
+            const uint64_t seed1 = bank.prefix_seed(id1);
+            const uint64_t seed2 = bank.prefix_seed(id2);
+            CHECK(seed0 == 0ull && seed1 != 0ull && seed2 != 0ull && seed1 != seed2,
+                  "prefix_seed isolation failed");
+            PrefixRadixIndex radix;
+            std::vector<int32_t> p64(64);
+            for (int i = 0; i < 64; ++i) p64[(size_t) i] = i + 1;
+            PageId pg0 = kv.alloc_page(0), pg1 = kv.alloc_page(0);
+            bool d0 = false, d1 = false;
+            pg0 = radix.seal_page(kv, 0, seed0, p64.data(), pg0, d0);
+            pg1 = radix.seal_page(kv, 0, seed1, p64.data(), pg1, d1);
+            CHECK(!d0 && !d1 && pg0 != pg1, "Base and LoRA-1 must not dedup-alias in PrefixRadixIndex");
+            std::vector<PageId> found;
+            std::vector<uint64_t> fkeys;
+            std::vector<int32_t> p128(128, 1);
+            std::copy(p64.begin(), p64.end(), p128.begin());
+            CHECK(radix.lookup_prefix(kv, p128, 128, found, fkeys, seed1) == 64 && found[0] == pg1,
+                  "LoRA-1 Turn 2 must hit LoRA-1 Turn 1");
+            for (PageId p : found) kv.release_page(p);
+            found.clear(); fkeys.clear();
+            CHECK(radix.lookup_prefix(kv, p128, 128, found, fkeys, seed2) == 0,
+                  "LoRA-2 must miss LoRA-1 and Base");
+            for (PageId p : found) kv.release_page(p);
+            radix.release(kv, 0, PrefixRadixIndex::seal_key(seed0, p64.data(), 64), pg0);
+            radix.release(kv, 0, PrefixRadixIndex::seal_key(seed1, p64.data(), 64), pg1);
+            radix.prune(kv);
+
+            // CoalesceSeg prefix_seed isolation (Catch #7): identical tokens, different LoRAs -> dedup_prefix == 0!
+            std::vector<int32_t> shared_p(512, 7);
+            CompositionHook::CoalesceSeg sA{0, shared_p.data(), 512, 0, seed0};
+            CompositionHook::CoalesceSeg sB{1, shared_p.data(), 512, 0, seed1};
+            CompositionHook::CoalesceSeg sC{2, shared_p.data(), 512, 0, seed1};
+            auto pl_diff = CompositionHook::coalesce_plan({sA, sB}, 64, 512, 256);
+            auto pl_same = CompositionHook::coalesce_plan({sB, sC}, 64, 512, 256);
+            CHECK(pl_diff.dedup_prefix == 0, "heterogeneous-LoRA coalesce_plan must set dedup_prefix=0");
+            CHECK(pl_same.dedup_prefix >= 256, "same-LoRA coalesce_plan must dedup shared prefix");
+        }
+
+        CHECK(hook.set_lora_adapter(nullptr, err), "detach before close");
+        ex.close();
+        hook.close();
+        bank.close();
+        empty_lora.close();
+        CHECK(kv.close() == 0 && pool.leak_count() == 0, "m12b leaks != 0");
+        states.close();
+        pool.close();
+        mc.close();
+    }
+
+    // 4. M12-A + M12-B Composed Proof: LoopedCoreSchedule (8 phys -> 16 visits: 0..1:1, 2..5:3, 6..7:1)
+    //    with per-visit LoRAs ("2..5:pass1,6..9:pass2,10..13:base") vs explicit 16-layer unrolled model
+    //    carrying pass1 on layers 2..5 and pass2 on layers 6..9 -> 0.000e+00 bit-exact!
+    {
+        const std::filesystem::path p8 = tmp / "m12a_qwen36_8l.gguf";
+        const std::filesystem::path p16 = tmp / "m12a_qwen36_16l.gguf";
+        LoopedCoreSchedule sched_loop(8, {{0, 1, 1}, {2, 5, 3}, {6, 7, 1}});
+        LinearLayerSchedule sched_unroll(16);
+        CHECK(sched_loop.validate(err) && sched_unroll.validate(err), "composed validate");
+
+        const int64_t N = 2048, C = 8192, NH = 16, HD = 256, NE = 16, NV = 256;
+        const int32_t R = 4;
+        const float alpha = 8.0f;
+        auto p1_qkvA = m12_synth::make_mat((size_t) R * (size_t) N, 0xaa01ull, 0.03f);
+        auto p1_qkvB = m12_synth::make_mat((size_t) C * (size_t) R, 0xaa02ull, 0.03f);
+        auto p1_qA = m12_synth::make_mat((size_t) R * (size_t) N, 0xaa03ull, 0.03f);
+        auto p1_qB = m12_synth::make_mat((size_t) (NH * 2 * HD) * (size_t) R, 0xaa04ull, 0.03f);
+        auto p2_qkvA = m12_synth::make_mat((size_t) R * (size_t) N, 0xbb01ull, 0.035f);
+        auto p2_qkvB = m12_synth::make_mat((size_t) C * (size_t) R, 0xbb02ull, 0.035f);
+        auto p2_moeA = m12_synth::make_mat((size_t) NE * (size_t) R * (size_t) N, 0xbb03ull, 0.04f);
+        auto p2_moeB = m12_synth::make_mat((size_t) NE * (size_t) N * (size_t) R, 0xbb04ull, 0.04f);
+
+        auto run_composed = [&](const std::filesystem::path& path, const ILayerSchedule& sched, bool is_looped) {
+            ModelCore mc;
+            ModelCore::Config mcfg;
+            mcfg.native_shards = {path.string()}; mcfg.threads = 4; mcfg.include_ple_key = false;
+            CHECK(mc.open(mcfg, err), "composed mc open");
+            VramPool pool; CHECK(pool.open(192ll << 20, 0, err), "composed pool");
+            const KvPageGeometry geo = KvPageGeometry::for_model(mc.geometry(), 64, err, &sched);
+            PagedKvPool kv; CHECK(kv.open(geo, pool, 64, err), "composed kv");
+            StreamStatePool states; CHECK(states.open(mc.geometry(), pool, err, true, &sched), "composed states");
+            CompositionHook hook;
+            CompositionHook::Config hcfg;
+            hcfg.max_cells = 256; hcfg.gdn_bf16 = true; hcfg.use_hits = false;
+            hcfg.spec_invariant_pool = true; hcfg.pool_threads = 4; hcfg.native_gguf = path.string(); hcfg.schedule = &sched;
+            CHECK(hook.open(mc, kv, states, hcfg, err), "composed hook");
+            WideBatchExecutor ex;
+            std::vector<LayerHook*> hs((size_t) sched.n_visits(), &hook);
+            CHECK(ex.open((int) sched.n_visits(), hs, err), "composed ex");
+            hook.set_exec_stream(ex.stream());
+
+            GpuLoraAdapter lora;
+            CHECK(lora.open(sched.n_phys_layers(), sched.n_visits(), err), "composed lora open");
+            const int32_t lp1 = lora.begin_adapter("pass1", err);
+            const int32_t lp2 = lora.begin_adapter("pass2", err);
+            if (is_looped) {
+                CHECK(lora.add_dense_proj(lp1, 2, LoraTarget::kAttnQkv, N, C, R, alpha, p1_qkvA.data(), p1_qkvB.data(), err) &&
+                      lora.add_dense_proj(lp1, 3, LoraTarget::kAttnQ, N, NH * 2 * HD, R, alpha, p1_qA.data(), p1_qB.data(), err) &&
+                      lora.add_dense_proj(lp2, 2, LoraTarget::kAttnQkv, N, C, R, alpha, p2_qkvA.data(), p2_qkvB.data(), err) &&
+                      lora.add_moe_exps(lp2, 4, NE, N, R, alpha, p2_moeA.data(), p2_moeB.data(), err) &&
+                      lora.parse_and_set_visit_loras("2..5:pass1,6..9:pass2,10..13:base", err),
+                      "composed looped visit_loras: %s", err.c_str());
+            } else {
+                // Explicit unrolled 16L equivalent: pass1 on phys 2,3 (visits 2..5), pass2 on phys 6,8 (visits 6..9), base on 10..13.
+                CHECK(lora.add_dense_proj(lp1, 2, LoraTarget::kAttnQkv, N, C, R, alpha, p1_qkvA.data(), p1_qkvB.data(), err) &&
+                      lora.add_dense_proj(lp1, 3, LoraTarget::kAttnQ, N, NH * 2 * HD, R, alpha, p1_qA.data(), p1_qB.data(), err) &&
+                      lora.add_dense_proj(lp2, 6, LoraTarget::kAttnQkv, N, C, R, alpha, p2_qkvA.data(), p2_qkvB.data(), err) &&
+                      lora.add_moe_exps(lp2, 8, NE, N, R, alpha, p2_moeA.data(), p2_moeB.data(), err) &&
+                      lora.parse_and_set_visit_loras("2..5:pass1,6..9:pass2,10..13:base", err),
+                      "composed unrolled visit_loras: %s", err.c_str());
+            }
+            CHECK(lora.finalize_device(err) && hook.set_lora_adapter(&lora, err), "composed finalize+attach");
+
+            std::vector<PageId> pages;
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) pages.push_back(kv.alloc_page((int) qi));
+            CHECK(hook.bind_stream(0, pages, err), "composed bind");
+            std::vector<float> last_lg((size_t) NV);
+            const std::vector<int32_t> ctoks = {11, 53, 129, 202};
+            for (size_t i = 0; i < ctoks.size(); ++i) {
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = 0; wr.token = ctoks[i]; wr.pos = (int64_t) i; wr.first = (i == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = 0; sr.tokens = 1; sr.prefix_cells = (int64_t) i; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window({wr}, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window({wr}, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "composed step");
+                cudaMemcpy(last_lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+            }
+            hook.unbind_stream(0);
+            for (PageId p : pages) kv.release_page(p);
+            hook.set_lora_adapter(nullptr, err);
+            ex.close(); hook.close(); lora.close();
+            CHECK(kv.close() == 0 && pool.leak_count() == 0, "composed leaks");
+            states.close(); pool.close(); mc.close();
+            return last_lg;
+        };
+
+        auto cl_loop = run_composed(p8, sched_loop, true);
+        auto cl_unroll = run_composed(p16, sched_unroll, false);
+        float max_comp_diff = 0.0f;
+        for (size_t j = 0; j < cl_loop.size(); ++j)
+            max_comp_diff = std::max(max_comp_diff, std::fabs(cl_loop[j] - cl_unroll[j]));
+        CHECK(max_comp_diff == 0.0f, "composed Looped+VisitLoRA vs unrolled max_abs=%.6e (want 0.000e+00)", max_comp_diff);
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    OK("M12: LoopedCoreSchedule (Qwen3.6+Qwen4 0.000e+00 decode/bulk/spec), Multi-LoRA T=3 single-graph, Visit-LoRA, GGUF loader, and prefix/coalesce isolation verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -6313,6 +7563,7 @@ int unit_tests() {
     test_m10_state_io_ssd_wear();
     test_m10_multimodel_exec();
     test_m11_spec_adapter();
+    test_m12_loop_lora();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

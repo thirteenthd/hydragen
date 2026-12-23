@@ -182,6 +182,14 @@ public:
 
     void open(const Config& cfg, int64_t n_layers, int64_t n_expert);
     void close();
+    /// M12-A: set per-physical-layer visit counts from an ILayerSchedule so looped physical layers
+    /// (visit_count > 1) are prioritized in prior seeding, fallback seating, and per-layer swap share.
+    /// Empty or uniform counts leave every code path byte-identical to LinearLayerSchedule.
+    void set_visit_weights(const std::vector<int64_t>& visit_counts);
+    bool has_non_uniform_visits() const { return non_uniform_visits_; }
+    int64_t visit_weight(int64_t phys) const {
+        return (phys >= 0 && phys < (int64_t) visit_weights_.size()) ? visit_weights_[(size_t) phys] : 1;
+    }
     bool enabled() const { return cfg_.enabled; }
     const Config& config() const { return cfg_; }
     const Stats& stats() const { return st_; }
@@ -294,6 +302,9 @@ private:
     Config cfg_;
     Stats st_{};
     int64_t n_layers_ = 0, n_expert_ = 0;
+    std::vector<int64_t> visit_weights_;     ///< M12-A: physical layer -> visit_count (empty when uniform)
+    bool non_uniform_visits_ = false;
+    int64_t total_visits_ = 0;
     // §331 adaptive ranking state: only allocated when ewma_permille or lru_victim is armed, so the shipped
     // path allocates nothing and note() does nothing it did not do before.
     bool adaptive_ = false;

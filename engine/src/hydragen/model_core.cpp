@@ -259,7 +259,8 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
 }
 
 bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, std::string& err,
-                                 bool rebalance, int min_slots_per_layer) {
+                                 bool rebalance, int min_slots_per_layer,
+                                 const std::vector<int64_t>* visit_weights) {
     if (!loaded_) { err = "ModelCore::open_expert_tier: the model is not loaded"; return false; }
     if (cache_.valid()) { err = "ModelCore::open_expert_tier: the tier is already open"; return false; }
 
@@ -298,6 +299,15 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
     /// stride, and the next slot goes to the layer with the best mass per byte until the budget is gone.  Every
     /// layer keeps a floor, so a cold layer still holds its top few.  This is the STATIC split; the residency
     /// service's epoch is where a LIVE split would refine it.  Default off: the equal division above is shipped.
+    bool has_visit_weights = false;
+    if (visit_weights != nullptr && (int64_t) visit_weights->size() == g_.n_layers && g_.n_layers > 0) {
+        int64_t mn = (*visit_weights)[0], mx = (*visit_weights)[0];
+        for (int64_t w : *visit_weights) {
+            if (w < mn) mn = w;
+            if (w > mx) mx = w;
+        }
+        has_visit_weights = (mn >= 1 && mx > mn);
+    }
     std::vector<int32_t> counts;
     if (rebalance && !ranked_.empty()) {
         const int64_t floor_slots = std::max<int64_t>(1, std::min<int64_t>((int64_t) min_slots_per_layer, g_.n_expert));
@@ -317,7 +327,8 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
         auto weight = [&](int64_t l, int64_t k) -> double {
             const std::vector<int>& v = by_layer[(size_t) l];
             if (k >= (int64_t) v.size()) return 0.0;
-            return 1.0 / (double) (v[(size_t) k] + 1);
+            const double vw = has_visit_weights ? (double) (*visit_weights)[(size_t) l] : 1.0;
+            return vw / (double) (v[(size_t) k] + 1);
         };
         for (;;) {
             int best = -1;
@@ -348,6 +359,37 @@ bool ModelCore::open_expert_tier(int64_t budget_bytes, int64_t reserve_bytes, st
                              "(floor %lld, %lld of %lld MiB placed)\n",
                      slots.size(), shown.c_str(), (long long) floor_slots,
                      (long long) (used >> 20), (long long) (want >> 20));
+    } else if (has_visit_weights) {
+        // M12-A: allocate per-physical-layer slots proportionally to visit_count(phys) so looped core
+        // layers pin more experts once in VRAM without duplicating any physical expert slot.
+        counts.assign((size_t) g_.n_layers, 1);
+        int64_t used = 0;
+        for (int64_t l = 0; l < g_.n_layers; ++l) used += strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+        for (;;) {
+            int best = -1;
+            double bestw = 0.0;
+            for (int64_t l = 0; l < g_.n_layers; ++l) {
+                if (counts[(size_t) l] >= g_.n_expert) continue;
+                const int64_t cs = strata::core::ExpertCache::slot_stride(stride[(size_t) l], 0);
+                if (used + cs > want) continue;
+                const double w = (double) (*visit_weights)[(size_t) l] / (double) (counts[(size_t) l] + 1);
+                if (w > bestw) { bestw = w; best = (int) l; }
+            }
+            if (best < 0) break;
+            counts[(size_t) best]++;
+            used += strata::core::ExpertCache::slot_stride(stride[(size_t) best], 0);
+        }
+        int64_t total_slots = 0;
+        for (int32_t c : counts) total_slots += c;
+        slots.reserve((size_t) total_slots);
+        for (int64_t l = 0; l < g_.n_layers; ++l)
+            for (int32_t s = 0; s < counts[(size_t) l]; ++s) slots.push_back(stride[(size_t) l]);
+        if (!cache_.set_layer_slot_counts(counts, err)) {
+            err = "ModelCore::open_expert_tier: " + err;
+            return false;
+        }
+        std::fprintf(stderr, "hydragen v2 tier: M12-A visit-weighted allocation - %zu slots across %lld physical layers\n",
+                     slots.size(), (long long) g_.n_layers);
     } else {
         slots.reserve((size_t) q * (size_t) g_.n_layers);
         for (int64_t l = 0; l < g_.n_layers; ++l)

@@ -959,6 +959,11 @@ void CompositionHook::bulk_free_buffers() {
     auto g = [](void* x) { if (x) cudaFreeHost(x); };
     g(p.h_tok); g(p.h_step); g(p.h_pos); g(p.h_ids); g(p.h_w); g(p.h_ple); g(p.h_plan); g(p.h_ent_tok);
     g(p.h_ent_dst); g(p.h_grp_start); g(p.h_grp_ptr); g(p.h_nkeep);
+    g(p.h_row_lora); p.h_row_lora = nullptr;
+    if (p.row_lora) { cudaFree(p.row_lora); p.row_lora = nullptr; }
+    if (p.lora_tmp) { cudaFree(p.lora_tmp); p.lora_tmp = nullptr; }
+    if (p.lora_sh_tmp) { cudaFree(p.lora_sh_tmp); p.lora_sh_tmp = nullptr; }
+    if (p.lora_moe_tmp) { cudaFree(p.lora_moe_tmp); p.lora_moe_tmp = nullptr; }
     if (!pf_pinring_) g(p.h_ring);   // §335-P2B(a): the shared ring is not this pass's to free
     for (int i = 1; i < pf_plan_depth_; ++i) g(p.h_plan_slot[i]);
     for (int i = 0; i < pf_plan_depth_; ++i)
@@ -973,12 +978,16 @@ void CompositionHook::bulk_free_buffers() {
     if (p.ev_expert_b) cudaEventDestroy(p.ev_expert_b);
     if (p.cs0) cudaEventDestroy(p.cs0);
     if (p.cs1) cudaEventDestroy(p.cs1);
-    for (int k = 0; k < Pf::pf_n_stage_; ++k)
-        for (int i = 0; i < Pf::pf_stage_slots_; ++i) {
+    for (int k = 0; k < Pf::pf_n_stage_; ++k) {
+        for (size_t i = 0; i < p.st_a[k].size(); ++i) {
             if (p.st_a[k][i]) cudaEventDestroy(p.st_a[k][i]);
             if (p.st_b[k][i]) cudaEventDestroy(p.st_b[k][i]);
             p.st_a[k][i] = p.st_b[k][i] = nullptr;
         }
+        p.st_a[k].clear();
+        p.st_b[k].clear();
+    }
+    p.pf_stage_slots = 0;
     if (p.copy_stream) cudaStreamDestroy(p.copy_stream);
     delete pf_;
     pf_ = nullptr;
@@ -1352,7 +1361,7 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev((void**) &p.sh_h16, (size_t) PF * NFF_SH * 2, "sh_h16");
     // The widest projection input the pass quantizes: n_embd, the GDN value dim, or the attention output
     // (n_head * head_dim).  composition.cpp sizes its window buffers by the same zmax.
-    const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
+    const int64_t zmax = std::max(std::max(N, g.n_ff_shexp), std::max(ZV, NH * HD));
     dev(&p.xq, (size_t) PF * (zmax / 32) * 36, "xq");
     dev(&p.xq_e, (size_t) PF * (N / 32) * 36, "xq_e");
     if (had_gu_any_) dev((void**) &p.xr, (size_t) PF * N * 4, "xr");
@@ -1682,6 +1691,22 @@ bool CompositionHook::bulk_alloc(std::string& err) {
             pf_stage_pt_host_ = nullptr;
         }
     }
+    // M12-B: per-pass LoRA scratch (allocated directly ONLY when lora_->active(), 0 B when OFF).
+    if (ok && lora_ != nullptr && lora_->active()) {
+        const int64_t rmax = std::max<int64_t>(1, lora_->max_rank());
+        const size_t id_bytes = (size_t) std::max<int64_t>(1, n_visits_) * (size_t) pf_rows_ * sizeof(int32_t);
+        const size_t tmp_bytes = (size_t) pf_rows_ * (size_t) rmax * sizeof(float);
+        const size_t moe_tmp_bytes = (size_t) pf_rows_ * (size_t) std::max<int64_t>(1, K) * (size_t) rmax * sizeof(float);
+        if (cudaHostAlloc((void**) &p.h_row_lora, id_bytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &p.row_lora, id_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_tmp, tmp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_sh_tmp, tmp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &p.lora_moe_tmp, moe_tmp_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "bulk: LoRA scratch allocation failed";
+            ok = false;
+        }
+    }
     if (ok) {
         cublasHandle_t ch = nullptr;
         if (cublasCreate(&ch) != CUBLAS_STATUS_SUCCESS) { err = "bulk: cublasCreate failed"; ok = false; }
@@ -1696,12 +1721,16 @@ bool CompositionHook::bulk_alloc(std::string& err) {
         if (cudaEventCreate(&p.ev_expert_b) != cudaSuccess) ok = false;
         if (cudaEventCreate(&p.cs0) != cudaSuccess) ok = false;      // §328 B1: the copy stream's span markers
         if (cudaEventCreate(&p.cs1) != cudaSuccess) ok = false;
-        for (int k = 0; k < Pf::pf_n_stage_ && ok; ++k)
-            for (int i = 0; i < Pf::pf_stage_slots_; ++i) {
+        p.pf_stage_slots = std::max<int>(50, (int) (2 * n_visits_ + 4));
+        for (int k = 0; k < Pf::pf_n_stage_ && ok; ++k) {
+            p.st_a[k].assign((size_t) p.pf_stage_slots, nullptr);
+            p.st_b[k].assign((size_t) p.pf_stage_slots, nullptr);
+            for (int i = 0; i < p.pf_stage_slots; ++i) {
                 // Timing events, created only for the probe arm: the shipped path never sees them.
                 if (pf_stage_ && (cudaEventCreate(&p.st_a[k][i]) != cudaSuccess ||
                                   cudaEventCreate(&p.st_b[k][i]) != cudaSuccess)) { ok = false; break; }
             }
+        }
         p.seen_blob.assign((size_t) g.n_layers * (size_t) NE, 0);
         if (cudaStreamCreateWithFlags(&p.copy_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
         const int32_t ones[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
@@ -1963,6 +1992,21 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         cudaMemcpyAsync(p.pos, p.h_pos, (size_t) n * POSW * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * sk::NG_N_EMBD * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
+    }
+    const bool lora_active = (lora_ != nullptr && lora_->active() && p.h_row_lora != nullptr && p.row_lora != nullptr);
+    if (lora_active) {
+        for (int64_t v = 0; v < n_visits_; ++v) {
+            int32_t* dst = p.h_row_lora + (size_t) v * (size_t) n;
+            for (const PfSeg& sg : segs) {
+                const int32_t eid = lora_->effective_id(sg.c->lora_id, v);
+                for (int64_t t = 0; t < sg.n; ++t) dst[(size_t) (sg.off + t)] = eid;
+            }
+        }
+        if (cudaMemcpyAsync(p.row_lora, p.h_row_lora,
+                            (size_t) n_visits_ * (size_t) n * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "bulk: LoRA adapter-id upload failed"; return false;
+        }
     }
     if (has_hc) {
         model_->embed().gather_dev(p.tok, n, p.emb, s);
@@ -2292,40 +2336,41 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     const int ST_HC_A = 0, ST_HC_F = 1, ST_PLE = 2, ST_GDN = 3, ST_QSA = 4, ST_SH = 5, ST_WAVE = 6,
               ST_COMB = 7, ST_HEAD = 8;
     auto st_beg = [&](int k) {
-        if (!pf_stage_ || p.st_n[k] >= Pf::pf_stage_slots_) return;
-        cudaEventRecord(p.st_a[k][p.st_n[k]], s);
+        if (!pf_stage_ || p.st_n[k] >= p.pf_stage_slots) return;
+        cudaEventRecord(p.st_a[k][(size_t) p.st_n[k]], s);
     };
     auto st_end = [&](int k) {
-        if (!pf_stage_ || p.st_n[k] >= Pf::pf_stage_slots_) return;
-        cudaEventRecord(p.st_b[k][p.st_n[k]], s);
+        if (!pf_stage_ || p.st_n[k] >= p.pf_stage_slots) return;
+        cudaEventRecord(p.st_b[k][(size_t) p.st_n[k]], s);
         ++p.st_n[k];
     };
 
     // §334-C1 Step 3: the cross-layer blob stream, built before the first layer runs.  Which blobs the chunk must
-    // bring in is a residency question, not a routing one - every (layer, expert) the tier does not hold, in layer
+    // bring in is a residency question, not a routing one - every (layer, expert) the tier does not hold, in visit
     // then expert order - so the answer exists up front and the router never has to reach the host
     // (prefill.cpp:4362-4416's StreamEntry walk, minus the peer-held and kva cases v2 does not have).  An expert the
     // routing does not pick still gets a slot and is given back with its batch, exactly as the frozen engine does.
     size_t pf_k_issued = 0, pf_k_consumed = 0;
     if (pf_fring_slots_ > 0) {
         pf_f_seq.clear();
-        pf_f_seq_start.assign((size_t) g.n_layers + 1, 0);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            pf_f_seq_start[(size_t) l] = (int32_t) pf_f_seq.size();
+        pf_f_seq_start.assign((size_t) n_visits_ + 1, 0);
+        for (int64_t v = 0; v < n_visits_; ++v) {
+            const int64_t pl = visit_phys_[(size_t) v];
+            pf_f_seq_start[(size_t) v] = (int32_t) pf_f_seq.size();
             for (int64_t e = 0; e < NE; ++e) {
-                const int32_t slot = res_.empty() ? -1 : res_[(size_t) l * NE + (size_t) e];
+                const int32_t slot = res_.empty() ? -1 : res_[(size_t) pl * NE + (size_t) e];
                 if (slot >= 0) continue;
-                pf_f_seq.push_back((int32_t) (l * NE + e));
+                pf_f_seq.push_back((int32_t) (pl * NE + e));
             }
         }
-        pf_f_seq_start[(size_t) g.n_layers] = (int32_t) pf_f_seq.size();
+        pf_f_seq_start[(size_t) n_visits_] = (int32_t) pf_f_seq.size();
         for (int i = 0; i < pf_fring_slots_; ++i)
             if (cudaEventRecord(pf_f_ev_calc[i], s) != cudaSuccess) {
                 err = "bulk: the fused ring open event failed"; return false;
             }
         std::fprintf(stderr, "pf fused ring: %d slots x %lld B, %zu blobs to stream of %lld possible (%lld tier hits)\n",
                      pf_fring_slots_, (long long) pf_slot_bytes_, pf_f_seq.size(),
-                     (long long) (g.n_layers * NE), (long long) (g.n_layers * NE) - (long long) pf_f_seq.size());
+                     (long long) (n_visits_ * NE), (long long) (n_visits_ * NE) - (long long) pf_f_seq.size());
         std::fflush(stderr);
     }
     // Issue the ring's H2D copies up to (exclusive) seq index `upto`, in order on the copy stream.  A slot's reuse
@@ -2436,16 +2481,37 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         return true;
     };
 
-    for (int64_t layer = 0; layer < g.n_layers; ++layer) {
+    for (int64_t layer = 0; layer < n_visits_; ++layer) {
         if (pf_dbg_) cudaEventRecord(p.te0, s);
-        const bool qsa = sc::is_qsa_layer(g, layer);
-        int64_t qsa_i = -1, gdn_i = -1;
-        {
-            int64_t qi = 0, gi = 0;
-            for (int64_t l = 0; l < layer; ++l) if (sc::is_qsa_layer(g, l)) ++qi; else ++gi;
-            qsa_i = qsa ? qi : -1;
-            gdn_i = qsa ? -1 : gi;
-        }
+        const int64_t phys = visit_phys_[(size_t) layer];
+        const bool qsa = visit_is_qsa_[(size_t) layer] != 0;
+        const int64_t qsa_i = visit_qsa_ord_[(size_t) layer];
+        const int64_t gdn_i = visit_gdn_ord_[(size_t) layer];
+        const int32_t* row_lora_v = lora_active ? (p.row_lora + (size_t) layer * (size_t) n) : nullptr;
+        auto pf_lora_dense = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int n_rows,
+                                 int in_dim, int out_dim) -> bool {
+            if (!lora_active || !lora_->has_dense(phys, tgt)) return true;
+            const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+            if (!lora_k::dense_add_f32(x, y, p.lora_tmp, lora_->dense_descs_dev(), row_lora_v + row_off,
+                                       n_rows, in_dim, out_dim, lora_->max_rank(),
+                                       (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+                err = "bulk: dense LoRA launch failed";
+                return false;
+            }
+            return true;
+        };
+        auto pf_lora_dense_f16 = [&](LoraTarget tgt, const uint16_t* x16, float* y, int64_t row_off, int n_rows,
+                                     int in_dim, int out_dim) -> bool {
+            if (!lora_active || !lora_->has_dense(phys, tgt)) return true;
+            const int target_off = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+            if (!lora_k::dense_add_f16in(x16, y, p.lora_tmp, lora_->dense_descs_dev(), row_lora_v + row_off,
+                                         n_rows, in_dim, out_dim, lora_->max_rank(),
+                                         (int) lora_->dense_adapter_stride(), target_off, (void*) s)) {
+                err = "bulk: dense f16-in LoRA launch failed";
+                return false;
+            }
+            return true;
+        };
         const sc::QsaState* st0 = qsa ? &segs[0].c->qsa[(size_t) qsa_i] : nullptr;
         if (qsa && st0->kv_mode != 0) { err = "bulk: KV streaming is not wired in the v2 core"; return false; }
 
@@ -2565,25 +2631,25 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // split's coverage flag, and v2 never splits a layer, so pending is (layer > 0) except at the PLE block.
         bool q8_attn = false;
         st_beg(ST_HC_A);
-        if (!gr_read((int) layer, 0, pending, p.inj2, p.inj, &q8_attn)) return false;
+        if (!gr_read((int) phys, 0, pending, p.inj2, p.inj, &q8_attn)) return false;
         st_end(ST_HC_A);
         if (pf_dbg_) { tend(&t_hc, "hc_attn"); cudaEventRecord(p.te0, s); }
 
         if (!qsa) {
             st_beg(ST_GDN);
             // ---- GDN (§326): full-chunk tensor-core projections + register-resident recurrence (GB=2048) ----
-            const sc::WeightRef* wqkv = need((int) layer, "attn_qkv.weight");
-            const sc::WeightRef* wg = need((int) layer, "attn_gate.weight");
-            const sc::WeightRef* wout = need((int) layer, "ssm_out.weight");
-            const sc::WeightRef* wa = need((int) layer, "ssm_alpha.weight");
-            const sc::WeightRef* wb = need((int) layer, "ssm_beta.weight");
-            const sc::WeightRef* wc = need((int) layer, "ssm_conv1d.weight");
-            const sc::WeightRef* wnm = need((int) layer, "ssm_norm.weight");
-            const sc::WeightRef* wdt = need((int) layer, "ssm_dt.bias");
-            const sc::WeightRef* wsa = need((int) layer, "ssm_a");
+            const sc::WeightRef* wqkv = need((int) phys, "attn_qkv.weight");
+            const sc::WeightRef* wg = need((int) phys, "attn_gate.weight");
+            const sc::WeightRef* wout = need((int) phys, "ssm_out.weight");
+            const sc::WeightRef* wa = need((int) phys, "ssm_alpha.weight");
+            const sc::WeightRef* wb = need((int) phys, "ssm_beta.weight");
+            const sc::WeightRef* wc = need((int) phys, "ssm_conv1d.weight");
+            const sc::WeightRef* wnm = need((int) phys, "ssm_norm.weight");
+            const sc::WeightRef* wdt = need((int) phys, "ssm_dt.bias");
+            const sc::WeightRef* wsa = need((int) phys, "ssm_a");
             if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-            const int64_t st_stride = StreamStateBytes::for_model(g, cfg_.gdn_bf16).state_floats_per_layer;
-            const int64_t cv_stride = StreamStateBytes::for_model(g, cfg_.gdn_bf16).conv_floats_per_layer;
+            const int64_t st_stride = ssb.state_floats_per_layer;
+            const int64_t cv_stride = ssb.conv_floats_per_layer;
             // §336-C2 (2): the shipped row term is a bare `n >= 32`, but this fast path's projections go through
             // mm_native_f16, which REFUSES below pf_wmma_min_ (64 by default) and whose refusal surfaces as
             // "GDN input cuBLAS GEMM failed".  A shipped chunk is a page multiple >= 64, so the mismatch never
@@ -2610,6 +2676,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         !gemm_bf16(p.xbf, (const uint16_t*) wb->data, p.ab + HV, nb, HV, N, 2 * HV)) {
                         err = "bulk: GDN input cuBLAS GEMM failed"; return false;
                     }
+                    if (!pf_lora_dense(LoraTarget::kAttnQkv, xblk, p.qkv, base, (int) nb, (int) N, (int) C) ||
+                        !pf_lora_dense(LoraTarget::kAttnGate, xblk, p.z, base, (int) nb, (int) N, (int) ZV))
+                        return false;
                     v2ffn::gdn_gates(p.ab, (const float*) wdt->data, (const float*) wsa->data,
                                      p.gate, p.beta, nb, (int) HV, s);
                     // §336-C2 (2), amended: the boundary falls inside this block.  Every GEMM above stays on the
@@ -2661,6 +2730,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
                     }
+                    if (!pf_lora_dense_f16(LoraTarget::kSsmOut, (const uint16_t*) p.xh,
+                                           p.bo + (size_t) base * N, base, (int) nb, (int) ZV, (int) N))
+                        return false;
                     base += nb;
                 }
                 invalidate_act_cache();
@@ -2680,6 +2752,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     const int nb = (int) (bend - base);
                     if (!q8_attn) quant_in(p.mixed + (size_t) base * N, (int) N, nb);
                     if (!mm(wqkv, p.qkv, (int) N, (int) C, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kAttnQkv, p.mixed + (size_t) base * N, p.qkv, base, nb, (int) N, (int) C))
+                        return false;
                     for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
@@ -2698,6 +2772,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                           (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data,
                                           p.gate, p.beta, (int) N, (int) HV, nb, (void*) s);
                     if (!mm(wg, p.z, (int) N, (int) ZV, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kAttnGate, p.mixed + (size_t) base * N, p.z, base, nb, (int) N, (int) ZV))
+                        return false;
                     for (PfSeg& sg : segs) {
                         const int64_t s0 = std::max<int64_t>(base, sg.off), s1 = std::min<int64_t>(bend, sg.off + sg.n);
                         if (s0 >= s1) continue;
@@ -2714,6 +2790,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     }
                     quant_in(p.y, (int) ZV, nb);
                     if (!mm(wout, p.bo + (size_t) base * N, (int) ZV, (int) N, nb)) return false;
+                    if (!pf_lora_dense(LoraTarget::kSsmOut, p.y, p.bo + (size_t) base * N, base, nb, (int) ZV, (int) N))
+                        return false;
                     base = bend;
                 }
             }
@@ -2725,16 +2803,16 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             st_beg(ST_QSA);
             // ---- QSA / Dense GQA (composition.cpp:959-1107) ----------------------------------------------
             sc::QsaState& sx0 = segs[0].c->qsa[(size_t) qsa_i];
-            const sc::WeightRef* wik = has_idx ? need((int) layer, "indexer.k_proj.weight") : nullptr;
-            const sc::WeightRef* wq = need((int) layer, "attn_q.weight");
-            const sc::WeightRef* wk = need((int) layer, "attn_k.weight");
-            const sc::WeightRef* wv = need((int) layer, "attn_v.weight");
-            const sc::WeightRef* wo = need((int) layer, "attn_output.weight");
-            const sc::WeightRef* wiq = has_idx ? need((int) layer, "indexer.q_proj.weight") : nullptr;
-            const sc::WeightRef* wqn = need((int) layer, "attn_q_norm.weight");
-            const sc::WeightRef* wkn = need((int) layer, "attn_k_norm.weight");
-            const sc::WeightRef* wiqn = has_idx ? need((int) layer, "indexer.q_norm.weight") : nullptr;
-            const sc::WeightRef* wikn = has_idx ? need((int) layer, "indexer.k_norm.weight") : nullptr;
+            const sc::WeightRef* wik = has_idx ? need((int) phys, "indexer.k_proj.weight") : nullptr;
+            const sc::WeightRef* wq = need((int) phys, "attn_q.weight");
+            const sc::WeightRef* wk = need((int) phys, "attn_k.weight");
+            const sc::WeightRef* wv = need((int) phys, "attn_v.weight");
+            const sc::WeightRef* wo = need((int) phys, "attn_output.weight");
+            const sc::WeightRef* wiq = has_idx ? need((int) phys, "indexer.q_proj.weight") : nullptr;
+            const sc::WeightRef* wqn = need((int) phys, "attn_q_norm.weight");
+            const sc::WeightRef* wkn = need((int) phys, "attn_k_norm.weight");
+            const sc::WeightRef* wiqn = has_idx ? need((int) phys, "indexer.q_norm.weight") : nullptr;
+            const sc::WeightRef* wikn = has_idx ? need((int) phys, "indexer.k_norm.weight") : nullptr;
             if (!wq || !wk || !wv || !wo || !wqn || !wkn) return false;
             if (has_idx && (!wik || !wiq || !wiqn || !wikn)) return false;
             const int32_t* pos_k = p.pos + n * NH;
@@ -2742,7 +2820,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (!q8_attn) quant_in(p.mixed, (int) N, (int) n);
             if (has_idx) bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
             if (!mm(wk, p.kcur, (int) N, (int) (NKV * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnK, p.mixed, p.kcur, 0, (int) n, (int) N, (int) (NKV * HD))) return false;
             if (!mm(wv, p.vcur, (int) N, (int) (NKV * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnV, p.mixed, p.vcur, 0, (int) n, (int) N, (int) (NKV * HD))) return false;
             norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx0.cos_tab, sx0.sin_tab);
             if (sx0.kv_rot) {
                 sk::fwht256_inplace_cuda(p.kcur, n * NKV, (void*) s);
@@ -2780,6 +2860,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
             if (!mm(wq, p.qfull, (int) N, (int) (NH * 2 * HD), (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnQ, p.mixed, p.qfull, 0, (int) n, (int) N, (int) (NH * 2 * HD))) return false;
             if (fuse_nr) {
                 for (int64_t r0 = 0; r0 < n * NH; r0 += kNrMaxRows) {
                     const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
@@ -2864,6 +2945,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             sk::native_qsa_gate_apply(p.attn, p.qfull, p.attn32, (int) (n * NH), (int) HD, (void*) s);
             quant_in(p.attn32, (int) (NH * HD), (int) n);
             if (!mm(wo, p.bo, (int) (NH * HD), (int) N, (int) n)) return false;
+            if (!pf_lora_dense(LoraTarget::kAttnO, p.attn32, p.bo, 0, (int) n, (int) (NH * HD), (int) N)) return false;
             if (pf_dbg_) pf_ck("q5 wo");
             nan_scan(layer, "attn out", p.bo, (size_t) n * N);
             if (kv_->geometry().comp_active(kCompIdx) && sh_.idx_dim > 0) {
@@ -2902,12 +2984,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // ---- the FFN-side read, the router, the shared expert, the grouped routed experts ---------------
         bool q8_ffn = false;
         st_beg(ST_HC_F);
-        if (!gr_read((int) layer, 1, true, p.inj, p.inj2, &q8_ffn)) return false;
+        if (!gr_read((int) phys, 1, true, p.inj, p.inj2, &q8_ffn)) return false;
         st_end(ST_HC_F);
         (void) q8_ffn;
         if (pf_dbg_) { tend(&t_hc, "hc_ffn"); cudaEventRecord(p.te0, s); }
         st_beg(ST_SH);
-        const sc::WeightRef* w_router = need((int) layer, "ffn_gate_inp.weight");
+        const sc::WeightRef* w_router = need((int) phys, "ffn_gate_inp.weight");
         if (!w_router) return false;
         bfmm(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N, (int) NE, n);
         if (NE == 512 && K == 10) {
@@ -2932,10 +3014,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
 
         // Shared expert (§326): full-chunk tensor-core path queued on `s` right after ev_pub_, so the GPU computes
         // the shared expert while the host waits on ev_pub_ and runs the counting sort.
-        const sc::WeightRef* wgi = need((int) layer, "ffn_gate_inp_shexp.weight");
-        const sc::WeightRef* wsg = need((int) layer, "ffn_gate_shexp.weight");
-        const sc::WeightRef* wsu = need((int) layer, "ffn_up_shexp.weight");
-        const sc::WeightRef* wsd = need((int) layer, "ffn_down_shexp.weight");
+        const sc::WeightRef* wgi = need((int) phys, "ffn_gate_inp_shexp.weight");
+        const sc::WeightRef* wsg = need((int) phys, "ffn_gate_shexp.weight");
+        const sc::WeightRef* wsu = need((int) phys, "ffn_up_shexp.weight");
+        const sc::WeightRef* wsd = need((int) phys, "ffn_down_shexp.weight");
         if (!wgi || !wsg || !wsu || !wsd) return false;
         if (!wsg->native_data || !wsu->native_data || !wsd->native_data) { err = "bulk: the shared expert has no native image"; return false; }
         const bool sh_fast = pf_wmma_ && p.cublas && p.deq_w && n >= pf_wmma_min_ &&
@@ -2950,10 +3032,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 !mm_native_f16(wsu, (const uint16_t*) p.xh, p.sh_up, N, NFF_SH, n)) {
                 err = "bulk: shared expert gate/up cuBLAS GEMM failed"; return false;
             }
+            if (!pf_lora_dense(LoraTarget::kShGate, p.mixed, p.sh_gate, 0, (int) n, (int) N, (int) NFF_SH) ||
+                !pf_lora_dense(LoraTarget::kShUp, p.mixed, p.sh_up, 0, (int) n, (int) N, (int) NFF_SH))
+                return false;
             v2ffn::swiglu_pair_f16(p.sh_gate, p.sh_up, p.sh_h16, n, (int) NFF_SH, s);
             if (!mm_native_f16(wsd, p.sh_h16, p.shared, NFF_SH, N, n)) {
                 err = "bulk: shared expert down cuBLAS GEMM failed"; return false;
             }
+            if (!pf_lora_dense_f16(LoraTarget::kShDown, p.sh_h16, p.shared, 0, (int) n, (int) NFF_SH, (int) N))
+                return false;
             bfmm(p.mixed, N, (const uint16_t*) wgi->data, p.sh_g, 1, N, 1, n);
             v2ffn::shared_gate_scale(p.shared, p.sh_g, n, (int) N, s);
         } else {
@@ -2964,11 +3051,54 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             nsw.q8_1 = p.xq;
             if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
                 cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) { err = "bulk: the shared fork failed"; return false; }
-            for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
-                const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
-                sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
-                                        p.sh_gate + (size_t) b * NFF_SH, p.sh_up + (size_t) b * NFF_SH, p.sh_g + b,
-                                        p.shared + (size_t) b * N, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
+            if (lora_active && lora_->has_shared_expert(phys)) {
+                static const bool fused_swiglu_q81 = [] {
+                    const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                const int stride = (int) lora_->dense_adapter_stride();
+                auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int nb, int in_d, int out_d) -> bool {
+                    if (!lora_->has_dense(phys, tgt)) return true;
+                    const int toff = (int) (phys * (int64_t) LoraTarget::kDenseCount + (int64_t) tgt);
+                    return lora_k::dense_add_f32(x, y, p.lora_sh_tmp, lora_->dense_descs_dev(),
+                                                 row_lora_v + row_off, nb, in_d, out_d,
+                                                 lora_->max_rank(), stride, toff, (void*) sh_stream_);
+                };
+                for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
+                    const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
+                    const float* xb = p.mixed + (size_t) b * N;
+                    float* gb = p.sh_gate + (size_t) b * NFF_SH;
+                    float* ub = p.sh_up + (size_t) b * NFF_SH;
+                    float* sb = p.shared + (size_t) b * N;
+                    sk::native_quantize_q8_1(xb, p.xq, (int) N, nb, (void*) sh_stream_);
+                    sk::native_mmvq(wsg->native_type, wsg->native_data, p.xq, gb, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShGate, xb, gb, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_gate LoRA failed"; return false; }
+                    sk::native_mmvq(wsu->native_type, wsu->native_data, p.xq, ub, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShUp, xb, ub, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_up LoRA failed"; return false; }
+                    if (fused_swiglu_q81) {
+                        sk::native_swiglu_quantize_q8_1(gb, ub, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                        if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                            if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
+                        }
+                    } else {
+                        if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
+                        sk::native_quantize_q8_1(gb, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                    }
+                    sk::native_mmvq(wsd->native_type, wsd->native_data, p.xq, sb, (int) NFF_SH, (int) N, nb, (void*) sh_stream_);
+                    if (!sh_lora(LoraTarget::kShDown, gb, sb, b, nb, (int) NFF_SH, (int) N)) { err = "bulk: sh_down LoRA failed"; return false; }
+                    if (nb > 1)
+                        sk::bf16_gemv_fp32_mmvf_multi(xb, N, (const uint16_t*) wgi->data, p.sh_g + b, 1, N, 1, nb, (void*) sh_stream_);
+                    else
+                        sk::bf16_gemv_fp32_mmvf(xb, (const uint16_t*) wgi->data, p.sh_g + b, (int) N, 1, (void*) sh_stream_);
+                    if (!lora_k::sigmoid_scale_rows_f32(sb, p.sh_g + b, nb, (int) N, (void*) sh_stream_)) { err = "bulk: sh sigmoid scale failed"; return false; }
+                }
+            } else {
+                for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
+                    const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
+                    sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
+                                            p.sh_gate + (size_t) b * NFF_SH, p.sh_up + (size_t) b * NFF_SH, p.sh_g + b,
+                                            p.shared + (size_t) b * N, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
+                }
             }
             if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) { err = "bulk: the shared join failed"; return false; }
         }
@@ -2985,19 +3115,19 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     err = "bulk: the fused publish event failed"; return false;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                res_svc_.note((int) (layer - 3), pf_h_ids[pb], n * K);
+                res_svc_.note((int) visit_phys_[(size_t) (layer - 3)], pf_h_ids[pb], n * K);
             }
         } else {
         if (cudaEventSynchronize(ev_pub_) != cudaSuccess) { err = "bulk: the publish event failed"; return false; }
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        res_svc_.note((int) layer, p.h_ids, n * K);
+        res_svc_.note((int) phys, p.h_ids, n * K);
         }
         if (pf_probe_) p.h_pub += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_pub0).count();
 
         // Routed expert preparation: skip q8_1 / int8 quantization when pf_f16ffn_ is active (quantize lazily on fallback).
         const sk::cpu::ExpertLayout& lay = sk::cpu::expert_layout();
-        const auto& f = lay.fmt[(size_t) layer];
+        const auto& f = lay.fmt[(size_t) phys];
         sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, (int) N, (int) NFF);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }
         const float* xsrc = p.mixed;
@@ -3074,7 +3204,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         }
         }
 
-        const int64_t blob_bytes = (int64_t) lay.blob_bytes((size_t) layer);
+        const int64_t blob_bytes = (int64_t) lay.blob_bytes((size_t) phys);
         const int64_t layer_stride = (blob_bytes + 255) & ~(int64_t) 255;
 
         int64_t wave = 0;
@@ -3105,12 +3235,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 const int64_t take = std::min(rem, pf_wave_entries_ - n_entries);
                 if (take > max_take) max_take = take;
                 p.h_grp_start[n_groups] = (int32_t) n_entries;
-                const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
+                const int32_t slot = res_.empty() ? -1 : res_[(size_t) phys * NE + (size_t) e];
                 if (slot >= 0) { ++pf_stats_.tier_hits; all_h2d = false; }
                 if (pf_probe_ && (slot < 0 || (pf_f16ffn_ && !use_fused))) {
                     // A blob this pass has already streamed in an earlier chunk is a redundant reload: the
                     // §328 B1 term that separates v2's MB/tok from the frozen arm's.
-                    uint8_t& seen = p.seen_blob[(size_t) layer * (size_t) NE + (size_t) e];
+                    uint8_t& seen = p.seen_blob[(size_t) phys * (size_t) NE + (size_t) e];
                     if (seen) ++p.probe_refetch; else { seen = 1; ++p.probe_distinct; }
                 }
                 wave_exp.push_back((int32_t) e);
@@ -3136,7 +3266,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             bool all_pinned = all_h2d && n_groups > 0;
             if (all_pinned) {
                 for (int gg = 0; gg < n_groups; ++gg)
-                    if (!model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg])) { all_pinned = false; break; }
+                    if (!model_->expert_source().pinned((int) phys, wave_exp[(size_t) gg])) { all_pinned = false; break; }
             }
             const auto t_issue0 = std::chrono::steady_clock::now();   // §328 B1: the ring issue's host cost
             if (pf_skip_h2d_) {
@@ -3147,7 +3277,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 pf_stats_.ring_slots += n_groups;
             } else if (all_pinned) {
                 for (int gg = 0; gg < n_groups; ++gg) {
-                    const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                    const uint8_t* src = model_->expert_source().blob_stable((int) phys, wave_exp[(size_t) gg]);
                     if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                     uint8_t* d_dst = d_run + (size_t) gg * (size_t) layer_stride;
                     p.h_grp_ptr[gg] = (unsigned long long) d_dst;
@@ -3166,11 +3296,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     // stage_buf_ is only the fallback for sources it cannot slice.
                     uint8_t* h_dst = h_run + (size_t) gg * (size_t) layer_stride;
                     sc::BlobPart parts[3];
-                    const int np = model_->expert_source().blob_parts((int) layer, wave_exp[(size_t) gg], parts);
+                    const int np = model_->expert_source().blob_parts((int) phys, wave_exp[(size_t) gg], parts);
                     if (np > 0) {
                         for (int i = 0; i < np; ++i) std::memcpy(h_dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
                     } else {
-                        const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                        const uint8_t* src = model_->expert_source().blob_stable((int) phys, wave_exp[(size_t) gg]);
                         if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                         std::memcpy(h_dst, src, (size_t) blob_bytes);
                     }
@@ -3202,7 +3332,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                             err = "bulk: the expert D2D copy failed"; return false;
                         }
                     } else {
-                        const bool notpinned = !model_->expert_source().pinned((int) layer, wave_exp[(size_t) gg]);
+                        const bool notpinned = !model_->expert_source().pinned((int) phys, wave_exp[(size_t) gg]);
                         // §336-B1 (3): the wave arm's staging ring is pinned on the first blob that needs it, for
                         // the same reason as the fused arm's (see pf_issue): host_staged has been 0 on every
                         // banked board, and the eager 298.2 MiB pin was paid at every open anyway.  A pin failure
@@ -3218,17 +3348,17 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                             // §406(d): blob_parts() straight into the pinned slot; blob_stable() only as fallback.
                             uint8_t* h_dst = h_run + (size_t) rpos * (size_t) layer_stride;
                             sc::BlobPart parts[3];
-                            const int np = model_->expert_source().blob_parts((int) layer, wave_exp[(size_t) gg], parts);
+                            const int np = model_->expert_source().blob_parts((int) phys, wave_exp[(size_t) gg], parts);
                             if (np > 0) {
                                 for (int i = 0; i < np; ++i) std::memcpy(h_dst + parts[i].at, parts[i].p, (size_t) parts[i].n);
                             } else {
-                                const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                                const uint8_t* src = model_->expert_source().blob_stable((int) phys, wave_exp[(size_t) gg]);
                                 if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                                 std::memcpy(h_dst, src, (size_t) blob_bytes);
                             }
                             copy_src = h_dst;
                         } else {
-                            const uint8_t* src = model_->expert_source().blob_stable((int) layer, wave_exp[(size_t) gg]);
+                            const uint8_t* src = model_->expert_source().blob_stable((int) phys, wave_exp[(size_t) gg]);
                             if (!src) { err = "bulk: an expert blob is not stable in the source"; return false; }
                             copy_src = src;
                         }
@@ -3362,7 +3492,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // cudaEventRecord the copy stream waits on.  Issuing past that window makes the wait refer to an older
             // record and lets a copy overwrite a slot a pending batch still reads - the frozen engine's give_back
             // (prefill.cpp:5496-5499) is the same invariant.
-            const int64_t ahead = std::min<int64_t>(layer + 2, g.n_layers);
+            const int64_t ahead = std::min<int64_t>(layer + 2, n_visits_);
             const size_t want = (size_t) pf_f_seq_start[(size_t) ahead];
             if (!pf_issue(pf_f_free_copy_ ? std::min(want, pf_k_issued + (size_t) 2048)
                                           : std::min(want, pf_k_consumed + (size_t) pf_fring_slots_))) return false;
@@ -3373,7 +3503,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             size_t k = (size_t) pf_f_seq_start[(size_t) layer];
             const size_t per = std::max<size_t>(1, (size_t) pf_fring_slots_ / 3);
             const int per_launch = strata::prefill::fused::kMaxBatch;
-            const int32_t lbase = (int32_t) (layer * NE);
+            const int32_t lbase = (int32_t) (phys * NE);
             for (int32_t e = 0; e < NE; ) {
                 strata::prefill::fused::Batch b;
                 b.e0 = e;
@@ -3385,7 +3515,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                            (k % (size_t) pf_fring_slots_) * pf_slot_bytes_;
                         ++k;
                     } else {                        // not streamed: resident, read in place at its device slot
-                        const int32_t slot = res_.empty() ? -1 : res_[(size_t) layer * NE + (size_t) e];
+                        const int32_t slot = res_.empty() ? -1 : res_[(size_t) phys * NE + (size_t) e];
                         if (slot < 0) { err = "bulk: the fused blob stream lost an expert"; return false; }
                         b.blob[e - b.e0] = (const uint8_t*) model_->experts().device_slot((size_t) slot);
                         ++pf_f_resident_;
@@ -3449,6 +3579,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             err = "bulk: the shared expert could not join"; return false;
         }
         sk::native_moe_combine_multi(p.parts, p.w, p.shared, p.bo, N, K, (int) n, (void*) s);
+        if (lora_active && lora_->has_moe(phys)) {
+            if (!lora_k::moe_post_route_f32(p.mixed, p.ids, p.w, p.bo, p.lora_moe_tmp,
+                                            lora_->moe_descs_dev(), row_lora_v, (int) n, (int) N, (int) K,
+                                            lora_->max_rank(), (int) lora_->moe_adapter_stride(), (int) phys,
+                                            /*accumulate_into_out=*/true, (void*) s)) {
+                err = "bulk: post-routing MoE LoRA launch failed";
+                return false;
+            }
+        }
         if (pf_dbg_) pf_ck("combine");
         nan_scan(layer, "parts", p.parts, (size_t) n * K * N);
         nan_scan(layer, "ffn out", p.bo, (size_t) n * N);
@@ -3487,7 +3626,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 }
             }
         }
-        if (layer + 1 == g.n_layers) {
+        if (layer + 1 == n_visits_) {
             if (has_hc) {
                 sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
                 if (pf_dbg_) pf_ck("gr_write");
@@ -3515,13 +3654,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     // §334-C1 Step 3: the census lags the pass by three layers, so the last three layers' routing is noted here -
     // their readbacks landed long ago and the tier's census stays complete.
     if (pf_fring_slots_ > 0) {
-        for (int64_t l = std::max<int64_t>(0, g.n_layers - 3); l < g.n_layers; ++l) {
+        for (int64_t l = std::max<int64_t>(0, n_visits_ - 3); l < n_visits_; ++l) {
             const int pb = (int) (l & 3);
             if (cudaEventSynchronize(pf_ev_pub[pb]) != cudaSuccess) {
                 err = "bulk: the fused publish event failed"; return false;
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            res_svc_.note((int) l, pf_h_ids[pb], n * K);
+            res_svc_.note((int) visit_phys_[(size_t) l], pf_h_ids[pb], n * K);
         }
     }
 

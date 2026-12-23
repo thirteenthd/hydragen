@@ -14,6 +14,7 @@
 #pragma once
 
 #include "hydragen/arch_adapter.hpp"
+#include "hydragen/layer_schedule.hpp"
 #include "hydragen/vram_pool.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -58,7 +59,8 @@ struct KvPageGeometry {
     /// M10-A: whether component `c` is present for this model family (false for kCompIdx when !has_indexer).
     bool comp_active(int c) const { return c >= 0 && c < kCompCount && comp_stride[c] > 0; }
 
-    static KvPageGeometry for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err);
+    static KvPageGeometry for_model(const strata::core::ModelGeometry& g, int64_t page_tokens, std::string& err,
+                                    const ILayerSchedule* sched = nullptr);
     /// M10-A: construct directly from an IModelArchAdapter's declarative KvPageSpec (supports has_indexer == false).
     static KvPageGeometry from_spec(const KvPageSpec& spec, std::string& err);
     /// Bytes of KV+indexer one token costs across all QSA layers (the accounting the gates quote).
@@ -176,7 +178,8 @@ public:
     /// ones.  `out_pages[i]` is the page and `out_keys[i]` the content key it was claimed under; handing both to
     /// `release` is what gives the page back.
     AttachResult attach_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
-                               std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys);
+                               std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys,
+                               uint64_t root_seed = 0);
 
     /// The longest prefix this index already holds: walk the token pages from the start, stop at the first page
     /// with no mapped page, and claim (refcount++) every page hit.  out_pages is interleaved per QSA layer
@@ -188,7 +191,8 @@ public:
     /// page for every miss, which is right when the sequence is being grown and wrong when the question is
     /// "how much of this prompt is already here?".
     int64_t lookup_prefix(PagedKvPool& pool, const std::vector<int32_t>& tokens, int64_t upto,
-                          std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys);
+                          std::vector<PageId>& out_pages, std::vector<uint64_t>& out_keys,
+                          uint64_t root_seed = 0);
     /// Page seal: a stream finished a full page of tokens.  If an identical (parent, tokens) page exists, rebind
     /// to it and free the duplicate; otherwise claim this page under the key.  Returns the page now owning the
     /// content and sets `deduped` when the caller's page was returned to the pool.
@@ -232,7 +236,8 @@ struct StreamStateBytes {
     int64_t ple_bytes = 0;              ///< the PLE history window (FP32)
     bool gdn_bf16 = true;               ///< §308: bf16 default; fp32 = the oracle/debug mode
     int64_t total = 0;
-    static StreamStateBytes for_model(const strata::core::ModelGeometry& g, bool gdn_bf16 = true);
+    static StreamStateBytes for_model(const strata::core::ModelGeometry& g, bool gdn_bf16 = true,
+                                      const ILayerSchedule* sched = nullptr);
     /// M10-A: construct directly from an IModelArchAdapter's StreamStateSpec (supports total == 0).
     static StreamStateBytes from_spec(const RuntimeGeometry& rg, const StreamStateSpec& spec);
 };
@@ -247,7 +252,8 @@ public:
         int64_t chunks = 0;
     };
 
-    bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16 = true);
+    bool open(const strata::core::ModelGeometry& g, VramPool& pool, std::string& err, bool gdn_bf16 = true,
+              const ILayerSchedule* sched = nullptr);
     /// M10-A: open directly from RuntimeGeometry + StreamStateSpec (supports total_bytes == 0 with 0 VRAM).
     bool open(const RuntimeGeometry& rg, const StreamStateSpec& spec, VramPool& pool, std::string& err);
     int64_t close();                                   ///< returns the number of still-active handles
