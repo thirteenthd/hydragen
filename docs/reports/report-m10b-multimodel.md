@@ -1,7 +1,7 @@
 # HydraGen v0.3.0 — Stage M10-B Multi-Model Execution Report (`M10-B1` + `M10-B2`)
 
 - **Branch:** `feat/m10b-multimodel-v030` (cut from `origin/main @ 6fc4060b60d32f2eddbb9cb833ccebac1888ee0a` after `M10-A` `--no-ff` merge)
-- **Status:** Phase 1 Offline Implementation + Windows `W1-Rel` + Local RTX 3090 `--unit` + Python Gates **COMPLETE (HOLD for Architect line-by-line review before Phase 2 live `ms01` T=16 verification)**
+- **Status:** Phase 1 Offline + Phase 2 Live `ms01` `T=16` Verification (Stages 1–4 across `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, and real published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`) **COMPLETE — FULL PASS (HOLD for Architect final `--no-ff` merge GO)**
 - **Zero-Disruption Compliance:** ZERO `ms01` GPU/build/service touches during Phase 1 (`hydragen.service` stopped & untouched at `v0.2.2 @ 00746f0b`); local Windows `:8080` untouched.
 
 ---
@@ -90,9 +90,80 @@ Verified via `git diff origin/main -- ...` (0 bytes diff):
 
 ---
 
-## 4. Phase 2 Plan (Pending Architect Review GO — Not Yet Started)
-Once Architect approves this Phase 1 diff line-by-line:
-1. Build ONE canonical Linux `T=16` binary on `ms01` (`/var/tmp/hydragen-m10b/build-m10b-tests`, `-DSTRATA_WINDOW_MAX_T=16` asserted per `§528`, read-only `260.00 W` clamp & boot-id verified).
-2. Run Gate 1 (`ctest`, exact `{cuda_spill_guard, ple_parity}` + `hydragen_v2_core_test --unit` r1=r2=0 rep-diff 0 including `[m10 multimodel_exec]`).
-3. Run Gate 2 (`Qwen3.8-Flash-Next` default-ON `8/8` exact vs `8c14097c`/`5994c3dc` proving `0.000e+00` zero-drift + `<= 1%` perf delta).
-4. Run live `Qwen3.6-35B-A3B` Direct GGUF end-to-end smoke + parity + `C=4` Ping-Pong + `BasinKV` + `StateIO` verification on `ms01` (if real `Qwen3.6-35B-A3B` GGUF is present on `ms01` or via canonical smoke).
+## 4. Phase 2 Live `ms01` `T=16` Verification Receipts (Stages 1–4 — FULL PASS)
+
+### 4.1 Rig Provenance & Single Frozen Binary Pins (`c50ef7b4`)
+- **Host / GPU / Boot ID:** `modelserver01.chung.lan` (RTX 3080 Ti 12 GB `sm_86`, CUDA `13.1.115`, GCC `15.2.0`), `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001` (unchanged across entire Phase 2).
+- **Power Clamp (read-only):** `260.00 W` / `enforced=260.00 W`, `gpu-management.service=active` (zero `-pl` / `-lgc` calls).
+- **Production Service:** `/home/thirteenthd/hydragen` untouched at `v0.2.2 @ 00746f0b`, `hydragen.service=inactive`.
+- **Env & Build Hygiene:** `STRATA_WINDOW_MAX_T:STRING=16` asserted in `CMakeCache.txt`; `HYDRAGEN_V2_RES_VERIFY` and `HG_RES_VERIFY` explicitly unset on every boot; `/var/tmp/bench.lock` held and released cleanly (`LOCK_FREE`, `0` GPU processes at close).
+- **Surgical Phase 2 Fix (`c50ef7b4`, 1 file `hydragen_serve.cpp` `+11/-3`):** Stage 3A caught `bc.shared_ple` passing an unopened `PleTable*` to `hook_b` when booting a `qwen4exp` model without a PLE shard under default-ON `Ping-Pong`, plus an early-exit `return 3;` before `E.state_io.close()`. Fixed by guarding `bc.shared_ple = (E.hook.ple_table() && E.hook.ple_table()->is_open()) ? E.hook.ple_table() : nullptr;` and adding `fail_pp` clean teardown.
+  - **Windows `W1-Rel` (`c50ef7b4`):** `hydragen_serve.exe` `BUILD_RC=0`, `0` warnings, `0` `nvcuda.dll`, `0` `strata_engine`, MD5 `FA45E95FDAAE7F7CE2ECB6A22B08D48D`, SHA256 `289F37D2EBF8E4D19D9E056C1F012D924FB2A95BD950F5D1A5491498C5FDD3AB`.
+  - **Linux `ms01` `T=16` (`c50ef7b4`, canonical frozen binary):**
+    - `hydragen_serve`: MD5 **`78e7baafdcb65e064b4022de41e987e6`**, SHA256 **`9d7cb394cd6a0a67ba078ac33c8757080ddfbc0586a109b2e010b5c4cb42909b`** (`0` warnings in `hydragen_serve.cpp`; asserted `md5_before == md5_after` around every Stage 3, Gate 2, and Stage 4A re-anchor boot).
+    - `hydragen_v2_core_test` (unchanged between `63d4299e` and `c50ef7b4`): MD5 **`7a1d18ac4cda2e3db867c83b0e9859b5`**, SHA256 `0e8f5c4fbaa759787322189c579560c40729e4904c418f586913d9f98e8d7cdc`.
+    - Pre-fix `63d4299e` `hydragen_serve` (Stage 1 G2, Stage 2 perf, Stage 4 full 4A/4B/4C): MD5 `80429bd6be49b9d19c3820e796f6326a`.
+
+### 4.2 Stage 1 — Gate 1 + `2x --unit` + Gate 2 `8/8` (`Qwen3.8-Flash-Next`)
+- **Gate 1 (`tools/gate1_run.sh --base-ref 6fc4060b`):** **`G1_RC=0` (`GATE1 PASS`)**, `registered=280` (`gpu=118`, `cpu=162`, `slow_kernel=16` auto-triggered via modified kernel files, `unlabeled=0`, `passA=668s`, `passB=90s`), exact failing set `{cuda_spill_guard, ple_parity}`. Verified `prefill_fused_q36_test` (`34.52s`), `prefill_fused_q36_test_hostblobs` (`1.72s`), and `hydragen_v2_core_unit` (`9.46s`) all **Passed**.
+- **`2x hydragen_v2_core_test --unit`:** `r1 == r2 == 0`, **`RAW_DIFF_LINES=0`**, **`NORM_DIFF_LINES=0`**:
+  - `qwen36_35b_a3b`: `CPU-ref max_rl2=0.0205 min_cos=0.999791 greedy=7/8 bulk_rl2=0.0113 graphs cap=1 rep=32 PASS`
+  - `qwen4_35b_a3b`: `CPU-ref max_rl2=0.0081 min_cos=0.999967 greedy=8/8 bulk_rl2=0.0104 graphs cap=1 rep=32 PASS`
+- **Gate 2 `8/8` (`Qwen3.8-Flash-Next`, default-ON, verified on `63d4299e` AND re-anchored on `c50ef7b4` MD5 `78e7baaf`):** **`G2-VERDICT: PASS (8/8)`**, exact full 64-hex banks (`0.000e+00` zero-drift):
+  - `x_pin-r1/r2`, `l_pin-r1/r2`: `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d`
+  - `x_up-r1/r2`, `l_up-r1/r2`: `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae`
+  - All 8 arms: `nan=0`, `leaks=0`, `refused=0`, `clearing=0`, `spin_wait_nodes=0`, `repatch_failures=0`, `md5_before == md5_after`.
+
+### 4.3 Stage 2 — `Qwen3.8-Flash-Next` Zero-Tax Performance (`<= 1%` vs `M10-A` `6fc4060b`)
+| Metric (3-rep median) | `M10-A` (`6fc4060b`) | `M10-B` (`63d4299e`) | Delta | Verdict |
+|---|---:|---:|---:|---|
+| `READY` wall (`s`) | 22.01 | 22.01 | `0.00 s` | PASS |
+| `PRIME` (`16,763` tok) `prefill_tps` | 2,202.30 | 2,197.90 | **`-0.20%`** | PASS (`<= 1%`) |
+| `PRIME` (`16,763` tok) `ttft_ms` | 7,611.70 | 7,626.70 | **`+0.20%`** | PASS (`<= 1%`) |
+| `C=1` raw decode `dec_tps` | 47.39 | 47.65 | **`+0.55%`** | PASS |
+| `C=1` raw decode `wall_tps` | 43.87 | 44.10 | **`+0.52%`** | PASS |
+| `C=4` concurrent `fleet_tps` | 66.50 | 66.34 | **`-0.24%`** | PASS (`<= 1%`) |
+| `C=4` `med_stream_dec_tps` | 18.79 | 18.79 | **`+0.00%`** | PASS |
+
+- `graph: active_keys=3 captures=3 replays=76032 repatch_failures=0 eager_fallbacks=0 spin_wait_nodes=0` · `census: refused=0 split_violations=0 leaks=0`.
+
+### 4.4 Stage 3 — Live Full-Topology `Qwen4-35B-A3B` (`40 = 30 GDN + 10 QSA`, `256` Experts Top-8, `c50ef7b4` MD5 `78e7baaf`)
+- **Stage 3A (Direct `--gguf`, `Ping-Pong ON`, live `ExpertCache`):**
+  - `READY in 10.01 s` (`bc.shared_ple=nullptr`, `expert_cache_mib=7830`, dynamic `ResidencyService` warm-up `hit=139,489 / look=238,080 = 58.59%`, `plan_rejects=0`).
+  - `C=1` greedy x2: exact self-repro (`exact=True`, `ct=32`, `wall=2.069s / 1.170s`).
+  - `C=4` concurrent `Ping-Pong`: `4/4` HTTP 200 (`cts=[32, 32, 32, 32]`, `wall=5.057s`, `graph_b_captures=1`, `graph_b_replays=40`, `graph_b_spin=0`, `graph_b_repatch_fail=0`).
+  - `>24K` `BasinKV` spill (`pt=27,739`, `ct=16`, `wall=7.871s`): `pages_spilled=177`, `bytes_d2h_mib=121.0`, `ckpt_refused=0`, `leaks=0`.
+  - Exit census: `repatch_failures=0`, `spin_wait_nodes=0`, `split_violations=0`, `leaks=0` across all pools.
+- **Stage 3B (`use_hits=1` GPU `ExpertCache` vs `use_hits=0` `--no-hits` CPU `ExpertPool` @ `(2048, 512, top-8)`):**
+  - `s3b-hits`: `hit=73,573 / look=146,880 (50.09%)`, `35.08 ms/window`, `leaks=0`.
+  - `s3b-nohits`: `hit=0 / look=0 (0.00%)`, `75.28 ms/window`, `leaks=0`.
+  - **Result:** **`EXACT_TIDS=True`**, **`EXACT_TLINES=True`**, `16/16` identical token IDs (`[98, 1, 255, 443, 218, 329, 193, 171, 281, 126, 452, 210, 471, 144, 367, 496]`) at **2.15x** speedup on GPU hits!
+- Temporary `synth_q4lite_40L_256E.gguf` deleted immediately after Stage 3 (`/` back to `49G` free / `48%`).
+
+### 4.5 Stage 4 — Live Real Published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`qwen35moe`, Direct `--gguf` Only)
+- **Artifact:** `/home/thirteenthd/.models_backup/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, rev `5bc3e238d916f48a861bac2f8a1990a0e9b7e98d`, `22,853,663,008 B`, `41 - 1 = 40` trunk layers, `blk.40.*` MTP skipped, embedded GGUF tokenizer `248,320` vocab + `8,057`-char chat template, zero `--pack`).
+- **Stage 4A — Reference Parity vs `/home/thirteenthd/llama.cpp/build/bin/llama-completion` (CPU `-t 11 --temp 0 --top-k 1 -s 0 -n 64`, identical Jinja-rendered prompts, verified on `63d4299e` AND re-anchored on `c50ef7b4` MD5 `78e7baaf`):**
+  - **5/5 EXACT BYTE-FOR-BYTE & TOKEN-FOR-TOKEN MATCH (`186/186` prompt tokens exact, `152/152` generated tokens exact, `543/543` chars exact):**
+
+| Prompt | Prompt Toks (`HG == LL`) | `EXACT_STR` | `char_lcp` | `tok_lcp` | Verbatim Completion (identical on HydraGen & `llama.cpp`) |
+|---|---:|---|---:|---:|---|
+| `factual` | `30 == 30` | **True** | `69/69` | `15/15` | `The capital of France is Paris, and the Seine River flows through it.` |
+| `math` | `33 == 33` | **True** | `228/228` | `64/64` | `To compute the value of $37 \times 48 + 19$, we will follow the order of operations (PEMDAS/BODMAS), which requires performing multiplication before addition.\n\n### Step 1: Compute $37 \times 48$\n\nWe can break this down using the` |
+| `code` | `32 == 32` | **True** | `231/231` | `64/64` | ```` ```python\ndef is_prime(n):\n    """\n    Returns True if n is a prime number, False otherwise.\n    \n    A prime number is a natural number greater than 1 that has no positive\n    divisors other than 1 and itself.\n    """\n    if n < 2 ```` |
+| `reasoning` | `44 == 44` | **True** | `5/5` | `2/2` | ` Yes.` |
+| `multiturn` | `47 == 47` | **True** | `10/10` | `7/7` | `AMBER-7429` |
+
+- **Stage 4B — `C=1` & `C=4` Concurrent Serving (`Ping-Pong`, `shared_ple=nullptr`) & Throughput Census:**
+  - `READY`: **`10.01 s`**
+  - `PRIME` (`14,738` tok, 3-rep median): **`2,633.9 tok/s`** (`ttft = 5,595.4 ms`; reps `2,630.9 / 2,633.9 / 2,635.1`)
+  - `C=1` raw decode (`128` tok, `ignore_eos=true`, 3-rep median): **`98.16 dec_tps`** / **`92.35 wall_tps`** (`~8.3x` CPU `llama.cpp` `11.8 tok/s`)
+  - `C=4` concurrent (`Ping-Pong`, `4x128` tok, 2-rep median): **`157.12 fleet_tps`** / **`46.99 med_stream_dec_tps`** (`graph_b_captures=1`, `graph_b_replays=9,040`, `graph_b_spin=0`, `graph_b_repatch_fail=0`)
+  - Dynamic `ExpertCache` (`7,973 MiB` VRAM tier, zero `--expert-profile`): warmed dynamically to **`85.92%` overall hit rate** (`490,205 / 570,560`, `plan_rejects=0`).
+- **Stage 4C — `37.6K` `BasinKV` Spill + Needle (`NEEDLE-M10B-Q36-9184` ~tok 500) + Warm Follow-Up (`B1`+`B2`+`F5` + Dense GQA `HOST=true`):**
+  - **6/6 `FOUND=True` (`NEEDLE-M10B-Q36-9184` exact):**
+    - Turn 1 cold (`pt=37,641`, `cached=0`): **`FOUND=True`**, `wall=27.208s`
+    - Turn 2 warm (`pt=37,638`, **`cached=35,840`**): **`FOUND=True`**, **`wall=3.303s` (`8.2x` speedup)**
+    - `C=4` shared-prefix wave (`pt=37,646–37,649`, **`cached=35,840` on all 4**): **`4/4 FOUND=True`**, `wall=13.571s`
+  - `BasinKV` exit census: `streams_spilled=1`, `pages_spilled=332`, `bytes_d2h_mib=214.0`, `peak_vram_kv_mib=165.0`, `peak_host_kv_mib=214.0`, `hits=140`, `dup_avoided=140`, `ckpt_refused=0`, `copy_fails=0`, `leaks=0`.
+  - Overall exit census: `graph replays=35,880 repatch_failures=0 eager_fallbacks=0 spin_wait_nodes=0`, `state_io checksum_fails=0 leaks=0`, `census refused=0 split_violations=0 leaks=0`.
+
