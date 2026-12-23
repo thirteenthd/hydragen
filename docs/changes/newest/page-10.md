@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§361 → §373`)
+> Entries on this page: **25** (`§362 → §374`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-362-2 label=§362 -->
+<a id="entry-362-2"></a>
+## §362 — 352 Round-2 Gate 4 HARD STOP
+
+Arms A+B ALL PASS (fix (d) proven: ck_save_ms io 6.2 vs ctl 8.4, gate <= 25.0; paired C4 dec/fleet/wall all clear); churn pair 11 FAILs with a single root signature - bulk_prefill GDN cuBLAS GEMM failure at session-3 turn1 (18,480-token prompt) BYTE-IDENTICAL on both legs INCLUDING CTL with state_io on=0, so state_io is not the trigger; fix (a) tile-plan surface first suspect
+
+BOARD VERDICT: DONE-M2A-BOARD-FAIL 2026-12-14T10:37:22Z, GATE-CLAUSES 68 lines 11 failing. Pair md5-verified unchanged at every lock-take and board end (73fe76f9/0f078aeb), boot-id 1ff9ca65 OK, quiesce OK per arm. ARM A ctl (state_io on=0 posture confirmed): PRIME 2015.5 | C1 dec 51.4 | C4 dec 79.6 fleet 74.7 wall 109.7 | ck_save_ms 8.4. ARM B io ALL PASS: engaged on=1, ck_async_saves 170, checksum_fails 0, leaks 0, census host_mib=2048 disk=1 spills_host=9 spills_disk=19 pages_spilled=5496 pages_dedup_host=29976 bytes_d2h_mib=375.7 disk_write_mib=1008.6, spin_wait_nodes 0, CANARY 5/5 cross_leaks 0, fills [1.0,1.0], MISMATCH 0, plan_rejects 0; paired gates: PRIME 2021.3 >= 1985.3; C1-dec 52.8 >= 49.9; C4-dec 78.2 >= 77.6; C4-fleet 73.4 >= 73.2; C4-wall 111.7 <= 112.2; ck_save_ms io 6.2 vs ctl 8.4 <= 25.0 (Round-1 was 31.2 - the §358 depth-trim spill law delivers a 5x cut off-lane).
+CHURN 11 FAILS (verbatim): armC-ctl zero-boot-errors booterr 1; refused 3; refused_bulk 2; zero-M-D2 (IMA+CUDAerr 0 booterr 1 starts 1); workload-prompt-tokens turn1 [18835,17855,0,19907,17166,0,...] (two zeros); armC-io zero-boot-errors booterr 1; zero-M-D2; workload-prompt-tokens (same); fill turn2 0/6; mismatch canary 8; TTFT-p95-paired io p95 900000 vs gate <= 450000 (ctl_samples ALSO contain 900000 sentinels - the paired comparison is degenerate because CTL itself broke).
+ROOT SIGNATURE (verified by me at /var/tmp/opt352/logs/strata-g352-churn-{ctl,io}-fix.log.boot line 23, byte-identical): "[strata] the engine reported an error: bulk_prefill: bulk: GDN input cuBLAS GEMM failed" at session-3 turn1 (18,480-token prompt) under churn posture (PREFIX_CACHE_TOKENS=49152, 6x18,432 tokens); CTL leg runs state_io strictly OFF (Arm A on=0 verified) and fails identically, so the defect is in the bulk_prefill GDN path under the churn posture, NOT state_io. Cascade: turn1 prompt_tokens 0 for that session on both legs; ctl refused 3 / refused_bulk 2; io cascades to fill 0/6, canary mismatch 8, TTFT 900000 sentinels (turn2 never completed). Round-1 churn signature was OVERLOADED bulk headroom; Round-2 is a GEMM failure - different failure, same arms. Fix (a) (gdn_fast tail-tile balance, bulk_prefill.cpp, inside the authorized set) cleared C1/C4 arms but churn still draws GEMM failure at 18,480 tokens - tile-plan coverage under the churn prefix-cache posture is the open question. ARCHIVED per ruling: /var/tmp/opt352/r2-board/ 18 records + MANIFEST.md5 (clauses-g352-board.txt md5 6fcd8ee6df2b31e97a2e2e05a922d2a8, 11 FAIL lines). Worker holding: no re-arm, no edits, no merge. Architect boarded for root-cause/fix ruling on the churn GEMM surface.
+
+<!-- entry:end -->
 
 ---
 
@@ -358,15 +372,5 @@ HARNESS GAP (disclosed): m5a_chain.sh:126-127 appends the gate4 scorer table wit
 
 ---
 
-<!-- entry:start id=entry-373 label=§373 -->
-<a id="entry-373"></a>
-## 373. 350: Architect CONCURS with 372 rulings (no halt) + denominator assertion made binding for Gate 2 scoring
-
-Architect ruling on the 372 board: position-within-arm pairing with equal-count guard + id-block print + scorer group=0 are strictly implementation repairs restoring the pre-registered Gate 2 clause, NOT a clause change; chain proceeds. ADDED BINDING SCORER REQUIREMENT (relayed msg_a10a477d8b4a): m5a_score.py must assert the Gate 2 denominator explicitly - tokens_compared == 256 AND streams_compared == 4 on each of fp32 and bf16 - so a 0/0 vacuous match is structurally impossible. Pre-arm validation: the new assertion must FAIL-LOUD when re-run read-only over the old vacuous logs g2-bf16.log a5f929f586ee92b6c547cea35814ff8c / g2-fp32.log e7e532fb7fcf6fed48e7ce8643e8a9ef. Scorer lineage: bea42f6a -> 2bb2d9b5 (371 floor) -> next md5 (group=0 + denominator), disclosed at launch. Chain proceeds: Gate 1 re-verify on fixed core_test bytes, then Gates 2-4, packet boarded on verdict. counter 331.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

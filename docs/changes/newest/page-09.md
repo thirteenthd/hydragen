@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§386 → §362`)
+> Entries on this page: **25** (`§387 → §363`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-387-2 label=§387 -->
+<a id="entry-387-2"></a>
+## §387 — 353 Round-4 board 58/61 with a NEW single-event failure
+
+one bulk-headroom refusal zeroed one wave-4 stream on the bk arm, truncating the C4 fleet/dec numerators and killing one canary; wall PASSED, needle all green; refusal is pre-existing §349 admission control, basin inert on that arm
+
+ROUND-4 GATES ALL GREEN first (verbatim): GATE1 PASS 11:52:04Z (same two known flakers), GATE3CORE 0 clauses=0 11:56:35Z, BUILDCTL no-op C10 banked-match 1/1 11:57:38Z (no drift branch needed), PARITY 12:07:12Z pinned trio all 8c14097c925655ef and unset trio all 5994c3dc0af604fc byte-identical ctl==cand0==cand1 (third reproduction) on pair 8be1b241/4d5e2743 at 0437846b.
+BOARD 12:08:05-12:30:13Z: DONE-M2B-BOARD-FAIL clause-fails=3 scorer-crash=0. FAIL armB-bk canary CANARY 4/5 (gate 5/5); FAIL C4-dec-paired 75.5 vs >= 0.97*78.3=76.0; FAIL C4-fleet-paired 70.8 vs >= 73.5-1.5=72.0. C4-wall PASSED bk 108.4 vs ctl 111.5. Needle arm all green: peak_vram_kv_mib=210, 12/12, 128K FOUND 123,082 tokens, expert_slots 3792.
+SINGLE ROOT EVENT (worker forensics, verbatim from strata-g353r1-bk-fix.log.boot): wave-4 stream c4_a0 turn 4: coalesce merged 2 waiting prompts (46,900 tokens) with the request's 23,553 into one bulk pass, engine refused OVERLOADED bulk headroom (free=227MiB need=436MiB), done: 0 tokens in 5 s. Counters bk refused=1 admit_refused_bulk=1 vs ctl 0/0. Trace: c4_a0 turn 4 completion_tokens 0, canary AGENT_CANARY_c4_a0_0534 lost, error None. The refusal path is the pre-existing §349 M3-3 P3 structured bulk-headroom refusal (hydragen_v2_serve.cpp:2159/:2237), untouched by the Option D patch.
+ARITHMETIC, not rate loss: fleet = comp/wall exactly: bk 7680/108.4=70.85 (512 tokens lost = one stream), ctl 8192/111.5=73.47. bk wall FASTER and per-stream decode HIGHER (23.1 vs 22.5). At bk's own rate with the stream intact: fleet 8192/108.4=75.6 vs bar 72.0, dec 75.5*8192/7680=80.5 vs bar 76.0 - both would clear. Mechanism check: basin on=1 but streams_spilled=0 pages_spilled=0, graph census bk captures=3==active_keys (upgrade never fired) nodes=4156 == ctl; the patch was inert on this arm exactly as designed.
+CROSS-RUN: Round-3 board archive has ZERO zero-token requests, comp_sum 10240 both arms - the refusal is new in THIS run, a coalescing coincidence (70,453-token merged pass vs 227 MiB free), not a standing bench shape. ctl refused 0 / bk refused 1 = within-run timing luck, not a patch property.
+FULL-ARM CORRECTION (supersedes the mechanism in my §386-adjacent ruling mail): the parity full arm runs env={} basin OFF, graph census byte-identical ctl vs cand (captures=1, no upgrade), digest move c9f9a30b -> 3ed1fef7 is expert-residency drift (swaps 14487 vs 14491 within-run unpinned) inside the §366 comparator boot-oscillation range. Full arm is NOT a parity signal in either direction; binding evidence stays the pinned/unset trios. Making the full arm deterministic would need the binding arms' env pins - harness change, unrulled, not taken.
+DECISION POINTS banked unexecuted: (A) bench nondeterminism, re-arm once (one more boot against don't-tax); (B) accept FAILs, block merge; (C) price the admission/headroom interaction with the Architect (70k-token coalesced pass vs 227 MiB free is a real question independent of §353). Board verdict is a gate matter: Architect boarded. Records: clauses 2ccec2b3..., table bcfc5bb8..., archive-r16-board-fail-20261215T124336Z 57/57.
+
+<!-- entry:end -->
 
 ---
 
@@ -368,19 +386,5 @@ PROCESS NOTE: my read-only root-cause *** order (msg_6f0242b022c8) was supersede
 
 ---
 
-<!-- entry:start id=entry-362-2 label=§362 -->
-<a id="entry-362-2"></a>
-## §362 — 352 Round-2 Gate 4 HARD STOP
-
-Arms A+B ALL PASS (fix (d) proven: ck_save_ms io 6.2 vs ctl 8.4, gate <= 25.0; paired C4 dec/fleet/wall all clear); churn pair 11 FAILs with a single root signature - bulk_prefill GDN cuBLAS GEMM failure at session-3 turn1 (18,480-token prompt) BYTE-IDENTICAL on both legs INCLUDING CTL with state_io on=0, so state_io is not the trigger; fix (a) tile-plan surface first suspect
-
-BOARD VERDICT: DONE-M2A-BOARD-FAIL 2026-12-14T10:37:22Z, GATE-CLAUSES 68 lines 11 failing. Pair md5-verified unchanged at every lock-take and board end (73fe76f9/0f078aeb), boot-id 1ff9ca65 OK, quiesce OK per arm. ARM A ctl (state_io on=0 posture confirmed): PRIME 2015.5 | C1 dec 51.4 | C4 dec 79.6 fleet 74.7 wall 109.7 | ck_save_ms 8.4. ARM B io ALL PASS: engaged on=1, ck_async_saves 170, checksum_fails 0, leaks 0, census host_mib=2048 disk=1 spills_host=9 spills_disk=19 pages_spilled=5496 pages_dedup_host=29976 bytes_d2h_mib=375.7 disk_write_mib=1008.6, spin_wait_nodes 0, CANARY 5/5 cross_leaks 0, fills [1.0,1.0], MISMATCH 0, plan_rejects 0; paired gates: PRIME 2021.3 >= 1985.3; C1-dec 52.8 >= 49.9; C4-dec 78.2 >= 77.6; C4-fleet 73.4 >= 73.2; C4-wall 111.7 <= 112.2; ck_save_ms io 6.2 vs ctl 8.4 <= 25.0 (Round-1 was 31.2 - the §358 depth-trim spill law delivers a 5x cut off-lane).
-CHURN 11 FAILS (verbatim): armC-ctl zero-boot-errors booterr 1; refused 3; refused_bulk 2; zero-M-D2 (IMA+CUDAerr 0 booterr 1 starts 1); workload-prompt-tokens turn1 [18835,17855,0,19907,17166,0,...] (two zeros); armC-io zero-boot-errors booterr 1; zero-M-D2; workload-prompt-tokens (same); fill turn2 0/6; mismatch canary 8; TTFT-p95-paired io p95 900000 vs gate <= 450000 (ctl_samples ALSO contain 900000 sentinels - the paired comparison is degenerate because CTL itself broke).
-ROOT SIGNATURE (verified by me at /var/tmp/opt352/logs/strata-g352-churn-{ctl,io}-fix.log.boot line 23, byte-identical): "[strata] the engine reported an error: bulk_prefill: bulk: GDN input cuBLAS GEMM failed" at session-3 turn1 (18,480-token prompt) under churn posture (PREFIX_CACHE_TOKENS=49152, 6x18,432 tokens); CTL leg runs state_io strictly OFF (Arm A on=0 verified) and fails identically, so the defect is in the bulk_prefill GDN path under the churn posture, NOT state_io. Cascade: turn1 prompt_tokens 0 for that session on both legs; ctl refused 3 / refused_bulk 2; io cascades to fill 0/6, canary mismatch 8, TTFT 900000 sentinels (turn2 never completed). Round-1 churn signature was OVERLOADED bulk headroom; Round-2 is a GEMM failure - different failure, same arms. Fix (a) (gdn_fast tail-tile balance, bulk_prefill.cpp, inside the authorized set) cleared C1/C4 arms but churn still draws GEMM failure at 18,480 tokens - tile-plan coverage under the churn prefix-cache posture is the open question. ARCHIVED per ruling: /var/tmp/opt352/r2-board/ 18 records + MANIFEST.md5 (clauses-g352-board.txt md5 6fcd8ee6df2b31e97a2e2e05a922d2a8, 11 FAIL lines). Worker holding: no re-arm, no edits, no merge. Architect boarded for root-cause/fix ruling on the churn GEMM surface.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

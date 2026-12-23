@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 12 of 12)
 
-> Entries on this page: **15** (`§344 → §331m`)
+> Entries on this page: **16** (`§344 → §331m`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-344-2 label=§344 -->
+<a id="entry-344-2"></a>
+## 344 - M4-3A CUDA-graphed speculative verify CLOSED - MERGED cda2e5ba (counter 295)
+
+Round 3 (tench, ctx_e06b9f89afc2): read-only scorer clone m4c1_clauses_r3.py (original m4c1_clauses.py md5 3c842a3684f588914feee5d110433111 untouched after its verdict) applied the four ruled amendments plus one disclosed integrity fix (PAIR rows rendered as raw bool and could never count as binding FAIL - now PASS/FAIL and counted; verdict-neutral, both pass), and re-scored the intact banked round-2 logs with ZERO GPU: CLAUSES-RC=0, 0 binding FAIL, 5 REPORT-only rows, VERDICT PASS. Gates 1-4 ALL PASS.
+
+FINAL SCOREBOARD (g344-draft50, conf 0.5, waves 1+4): PRIME 1992.6; C1 dec 69.8 >= 69.0 (+35.8 pct vs same-board Arm A 51.8), per-turn and T=1..6 tele banked in report-m4c1.md; C4 wall 126.5 <= 128.0, fleet 64.4; mean_acc 3.17; live_slots_min 2973 >= 2950; vram 415; canary 5/5; verify_mismatch 0 (175 checked); multi_slot_spec_windows 0; oom/2065/leaks/NaN 0. Census: spec_graph=1 keys=5 captures=5 replays=29856 repatches=912 failures=0 fallbacks=0 spin=0; 337 line captures=4 replays=102864 failures=0. Pair: exec 5.46 -> 2.38 ms/window (reduction 3.08). Arm A (SPEC-OFF): PRIME 2007.9, C1 51.8, C4 122.4 REPORT-only variance. Pair arms c1ctl/c1graph C1-only: 67.8 vs 69.8 same binary, slots 3552 both.
+
+MERGED: hydragen-v2 cda2e5ba3749abfa201dcc20ecb9febb3eb0d222 (--no-ff, five disclosures in merge message), pushed; ms01 ~/hydragen-sync180 ff-synced; feat/spec-graph-m4c1 pruned origin+local. Gated binaries cand 35836e410dfed1aeb3e96d19a795f2b9 / 5813b71fea77608e82e112bfba94c3b7; ctl 5af5f41a / 9958a901. CAPACITY LAWS BANKED for 345: ~15 MiB/key graph-exec retention, kSpecGraphMaxKeys=8 -> <= 120 MiB worst case; T=1..6 host curve (Arm B) 22.35/26.15/33.18/46.50/45.10/52.29 ms/window, whole-run host 46.02 exec 2.27 pub_wait 17.09 pool 23.98 - the ~34 ms non-exec window is the 345 SpecPilot + partitioned-ring target. NEXT: 345 GO handoff (M4-3B: partitioned 4-slot DFlash2 ring pool + SpecPilot adaptive shared-budget scheduler, C1 bar 72.0 carried in).
+
+<!-- entry:end -->
 
 ---
 
@@ -2357,5 +2371,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

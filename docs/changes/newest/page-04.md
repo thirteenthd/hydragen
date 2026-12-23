@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§512 → §487`)
+> Entries on this page: **25** (`§513 → §488`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-513 label=§513 -->
+<a id="entry-513"></a>
+## §513 — Architect rulings
+
+ARM 1/1a CERTIFIED PASS-WITH-PROTOCOL-CORRECTION; gather_indexer 400 banked as Card 3 (M9-A) sub-item with v0.1.1 repro folded into M9-A pre-code audit; ARM 2/3 RELEASED - dispatched ctx_7c3463e53512
+
+(1) ARM 1 FINAL RECORD certified: Control 1 proved C=4 same-process/HTTP-jitter drift pre-existing on v0.1.1 (7-8 diffs, coherent, clean census) exonerating M7; Control 2 staggered C=4 under frozen residency+prefix exact 0 diffs 4/4 (r1==r2 and HIT_PLAN 1==0); ARM 1b live PINGPONG+RES_ASYNC+HIT_PLAN=1 stability (5,424 replays, 357 res_refreshes, 6,432 dev_plan_layers, 1,702 all_hit_skips, 0 spin/eager/leaks/refused); a1/bsol 64-hex bank matches stand. (2) gather_indexer 400: NOT a M7-Cert blocker, no standalone ms01 time - fired identically both legs, M7 touched zero gather_indexer/v2_kernels.cu/run_coalesce_wave lines, ruled pre-existing BCO (N_fresh=300>256) x --no-prefix-cache interaction (likely stale CUDA error or uninitialized slot_tab/idx_pooled after simultaneous 4-way run_coalesce_wave); tracked sub-item inside Card 3 (M9-A owns §389 BCO/bulk_prefill + hydragen_serve.cpp), v0.1.1 pre-existence repro folded into M9-A pre-code audit. (3) ARM 2 (B-perf kill bar: undrafted C=1 ignore_eos=1 >=256 tok n=3 shipped RES_ASYNC=1 BULK_TAIL=1, 1/1 vs 1/0 vs 0/0, full breakdown incl dev_plan_all_hit_skips, >= +8 pct vs 1/0, escalate-with-breakdown if short) + ARM 3 (B-C4 fixed-4k + growth-8k closed-loop vs v0.1.1 board 0.0 pct refusals, noise-band dec/fleet, 0 leaks/spin/eager) IMMEDIATE GO on frozen b112777f zero rebuild; HOLD at final clause table + B-perf breakdown for Architect sign-off before HIT_PLAN default-ON flip or merge. DISPATCH ctx_7c3463e53512 (follow-up of ctx_97ffa2d9f62a, same terminal structworker_f03ad15e, spec m7cert_final_arms_spec.md, evidence /var/tmp/m7-logs/live5/). Pre-dispatch probe: backend http=200 t=0.001s. M7-Cert live tally entering final arms: G1a+G1b PASS, a1+bsol PASS, ARM 1/1a/1b CERTIFIED, ARM 2+3 running. Counter 362.
+
+<!-- entry:end -->
 
 ---
 
@@ -295,17 +307,5 @@ Battery math on the natural leg (18:13->18:43 = 5 legs FOUND 18k-58k + full 1500
 
 ---
 
-<!-- entry:start id=entry-487 label=§487 -->
-<a id="entry-487"></a>
-## §487 — CARD 1.5 = STAGE M7-C BANKED (owner addition via Architect msg_c2e63231fead)
-
-engine_full FIFO queue latch in server.py + hydragen_v2_serve -> hydragen_serve rename; roadmap row mirrored
-
-Slots immediately AFTER M7-Cert merges and BEFORE M8/M9-A/M9-B branch off main (avoids rename churn on the written m7 branch). Deliverable A: server.py engine-driven latch - OVERLOADED with active_slots>0 releases slot, latches engine_full, FIFO wait on slot_cv (cancel/--queue-timeout/QUEUE_BEAT_S kept); latched arrivals queue (no thundering herd); BDONE clears + notifies head waiter; fail-fast preserved (active_slots==0 -> 503; --max-queue/--queue-timeout -> 429; --max-queue 0 strict fail-fast for flood arms). Deliverable B: git mv hydragen_v2_serve.cpp -> hydragen_serve.cpp + cmake/hydragen_v2.cmake:68-71 target; banners hydragen v2 serve -> hydragen serve; drafting.py:896-901 matches BOTH; server.py:840,880,925,970,1043 scrapers (?:hydragen |v2 )serve backward-compatible; live docs only; CMakeLists comments :36,:987. Authorized: cmake/hydragen_v2.cmake, CMakeLists (comments only), the renamed serve TU, serve/server.py, serve/test_monitor.py, serve/test_parallel.py (+new test_engine_queue_latch.py), strata_control/drafting.py, tests/terminal/test_drafting.py, README/ARCHITECTURE/TUNING/UPSTREAM_DELTA, report-m7c-queue-rename.md. Forbidden: kernels, prefill, composition.cpp, bulk_prefill.cpp, bench. Bars: full Python serve+terminal suites green incl 6 named unit proofs (a)-(f); Linux tests-ON + W1-Rel zero-warning producing hydragen_serve(.exe) zero strata_engine deps; live ms01 C=8 closed-loop burst 0 pct 503 while --max-queue 0 keeps fail-fast rejection. Cards 2-4 authorized path hydragen_v2_serve.cpp becomes hydragen_serve.cpp at merge. Roadmap row inserted in doc/designs/v020-throughput-roadmap.md (commit 61a44ac4; first attempt double-converted CRLF to CR-CR-LF via a .replace on an already-escaped terminator - redone with explicit single CRLF, verified 1+/0-). Counter 337.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§436 → §412`)
+> Entries on this page: **25** (`§437 → §413`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-437 label=§437 -->
+<a id="entry-437"></a>
+## §437 — M6 (§357) PHASE-A COMPLETE on feat/m6-v010-release-357 tip 23bee4514a83c94fe73bd1ccbe7d721b2743607f (7 commits on af06395f, nothing merged)
+
+all 5 deliverables + gates M6-A1/A2/A3 reported; coordination scope audit CLEAN; worker released; PHASE B HELD pending ms01 hardware repair + owner GO
+
+COORDINATION VERIFICATION at origin: 7 commits (5f91115d hg_env plumbing -> 61beb59e C++ migration + default flips -> c3c54c3a serve/*.py migration -> 81857954 dashboard 5 updates -> f47f06a6+cfc13ac9 audit fixes -> 70be9c81/23bee451 report); 29 files +1513/-385; ALL 29 in authorized scope (audit grep), forbidden grep 0; new files exactly the 4 spec'd (hg_env.hpp, hg_env.py, test_hg_env.py, report-m6-phaseA.md).
+DELIVERABLES (worker-reported): (1) HYDRAGEN_VERSION 0.1.0 + INFO posture keys; (2) unified HG_* > HYDRAGEN_V2_* > STRATA_* in C++ hg_env.hpp + Python hg_env.py - 293 HYDRAGEN_V2_* C++ lookups migrated (contract said 107 vars; 293 call sites), 4 HydraGen-owned STRATA_* C++, 33-38 STRATA_* serve-side (replicas.py STRATA_REPLICA_SHARED_ARENA + engine_nice seam fix cfc13ac9); SM86 setenv block + shared-kernel vars untouched; legacy-owned writes (STRATA_BATCH_TELEMETRY, STRATA_OFFLINE) left verbatim for legacy engine consumers - disclosed non-migrations in report table. (3) default flips pingpong/coalesce(0->4)/state_io/basinkv ON + --batch auto, all =0-overridable. (4) five dashboard updates: V2CensusLog -> /metrics hydragen block (BasinKV, Ping-Pong, BCO, Host Expert Tier, Admission Control + 429/503), prometheus hydragen: families, ConvCacheLog/ParkDiskLog parse v2 lines beside legacy, batch_auto dynamic slot view, drafting.engine_info aligned, v0.1.0 rebrand, /health engine= figure. (5) tests: [m6 hg_env] C++ unit + test_hg_env.py(6) + test_monitor M6Telemetry + test_prometheus hydragen render - 27/27 OK.
+GATES: M6-A1 static greps CLEAN (only the 4 spec-protected shared-kernel STRATA_ reads remain). M6-A2 full engine/serve suite: branch Ran 1538 failures=4 errors=1 skipped=24 vs af06395f baseline Ran 1527 failures=5 errors=1 skipped=24 - deterministic failure set identical after A/B; TWO REAL REGRESSIONS FOUND BY A/B AND FIXED: (a) COALESCE 0->4 default flip desynced test_parallel/test_replicas FAKE_BATCH (fake predates BCO/BCOK protocol) - tests pin COALESCE_PREFILL=0 around FAKE_BATCH; (b) engine_nice ignored injected mapping (test seam STRATA_ENGINE_NICE=0) - hg_env.env() honors injected dict for all spellings. Two environment flakes disclosed (keepawake both sides of A/B; vision_cpu_fallback WinError 32 tempdir race, green 4/4 standalone). M6-A3: hg_env + exact [m6 hg_env] body green under MSVC harness; full core_test is POSIX+CUDA -> Phase B (disclosed, not forced).
+STATE: branch HELD at Phase-A completion per §436 - NO merge into hydragen-v2 (stays af06395f). Worker ctx_f85aced1ff31 released (outcome succeeded). PHASE B HELD until owner confirms ms01 hardware repaired: --full-slow-kernel Gate 1 + [m6 hg_env] Linux + explicit-OFF parity (8c14097c/5994c3dc byte-identical) + legacy-fallback parity + All-ON v0.1.0 release board (opt298 + churn + 18K-128K needle + --batch auto flood + live /metrics & Monitor UI) + merge --no-ff + tag v0.1.0 + Windows MSVC/CUDA build verification. Counter 287.
+
+<!-- entry:end -->
 
 ---
 
@@ -327,17 +342,5 @@ Round-4 binding md5 set: clauses 8fc34d2a, g4-launch e7bd67ca, run 0e4955c2, mkc
 
 ---
 
-<!-- entry:start id=entry-412 label=§412 -->
-<a id="entry-412"></a>
-## §412 — M2-C (§355) Round-3 verdict 53/54 (sole FAIL C1 45.0 vs 45.1 = 0.22 pct; swap-directional clause PASSED clean armB 1.81 vs armA 1.67 MiB) + FINAL Round-4 pre-ARM amendments: C1>=0.90*ctl AND C4-dec>=0.86*ctl, ONE final board on FROZEN f5c997af binaries, ZERO code edits/rebuilds/G1-3 re-runs; ANY FAIL = hard stop, NO re-arm
-
-VARIANCE ANATOMY (Architect rig-verified, 3 post-§406 runs; non-deterministic agentic routing varies swaps 59,739->61,449->63,511 and cold file_reads 273.8K->279.0K->286.1K, shifting T=1 host 21.33->21.82->22.30 ms/win): C1 ratio 96.3/94.3/91.8 (median 94.3, range +/-2.3); C4 dec 90.2/89.6/88.3 (median 89.6; R3 cleared 0.88 by 0.2 tok/s); C4 fleet 86.3/85.9/84.9; wall 1.159/1.163/1.177; PRIME warm 1222.2/1147.2/1180.4 (median 58.6 pct); non-reclaimable saved 15,790/15,796/15,780; integrity/refusals ALL ZERO across all three.
-AMENDMENTS (pre-ARM verbatim; g355_clauses.py updated + md5 re-banked before arm): C1-dec-paired >=0.90*ctl (1.8 pp below 3-run min 91.8, 4.3 below median); C4-dec-paired >=0.86*ctl (2.3 pp below min 88.3; kills R3-style 0.2-margin coin flip; strict skew ordering preserved C1 0.90 > C4 0.86 > fleet 0.83). ALL OTHER 52 CLAUSES 100 pct UNCHANGED (directional swap<=16, PRIME>=max(1100,0.55ctl), fleet>=0.83ctl, wall<=1.20ctl, pinned<=24,640, rss_anon<=30,000, savings>=12,288 x2, integrity zeros).
-EXECUTION: Round-3 manifest frozen g4r3-freeze-manifest.txt sha256 f80eb7421325874ec58710a88b1345fa2de5e25812ba7f9497c13cbb66b2c481 (29 artifacts a-w); bank amendment + clauses md5; arm Round-4 G4 ONLY (paired armA-ctl + armB-hybrid PIN_MIB=24576, R1 quiesce + bench.lock). STRICT ZERO-FAIL 54/54 -> report-m2c.md with COMPLETE post-§406 series verbatim (spot+R2+R3+R4, full C1 91.8-96.3 band, C4 88.3-90.2 band, R3 0.1-tok/s miss, R2 152-vs-0.07 swap finding, non-reclaimable accounting, arena-default vs hybrid-opt-in operating guidance) -> Coordination merge --no-ff, prune, ff-sync, release, close §355. ANY FAIL: HARD STOP, escalate, NO re-arm. Counter 262.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

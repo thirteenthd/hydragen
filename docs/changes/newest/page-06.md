@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§461 → §437`)
+> Entries on this page: **25** (`§462 → §438`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-462 label=§462 -->
+<a id="entry-462"></a>
+## §462 — §357-B STAGE 1 COMPLETE + COORD INDEPENDENTLY VERIFIED + ARM GO SENT: M6-B1/B2/B3 GPU gates authorized on rebuilt ms01 (boot 046119cf)
+
+STAGE 1 (worker, HOLD honored): fresh GitHub clone fe0012dc -> /var/tmp/hydragen-m6b, full ninja 395/395 with link lines (ninja-m6b.log). BINARIES: hydragen_v2_serve md5 c6bc5a1d89b3e3697100b57a723e07f5 50,853,776 B SHA256 457be311e216f8e648dc13b1774e2cce9121fd8eeeee954847e7202021624310; hydragen_v2_core_test md5 4be17b4255fb9952fd4d00c479fb9648 51,373,848 B SHA256 d347b779fbee92a4d17f055f55d60c111cad075cd08fb1f1855d3d34618d314f; native_expert_parity md5 bf6fd925ec76f66ec4cf8d868a44ae45. NO comparator built (correct: §461 B2 runs CAND vs banked hashes; surviving /var/tmp/hydragen-m2bctl is 3a5abea0-era, not af06395f, unused). Harness 14 files /var/tmp/opt357b cloned from certified g353/g352/m3b lineage (originals untouched, md5s banked; flood byte-identical to m3b_flood.py d00260d60bf83e96729c446acb95650a); serve wrapper /var/tmp/m6b-serve = straight fe0012dc engine/ copy (server.py 916168d2c18e7caf407debbefabcc865). Full census /var/tmp/m6b-logs/MD5S.txt.
+COORD VERIFICATION (own ssh read, 2026-12-17): boot_id == 046119cf-12b5-4912-9f93-91eb5e55cd34; / has 31G free (>=25 GiB bar); binary + harness md5s re-read on host MATCH the HOLD mail verbatim; no bench.lock, zero hydragen processes; gpu-management.service active. NOTE: nvidia-smi --query-gpu=clocks.min.sm invalid field on this driver - clamp proof per launch = nvidia-smi -q -d POWER,CLOCK capture + service active + 260.00 W power.limit readout.
+RULINGS ON WORKER'S TWO READINGS (both CONFIRMED): (1) B3 zero-feature-env = zero §436 feature switches on either name surface, but frozen opt298 board-rig posture exports kept verbatim (RESIDENCY_EPOCH=32/SWAPS=400 as CLI args, STRATA_ROUTE_PRIOR=0.8, RES_VERIFY=2/STRIDE=32, DECODE_TELE=1 legacy names) -> ~3 deprecation warnings per board arm on stderr, outside any hash stream, B3 has no hash clause. CONDITION: packet must enumerate every env var set per B3 arm and prove none of the five §436 feature names present. (2) flood arm pins BATCH_ARG=auto into engine args - CONFIRMED, tests shipped batch-auto behavior. B2 HARD REQUIREMENTS RE-STATED IN ARM GO: both banked hashes compared at FULL 64-hex (8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d pinned + 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae unset), no prefix matching; each of 4 legs run twice, self-reproduction proven before candidate identity quoted; legacy-arm l=7 deprecation warnings must be enumerated name->count=1. Counter 312.
+
+<!-- entry:end -->
 
 ---
 
@@ -381,20 +393,5 @@ MERGE LAW: only on STRICT ZERO-FAIL across B1+B2+B3 -> merge --no-ff into hydrag
 
 ---
 
-<!-- entry:start id=entry-437 label=§437 -->
-<a id="entry-437"></a>
-## §437 — M6 (§357) PHASE-A COMPLETE on feat/m6-v010-release-357 tip 23bee4514a83c94fe73bd1ccbe7d721b2743607f (7 commits on af06395f, nothing merged)
-
-all 5 deliverables + gates M6-A1/A2/A3 reported; coordination scope audit CLEAN; worker released; PHASE B HELD pending ms01 hardware repair + owner GO
-
-COORDINATION VERIFICATION at origin: 7 commits (5f91115d hg_env plumbing -> 61beb59e C++ migration + default flips -> c3c54c3a serve/*.py migration -> 81857954 dashboard 5 updates -> f47f06a6+cfc13ac9 audit fixes -> 70be9c81/23bee451 report); 29 files +1513/-385; ALL 29 in authorized scope (audit grep), forbidden grep 0; new files exactly the 4 spec'd (hg_env.hpp, hg_env.py, test_hg_env.py, report-m6-phaseA.md).
-DELIVERABLES (worker-reported): (1) HYDRAGEN_VERSION 0.1.0 + INFO posture keys; (2) unified HG_* > HYDRAGEN_V2_* > STRATA_* in C++ hg_env.hpp + Python hg_env.py - 293 HYDRAGEN_V2_* C++ lookups migrated (contract said 107 vars; 293 call sites), 4 HydraGen-owned STRATA_* C++, 33-38 STRATA_* serve-side (replicas.py STRATA_REPLICA_SHARED_ARENA + engine_nice seam fix cfc13ac9); SM86 setenv block + shared-kernel vars untouched; legacy-owned writes (STRATA_BATCH_TELEMETRY, STRATA_OFFLINE) left verbatim for legacy engine consumers - disclosed non-migrations in report table. (3) default flips pingpong/coalesce(0->4)/state_io/basinkv ON + --batch auto, all =0-overridable. (4) five dashboard updates: V2CensusLog -> /metrics hydragen block (BasinKV, Ping-Pong, BCO, Host Expert Tier, Admission Control + 429/503), prometheus hydragen: families, ConvCacheLog/ParkDiskLog parse v2 lines beside legacy, batch_auto dynamic slot view, drafting.engine_info aligned, v0.1.0 rebrand, /health engine= figure. (5) tests: [m6 hg_env] C++ unit + test_hg_env.py(6) + test_monitor M6Telemetry + test_prometheus hydragen render - 27/27 OK.
-GATES: M6-A1 static greps CLEAN (only the 4 spec-protected shared-kernel STRATA_ reads remain). M6-A2 full engine/serve suite: branch Ran 1538 failures=4 errors=1 skipped=24 vs af06395f baseline Ran 1527 failures=5 errors=1 skipped=24 - deterministic failure set identical after A/B; TWO REAL REGRESSIONS FOUND BY A/B AND FIXED: (a) COALESCE 0->4 default flip desynced test_parallel/test_replicas FAKE_BATCH (fake predates BCO/BCOK protocol) - tests pin COALESCE_PREFILL=0 around FAKE_BATCH; (b) engine_nice ignored injected mapping (test seam STRATA_ENGINE_NICE=0) - hg_env.env() honors injected dict for all spellings. Two environment flakes disclosed (keepawake both sides of A/B; vision_cpu_fallback WinError 32 tempdir race, green 4/4 standalone). M6-A3: hg_env + exact [m6 hg_env] body green under MSVC harness; full core_test is POSIX+CUDA -> Phase B (disclosed, not forced).
-STATE: branch HELD at Phase-A completion per §436 - NO merge into hydragen-v2 (stays af06395f). Worker ctx_f85aced1ff31 released (outcome succeeded). PHASE B HELD until owner confirms ms01 hardware repaired: --full-slow-kernel Gate 1 + [m6 hg_env] Linux + explicit-OFF parity (8c14097c/5994c3dc byte-identical) + legacy-fallback parity + All-ON v0.1.0 release board (opt298 + churn + 18K-128K needle + --batch auto flood + live /metrics & Monitor UI) + merge --no-ff + tag v0.1.0 + Windows MSVC/CUDA build verification. Counter 287.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

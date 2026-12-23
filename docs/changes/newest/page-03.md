@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§537 → §513`)
+> Entries on this page: **25** (`§538 → §514`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-538 label=§538 -->
+<a id="entry-538"></a>
+## §538 — SUBSTRATE FINDING (c) + GRADING LAW RATIFIED (Architect msg_658376ab6c31, conditional on HG_RES_ASYNC=0 2-boot control byte-identity; relayed to worke
+
+r msg_e661d4982014): (c) = 'Under shipped HG_RES_ASYNC=1, background residency-swap completion timing varies across boots, shifting which experts execute on GPU CUDA vs CPU AVX2 (different FP accumulation order) and flipping near-tie greedy argmax over >=192-token horizons (3/3 distinct hashes on clean H0 fb97e722). This also retro-explains M8 --draft-vocab's 3/6 hash drift (update M8 S1 exp/ provenance note; do not re-open M8).' GRADING LAW for M9-A + all future pre-registrations: deterministic parity/self-repro legs pin HG_RES_ASYNC=0; performance/serving legs (PRIME, 8K/remainder, TTFT, C=4, flood, 128K BasinKV) keep shipped async=1; 12/12 needle bar = structural pass/fail (needle FOUND per prompt) not byte-identical text under async=1. On control PASS: bank (c) in report + roadmap, B0 PASS, Stages 4-5 straight through, ONE worker_done with full Phase 1 package for Phase 2 GO. Control drifts -> --no-residency fallback -> root-cause hard stop. Counter 387.
+
+<!-- entry:end -->
 
 ---
 
@@ -312,17 +322,5 @@ ARM 2 complete on frozen b112777f (full ceremony, evidence live5/arm2-breakdown.
 
 ---
 
-<!-- entry:start id=entry-513 label=§513 -->
-<a id="entry-513"></a>
-## §513 — Architect rulings
-
-ARM 1/1a CERTIFIED PASS-WITH-PROTOCOL-CORRECTION; gather_indexer 400 banked as Card 3 (M9-A) sub-item with v0.1.1 repro folded into M9-A pre-code audit; ARM 2/3 RELEASED - dispatched ctx_7c3463e53512
-
-(1) ARM 1 FINAL RECORD certified: Control 1 proved C=4 same-process/HTTP-jitter drift pre-existing on v0.1.1 (7-8 diffs, coherent, clean census) exonerating M7; Control 2 staggered C=4 under frozen residency+prefix exact 0 diffs 4/4 (r1==r2 and HIT_PLAN 1==0); ARM 1b live PINGPONG+RES_ASYNC+HIT_PLAN=1 stability (5,424 replays, 357 res_refreshes, 6,432 dev_plan_layers, 1,702 all_hit_skips, 0 spin/eager/leaks/refused); a1/bsol 64-hex bank matches stand. (2) gather_indexer 400: NOT a M7-Cert blocker, no standalone ms01 time - fired identically both legs, M7 touched zero gather_indexer/v2_kernels.cu/run_coalesce_wave lines, ruled pre-existing BCO (N_fresh=300>256) x --no-prefix-cache interaction (likely stale CUDA error or uninitialized slot_tab/idx_pooled after simultaneous 4-way run_coalesce_wave); tracked sub-item inside Card 3 (M9-A owns §389 BCO/bulk_prefill + hydragen_serve.cpp), v0.1.1 pre-existence repro folded into M9-A pre-code audit. (3) ARM 2 (B-perf kill bar: undrafted C=1 ignore_eos=1 >=256 tok n=3 shipped RES_ASYNC=1 BULK_TAIL=1, 1/1 vs 1/0 vs 0/0, full breakdown incl dev_plan_all_hit_skips, >= +8 pct vs 1/0, escalate-with-breakdown if short) + ARM 3 (B-C4 fixed-4k + growth-8k closed-loop vs v0.1.1 board 0.0 pct refusals, noise-band dec/fleet, 0 leaks/spin/eager) IMMEDIATE GO on frozen b112777f zero rebuild; HOLD at final clause table + B-perf breakdown for Architect sign-off before HIT_PLAN default-ON flip or merge. DISPATCH ctx_7c3463e53512 (follow-up of ctx_97ffa2d9f62a, same terminal structworker_f03ad15e, spec m7cert_final_arms_spec.md, evidence /var/tmp/m7-logs/live5/). Pre-dispatch probe: backend http=200 t=0.001s. M7-Cert live tally entering final arms: G1a+G1b PASS, a1+bsol PASS, ARM 1/1a/1b CERTIFIED, ARM 2+3 running. Counter 362.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

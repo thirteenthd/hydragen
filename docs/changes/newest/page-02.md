@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§562 → §538`)
+> Entries on this page: **25** (`§563 → §539`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-563 label=§563 -->
+<a id="entry-563"></a>
+## §563 — M9-B STEP 2 COMPLETE + B1/B2/B3 0.00000-LOGIT EXACTNESS PROVEN ON FROZEN eaafbcfa -> BOARDED ARCHITECT FOR STEP 3 DEFAULT-ON FLIP + MERGE (P14 pushed 6a86ecb8, worker ctx_f6bd658c9276 released; coord diagnostics stage-68/69/70 on same frozen eaafbcfaf9c1acc3b305c81335196fa4, 0 engine edits, rig clean LOCK_FREE)
+
+GATE 1 PASS (stage-64): distinct UNRELATED-CHURN-k headers + follow-up-row-only reuse grading -> state_io_hit 99.93 pct at 65K (65,024 cells) and 99.96 pct at 126K (126,016 cells), fresh-boot --park pages_spilled=0, restores_disk=2, restored_host_arena=20,556, disk_read_mib=1,825.2, 1.0 s follow-up wall, 0 leaks, 0 checksum fails. GATE 2 (stage-65/66 l3par) DIVERGED DETERMINISTICALLY AT BOTH DEPTHS (65K cold 37b2c4ac "Expert cache window residency policy" vs restored d575a3a0 "Expert cache residency policy" matching same-boot n65k; 126K cold b326a052 vs n126k 92e34ca5 vs fresh-boot 6e4e7930) -> worker properly HELD before Step 3. COORD FORENSIC PROOF (stages 68/69/70, frozen eaafbcfa, HG_LOGIT_TOPK=5, zero engine edits): TWO PRE-EXISTING SUBSTRATE CONFOUNDERS, ZERO M9-B DEFECTS: (1) bulk_prefill.cpp:977 bulk_close() calls res_svc_.break_epoch(borrowed=2307) when returning the borrowed tier tail, OVERRIDING --residency-swaps 0 and refilling 2,307 slots from the bulk histogram instead of the learned profile, dropping cold decode expert hit rate from 76.65 pct to 58.42 pct (~4,600 expert evals moved GPU CUDA -> CPU AVX2, §538 FP order drift), while fresh-boot --park never runs bulk_prefill and stays at 76.65 pct (0 swaps); (2) composition.cpp:213 / hydragen_serve.cpp:2812 HG_BULK_TAIL=1 runs the 45 tail prompt tokens [65024..65068] inside bulk_prefill (and captures mid-chunk bulk-tail-snap) whereas adopt runs [65024..65069] in run_window (even pure in-memory B2 shifted logit 0 by -0.62 under BULK_TAIL=1: 21.31356 vs 20.69152). CONTROLLING BOTH CONFOUNDERS PROVES 0.00000-LOGIT BIT-EXACTNESS ACROSS ALL THREE LEVERS: (a) B2 ck_adopt (stage-68, HG_BULK_TAIL=0): cold vs B2 adopt IDENTICAL TO 5 DECIMALS at 65K (71764=21.21368 71376=18.60832 7976=18.08703 56227=17.42744 760=16.79152, sha b326a052) AND 126K (71764=18.62873 71376=16.70937 760=15.94533 7976=15.87447 56227=15.52551, sha 92e34ca5); (b) B3 fresh-boot --park disk hybrid restore (stage-69 b3ex-warm vs stage-70 cold-nores-65k, HG_BULK_TAIL=0, identical 3,792 profile experts via --no-residency on cold with 0 shrinks / 0 clearing errors): BOTH hit 19,499/25,440 (76.65 pct exact), BOTH top-5 logits 71764=21.58755 71376=18.67390 7976=18.00894 760=17.00913 56227=16.74786 (0.00000 DIFF ALL 5 LOGITS!), BOTH sha 37b2c4accfbc6da9 ("Expert cache window residency policy")! BONUS BANKED SUBSTRATE NOTE (outside M9-B locked set, do not touch bulk_prefill.cpp): bulk_prefill.cpp:977 break_epoch(2307) post-bulk refill drops hit rate 76.65->58.42 pct on solo >24K prompts. Boarded Architect for Step 3 clearance (flip HG_M9B_BASIN_DEDUP/CKPT/HYBRID_RESTORE default-ON in hg_env.hpp keeping HG_M9B_* names per owner decision + =0 kill-switches -> W1-Rel + ms01 T=16 G1 + default-ON G2 8/8 + report P15 -> --no-ff merge to main -> Stage M9-C). Counter 412.
+
+<!-- entry:end -->
 
 ---
 
@@ -249,15 +259,5 @@ CLOSEOUT: roadmap substrate block gained (c) + grading law; M8 report provenance
 
 ---
 
-<!-- entry:start id=entry-538 label=§538 -->
-<a id="entry-538"></a>
-## §538 — SUBSTRATE FINDING (c) + GRADING LAW RATIFIED (Architect msg_658376ab6c31, conditional on HG_RES_ASYNC=0 2-boot control byte-identity; relayed to worke
-
-r msg_e661d4982014): (c) = 'Under shipped HG_RES_ASYNC=1, background residency-swap completion timing varies across boots, shifting which experts execute on GPU CUDA vs CPU AVX2 (different FP accumulation order) and flipping near-tie greedy argmax over >=192-token horizons (3/3 distinct hashes on clean H0 fb97e722). This also retro-explains M8 --draft-vocab's 3/6 hash drift (update M8 S1 exp/ provenance note; do not re-open M8).' GRADING LAW for M9-A + all future pre-registrations: deterministic parity/self-repro legs pin HG_RES_ASYNC=0; performance/serving legs (PRIME, 8K/remainder, TTFT, C=4, flood, 128K BasinKV) keep shipped async=1; 12/12 needle bar = structural pass/fail (needle FOUND per prompt) not byte-identical text under async=1. On control PASS: bank (c) in report + roadmap, B0 PASS, Stages 4-5 straight through, ONE worker_done with full Phase 1 package for Phase 2 GO. Control drifts -> --no-residency fallback -> root-cause hard stop. Counter 387.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)

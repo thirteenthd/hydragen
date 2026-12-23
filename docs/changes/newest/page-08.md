@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§411 → §387`)
+> Entries on this page: **25** (`§412 → §388`)
 
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-412 label=§412 -->
+<a id="entry-412"></a>
+## §412 — M2-C (§355) Round-3 verdict 53/54 (sole FAIL C1 45.0 vs 45.1 = 0.22 pct; swap-directional clause PASSED clean armB 1.81 vs armA 1.67 MiB) + FINAL Round-4 pre-ARM amendments: C1>=0.90*ctl AND C4-dec>=0.86*ctl, ONE final board on FROZEN f5c997af binaries, ZERO code edits/rebuilds/G1-3 re-runs; ANY FAIL = hard stop, NO re-arm
+
+VARIANCE ANATOMY (Architect rig-verified, 3 post-§406 runs; non-deterministic agentic routing varies swaps 59,739->61,449->63,511 and cold file_reads 273.8K->279.0K->286.1K, shifting T=1 host 21.33->21.82->22.30 ms/win): C1 ratio 96.3/94.3/91.8 (median 94.3, range +/-2.3); C4 dec 90.2/89.6/88.3 (median 89.6; R3 cleared 0.88 by 0.2 tok/s); C4 fleet 86.3/85.9/84.9; wall 1.159/1.163/1.177; PRIME warm 1222.2/1147.2/1180.4 (median 58.6 pct); non-reclaimable saved 15,790/15,796/15,780; integrity/refusals ALL ZERO across all three.
+AMENDMENTS (pre-ARM verbatim; g355_clauses.py updated + md5 re-banked before arm): C1-dec-paired >=0.90*ctl (1.8 pp below 3-run min 91.8, 4.3 below median); C4-dec-paired >=0.86*ctl (2.3 pp below min 88.3; kills R3-style 0.2-margin coin flip; strict skew ordering preserved C1 0.90 > C4 0.86 > fleet 0.83). ALL OTHER 52 CLAUSES 100 pct UNCHANGED (directional swap<=16, PRIME>=max(1100,0.55ctl), fleet>=0.83ctl, wall<=1.20ctl, pinned<=24,640, rss_anon<=30,000, savings>=12,288 x2, integrity zeros).
+EXECUTION: Round-3 manifest frozen g4r3-freeze-manifest.txt sha256 f80eb7421325874ec58710a88b1345fa2de5e25812ba7f9497c13cbb66b2c481 (29 artifacts a-w); bank amendment + clauses md5; arm Round-4 G4 ONLY (paired armA-ctl + armB-hybrid PIN_MIB=24576, R1 quiesce + bench.lock). STRICT ZERO-FAIL 54/54 -> report-m2c.md with COMPLETE post-§406 series verbatim (spot+R2+R3+R4, full C1 91.8-96.3 band, C4 88.3-90.2 band, R3 0.1-tok/s miss, R2 152-vs-0.07 swap finding, non-reclaimable accounting, arena-default vs hybrid-opt-in operating guidance) -> Coordination merge --no-ff, prune, ff-sync, release, close §355. ANY FAIL: HARD STOP, escalate, NO re-arm. Counter 262.
+
+<!-- entry:end -->
 
 ---
 
@@ -369,23 +381,5 @@ CANARY POSITION: clause stays verbatim 5/5 - normal C=4 serving at batch_slots=4
 
 ---
 
-<!-- entry:start id=entry-387-2 label=§387 -->
-<a id="entry-387-2"></a>
-## §387 — 353 Round-4 board 58/61 with a NEW single-event failure
-
-one bulk-headroom refusal zeroed one wave-4 stream on the bk arm, truncating the C4 fleet/dec numerators and killing one canary; wall PASSED, needle all green; refusal is pre-existing §349 admission control, basin inert on that arm
-
-ROUND-4 GATES ALL GREEN first (verbatim): GATE1 PASS 11:52:04Z (same two known flakers), GATE3CORE 0 clauses=0 11:56:35Z, BUILDCTL no-op C10 banked-match 1/1 11:57:38Z (no drift branch needed), PARITY 12:07:12Z pinned trio all 8c14097c925655ef and unset trio all 5994c3dc0af604fc byte-identical ctl==cand0==cand1 (third reproduction) on pair 8be1b241/4d5e2743 at 0437846b.
-BOARD 12:08:05-12:30:13Z: DONE-M2B-BOARD-FAIL clause-fails=3 scorer-crash=0. FAIL armB-bk canary CANARY 4/5 (gate 5/5); FAIL C4-dec-paired 75.5 vs >= 0.97*78.3=76.0; FAIL C4-fleet-paired 70.8 vs >= 73.5-1.5=72.0. C4-wall PASSED bk 108.4 vs ctl 111.5. Needle arm all green: peak_vram_kv_mib=210, 12/12, 128K FOUND 123,082 tokens, expert_slots 3792.
-SINGLE ROOT EVENT (worker forensics, verbatim from strata-g353r1-bk-fix.log.boot): wave-4 stream c4_a0 turn 4: coalesce merged 2 waiting prompts (46,900 tokens) with the request's 23,553 into one bulk pass, engine refused OVERLOADED bulk headroom (free=227MiB need=436MiB), done: 0 tokens in 5 s. Counters bk refused=1 admit_refused_bulk=1 vs ctl 0/0. Trace: c4_a0 turn 4 completion_tokens 0, canary AGENT_CANARY_c4_a0_0534 lost, error None. The refusal path is the pre-existing §349 M3-3 P3 structured bulk-headroom refusal (hydragen_v2_serve.cpp:2159/:2237), untouched by the Option D patch.
-ARITHMETIC, not rate loss: fleet = comp/wall exactly: bk 7680/108.4=70.85 (512 tokens lost = one stream), ctl 8192/111.5=73.47. bk wall FASTER and per-stream decode HIGHER (23.1 vs 22.5). At bk's own rate with the stream intact: fleet 8192/108.4=75.6 vs bar 72.0, dec 75.5*8192/7680=80.5 vs bar 76.0 - both would clear. Mechanism check: basin on=1 but streams_spilled=0 pages_spilled=0, graph census bk captures=3==active_keys (upgrade never fired) nodes=4156 == ctl; the patch was inert on this arm exactly as designed.
-CROSS-RUN: Round-3 board archive has ZERO zero-token requests, comp_sum 10240 both arms - the refusal is new in THIS run, a coalescing coincidence (70,453-token merged pass vs 227 MiB free), not a standing bench shape. ctl refused 0 / bk refused 1 = within-run timing luck, not a patch property.
-FULL-ARM CORRECTION (supersedes the mechanism in my §386-adjacent ruling mail): the parity full arm runs env={} basin OFF, graph census byte-identical ctl vs cand (captures=1, no upgrade), digest move c9f9a30b -> 3ed1fef7 is expert-residency drift (swaps 14487 vs 14491 within-run unpinned) inside the §366 comparator boot-oscillation range. Full arm is NOT a parity signal in either direction; binding evidence stays the pinned/unset trios. Making the full arm deterministic would need the binding arms' env pins - harness change, unrulled, not taken.
-DECISION POINTS banked unexecuted: (A) bench nondeterminism, re-arm once (one more boot against don't-tax); (B) accept FAILs, block merge; (C) price the admission/headroom interaction with the Architect (70k-token coalesced pass vs 227 MiB free is a real question independent of §353). Board verdict is a gate matter: Architect boarded. Records: clauses 2ccec2b3..., table bcfc5bb8..., archive-r16-board-fail-20261215T124336Z 57/57.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§447 → §471`)
 
-[Jump to latest (#290)](../newest/page-01.md#entry-290) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](../newest/page-01.md#entry-291) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
 
 ---
@@ -365,5 +365,5 @@ Probe viability audit vs shipped mainline: ABSORBED (prune after v0.1.0 merge) =
 
 ---
 
-[Jump to latest (#290)](../newest/page-01.md#entry-290) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#291)](../newest/page-01.md#entry-291) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
