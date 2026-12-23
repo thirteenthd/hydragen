@@ -120,6 +120,33 @@ class Qwen4DirectGgufTests(unittest.TestCase):
         core_test = (ENGINE_DIR / "src" / "hydragen" / "hydragen_v2_core_test.cpp").read_text(encoding="utf-8")
         self.assertIn('std::string(HYDRAGEN_VERSION) == "0.3.1"', core_test)
 
+    def test_qwen4_generation_jinja_tag(self):
+        """v0.3.1 Catch #6: published Qwen4-35B-A3B chat_template uses {% generation %}...{% endgeneration %}."""
+        tpl_src = (
+            "{%- for m in messages -%}"
+            "{%- if m.role == 'assistant' -%}"
+            "{{- '<|im_start|>assistant\\n' -}}{%- generation -%}{{- m.content + '<|im_end|>\\n' -}}{%- endgeneration -%}"
+            "{%- else -%}"
+            "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "{{- '<|im_start|>assistant\\n' -}}{%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- else -%}<think>{%- endif -%}"
+            "{%- endif -%}"
+        )
+        tpl = S.ChatTemplate.from_source(tpl_src)
+        msgs = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi there"},
+            {"role": "user", "content": "Next?"},
+        ]
+        out_off = tpl.render(msgs, add_generation_prompt=True, enable_thinking=False)
+        self.assertIn("<|im_start|>assistant\nHi there<|im_end|>\n", out_off)
+        self.assertTrue(out_off.endswith("<|im_start|>assistant\n<think></think>"))
+        out_on = tpl.render(msgs, add_generation_prompt=True, enable_thinking=True)
+        self.assertIn("<|im_start|>assistant\nHi there<|im_end|>\n", out_on)
+        self.assertTrue(out_on.endswith("<|im_start|>assistant\n<think>"))
+
 
 if __name__ == "__main__":
     unittest.main()
