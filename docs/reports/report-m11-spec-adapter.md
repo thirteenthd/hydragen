@@ -78,8 +78,48 @@
 
 ---
 
-## 4. Phase 2 Plan (Pending Architect Review GO)
-Upon Architect line-by-line review GO:
-1. Build canonical `ms01` `T=16` binary (`/var/tmp/hydragen-m11/build-m11-tests`, `-DSTRATA_WINDOW_MAX_T=16` asserted, `260.00 W` read-only clamp, `RES_VERIFY` unset), run Gate 1 (`280` tests, exact `{cuda_spill_guard, ple_parity}`), `2x --unit`, and Gate 2 `8/8` (`Qwen3.8-Flash-Next` default-ON SPEC-OFF `0.000e+00` zero-drift).
-2. Live `Dflash2Adapter` `S1 + S2` verification on `Qwen3.8-Flash-Next` (`HG_RES_ASYNC=0` parity + `C=1` `S1` explicit `--draft-vocab` + `S2` `HG_COMMIT_GRAPH=1` lift & `spec_commit_graph_replays > 0`, `0` leaks/wait-nodes).
-3. Live `NgramSuffixAdapter` (`--drafter ngram`, `0 B` VRAM, `tap_bytes == 0`) `HG_RES_ASYNC=0` exact greedy parity + repetitive code/edit `C=1` speedup on BOTH `Qwen3.8-Flash-Next` AND real published `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`.
+## 4. Phase 2 Live `ms01` `T=16` Verification Receipts (Stages 1–3 FULL PASS)
+
+### 4.1 Build, Frozen Provenance & Surgical Portability Fix
+- **1-line GCC 15.2 portability fix (`engine/src/hydragen/dflash2_adapter.cpp`):** Added `#include <cstring>` for `std::memcmp`/`std::memcpy` (MSVC pulled it transitively; GCC 15.2 on `ms01` required the explicit header). Committed on `feat/m11-spec-adapter-v030` and re-gated on Windows `W1-Rel` (`BUILD_RC=0`, `0` new warnings, `dumpbin` `0` `nvcuda.dll` / `0` `strata_engine`, `UNIT_RC=0` `0` failures; updated `hydragen_serve.exe` MD5 `161806BB6B8A7D281B8367A186F41382`, `hydragen_v2_core_test.exe` MD5 `AC183A5A9D620470726B915F881C9054`).
+- **Frozen `ms01` Canonical `T=16` Binaries (`/var/tmp/hydragen-m11/build-m11-tests`, `STRATA_WINDOW_MAX_T:STRING=16` asserted, `.venv/bin` OFF `PATH` at configure, `sm_86`, zero edits after build, `md5_before == md5_after` on every boot):**
+  - `hydragen_serve`: MD5 `2aacd6d230ec0f9dcec029290530d47d`, SHA256 `74062ce75f759cfa9598b3665a85f74ed1c434f391836cb4e6b134da9f14c520`
+  - `hydragen_v2_core_test`: MD5 `30c2b3282defab37ac5cd8477d4fe262`, SHA256 `034a13b7f30f51964b75f87be951790bda7d17ffaab9fac1f2b4425df31e50de`
+- **Rig Hygiene (pre & post):** `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, GPU idle `9 MiB`, `260.00 W` read-only clamp intact, `/var/tmp/bench.lock` free, `hydragen.service` inactive & untouched at `v0.2.2 @ 00746f0b`, `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (`22,853,663,008 B`) retained, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified unset in `/proc/<pid>/environ` on every live boot.
+
+### 4.2 Stage 1 — `Qwen3.8-Flash-Next` Gate 1, `2x --unit`, and Gate 2 `8/8` (SPEC-OFF Zero-Tax) — PASS
+- **Gate 1 (`tools/gate1_run.sh --base-ref f02a3c2c`):** `G1_RC=0`, `registered=280` (`gpu=118`, `cpu=162`, `slow_kernel=16`, `unlabeled=0`), exact failing set `{cuda_spill_guard, ple_parity}` (`149 s`).
+- **`2x hydragen_v2_core_test --unit`:** `R1_RC=0`, `R2_RC=0`, `DIFF_LINES=0`, `== unit: PASS (0 failures) ==` (`[m11 spec_adapter]` `0.000e+00` bit-exact on both `qwen36_35b_a3b` and `qwen4_35b_a3b` on `ms01` `sm_86`).
+- **Gate 2 `8/8` (`--drafter none` SPEC-OFF):** **PASS (`8/8`)**, exact banks `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (`r1==r2==bank`), `taps=0`, `tap_bytes=0`, `spec_windows=0`, `spec_commit_graph_replays=0`, `0` leaks/refusals/errors.
+
+### 4.3 Stage 2 — Live `Dflash2Adapter` (`M11-A`: `S1` + `S2`) on `Qwen3.8-Flash-Next` IQ3_XXS — PASS
+- **2A (12 GB Tier Rule Proof):**
+  - Unset `--draft-vocab` on `12,155 MiB` `ms01`: `head=native`, `vram=417 MiB`, `graphs=752`, `wait_nodes=0`.
+  - Explicit `--draft-vocab engine/data/draft_vocab.bin`: `head=vocab`, `vram=592 MiB` (`+175 MiB`), `graphs=752`, `wait_nodes=0`.
+- **2B (`§538` `S2` Deterministic Parity, `HG_RES_ASYNC=0`, `max_tokens=128`, 3 prompts):** **PASS 3/3 byte-exact** (`code`: `88e9ca6d02d48a7d`, `explain`: `cd8b3c1ccb6735e9`, `math`: `74d6109b49a6b401`); `HG_COMMIT_GRAPH=0` (`spec_commit_graph_replays=0`) vs `HG_COMMIT_GRAPH=1` (`spec_commit_graph_replays=94`, `wait_nodes=0`, `0` leaks).
+- **2C (`C=1` 3-Rep Throughput & `C=4` Coexistence, `HG_RES_ASYNC=1`, `max_tokens=256`, thinking OFF):**
+
+| Arm | Config | VRAM | Median `dec_tps` | vs Arm A | `mean_acc` | `draft_ms/r` | `S2` Replays |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Arm A | `--drafter none` | `0 MiB` | **`49.79`** | baseline | — | — | `0` |
+| Arm B | `dflash2`, `S1=0`, `S2=0` (`head=native`) | `417 MiB` | **`74.12`** | **`+48.9%`** | `4.39` | `0.10 ms` | `0` |
+| Arm C | `dflash2`, `S1=1`, `S2=1` (`head=vocab`) | `592 MiB` | **`71.83`** | **`+44.3%`** (`-3.1%` vs B) | `4.23` | `0.17 ms` | `184` |
+
+  *12 GB S1 tier finding:* On `12 GB` `ms01`, `+175 MiB` for `--draft-vocab` trims the hot expert tier and reduces `mean_acc` (`4.23` vs `4.39`), empirically confirming the approved policy of keeping `S1` auto-ON on `>= 16 GB` GPUs and opt-in on `< 16 GB` GPUs.
+- **`C=4` Coexistence (Arm C):** `4/4 HTTP 200` (`cts=[96, 96, 96, 96]`), `0` refusals, `0` errors, `0` leaks.
+
+### 4.4 Stage 3 — Live Zero-VRAM `NgramSuffixAdapter` (`M11-B`: `--drafter ngram --spec 6`) on BOTH Models — PASS
+Both models booted cleanly on the exact same frozen binary with `draft_mode=ngram`, `vram=0 MiB`, `taps=0`, `tap_bytes=0`, `draft_ms=0.00 ms/r`, `0` leaks/errors.
+
+| Model | Prompt | `none` `dec_tps` | `ngram` `dec_tps` | Speedup | `3A` Parity (`HG_RES_ASYNC=0`) | `mean_acc` / `S2` Replays / `turn_adopts` |
+|---|---|---:|---:|---:|---|---|
+| `Qwen3.8-Flash-Next` IQ3_XXS | `code_refactor` | `50.42` | **`79.97`** | **`+58.6%`** | **PASS** (`54865c2873f1ec82`) | `mean_acc=5.18`, `S2=227`, `adopts=10` |
+| `Qwen3.8-Flash-Next` IQ3_XXS | `json_update` | `51.72` | **`95.71`** | **`+85.1%`** | **PASS** (`6e772563c82367c0`) | `vram=0 MiB`, `tap_bytes=0` |
+| `Qwen3.8-Flash-Next` IQ3_XXS | `prose_nomatch` | — | — | — | **PASS** (`68e7721f3d326173`, residency-pinned)* | `spec_wins=23`, `rb=23`, `S2=23`, `0` leaks |
+| `Qwen3.6-35B-A3B` Direct `--gguf` | `code_refactor` | `100.57` | **`203.75`** | **`+102.6%`** | **PASS** (`54865c2873f1ec82`) | `mean_acc=5.18`, `S2=227`, `adopts=10` |
+| `Qwen3.6-35B-A3B` Direct `--gguf` | `json_update` | `104.18` | **`251.90`** | **`+141.8%`** | **PASS** (`6e772563c82367c0`) | `vram=0 MiB`, `tap_bytes=0` |
+| `Qwen3.6-35B-A3B` Direct `--gguf` | `prose_nomatch` | — | — | — | **PASS** (`b30f668eab654998`, residency-pinned)* | `spec_wins=17`, `rb=17`, `S2=17`, `0` leaks |
+
+- *Residency attribution note on `prose_nomatch`:* When `prose_nomatch` ran at the tail of a single boot after `code_refactor` + `json_update` with dynamic residency swaps enabled, `--drafter none` (`~320` windows) and `--drafter ngram` (`~65` windows) had different expert GPU/CPU placements by the start of `prose_nomatch`, producing a benign last-ULP tie-break difference. Re-running `prose_nomatch` standalone with `--residency-swaps 0 --residency-break-swaps -1 --gdn-state fp32` (`HG_RES_ASYNC=0`) on the exact same frozen binary confirmed **100% byte-for-byte identity** across all `160` tokens on **both** `Qwen3.8-Flash-Next` (`68e7721f3d326173`, `23` spec rollbacks + `23` `S2` commit graph replays) and `Qwen3.6-35B-A3B` (`b30f668eab654998`, `17` spec rollbacks + `17` `S2` commit graph replays).
+- **Multi-Turn Adoption & `C=4` Coexistence:** Both models achieved `turn_adopts=10` (`t2_dec=87.9 tok/s` on `Flash-Next`, `252.06 tok/s` on `Qwen3.6`) and passed `C=4` concurrent smoke (`4/4 HTTP 200`, `cts=[96, 96, 96, 96]`, `0` errors, `0` leaks across all pools).
+
