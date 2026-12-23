@@ -1,9 +1,21 @@
-# HydraGen Change Log — Newest First (Page 5 of 12)
+# HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§497 → §472`)
+> Entries on this page: **25** (`§498 → §473`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-498 label=§498 -->
+<a id="entry-498"></a>
+## §498 — ARCHITECT HOLDS v0.1.1 MERGE
+
+real silent KV-corruption bug in Fix 4 caught in line-by-line review; surgical 2-file fix + regression test + minimal re-gate ordered; board otherwise ACCEPTED; Card 5 DROPPED
+
+Bug (coord premise-verified verbatim at 581bdeec): alloc_page pass 1 (paged_kv.cpp:247-248) reuses slot_state==3 via ensure_group_backed (remaps+ZEROS the whole group) bumping ++slot_gen_[id] for the ALLOCATED slot only; evict_cached (:326) flips 2->3 with NO ++slot_gen_. Chain: convs A,B sealed in E.radix gen=1 same group G, released, pressure reclaim prunes BEFORE evict_cached (all 5 call sites hydragen_v2_serve.cpp:887/1613/1952/2252/2440) so radix keeps {id,gen:1}; evict unmaps G, slots->3 gen unchanged; Fix 4 pass 1 remaps G zeroing all bytes; sibling slot 1 now is_mapped()==TRUE with slot_gen(1)==1 -> A.attach_prefix pool.claim(1) silently adopts ALL-ZERO KV as valid prefix hit. Secondary: siblings left at state 3 while group_mapped==1 misreport census slots_cached_mapped/unmapped and later evict_cached under-counts (only checks state==2). FIX (both files already in §365 authorized set): (1) evict_cached bumps ++slot_gen_[id] on 2->3; (2) alloc_page pass 1 after ensure_group_backed when want_state==3 promotes sibling state-3 slots to state 2 (no free_cached_ change - both counted), then allocate id as today; (3) regression test in test_m9s_paged_kv_reuse: alloc slots 0+1 same group, seal slot 1 in radix, release both, evict_cached WITHOUT radix.prune, alloc_page(0); assert slot_gen(1) bumped, attach_prefix pages_hit==0, siblings report cached_mapped not unmapped, leaks==0. MINIMAL RE-GATE (no full board re-burn): fix commit on lane above 581bdeec, Windows W1-Rel zero-warning + ms01 tests-ON rebuild, bank new md5, then ONLY G1 (--unit incl new test) + G2 (explicit-OFF full-64-hex parity) + ~3-4 min live smoke G3.1 (engine=0.1.1 + chunk 7168 + 4k C1 TTFT<=2500) + G3.2 68k single-leg; report addendum with new md5 + PASS lines; Architect GO then merge/tag/ff-sync/prune/M7-rebase. ACCEPTED: Fix 1-3, version bump, all G1-G4 board evidence, G3.3 60s-window variation, ms01 relay-push, v0a-v3 obsolete control. CARD 5 (exp/prefix-332-trim-unit) DROPPED as moot (G3.4 0.0 pct refusals, 0 latches) unless G3.3/G3.4 serve logs show nonzero pressure_flushes - confirm in addendum. Counter 347.
+
+<!-- entry:end -->
 
 ---
 
@@ -284,19 +296,5 @@ Tester verbatim tables received (msg_d612b9debab1, re-verified 2026-12-18 agains
 
 ---
 
-<!-- entry:start id=entry-472 label=§472 -->
-<a id="entry-472"></a>
-## §472 — OWNER GO e726 BANKED
-
-Part 1 docs-only v0.1.0 agentic baseline publication on hydragen-v2 + Part 2 Stage M9-S (§365) v0.2.0 four baseline stability fixes on feat/v020-stability-m9s-365 - GATE TABLE PRE-REGISTERED VERBATIM BEFORE ARMING
-
-Part 1 (coord, docs-only, zero GPU): README quick-start gets --prefill-chunk 7168 (+ --vram-reserve-mib 1536 note on 12 GB); README Benchmarks placeholder replaced with honest v0.1.0 summary (growth-8k-C1 18.9 tok/s TTFTp95 1.90s TPOTp95 28.6ms 0err; growth-16k-C1 21.9/1.92/28.2/0; 4k-64k canaries 100pct; degeneracy.empty=0; 4k C=16 invariance 2/64 divergent 0.969 similarity; honest limits: sustained C>=4 503 VRAM-floor refusals 25-95pct 4,492 total via vram_elastic grow-back latch, 32k-128k multi-turn blocked by StateIOService restore-unwind livelock, 128k solo KV exhaustion at 78.8k under reserve 1536); docs/BENCHMARKS.md full locked table from Tester's locked summary (verbatim, provenance bd3bc573 + binary 8030f9c4257dfbee466d66f5732e594c, RTX 3080 Ti, Qwen3.8-Flash-Next IQ3_XXS, --prefill-chunk 7168 --vram-reserve-mib 1536 --prefix-cache-tokens 65536 --batch auto, zero HG_*); TUNING CLI table + 12 GB profile get --prefill-chunk 7168 (default 16 when omitted in v0.1.0). Tester PR #6 (1dcc2917, client SSE errors = refusals) already merged, bench-only.
-Part 2 M9-S: branch feat/v020-stability-m9s-365 from hydragen-v2 (>=1dcc2917), worktree C:/DevOps/HydraGen/m9s, ms01 paths /var/tmp/hydragen-m9s, /var/tmp/m9s-logs, /var/tmp/opt365, slugs g365-*. AUTHORIZED SET (strict): paged_kv.hpp/.cpp, state_io_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, report-m9s-stability.md. FORBIDDEN: kernels/, prefill/, core/, serve/, sycl/. MSVC /W4-clean zero hydragen warnings + unit coverage mandatory per fix. FIX 1 prefill_chunk default 16->7168 (serve.cpp:165). FIX 2 vram_elastic grow-back when active<=1 OR mapped<admit floor with refcount-0-only reclaim before try_grow + 12 GB auto admit floor 75pct->68pct (4,352 MiB on 6,394; floor >=4352, cap <=boot-512; >7680 keeps 75pct; HG_ADMIT_MIN_TIER_MIB wins) + [m9s auto_floor] units. FIX 3 kill 26,385-cycle SIO-restore livelock: state_io_adopt pre-checks pool+driver headroom (skip VRAM-only restore when logical_pages*page_tokens>basin_spill_after on 12 GB or pool cannot fund restore leaving >=512 MiB driver headroom until M9-B hybrid restore); on restore_pages false immediately radix.prune+evict_cached(slots_free_cached)+release_free so card free never traps 0 MiB; adopt attempted at most once per request; bulk_open non-headroom failure (cublasCreate) -> driver-visible reclaim + ONE retry -> structured ERR OVERLOADED bulk headroom (bulk open) + refused/refused_bulk, NEVER return true into fallback loop. FIX 4 128k solo KV exhaustion 78,848/130,880 + post-error isolation: alloc_page reuses slot_state==3 (cached+unmapped) via ensure_group_backed before advancing into virgin groups (basin_spill must not monotonically burn new groups/fractional chunks); verify 131,072-token solo prefill under reserve 1536 batch auto STATE_IO=1 BASINKV=1 = 0 refusals 0 leaks; audit end_slot(error) dirty state (r.cur/held_new/sealed/basin_host, hook tables, radix, kv) so post-error follow-ups are bit-clean (fixes 3/4 QA canary corruption after failed 128k in Tester Stage 2).
-GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-strike power law): G1 clean tests-ON ms01 build + Windows W1-Rel zero-warning + kernel/prefill libs byte-unchanged + fast Gate1 + core_unit PASS incl new [m9s] tests. G2 explicit-OFF byte-parity both banked 64-hex hashes (8c14097c.../5994c3dc...). G3 targeted proof on pure v0.2.0 defaults (--vram-reserve-mib 1536 --batch auto --max-context 131072 --prefix-cache-tokens 65536, ZERO HG_*): G3.1 no --prefill-chunk -> boot logs prompt chunk 7168, 4k cold TTFT <=2.5s; G3.2 128k C=1 canary battery 1.00 (5/5), 0 pool-refused, 0 leaks; G3.3 fixed-32k-C2 + 32k C=2 canary + growth-32k-C4 (min_steady=20 warmup=4 r=1) clean, 0 SIO RESTORE livelock, 0 cublasCreate failed, 0 hangs, 0 leaks; G3.4 fixed-4k-C4 + growth-8k-C4 (r=1 warmup=10 min_steady=40) refusals_503 <=10pct (vs locked 11-81pct/74.9pct), 0 permanent latch, 100pct canary recall. G4 no v0.1.0 regressions: M6-B3 board (PRIME >=1911.7, fleet >=74.0, dec >=78.0, canary 5/5, refused_bulk 0) + needle 12/12 + flood structured 503 0 OOM. HOLD at final report commit for Architect review before merge; post-merge rebase feat/m7-decode-v020-362 onto it, then M7->M8->M9-A/B. Counter 322.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

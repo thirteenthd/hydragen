@@ -1,9 +1,9 @@
-# HydraGen Change Log — Oldest First (Chronological) (Page 6 of 12)
+# HydraGen Change Log — Oldest First (Chronological) (Page 6 of 13)
 
 > Entries on this page: **25** (`§422 → §446`)
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
 
 ---
 
@@ -372,5 +372,5 @@ GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.
 
 ---
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

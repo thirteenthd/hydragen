@@ -1,9 +1,9 @@
-# HydraGen Change Log — Oldest First (Chronological) (Page 10 of 12)
+# HydraGen Change Log — Oldest First (Chronological) (Page 10 of 13)
 
 > Entries on this page: **25** (`§523 → §547`)
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
 
 ---
 
@@ -295,5 +295,5 @@ ne tip 94f18e55 docs-only 187-line Phase-3 report coord-verified; rig idle): PER
 
 ---
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

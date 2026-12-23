@@ -1,9 +1,29 @@
-# HydraGen Change Log — Newest First (Page 10 of 12)
+# HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§371 → §383`)
+> Entries on this page: **25** (`§372 → §384`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-372-2 label=§372 -->
+<a id="entry-372-2"></a>
+## §372 — 353 M2-B BasinKV PRE-REGISTRATION (owner GO via Architect handoff, banked BEFORE any GPU arm)
+
+Betelgeuse Active-Stream KV Spill to break the §348 128K VRAM wall - 12/12 18K-128K needle at FULL TIER_MIB=6394 with 0 tier carve, <=450 MiB active KV VRAM, 0 graph breaks, <=3 pct C4 decode delta
+
+BRANCH: feat/m2b-basinkv-353 cut at hydragen-v2 @ 3a5abea0 (M2-A certified tip), pushed. Worker: hermes/local-hydragen (qwen3.8-flash-next-iq3_s xhigh), top-level (never nested), never bazzite/opencode2. Rig: fresh ms01 trees /var/tmp/hydragen-m2b + build-m2b + /var/tmp/m2b-logs + /var/tmp/opt353, slugs g353-*; R1 quiesce before EVERY launch, 1-strike breaker (boot id 1ff9ca65), 260 W + 210-1650 MHz clamp untouched, zero orphaned watchers.
+AUTHORIZED FILE SET (13 + report, zero server.py/strata-core/legacy edits): basin_kv.hpp/.cpp (new); hydragen_v2.cmake (:24 register); qsa_decode_attn.hpp (4 default-null host_k_q/v_q/k_scale/v_scale on QsaAttnPools); qsa_decode_attn.cu (page <= -2 -> host_*[-(page+2)], zero overhead when null); qsa_prompt_attn.cu (host_k_q != nullptr -> non-cp.async v1 register-load kernel; SM80 cp.async path 100 pct untouched when null); v2_kernels.hpp/.cu (optional host_idx_arena on idx_gather_f16, slot <= -2 -> host arena); composition.hpp/.cpp (BasinKvHostArena* + update_pages_basin, inert when null); bulk_prefill.cpp (:1884 attn_pools wiring ONLY, inert when null); hydragen_v2_serve.cpp (HYDRAGEN_V2_BASINKV default OFF, between-chunk & decode spill + unmap, exit census); hydragen_v2_core_test.cpp + docs/reports/report-m2b.md.
+SOURCE-VERIFIED PREMISES at 3a5abea0 (Architect): 128K stream = 24,576 layer-pages = 1,584 MiB K/V/KS/VS (94.3 pct) + 96 MiB kCompIdx; idx_pooled already VRAM-resident and block-scores read ONLY it; qsa_decode_attn.cu has ZERO cp.async (plain global loads work on mapped pinned host); qsa_prompt_attn.cu cp.async CANNOT read PCIe-mapped host on SM86 (IMA) - MUST dispatch to existing v1 register-load kernel (:162) when host_k_q != nullptr; gather_indexer reads arena_base via slot_tab on invalidate_indexer - store all 5 components incl Idx in host arena (+96 MiB only) and support slot <= -2 in idx_gather_f16; device_base fixed per layer for hook lifetime + page_table in DynPtrs -> spill via page_table rewrite vram>=0 -> -(host+2)<=-2 outside graph = ZERO callbacks/spin/breaks/re-captures.
+IMPLEMENTATION: BasinKvHostArena allocated ONLY when HYDRAGEN_V2_BASINKV=1 (default OFF = 100 pct byte-identical, 0 B); mapped-pinned arenas 12 layers x 5 comps [K,V,KS,VS,Idx], HYDRAGEN_V2_BASINKV_HOST_MIB default 2048 (~156K tokens); encoding page>=0 VRAM / page==-1 masked unchanged / page<=-2 host h=-(page+2); knobs HYDRAGEN_V2_BASINKV_HOT_TOKENS=16384, HYDRAGEN_V2_BASINKV_SPILL_AFTER=24576 (streams <=24K stay 100 pct VRAM, 0 pct C4 impact unless card_free<768 MiB); spill path: between bulk_prefill chunks + at seal during decode, spill oldest sealed [basin_spilled_pages, sealed_logical-hot_pages) -> arena, E.radix.release + evict_cached + pool.release_free (2 MiB chunks back to driver), push_tables via update_pages_basin; ck_save guard: basin_spilled_pages>0 -> refuse VRAM ckpt pinning; end_slot releases all host slots (0 leaks); exit census v2 serve basinkv: on/host_mib/hot_tok/spill_after/streams_spilled/pages_spilled/bytes_d2h_mib/peak_vram_kv_mib/peak_host_kv_mib/leaks (unconditional, zeros when off).
+GATE 1 (build/units/clean-sheet): two-pass ctest (class-isolated cudaMemGetInfo Pass A + full-name mapping + partition completeness) failing set EXACTLY {#142, #338}; new [basinkv] unit tests PASS (arena alloc/release/0-leak, negative encoding, =0 inertness); nm -C 0 forbidden legacy symbols on serve/core_test/libhydragen_v2_core.
+GATE 2 (byte-identity at BASINKV=0, HARD): parity driver vs frozen 3a5abea0 comparator: pinned family == 8c14097c, unset == 5994c3dc (GPU_TOPK=0 and =1); census basinkv: on=0 pages_spilled=0 leaks=0; pingpong + state_io lines byte-identical on=0; refused=0 spin=0.
+GATE 3 (--m2b-basinkv-probe, real model, tier_mib=6314, under R1, HARD): 3.1 pure decode spill bit-exact: 12,288-token prefill, spill oldest 8,192 (128 pages), 4,096 hot, 32 graphed decode steps -> 32/32 exact tokens AND max_abs_diff 0.000e+00 vs all-VRAM reference, spin 0, eager_fallbacks 0, repatch_failures 0, leaks 0. 3.2 between-chunk spill: 12,288 in 4,096-chunks spilling between chunks (v1 non-cp.async mixed reads + gather_indexer host path) -> 32/32 exact, rel_L2 <= 1e-3, 0 IMA/NaN/leaks. 3.3 128K peak proof: 123,000+-token stream at FULL tier 6314 (~3,744 expert slots, 0 carve), hot 16,384, decode 16 -> 0 OOM, 0 POOL REFUSED, 0 lost slots, peak PagedKvPool+state+idx active VRAM <= 450 MiB (from 1,632), spin 0, eager 0, leaks 0.
+GATE 4 (live serve board under R1, paired): Arm A g353-needle-128k FLAGSHIP: needle_bench.py 18K-128K battery at FULL TIER_MIB=6394, BASINKV=1, 0 tier carve -> 12/12 needle PASS (128K leg >=120,000 real prompt_tokens), live_slots >= 3,700, on=1, pages_spilled>0, peak_vram_kv_mib <= 450.0, spin 0, eager 0, repatch 0, 0 OOM, starts 1, leaks 0, basinkv leaks 0, NaN 0, 0 IMA. Arm B g353-ctl vs g353-basinkv paired opt298 (COALESCE_PREFILL=4, PINGPONG=1, BASINKV 0 vs 1): PRIME >= max(1980, 0.985*ctl), C1_dec >= ctl-1.5, C4_dec >= 0.97*ctl (v007 <=3 pct), C4_fleet >= ctl-1.5, C4_wall <= ctl+2.5, canary 5/5, cross_leaks 0, fills 1.00, mismatch 0, starts 1, leaks 0, NaN 0, plan_rejects 0, spin 0, basinkv on=1 leaks=0.
+MERGE: pre-authorized --no-ff into hydragen-v2 on STRICT ZERO-FAIL (full disclosure + report-m2b.md), prune local+origin, ff-sync ms01, close ledger, release worker, hand back hash + scoreboard. Hard-stop and board Architect on ANY binding FAIL or premise anomaly. Harness laws carried: bank-then-arm, frozen-set md5 table at ARM GO, DONE sentinel on FAIL branch, scorer rc asserts, truncate-not-append, fresh slugs, archive-before-rerun.
+
+<!-- entry:end -->
 
 ---
 
@@ -345,17 +365,5 @@ STAGE & MERGE: (1) worker stages the Round-3 n=3 scorer and driver, md5s disclos
 
 ---
 
-<!-- entry:start id=entry-383 label=§383 -->
-<a id="entry-383"></a>
-## 383. §351 Round-2 scorer clone banked; read-only fail-loud proof PASSES on Round-1 logs (79 lines 0 failing, only the three amended blocks move); ARM GO issued for the fresh paired g351r2-* board
-
-Stage 1 rig-verified by Coordination (all md5s exact): transform mk351r2.py 126d4e638e27f19e537154a6cc2b7d2d (asserts each edit old_string occurs exactly once) built g351r2_clauses.py b023607afbae09ff2b5ff2469abbd953 from the untouched banked g351_clauses.py b08b8058d6ce71165949722a3bd1dd9d - exactly the three §382 edits plus slug rename on the four slug-assignment lines; clone diff banked at /var/tmp/m5a2-logs/clauses-clone-diff-r2.txt (119 lines). Board clone g351r2_board.sh 2de466455e071bab0650efee3a7ac243 from untouched g351_board.sh 5e4dd039 (named changes R2a-R2e: r2 slugs/holders, status/table/scorer output files, sentinel DONE-M5A2R2-BOARD[-FAIL]); diff banked board-clone-diff-r2.txt (71 lines), bash -n OK. Reused slug-agnostic drivers UNCHANGED, md5s re-verified: g351_run.sh deba1a7df0244e914a6ae3faf0b03bab, g351_quiesce.sh 5853082c1ed636815d5bec7bece7f145, g351_mkcfg.py a9a8a654c48471b796142c6074e14895, table-g351.py 863f9505255c7d2913e03278e885c2df, g351_prompts.py 5913aba8621f970c1a5f39f7fd793a6c.
-
-READ-ONLY FAIL-LOUD PROOF (§382 step 1, before any r2 arm): slug-renamed validation copy g351r2_clauses_r1val.py 83e98e72e57fab7d7e62b4a3ce64be79 scored the Round-1 g351-* artifacts: rc=0, GATE-CLAUSES 79 lines 0 failing (clauses-r1val-r2.txt). Movement confined to the three amended blocks: armB C4-dec-paired FAIL->PASS at gate max(79, 1.07*73.9)=79.07 vs 80.6; Arm C four tele-proxy lines become seven census-field lines all PASS (on=1, windows 2941 >= 1000, rows_a 7254 rows_b 6804 both > 0, graph_b_captures 2 >= 2, spin 0, repatch_fail 0, readback); Arm D solo_spec_win becomes pingpong-engaged on=1 windows 1973 PASS plus draft-engagement spec_windows 640 rounds 640 PASS. Every other line byte-identical. Binaries untouched and re-asserted: serve e4903460168377e19e1ad83699ba93c4, core_test 9c52d4629c8a843be975560ea791dbf9. ARM GO issued: fresh paired board g351r2-{ctl,pp,pp-scale,pp-draft} under R1 quiesce, boot-id breaker, 260 W clamp, serve/core_test assert at lock-take, scorer rc asserted to the DONE-M5A2R2-BOARD[-FAIL] sentinel. Merge pre-authorization per §382 stands: strict zero-fail Round-2 PASS -> --no-ff merge into hydragen-v2 with report-m5a2.md, prune both §350/§351 branches, ff-sync ~/hydragen-sync180. counter 341.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

@@ -1,9 +1,23 @@
-# HydraGen Change Log — Newest First (Page 6 of 12)
+# HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§471 → §447`)
+> Entries on this page: **25** (`§472 → §448`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-472 label=§472 -->
+<a id="entry-472"></a>
+## §472 — OWNER GO e726 BANKED
+
+Part 1 docs-only v0.1.0 agentic baseline publication on hydragen-v2 + Part 2 Stage M9-S (§365) v0.2.0 four baseline stability fixes on feat/v020-stability-m9s-365 - GATE TABLE PRE-REGISTERED VERBATIM BEFORE ARMING
+
+Part 1 (coord, docs-only, zero GPU): README quick-start gets --prefill-chunk 7168 (+ --vram-reserve-mib 1536 note on 12 GB); README Benchmarks placeholder replaced with honest v0.1.0 summary (growth-8k-C1 18.9 tok/s TTFTp95 1.90s TPOTp95 28.6ms 0err; growth-16k-C1 21.9/1.92/28.2/0; 4k-64k canaries 100pct; degeneracy.empty=0; 4k C=16 invariance 2/64 divergent 0.969 similarity; honest limits: sustained C>=4 503 VRAM-floor refusals 25-95pct 4,492 total via vram_elastic grow-back latch, 32k-128k multi-turn blocked by StateIOService restore-unwind livelock, 128k solo KV exhaustion at 78.8k under reserve 1536); docs/BENCHMARKS.md full locked table from Tester's locked summary (verbatim, provenance bd3bc573 + binary 8030f9c4257dfbee466d66f5732e594c, RTX 3080 Ti, Qwen3.8-Flash-Next IQ3_XXS, --prefill-chunk 7168 --vram-reserve-mib 1536 --prefix-cache-tokens 65536 --batch auto, zero HG_*); TUNING CLI table + 12 GB profile get --prefill-chunk 7168 (default 16 when omitted in v0.1.0). Tester PR #6 (1dcc2917, client SSE errors = refusals) already merged, bench-only.
+Part 2 M9-S: branch feat/v020-stability-m9s-365 from hydragen-v2 (>=1dcc2917), worktree C:/DevOps/HydraGen/m9s, ms01 paths /var/tmp/hydragen-m9s, /var/tmp/m9s-logs, /var/tmp/opt365, slugs g365-*. AUTHORIZED SET (strict): paged_kv.hpp/.cpp, state_io_service.hpp/.cpp, bulk_prefill.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp, report-m9s-stability.md. FORBIDDEN: kernels/, prefill/, core/, serve/, sycl/. MSVC /W4-clean zero hydragen warnings + unit coverage mandatory per fix. FIX 1 prefill_chunk default 16->7168 (serve.cpp:165). FIX 2 vram_elastic grow-back when active<=1 OR mapped<admit floor with refcount-0-only reclaim before try_grow + 12 GB auto admit floor 75pct->68pct (4,352 MiB on 6,394; floor >=4352, cap <=boot-512; >7680 keeps 75pct; HG_ADMIT_MIN_TIER_MIB wins) + [m9s auto_floor] units. FIX 3 kill 26,385-cycle SIO-restore livelock: state_io_adopt pre-checks pool+driver headroom (skip VRAM-only restore when logical_pages*page_tokens>basin_spill_after on 12 GB or pool cannot fund restore leaving >=512 MiB driver headroom until M9-B hybrid restore); on restore_pages false immediately radix.prune+evict_cached(slots_free_cached)+release_free so card free never traps 0 MiB; adopt attempted at most once per request; bulk_open non-headroom failure (cublasCreate) -> driver-visible reclaim + ONE retry -> structured ERR OVERLOADED bulk headroom (bulk open) + refused/refused_bulk, NEVER return true into fallback loop. FIX 4 128k solo KV exhaustion 78,848/130,880 + post-error isolation: alloc_page reuses slot_state==3 (cached+unmapped) via ensure_group_backed before advancing into virgin groups (basin_spill must not monotonically burn new groups/fractional chunks); verify 131,072-token solo prefill under reserve 1536 batch auto STATE_IO=1 BASINKV=1 = 0 refusals 0 leaks; audit end_slot(error) dirty state (r.cur/held_new/sealed/basin_host, hook tables, radix, kv) so post-error follow-ups are bit-clean (fixes 3/4 QA canary corruption after failed 128k in Tester Stage 2).
+GATES (strict zero-fail, ms01 boot 046119cf, bench.lock, clamp untouched, 1-strike power law): G1 clean tests-ON ms01 build + Windows W1-Rel zero-warning + kernel/prefill libs byte-unchanged + fast Gate1 + core_unit PASS incl new [m9s] tests. G2 explicit-OFF byte-parity both banked 64-hex hashes (8c14097c.../5994c3dc...). G3 targeted proof on pure v0.2.0 defaults (--vram-reserve-mib 1536 --batch auto --max-context 131072 --prefix-cache-tokens 65536, ZERO HG_*): G3.1 no --prefill-chunk -> boot logs prompt chunk 7168, 4k cold TTFT <=2.5s; G3.2 128k C=1 canary battery 1.00 (5/5), 0 pool-refused, 0 leaks; G3.3 fixed-32k-C2 + 32k C=2 canary + growth-32k-C4 (min_steady=20 warmup=4 r=1) clean, 0 SIO RESTORE livelock, 0 cublasCreate failed, 0 hangs, 0 leaks; G3.4 fixed-4k-C4 + growth-8k-C4 (r=1 warmup=10 min_steady=40) refusals_503 <=10pct (vs locked 11-81pct/74.9pct), 0 permanent latch, 100pct canary recall. G4 no v0.1.0 regressions: M6-B3 board (PRIME >=1911.7, fleet >=74.0, dec >=78.0, canary 5/5, refused_bulk 0) + needle 12/12 + flood structured 503 0 OOM. HOLD at final report commit for Architect review before merge; post-merge rebase feat/m7-decode-v020-362 onto it, then M7->M8->M9-A/B. Counter 322.
+
+<!-- entry:end -->
 
 ---
 
@@ -350,20 +364,5 @@ MEANING: cumulative Windows-path gain vs 13cf4f4a pre-M6-Win2: C=4 fleet +63.9 p
 
 ---
 
-<!-- entry:start id=entry-447 label=§447 -->
-<a id="entry-447"></a>
-## §447 — M6-Win3 (§360) WORKER COMPLETE at feat/m6-v010-release-357 tip 69204c61 (2 commits on e5e90501)
-
-W1-Rel + W2-Parity-Audit PASS, pushed, worker released; HANDOFF to Architect live RTX 3090 --unit + re-benchmark; zero ms01, zero GPU load by worker (correctly did NOT run --unit - main() cudaSetDevice(0)s before unit_tests)
-
-COORDINATION VERIFICATION at origin: bccd6bf8 (v2_auto_pf_tier_keep_mib + hg_env at bulk_prefill:537 + keep_slots step-down guard :594 + Config.pool_affinity=Auto -> 4-arg ExpertPool composition.cpp:329 + startup log + serve --pool-affinity CLI>env>auto + test_m6win3_tier_keep_affinity in --unit) -> 69204c61 (report sections 14-19); 6 files +325/-6 = EXACTLY the authorized set; forbidden grep 0; hydragen-v2 untouched.
-W1-Rel PASS: clean Release+AVX2 rebuild build-m6-win-rel 150/150, 0 hydragen-TU warnings/errors, 433 out-of-scope (= §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,372,352 B SHA256 39ef9cdb5c9fb6d98cf12b75c4dbf6e446196605467780c96966df4633a9a5cd; hydragen_v2_core_test.exe 54,724,096 B SHA256 959795b72b55aa2fb260659b18c3b617e74c54bda52a5f5f86773e32a5e26551.
-W2-Parity-Audit PASS: 12 GB unset -> 4086 byte-identical; env 0/1200/4086 verbatim both tiers; pool.cpp UNTOUCHED with Auto==All non-hybrid branch proven at pool.cpp:337/517/798; zero forbidden files. Borrow-math walkthrough in report: 6,064 -> ~360 (768-row) / ~2,200 (7,168-row) slots, ~7,876 MiB warm slots kept; step-down guard proven no-op under today's geometry. Pure helpers additionally verified by zero-CUDA verbatim-extraction MSVC probe PASS 0 failures.
-DEVIATIONS BANKED (report §19): HG_PF_TIER_KEEP_MIB='' now reads unset per §446 rule; bad HG_POOL_AFFINITY warns + falls back to auto while CLI errors cleanly; NEW pool startup log line is additive stderr on LINUX TOO - flagged to Architect as a Phase-B parity question (M6-B2 byte-parity comparators vs banked 8c14097c/5994c3dc must confirm startup stderr additions are outside the compared stream, or the log line needs a Linux-side check before B2). Counter 297.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

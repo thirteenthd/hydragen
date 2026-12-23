@@ -1,9 +1,9 @@
-# HydraGen Change Log — Oldest First (Chronological) (Page 2 of 12)
+# HydraGen Change Log — Oldest First (Chronological) (Page 2 of 13)
 
 > Entries on this page: **25** (`§358 → §382`)
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
 
 ---
 
@@ -417,5 +417,5 @@ STAGE & MERGE SEQUENCE: (1) worker clones the Round-2 scorer with exactly the th
 
 ---
 
-[Jump to latest (§597)](../newest/page-01.md#entry-597) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+[Jump to latest (§598)](../newest/page-01.md#entry-598) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

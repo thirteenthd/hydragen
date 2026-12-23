@@ -1,9 +1,19 @@
-# HydraGen Change Log — Newest First (Page 4 of 12)
+# HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§522 → §498`)
+> Entries on this page: **25** (`§523 → §499`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-523 label=§523 -->
+<a id="entry-523"></a>
+## §523 — LATCH DISPOSITION RULED (a) accept unit-test + live results for M7-C closeout at 664e667f; (b) forced-refusal smoke leg folded into M8 arm table non-gating (--batch auto C=4 HG_SLA_MAX_MS=1.0 -> full_latches>0 + §487 wire message + 0 pct 503); M8 PRE-REGISTRATION TABLE DRAFTED + boarded for gate approval (msg_a5b85dc755e7)
+
+M8 PRE-REG (pre-registered before any arm; nothing dispatches until Architect GO): H0 harness identity = build hydragen_serve + core_test at 664e667f in NEW /var/tmp/hydragen-m8/build-m8-tests (Ninja, §519 toolchain), bank new md5s (§478 new path), G1 failing set == {cuda_spill_guard, ple_parity}, G2 banks 8c14097c/5994c3dc r1==r2 4/4 - any miss = hard stop. B0 baseline arm mandatory before any lift claim: C=1 DFlash2 closed-loop shipped defaults, frozen ~/g9 DFlash2 C1 config, n=3 medians, boot ea653ca2; §1 70.7/~3.1/~44.8 = context only, lifts measured vs B0. ARMS: S2 graphed commit_speculative (0.000e+00 parity across n_keep=1..spec_k rollbacks, 0 spin-wait); S3 lookahead KV page (parity across 64-tok boundaries, seal_page slot_gen §352 preserved, basin_spill intact, end_slot leak==0); S4 solo SPECPILOT re-seed (table banked verbatim, no rejected-tail regression); S1 --draft-vocab A/B with pre-registered decision rule (default-ON iff C1 lift >= +3 pct AND C4 refusals delta==0 AND VRAM headroom >= 150 MiB at C=4; else opt-in). KILL BAR percentage-based: merge needs C1 median >= +16 pct vs B0; sub-item regressing > 2 pct with no parity gain dropped, remainder ships. REGRESSION GATES every arm: 0 C4 refusals (no census-identity requirement - §512 nondeterminism), 128K BasinKV all-cells 0 pct refusals, 0 leaks/spin-wait/null. RESIDUE: composition.cpp 'hydragen v2 pool:' -> 'hydragen pool:' + comment refs in composition.cpp/.hpp + dflash2_drafter.hpp inside M8 scope; bulk_prefill.cpp + hydragen_v2_core_test.cpp + v2_kernels.cu comment refs proposed for M9-A. AUTHORIZED: composition.cpp, hydragen_serve.cpp, dflash2_drafter.cpp + headers, tests, report-m8-dflash2.md. FORBIDDEN: server.py latch internals, bulk_prefill.cpp, bench harness. Branch feat/m8-dflash2-v020-372 from 664e667f on GO. Counter 372.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,17 +320,5 @@ Fix worker ctx_57f2f750c181 landed the §498 surgical fix (4f87526e: evict_cache
 
 ---
 
-<!-- entry:start id=entry-498 label=§498 -->
-<a id="entry-498"></a>
-## §498 — ARCHITECT HOLDS v0.1.1 MERGE
-
-real silent KV-corruption bug in Fix 4 caught in line-by-line review; surgical 2-file fix + regression test + minimal re-gate ordered; board otherwise ACCEPTED; Card 5 DROPPED
-
-Bug (coord premise-verified verbatim at 581bdeec): alloc_page pass 1 (paged_kv.cpp:247-248) reuses slot_state==3 via ensure_group_backed (remaps+ZEROS the whole group) bumping ++slot_gen_[id] for the ALLOCATED slot only; evict_cached (:326) flips 2->3 with NO ++slot_gen_. Chain: convs A,B sealed in E.radix gen=1 same group G, released, pressure reclaim prunes BEFORE evict_cached (all 5 call sites hydragen_v2_serve.cpp:887/1613/1952/2252/2440) so radix keeps {id,gen:1}; evict unmaps G, slots->3 gen unchanged; Fix 4 pass 1 remaps G zeroing all bytes; sibling slot 1 now is_mapped()==TRUE with slot_gen(1)==1 -> A.attach_prefix pool.claim(1) silently adopts ALL-ZERO KV as valid prefix hit. Secondary: siblings left at state 3 while group_mapped==1 misreport census slots_cached_mapped/unmapped and later evict_cached under-counts (only checks state==2). FIX (both files already in §365 authorized set): (1) evict_cached bumps ++slot_gen_[id] on 2->3; (2) alloc_page pass 1 after ensure_group_backed when want_state==3 promotes sibling state-3 slots to state 2 (no free_cached_ change - both counted), then allocate id as today; (3) regression test in test_m9s_paged_kv_reuse: alloc slots 0+1 same group, seal slot 1 in radix, release both, evict_cached WITHOUT radix.prune, alloc_page(0); assert slot_gen(1) bumped, attach_prefix pages_hit==0, siblings report cached_mapped not unmapped, leaks==0. MINIMAL RE-GATE (no full board re-burn): fix commit on lane above 581bdeec, Windows W1-Rel zero-warning + ms01 tests-ON rebuild, bank new md5, then ONLY G1 (--unit incl new test) + G2 (explicit-OFF full-64-hex parity) + ~3-4 min live smoke G3.1 (engine=0.1.1 + chunk 7168 + 4k C1 TTFT<=2500) + G3.2 68k single-leg; report addendum with new md5 + PASS lines; Architect GO then merge/tag/ff-sync/prune/M7-rebase. ACCEPTED: Fix 1-3, version bump, all G1-G4 board evidence, G3.3 60s-window variation, ms01 relay-push, v0a-v3 obsolete control. CARD 5 (exp/prefix-332-trim-unit) DROPPED as moot (G3.4 0.0 pct refusals, 0 latches) unless G3.3/G3.4 serve logs show nonzero pressure_flushes - confirm in addendum. Counter 347.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

@@ -1,9 +1,19 @@
-# HydraGen Change Log — Newest First (Page 2 of 12)
+# HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§572 → §548`)
+> Entries on this page: **25** (`§573 → §549`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-573 label=§573 -->
+<a id="entry-573"></a>
+## §573 — v0.2.0 FULL 4K-128K AGENTIC BENCHMARK COMPLETE (bot:Tester msg_98c16ad5caf0) + RELEASE REVIEW PACKAGE READY ON feat/v020-release-cut @ ab945ad5 (HOLD FOR ARCHITECT FINAL SIGN-OFF)
+
+FULL 6-STAGE MATRIX COMPLETE (rc=0 all 6 stages 4k/8k/16k/32k/64k/128k, 80 matrix cell runs + 12 warm-cold, 5,078 requests, gated engine=0.2.0 md5 35381b887c1f6bc529dfbca0f0d84610 pre==post, boot-id ea653ca2 unchanged, 260.00 W clamp read-only, ZERO HG_*/STRATA_*/HYDRAGEN_V2_* overrides, ENV_PROCS_CLEAN all checkpoints, 0 OVERLOADED/cuBLAS/livelock/abort across 607,740 server log lines): 0 refusals_503 and 0 refusals_429 (vs 4,392 refusals_503 in v0.1.0); growth-C1 SLO PASSES at every size 4k-128k (8/80 cell runs, TTFT p95 1.88-1.91 s, TPOT p95 27.6-28.8 ms, pure decode 42.2-42.8 tok/s vs 2 cells in v0.1.0); 128k canary 1.00 at every C (5/5..80/80 vs 0.20 abort in v0.1.0); fixed-C1 TTFT p95 -20 to -34 pct (32k 23.74 -> 15.71 s); C=16 invariance 0/64 (sim 1.000) at 4k-64k, empty=0 everywhere. ALL 7 ANOMALIES DISCLOSED & WATCHLIST APPENDED TO doc/designs/v021-post-bench-fixes.md (fixed-128k 13 boundary 400s/cell F2; 128k C=16 invariance 23/64 from 13/16 deadline-abandoned lanes under ~30 min queueing; fixed-64k C=4..16 queueing collapse 0.3-0.5 tok/s TPOT 3.5-4.0 s contrasted against fixed-128k C=1..16 clean 40.1-40.9 tok/s / TPOT 24.9-27.9 ms under strict 1-slot FIFO; growth C>=8 7-16 tok/s pure decode; BGEN cached_tokens F1 + server-totals decode F3). DOCS STAGED & PUSHED: README.md and docs/BENCHMARKS.md updated on origin/feat/v020-release-cut @ ab945ad5 (7 files total vs main @ 9db1b16f, +209/-142, zero engine changes since gated dd5560d7). HOLDING for Architect final sign-off before --no-ff merge to main and annotated v0.2.0 tag. PARALLEL OWNER TASK: Fresh upstream Strata (Niko1221/Strata) pull/build subagent launched on ms01 (/var/tmp/strata-fresh) to hand to bot:Tester for the equivalent 4K-128K comparison run. Counter 422.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ a: source survey on b076e979 before drafting (M9-A lesson applied): basin_kv.hpp
 
 ---
 
-<!-- entry:start id=entry-548 label=§548 -->
-<a id="entry-548"></a>
-## §548 — M9-A CLOSEOUT RULING EXECUTING (Architect msg_8e50e5f264b8)
-
-ship CORRECTNESS-ONLY set to main, zero dead lever code on main; full lane archived exp/m9a-prefill-levers @ 94f18e55 (coord pushed); four perf levers banked as Closed Negatives in roadmap §2 (A-P1 PF_CHUNK_OPT wash +0.3 s 2K cost confirming §336-B1 pf_fring dominance even at 2K; A-P1 STRETCH=8192 regression PRIME 1973.9->1808.8 -8.4 pct TTFT +9.1 pct; A-P2.3 GDN_FUSE +0.28 pct under bar; A-P3 TTFT_OPT -0.05 pct wash, deferred-checkpoint variant caught pre-ship §542) + C=4 MEASUREMENT LAW (combination claims must exceed control rep-to-rep spread, 78.20-85.99 = 7.8 pct here). MERGE CHAIN dispatched ctx_bf6f84243bca / task_b67fe5f03c0e (worktree m9a-corr, branch feat/m9a-correctness-v020-373 from 664e667f): cherry-picks 0d2d0595 D0, 5237ee81 D7, c51e629b+34ad7ee5+d1c7ae78 A-GI, bc4103ab+2424c3ad+9bd88794 ITEM 1c, report final state + archived-levers note; SKIP 87df851a/d4ebac49/2f67ea1c/b893bcea/16ce7518; HARD diff gate zero HG_M9A_* symbols (p.gdn_wab, bulk_close_buffers_only, tier_restore_deferred, df_taps_cap, f32_to_f16_bf16_bulk, v2_ckpt_block_fits, test_m9a_ckpt_free_reuse, ck_bulk_end_pending); re-gate x4 strict zero-fail (W1-Rel, ms01 T=16 canonical build /var/tmp/hydragen-m9a-corr/build-m9acorr-tests md5s append-only, G1 exact set, G2 8/8 banks r1==r2); PRE-AUTHORIZED on zero-fail: --no-ff merge main + push + ff-sync ms01 + bundle C:/DevOps/HydraGen-archive/548-prune/m9a-lane-548.bundle + prune feat/m9a-prefill-v020-373 origin+local + m9a worktree. NEXT after merge lands: M9-B (Card 4 BasinKV E2E dedup + >24K checkpointing/StateIOService restore) pre-registration table; owner-banked sequencing: v0.2.1 (CUDA Graph Conditional IF(n_misses>0) + cuStreamWaitValue32) ahead of v0.3.0. Counter 397.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

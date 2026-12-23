@@ -1,9 +1,24 @@
-# HydraGen Change Log — Newest First (Page 7 of 12)
+# HydraGen Change Log — Newest First (Page 7 of 13)
 
-> Entries on this page: **25** (`§446 → §422`)
+> Entries on this page: **25** (`§447 → §423`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-447 label=§447 -->
+<a id="entry-447"></a>
+## §447 — M6-Win3 (§360) WORKER COMPLETE at feat/m6-v010-release-357 tip 69204c61 (2 commits on e5e90501)
+
+W1-Rel + W2-Parity-Audit PASS, pushed, worker released; HANDOFF to Architect live RTX 3090 --unit + re-benchmark; zero ms01, zero GPU load by worker (correctly did NOT run --unit - main() cudaSetDevice(0)s before unit_tests)
+
+COORDINATION VERIFICATION at origin: bccd6bf8 (v2_auto_pf_tier_keep_mib + hg_env at bulk_prefill:537 + keep_slots step-down guard :594 + Config.pool_affinity=Auto -> 4-arg ExpertPool composition.cpp:329 + startup log + serve --pool-affinity CLI>env>auto + test_m6win3_tier_keep_affinity in --unit) -> 69204c61 (report sections 14-19); 6 files +325/-6 = EXACTLY the authorized set; forbidden grep 0; hydragen-v2 untouched.
+W1-Rel PASS: clean Release+AVX2 rebuild build-m6-win-rel 150/150, 0 hydragen-TU warnings/errors, 433 out-of-scope (= §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,372,352 B SHA256 39ef9cdb5c9fb6d98cf12b75c4dbf6e446196605467780c96966df4633a9a5cd; hydragen_v2_core_test.exe 54,724,096 B SHA256 959795b72b55aa2fb260659b18c3b617e74c54bda52a5f5f86773e32a5e26551.
+W2-Parity-Audit PASS: 12 GB unset -> 4086 byte-identical; env 0/1200/4086 verbatim both tiers; pool.cpp UNTOUCHED with Auto==All non-hybrid branch proven at pool.cpp:337/517/798; zero forbidden files. Borrow-math walkthrough in report: 6,064 -> ~360 (768-row) / ~2,200 (7,168-row) slots, ~7,876 MiB warm slots kept; step-down guard proven no-op under today's geometry. Pure helpers additionally verified by zero-CUDA verbatim-extraction MSVC probe PASS 0 failures.
+DEVIATIONS BANKED (report §19): HG_PF_TIER_KEEP_MIB='' now reads unset per §446 rule; bad HG_POOL_AFFINITY warns + falls back to auto while CLI errors cleanly; NEW pool startup log line is additive stderr on LINUX TOO - flagged to Architect as a Phase-B parity question (M6-B2 byte-parity comparators vs banked 8c14097c/5994c3dc must confirm startup stderr additions are outside the compared stream, or the log line needs a Linux-side check before B2). Counter 297.
+
+<!-- entry:end -->
 
 ---
 
@@ -357,20 +372,5 @@ WORKER CAVEAT (banked, binds Step 3a): RES_ASYNC=0 is NOT the shipped throughput
 
 ---
 
-<!-- entry:start id=entry-422 label=§422 -->
-<a id="entry-422"></a>
-## §422 — Architect RULING on §421 board
-
-APPROVE Option (1) TRACE-PINNED ORACLE REPLAY + two-part Gate 2 parity law; root cause SOURCE-VERIFIED = HYDRAGEN_V2_RES_ASYNC cudaEventQuery race flipping GPU/CPU residency mid-rollout
-
-ROOT CAUSE (Architect verified in branch HEAD + ms01 diag logs): HYDRAGEN_V2_RES_ASYNC=1 (composition.cpp:182) polls cudaEventQuery(async_ev_done_) non-blockingly at begin_window (residency_service.cpp:781-787); diag-replay.log: hookA saw 3744 resident pairs vs hookB 3694 (50 experts flipped GPU MMVQ <-> CPU IQ3_XXS on async copy timing); GPU MMVQ vs CPU IQ3_XXS differ ~1e-4..1e-3 ULP so any flip cascades greedy-token divergence within ~10-33 windows. Fundamentally: arm-RES intentionally moves the GPU/CPU arithmetic boundary, so unpinned autoregressive rollouts drift from base's captured trace regardless of RES_ASYNC - 100 pct Oracle semantics require pinned routing. SECOND BUG (diag-dump.log): in-process capture->rewind->replay hit plan_rejects=1406 (residency state not drained across rewind) vs fresh-process plan_rejects=0 => NEVER capture and timed-replay in the same process.
-AUTHORIZED IMPLEMENTATION (inside §416 5-file set): (a) capture-once: m5b_trace_base.txt (input tokens + per-window/layer routed expert IDs) in one dedicated capture process on base posture; EVERY timed arm (base, l3, res-tail, res-all, both, u4 base/both) runs in its own fresh process loading the trace; plan_rejects==0 hard-bound on every arm. (b) Trace-pinned routing hook in composition.hpp/.cpp default-nullptr/inert: when armed by --m5b-lookahead-probe, override h_ids_ and feed captured tok_in[w] from trace so all arms execute the identical genuine routing sequence under real RES_ASYNC=1 (oracle_route_match==1.0000 by construction; only L3 prefetch + residency policy differ). (c) serve purity: composition.cpp links into libhydragen_v2_core.a not serve.o; verify serve.cpp untouched (serve.o .text/.rodata identical) and new pointers strictly inert unless armed by core_test. exp branch NEVER merged in Phase 1.
-PRE-ARM AMENDED GATE 2 PARITY LAW (banked verbatim before re-run): Gate 2A strict bit-exactness (RES_ASYNC=0, real unpinned routing, fresh processes): base run-1 vs run-2 256/256 + 0.000e+00 (confirms cudaEventQuery race as sole source; if RES_ASYNC=0 still diverges, report residual source before Step 3a - the §421 config discriminator doubles as this clause); base vs arm-L3 at RES_ASYNC=0 identical residency MUST be 256/256 + 0.000e+00 (proves L3 prefetch alters zero bits of math). Gate 2B residency-changing arms (res-tail/res-all/both, trace-pinned): verify MISMATCH==0 (slot byte-identity), plan_rejects==0, live_slots equal across arms, oracle_route_match==1.0000, l3_prefetched_blobs>0 (l3/both), victims_protected+bonus_promoted>0 (res arms), zero NaN/IMA/leaks/spin; teacher-forced window logit sanity: finite, rel_L2 <= 2e-2 (GPU-MMVQ-vs-CPU-IQ3_XXS tolerance), disclosed verbatim.
-EXECUTION: implement (a)-(b), push, rebuild, re-bank core_test + harness md5s, fast Gate 1 re-run, Gate 2A + 2B, then Step 3a preview (pp2x2 ctx=8192, 288 timed windows, adapt_law=1, RES_ASYNC=1, trace-pinned: base/l3/res-tail/res-all/both + u4 base/both). Kill bar UNCHANGED: HOLD + full telemetry; any arm >=1.040 -> Architect rules n=3 vs >=1.050; all <1.040 -> KILL-and-bank, advance to Stage M6 v0.1.0 cut. Counter 272.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 13** · [Next ›](page-08.md) · [Last »](page-13.md)

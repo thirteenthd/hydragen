@@ -1,9 +1,24 @@
-# HydraGen Change Log — Newest First (Page 8 of 12)
+# HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§421 → §397`)
+> Entries on this page: **25** (`§422 → §398`)
 
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-422 label=§422 -->
+<a id="entry-422"></a>
+## §422 — Architect RULING on §421 board
+
+APPROVE Option (1) TRACE-PINNED ORACLE REPLAY + two-part Gate 2 parity law; root cause SOURCE-VERIFIED = HYDRAGEN_V2_RES_ASYNC cudaEventQuery race flipping GPU/CPU residency mid-rollout
+
+ROOT CAUSE (Architect verified in branch HEAD + ms01 diag logs): HYDRAGEN_V2_RES_ASYNC=1 (composition.cpp:182) polls cudaEventQuery(async_ev_done_) non-blockingly at begin_window (residency_service.cpp:781-787); diag-replay.log: hookA saw 3744 resident pairs vs hookB 3694 (50 experts flipped GPU MMVQ <-> CPU IQ3_XXS on async copy timing); GPU MMVQ vs CPU IQ3_XXS differ ~1e-4..1e-3 ULP so any flip cascades greedy-token divergence within ~10-33 windows. Fundamentally: arm-RES intentionally moves the GPU/CPU arithmetic boundary, so unpinned autoregressive rollouts drift from base's captured trace regardless of RES_ASYNC - 100 pct Oracle semantics require pinned routing. SECOND BUG (diag-dump.log): in-process capture->rewind->replay hit plan_rejects=1406 (residency state not drained across rewind) vs fresh-process plan_rejects=0 => NEVER capture and timed-replay in the same process.
+AUTHORIZED IMPLEMENTATION (inside §416 5-file set): (a) capture-once: m5b_trace_base.txt (input tokens + per-window/layer routed expert IDs) in one dedicated capture process on base posture; EVERY timed arm (base, l3, res-tail, res-all, both, u4 base/both) runs in its own fresh process loading the trace; plan_rejects==0 hard-bound on every arm. (b) Trace-pinned routing hook in composition.hpp/.cpp default-nullptr/inert: when armed by --m5b-lookahead-probe, override h_ids_ and feed captured tok_in[w] from trace so all arms execute the identical genuine routing sequence under real RES_ASYNC=1 (oracle_route_match==1.0000 by construction; only L3 prefetch + residency policy differ). (c) serve purity: composition.cpp links into libhydragen_v2_core.a not serve.o; verify serve.cpp untouched (serve.o .text/.rodata identical) and new pointers strictly inert unless armed by core_test. exp branch NEVER merged in Phase 1.
+PRE-ARM AMENDED GATE 2 PARITY LAW (banked verbatim before re-run): Gate 2A strict bit-exactness (RES_ASYNC=0, real unpinned routing, fresh processes): base run-1 vs run-2 256/256 + 0.000e+00 (confirms cudaEventQuery race as sole source; if RES_ASYNC=0 still diverges, report residual source before Step 3a - the §421 config discriminator doubles as this clause); base vs arm-L3 at RES_ASYNC=0 identical residency MUST be 256/256 + 0.000e+00 (proves L3 prefetch alters zero bits of math). Gate 2B residency-changing arms (res-tail/res-all/both, trace-pinned): verify MISMATCH==0 (slot byte-identity), plan_rejects==0, live_slots equal across arms, oracle_route_match==1.0000, l3_prefetched_blobs>0 (l3/both), victims_protected+bonus_promoted>0 (res arms), zero NaN/IMA/leaks/spin; teacher-forced window logit sanity: finite, rel_L2 <= 2e-2 (GPU-MMVQ-vs-CPU-IQ3_XXS tolerance), disclosed verbatim.
+EXECUTION: implement (a)-(b), push, rebuild, re-bank core_test + harness md5s, fast Gate 1 re-run, Gate 2A + 2B, then Step 3a preview (pp2x2 ctx=8192, 288 timed windows, adapt_law=1, RES_ASYNC=1, trace-pinned: base/l3/res-tail/res-all/both + u4 base/both). Kill bar UNCHANGED: HOLD + full telemetry; any arm >=1.040 -> Architect rules n=3 vs >=1.050; all <1.040 -> KILL-and-bank, advance to Stage M6 v0.1.0 cut. Counter 272.
+
+<!-- entry:end -->
 
 ---
 
@@ -332,21 +347,5 @@ SEQUENCE (binding): amend g355_parity_check.py scorer-only, mail new md5 + sha25
 
 ---
 
-<!-- entry:start id=entry-397 label=§397 -->
-<a id="entry-397"></a>
-## §397 — M2-C (§355) staged set banked pre-ARM
-
-tip 13c63410 (6 files +678/-21, all inside the authorized 8, bulk_prefill.cpp NOT touched - bounce-ring guard unneeded), Gate 1 PASS fast-path 133 s, 13 driver md5s frozen, ARM GO G2->G3->G4 issued
-
-TIP: 13c6341078ad048b4072fd56ae10006775b1b982 on feat/m2c-hybrid-host-tier-355 (761d066b SPEC 1-2 polymorphic host expert tier; 13c63410 SPEC 2 conformance: exit census prints exactly the §396 field list, boot posture line only on opt-in so shipped arena boot stays line-for-line the comparator's). Verified by Coordination at origin: 6 files (model_core.hpp/.cpp, residency_service.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp), zero expert_source.cpp/kernels/prefill/server/sycl. Rig /var/tmp/hydragen-m2c at tip, build-m2c green 706/706 (CUDA ON 86-real nvcc 13.1 HYDRAGEN_V2_KERNELS=ON flash_next WINDOW_MAX_T=16 MMQ OFF), boot-id 42ceeb65 pinned + asserted by every driver.
-GATE 1 PASS (tools/gate1_run.sh --base-ref 5afb601e): rc=0 fast path 133 s, partition gpu^cpu 280=118/162, failing set exactly {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS incl [m2c host_experts], nm clean 0 forbidden symbols both binaries + archive, 355 engage literals present in both.
-DRIVERS (md5s in /var/tmp/m2c-logs, bash -n/py_compile clean, DONE on every branch, tip from banked-tip.txt): g355_build.sh e50a1e112596e0e346234eee0b7633ee; g355_gate1.sh 51a7f274defe6a163529f07d492b4d00; g355_gate3_core.sh b91d61d440c2ad6e0a58b4b4fbfb19f1; g355_buildctl.sh 192fe1fbf918dfc01cbe029b577f991e (comparator BUILT AT 5afb601e Option 2, purity host_experts-strings==0); g355_quiesce.sh 024729ce92d570b7b219e5c29b4c3a64; g355_parity.py 75a7afd806d326ef3e11a6b675b63f66; g355_parity_check.py 4aa68b539b9a21ddcaa09cf00db5e31b; g355_run.sh 0e4955c229656ddc9712f7e098dbf04f; g355_mkcfg.py 93fa8fb3adc404eee84f45bf1c2f2f60; g355_clauses.py 047b3aeb9170c508fa98b3690e59351f; g355_g2_launch.sh 8749c2b38807e257e89f5ccf16928588; g355_g4_launch.sh e7bd67cad2c042e06254dc410dda44d8; mk355.py f462500d6623c6041a7a9dbc3ace4987 (auditable splice, each named change fires exactly once or aborts).
-DISCLOSURES BANKED: (1) gate1_run.sh committed without exec bit, invoked via bash. (2) 353 runner clone's pkill backstop renamed from 349-era pattern for real. (3) POSTURE FINDING: canonical run-config drifted after §353 (residency-epoch 32->8, residency-swaps 400->2048); PINGPONG/COALESCE/RES_VERIFY/GPU_TOPK reached §353 engines via launcher-exported env; g4 launcher exports the same block, armB dry-run config byte-equivalent to g353r9b-ctl except the two host-tier keys + per-slug paths - ctl/bk comparability preserved. (4) G2 census scorer converts §353 CTL-absence premises for state_io/basinkv to identity clauses (5afb601e comparator ships those censuses); host_experts stays CTL-absent = purity. (5) census line = exact §396 field list; boot posture line opt-in only. (6) G3 bars pinned_mib<=16448 / peak_rss_mib<=26000 are §396's own.
-ARM GO issued: G2 (buildctl comparator at 5afb601e then parity: pinned 8c14097c925655ef + unset 5994c3dc0af604fc byte-identical ctl==cand0==cand1, CAND one mode=arena census line, CTL none) -> G3 core probe g3.1/g3.2/g3.3 -> G4 opt298 paired board armA-ctl arena vs armB-hybrid PIN_MIB=24576, all under R1 quiesce + bench.lock sequentially, g355-* slugs, power law stands. Counter 247.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§597)](page-01.md#entry-597) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
-[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+[Jump to latest (§598)](page-01.md#entry-598) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
