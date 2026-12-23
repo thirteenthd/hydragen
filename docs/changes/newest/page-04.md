@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§518 → §494`)
+> Entries on this page: **25** (`§519 → §495`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-519 label=§519 -->
+<a id="entry-519"></a>
+## §519 — ARCHITECT RULING M7-C
+
+line-by-line review of all 13 files 867 diff lines CLEAN; IMMEDIATE ARM GO live C=8 burst (2 legs) dispatched as follow-up ctx_ca4498c151b9 on ctx_ccade40f999a; PRE-AUTHORIZED CONDITIONAL MERGE GO on both-legs-PASS; residue folded into M8/M9-A, no sweep commit in M7-C
+
+REVIEW: server.py latch internals (_full_gate/_full_join/_full_take_slot/_full_leave/_slot_back/_pick_turn stale-latch recovery/_latch_behind_full/_release_refused_slot/give_way+_coalesce guards/apply_queue_policy/finally cleanup) verified sound; rename+dual-compat spotless, strictly in authorized scope. NON-BLOCKING NOTE banked for later (do NOT edit now, would invalidate de11d7d6 hashes): server.py:2604 'alone = not any(self.slot_busy) and self.waiting == 0' lets a new arrival take solo GEN while full_q still holds a waiter - 'and not self.full_q' would make the transition FIFO-strict; harmless under load, minor follow-up.
+LIVE ARMS (spec m7c_live_spec.txt, evidence /var/tmp/m7-logs/live6/): LEG 1 default latch ON --max-queue unset --batch auto zero HG_* overrides, C=8 closed-loop burst 12 GB: 0.0 pct 503, hydragen serve banner, 0 OOM/leaks/null rows, latch-fired + queue counters verbatim. LEG 2 --max-queue 0 strict fail-fast: 429/503 structured rejection, 0 OOM/null rows, engine alive + sanity request after flood. Frozen binary 04482a70 md5-verified before/after each leg, ZERO rebuild/edits, full rig ceremony (boot ea653ca2, clamp untouched, bench.lock, quiesce, single runner, clean teardown), IMMEDIATE-STOP on power cut.
+MERGE LAW (pre-authorized, coord-executed): BOTH legs STRICT ZERO-FAIL on 04482a70 + zero code edits beyond de11d7d6 + docs-only report addendum -> GO to --no-ff merge feat/m7c-queue-v020-365 into main, ff-sync ms01, bundle+prune branch, update Cards 2-4 (M8/M9-A/M9-B) to reference hydragen_serve.cpp, then M8 pre-registration arm table to Architect. Either leg FAIL/hang/error = HARD STOP + escalate.
+RESIDUE DISPOSITION: composition.cpp:356 'hydragen v2 pool:' banner + comment-only old-name refs in 6 files fold into M8 (composition.cpp already in its authorized set) + M9-A (bulk_prefill.cpp, hydragen_serve.cpp); NO separate sweep commit in M7-C (keeps de11d7d6 verified hashes clean). Counter 368.
+
+<!-- entry:end -->
 
 ---
 
@@ -303,17 +318,5 @@ Watcher fired SSH-RECOVERED 19:54:52Z: uptime shows NO reboot (boot 2026-12-17 1
 
 ---
 
-<!-- entry:start id=entry-494 label=§494 -->
-<a id="entry-494"></a>
-## §494 — ARCHITECT RULING msg_c52d70a3a209
-
-RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-process Python driver with killpg teardown; 1-strike breaker -> bot:Tester; HOLD until owner recovers ms01 + post-boot ceremony
-
-(1) No more detached shell runners - no 4th session on nohup/setsid chains that collide or orphan 16 GB serves. (2) Board ownership stays Coordination (clauses.py/opt365/merge-tag chain unified), executed by one fresh worker running ONE foreground single-process Python driver: zero detached runners; process-group lifetime lock (spawn serve/server.py + hydragen_v2_serve with start_new_session=True inside try/finally + SIGINT/SIGTERM handlers teardown the whole group os.killpg SIGTERM -> wait 5 s -> SIGKILL; verify zero serve PIDs + port 8181 closed BEFORE next arm); strict sequential (chat-probe 200 + live serve PID + md5 b983e664 before each payload; score only after payload exit + non-empty artifact verification). Exact remaining scope ONLY - uncontaminated certified arms STAND (G1, G2, waves 1+4, needle fix-leg 12/12), do not re-burn ms01: (a) G3.1 4k cold TTFT + boot INFO engine=0.1.1; (b) 68k natural single-leg repro (serve log tail + gdb thread apply all bt at +5 min if hung; reproducible hang = hard stop to Architect as G3.2 signal); (c) G3.3 32k C2/C4 multi-turn zero livelock/cublasCreate; (d) G3.4 4k/8k C4 refusals <= 10 pct; (e) G4-flood structured 503 / 0 OOM. Post-boot ceremony FIRST: clear stale bench.lock, new /proc boot_id verbatim with dashes (re-pin file AND driver constants), 260.00 W clamp + driver verify, binary md5 b983e664. (3) ESCALATION BREAKER: one runner/infra failure (collision, orphaned serve, launcher error) = hard stop, live ms01 validation reassigned to bot:Tester. HOLD all ms01 execution until owner recovers/reboots and ceremony passes. Counter 343.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§593 → §569`)
+> Entries on this page: **25** (`§594 → §570`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-594 label=§594 -->
+<a id="entry-594"></a>
+## §594 — 2026-12-23, MILESTONE M12 PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: M12-A (ILayerSchedule) + M12-B (ILoraAdapter / GpuLoraAdapter) pushed on feat/m12-loop-lora-v030 (d1a78e71) — HOLD for Architect line-by-line review
+
+Completed Milestone M12 (M12-A ILayerSchedule + M12-B pluggable multi-LoRA & per-visit GPU LoRA) Phase 1 offline as 3 clean stacked commits on origin/feat/m12-loop-lora-v030 (cut from post-M11 main @ 0bff5e3a, ZERO ms01 touches): Commit 1 ea76182d (M12-A: ILayerSchedule LinearSchedule + LoopedCoreSchedule, --layer-schedule / HG_LAYER_SCHEDULE, single-pin ExpertCache + visit_count weighted slots/ResidencyService, logical-visit KV/GDN/PLE indexing, Catch #1 QSA rollback visit map, Catch #2 kTeleMaxLayers=256 + dynamic pf_stage_slots, schedule-salted PrefixRadixIndex/StateIO/CoalesceSeg; 13 files +570/-178); Commit 2 eabc2699 (M12-B: CUDA-header-free ILoraAdapter/GpuLoraAdapter, GGUF F32/F16/BF16 loader, pure CUDA zero-cuBLAS/zero-sync lora_kernels.cu, --lora/--visit-lora/HG_VISIT_LORA/lora=<name>, Catch #3 fixed-address win_lora_ids_dev_ single-graph §337/§344 mixed-LoRA replay, Catch #4 kAttnGate LoRA before z_spec_, Catch #5 dedicated sh_stream_ lora_sh_tmp_dev_/p.lora_sh_tmp, Catch #6 hook_b ping-pong LoRA wiring, post-routing GPU MoE LoRA, Catch #7 CoalesceSeg::prefix_seed isolation, 0 B scratch when OFF; 8 files +1574/-17); Commit 3 d1a78e71 ([m12 loop_lora] GPU/CPU unit suite, engine/serve/test_m12_loop_lora.py, docs/reports/report-m12-loop-lora.md; 3 files +1337/-1). Legacy & untouched core diff (generate.cpp, verify.cpp, q36_engine.cu, q36_kernels.cuh, vram_pool.*, basin_kv.*, step_executor.*) = 0 lines. Windows W1-Rel (C:/DevOps/HydraGen/build-m12-win-rel, MSVC 14.44.35207, CUDA 13.5, sm_86): BUILD_RC=0, 0 new warnings in M12 production TUs, dumpbin nvcuda.dll=0 & strata_engine=0, hydragen_serve.exe MD5 7137a75a6cbf6b67b2d0c36e9f8d8ff7 / SHA256 763f0b59883f4a989fe89c11ae9cb2884e90a4efc327ae9dad9829459f82917b, hydragen_v2_core_test.exe MD5 5a8233c8735d8bf62cc4cf33a25b53e8 / SHA256 cece634989023541da8d78350ccbcc4b76c04c695711d248b4a17f3f68c73855. Local RTX 3090 --unit: UNIT_RC=0 (0 failures) proving 0.000e+00 LoopedCoreSchedule vs explicit 16L unrolled on Qwen3.6 + Qwen4 (decode §337 graph, bulk_prefill 70 tok, spec verify + S2 rollback), single-pin ExpertCache + visit_count weighted slots, single-LoRA vs FP32 CPU ref, Multi-LoRA T=3 single-graph (captures=+1, 0 eager fallbacks, 0 wait nodes), Catch #4 0.000e+00, GGUF loader F32/F16/BF16 round-trip 0.000e+00, prefix/coalesce isolation, and composed LoopedCore + Visit-LoRA 0.000e+00 with 0 leaks. Python suites: M10-M12 + v0.2.1 contract suite 14/14 PASS, bench/agentic/tests 175/175 PASS, zero M12 regressions. Holding on feat/m12-loop-lora-v030 @ d1a78e71 for Architect line-by-line review + Phase 2 ms01 T=16 GO (msg_38aa7432f8ab). Counter 442.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ ALL M9-D RAW-DECODE (--spec 0) LEVERS CLOSED AS HONEST NEGATIVES / WORKLOAD-DEPE
 
 ---
 
-<!-- entry:start id=entry-569 label=§569 -->
-<a id="entry-569"></a>
-## §569 — URGENT OWNER DIRECTIVE (Architect msg_f49addf54942): HALT v0.2.0 RELEASE CUT & STOP bot:Tester BENCHMARK -> INSERT STAGE M9-D (STRATA DECODE PARITY LEVERS) BEFORE v0.2.0 RELEASE
-
-HALT & PARK: (1) Sent urgent STOP (msg_ea6938fdd4d9) to bot:Tester to halt the ms01 6-stage 4K-128K agentic run cleanly, release bench.lock, and keep completed pre-M9-D artifacts intact; (2) feat/v020-release-cut @ dd5560d7 (already gated zero-fail: Windows W1-Rel BUILD_RC=0 dumpbin ZERO nvcuda/strata_engine --unit PASS serve suite 1550/1550 parity + targeted 30/30 OK; ms01 T=16 serve md5 35381b887c1f6bc529dfbca0f0d84610 G1 PASS G2 PASS 8/8 engine=0.2.0 on all 8 banners) PARKED cleanly, main untouched at 9db1b16f; exp/m9c-cond-graph @ 1d5fb11a archive/prune already completed in §568. M9-C TELE_MS_GPU CORRECTION BANKED (doc/designs/v020-throughput-roadmap.md §2): composition.cpp:2655,:3893 tele_.ms_gpu = cudaEventElapsedTime(ev_win_a_, ev_win_b_) measures end-to-end step wall-clock INCLUDING GPU idle waits on CPU AVX2 misses and WAIT_VALUE_32 stalls (~1.5 ms bandwidth / ~5-7 ms actual GPU compute vs ~11-12 ms miss latency + cross-bus handoffs), NOT 96.3 pct pure GPU saturation. STAGE M9-D PRE-REGISTERED (D1-D4 on main @ 9db1b16f): D1 PCIe+CPU miss splitting (HG_PCIE_FRAC + HG_PCIE_STAGED=1 Mode 2 fetch_blobs + PcieAuto; source catch hydragen_serve.cpp:5105-5120 gates --pcie-frac and --tier-rebalance behind HG_PCIE_FRAC/HG_LEVERS, ArenaExpertSource::open already cudaHostRegisters), D2 bulk_close refill fix (bulk_prefill.cpp:977 / residency_service.cpp:313 count_b_ fallback drops hit rate 76.65 -> 58.42 pct) + adapt_law/cadence/tier-rebalance sweep (source catch residency_service.hpp:123 adapt_law=1 forces cadence=1), D3 solo C=1 (!pingpong_active) 1-warp SM wait_flag_ge whole-step graph on exp/m9c-cond-graph (eliminating WAIT_VALUE_32 Command-Processor stall & restoring sh_stream_/fetch_blobs concurrency), D4 DFlash2 --draft-vocab (S1) + S2 HG_M8_COMMIT_GRAPH under ratified §538 HG_RES_ASYNC=0 parity. Counter 418.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

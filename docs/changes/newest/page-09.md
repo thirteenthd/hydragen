@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§392 → §368`)
+> Entries on this page: **25** (`§393 → §369`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-393 label=§393 -->
+<a id="entry-393"></a>
+## §393 — T1 (§354) G2 arm
+
+wall PASS 843 s vs 850 s with runner-side false FAIL; Architect ruling Option A banked pre-ARM: one-line EXPECTED_SEL fix, read-only re-score of banked G2 logs, live G3 arm on fixed runner, merge pre-authorized on G3 strict zero-fail
+
+G2 ARM (driver 971068e3a40f9e6d9a17a221a7601db7, 17:12:21Z-17:26:44Z, holder t1-g2): wall=843s vs bar 850 rc=1. Suite clean: pass A 43/44, pass B 235/236, failing names exactly {cuda_spill_guard, ple_parity}; invariants green (280=118 gpu XOR 162 cpu, 44 serial XOR 236 parallel, 0 overlap/unlabeled); hydragen_v2_core_unit PASS in pass A serial axis; skips all SKIP_RETURN_CODE 77; zero orphans; lock released; boot 42ceeb65, no power event. Timing (ctest Label Time Summary): pass A 746 s (slow_kernel 699.66 sec*proc/16; folded prefill_fused_iq_test_formats 239.31 s vs 229.8 s for the six replaced entries - fold bought ~nothing in wall, --edge added a little); pass B 88 s (pool_determinism 72.1 s floor); runner 834 s + 9 s overhead. Pre-arm projections held within ~10 s.
+FALSE FAIL ROOT CAUSE (worker-diagnosed, Architect source-verified at tools/gate1_run.sh:237): EXPECTED_SEL filtered KNOWN_FAIL against $SELECTED + $CPU_TESTS; ple_parity carries gpu;parallel, fell out, comm reported it unexpected. Fix: $CPU_TESTS -> $PARALLEL_TESTS (union of both passes' selections = what filtered-to-the-selected-set means). G3 as staged would hit the identical false FAIL.
+RULING (Option A, binding): one-line fix at :237, ZERO CMake/C++ changes (G1 purity stands); re-bank tip + gate1_run.sh md5 + this ruling; re-score banked G2 logs READ-ONLY with fixed logic (zero GPU load, don't-tax), verify rc=0, record G2 PASS wall=843 s disclosing live rc=1 came from the :237 typo; then ARM GO G3 LIVE on fixed runner under R1 quiesce + bench.lock: live rc=0, wall <= 180 s, exact failing set {cuda_spill_guard, ple_parity}, hydragen_v2_core_unit PASS, diff-trigger ON dry-run verified, zero orphans. On G3 strict zero-fail: pre-authorized --no-ff merge chore/test-infra-fold-354 into hydragen-v2 with report-t1.md, prune branch, ff-sync ms01, close ledger, release worker. Counter 243.
+
+<!-- entry:end -->
 
 ---
 
@@ -384,18 +398,5 @@ BINARIES UNCHANGED (verified at bank): serve d7f0aa504e333cab88bbfb92ccb01b2d / 
 
 ---
 
-<!-- entry:start id=entry-368-2 label=§368 -->
-<a id="entry-368-2"></a>
-## §368 — 352 R3 churn FAILs = harness artifacts (slug-reuse append contamination + stale R2 park dirs + fill clause vs natural-EOS); Arm B 0.1 miss = noise + park contamination; Architect rules engine CLEAN on churn (8.2x TTFT win, 6/6 canary, 0 GEMM); Round-4 pre-registered harness-only, merge pre-authorized on strict zero-fail
-
-ARCHITECT RULING (msg_142bc68dd98b, verified against rig records): ENGINE PROVEN CLEAN ON ALL 6 CHURN CONVERSATIONS. FAILs 2,3,5,6 root cause: the frozen harness reuses slug g352-churn-{ctl,io} across R1/R2/R3 and APPENDS to /var/tmp/opt352/g352-churn-{ctl,io}-payload.out - R1+R2 failed lines glued above R3's clean lines. The actual R3 tail (last 14 lines, both payload files) is 100 pct clean: churn-ctl 6/6 turn1_ok=1 (108,146 tokens >= 100,000), 6/6 turn2_canary=ok, TTFT 7,602.4..8,348.8 ms p95 8,348.8; churn-io 6/6 turn1_ok=1, 6/6 canary ok (0 mismatches), TTFT 459.7..1,016.4 ms p95 1,016.4 = 0.122x ctl = 8.2x speedup, completion_tokens [14,14,14,14,16,15] identical to ctl, census spills_host=7 spills_disk=14 restores_host=5 restores_disk=5 disk_write_mib=1830.1 disk_read_mib=997.5 checksum_fails=0 leaks=0. FAIL 4 (fill 0/6): g352_churn.py runs natural-EOS canary recall (no ignore_eos), both arms answer in 14-16 tokens and stop on EOS while the scorer demanded completion_tokens == 64 - clause defect, not engine. STALE PARK: park-g352-io and park-g352-churn-io NOT wiped between R2 and R3 - armB-io logged restores_disk=7 disk_read_mib=1502.0 PRIME=7644.8 from R2 leftovers.
-ARM B C4_dec 77.2 vs 77.3: run-to-run noise (2.12 tok/s two-arm noise floor §351) aggravated by the stale park dir doing 1.5 GiB extra disk reads mid-Arm; R2 clean-park cleared every bar (78.2/73.4/111.7/6.2) and even R3 fleet 73.3 wall 111.8 ck_save 6.4 passed. PRE-ARM BAR MOVE (Architect's authority, pre-arm): Arm B C4_dec >= ArmA_C4_dec - 2.5 (matches v007 <=3 pct tolerance, clears 2.12 floor). All other Arm B bars and ALL integrity clauses UNCHANGED verbatim.
-ROUND-4 PRE-REGISTRATION (harness-only, ZERO engine edits, Gates 1-3 STAND VERBATIM on unchanged 43775f79 / d7f0aa50 / cf42c29e): (1) fresh slugs g352r4-{ctl,io,churn-ctl,churn-io} + fresh EMPTY park dirs park-g352r4-io + park-g352r4-churn-io created before launch + truncate (>) not append (>>) for payload outputs; (2) remove the nonexistent agfix.out grep on churn arms - churn scoring reads only g352r4-churn-{ctl,io}-payload.out + engine/boot logs; (3) Arm C fill clause amended pre-arm to natural-EOS reality: turn1_ok 6/6, turn2_canary ok 6/6, turn2_completion_tokens > 0 all 6, 0 HTTP errors/timeouts, CHURN-RC == 0, keeping workload_prompt_tokens >= 100,000, spills_host >= 3, restores_host+restores_disk >= 3, Turn2_TTFT_p95_io <= 0.50*ctl, cross_leaks 0, checksum_fails 0, starts 1, leaks 0, NaN 0, 0 OOM, 0 GEMM errors all BINDING; (4) Arm B C4_dec - 2.5 bar; (5) fresh g352r4-* Gate 4 board under R1 quiesce on unchanged binaries; (6) PRE-AUTHORIZED --no-ff MERGE into hydragen-v2 on STRICT ZERO-FAIL Round-4 (full R1-R4 disclosures, fixes a/b/c/d/e, report-m2a.md, prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger, release worker, hand back merged hash + scoreboard). Hard-stop and board on any binding Round-4 FAIL.
-COORDINATION NOTE: my Round-2 slug ruling (a) (frozen g352-* slugs) is what created the append contamination - superseded by this ruling; the slug law exists precisely to prevent this and the frozen-harness constraint bent it. Lesson: slug freezing across rounds requires truncate-at-launch semantics in the harness, which Round-4 restores. Banked before arming per law.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

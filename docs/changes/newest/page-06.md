@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§467 → §443`)
+> Entries on this page: **25** (`§468 → §444`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-468 label=§468 -->
+<a id="entry-468"></a>
+## §468 — §357-B ZOMBIE-WORKER INCIDENT
+
+stopped dispatch ctx_2aa0e3a7ec44 kept running ON ms01 for ~55 min after its stop and ran B3 arms + B1 + B2 on the deviant 2b0b8b01 binary; veteran ctx_02d40fba3f7d found, killed, archived and invalidated it; coord cleared the ruled Stage-3 chain to proceed
+
+worker-stop closes the LOCAL agent terminal only - the stopped duplicate's ssh-launched ms01 chain survived: 21:53Z rebuilt /var/tmp/hydragen-m6b at 2b0b8b01 (serve md5 12b91a5ecdef75dc87301a5e6b326e20 DEVIANT, core_test 4be17b4255fb9952fd4d00c479fb9648 unchanged, libstrata_kernels.a cdae88d0 + libstrata_prefill.a d17545a8 UNCHANGED), 21:59-22:18Z ran churn/needle/flood + board466 (its own 'VERDICT: PASS DONE-M6B-BOARD' at 22:18Z - VOID, wrong source), 22:34Z B1+B2 chain RC=1, 22:43Z relaunched gate1-fast+core_unit+parity seizing bench.lock, looping QUIESCE-TIMEOUT on its own launcher procs. Veteran preflight caught it at 22:47Z: archived 13 files to /var/tmp/m6b-logs/attempt-stopped-worker-zombie-466/, killed 5 PIDs, released lock, invalidated all zombie verdicts. COORD ERROR CORRECTED: my §467 ruling claimed 'ms01 was never touched by it' - FALSE, unverified assertion; the campaign already carries the pgrep-after-ssh law and I failed to apply it to worker-stop. Coord read-only verify post-kill: boot-id 046119cf, NO_PROCS, LOCK_FREE, GPU 0pct 9MiB, CAND at 493165ca, serve still deviant build pending rebuild. RULING msg_a17eff7b3a0d: PROCEED no hold; full chain re-runs from zero on the 493165ca tests-ON binary (B1-FAST, B2 full 4-leg, B3 all 5 arms §466 bars); no zombie sentinel/status file reusable (fresh runs overwrite, archive preserves); census records deviant + rebuilt md5s side by side. Skill patched: ZOMBIE RULE (pgrep the remote box after every worker-stop that may have launched remote arms; never claim 'never touched' without pgrep proof). Counter 318.
+
+<!-- entry:end -->
 
 ---
 
@@ -365,21 +377,5 @@ NEXT: Architect runs the live Windows engine swap + --unit + apples-to-apples re
 
 ---
 
-<!-- entry:start id=entry-443 label=§443 -->
-<a id="entry-443"></a>
-## §443 — OWNER GO (e547) + §359 CONTRACT BANKED PRE-DISPATCH
-
-Stage M6-Win2 = Windows nvcuda.dll CUDA Graphs + drafting.py DFlash2 Passthrough on feat/m6-v010-release-357 @ 13cf4f4a (offline, zero ms01; worker builds + Python tests only, Architect runs the live RTX 3090 re-benchmark after Coordination confirms the pushed commit)
-
-CONTEXT (Architect live benchmark @ 13cf4f4a on Windows 11 RTX 3090): Release+AVX2 hydragen_v2_serve.exe booted 8-14 s at 20.8-21.5 GiB (-1.6 to -2.3 GiB vs Strata 0.1.67); core_test --unit PASSED 0 failures <5 s; canary 1/1 + 4/4 + 0 leaks + 0 refusals. TWO BUGS EXPOSED: (1) composition.cpp:957-983 cgdrv() loads only Linux libcuda.so.1 via dlopen/dlsym + 6 #if !defined(__linux__) guards (:1382,:1502,:1674,:1805,:1929,:2074) hard-disable DEC_GRAPH/SPEC_GRAPH/dual-lane PINGPONG on Windows (captures=0 replays=0, capture_serial=228/228, mean 58.53 ms/window WDDM eager overhead); (2) strata_control/drafting.py:897-929,1561 _read_form/engine_form scan for legacy b'--draft-fallback', return FORM_NONE on hydragen_v2_serve and silently strip --draft dflash2 --draft-model before launch; server.py:1535-1536 leaves stale drafting_note ('Drafting: MTP (DFlash2 didn't fit)') even when draft_mode=dflash2.
-GOVERNANCE: branch feat/m6-v010-release-357 @ 13cf4f4a (worktree C:/DevOps/HydraGen/m6 clean, = origin verified); ZERO merges into hydragen-v2 (stays af06395f). SAFETY LAWS NON-NEGOTIABLE: OFFLINE zero-ms01; LOCAL-GPU/STRATA-:8080 - DO NOT unload/stop/restart/touch Strata on 127.0.0.1:8080 (local Hermes depends on it), worker MUST NOT launch hydragen_v2_serve.exe against a model or run GPU tests - after Coordination confirms pushed commit + Release build + Python tests, ARCHITECT runs the local Windows engine swap + --unit + apples-to-apples re-benchmark; LINUX-PARITY INVARIANT - under #if defined(__linux__) composition.cpp and hydragen_v2_core_test.cpp MUST emit identical Linux behavior/tokens (zero Phase-B parity delta).
-AUTHORIZED FILE SET (ONLY 6 + Python test files under engine/serve/tests/ or engine/strata_control/tests/): composition.cpp; hydragen_v2_core_test.cpp; engine/strata_control/drafting.py; engine/serve/server.py; docs/reports/report-m6-windows.md; relevant drafting.py/server.py Python unit tests. FORBIDDEN: all production CUDA/SYCL kernels, hydragen_v2_serve.cpp, bulk_prefill.cpp, expert_source.*, vram_pool.*, paged_kv.*, state_io.*, basin_kv.*.
-REQUIRED CHANGES: (a) composition.cpp CgDriver on Windows: #if defined(__linux__)||defined(_WIN32); Linux branch verbatim; #elif defined(_WIN32) with <windows.h> (guarded WIN32_LEAN_AND_MEAN+NOMINMAX) + <cuda.h> + CUDAAPI on the 3 fn-ptr typedefs (cuGraphKernelNodeGetParams_v2, cuGraphExecKernelNodeSetParams_v2, cuFuncGetParamInfo) + LoadLibraryA('nvcuda.dll') + GetProcAddress; flip the 6 guards to #if !defined(__linux__) && !defined(_WIN32); fix any /W4 warnings in newly-compiled Windows graph blocks with zero Linux change. (b) drafting.py: recognize HydraGen v2 binaries (e.g. _MARK_HYDRAGEN = b'hydragen v2 serve' in _read_form -> HydraGen-aware form / FORM_FILE + clean apply() passthrough): NEVER strip --draft dflash2/--draft-model/--draft-vocab/--spec/--draft-conf, NEVER inject legacy --draft-fallback none (not accepted as valued flag by hydragen_v2_serve); legacy strata-engine behavior 100 pct unchanged. (c) server.py:1535-1536: when info draft_mode is not None, sync info['drafting_note'] from draft_mode (DFlash2 / off) so stale launcher notes never leak to /metrics. (d) core_test.cpp:1355,:1399 _WIN32-guarded std::filesystem::temp_directory_path()/'m2a-unit-park' + remove_all so --unit emits zero 'rm is not recognized' on Windows. (e) report-m6-windows.md: document Release+AVX2 configure flags (-DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON) + append M6-Win2 verification packet.
-GATES (worker local, offline, ZERO GPU load): W1-Rel clean MSVC 14.44 + CUDA 13.5 Release+AVX2 build in C:/DevOps/HydraGen/build-m6-win-rel (-G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_AVX=ON -DGGML_AVX2=ON -DSTRATA_WERROR=OFF -DSTRATA_BUILD_TESTS=OFF -DCUDA_ARCHITECTURES=86) targeting hydragen_v2_serve + hydragen_v2_core_test: 0 errors, 0 warnings across engine/src/hydragen/ TUs (log grep), zero strata_engine (dumpbin). W2-Py new unit tests: (i) drafting.apply() preserves --draft dflash2 --draft-model --draft-vocab --spec 4 without --draft-fallback on fake binary containing b'hydragen v2 serve'; (ii) legacy strata-engine without --draft-fallback still FORM_NONE; (iii) server.py clears stale drafting_note when INFO draft_mode=dflash2 or none; run serve + strata_control drafting suites, zero regressions vs M6 Phase-A baseline. W3-Linux-Parity: diff audit every C++ change strictly _WIN32-guarded or warning-clean zero Linux semantic delta. Then push to origin, worker released cleanly, report commit SHA + exact exe paths + SHA256s in build-m6-win-rel + W1-Rel/W2-Py/W3 results so Architect runs the live re-benchmark (DEC_GRAPH captures>0, SPEC_GRAPH captures>0, pingpong non-serial, native drafting.py DFlash2 launch). Counter 293.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

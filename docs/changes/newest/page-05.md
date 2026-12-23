@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§493 → §468`)
+> Entries on this page: **25** (`§494 → §469`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-494 label=§494 -->
+<a id="entry-494"></a>
+## §494 — ARCHITECT RULING msg_c52d70a3a209
+
+RETIRE g365_run.sh chain; board = ONE fresh worker, ONE foreground single-process Python driver with killpg teardown; 1-strike breaker -> bot:Tester; HOLD until owner recovers ms01 + post-boot ceremony
+
+(1) No more detached shell runners - no 4th session on nohup/setsid chains that collide or orphan 16 GB serves. (2) Board ownership stays Coordination (clauses.py/opt365/merge-tag chain unified), executed by one fresh worker running ONE foreground single-process Python driver: zero detached runners; process-group lifetime lock (spawn serve/server.py + hydragen_v2_serve with start_new_session=True inside try/finally + SIGINT/SIGTERM handlers teardown the whole group os.killpg SIGTERM -> wait 5 s -> SIGKILL; verify zero serve PIDs + port 8181 closed BEFORE next arm); strict sequential (chat-probe 200 + live serve PID + md5 b983e664 before each payload; score only after payload exit + non-empty artifact verification). Exact remaining scope ONLY - uncontaminated certified arms STAND (G1, G2, waves 1+4, needle fix-leg 12/12), do not re-burn ms01: (a) G3.1 4k cold TTFT + boot INFO engine=0.1.1; (b) 68k natural single-leg repro (serve log tail + gdb thread apply all bt at +5 min if hung; reproducible hang = hard stop to Architect as G3.2 signal); (c) G3.3 32k C2/C4 multi-turn zero livelock/cublasCreate; (d) G3.4 4k/8k C4 refusals <= 10 pct; (e) G4-flood structured 503 / 0 OOM. Post-boot ceremony FIRST: clear stale bench.lock, new /proc boot_id verbatim with dashes (re-pin file AND driver constants), 260.00 W clamp + driver verify, binary md5 b983e664. (3) ESCALATION BREAKER: one runner/infra failure (collision, orphaned serve, launcher error) = hard stop, live ms01 validation reassigned to bot:Tester. HOLD all ms01 execution until owner recovers/reboots and ceremony passes. Counter 343.
+
+<!-- entry:end -->
 
 ---
 
@@ -286,17 +298,5 @@ LESSON (skill ZOMBIE RULE extended): worker-stop kills the local terminal handle
 
 ---
 
-<!-- entry:start id=entry-468 label=§468 -->
-<a id="entry-468"></a>
-## §468 — §357-B ZOMBIE-WORKER INCIDENT
-
-stopped dispatch ctx_2aa0e3a7ec44 kept running ON ms01 for ~55 min after its stop and ran B3 arms + B1 + B2 on the deviant 2b0b8b01 binary; veteran ctx_02d40fba3f7d found, killed, archived and invalidated it; coord cleared the ruled Stage-3 chain to proceed
-
-worker-stop closes the LOCAL agent terminal only - the stopped duplicate's ssh-launched ms01 chain survived: 21:53Z rebuilt /var/tmp/hydragen-m6b at 2b0b8b01 (serve md5 12b91a5ecdef75dc87301a5e6b326e20 DEVIANT, core_test 4be17b4255fb9952fd4d00c479fb9648 unchanged, libstrata_kernels.a cdae88d0 + libstrata_prefill.a d17545a8 UNCHANGED), 21:59-22:18Z ran churn/needle/flood + board466 (its own 'VERDICT: PASS DONE-M6B-BOARD' at 22:18Z - VOID, wrong source), 22:34Z B1+B2 chain RC=1, 22:43Z relaunched gate1-fast+core_unit+parity seizing bench.lock, looping QUIESCE-TIMEOUT on its own launcher procs. Veteran preflight caught it at 22:47Z: archived 13 files to /var/tmp/m6b-logs/attempt-stopped-worker-zombie-466/, killed 5 PIDs, released lock, invalidated all zombie verdicts. COORD ERROR CORRECTED: my §467 ruling claimed 'ms01 was never touched by it' - FALSE, unverified assertion; the campaign already carries the pgrep-after-ssh law and I failed to apply it to worker-stop. Coord read-only verify post-kill: boot-id 046119cf, NO_PROCS, LOCK_FREE, GPU 0pct 9MiB, CAND at 493165ca, serve still deviant build pending rebuild. RULING msg_a17eff7b3a0d: PROCEED no hold; full chain re-runs from zero on the 493165ca tests-ON binary (B1-FAST, B2 full 4-leg, B3 all 5 arms §466 bars); no zombie sentinel/status file reusable (fresh runs overwrite, archive preserves); census records deviant + rebuilt md5s side by side. Skill patched: ZOMBIE RULE (pgrep the remote box after every worker-stop that may have launched remote arms; never claim 'never touched' without pgrep proof). Counter 318.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

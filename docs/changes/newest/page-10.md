@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§367 → §379`)
+> Entries on this page: **25** (`§368 → §380`)
 
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-368-2 label=§368 -->
+<a id="entry-368-2"></a>
+## §368 — 352 R3 churn FAILs = harness artifacts (slug-reuse append contamination + stale R2 park dirs + fill clause vs natural-EOS); Arm B 0.1 miss = noise + park contamination; Architect rules engine CLEAN on churn (8.2x TTFT win, 6/6 canary, 0 GEMM); Round-4 pre-registered harness-only, merge pre-authorized on strict zero-fail
+
+ARCHITECT RULING (msg_142bc68dd98b, verified against rig records): ENGINE PROVEN CLEAN ON ALL 6 CHURN CONVERSATIONS. FAILs 2,3,5,6 root cause: the frozen harness reuses slug g352-churn-{ctl,io} across R1/R2/R3 and APPENDS to /var/tmp/opt352/g352-churn-{ctl,io}-payload.out - R1+R2 failed lines glued above R3's clean lines. The actual R3 tail (last 14 lines, both payload files) is 100 pct clean: churn-ctl 6/6 turn1_ok=1 (108,146 tokens >= 100,000), 6/6 turn2_canary=ok, TTFT 7,602.4..8,348.8 ms p95 8,348.8; churn-io 6/6 turn1_ok=1, 6/6 canary ok (0 mismatches), TTFT 459.7..1,016.4 ms p95 1,016.4 = 0.122x ctl = 8.2x speedup, completion_tokens [14,14,14,14,16,15] identical to ctl, census spills_host=7 spills_disk=14 restores_host=5 restores_disk=5 disk_write_mib=1830.1 disk_read_mib=997.5 checksum_fails=0 leaks=0. FAIL 4 (fill 0/6): g352_churn.py runs natural-EOS canary recall (no ignore_eos), both arms answer in 14-16 tokens and stop on EOS while the scorer demanded completion_tokens == 64 - clause defect, not engine. STALE PARK: park-g352-io and park-g352-churn-io NOT wiped between R2 and R3 - armB-io logged restores_disk=7 disk_read_mib=1502.0 PRIME=7644.8 from R2 leftovers.
+ARM B C4_dec 77.2 vs 77.3: run-to-run noise (2.12 tok/s two-arm noise floor §351) aggravated by the stale park dir doing 1.5 GiB extra disk reads mid-Arm; R2 clean-park cleared every bar (78.2/73.4/111.7/6.2) and even R3 fleet 73.3 wall 111.8 ck_save 6.4 passed. PRE-ARM BAR MOVE (Architect's authority, pre-arm): Arm B C4_dec >= ArmA_C4_dec - 2.5 (matches v007 <=3 pct tolerance, clears 2.12 floor). All other Arm B bars and ALL integrity clauses UNCHANGED verbatim.
+ROUND-4 PRE-REGISTRATION (harness-only, ZERO engine edits, Gates 1-3 STAND VERBATIM on unchanged 43775f79 / d7f0aa50 / cf42c29e): (1) fresh slugs g352r4-{ctl,io,churn-ctl,churn-io} + fresh EMPTY park dirs park-g352r4-io + park-g352r4-churn-io created before launch + truncate (>) not append (>>) for payload outputs; (2) remove the nonexistent agfix.out grep on churn arms - churn scoring reads only g352r4-churn-{ctl,io}-payload.out + engine/boot logs; (3) Arm C fill clause amended pre-arm to natural-EOS reality: turn1_ok 6/6, turn2_canary ok 6/6, turn2_completion_tokens > 0 all 6, 0 HTTP errors/timeouts, CHURN-RC == 0, keeping workload_prompt_tokens >= 100,000, spills_host >= 3, restores_host+restores_disk >= 3, Turn2_TTFT_p95_io <= 0.50*ctl, cross_leaks 0, checksum_fails 0, starts 1, leaks 0, NaN 0, 0 OOM, 0 GEMM errors all BINDING; (4) Arm B C4_dec - 2.5 bar; (5) fresh g352r4-* Gate 4 board under R1 quiesce on unchanged binaries; (6) PRE-AUTHORIZED --no-ff MERGE into hydragen-v2 on STRICT ZERO-FAIL Round-4 (full R1-R4 disclosures, fixes a/b/c/d/e, report-m2a.md, prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger, release worker, hand back merged hash + scoreboard). Hard-stop and board on any binding Round-4 FAIL.
+COORDINATION NOTE: my Round-2 slug ruling (a) (frozen g352-* slugs) is what created the append contamination - superseded by this ruling; the slug law exists precisely to prevent this and the frozen-harness constraint bent it. Lesson: slug freezing across rounds requires truncate-at-launch semantics in the harness, which Round-4 restores. Banked before arming per law.
+
+<!-- entry:end -->
 
 ---
 
@@ -348,15 +361,5 @@ Harness md5 set banked (rig-verified by Coordination against the worker disclosu
 
 ---
 
-<!-- entry:start id=entry-379 label=§379 -->
-<a id="entry-379"></a>
-## §379 — 351 AUTHORIZED-SET EXPANSION TO 6 FILES (Architect-authorized, pre-fix, in response to the Coordination root-cause board). Gate 3 core probe
-
-crashed at 11:30:16Z on d0b52fdd (g3core-bf16 rc=2, HARD-STOP gate3core-bf16-crash, DONE-M5A2-GATE3CORE-FAIL; parity launcher correctly refused to arm; lock free; zero acceptance spend): bulk_prefill fail stream 2 pos 0: bulk_prefill: the stream is not bound, after streams 0-1 prefilled fine (1030.2 / 1193.8 tok/s ctx 4096), hookB_vram_mib 20.00, live_slots 3744 lost 0, pool/rope/streams shared 1/1/1. Root cause (Coordination, from branch bytes): the shared_streams borrow design is sound (composition.hpp:860-866, streams_p_ rebound once at open(), internal lookups via sm()), but the conversion missed exactly two lines - bulk_prefill.cpp:1496-1497 in CompositionHook::bulk_prefill_multi_range read the raw owned streams_ member instead of sm(); the borrower hook's own map is empty because its binds landed in the borrowed map, so hookA prefills streams 0-1 and hookB fails at stream 2. Audit: the only raw streams_. references outside composition.hpp/cpp in the whole hydragen tree; composition.cpp:719 streams_.clear() is inside the owns_streams_ guard (correct never-free-borrowed posture); serve.cpp zero raw refs. AUTHORIZED: engine/src/hydragen/bulk_prefill.cpp joins the §351 file set as file 6, strictly for the 2-line streams_. -> sm() fix at 1496-1497 (bulk_prefill_multi_range); no other line in that file may change. Sequence after the fix commit: full Gate 1 re-run at the new tip with the repaired named-mapping two-pass scorer (ctest bytes change, so the d0b52fdd named rescore is superseded), Gate 3 core bf16+fp32, Gate 2 parity legs, then the unchanged bank-then-arm Gate 4 sequence. counter 337.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§593)](page-01.md#entry-593) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§594)](page-01.md#entry-594) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
