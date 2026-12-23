@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§359 → §371`)
+> Entries on this page: **25** (`§360 → §372`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-360-2 label=§360 -->
+<a id="entry-360-2"></a>
+## §360 — 352 Round-2 Gates 1-3 PASS; Gate 1 third-failure finding root-caused to a harness collision, zero engine defect; scorer blind spot repaired under named freeze amendment
+
+FINDING + ROOT CAUSE: Round-2 Gate 1 raw FAILED-SET carried a third failing test (conversation_copy_streams_test, 0.13 s, no output) that the frozen scorer silently dropped (g352_gate1.sh:52-57 mapped only (ple_parity|cuda_spill_guard) names, so an unregistered failure could never FAIL CTEST-CLAUSE). I established it was NEW (Round-1 gate1-run-driver.log mtime 2026-12-13 20:12:07 FAILED-SET = {125 ple_parity, 338 cuda_spill_guard} only; the worker's carried-over claim rested on a gate1-status.txt overwritten before archiving). Architect source-verified ZERO engine dependency: the test links strata_core + CUDA runtime only (engine/cmake/strata_gpu_engine.cmake:1246-1250, engine/src/core/conversation_copy_streams_test.cpp:35,62,112), measures cudaMemGetInfo delta across stream/event create, was absent from Pass A GPU-REGEX, and collided with concurrent passB -j8 GPU tests. Standalone proof: registered #156 (137 was filtered-run renumbering), passed 3/3 serial under lock+quiesce (g1-standalone-{1,2,3}.out RC=0).
+FREEZE AMENDMENT (Architect ruling, executed + diff-verified by me): g352_gate1.sh unfrozen for exactly two edits - (i) conversation_copy_streams_test promoted into Pass A GPU_REGEX (serial, excluded from passB -j8); (ii) failing-name mapping widened to EVERY ctest -N registered name with UNMAPPED#name fallback for unregistered names, so any unexpected failure breaks exact-set equality loudly. Pre-amendment scorer archived (260c87c81289f1b671265d4136ca1936 at r1-archive/g352_gate1.sh.pre-amendment); NEW g352_gate1.sh md5 50121b35dcdbc6e0e32e827b4a95b6a9; other 19 harness files unchanged; new 20-file aggregate 453b6b60c459e96bc5e01488459041c8.
+ROUND-2 GATE SCOREBOARD (frozen pair serve 73fe76f9521f68f5439eb064f3cfc7b3 / core_test 0f078aebda767c1a1b962ed1c7e711ec at tree f0944857, boot-id 1ff9ca65, lock+quiesce throughout): GATE 1 PASS (re-verify 09:57:43Z, sentinel DONE-M2A-GATE1-RUN 0): partition passA=49 passB=290 total=339; FAILED-SET exactly {125 ple_parity, 338 cuda_spill_guard} raw = registered {#142, #338}; UNIT/NM/ENGAGE PASS; conversation_copy_streams_test passed in Pass A. GATE 2 PASS (DONE-M2A-PARITY-LAUNCH 0, eight arms WITH --park, n_T=128, nan=0): pinned-OFF sha256_T matches banked 8c14097c925655ef...; unset matches banked 5994c3dc0af604fc...; FULL-ON set ctl(b68aa22b c82edaa)==cand(f0944857 73fe76f9) sha256_T=3ed1fef76760fe91... identical - STATE_IO fully ON changes zero output bytes. GATE 3 PASS (DONE-M2A-GATE3CORE 0 09:28:25Z): probe rc=0, clause-fail-lines=0, M2A STATEIO PROBE PASS (clause failures 0), six legs 16/16 0.000e+00 nan 0, census leaks 0 checksum_fails 0 (g3.3 pages_restored 2640, g3.5 restores_disk 1 pages_restored 768), g3.5 cross-boot aliasing clause ok, corruption path fired exactly once (branch=read i=36 cf_delta=1), tier 3744 slots / 6234 MiB via frozen runner env.
+GATE 4 ARM GO issued on the re-banked set (slugs g352-* per slug ruling (a), Round-1 records archived with §357-banked md5s verified, Round-2 records to /var/tmp/opt352/r2-board/ with md5 manifest on completion). Bars unchanged per §358.
+
+<!-- entry:end -->
 
 ---
 
@@ -361,21 +374,5 @@ Artifacts: g2-bf16.log a5f929f586ee92b6c547cea35814ff8c, g2-fp32.log e7e532fb7fc
 
 ---
 
-<!-- entry:start id=entry-371 label=§371 -->
-<a id="entry-371"></a>
-## 371. 350 posture preview FAIL on hit floor only -> Option (ii): floor re-anchored to >= 55.0 pct (verbatim), ARM GO issued
-
-PREVIEW (non-gated, Architect-authorized, exact Gate 4 posture on ff72ca65 / e1647672, tree 61470ad8, lock holder m5a-preview released 07:57:05Z, R1 + boot-id clean): COND2 plan_rejects 0 both arms PASS; COND3 |hit(s2x2)-hit(u4)| = 1.6628 pp <= 2.0 PASS (the ctx-512 3.1 pp drift did NOT bite at 288 windows); COND1 hit floor FAIL - u4 58.0556, s2x2 59.7184 vs 75.0. Worker stopped before Gate 2 per decision rule; nothing consumed from pair counts. Posture identity held: owner A 1 owner B 0 one_service 1 cadence 1 max_swaps 384 adapt_law 1 async 0; res_epochs 289 firing all 288 timed windows; evicted == law pairs (14471 u4 / 14963 s2x2); capped 0 empty_slots 0; residency cost 0.75 ms/epoch; live_slots 3744, card free 387 MiB after prefill, hookB_vram 20.00, leaks 0, NaN 0. Preview throughput (report-only): u4 52.0144, s2x2 45.8964 tok/s (split penalty -11.8 pct real at scored scale; pp2x2 not previewed). Artifacts verified at my side: pv-u4.log 89c0680c8560e0aa958912e53abcbef8, pv-s2x2.log e68611dcfce64ec5cec06b649e5f1866, preview-check.txt 9f3a5394d1240b12738b7aedd612b172, preview-status.txt 46370451984a1ef18150f220bdac7e87, sentinel 075303a3e03c2b35c4cf05f86d11b0c1, driver 7212a513bcdefbef12269834b08980ff; NEW harness m5a_preview.sh 31a724669857e2de05e41c43ba976cb7, m5a_preview_check.py 873f82999ce233d5376279e86133ee37.
-
-RULING (Architect): Option (ii) - pre-arm re-anchor of the Gate 4 hit-rate sanity floor to the measured capacity band >= 55.0 pct, all mechanism + identity clauses stay binding. Rationale: preview proves residency working at full capacity (live lift +21.5 pp over the 36.6 pct static profile on 3,744 slots); a binding 55.0 floor still guards against a silently dead residency table while honestly reflecting 12 GB VRAM capacity on fresh diverse C4 decode. CORRECTION to coordination caution (b): 128 GB system RAM eliminates host page-cache eviction on cold misses only - the 3,744-slot GPU tier ceiling is bounded by 12 GB VRAM, and the 85-92 pct serving band comes from multi-turn/prefix-similar serving traffic, not host RAM. Option (i) (report-only) and (iii) (workload change) not taken.
-
-VERBATIM AMENDMENT TO SECTION 368 GATE 4 SANITY CLAUSES: "Binding residency & hit-rate sanity clauses (amended pre-arm from preview baseline u4=58.0556 pct / s2x2=59.7184 pct at 3,744 slots on 4x8,192 C4 fresh decode): plan_rejects == 0 on EVERY arm (u4, s2x2, pp2x2, u8, pp2x4); adapt_law == 1 and identical across all arms, live_slots equal across u4, s2x2, pp2x2, epoch cadence identity (res_epochs + epoch_window_count) equal across u4, s2x2, pp2x2; observed_hit_rate >= 55.0 pct on each of u4, s2x2, and pp2x2 (proves live residency lift over the 36.6 pct static profile on 3,744 slots); cross-arm hit-rate identity |hit(pp2x2) - hit(s2x2)| <= 0.5 pp AND |hit(2-lane) - hit(u4)| <= 2.0 pp; every arm prints full residency anatomy (adapt_law, res_epochs, res_swaps, plan_rejects, res_copy_mib, seated, evicted, observed_hit_rate). All other Gate 1-4 clauses (including Gate 2 static-tier exact 256/256 & 0.000e+00 parity, Gate 3 hygiene, binding Gate 4 kill/GO bar pp2x2_tok_s >= 1.15 * u4_tok_s, bonus report-only u8/pp2x4, R1 quiesce, and no auto-merge) stand unchanged."
-
-ARM GO ISSUED to worker for the full gated Gate 2-4 chain on the banked 370 artifacts (tree 61470ad8, core_test ff72ca6554d87f325a00a01c8bb8920d, serve e16476727d545a160e0b63d8c4c4bb66, chain c463a173, score bea42f6a, gate1 987a3661 + gate1_run a164d73e, quiesce 3529a0fa, prompts 41f5a733; Gate 1 r3 PASS captures df907dd4 / d181c8f9 / 766c8fcd). Scorer must carry the 55.0 floor verbatim. counter 329.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

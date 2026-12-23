@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§585 → §561`)
+> Entries on this page: **25** (`§586 → §562`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-586 label=§586 -->
+<a id="entry-586"></a>
+## §586 — 2026-12-23, v0.3.0 Stage M10-A Phase 2 live ms01 T=16 verification COMPLETE — ALL 5 STAGES PASS, HOLD for Architect merge GO
+
+Executed full 5-stage live verification on ms01 (boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W read-only clamp intact, hydragen.service stopped & left stopped per owner ruling, RES_VERIFY unset) on frozen canonical T=16 binary from origin/feat/m10a-arch-runtime-v030 @ 78799b35 (code tip ed53edd3; hydragen_serve MD5 fe5659839bd45363934649aaaca4e599, hydragen_v2_core_test MD5 78850e0ffb3e1e889ce88e2f9cb7c5b8, STRATA_WINDOW_MAX_T:STRING=16 asserted). (1) G1 PASS (RC=0, 280 tests, slow_kernel INCLUDED, exact failing set {cuda_spill_guard, ple_parity}), 2x --unit PASS (r1=r2=0, rep-diff 0, all [m10 *]/[m12 *]/[m9b_basin_park]/[v021 f4_f5] green on sm_86), G2 8/8 PASS (exact 8c14097c/5994c3dc banks, r1==r2 x4, 0 leaks/refusals). (2) Zero-tax perf gate vs v0.2.2 (00746f0b, MD5 bd49253f) PASS: PRIME 16,763-tok 2204.00 -> 2202.30 tok/s (-0.08%), TTFT 7605.8 -> 7611.7 ms (+0.08%), C=1 raw decode 46.97 -> 47.39 dec_tps (+0.89%) / 43.55 -> 43.87 wall_tps (+0.73%), C=4 fleet 65.95 -> 66.50 tok/s (+0.83%), READY 24.02 -> 22.01 s (-2.01 s). (3) Live Direct-GGUF (--gguf ONLY, zero --pack, zero --ple-gguf, zero exported tokenizer dir) vs --pack under HG_RES_ASYNC=0: PASS 3/3 byte-identical greedy SHA256s (79bb7870, 54a5bbf4, 40f83b7c), auto-discovered shard 2 + embedded GGUF tokenizer/chat_template, READY 24.01 s vs 22.02 s, 0 leaks. (4) Live --park lazy write-back & cross-boot 0 B rewrite: Boot 1 wrote 0 live .bin files across spill + RAM warm restore (cached=2944, exact sha 3098d1bc7e1db58f) and flushed 553 files (101.0 MiB, spills_disk=1, leaks=0) on graceful shutdown; Boot 2 index_park_dir() restored 3-way byte-identical (cached=2944, sha 3098d1bc7e1db58f, restores_disk=1) and shut down after re-eviction with new_files=0, modified_files=0, disk_write_mib=0.0, leaks=0. Report updated on origin/feat/m10a-arch-runtime-v030; /var/tmp/bench.lock free; HOLDING for Architect --no-ff merge GO to main ahead of Stage M10-B. Counter 435.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ FRESH-BOOT --PARK HYBRID RESTORE 99.96 PCT IN 1.0s + L2c BIT-EXACT AT 32.5K/65K/
 
 ---
 
-<!-- entry:start id=entry-561 label=§561 -->
-<a id="entry-561"></a>
-## §561 — M9-B FIX 5 LIVE PROOF (FIRST B3 HYBRID DISK RESTORES!) + FFRESH HARNESS BUG ROOT-CAUSED -> STEP 2 HARNESS-FIXED RE-RUN DISPATCHED (Fix 5 tip 3153bc0b,
-
-frozen binary eaafbcfaf9c1acc3b305c81335196fa4, report addendum P12 pushed 4efb027d, worker ctx_16641b486799 released, replacement launching via task-338): FIX 5 ALREADY GATED & WORKING LIVE: Windows W1-Rel RC=0 zero owned warnings + --unit PASS; Windows terminal-suite parity 36/36 NEW=[] GONE=[] (m9b_term_head.log vs m9b_term_ctrl2.log); ms01 T=16 G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit rep-diff 0; toggle-OFF G2 PASS 8/8 banks 8c14097c/5994c3dc; AND f126k PROVED LIVE B3 HYBRID DISK RESTORE (restores_disk=3, restored_host_arena=5,328, pages_restored=9,216 = 364.2 MiB off --park disk into BasinKvHostArena + hot VRAM, 0 leaks, 0 errors; f126k.eng.log:1020,1023,1805 prefix state_io hit from_host 0 from_disk 6096/6096/5376 + line 1026 elastic reclaim guard fired safely). FFRESH 224-PAGE MISS ROOT-CAUSED 100 PCT TO HARNESS BUG (ZERO ENGINE BUG): m9b3_board.py:149-152 passed top-level payload[enable_thinking]=False + reasoning_budget_tokens=64, but serve/server.py:6073-6076 ignores top-level enable_thinking and reads chat_template_kwargs.enable_thinking / reasoning_effort=none! So every leg ran thinking-ON with a 2-pass +66-token thinking loop (f65k 65068 -> 65134), baking 64 ephemeral <think> tokens into page 1,016 (65024..65087) of the deepest spilled manifest (65088/65152); Turn 2 OpenAI history dropped thinking tokens so page 1,016 diverged and lookup_prefix fell back to k=224 (14,336 < SPILL_AFTER=24,576 -> shipped-fundable pool_free=0). Also explains P11.3 wall-time caveat (Pass 1 re-prefilled, Pass 2 hit). DISPATCHED HARNESS-ONLY FIX (ZERO ENGINE EDITS, REUSING ALREADY-G1/G2-CERTIFIED eaafbcfa): fix post() to pass chat_template_kwargs={enable_thinking:False}, reasoning_effort=none, reasoning_budget_tokens=0; l3a Turn 1 max_tokens=16 so deepest spilled manifest is pre-<think> prompt boundary (65,024 / 126,016); ffresh runs 126K first against empty E.ckpt -> m9b3_chain2.sh (l3fix/l3par/pair/l2cpin/c16fix) -> conditional Step 3 default-ON flip & post-flip re-gate (keeping HG_M9B_* names) -> HOLD for coord --no-ff merge to main. Counter 410.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§434 → §410`)
+> Entries on this page: **25** (`§435 → §411`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-435 label=§435 -->
+<a id="entry-435"></a>
+## §435 — §356 Stage M5-B CLOSED as INCONCLUSIVE-BUT-MECHANISM-PROVEN per ratified Option (c)
+
+report tip 864be664 verified report-only, exp branch parked unmerged as banked evidence, hydragen-v2 clean at af06395f, worker release queued on worker_done
+
+REPORT VERIFIED at origin: 864be664 on exp/m5b-lookahead-probe-356 = docs/reports/report-m5b-probe.md ONLY (+167, zero code). Branch chain final: af06395f -> 694ecc7c -> dc748205 -> e0c38d26 -> a2c1ec1e -> ff32b6e5 -> 7b2fc3f1 -> 56b11c95 -> 43b83fae -> a06df57b -> 99f204ef -> 864be664. NEVER merged per §416 Phase-1 law + owner exp/ rule; hydragen-v2 untouched at af06395f. BANKED FINAL STATE: Gate 1 PASS (99f204ef); Gate 2A PASS bit-exact 0.000e+00 (async residency swap race root-caused to the cudaEventQuery poll and eliminated); Gate 2B PASS (oracle_route_match 1.0000 non-vacuous via fetch() h_ids_-vs-staging, pin_over 0, plan_rejects 0, live_slots 3744 equal, mechanism counters engaged, rel_L2 2.26-3.22e-2 within amended 5e-2); Step 3a INCOMPLETE - three power events (two at 260/1650, one under Posture-3 210W/1200-1500/boost=0), kill bar NEVER reached, throughput upper bound NEVER measured; four completed arm logs survive on /var/tmp/m5b-logs for read-only inspection after hardware repair; hit_rate_L42_47 replay-only census gap banked. Findings chain §416-§434. ms01 GPU work stands down pending owner hardware remediation (750 W SFX PSU confirmed + dual-cable wiring + Posture-3 test all failed to prevent the third drop -> failing/overheating PSU, PSU fan/OTP, VRM thermal, or UPS/outlet per Architect). Worker ctx_21d9ac08c121 release queued on worker_done. Counter 285.
+
+<!-- entry:end -->
 
 ---
 
@@ -323,20 +335,5 @@ Round-3 binding md5 set: clauses 1966bbe0, g4-launch e7bd67ca, run 0e4955c2, mkc
 
 ---
 
-<!-- entry:start id=entry-410 label=§410 -->
-<a id="entry-410"></a>
-## §410 — M2-C (§355) Round-2 G4 verdict 52/54 (FAILs
-
-symmetric swap-delta clause moved by ARENA control 152.074 MiB vs hybrid 0.070; C1 dec 46.0 vs 46.4 = 0.9 pct inside noise band) + PRE-ARM Round-3 clause amendments banked, board-only on FROZEN f5c997af binaries, fresh STRICT ZERO-FAIL required
-
-(a) host-swap-delta-16mib DIRECTIONAL FIX: symmetric abs(armB-armA)<=16 REPLACED BY armB_swap_mib<=16.0 AND (armB_swap_mib-armA_swap_mib)<=16.0, armA_swap_mib disclosed. Verified: Round-2 armB 0.070 vs arena armA 152.074 (same direction as G3 g3.1 arena 530 vs hybrid 0); symmetric-abs letting the 41.7 GiB control fail the candidate at 2,170x its swap is a clause defect - the law is one-sided (hybrid must not swap).
-(b) C1-dec-paired PHYSICS-ANCHORED: >=0.95*ctl RESTATED >=0.92*ctl. Round-2 logs: armB T=1 host 21.82 vs armA 20.56 ms/win (+1.26 from unpinned residency staging 2.57 vs 0.43) = 94.2 pct; across spot 96.3 / Round-2 94.3 the operating point is ~95 pct +/-1 pct run variance - 0.95 sits inside the noise band. 0.92 keeps decode-skew advantage over C4 (>=0.88) strictly enforced without coin-flip fails.
-(c) ALL OTHER 52 CLAUSES 100 pct UNCHANGED (PRIME >=max(1100,0.55ctl), C4 dec >=0.88ctl, fleet >=0.83ctl, wall <=1.20ctl, pinned<=24,640, rss_anon<=30,000, rss_anon saving>=12,288, non-reclaimable saving>=12,288, canary 5/5, cross_leaks/MISMATCH/plan_rejects/refused/refused_bulk/leaks/OOM/IMA/NaN/eager/repatch/spin 0, fills [1.0,1.0]).
-NO RETROACTIVE PASS: Round-2 FAIL record stands verbatim; Round-3 must earn fresh 54/54. EXECUTION: freeze Round-2 manifest, update g355_clauses.py + re-bank md5 pre-arm, arm Round-3 G4 ONLY (paired armA-ctl + armB-hybrid PIN_MIB=24576, R1 quiesce + bench.lock). STRICT ZERO-FAIL -> report-m2c.md (all three rounds honestly, non-reclaimable accounting, 152 vs 0.07 swap finding, operating guidance: arena default >=64 GB hosts; hybrid PIN_MIB=24576 opt-in capacity tier ~15.8 GiB non-reclaimable / ~40.4 GiB RssAnon savings at ~94-96 pct C1 / ~90 pct C4 decode) -> Coordination merge --no-ff, prune, ff-sync, release, close §355. ANY FAIL: HARD STOP before any re-arm. Counter 260.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)

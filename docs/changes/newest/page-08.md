@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§409 → §385`)
+> Entries on this page: **25** (`§410 → §386`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-410 label=§410 -->
+<a id="entry-410"></a>
+## §410 — M2-C (§355) Round-2 G4 verdict 52/54 (FAILs
+
+symmetric swap-delta clause moved by ARENA control 152.074 MiB vs hybrid 0.070; C1 dec 46.0 vs 46.4 = 0.9 pct inside noise band) + PRE-ARM Round-3 clause amendments banked, board-only on FROZEN f5c997af binaries, fresh STRICT ZERO-FAIL required
+
+(a) host-swap-delta-16mib DIRECTIONAL FIX: symmetric abs(armB-armA)<=16 REPLACED BY armB_swap_mib<=16.0 AND (armB_swap_mib-armA_swap_mib)<=16.0, armA_swap_mib disclosed. Verified: Round-2 armB 0.070 vs arena armA 152.074 (same direction as G3 g3.1 arena 530 vs hybrid 0); symmetric-abs letting the 41.7 GiB control fail the candidate at 2,170x its swap is a clause defect - the law is one-sided (hybrid must not swap).
+(b) C1-dec-paired PHYSICS-ANCHORED: >=0.95*ctl RESTATED >=0.92*ctl. Round-2 logs: armB T=1 host 21.82 vs armA 20.56 ms/win (+1.26 from unpinned residency staging 2.57 vs 0.43) = 94.2 pct; across spot 96.3 / Round-2 94.3 the operating point is ~95 pct +/-1 pct run variance - 0.95 sits inside the noise band. 0.92 keeps decode-skew advantage over C4 (>=0.88) strictly enforced without coin-flip fails.
+(c) ALL OTHER 52 CLAUSES 100 pct UNCHANGED (PRIME >=max(1100,0.55ctl), C4 dec >=0.88ctl, fleet >=0.83ctl, wall <=1.20ctl, pinned<=24,640, rss_anon<=30,000, rss_anon saving>=12,288, non-reclaimable saving>=12,288, canary 5/5, cross_leaks/MISMATCH/plan_rejects/refused/refused_bulk/leaks/OOM/IMA/NaN/eager/repatch/spin 0, fills [1.0,1.0]).
+NO RETROACTIVE PASS: Round-2 FAIL record stands verbatim; Round-3 must earn fresh 54/54. EXECUTION: freeze Round-2 manifest, update g355_clauses.py + re-bank md5 pre-arm, arm Round-3 G4 ONLY (paired armA-ctl + armB-hybrid PIN_MIB=24576, R1 quiesce + bench.lock). STRICT ZERO-FAIL -> report-m2c.md (all three rounds honestly, non-reclaimable accounting, 152 vs 0.07 swap finding, operating guidance: arena default >=64 GB hosts; hybrid PIN_MIB=24576 opt-in capacity tier ~15.8 GiB non-reclaimable / ~40.4 GiB RssAnon savings at ~94-96 pct C1 / ~90 pct C4 decode) -> Coordination merge --no-ff, prune, ff-sync, release, close §355. ANY FAIL: HARD STOP before any re-arm. Counter 260.
+
+<!-- entry:end -->
 
 ---
 
@@ -376,19 +391,5 @@ DECISION (Coordination): Round-4 ARM GO per §385 order - full Gates 1-4 n=1 bar
 
 ---
 
-<!-- entry:start id=entry-385-2 label=§385 -->
-<a id="entry-385-2"></a>
-## §385 — 353 Architect ruling on the C4 trio
-
-Option D ONLY approved (lazy host-wiring with one-time graph upgrade on first spill); ZERO bar moves, ZERO config changes, AGG a463fa05 verbatim; Round-4 order set
-
-TELEMETRY VERIFICATION (Architect, from archive-r10-board-fail-20261215T100435Z strata-g353r1-{bk,ctl}-fix.log): delta is purely the HOST=true decode kernel, not the 2048 MiB host mapping. T=1 (n=2080, pool 4.96 vs 4.95 ms, pages_spilled=0): bk gpu 18.72 vs ctl 18.40 ms/win (+0.32, +1.74 pct register/occupancy tax in attn_chunk_kernel<...,HOST=true>). T=2 Lane B (resident pairs 3,294 vs 3,295): bk 40.24 vs ctl 38.18 (+2.06 ms/win) while PRIME (2017.4 vs 2017.7) and T=1 pool flat.
-RULING (binding, verbatim design): 3 files inside the authorized 13-file set - basin_kv.hpp, composition.hpp, composition.cpp; zero kernel or scorer edits. Do NOT edit bulk_prefill.cpp:1884 (already passes require_spilled=true); do NOT simply revert composition.cpp:3077 to per-stream c.basin_spilled > 0 without graph invalidation - that is the exact §374 g3.1 defect (pre-spill HOST=false graph replayed after spill, masking spilled pages to weight 0). Implement one-time process-lifetime lazy graph upgrade on first spill: basin_kv.hpp expose bool ever_spilled() const { return census_.pages_spilled > 0; } on BasinKvHostArena (E.basin shared by Lane A E.hook and pingpong Lane B E.hook_b, both see the transition); composition.hpp add bool basin_graph_host_ = false; on CompositionHook (reset in close()); composition.cpp begin_window before graph_window_state: if (basin_ && basin_->on() && basin_->ever_spilled() && !basin_graph_host_) { destroy_graphs(); destroy_spec_graphs(); basin_graph_host_ = true; } (destroy WITHOUT setting graph_dead_[t]); basin_pools(qsa_i, c, p, require_spilled): if (!basin_ || !basin_->on()) return; if (require_spilled) { if (c.basin_spilled == 0) return; } else { if (!basin_->ever_spilled()) return; }. RESULT: pages_spilled==0 (armB-bk) runs exact HOST=false kernel, zero GPU tax, zero eager fallbacks; first spilled page (g3.x, armA-needle) destroys pre-spill HOST=false graphs once per hook, re-captures HOST=true once (eager_fallbacks==0, repatch_failures==0, spin_wait_nodes==0), handles spilled/unspilled/mixed thereafter. Gate 2 (BASINKV=0) untouched.
-ROUND-4 ORDER: bank ruling pre-ARM (this entry); worker applies 3-file in-set patch, rebuilds both binaries, fix-verify = unit + Gate 3 core (g3.1 32/32 0.000e+00 with HOST=true spilled vs true HOST=false VRAM reference, g3.2 32/32, g3.3 <= 450 MiB, eager_fallbacks==0, non-zero host_reads on every spilled leg) + quick T=1 spot proving the +0.32 ms GPU tax eliminated; re-bank new binary md5s (AGG a463fa05 + Option 2 comparator anchor unchanged); ARM GO full Gates 1-4 under R1 quiesce, settle rails, noclobber lock.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

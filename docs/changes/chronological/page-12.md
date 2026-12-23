@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **13** (`§573 → §585`)
+> Entries on this page: **14** (`§573 → §586`)
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -137,5 +137,15 @@ Cut feat/m10a-arch-runtime-v030 from v0.2.2 (00746f0b) in four clean commits (c4
 
 ---
 
-[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-586 label=§586 -->
+<a id="entry-586"></a>
+## §586 — 2026-12-23, v0.3.0 Stage M10-A Phase 2 live ms01 T=16 verification COMPLETE — ALL 5 STAGES PASS, HOLD for Architect merge GO
+
+Executed full 5-stage live verification on ms01 (boot-id ea653ca2-4f60-4d21-9244-87ba70c4d001, 260.00 W read-only clamp intact, hydragen.service stopped & left stopped per owner ruling, RES_VERIFY unset) on frozen canonical T=16 binary from origin/feat/m10a-arch-runtime-v030 @ 78799b35 (code tip ed53edd3; hydragen_serve MD5 fe5659839bd45363934649aaaca4e599, hydragen_v2_core_test MD5 78850e0ffb3e1e889ce88e2f9cb7c5b8, STRATA_WINDOW_MAX_T:STRING=16 asserted). (1) G1 PASS (RC=0, 280 tests, slow_kernel INCLUDED, exact failing set {cuda_spill_guard, ple_parity}), 2x --unit PASS (r1=r2=0, rep-diff 0, all [m10 *]/[m12 *]/[m9b_basin_park]/[v021 f4_f5] green on sm_86), G2 8/8 PASS (exact 8c14097c/5994c3dc banks, r1==r2 x4, 0 leaks/refusals). (2) Zero-tax perf gate vs v0.2.2 (00746f0b, MD5 bd49253f) PASS: PRIME 16,763-tok 2204.00 -> 2202.30 tok/s (-0.08%), TTFT 7605.8 -> 7611.7 ms (+0.08%), C=1 raw decode 46.97 -> 47.39 dec_tps (+0.89%) / 43.55 -> 43.87 wall_tps (+0.73%), C=4 fleet 65.95 -> 66.50 tok/s (+0.83%), READY 24.02 -> 22.01 s (-2.01 s). (3) Live Direct-GGUF (--gguf ONLY, zero --pack, zero --ple-gguf, zero exported tokenizer dir) vs --pack under HG_RES_ASYNC=0: PASS 3/3 byte-identical greedy SHA256s (79bb7870, 54a5bbf4, 40f83b7c), auto-discovered shard 2 + embedded GGUF tokenizer/chat_template, READY 24.01 s vs 22.02 s, 0 leaks. (4) Live --park lazy write-back & cross-boot 0 B rewrite: Boot 1 wrote 0 live .bin files across spill + RAM warm restore (cached=2944, exact sha 3098d1bc7e1db58f) and flushed 553 files (101.0 MiB, spills_disk=1, leaks=0) on graceful shutdown; Boot 2 index_park_dir() restored 3-way byte-identical (cached=2944, sha 3098d1bc7e1db58f, restores_disk=1) and shut down after re-eviction with new_files=0, modified_files=0, disk_write_mib=0.0, leaks=0. Report updated on origin/feat/m10a-arch-runtime-v030; /var/tmp/bench.lock free; HOLDING for Architect --no-ff merge GO to main ahead of Stage M10-B. Counter 435.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§586)](../newest/page-01.md#entry-586) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§384 → §360`)
+> Entries on this page: **25** (`§385 → §361`)
 
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-385-2 label=§385 -->
+<a id="entry-385-2"></a>
+## §385 — 353 Architect ruling on the C4 trio
+
+Option D ONLY approved (lazy host-wiring with one-time graph upgrade on first spill); ZERO bar moves, ZERO config changes, AGG a463fa05 verbatim; Round-4 order set
+
+TELEMETRY VERIFICATION (Architect, from archive-r10-board-fail-20261215T100435Z strata-g353r1-{bk,ctl}-fix.log): delta is purely the HOST=true decode kernel, not the 2048 MiB host mapping. T=1 (n=2080, pool 4.96 vs 4.95 ms, pages_spilled=0): bk gpu 18.72 vs ctl 18.40 ms/win (+0.32, +1.74 pct register/occupancy tax in attn_chunk_kernel<...,HOST=true>). T=2 Lane B (resident pairs 3,294 vs 3,295): bk 40.24 vs ctl 38.18 (+2.06 ms/win) while PRIME (2017.4 vs 2017.7) and T=1 pool flat.
+RULING (binding, verbatim design): 3 files inside the authorized 13-file set - basin_kv.hpp, composition.hpp, composition.cpp; zero kernel or scorer edits. Do NOT edit bulk_prefill.cpp:1884 (already passes require_spilled=true); do NOT simply revert composition.cpp:3077 to per-stream c.basin_spilled > 0 without graph invalidation - that is the exact §374 g3.1 defect (pre-spill HOST=false graph replayed after spill, masking spilled pages to weight 0). Implement one-time process-lifetime lazy graph upgrade on first spill: basin_kv.hpp expose bool ever_spilled() const { return census_.pages_spilled > 0; } on BasinKvHostArena (E.basin shared by Lane A E.hook and pingpong Lane B E.hook_b, both see the transition); composition.hpp add bool basin_graph_host_ = false; on CompositionHook (reset in close()); composition.cpp begin_window before graph_window_state: if (basin_ && basin_->on() && basin_->ever_spilled() && !basin_graph_host_) { destroy_graphs(); destroy_spec_graphs(); basin_graph_host_ = true; } (destroy WITHOUT setting graph_dead_[t]); basin_pools(qsa_i, c, p, require_spilled): if (!basin_ || !basin_->on()) return; if (require_spilled) { if (c.basin_spilled == 0) return; } else { if (!basin_->ever_spilled()) return; }. RESULT: pages_spilled==0 (armB-bk) runs exact HOST=false kernel, zero GPU tax, zero eager fallbacks; first spilled page (g3.x, armA-needle) destroys pre-spill HOST=false graphs once per hook, re-captures HOST=true once (eager_fallbacks==0, repatch_failures==0, spin_wait_nodes==0), handles spilled/unspilled/mixed thereafter. Gate 2 (BASINKV=0) untouched.
+ROUND-4 ORDER: bank ruling pre-ARM (this entry); worker applies 3-file in-set patch, rebuilds both binaries, fix-verify = unit + Gate 3 core (g3.1 32/32 0.000e+00 with HOST=true spilled vs true HOST=false VRAM reference, g3.2 32/32, g3.3 <= 450 MiB, eager_fallbacks==0, non-zero host_reads on every spilled leg) + quick T=1 spot proving the +0.32 ms GPU tax eliminated; re-bank new binary md5s (AGG a463fa05 + Option 2 comparator anchor unchanged); ARM GO full Gates 1-4 under R1 quiesce, settle rails, noclobber lock.
+
+<!-- entry:end -->
 
 ---
 
@@ -364,18 +378,5 @@ Worker retracted the Round-1 carried-over claim (confirmed my evidence: its 09:2
 
 ---
 
-<!-- entry:start id=entry-360-2 label=§360 -->
-<a id="entry-360-2"></a>
-## §360 — 352 Round-2 Gates 1-3 PASS; Gate 1 third-failure finding root-caused to a harness collision, zero engine defect; scorer blind spot repaired under named freeze amendment
-
-FINDING + ROOT CAUSE: Round-2 Gate 1 raw FAILED-SET carried a third failing test (conversation_copy_streams_test, 0.13 s, no output) that the frozen scorer silently dropped (g352_gate1.sh:52-57 mapped only (ple_parity|cuda_spill_guard) names, so an unregistered failure could never FAIL CTEST-CLAUSE). I established it was NEW (Round-1 gate1-run-driver.log mtime 2026-12-13 20:12:07 FAILED-SET = {125 ple_parity, 338 cuda_spill_guard} only; the worker's carried-over claim rested on a gate1-status.txt overwritten before archiving). Architect source-verified ZERO engine dependency: the test links strata_core + CUDA runtime only (engine/cmake/strata_gpu_engine.cmake:1246-1250, engine/src/core/conversation_copy_streams_test.cpp:35,62,112), measures cudaMemGetInfo delta across stream/event create, was absent from Pass A GPU-REGEX, and collided with concurrent passB -j8 GPU tests. Standalone proof: registered #156 (137 was filtered-run renumbering), passed 3/3 serial under lock+quiesce (g1-standalone-{1,2,3}.out RC=0).
-FREEZE AMENDMENT (Architect ruling, executed + diff-verified by me): g352_gate1.sh unfrozen for exactly two edits - (i) conversation_copy_streams_test promoted into Pass A GPU_REGEX (serial, excluded from passB -j8); (ii) failing-name mapping widened to EVERY ctest -N registered name with UNMAPPED#name fallback for unregistered names, so any unexpected failure breaks exact-set equality loudly. Pre-amendment scorer archived (260c87c81289f1b671265d4136ca1936 at r1-archive/g352_gate1.sh.pre-amendment); NEW g352_gate1.sh md5 50121b35dcdbc6e0e32e827b4a95b6a9; other 19 harness files unchanged; new 20-file aggregate 453b6b60c459e96bc5e01488459041c8.
-ROUND-2 GATE SCOREBOARD (frozen pair serve 73fe76f9521f68f5439eb064f3cfc7b3 / core_test 0f078aebda767c1a1b962ed1c7e711ec at tree f0944857, boot-id 1ff9ca65, lock+quiesce throughout): GATE 1 PASS (re-verify 09:57:43Z, sentinel DONE-M2A-GATE1-RUN 0): partition passA=49 passB=290 total=339; FAILED-SET exactly {125 ple_parity, 338 cuda_spill_guard} raw = registered {#142, #338}; UNIT/NM/ENGAGE PASS; conversation_copy_streams_test passed in Pass A. GATE 2 PASS (DONE-M2A-PARITY-LAUNCH 0, eight arms WITH --park, n_T=128, nan=0): pinned-OFF sha256_T matches banked 8c14097c925655ef...; unset matches banked 5994c3dc0af604fc...; FULL-ON set ctl(b68aa22b c82edaa)==cand(f0944857 73fe76f9) sha256_T=3ed1fef76760fe91... identical - STATE_IO fully ON changes zero output bytes. GATE 3 PASS (DONE-M2A-GATE3CORE 0 09:28:25Z): probe rc=0, clause-fail-lines=0, M2A STATEIO PROBE PASS (clause failures 0), six legs 16/16 0.000e+00 nan 0, census leaks 0 checksum_fails 0 (g3.3 pages_restored 2640, g3.5 restores_disk 1 pages_restored 768), g3.5 cross-boot aliasing clause ok, corruption path fired exactly once (branch=read i=36 cf_delta=1), tier 3744 slots / 6234 MiB via frozen runner env.
-GATE 4 ARM GO issued on the re-banked set (slugs g352-* per slug ruling (a), Round-1 records archived with §357-banked md5s verified, Round-2 records to /var/tmp/opt352/r2-board/ with md5 manifest on completion). Bars unchanged per §358.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
