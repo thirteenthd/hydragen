@@ -5269,15 +5269,23 @@ int main(int argc, char** argv) {
         bc.shared_pool = E.hook.expert_pool();
         bc.shared_rope_cos = const_cast<float*>(E.hook.rope_cos());
         bc.shared_rope_sin = const_cast<float*>(E.hook.rope_sin());
-        bc.shared_ple = E.rg.has_ple ? E.hook.ple_table() : nullptr;
+        bc.shared_ple = (E.hook.ple_table() && E.hook.ple_table()->is_open()) ? E.hook.ple_table() : nullptr;
         bc.shared_res_svc = E.hook.residency_service();
         bc.shared_streams = &E.hook.streams_map();
         bc.window_max_t = 4;                 // lane cap: C4 -> 2+2 ... C8 -> 4+4, all inside kGraphMaxT
         bc.residency.enabled = false;        // hook A owns the epoch; hook B only mirrors its view
         size_t pf0 = 0, pt0 = 0, pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf0, &pt0);
+        auto fail_pp = [&]() {
+            if (E.state_io_on) { E.state_io.close(); E.state_io_on = false; }
+            if (E.hook_b_open) { E.hook_b.close(); E.hook_b_open = false; }
+            E.ex.close(); E.hook.close();
+            if (E.basin_on) { E.basin.close(); E.basin_on = false; }
+            E.kv.close(); E.states.close(); E.pool.close(); E.mc.close();
+            return 3;
+        };
         if (!E.hook_b.open(E.mc, E.kv, E.states, bc, E.err)) {
-            std::fprintf(stderr, "ERR hook_b open: %s\n", E.err.c_str()); return 3;
+            std::fprintf(stderr, "ERR hook_b open: %s\n", E.err.c_str()); return fail_pp();
         }
         cudaMemGetInfo(&pf1, &pt1);
         E.hookb_vram_mib = (double) (pf0 - pf1) / (1024.0 * 1024.0);
@@ -5294,7 +5302,7 @@ int main(int argc, char** argv) {
             cudaEventCreateWithFlags(&E.pp_ev_fetch_b_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&E.pp_ev_b_done_, cudaEventDisableTiming) != cudaSuccess) {
             std::fprintf(stderr, "ERR pingpong lane alloc: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return 3;
+            return fail_pp();
         }
         std::fprintf(stderr, "hydragen serve: 351 M5-A2 ping-pong ON - min_t %d, lane cap %d, "
                              "hook_b borrows pool/rope/ple/res_svc/streams, hookb_vram_mib %.1f\n",
