@@ -7811,7 +7811,8 @@ void test_v030_hybrid_and_basinkv() {
             }
 
             MockNeuralCounters ctr;
-            HybridDrafterAdapter hybrid(std::make_unique<MockNeuralDrafter>(&ctr), /*min_match_len=*/3);
+            HybridDrafterAdapter hybrid(std::make_unique<MockNeuralDrafter>(&ctr),
+                                        /*min_match_len=*/3, /*skip_min_len=*/4);
             DrafterOpenConfig hcfg;
             hcfg.geometry = &rg;
             hcfg.max_draft = 4;
@@ -7934,9 +7935,97 @@ void test_v030_hybrid_and_basinkv() {
             states.close(); pool.close(); mc.close();
         }
         std::filesystem::remove_all(tmp, ec);
+
+        // ---- (4) Two-Threshold First-Token Consensus Unit Proof (3 <= match_len < skip_min=8) ----
+        // Verify:
+        //   (a) Agreeing first token (ngram_ids[0] == neural_ids[0]): accepts full ngram continuation (prob=1.0f),
+        //       hybrid_ngram_rounds == 1, hybrid_neural_rounds == 0, ctx_syncs == 0 (neural graph ran async!).
+        //   (b) Disagreeing first token (ngram_ids[0] != neural_ids[0]): rejects ngram false positive and returns
+        //       neural_ids untouched, hybrid_neural_rounds == 1, hybrid_ngram_rounds == 0, ctx_syncs == 0.
+        {
+            class ScriptedNeuralDrafter final : public IDrafterAdapter {
+            public:
+                ScriptedNeuralDrafter(std::vector<int32_t> reply, int64_t* ctx_syncs, int64_t* launches)
+                    : reply_(std::move(reply)), ctx_syncs_(ctx_syncs), launches_(launches) {}
+                const char* name() const override { return "scripted_neural"; }
+                TapSpec taps() const override {
+                    TapSpec ts; ts.layers = {0}; ts.hidden_states = true; ts.max_draft_tokens = 4;
+                    ts.supports_async_overlap = true; return ts;
+                }
+                bool open(const DrafterOpenConfig&, std::string&) override { return true; }
+                bool bind_stream(int64_t, std::string&) override { return true; }
+                void unbind_stream(int64_t) override {}
+                bool on_window_context(int64_t, const void*, const int32_t*, int64_t n, int64_t, std::string&, int) override {
+                    if (n > 0) ++(*ctx_syncs_);
+                    return true;
+                }
+                bool draft_launch(int64_t, const DraftLaunchInput&, std::string&) override {
+                    ++(*launches_);
+                    return true;
+                }
+                int64_t draft_finish(int64_t, int32_t* out_ids, float* out_probs, int64_t cap, std::string&) override {
+                    const int64_t n = std::min<int64_t>(cap, (int64_t) reply_.size());
+                    for (int64_t j = 0; j < n; ++j) {
+                        if (out_ids) out_ids[j] = reply_[(size_t) j];
+                        if (out_probs) out_probs[j] = 0.85f;
+                    }
+                    return n;
+                }
+                void on_commit_rollback(int64_t, int64_t, int64_t, const int32_t*, int64_t, int64_t, int) override {}
+                SpecCensus census() const override { return SpecCensus{}; }
+            private:
+                std::vector<int32_t> reply_;
+                int64_t* ctx_syncs_;
+                int64_t* launches_;
+            };
+
+            // Prompt has a 4-token suffix [10, 20, 30, 40] that previously appeared followed by [50, 60, 70, 80].
+            // With min_match=3 and skip_min=8, match_len==4 falls strictly in Tier 2 (Async Neural Consensus).
+            const std::vector<int32_t> cprompt = {1, 2, 10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40};
+            std::string cerr;
+
+            // (a) Consensus AGREE: neural proposes [50, 111, 222] -> ngram_ids[0]==50 == neural_ids[0] -> adopt ngram [50,60,70,80]!
+            {
+                int64_t cs = 0, nl = 0;
+                HybridDrafterAdapter hy(std::make_unique<ScriptedNeuralDrafter>(std::vector<int32_t>{50, 111, 222}, &cs, &nl), 3, 8);
+                DrafterOpenConfig cfg; cfg.max_draft = 4;
+                CHECK(hy.open(cfg, cerr) && hy.bind_stream(0, cerr), "consensus-agree open/bind");
+                hy.begin_turn(0, cprompt.data(), (int64_t) cprompt.size(), 0);
+                DraftLaunchInput in{}; in.dev_tap_row = (const void*) 0x1; in.n_new = 1;
+                in.pos0 = (int64_t) cprompt.size() - 2; in.anchor_token = 40; in.max_draft = 4;
+                CHECK(hy.draft_launch(0, in, cerr), "consensus-agree launch");
+                int32_t got_ids[8] = {}; float got_probs[8] = {};
+                const int64_t nd = hy.draft_finish(0, got_ids, got_probs, 8, cerr);
+                CHECK(nd == 4 && got_ids[0] == 50 && got_ids[1] == 60 && got_ids[2] == 70 && got_ids[3] == 80 &&
+                      got_probs[0] == 1.0f && nl == 1 && cs == 0 &&
+                      hy.ngram_rounds() == 1 && hy.neural_rounds() == 0,
+                      "consensus-agree failed: nd=%lld ids=[%d,%d,%d,%d] nl=%lld cs=%lld ng_r=%lld nn_r=%lld",
+                      (long long) nd, got_ids[0], got_ids[1], got_ids[2], got_ids[3],
+                      (long long) nl, (long long) cs, (long long) hy.ngram_rounds(), (long long) hy.neural_rounds());
+            }
+
+            // (b) Consensus DISAGREE: neural proposes [555, 666, 777] -> ngram_ids[0]==50 != 555 -> keep neural [555,666,777]!
+            {
+                int64_t cs = 0, nl = 0;
+                HybridDrafterAdapter hy(std::make_unique<ScriptedNeuralDrafter>(std::vector<int32_t>{555, 666, 777}, &cs, &nl), 3, 8);
+                DrafterOpenConfig cfg; cfg.max_draft = 4;
+                CHECK(hy.open(cfg, cerr) && hy.bind_stream(0, cerr), "consensus-disagree open/bind");
+                hy.begin_turn(0, cprompt.data(), (int64_t) cprompt.size(), 0);
+                DraftLaunchInput in{}; in.dev_tap_row = (const void*) 0x1; in.n_new = 1;
+                in.pos0 = (int64_t) cprompt.size() - 2; in.anchor_token = 40; in.max_draft = 4;
+                CHECK(hy.draft_launch(0, in, cerr), "consensus-disagree launch");
+                int32_t got_ids[8] = {}; float got_probs[8] = {};
+                const int64_t nd = hy.draft_finish(0, got_ids, got_probs, 8, cerr);
+                CHECK(nd == 3 && got_ids[0] == 555 && got_ids[1] == 666 && got_ids[2] == 777 &&
+                      nl == 1 && cs == 0 && hy.ngram_rounds() == 0 && hy.neural_rounds() == 1,
+                      "consensus-disagree failed: nd=%lld ids=[%d,%d,%d] nl=%lld cs=%lld ng_r=%lld nn_r=%lld",
+                      (long long) nd, got_ids[0], got_ids[1], got_ids[2],
+                      (long long) nl, (long long) cs, (long long) hy.ngram_rounds(), (long long) hy.neural_rounds());
+            }
+        }
     }
 
-    OK("v0.3.0: adaptive byte-budget BasinKV (12/16/24/48 GB + 4x QSA + override) and M11-C HybridDrafterAdapter (0.000e+00 + auto fallback) verified");
+    OK("v0.3.0: adaptive byte-budget BasinKV (12/16/24/48 GB + 4x QSA + override) and M11-C HybridDrafterAdapter (0.000e+00 + two-threshold consensus + auto fallback) verified");
 }
 
 int unit_tests() {

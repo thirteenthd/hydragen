@@ -8,10 +8,12 @@
 namespace hydragen {
 
 HybridDrafterAdapter::HybridDrafterAdapter(std::unique_ptr<IDrafterAdapter> neural_override,
-                                           int64_t min_match_len)
+                                           int64_t min_match_len,
+                                           int64_t skip_min_len)
     : neural_(std::move(neural_override)),
       neural_injected_(neural_ != nullptr),
-      min_match_override_(min_match_len) {}
+      min_match_override_(min_match_len),
+      skip_min_override_(skip_min_len) {}
 
 TapSpec HybridDrafterAdapter::taps() const {
     if (neural_active_ && neural_) return neural_->taps();
@@ -32,6 +34,11 @@ bool HybridDrafterAdapter::open(const DrafterOpenConfig& cfg, std::string& err) 
         min_match_len_ = std::max<int64_t>(2, min_match_override_);
     } else {
         min_match_len_ = std::max<int64_t>(2, hg_env_i64("HG_HYBRID_NGRAM_MIN_MATCH", 3));
+    }
+    if (skip_min_override_ >= 0) {
+        skip_min_len_ = skip_min_override_;
+    } else {
+        skip_min_len_ = std::max<int64_t>(0, hg_env_i64("HG_HYBRID_NGRAM_SKIP_MIN", 8));
     }
 
     if (!ngram_.open(cfg, err)) return false;
@@ -189,9 +196,14 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
     if (got_ngram < 0) return false;
     const int64_t match_len = ngram_.last_match_len(stream_id);
 
-    // 2. Arbitrate: strong n-gram match (>= min_match_len and >= 2 draft tokens) serves this round on CPU
-    //    while keeping the secondary neural adapter's context ring warm without launching its draft graph.
-    if (got_ngram >= 2 && match_len >= min_match_len_) {
+    // 2. Two-threshold arbitration (M11-C Phase 2b):
+    //    - Tier 1 (Fast Skip): match_len >= skip_min_len_ (default 8) -> unmistakable verbatim block repeat;
+    //      skip neural draft launch and keep neural ring warm via on_window_context.
+    //    - Tier 2 (Async Neural Consensus): min_match_len_ <= match_len < skip_min_len_ (default 3..7) ->
+    //      launch neural drafter asynchronously on cs_ (preserving Fix B overlap, 0 sync stall!) and adopt
+    //      the n-gram continuation in draft_finish ONLY if neural's first token agrees (ngram_ids[0] == neural_ids[0]).
+    //    - Tier 3 (Pure Neural): match_len < min_match_len_ or < 2 drafts -> pure neural round.
+    if (skip_min_len_ > 0 && got_ngram >= 2 && match_len >= skip_min_len_) {
         if (in.dev_tap_row != nullptr && in.n_new > 0) {
             if (!neural_->on_window_context(stream_id, in.dev_tap_row, nullptr, in.n_new, in.pos0, err, in.ring)) {
                 return false;
@@ -204,7 +216,20 @@ bool HybridDrafterAdapter::draft_launch(int64_t stream_id, const DraftLaunchInpu
         return true;
     }
 
-    // 3. Miss or weak match (< min_match_len): clear unused n-gram staged buffers and delegate to neural tier.
+    if (got_ngram >= 2 && match_len >= min_match_len_) {
+        st.ngram_ids.assign(tmp_ids, tmp_ids + got_ngram);
+        st.ngram_probs.assign((size_t) got_ngram, 1.0f);
+        ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
+        if (!neural_->draft_launch(stream_id, in, err)) {
+            st.ngram_ids.clear();
+            st.ngram_probs.clear();
+            return false;
+        }
+        st.source = RoundSource::kConsensus;
+        return true;
+    }
+
+    // Tier 3 — Pure Neural: clear unused n-gram staged buffers and delegate to neural tier.
     ngram_.on_commit_rollback(stream_id, 0, 0, nullptr, 0, 0, in.ring);
     if (!neural_->draft_launch(stream_id, in, err)) return false;
     st.source = RoundSource::kNeural;
@@ -218,6 +243,32 @@ int64_t HybridDrafterAdapter::draft_finish(int64_t stream_id, int32_t* out_ids, 
     auto it = streams_.find(stream_id);
     if (it == streams_.end()) return 0;
     StreamState& st = it->second;
+    if (st.source == RoundSource::kConsensus && neural_active_ && neural_) {
+        int32_t n_ids[8] = {};
+        float n_probs[8] = {};
+        const int64_t got_neural = neural_->draft_finish(stream_id, n_ids, n_probs, 8, err);
+        if (got_neural < 0) return -1;
+        if (got_neural >= 1 && !st.ngram_ids.empty() && st.ngram_ids[0] == n_ids[0]) {
+            const int64_t count = std::min<int64_t>(out_cap, (int64_t) st.ngram_ids.size());
+            for (int64_t j = 0; j < count; ++j) {
+                if (out_ids) out_ids[j] = st.ngram_ids[(size_t) j];
+                if (out_probs) out_probs[j] = st.ngram_probs[(size_t) j];
+            }
+            st.source = RoundSource::kNgram;
+            ++ngram_rounds_;
+            return count;
+        }
+        const int64_t count = std::min<int64_t>(out_cap, got_neural);
+        for (int64_t j = 0; j < count; ++j) {
+            if (out_ids) out_ids[j] = n_ids[j];
+            if (out_probs) out_probs[j] = n_probs[j];
+        }
+        st.ngram_ids.clear();
+        st.ngram_probs.clear();
+        st.source = RoundSource::kNeural;
+        ++neural_rounds_;
+        return count;
+    }
     if (st.source == RoundSource::kNgram) {
         const int64_t count = std::min<int64_t>(out_cap, (int64_t) st.ngram_ids.size());
         for (int64_t j = 0; j < count; ++j) {

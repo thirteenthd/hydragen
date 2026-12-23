@@ -126,7 +126,7 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 ### Engine (`hydragen_serve`)
 - **Concurrency & Scheduling:** `HG_PINGPONG`, `HG_PINGPONG_MIN_T`, `HG_COALESCE_PREFILL`, `HG_COALESCE_DEFER`, `HG_COALESCE_DEFER_MS`, `HG_COALESCE_DEFER_TOKS`, `HG_ADMIT_MIN_TIER_MIB`, `HG_BULK_MIN_FREE_MIB`, `HG_SCHED_PREFILL_SHARE`.
 - **Memory & Caching:** `HG_BASINKV`, `HG_BASINKV_HOST_MIB`, `HG_BASINKV_HOT_TOKENS`, `HG_BASINKV_SPILL_AFTER`, `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, `HG_STATE_IO`, `HG_PARK_DISK`, `HG_HOST_EXPERT_MODE`, `HG_HOST_EXPERT_PIN_MIB`, `HG_HOST_EXPERT_HEADROOM_MIB`, `HG_PF_TIER_KEEP_MIB`, `HG_TIER_MIB`, `HG_TIER_RESERVE_MIB`.
-- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_HYBRID_NGRAM_MIN_MATCH`, `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
+- **CPU Pool, Speculation & Adapters:** `HG_POOL_AFFINITY`, `HG_POOL_THREADS`, `HG_SPECPILOT`, `HG_SPECPILOT_MAX_T`, `HG_SPEC_GRAPH`, `HG_COMMIT_GRAPH`, `HG_DRAFT_VOCAB`, `HG_HYBRID_NGRAM_MIN_MATCH` (default `3`, minimum n-gram match for async neural consensus), `HG_HYBRID_NGRAM_SKIP_MIN` (default `8`, minimum verbatim match length to skip neural draft launch; `0` = always require consensus), `HG_DEC_GRAPH`, `HG_PARK_WRITE_THROUGH`, `HG_LOOP_SCHEDULE`, `HG_LAYER_SCHEDULE`, `HG_VISIT_LORA`.
 - **Residency & Diagnostics:** `HG_RESIDENCY`, `HG_RES_ASYNC`, `HG_RES_ADAPT_LAW`, `HG_DECODE_TELE`, `HG_SERVE_TRACE`.
 
 ### HTTP Server (`engine/serve/server.py`)

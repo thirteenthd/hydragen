@@ -26,7 +26,8 @@ namespace hydragen {
 class HybridDrafterAdapter final : public IDrafterAdapter {
 public:
     explicit HybridDrafterAdapter(std::unique_ptr<IDrafterAdapter> neural_override = nullptr,
-                                  int64_t min_match_len = 0);
+                                  int64_t min_match_len = 0,
+                                  int64_t skip_min_len = -1);
     ~HybridDrafterAdapter() override = default;
 
     const char* name() const override { return fell_back_to_ngram_ ? "ngram" : "hybrid"; }
@@ -67,11 +68,12 @@ public:
     bool neural_active() const { return neural_active_; }
     const char* neural_name() const { return (neural_active_ && neural_) ? neural_->name() : "none"; }
     int64_t min_match_len() const { return min_match_len_; }
+    int64_t skip_min_len() const { return skip_min_len_; }
     int64_t ngram_rounds() const { return ngram_rounds_; }
     int64_t neural_rounds() const { return neural_rounds_; }
 
 private:
-    enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2 };
+    enum class RoundSource : uint8_t { kNone = 0, kNgram = 1, kNeural = 2, kConsensus = 3 };
 
     struct StreamState {
         RoundSource source = RoundSource::kNone;
@@ -87,6 +89,8 @@ private:
     bool open_ = false;
     int64_t min_match_len_ = 3;
     int64_t min_match_override_ = 0;
+    int64_t skip_min_len_ = 8;
+    int64_t skip_min_override_ = -1;
 
     std::unordered_map<int64_t, StreamState> streams_;
     int64_t ngram_rounds_ = 0;
