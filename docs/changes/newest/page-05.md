@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§489 → §465`)
+> Entries on this page: **25** (`§490 → §466`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-490 label=§490 -->
+<a id="entry-490"></a>
+## §490 — G3.1 STILL OPEN (worker's manual boot log lacked the clause strings; 8 ms streaming first-token disqualified as cold TTFT); coord tore down the orphan manual serve; final board re-dispatched as SETUP+LAUNCH+EXIT with ONE detached runner
+
+Worker ctx_7158d4a43309: manual G3.1 nochunk serve left on 8181 (coord killed wrapper 1144591 + engine children, port verified free), boot-g31.log has no literal clause strings (manual boot not runner-based), and the streaming 4k attempt's 8 ms first-token correctly self-disqualified (prompt-cache artifact) - the <=2.5 s cold TTFT bar remains unevidenced and the 3 s leg wall does not substitute. Re-dispatch plan banked: four arm configs control=self (g365-g31 no-flag boot exercising the DEFAULT chunk path, g365-g33 32k C2/C4, g365-g34 closed-loop cells, g365-g4f C=12 flood); G3.4 + G3.1(b) via bench/agentic run_suite FROM THE M9S TREE (1990dbe1 carries PR #7 watchdog) with fixed-4k-C4/growth-8k-C4 r=1 warmup=10 min_steady_requests=40 and a warmup=0 r=1 C=1 4k cell whose summary ttft_ms is the G3.1(b) measurement; G3.1(a) verbatim greps from the runner boot log; all arms sequenced in ONE nohup-setsid detached runner (g365-final.out) with full ceremony + per-leg filenames + per-arm ALL-DONE, worker reports PID and exits; coord watches. Hard stops: null-status flood request, identical-cycle livelock line, refusals_503 > 10 pct, canary miss. Counter 340.
+
+<!-- entry:end -->
 
 ---
 
@@ -291,21 +301,5 @@ PRE-REGISTERED RE-VERIFICATION GATES (binding, banked pre-ARM): push fix commit 
 
 ---
 
-<!-- entry:start id=entry-465 label=§465 -->
-<a id="entry-465"></a>
-## §465 — §357-B GATE BOARD
-
-M6-B1 PASS (attempt3), M6-B2 HARD MERGE GATE PASS, M6-B3 BOARD ARM FAIL 4 clauses (all-ON C4 bulk-headroom refusals) - STRICT ZERO-FAIL NOT MET, NO MERGE, worker HOLD, boarded Architect for ruling
-
-B1 (attempt3 19:48-20:01Z, tests-ON rebuild per §464): 'GATE1 PASS: partition gpu^cpu=280, failing set exactly {cuda_spill_guard ple_parity }' RC=0; passA 98pct 655s, passB 99pct 76s; units rc=0 with [m6 hg_env]/[m6win3 tier_keep+pool_affinity]/[m6win4 pool_threads] on rebuilt core_test; binary md5s UNCHANGED by tests-ON rebuild (serve c6bc5a1d89b3e3697100b57a723e07f5 not even relinked); 0 orphans. Attempt chain: attempt1 premise fail (§464), attempt2 gate PASSed but driver scorer greped failing-set in wrong word order and wrote FAIL sentinel (scorer fixed with disclosed md5 a3627d658b75010ae34bb998d35bd2ea -> 4da280d93514c8c8b05e0f4e930200d4, archived attempt2-gate1-scorer-string-mismatch-gate-PASS/), attempt3 clean.
-B2 (20:06-20:31Z) VERDICT PASS DONE-M6B-PARITY: 4 legs r1==r2 self-reproduced, then candidate identity at FULL 64 hex: x_pin/l_pin sha256_T=8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d; x_up/l_up sha256_T=5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae; n_T=128 nan=0 prompts=4 every leg; deprecation name->count=1 enumerated (l legs 7 legacy vars incl HYDRAGEN_V2_SKIP_PROMPT_LOGITS/BULK_TAIL/RES_ASYNC; x legs 0 feature names).
-B3 board arm (20:35-20:39Z) FAIL: PRIME prompt_tokens=16763 ttft 8342.0 prefill_tps 2009.5 PASS; WAVE C=4 wall=61.7s PASS but fleet=58.1 (bar >=74.0) FAIL dec=65.1 (bar >=78.0) FAIL; CANARY 2/5 FAIL (cross_leaks=0); zero-refusals clause FAIL: 9x 'OVERLOADED bulk headroom (free=394MiB need=404MiB)' + need=475MiB variants; census windows 4158 refused 9 spin 0 leaks 0; refused_bulk 9 refused_sla 0 refused_vram 0. Streams c4_a0/a1/a2 completion_tokens=0 from turn 2 -> 3 canaries lost + 22K decode shortfall drags fleet/dec. co_bco=0 co_rows=0: refusals are the §349 structured bulk-headroom admission check, not coalesce merge. Same class as m2b single-refusal event (ledger 3034-3043; prior Architect ruling: canary stays 5/5, refused stream at C4 is legitimately FAIL). Posture banner: engine=0.1.0 batch_auto=0 (wrapper --batch 4 calibration) pingpong=1 state_io=1 basinkv=1 host_experts=arena coalesce_prefill=4; envdump 46 lines zero HG_* feature names both surfaces; rig exports verbatim §462.
-B3 OTHER ARMS ALL PASS: churn 6/6 canary ck_save_ms=7.5 checksum_fails=0; needle 12/12 FOUND 128k=123,082 tokens peak_vram_kv_mib=210 slots 3792 tier 6394; flood n200=6 n503=66 n429=0 503=overloaded retry_after=1 0 OOM; /health engine=0.1.0; /metrics hydragen block version=0.1.0 batch_auto=1; Prometheus 15 type_lines ok=1.
-HARNESS DISCLOSURES: board unbound-var abort 20:33Z (no engine launched, lock hand-released, fixed); scorer fixes post-run (wave group renumber, posture regex, metrics json group) re-scored from untouched archive; flood runner orphan PID 1161778 killed post-ALL-DONE (last arm has no next-arm stray-killer). Archive /var/tmp/m6b-logs/attempt-board2-allon-c4-bulk-refusals/ 29 files. State: lock free, 0 procs, GPU idle, boot-id 046119cf unchanged. NOTE FOR RULING: this is the FIRST ms01 all-ON-defaults board ever run; §438 bars are opt298-lineage - provenance posture of 74.0/78.0 determines regression-vs-posture-interaction reading. Counter 315.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

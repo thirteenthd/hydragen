@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§590 → §566`)
+> Entries on this page: **25** (`§591 → §567`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-591 label=§591 -->
+<a id="entry-591"></a>
+## §591 — 2026-12-23, v0.3.0 Stage M11 (M11-A + M11-B) Phase 1 offline implementation & Windows W1-Rel/RTX 3090/Python gates GREEN — HOLD for Architect line-by-line review
+
+Implemented Stage M11 (M11-A1 + M11-A2 + M11-B) offline on origin/feat/m11-spec-adapter-v030 (cut from post-M10-B main @ f02a3c2c, worktree C:/DevOps/HydraGen/m11) as 3 clean stacked engine commits + Commit 4 verification/report: (1) 42d004b8 M11-A1: Catch A ensure_spec_snap guard on keep_dev (pb==0 0-leak on Qwen3.6), Catch B g.rms_eps + gdn_silu_gate + g.hc_dim() + tap_scratch_ hc>=1, M8 S2 GDN commit CUDA graph (hg_commit_graph_on() default ON + legacy HG_M8_COMMIT_GRAPH fallback, synchronous keep_dev upload per b7014a4c, 3*n_gdn_ nodes in bf16 / 2*n_gdn_ in fp32, 0 wait nodes, dbg11 error clear), and CUDA-free IDrafterAdapter / DrafterRegistry / ISpecScheduler (StaticKSpecScheduler + SpecPilotScheduler) refactoring hydragen_serve.cpp (--drafter/--draft alias, 0 B tap_bytes for token_only()); (2) d4a903ed M11-A2: Dflash2Adapter with pre-VRAM RuntimeGeometry validation (0 B VRAM refusal on N=2048 qwen35moe), Dflash2Drafter::bind_vocab re-bind/OOB/error-unwind hardening, and M8 S1 --draft-vocab auto-tier policy (resolve_draft_vocab_path: >=16 GB auto-discover, <16 GB opt-in, explicit none/0 override); (3) 43ca09c1 M11-B: zero-VRAM model-agnostic NgramSuffixAdapter (--drafter ngram, per-stream sliding transcript, O(LCP) multi-turn adoption across unbind/bind, longest-suffix 8..2 + LZ77 periodic extension, exact rollback, 0-match fallback) with 0 lines touched in composition.cpp/bulk_prefill.cpp/step_executor.cpp/hydragen_serve.cpp. Core-untouched 0 B diff verified across all 8 core modules & legacy pipeline files. Windows W1-Rel (build-m11-win-rel, MSVC 14.44, CUDA 13.5, T=16): BUILD_RC=0, 0 new warnings, dumpbin 0 nvcuda.dll / 0 strata_engine, hydragen_serve.exe MD5 1AE0D8EF6582B884DD4C0C30BEE05B6C, hydragen_v2_core_test.exe MD5 419A17D45801E933F689CE76698B25D3. Local RTX 3090 --unit UNIT_RC=0 (0 failures; [m11 spec_adapter] PASS across both qwen36_35b_a3b and qwen4_35b_a3b: S2 bf16 9 nodes / 0 wait / 0.000e+00 graph vs eager / Catch A 4 B, S2 fp32 0.000e+00 vs T=1 16/16 greedy, NgramSuffixAdapter e2e 40/40 greedy & 0.000e+00 max_logit_diff with 25/45 & 14/70 accepted, full+rollback+0-match, 0 B VRAM delta, 0 leaks). Windows Python suites: test_m11_spec_adapter 3/3 OK, targeted serve 45/45 OK, bench/agentic 175/175 OK, full engine/serve 1,579 tests exact parity vs main (NEW=[] GONE=[]). ZERO ms01 touches, local :8080 untouched. Report pushed at docs/reports/report-m11-spec-adapter.md; holding for Architect line-by-line review before Phase 2 live ms01 T=16 verification. Counter 439.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ PARITY & SAFETY ALL 100 PCT PASS: (1) Armed G2 (HG_M9C_WHOLE_STEP_GRAPH=1) 8/8 E
 
 ---
 
-<!-- entry:start id=entry-566 label=§566 -->
-<a id="entry-566"></a>
-## §566 — M9-C PHASE 1 B0 BASELINE + PHASE 2 OFFLINE IMPL COMPLETE & DUAL-PLATFORM BATCH-GATED -> HOLD FOR ARCHITECT LINE-BY-LINE REVIEW (origin/feat/m9c-cond-graph-v020-375 @ e624fae2, engine tip 4bbcdbee, report docs/reports/report-m9c-cond-graph.md)
-
-PHASE 1 ON main @ 9db1b16f (ms01 /var/tmp/hydragen-m9c/build-m9c-tests WINDOW_MAX_T=16, serve md5 3119726631e793896cfad4524b3cf4f0): G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 PASS 8/8 exact on 8c14097c/5994c3dc; B0 TABLE: C=1 undrafted median 50.75 tok/s ([49.00, 51.14, 50.75]); HG_DECODE_TELE=1 (T=1 n=541) host 18.88 / gpu 18.19 / pool 4.06 ms/win, all-win (n=549) pub_wait 10.56 + exec 1.91 + upload 0.30 + combine 0.15 = 12.92 ms (~68 pct of T=1 step wall), expert hit 83.43 pct; C=1 DFlash2 (--spec 6) median 66.21 tok/s ([61.18, 84.32, 66.21], mean_acc 2.87, spec_graph=1, repatch_failures=0); Canonical PRIME 1,953.5 tok/s, C=1 dec 49.2 / TTFT T234 1,801 ms, C=4 dec 66.8 / fleet 60.2 / TTFT T234 5,440 ms (pp_windows=1847), needles 12/12, canary 5/5, 0 leaks/errors; HG_RES_ASYNC=0 2-boot parity anchors EXACT: undrafted e18581ee91a49fc5, DFlash2 fb4f50324cf07916. PHASE 2 ENGINE COMMIT 4bbcdbee (exact 8/8 locked files, +1629/-34, HG_M9C_WHOLE_STEP_GRAPH default OFF, 0 extra VRAM/threads/logs when off): 1-warp build_dev_hit_plan_and_signal_cuda (dev_hit_plan.hpp/.cu), dynamic cuGraphAddBatchMemOpNode + cuCtxGetCurrent via cudaGetDriverEntryPointByVersion(12000) (zero static nvcuda/-lcuda link), 48L cudaStreamBeginCaptureToGraph + top-level BatchMemOpNode(WAIT_VALUE_32 + WRITE_VALUE_32(0)) + cudaGraphCondTypeIf(size=2) THEN(copy_rows_from_mapped + native_moe_combine_multi_hits_added)/ELSE(native_moe_combine_multi(hit_out_)), shared_expert_multi inline on stream s (zero sh_stream_ fork/join), persistent pure-CPU miss worker (plan=nullptr, pcie_num=0, unconditional reply=1 release), per-layer pinned h_ws_ids_ for exact ResidencyService::note replay, deferred scatter_indexer, §385 BasinKV destroy_ws_graphs(), serve hooks in run_spec_window/run_spec_window_multi/run_window(!pp only), and [m9c whole_step_graph] unit test. PHASE 2 BATCH GATES STRICT ZERO-FAIL: Windows W1-Rel (build-m9c-win-rel, RTX 3090 WDDM CUDA 13.5) BUILD_RC=0 0 warnings in edited C++ hunks, dumpbin /dependents ZERO nvcuda and ZERO strata_engine on both hydragen_serve.exe (9564451f) and hydragen_v2_core_test.exe (ae4dabf6), --unit PASS (0 failures); ms01 T=16 (4bbcdbee, 84 steps, WINDOW_MAX_T=16 asserted) serve md5 8f0face2bdef99591b2fc0173f808c78 / core_test md5 b0767ee130f55d24473f5a08d94ae020 banked in MD5S.txt, G1 PASS exact {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0 ([m9c whole_step_graph] PASS), toggle-OFF G2 PASS 8/8 exact on 8c14097c/5994c3dc r1==r2 x4 0 leaks/errors/spin/split, rig clean (lock released). HOLDING at 4bbcdbee (frozen 8f0face2bdef99591b2fc0173f808c78) for Architect line-by-line review + Phase 3 live A/B GO. Counter 415.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

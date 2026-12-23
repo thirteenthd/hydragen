@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§364 → §376`)
+> Entries on this page: **25** (`§365 → §377`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-365-2 label=§365 -->
+<a id="entry-365-2"></a>
+## §365 — 352 Round-3 Gate 1 binding FAIL = the §361 flaky-class victim draw (expert_cache_segmented_test #78); disposition pre-registered at §361 executed
+
+class-wide Pass A isolation, re-bank, Gate 1 re-run
+
+VERBATIM: DONE-M2A-GATE1-RUN-FAIL 2026-12-14T11:40:44Z; PARTITION-CLAUSE PASS (49+290=339); FAILED-SET = 74 expert_cache_segmented_test + 125 ple_parity + 338 cuda_spill_guard (filtered numbering); REGISTERED-MAP 78#expert_cache_segmented_test;142#ple_parity;338#cuda_spill_guard; CTEST-CLAUSE FAIL; UNIT/NM/ENGAGE PASS; GATE1-VERDICT FAIL. Lock-take md5s d7f0aa50/cf42c29e at 43775f79 verified; the two registered victims failed as expected; the extra victim is the §361 banked class member (engine/tests/core/expert_cache_segmented_test.cpp free_vram() = global cudaMemGetInfo, 0.36 s fail, unstable under passB -j8, identical across candidate/comparator per §361 discriminators). The amended scorer did exactly its job: the class draw now fails loud instead of being silently dropped. r3-board archived (14 files + MANIFEST.md5; gate1-status.txt 5c8a3657fd6422a33f320cd66ded87b2).
+DISPOSITION (pre-registered at §361: "if a future Gate 1 re-run draws a class victim, order isolation-into-Pass-A or a read-only rescore at that time" - choosing isolation, root-cause over dice): g352_gate1.sh unfrozen for ONE class-wide edit: grep engine/tests + engine/src/core test sources for cudaMemGetInfo; promote EVERY test file that reads global VRAM state into the Pass A GPU_REGEX (serial), so the whole class is isolated in one stroke and no future arm re-draws a victim; baseline test files stay untouched (off-limits); re-bank g352_gate1.sh md5 + 20-file aggregate; re-run Gate 1. This follows the Architect's §360 promotion precedent (conversation_copy_streams_test) and is a partition fix, not a bar change. Architect notified for concurrence.
+
+<!-- entry:end -->
 
 ---
 
@@ -355,19 +368,5 @@ MERGE AUTHORIZATION: pre-authorized on STRICT ZERO-FAIL FULL PASS (Gates 1-4 all
 
 ---
 
-<!-- entry:start id=entry-376 label=§376 -->
-<a id="entry-376"></a>
-## 376. 350 M5-A n=3 COMPLETE: GO on both binding bars, zero clauses not PASS - packet boarded to Architect for final GO-to-M5-A2 vs KILL-and-bank ruling
-
-Pairs 2-3 session (lock m5a-pairs 09:43:09Z -> 09:53:07Z, boot id aad5bb3d unchanged at every boundary, R1 quiesce rc=0 before all 8 launches, same-binary md5 at each arm, byte-identity guard enforced core_test fa1cba6181b120da37f1e69ffc1fed32 == pair 1 bytes, post-chain runners=0 watchers=0, sentinel DONE-M5A-PAIRS, n=3 scorer rc=0). Harness: m5a_score.py eb01574e5362cfb6877133560737b09f (375 amendment), m5a_pairs.sh 639f94f0a8faf94db76e6065d42fffc8 (new driver, Gate 1/2/3 legs omitted per chain-resume economy - those gates PASSed on these exact bytes in the 374 session, tree unmoved; rc-assertion idiom carried), m5a_chain.sh e0b5d326908900882fa99ff3bac1febc. Pre-arm validation reproduced pair 1 exactly incl pool_adj_ratio 1.196201 (Architect worked value).
-BINDING n=3 (coordination re-derived every ratio from raw decode_tok_s / wall_ms lines in the arm logs): raw pp2x2/u4 = [1.227237, 1.209791, 1.189003] median 1.209791; pool_adj_ratio = [1.196201, 1.193808, 1.189004] median 1.193808; ALL >= 1.15 on every pair AND median, both bars. Per-pair hard bindings all PASS (hit >= 55.0, plan_rejects 0, adapt_law 1 identical, live_slots 3744 equal, cadence 289/288, |hit(pp2x2)-hit(s2x2)| 0.0 pp). GATE4: 0 clauses not PASS.
-VARIANCE SETTLED BY MEASUREMENT (the reason pairs 2-3 were ordered): the six 2-lane arms are deterministic (hit 59.7184, res_swaps 16112, copy 26978.9 MiB, evicted 14963 identical across all); u4 is the moving arm (56.3251 / 56.9541 / 57.5277, range 1.2026 pp; 58.0556 in preview). The retired 2.0 pp identity clause would have failed ALL THREE pairs on u4-side drift alone while pool_adj_ratio sits 1.189-1.196 throughout. ms_pool/win is arm-independent within noise (u4 50.95-52.30, s2x2 49.96-51.25, pp2x2 50.30-51.13); its u4-minus-pp2x2 delta swings +1.995 to -0.174 - no systematic u4 pool tailwind. The 375 re-spec is vindicated: the GO survives the anti-confounder rail on all three pairs.
-BONUS CAPACITY FACTS (report-only, verbatim in report): ctx 4096 x 8 refused at prefill (stream 1 / stream 3); ctx 2048 x 8 also refused (stream 4 / stream 6) after prefill reached 1183.6 / 1356.9 tok/s per stream. Eight concurrent streams do not fit the KV pool on this 12 GB card at either context with the tier profile-filled at 6,314 MiB; halving context moved the refusal later but did not remove it. M5-A2 serve design must size streams against KV pool, not just tier.
-PACKET: branch exp/m5a-pingpong-probe-350 tip c3886d07b1b03782fba78f31d477d95a1e720379 (parent 9083af3b, docs-only +152, docs/reports/report-m5a.md md5 8b2bd46a2d94d93b0ea6248e19ad9056); scored bytes unchanged (all arms 9083af3b / fa1cba61). Artifacts: g4p2-u4 a44761736a7913d0b09ca7413242806d, g4p2-s2x2 45e8499c4ae8475519b77f31f15f5c18, g4p2-pp2x2 42c77f3c577ef36183702a3d22e8d4ff, g4p3-u4 5810dffe84fdd7e726f63fc042924ddb, g4p3-s2x2 3e170cd50ed0969aa27528ee31e6fc7d, g4p3-pp2x2 e7a823681612b91d4ac836add2513ec2, g4b2048-u8 c914a1a71ef4f5be179f62aeb4749d9b, g4b2048-pp2x4 24d7c8700f77a16dd717491b39da0cae, pairs-status 4b3a497605377687e1017530b2fafe41, sentinel a8a3ad365d2a7010abd24f9267294f3e, driver log 66b193d81e14902241fb26e7c52439fc. Gate 1-3 captures unchanged from 374 (same bytes, same PASS). Nothing merged per 350 law; worker held. counter 334.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

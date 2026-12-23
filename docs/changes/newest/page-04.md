@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§515 → §490`)
+> Entries on this page: **25** (`§516 → §492`)
 
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-516 label=§516 -->
+<a id="entry-516"></a>
+## §516 — STAGE M7-C DISPATCHED (Card 1.5 §487)
+
+ctx_b8289d202e98 / task_2083e9b20b25 on new worktree C:/DevOps/HydraGen/m7c branch feat/m7c-queue-v020-365 @ 62252446 (v0.1.1); §478 path-embedding tip CONFIRMED empirically
+
+DISPATCH (per Architect IMMEDIATE in msg_2700497be207): worker on frozen v0.1.1 base, spec m7c_spec.md = §487 contract verbatim scope: Deliverable A server.py engine_full FIFO queue latch (OVERLOADED+active_slots>0 latches, FIFO on slot_cv, BDONE wakes head, 503/429 fail-fast preserved, --max-queue 0 strict); Deliverable B hydragen_v2_serve.cpp -> hydragen_serve.cpp git mv + cmake target + banners + drafting.py:896-901 dual-match + server.py scraper backward-compat. Bars: full Python serve+terminal suites green incl 6 named unit proofs (a)-(f); Linux tests-ON W1-Rel zero-warning build of hydragen_serve with zero strata_engine deps (build-only on ms01, NO GPU arms this dispatch); clause-table closeout. Authorized-file whitelist + FORBIDDEN list (kernels/prefill/composition/bulk_prefill/bench/CHANGES.md) in spec; commits on lane branch only, HOLD on merges. PATH-EMBEDDING CONFIRMED: wasted build-restore514b (same source v0.1.1, different path) produced hydragen_v2_serve b9aa3c94bcd4cd5c6b9db96b1bacb5e1 != f9fc8156 - exactly the §478 nvcc absolute-path embedding the Architect predicted; only the original-path ninja relink reproduces the certified md5 byte-exactly. M7-Cert fully closed: G1a/G1b/a1/bsol/ARM1-1a-1b certified, ARM2 kill-bar FAIL -> exp/m7b-dev-hit-plan archived unmerged, ARM3 cancelled, m9s harness identity restored f9fc8156+65088277. Counter 365.
+
+<!-- entry:end -->
 
 ---
 
@@ -299,15 +311,5 @@ Worker ctx_418d9837861f launched the final board detached; the launcher wrote ce
 
 ---
 
-<!-- entry:start id=entry-490 label=§490 -->
-<a id="entry-490"></a>
-## §490 — G3.1 STILL OPEN (worker's manual boot log lacked the clause strings; 8 ms streaming first-token disqualified as cold TTFT); coord tore down the orphan manual serve; final board re-dispatched as SETUP+LAUNCH+EXIT with ONE detached runner
-
-Worker ctx_7158d4a43309: manual G3.1 nochunk serve left on 8181 (coord killed wrapper 1144591 + engine children, port verified free), boot-g31.log has no literal clause strings (manual boot not runner-based), and the streaming 4k attempt's 8 ms first-token correctly self-disqualified (prompt-cache artifact) - the <=2.5 s cold TTFT bar remains unevidenced and the 3 s leg wall does not substitute. Re-dispatch plan banked: four arm configs control=self (g365-g31 no-flag boot exercising the DEFAULT chunk path, g365-g33 32k C2/C4, g365-g34 closed-loop cells, g365-g4f C=12 flood); G3.4 + G3.1(b) via bench/agentic run_suite FROM THE M9S TREE (1990dbe1 carries PR #7 watchdog) with fixed-4k-C4/growth-8k-C4 r=1 warmup=10 min_steady_requests=40 and a warmup=0 r=1 C=1 4k cell whose summary ttft_ms is the G3.1(b) measurement; G3.1(a) verbatim greps from the runner boot log; all arms sequenced in ONE nohup-setsid detached runner (g365-final.out) with full ceremony + per-leg filenames + per-arm ALL-DONE, worker reports PID and exits; coord watches. Hard stops: null-status flood request, identical-cycle livelock line, refusals_503 > 10 pct, canary miss. Counter 340.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§590)](page-01.md#entry-590) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§591)](page-01.md#entry-591) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
