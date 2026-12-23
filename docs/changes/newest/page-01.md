@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§584 → §560`)
+> Entries on this page: **25** (`§585 → §561`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-585 label=§585 -->
+<a id="entry-585"></a>
+## §585 — 2026-12-23, v0.3.0 Stage M10-A Phase 1 offline implementation & Windows W1-Rel/Python gates GREEN — HOLD for Architect line-by-line review
+
+Cut feat/m10a-arch-runtime-v030 from v0.2.2 (00746f0b) in four clean commits (c4b75616 M10-A-Scaffold rebase + v030 roadmap sync; f93648cd M10-A1 IModelArchAdapter/RuntimeGeometry plumbing removing all kCompiledGeometry from hydragen_serve.cpp, honoring has_indexer=false and StreamStateSpec::total=0 across PagedKvPool/BasinKvHostArena/StreamStatePool/StateIOService/CompositionHook/BulkPrefillPass, and replacing 24x stream-0 sync cudaMemcpy calls in update_pages/update_pages_basin with a single contiguous tables_dev block + persistent pinned staging + single cudaMemcpyAsync on E.ex.stream() with event handoff to ping-pong lane B; cca80882 M10-A2 direct GGUF loader via --gguf / optional --pack with expert_layout_load_from_gguf + WeightTable::{pool_bytes_gguf,load_gguf} + server.py embedded GGUF tokenizer & chat_template fallback; ed53edd3 M10-A3 StateIOService --park SSD-wear minimization with lazy NVMe write-back default + lock-order-safe HostPagePool eviction flush + graceful close() flush + cross-boot park-disk index/skip-if-exists + >24K BasinKV host_blocks disk-dedup skip + opt-in HG_PARK_WRITE_THROUGH=1). Verified 100% offline on Windows (zero ms01 touches, local :8080 untouched): W1-Rel build RC=0 (0 new warnings, 0 nvcuda.dll/strata_engine static deps, hydragen_serve.exe MD5 589B081515F147B162769E0DF6AAFCF1, hydragen_v2_core_test.exe MD5 C8EDE18EF32189CECC80CA57936413D2), local RTX 3090 --unit RC=0 PASS (0 failures across [m10 arch_adapter], [m12 layer_schedule], [m10 update_pages], [m10 direct_gguf] 0.000e+00, [m10 state_io_ssd_wear], [m9b_basin_park], [v021 f4_f5]), Python test_m10_direct_gguf.py 4/4, v022+abort 24/24, bench/agentic 175/175, engine/serve discovery 1,526+ passed with zero regressions. Report banked at docs/reports/report-m10a-arch-runtime.md; pushed origin/feat/m10a-arch-runtime-v030 and HOLDING for Architect review before Phase 2 on ms01. Counter 434.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ frozen binary eaafbcfaf9c1acc3b305c81335196fa4, report addendum P12 pushed 4efb0
 
 ---
 
-<!-- entry:start id=entry-560 label=§560 -->
-<a id="entry-560"></a>
-## §560 — M9-B OPTION A STEP 2 HARD STOP -> HALL-OF-FAME ROOT CAUSE PROVEN -> FIX 5 DISPATCHED (fix 4 commit 14790008 + report c461ccb6; binary b7375ff6 G1 PASS
-
-+ toggle-OFF G2 8/8 PASS + L3a warm reuse 99.85/99.94/99.96 pct; hard stop on ffresh restored_host_arena=0; Fix 5 dispatched msg_8170b27d21dc; Architect status heads-up sent): ROOT CAUSE PROVEN 100 PCT FROM DISK ARTIFACTS + LOGS: (1) All 26 manifests in park-l3/ckpt/*.bin verified missing=0 page files on disk (including 76f8f58f65469732.bin pos=65088 nl=1017 and 0df8960d54dea157.bin pos=126080 nl=1970). (2) ffresh.eng.log:15 logs total VRAM = 12,155 MiB (free 1190 MiB of 12155 MiB) on ms01 RTX 3080 Ti (133 MiB below 12ull << 30 = 12,288 MiB). Pre-existing bulk_prefill.cpp:381 v2_total_is_12gib(total_b) checks total_b >= (12ull << 30) && total_b < (13ull << 30) and therefore returned FALSE on ms01! (3) That made hydragen_serve.cpp:1799 too_deep=false -> n_host=0 -> COMPLETELY BYPASSED Fix 4 and fell into un-traced line 1818 v2_sio_restore_fundable (pool_free==0 -> silent return false), leaving ffresh with 0 disk reads and 0 Fix-4 trace lines despite free_mib=1,492 MiB at boot! FIX 5 (hydragen_serve.cpp ONLY, ZERO bulk_prefill.cpp edits): change :1810 from if(too_deep) to if (hy_restore && E.basin_spill_after > 0 && rs.logical_pages * P > E.basin_spill_after) (matching basin_spill:872 band law on any card size; shipped !hy_restore path byte-unchanged) + add prefix_trace() on remaining 4 returns (:1782,:1784,:1785,:1818) so no state_io_adopt return is ever silent. Re-gate G1/G2 -> complete Option A Step 2 (l3fix+l3par+pair2+l2cpin+c16fix+Win terminal parity) -> conditional Step 3 default-ON flip (keeping HG_M9B_* names per owner decision) & post-flip re-gate -> HOLD for coord merge. Counter 409.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

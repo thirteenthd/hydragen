@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 12 of 12)
 
-> Entries on this page: **12** (`§573 → §584`)
+> Entries on this page: **13** (`§573 → §585`)
 
-[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »
 
 ---
@@ -127,5 +127,15 @@ Landed pre-gate update.sh main() self-update guard (a820089e) and owner U4 dynam
 
 ---
 
-[Jump to latest (§584)](../newest/page-01.md#entry-584) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-585 label=§585 -->
+<a id="entry-585"></a>
+## §585 — 2026-12-23, v0.3.0 Stage M10-A Phase 1 offline implementation & Windows W1-Rel/Python gates GREEN — HOLD for Architect line-by-line review
+
+Cut feat/m10a-arch-runtime-v030 from v0.2.2 (00746f0b) in four clean commits (c4b75616 M10-A-Scaffold rebase + v030 roadmap sync; f93648cd M10-A1 IModelArchAdapter/RuntimeGeometry plumbing removing all kCompiledGeometry from hydragen_serve.cpp, honoring has_indexer=false and StreamStateSpec::total=0 across PagedKvPool/BasinKvHostArena/StreamStatePool/StateIOService/CompositionHook/BulkPrefillPass, and replacing 24x stream-0 sync cudaMemcpy calls in update_pages/update_pages_basin with a single contiguous tables_dev block + persistent pinned staging + single cudaMemcpyAsync on E.ex.stream() with event handoff to ping-pong lane B; cca80882 M10-A2 direct GGUF loader via --gguf / optional --pack with expert_layout_load_from_gguf + WeightTable::{pool_bytes_gguf,load_gguf} + server.py embedded GGUF tokenizer & chat_template fallback; ed53edd3 M10-A3 StateIOService --park SSD-wear minimization with lazy NVMe write-back default + lock-order-safe HostPagePool eviction flush + graceful close() flush + cross-boot park-disk index/skip-if-exists + >24K BasinKV host_blocks disk-dedup skip + opt-in HG_PARK_WRITE_THROUGH=1). Verified 100% offline on Windows (zero ms01 touches, local :8080 untouched): W1-Rel build RC=0 (0 new warnings, 0 nvcuda.dll/strata_engine static deps, hydragen_serve.exe MD5 589B081515F147B162769E0DF6AAFCF1, hydragen_v2_core_test.exe MD5 C8EDE18EF32189CECC80CA57936413D2), local RTX 3090 --unit RC=0 PASS (0 failures across [m10 arch_adapter], [m12 layer_schedule], [m10 update_pages], [m10 direct_gguf] 0.000e+00, [m10 state_io_ssd_wear], [m9b_basin_park], [v021 f4_f5]), Python test_m10_direct_gguf.py 4/4, v022+abort 24/24, bench/agentic 175/175, engine/serve discovery 1,526+ passed with zero regressions. Report banked at docs/reports/report-m10a-arch-runtime.md; pushed origin/feat/m10a-arch-runtime-v030 and HOLDING for Architect review before Phase 2 on ms01. Counter 434.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§585)](../newest/page-01.md#entry-585) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 12** · Next › · Last »

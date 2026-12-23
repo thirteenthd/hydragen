@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§458 → §434`)
+> Entries on this page: **25** (`§459 → §435`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-459 label=§459 -->
+<a id="entry-459"></a>
+## §459 — M10-A-Scaffold (§364) WORKER COMPLETE at feat/m10-arch-adapter-v030-364 tip 8f9269c4 (4 commits on fe0012dc)
+
+W1-Rel + zero-CUDA probe + W2-Audit ALL PASS, pushed, worker released; HANDOFF to Architect review; §363 live GPU gates now UNBLOCKED for Architect
+
+COORDINATION VERIFICATION at origin: 02a23aa6 (pre-code report: full ModelGeometry field map geometry.hpp:23-68, KvPageGeometry::for_model + StreamStateBytes::for_model byte formulas quoted paged_kv.cpp:29-79/472-490) -> 7371ae3b (IModelArchAdapter + RuntimeGeometry + KvPageSpec/StreamStateSpec + Qwen4Exp/Qwen35Moe adapters + M11 drafter_adapter.hpp + M12 layer_schedule.hpp + registry + [m10 arch_adapter]/[m12 layer_schedule] units) -> eabab623 (registry TU fix + vmm_2mib_aligned indexer-component skip) -> 8f9269c4 (verification packet). 10 files +1616/-1 = EXACTLY the authorized set; forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc, feat/m7-decode-v020-362 = 4e00dafc, hydragen-v2 = af06395f.
+W1-Rel PASS: build-m10-win-rel 152/152 edges, 0 errors, 0 warnings across HydraGen-owned sources (total 433 out-of-scope = §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,377,984 B SHA256 724c0e0441415a1e48ff221026594660ea2a9e03df40ae8b9f4581bf845e5af8; hydragen_v2_core_test.exe 54,779,904 B SHA256 091e60f5f7bd181143788886d0657d0738fe3f4b1f7869a472cb59e8b43a9e25.
+ZERO-CUDA PROBE PASS 0 failures: Flash-Next KvPageSpec/StreamStateSpec byte-for-byte vs paged_kv.cpp:29-48/472-490 (71,680 B page, 13,440 B/token, 66,289,664 B BF16 state); Qwen4-35B-A3B 40=30+10 on same compiled class; qwen35moe idx_key_bytes 0 / ple 0 / pure-attention total 0; registry nullptr on unknown; looped schedule 48 visits/24 phys.
+DEVIATIONS BANKED (report §7): registry definitions in qwen4_exp_adapter.cpp (no arch_adapter.cpp TU in authorized set; header-inline failed MSVC include-order); vmm_2mib_aligned grades indexer component only when has_indexer (shipped for_model always checks kCompIdx since pool is qwen4exp-only; 0-byte stride would refuse every qwen35moe page); task text cited m7 tip 587544f5 - actual 4e00dafc per §457 (worker read live state, correct); Qwen3.6-35B-A3B probe shape representative (repo publishes no constants), structural assertions only. Counter 309.
+
+<!-- entry:end -->
 
 ---
 
@@ -381,21 +396,5 @@ REPORT VERIFIED at origin: 864be664 on exp/m5b-lookahead-probe-356 = docs/report
 
 ---
 
-<!-- entry:start id=entry-434 label=§434 -->
-<a id="entry-434"></a>
-## §434 — M5-B (§356) THIRD POWER EVENT on ms01, this time UNDER Posture-3 (210 W / 1200-1500 / boost=0 verified active at launch by driver gate POSTURE3-OK)
-
-combined CPU+GPU transient-draw mitigation did NOT prevent the drop; §433 pre-registered escalation to Option (c) TRIGGERED - banked partial Step 3a + res-tail verbatim telemetry + harness gap, worker HOLD, boarded for Option (c) ratification
-
-DOWN CONFIRMED (worker + signature identical to prior events): DNS->.181 correct, no ARP entry, port 22 dead, gateway + agentserver01 answer. Recovery law COMPLETED before the run: boot-id re-pinned 6e5b7c1e, stale lock cleared with disclosure (holder g356-probe3a mtime 17:01:31Z), git fsck DAMAGE 0, driver 595.112.07 pkg==/proc, frozen core_test 284ac164 confirmed intact, boot-db384d69 partial Step 3a logs sha256-relocated to frozen-step3a-partial-433/ (SHA256MANIFEST + RELOCATION-433).
-STEP 3a PARTIAL (frozen 284ac164, driver md5 7ab40c92530cfc99b985fbde9da20445, pid 3035): pp2x2 capture-once DONE, pinned replays base, l3, res-tail, res-all COMPLETED; drop around/after res-all, before `both` and before u4 capture; no DONE sentinel. Full logs for base/l3/res-all + trace dumps are ON DISK (/var/tmp survives power-up) - salvageable if the box ever returns, NOT touched per power law.
-RES-TAIL VERBATIM (only arm captured before drop, Posture-3): wall_ms 19633.1 per_step 68.1705 decode_tok_s 58.6764; ms_exec 1401.07 pub_wait 1007.96 pool 15656.05 upload 138.51 combine 120.83; observed_hit_rate 59.6381 pct (329775/223185) live_slots 3744; res_epochs 297 swaps 22226 copy_mib 39039.7 plan_rejects 0 seated 1149 evicted 21077 adapt_law 1; hints 295 victims_protected 42349 bonus_promoted 7799; l3_prefetched_blobs 0; oracle_route_match 1.0000 pin_over 0. NO base arm captured this run => no kill-bar ratio computable.
-HARNESS GAP DISCLOSED (bank for any future resume): per-layer census prints layer_hit overall 0.0000 / tail_L42_47 0.0000 on the replay-only path even though observed_hit_rate is non-zero (59.64 pct) - hit_rate_L42_47 is NOT populated in replay-only mode; hit_rate_all available via observed_hit_rate.
-WORKER RECOMMENDATION + §433 PRE-REGISTERED PATH: three drops this contract (two under 260/1650, one under Posture-3 at reduced draw) => rig not reliable enough for the 288-window preview + n=3 confirmation. Option (c): bank Phase-1 (Gate 1 PASS, Gate 2A PASS, Gate 2B PASS on frozen §431 evidence - mechanism proven, oracle pin non-vacuous, treatment counters engaged; throughput upper bound NEVER measured) and advance to Stage M6 (v0.1.0 release cut). Step 3a recorded INCOMPLETE, no kill-bar ratio. Boarded Architect for ratification; owner decision on rig hardware (PSU swap/test) is owner-side. Worker HOLD, zero rig contact. Counter 284.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

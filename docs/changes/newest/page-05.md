@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§483 → §459`)
+> Entries on this page: **25** (`§484 → §460`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-484 label=§484 -->
+<a id="entry-484"></a>
+## §484 — M9-S BOARD MID-FLIGHT (worker ctx_7b0a834ba1f7 done, runner detached)
+
+lane rebased 1990dbe1 (merge-base d12098f8, PR #7 watchdog carried); waves 1+4 GREEN on post-bump binary b983e664; remaining arms running; two disclosures banked
+
+Green so far: boot chunk 7168 + context 131072 + INFO engine=0.1.1; both legs 0 refused/0 leaks/0 overloaded/0 admission-fails; fixed C=4 leg meets G4 bars (PRIME prefill_tps 2003.5 >= 1911.7, fleet 78.5 >= 74.0, dec 84.1 >= 78.0, canary 5/5, refused_bulk 0). Natural-EOS C=4 arm informational (dec 50.0 fill 0.90). Harness /var/tmp/opt365 g365-* re-pointed at m9s tree, g365_run.sh md5 54965d11b41d758ba8f6dc68d8875e7d unchanged since worker exit (coord re-verified); payloads byte-identical; md5 lineage in /var/tmp/m9s-logs/MD5S.txt. DISCLOSURE 1: legacy v0a-v3 control boot crashes with the m9s binary; worker set control=self, vs-yardstick formal acceptance skipped. No §472/§480 bar is control-relative (all absolute, scored by clauses.py) - control leg treated as obsolete yardstick, flagged to Architect for the review verdict. DISCLOSURE 2: /var/tmp/m2b-logs/boot-id.txt was stale (42ceeb65) while live boot = 046119cf = breaker constant (uptime since Dec 17 16:44, NO power event); file re-pinned to live id by coord; clamp 260.00 W + gpu-management active re-verified. Remaining arms G3.1-G3.4 + G4 needle/flood executing detached (flood booted 18:25:54Z); watcher proc_31781c617f8e on runner exit; clauses scored vs §472/§480 bars before any report/merge/tag. Counter 334.
+
+<!-- entry:end -->
 
 ---
 
@@ -304,20 +316,5 @@ LANE STATE: v0.1.0-rc feat/m6-v010-release-357 @ fe0012dc (frozen, awaiting ms01
 
 ---
 
-<!-- entry:start id=entry-459 label=§459 -->
-<a id="entry-459"></a>
-## §459 — M10-A-Scaffold (§364) WORKER COMPLETE at feat/m10-arch-adapter-v030-364 tip 8f9269c4 (4 commits on fe0012dc)
-
-W1-Rel + zero-CUDA probe + W2-Audit ALL PASS, pushed, worker released; HANDOFF to Architect review; §363 live GPU gates now UNBLOCKED for Architect
-
-COORDINATION VERIFICATION at origin: 02a23aa6 (pre-code report: full ModelGeometry field map geometry.hpp:23-68, KvPageGeometry::for_model + StreamStateBytes::for_model byte formulas quoted paged_kv.cpp:29-79/472-490) -> 7371ae3b (IModelArchAdapter + RuntimeGeometry + KvPageSpec/StreamStateSpec + Qwen4Exp/Qwen35Moe adapters + M11 drafter_adapter.hpp + M12 layer_schedule.hpp + registry + [m10 arch_adapter]/[m12 layer_schedule] units) -> eabab623 (registry TU fix + vmm_2mib_aligned indexer-component skip) -> 8f9269c4 (verification packet). 10 files +1616/-1 = EXACTLY the authorized set; forbidden grep 0. FROZEN CONFIRMED: feat/m6-v010-release-357 = fe0012dc, feat/m7-decode-v020-362 = 4e00dafc, hydragen-v2 = af06395f.
-W1-Rel PASS: build-m10-win-rel 152/152 edges, 0 errors, 0 warnings across HydraGen-owned sources (total 433 out-of-scope = §440 inventory), dumpbin zero strata_engine/nvcuda. ARTIFACTS: hydragen_v2_serve.exe 54,377,984 B SHA256 724c0e0441415a1e48ff221026594660ea2a9e03df40ae8b9f4581bf845e5af8; hydragen_v2_core_test.exe 54,779,904 B SHA256 091e60f5f7bd181143788886d0657d0738fe3f4b1f7869a472cb59e8b43a9e25.
-ZERO-CUDA PROBE PASS 0 failures: Flash-Next KvPageSpec/StreamStateSpec byte-for-byte vs paged_kv.cpp:29-48/472-490 (71,680 B page, 13,440 B/token, 66,289,664 B BF16 state); Qwen4-35B-A3B 40=30+10 on same compiled class; qwen35moe idx_key_bytes 0 / ple 0 / pure-attention total 0; registry nullptr on unknown; looped schedule 48 visits/24 phys.
-DEVIATIONS BANKED (report §7): registry definitions in qwen4_exp_adapter.cpp (no arch_adapter.cpp TU in authorized set; header-inline failed MSVC include-order); vmm_2mib_aligned grades indexer component only when has_indexer (shipped for_model always checks kCompIdx since pool is qwen4exp-only; 0-byte stride would refuse every qwen35moe page); task text cited m7 tip 587544f5 - actual 4e00dafc per §457 (worker read live state, correct); Qwen3.6-35B-A3B probe shape representative (repo publishes no constants), structural assertions only. Counter 309.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

@@ -1,9 +1,29 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§358 → §370`)
+> Entries on this page: **25** (`§359 → §371`)
 
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-359-2 label=§359 -->
+<a id="entry-359-2"></a>
+## §359 — 352 M2-A root-cause pass COMPLETE
+
+probe-side VRAM posture was the g3.4/g3.5 collapse; smoke10 PROBE PASS (0 clause failures) at f0944857; new frozen pair banked; ms01 driver-mismatch incident (unattended-upgrades 06:04) logged as rig hazard
+
+FALSIFICATION CHAIN (one smoke per step, all probe-side, no official gate arms spent): smoke4 (21G free, fresh park) reproduced the identical 11 FAILs -> ENOSPC ruled out as the cause (disk rails stay). smoke5 (ae382ca3 silent-return prints) localized death to bulk_prefill.cpp:1365 cublasCreate at hook.bulk_open. smoke6 (84107faf cudaMemGetInfo) showed monotonic free-VRAM decline 401->1 MiB. smoke7 (aba54d86 VramPool stats) EXONERATED the engine: leak=0, double_gives=0, free+2MiB*minted constant 417 MiB at every bulk_open; at G34 minted=208 free_=176 -> 352 MiB sat in the pool PARKED list holding physical VRAM (invisible to cudaMemGetInfo) while the expert tier and bulk activations starved; serve already hands parked chunks back at slot end (serve.cpp:1680, §336-B2) - the probe never did. FIX 1 c9dbe4d7 (probe evict_all -> pool.release_free(INT64_MAX) after evict_cached+prune): smoke8 11 FAILs -> 5, g3.5 fully green. smoke9 (7d2c73e7 branch-named restore diagnostics) named the last branch: SIO RESTORE FAIL branch=alloc i=4 layer=4 - alloc_page->cuMemCreate fails at 1 MiB free because g3.4's 2640-page restore ran while g3.3's 2640-slot run was still mapped (5280 concurrent slots > physical posture) and the unwound restore left 176 chunks cached-MAPPED. FIX 2 f0944857 (probe VRAM law: every cold prefill starts from a clean physical slate evict_cached+radix.prune+pool.release_free at entry; g3.4 evicts the g3.3 run before its restore): smoke10 PASS.
+SMOKE10 VERDICT (verbatim, /var/tmp/m2a-logs/g352-rc-g35-smoke10.log, 4611 lines, /home park root, lock+quiesce+boot-id breaker): "M2A STATEIO PROBE PASS (clause failures 0)"; PROBE-RC=0; g3.1/g3.2/g3.3/g3.4/g3.4-control/g3.5 all tokens 16/16 max_abs_diff 0.000e+00 nan 0; census[g3.5] restores_disk 1 pages_restored 768 checksum_fails 0 leaks 0; g3.5 cross-boot aliasing clause ok; g3.4 corruption path fires exactly as designed (SIO RESTORE FAIL branch=read i=36 key=7d26641431c39ce6 layer=0 cf_delta=1 + quarantine unlink + clean second lookup + fallback/control bit-identical).
+TIER ENV NOTE: g352_gate3_core.sh:22 exports HYDRAGEN_V2_TIER_MIB=6314 (official Gate 3 arms get the serving-envelope sizing); smoke4..smoke10 were inline launches that missed the export and ran at the probe default tier (4368 slots / 7273 MiB) - smoke10 passed anyway because the two probe fixes restore headroom even at the oversized tier. An env-applied confirmation smoke (smoke11, expected tier boot ~3,744 slots / ~6,314 MiB) is scheduled before Round-2 ARM GO.
+FROZEN PAIR AT f0944857 (frozen g352_build1.sh unmodified, 0 error lines): serve 73fe76f9521f68f5439eb064f3cfc7b3 / core_test 0f078aebda767c1a1b962ed1c7e711ec. All earlier pairs SUPERSEDED (37e6fe0b 89989628.../dfd762a2...; ae382ca3; 84107faf 8fb1565a.../58eff385...; aba54d86; c9dbe4d7; 7d2c73e7 2ce415a4.../5c1067fb...; §355 frozen set 272e9cb2.../ee839717...). Comparator tree b68aa22b untouched (c82edaadb889cbb32857310b3d2fd2b0 / d84eaab3330035972c894002f485f66f). Unit suite GREEN at 37e6fe0b (UNIT-RC=0, arms [state_io] [paged_kv slot_gen] [pf_gdn tiling], unit-r4.out); unit RE-RUN at f0944857 pending GPU recovery (delta since 37e6fe0b is prints + probe-only law).
+COMMIT CHAIN 01819b26..f0944857 (12 commits, 8 files, all inside the §358 authorized set; bulk_prefill.cpp touched by 538f14a2 fix (a) ONLY; paged_kv slot_gen ONLY; engine exonerated by smoke7): 538f14a2 fixes (a)-(e); e9a4de42 retire-push ordering; 7d022c40 probe reap; 37e6fe0b dedup_refs double-release; ae382ca3/84107faf/aba54d86 probe diagnostics; c9dbe4d7 probe evict_all release_free; 7d2c73e7 restore branch diagnostics (state_io_service.cpp prints only); f0944857 probe VRAM law; ea406839/cafa142b/48498625 docs. origin tip verified f0944857466a.
+HARNESS MD5 DELTA (4 of 20 changed; 16 byte-identical to §355 bank): g352_churn.py 080d7e940a8b69956a2616a503be3049 (§358(f) wall-clock deadline + try/finally); g352_mkcfg.py 9494dcfa7526ca73d49d4f3e919053bc (park root /home/thirteenthd/m2a-park); g352_gate3_core.sh 86450b3a5c11f66c31a8d54f9d19df57 (df hard-stop <30G); g352_run.sh 475d10895af22265d261c445355656c7 (df hard-stop <30G in boot_arm). Per-file table authoritative (historical aggregate recipe unrecoverable; recomputed aggregate 9eb16ee89b83799610874cca9666e2b6 = md5 of md5sum output over 20 sorted filenames).
+RIG HAZARD (owner-level, open): apt-daily-upgrades upgraded nvidia-driver-595-server to 595.112.07 at 06:04 UTC while the running kernel module stayed 595.91.07 -> NVML dead (Driver/library version mismatch), gpu-management.service crash-looped (NRestarts 199) so the 260W clamp was NOT enforced for ~2h; smoke8/smoke9/smoke10 ran unclamped (box survived). Remediation requires sudo (not available to agents): apt-mark hold the nvidia packages + module reload (rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia; modprobe nvidia - preserves boot id aad5bb3d, breaker stays valid) or reboot (breaker fires, boot id must be re-banked). LAW: check apt unattended-upgrades holds on every bench box before long campaigns.
+ROBUSTNESS FOLLOW-UP (candidate, no scope expanded this round): SILENT WRITE FAILURE in state_io - write_page_file/write_manifest_file return values unchecked in process_job; restore_pages ENOENT/size-mismatch returned false with NO census increment (checksum_fails stayed 0 while ~4,200 page files went missing under ENOSPC). 7d2c73e7 branch prints make restore failures visible; a write_fail census counter + write-side assertion remains the suggested fix.
+ROUND-2 STATUS: pre-registration per §358 UNCHANGED (zero bar changes, strict zero-fail merge pre-authorized). Pending sequence: GPU recovery -> unit re-run at f0944857 + smoke11 with tier env -> Coordination bank verify -> ARM GO for full Gates 1-4 (g352r2-* slugs).
+
+<!-- entry:end -->
 
 ---
 
@@ -357,25 +377,5 @@ ARM GO ISSUED to worker for the full gated Gate 2-4 chain on the banked 370 arti
 
 ---
 
-<!-- entry:start id=entry-370 label=§370 -->
-<a id="entry-370"></a>
-## 370. 350 fix-stage BANKED: 61470ad8 shipped-law + coherence fix, Gate 1 r3 PASS, resprobe plan_rejects 0 everywhere, posture preview GO issued
-
-CODE (verified at my side): 61470ad8b56843ffe436e043abc4ffef76838854 (parent 317aadfd) on exp/m5a-pingpong-probe-350, ONE file hydragen_v2_core_test.cpp +65/-41 - exactly the file 368 names; 367 single-owner mechanism untouched, still graded by [m5a borrow posture]. Arm phase now arms shipped ResidencyService policy (enabled, adapt_law = 1 cadence-1 policy-331, swaps_per_epoch 400, shipped decay/floor/gain); interval-16/adapt_law = 0 block removed; no RES_ADAPT_LAW/_CADENCE/_SWAPS overrides anywhere; posture line prints EFFECTIVE cadence. Coherence: both hooks refresh_residency() after all bulk prefill (printed post-prefill line), hookB refreshes whenever hookA res_swaps OR res_epochs advanced (not only epoch boundary); anatomy print carries all 368 named fields.
-
-BANKED BINARIES (rig tree at 61470ad8, build-m5a): serve e16476727d545a160e0b63d8c4c4bb66 (unchanged), core_test ff72ca6554d87f325a00a01c8bb8920d (was 0cb4bd44).
-
-GATE 1 RE-VERIFY r3 PASS (07:23:15Z -> 07:44:52Z, bench.lock holder m5a-gate1, R1 quiesce, boot-id breaker): CTEST-RC=8 FAILED-SET exactly {142 ple_parity, 338 cuda_spill_guard}; UNIT-RC=0 with [m5a borrow posture]; NM clean both binaries + archive; ENGAGE incl [366 borrow posture] + [367 residency] lines=1. Captures: gate1-status.txt df907dd44ff03a2f5b9f0aaf5f7b8f55, ctest.log d181c8f9181df5002be3c6c89c7455c4, unit-cand.log 766c8fcd86d0cdbe221cbf778c80dc99 (byte-identical to prior unit run - deterministic), gate1-run-md5.txt ed8f3698a0015a28644b807a90f4a5a1, cand-sha.txt 8864d2e0b4d0831055093712d91d6628.
-
-RESPROBE r2 (non-gated, ctx 512, 61 windows, ff72ca65): posture identical all arms (owner A 1 owner B 0 one_service 1 cadence 1 max_swaps 384 adapt_law 1 async 0); PLAN_REJECTS 0 ON EVERY ARM (was 1241 on 2-lane arms at 317aadfd) - 368 fix proven. u4 hit 63.3333 (swaps 5699), s2x2 = pp2x2 hit 66.4297 (swaps 6034, byte-identical residency anatomy between same-shape arms, spread 0.0000 pp exact); cadence identity 61/60 all arms; leaks 0, no POOL REFUSED, no CUDA error. Fixture-scale throughput orientation: pp2x2 68.0894 vs u4 56.8976 tok/s ratio 1.1967 (above the 1.15 bar at fixture scale); ms_pub_wait u4 688.4 vs pp2x2 117.63. Flagged not assumed: 75.0 pct floor unmet at ctx 512 (63.33-66.43) and |2-lane - u4| = 3.0964 pp > 2.0 pp clause, direction FLIPPED (2-lane now ABOVE u4) = trajectory drift not stale table; judged at scored ctx 8192 posture. Captures: resprobe-u4 f7db6a12ceac9a6cafd2bc55bc7ce1b3, s2x2 f2b575c50505affe36155ec0db3910b4, pp2x2 250cf0e3572bc06bc6d6b76f171c34a3, score 6bfb182eb6d4f1423df61d2129ee93f3, md5-list dd971eab38169551e20ebda9c0520bc5, sentinel 4566f3892436f337a9b04b3a95c29864.
-
-HARNESS MD5 DELTAS (verified): score 71359f61 -> bea42f6aa43789b045289bbffbc99668 (368 clause grading, cadence identity keyed on res_epochs + epoch_window_count since index list caps at 40 under cadence 1); resprobe 6402d7e7 -> 0625931d428c1b2627caad4ded93e446; chain 239752db -> c463a173d99c09458ff267c4729197d5 (wording only, RES_ASYNC=0 export unchanged, Gate 2/3 env verbatim). Unchanged: gate1 987a3661, gate1_run a164d73e, quiesce 3529a0fa, build1 064d674f, prompts 41f5a733.
-
-NEXT (Architect-approved msg_523003ce2905, dispatched msg_5ffc59f3d3b1): non-gated POSTURE PREVIEW - u4 + s2x2 at exact Gate 4 posture (4x8,192 c4, 32+256, shipped law) on ff72ca65 under lock+R1. Decision rule: both >= 75.0 pct + plan_rejects 0 + |s2x2-u4| <= 2.0 pp -> worker proceeds straight into the full gated Gate 2-4 chain without round-trip (this bank IS the ARM GO precondition); any miss -> stop before Gate 2, raw anatomy boarded for pre-arm ruling. Box clean 07:44:52Z: lock free, runners 0, ramwatch 4071, boot id unchanged. counter 328.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§584)](page-01.md#entry-584) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§585)](page-01.md#entry-585) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
