@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§410 → §386`)
+> Entries on this page: **25** (`§411 → §387`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-411 label=§411 -->
+<a id="entry-411"></a>
+## §411 — M2-C (§355) Round-3 G4 frozen set banked + board armed
+
+g355_clauses.py §410 clauses md5 1966bbe0a3dbd099954711d462015abe (35f945d5 kept a-w as .408; exactly two sites changed - host-swap-directional-16mib and C1>=0.92*ctl, all else untouched, §406e regex intact, py_compile OK), binaries frozen f5c997af (serve 9ea01a43 / core_test c9f31ff0), Round-2 evidence manifest g4r2-freeze-manifest.txt sha256 29dc4ede1b668980e6e58e77b68c115b02c373f44a6f461b9862f93ca8ecb610 (27 artifacts a-w; swap-window census: armB pswpout 0 / pswpin +18 pages, armA pswpin +38,931 pages = 152.07 MiB of earlier-evicted anon pages read back - corroborates §410(a)); paired Round-3 board running under R1 quiesce + bench.lock
+
+Round-3 binding md5 set: clauses 1966bbe0, g4-launch e7bd67ca, run 0e4955c2, mkcfg 93fa8fb3, quiesce 024729ce, binaries per §407. Fresh STRICT ZERO-FAIL 54/54 required; merge pre-authorized per §410. Counter 261.
+
+<!-- entry:end -->
 
 ---
 
@@ -375,21 +387,5 @@ DECISION POINTS banked unexecuted: (A) bench nondeterminism, re-arm once (one mo
 
 ---
 
-<!-- entry:start id=entry-386-2 label=§386 -->
-<a id="entry-386-2"></a>
-## §386 — 353 Round-4 fix-verify PASS on pair 8be1b241/4d5e2743 at 0437846b
-
-Option D mechanism proven (never-spilling arm runs HOST=false with identical graph census; needle shows one-time upgrade firing exactly once); C4 trio PASSES spot with bk AHEAD on all three; ARM GO issued
-
-PATCH: 3 in-set files +30/-7 per §385 verbatim (basin_kv.hpp ever_spilled(); composition.hpp basin_graph_host_; composition.cpp one-time destroy_graphs+destroy_spec_graphs before graph_window_state on first ever_spilled, no graph_dead_, close() reset, basin_pools gated require_spilled ? c.basin_spilled==0 : !ever_spilled()). Tip 0437846be4b98101399bc8d7ff20ace22521263c pushed, no merge. Build incremental, CUDA TUs untouched (10/10 host TU tasks + relink); codegen A/B skipped by Coordination ruling (device code bit-identical by construction; cold rebuild would only re-prove the build graph at load cost). Pair archived md5-tagged at /home/thirteenthd/m2a-park/pair-8be1b241-4d5e2743-tip0437846b/ 2/2 OK; predecessor 3150e938/fbcfd56b overwritten unarchived by the incremental build, disclosed unrecoverable.
-FIX-VERIFY verbatim (UNIT-RC=0 10:45:15Z; GATE3CORE 10:49:45Z): DONE-M2B-GATE3CORE 0, PROBE PASS clause failures 0; g3.1 AND g3.2 tokens 32/32 max_abs_diff 0.000e+00 rel_L2 0.000e+00 nan 0; g3.3 ok, post-spill high-water 263 vs bar 450 (counterfactual 367); host reads reference 0 vs spilled decode 1159156 (true HOST=false reference leg); graph eager_fallbacks 0; ima 0; census pages_spilled 1953 bytes_d2h 1602.1 MiB leaks 0.
-PAIRED SPOT g353r15-* 10:55:22-11:17:34Z SPOT-RC=0: ctl c4 dec 79.2 fleet 74.4 wall 110.1; bk c4 dec 79.7 fleet 74.8 wall 109.6 - trio PASS with bk AHEAD: dec ratio 1.0063 (bar 0.97), fleet delta -0.40 (bar -1.5), wall delta -0.50 s (bar +2.5). bk census still on=1 pages_spilled=0 - the exact Option D case. MECHANISM PROOF (graph census): ctl captures=3 active_keys=3 replays=197472 repatches=1632 nodes=4156 == bk captures=3 active_keys=3 replays=197424 repatches=1632 nodes=4156, both eager_fallbacks=0 repatch_failures=0 spin_wait_nodes=0 - identical graph shape, never-spilling bk ran the shipped HOST=false instantiation. Needle arm (spills): captures=2 active_keys=1 = one-time upgrade fired exactly once, eager_fallbacks 0, 12/12 found, 128k FOUND 123,082 tokens 99 s, peak_vram_kv_mib=210.0. T=1 tele: gpu ctl 18.35 vs bk 18.59 (+0.24) but host +0.27 and pool +0.30 move together with identical census = whole-window drift, not code-path tax; +0.32 ms GPU tax no longer measurable.
-FALSE STOPS BANKED (both worker-side asserts, no bench load wasted): r15 fsck assert required zero fsck lines but dangling commits from detached checkouts are legitimate (fixed R5: gate on damage census, report dangling count; archive-r15-fsckfalsestop 5/5); F6 host_reads grep took tail -1 hitting a later per-phase line (fixed F8: select by wording; archive-r15-fv-falsestop 5/5). Drivers: r15_build.sh 5f67ca11927ad92be451bea10473e998, r15_fixverify.sh 052c70175e497b954d9a328b2479604f, r15b_spot.sh 8c6f9997751f6ab37770ea3d1eb6e90c, g353r15_spot.sh a78bd9e4f2e54449270cf4355671eafa, generators mk_r15.py 220770d6e9ad0e779c7768eeade1e554 / mk_r15b.py 99b212f2c7a3d94a10cb81cd21553626. Evidence archive-r15b-fixverify-pass-20261215T111859Z 31/31. Harness 15/15, AGG a463fa05 unchanged, Option 2 comparator anchor unchanged (0a8c134f/54bf7a39 tree 3a5abea0).
-DECISION (Coordination): Round-4 ARM GO per §385 order - full Gates 1-4 n=1 bars verbatim on pair 8be1b241/4d5e2743 at 0437846b; named pair-md5 changes C12 (chain) / B9 (board) required since drivers hardcode the Round-3 pair; mitigations (settle-60, prewarm) stay; one more power death = full stop.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

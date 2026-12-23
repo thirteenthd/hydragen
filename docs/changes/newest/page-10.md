@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§360 → §372`)
+> Entries on this page: **25** (`§361 → §373`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-361-2 label=§361 -->
+<a id="entry-361-2"></a>
+## §361 — 352 addendum to §360
+
+worker discriminators refine the #137 root cause to a BASELINE test-isolation defect class; Gate 1 PASS already on record, no re-run scheduled
+
+Worker retracted the Round-1 carried-over claim (confirmed my evidence: its 09:24 grep hit the LIVE gate1-status.txt which was its own Round-2 run1, not an archive). Discriminators: #156 conversation_copy_streams_test passes 3/3 standalone on BOTH f0944857 and the b68aa22b comparator; passB -j8 reproduction with the pre-amendment GPU_REGEX on both builds gives an UNSTABLE failing set run-to-run that is IDENTICAL across builds (run1 09:23: #137 failed / #74 passed; repro 10:03: #74 expert_cache_segmented_test failed / #137 passed). Call-site: conversation_copy_streams_test.cpp:51-66 asserts a GLOBAL cudaMemGetInfo delta (used <= 16 MiB) so any concurrent -j8 test allocating between its probes kills it; expert_cache_segmented_test.cpp:23 likewise reads cudaMemGetInfo for capacity. CLASS: baseline tests with global GPU-state assertions inside a -j8 suite draw a different victim each run; both members present in b68aa22b; zero §358 interaction (default-OFF delta touches neither surface). Disposition: Gate 1 PASS (09:57:43Z, amended scorer, exact set {#142,#338}) stands on record - no re-run scheduled, so no further Pass A partition change now; if a future Gate 1 re-run draws a class victim, order isolation-into-Pass-A or a read-only rescore at that time. Class banked as a baseline test-isolation defect OUTSIDE the §352 authorized set (candidate follow-up: make those tests per-process or query-local). Gate 4 ARM GO (msg_53f7a6d843e2) unchanged and in force.
+
+<!-- entry:end -->
 
 ---
 
@@ -356,23 +368,5 @@ Architect ruling on the 372 board: position-within-arm pairing with equal-count 
 
 ---
 
-<!-- entry:start id=entry-372 label=§372 -->
-<a id="entry-372"></a>
-## 372. 350 chain HARD STOP at Gate 2: parity block was VACUOUS (disjoint stream-id keys) + scorer grab() crash - fix ruling + restart-at-Gate-1
-
-CHAIN SESSION (lock m5a-chain 08:08:26Z -> 08:33:06Z, boot id unchanged, clamp 260.00 W, box clean at stop, NOTHING consumed from Gate 4 pair counts): Gate 1 re-PASS on banked 370 bytes (failing set exactly {142,338}, unit rc=0, NM clean, ENGAGE both lines) at 08:30:05Z; Gate 2 bf16 + fp32 probe processes rc=0 at 08:31:36Z / 08:33:06Z; scorer then FAILed clause 1 and crashed -> DONE-M5A-CHAIN-FAIL gate2.
-
-DEFECT 1 (probe, MATERIAL DISCLOSURE): the Gate 2 parity block has never compared a single token in any 350 run. hydragen_v2_core_test.cpp:5921 assigns each arm in one process a distinct stream-id block (id_base = results.size() * 10: s2x2 streams 0-3, pp2x2 10-13, u4 20-23); the verdict block :6297-6312 iterates a.gen and looks up b.gen by RAW stream id -> disjoint key sets -> every lookup continues -> printed tokens 0/0 and max_abs_diff 0.000e+00 is VACUOUS, not parity evidence. Coordination verified this directly at 61470ad8 (id_base line + the b.gen.find(kvpair.first) continue shape). The report-only 2xT=2 vs unified T=4 block has the same defect. NO prior banked verdict rests on the vacuous evidence (first Gate 2 run in 350; chain stopped before scoring anything else).
-
-DEFECT 2 (harness): m5a_score.py:116 grab() default group=1 on a capture-group-free regex -> IndexError -> rc=1 -> hard stop. The FAIL clause above it (tokens 0/0) was the real signal.
-
-RULING (coordination; clause text UNTOUCHED - implementation repair, same adopted class as the scorer line-anchor fix): (1) probe fix GO - pair parity arms by POSITION within arm with equal-count guard, print both id blocks auditable, same fix in the report-only block; the pre-registered clause always demanded exact 256/256 + 0.000e+00 and the probe was not implementing it. (2) scorer fix GO - group=0 one line, md5 disclosed. (3) RESTART AT GATE 1: probe fix changes core_test bytes -> prior Gate 1 PASS void for new bytes (same rule as the 368 r3 re-verify); full chain fresh with new md5s disclosed at launch. Architect notified with ~25 min halt window before Gate 2 scoring; no halt received as of this bank.
-
-Artifacts: g2-bf16.log a5f929f586ee92b6c547cea35814ff8c, g2-fp32.log e7e532fb7fcf6fed48e7ce8643e8a9ef, chain-status 140bdfcc02f31810816e681b56cea396, sentinel 0c71e7e7deebb226b2579eec20e0ffcd; scorer pre-fix 2bb2d9b593b3c9fcd820b5ae9d039158 (itself the 371-mandated floor delta from bea42f6a), preview_check 2c613c6f85d84dbbdcb0aef9159a2df7 (same floor delta, report-only). counter 330.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

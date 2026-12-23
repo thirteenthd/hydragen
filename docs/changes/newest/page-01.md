@@ -1,9 +1,17 @@
 # HydraGen Change Log — Newest First (Page 1 of 12)
 
-> Entries on this page: **25** (`§586 → §562`)
+> Entries on this page: **25** (`#290 → §563`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-290 label=#290 -->
+<a id="entry-290"></a>
+## C:\Users\thirt\AppData\Roaming\orca\chat-scratch\6ee0a2860a72ac6cb9ba27ad5ce6acb7\entry_587.md
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +255,5 @@ GATE 1 PASS (stage-64): distinct UNRELATED-CHURN-k headers + follow-up-row-only 
 
 ---
 
-<!-- entry:start id=entry-562 label=§562 -->
-<a id="entry-562"></a>
-## §562 — M9-B STEP 2 BREAKTHROUGH ON FROZEN eaafbcfa (P13 pushed 66a892ca)
-
-FRESH-BOOT --PARK HYBRID RESTORE 99.96 PCT IN 1.0s + L2c BIT-EXACT AT 32.5K/65K/126K + C=16 16/16 OK; FINAL 2-LEG CLOSURE -> STEP 3 CLEARED (handoff msg_ce1f056e2f73 to live worker ctx_59dd78779a8d, zero engine edits on eaafbcfaf9c1acc3b305c81335196fa4): HARNESS FIX VERIFIED: chat_template_kwargs enable_thinking=False eliminated the +66 thinking delta (65,028/65,070 vs 65,068/65,134; 126K turn-2 wall 65.5 s -> 1.0 s). PASSING ON FROZEN eaafbcfa: (1) deep2 (stage-57) fresh boot E.ckpt empty: state_io_hit 126,070 -> adopted_pages 1,969 (126,016 cells = 99.96 pct), from_host 0 from_disk 23,628, restores_disk=1, pages_restored=3,072, rha_mib=1,405.2, pages_spilled=0 (§385 ever_spilled() via populated_ PROVEN LIVE!), checksum=0, leaks=0; (2) deep3 (stage-61) 65K: adopted_pages 1,016 (65,024 cells = 99.93 pct), from_disk 12,192, 1.0 s, restores_disk=2; (3) deep6 (stage-63) bit-stability: sha 6e4e7930e4c45921 identical 5x across 4 boots (11.4 s disk restore then 1.1 s B2 hit); (4) pair (stage-58): PASS rc=0; (5) l2cpin (stage-59): PASS rc=0, L2C-PARITY BIT-EXACT at 32.5K (b326a052f3c310f5), 65K, AND 126K (474a1e110db24e3f); (6) c16fix (stage-60): PASS rc=0, 16/16 ok (66.7 s), 0 errs, 12/12 needles, vram_peak 11,879 MiB, 0 OOM, 0 leaks. TWO REMAINING HARNESS-ONLY ITEMS RULED (msg_ce1f056e2f73): (a) L3a churn used make_equal_prompts sharing the target prefix, planting a shallow 448-page sibling in E.ckpt that short-circuited state_io_adopt (44 pct/88 pct) -> prefix churn with UNRELATED-CHURN-k and grade reuse >95 pct strictly on the Turn-2 follow-up row itself; (b) deep5 cold leg hit Connection refused (requests 0) -> re-run clean 2-boot l3par cold vs fresh --park hybrid restore at 65K and 126K (HG_RES_ASYNC=0 --residency-swaps 0 --residency-break-swaps -1) asserting 0 token diff. On strict zero-fail of (a)+(b), worker proceeds directly into pre-authorized Step 3 (flip HG_M9B_* default-ON in hg_env.hpp + W1-Rel + ms01 T=16 G1 + default-ON G2 8/8 + report addendum -> HOLD for coord --no-ff merge to main). Counter 411.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 12** · [Next ›](page-02.md) · [Last »](page-12.md)

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§511 → §486`)
+> Entries on this page: **25** (`§512 → §487`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-512 label=§512 -->
+<a id="entry-512"></a>
+## §512 — Controls verdict
+
+C=4 same-process drift PRE-EXISTING on v0.1.1 (M7 exonerated); staggered+frozen-state identity 0 diffs 4/4 on M7; NEW DEFECT gather_indexer 400 on true-simultaneous 4x begin_window; ARM 2/3 release asked
+
+ctx_97ffa2d9f62a ran both §511 controls clean (zero rebuild/edits, ceremony full, evidence live4/ incl NEW disclosed c1_runner.sh/m7_c1_control1.py/m7_c2_probe.py/c2_runner.sh/c2_diag.py + arm-controls-report.md). CONTROL 1 (f9fc8156, exact live3 probe): legA 7 diffs legB 8 diffs r1!=r2 all slots - SAME as ARM 1a, all outputs coherent finish=stop, census clean (0 refused/spin/leaks/split_violations), composition owner 0 cadence 0 max_swaps 0 -> pre-existing substrate batch-shape sensitivity (§431 class via batch composition), NOT an M7 regression. CONTROL 2 (b112777f, fresh process per run, --no-residency --no-prefix-cache with swaps/seated/prefix-hits 0 proven): TRUE-SIMULTANEOUS barrier dispatch (4x300 equal-length, both urllib-fresh and pre-primed http.client mechanisms) 400'd 16/16 - engine 'begin_window: gather_indexer failed'; batch still processed (windows 50/rows 50, requests 9, dec_graph replays 2400, dev_plan_layers 2400 active=1, 0 spin/eager/leaks, idx_gathers 36). NEW DEFECT: engine cannot serve 4-true-simultaneous begin_window (gather_indexer race) - errored not diverged, so NOT the hard-stop nondeterminism clause; did not fire in G3.4/flood (closed-loop arrivals stagger naturally). STAGGERED concurrent path under frozen state: identity 0 diffs 4/4 deterministic, HIT_PLAN=1 == HIT_PLAN=0 -> ARM 1a identity bar effectively MET under corrected protocol (fresh process + frozen residency/prefix + staggered C=4); only the simultaneity requirement failed and it surfaced the gather_indexer limitation. ASKS to Architect: (1) release ARM 2/3 per decision-rule OR (Control 1 met); (2) gather_indexer: v0.1.1 pre-existence control and/or new card (coord position: real but low-exposure, card + control not v0.2.0 gate); (3) ARM 1a final record as PASS-with-protocol-correction (coord recommends). Host clean: m9s f9fc8156 restored md5-verified, lock free, zero procs, port closed, GPU 9 MiB/0 pct, host_avail 61.9 GB. Counter 361.
+
+<!-- entry:end -->
 
 ---
 
@@ -295,15 +307,5 @@ Slots immediately AFTER M7-Cert merges and BEFORE M8/M9-A/M9-B branch off main (
 
 ---
 
-<!-- entry:start id=entry-486 label=§486 -->
-<a id="entry-486"></a>
-## §486 — NEEDLE BATTERY STOPS AT LEG 6 (68k) ON NATURAL LEG - 5/12 FOUND, fix leg re-running now; decision point armed
-
-Worker ctx_3802b39daa8c (5th session of the m9s chain): census clean (boot-id live+pinned 046119cf, clamp 260 W, lock free), rebase 1990dbe1 stands (engine diff vs 6aa252bb empty, serve b983e664/core_test 6db39877 no rebuild). Needle arm under single-runner discipline: natural leg completed AGENTIC-DONE with payload stopping at 58k = 5/12 legs FOUND (18,28,38,48,58k; 0 MISS/REFUSED/LEAK/null) and NO 128k leg - g365_needle.sh stages the full 12 legs (18k..128k at 10k steps, --timeout 1500 per leg), so leg 6 (68k) timed out or hung; its payload.out was overwritten by the fix leg (harness names both legs to g365-needle-payload.out - staging flaw banked for the report). Coord check: runner still ALIVE (g365_run.sh pid 1142451, serve pid 1142341), fix-leg PAYLOAD-START 18:44:13 budget=3600s. If the fix leg also stops at 68k, that is a REAL G3.2/G4 gate signal (solo hang in the 68k-78k region - v0.1.0 baseline showed KV exhaustion at 78,848 tokens) and the table goes to the Architect as a FAIL; if the fix leg completes 12/12, the natural-leg stop must be root-caused before any PASS can be claimed. Watcher proc_a7b909d116c5 on runner exit will capture payload.out + status verbatim. G3.1, G3.3, G3.4, G4 flood still un-run. No report/merge/tag (zero-fail rule). Counter 336.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

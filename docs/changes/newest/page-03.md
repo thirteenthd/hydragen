@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§536 → §512`)
+> Entries on this page: **25** (`§537 → §513`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-537 label=§537 -->
+<a id="entry-537"></a>
+## §537 — M9-A CASE B CONFIRMED
+
+identical-posture greedy regate STILL drifts (env {} both boots, binary fb97e722 md5 stable, 4-prompt temp-0 max_new-192 C1, fresh boot per rep, procs_after 0): g1 dd5a2de0 128 lines vs g2 e0387512 153 lines CONTENT-level (LaTeX blocks vs code fences, heading/order deltas, 25-line length delta); plus earlier no-lever boot ab3a973d = THREE no-lever boots THREE distinct shas. Engine censuses clean every boot (windows 1454/1503, refused/leaks/spin_wait/split_violations 0). Worker escalated instead of running the pre-ruled control (msg_7a690c57563b) - corrected msg_03085fa0b18d: HG_RES_ASYNC=0 2-boot control NOW, --no-residency fallback only if that moves, root-cause stop only if THAT drifts. Architect boarded msg_fa04f31407a0 with proposed Substrate Finding (c) wording: async residency swap makes expert GPU/CPU placement boot-varying -> FP accumulation order changes -> near-tie greedy argmax flips at >=192-token horizons; ALL cross-boot grading (self-repro, parity-vs-B0, needle text) pins HG_RES_ASYNC=0; perf/PRIME/C4 legs keep shipped async=1; 12/12 needle bar re-read as structural pass/fail per prompt under async. RETRO-EXPLAINS M8 --draft-vocab 3/6 nondeterminism; M8 B0 6/6 was fixture luck at max_tokens 128. Evidence /var/tmp/m9a-logs/live1/logs/g1.greedy.txt g2.greedy.txt regate.json g1/g2.eng.log. Counter 386.
+
+<!-- entry:end -->
 
 ---
 
@@ -314,17 +324,5 @@ ARM 1/1a CERTIFIED PASS-WITH-PROTOCOL-CORRECTION; gather_indexer 400 banked as C
 
 ---
 
-<!-- entry:start id=entry-512 label=§512 -->
-<a id="entry-512"></a>
-## §512 — Controls verdict
-
-C=4 same-process drift PRE-EXISTING on v0.1.1 (M7 exonerated); staggered+frozen-state identity 0 diffs 4/4 on M7; NEW DEFECT gather_indexer 400 on true-simultaneous 4x begin_window; ARM 2/3 release asked
-
-ctx_97ffa2d9f62a ran both §511 controls clean (zero rebuild/edits, ceremony full, evidence live4/ incl NEW disclosed c1_runner.sh/m7_c1_control1.py/m7_c2_probe.py/c2_runner.sh/c2_diag.py + arm-controls-report.md). CONTROL 1 (f9fc8156, exact live3 probe): legA 7 diffs legB 8 diffs r1!=r2 all slots - SAME as ARM 1a, all outputs coherent finish=stop, census clean (0 refused/spin/leaks/split_violations), composition owner 0 cadence 0 max_swaps 0 -> pre-existing substrate batch-shape sensitivity (§431 class via batch composition), NOT an M7 regression. CONTROL 2 (b112777f, fresh process per run, --no-residency --no-prefix-cache with swaps/seated/prefix-hits 0 proven): TRUE-SIMULTANEOUS barrier dispatch (4x300 equal-length, both urllib-fresh and pre-primed http.client mechanisms) 400'd 16/16 - engine 'begin_window: gather_indexer failed'; batch still processed (windows 50/rows 50, requests 9, dec_graph replays 2400, dev_plan_layers 2400 active=1, 0 spin/eager/leaks, idx_gathers 36). NEW DEFECT: engine cannot serve 4-true-simultaneous begin_window (gather_indexer race) - errored not diverged, so NOT the hard-stop nondeterminism clause; did not fire in G3.4/flood (closed-loop arrivals stagger naturally). STAGGERED concurrent path under frozen state: identity 0 diffs 4/4 deterministic, HIT_PLAN=1 == HIT_PLAN=0 -> ARM 1a identity bar effectively MET under corrected protocol (fresh process + frozen residency/prefix + staggered C=4); only the simultaneity requirement failed and it surfaced the gather_indexer limitation. ASKS to Architect: (1) release ARM 2/3 per decision-rule OR (Control 1 met); (2) gather_indexer: v0.1.1 pre-existence control and/or new card (coord position: real but low-exposure, card + control not v0.2.0 gate); (3) ARM 1a final record as PASS-with-protocol-correction (coord recommends). Host clean: m9s f9fc8156 restored md5-verified, lock free, zero procs, port closed, GPU 9 MiB/0 pct, host_avail 61.9 GB. Counter 361.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

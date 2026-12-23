@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§385 → §361`)
+> Entries on this page: **25** (`§386 → §362`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-386-2 label=§386 -->
+<a id="entry-386-2"></a>
+## §386 — 353 Round-4 fix-verify PASS on pair 8be1b241/4d5e2743 at 0437846b
+
+Option D mechanism proven (never-spilling arm runs HOST=false with identical graph census; needle shows one-time upgrade firing exactly once); C4 trio PASSES spot with bk AHEAD on all three; ARM GO issued
+
+PATCH: 3 in-set files +30/-7 per §385 verbatim (basin_kv.hpp ever_spilled(); composition.hpp basin_graph_host_; composition.cpp one-time destroy_graphs+destroy_spec_graphs before graph_window_state on first ever_spilled, no graph_dead_, close() reset, basin_pools gated require_spilled ? c.basin_spilled==0 : !ever_spilled()). Tip 0437846be4b98101399bc8d7ff20ace22521263c pushed, no merge. Build incremental, CUDA TUs untouched (10/10 host TU tasks + relink); codegen A/B skipped by Coordination ruling (device code bit-identical by construction; cold rebuild would only re-prove the build graph at load cost). Pair archived md5-tagged at /home/thirteenthd/m2a-park/pair-8be1b241-4d5e2743-tip0437846b/ 2/2 OK; predecessor 3150e938/fbcfd56b overwritten unarchived by the incremental build, disclosed unrecoverable.
+FIX-VERIFY verbatim (UNIT-RC=0 10:45:15Z; GATE3CORE 10:49:45Z): DONE-M2B-GATE3CORE 0, PROBE PASS clause failures 0; g3.1 AND g3.2 tokens 32/32 max_abs_diff 0.000e+00 rel_L2 0.000e+00 nan 0; g3.3 ok, post-spill high-water 263 vs bar 450 (counterfactual 367); host reads reference 0 vs spilled decode 1159156 (true HOST=false reference leg); graph eager_fallbacks 0; ima 0; census pages_spilled 1953 bytes_d2h 1602.1 MiB leaks 0.
+PAIRED SPOT g353r15-* 10:55:22-11:17:34Z SPOT-RC=0: ctl c4 dec 79.2 fleet 74.4 wall 110.1; bk c4 dec 79.7 fleet 74.8 wall 109.6 - trio PASS with bk AHEAD: dec ratio 1.0063 (bar 0.97), fleet delta -0.40 (bar -1.5), wall delta -0.50 s (bar +2.5). bk census still on=1 pages_spilled=0 - the exact Option D case. MECHANISM PROOF (graph census): ctl captures=3 active_keys=3 replays=197472 repatches=1632 nodes=4156 == bk captures=3 active_keys=3 replays=197424 repatches=1632 nodes=4156, both eager_fallbacks=0 repatch_failures=0 spin_wait_nodes=0 - identical graph shape, never-spilling bk ran the shipped HOST=false instantiation. Needle arm (spills): captures=2 active_keys=1 = one-time upgrade fired exactly once, eager_fallbacks 0, 12/12 found, 128k FOUND 123,082 tokens 99 s, peak_vram_kv_mib=210.0. T=1 tele: gpu ctl 18.35 vs bk 18.59 (+0.24) but host +0.27 and pool +0.30 move together with identical census = whole-window drift, not code-path tax; +0.32 ms GPU tax no longer measurable.
+FALSE STOPS BANKED (both worker-side asserts, no bench load wasted): r15 fsck assert required zero fsck lines but dangling commits from detached checkouts are legitimate (fixed R5: gate on damage census, report dangling count; archive-r15-fsckfalsestop 5/5); F6 host_reads grep took tail -1 hitting a later per-phase line (fixed F8: select by wording; archive-r15-fv-falsestop 5/5). Drivers: r15_build.sh 5f67ca11927ad92be451bea10473e998, r15_fixverify.sh 052c70175e497b954d9a328b2479604f, r15b_spot.sh 8c6f9997751f6ab37770ea3d1eb6e90c, g353r15_spot.sh a78bd9e4f2e54449270cf4355671eafa, generators mk_r15.py 220770d6e9ad0e779c7768eeade1e554 / mk_r15b.py 99b212f2c7a3d94a10cb81cd21553626. Evidence archive-r15b-fixverify-pass-20261215T111859Z 31/31. Harness 15/15, AGG a463fa05 unchanged, Option 2 comparator anchor unchanged (0a8c134f/54bf7a39 tree 3a5abea0).
+DECISION (Coordination): Round-4 ARM GO per §385 order - full Gates 1-4 n=1 bars verbatim on pair 8be1b241/4d5e2743 at 0437846b; named pair-md5 changes C12 (chain) / B9 (board) required since drivers hardcode the Round-3 pair; mitigations (settle-60, prewarm) stay; one more power death = full stop.
+
+<!-- entry:end -->
 
 ---
 
@@ -366,17 +382,5 @@ ROOT SIGNATURE (verified by me at /var/tmp/opt352/logs/strata-g352-churn-{ctl,io
 
 ---
 
-<!-- entry:start id=entry-361-2 label=§361 -->
-<a id="entry-361-2"></a>
-## §361 — 352 addendum to §360
-
-worker discriminators refine the #137 root cause to a BASELINE test-isolation defect class; Gate 1 PASS already on record, no re-run scheduled
-
-Worker retracted the Round-1 carried-over claim (confirmed my evidence: its 09:24 grep hit the LIVE gate1-status.txt which was its own Round-2 run1, not an archive). Discriminators: #156 conversation_copy_streams_test passes 3/3 standalone on BOTH f0944857 and the b68aa22b comparator; passB -j8 reproduction with the pre-amendment GPU_REGEX on both builds gives an UNSTABLE failing set run-to-run that is IDENTICAL across builds (run1 09:23: #137 failed / #74 passed; repro 10:03: #74 expert_cache_segmented_test failed / #137 passed). Call-site: conversation_copy_streams_test.cpp:51-66 asserts a GLOBAL cudaMemGetInfo delta (used <= 16 MiB) so any concurrent -j8 test allocating between its probes kills it; expert_cache_segmented_test.cpp:23 likewise reads cudaMemGetInfo for capacity. CLASS: baseline tests with global GPU-state assertions inside a -j8 suite draw a different victim each run; both members present in b68aa22b; zero §358 interaction (default-OFF delta touches neither surface). Disposition: Gate 1 PASS (09:57:43Z, amended scorer, exact set {#142,#338}) stands on record - no re-run scheduled, so no further Pass A partition change now; if a future Gate 1 re-run draws a class victim, order isolation-into-Pass-A or a read-only rescore at that time. Class banked as a baseline test-isolation defect OUTSIDE the §352 authorized set (candidate follow-up: make those tests per-process or query-local). Gate 4 ARM GO (msg_53f7a6d843e2) unchanged and in force.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§485 → §461`)
+> Entries on this page: **25** (`§486 → §462`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-486 label=§486 -->
+<a id="entry-486"></a>
+## §486 — NEEDLE BATTERY STOPS AT LEG 6 (68k) ON NATURAL LEG - 5/12 FOUND, fix leg re-running now; decision point armed
+
+Worker ctx_3802b39daa8c (5th session of the m9s chain): census clean (boot-id live+pinned 046119cf, clamp 260 W, lock free), rebase 1990dbe1 stands (engine diff vs 6aa252bb empty, serve b983e664/core_test 6db39877 no rebuild). Needle arm under single-runner discipline: natural leg completed AGENTIC-DONE with payload stopping at 58k = 5/12 legs FOUND (18,28,38,48,58k; 0 MISS/REFUSED/LEAK/null) and NO 128k leg - g365_needle.sh stages the full 12 legs (18k..128k at 10k steps, --timeout 1500 per leg), so leg 6 (68k) timed out or hung; its payload.out was overwritten by the fix leg (harness names both legs to g365-needle-payload.out - staging flaw banked for the report). Coord check: runner still ALIVE (g365_run.sh pid 1142451, serve pid 1142341), fix-leg PAYLOAD-START 18:44:13 budget=3600s. If the fix leg also stops at 68k, that is a REAL G3.2/G4 gate signal (solo hang in the 68k-78k region - v0.1.0 baseline showed KV exhaustion at 78,848 tokens) and the table goes to the Architect as a FAIL; if the fix leg completes 12/12, the natural-leg stop must be root-caused before any PASS can be claimed. Watcher proc_a7b909d116c5 on runner exit will capture payload.out + status verbatim. G3.1, G3.3, G3.4, G4 flood still un-run. No report/merge/tag (zero-fail rule). Counter 336.
+
+<!-- entry:end -->
 
 ---
 
@@ -298,20 +308,5 @@ RULINGS ON WORKER'S TWO READINGS (both CONFIRMED): (1) B3 zero-feature-env = zer
 
 ---
 
-<!-- entry:start id=entry-461 label=§461 -->
-<a id="entry-461"></a>
-## §461 — OWNER GO (Item 1 event e600)
-
-Stage M6 Phase B (§357-B, v0.1.0 RELEASE CUT) LAUNCHED on REBUILT ms01 against frozen feat/m6-v010-release-357 @ fe0012dc. ms01 PRE-FLIGHT (Architect read-only 2026-12-17 16:45Z): IP 192.168.7.224 (DHCP moved from .181 - always resolve via DNS), boot id PIN 046119cf-12b5-4912-9f93-91eb5e55cd34 (up 16:44:32Z, SecureBoot disabled), RTX 3080 Ti 12,288 MiB idle 35C, driver 595.112.07 pkg==/proc, gpu-management.service ACTIVE (260.00 W, [210,1650] MHz lock, +0 V/F, balance_power EPP 24 CPUs), 59 GiB RAM, ~/hydragen-sync180 intact at af06395f, / 90 pct full (11G free) from closed-stage /var/tmp trees, stale Dec-16 ~/g9/bench.lock
-
-AUTHORIZED PRE-FLIGHT HOUSEKEEPING (e600): (1) clear stale bench.lock with disclosure; (2) prune superseded closed-stage /var/tmp build dirs (bp76, hydragen-m3b*, hydragen-m3c*, hydragen-m4d1*, hydragen-m5a*, hydragen-m2a, hydragen-m2b, hydragen-t1; PRESERVE /var/tmp/opt* + log archives unless more space needed) to >= 25 GiB free before building; (3) fresh exclusive paths /var/tmp/hydragen-m6b, /var/tmp/m6b-logs, /var/tmp/opt357b, slugs g357b-*, boot-id breaker pinned 046119cf.
-CONTRACT: branch feat/m6-v010-release-357 @ fe0012dc (worktree m6 clean); m7 (4e00dafc) + m10 (8f9269c4) untouched. BANK-THEN-ARM: build Linux Release on ms01 from fe0012dc (clean comparator from af06395f if needed), stage harness, bank binary+harness MD5s, HOLD for Coordination ARM GO before GPU gates. R1 quiesce before EVERY launch, ~/g9/bench.lock, clamp untouched 260W/210-1650, boot-id breaker 046119cf, DONE sentinel on PASS AND FAIL, any-FAIL hard stop + archive before retry. STANDING POWER LAW: one hard power-off under load = IMMEDIATE STOP (no WOL/relaunch loops) + board Architect. Local worker on local hermes (never bazzite/opencode2).
-LOCKED §438 GATES (STRICT ZERO-FAIL ACROSS ALL THREE): M6-B1 tools/gate1_run.sh --full-slow-kernel PASS (all registered ctests incl 16 slow_kernel per 2026-12-14 release-cut law; exact failing set {ple_parity, cuda_spill_guard}; [m6 hg_env] + [m6win3 tier_keep+pool_affinity] + [m6win4 pool_threads] PASS on Linux; 0 orphans). M6-B2 HARD MERGE GATE: (a) Explicit-OFF arm HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 --batch 4 reproduces banked af06395f stdout hashes 8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d (pinned) + 5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae (unset) BYTE-IDENTICALLY with posture keys pingpong=0 state_io=0 basinkv=0 host_experts=arena coalesce_prefill=0 batch_auto=0; (b) Legacy-fallback arm HYDRAGEN_V2_PINGPONG=0 STRATA_COALESCE_PREFILL=0 HYDRAGEN_V2_STATE_IO=0 HYDRAGEN_V2_BASINKV=0 --batch 4 with ZERO HG_* set reproduces BOTH hashes BYTE-IDENTICALLY AND emits exactly ONE deprecation warning per legacy var on stderr. (§447 ruling: additive 'hydragen v2 pool:' startup stderr line outside stdout hash stream, stays as-is.) M6-B3 Combined All-ON default v0.1.0 release board (ZERO manual feature env vars): opt298 PRIME >= 1900, C4 fleet >= 74.0, C4 wall <= 111.0 s, C4 dec >= 78.0, canary 5/5, cross_leaks 0, fills [1.0,1.0], zero refusals/leaks/MISMATCH/spin/eager; multi-turn churn 6/6 canary + ck_save_ms <= 8.0 + 0 checksum fails; 18K-128K BasinKV needle 12/12 FOUND at full 6,394 MiB tier + peak_vram_kv_mib <= 450; --batch auto flood 0 OOM + structured 503/429; live /health engine=0.1.0 + /metrics hydragen JSON block + batch_auto=1 + Prometheus export check.
-MERGE & TAG PRE-AUTHORIZATION (STRICT ZERO-FAIL ONLY, zero code delta over fe0012dc, report/docs commit only): (1) commit docs/reports/report-m6-release.md on feat/m6-v010-release-357; (2) merge --no-ff into hydragen-v2 + push; (3) annotated tag v0.1.0 on merge commit + push; (4) ff-sync ms01 ~/hydragen-sync180 to hydragen-v2; (5) prune feat/m6-v010-release-357 local+origin, bank ledger closure, release worker, report closure to Architect. Merge/tag executed by COORDINATION per role boundary after verifying zero code delta. ANY gate failure / code fix needed / power event: HARD STOP, archive verbatim, NO merge/tag, board Architect immediately. Counter 311.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

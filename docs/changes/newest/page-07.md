@@ -1,9 +1,25 @@
 # HydraGen Change Log — Newest First (Page 7 of 12)
 
-> Entries on this page: **25** (`§435 → §411`)
+> Entries on this page: **25** (`§436 → §412`)
 
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-436 label=§436 -->
+<a id="entry-436"></a>
+## §436 — OWNER GO (e531) + §357 CONTRACT BANKED PRE-DISPATCH
+
+Stage M6 = v0.1.0 Release Cut, HG_* Env Unification & 5 Web Dashboard Updates - PHASE A OFFLINE/ON WINDOWS ONLY, ZERO ms01 ACCESS; Phase B held until owner confirms ms01 hardware repaired
+
+GOVERNANCE: base origin/hydragen-v2 @ af06395f; branch feat/m6-v010-release-357 cut at af06395f pushed; worktree C:/DevOps/HydraGen/m6 (top-level raw git worktree add, parentWorktreeId null); worker local hermes (qwen3.8-flash-next-iq3_s xhigh, drift-check host config, NEVER bazzite/opencode2). STRICT OFFLINE LAW PHASE A: zero ssh/commands/builds/tests on modelserver01.chung.lan - do not wake/ping/touch ms01; all implementation, static audits, Python/unittest verification strictly local Windows.
+INVENTORY (source-audited @ af06395f): version anchor engine/CMakeLists.txt:13 project(strata VERSION 0.1.60) + :34 STRATA_VERSION, hydragen_v2_serve.cpp:4465 INFO line, server.py:1276/:1432 engine= parser. Unify under HG_*: 107 HYDRAGEN_V2_* vars (engine/{include,src}/hydragen/ + engine/serve/server.py, strip HYDRAGEN_V2_ -> HG_); HydraGen-owned STRATA_* in engine/src/hydragen/ (STRATA_COALESCE_PREFILL, STRATA_ROUTE_PRIOR, STRATA_IO_PREFETCH, STRATA_IO_PF_THREADS -> HG_*) + all 38 STRATA_* in engine/serve/server.py + sibling engine/serve/*.py. EXCLUDED untouched: strata_kernels SM86 exact-switch debug vars (STRATA_CPU_IQ_ALL_EXACT1, STRATA_ATTN_DAILY, STRATA_GR_UP75, STRATA_GU_SWIGLU, STRATA_QSA_ROWS, STRATA_B6_MMVQ_ROWS) set via setenv() in hydragen_v2_serve.cpp, and all strata_core/strata_kernels C++ files.
+AUTHORIZED FILE SCOPE (Phase A): engine/CMakeLists.txt (add HYDRAGEN_VERSION="0.1.0" + register hg_env.hpp; STRATA_VERSION intact); NEW engine/include/hydragen/hg_env.hpp (header-only thread-safe hg_env/_bool/_i64/_f64/_str with legacy fallback + one-time stderr deprecation warning per var + test reset hook); engine/include/hydragen/*.hpp + engine/src/hydragen/*.cpp (migrate lookups to hg_env, INFO engine=0.1.0 + posture fields in hydragen_v2_serve.cpp, flip validated defaults, [m6 hg_env] unit test in hydragen_v2_core_test.cpp); NEW engine/serve/hg_env.py (same precedence/one-time deprecation semantics); engine/serve/{server.py,prometheus.py,telemetry.py} + any serve/*.py reading STRATA_*/HYDRAGEN_V2_*; engine/serve/web/{monitor.html,monitor.js,index.html,app.js,locales/en.json} (no vendor/); NEW test_hg_env.py + updated test_monitor.py/test_prometheus.py + affected test_*.py; docs/reports/report-m6-phaseA.md (env migration table + verification log). FORBIDDEN zero edits: engine/src/core/*, engine/src/kernels/*, engine/src/prefill/*, engine/sycl/*, all legacy Strata (generate.cpp, verify.cpp, dflash2.cpp, mtp.cpp, strata_engine).
+5 DELIVERABLES: (1) Version cut: HYDRAGEN_VERSION="0.1.0" in CMake (STRATA_VERSION untouched), startup banner + engine=0.1.0 on serve INFO :4465 with posture keys batch_auto/pingpong/state_io/basinkv/host_experts/coalesce_prefill/draft_mode/spec_pilot. (2) HG_* unification: C++ hg_env.hpp + Python hg_env.py, precedence HG_* > HYDRAGEN_V2_* > STRATA_*, ONE deprecation warning per legacy var to stderr, test reset hook; ZERO unmigrated raw getenv("HYDRAGEN_V2_*") in engine/{include,src}/hydragen/ or os.environ lookups in serve (except documented hg_env fallbacks) - static grep gate. (3) Validated default-flips (each explicitly overridable =0): HG_PINGPONG ON (1, min_t=4, §351); HG_COALESCE_PREFILL ON (serve + server.py, §347); HG_STATE_IO ON (1, host_mib=2048, disk spill only when --park/HG_PARK_DISK, §352); HG_BASINKV ON (1, host_mib=2048, hot_tokens=16384, spill_after=24576, Option D lazy graph upgrade=0, §353); --batch default auto (o.batch_auto=true, kWindowMaxT=16 at 0 B idle VRAM, P3 bulk headroom guard 512 MiB, §349); KEEP OFF/unchanged: HG_HOST_EXPERT_MODE=arena (M2-C guidance), HG_SPEC_PILOT=0 (M4-3B 12 GB ruling). Explicit-OFF contract: HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 --batch 4 restores exact pre-M6 OFF posture (verified ms01 Phase B). (4) 5 dashboard updates: (a) rebrand monitor.html/monitor.js/index.html/en.json Strata->HydraGen v0.1.0, engine=0.1.0 in /metrics+/health+Monitor header; (b) ConvCacheLog+ParkDiskLog parse BOTH legacy Strata lines (existing tests preserved) AND hydragen_v2 'v2 serve prefix cache:'/'v2 serve state_io:'/live lines; (c) new telemetry in /metrics JSON + prometheus.py + monitor UI: BasinKV (on, streams_spilled, pages_spilled, peak_vram_kv_mib, peak_host_kv_mib), 2-Lane Ping-Pong (on, min_t, windows, hookb_vram_mib), Prefill Coalescing BCO (bco_cmds, coalesce_passes, coalesce_rows), Host Expert Tier (mode, pinned_mib, rss_anon_mib, ram_reads, file_reads), Admission Control (refused_sla/refused_vram/refused_bulk, HTTP 503/429 counts); (d) batch_auto=1 -> dynamic active-streams + headroom/capacity view in monitor.js (fixed --batch N keeps N tiles); (e) drafting.engine_info + server.py INFO parsing align native Dflash2Drafter (draft_mode=dflash2) + SpecPilot display. (5) Tests: C++ [m6 hg_env] (precedence, fallback, one-time deprecation, explicit =0 override of default-ON, INFO format) + Python test_hg_env.py + updated test_monitor/test_prometheus covering all 5 updates + env fallback.
+PHASE-A OFFLINE GATES (PASS locally Windows, ZERO ms01): M6-A1 static & hygiene audit (forbidden-path grep CLEAN, zero unmigrated env lookups, full old->new mapping table in report-m6-phaseA.md); M6-A2 python -m unittest on test_hg_env/test_monitor/test_prometheus + FULL engine/serve/test_*.py suite PASS (POSIX-only skips disclosed verbatim, zero regressions vs af06395f baseline); M6-A3 local C++ check (probe MSVC/Ninja/VS Build Tools; cmake + CUDA 13.5 nvcc present, cl.exe may need vcvars64.bat; if no MSVC toolchain, disclose cleanly and verify syntax for Phase B). HOLD at Phase-A completion on feat/m6-v010-release-357 - NO merge into hydragen-v2 until Phase B passes on repaired ms01. PHASE B (HELD, not authorized until owner confirms hardware repaired): --full-slow-kernel Gate 1 (2026-12-14 release-cut law) + [m6 hg_env]; explicit-OFF parity (8c14097c/5994c3dc byte-identical) + legacy-fallback parity; combined All-ON v0.1.0 release board (opt298 + churn + 18K-128K needle + --batch auto flood + live /metrics & Monitor UI); merge --no-ff into hydragen-v2, tag v0.1.0, then Windows MSVC/CUDA build verification. Counter 286.
+
+<!-- entry:end -->
 
 ---
 
@@ -323,17 +339,5 @@ EXECUTION: Round-3 manifest frozen g4r3-freeze-manifest.txt sha256 f80eb74213258
 
 ---
 
-<!-- entry:start id=entry-411 label=§411 -->
-<a id="entry-411"></a>
-## §411 — M2-C (§355) Round-3 G4 frozen set banked + board armed
-
-g355_clauses.py §410 clauses md5 1966bbe0a3dbd099954711d462015abe (35f945d5 kept a-w as .408; exactly two sites changed - host-swap-directional-16mib and C1>=0.92*ctl, all else untouched, §406e regex intact, py_compile OK), binaries frozen f5c997af (serve 9ea01a43 / core_test c9f31ff0), Round-2 evidence manifest g4r2-freeze-manifest.txt sha256 29dc4ede1b668980e6e58e77b68c115b02c373f44a6f461b9862f93ca8ecb610 (27 artifacts a-w; swap-window census: armB pswpout 0 / pswpin +18 pages, armA pswpin +38,931 pages = 152.07 MiB of earlier-evicted anon pages read back - corroborates §410(a)); paired Round-3 board running under R1 quiesce + bench.lock
-
-Round-3 binding md5 set: clauses 1966bbe0, g4-launch e7bd67ca, run 0e4955c2, mkcfg 93fa8fb3, quiesce 024729ce, binaries per §407. Fresh STRICT ZERO-FAIL 54/54 required; merge pre-authorized per §410. Counter 261.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§586)](page-01.md#entry-586) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#290)](page-01.md#entry-290) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-06.md) · **Page 7 of 12** · [Next ›](page-08.md) · [Last »](page-12.md)
