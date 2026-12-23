@@ -7215,6 +7215,7 @@ static void test_m12_loop_lora() {
                   "m12b T=3 bind");
             CHECK(hook.set_stream_lora(30, 0) && hook.set_stream_lora(31, id1) && hook.set_stream_lora(32, id2),
                   "m12b T=3 set_stream_lora");
+            std::vector<std::vector<float>> t3_mixed_base_row;
             const auto cen_before = hook.census();
             for (size_t i = 0; i < toks4.size(); ++i) {
                 std::vector<CompositionHook::WindowRow> wrs(3);
@@ -7237,6 +7238,7 @@ static void test_m12_loop_lora() {
                 for (int r = 0; r < 3; ++r) {
                     std::vector<float> got((size_t) NV);
                     cudaMemcpy(got.data(), hook.logits_row((size_t) r), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                    if (r == 0) t3_mixed_base_row.push_back(got);
                     const double rl2 = m10b_synth::rel_l2(got, *wants[r]);
                     CHECK(rl2 < 1e-4, "m12b T=3 mixed row %d step %zu rel_l2=%.6e (want <1e-4)", r, i, rl2);
                 }
@@ -7247,6 +7249,41 @@ static void test_m12_loop_lora() {
             CHECK(cen_after.replays > cen_before.replays && cen_after.eager_fallbacks == cen_before.eager_fallbacks &&
                   cen_after.repatch_failures == 0 && cen_after.wait_nodes == 0 && cen_after.batch_memop_nodes == 0,
                   "m12b T=3 graph hygiene failed");
+            hook.unbind_stream(30); hook.unbind_stream(31); hook.unbind_stream(32);
+
+            // Phase 2b bit-exact base-row proof inside mixed [base, lora1, lora2] batch (split shared-expert path):
+            // Compare row 0 from T=3 [base, lora1, lora2] (which took split shexp path!) vs T=3 [base, base, base]
+            // (which takes shipped sk::shared_expert_multi). Must be 0.000e+00 bit-exact!
+            CHECK(hook.bind_stream(30, pA, err) && hook.bind_stream(31, pB, err) && hook.bind_stream(32, pC, err),
+                  "m12b T=3 base-ref bind");
+            CHECK(hook.set_stream_lora(30, 0) && hook.set_stream_lora(31, 0) && hook.set_stream_lora(32, 0),
+                  "m12b T=3 base-ref set_stream_lora");
+            float max_t3_base_diff = 0.0f;
+            for (size_t i = 0; i < toks4.size(); ++i) {
+                std::vector<CompositionHook::WindowRow> wrs(3);
+                StepBatch batch;
+                const int64_t sids[3] = {30, 31, 32};
+                for (int r = 0; r < 3; ++r) {
+                    wrs[(size_t) r].stream_id = sids[r];
+                    wrs[(size_t) r].token = toks4[i];
+                    wrs[(size_t) r].pos = (int64_t) i;
+                    wrs[(size_t) r].first = (i == 0);
+                    wrs[(size_t) r].need_logits = true;
+                    StepRow sr{}; sr.stream_id = sids[r]; sr.tokens = 1; sr.prefix_cells = (int64_t) i; sr.decode = true;
+                    batch.rows.push_back(sr);
+                }
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window(wrs, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window(wrs, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "m12b T=3 base-ref step %zu: %s", i, err.c_str());
+                std::vector<float> got((size_t) NV);
+                cudaMemcpy(got.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost);
+                for (size_t j = 0; j < got.size(); ++j)
+                    max_t3_base_diff = std::max(max_t3_base_diff, std::fabs(got[j] - t3_mixed_base_row[i][j]));
+            }
+            CHECK(max_t3_base_diff == 0.0f,
+                  "Phase 2b: T=3 mixed [base,lora1,lora2] row 0 (split shexp) vs T=3 pure base drifted max_abs=%.6e",
+                  max_t3_base_diff);
             hook.unbind_stream(30); hook.unbind_stream(31); hook.unbind_stream(32);
             for (PageId p : pA) kv.release_page(p);
             for (PageId p : pB) kv.release_page(p);

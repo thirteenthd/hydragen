@@ -38,7 +38,8 @@ enum class LoraTarget : int32_t {
 };
 
 /// Device-resident descriptor for one dense low-rank update: y += scale * (x @ A^T) @ B^T.
-/// A is [rank, in_dim] row-major, B is [out_dim, rank] row-major (BF16 when is_bf16 != 0, else FP16).
+/// A is [rank, in_dim] row-major, B is stored transposed [rank, out_dim] row-major (BF16 when is_bf16 != 0, else FP16)
+/// so k_lora_b_add reads B[r, o..o+3] with 100% coalesced 128-byte warp transactions.
 struct LoraMatrixDesc {
     const void* A = nullptr;
     const void* B = nullptr;
@@ -215,6 +216,8 @@ bool moe_post_route_f32(const float* x, const int32_t* ids, const float* w,
 
 bool swiglu_pair_f32(const float* gate, const float* up, float* out,
                      int64_t rows, int n_ff, void* stream);
+
+bool sigmoid_scale_rows_f32(float* y, const float* g, int n_rows, int n_embd, void* stream);
 
 }  // namespace lora_k
 

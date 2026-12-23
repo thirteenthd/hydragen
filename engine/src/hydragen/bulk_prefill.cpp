@@ -3052,6 +3052,10 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (cudaEventRecord(ev_sh_fork_, s) != cudaSuccess ||
                 cudaStreamWaitEvent(sh_stream_, ev_sh_fork_, 0) != cudaSuccess) { err = "bulk: the shared fork failed"; return false; }
             if (lora_active && lora_->has_shared_expert(phys)) {
+                static const bool fused_swiglu_q81 = [] {
+                    const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
                 const int stride = (int) lora_->dense_adapter_stride();
                 auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int64_t row_off, int nb, int in_d, int out_d) -> bool {
                     if (!lora_->has_dense(phys, tgt)) return true;
@@ -3071,15 +3075,22 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     if (!sh_lora(LoraTarget::kShGate, xb, gb, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_gate LoRA failed"; return false; }
                     sk::native_mmvq(wsu->native_type, wsu->native_data, p.xq, ub, (int) N, (int) NFF_SH, nb, (void*) sh_stream_);
                     if (!sh_lora(LoraTarget::kShUp, xb, ub, b, nb, (int) N, (int) NFF_SH)) { err = "bulk: sh_up LoRA failed"; return false; }
-                    if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
-                    sk::native_quantize_q8_1(gb, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                    if (fused_swiglu_q81) {
+                        sk::native_swiglu_quantize_q8_1(gb, ub, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                        if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                            if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
+                        }
+                    } else {
+                        if (!lora_k::swiglu_pair_f32(gb, ub, gb, nb, (int) NFF_SH, (void*) sh_stream_)) { err = "bulk: sh swiglu failed"; return false; }
+                        sk::native_quantize_q8_1(gb, p.xq, (int) NFF_SH, nb, (void*) sh_stream_);
+                    }
                     sk::native_mmvq(wsd->native_type, wsd->native_data, p.xq, sb, (int) NFF_SH, (int) N, nb, (void*) sh_stream_);
                     if (!sh_lora(LoraTarget::kShDown, gb, sb, b, nb, (int) NFF_SH, (int) N)) { err = "bulk: sh_down LoRA failed"; return false; }
                     if (nb > 1)
                         sk::bf16_gemv_fp32_mmvf_multi(xb, N, (const uint16_t*) wgi->data, p.sh_g + b, 1, N, 1, nb, (void*) sh_stream_);
                     else
                         sk::bf16_gemv_fp32_mmvf(xb, (const uint16_t*) wgi->data, p.sh_g + b, (int) N, 1, (void*) sh_stream_);
-                    v2ffn::shared_gate_scale(sb, p.sh_g + b, nb, (int) N, sh_stream_);
+                    if (!lora_k::sigmoid_scale_rows_f32(sb, p.sh_g + b, nb, (int) N, (void*) sh_stream_)) { err = "bulk: sh sigmoid scale failed"; return false; }
                 }
             } else {
                 for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {

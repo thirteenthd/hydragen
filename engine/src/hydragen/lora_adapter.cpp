@@ -208,7 +208,15 @@ bool GpuLoraAdapter::add_dense_proj(int32_t adapter_id, int64_t phys, LoraTarget
     const size_t nB = (size_t) out_dim * (size_t) rank;
     std::vector<uint16_t> hA(nA), hB(nB);
     for (size_t i = 0; i < nA; ++i) hA[i] = store_bf16 ? f32_to_bf16_bits(A_f32[i]) : f32_to_f16_bits(A_f32[i]);
-    for (size_t i = 0; i < nB; ++i) hB[i] = store_bf16 ? f32_to_bf16_bits(B_f32[i]) : f32_to_f16_bits(B_f32[i]);
+    // M12-B Phase 2b: transpose B [out_dim, rank] -> B_T [rank, out_dim] on host at load time so
+    // k_lora_b_add_f32 reads B_T[r * out_dim + o] with 100% coalesced 128-byte warp transactions.
+    for (int64_t r = 0; r < rank; ++r) {
+        const size_t dst_row = (size_t) r * (size_t) out_dim;
+        for (int64_t o = 0; o < out_dim; ++o) {
+            const float v = B_f32[(size_t) o * (size_t) rank + (size_t) r];
+            hB[dst_row + (size_t) o] = store_bf16 ? f32_to_bf16_bits(v) : f32_to_f16_bits(v);
+        }
+    }
 
     void* dA = nullptr;
     void* dB = nullptr;

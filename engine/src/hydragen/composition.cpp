@@ -3769,9 +3769,23 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
         failed_ = true; err_ = "execute: the shared-expert fork could not join"; return;
     }
     try {
-        if (lora_ && lora_->active() && lora_->has_shared_expert(phys) && win_lora_ids_dev_ && lora_sh_tmp_dev_) {
-            // M12-B Catch #5: split shared-expert path on sh_stream_ using dedicated lora_sh_tmp_dev_ so LoRA
-            // deltas apply cleanly to gate, up, and down before sigmoid gate scaling.
+        bool any_sh_lora_row = false;
+        if (lora_ && lora_->active() && lora_->has_shared_expert(phys) &&
+            h_row_lora_ && win_lora_ids_dev_ && lora_sh_tmp_dev_) {
+            const int32_t* h_row = h_row_lora_ + (size_t) layer * (size_t) MT_;
+            for (int t = 0; t < n; ++t) {
+                if (h_row[t] > 0) { any_sh_lora_row = true; break; }
+            }
+        }
+        if (any_sh_lora_row) {
+            // M12-B Catch #5 + Phase 2b bit-exact base-row law: split shared-expert path on sh_stream_ using
+            // dedicated lora_sh_tmp_dev_.  Uses sk::native_swiglu_quantize_q8_1 (non-mutating on sh_gate_/sh_up_)
+            // and lora_k::sigmoid_scale_rows_f32 (matching shared_expert.cu:186) so lora_id==0 rows stay 0.000e+00
+            // bit-exact to sk::shared_expert_multi even inside mixed [base, lora1] wide batches.
+            static const bool fused_swiglu_q81 = [] {
+                const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
             const int32_t* row_lora_v = win_lora_ids_dev_ + (size_t) layer * (size_t) MT_;
             const int stride = (int) lora_->dense_adapter_stride();
             auto sh_lora = [&](LoraTarget tgt, const float* x, float* y, int in_d, int out_d) -> bool {
@@ -3789,10 +3803,19 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
             if (!sh_lora(LoraTarget::kShUp, mixed_, sh_up_, (int) N, (int) NFF)) {
                 failed_ = true; err_ = "post_publish: shared up LoRA failed"; return;
             }
-            if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
-                failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+            if (fused_swiglu_q81) {
+                sk::native_swiglu_quantize_q8_1(sh_gate_, sh_up_, xq_, (int) NFF, n, (void*) sh_stream_);
+                if (lora_->has_dense(phys, LoraTarget::kShDown)) {
+                    if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
+                        failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+                    }
+                }
+            } else {
+                if (!lora_k::swiglu_pair_f32(sh_gate_, sh_up_, sh_gate_, n, (int) NFF, (void*) sh_stream_)) {
+                    failed_ = true; err_ = "post_publish: shared swiglu failed"; return;
+                }
+                sk::native_quantize_q8_1(sh_gate_, xq_, (int) NFF, n, (void*) sh_stream_);
             }
-            sk::native_quantize_q8_1(sh_gate_, xq_, (int) NFF, n, (void*) sh_stream_);
             sk::native_mmvq(wsd->native_type, wsd->native_data, xq_, shared_, (int) NFF, (int) N, n, (void*) sh_stream_);
             if (!sh_lora(LoraTarget::kShDown, sh_gate_, shared_, (int) NFF, (int) N)) {
                 failed_ = true; err_ = "post_publish: shared down LoRA failed"; return;
@@ -3801,7 +3824,9 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
                 sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wgi->data, sh_g_, 1, N, 1, n, (void*) sh_stream_);
             else
                 sk::bf16_gemv_fp32_mmvf(mixed_, (const uint16_t*) wgi->data, sh_g_, (int) N, 1, (void*) sh_stream_);
-            v2ffn::shared_gate_scale(shared_, sh_g_, n, (int) N, sh_stream_);
+            if (!lora_k::sigmoid_scale_rows_f32(shared_, sh_g_, n, (int) N, (void*) sh_stream_)) {
+                failed_ = true; err_ = "post_publish: shared sigmoid scale failed"; return;
+            }
         } else {
             // shared_expert_native_bf16 is pinned on (the --native toggle set), so the f32->bf16 bulk conversion is
             // skipped exactly as the shipped code skips it; the flag word is 0 (no lfuse, no sg gate).
