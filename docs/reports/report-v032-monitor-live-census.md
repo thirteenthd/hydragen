@@ -72,3 +72,36 @@
 - `python -m unittest serve.test_v031_qwen4_gguf -v`: **4/4 PASS** (`rc=0`)
 - `python -m unittest discover -s bench/agentic/tests -v`: **175/175 PASS** (`rc=0`)
 - `node --check engine/serve/web/app.js` (Node `v22.23.2`): **PASS** (`rc=0`)
+
+---
+
+## 4. Phase 2 Live `ms01` `T=16` Certification Receipts (`ALL PASS`)
+
+- **Host & Provenance:** `modelserver01` (`NVIDIA GeForce RTX 3080 Ti 12 GB`, read-only power clamp `260.00 W`, `gpu-management.service=active`, `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` unset on every boot).
+- **Frozen Canonical `T=16` Build:** `/var/tmp/hydragen-v032/build-v032-tests` built from `b40f10f5` (code pin `b85de664`, `0` code edits) while live `hydragen.service` stayed UP during compile; `.venv/bin` OFF `PATH` at configure; `STRATA_WINDOW_MAX_T:STRING=16`, `sm_86`, `STRATA_BUILD_TESTS:BOOL=ON` asserted in `CMakeCache.txt`.
+- **Frozen Linux `T=16` Binary Hashes (asserted unchanged before & after every stage):**
+
+| Binary | Size (bytes) | MD5 | SHA256 |
+|---|---:|---|---|
+| `hydragen_serve` | `83,461,648` | `1da41c5ef4e2fee950679e3d7c4207a7` | `7a5212e785a3dd8a4dac98f885e0510d84d903881816a27d37208b60fcca5e9d` |
+| `hydragen_v2_core_test` | `84,745,208` | `6bdb70ea248e1cdef590d3fa57487492` | `c3c95c2e76ce6e581ae60e60f086d1f5cb5bac5f2a91019fabd96da1e18a07d5` |
+
+### Stage 1 — Zero-Drift Gates (`ALL PASS`)
+- **`2x hydragen_v2_core_test --unit`:** `R1=0 (58s)`, `R2=0 (60s)` — `== unit: PASS (0 failures) ==`; `[v032 state_io_live_stats]` PASS (`0` leaks) and `HYDRAGEN_VERSION == "0.3.2"` PASS on `sm_86`.
+- **`Gate 1` (`tools/gate1_run.sh --base-ref cfe76251`):** `G1_RC=0`, `registered=280` (`passA=28` `102s` + `passB=236` `90s` = `192s`), exact failing set `{cuda_spill_guard, ple_parity}`.
+- **`Gate 2 8/8` (`Qwen3.8-Flash-Next`):** `G2_RC=0`, **`PASS (8/8)`** — exact banked hashes `8c14097c925655efd523cf754cc8dd8ec8bad63863ceccce6489fc485a5d8e5d` (`x_pin`, `l_pin`) and `5994c3dc0af604fc86706791ef5a277d319b1704a0bb4989b3d6f9d0bc753eae` (`x_up`, `l_up`), `r1==r2 x4`, `nan=0`, `refused=0`, `clearing=0`, `leaks=0` across all 8 boots (confirming live runtime census emission on stderr has zero impact on Gate 2 parity or census parsers).
+
+### Stage 2 — Live Running-Process `/metrics` Verification (`ALL PASS`)
+- Booted frozen `hydragen_serve` (`MD5=1da41c5ef4e2fee950679e3d7c4207a7`) via `server.py` on `:8181` against `Qwen3.8-Flash-Next` (`--batch auto`, `prefix cache: on`, isolated `--park /var/tmp/v032-park`).
+- Turn 1 (`2.18 s`): `prompt_tokens=289`, `completion_tokens=16`, `cached_tokens=0` (crosses 4 × 64-token KV pages, `ck_save` files checkpoint).
+- Turn 2 (`1.08 s`): `prompt_tokens=318`, `completion_tokens=16`, `cached_tokens=256` (`ck_adopt` hit).
+- Queried `GET http://127.0.0.1:8181/metrics` **while `hydragen_serve` PID `4097493` remained alive and serving**:
+  - `engine.version == "0.3.2"`, `hydragen.version == "0.3.2"`
+  - `conversation_cache.enabled == true`, `slots == 16`, `budget_mib == 2048`
+  - `conversation_cache.parked == 2` (`>= 1`), `entries == 2`
+  - `conversation_cache.bytes == 132628624` (`~126.5 MiB > 0`)
+  - `conversation_cache.parks == 2` (`>= 1`), `restores == 1` (`>= 1`)
+  - `conversation_cache.pinned_kv_live_tokens == 320` (`>= 128`), `pinned_kv_tokens == 65536`, `pinned_kv_budget_tokens == 65536`
+  - `hydragen.census.basinkv.mode == "adaptive"`, `slot_mib == 0.82` (boot `arm` metadata preserved across live refreshes)
+  - Live `hydragen.census` blocks populated (`state_io.ck_async_saves=1`, `pingpong.res_refreshes=38`, `host_experts.rss_anon_mib=41542`, `admit.dec_ewma_ms=20.0`).
+- Graceful `SIGTERM` shutdown: `wrapper_rc=0`, `leaks 0` across all 13 `state_io` / `basinkv` / `census` lines, binary MD5s unchanged.
