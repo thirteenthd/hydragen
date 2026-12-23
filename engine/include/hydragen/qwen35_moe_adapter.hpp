@@ -26,6 +26,8 @@ public:
 
     bool derive_geometry(const strata::core::ModelGeometry& g, RuntimeGeometry& out, std::string& err) const override;
 
+    bool validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const override;
+
     KvPageSpec kv_page_spec(const RuntimeGeometry& rg, int64_t page_tokens, std::string& err) const override;
 
     StreamStateSpec stream_state_spec(const RuntimeGeometry& rg, bool gdn_bf16) const override;

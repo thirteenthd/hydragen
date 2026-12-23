@@ -25,7 +25,7 @@ struct NativePlePostopsBuffers {
 void native_ple_postops(const float* projected_key, const float* hidden,
                         const float* value, const float* history,
                         const PleWeights& weights, const NativePlePostopsBuffers& buffers,
-                        void* stream);
+                        void* stream, int n_embd = 2560, int hc = 4);
 
 /// The prompt path: T tokens at once, element for element the arithmetic of T calls of native_ple_postops with
 /// the history advanced after each.  `key` (T x 10240) holds the projected keys and is normalized in place;
@@ -33,13 +33,15 @@ void native_ple_postops(const float* projected_key, const float* hidden,
 /// the normalized gated values), `gated` (T x 10240) and `gate` (T x 4) are scratch; `history` (9 rows per
 /// channel) is advanced past the T tokens.
 void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                              float* query_norm, float* gated, float* gate, int T, void* stream);
+                              float* query_norm, float* gated, float* gate, int T, void* stream,
+                              int n_embd = 2560, int hc = 4);
 
 /// The verify window: native_ple_postops_batch whose norms divide by the column count at run time, exactly as
 /// native_gr_rms_norm_weighted (the per-token path's) does, so every value is bitwise that of T native_ple_postops
 /// calls with the history advanced after each; it also writes `snap` (T x 9 x 10240): the history after each token,
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
+                                   int n_embd = 2560, int hc = 4);
 
 } // namespace strata::kernels

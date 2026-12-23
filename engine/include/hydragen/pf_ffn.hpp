@@ -58,9 +58,10 @@ void gdn_conv_l2(float* hist, const float* qkv, const float* conv_w, float* h,
 void gdn_rec_cols_pipe(float* state, const float* h, const float* gate, const float* beta,
                        float* oc_out, int64_t rows, int channels, int hk, int hv, cudaStream_t s);
 
-/// Per-head RMS norm + gamma + sigmoid(z) gate, writing FP16 directly to `y16[rows, hv * 128]`.
+/// Per-head RMS norm + gamma + gate(z), writing FP16 directly to `y16[rows, hv * 128]`.
+/// `silu_gate == false` uses sigmoid(z) (qwen4exp); `silu_gate == true` uses SiLU(z) (qwen35moe).
 void gdn_out_norm_f16(const float* z, const float* gamma, float eps, const float* y, uint16_t* y16,
-                      int64_t rows, int hv, cudaStream_t s);
+                      int64_t rows, int hv, cudaStream_t s, bool silu_gate = false);
 
 }  // namespace v2ffn
 }  // namespace hydragen

@@ -91,8 +91,13 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
 
 // ---- M10-A2 (v0.3.0 direct GGUF loader): engine-form rules matching tools/iq_pack.py FORM ----
 
-bool is_gguf_excluded_dense(const std::string& name) {
+bool is_gguf_excluded_dense(const std::string& name, int64_t n_layers = -1) {
     if (name == "per_layer_token_embd.weight") return true;
+    if (n_layers >= 0 && name.rfind("blk.", 0) == 0) {
+        char* end = nullptr;
+        const long long l = std::strtoll(name.c_str() + 4, &end, 10);
+        if (end != name.c_str() + 4 && *end == '.' && l >= n_layers) return true;
+    }
     if (name.size() > 12 &&
         (name.ends_with(".ffn_gate_exps.weight") ||
          name.ends_with(".ffn_up_exps.weight") ||
@@ -185,7 +190,7 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
 }
 
 bool WeightTable::pool_bytes_gguf(const std::vector<std::string>& shards, uint64_t& out, std::string& err,
-                                  const std::set<std::string>* skip) {
+                                  const std::set<std::string>* skip, int64_t n_layers) {
     out = 0;
     if (shards.empty()) { err = "WeightTable::pool_bytes_gguf: no GGUF shards provided"; return false; }
     try {
@@ -193,7 +198,7 @@ bool WeightTable::pool_bytes_gguf(const std::vector<std::string>& shards, uint64
         uint64_t total = 0;
         for (size_t s = 0; s < gm.size(); ++s) {
             for (const auto& t : gm.shard(s).tensors()) {
-                if (is_gguf_excluded_dense(t.name)) continue;
+                if (is_gguf_excluded_dense(t.name, n_layers)) continue;
                 if (skip && skip->count(t.name)) continue;
                 if (!is_gguf_float_type(t.type)) continue;  // quantized tensors are served natively, 0 arena bytes
                 const WeightKind wk = gguf_target_float_kind(t.name, t.type);
@@ -599,14 +604,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 }
 
 bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_base, uint64_t arena_bytes,
-                            std::string& err, const std::set<std::string>* skip) {
+                            std::string& err, const std::set<std::string>* skip, int64_t n_layers) {
     if (shards.empty()) { err = "WeightTable::load_gguf: no GGUF shards provided"; return false; }
     try {
         strata::GgufModel gm(shards);
         uint64_t need = 0;
         for (size_t s = 0; s < gm.size(); ++s) {
             for (const auto& t : gm.shard(s).tensors()) {
-                if (is_gguf_excluded_dense(t.name)) continue;
+                if (is_gguf_excluded_dense(t.name, n_layers)) continue;
                 if (!gm.in_bounds(t, s)) { err = "WeightTable::load_gguf: truncated tensor " + t.name; return false; }
                 if (skip && skip->count(t.name)) continue;
                 if (!is_gguf_float_type(t.type)) {
@@ -641,7 +646,7 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
         for (size_t s = 0; s < gm.size(); ++s) {
             const strata::GgufFile& gf = gm.shard(s);
             for (const auto& t : gf.tensors()) {
-                if (is_gguf_excluded_dense(t.name)) continue;
+                if (is_gguf_excluded_dense(t.name, n_layers)) continue;
                 const uint64_t elems = t.elements();
                 const int64_t ne0 = t.shape.empty() ? 0 : (int64_t) t.shape[0];
                 const int64_t ne1 = t.shape.size() > 1 ? (int64_t) t.shape[1] : 1;

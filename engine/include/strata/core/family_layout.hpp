@@ -64,12 +64,19 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("nextn_predict_layers", g.n_mtp_layers);
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+        g.idx_block = g.idx_top_k = 0;
     } else {
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
+        num("attention.indexer.top_k", g.idx_top_k);
     }
+    num("rope.dimension_count", g.n_rot);
+    if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon"))
+        if (v->is_num() && v->num() > 0) g.rms_eps = v->num();
+    if (const strata::MetaValue* v = meta.get(p + "rope.freq_base"))
+        if (v->is_num() && v->num() > 0) g.rope_freq_base = v->num();
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
@@ -91,6 +98,44 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
     return true;
+}
+
+/// M10-B1 multi-family / multi-size geometry reader for ModelCore::open(): accepts ANY valid qwen4exp or
+/// qwen35moe shape WITHOUT pinning against kCompiledGeometry (the IModelArchAdapter::derive_geometry +
+/// validate_kernel_support checks own kernel-shape validation).  Preserves rms_eps, n_rot, rope.freq_base,
+/// qwen4exp attention.compress_ratios validation, and qwen35moe trailing MTP block subtraction.
+inline bool read_model_geometry(const strata::GgufFile& meta, ModelGeometry& g, std::string& err) {
+    err.clear();
+    const strata::MetaValue* arch = meta.get("general.architecture");
+    if (!arch) { err = "missing general.architecture"; return false; }
+    auto sync_vocab = [&]() {
+        if (!meta.get("tokenizer.ggml.tokens")) {
+            if (const strata::TensorInfo* te = meta.find("token_embd.weight");
+                te && te->shape.size() == 2 && te->shape[1] > 0)
+                g.n_vocab = (int64_t) te->shape[1];
+        }
+    };
+    const strata::ModelFamily family = strata::model_family_from_arch(arch->s);
+    if (family == strata::ModelFamily::Qwen4Exp) {
+        err = strata::read_geometry(meta, g);
+        if (!err.empty()) return false;
+        g.family = strata::ModelFamily::Qwen4Exp;
+        g.n_ff_shexp = g.n_ff;
+        if (const strata::MetaValue* v = meta.get("qwen4exp.expert_shared_feed_forward_length"))
+            if (v->is_num() && (int64_t) v->u > 0) g.n_ff_shexp = (int64_t) v->u;
+        if (const strata::MetaValue* v = meta.get("qwen4exp.rope.freq_base"))
+            if (v->is_num() && v->num() > 0) g.rope_freq_base = v->num();
+        sync_vocab();
+        return true;
+    }
+    if (family == strata::ModelFamily::Qwen35Moe) {
+        int64_t top_k = 0;
+        if (!geometry_from_gguf(meta, g, top_k, err)) return false;
+        sync_vocab();
+        return true;
+    }
+    err = "architecture is '" + arch->s + "', unsupported by ModelCore (expected qwen4exp or qwen35moe)";
+    return false;
 }
 
 /// The first geometry field that differs from the shapes this engine's kernels are built for (ModelGeometry's

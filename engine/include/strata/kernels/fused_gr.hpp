@@ -51,6 +51,11 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// M10-B1 multi-geometry dispatch: 0 defaults to kCompiledGeometry (2560, 4, 320); (2048, 4, 256) selects the
+    /// Qwen4-35B-A3B specialization with zero instruction drift on Flash-Next.
+    int64_t n_embd = 0;
+    int64_t hc = 0;
+    int64_t hc_lr = 0;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
