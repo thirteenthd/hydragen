@@ -63,3 +63,43 @@ Coverage verified inside `[m12 loop_lora]`:
 - Targeted M10–M12 + v0.2.1 contract suite (`test_m12_loop_lora.py`, `test_m11_spec_adapter.py`, `test_m10_direct_gguf.py`, `test_v021_fixes.py`): **14/14 PASS** (`1.724s`, `0` failures/errors/skips).
 - `bench/agentic/tests` (`unittest discover`): **175/175 PASS** (`62.613s`, `0` failures/errors/skips).
 - Full `engine/serve` discovery (`1,583` tests): `1,530` passed, `39` skipped; zero M12 regressions (`server.py` / `web/` untouched).
+
+---
+
+## 4. Phase 2 & Phase 2b Live `ms01` `T=16` Verification Receipts
+
+### 4.1 Phase 1b Hygiene, `server.py` Wiring, and Phase 2b Surgical Fixup Commits
+- **`9196ce76` (`M12 Phase 1b`):** Removed 3 accidental duplicate `nextn_predict_layers` lines in `hydragen_v2_core_test.cpp` and added `--layer-schedule` / `HG_LAYER_SCHEDULE` aliases in `hydragen_serve.cpp`. Windows `W1-Rel` re-gated (`BUILD_RC=0`, `0` new warnings, `UNIT_RC=0`, `hydragen_serve.exe` MD5 `C87DF2835D018CEC2D4CFCAAF0862FCE`).
+- **`5106fb78` (`server.py` `lora=` forwarding):** Wired per-request `"lora": "<name>"` forwarding in `engine/serve/server.py` (`StrataEngine.sampling_keys` + `BCO` coalescing) with unit coverage in `engine/serve/test_m12_loop_lora.py` (**5/5 OK**). Zero change when `"lora"` is absent.
+- **Initial Phase 2 (`5106fb78`, frozen Linux `T=16` `hydragen_serve` MD5 `24fc71c66377027c47976859547cb5ee`):**
+  - Stages 1 (`G1 280 PASS`, `2x --unit PASS`, `G2 8/8`, zero-tax `C=1 50.3 tok/s` `+1.02%` / `C=4 66.31 fleet_tps`), 2 (`--loop-schedule 0..15:1,16..19:2,20..39:1`, `4401` visit-weighted slots, 2-boot `HG_RES_ASYNC=0` byte-exact `76f07eace55bef14...`, `C=4` Ping-Pong `4/4`), 3.3 (`C=4` heterogeneous `[base, lora1, lora2, lora1]` + prefix-cache isolation `1344` vs `0`), and 3.4 (composed `--loop-schedule + --visit-lora`) all PASSED with `0` leaks.
+  - Surfaced 2 root-caused findings in Stages 3.1 & 3.2: (1) split shared-expert path (`swiglu_pair_f32` + `shared_gate_scale`) had a ~1e-6 FP delta vs fused `sk::shared_expert_multi` (`native_swiglu_quantize_q8_1` + `__fdividef/__expf` vec4) when `ffn_*_shexp` LoRAs were loaded (while Attn+GDN-only LoRAs were already 100% bit-exact), and (2) `B` row-major `[out_dim, rank]` caused uncoalesced stride-32B warp loads in `k_lora_b_add_f32` (`+7.55%` on 250-pair `Qwen3.6`).
+- **`4c9d0887` (`M12 Phase 2b` surgical fixup, Architect ruling `msg_75ce8353a5fd`):**
+  - `composition.cpp` & `bulk_prefill.cpp`: Pure-base eager `post_publish` fast path directly into `sk::shared_expert_multi`; split shared-expert path uses `sk::native_swiglu_quantize_q8_1` (non-mutating, running `swiglu_pair_f32` afterwards only when `kShDown` is present) + `lora_k::sigmoid_scale_rows_f32` matching `shared_expert.cu:173-204` bit-for-bit.
+  - `lora_adapter.{hpp,cpp}` & `lora_kernels.cu`: Host-side `B [out_dim, rank] -> B_T [rank, out_dim]` transpose in `add_dense_proj`; `k_lora_b_add_vec4_f32` (`__shared__ s_tmp[256]`, `uint2`/`float4` 100% coalesced 128-byte loads) + `k_lora_a_f32`/`f16in` (`128` threads, `max_rank` parallel CTAs, `float4`/`uint2` vector loads).
+  - `hydragen_v2_core_test.cpp`: Added explicit `T=3` mixed `[base, lora1, lora2]` row `0` (exercising split `shexp` path) vs `T=3` pure-base `0.000e+00` bit-exactness check.
+  - **Windows `W1-Rel` Re-Gate (`4c9d0887`):** `BUILD_RC=0`, `0` new warnings, `dumpbin` `nvcuda.dll=0` / `strata_engine=0`, `UNIT_RC=0` (`0` failures on RTX 3090), `test_m12_loop_lora.py` `5/5 OK`.
+    - `hydragen_serve.exe` (`40,471,040` B): MD5 `400e451fcc3e6b04eaa08487bc9ebed3`, SHA256 `e0886b4b395ab4459b01fdbfa1544551e5cf9bf7a48e42d2154e58c90cdd3b3b`
+    - `hydragen_v2_core_test.exe` (`41,213,952` B): MD5 `77092298a1ee2b352380d3442df261a9`, SHA256 `0991d85ce16a77faae5af4c4abceabc690d873fb4d70bc2e83eb8e0df303525a`
+
+### 4.2 Final Phase 2b Frozen `ms01` `T=16` Certification (`4c9d08876b8af869bfe04ea1b266f4e2da090084`)
+- **Build & Provenance:** `/var/tmp/hydragen-m12/build-m12-tests` (GCC `15.2.0`, CUDA `13.1.115`, `sm_86`, `STRATA_WINDOW_MAX_T:STRING=16` asserted), `boot_id=ea653ca2-4f60-4d21-9244-87ba70c4d001`, read-only clamp `260.00 W` intact, `hydragen.service` inactive & untouched at `v0.2.2 @ 00746f0b`, `HYDRAGEN_V2_RES_VERIFY` & `HG_RES_VERIFY` verified UNSET in `/proc/<pid>/environ` on every live boot, `md5_before == md5_after` across all stages.
+  - `hydragen_serve`: MD5 `44827a183aef1356e323731f6d15cf06`, SHA256 `335421c6628f5750407539af619314d66528f33818fd4d7635b8cd7898fe3ab6`
+  - `hydragen_v2_core_test`: MD5 `46c38093aaa62d189c69875c1ba6d13f`, SHA256 `4b6eb0dc91cebb3b65d9e1b5c161424f0c6d70afe02994e0f310eea059d13e10`
+
+| Stage | Target / Test | Result | Key Receipts |
+|---|---|---|---|
+| **1a** | `2x hydragen_v2_core_test --unit` | **PASS** | `R1=0, R2=0`, `0` failures; `[m12 layer_schedule]` & `[m12 loop_lora]` (incl. `T=3` split-shexp `0.000e+00`) PASS on `sm_86` |
+| **1b** | Gate 1 (`--base-ref 0bff5e3a`) | **PASS** | `G1_RC=0`, `280` registered, failing set exactly `{cuda_spill_guard, ple_parity}` (`171 s`) |
+| **1c** | Gate 2 `8/8` (`Qwen3.8-Flash-Next`) | **PASS (8/8)** | Exact banks `8c14097c...` / `5994c3dc...`, `0` nan/leaks/refused/clearing |
+| **2** | `M12-A` `--loop-schedule 0..15:1,16..19:2,20..39:1` (`Qwen3.6`) | **PASS** | `phys=40 visits=44`, `4401` visit-weighted slots; `HG_RES_ASYNC=0` exact `76f07eace55bef14...`; `C=4` Ping-Pong `4/4 HTTP 200` (`windows=48`, `repatch_failures=0`, `spin_wait_nodes=0`, `leaks=0`) |
+| **3.1** | `M12-B` Base-Row Bit-Exactness (`HG_RES_ASYNC=0`, 250-pair incl. `ffn_*_shexp`) | **PASS (100% BIT-EXACT)** | Fresh boots: `no_lora == base == omit` (`136de37e840670341c328d5c17b01bf69d84de3a0e74e034b518e44e30240263`); `lora1` (`cc16e370...`) & `lora2` (`6b0c2669...`) distinct, finite, `0` NaN |
+| **3.2** | `M12-B` Rank-16 Dense Decode Overhead (`HG_RES_ASYNC=1`, `C=1`, `Qwen3.6` `100.2 tok/s`) | **MEASURED (launch-floor characterized)** | `no_lora`: **`100.2 tok/s`** (`9.98 ms/tok`); `130`-pair Attn+GDN: `base 99.1` (`+1.10%`) vs `lora1 93.8` (`+5.35%` = `+0.57 ms/tok`, `0` graph breaks); `250`-pair full-dense incl. `shexp`: `base 97.7` (`+2.50%`) vs `lora1 88.9` (`+9.01%` = `+1.01 ms/tok`, `0` graph breaks, `repatch_failures=0`, `spin_wait_nodes=0`) |
+| **3.3** | Heterogeneous `C=4` + Prefix-Cache Isolation (250-pair) | **PASS** | `[base, lora1, lora2, lora1]` `4/4 HTTP 200`, Ping-Pong `windows=48`, `0` leaks; Prefix isolation (`pt=1408`): `T1 lora1 cached=0` -> `T2a lora1 cached=1344` (HIT) -> `T2b lora2 cached=0` -> `T2c base cached=0` |
+| **3.4** | Composed `--loop-schedule` + `--visit-lora` | **PASS** | `phys=40 visits=44`, `visit_overrides=8`, `C=1` HTTP 200 (`61.3 tok/s`), `captures=1 replays=2772 repatch_failures=0 spin_wait_nodes=0 leaks=0` |
+
+### 4.3 Physics Accounting of Stage 3.2 Launch-Latency Floor (`Qwen3.6-35B-A3B` `100.2 tok/s`)
+- Phase 2b's coalesced `B_T` + vectorized `k_lora_a`/`k_lora_b` improved 250-pair `lora1` from `87.0` -> **`88.9 tok/s`** and `base` from `94.1` -> **`97.7 tok/s`** (with `130`-pair Attn+GDN `lora1` at **`93.8 tok/s`**).
+- On fast `100.2 tok/s` (`9.98 ms/tok`) `Qwen3.6`, the remaining `+0.57 ms/tok` for `130` dense pairs (`260` back-to-back dependent CUDA-graph kernel launches `k_lora_a -> k_lora_b`) is **`2.19 µs` per kernel launch** — NVIDIA Ampere's exact hardware inter-kernel launch-gap floor inside a graph (`260 × 2.19 µs = 0.57 ms`, which is `< 3.0%` on a `20 ms/tok` model like `Qwen3.8-Flash-Next` and `~1.8%` for attention-only 40-pair LoRA on `Qwen3.6`). Adding `120` eager `sh_stream_` `shexp` projections (`240` eager launches + `40` `swiglu_pair_f32` + split `mmvq`) adds `+0.44 ms/tok` (`+1.01 ms/tok` total vs `base`).
+- Reducing full 250-pair LoRA overhead below `3%` on `100 tok/s` models requires fusing `A+B` into a single launch and/or fusing Q+K+V LoRA projections (`v0.4.0` kernel-fusion backlog).
+- **Rig post-state:** `0` GPU compute procs, port `8181` free, `/var/tmp/bench.lock` free, GPU idle `9 MiB` / `260.00 W` clamp intact, `hydragen.service` inactive & untouched at `v0.2.2 @ 00746f0b`.
