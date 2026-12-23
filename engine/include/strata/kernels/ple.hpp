@@ -26,6 +26,7 @@
 // [2560, n] with ne0 = 2560 fast, which IS the reference's row-major orientation.
 #pragma once
 
+#include "strata/kernels/ngram.hpp"
 #include <cstdint>
 
 namespace strata::kernels {
@@ -111,16 +112,18 @@ struct PleOut {
 uint64_t ple_block_scratch_bytes();
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream);
+               PleOut& out, void* scratch, void* stream,
+               int n_embd = NG_N_EMBD, int hc = NG_HC);
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
-                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream);
+                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream,
+                         int n_embd = NG_N_EMBD, int hc = NG_HC);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
-/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
+/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*hc_dim and hc_dim floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(float* hist, const float* normalized, void* stream, int hc_dim = NG_HC_DIM);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

@@ -3,6 +3,7 @@
 #include <vector>
 #include <cmath>
 
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
@@ -153,6 +154,151 @@ uint16_t bf16_rne_from_f32(float v) {
 
 bool is_gguf_float_type(uint32_t t) { return t == 0 || t == 1 || t == 30; }
 
+bool can_dequant_gguf_type(uint32_t t) {
+    switch (t) {
+    case 0:   // F32
+    case 1:   // F16
+    case 30:  // BF16
+    case 2:   // Q4_0
+    case 6:   // Q5_0
+    case 7:   // Q5_1
+    case 8:   // Q8_0
+    case 11:  // Q3_K
+    case 12:  // Q4_K
+    case 13:  // Q5_K
+    case 14:  // Q6_K
+    case 20:  // IQ4_NL
+    case 23:  // IQ4_XS
+    case 42:  // Q2_0
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint64_t gguf_row_bytes(uint32_t type, int64_t ne0) {
+    int be = 0, bb = 0;
+    if (!strata::block_geometry(type, be, bb) || ne0 <= 0 || (ne0 % be) != 0) return 0;
+    return (uint64_t) (ne0 / be) * (uint64_t) bb;
+}
+
+bool dequant_gguf_rows_to_f32(uint32_t type, const uint8_t* src, int64_t ne0, int64_t n_rows, float* dst,
+                              std::string& err) {
+    if (n_rows <= 0) return true;
+    int be = 0, bb = 0;
+    if (!strata::block_geometry(type, be, bb) || ne0 <= 0 || (ne0 % be) != 0) {
+        err = "invalid block geometry for type " + std::to_string(type) + " ne0=" + std::to_string(ne0);
+        return false;
+    }
+    const uint64_t elems = (uint64_t) ne0 * (uint64_t) n_rows;
+    if (type == 0) { strata::dequantize_f32(src, dst, (int) elems); return true; }
+    if (type == 1) { strata::dequantize_f16(src, dst, (int) elems); return true; }
+    if (type == 30) { strata::dequantize_bf16(src, dst, (int) elems); return true; }
+    const uint64_t n_blocks = elems / (uint64_t) be;
+    for (uint64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* sp = src + b * (uint64_t) bb;
+        float* dp = dst + b * (uint64_t) be;
+        switch (type) {
+        case 2:  strata::dequantize_q4_0(sp, dp); break;
+        case 6:  strata::dequantize_q5_0(sp, dp); break;
+        case 7:  strata::dequantize_q5_1(sp, dp); break;
+        case 8:  strata::dequantize_q8_0(sp, dp); break;
+        case 11: strata::dequantize_q3_K(sp, dp); break;
+        case 12: strata::dequantize_q4_K(sp, dp); break;
+        case 13: strata::dequantize_q5_K(sp, dp); break;
+        case 14: strata::dequantize_q6_K(sp, dp); break;
+        case 20: strata::dequantize_iq4_nl(sp, dp); break;
+        case 23: strata::dequantize_iq4_xs(sp, dp); break;
+        case 42: strata::dequantize_q2_0(sp, dp); break;
+        default:
+            err = "unsupported quantized dense GGUF type " + std::to_string(type);
+            return false;
+        }
+    }
+    return true;
+}
+
+struct GgufSplitDims {
+    int64_t conv_dim = 0;
+    int64_t value_dim = 0;
+    int64_t hc_lr = 0;
+    int64_t hc = 0;
+    int64_t ssm_v_heads = 0;
+};
+
+GgufSplitDims read_gguf_split_dims(const strata::GgufFile& meta) {
+    GgufSplitDims d;
+    const strata::MetaValue* av = meta.get("general.architecture");
+    if (!av || av->s.empty()) return d;
+    const std::string p = av->s + ".";
+    auto num = [&](const char* key) -> int64_t {
+        const strata::MetaValue* v = meta.get(p + key);
+        return (v && v->is_num()) ? (int64_t) v->u : 0;
+    };
+    const int64_t ss = num("ssm.state_size");
+    const int64_t sk = num("ssm.group_count");
+    const int64_t sv = num("ssm.inner_size");
+    d.ssm_v_heads = num("ssm.time_step_rank");
+    d.value_dim = sv;
+    if (ss > 0 && sk > 0 && sv > 0) d.conv_dim = 2 * ss * sk + sv;
+    d.hc = num("hyper_connection.count");
+    d.hc_lr = num("hyper_connection.low_rank");
+    return d;
+}
+
+struct MergedSplit {
+    std::string name0;
+    std::string name1;
+    int64_t rows0 = 0;
+    int64_t rows1 = 0;
+};
+
+// Returns 0 if `t` is not a merged llama.cpp tensor (or separate tensors already exist),
+// 1 if `t` splits cleanly into `out`, or -1 on dimension mismatch (with `err` set).
+int classify_merged_tensor(const strata::GgufModel& gm, const strata::TensorInfo& t, const GgufSplitDims& d,
+                           MergedSplit& out, std::string& err) {
+    if (t.shape.size() != 2 || t.name.rfind("blk.", 0) != 0) return 0;
+    size_t p = 4;
+    while (p < t.name.size() && t.name[p] >= '0' && t.name[p] <= '9') ++p;
+    if (p == 4 || p >= t.name.size() || t.name[p] != '.') return 0;
+    const std::string pfx = t.name.substr(0, p + 1);
+    const std::string sfx = t.name.substr(p + 1);
+
+    if (sfx == "attn_qkv_gate.weight") {
+        if (gm.find(pfx + "attn_qkv.weight") || gm.find(pfx + "attn_gate.weight")) return 0;
+        if (d.conv_dim <= 0 || d.value_dim <= 0 || (uint64_t) (d.conv_dim + d.value_dim) != t.shape[1]) {
+            err = "WeightTable: merged " + t.name + " ne1=" + std::to_string(t.shape[1]) +
+                  " does not match conv_dim+value_dim=" + std::to_string(d.conv_dim + d.value_dim);
+            return -1;
+        }
+        out = {pfx + "attn_qkv.weight", pfx + "attn_gate.weight", d.conv_dim, d.value_dim};
+        return 1;
+    }
+    if (sfx == "hc_attn_down_inject.weight" || sfx == "hc_ffn_down_inject.weight") {
+        const std::string base = (sfx[3] == 'a') ? "hc_attn_" : "hc_ffn_";
+        if (gm.find(pfx + base + "down.weight") || gm.find(pfx + base + "inject.weight")) return 0;
+        if (d.hc_lr <= 0 || d.hc <= 0 || (uint64_t) (d.hc_lr + d.hc) != t.shape[1]) {
+            err = "WeightTable: merged " + t.name + " ne1=" + std::to_string(t.shape[1]) +
+                  " does not match hc_lr+hc=" + std::to_string(d.hc_lr + d.hc);
+            return -1;
+        }
+        out = {pfx + base + "down.weight", pfx + base + "inject.weight", d.hc_lr, d.hc};
+        return 1;
+    }
+    if (sfx == "ssm_beta_alpha.weight") {
+        if (gm.find(pfx + "ssm_beta.weight") || gm.find(pfx + "ssm_alpha.weight")) return 0;
+        const int64_t vh = d.ssm_v_heads > 0 ? d.ssm_v_heads : ((t.shape[1] % 2 == 0) ? (int64_t) (t.shape[1] / 2) : 0);
+        if (vh <= 0 || (uint64_t) (2 * vh) != t.shape[1]) {
+            err = "WeightTable: merged " + t.name + " ne1=" + std::to_string(t.shape[1]) +
+                  " does not match 2*ssm_v_heads=" + std::to_string(2 * vh);
+            return -1;
+        }
+        out = {pfx + "ssm_beta.weight", pfx + "ssm_alpha.weight", vh, vh};
+        return 1;
+    }
+    return 0;
+}
+
 uint64_t align256(uint64_t b) { return (b + 255ull) & ~255ull; }
 
 }  // namespace
@@ -195,16 +341,28 @@ bool WeightTable::pool_bytes_gguf(const std::vector<std::string>& shards, uint64
     if (shards.empty()) { err = "WeightTable::pool_bytes_gguf: no GGUF shards provided"; return false; }
     try {
         strata::GgufModel gm(shards);
+        const GgufSplitDims sd = read_gguf_split_dims(gm.shard(0));
         uint64_t total = 0;
         for (size_t s = 0; s < gm.size(); ++s) {
             for (const auto& t : gm.shard(s).tensors()) {
                 if (is_gguf_excluded_dense(t.name, n_layers)) continue;
                 if (skip && skip->count(t.name)) continue;
-                if (!is_gguf_float_type(t.type)) continue;  // quantized tensors are served natively, 0 arena bytes
-                const WeightKind wk = gguf_target_float_kind(t.name, t.type);
-                const uint64_t elems = t.elements();
-                const uint64_t dst_bytes = elems * (wk == WeightKind::F32 ? 4ull : 2ull);
-                total += align256(dst_bytes);
+                if (!can_dequant_gguf_type(t.type)) continue;
+                MergedSplit ms;
+                const int mc = classify_merged_tensor(gm, t, sd, ms, err);
+                if (mc < 0) return false;
+                if (mc > 0) {
+                    const uint64_t ne0 = t.shape[0];
+                    const WeightKind wk0 = gguf_target_float_kind(ms.name0, t.type);
+                    const WeightKind wk1 = gguf_target_float_kind(ms.name1, t.type);
+                    total += align256(ne0 * (uint64_t) ms.rows0 * (wk0 == WeightKind::F32 ? 4ull : 2ull));
+                    total += align256(ne0 * (uint64_t) ms.rows1 * (wk1 == WeightKind::F32 ? 4ull : 2ull));
+                } else {
+                    const WeightKind wk = gguf_target_float_kind(t.name, t.type);
+                    const uint64_t elems = t.elements();
+                    const uint64_t dst_bytes = elems * (wk == WeightKind::F32 ? 4ull : 2ull);
+                    total += align256(dst_bytes);
+                }
             }
         }
         out = total;
@@ -608,19 +766,40 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
     if (shards.empty()) { err = "WeightTable::load_gguf: no GGUF shards provided"; return false; }
     try {
         strata::GgufModel gm(shards);
+        const GgufSplitDims sd = read_gguf_split_dims(gm.shard(0));
         uint64_t need = 0;
         for (size_t s = 0; s < gm.size(); ++s) {
             for (const auto& t : gm.shard(s).tensors()) {
                 if (is_gguf_excluded_dense(t.name, n_layers)) continue;
                 if (!gm.in_bounds(t, s)) { err = "WeightTable::load_gguf: truncated tensor " + t.name; return false; }
                 if (skip && skip->count(t.name)) continue;
-                if (!is_gguf_float_type(t.type)) {
+                if (!can_dequant_gguf_type(t.type)) {
                     err = "WeightTable::load_gguf: quantized tensor " + t.name + " (" + t.type_name() +
-                          ") is not in the native skip set";
+                          ") is not in the native skip set and has no CPU dequantizer";
                     return false;
                 }
-                const WeightKind wk = gguf_target_float_kind(t.name, t.type);
-                need += align256(t.elements() * (wk == WeightKind::F32 ? 4ull : 2ull));
+                MergedSplit ms;
+                const int mc = classify_merged_tensor(gm, t, sd, ms, err);
+                if (mc < 0) return false;
+                if (mc > 0) {
+                    const uint64_t ne0 = t.shape[0];
+                    if (gguf_row_bytes(t.type, (int64_t) ne0) == 0) {
+                        err = "WeightTable::load_gguf: invalid row block geometry for merged " + t.name;
+                        return false;
+                    }
+                    const WeightKind wk0 = gguf_target_float_kind(ms.name0, t.type);
+                    const WeightKind wk1 = gguf_target_float_kind(ms.name1, t.type);
+                    need += align256(ne0 * (uint64_t) ms.rows0 * (wk0 == WeightKind::F32 ? 4ull : 2ull));
+                    need += align256(ne0 * (uint64_t) ms.rows1 * (wk1 == WeightKind::F32 ? 4ull : 2ull));
+                } else {
+                    if (!is_gguf_float_type(t.type) &&
+                        (t.shape.empty() || gguf_row_bytes(t.type, (int64_t) t.shape[0]) == 0)) {
+                        err = "WeightTable::load_gguf: invalid row block geometry for " + t.name;
+                        return false;
+                    }
+                    const WeightKind wk = gguf_target_float_kind(t.name, t.type);
+                    need += align256(t.elements() * (wk == WeightKind::F32 ? 4ull : 2ull));
+                }
             }
         }
         if (arena_bytes < need) {
@@ -642,53 +821,50 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
         pack_dir_.clear();
         const double t0 = now_ms();
         double upload_ms = 0.0;
+        std::vector<float> dq_buf;
 
-        for (size_t s = 0; s < gm.size(); ++s) {
-            const strata::GgufFile& gf = gm.shard(s);
-            for (const auto& t : gf.tensors()) {
-                if (is_gguf_excluded_dense(t.name, n_layers)) continue;
-                const uint64_t elems = t.elements();
-                const int64_t ne0 = t.shape.empty() ? 0 : (int64_t) t.shape[0];
-                const int64_t ne1 = t.shape.size() > 1 ? (int64_t) t.shape[1] : 1;
-                const bool is_flt = is_gguf_float_type(t.type);
-                const bool is_skipped = (skip && skip->count(t.name) != 0);
+        auto record_skipped = [&](const std::string& name, int64_t ne0, int64_t ne1, uint32_t gtype,
+                                  uint64_t src_off, uint64_t src_bytes) {
+            const uint64_t elems = (uint64_t) ne0 * (uint64_t) ne1;
+            const bool is_flt = is_gguf_float_type(gtype);
+            WeightRef wr;
+            wr.data = nullptr;
+            wr.resident = false;
+            wr.ne0 = ne0;
+            wr.ne1 = ne1;
+            wr.elements = (int64_t) elems;
+            if (!is_flt) {
+                wr.kind = WeightKind::Verbatim;
+                wr.code_bits = 1;  // non-zero marks quantized for NativeDense::load()
+                wr.bytes = 0;
+            } else {
+                wr.kind = gguf_target_float_kind(name, gtype);
+                wr.code_bits = 0;
+                wr.bytes = elems * (wr.kind == WeightKind::F32 ? 4ull : 2ull);
+            }
+            wr.src_off = src_off;
+            wr.src_bytes = src_bytes;
+            wr.file_id = -1;
+            table_[name] = wr;
+            ++report_.tensors;
+        };
 
-                if (!is_flt || is_skipped) {
-                    WeightRef wr;
-                    wr.data = nullptr;
-                    wr.resident = false;
-                    wr.ne0 = ne0;
-                    wr.ne1 = ne1;
-                    wr.elements = (int64_t) elems;
-                    if (!is_flt) {
-                        wr.kind = WeightKind::Verbatim;
-                        wr.code_bits = 1;  // non-zero marks quantized for NativeDense::load()
-                        wr.bytes = 0;
-                    } else {
-                        wr.kind = gguf_target_float_kind(t.name, t.type);
-                        wr.code_bits = 0;
-                        wr.bytes = elems * (wr.kind == WeightKind::F32 ? 4ull : 2ull);
-                    }
-                    wr.src_off = gf.data_start() + t.offset;
-                    wr.src_bytes = strata::tensor_payload_bytes(t);
-                    wr.file_id = -1;
-                    table_[t.name] = wr;
-                    ++report_.tensors;
-                    continue;
-                }
+        auto upload_slice = [&](const std::string& name, const uint8_t* raw, uint32_t gtype,
+                                int64_t ne0, int64_t ne1, uint64_t elems,
+                                uint64_t src_off, uint64_t src_bytes) -> bool {
+            const WeightKind wk = gguf_target_float_kind(name, gtype);
+            const uint64_t dst_elem_bytes = (wk == WeightKind::F32) ? 4ull : 2ull;
+            const uint64_t dst_bytes = elems * dst_elem_bytes;
+            const uint64_t dst_off = at;
+            at += align256(dst_bytes);
 
-                const WeightKind wk = gguf_target_float_kind(t.name, t.type);
-                const uint64_t dst_elem_bytes = (wk == WeightKind::F32) ? 4ull : 2ull;
-                const uint64_t dst_bytes = elems * dst_elem_bytes;
-                const uint64_t dst_off = at;
-                at += align256(dst_bytes);
+            const bool is_flt = is_gguf_float_type(gtype);
+            const bool exact_copy =
+                (wk == WeightKind::F32 && gtype == 0) ||
+                (wk == WeightKind::F16InF32 && gtype == 1) ||
+                (wk == WeightKind::Bf16InF32 && gtype == 30);
 
-                const uint8_t* raw = gf.tensor_data(t);
-                const bool exact_copy =
-                    (wk == WeightKind::F32 && t.type == 0) ||
-                    (wk == WeightKind::F16InF32 && t.type == 1) ||
-                    (wk == WeightKind::Bf16InF32 && t.type == 30);
-
+            if (is_flt) {
                 const uint64_t max_chunk_elems = CHUNK / dst_elem_bytes;
                 uint64_t done = 0;
                 while (done < elems) {
@@ -698,7 +874,7 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
                         std::memcpy(stage, raw + done * dst_elem_bytes, (size_t) out_bytes);
                     } else if (wk == WeightKind::F32) {
                         float* o = (float*) stage;
-                        if (t.type == 30) {
+                        if (gtype == 30) {
                             const uint16_t* in16 = (const uint16_t*) raw + done;
                             for (uint64_t i = 0; i < n; ++i) {
                                 const uint32_t u = (uint32_t) in16[i] << 16;
@@ -710,7 +886,7 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
                         }
                     } else if (wk == WeightKind::Bf16InF32) {
                         uint16_t* o = (uint16_t*) stage;
-                        if (t.type == 0) {  // F32 -> BF16
+                        if (gtype == 0) {  // F32 -> BF16
                             const float* in32 = (const float*) raw + done;
                             for (uint64_t i = 0; i < n; ++i) o[i] = bf16_rne_from_f32(in32[i]);
                         } else {  // F16 -> BF16
@@ -720,7 +896,7 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
                         }
                     } else {  // F16InF32
                         uint16_t* o = (uint16_t*) stage;
-                        if (t.type == 0) {  // F32 -> F16
+                        if (gtype == 0) {  // F32 -> F16
                             const float* in32 = (const float*) raw + done;
                             for (uint64_t i = 0; i < n; ++i) o[i] = strata::kernels::f16_from_f32(in32[i]);
                         } else {  // BF16 -> F16
@@ -737,29 +913,123 @@ bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_
                     if (cudaMemcpy(dst_base + dst_off + done * dst_elem_bytes, stage, (size_t) out_bytes,
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
                         cudaGetLastError();
-                        if (stage) cudaFreeHost(stage);
-                        err = "WeightTable::load_gguf: cudaMemcpy failed for " + t.name;
+                        err = "WeightTable::load_gguf: cudaMemcpy failed for " + name;
                         return false;
                     }
                     upload_ms += now_ms() - u0;
                     done += n;
                 }
+            } else {
+                const uint64_t rb = gguf_row_bytes(gtype, ne0);
+                if (rb == 0) {
+                    err = "WeightTable::load_gguf: invalid row geometry for quantized " + name;
+                    return false;
+                }
+                const int64_t total_rows = (ne0 > 0) ? (int64_t) (elems / (uint64_t) ne0) : 0;
+                const uint64_t max_chunk_elems = CHUNK / dst_elem_bytes;
+                const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_chunk_elems / (uint64_t) ne0));
+                int64_t row_done = 0;
+                while (row_done < total_rows) {
+                    const int64_t nr = std::min<int64_t>(rows_per_chunk, total_rows - row_done);
+                    const uint64_t n = (uint64_t) nr * (uint64_t) ne0;
+                    const uint64_t out_bytes = n * dst_elem_bytes;
+                    if (dq_buf.size() < n) dq_buf.resize((size_t) n);
+                    std::string dq_err;
+                    if (!dequant_gguf_rows_to_f32(gtype, raw + (uint64_t) row_done * rb, ne0, nr, dq_buf.data(),
+                                                  dq_err)) {
+                        err = "WeightTable::load_gguf: dequant " + name + ": " + dq_err;
+                        return false;
+                    }
+                    if (wk == WeightKind::F32) {
+                        std::memcpy(stage, dq_buf.data(), (size_t) out_bytes);
+                    } else if (wk == WeightKind::Bf16InF32) {
+                        uint16_t* o = (uint16_t*) stage;
+                        for (uint64_t i = 0; i < n; ++i) o[i] = bf16_rne_from_f32(dq_buf[(size_t) i]);
+                    } else {
+                        uint16_t* o = (uint16_t*) stage;
+                        for (uint64_t i = 0; i < n; ++i) o[i] = strata::kernels::f16_from_f32(dq_buf[(size_t) i]);
+                    }
+                    const double u0 = now_ms();
+                    if (cudaMemcpy(dst_base + dst_off + (uint64_t) row_done * (uint64_t) ne0 * dst_elem_bytes,
+                                   stage, (size_t) out_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        cudaGetLastError();
+                        err = "WeightTable::load_gguf: cudaMemcpy failed for " + name;
+                        return false;
+                    }
+                    upload_ms += now_ms() - u0;
+                    row_done += nr;
+                }
+            }
 
-                WeightRef wr;
-                wr.data = dst_base + dst_off;
-                wr.resident = true;
-                wr.bytes = dst_bytes;
-                wr.ne0 = ne0;
-                wr.ne1 = ne1;
-                wr.elements = (int64_t) elems;
-                wr.kind = wk;
-                wr.code_bits = 0;
-                wr.src_off = gf.data_start() + t.offset;
-                wr.src_bytes = strata::tensor_payload_bytes(t);
-                wr.file_id = -1;
-                table_[t.name] = wr;
-                ++report_.tensors;
-                if (!exact_copy) ++report_.re_rounded;
+            WeightRef wr;
+            wr.data = dst_base + dst_off;
+            wr.resident = true;
+            wr.bytes = dst_bytes;
+            wr.ne0 = ne0;
+            wr.ne1 = ne1;
+            wr.elements = (int64_t) elems;
+            wr.kind = wk;
+            wr.code_bits = 0;
+            wr.src_off = src_off;
+            wr.src_bytes = src_bytes;
+            wr.file_id = -1;
+            table_[name] = wr;
+            ++report_.tensors;
+            if (!exact_copy) ++report_.re_rounded;
+            return true;
+        };
+
+        for (size_t s = 0; s < gm.size(); ++s) {
+            const strata::GgufFile& gf = gm.shard(s);
+            for (const auto& t : gf.tensors()) {
+                if (is_gguf_excluded_dense(t.name, n_layers)) continue;
+                const uint64_t elems = t.elements();
+                const int64_t ne0 = t.shape.empty() ? 0 : (int64_t) t.shape[0];
+                const int64_t ne1 = t.shape.size() > 1 ? (int64_t) t.shape[1] : 1;
+                const bool is_skipped = (skip && skip->count(t.name) != 0);
+
+                MergedSplit ms;
+                const int mc = classify_merged_tensor(gm, t, sd, ms, err);
+                if (mc < 0) { if (stage) cudaFreeHost(stage); return false; }
+
+                if (mc > 0) {
+                    const uint64_t rb = gguf_row_bytes(t.type, ne0);
+                    if (rb == 0) {
+                        if (stage) cudaFreeHost(stage);
+                        err = "WeightTable::load_gguf: invalid row geometry for merged " + t.name;
+                        return false;
+                    }
+                    const uint64_t bytes0 = (uint64_t) ms.rows0 * rb;
+                    const uint64_t bytes1 = (uint64_t) ms.rows1 * rb;
+                    const uint64_t off0 = gf.data_start() + t.offset;
+                    const uint64_t off1 = off0 + bytes0;
+                    if (is_skipped) {
+                        record_skipped(ms.name0, ne0, ms.rows0, t.type, off0, bytes0);
+                        record_skipped(ms.name1, ne0, ms.rows1, t.type, off1, bytes1);
+                    } else {
+                        const uint8_t* raw = gf.tensor_data(t);
+                        if (!upload_slice(ms.name0, raw, t.type, ne0, ms.rows0, (uint64_t) ne0 * (uint64_t) ms.rows0,
+                                          off0, bytes0) ||
+                            !upload_slice(ms.name1, raw + bytes0, t.type, ne0, ms.rows1,
+                                          (uint64_t) ne0 * (uint64_t) ms.rows1, off1, bytes1)) {
+                            if (stage) cudaFreeHost(stage);
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+
+                if (is_skipped) {
+                    record_skipped(t.name, ne0, ne1, t.type, gf.data_start() + t.offset,
+                                   strata::tensor_payload_bytes(t));
+                    continue;
+                }
+
+                if (!upload_slice(t.name, gf.tensor_data(t), t.type, ne0, ne1, elems,
+                                  gf.data_start() + t.offset, strata::tensor_payload_bytes(t))) {
+                    if (stage) cudaFreeHost(stage);
+                    return false;
+                }
             }
         }
         if (stage) cudaFreeHost(stage);

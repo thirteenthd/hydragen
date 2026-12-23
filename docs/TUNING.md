@@ -1,4 +1,4 @@
-# HydraGen `v0.3.0` Tuning & Configuration Reference
+# HydraGen `v0.3.1` Tuning & Configuration Reference
 
 ## 1. Automatic Concurrency Batching (Only `--max-context` Required)
 
@@ -17,9 +17,9 @@ Boolean `HG_*` knobs treat any non-`'0'` value as ON and `'0'` as OFF, so an exp
 
 ---
 
-## 2. Shipped `v0.3.0` Default Posture
+## 2. Shipped `v0.3.1` Default Posture
 
-| Knob | Default (`v0.3.0`) | Effect |
+| Knob | Default (`v0.3.1`) | Effect |
 |---|---|---|
 | `--batch` | `auto` | Automatic concurrency batching up to 16 slots driven by `--max-context` and live VRAM headroom (with `server.py` `engine_full` FIFO queue latch, auto-scaled `--prefix-cache-entries >= max(16, batch_slots)`, and HTTP `429`/`503` backpressure on overload). Pass a numeric `--batch N` to pin a fixed slot count. |
 | `--prefill-chunk` | `7168` | Default bulk-prefill chunk width (~2k tok/s on 12 GB); engages `BulkPrefillPass` automatically without needing an explicit flag. |
@@ -93,7 +93,7 @@ Switch the host expert tier from full `arena` to `hybrid` (pinned-hot complement
 
 | Flag | Default | Description |
 |---|---|---|
-| `--gguf <path>` | — | Direct GGUF model path (`M10-A2`, loads dense + routed weights directly without offline `--pack` conversion). |
+| `--gguf <path>` | — | Direct GGUF model path (`M10-A2` / `v0.3.1`): loads single-shard or multi-shard GGUFs (including published 2-shard `unsloth/Qwen4-35B-A3B-GGUF`, auto-discovering all split shards, the PLE shard, and embedded `qwen4` tokenizer) with zero offline `--pack` conversion. |
 | `--pack <dir>` | — | Built model pack directory (dense weights + tokenizer; alternative to `--gguf`). |
 | `--native <gguf>` | — | Native routed-expert GGUF shard (`00001-of-00002`, used with `--pack`). |
 | `--ple-gguf <gguf>` (`--ple`) | — | PLE / n-gram GGUF shard (`00002-of-00002`, streamed from disk). |

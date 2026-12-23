@@ -51,12 +51,23 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     if (loaded_) { err = "ModelCore::open: already loaded"; return false; }
     if (cfg.native_shards.empty()) { err = "ModelCore::open: no model shards given"; return false; }
 
-    // ---- 0. geometry & architecture adapter, from the model file itself -----------------------
-    // M10-B1: multi-family / multi-size geometry loading; the resolved IModelArchAdapter owns
-    // derive_geometry + validate_kernel_support (no kCompiledGeometry single-shape lock).
+    // ---- 0. shard discovery + geometry & architecture adapter, from the model file itself -----
+    // M10-B1 / v0.3.1: resolve multi-shard GGUF paths before reading shard-0 metadata so passing
+    // either 00001-of-0000N or 00002-of-0000N works seamlessly; the resolved IModelArchAdapter
+    // owns derive_geometry + validate_kernel_support (no kCompiledGeometry single-shape lock).
+    const bool direct_gguf = cfg.pack_dir.empty();
+    std::vector<std::string> shards = cfg.native_shards;
+    if (direct_gguf && shards.size() == 1) {
+        try {
+            shards = strata::gguf_split_paths(shards[0]);
+        } catch (const std::exception& e) {
+            err = std::string("ModelCore: direct GGUF shard discovery: ") + e.what();
+            return false;
+        }
+    }
     std::string general_arch;
     try {
-        strata::GgufFile f(cfg.native_shards[0]);
+        strata::GgufFile f(shards[0]);
         std::string gerr;
         if (!strata::core::read_model_geometry(f, g_, gerr)) {
             err = "ModelCore: geometry: " + gerr;
@@ -64,7 +75,7 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
         }
         if (const strata::MetaValue* v = f.get("general.architecture")) general_arch = v->s;
     } catch (const std::exception& e) {
-        err = std::string("ModelCore: cannot read the model header ") + cfg.native_shards[0] + ": " + e.what();
+        err = std::string("ModelCore: cannot read the model header ") + shards[0] + ": " + e.what();
         return false;
     }
     adapter_ = ArchAdapterRegistry::create_for_arch(general_arch);
@@ -91,16 +102,6 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
 
     // ---- 1. the expert layout, then the dense weights ---------------------------------------
     // M10-A2: when pack_dir is empty, load directly from the GGUF shards (zero offline --pack).
-    const bool direct_gguf = cfg.pack_dir.empty();
-    std::vector<std::string> shards = cfg.native_shards;
-    if (direct_gguf && shards.size() == 1) {
-        try {
-            shards = strata::gguf_split_paths(shards[0]);
-        } catch (const std::exception& e) {
-            err = std::string("ModelCore: direct GGUF shard discovery: ") + e.what();
-            return false;
-        }
-    }
     if (direct_gguf) {
         if (!strata::kernels::cpu::expert_layout_load_from_gguf(shards, g_.n_layers, g_.n_expert, err)) {
             err = "ModelCore: direct GGUF expert layout: " + err;
@@ -186,7 +187,7 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     host_expert_headroom_bytes_ = cfg.host_expert_headroom_bytes;
     if (host_mode_ == HostExpertMode::kArena) {
         arena_src_.reset(new strata::core::ArenaExpertSource());
-        arena_src_->set_gguf(cfg.native_shards[0]);
+        arena_src_->set_gguf(shards[0]);
         if (!arena_src_->open(cfg.pack_dir, g_.n_layers, g_.n_expert, cfg.threads, err)) {
             arena_src_.reset();
             err = "ModelCore: expert arena: " + err;
@@ -195,7 +196,7 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
         src_ = arena_src_.get();
     } else {
         file_src_.reset(new strata::core::FileExpertSource());
-        file_src_->set_gguf(cfg.native_shards[0]);
+        file_src_->set_gguf(shards[0]);
         if (!file_src_->open(cfg.pack_dir, g_.n_layers, g_.n_expert, err)) {
             file_src_.reset();
             err = "ModelCore: expert file source: " + err;

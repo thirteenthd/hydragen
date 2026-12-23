@@ -95,6 +95,7 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos_token_id = PLE_EOS_TOKEN_ID;
 };
 PleConsts ple_artifact_consts();
 
@@ -220,6 +221,8 @@ public:
     /// conversation cache no room (#4518).
     bool unlock();
     uint64_t rows() const;
+    /// Per-head embedding width (`t->shape[0]`, e.g. 128 for Qwen4-35B-A3B, 160 for Flash-Next); 0 when closed.
+    int head_dim() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
     uint64_t table_bytes() const;

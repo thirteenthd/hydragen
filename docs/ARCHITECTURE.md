@@ -1,14 +1,14 @@
-# HydraGen `v0.3.0` Architecture
+# HydraGen `v0.3.1` Architecture
 
-HydraGen `v0.3.0` runs on a modular, multi-model C++/CUDA serving core (`hydragen_v2_core` / `hydragen_serve`) written under `engine/include/hydragen/` and `engine/src/hydragen/`.
+HydraGen `v0.3.1` runs on a modular, multi-model C++/CUDA serving core (`hydragen_v2_core` / `hydragen_serve`) written under `engine/include/hydragen/` and `engine/src/hydragen/`.
 
 ## 1. Clean-Sheet Boundary (`engine/cmake/hydragen_v2.cmake`)
 
 `hydragen_serve` reuses Strata's low-level primitives — quantized CUDA/CPU kernels (`strata_kernels`, `strata_kernels_cpu`), model/pack loaders (`strata_artifact`), low-level VMM/cache/expert-source building blocks (`strata_core`, `strata_plan`), and the Python HTTP front end (`engine/serve/`) — while maintaining a strict link-time boundary:
 
 - **`strata_engine` is never linked** into `hydragen_v2_core`, `hydragen_serve`, or `hydragen_v2_core_test`.
-- The legacy generation, verification, and drafting pipeline (`layer.cpp`, `session.cpp`, `verify.cpp`, `mtp.cpp`, `dflash2.cpp`) stays completely off the HydraGen `v0.3.0` execution path.
-- `hydragen_serve` communicates with `engine/serve/server.py` over the line protocol, emitting its own `INFO engine=0.3.0 ...` posture banner, `BGEN` warm-reuse accounting, pure active/fleet `BDONE` decode timing, per-request `lora=<name>` routing, and live census lines (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`, `draft`, `draft2`, `lora`).
+- The legacy generation, verification, and drafting pipeline (`layer.cpp`, `session.cpp`, `verify.cpp`, `mtp.cpp`, `dflash2.cpp`) stays completely off the HydraGen `v0.3.1` execution path.
+- `hydragen_serve` communicates with `engine/serve/server.py` over the line protocol, emitting its own `INFO engine=0.3.1 ...` posture banner, `BGEN` warm-reuse accounting, pure active/fleet `BDONE` decode timing, per-request `lora=<name>` routing, and live census lines (`basinkv`, `pingpong`, `coalesce`, `admit`, `host_experts`, `state_io`, `draft`, `draft2`, `lora`).
 
 ## 2. System Overview
 
@@ -33,7 +33,7 @@ flowchart TD
 | Component | Source Files | Responsibility |
 |---|---|---|
 | **Configuration & Defaults** | `include/hydragen/hg_env.hpp`, `serve/hg_env.py` | Centralized `HG_*` environment lookup and `v0.2.1` default-posture predicates across C++ and Python (including default-ON `HG_M9B_BASIN_DEDUP`, `HG_M9B_BASIN_CKPT`, `HG_M9B_BASIN_HYBRID_RESTORE`, and `HG_V021_PF_STAGE_BASIN`). |
-| **Model Architecture Adapters (`M10`)** | `arch_adapter.hpp`, `qwen4_exp_adapter.{hpp,cpp}`, `qwen35_moe_adapter.{hpp,cpp}`, `model_core.{hpp,cpp}` | Pluggable `IModelArchAdapter` + `RuntimeGeometry` supporting `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, and `Qwen3.6-35B-A3B` on one binary, Direct `--gguf` loading alongside `--pack`, and `arena` / `hybrid` host expert tiers. |
+| **Model Architecture Adapters (`M10` + `v0.3.1`)** | `arch_adapter.hpp`, `qwen4_exp_adapter.{hpp,cpp}`, `qwen35_moe_adapter.{hpp,cpp}`, `model_core.{hpp,cpp}`, `weights.cpp`, `native_dense.cpp`, `ngram.cpp` | Pluggable `IModelArchAdapter` + `RuntimeGeometry` supporting `Qwen3.8-Flash-Next`, published 2-shard `unsloth/Qwen4-35B-A3B-GGUF` (direct `--gguf`, `nextn_predict_layers` MTP subtraction, merged `attn_qkv_gate`/`hc_*_down_inject`/`ssm_beta_alpha` splitting & quantized dense dequant, runtime `head_dim=128` `PleTable`, runtime PLE/HC dims, `qwen4` `ignore_merges` tokenizer), and `Qwen3.6-35B-A3B` on one binary, with `arena` / `hybrid` host expert tiers. |
 | **Elastic VRAM Pool** | `vram_pool.hpp`, `vram_pool.cpp` | Manages CUDA VMM ranges, VRAM reserve headroom (`--vram-reserve-mib`), and elastic borrowing between the VRAM expert cache and bulk-prefill scratch. |
 | **Paged KV & Adaptive BasinKV** | `paged_kv.hpp/.cpp`, `basin_kv.hpp/.cpp` | `KvPageSpec`-driven paged KV allocation up to 131k context (`--max-context 131072`) plus **BasinKV** (`HG_BASINKV=1`), with adaptive byte-budget hot/spill thresholds (`resolve_basinkv_thresholds`: `16,384 / 24,576` on 12 GB `Flash-Next`, `40,960 / 61,440` on 24 GB, auto-scaled for denser/looped KV), content-addressed refcounted host dedup (`HG_M9B_BASIN_DEDUP=1`), and hybrid VRAM+host prefix checkpointing (`HG_M9B_BASIN_CKPT=1`). |
 | **Bulk Prefill** | `bulk_prefill.cpp`, `pf_ffn.cu`, `pf_ple_batch.cu` | Chunked (`--prefill-chunk 7168` default) and coalesced multi-slot prefill (`HG_COALESCE_PREFILL=4`) with chunk-wide PLE batching, demand-aware VRAM tier borrowing, `CoalesceSeg::prefix_seed` schedule/LoRA isolation, and default-ON single-layer `BasinKV` H2D staging (`HG_V021_PF_STAGE_BASIN=1`, `+0 MiB` extra VRAM, bit-exact). |

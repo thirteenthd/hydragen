@@ -100,10 +100,21 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     return true;
 }
 
-/// M10-B1 multi-family / multi-size geometry reader for ModelCore::open(): accepts ANY valid qwen4exp or
+/// Multi-alias architecture parser for ModelCore::open() / read_model_geometry().
+/// Leaves strata::model_family_from_arch() untouched so Gate 1 model_family_test stays unmodified.
+inline strata::ModelFamily parse_model_family(const std::string& arch) {
+    if (arch == "qwen4exp" || arch == "qwen4" || arch == "qwen4moe" || arch == "qwen4_moe")
+        return strata::ModelFamily::Qwen4Exp;
+    if (arch == "qwen35moe") return strata::ModelFamily::Qwen35Moe;
+    return strata::ModelFamily::Unknown;
+}
+
+/// M10-B1 / v0.3.1 multi-family / multi-size geometry reader for ModelCore::open(): accepts ANY valid qwen4exp
+/// (including aliases qwen4 / qwen4moe / qwen4_moe and published 2-shard models with nextn_predict_layers > 0) or
 /// qwen35moe shape WITHOUT pinning against kCompiledGeometry (the IModelArchAdapter::derive_geometry +
 /// validate_kernel_support checks own kernel-shape validation).  Preserves rms_eps, n_rot, rope.freq_base,
-/// qwen4exp attention.compress_ratios validation, and qwen35moe trailing MTP block subtraction.
+/// qwen4exp attention.compress_ratios validation (length n_layers or n_layers + n_mtp_layers), and trailing MTP
+/// block subtraction.
 inline bool read_model_geometry(const strata::GgufFile& meta, ModelGeometry& g, std::string& err) {
     err.clear();
     const strata::MetaValue* arch = meta.get("general.architecture");
@@ -115,17 +126,119 @@ inline bool read_model_geometry(const strata::GgufFile& meta, ModelGeometry& g, 
                 g.n_vocab = (int64_t) te->shape[1];
         }
     };
-    const strata::ModelFamily family = strata::model_family_from_arch(arch->s);
+    const strata::ModelFamily family = parse_model_family(arch->s);
     if (family == strata::ModelFamily::Qwen4Exp) {
-        err = strata::read_geometry(meta, g);
-        if (!err.empty()) return false;
+        const std::string p = arch->s + ".";
+        g = ModelGeometry{};
         g.family = strata::ModelFamily::Qwen4Exp;
+        auto num = [&](const char* key, int64_t& dst) -> bool {
+            const strata::MetaValue* v = meta.get(p + key);
+            if (!v || !v->is_num()) return false;
+            dst = (int64_t) v->u;
+            return true;
+        };
+        int64_t block_count = g.n_layers, key_length = g.head_dim, value_length = -1;
+        num("block_count", block_count);
+        num("embedding_length", g.n_embd);
+        num("attention.head_count", g.n_head);
+        num("attention.head_count_kv", g.n_head_kv);
+        num("attention.key_length", key_length);
+        num("attention.value_length", value_length);
+        num("expert_count", g.n_expert);
+        g.n_expert_used = 10;
+        num("expert_used_count", g.n_expert_used);
+        num("expert_feed_forward_length", g.n_ff);
         g.n_ff_shexp = g.n_ff;
-        if (const strata::MetaValue* v = meta.get("qwen4exp.expert_shared_feed_forward_length"))
+        if (const strata::MetaValue* v = meta.get(p + "expert_shared_feed_forward_length"))
             if (v->is_num() && (int64_t) v->u > 0) g.n_ff_shexp = (int64_t) v->u;
-        if (const strata::MetaValue* v = meta.get("qwen4exp.rope.freq_base"))
+        num("ssm.conv_kernel", g.ssm_d_conv);
+        num("ssm.state_size", g.ssm_state_size);
+        num("ssm.group_count", g.ssm_k_heads);
+        num("ssm.time_step_rank", g.ssm_v_heads);
+        num("ssm.inner_size", g.ssm_value_dim);
+        num("full_attention_interval", g.qsa_interval);
+        num("hyper_connection.count", g.hc);
+        num("hyper_connection.low_rank", g.hc_lr);
+        num("attention.indexer.head_count", g.idx_q_heads);
+        num("attention.indexer.key_length", g.idx_key_dim);
+        num("attention.indexer.top_k", g.idx_top_k);
+        num("rope.dimension_count", g.n_rot);
+        if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon"))
+            if (v->is_num() && v->num() > 0) g.rms_eps = v->num();
+        if (const strata::MetaValue* v = meta.get(p + "rope.freq_base"))
             if (v->is_num() && v->num() > 0) g.rope_freq_base = v->num();
+
+        int64_t mtp = 0;
+        num("nextn_predict_layers", mtp);
+        if (mtp < 0 || mtp >= block_count) {
+            err = p + "nextn_predict_layers (" + std::to_string(mtp) + ") must be in [0, block_count=" +
+                  std::to_string(block_count) + ")";
+            return false;
+        }
+        g.n_mtp_layers = mtp;
+        g.n_layers = block_count - mtp;
+        g.head_dim = key_length;
+        g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+        if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
+            if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
         sync_vocab();
+
+        if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
+            g.n_expert <= 0 || g.n_expert_used <= 0 || g.n_expert_used > g.n_expert || g.n_ff <= 0 ||
+            g.n_ff_shexp <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 ||
+            g.ssm_d_conv <= 0 || g.qsa_interval < 2 || g.hc <= 0 || g.hc_lr <= 0 ||
+            g.idx_q_heads <= 0 || g.idx_key_dim <= 0 || g.idx_top_k <= 0) {
+            err = meta.path() + ": a qwen4exp geometry key is zero or out of range";
+            return false;
+        }
+        if (value_length >= 0 && value_length != key_length) {
+            err = meta.path() + ": " + p + "attention.key_length != " + p + "attention.value_length";
+            return false;
+        }
+        if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) {
+            err = meta.path() + ": " + p + "ssm.inner_size != ssm.state_size * ssm.time_step_rank";
+            return false;
+        }
+        if (g.ssm_v_heads % g.ssm_k_heads != 0) {
+            err = meta.path() + ": " + p + "ssm.time_step_rank is not a multiple of ssm.group_count";
+            return false;
+        }
+        if (g.n_head % g.n_head_kv != 0) {
+            err = meta.path() + ": " + p + "attention.head_count is not a multiple of attention.head_count_kv";
+            return false;
+        }
+        if (g.n_layers % g.qsa_interval != 0) {
+            err = meta.path() + ": trunk layer count (" + std::to_string(g.n_layers) +
+                  ") is not a multiple of full_attention_interval (" + std::to_string(g.qsa_interval) + ")";
+            return false;
+        }
+        if (const strata::MetaValue* v = meta.get(p + "attention.compress_ratios")) {
+            const uint64_t trunk_n = (uint64_t) g.n_layers;
+            const uint64_t total_n = (uint64_t) (g.n_layers + g.n_mtp_layers);
+            if (v->type != strata::MetaType::ARRAY ||
+                (v->count != trunk_n && v->count != total_n) ||
+                v->items.size() != v->count) {
+                err = p + "attention.compress_ratios must list " + std::to_string(trunk_n) +
+                      (g.n_mtp_layers > 0 ? (" or " + std::to_string(total_n)) : "") + " entries (got " +
+                      std::to_string(v->count) + ")";
+                return false;
+            }
+            bool given = false;
+            for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+            if (given) {
+                int64_t block = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const int64_t r = (int64_t) v->items[(size_t) l].u;
+                    if ((r != 0) != is_qsa_layer(g, l) || r < 0 || (block && r && r != block)) {
+                        err = p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                              " disagrees with QSA interleave (interval=" + std::to_string(g.qsa_interval) + ")";
+                        return false;
+                    }
+                    if (r) block = r;
+                }
+                if (block) g.idx_block = block;
+            }
+        }
         return true;
     }
     if (family == strata::ModelFamily::Qwen35Moe) {

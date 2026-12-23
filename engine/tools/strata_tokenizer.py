@@ -102,11 +102,14 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "deepseek3", or
-    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35",
+    "qwen4", "deepseek3", or None for a type this file does not know.  An empty or missing value is the qwen35 default,
+    as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        return "qwen4"
     if p.startswith("deepseek"):
         return "deepseek3"
     return None
@@ -114,14 +117,17 @@ def pre_tokenizer_kind(pre) -> str | None:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 ignore_merges: bool | None = None):
         self.tokens = tokens
         self.pre = pre
-        if pre_tokenizer_kind(pre) is None:
+        kind = pre_tokenizer_kind(pre)
+        if kind is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
             raise UnknownPreTokenizer("This model splits text with a rule Strata doesn't have yet (%r), so it isn't loaded: "
                                       "running it with the wrong rule would change what it reads." % (pre,))
+        self.ignore_merges = (kind == "qwen4") if ignore_merges is None else bool(ignore_merges)
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -139,10 +145,11 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        if pre_tokenizer_kind(pre) == "deepseek3":
+        if kind == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
         else:
+            # Both "qwen35" and "qwen4" use LLAMA_VOCAB_PRE_TYPE_QWEN35; "qwen4" additionally sets ignore_merges=True.
             self._re = regex.compile(QWEN35_PATTERN)
             self._split = self._re.findall
 
@@ -183,11 +190,24 @@ class Tokenizer:
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
 
     # -------------------------------------------------------------- constructors
+    @staticmethod
+    def _resolve_split_shard1(path: pathlib.Path) -> pathlib.Path:
+        """If `path` is a non-first split shard (`...-NNNNN-of-MMMMM.gguf`) and shard 1 exists beside it,
+        return shard 1 (where GGUF tokenizer metadata lives)."""
+        import re as _re
+        m = _re.match(r"^(.*-)(\d{5})(-of-\d{5}\.gguf)$", path.name, _re.IGNORECASE)
+        if m and m.group(2) != "00001":
+            cand = path.with_name(m.group(1) + "00001" + m.group(3))
+            if cand.is_file():
+                return cand
+        return path
+
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         from gguf_reader import GGUFFile
-        md = GGUFFile(pathlib.Path(path)).metadata
+        p = cls._resolve_split_shard1(pathlib.Path(path))
+        md = GGUFFile(p).metadata
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
         missing = [k for k in need if k not in md]
         if missing:
@@ -283,12 +303,19 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                # llama.cpp llama-vocab.cpp: for tokenizer_pre == "qwen4", ignore_merges = true checks exact
+                # whole-piece vocab lookup BEFORE running BPE merges, falling back to BPE on miss.
+                if self.ignore_merges:
+                    whole = self.ids.get(mapped)
+                    if whole is not None:
+                        got = [whole]
+                if got is None:
+                    got = []
+                    for tok in self._bpe(mapped):
+                        i = self.ids.get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        got.append(i)
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
@@ -492,6 +519,7 @@ def extract(gguf_path, out_dir) -> dict:
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
+        "ignore_merges": tk.ignore_merges,
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,

@@ -27,6 +27,9 @@
 #include "hydragen/layer_schedule.hpp"  // §364 M12: the layer-schedule contract ([m12 layer_schedule])
 #include "hydragen/lora_adapter.hpp"    // M12-B: pluggable multi-LoRA & per-visit GPU LoRA adapter
 
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/gguf_split.hpp"
+#include "strata/core/family_layout.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -1221,9 +1224,9 @@ static void test_m6_hg_env() {
     CHECK(!hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN=0 disables F5");
     unsetenv("HG_V021_PF_STAGE_BASIN");
     CHECK(hydragen::hg_v021_pf_stage_basin(), "HG_V021_PF_STAGE_BASIN default restored after unset");
-    // (4) the version cut the serve INFO line prints (engine=0.3.0): the CMake figure reaches this TU.
+    // (4) the version cut the serve INFO line prints (engine=0.3.1): the CMake figure reaches this TU.
 #ifdef HYDRAGEN_VERSION
-    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.0", "HYDRAGEN_VERSION is the v0.3.0 cut, got %s",
+    CHECK(std::string(HYDRAGEN_VERSION) == "0.3.1", "HYDRAGEN_VERSION is the v0.3.1 cut, got %s",
           std::string(HYDRAGEN_VERSION).c_str());
 #else
     CHECK(false, "HYDRAGEN_VERSION is undefined - the CMake version cut did not reach this TU");
@@ -4559,10 +4562,12 @@ static QTensor make_q6_k(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed
 
 struct GgufKv {
     std::string key;
-    uint32_t type = 0;  // 4=U32, 6=F32, 8=STR
+    uint32_t type = 0;       // 4=U32, 6=F32, 8=STR, 9=ARRAY(elem_type in {4=U32, 10=U64})
     uint32_t u32 = 0;
     float f32 = 0.0f;
     std::string str;
+    uint32_t arr_elem_type = 0;
+    std::vector<uint64_t> arr;
 };
 
 struct GgufEntry {
@@ -4591,6 +4596,14 @@ static bool write_synth_gguf(const std::filesystem::path& path, const std::vecto
         if (kv.type == 4u) put_u32(kv.u32);
         else if (kv.type == 6u) put(&kv.f32, 4);
         else if (kv.type == 8u) put_str(kv.str);
+        else if (kv.type == 9u) {
+            put_u32(kv.arr_elem_type);
+            put_u64(kv.arr.size());
+            for (uint64_t v : kv.arr) {
+                if (kv.arr_elem_type == 4u) put_u32((uint32_t) v);
+                else put_u64(v);
+            }
+        }
     }
     uint64_t rel = 0;
     std::vector<uint64_t> rels(entries.size());
@@ -8028,6 +8041,625 @@ void test_v030_hybrid_and_basinkv() {
     OK("v0.3.0: adaptive byte-budget BasinKV (12/16/24/48 GB + 4x QSA + override) and M11-C HybridDrafterAdapter (0.000e+00 + two-threshold consensus + auto fallback) verified");
 }
 
+// ===================================================================================================
+// v0.3.1: Direct-GGUF adaptation for published 2-shard unsloth/Qwen4-35B-A3B-GGUF
+//   (Catch 1: nextn_predict_layers subtraction + compress_ratios len 41 + arch aliases;
+//    Catch 2: merged attn_qkv_gate / hc_*_down_inject / ssm_beta_alpha + quantized HC/PLE dequant;
+//    Catch 3: PleTable runtime head_dim=128 IQ4_NL;
+//    Catch 4: runtime (n_embd=2048, hc=4, hc_dim=8192) across ple.cu, composition.cpp, bulk_prefill.cpp)
+// ===================================================================================================
+static void test_v031_qwen4_direct_gguf() {
+    std::printf("[v031 qwen4_direct_gguf]\n");
+    std::string err;
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() /
+        ("hg_v031_qwen4_" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tmp);
+    struct DirCleanup {
+        std::filesystem::path d;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(d, ec); }
+    } cleanup{tmp};
+
+    // ---- Part A: Catch 1 geometry parsing (block_count=41, nextn_predict_layers=1, compress_ratios len 41, aliases)
+    {
+        for (const char* alias : {"qwen4exp", "qwen4", "qwen4moe", "qwen4_moe"}) {
+            const std::string pfx = std::string(alias) + ".";
+            std::vector<uint64_t> cr(41, 0);
+            for (size_t l = 0; l < 40; ++l) cr[l] = ((l + 1) % 4 == 0) ? 4ull : 0ull;
+            cr[40] = 4ull;  // Unsloth trailing MTP layer entry!
+            std::vector<m10b_synth::GgufKv> kvs = {
+                {"general.alignment", 4u, 32u, 0.0f, "", 0u, {}},
+                {"general.architecture", 8u, 0u, 0.0f, alias, 0u, {}},
+                {pfx + "block_count", 4u, 41u, 0.0f, "", 0u, {}},
+                {pfx + "nextn_predict_layers", 4u, 1u, 0.0f, "", 0u, {}},
+                {pfx + "embedding_length", 4u, 2048u, 0.0f, "", 0u, {}},
+                {pfx + "expert_feed_forward_length", 4u, 512u, 0.0f, "", 0u, {}},
+                {pfx + "expert_shared_feed_forward_length", 4u, 512u, 0.0f, "", 0u, {}},
+                {pfx + "expert_count", 4u, 256u, 0.0f, "", 0u, {}},
+                {pfx + "expert_used_count", 4u, 8u, 0.0f, "", 0u, {}},
+                {pfx + "attention.head_count", 4u, 16u, 0.0f, "", 0u, {}},
+                {pfx + "attention.head_count_kv", 4u, 2u, 0.0f, "", 0u, {}},
+                {pfx + "attention.key_length", 4u, 256u, 0.0f, "", 0u, {}},
+                {pfx + "attention.value_length", 4u, 256u, 0.0f, "", 0u, {}},
+                {pfx + "attention.layer_norm_rms_epsilon", 6u, 0u, 1e-6f, "", 0u, {}},
+                {pfx + "rope.dimension_count", 4u, 64u, 0.0f, "", 0u, {}},
+                {pfx + "rope.freq_base", 6u, 0u, 10000000.0f, "", 0u, {}},
+                {pfx + "full_attention_interval", 4u, 4u, 0.0f, "", 0u, {}},
+                {pfx + "ssm.conv_kernel", 4u, 4u, 0.0f, "", 0u, {}},
+                {pfx + "ssm.state_size", 4u, 128u, 0.0f, "", 0u, {}},
+                {pfx + "ssm.group_count", 4u, 16u, 0.0f, "", 0u, {}},
+                {pfx + "ssm.time_step_rank", 4u, 32u, 0.0f, "", 0u, {}},
+                {pfx + "ssm.inner_size", 4u, 4096u, 0.0f, "", 0u, {}},
+                {pfx + "hyper_connection.count", 4u, 4u, 0.0f, "", 0u, {}},
+                {pfx + "hyper_connection.low_rank", 4u, 256u, 0.0f, "", 0u, {}},
+                {pfx + "attention.indexer.head_count", 4u, 4u, 0.0f, "", 0u, {}},
+                {pfx + "attention.indexer.key_length", 4u, 128u, 0.0f, "", 0u, {}},
+                {pfx + "attention.indexer.top_k", 4u, 2048u, 0.0f, "", 0u, {}},
+                {pfx + "attention.compress_ratios", 9u, 0u, 0.0f, "", 4u, cr},
+            };
+            const std::filesystem::path mp = tmp / (std::string("meta_") + alias + ".gguf");
+            CHECK(m10b_synth::write_synth_gguf(mp, kvs, {}), "write meta %s", alias);
+            strata::GgufFile gf(mp.string());
+            strata::core::ModelGeometry g;
+            std::string gerr;
+            CHECK(strata::core::read_model_geometry(gf, g, gerr), "read_model_geometry(%s): %s", alias, gerr.c_str());
+            CHECK(g.family == strata::ModelFamily::Qwen4Exp && g.n_layers == 40 && g.n_mtp_layers == 1 &&
+                  g.idx_block == 4 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 &&
+                  g.ssm_conv_channels == 8192 && g.ssm_value_dim == 4096,
+                  "Catch 1 geometry mismatch for alias %s (nl=%lld mtp=%lld idx=%lld)",
+                  alias, (long long) g.n_layers, (long long) g.n_mtp_layers, (long long) g.idx_block);
+        }
+        // Verify ModelFamily::Qwen4Exp rejects invalid nextn_predict_layers >= block_count.
+        {
+            std::vector<m10b_synth::GgufKv> bad_kvs = {
+                {"general.alignment", 4u, 32u, 0.0f, "", 0u, {}},
+                {"general.architecture", 8u, 0u, 0.0f, "qwen4exp", 0u, {}},
+                {"qwen4exp.block_count", 4u, 4u, 0.0f, "", 0u, {}},
+                {"qwen4exp.nextn_predict_layers", 4u, 4u, 0.0f, "", 0u, {}},
+            };
+            const std::filesystem::path bp = tmp / "meta_bad_mtp.gguf";
+            CHECK(m10b_synth::write_synth_gguf(bp, bad_kvs, {}), "write bad mtp");
+            strata::GgufFile gf(bp.string());
+            strata::core::ModelGeometry g;
+            std::string gerr;
+            CHECK(!strata::core::read_model_geometry(gf, g, gerr), "nextn_predict_layers >= block_count must fail");
+        }
+    }
+
+    // ---- Part B: 2-shard Unsloth Qwen4-35B-A3B split GGUF vs pre-split reference (0.000e+00 bit-exact!)
+    const int64_t N = 2048, NFF = 512, NFF_SH = 512, NE = 16, K = 8, NV = 256;
+    const int64_t NH = 16, NKV = 2, HD = 256, NROT = 64;
+    const int64_t HK = 16, HV = 32, S = 128, DCONV = 4;
+    const int64_t C = 2 * HK * S + HV * S;  // 8192
+    const int64_t ZV = HV * S;               // 4096
+    const int64_t NL = 4, HC = 4, LR = 256, HCDIM = HC * N;  // 8192
+    const int64_t PLE_HD = 128;              // 16 * 128 = 2048 = N
+    const uint64_t PLE_VOCAB_PER_HEAD = 16;
+    const uint64_t PLE_ROWS = (uint64_t) strata::kernels::PLE_N_HEADS * PLE_VOCAB_PER_HEAD;  // 256
+
+    auto make_f32_from_vec = [](const std::vector<uint64_t>& shape, const std::vector<float>& vals) {
+        m10b_synth::QTensor qt;
+        qt.type = 0;  // F32
+        qt.shape = shape;
+        qt.f32 = vals;
+        qt.raw.resize(vals.size() * 4);
+        std::memcpy(qt.raw.data(), vals.data(), vals.size() * 4);
+        return qt;
+    };
+    auto make_f16 = [](const std::vector<uint64_t>& shape, uint64_t seed, float lo, float hi) {
+        m10b_synth::QTensor qt;
+        qt.type = 1;  // F16
+        qt.shape = shape;
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t) d;
+        qt.raw.resize(n * 2);
+        qt.f32.resize(n);
+        m10b_synth::Rng rng(seed);
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t h = m10b_synth::f32_to_f16(rng.uniform(lo, hi));
+            std::memcpy(qt.raw.data() + i * 2, &h, 2);
+            qt.f32[i] = m10b_synth::f16_to_f32(h);
+        }
+        return qt;
+    };
+    auto concat_ne1 = [](const m10b_synth::QTensor& a, const m10b_synth::QTensor& b) {
+        m10b_synth::QTensor m;
+        m.type = a.type;
+        m.shape = {a.shape[0], a.shape[1] + b.shape[1]};
+        m.raw.reserve(a.raw.size() + b.raw.size());
+        m.raw.insert(m.raw.end(), a.raw.begin(), a.raw.end());
+        m.raw.insert(m.raw.end(), b.raw.begin(), b.raw.end());
+        m.f32.reserve(a.f32.size() + b.f32.size());
+        m.f32.insert(m.f32.end(), a.f32.begin(), a.f32.end());
+        m.f32.insert(m.f32.end(), b.f32.begin(), b.f32.end());
+        return m;
+    };
+    auto make_ple_iq4nl = [](uint64_t head_dim, uint64_t n_rows, uint64_t seed) {
+        m10b_synth::QTensor qt;
+        qt.type = 20;  // IQ4_NL
+        qt.shape = {head_dim, n_rows};
+        const size_t n_blk = (size_t) ((head_dim / 32) * n_rows);
+        qt.raw.resize(n_blk * 18);
+        m10b_synth::Rng rng(seed);
+        for (size_t b = 0; b < n_blk; ++b) {
+            uint8_t* dst = qt.raw.data() + b * 18;
+            const uint16_t dh = m10b_synth::f32_to_f16(rng.uniform(0.001f, 0.004f));
+            std::memcpy(dst, &dh, 2);
+            for (int j = 0; j < 16; ++j) dst[2 + j] = (uint8_t) (rng.u32() & 0xFFu);
+        }
+        return qt;
+    };
+
+    auto build_qwen4_2shard = [&](const std::string& stem, bool merged_unsloth, bool ple_key_q8_native,
+                                  std::filesystem::path& out_s1, std::filesystem::path& out_s2) -> bool {
+        out_s1 = tmp / (stem + "-00001-of-00002.gguf");
+        out_s2 = tmp / (stem + "-00002-of-00002.gguf");
+        const std::string pfx = "qwen4exp.";
+        std::vector<uint64_t> cr = {0, 0, 0, 4, 4};  // 4 trunk + 1 MTP
+        std::vector<uint64_t> ple_mult = {23703573157769ull, 20109073645365ull, 8052911324071ull};
+        std::vector<uint64_t> ple_vocab(strata::kernels::PLE_N_HEADS, PLE_VOCAB_PER_HEAD);
+        std::vector<uint64_t> ple_off(strata::kernels::PLE_N_HEADS);
+        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) ple_off[(size_t) h] = (uint64_t) h * PLE_VOCAB_PER_HEAD;
+
+        std::vector<m10b_synth::GgufEntry> e1, e2;
+        uint64_t seed = 0x31400001ull;
+        auto add1 = [&](const std::string& name, m10b_synth::QTensor qt) { e1.push_back({name, std::move(qt)}); };
+
+        add1("token_embd.weight", m10b_synth::make_q8_0(N, NV, seed++, 0.35f));
+        add1("output.weight", m10b_synth::make_q8_0(N, NV, seed++, 0.15f));
+        add1("output_hc_norm.weight", m10b_synth::make_f32({(uint64_t) HCDIM}, seed++, 0.8f, 1.2f));
+        {
+            auto ohd = m10b_synth::make_q8_0(HCDIM, LR, seed++, 0.04f);
+            auto ohu = m10b_synth::make_q8_0(LR, HCDIM, seed++, 0.04f);
+            if (merged_unsloth) {
+                add1("output_hc_down.weight", std::move(ohd));
+                add1("output_hc_up.weight", std::move(ohu));
+            } else {
+                add1("output_hc_down.weight", make_f32_from_vec({(uint64_t) HCDIM, (uint64_t) LR}, ohd.f32));
+                add1("output_hc_up.weight", make_f32_from_vec({(uint64_t) LR, (uint64_t) HCDIM}, ohu.f32));
+            }
+        }
+
+        for (int64_t l = 0; l < NL; ++l) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            for (const char* hp : {"hc_attn_", "hc_ffn_"}) {
+                add1(bp + hp + "norm.weight", m10b_synth::make_f32({(uint64_t) HCDIM}, seed++, 0.8f, 1.2f));
+                auto dn = m10b_synth::make_q8_0(HCDIM, LR, seed++, 0.04f);
+                auto inj = m10b_synth::make_q8_0(HCDIM, HC, seed++, 0.04f);
+                auto up = m10b_synth::make_q8_0(LR, HCDIM, seed++, 0.04f);
+                if (merged_unsloth) {
+                    add1(bp + hp + "down_inject.weight", concat_ne1(dn, inj));
+                    add1(bp + hp + "up.weight", std::move(up));
+                } else {
+                    add1(bp + hp + "down.weight", make_f32_from_vec({(uint64_t) HCDIM, (uint64_t) LR}, dn.f32));
+                    add1(bp + hp + "inject.weight", make_f32_from_vec({(uint64_t) HCDIM, (uint64_t) HC}, inj.f32));
+                    add1(bp + hp + "up.weight", make_f32_from_vec({(uint64_t) LR, (uint64_t) HCDIM}, up.f32));
+                }
+            }
+            if (l == 1) {
+                // PLE layer 1 tensors: test quantized Q4_K (dequant -> BF16) OR Q8_0 (native key), plus quantized Q8_0 value!
+                m10b_synth::QTensor pk = ple_key_q8_native
+                    ? m10b_synth::make_q8_0(N, HCDIM, seed++, 0.03f)
+                    : [&] {
+                          auto q4 = m10b_synth::make_q4_k(N, HCDIM, 1, seed++, 0.03f);
+                          q4.shape = {(uint64_t) N, (uint64_t) HCDIM};
+                          return q4;
+                      }();
+                auto pv = m10b_synth::make_q8_0(N, N, seed++, 0.03f);
+                if (merged_unsloth) {
+                    add1(bp + "ple_key.weight", std::move(pk));
+                    add1(bp + "ple_value.weight", std::move(pv));
+                } else {
+                    if (ple_key_q8_native) add1(bp + "ple_key.weight", std::move(pk));
+                    else add1(bp + "ple_key.weight", make_f32_from_vec({(uint64_t) N, (uint64_t) HCDIM}, pk.f32));
+                    add1(bp + "ple_value.weight", make_f32_from_vec({(uint64_t) N, (uint64_t) N}, pv.f32));
+                }
+                add1(bp + "ple_norm_key.weight", m10b_synth::make_f32({(uint64_t) HCDIM}, seed++, 0.8f, 1.2f));
+                add1(bp + "ple_norm_query.weight", m10b_synth::make_f32({(uint64_t) HCDIM}, seed++, 0.8f, 1.2f));
+                add1(bp + "ple_norm_conv.weight", m10b_synth::make_f32({(uint64_t) HCDIM}, seed++, 0.8f, 1.2f));
+                add1(bp + "ple_conv1d.weight", make_f16({(uint64_t) strata::kernels::PLE_CONV_KERNEL, (uint64_t) HCDIM},
+                                                        seed++, -0.15f, 0.15f));
+            }
+            const bool qsa = ((l + 1) % 4 == 0);
+            if (!qsa) {
+                auto qkv = m10b_synth::make_q8_0(N, C, seed++, 0.025f);
+                auto gate = m10b_synth::make_q8_0(N, ZV, seed++, 0.03f);
+                if (merged_unsloth) {
+                    add1(bp + "attn_qkv_gate.weight", concat_ne1(qkv, gate));
+                } else {
+                    add1(bp + "attn_qkv.weight", std::move(qkv));
+                    add1(bp + "attn_gate.weight", std::move(gate));
+                }
+                add1(bp + "ssm_out.weight", m10b_synth::make_q8_0(ZV, N, seed++, 0.025f));
+                // Note llama.cpp order: rows [0..HV-1] = ssm_beta, rows [HV..2*HV-1] = ssm_alpha!
+                auto beta = m10b_synth::make_q8_0(N, HV, seed++, 0.025f);
+                auto alpha = m10b_synth::make_q8_0(N, HV, seed++, 0.025f);
+                if (merged_unsloth) {
+                    add1(bp + "ssm_beta_alpha.weight", concat_ne1(beta, alpha));
+                } else {
+                    add1(bp + "ssm_beta.weight", make_f32_from_vec({(uint64_t) N, (uint64_t) HV}, beta.f32));
+                    add1(bp + "ssm_alpha.weight", make_f32_from_vec({(uint64_t) N, (uint64_t) HV}, alpha.f32));
+                }
+                add1(bp + "ssm_conv1d.weight", m10b_synth::make_f32({(uint64_t) DCONV, (uint64_t) C}, seed++, -0.25f, 0.25f));
+                add1(bp + "ssm_norm.weight", m10b_synth::make_f32({(uint64_t) S}, seed++, 0.8f, 1.2f));
+                add1(bp + "ssm_dt.bias", m10b_synth::make_f32({(uint64_t) HV}, seed++, -0.5f, 0.5f));
+                add1(bp + "ssm_a", m10b_synth::make_f32({(uint64_t) HV}, seed++, -0.6f, -0.1f));
+            } else {
+                add1(bp + "attn_q.weight", m10b_synth::make_q8_0(N, NH * 2 * HD, seed++, 0.025f));
+                add1(bp + "attn_k.weight", m10b_synth::make_q8_0(N, NKV * HD, seed++, 0.025f));
+                add1(bp + "attn_v.weight", m10b_synth::make_q8_0(N, NKV * HD, seed++, 0.025f));
+                add1(bp + "attn_output.weight", m10b_synth::make_q8_0(NH * HD, N, seed++, 0.025f));
+                add1(bp + "attn_q_norm.weight", m10b_synth::make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
+                add1(bp + "attn_k_norm.weight", m10b_synth::make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
+                add1(bp + "indexer.k_proj.weight", m10b_synth::make_f32({(uint64_t) N, 128u}, seed++, -0.025f, 0.025f, true));
+                add1(bp + "indexer.q_proj.weight", m10b_synth::make_f32({(uint64_t) N, 512u}, seed++, -0.025f, 0.025f, true));
+                add1(bp + "indexer.k_norm.weight", m10b_synth::make_f32({128u}, seed++, 0.8f, 1.2f));
+                add1(bp + "indexer.q_norm.weight", m10b_synth::make_f32({128u}, seed++, 0.8f, 1.2f));
+            }
+            add1(bp + "ffn_gate_inp.weight", m10b_synth::make_f32({(uint64_t) N, (uint64_t) NE}, seed++, -0.025f, 0.025f, true));
+            add1(bp + "ffn_gate_inp_shexp.weight", m10b_synth::make_f32({(uint64_t) N}, seed++, -0.025f, 0.025f, true));
+            add1(bp + "ffn_gate_shexp.weight", m10b_synth::make_q8_0(N, NFF_SH, seed++, 0.025f));
+            add1(bp + "ffn_up_shexp.weight", m10b_synth::make_q8_0(N, NFF_SH, seed++, 0.025f));
+            add1(bp + "ffn_down_shexp.weight", m10b_synth::make_q8_0(NFF_SH, N, seed++, 0.025f));
+            if ((l & 1) == 0) {
+                add1(bp + "ffn_gate_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.025f));
+                add1(bp + "ffn_up_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.025f));
+                add1(bp + "ffn_down_exps.weight", m10b_synth::make_q5_k(NFF, N, NE, seed++, 0.025f));
+            } else {
+                add1(bp + "ffn_gate_exps.weight", m10b_synth::make_q5_k(N, NFF, NE, seed++, 0.025f));
+                add1(bp + "ffn_up_exps.weight", m10b_synth::make_q5_k(N, NFF, NE, seed++, 0.025f));
+                add1(bp + "ffn_down_exps.weight", m10b_synth::make_q6_k(NFF, N, NE, seed++, 0.025f));
+            }
+        }
+
+        // Trailing dummy MTP layer blk.4.* (must be skipped completely by ModelCore/WeightTable/NativeDense!)
+        {
+            const std::string mp = "blk.4.";
+            add1(mp + "nextn.eh_proj.weight", m10b_synth::make_q8_0(2 * N, N, seed++, 0.01f));
+            add1(mp + "nextn.enorm.weight", m10b_synth::make_f32({(uint64_t) N}, seed++, 0.9f, 1.1f));
+            add1(mp + "hc_attn_down_inject.weight", m10b_synth::make_q8_0(HCDIM, LR + HC, seed++, 0.01f));
+            add1(mp + "ffn_gate_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.01f));
+            add1(mp + "ffn_up_exps.weight", m10b_synth::make_q4_k(N, NFF, NE, seed++, 0.01f));
+            add1(mp + "ffn_down_exps.weight", m10b_synth::make_q5_k(NFF, N, NE, seed++, 0.01f));
+        }
+
+        // Shard 2 holds ONLY per_layer_token_embd.weight [128, 256] IQ4_NL (matching Unsloth Qwen4-35B-A3B shard 2).
+        e2.push_back({"per_layer_token_embd.weight", make_ple_iq4nl(PLE_HD, PLE_ROWS, 0x99887766ull)});
+        const uint32_t total_tensors = (uint32_t) (e1.size() + e2.size());
+
+        std::vector<m10b_synth::GgufKv> kvs1 = {
+            {"general.alignment", 4u, 32u, 0.0f, "", 0u, {}},
+            {"general.architecture", 8u, 0u, 0.0f, "qwen4exp", 0u, {}},
+            {"split.no", 4u, 0u, 0.0f, "", 0u, {}},
+            {"split.count", 4u, 2u, 0.0f, "", 0u, {}},
+            {"split.tensors.count", 4u, total_tensors, 0.0f, "", 0u, {}},
+            {pfx + "block_count", 4u, (uint32_t) (NL + 1), 0.0f, "", 0u, {}},
+            {pfx + "nextn_predict_layers", 4u, 1u, 0.0f, "", 0u, {}},
+            {pfx + "embedding_length", 4u, (uint32_t) N, 0.0f, "", 0u, {}},
+            {pfx + "expert_feed_forward_length", 4u, (uint32_t) NFF, 0.0f, "", 0u, {}},
+            {pfx + "expert_shared_feed_forward_length", 4u, (uint32_t) NFF_SH, 0.0f, "", 0u, {}},
+            {pfx + "expert_count", 4u, (uint32_t) NE, 0.0f, "", 0u, {}},
+            {pfx + "expert_used_count", 4u, (uint32_t) K, 0.0f, "", 0u, {}},
+            {pfx + "attention.head_count", 4u, (uint32_t) NH, 0.0f, "", 0u, {}},
+            {pfx + "attention.head_count_kv", 4u, (uint32_t) NKV, 0.0f, "", 0u, {}},
+            {pfx + "attention.key_length", 4u, (uint32_t) HD, 0.0f, "", 0u, {}},
+            {pfx + "attention.value_length", 4u, (uint32_t) HD, 0.0f, "", 0u, {}},
+            {pfx + "attention.layer_norm_rms_epsilon", 6u, 0u, 1e-6f, "", 0u, {}},
+            {pfx + "rope.dimension_count", 4u, (uint32_t) NROT, 0.0f, "", 0u, {}},
+            {pfx + "rope.freq_base", 6u, 0u, 10000000.0f, "", 0u, {}},
+            {pfx + "full_attention_interval", 4u, 4u, 0.0f, "", 0u, {}},
+            {pfx + "ssm.conv_kernel", 4u, (uint32_t) DCONV, 0.0f, "", 0u, {}},
+            {pfx + "ssm.state_size", 4u, (uint32_t) S, 0.0f, "", 0u, {}},
+            {pfx + "ssm.group_count", 4u, (uint32_t) HK, 0.0f, "", 0u, {}},
+            {pfx + "ssm.time_step_rank", 4u, (uint32_t) HV, 0.0f, "", 0u, {}},
+            {pfx + "ssm.inner_size", 4u, (uint32_t) ZV, 0.0f, "", 0u, {}},
+            {pfx + "hyper_connection.count", 4u, (uint32_t) HC, 0.0f, "", 0u, {}},
+            {pfx + "hyper_connection.low_rank", 4u, (uint32_t) LR, 0.0f, "", 0u, {}},
+            {pfx + "attention.indexer.head_count", 4u, 4u, 0.0f, "", 0u, {}},
+            {pfx + "attention.indexer.key_length", 4u, 128u, 0.0f, "", 0u, {}},
+            {pfx + "attention.indexer.top_k", 4u, 2048u, 0.0f, "", 0u, {}},
+            {pfx + "attention.compress_ratios", 9u, 0u, 0.0f, "", 4u, cr},
+            {pfx + "ple.layer_multipliers", 9u, 0u, 0.0f, "", 10u, ple_mult},
+            {pfx + "ple.head_vocab_sizes", 9u, 0u, 0.0f, "", 10u, ple_vocab},
+            {pfx + "ple.head_offsets", 9u, 0u, 0.0f, "", 10u, ple_off},
+        };
+        std::vector<m10b_synth::GgufKv> kvs2 = {
+            {"general.alignment", 4u, 32u, 0.0f, "", 0u, {}},
+            {"split.no", 4u, 1u, 0.0f, "", 0u, {}},
+            {"split.count", 4u, 2u, 0.0f, "", 0u, {}},
+            {"split.tensors.count", 4u, total_tensors, 0.0f, "", 0u, {}},
+        };
+        return m10b_synth::write_synth_gguf(out_s1, kvs1, e1) && m10b_synth::write_synth_gguf(out_s2, kvs2, e2);
+    };
+
+    std::filesystem::path u_s1, u_s2, r_s1, r_s2, q8_s1, q8_s2;
+    CHECK(build_qwen4_2shard("qwen4_unsloth", true, false, u_s1, u_s2), "build Unsloth 2-shard GGUF");
+    CHECK(build_qwen4_2shard("qwen4_presplit", false, false, r_s1, r_s2), "build pre-split 2-shard GGUF");
+    CHECK(build_qwen4_2shard("qwen4_q8ple", true, true, q8_s1, q8_s2), "build Unsloth Q8_0 ple_key 2-shard GGUF");
+
+    struct RunResult {
+        std::vector<float> pf_logits;
+        std::vector<std::vector<float>> dec_logits;
+        std::vector<int32_t> spec_toks;
+        std::vector<int32_t> ref_toks;
+    };
+
+    auto run_2shard = [&](const std::filesystem::path& entry_shard, const char* tag, bool run_spec,
+                          RunResult& out) {
+        // Test automatic multi-shard + PLE shard discovery from a single passed shard path!
+        const std::vector<std::string> discovered = strata::gguf_split_paths(entry_shard.string());
+        CHECK(discovered.size() == 2, "%s: expected 2 discovered shards, got %zu", tag, discovered.size());
+        std::string ple_shard;
+        for (const std::string& sp : discovered) {
+            strata::GgufFile sf(sp);
+            if (sf.find("per_layer_token_embd.weight") != nullptr) { ple_shard = sp; break; }
+        }
+        CHECK(!ple_shard.empty(), "%s: auto-PLE discovery failed", tag);
+
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {entry_shard.string()};  // single shard -> ModelCore discovers both shards!
+        mcfg.threads = 4;
+        mcfg.include_ple_key = true;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+        CHECK(mc.open(mcfg, err), "%s: ModelCore::open: %s", tag, err.c_str());
+        if (!mc.loaded()) return;
+
+        const auto& g = mc.geometry();
+        CHECK(g.n_layers == 4 && g.n_mtp_layers == 1 && g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256,
+              "%s: unexpected geometry", tag);
+        // Trailing MTP blk.4.* must NOT be in WeightTable; virtual split entries MUST exist!
+        CHECK(mc.weights().find("blk.4.nextn.eh_proj.weight") == nullptr &&
+              mc.weights().find("blk.4.hc_attn_down.weight") == nullptr,
+              "%s: MTP blk.4.* leaked into WeightTable", tag);
+        const auto* rqkv = mc.weights().find("blk.0.attn_qkv.weight");
+        const auto* rgate = mc.weights().find("blk.0.attn_gate.weight");
+        const auto* rdn = mc.weights().find("blk.0.hc_attn_down.weight");
+        const auto* rinj = mc.weights().find("blk.0.hc_attn_inject.weight");
+        const auto* rbeta = mc.weights().find("blk.0.ssm_beta.weight");
+        const auto* ralpha = mc.weights().find("blk.0.ssm_alpha.weight");
+        CHECK(rqkv && rqkv->native_data && rqkv->ne0 == N && rqkv->ne1 == C &&
+              rgate && rgate->native_data && rgate->ne0 == N && rgate->ne1 == ZV &&
+              rdn && rdn->data && rdn->kind == strata::core::WeightKind::Bf16InF32 && rdn->ne1 == LR &&
+              rinj && rinj->data && rinj->kind == strata::core::WeightKind::Bf16InF32 && rinj->ne1 == HC &&
+              rbeta && rbeta->data && rbeta->kind == strata::core::WeightKind::Bf16InF32 && rbeta->ne1 == HV &&
+              ralpha && ralpha->data && ralpha->kind == strata::core::WeightKind::Bf16InF32 && ralpha->ne1 == HV,
+              "%s: virtual split WeightRefs missing or malformed", tag);
+
+        VramPool pool;
+        CHECK(pool.open(128ll << 20, 0, err), "%s: VramPool::open: %s", tag, err.c_str());
+        const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+        CHECK(err.empty(), "%s: KvPageGeometry: %s", tag, err.c_str());
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 64, err), "%s: PagedKvPool::open: %s", tag, err.c_str());
+        StreamStatePool states;
+        CHECK(states.open(g, pool, err, true), "%s: StreamStatePool::open: %s", tag, err.c_str());
+        BasinKvHostArena basin;
+        CHECK(basin.open(geo, 16ll << 20, err, true), "%s: BasinKV::open: %s", tag, err.c_str());
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.max_cells = 512;
+        hcfg.gdn_bf16 = true;
+        hcfg.use_hits = false;
+        hcfg.pool_threads = 4;
+        hcfg.native_gguf = discovered[0];
+        hcfg.ple_gguf = ple_shard;
+        CHECK(hook.open(mc, kv, states, hcfg, err), "%s: CompositionHook::open: %s", tag, err.c_str());
+        CHECK(hook.ple_table() != nullptr && hook.ple_table()->is_open() &&
+              hook.ple_table()->head_dim() == 128 && hook.ple_table()->rows() == PLE_ROWS,
+              "%s: PleTable runtime head_dim=%d rows=%llu", tag,
+              hook.ple_table() ? hook.ple_table()->head_dim() : -1,
+              (unsigned long long) (hook.ple_table() ? hook.ple_table()->rows() : 0ull));
+        hook.set_basin_kv(&basin);
+
+        WideBatchExecutor ex;
+        std::vector<LayerHook*> hooks((size_t) g.n_layers, &hook);
+        CHECK(ex.open((int) g.n_layers, hooks, err), "%s: WideBatchExecutor::open: %s", tag, err.c_str());
+        hook.set_exec_stream(ex.stream());
+
+        // 1) BulkPrefillPass (70 tokens > 64-token page boundary) with active head_dim=128 PLE!
+        std::vector<int32_t> long_toks(70);
+        for (size_t i = 0; i < long_toks.size(); ++i) long_toks[i] = (int32_t) ((i * 29 + 7) % NV);
+        std::vector<PageId> pf_pages;
+        for (int64_t lp = 0; lp < 2; ++lp)
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) pf_pages.push_back(kv.alloc_page((int) qi));
+        CHECK(hook.bind_stream(1, pf_pages, err), "%s: bind_stream(1): %s", tag, err.c_str());
+        CHECK(hook.bulk_open(128, err), "%s: bulk_open: %s", tag, err.c_str());
+        struct Cb { int64_t nv; std::vector<float> lg; bool ok = false; } cb{NV, std::vector<float>((size_t) NV, 0.0f), false};
+        auto on_lg = [](void* ctx, int64_t, const float* lg) {
+            Cb* c = (Cb*) ctx;
+            cudaMemcpy(c->lg.data(), lg, (size_t) c->nv * 4, cudaMemcpyDeviceToHost);
+            c->ok = true;
+        };
+        CHECK(hook.bulk_prefill(1, long_toks.data(), (int64_t) long_toks.size(), 0, ex.stream(), err, 0, on_lg, &cb),
+              "%s: bulk_prefill: %s", tag, err.c_str());
+        CHECK(cb.ok, "%s: bulk_prefill callback", tag);
+        out.pf_logits = cb.lg;
+        CHECK(hook.bulk_close(ex.stream(), err), "%s: bulk_close: %s", tag, err.c_str());
+
+        // 2) Continue with 6 autoregressive decode steps on stream 1 (exercises CompositionHook PLE decode + history advance!)
+        int64_t pos = (int64_t) long_toks.size();
+        int32_t tok = m10b_synth::argmax_f(out.pf_logits);
+        for (int step = 0; step < 6; ++step) {
+            if (pos % geo.page_tokens == 0) {
+                for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) pf_pages.push_back(kv.alloc_page((int) qi));
+                CHECK(hook.update_pages(1, pf_pages, err, ex.stream()), "%s: update_pages: %s", tag, err.c_str());
+            }
+            CompositionHook::WindowRow wr{};
+            wr.stream_id = 1; wr.token = tok; wr.pos = pos; wr.first = false; wr.need_logits = true;
+            StepRow sr{}; sr.stream_id = 1; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+            StepBatch batch; batch.rows = {sr};
+            WideBatchExecutor::Stats st;
+            CHECK(hook.begin_window({wr}, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                  hook.finish_window({wr}, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                  "%s: decode step %d: %s", tag, step, err.c_str());
+            std::vector<float> lg((size_t) NV);
+            CHECK(cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "%s: decode D2H", tag);
+            for (float v : lg) { CHECK(std::isfinite(v), "%s: non-finite decode logit", tag); break; }
+            out.dec_logits.push_back(lg);
+            tok = m10b_synth::argmax_f(lg);
+            ++pos;
+        }
+        hook.unbind_stream(1);
+        for (PageId p : pf_pages) kv.release_page(p);
+        pf_pages.clear();
+
+        // 3) NgramSuffixAdapter speculative verify + rollback with active head_dim=128 PLE (exercises ple_norm_snap_ + ple_history_advance(..., 8192)!)
+        if (run_spec) {
+            auto ensure_p = [&](int64_t sid, int64_t at_pos, std::vector<PageId>& ps) {
+                const int64_t lp = at_pos / geo.page_tokens;
+                if ((int64_t) ps.size() < (lp + 1) * geo.n_qsa_layers) {
+                    while ((int64_t) ps.size() < (lp + 1) * geo.n_qsa_layers)
+                        ps.push_back(kv.alloc_page((int) (ps.size() % geo.n_qsa_layers)));
+                    CHECK(hook.update_pages(sid, ps, err, ex.stream()), "%s: spec update_pages: %s", tag, err.c_str());
+                }
+            };
+            auto step_one = [&](int64_t sid, int32_t tk, int64_t at_pos, std::vector<PageId>& ps, std::vector<float>& lg) {
+                ensure_p(sid, at_pos, ps);
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = sid; wr.token = tk; wr.pos = at_pos; wr.first = (at_pos == 0); wr.need_logits = true;
+                StepRow sr{}; sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = at_pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window({wr}, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                      hook.finish_window({wr}, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                      "%s: step_one: %s", tag, err.c_str());
+                lg.resize((size_t) NV);
+                CHECK(cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "%s: step_one D2H", tag);
+            };
+            const std::vector<int32_t> prompt = {5, 11, 17, 23, 29, 31, 5, 11, 17, 23};
+            // Reference T=1 greedy run on stream 2
+            std::vector<PageId> p2;
+            CHECK(hook.bind_stream(2, {}, err), "%s: bind(2): %s", tag, err.c_str());
+            std::vector<float> cur_lg;
+            for (size_t i = 0; i < prompt.size(); ++i) step_one(2, prompt[i], (int64_t) i, p2, cur_lg);
+            int32_t r_anc = m10b_synth::argmax_f(cur_lg);
+            out.ref_toks.push_back(r_anc);
+            for (int k = 1; k < 10; ++k) {
+                step_one(2, r_anc, (int64_t) prompt.size() + k - 1, p2, cur_lg);
+                r_anc = m10b_synth::argmax_f(cur_lg);
+                out.ref_toks.push_back(r_anc);
+            }
+            hook.unbind_stream(2);
+            for (PageId p : p2) kv.release_page(p);
+
+            // Speculative NgramSuffixAdapter run on stream 3 (forces draft match on repeated [5,11,17,23] + rollback!)
+            hydragen::register_builtin_drafters();
+            auto ng = hydragen::DrafterRegistry::instance().create("ngram");
+            CHECK(ng != nullptr, "%s: create ngram drafter", tag);
+            hydragen::DrafterOpenConfig dop{};
+            dop.max_draft = 4;
+            CHECK(ng->open(dop, err) && ng->vram_bytes() == 0, "%s: ngram open: %s", tag, err.c_str());
+            std::vector<PageId> p3;
+            CHECK(hook.bind_stream(3, {}, err), "%s: bind(3): %s", tag, err.c_str());
+            CHECK(ng->bind_stream(3, err), "%s: ng bind_stream: %s", tag, err.c_str());
+            ng->begin_turn(3, prompt.data(), (int64_t) prompt.size(), 0);
+            for (size_t i = 0; i < prompt.size(); ++i) step_one(3, prompt[i], (int64_t) i, p3, cur_lg);
+            int64_t sp_pos = (int64_t) prompt.size();
+            int32_t sp_anc = m10b_synth::argmax_f(cur_lg);
+            out.spec_toks.push_back(sp_anc);
+            int64_t spec_wins = 0;
+            while ((int) out.spec_toks.size() < 10) {
+                hydragen::DraftLaunchInput in{};
+                in.pos0 = sp_pos; in.anchor_token = sp_anc; in.max_draft = 4;
+                CHECK(ng->draft_launch(3, in, err), "%s: draft_launch", tag);
+                int32_t dids[8] = {}; float dprobs[8] = {};
+                int64_t nd = ng->draft_finish(3, dids, dprobs, 8, err);
+                // Force at least one speculative verify window (with intentional rollback) on step 0 if ngram didn't hit.
+                if (nd == 0 && spec_wins == 0) { dids[0] = 29; dids[1] = 31; dids[2] = 5; nd = 3; }
+                const int kd = (int) std::min<int64_t>(nd, 10 - (int64_t) out.spec_toks.size());
+                if (kd < 1) {
+                    step_one(3, sp_anc, sp_pos, p3, cur_lg);
+                    ++sp_pos;
+                    sp_anc = m10b_synth::argmax_f(cur_lg);
+                    ng->on_commit_rollback(3, 0, 0, &sp_anc, 1, sp_pos, 0);
+                    out.spec_toks.push_back(sp_anc);
+                } else {
+                    ++spec_wins;
+                    ensure_p(3, sp_pos, p3);
+                    std::vector<int32_t> run = {sp_anc};
+                    for (int j = 0; j < kd; ++j) run.push_back(dids[j]);
+                    std::vector<CompositionHook::WindowRow> wrows;
+                    for (size_t j = 0; j < run.size(); ++j) {
+                        CompositionHook::WindowRow wr{};
+                        wr.stream_id = 3; wr.token = run[j]; wr.pos = sp_pos + (int64_t) j;
+                        wr.first = false; wr.need_logits = true; wr.speculative = true;
+                        wrows.push_back(wr);
+                    }
+                    StepRow sr{}; sr.stream_id = 3; sr.tokens = (int64_t) run.size(); sr.prefix_cells = sp_pos; sr.decode = true;
+                    StepBatch batch; batch.rows = {sr};
+                    WideBatchExecutor::Stats st;
+                    CHECK(hook.begin_window(wrows, ex.stream(), err) && ex.run(batch, StreamDeviceTable{}, st, err) &&
+                          hook.finish_window(wrows, ex.stream(), err) && cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                          "%s: spec verify: %s", tag, err.c_str());
+                    std::vector<int32_t> emitted;
+                    int n_keep = kd + 1;
+                    for (int j = 0; j <= kd; ++j) {
+                        std::vector<float> lg((size_t) NV);
+                        CHECK(cudaMemcpy(lg.data(), hook.logits_row((size_t) j), (size_t) NV * 4,
+                                         cudaMemcpyDeviceToHost) == cudaSuccess, "%s: spec D2H", tag);
+                        const int32_t t = m10b_synth::argmax_f(lg);
+                        emitted.push_back(t);
+                        n_keep = j + 1;
+                        if (j < kd && t != dids[j]) break;
+                        if ((int) out.spec_toks.size() + (int) emitted.size() >= 10) break;
+                    }
+                    CHECK(hook.commit_speculative(3, n_keep, ex.stream(), err) &&
+                          cudaStreamSynchronize(ex.stream()) == cudaSuccess,
+                          "%s: commit_speculative: %s", tag, err.c_str());
+                    ng->on_commit_rollback(3, kd, n_keep - 1, emitted.data(), (int64_t) emitted.size(), sp_pos + 1, 0);
+                    sp_pos += n_keep;
+                    for (int j = 0; j < n_keep; ++j) out.spec_toks.push_back(emitted[(size_t) j]);
+                    sp_anc = emitted.back();
+                }
+            }
+            CHECK(spec_wins >= 1, "%s: expected >=1 speculative verify window", tag);
+            CHECK(out.spec_toks == out.ref_toks, "%s: NgramSuffixAdapter speculative tokens diverged from T=1", tag);
+            ng->unbind_stream(3);
+            hook.unbind_stream(3);
+            for (PageId p : p3) kv.release_page(p);
+        }
+
+        // Strict leak audit across all 4 pools!
+        ex.close();
+        hook.close();
+        CHECK(basin.close() == 0, "%s: BasinKV leaks", tag);
+        CHECK(states.close() == 0, "%s: StreamStatePool leaks", tag);
+        CHECK(kv.close() == 0, "%s: PagedKvPool leaks", tag);
+        CHECK(pool.close() == 0, "%s: VramPool leaks", tag);
+        mc.close();
+    };
+
+    RunResult r_unsloth, r_presplit, r_shard2, r_q8ple;
+    run_2shard(u_s1, "unsloth_s1", true, r_unsloth);
+    run_2shard(r_s1, "presplit_s1", false, r_presplit);
+    // Passing shard 2 directly must auto-discover shard 1 + produce identical logits!
+    run_2shard(u_s2, "unsloth_s2", false, r_shard2);
+    // Q8_0 native ple_key path (UD-Q4_K_XL posture) with head_dim=128 PLE + runtime 2048x4 dims!
+    run_2shard(q8_s1, "unsloth_q8ple", true, r_q8ple);
+
+    float pf_max = 0.0f, dec_max = 0.0f, s2_max = 0.0f;
+    CHECK(r_unsloth.pf_logits.size() == r_presplit.pf_logits.size() && !r_unsloth.pf_logits.empty(),
+          "pf_logits size mismatch");
+    for (size_t i = 0; i < r_unsloth.pf_logits.size(); ++i) {
+        pf_max = std::max(pf_max, std::fabs(r_unsloth.pf_logits[i] - r_presplit.pf_logits[i]));
+        s2_max = std::max(s2_max, std::fabs(r_unsloth.pf_logits[i] - r_shard2.pf_logits[i]));
+    }
+    CHECK(r_unsloth.dec_logits.size() == r_presplit.dec_logits.size() && r_unsloth.dec_logits.size() == 6,
+          "dec_logits count mismatch");
+    for (size_t t = 0; t < r_unsloth.dec_logits.size(); ++t)
+        for (size_t i = 0; i < r_unsloth.dec_logits[t].size(); ++i)
+            dec_max = std::max(dec_max, std::fabs(r_unsloth.dec_logits[t][i] - r_presplit.dec_logits[t][i]));
+
+    CHECK(pf_max == 0.0f, "Unsloth merged vs pre-split BulkPrefillPass max_abs_diff=%.6e (want 0.000e+00)", pf_max);
+    CHECK(dec_max == 0.0f, "Unsloth merged vs pre-split CompositionHook decode max_abs_diff=%.6e (want 0.000e+00)", dec_max);
+    CHECK(s2_max == 0.0f, "Shard-2 entry vs Shard-1 entry max_abs_diff=%.6e (want 0.000e+00)", s2_max);
+    OK("v0.3.1: published 2-shard Qwen4-35B-A3B direct-GGUF (MTP=1, len-41 compress_ratios, merged+quantized tensors, head_dim=128 PLE, runtime 2048x4 dims, Q4_K/Q8_0 ple_key, NgramSuffixAdapter, 0.000e+00 bit-exact, 0 leaks) verified");
+}
+
 int unit_tests() {
     setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
@@ -8073,6 +8705,7 @@ int unit_tests() {
     test_m11_spec_adapter();
     test_m12_loop_lora();
     test_v030_hybrid_and_basinkv();
+    test_v031_qwen4_direct_gguf();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
