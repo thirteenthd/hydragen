@@ -38,6 +38,7 @@
 #include "hydragen/step_executor.hpp"
 #include "hydragen/vram_pool.hpp"
 
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -4851,7 +4852,12 @@ int main(int argc, char** argv) {
     if (o.pack_dir.empty() && o.ple_gguf.empty()) {
         try {
             mc.native_shards = strata::gguf_split_paths(o.native_gguf);
-            if (mc.native_shards.size() > 1) o.ple_gguf = mc.native_shards.back();
+            // M10-B2: only auto-bind last shard as PLE if the shard actually carries per_layer_token_embd.weight
+            // (a multi-shard qwen35moe GGUF has no PLE table!).
+            if (mc.native_shards.size() > 1) {
+                strata::GgufFile last_f(mc.native_shards.back());
+                if (last_f.find("per_layer_token_embd.weight") != nullptr) o.ple_gguf = mc.native_shards.back();
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "ERR shard discovery: %s\n", e.what());
             return 3;
@@ -5080,7 +5086,7 @@ int main(int argc, char** argv) {
     // byte-identical transcripts at ON (the §344 SPEC_GRAPH precedent); =0 cleanly reverts to the shipped
     // full-row D2D + pageable D2H + CPU sample_row path in the same binary.
     hc.gpu_topk = env_bool("HG_GPU_TOPK", true);
-    hc.ple_gguf = o.ple_gguf;
+    hc.ple_gguf = E.rg.has_ple ? o.ple_gguf : std::string();
     hc.native_gguf = o.native_gguf;
     // §446 (M6-Win3): the owning pool's hybrid-core placement.  Precedence CLI --pool-affinity (validated
     // at parse) > env HG_POOL_AFFINITY > default auto.  An unparseable ENV value warns and falls back to
@@ -5263,7 +5269,7 @@ int main(int argc, char** argv) {
         bc.shared_pool = E.hook.expert_pool();
         bc.shared_rope_cos = const_cast<float*>(E.hook.rope_cos());
         bc.shared_rope_sin = const_cast<float*>(E.hook.rope_sin());
-        bc.shared_ple = E.hook.ple_table();
+        bc.shared_ple = E.rg.has_ple ? E.hook.ple_table() : nullptr;
         bc.shared_res_svc = E.hook.residency_service();
         bc.shared_streams = &E.hook.streams_map();
         bc.window_max_t = 4;                 // lane cap: C4 -> 2+2 ... C8 -> 4+4, all inside kGraphMaxT

@@ -53,6 +53,7 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -283,13 +284,14 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
     sk::ple_set_native_postops(true);
 
     sh_ = sc::qsa_shapes(g);
-    if (!sh_.idx_pool_f16) { err = "CompositionHook: the indexer pool did not come up FP16"; return false; }
+    if (g.has_indexer() && !sh_.idx_pool_f16) { err = "CompositionHook: the indexer pool did not come up FP16"; return false; }
 
     // The PLE hash constants and the rope config come from the model file, exactly as the oracle resolves
     // them (generate.cpp:5272-5294): artifact defaults, overridden by the shard's own metadata keys.  Zeroed
     // PleConsts is a divide-by-zero in ngram_rows - the SIGFPE this replaced.
     ple_consts_ = sk::ple_artifact_consts();
     rope_ = sk::rope_scaling();
+    if (g.rope_freq_base > 0.0) rope_.freq_base = g.rope_freq_base;
     if (!cfg_.native_gguf.empty()) {
         try {
             strata::GgufFile mg(cfg_.native_gguf);
@@ -486,13 +488,13 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
         // §366 (350 M5-A): the borrower maps nothing - the owner's PLE shard is the same read-only table, and
         // the ping-pong's issue/collect pair is self-contained per row and runs on one host thread, so two
         // hooks sharing it never interleave inside a row.  close() leaves the borrowed table alone.
-        if (!cfg_.shared_ple->is_open()) {
+        if (model_->runtime_geometry().has_ple && !cfg_.shared_ple->is_open()) {
             err = "CompositionHook: the borrowed PLE table is not open";
             if (owns_pool_) delete pool_;
             pool_ = nullptr;
             return false;
         }
-    } else if (!cfg_.ple_gguf.empty()) {
+    } else if (!cfg_.ple_gguf.empty() && model_->runtime_geometry().has_ple) {
         sk::PleIoOptions pio;   // default: mmap the second shard
         if (!ple_table_.open(cfg_.ple_gguf, err, pio)) {
             err = "CompositionHook: PLE table open: " + err;
@@ -539,12 +541,17 @@ bool CompositionHook::open(ModelCore& model, PagedKvPool& kv, StreamStatePool& s
 // not once per stream - the same law that makes the shipped window graph capturable (fixed addresses).
 bool CompositionHook::alloc_window(std::string& err) {
     const sc::ModelGeometry& g = model_->geometry();
-    const int64_t N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels, ZV = g.ssm_value_dim,
-                  HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads,
-                  ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
+    const bool has_hc = g.has_hyper_connections();
+    const bool has_idx = g.has_indexer();
+    const bool has_ple = model_->runtime_geometry().has_ple;
+    const int64_t N = g.n_embd, HC = g.hc, HC_BUF = has_hc ? HC : 1, K = topk_, C = g.ssm_conv_channels,
+                  ZV = g.ssm_value_dim, HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv,
+                  IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff_shexp;
     MT_ = mt_cap_;   // §366: window_cap_for(cfg_.window_max_t); kWindowMaxT unless a lane asked for less
-    cap_ = sk::qsa_selection_width(sk::kTopkMaxCells, sh_);
-    max_blocks_ = cfg_.max_cells / sh_.idx_block + 2;
+    // M10-B2: dense GQA has no indexer (idx_block==0, idx_top_k==0); cap_=2048 gives 32 bounded-split decode
+    // chunks (~8.5 MiB scratch regardless of 4K..262K context) and avoids div-by-zero on idx_block.
+    cap_ = has_idx ? sk::qsa_selection_width(sk::kTopkMaxCells, sh_) : 2048;
+    max_blocks_ = has_idx ? (cfg_.max_cells / sh_.idx_block + 2) : 0;
     attn_scratch_floats_ = sk::qsa_decode_attn_scratch_floats(cap_, sh_);
     n_vocab_ = g.n_vocab;
     // The Verifier sizes this scratch as max(max(N, ZV), NH*HD) (verify.cpp:957).  On the shipped geometry
@@ -552,45 +559,47 @@ bool CompositionHook::alloc_window(std::string& err) {
     // output is the widest tensor would overflow the window buffer.
     const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
     auto alloc = [&](void** p, size_t floats, int elem, const char* what) {
+        if (floats == 0) { *p = nullptr; return true; }
         if (cudaMalloc(p, floats * (size_t) elem) != cudaSuccess) {
             err = std::string("CompositionHook: the window buffer ") + what + " failed";
             return false;
         }
         return true;
     };
-    if (!alloc((void**) &R_, (size_t) MT_ * HC * N, 4, "R") ||
-        !alloc((void**) &xn_, (size_t) MT_ * HC * N, 4, "xn") ||
+    const size_t hc_dim = has_hc ? (size_t) (HC * N) : 0;
+    if (!alloc((void**) &R_, (size_t) MT_ * HC_BUF * N, 4, "R") ||
+        !alloc((void**) &xn_, has_hc ? (size_t) MT_ * HC * N : 0, 4, "xn") ||
         !alloc((void**) &emb_, (size_t) MT_ * N, 4, "emb") ||
         !alloc((void**) &mixed_, (size_t) MT_ * N, 4, "mixed") ||
         !alloc((void**) &head_mixed_, (size_t) MT_ * N, 4, "head_mixed") ||
         !alloc((void**) &bo_, (size_t) MT_ * N, 4, "bo") ||
         !alloc((void**) &shared_, (size_t) MT_ * N, 4, "shared") ||
-        !alloc((void**) &ple_win_, (size_t) MT_ * N, 4, "ple_win") ||
-        !alloc((void**) &ple_val_win_, (size_t) MT_ * N, 4, "ple_val") ||
-        !alloc((void**) &ple_key_win_, (size_t) MT_ * sk::NG_HC_DIM, 4, "ple_key") ||
-        !alloc((void**) &inj_, (size_t) MT_ * HC, 4, "inj") ||
-        !alloc((void**) &inj2_, (size_t) MT_ * HC, 4, "inj2") ||
-        !alloc((void**) &rs_, (size_t) MT_ * HC, 4, "rs") ||
-        !alloc((void**) &lo_, (size_t) MT_ * g.hc_lr, 4, "lo") ||
+        !alloc((void**) &ple_win_, has_ple ? (size_t) MT_ * N : 0, 4, "ple_win") ||
+        !alloc((void**) &ple_val_win_, has_ple ? (size_t) MT_ * N : 0, 4, "ple_val") ||
+        !alloc((void**) &ple_key_win_, has_ple ? (size_t) MT_ * hc_dim : 0, 4, "ple_key") ||
+        !alloc((void**) &inj_, has_hc ? (size_t) MT_ * HC : 0, 4, "inj") ||
+        !alloc((void**) &inj2_, has_hc ? (size_t) MT_ * HC : 0, 4, "inj2") ||
+        !alloc((void**) &rs_, has_hc ? (size_t) MT_ * HC : 0, 4, "rs") ||
+        !alloc((void**) &lo_, has_hc ? (size_t) MT_ * g.hc_lr : 0, 4, "lo") ||
         !alloc((void**) &tok_dev_, (size_t) MT_, 4, "tok") ||
         !alloc((void**) &step_dev_, (size_t) MT_ * sk::kStepCount, 4, "step") ||
         !alloc((void**) &pos_dev_, (size_t) MT_ * (NH + NKV + IQ), 4, "pos") ||
-        !alloc((void**) &qkv_L_, (size_t) n_gdn_ * MT_ * C, 4, "qkv_L") ||
-        !alloc((void**) &h_L_, (size_t) n_gdn_ * MT_ * C, 4, "h_L") ||
-        !alloc((void**) &gate_L_, (size_t) n_gdn_ * MT_ * HV, 4, "gate_L") ||
-        !alloc((void**) &beta_L_, (size_t) n_gdn_ * MT_ * HV, 4, "beta_L") ||
+        !alloc((void**) &qkv_L_, n_gdn_ > 0 ? (size_t) n_gdn_ * MT_ * C : 0, 4, "qkv_L") ||
+        !alloc((void**) &h_L_, n_gdn_ > 0 ? (size_t) n_gdn_ * MT_ * C : 0, 4, "h_L") ||
+        !alloc((void**) &gate_L_, n_gdn_ > 0 ? (size_t) n_gdn_ * MT_ * HV : 0, 4, "gate_L") ||
+        !alloc((void**) &beta_L_, n_gdn_ > 0 ? (size_t) n_gdn_ * MT_ * HV : 0, 4, "beta_L") ||
         !alloc((void**) &z_, (size_t) MT_ * zmax, 4, "z") ||
         !alloc((void**) &y_, (size_t) MT_ * zmax, 4, "y") ||
-        !alloc((void**) &idx_raw_L_, (size_t) n_qsa_ * MT_ * ID, 4, "idx_raw_L") ||
+        !alloc((void**) &idx_raw_L_, has_idx ? (size_t) n_qsa_ * MT_ * ID : 0, 4, "idx_raw_L") ||
         !alloc((void**) &qfull_, (size_t) MT_ * NH * 2 * HD, 4, "qfull") ||
-        !alloc((void**) &qidx_, (size_t) MT_ * IQ * ID, 4, "qidx") ||
+        !alloc((void**) &qidx_, has_idx ? (size_t) MT_ * IQ * ID : 0, 4, "qidx") ||
         !alloc((void**) &qcur_, (size_t) MT_ * NH * HD, 4, "qcur") ||
         !alloc((void**) &attn_, (size_t) MT_ * NH * HD, 4, "attn") ||
         !alloc((void**) &attn32_, (size_t) MT_ * NH * HD, 4, "attn32") ||
         !alloc((void**) &kcur_, (size_t) MT_ * NKV * HD, 4, "kcur") ||
         !alloc((void**) &vcur_, (size_t) MT_ * NKV * HD, 4, "vcur") ||
-        !alloc((void**) &scores_, (size_t) MT_ * max_blocks_, 4, "scores") ||
-        !alloc((void**) &sel_, (size_t) MT_ * cap_, 4, "sel") ||
+        !alloc((void**) &scores_, has_idx ? (size_t) MT_ * max_blocks_ : 0, 4, "scores") ||
+        !alloc((void**) &sel_, has_idx ? (size_t) MT_ * cap_ : 0, 4, "sel") ||
         !alloc((void**) &attn_scratch_, (size_t) MT_ * attn_scratch_floats_, 4, "attn_scratch") ||
         !alloc((void**) &head_logits_, (size_t) MT_ * n_vocab_, 4, "head_logits") ||
         !alloc((void**) &router_logits_, (size_t) MT_ * NE, 4, "router_logits") ||
@@ -600,7 +609,7 @@ bool CompositionHook::alloc_window(std::string& err) {
         !alloc((void**) &sh_up_, (size_t) MT_ * NFF, 4, "sh_up") ||
         !alloc((void**) &sh_g_, (size_t) MT_, 4, "sh_g") ||
         !alloc((void**) &parts_dev_, (size_t) MT_ * K * N, 4, "parts") ||
-        cudaMalloc((void**) &ple_scratch_win_, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4) != cudaSuccess ||
+        (has_ple && cudaMalloc((void**) &ple_scratch_win_, sk::ple_block_scratch_bytes() + hc_dim * 4) != cudaSuccess) ||
         cudaMalloc((void**) &xq_, (size_t) MT_ * (zmax / 32) * 36) != cudaSuccess ||
         cudaMalloc((void**) &xil_, sk::native_q8_1_il_bytes((int) zmax, (int) MT_)) != cudaSuccess ||
         cudaMalloc((void**) &one_dev_, 4) != cudaSuccess) {
@@ -624,7 +633,7 @@ bool CompositionHook::alloc_window(std::string& err) {
         !host_pin((void**) &h_ids_, (size_t) MT_ * K * 4, "h_ids", err) ||
         !host_pin((void**) &h_w_, (size_t) MT_ * K * 4, "h_w", err) ||
         !host_pin((void**) &h_ymiss_, (size_t) MT_ * K * N * 4, "h_ymiss", err) ||
-        !host_pin((void**) &ple_emb_rows_, (size_t) MT_ * sk::NG_N_EMBD * 4, "ple_emb_rows", err)) return false;
+        (has_ple && !host_pin((void**) &ple_emb_rows_, (size_t) MT_ * N * 4, "ple_emb_rows", err))) return false;
     // §346 M4-4A: the GPU Top-64 scratch + mapped pinned output, ONLY with the lever on.  Device scratch is
     // MT_ x 32 x 64 pairs (256 KiB at MT_=16); the output is MT_ x 64 val/id pairs (8 KiB), written by the
     // stage-2 kernel straight into host-addressable pinned memory.
@@ -833,14 +842,14 @@ bool CompositionHook::bind_stream(int64_t stream_id, std::vector<PageId> pages, 
     // directly on it; Mode B (bf16, §308 default) keeps the durable block bf16 and runs the kernels on an fp32
     // scratch slice, swapped around each GDN layer - the toggle changes the STORED precision, not the math.
     const StreamStateBytes sb = StreamStateBytes::for_model(g, cfg_.gdn_bf16);
-    if (cfg_.gdn_bf16) {
+    if (cfg_.gdn_bf16 && n_gdn_ > 0 && sb.state_floats_per_layer > 0) {
         if (cudaMalloc((void**) &c.gdn_state_f32, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4) != cudaSuccess) {
             err = "CompositionHook: the GDN fp32 scratch failed"; free_stream(c); return false;
         }
         cudaMemset(c.gdn_state_f32, 0, (size_t) sb.state_floats_per_layer * (size_t) n_gdn_ * 4);
         c.gdn_state_bf16 = (uint16_t*) c.handle.gdn_state;
     } else {
-        c.gdn_state_f32 = (float*) c.handle.gdn_state;   // the durable block IS fp32
+        c.gdn_state_f32 = (float*) c.handle.gdn_state;   // the durable block IS fp32 (or null when n_gdn_ == 0)
         c.gdn_state_bf16 = nullptr;
     }
 
@@ -1119,7 +1128,7 @@ CompositionHook::DynPtrs CompositionHook::dyn_for(int layer, const StreamCtx& c)
         d.qsa_idx_pooled = st.idx_pooled;
         d.qsa_idx_block_pos = st.idx_block_pos;
         d.qsa_host = (void*) &c.qsa[(size_t) qi].host;
-        d.max_cells = st.max_cells;   // by-value at composition.cpp:1868, so it rides the edit table
+        d.max_cells = g.has_indexer() ? st.max_cells : 0;   // by-value at composition.cpp:1868; 0 when no indexer
     } else {
         int64_t gi = 0;
         for (int64_t l = 0; l < layer; ++l) if (!sc::is_qsa_layer(g, l)) ++gi;
@@ -1403,6 +1412,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
     // tail back and the replay re-runs exactly the kept rows from the raw keys the window already computed.
     // The dense pooled rows the REJECTED rows sealed are left alone: a block row is rewritten when that block
     // seals again, which happens before any reader can address it as sealed.
+    if (g.has_indexer() && sh_.idx_block > 0 && sh_.idx_dim > 0) {
     const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
     const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
     int64_t qi = 0;
@@ -1437,6 +1447,7 @@ bool CompositionHook::commit_speculative(int64_t stream_id, int n_keep, cudaStre
         ++qi;
     }
     if (qi != n_qsa_) { err = "commit_speculative: the QSA layer count moved between the window and the commit"; return false; }
+    }
 
     // ---- the stream's own position ------------------------------------------------------------------
     c.pos_next = c.spec_first + n_keep;
@@ -2552,8 +2563,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
             // window as z_spec_ and never before: MT_ x NG_HC_DIM floats, 16 x 10240 x 4 = 655,360 B = 640 KiB
             // at MT_=16 (320 KiB at MT_=8).  With SPEC OFF neither buffer exists, so the shipped posture's
             // snap VRAM is still exactly 0.
-            if (!ple_norm_snap_) {
-                const int64_t nb = (int64_t) MT_ * sk::NG_HC_DIM * (int64_t) sizeof(float);
+            if (ple_table_.is_open() && !ple_norm_snap_) {
+                const int64_t nb = (int64_t) MT_ * g.hc_dim() * (int64_t) sizeof(float);
                 if (cudaMalloc((void**) &ple_norm_snap_, (size_t) nb) != cudaSuccess) {
                     ple_norm_snap_ = nullptr; ple_norm_snap_bytes_ = 0;
                     err = "begin_window: the speculative normalized-row snapshot could not be allocated";
@@ -2567,16 +2578,18 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
                 err = "begin_window: the PLE history snapshot failed";
                 return false;
             }
-            const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
-            const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
-            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
-                sc::QsaState& sx = c.qsa[(size_t) qi];
-                char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
-                if (cudaMemcpyAsync(snap, sx.idx_tail, (size_t) tb, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
-                    cudaMemcpyAsync(snap + tb, sx.idx_dead, (size_t) db, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
-                    cudaMemcpyAsync(snap + tb + db, sx.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
-                    err = "begin_window: an indexer tail snapshot failed";
-                    return false;
+            if (g.has_indexer() && sh_.idx_block > 0 && sh_.idx_dim > 0) {
+                const int64_t tb = (sh_.idx_block - 1) * sh_.idx_dim * (int64_t) sizeof(float);
+                const int64_t db = sh_.idx_dim * (int64_t) sizeof(float);
+                for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                    sc::QsaState& sx = c.qsa[(size_t) qi];
+                    char* snap = (char*) c.idx_snap + (size_t) qi * (tb + db + (int64_t) sizeof(int32_t));
+                    if (cudaMemcpyAsync(snap, sx.idx_tail, (size_t) tb, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                        cudaMemcpyAsync(snap + tb, sx.idx_dead, (size_t) db, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+                        cudaMemcpyAsync(snap + tb + db, sx.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                        err = "begin_window: an indexer tail snapshot failed";
+                        return false;
+                    }
                 }
             }
             c.spec_first = rows_[t].pos;
@@ -2602,7 +2615,15 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         }
         c.pos_next = r.pos + 1;
         h_tok_[t] = (int32_t) r.token;
-        sk::qsa_step_fill(h_step_ + t * sk::kStepCount, r.pos, sh_);
+        if (sh_.idx_block > 0 && sh_.idx_dim > 0) {
+            sk::qsa_step_fill(h_step_ + t * sk::kStepCount, r.pos, sh_);
+        } else {
+            int32_t* sr = h_step_ + t * sk::kStepCount;
+            sr[sk::kStepPos] = (int32_t) r.pos;
+            sr[sk::kStepNKv] = (int32_t) (r.pos + 1);
+            sr[sk::kStepNBid] = 0;
+            sr[sk::kStepWidth] = (int32_t) (r.pos + 1);
+        }
         for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) t * NH + h] = (int32_t) r.pos;
         // §334-B2 BUG 1: the K block of h_pos_ starts at MT_*NH, not MT_*NKV (the buffer is pinned as
         // MT_*(NH+NKV+IQ) and the uploads below read h_pos_+MT_*NH for pos_k and h_pos_+MT_*(NH+NKV) for the
@@ -2664,8 +2685,8 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         cudaMemcpyAsync(step_dev_, h_step_, (size_t) n * sk::kStepCount * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(pos_dev_, h_pos_, (size_t) n * NH * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(pos_dev_ + MT_ * NH, h_pos_ + MT_ * NH, (size_t) n * NKV * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-        cudaMemcpyAsync(pos_dev_ + MT_ * (NH + NKV), h_pos_ + MT_ * (NH + NKV), (size_t) n * IQ * 4,
-                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        (IQ > 0 && cudaMemcpyAsync(pos_dev_ + MT_ * (NH + NKV), h_pos_ + MT_ * (NH + NKV), (size_t) n * IQ * 4,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "begin_window: a window upload failed"; return false;
     }
     // §337 (1): the two host-side bookkeeping steps a window used to repeat move to its front.  The residency
@@ -2699,8 +2720,12 @@ bool CompositionHook::begin_window(const std::vector<WindowRow>& rows, cudaStrea
         err = "begin_window: the native embedding gather is not loaded (the pack must be native)";
         return false;
     }
-    model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
-    sk::broadcast_streams(emb_, R_, g.n_embd, (int) g.hc, (int) n, (void*) s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
+    if (g.has_hyper_connections()) {
+        model_->embed().gather_dev(tok_dev_, n, emb_, (void*) s);
+        sk::broadcast_streams(emb_, R_, g.n_embd, (int) g.hc, (int) n, (void*) s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
+    } else {
+        model_->embed().gather_dev(tok_dev_, n, R_, (void*) s);
+    }
     // §385 (Option D): the one-time graph upgrade, decided at process scope before this window's posture is
     // computed.  A BasinKV hook now starts HOST=false, so a stream that never spills pays the shipped kernel
     // exactly.  The first page that has ever spilled in this process destroys the HOST=false graphs WITHOUT
@@ -2935,7 +2960,10 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                   HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv,
                   IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
     (void) NFF;   // M6-Win: unused in this arm (MSVC C4189); the declaration stays so the geometry list reads whole
-    constexpr float EPS = 1e-6f;   // verify.cpp:111
+    const float EPS = (float) g.rms_eps;
+    const bool has_hc = g.has_hyper_connections();
+    const bool has_idx = g.has_indexer();
+    const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
     const bool qsa = sc::is_qsa_layer(g, layer);
     int64_t qsa_i = -1, gdn_i = -1;
     {
@@ -2975,14 +3003,14 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         }
     }
 
-    // ---- the hyper-connection reads (verify.cpp:1596-1643, the gr_read_group lambda).  The fused read is the
-    // shipped multi launch; the q8_1 image (qcnt_) is off (STRATA_QFUSE default off), so the read returns false
-    // and every projection quantizes in line - the oracle's arm.
-    const sc::WeightRef* wn[2];
-    const sc::WeightRef* wd[2];
-    const sc::WeightRef* wu[2];
-    const sc::WeightRef* wi[2];
-    {
+    // ---- the residual / hyper-connection reads.  When has_hc (qwen4exp), runs the shipped fused_gr_read_multi
+    // (with explicit geometry for multi-size Flash-Next / Qwen4-35B-A3B).  When !has_hc (qwen35moe), runs the plain
+    // pre-norm residual: optional R += bo, then RMSNorm(R, attn_norm / post_attention_norm) -> mixed.
+    const sc::WeightRef* wn[2] = {};
+    const sc::WeightRef* wd[2] = {};
+    const sc::WeightRef* wu[2] = {};
+    const sc::WeightRef* wi[2] = {};
+    if (has_hc) {
         const char* pfx[2] = { "hc_attn_", "hc_ffn_" };
         for (int half = 0; half < 2; ++half) {
             wn[half] = need((std::string(pfx[half]) + "norm.weight").c_str());
@@ -2991,8 +3019,17 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             wi[half] = need((std::string(pfx[half]) + "inject.weight").c_str());
             if (!wn[half] || !wd[half] || !wu[half] || !wi[half]) return;
         }
+    } else {
+        wn[0] = need("attn_norm.weight");
+        wn[1] = need("post_attention_norm.weight");
+        if (!wn[0] || !wn[1]) return;
     }
     auto gr_read_group = [&](int half, bool apply, const float* inj_prev, float* inj_out) -> bool {
+        if (!has_hc) {
+            if (apply) sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
+            sk::native_qsa_rms_norm_weighted(R_, (const float*) wn[half]->data, mixed_, (int) N, n, EPS, (void*) s);
+            return false;
+        }
         sk::FusedGrArgs fa[sk::kFusedGrWideT]{};
         for (int t = 0; t < n; ++t) {
             sk::FusedGrArgs& a = fa[t];
@@ -3005,6 +3042,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
             a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
             a.inject_out = inj_out + (size_t) t * HC; a.mixed = mixed_ + (size_t) t * N;
+            a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
         }
         if (sk::fused_gr_read_persist(fa, n, (void*) s)) return false;
         return sk::fused_gr_read_multi(fa, n, xn_, (void*) s, nullptr, 0);
@@ -3174,7 +3212,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
                 sk::gdn_step_norm_multi(stx, hb + (size_t) t * C, (int) C, gate + (size_t) t * HV,
                                         beta + (size_t) t * HV, z_ + (size_t) t * ZV, (const float*) wnm->data, EPS,
-                                        y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0);
+                                        y_ + (size_t) t * ZV, (int) HK, (int) HV, 1, one_dev_, (void*) s, 0, nullptr,
+                                        gdn_silu);
                 ++t;
                 continue;
             }
@@ -3184,7 +3223,8 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             float* stx = c.gdn_state_f32 + (size_t) gdn_i * sb.state_floats_per_layer;
             sk::gdn_step_norm_multi(stx, hb + (size_t) t0 * C, (int) C, gate + (size_t) t0 * HV,
                                     beta + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, (const float*) wnm->data, EPS,
-                                    y_ + (size_t) t0 * ZV, (int) HK, (int) HV, t - t0, nullptr, (void*) s, 0);
+                                    y_ + (size_t) t0 * ZV, (int) HK, (int) HV, t - t0, nullptr, (void*) s, 0, nullptr,
+                                    gdn_silu);
         }
         quant_in(y_, (int) ZV);
         mm(wout, bo_, (int) ZV, (int) N);
@@ -3194,18 +3234,19 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             if (!gdn_state_out(c, gdn_i, s)) { failed_ = true; err_ = "gdn_state_out failed"; return; }
         }
     } else {
-        // ======================= QSA (verify.cpp:1812-2232, the batch_rec_ arms) =======================
-        const sc::WeightRef* wik = need("indexer.k_proj.weight");
+        // ======================= QSA / Dense GQA (verify.cpp:1812-2232, the batch_rec_ arms) =======================
+        const sc::WeightRef* wik = has_idx ? need("indexer.k_proj.weight") : nullptr;
         const sc::WeightRef* wq = need("attn_q.weight");
         const sc::WeightRef* wk = need("attn_k.weight");
         const sc::WeightRef* wv = need("attn_v.weight");
         const sc::WeightRef* wo = need("attn_output.weight");
-        const sc::WeightRef* wiq = need("indexer.q_proj.weight");
+        const sc::WeightRef* wiq = has_idx ? need("indexer.q_proj.weight") : nullptr;
         const sc::WeightRef* wqn = need("attn_q_norm.weight");
         const sc::WeightRef* wkn = need("attn_k_norm.weight");
-        const sc::WeightRef* wiqn = need("indexer.q_norm.weight");
-        const sc::WeightRef* wikn = need("indexer.k_norm.weight");
-        if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return;
+        const sc::WeightRef* wiqn = has_idx ? need("indexer.q_norm.weight") : nullptr;
+        const sc::WeightRef* wikn = has_idx ? need("indexer.k_norm.weight") : nullptr;
+        if (!wq || !wk || !wv || !wo || !wqn || !wkn) return;
+        if (has_idx && (!wik || !wiq || !wiqn || !wikn)) return;
         if (!native_of(wq, "attn_q.weight") || !native_of(wk, "attn_k.weight") || !native_of(wv, "attn_v.weight") ||
             !native_of(wo, "attn_output.weight")) return;
         sc::QsaState& st0 = sm().at(rows_[0].stream_id).qsa[(size_t) qsa_i];
@@ -3229,7 +3270,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             }
             norm_rope_on(data, norm, rows, cols, pos);
         };
-        float* idx_raw = idx_raw_L_ + (size_t) qsa_i * MT_ * ID;
+        float* idx_raw = has_idx ? (idx_raw_L_ + (size_t) qsa_i * MT_ * ID) : nullptr;
         static const bool qb_q4 = env_on("STRATA_DF_QB_Q4", true);
         static const bool dec_batch = env_on("STRATA_DEC_BATCH", true);
         const bool qb = dec_batch && n > 1 && sk::native_qsa_enabled() && sk::native_rope_enabled() &&
@@ -3237,14 +3278,15 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         const int32_t* pos_k = pos_dev_ + MT_ * NH;
         const int32_t* pos_i = pos_dev_ + MT_ * (NH + NKV);
         if (!q8_attn) quant_in(mixed_, (int) N);
-        // The indexer's keys, then the K/V projections, their norms and RoPE, and the KV append (per row: the
-        // batch_rec_ arm; every row is its own slot, so every row's cells go to its own pools).
-        if (qb)
-            sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, (void*) s);
-        else
-            for (int t = 0; t < n; ++t)
-                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wik->data, idx_raw + (size_t) t * ID,
-                                        (int) N, (int) ID, (void*) s);
+        // The indexer's keys (QSA only), then the K/V projections, their norms and RoPE, and the KV append.
+        if (has_idx) {
+            if (qb)
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, (void*) s);
+            else
+                for (int t = 0; t < n; ++t)
+                    sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wik->data, idx_raw + (size_t) t * ID,
+                                            (int) N, (int) ID, (void*) s);
+        }
         mm(wk, kcur_, (int) N, (int) (NKV * HD));
         mm(wv, vcur_, (int) N, (int) (NKV * HD));
         if (qb) norm_rope(kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
@@ -3256,13 +3298,11 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         } else if (st0.kv_hybrid) {
             sk::fwht256_inplace_cuda(vcur_, (int64_t) n * NKV, (void*) s);
         }
-        // idx_snap: the batch_rec_ arm snapshots each slot's tail only when its rows do NOT keep (proposals);
-        // every v2 row keeps, so the snapshot is skipped exactly as the shipped code skips it (keep_rows).
-        // The queries: the projection, the q|gate split, norm + RoPE, the rotation (the q_chain lambda).
+        // The queries: the projection, the q|gate split, norm + RoPE, the rotation.
         mm(wq, qfull_, (int) N, (int) (NH * 2 * HD));
         if (qb) {
             if (fuse_nr)
-                sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
+                sk::native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), (const float*) wqn->data, qcur_, (int) (n * NH), (int) HD,
                                              (int) sh_.n_rot, EPS, rope_, pos_dev_, (void*) s);
             else {
                 sk::copy_rows_strided(qcur_, qfull_, (int64_t) n * NH, HD, 2 * HD, (void*) s);
@@ -3272,7 +3312,7 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
         } else {
             for (int t = 0; t < n; ++t) {
                 if (fuse_nr)
-                    sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
+                    sk::native_qsa_rms_norm_rope(qfull_ + (size_t) t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
                                                  qcur_ + (size_t) t * NH * HD, (int) NH, (int) HD, (int) sh_.n_rot, EPS,
                                                  rope_, pos_dev_ + t * NH, (void*) s);
                 else {
@@ -3283,24 +3323,21 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
                 if (st0.kv_rot) sk::fwht256_inplace_cuda(qcur_ + (size_t) t * NH * HD, NH, (void*) s);
             }
         }
-        // The indexer's query.
-        if (qb) {
-            sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wiq->data, qidx_, IQ * ID, N, IQ * ID, n,
-                                          (void*) s);
-            norm_rope(qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
-        } else {
-            for (int t = 0; t < n; ++t) {
-                float* qx = qidx_ + (size_t) t * IQ * ID;
-                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wiq->data, qx, (int) N,
-                                        (int) (IQ * ID), (void*) s);
-                norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_dev_ + t * NH);
+        // The indexer's query (QSA only).
+        if (has_idx) {
+            if (qb) {
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) wiq->data, qidx_, IQ * ID, N, IQ * ID, n,
+                                              (void*) s);
+                norm_rope(qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
+            } else {
+                for (int t = 0; t < n; ++t) {
+                    float* qx = qidx_ + (size_t) t * IQ * ID;
+                    sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wiq->data, qx, (int) N,
+                                            (int) (IQ * ID), (void*) s);
+                    norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_dev_ + t * NH);
+                }
             }
         }
-        // The selection and attention: the batch_rec_ per-row loop (verify.cpp:2110-2135).  Every row reads its
-        // own slot's pooled rows and pools.  `qsa_attn_pools` / `qsa_kv_resolve` are layer.cpp's helpers
-        // (core/layer.hpp:408-409), off the keep-list; their bodies are transcribed here.  The resolve is a
-        // no-op unless the state streams KV (kv_mode 1); the v2 pool maps every admitted page resident, so the
-        // shipped `if (st.kv_mode != 1) return;` guard is the whole arm.
         auto attn_pools = [this, qsa_i](const sc::QsaState& st, const StreamCtx& c) {
             sk::QsaAttnPools p{};
             p.page_table = st.page_table;
@@ -3308,16 +3345,6 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             else if (st.kv_q4) { p.k_q4 = st.k_q4; p.v_q4 = st.v_q4; }
             else if (st.kv_int8) { p.k_q = st.k_q; p.v_q = st.v_q; p.k_scale = st.k_scale; p.v_scale = st.v_scale; }
             else { p.k_pool = st.k_pool; p.v_pool = st.v_pool; }
-            // §353 M2-B BasinKV: the spilled pages' host arenas, when this hook has any AND this stream has a
-            // spilled page.  With neither, the four fields stay null and the pools are exactly the pools this
-            // lambda always returned.
-            // §374 (A): require_spilled = false on the DECODE site.  The T=1..8 decode graph is captured once
-            // and a spill never re-captures it (graph_shape/graph_sig carry no basin_spilled; the edit-table
-            // patch rewrites only page_table), so a stream that captured the graph before its first spill would
-            // replay HOST=false forever and its `<= -2` entries would be masked to weight 0.  The arena bases
-            // are hook-lifetime constants, so wiring them whenever the arena is on makes that single capture
-            // HOST=true; every entry >= 0 still reads the VRAM arena with the shipped expressions, and a stream
-            // with no spilled page issues zero PCIe reads.
             basin_pools(qsa_i, c, p, false);
             return p;
         };
@@ -3325,27 +3352,28 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
             StreamCtx& cx = sm().at(rows_[t].stream_id);
             sc::QsaState& sx = cx.qsa[(size_t) qsa_i];
             if (sx.kv_mode != 0) { failed_ = true; err_ = "execute: KV streaming is not wired in the v2 core"; return; }
-            // §342 M4-A: the KV append and the indexer append live INSIDE this loop, immediately before the row
-            // that consumes them.  The shipped order (append every row, then attend every row) is equivalent
-            // when each row is its own slot, which is what v2 always had.  A speculative run puts k rows in ONE
-            // slot, and the shipped order then lets row 0's block scores read pooled rows the run appended for
-            // rows 1..k-1: the selection would see the future, and the verify half would stop being a causal
-            // prefix.  Append-then-attend per row is the causal order, and for distinct slots it is the same
-            // set of launches in a different order - nothing else in the loop reads another slot's pools.
             sk::kv_append_q8_step(sx.k_q, sx.v_q, sx.k_scale, sx.v_scale, sx.page_table,
                                   step_dev_ + t * sk::kStepCount, kcur_ + (size_t) t * NKV * HD,
                                   vcur_ + (size_t) t * NKV * HD, sh_, (void*) s, &sx.host);
-            const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-            sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
-                                          (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
-            sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
-                                 1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
-            sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
-                               sh_, sel_ + (size_t) t * cap_, (void*) s);
-            sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx, cx), sel_ + (size_t) t * cap_,
-                                      step_dev_ + t * sk::kStepCount, cap_, sh_,
-                                      attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
-                                      (void*) s);
+            if (has_idx) {
+                const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                sk::native_qsa_indexer_append(idx_raw + (size_t) t * ID, step_dev_ + t * sk::kStepCount + sk::kStepPos, 0,
+                                              (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_, (void*) s);
+                sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_dev_ + t * sk::kStepCount,
+                                     1, max_blocks_, sh_, scores_ + (size_t) t * max_blocks_, (void*) s);
+                sk::qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_dev_ + t * sk::kStepCount, 1, max_blocks_, cap_,
+                                   sh_, sel_ + (size_t) t * cap_, (void*) s);
+                sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx, cx), sel_ + (size_t) t * cap_,
+                                          step_dev_ + t * sk::kStepCount, cap_, sh_,
+                                          attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
+                                          (void*) s);
+            } else {
+                // M10-B2 dense causal GQA: ids == nullptr triggers bounded-split dense mode over [0, step[kStepNKv]).
+                sk::qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, attn_pools(sx, cx), nullptr,
+                                          step_dev_ + t * sk::kStepCount, cap_, sh_,
+                                          attn_scratch_ + (size_t) t * attn_scratch_floats_, attn_ + (size_t) t * NH * HD, 1,
+                                          (void*) s);
+            }
         }
         if (st0.kv_rot) sk::fwht256_inplace_cuda(attn_, (int64_t) n * NH, (void*) s);   // back: H^-1 = H
         if (qb) sk::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (n * NH), (int) HD, (void*) s);
@@ -3363,20 +3391,35 @@ void CompositionHook::execute_pre_body(int layer, cudaStream_t s) {
     const sc::WeightRef* w_router = model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
     static const bool dec_batch_r = env_on("STRATA_DEC_BATCH", true);
     try {
-        if (dec_batch_r && n > 1 && w_router != nullptr && sk::native_router_enabled() && NE == 512 && K == 10) {
+        if (!w_router) { failed_ = true; err_ = "execute: ffn_gate_inp.weight is missing"; return; }
+        if (dec_batch_r && n > 1 && sk::native_router_enabled() && NE == 512 && K == 10) {
             sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) w_router->data, router_logits_, NE, N, NE, n,
                                           (void*) s);
             sk::native_router_top10_multi(router_logits_, ids_dev_, w_dev_, n, (void*) s);
-        } else {
+        } else if (NE == 512 && K == 10) {
             for (int t = 0; t < n; ++t) {
-                // moe_route (layer.cpp:172, transcribed): the bf16 router GEMV + the pinned native top-10.
-                const sc::WeightRef* wr = w_router ? w_router
-                                                   : model_->weights().find((bp + "ffn_gate_inp.weight").c_str());
-                if (!wr) { failed_ = true; err_ = "execute: ffn_gate_inp.weight is missing"; return; }
-                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) wr->data,
+                sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) w_router->data,
                                         router_logits_ + (size_t) t * NE, (int) N, (int) NE, (void*) s);
                 sk::native_router_top10(router_logits_ + (size_t) t * NE, ids_dev_ + t * K, w_dev_ + t * K, (void*) s);
             }
+        } else if (sk::native_router_topk_supported((int) NE, (int) K)) {
+            if (dec_batch_r && n > 1)
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) w_router->data, router_logits_, NE, N, NE, n,
+                                              (void*) s);
+            else
+                for (int t = 0; t < n; ++t)
+                    sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) w_router->data,
+                                            router_logits_ + (size_t) t * NE, (int) N, (int) NE, (void*) s);
+            sk::native_router_topk(router_logits_, ids_dev_, w_dev_, (int) NE, (int) K, n, (void*) s);
+        } else {
+            if (dec_batch_r && n > 1)
+                sk::bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*) w_router->data, router_logits_, NE, N, NE, n,
+                                              (void*) s);
+            else
+                for (int t = 0; t < n; ++t)
+                    sk::bf16_gemv_fp32_mmvf(mixed_ + (size_t) t * N, (const uint16_t*) w_router->data,
+                                            router_logits_ + (size_t) t * NE, (int) N, (int) NE, (void*) s);
+            sk::router_top10(router_logits_, n, (int) NE, (int) K, ids_dev_, w_dev_, (void*) s);
         }
     } catch (const std::exception& e) {
         failed_ = true; err_ = "execute router layer " + std::to_string(layer) + ": " + e.what(); return;
@@ -3423,7 +3466,7 @@ void CompositionHook::post_publish(int layer, cudaStream_t s) {
     if (failed_) return;
     const int n = (int) rows_.size();
     const sc::ModelGeometry& g = model_->geometry();
-    const int64_t N = g.n_embd, NFF = g.n_ff;
+    const int64_t N = g.n_embd, NFF = g.n_ff_shexp;
     if (cudaEventRecord(ev_pub_, s) != cudaSuccess) {
         failed_ = true; err_ = "execute: the publish staging failed"; return;
     }
@@ -3805,13 +3848,17 @@ void CompositionHook::fetch(int layer, const StreamDeviceTable& table, cudaStrea
     // The last layer's FFN half lands in R here (verify.cpp:2500-2504, the non-fused head arm: fuse_head_gr is
     // off by default on this box).  Every other layer's FFN half is folded by the next layer's first mixer read.
     if (layer == (int) g.n_layers - 1) {
-        static const bool no_multi_gr = env_on("STRATA_NO_MULTI_GR", false);
-        if (dec_batch_c && !no_multi_gr)
-            sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, g.hc, g.hc_lr}, R_, n, (void*) s);
-        else
-            for (int t = 0; t < n; ++t)
-                sk::gr_write(R_ + (size_t) t * g.hc * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * g.hc,
-                             sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) t * g.hc * N, (void*) s);
+        if (!g.has_hyper_connections()) {
+            sk::add_inplace(R_, bo_, (int64_t) n * N, (void*) s);
+        } else {
+            static const bool no_multi_gr = env_on("STRATA_NO_MULTI_GR", false);
+            if (dec_batch_c && !no_multi_gr)
+                sk::gr_write_multi(R_, bo_, inj2_, sk::GrShapes{N, g.hc, g.hc_lr}, R_, n, (void*) s);
+            else
+                for (int t = 0; t < n; ++t)
+                    sk::gr_write(R_ + (size_t) t * g.hc * N, bo_ + (size_t) t * N, inj2_ + (size_t) t * g.hc,
+                                 sk::GrShapes{N, g.hc, g.hc_lr}, R_ + (size_t) t * g.hc * N, (void*) s);
+        }
     }
     if (qsa) {
         for (size_t r = 0; r < rows_.size(); ++r) {
@@ -3841,32 +3888,40 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
     if (T <= 0 || T > MT_) { err = "finish_window: the window is empty or wider than the buffers"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
     const int64_t N = g.n_embd, HC = g.hc;
-    constexpr float EPS = 1e-6f;
-    const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
-    const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
-    const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
-    if (!hn || !hd || !hu) { err = "finish_window: an output_hc_* weight is missing"; return false; }
+    const bool has_hc = g.has_hyper_connections();
+    const float EPS = (float) g.rms_eps;
+    const sc::WeightRef* hn = has_hc ? model_->weights().find("output_hc_norm.weight")
+                                     : model_->weights().find("output_norm.weight");
+    const sc::WeightRef* hd = has_hc ? model_->weights().find("output_hc_down.weight") : nullptr;
+    const sc::WeightRef* hu = has_hc ? model_->weights().find("output_hc_up.weight") : nullptr;
+    if (has_hc ? (!hn || !hd || !hu) : !hn) {
+        err = has_hc ? "finish_window: an output_hc_* weight is missing"
+                     : "finish_window: output_norm.weight is missing";
+        return false;
+    }
     static const bool head_mix_multi = env_on("STRATA_HEAD_MIX_MULTI", true);
     static const bool mmvq_il = env_on("STRATA_MMVQ_IL", true);
-    // §336-C2 (3): the window's last-layer mark, taken on the COMPUTE stream before the LM head.  Everything the
-    // window's layers queued sits ahead of it, and the residency copies queued later on the COPY stream wait on
-    // it - which is what lets an epoch's H2D leave the window's stream without racing a kernel that is still
-    // reading the victim's slot.  Inert with RES_ASYNC=0.
     if (res_async_ && ev_res_start_ && cudaEventRecord(ev_res_start_, s) != cudaSuccess) {
         err = "finish_window: the residency start event failed to record"; return false;
     }
-    // §336-C2 (1): the head runs on the EMITTING rows only.  A row feeding a prompt cell has no token to
-    // sample, and paying for it is pure waste: the output_hc mix reads HC*N per row, the LM head is a full
-    // n_vocab GEMM per row, and the copy-out is n_vocab floats per row.  On a 16-row prompt window that is 15
-    // rows of head nobody reads; on a 4-row window, 3.  The fix is an emit list, not a new code path: when
-    // every row emits the list is 0..T-1, so the launches, their arguments and their order are exactly the
-    // dc5b2a0e ones - which is why SKIP_PROMPT_LOGITS=0, and every decode window where every row answers, stay
-    // bit-identical by construction rather than by hope.
     const int ne = build_emit(rows);
     for (int h0 = 0; h0 < ne; h0 += sk::kFusedGrMaxT) {
         const int HT = std::min(ne - h0, sk::kFusedGrMaxT);
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && model_->head().loaded();
         bool q8_head = false;
+        if (!has_hc) {
+            if (!model_->head().loaded()) { err = "finish_window: the native head is not loaded"; return false; }
+            bool contiguous = true;
+            for (int k = 1; k < HT; ++k) if (emit_[h0 + k] != emit_[h0] + k) { contiguous = false; break; }
+            if (contiguous) {
+                sk::native_qsa_rms_norm_weighted(R_ + (size_t) emit_[h0] * N, (const float*) hn->data,
+                                                 head_mixed_ + (size_t) h0 * N, (int) N, HT, EPS, (void*) s);
+            } else {
+                for (int k = 0; k < HT; ++k)
+                    sk::native_qsa_rms_norm_weighted(R_ + (size_t) emit_[h0 + k] * N, (const float*) hn->data,
+                                                     head_mixed_ + (size_t) (h0 + k) * N, (int) N, 1, EPS, (void*) s);
+            }
+        } else {
+        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && model_->head().loaded();
         if (mix_q8) {
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int k = 0; k < HT; ++k) {
@@ -3877,10 +3932,8 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
-                // Slice (h0+k), not k: the quantize and the MMVQ below read the block at head_mixed_ + h0*N, and
-                // with an identity emit list h0+k IS t - the shipped expression.  Slicing by k would make a
-                // second block (T > kFusedGrMaxT) overwrite the first block's rows and gemm stale ones.
                 a.mixed = head_mixed_ + (size_t) (h0 + k) * N;
+                a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else if (head_mix_multi && model_->head().loaded()) {
@@ -3896,15 +3949,15 @@ bool CompositionHook::finish_window(const std::vector<WindowRow>& rows, cudaStre
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                 a.lo = lo_ + (size_t) t * g.hc_lr; a.rs = rs_ + (size_t) t * HC;
-                a.mixed = head_mixed_ + (size_t) (h0 + k) * N;   // slice (h0+k): see the q8 arm above
+                a.mixed = head_mixed_ + (size_t) (h0 + k) * N;
+                a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, (void*) s, nullptr, 0);
         } else {
-            // The per-token mixer (lm_head_mix) lives in layer.cpp, off the keep-list; the pinned arms above
-            // cover the native pack (head_mix_multi defaults on for CUDA).  Anything else is a boundary event.
             err = "finish_window: no head-mixer arm is available (head loaded=" +
                   std::to_string((int) model_->head().loaded()) + ")";
             return false;
+        }
         }
         if (!model_->head().loaded()) { err = "finish_window: the native head is not loaded"; return false; }
         if (!q8_head) sk::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, (void*) s);
@@ -4191,9 +4244,9 @@ bool CompositionHook::save_state(int64_t stream_id, void* host_dst, int64_t* pos
     char* p = (char*) host_dst;
     // The durable block is what the next window reads: in BF16 mode gdn_state_in re-derives the FP32 scratch
     // from it at every GDN layer, so the scratch is deliberately NOT part of the checkpoint.
-    if (!d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return false;
+    if (sb.gdn_bytes > 0 && !d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return false;
     p += sb.gdn_bytes;
-    if (!d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return false;
+    if (sb.ple_bytes > 0 && !d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return false;
     p += sb.ple_bytes;
     // §334-B3 root cause (msg_1705c439e7dc): the indexer running state, per QSA layer, in the order load_state
     // mirrors it.  idx_dead is populated only at pos==0 and read on every later block selection, so an adopted
@@ -4250,9 +4303,9 @@ bool CompositionHook::save_state_async(int64_t stream_id, void* host_dst, int64_
         return false;
     };
     char* p = (char*) host_dst;
-    if (!d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return bail();
+    if (sb.gdn_bytes > 0 && !d2h(p, c.handle.gdn_state, (size_t) sb.gdn_bytes)) return bail();
     p += sb.gdn_bytes;
-    if (!d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return bail();
+    if (sb.ple_bytes > 0 && !d2h(p, c.handle.ple_hist, (size_t) sb.ple_bytes)) return bail();
     p += sb.ple_bytes;
     if (n_qsa_ > 0 && sh_.idx_dim > 0) {
         if ((int64_t) c.qsa.size() != n_qsa_) return bail();
@@ -4308,9 +4361,9 @@ bool CompositionHook::load_state(int64_t stream_id, const void* host_src, int64_
         return ck_str ? cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess
                       : cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     };
-    if (!h2d(c.handle.gdn_state, p, (size_t) sb.gdn_bytes)) return false;
+    if (sb.gdn_bytes > 0 && !h2d(c.handle.gdn_state, p, (size_t) sb.gdn_bytes)) return false;
     p += sb.gdn_bytes;
-    if (!h2d(c.handle.ple_hist, p, (size_t) sb.ple_bytes)) return false;
+    if (sb.ple_bytes > 0 && !h2d(c.handle.ple_hist, p, (size_t) sb.ple_bytes)) return false;
     p += sb.ple_bytes;
     if (n_qsa_ > 0 && sh_.idx_dim > 0) {
         if ((int64_t) c.qsa.size() != n_qsa_) return false;
