@@ -49,9 +49,56 @@ bool Qwen35MoeAdapter::derive_geometry(const strata::core::ModelGeometry& g, Run
         return false;
     }
     out = RuntimeGeometry::from_model_geometry(g);
+    out.gdn_silu_gate = true;
     // This family's full-attention layers are dense GQA, not QSA: relabel the generic kQsa.
     for (LayerAttnKind& k : out.layer_attn)
         if (k == LayerAttnKind::kQsa) k = LayerAttnKind::kGqa;
+    return true;
+}
+
+bool Qwen35MoeAdapter::validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const {
+    err.clear();
+    if (rg.n_layers <= 0) { err = "qwen35moe: n_layers must be positive"; return false; }
+    if (rg.has_hc || rg.has_ple || rg.has_indexer) {
+        err = "qwen35moe: expected plain pre-norm dense GQA (hc=0, ple=0, indexer=0)";
+        return false;
+    }
+    if (rg.n_embd <= 0 || rg.n_embd % 256 != 0) {
+        err = "qwen35moe: n_embd=" + std::to_string(rg.n_embd) + " must be a positive multiple of 256";
+        return false;
+    }
+    if (rg.n_head <= 0 || rg.n_head_kv <= 0 || rg.n_head % rg.n_head_kv != 0) {
+        err = "qwen35moe: invalid head_count/head_count_kv";
+        return false;
+    }
+    const int64_t g_ratio = rg.n_head / rg.n_head_kv;
+    if (g_ratio != 8 && g_ratio != 12) {
+        err = "qwen35moe: unsupported GQA ratio G=" + std::to_string(g_ratio) +
+              " (compiled attention kernels support G=8 and G=12)";
+        return false;
+    }
+    if (rg.head_dim != 256 || rg.n_rot != 64) {
+        err = "qwen35moe: unsupported head_dim/n_rot (" + std::to_string(rg.head_dim) + "/" +
+              std::to_string(rg.n_rot) + "); compiled kernels require 256/64";
+        return false;
+    }
+    if (rg.n_gdn_layers > 0 && (rg.ssm_state_size != 128 || rg.ssm_d_conv != 4 || rg.ssm_conv_channels % 128 != 0)) {
+        err = "qwen35moe: unsupported GDN geometry (state_size=" + std::to_string(rg.ssm_state_size) +
+              ", d_conv=" + std::to_string(rg.ssm_d_conv) + ", conv_channels=" +
+              std::to_string(rg.ssm_conv_channels) + ")";
+        return false;
+    }
+    if (rg.n_ff <= 0 || rg.n_ff % 64 != 0 || rg.n_ff_shared <= 0 || rg.n_ff_shared % 64 != 0) {
+        err = "qwen35moe: unsupported FFN width (n_ff=" + std::to_string(rg.n_ff) +
+              ", n_ff_shared=" + std::to_string(rg.n_ff_shared) + ")";
+        return false;
+    }
+    if (rg.n_expert <= 0 || rg.n_expert > 512 || rg.n_expert_used < 1 || rg.n_expert_used > 15 ||
+        rg.n_expert_used > rg.n_expert) {
+        err = "qwen35moe: unsupported MoE counts (n_expert=" + std::to_string(rg.n_expert) +
+              ", n_expert_used=" + std::to_string(rg.n_expert_used) + ")";
+        return false;
+    }
     return true;
 }
 

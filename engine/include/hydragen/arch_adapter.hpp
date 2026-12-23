@@ -93,6 +93,8 @@ struct RuntimeGeometry {
     int64_t n_rot = 0;
     int64_t n_mtp_layers = 0;
     double rms_eps = 0.0;
+    double rope_freq_base = 0.0;
+    bool gdn_silu_gate = false;  ///< false = sigmoid(z) (qwen4exp), true = SiLU(z) (qwen35moe)
 
     /// The kind of layer `l` (0-based trunk layer).  Out-of-range reads as kGdn only when the vector is empty -
     /// a derived fallback, never a silent wrong answer for a valid index.
@@ -149,6 +151,8 @@ struct RuntimeGeometry {
         r.n_rot = g.n_rot;
         r.n_mtp_layers = g.n_mtp_layers;
         r.rms_eps = g.rms_eps;
+        r.rope_freq_base = g.rope_freq_base;
+        r.gdn_silu_gate = (g.family == strata::ModelFamily::Qwen35Moe);
 
         r.layer_attn.clear();
         r.layer_attn.reserve((size_t) (g.n_layers > 0 ? g.n_layers : 0));
@@ -191,6 +195,7 @@ struct RuntimeGeometry {
         g.n_ff = n_ff;
         g.n_ff_shexp = n_ff_shared;
         g.n_mtp_layers = n_mtp_layers;
+        g.rope_freq_base = rope_freq_base;
         return g;
     }
 };
@@ -262,6 +267,10 @@ public:
 
     /// Fill `out` from the model file's geometry; false with `err` when the file contradicts the family.
     virtual bool derive_geometry(const strata::core::ModelGeometry& g, RuntimeGeometry& out, std::string& err) const = 0;
+
+    /// Validate that the compiled strata_kernels / hydragen_v2_core instantiations support `rg` cleanly,
+    /// returning false with a descriptive `err` for any unsupported dimension or family invariant.
+    virtual bool validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const = 0;
 
     /// The KV page for `rg` at `page_tokens` (<= 0 selects the family default, 64); false with `err` when the
     /// page cannot be carved from the 2 MiB VMM chunks.

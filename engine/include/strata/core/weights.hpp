@@ -123,7 +123,7 @@ public:
     /// headers (no `<pack_dir>/index.txt` or `dense.bin`).  Skips routed experts, the PLE table, quantized native
     /// projections, and any names in `skip`; aligns each kept float tensor to 256 bytes in engine form.
     static bool pool_bytes_gguf(const std::vector<std::string>& shards, uint64_t& out, std::string& err,
-                                const std::set<std::string>* skip = nullptr);
+                                const std::set<std::string>* skip = nullptr, int64_t n_layers = -1);
 
     /// The `code_bits` field of one row of `<pack_dir>/index.txt`, readable WITHOUT loading anything (0 = the
     /// pack stores the tensor unquantized, e.g. a --compat-bf16 key; -1 = no such row).  #326: the loader has
@@ -144,7 +144,7 @@ public:
     /// converting into engine form (BF16/F16/F32 matching `iq_pack.py` FORM rules) and recording metadata-only
     /// WeightRef rows (`resident == false`, `data == nullptr`) for skipped / native-served tensors.
     bool load_gguf(const std::vector<std::string>& shards, void* arena_base, uint64_t arena_bytes, std::string& err,
-                   const std::set<std::string>* skip = nullptr);
+                   const std::set<std::string>* skip = nullptr, int64_t n_layers = -1);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).

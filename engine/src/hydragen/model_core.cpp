@@ -29,6 +29,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/expert_nibble.hpp"
+#include "strata/core/family_layout.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"   // the pack's expert blob layout: native or canonical
 
 namespace hydragen {
@@ -51,19 +52,21 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     if (cfg.native_shards.empty()) { err = "ModelCore::open: no model shards given"; return false; }
 
     // ---- 0. geometry & architecture adapter, from the model file itself -----------------------
-    // M10-A: resolve the IModelArchAdapter and RuntimeGeometry ONCE at load time (zero-tax law).
+    // M10-B1: multi-family / multi-size geometry loading; the resolved IModelArchAdapter owns
+    // derive_geometry + validate_kernel_support (no kCompiledGeometry single-shape lock).
     std::string general_arch;
     try {
         strata::GgufFile f(cfg.native_shards[0]);
-        const std::string gerr = strata::read_geometry(f, g_);
-        if (!gerr.empty()) { err = "ModelCore: geometry: " + gerr; return false; }
+        std::string gerr;
+        if (!strata::core::read_model_geometry(f, g_, gerr)) {
+            err = "ModelCore: geometry: " + gerr;
+            return false;
+        }
         if (const strata::MetaValue* v = f.get("general.architecture")) general_arch = v->s;
     } catch (const std::exception& e) {
         err = std::string("ModelCore: cannot read the model header ") + cfg.native_shards[0] + ": " + e.what();
         return false;
     }
-    const std::string unsup = strata::geometry_unsupported(g_);
-    if (!unsup.empty()) { err = "ModelCore: unsupported geometry: " + unsup; return false; }
     adapter_ = ArchAdapterRegistry::create_for_arch(general_arch);
     if (!adapter_) {
         const ArchFamily fam = g_.family == strata::ModelFamily::Qwen4Exp ? ArchFamily::kQwen4Exp
@@ -77,6 +80,11 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     }
     if (!adapter_->derive_geometry(g_, rg_, err)) {
         err = "ModelCore: adapter derive_geometry: " + err;
+        adapter_.reset();
+        return false;
+    }
+    if (!adapter_->validate_kernel_support(rg_, err)) {
+        err = "ModelCore: unsupported kernel geometry: " + err;
         adapter_.reset();
         return false;
     }
@@ -103,7 +111,8 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
         return false;
     }
     std::set<std::string> skip;
-    if (!strata::core::NativeDense::served_names(shards, cfg.include_ple_key, skip, err)) {
+    const bool inc_ple_key = cfg.include_ple_key && rg_.has_ple;
+    if (!strata::core::NativeDense::served_names(shards, inc_ple_key, skip, err, g_.n_layers)) {
         err = "ModelCore: native projection survey: " + err;
         return false;
     }
@@ -114,7 +123,7 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
     skip.insert("output.weight");
     if (!native_pack) skip.erase("blk.1.ple_key.weight");
-    if (direct_gguf) {
+    if (direct_gguf && rg_.has_ple) {
         // Check directly from GGUF whether blk.1.ple_key.weight is unquantized float (F32/F16/BF16).
         try {
             strata::GgufModel gm(shards);
@@ -125,17 +134,18 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
             err = std::string("ModelCore: direct GGUF PLE key survey: ") + e.what();
             return false;
         }
-    } else if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(cfg.pack_dir, skip, err)) {
+    } else if (!direct_gguf && native_pack && rg_.has_ple &&
+               !strata::core::NativeDense::keep_unquantized_ple_key(cfg.pack_dir, skip, err)) {
         err = "ModelCore: PLE key survey: " + err;
         return false;
     }
     if (native_pack) skip.insert("token_embd.weight");
-    if (!direct_gguf && strata::core::NativeDense::hc_q8_requested())
+    if (!direct_gguf && rg_.has_hc && strata::core::NativeDense::hc_q8_requested())
         strata::core::NativeDense::add_hc_skip(cfg.pack_dir, skip);
 
     uint64_t pool_bytes = 0;
     const bool sized_ok = direct_gguf
-        ? strata::core::WeightTable::pool_bytes_gguf(shards, pool_bytes, err, skip.empty() ? nullptr : &skip)
+        ? strata::core::WeightTable::pool_bytes_gguf(shards, pool_bytes, err, skip.empty() ? nullptr : &skip, g_.n_layers)
         : strata::core::WeightTable::pool_bytes(cfg.pack_dir, pool_bytes, err, skip.empty() ? nullptr : &skip);
     if (!sized_ok) {
         err = "ModelCore: arena size: " + err;
@@ -154,13 +164,13 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     }
     weight_arena_bytes_ = pool_bytes;
     const bool loaded_wt = direct_gguf
-        ? wt_.load_gguf(shards, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip)
+        ? wt_.load_gguf(shards, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip, g_.n_layers)
         : wt_.load(cfg.pack_dir, weight_arena_, pool_bytes, err, skip.empty() ? nullptr : &skip);
     if (!loaded_wt) {
         err = "ModelCore: weights: " + err;
         return false;
     }
-    if (!dense_.load(shards, wt_, err, cfg.include_ple_key)) {
+    if (!dense_.load(shards, wt_, err, inc_ple_key, 0, g_.n_layers, /*skip_arch_guard=*/true)) {
         err = "ModelCore: native projections: " + err;
         return false;
     }
@@ -224,12 +234,12 @@ bool ModelCore::open(const Config& cfg, std::string& err) {
     }
 
     // ---- 3. embed + head --------------------------------------------------------------------
-    if (!embed_.load(shards, g_.n_embd, g_.n_vocab, err)) {
+    if (!embed_.load(shards, g_.n_embd, g_.n_vocab, err, /*skip_arch_guard=*/true)) {
         err = "ModelCore: token embedding: " + err;
         return false;
     }
     strata::core::set_native_embed(&embed_);
-    if (!head_.load(shards, g_.n_embd, g_.n_vocab, err)) {
+    if (!head_.load(shards, g_.n_embd, g_.n_vocab, err, /*skip_arch_guard=*/true)) {
         err = "ModelCore: output projection: " + err;
         return false;
     }

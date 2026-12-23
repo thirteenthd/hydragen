@@ -196,14 +196,19 @@ struct Pending {
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
-                               std::set<std::string>& out, std::string& err) {
+                               std::set<std::string>& out, std::string& err, int64_t layer_hi) {
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            for (const auto& tensor : gguf.tensors()) {
+                if (layer_hi >= 0 && tensor.name.rfind("blk.", 0) == 0) {
+                    const long long l = std::strtoll(tensor.name.c_str() + 4, nullptr, 10);
+                    if (l >= layer_hi) continue;
+                }
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -327,7 +332,7 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi) {
+                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool skip_arch_guard) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -355,8 +360,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture") && (!number || number->u == 0)) {
                 // splitter may copy general.architecture into every shard (Huihui abliterated re-split)
-                err = strata::check_engine_architecture(gguf);
-                if (!err.empty()) return false;
+                if (!skip_arch_guard) {
+                    err = strata::check_engine_architecture(gguf);
+                    if (!err.empty()) return false;
+                }
                 have_architecture = true;
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
                     split_count = count->u;

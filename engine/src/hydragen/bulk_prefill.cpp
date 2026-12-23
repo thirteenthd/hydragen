@@ -66,6 +66,7 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -79,6 +80,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 
 #include "hydragen/v2_kernels.hpp"
@@ -136,11 +138,21 @@ inline bool pf_fused_on() {
 // (prefill.cpp:5365-5370): a Hadamard-folded layer only qualifies at block 128 on the trellis type pairs, whose
 // types native_supported() answers for only with STRATA_PF_FUSED_TQ=1.  Every other folded layer keeps the staged
 // path, so the fused arm must not take it either.
+inline bool pf_is_q36_fused(const sk::cpu::NativeFmt& f) {
+    return f.n_embd == strata::prefill::fused_q36::kQ36Embd && f.n_ff == strata::prefill::fused_q36::kQ36FF;
+}
 inline bool pf_fused_layer_ok(const sk::cpu::NativeFmt& f) {
-    if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type)) return false;
-    if (!f.had_gu && !f.had_d) return true;
-    return f.had_block == 128 &&
-           ((f.gu_type == 145 && f.d_type == 146) || (f.gu_type == 144 && f.d_type == 144));
+    if (f.n_embd == strata::prefill::fused::kMoeEmbd && f.n_ff == strata::prefill::fused::kMoeFF) {
+        if (!strata::prefill::fused::native_supported(f.gu_type, f.d_type)) return false;
+        if (!f.had_gu && !f.had_d) return true;
+        return f.had_block == 128 &&
+               ((f.gu_type == 145 && f.d_type == 146) || (f.gu_type == 144 && f.d_type == 144));
+    }
+    if (pf_is_q36_fused(f)) {
+        if (f.had_gu || f.had_d) return false;
+        return strata::prefill::fused_q36::native_supported_ext(f.gu_type, f.d_type);
+    }
+    return false;
 }
 // The fused arm's buffers.  File-scope rather than Pf members because this line's file ownership is
 // bulk_prefill.cpp plus the CMake wiring - composition.hpp is not in it.  bulk_free_buffers() releases them.
@@ -1254,11 +1266,14 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     if (!pf_) pf_ = new Pf{};
     Pf& p = *pf_;
     const sc::ModelGeometry& g = model_->geometry();
-    const int64_t PF = pf_rows_, N = g.n_embd, HC = g.hc, K = topk_, C = g.ssm_conv_channels;
+    const bool has_hc = g.has_hyper_connections();
+    const bool has_idx = g.has_indexer();
+    const bool has_ple = model_->runtime_geometry().has_ple;
+    const int64_t PF = pf_rows_, N = g.n_embd, HC = g.hc, HC_BUF = has_hc ? HC : 1, K = topk_, C = g.ssm_conv_channels;
     const int64_t GB = std::min<int64_t>(kPfGdnBlock, PF);
     const int64_t GRB = std::min<int64_t>(kPfGrBlock, PF);
     const int64_t ZV = g.ssm_value_dim, HV = g.ssm_v_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF = g.n_ff;
+    const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, NFF_SH = g.n_ff_shexp;
     const int64_t POSW = NH + NKV + IQ;
     const int64_t capE = PF * K;
     p.plan_i32 = (int32_t) (4 + (capE + 1) + 2 * capE);
@@ -1303,57 +1318,54 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
         return true;
     };
     // Chunk-wide: the residual stream, the per-layer mix, the FFN parts.  These set the chunk's VRAM price.
-    dev((void**) &p.R, (size_t) PF * HC * N * 4, "R");
+    const size_t hc_dim = has_hc ? (size_t) (HC * N) : 0;
+    dev((void**) &p.R, (size_t) PF * HC_BUF * N * 4, "R");
     dev((void**) &p.emb, (size_t) PF * N * 4, "emb");
     dev((void**) &p.mixed, (size_t) PF * N * 4, "mixed");
     dev((void**) &p.bo, (size_t) PF * N * 4, "bo");
     dev((void**) &p.shared, (size_t) PF * N * 4, "shared");
     dev((void**) &p.parts, (size_t) PF * K * N * 4, "parts");
-    dev((void**) &p.ple, (size_t) PF * N * 4, "ple");
-    dev((void**) &p.head_val, (size_t) PF * N * 4, "ple_val");
-    dev((void**) &p.head_key, (size_t) PF * sk::NG_HC_DIM * 4, "ple_key");
-    dev((void**) &p.inj, (size_t) PF * HC * 4, "inj");
-    dev((void**) &p.inj2, (size_t) PF * HC * 4, "inj2");
-    dev((void**) &p.rs, (size_t) PF * HC * 4, "rs");
-    dev((void**) &p.lo, (size_t) PF * g.hc_lr * 4, "lo");
+    dev((void**) &p.ple, has_ple ? (size_t) PF * N * 4 : 0, "ple");
+    dev((void**) &p.head_val, has_ple ? (size_t) PF * N * 4 : 0, "ple_val");
+    dev((void**) &p.head_key, has_ple ? (size_t) PF * hc_dim * 4 : 0, "ple_key");
+    dev((void**) &p.inj, has_hc ? (size_t) PF * HC * 4 : 0, "inj");
+    dev((void**) &p.inj2, has_hc ? (size_t) PF * HC * 4 : 0, "inj2");
+    dev((void**) &p.rs, has_hc ? (size_t) PF * HC * 4 : 0, "rs");
+    dev((void**) &p.lo, has_hc ? (size_t) PF * g.hc_lr * 4 : 0, "lo");
     dev((void**) &p.tok, (size_t) PF * 4, "tok");
     dev((void**) &p.step, (size_t) PF * sk::kStepCount * 4, "step");
     dev((void**) &p.pos, (size_t) PF * POSW * 4, "pos");
     dev((void**) &p.qfull, (size_t) PF * NH * 2 * HD * 4, "qfull");
-    dev((void**) &p.qidx, (size_t) PF * IQ * ID * 4, "qidx");
+    dev((void**) &p.qidx, has_idx ? (size_t) PF * IQ * ID * 4 : 0, "qidx");
     dev((void**) &p.qcur, (size_t) PF * NH * HD * 4, "qcur");
     dev((void**) &p.attn, (size_t) PF * NH * HD * 4, "attn");
     dev((void**) &p.attn32, (size_t) PF * NH * HD * 4, "attn32");
     dev((void**) &p.kcur, (size_t) PF * NKV * HD * 4, "kcur");
     dev((void**) &p.vcur, (size_t) PF * NKV * HD * 4, "vcur");
-    dev((void**) &p.idx_raw, (size_t) PF * ID * 4, "idx_raw");
+    dev((void**) &p.idx_raw, has_idx ? (size_t) PF * ID * 4 : 0, "idx_raw");
     dev((void**) &p.router_logits, (size_t) PF * NE * 4, "router_logits");
     dev((void**) &p.ids, (size_t) PF * K * 4, "ids");
     dev((void**) &p.w, (size_t) PF * K * 4, "w");
-    dev((void**) &p.sh_gate, (size_t) PF * NFF * 4, "sh_gate");
-    dev((void**) &p.sh_up, (size_t) PF * NFF * 4, "sh_up");
+    dev((void**) &p.sh_gate, (size_t) PF * NFF_SH * 4, "sh_gate");
+    dev((void**) &p.sh_up, (size_t) PF * NFF_SH * 4, "sh_up");
     dev((void**) &p.sh_g, (size_t) PF * 4, "sh_g");
-    dev((void**) &p.sh_h16, (size_t) PF * NFF * 2, "sh_h16");
+    dev((void**) &p.sh_h16, (size_t) PF * NFF_SH * 2, "sh_h16");
     // The widest projection input the pass quantizes: n_embd, the GDN value dim, or the attention output
     // (n_head * head_dim).  composition.cpp sizes its window buffers by the same zmax.
     const int64_t zmax = std::max(N, std::max(ZV, NH * HD));
     dev(&p.xq, (size_t) PF * (zmax / 32) * 36, "xq");
     dev(&p.xq_e, (size_t) PF * (N / 32) * 36, "xq_e");
     if (had_gu_any_) dev((void**) &p.xr, (size_t) PF * N * 4, "xr");
-    // The scorer's scratch is one sel_batch wide and is reused by every batch (prefill.cpp's m.sel_scores); the
-    // selection array is NOT: the prompt attention takes the whole chunk at once and reads one row of `sel` per
-    // query, so `sel` must be pf_rows_ wide (prefill.cpp's m.sel_ids is T x cap).  Sizing it for the batch is what
-    // faulted a chunk wider than 256 rows.
-    dev((void**) &p.scores, (size_t) pf_sel_batch_ * max_blocks_ * 4, "scores");
-    dev((void**) &p.sel, (size_t) pf_rows_ * cap_ * 4, "sel");
+    dev((void**) &p.scores, has_idx ? (size_t) pf_sel_batch_ * max_blocks_ * 4 : 0, "scores");
+    dev((void**) &p.sel, has_idx ? (size_t) pf_rows_ * cap_ * 4 : 0, "sel");
     // Row-blocked: the GDN stage's wide channel buffers.
-    dev((void**) &p.qkv, (size_t) GB * C * 4, "qkv");
-    dev((void**) &p.h, (size_t) GB * C * 4, "h");
-    dev((void**) &p.gate, (size_t) GB * HV * 4, "gate");
-    dev((void**) &p.beta, (size_t) GB * HV * 4, "beta");
-    dev((void**) &p.z, (size_t) GB * std::max(N, ZV) * 4, "z");
-    dev((void**) &p.y, (size_t) GB * ZV * 4, "y");
-    dev((void**) &p.ab, (size_t) GB * 2 * HV * 4, "ab");
+    dev((void**) &p.qkv, n_gdn_ > 0 ? (size_t) GB * C * 4 : 0, "qkv");
+    dev((void**) &p.h, n_gdn_ > 0 ? (size_t) GB * C * 4 : 0, "h");
+    dev((void**) &p.gate, n_gdn_ > 0 ? (size_t) GB * HV * 4 : 0, "gate");
+    dev((void**) &p.beta, n_gdn_ > 0 ? (size_t) GB * HV * 4 : 0, "beta");
+    dev((void**) &p.z, n_gdn_ > 0 ? (size_t) GB * std::max(N, ZV) * 4 : 0, "z");
+    dev((void**) &p.y, n_gdn_ > 0 ? (size_t) GB * ZV * 4 : 0, "y");
+    dev((void**) &p.ab, n_gdn_ > 0 ? (size_t) GB * 2 * HV * 4 : 0, "ab");
     // The head is the window's (kFusedGrWideT rows); the plan is the pool's layout at chunk width.
     dev((void**) &p.head_mixed, (size_t) sk::kFusedGrWideT * N * 4, "head_mixed");
     dev((void**) &p.head_logits, (size_t) sk::kFusedGrWideT * n_vocab_ * 4, "head_logits");
@@ -1371,9 +1383,9 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
     dev(&p.xh, (size_t) PF * zmax * 2, "fp16 activation image");
     pf_xh_cols_ = zmax; pf_xh_cap_ = (int64_t) PF * zmax;
     dev((void**) &p.xbf, (size_t) PF * N * 2, "bf16 activation image");
-    dev((void**) &p.hc_xn16, (size_t) GRB * HC * N * 2, "hc_xn16");
-    dev((void**) &p.hc_lo16, (size_t) GRB * g.hc_lr * 2, "hc_lo16");
-    dev((void**) &p.hc_gated, (size_t) GRB * HC * N * 4, "hc_gated");
+    dev((void**) &p.hc_xn16, has_hc ? (size_t) GRB * HC * N * 2 : 0, "hc_xn16");
+    dev((void**) &p.hc_lo16, has_hc ? (size_t) GRB * g.hc_lr * 2 : 0, "hc_lo16");
+    dev((void**) &p.hc_gated, has_hc ? (size_t) GRB * HC * N * 4 : 0, "hc_gated");
     dev((void**) &p.deq_w, (size_t) kPfDeqElems * 2, "deq_w");
     p.deq_cap = kPfDeqElems;
     dev((void**) &p.bounds_dev, 2 * sizeof(int32_t), "gemm bounds");
@@ -1392,9 +1404,9 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
         int n_sup = 0, n_fold = 0;
         for (int64_t l = 0; l < xl.n_layers; ++l) {
             const sk::cpu::NativeFmt& fl = xl.fmt[(size_t) l];
-            if (strata::prefill::fused::native_supported(fl.gu_type, fl.d_type)) ++n_sup;
+            if (pf_fused_layer_ok(fl)) ++n_sup;
+            else pf_fused_all_ = false;
             if (fl.had_gu || fl.had_d) ++n_fold;
-            if (!pf_fused_layer_ok(fl)) pf_fused_all_ = false;
         }
         if (!pf_fused_printed_) {
             pf_fused_printed_ = true;
@@ -1465,18 +1477,19 @@ bool CompositionHook::pf_plan_buffers(std::string& err) {
             }
         }
     }
-    dev(&p.ple_scratch, sk::ple_block_scratch_bytes() + (size_t) sk::NG_HC_DIM * 4, "ple scratch");
+    dev(&p.ple_scratch, has_ple ? (sk::ple_block_scratch_bytes() + hc_dim * 4) : 0, "ple scratch");
     // §335-P2A: the batched PLE block keeps its per-(token,stream) gate scalars in device memory; the
     // normalized rows reuse p.head_key, so this is the whole extra footprint of the ON arm.
-    if (pf_batch_ple_) dev((void**) &pf_ple_gate, (size_t) PF * (size_t) sk::NG_HC * 4, "ple gate batch");
+    if (pf_batch_ple_ && has_ple) dev((void**) &pf_ple_gate, (size_t) PF * (size_t) HC * 4, "ple gate batch");
     // fused_gr_read_multi's scratch holds up to kFusedGrWideT tokens (fused_gr.hpp:72).
-    dev((void**) &p.xn, (size_t) sk::kFusedGrWideT * HC * N * 4, "xn");
+    dev((void**) &p.xn, has_hc ? (size_t) sk::kFusedGrWideT * HC * N * 4 : 0, "xn");
     pin((void**) &p.h_tok, (size_t) PF * 4, "h_tok");
     pin((void**) &p.h_step, (size_t) PF * sk::kStepCount * 4, "h_step");
     pin((void**) &p.h_pos, (size_t) PF * POSW * 4, "h_pos");
     pin((void**) &p.h_ids, (size_t) PF * K * 4, "h_ids");
     pin((void**) &p.h_w, (size_t) PF * K * 4, "h_w");
-    pin((void**) &p.h_ple, (size_t) PF * sk::NG_N_EMBD * 4, "h_ple");
+    if (has_ple) pin((void**) &p.h_ple, (size_t) PF * N * 4, "h_ple");
+    else p.h_ple = nullptr;
     pin((void**) &p.h_nkeep, 4, "h_nkeep");
     pin((void**) &p.h_plan, (size_t) plan_words * 4, "h_plan");
     p.h_plan_slot[0] = p.h_plan;
@@ -1609,14 +1622,18 @@ bool CompositionHook::bulk_alloc(std::string& err) {
     // only one is live at a time; the shared expert's union sits after the routed extent, the window it shares).
     if (tier_borrowed_) {
         uint8_t* cur = pf_borrow_base_;
-        for (const PfReq& r : pf_reqs_)
-            if (r.cls == kPfPersist) { *r.dst = (void*) cur; cur += (int64_t) ((r.bytes + 255) & ~(size_t) 255); }
+        for (const PfReq& r : pf_reqs_) {
+            if (r.cls != kPfPersist) continue;
+            if (r.bytes == 0) { *r.dst = nullptr; continue; }
+            *r.dst = (void*) cur; cur += (int64_t) ((r.bytes + 255) & ~(size_t) 255);
+        }
         uint8_t* arena = (uint8_t*) (((uintptr_t) cur + 255) & ~(uintptr_t) 255);
         int64_t off[5] = {0, 0, 0, 0, 0};
         off[kPfShared] = pf_sum_moe_;   // the shared expert's rows sit after the routed extent: the two are live
                                         // together, and the arena is sized for exactly that window
         for (const PfReq& r : pf_reqs_) {
             if (r.cls == kPfPersist) continue;
+            if (r.bytes == 0) { *r.dst = nullptr; continue; }
             *r.dst = (void*) (arena + off[r.cls]);
             off[r.cls] += (int64_t) ((r.bytes + 255) & ~(size_t) 255);
         }
@@ -1636,6 +1653,7 @@ bool CompositionHook::bulk_alloc(std::string& err) {
         pf_qsa_slack_bytes_ = (int64_t) ((pf_borrow_base_ + pf_borrow_bytes_) - pf_qsa_slack_base_);
     } else {
         auto dev = [&](void** dst, size_t bytes, const char* what) {
+            if (bytes == 0) { *dst = nullptr; return; }
             pf_alloc_dev_ += (int64_t) bytes;
             if (pf_alloc_census_) pf_alloc_tab_.emplace_back(what, (int64_t) bytes);
             if (cudaMalloc(dst, bytes) != cudaSuccess) { *dst = nullptr; err = std::string("bulk: ") + what + " failed"; ok = false; }
@@ -1833,7 +1851,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
     if (n > pf_rows_) { err = "bulk_prefill: n is out of range"; return false; }
     const sc::ModelGeometry& g = model_->geometry();
-    const int64_t N = g.n_embd, HC = g.hc, K = topk_, NE = g.n_expert, NFF = g.n_ff;
+    const bool has_hc = g.has_hyper_connections();
+    const bool has_idx = g.has_indexer();
+    const bool gdn_silu = model_->runtime_geometry().gdn_silu_gate;
+    const float eps = (float) g.rms_eps;
+    const int64_t N = g.n_embd, HC = g.hc, K = topk_, NE = g.n_expert, NFF = g.n_ff, NFF_SH = g.n_ff_shexp;
     const int64_t NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv, IQ = g.idx_q_heads, ID = g.idx_key_dim;
     const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads, HK = g.ssm_k_heads;
     const int64_t POSW = NH + NKV + IQ, capE = pf_rows_ * K;
@@ -1891,7 +1913,15 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         std::memcpy(p.h_tok + sg.off, sg.tokens, (size_t) sg.n * 4);
         for (int64_t t = 0; t < sg.n; ++t) {
             const int64_t r = sg.off + t;
-            sk::qsa_step_fill(p.h_step + r * sk::kStepCount, sg.pos0 + t, sh_);
+            if (has_idx && sh_.idx_block > 0 && sh_.idx_dim > 0) {
+                sk::qsa_step_fill(p.h_step + r * sk::kStepCount, sg.pos0 + t, sh_);
+            } else {
+                int32_t* sr = p.h_step + r * sk::kStepCount;
+                sr[sk::kStepPos] = (int32_t) (sg.pos0 + t);
+                sr[sk::kStepNKv] = (int32_t) (sg.pos0 + t + 1);
+                sr[sk::kStepNBid] = 0;
+                sr[sk::kStepWidth] = (int32_t) (sg.pos0 + t + 1);
+            }
             for (int64_t h = 0; h < NH; ++h) p.h_pos[(size_t) r * NH + h] = (int32_t) (sg.pos0 + t);
             for (int64_t h = 0; h < NKV; ++h) p.h_pos[(size_t) n * NH + (size_t) r * NKV + h] = (int32_t) (sg.pos0 + t);
             for (int64_t h = 0; h < IQ; ++h) p.h_pos[(size_t) n * (NH + NKV) + (size_t) r * IQ + h] = (int32_t) (sg.pos0 + t);
@@ -1934,8 +1964,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         (ple_open && cudaMemcpyAsync(p.ple, p.h_ple, (size_t) n * sk::NG_N_EMBD * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)) {
         err = "bulk: the chunk's inputs failed to upload"; return false;
     }
-    model_->embed().gather_dev(p.tok, n, p.emb, s);
-    sk::broadcast_streams(p.emb, p.R, N, (int) HC, (int) n, s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
+    if (has_hc) {
+        model_->embed().gather_dev(p.tok, n, p.emb, s);
+        sk::broadcast_streams(p.emb, p.R, N, (int) HC, (int) n, s);   // M6-Win: explicit (int) - the kernel signature already takes int (MSVC C4244)
+    } else {
+        model_->embed().gather_dev(p.tok, n, p.R, s);
+    }
 
     // §328 B1: per-chunk probe state.  seen_blob spans the whole pass (it is what makes a re-stream visible);
     // the counters below are per chunk.
@@ -2031,6 +2065,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
     auto gr_read = [&](int layer, int half, bool apply, const float* inj_prev, float* inj_out, bool* q8_out) -> bool {
         if (q8_out) *q8_out = false;
         invalidate_act_cache();
+        if (!has_hc) {
+            const sc::WeightRef* wn = need(layer, half ? "post_attention_norm.weight" : "attn_norm.weight");
+            if (!wn) return false;
+            if (apply) sk::add_inplace(p.R, p.bo, n * N, (void*) s);
+            sk::native_qsa_rms_norm_weighted(p.R, (const float*) wn->data, p.mixed, (int) N, (int) n, eps, (void*) s);
+            return true;
+        }
         const char* pfx = half ? "hc_ffn_" : "hc_attn_";
         const sc::WeightRef* Hn = need(layer, (std::string(pfx) + "norm.weight").c_str());
         const sc::WeightRef* Hd = need(layer, (std::string(pfx) + "down.weight").c_str());
@@ -2047,7 +2088,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 const int64_t nb = std::min<int64_t>(GRB, n - base);
                 v2ffn::hc_write_norm_bf16(p.R + (size_t) base * HC * N, p.bo + (size_t) base * N,
                                           inj_prev ? inj_prev + (size_t) base * HC : nullptr, apply,
-                                          (const float*) Hn->data, EPS, p.rs + (size_t) base * HC,
+                                          (const float*) Hn->data, eps, p.rs + (size_t) base * HC,
                                           p.hc_xn16, nb, (int) N, (int) HC, s);
                 if (!gemm_bf16(p.hc_xn16, (const uint16_t*) Hd->data, p.lo + (size_t) base * g.hc_lr,
                                nb, g.hc_lr, HC * N) ||
@@ -2079,8 +2120,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 a.q8_down = (const uint8_t*) Hd->hc_q8; a.q8_up = (const uint8_t*) Hu->hc_q8;
                 a.q8_inject = (const uint8_t*) Hi->hc_q8;
                 a.s_down = Hd->q8_scale; a.s_up = Hu->q8_scale;
-                a.eps = EPS; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
+                a.eps = eps; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
                 a.inject_out = inj_out + (size_t) r * HC; a.mixed = p.mixed + (size_t) r * N;
+                a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
             }
             if (sk::fused_gr_read_persist(fa, HT, (void*) s)) continue;
             const bool q8 = sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0);
@@ -2595,7 +2637,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         const int64_t sp = snap_here ? (sg.off + sg.snap_at) - base : b;
                         if (sp > a) {
                             v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) a * C, (const float*) wc->data,
-                                               p.h + (size_t) a * C, (int) (sp - a), (int) C, (int) HK, EPS, s);
+                                               p.h + (size_t) a * C, (int) (sp - a), (int) C, (int) HK, eps, s);
                             v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) a * C, p.gate + (size_t) a * HV,
                                                      p.beta + (size_t) a * HV, p.y + (size_t) a * ZV, (int) (sp - a),
                                                      (int) C, (int) HK, (int) HV, s);
@@ -2609,13 +2651,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                             if (!snap_gdn(sg, gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
                             const int64_t rest = b - sp;
                             v2ffn::gdn_conv_l2(cx, p.qkv + (size_t) sp * C, (const float*) wc->data,
-                                               p.h + (size_t) sp * C, (int) rest, (int) C, (int) HK, EPS, s);
+                                               p.h + (size_t) sp * C, (int) rest, (int) C, (int) HK, eps, s);
                             v2ffn::gdn_rec_cols_pipe(stx, p.h + (size_t) sp * C, p.gate + (size_t) sp * HV,
                                                      p.beta + (size_t) sp * HV, p.y + (size_t) sp * ZV, (int) rest,
                                                      (int) C, (int) HK, (int) HV, s);
                         }
                     }
-                    v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, EPS, p.y, (uint16_t*) p.xh, nb, (int) HV, s);
+                    v2ffn::gdn_out_norm_f16(p.z, (const float*) wnm->data, eps, p.y, (uint16_t*) p.xh, nb, (int) HV, s, gdn_silu);
                     if (!mm_native_f16(wout, (const uint16_t*) p.xh, p.bo + (size_t) base * N, ZV, N, nb)) {
                         err = "bulk: GDN out cuBLAS GEMM failed"; return false;
                     }
@@ -2644,7 +2686,7 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         float* cx = (float*) sg.c->handle.gdn_conv + (size_t) gdn_i * cv_stride;
                         const int64_t a = s0 - base, b = s1 - base;
                         sk::gdn_conv_l2_multi(cx, p.qkv + (size_t) a * C, (const float*) wc->data,
-                                              p.h + (size_t) a * C, (int) C, (int) (2 * HK), EPS, (int) (b - a),
+                                              p.h + (size_t) a * C, (int) C, (int) (2 * HK), eps, (int) (b - a),
                                               (void*) s, 0, false);
                         *p.h_nkeep = (int) (b - a);
                         if (cudaMemcpyAsync(p.nkeep_dev, p.h_nkeep, 4, cudaMemcpyHostToDevice, s) != cudaSuccess) {
@@ -2663,8 +2705,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                         const int64_t a = s0 - base, b = s1 - base;
                         sk::gdn_step_norm_multi(stx, p.h + (size_t) a * C, (int) C, p.gate + (size_t) a * HV,
                                                 p.beta + (size_t) a * HV, p.z + (size_t) a * ZV,
-                                                (const float*) wnm->data, EPS, p.y + (size_t) a * ZV,
-                                                (int) HK, (int) HV, (int) (b - a), nullptr, (void*) s, 0);
+                                                (const float*) wnm->data, eps, p.y + (size_t) a * ZV,
+                                                (int) HK, (int) HV, (int) (b - a), nullptr, (void*) s, 0, nullptr, gdn_silu);
                         if (sg.snap_on && bend == sg.off + sg.snap_at && s1 == bend) {
                             if (!gdn_state_out(*sg.c, gdn_i, s)) { err = "bulk: gdn_state_out failed"; return false; }
                             if (!snap_gdn(sg, gdn_i)) { err = "bulk snapshot: the GDN slice copy failed"; return false; }
@@ -2681,26 +2723,24 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (pf_dbg_) { tend(&t_gdn, "gdn"); cudaEventRecord(p.te0, s); }
         } else {
             st_beg(ST_QSA);
-            // ---- QSA (composition.cpp:959-1107) ---------------------------------------------------------
-            // §347 M3-1: the rope tables and the kv_rot flags are model-wide (every stream's QsaState carries
-            // the same tables), so the global projections read segs[0]'s copy; the pools, the indexer running
-            // state and the selection loops are per stream and walk the segments.
+            // ---- QSA / Dense GQA (composition.cpp:959-1107) ----------------------------------------------
             sc::QsaState& sx0 = segs[0].c->qsa[(size_t) qsa_i];
-            const sc::WeightRef* wik = need((int) layer, "indexer.k_proj.weight");
+            const sc::WeightRef* wik = has_idx ? need((int) layer, "indexer.k_proj.weight") : nullptr;
             const sc::WeightRef* wq = need((int) layer, "attn_q.weight");
             const sc::WeightRef* wk = need((int) layer, "attn_k.weight");
             const sc::WeightRef* wv = need((int) layer, "attn_v.weight");
             const sc::WeightRef* wo = need((int) layer, "attn_output.weight");
-            const sc::WeightRef* wiq = need((int) layer, "indexer.q_proj.weight");
+            const sc::WeightRef* wiq = has_idx ? need((int) layer, "indexer.q_proj.weight") : nullptr;
             const sc::WeightRef* wqn = need((int) layer, "attn_q_norm.weight");
             const sc::WeightRef* wkn = need((int) layer, "attn_k_norm.weight");
-            const sc::WeightRef* wiqn = need((int) layer, "indexer.q_norm.weight");
-            const sc::WeightRef* wikn = need((int) layer, "indexer.k_norm.weight");
-            if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+            const sc::WeightRef* wiqn = has_idx ? need((int) layer, "indexer.q_norm.weight") : nullptr;
+            const sc::WeightRef* wikn = has_idx ? need((int) layer, "indexer.k_norm.weight") : nullptr;
+            if (!wq || !wk || !wv || !wo || !wqn || !wkn) return false;
+            if (has_idx && (!wik || !wiq || !wiqn || !wikn)) return false;
             const int32_t* pos_k = p.pos + n * NH;
             const int32_t* pos_i = p.pos + n * (NH + NKV);
             if (!q8_attn) quant_in(p.mixed, (int) N, (int) n);
-            bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
+            if (has_idx) bfmm(p.mixed, N, (const uint16_t*) wik->data, p.idx_raw, (int) ID, N, (int) ID, n);
             if (!mm(wk, p.kcur, (int) N, (int) (NKV * HD), (int) n)) return false;
             if (!mm(wv, p.vcur, (int) N, (int) (NKV * HD), (int) n)) return false;
             norm_rope(p.kcur, wkn, (int) (n * NKV), (int) HD, pos_k, sx0.cos_tab, sx0.sin_tab);
@@ -2718,28 +2758,24 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                                        (int) (NKV * HD), (int) sg.n, sh_, (void*) s, &sx.host);
             }
             if (pf_dbg_) { tend(&t_q1, "q1"); cudaEventRecord(p.te0, s); }
-            // The indexer's running state (the tail, the dead spare, the block position) is the third and
-            // last row-sequential op in the pass.  native_qsa_indexer_append_batch is documented to leave
-            // "the buffers exactly as n calls of the single append in order would", so two calls over the
-            // halves equal the shipped one call up to the row the boundary falls on.  The QKV/O/attention
-            // around it - and the k_proj that produced p.idx_raw - run ONCE over all n rows.
-            // §347 M3-1: the append is per stream, so the loop is per segment; the snap split stays inside.
-            for (PfSeg& sg : segs) {
-                sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
-                const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-                if (sg.snap_on) {
-                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0, 0,
-                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
-                                                        (void*) s);
-                    if (!snap_qsa(sg, qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
-                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) (sg.off + sg.snap_at) * ID,
-                                                        sg.n - sg.snap_at, sg.pos0 + sg.snap_at, 0,
-                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
-                                                        (void*) s);
-                } else {
-                    sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0, 0,
-                                                        (const float*) wikn->data, EPS, ib, sh_, sx.max_cells, rope_,
-                                                        (void*) s);
+            if (has_idx) {
+                for (PfSeg& sg : segs) {
+                    sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                    const sk::QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                    if (sg.snap_on) {
+                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.snap_at, sg.pos0, 0,
+                                                            (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
+                                                            (void*) s);
+                        if (!snap_qsa(sg, qsa_i)) { err = "bulk snapshot: the indexer state copy failed"; return false; }
+                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) (sg.off + sg.snap_at) * ID,
+                                                            sg.n - sg.snap_at, sg.pos0 + sg.snap_at, 0,
+                                                            (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
+                                                            (void*) s);
+                    } else {
+                        sk::native_qsa_indexer_append_batch(p.idx_raw + (size_t) sg.off * ID, sg.n, sg.pos0, 0,
+                                                            (const float*) wikn->data, eps, ib, sh_, sx.max_cells, rope_,
+                                                            (void*) s);
+                    }
                 }
             }
             if (pf_dbg_) { tend(&t_q2, "q2"); cudaEventRecord(p.te0, s); }
@@ -2747,8 +2783,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             if (fuse_nr) {
                 for (int64_t r0 = 0; r0 < n * NH; r0 += kNrMaxRows) {
                     const int nb = (int) (n * NH - r0 < kNrMaxRows ? n * NH - r0 : kNrMaxRows);
-                    sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, (int) (2 * HD), (const float*) wqn->data,   // M6-Win: explicit (int) - in_stride is int in the kernel signature (MSVC C4244)
-                                                 p.qcur + r0 * HD, nb, (int) HD, (int) sh_.n_rot, EPS, rope_,
+                    sk::native_qsa_rms_norm_rope(p.qfull + r0 * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
+                                                 p.qcur + r0 * HD, nb, (int) HD, (int) sh_.n_rot, eps, rope_,
                                                  p.pos + r0, (void*) s);
                 }
             }
@@ -2757,26 +2793,27 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 norm_rope(p.qcur, wqn, (int) (n * NH), (int) HD, p.pos, sx0.cos_tab, sx0.sin_tab);
             }
             if (sx0.kv_rot) sk::fwht256_inplace_cuda(p.qcur, n * NH, (void*) s);
-            bfmm(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N, (int) (IQ * ID), n);
-            norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx0.cos_tab, sx0.sin_tab);
+            if (has_idx) {
+                bfmm(p.mixed, N, (const uint16_t*) wiq->data, p.qidx, (int) (IQ * ID), N, (int) (IQ * ID), n);
+                norm_rope(p.qidx, wiqn, (int) (n * IQ), (int) ID, pos_i, sx0.cos_tab, sx0.sin_tab);
+            }
             if (pf_dbg_) { tend(&t_q3, "q3"); cudaEventRecord(p.te0, s); }
-            // Selection (§326): tensor-core scorer with active-block bound, matching prefill.cpp:5392.
-            // §347 M3-1: the scorer reads each stream's own idx_pooled/idx_dead, so the loop is per segment;
-            // the row staging (p.qidx, p.step, p.sel) stays one shared buffer addressed by absolute row.
-            for (PfSeg& sg : segs) {
-                sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
-                for (int64_t t0 = sg.off; t0 < sg.off + sg.n; t0 += pf_sel_batch_) {
-                    const int nb = (int) std::min<int64_t>(pf_sel_batch_, sg.off + sg.n - t0);
-                    const int64_t active = (int64_t) p.h_step[(size_t) ((t0 + nb - 1) * sk::kStepCount + sk::kStepNBid)] + 1;
-                    if (!sk::qsa_block_scores_tc(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
+            if (has_idx) {
+                for (PfSeg& sg : segs) {
+                    sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                    for (int64_t t0 = sg.off; t0 < sg.off + sg.n; t0 += pf_sel_batch_) {
+                        const int nb = (int) std::min<int64_t>(pf_sel_batch_, sg.off + sg.n - t0);
+                        const int64_t active = (int64_t) p.h_step[(size_t) ((t0 + nb - 1) * sk::kStepCount + sk::kStepNBid)] + 1;
+                        if (!sk::qsa_block_scores_tc(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
+                                                     p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
+                                                     p.scores, (void*) s, active)) {
+                            sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
                                                  p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
-                                                 p.scores, (void*) s, active)) {
-                        sk::qsa_block_scores(sx.idx_pooled, sx.idx_dead, p.qidx + (size_t) t0 * IQ * ID,
-                                             p.step + t0 * sk::kStepCount, nb, (int) max_blocks_, sh_,
-                                             p.scores, (void*) s, active);
+                                                 p.scores, (void*) s, active);
+                        }
+                        sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
+                                           (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s, active);
                     }
-                    sk::qsa_block_topk(p.scores, p.step + t0 * sk::kStepCount, nb,
-                                       (int) max_blocks_, (int) cap_, sh_, p.sel + (size_t) t0 * cap_, (void*) s, active);
                 }
             }
             if (pf_dbg_) { tend(&t_q4, "q4"); cudaEventRecord(p.te0, s); }
@@ -2795,28 +2832,27 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 return ap;
             };
             if (segs.size() == 1) {
+                const int32_t* sel_ptr = has_idx ? p.sel : nullptr;
                 if (pf_env_on("HG_PF_ATTN_OLD", false)) {
                     for (int64_t t0 = 0; t0 < n; t0 += 32) {
                         const int nb = (int) std::min<int64_t>(32, n - t0);
                         sk::qsa_decode_attn_batch(p.qcur + (size_t) t0 * NH * HD, attn_pools(sx0, *segs[0].c, qsa_i),
-                                                      p.sel + (size_t) t0 * cap_, p.step + t0 * sk::kStepCount,
+                                                      sel_ptr ? (sel_ptr + (size_t) t0 * cap_) : nullptr,
+                                                      p.step + t0 * sk::kStepCount,
                                                       (int) cap_, sh_, attn_scratch_, p.attn + (size_t) t0 * NH * HD, nb,
                                                       (void*) s);
                     }
-                } else if (!sk::qsa_prompt_attn_batch(p.qcur, staged_attn_pools(sx0, *segs[0].c, 0), p.sel, p.step, (int) cap_, sh_, p.attn,
-                                                      (int) n, (void*) s)) {
+                } else if (!sk::qsa_prompt_attn_batch(p.qcur, staged_attn_pools(sx0, *segs[0].c, 0), sel_ptr, p.step,
+                                                      (int) cap_, sh_, p.attn, (int) n, (void*) s)) {
                     err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
                 }
             } else {
-                // §347 M3-1: the attention reads each stream's own KV pools, so a multi-segment pass calls the
-                // same prompt-attention kernel once per segment over its own rows.  The rows are independent
-                // (p.step/p.sel carry each row's visible blocks), so this is the shipped kernel at a smaller n;
-                // the coalesced parity bar is rel_L2, not bits.
                 for (size_t seg_idx = 0; seg_idx < segs.size(); ++seg_idx) {
                     PfSeg& sg = segs[seg_idx];
                     sc::QsaState& sx = sg.c->qsa[(size_t) qsa_i];
+                    const int32_t* sel_ptr = has_idx ? (p.sel + (size_t) sg.off * cap_) : nullptr;
                     if (!sk::qsa_prompt_attn_batch(p.qcur + (size_t) sg.off * NH * HD, staged_attn_pools(sx, *sg.c, seg_idx),
-                                                   p.sel + (size_t) sg.off * cap_, p.step + sg.off * sk::kStepCount,
+                                                   sel_ptr, p.step + sg.off * sk::kStepCount,
                                                    (int) cap_, sh_, p.attn + (size_t) sg.off * NH * HD,
                                                    (int) sg.n, (void*) s)) {
                         err = "bulk: the prompt attention failed (geometry or a null pool)"; return false;
@@ -2874,7 +2910,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         const sc::WeightRef* w_router = need((int) layer, "ffn_gate_inp.weight");
         if (!w_router) return false;
         bfmm(p.mixed, N, (const uint16_t*) w_router->data, p.router_logits, (int) NE, N, (int) NE, n);
-        sk::native_router_top10_multi(p.router_logits, p.ids, p.w, (int) n, (void*) s);
+        if (NE == 512 && K == 10) {
+            sk::native_router_top10_multi(p.router_logits, p.ids, p.w, (int) n, (void*) s);
+        } else if (sk::native_router_topk_supported((int) NE, (int) K)) {
+            sk::native_router_topk(p.router_logits, p.ids, p.w, (int) NE, (int) K, (int) n, (void*) s);
+        } else {
+            sk::router_top10(p.router_logits, (int) n, (int) NE, (int) K, p.ids, p.w, (void*) s);
+        }
         // §334-C1 Step 3: on the zero-host-sync arm the router readback goes to a four-deep pinned ring and is not
         // waited on here at all - the residency census below reads it three layers late, by which time the GPU has
         // long since produced it.  The wave loop's arm keeps its single buffer and its in-layer wait.
@@ -2899,17 +2941,17 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         const bool sh_fast = pf_wmma_ && p.cublas && p.deq_w && n >= pf_wmma_min_ &&
                              wgi->data && wgi->kind == sc::WeightKind::Bf16InF32 &&
                              pf_dequant_f16_ok(wsg->native_type, N) && pf_dequant_f16_ok(wsu->native_type, N) &&
-                             pf_dequant_f16_ok(wsd->native_type, NFF);
+                             pf_dequant_f16_ok(wsd->native_type, NFF_SH);
         if (pf_probe_) { if (sh_fast) ++p.a_sh_fast; else ++p.a_sh_slow; }
         if (sh_fast) {
             quant_in(p.mixed, (int) N, (int) n);
             if (!ensure_xh(N, n) ||
-                !mm_native_f16(wsg, (const uint16_t*) p.xh, p.sh_gate, N, NFF, n) ||
-                !mm_native_f16(wsu, (const uint16_t*) p.xh, p.sh_up, N, NFF, n)) {
+                !mm_native_f16(wsg, (const uint16_t*) p.xh, p.sh_gate, N, NFF_SH, n) ||
+                !mm_native_f16(wsu, (const uint16_t*) p.xh, p.sh_up, N, NFF_SH, n)) {
                 err = "bulk: shared expert gate/up cuBLAS GEMM failed"; return false;
             }
-            v2ffn::swiglu_pair_f16(p.sh_gate, p.sh_up, p.sh_h16, n, (int) NFF, s);
-            if (!mm_native_f16(wsd, p.sh_h16, p.shared, NFF, N, n)) {
+            v2ffn::swiglu_pair_f16(p.sh_gate, p.sh_up, p.sh_h16, n, (int) NFF_SH, s);
+            if (!mm_native_f16(wsd, p.sh_h16, p.shared, NFF_SH, N, n)) {
                 err = "bulk: shared expert down cuBLAS GEMM failed"; return false;
             }
             bfmm(p.mixed, N, (const uint16_t*) wgi->data, p.sh_g, 1, N, 1, n);
@@ -2925,8 +2967,8 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             for (int64_t b = 0; b < n; b += sk::kVerifyMaxT) {
                 const int nb = (int) std::min<int64_t>(sk::kVerifyMaxT, n - b);
                 sk::shared_expert_multi(nb, p.mixed + (size_t) b * N, nullptr, nsw, (const uint16_t*) wgi->data,
-                                        p.sh_gate + (size_t) b * NFF, p.sh_up + (size_t) b * NFF, p.sh_g + b,
-                                        p.shared + (size_t) b * N, N, NFF, (void*) sh_stream_, nullptr, 0);
+                                        p.sh_gate + (size_t) b * NFF_SH, p.sh_up + (size_t) b * NFF_SH, p.sh_g + b,
+                                        p.shared + (size_t) b * N, N, NFF_SH, (void*) sh_stream_, nullptr, 0);
             }
             if (cudaEventRecord(ev_sh_join_, sh_stream_) != cudaSuccess) { err = "bulk: the shared join failed"; return false; }
         }
@@ -2968,9 +3010,14 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // gather into entry space is needed.  A Hadamard-folded down rotates inside experts_native between
         // set_down_rotation(true, signs) and the reset after the layer's waves (prefill.cpp:5425 / 5501).
         const bool use_fused = pf_fused_all_ && pf_fused_layer_ok(f);
+        const bool use_fused_q36 = use_fused && pf_is_q36_fused(f);
         if (use_fused) {
-            if (f.had_d) strata::prefill::fused::set_down_rotation(true, had_sh_);
-            strata::prefill::fused::quantize_act_native(xsrc, n, (int) N, pf_fused_xa, (void*) s);
+            if (use_fused_q36) {
+                strata::prefill::fused_q36::quantize_act_native(xsrc, n, (int) N, pf_fused_xa, (void*) s);
+            } else {
+                if (f.had_d) strata::prefill::fused::set_down_rotation(true, had_sh_);
+                strata::prefill::fused::quantize_act_native(xsrc, n, (int) N, pf_fused_xa, (void*) s);
+            }
             ++pf_fused_layers_;
         }
         const int64_t pf_avg = (n * K) / std::max<int64_t>(1, std::min<int64_t>(NE, n * K));
@@ -2982,10 +3029,11 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             std::fprintf(stderr,
                          "pf fused: native_supported %d gu_type %d d_type %d  rows %lld  act_bytes %.1f MiB"
                          "  group_bytes %.1f MiB  staged_fallbacks %d  override %d\n",
-                         strata::prefill::fused::native_supported(L.gu_type, L.d_type) ? 1 : 0, L.gu_type, L.d_type,
+                         pf_fused_layer_ok(f) ? 1 : 0, L.gu_type, L.d_type,
                          (long long) n, strata::prefill::fused::act_bytes(n, (int) N) / 1048576.0,
                          strata::prefill::fused::group_bytes(n * K, (int) NE) / 1048576.0,
-                         strata::prefill::fused::staged_blob_fallbacks(),
+                         use_fused_q36 ? strata::prefill::fused_q36::staged_blob_fallbacks()
+                                       : strata::prefill::fused::staged_blob_fallbacks(),
                          strata::prefill::pf_fused_override().load());
         bool fallback_q_ready = false;
         auto ensure_fallback_q = [&]() {
@@ -3235,15 +3283,26 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             // ones at the ring - the group bounds are the plan's own group-start array, and the down product lands in
             // p.dm for the existing scatter into token-major parts rows.
             if (!pf_skip_ffn_ && use_fused && n_groups > 0 && n_groups <= strata::prefill::fused::kMaxBatch) {
-                const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
-                strata::prefill::fused::Batch fb;
-                fb.e0 = 0;
-                fb.e1 = n_groups;
-                for (int gg = 0; gg < n_groups; ++gg) fb.blob[gg] = (const uint8_t*) p.h_grp_ptr[gg];
                 strata::prefill::fused::group_bounds(p.plan_dev + 4, n_groups, pf_fused_scratch, (void*) s);
-                strata::prefill::fused::want_dm_f16(false);
-                strata::prefill::fused::experts_native(fb, ng, n_groups, n_entries, pf_fused_scratch, pf_fused_xa,
-                                                       p.plan_dev + 4 + (capE + 1) + capE, pf_fused_ha, p.dm, (void*) s);
+                if (use_fused_q36) {
+                    const strata::prefill::fused_q36::NativeGeom ng36{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+                    strata::prefill::fused_q36::Batch fb36;
+                    fb36.e0 = 0;
+                    fb36.e1 = n_groups;
+                    for (int gg = 0; gg < n_groups; ++gg) fb36.blob[gg] = (const uint8_t*) p.h_grp_ptr[gg];
+                    strata::prefill::fused_q36::experts_native_ext(fb36, ng36, n_groups, n_entries, pf_fused_scratch,
+                                                                   pf_fused_xa, p.plan_dev + 4 + (capE + 1) + capE,
+                                                                   pf_fused_ha, p.dm, (void*) s);
+                } else {
+                    const strata::prefill::fused::NativeGeom ng{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+                    strata::prefill::fused::Batch fb;
+                    fb.e0 = 0;
+                    fb.e1 = n_groups;
+                    for (int gg = 0; gg < n_groups; ++gg) fb.blob[gg] = (const uint8_t*) p.h_grp_ptr[gg];
+                    strata::prefill::fused::want_dm_f16(false);
+                    strata::prefill::fused::experts_native(fb, ng, n_groups, n_entries, pf_fused_scratch, pf_fused_xa,
+                                                           p.plan_dev + 4 + (capE + 1) + capE, pf_fused_ha, p.dm, (void*) s);
+                }
                 v2ffn::scatter_f32_rows(p.dm, p.plan_dev + 4 + (capE + 1), p.parts, n_entries, (int) N, s);
                 ffn_f16 = true;
                 ++pf_fused_waves_;
@@ -3338,10 +3397,20 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                     cudaStreamWaitEvent(s, pf_f_ev_copy[(k - 1) % (size_t) pf_fring_slots_], 0) != cudaSuccess) {
                     err = "bulk: the fused ring join failed"; return false;
                 }
-                strata::prefill::fused::want_dm_f16(false);
                 if (!pf_skip_ffn_) {   // Step 3b diagnostic arm: the H2D stream with no expert kernels competing
-                strata::prefill::fused::experts_native(b, ng, (int) NE, n * K, pf_fused_scratch, pf_fused_xa,
-                                                       (const int32_t*) pf_fused_src, pf_fused_ha, p.dm, (void*) s);
+                if (use_fused_q36) {
+                    const strata::prefill::fused_q36::NativeGeom ng36{L.gu_type, L.d_type, L.gu_row, L.d_row, L.up_off, L.down_off};
+                    strata::prefill::fused_q36::Batch b36;
+                    b36.e0 = b.e0; b36.e1 = b.e1;
+                    for (int bi = 0; bi < b.e1 - b.e0; ++bi) b36.blob[bi] = b.blob[bi];
+                    strata::prefill::fused_q36::experts_native_ext(b36, ng36, (int) NE, n * K, pf_fused_scratch,
+                                                                   pf_fused_xa, (const int32_t*) pf_fused_src,
+                                                                   pf_fused_ha, p.dm, (void*) s);
+                } else {
+                    strata::prefill::fused::want_dm_f16(false);
+                    strata::prefill::fused::experts_native(b, ng, (int) NE, n * K, pf_fused_scratch, pf_fused_xa,
+                                                           (const int32_t*) pf_fused_src, pf_fused_ha, p.dm, (void*) s);
+                }
                 }
                 for (size_t kk = k0; kk < k; ++kk)
                     if (cudaEventRecord(pf_f_ev_calc[kk % (size_t) pf_fring_slots_], s) != cudaSuccess) {
@@ -3419,8 +3488,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
             }
         }
         if (layer + 1 == g.n_layers) {
-            sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
-            if (pf_dbg_) pf_ck("gr_write");
+            if (has_hc) {
+                sk::gr_write_multi(p.R, p.bo, p.inj2, sk::GrShapes{N, g.hc, g.hc_lr}, p.R, (int) n, (void*) s);
+                if (pf_dbg_) pf_ck("gr_write");
+            } else {
+                sk::add_inplace(p.R, p.bo, n * N, (void*) s);
+                if (pf_dbg_) pf_ck("res_add");
+            }
         }
         st_end(ST_COMB);
         if (pf_dbg_) tend(&t_exp, "exp");
@@ -3485,11 +3559,12 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         // One pass, one chunk, one boundary.  If a stateful layer never saw the boundary the block would be
         // silently short - refuse instead.  The per-layer lifts were queued before the pass's closing event, so
         // the event sync above has already landed them in host memory.
-        if (sg.snap_gdn_n != n_gdn_ || sg.snap_qsa_n != n_qsa_ ||
+        const int64_t want_qsa_snap = has_idx ? n_qsa_ : 0;
+        if (sg.snap_gdn_n != n_gdn_ || sg.snap_qsa_n != want_qsa_snap ||
             sg.snap_ple_n != ((ple_open || ssb.ple_bytes > 0) ? 1 : 0)) {
             err = "bulk snapshot: the boundary did not reach every stateful layer (gdn " +
                   std::to_string(sg.snap_gdn_n) + "/" + std::to_string(n_gdn_) + ", qsa " +
-                  std::to_string(sg.snap_qsa_n) + "/" + std::to_string(n_qsa_) + ", ple " +
+                  std::to_string(sg.snap_qsa_n) + "/" + std::to_string(want_qsa_snap) + ", ple " +
                   std::to_string(sg.snap_ple_n) + ")";
             return false;
         }
@@ -3554,15 +3629,26 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
         if (rows.empty() || rows.back().buf_row != sg.off + sg.n - 1)
             rows.push_back({sg.off + sg.n - 1, sg.pos0 + sg.n - 1, sg.on_logits, sg.cb_ctx});
     }
-    const sc::WeightRef* hn = model_->weights().find("output_hc_norm.weight");
-    const sc::WeightRef* hd = model_->weights().find("output_hc_down.weight");
-    const sc::WeightRef* hu = model_->weights().find("output_hc_up.weight");
-    if (!hn || !hd || !hu) { err = "bulk: an output_hc_* weight is missing"; return false; }
+    const sc::WeightRef* hn = has_hc ? model_->weights().find("output_hc_norm.weight")
+                                     : model_->weights().find("output_norm.weight");
+    const sc::WeightRef* hd = has_hc ? model_->weights().find("output_hc_down.weight") : nullptr;
+    const sc::WeightRef* hu = has_hc ? model_->weights().find("output_hc_up.weight") : nullptr;
+    if (has_hc ? (!hn || !hd || !hu) : !hn) {
+        err = has_hc ? "bulk: an output_hc_* weight is missing" : "bulk: output_norm.weight is missing";
+        return false;
+    }
     if (!model_->head().loaded()) { err = "bulk: the native head is not loaded"; return false; }
     for (size_t r0 = 0; r0 < rows.size(); r0 += sk::kFusedGrMaxT) {
         const int HT = (int) std::min<size_t>(sk::kFusedGrMaxT, rows.size() - r0);
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
         bool q8_head = false;
+        if (!has_hc) {
+            for (int t = 0; t < HT; ++t) {
+                const int64_t r = rows[r0 + (size_t) t].buf_row;
+                sk::native_qsa_rms_norm_weighted(p.R + (size_t) r * N, (const float*) hn->data,
+                                                 p.head_mixed + (size_t) t * N, (int) N, 1, eps, (void*) s);
+            }
+        } else {
+        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
         if (mix_q8) {
             sk::FusedGrArgs fa[sk::kFusedGrMaxT]{};
             for (int t = 0; t < HT; ++t) {
@@ -3572,8 +3658,9 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
-                a.eps = EPS; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
+                a.eps = eps; a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
                 a.mixed = p.head_mixed + (size_t) t * N;
+                a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0);
         } else {
@@ -3587,11 +3674,13 @@ bool CompositionHook::bulk_prefill_multi_range(const std::vector<PfSeg>& segs_in
                 sk::FusedGrArgs& a = fa[t];
                 a.R = p.R + (size_t) r * HC * N; a.R_out = p.R + (size_t) r * HC * N; a.apply = false;
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
+                a.w_up = (const uint16_t*) hu->data; a.eps = eps;
                 a.lo = p.lo + (size_t) r * g.hc_lr; a.rs = p.rs + (size_t) r * HC;
                 a.mixed = p.head_mixed + (size_t) t * N;
+                a.n_embd = N; a.hc = HC; a.hc_lr = g.hc_lr;
             }
             q8_head = sk::fused_gr_read_multi(fa, HT, p.xn, (void*) s, nullptr, 0);
+        }
         }
         if (!q8_head) sk::native_quantize_q8_1(p.head_mixed, p.xq, (int) N, HT, (void*) s);
         if (sk::native_mmvq_il_supported(model_->head().type(), HT, (int) g.n_vocab)) {

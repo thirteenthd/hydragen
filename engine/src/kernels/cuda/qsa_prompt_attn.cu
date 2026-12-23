@@ -125,7 +125,7 @@ struct Smem {
 // in every non-HOST instantiation the tag is never set and the tests fold away at compile time.
 constexpr long long kHostRowBit = 1ll << 40;
 
-template <int KV_MODE, bool PF = false, bool HOST = false>
+template <int KV_MODE, bool PF = false, bool HOST = false, int GG = G, bool DENSE = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
@@ -134,18 +134,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem<KV_MODE, PF>& S = *reinterpret_cast<Smem<KV_MODE, PF>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
-    const int n_head = n_kv_heads * G;
-    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    ids += (size_t) qi * cap;
-    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int n_head = n_kv_heads * GG;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * GG * HD;
+    attn += (size_t) qi * n_head * HD + (size_t) kvh * GG * HD;
+    if constexpr (!DENSE) ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + (DENSE ? kStepNKv : kStepWidth));
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
 
-    // q: 12 heads + 4 zero rows, scaled by a power of two that puts its largest value near 2^14 (exact, and the
+    // q: GG heads + (16-GG) zero rows, scaled by a power of two that puts its largest value near 2^14 (exact, and the
     // lo halves stay out of FP16's subnormal range), then split into hi + lo halves
     float qm = 0.0f;
-    for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
+    for (int i = t; i < GG * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     for (int i = t; i < 16 * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
-        const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
+        const float x = h < GG ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     float pa = 0.0f, pb = 0.0f;
     auto row_of = [&](int c0, int c) -> long long {          // as S.row below; -1 past the chunk's cells
         if (c >= min(CH, n - c0)) return -1;
-        const int cell = ids[c0 + c];
+        const int cell = DENSE ? (c0 + c) : ids[c0 + c];
         const long long page = (long long) p.page_table[cell / page_size];
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         if (t < CH) {
             long long r = -1;
             if (t < nh) {
-                const int cell = ids[c0 + t];
+                const int cell = DENSE ? (c0 + t) : ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
                 r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
                 if constexpr (HOST) {
@@ -519,8 +519,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = warp * 64 + j * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
-        if (gid + 8 < G)
+        if (gid < GG)
+            *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+        if (gid + 8 < GG)
             *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
     }
 }
@@ -1523,7 +1524,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 // §353 M2-B: `HOST` selects the BasinKV instantiation of the same kernel.  The shared-memory footprint is
 // `Smem<KV_MODE, PF>` either way - the host tag rides in the row value, not in a new shared array - so the
 // cudaFuncSetAttribute figure and the launch shape are identical to the shipped call.
-template <int KV_MODE, bool PF = false, bool HOST = false>
+template <int KV_MODE, bool PF = false, bool HOST = false, int GG = G, bool DENSE = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
             const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};   // per device, as above
@@ -1532,7 +1533,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const int bytes = (int) sizeof(Smem<KV_MODE, PF>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF, HOST>,
+        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF, HOST, GG, DENSE>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1542,8 +1543,9 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE, PF, HOST><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
-            q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+        const int32_t* id_q = DENSE ? nullptr : (ids + q0 * cap);
+        prompt_attn_kernel<KV_MODE, PF, HOST, GG, DENSE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+            q + q0 * s.n_head * HD, pools, id_q, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
     const cudaError_t e = cudaGetLastError();
@@ -2604,9 +2606,35 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     return false;
 #endif
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+    const int64_t g_ratio = s.n_head_kv > 0 ? (s.n_head / s.n_head_kv) : 0;
+    const bool dense = (ids == nullptr);
+    if (s.head_dim != HD || (g_ratio != G && g_ratio != 8) || s.n_head != g_ratio * s.n_head_kv ||
+        (!dense && cap <= 0) || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    // M10-B1/B2 multi-G (G=8) and dense causal GQA (ids==nullptr): route through the tensor-core v1 family
+    // (sm_75+, BasinKV HOST=true capable).  Shipped Flash-Next (G=12, sparse) falls through untouched below.
+    if (g_ratio != G || dense) {
+        if (volta) return false;
+        if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+            pools.k_q4 == nullptr && pools.v_q4 == nullptr) {
+            const bool basin = pools.host_k_q && pools.host_v_q && pools.host_k_scale && pools.host_v_scale;
+            if (g_ratio == 8 && dense)
+                return basin ? launch<1, false, true, 8, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st)
+                             : launch<1, false, false, 8, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st);
+            if (g_ratio == 8 && !dense)
+                return basin ? launch<1, false, true, 8, false>(q, pools, ids, steps, cap, s, attn, n_q, st)
+                             : launch<1, false, false, 8, false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            return basin ? launch<1, false, true, G, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st)
+                         : launch<1, false, false, G, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st);
+        }
+        if (pools.k_pool != nullptr && pools.v_pool != nullptr) {
+            if (g_ratio == 8 && dense) return launch<0, false, false, 8, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st);
+            if (g_ratio == 8 && !dense) return launch<0, false, false, 8, false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            return launch<0, false, false, G, true>(q, pools, nullptr, steps, cap, s, attn, n_q, st);
+        }
+        return false;
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");

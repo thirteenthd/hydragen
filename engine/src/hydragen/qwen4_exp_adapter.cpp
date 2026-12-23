@@ -44,9 +44,60 @@ bool Qwen4ExpAdapter::derive_geometry(const strata::core::ModelGeometry& g, Runt
         return false;
     }
     out = RuntimeGeometry::from_model_geometry(g);
+    out.gdn_silu_gate = false;
     // from_model_geometry labels full-attention layers kQsa; for this family that is exactly right (the
     // indexer is validated above).  layer_attn is the authoritative per-layer record the M12 schedule and the
     // window setup read; the interval stays a fidelity field for the ModelGeometry round-trip.
+    return true;
+}
+
+bool Qwen4ExpAdapter::validate_kernel_support(const RuntimeGeometry& rg, std::string& err) const {
+    err.clear();
+    if (rg.n_layers <= 0) { err = "qwen4exp: n_layers must be positive"; return false; }
+    const bool gr_ok = (rg.n_embd == 2560 && rg.hc == 4 && rg.hc_lr == 320) ||
+                       (rg.n_embd == 2048 && rg.hc == 4 && rg.hc_lr == 256);
+    if (!gr_ok) {
+        err = "qwen4exp: unsupported (n_embd=" + std::to_string(rg.n_embd) + ", hc=" + std::to_string(rg.hc) +
+              ", hc_lr=" + std::to_string(rg.hc_lr) + "); compiled fused_gr supports (2560,4,320) and (2048,4,256)";
+        return false;
+    }
+    if (rg.n_head <= 0 || rg.n_head_kv <= 0 || rg.n_head % rg.n_head_kv != 0) {
+        err = "qwen4exp: invalid head_count/head_count_kv";
+        return false;
+    }
+    const int64_t g_ratio = rg.n_head / rg.n_head_kv;
+    if (g_ratio != 12 && g_ratio != 8) {
+        err = "qwen4exp: unsupported GQA ratio G=" + std::to_string(g_ratio) + " (compiled kernels support G=12 and G=8)";
+        return false;
+    }
+    if (rg.head_dim != 256 || rg.n_rot != 64) {
+        err = "qwen4exp: unsupported head_dim/n_rot (" + std::to_string(rg.head_dim) + "/" +
+              std::to_string(rg.n_rot) + "); compiled kernels require 256/64";
+        return false;
+    }
+    if (rg.idx_q_heads != 4 || rg.idx_dim != 128 || rg.idx_block != 4) {
+        err = "qwen4exp: unsupported indexer geometry (q_heads=" + std::to_string(rg.idx_q_heads) +
+              ", dim=" + std::to_string(rg.idx_dim) + ", block=" + std::to_string(rg.idx_block) +
+              "); compiled kernels require (4,128,4)";
+        return false;
+    }
+    if (rg.n_gdn_layers > 0 && (rg.ssm_state_size != 128 || rg.ssm_d_conv != 4 || rg.ssm_conv_channels % 128 != 0)) {
+        err = "qwen4exp: unsupported GDN geometry (state_size=" + std::to_string(rg.ssm_state_size) +
+              ", d_conv=" + std::to_string(rg.ssm_d_conv) + ", conv_channels=" +
+              std::to_string(rg.ssm_conv_channels) + ")";
+        return false;
+    }
+    if (rg.n_ff <= 0 || rg.n_ff % 64 != 0 || rg.n_ff_shared <= 0 || rg.n_ff_shared % 64 != 0) {
+        err = "qwen4exp: unsupported FFN width (n_ff=" + std::to_string(rg.n_ff) +
+              ", n_ff_shared=" + std::to_string(rg.n_ff_shared) + ")";
+        return false;
+    }
+    if (rg.n_expert <= 0 || rg.n_expert > 512 || rg.n_expert_used < 1 || rg.n_expert_used > 15 ||
+        rg.n_expert_used > rg.n_expert) {
+        err = "qwen4exp: unsupported MoE counts (n_expert=" + std::to_string(rg.n_expert) +
+              ", n_expert_used=" + std::to_string(rg.n_expert_used) + ")";
+        return false;
+    }
     return true;
 }
 

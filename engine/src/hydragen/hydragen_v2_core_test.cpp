@@ -24,6 +24,7 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime_api.h>
@@ -4298,7 +4299,1200 @@ static void test_m10_state_io_ssd_wear() {
     OK("M10-A3: lazy write-back + eviction flush + close flush + cross-boot index/skip + host_blocks dedup verified");
 }
 
+// ------------------------------------------------------------------ M10-B: Multi-Model Execution Suite
+// Synthetic direct-GGUF builders + independent FP32 CPU reference + full GPU/CPU execution for BOTH
+// Qwen3.6-35B-A3B (qwen35moe) and Qwen4-35B-A3B (qwen4exp / q4_lite) in ONE binary, plus refusal hygiene.
+namespace m10b_synth {
+
+static inline uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const uint32_t sh = (uint32_t) (14 - e);
+        uint32_t h = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+static inline float f16_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) out = sign;
+        else {
+            float f = std::ldexp((float) mant, -24);
+            return (h & 0x8000u) ? -f : f;
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+static inline uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t bias = 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + bias) >> 16);
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
+    uint32_t u32() {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        return (uint32_t) ((s * 2685821657736338717ull) >> 32);
+    }
+    float uniform(float lo, float hi) {
+        return lo + (hi - lo) * ((float) (u32() & 0x00ffffffu) / (float) 0x01000000u);
+    }
+};
+
+struct QTensor {
+    uint32_t type = 0;
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> raw;
+    std::vector<float> f32;
+};
+
+static QTensor make_f32(std::vector<uint64_t> shape, uint64_t seed, float lo, float hi, bool as_bf16_round = false) {
+    QTensor qt;
+    qt.type = 0;
+    qt.shape = std::move(shape);
+    size_t n = 1;
+    for (uint64_t d : qt.shape) n *= (size_t) d;
+    qt.f32.resize(n);
+    Rng rng(seed);
+    for (size_t i = 0; i < n; ++i) {
+        float v = rng.uniform(lo, hi);
+        if (as_bf16_round) v = bf16_to_f32(f32_to_bf16(v));
+        qt.f32[i] = v;
+    }
+    qt.raw.resize(n * 4);
+    std::memcpy(qt.raw.data(), qt.f32.data(), n * 4);
+    return qt;
+}
+
+static QTensor make_q8_0(uint64_t ne0, uint64_t ne1, uint64_t seed, float scale) {
+    QTensor qt;
+    qt.type = 8;
+    qt.shape = {ne0, ne1};
+    const size_t n = (size_t) (ne0 * ne1);
+    const size_t nb = n / 32;
+    qt.raw.resize(nb * 34);
+    qt.f32.resize(n);
+    Rng rng(seed);
+    for (size_t b = 0; b < nb; ++b) {
+        const float d_want = scale * rng.uniform(0.5f, 1.0f) / 127.0f;
+        const uint16_t dh = f32_to_f16(d_want);
+        const float d = f16_to_f32(dh);
+        uint8_t* dst = qt.raw.data() + b * 34;
+        std::memcpy(dst, &dh, 2);
+        for (int j = 0; j < 32; ++j) {
+            const int8_t q = (int8_t) ((int) (rng.u32() % 201u) - 100);
+            dst[2 + j] = (uint8_t) q;
+            qt.f32[b * 32 + j] = d * (float) q;
+        }
+    }
+    return qt;
+}
+
+static QTensor make_q4_k(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed, float scale) {
+    QTensor qt;
+    qt.type = 12;
+    qt.shape = {ne0, ne1, ne2};
+    const size_t n = (size_t) (ne0 * ne1 * ne2);
+    const size_t nb = n / 256;
+    qt.raw.assign(nb * 144, 0);
+    qt.f32.resize(n);
+    Rng rng(seed);
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* dst = qt.raw.data() + b * 144;
+        const uint16_t dh = f32_to_f16(scale / 64.0f);
+        const uint16_t dmh = f32_to_f16(scale * 7.5f / 64.0f);
+        const float d = f16_to_f32(dh);
+        const float dmin = f16_to_f32(dmh);
+        std::memcpy(dst, &dh, 2);
+        std::memcpy(dst + 2, &dmh, 2);
+        uint8_t* sc = dst + 4;
+        uint8_t scv[8], mv[8];
+        for (int j = 0; j < 8; ++j) {
+            scv[j] = (uint8_t) (2u + (rng.u32() % 7u));
+            mv[j] = scv[j];
+        }
+        for (int j = 0; j < 4; ++j) { sc[j] = scv[j] & 63u; sc[j + 4] = mv[j] & 63u; }
+        for (int j = 4; j < 8; ++j) { sc[j + 4] = (uint8_t) ((scv[j] & 15u) | ((mv[j] & 15u) << 4)); }
+        uint8_t* qs = dst + 16;
+        for (int ch = 0; ch < 4; ++ch) {
+            const float d1 = d * (float) scv[2 * ch], m1 = dmin * (float) mv[2 * ch];
+            const float d2 = d * (float) scv[2 * ch + 1], m2 = dmin * (float) mv[2 * ch + 1];
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t qlo = (uint8_t) (rng.u32() & 15u);
+                const uint8_t qhi = (uint8_t) (rng.u32() & 15u);
+                qs[ch * 32 + l] = (uint8_t) (qlo | (qhi << 4));
+                qt.f32[b * 256 + ch * 64 + l] = d1 * (float) qlo - m1;
+                qt.f32[b * 256 + ch * 64 + 32 + l] = d2 * (float) qhi - m2;
+            }
+        }
+    }
+    return qt;
+}
+
+static QTensor make_q5_k(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed, float scale) {
+    QTensor qt;
+    qt.type = 13;
+    qt.shape = {ne0, ne1, ne2};
+    const size_t n = (size_t) (ne0 * ne1 * ne2);
+    const size_t nb = n / 256;
+    qt.raw.assign(nb * 176, 0);
+    qt.f32.resize(n);
+    Rng rng(seed);
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* dst = qt.raw.data() + b * 176;
+        const uint16_t dh = f32_to_f16(scale / 128.0f);
+        const uint16_t dmh = f32_to_f16(scale * 15.5f / 128.0f);
+        const float d = f16_to_f32(dh);
+        const float dmin = f16_to_f32(dmh);
+        std::memcpy(dst, &dh, 2);
+        std::memcpy(dst + 2, &dmh, 2);
+        uint8_t* sc = dst + 4;
+        uint8_t scv[8], mv[8];
+        for (int j = 0; j < 8; ++j) {
+            scv[j] = (uint8_t) (2u + (rng.u32() % 7u));
+            mv[j] = scv[j];
+        }
+        for (int j = 0; j < 4; ++j) { sc[j] = scv[j] & 63u; sc[j + 4] = mv[j] & 63u; }
+        for (int j = 4; j < 8; ++j) { sc[j + 4] = (uint8_t) ((scv[j] & 15u) | ((mv[j] & 15u) << 4)); }
+        uint8_t* qh = dst + 16;
+        uint8_t* qs = dst + 48;
+        for (int ch = 0; ch < 4; ++ch) {
+            const float d1 = d * (float) scv[2 * ch], m1 = dmin * (float) mv[2 * ch];
+            const float d2 = d * (float) scv[2 * ch + 1], m2 = dmin * (float) mv[2 * ch + 1];
+            const uint8_t b1 = (uint8_t) (1u << (2 * ch));
+            const uint8_t b2 = (uint8_t) (1u << (2 * ch + 1));
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t qlo = (uint8_t) (rng.u32() & 31u);
+                const uint8_t qhi = (uint8_t) (rng.u32() & 31u);
+                qs[ch * 32 + l] = (uint8_t) ((qlo & 15u) | ((qhi & 15u) << 4));
+                if (qlo & 16u) qh[l] |= b1;
+                if (qhi & 16u) qh[l] |= b2;
+                qt.f32[b * 256 + ch * 64 + l] = d1 * (float) qlo - m1;
+                qt.f32[b * 256 + ch * 64 + 32 + l] = d2 * (float) qhi - m2;
+            }
+        }
+    }
+    return qt;
+}
+
+static QTensor make_q6_k(uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t seed, float scale) {
+    QTensor qt;
+    qt.type = 14;
+    qt.shape = {ne0, ne1, ne2};
+    const size_t n = (size_t) (ne0 * ne1 * ne2);
+    const size_t nb = n / 256;
+    qt.raw.assign(nb * 210, 0);
+    qt.f32.resize(n);
+    Rng rng(seed);
+    for (size_t b = 0; b < nb; ++b) {
+        uint8_t* dst = qt.raw.data() + b * 210;
+        uint8_t* ql = dst;
+        uint8_t* qh = dst + 128;
+        int8_t* sc = (int8_t*) (dst + 192);
+        const uint16_t dh = f32_to_f16(scale / 256.0f);
+        const float d = f16_to_f32(dh);
+        std::memcpy(dst + 208, &dh, 2);
+        for (int j = 0; j < 16; ++j) sc[j] = (int8_t) (2 + (int) (rng.u32() % 7u));
+        for (int half = 0; half < 2; ++half) {
+            uint8_t* qlh = ql + half * 64;
+            uint8_t* qhh = qh + half * 32;
+            const int8_t* sch = sc + half * 8;
+            float* out = qt.f32.data() + b * 256 + half * 128;
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const uint8_t v1 = (uint8_t) (rng.u32() & 63u);
+                const uint8_t v2 = (uint8_t) (rng.u32() & 63u);
+                const uint8_t v3 = (uint8_t) (rng.u32() & 63u);
+                const uint8_t v4 = (uint8_t) (rng.u32() & 63u);
+                qlh[l]      = (uint8_t) ((v1 & 15u) | ((v3 & 15u) << 4));
+                qlh[l + 32] = (uint8_t) ((v2 & 15u) | ((v4 & 15u) << 4));
+                qhh[l]      = (uint8_t) (((v1 >> 4) & 3u) | (((v2 >> 4) & 3u) << 2) |
+                                         (((v3 >> 4) & 3u) << 4) | (((v4 >> 4) & 3u) << 6));
+                out[l + 0]  = d * (float) sch[is + 0] * (float) ((int) v1 - 32);
+                out[l + 32] = d * (float) sch[is + 2] * (float) ((int) v2 - 32);
+                out[l + 64] = d * (float) sch[is + 4] * (float) ((int) v3 - 32);
+                out[l + 96] = d * (float) sch[is + 6] * (float) ((int) v4 - 32);
+            }
+        }
+    }
+    return qt;
+}
+
+struct GgufKv {
+    std::string key;
+    uint32_t type = 0;  // 4=U32, 6=F32, 8=STR
+    uint32_t u32 = 0;
+    float f32 = 0.0f;
+    std::string str;
+};
+
+struct GgufEntry {
+    std::string name;
+    QTensor qt;
+};
+
+static bool write_synth_gguf(const std::filesystem::path& path, const std::vector<GgufKv>& kvs,
+                             const std::vector<GgufEntry>& entries) {
+    auto align32 = [](uint64_t v) -> uint64_t { return (v + 31ull) & ~31ull; };
+    std::vector<uint8_t> hdr;
+    auto put = [&](const void* p, size_t n) {
+        const uint8_t* b = (const uint8_t*) p;
+        hdr.insert(hdr.end(), b, b + n);
+    };
+    auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+    auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+    auto put_str = [&](const std::string& s) { put_u64(s.size()); put(s.data(), s.size()); };
+    put_u32(0x46554747u);
+    put_u32(3u);
+    put_u64(entries.size());
+    put_u64(kvs.size());
+    for (const auto& kv : kvs) {
+        put_str(kv.key);
+        put_u32(kv.type);
+        if (kv.type == 4u) put_u32(kv.u32);
+        else if (kv.type == 6u) put(&kv.f32, 4);
+        else if (kv.type == 8u) put_str(kv.str);
+    }
+    uint64_t rel = 0;
+    std::vector<uint64_t> rels(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        rels[i] = rel;
+        put_str(entries[i].name);
+        put_u32((uint32_t) entries[i].qt.shape.size());
+        for (uint64_t d : entries[i].qt.shape) put_u64(d);
+        put_u32(entries[i].qt.type);
+        put_u64(rel);
+        rel += align32(entries[i].qt.raw.size());
+    }
+    const uint64_t data_start = align32(hdr.size());
+    hdr.resize((size_t) data_start, 0);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write((const char*) hdr.data(), (std::streamsize) hdr.size());
+    std::vector<uint8_t> pad(32, 0);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& r = entries[i].qt.raw;
+        f.write((const char*) r.data(), (std::streamsize) r.size());
+        const size_t p = (size_t) (align32(r.size()) - r.size());
+        if (p) f.write((const char*) pad.data(), (std::streamsize) p);
+    }
+    return (bool) f;
+}
+
+static inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+static inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
+
+static void matvec(const float* x, const float* w, float* y, int64_t n_in, int64_t n_out) {
+    for (int64_t o = 0; o < n_out; ++o) {
+        double acc = 0.0;
+        const float* wr = w + o * n_in;
+        for (int64_t i = 0; i < n_in; ++i) acc += (double) x[i] * (double) wr[i];
+        y[o] = (float) acc;
+    }
+}
+
+static void rms_norm(const float* x, const float* w, float* y, int64_t n, float eps) {
+    double ss = 0.0;
+    for (int64_t i = 0; i < n; ++i) ss += (double) x[i] * (double) x[i];
+    const float sc = 1.0f / std::sqrt((float) (ss / (double) n) + eps);
+    for (int64_t i = 0; i < n; ++i) y[i] = x[i] * sc * w[i];
+}
+
+static void rope_neox_cpu(float* v, int64_t n_rot, int64_t pos, double freq_base) {
+    const int64_t half = n_rot / 2;
+    for (int64_t i = 0; i < half; ++i) {
+        const double theta = (double) pos * std::pow(freq_base, -2.0 * (double) i / (double) n_rot);
+        const float c = (float) std::cos(theta);
+        const float s = (float) std::sin(theta);
+        const float x0 = v[i], x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+struct CpuModel {
+    ModelGeometry g{};
+    bool gdn_silu = false;
+    std::map<std::string, std::vector<float>> w;
+
+    // Running state for one sequence
+    std::vector<std::vector<float>> gdn_conv;    // [n_gdn][C * 3]
+    std::vector<std::vector<float>> gdn_state;   // [n_gdn][HV * 128 * 128]
+    std::vector<std::vector<std::vector<float>>> k_cache;  // [n_qsa][pos][NKV * HD]
+    std::vector<std::vector<std::vector<float>>> v_cache;  // [n_qsa][pos][NKV * HD]
+
+    void reset_state() {
+        int64_t ng = 0, nq = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (strata::core::is_qsa_layer(g, l)) ++nq; else ++ng;
+        gdn_conv.assign((size_t) ng, std::vector<float>((size_t) g.ssm_conv_channels * 3, 0.0f));
+        gdn_state.assign((size_t) ng, std::vector<float>((size_t) g.ssm_v_heads * 128 * 128, 0.0f));
+        k_cache.assign((size_t) nq, {});
+        v_cache.assign((size_t) nq, {});
+    }
+
+    std::vector<float> step(int32_t tok, int64_t pos) {
+        const int64_t N = g.n_embd, HC = g.hc, LR = g.hc_lr, NE = g.n_expert, K = g.n_expert_used;
+        const int64_t NFF = g.n_ff, NFF_SH = g.n_ff_shexp, NH = g.n_head, NKV = g.n_head_kv, HD = g.head_dim;
+        const int64_t C = g.ssm_conv_channels, HK = g.ssm_k_heads, HV = g.ssm_v_heads, S = g.ssm_state_size;
+        const float eps = (float) g.rms_eps;
+        const bool has_hc = g.has_hyper_connections();
+        const int64_t D = has_hc ? HC * N : N;
+
+        std::vector<float> R((size_t) D, 0.0f);
+        const auto& emb = w.at("token_embd.weight");
+        if (has_hc) {
+            for (int64_t c = 0; c < HC; ++c)
+                std::memcpy(R.data() + c * N, emb.data() + (size_t) tok * N, (size_t) N * 4);
+        } else {
+            std::memcpy(R.data(), emb.data() + (size_t) tok * N, (size_t) N * 4);
+        }
+
+        std::vector<float> bo((size_t) N, 0.0f), mixed((size_t) N, 0.0f);
+        std::vector<float> inj((size_t) (has_hc ? HC : 1), 0.0f), inj2((size_t) (has_hc ? HC : 1), 0.0f);
+
+        auto gr_read = [&](const std::string& pfx, bool apply, const std::vector<float>& inj_prev,
+                           std::vector<float>* inj_out) {
+            if (!has_hc) {
+                if (apply) for (int64_t d = 0; d < N; ++d) R[d] += bo[d];
+                rms_norm(R.data(), w.at(pfx).data(), mixed.data(), N, eps);
+                return;
+            }
+            if (apply) {
+                for (int64_t c = 0; c < HC; ++c) {
+                    const float gw = 2.0f * sigmoid_f(inj_prev[c] / (float) HC);
+                    for (int64_t d = 0; d < N; ++d) R[c * N + d] += bo[d] * gw;
+                }
+            }
+            const auto& wn = w.at(pfx + "norm.weight");
+            const auto& wd = w.at(pfx + "down.weight");
+            const auto& wu = w.at(pfx + "up.weight");
+            std::vector<float> xn((size_t) D);
+            for (int64_t c = 0; c < HC; ++c)
+                rms_norm(R.data() + c * N, wn.data() + c * N, xn.data() + c * N, N, eps);
+            std::vector<float> lo((size_t) LR);
+            matvec(xn.data(), wd.data(), lo.data(), D, LR);
+            for (int64_t i = 0; i < LR; ++i) lo[i] = silu_f(lo[i] / (float) HC);
+            if (inj_out) {
+                const auto& wi = w.at(pfx + "inject.weight");
+                matvec(xn.data(), wi.data(), inj_out->data(), D, HC);
+            }
+            std::vector<float> up((size_t) D);
+            matvec(lo.data(), wu.data(), up.data(), LR, D);
+            std::fill(mixed.begin(), mixed.end(), 0.0f);
+            for (int64_t c = 0; c < HC; ++c)
+                for (int64_t d = 0; d < N; ++d)
+                    mixed[d] += xn[c * N + d] * sigmoid_f(up[c * N + d]);
+            for (int64_t d = 0; d < N; ++d) mixed[d] /= (float) HC;
+        };
+
+        int64_t gi = 0, qi = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            gr_read(has_hc ? (bp + "hc_attn_") : (bp + "attn_norm.weight"), l > 0, inj2, has_hc ? &inj : nullptr);
+
+            if (!strata::core::is_qsa_layer(g, l)) {
+                std::vector<float> qkv((size_t) C), z((size_t) (HV * S)), alpha((size_t) HV), beta((size_t) HV);
+                matvec(mixed.data(), w.at(bp + "attn_qkv.weight").data(), qkv.data(), N, C);
+                matvec(mixed.data(), w.at(bp + "attn_gate.weight").data(), z.data(), N, HV * S);
+                matvec(mixed.data(), w.at(bp + "ssm_alpha.weight").data(), alpha.data(), N, HV);
+                matvec(mixed.data(), w.at(bp + "ssm_beta.weight").data(), beta.data(), N, HV);
+                const auto& wdt = w.at(bp + "ssm_dt.bias");
+                const auto& wsa = w.at(bp + "ssm_a");
+                const auto& wc = w.at(bp + "ssm_conv1d.weight");
+                const auto& wnm = w.at(bp + "ssm_norm.weight");
+                std::vector<float> gate((size_t) HV), bv((size_t) HV);
+                for (int64_t h = 0; h < HV; ++h) {
+                    const float v = alpha[h] + wdt[h];
+                    const float sp = v > 20.0f ? v : std::log1p(std::exp(v));
+                    gate[h] = std::exp(sp * wsa[h]);
+                    bv[h] = sigmoid_f(beta[h]);
+                }
+                auto& hist = gdn_conv[(size_t) gi];
+                std::vector<float> hbuf((size_t) C);
+                for (int64_t c = 0; c < C; ++c) {
+                    const float v0 = hist[c * 3 + 0], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
+                    hist[c * 3 + 0] = v1; hist[c * 3 + 1] = v2; hist[c * 3 + 2] = x;
+                    const float sum = v0 * wc[c * 4 + 0] + v1 * wc[c * 4 + 1] + v2 * wc[c * 4 + 2] + x * wc[c * 4 + 3];
+                    hbuf[c] = silu_f(sum);
+                }
+                for (int64_t h = 0; h < 2 * HK; ++h) {
+                    double ss = 0.0;
+                    for (int64_t d = 0; d < S; ++d) ss += (double) hbuf[h * S + d] * (double) hbuf[h * S + d];
+                    const float sc = 1.0f / std::sqrt((float) ss + eps);
+                    for (int64_t d = 0; d < S; ++d) hbuf[h * S + d] *= sc;
+                }
+                auto& st = gdn_state[(size_t) gi];
+                std::vector<float> y((size_t) (HV * S));
+                const int64_t qk = HK * S;
+                const float inv_sqrt_s = 1.0f / std::sqrt((float) S);
+                for (int64_t h = 0; h < HV; ++h) {
+                    const int64_t qh = h % HK;
+                    const float* qh_p = hbuf.data() + qh * S;
+                    const float* kh_p = hbuf.data() + qk + qh * S;
+                    const float* vh_p = hbuf.data() + 2 * qk + h * S;
+                    float* st_h = st.data() + h * S * S;  // [r][col]
+                    std::vector<float> oc((size_t) S, 0.0f);
+                    for (int64_t col = 0; col < S; ++col) {
+                        double kv = 0.0;
+                        for (int64_t r = 0; r < S; ++r) kv += (double) st_h[r * S + col] * (double) kh_p[r];
+                        const float delta = (vh_p[col] - gate[h] * (float) kv) * bv[h];
+                        double o = 0.0;
+                        for (int64_t r = 0; r < S; ++r) {
+                            const float nv = gate[h] * st_h[r * S + col] + kh_p[r] * delta;
+                            st_h[r * S + col] = nv;
+                            o += (double) nv * (double) qh_p[r];
+                        }
+                        oc[col] = (float) o * inv_sqrt_s;
+                    }
+                    double ss = 0.0;
+                    for (int64_t col = 0; col < S; ++col) ss += (double) oc[col] * (double) oc[col];
+                    const float sc = 1.0f / std::sqrt((float) (ss / (double) S) + eps);
+                    for (int64_t col = 0; col < S; ++col) {
+                        const float zv = z[h * S + col];
+                        const float gv = gdn_silu ? silu_f(zv) : sigmoid_f(zv);
+                        y[h * S + col] = oc[col] * sc * wnm[col] * gv;
+                    }
+                }
+                for (float& sv : st) sv = bf16_to_f32(f32_to_bf16(sv));   // match CompositionHook::Config::gdn_bf16=true
+                matvec(y.data(), w.at(bp + "ssm_out.weight").data(), bo.data(), HV * S, N);
+                ++gi;
+            } else {
+                std::vector<float> kcur((size_t) (NKV * HD)), vcur((size_t) (NKV * HD)), qfull((size_t) (NH * 2 * HD));
+                matvec(mixed.data(), w.at(bp + "attn_k.weight").data(), kcur.data(), N, NKV * HD);
+                matvec(mixed.data(), w.at(bp + "attn_v.weight").data(), vcur.data(), N, NKV * HD);
+                matvec(mixed.data(), w.at(bp + "attn_q.weight").data(), qfull.data(), N, NH * 2 * HD);
+                const auto& wkn = w.at(bp + "attn_k_norm.weight");
+                const auto& wqn = w.at(bp + "attn_q_norm.weight");
+                for (int64_t h = 0; h < NKV; ++h) {
+                    rms_norm(kcur.data() + h * HD, wkn.data(), kcur.data() + h * HD, HD, eps);
+                    rope_neox_cpu(kcur.data() + h * HD, g.n_rot, pos, g.rope_freq_base);
+                }
+                k_cache[(size_t) qi].push_back(kcur);
+                v_cache[(size_t) qi].push_back(vcur);
+                std::vector<float> aout((size_t) (NH * HD), 0.0f);
+                const int64_t G = NH / NKV;
+                const float inv_sqrt_hd = 1.0f / std::sqrt((float) HD);
+                const size_t n_kv = k_cache[(size_t) qi].size();
+                for (int64_t h = 0; h < NH; ++h) {
+                    const int64_t kvh = h / G;
+                    std::vector<float> qh((size_t) HD);
+                    std::memcpy(qh.data(), qfull.data() + h * 2 * HD, (size_t) HD * 4);
+                    rms_norm(qh.data(), wqn.data(), qh.data(), HD, eps);
+                    rope_neox_cpu(qh.data(), g.n_rot, pos, g.rope_freq_base);
+                    std::vector<float> sc(n_kv);
+                    float mx = -1e30f;
+                    for (size_t p = 0; p < n_kv; ++p) {
+                        double dot = 0.0;
+                        const float* kp = k_cache[(size_t) qi][p].data() + kvh * HD;
+                        for (int64_t d = 0; d < HD; ++d) dot += (double) qh[d] * (double) kp[d];
+                        sc[p] = (float) dot * inv_sqrt_hd;
+                        if (sc[p] > mx) mx = sc[p];
+                    }
+                    double sum = 0.0;
+                    for (size_t p = 0; p < n_kv; ++p) { sc[p] = std::exp(sc[p] - mx); sum += sc[p]; }
+                    const float* gate_h = qfull.data() + h * 2 * HD + HD;
+                    for (int64_t d = 0; d < HD; ++d) {
+                        double acc = 0.0;
+                        for (size_t p = 0; p < n_kv; ++p)
+                            acc += (sc[p] / sum) * (double) v_cache[(size_t) qi][p][kvh * HD + d];
+                        aout[h * HD + d] = (float) acc * sigmoid_f(gate_h[d]);
+                    }
+                }
+                matvec(aout.data(), w.at(bp + "attn_output.weight").data(), bo.data(), NH * HD, N);
+                ++qi;
+            }
+
+            gr_read(has_hc ? (bp + "hc_ffn_") : (bp + "post_attention_norm.weight"), true, inj, has_hc ? &inj2 : nullptr);
+
+            // Router + top-K
+            std::vector<float> rl((size_t) NE);
+            matvec(mixed.data(), w.at(bp + "ffn_gate_inp.weight").data(), rl.data(), N, NE);
+            float rmx = rl[0];
+            for (int64_t e = 1; e < NE; ++e) if (rl[e] > rmx) rmx = rl[e];
+            std::vector<double> rp((size_t) NE);
+            double rsum = 0.0;
+            for (int64_t e = 0; e < NE; ++e) { rp[e] = std::exp((double) rl[e] - (double) rmx); rsum += rp[e]; }
+            for (int64_t e = 0; e < NE; ++e) rp[e] /= rsum;
+            std::vector<int64_t> ord((size_t) NE);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) { return rp[a] > rp[b]; });
+            double wsum = 0.0;
+            for (int64_t k = 0; k < K; ++k) wsum += rp[ord[k]];
+            const double denom = std::max(wsum, std::ldexp(1.0, -14));
+
+            // Routed experts
+            std::fill(bo.begin(), bo.end(), 0.0f);
+            const auto& wg_e = w.at(bp + "ffn_gate_exps.weight");
+            const auto& wu_e = w.at(bp + "ffn_up_exps.weight");
+            const auto& wd_e = w.at(bp + "ffn_down_exps.weight");
+            std::vector<float> hg((size_t) NFF), hu((size_t) NFF), hh((size_t) NFF), hd((size_t) N);
+            for (int64_t k = 0; k < K; ++k) {
+                const int64_t e = ord[k];
+                const float rw = (float) (rp[e] / denom);
+                matvec(mixed.data(), wg_e.data() + (size_t) e * N * NFF, hg.data(), N, NFF);
+                matvec(mixed.data(), wu_e.data() + (size_t) e * N * NFF, hu.data(), N, NFF);
+                for (int64_t i = 0; i < NFF; ++i) hh[i] = silu_f(hg[i]) * hu[i];
+                matvec(hh.data(), wd_e.data() + (size_t) e * NFF * N, hd.data(), NFF, N);
+                for (int64_t d = 0; d < N; ++d) bo[d] += rw * hd[d];
+            }
+
+            // Shared expert
+            std::vector<float> shg((size_t) NFF_SH), shu((size_t) NFF_SH), shh((size_t) NFF_SH), shd((size_t) N);
+            matvec(mixed.data(), w.at(bp + "ffn_gate_shexp.weight").data(), shg.data(), N, NFF_SH);
+            matvec(mixed.data(), w.at(bp + "ffn_up_shexp.weight").data(), shu.data(), N, NFF_SH);
+            for (int64_t i = 0; i < NFF_SH; ++i) shh[i] = silu_f(shg[i]) * shu[i];
+            matvec(shh.data(), w.at(bp + "ffn_down_shexp.weight").data(), shd.data(), NFF_SH, N);
+            float sg_logit = 0.0f;
+            matvec(mixed.data(), w.at(bp + "ffn_gate_inp_shexp.weight").data(), &sg_logit, N, 1);
+            const float sg = sigmoid_f(sg_logit);
+            for (int64_t d = 0; d < N; ++d) bo[d] += sg * shd[d];
+
+            if (l + 1 == g.n_layers) {
+                if (has_hc) {
+                    for (int64_t c = 0; c < HC; ++c) {
+                        const float gw = 2.0f * sigmoid_f(inj2[c] / (float) HC);
+                        for (int64_t d = 0; d < N; ++d) R[c * N + d] += bo[d] * gw;
+                    }
+                } else {
+                    for (int64_t d = 0; d < N; ++d) R[d] += bo[d];
+                }
+            }
+        }
+
+        gr_read(has_hc ? "output_hc_" : "output_norm.weight", false, inj2, nullptr);
+        std::vector<float> logits((size_t) g.n_vocab);
+        matvec(mixed.data(), w.at("output.weight").data(), logits.data(), N, g.n_vocab);
+        return logits;
+    }
+};
+
+static bool build_synth_model(const std::filesystem::path& gguf_path, bool is_q36, CpuModel& ref,
+                              bool add_mtp_layer = false, int64_t override_n_head = 0,
+                              int64_t override_n_embd = 0) {
+    const int64_t N = override_n_embd > 0 ? override_n_embd : 2048;
+    const int64_t NFF = 512, NFF_SH = 512, NE = 16, K = 8, NV = 256;
+    const int64_t NH = override_n_head > 0 ? override_n_head : 16, NKV = 2, HD = 256, NROT = 64;
+    const int64_t HK = 16, HV = 32, S = 128, DCONV = 4;
+    const int64_t C = 2 * HK * S + HV * S;  // 8192
+    const int64_t ZV = HV * S;               // 4096
+    const int64_t NL = 4;
+    const int64_t HC = is_q36 ? 0 : 4;
+    const int64_t LR = is_q36 ? 0 : 256;
+    const double rope_base = is_q36 ? 10000000.0 : 1000000.0;
+    const std::string arch = is_q36 ? "qwen35moe" : "qwen4exp";
+    const std::string pfx = arch + ".";
+
+    std::vector<GgufKv> kvs = {
+        {"general.alignment", 4u, 32u, 0.0f, ""},
+        {"general.architecture", 8u, 0u, 0.0f, arch},
+        {pfx + "block_count", 4u, (uint32_t) (NL + (add_mtp_layer ? 1 : 0)), 0.0f, ""},
+        {pfx + "embedding_length", 4u, (uint32_t) N, 0.0f, ""},
+        {pfx + "feed_forward_length", 4u, (uint32_t) NFF, 0.0f, ""},
+        {pfx + "expert_feed_forward_length", 4u, (uint32_t) NFF, 0.0f, ""},
+        {pfx + "expert_shared_feed_forward_length", 4u, (uint32_t) NFF_SH, 0.0f, ""},
+        {pfx + "expert_count", 4u, (uint32_t) NE, 0.0f, ""},
+        {pfx + "expert_used_count", 4u, (uint32_t) K, 0.0f, ""},
+        {pfx + "attention.head_count", 4u, (uint32_t) NH, 0.0f, ""},
+        {pfx + "attention.head_count_kv", 4u, (uint32_t) NKV, 0.0f, ""},
+        {pfx + "attention.key_length", 4u, (uint32_t) HD, 0.0f, ""},
+        {pfx + "attention.value_length", 4u, (uint32_t) HD, 0.0f, ""},
+        {pfx + "attention.layer_norm_rms_epsilon", 6u, 0u, 1e-6f, ""},
+        {pfx + "rope.dimension_count", 4u, (uint32_t) NROT, 0.0f, ""},
+        {pfx + "rope.freq_base", 6u, 0u, (float) rope_base, ""},
+        {pfx + "full_attention_interval", 4u, 4u, 0.0f, ""},
+        {pfx + "ssm.conv_kernel", 4u, (uint32_t) DCONV, 0.0f, ""},
+        {pfx + "ssm.state_size", 4u, (uint32_t) S, 0.0f, ""},
+        {pfx + "ssm.group_count", 4u, (uint32_t) HK, 0.0f, ""},
+        {pfx + "ssm.time_step_rank", 4u, (uint32_t) HV, 0.0f, ""},
+        {pfx + "ssm.inner_size", 4u, (uint32_t) ZV, 0.0f, ""},
+        {pfx + "context_length", 4u, 262144u, 0.0f, ""},
+    };
+    if (is_q36) kvs.push_back({pfx + "nextn_predict_layers", 4u, add_mtp_layer ? 1u : 0u, 0.0f, ""});
+    if (!is_q36) {
+        kvs.push_back({pfx + "hyper_connection.count", 4u, (uint32_t) HC, 0.0f, ""});
+        kvs.push_back({pfx + "hyper_connection.low_rank", 4u, (uint32_t) LR, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.head_count", 4u, 4u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.key_length", 4u, 128u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.block_size", 4u, 4u, 0.0f, ""});
+        kvs.push_back({pfx + "attention.indexer.top_k", 4u, 2048u, 0.0f, ""});
+    }
+
+    std::vector<GgufEntry> entries;
+    ref = CpuModel{};
+    ref.gdn_silu = is_q36;
+    uint64_t seed = is_q36 ? 0x3600001ull : 0x4000001ull;
+    auto add = [&](const std::string& name, QTensor qt, bool store_ref = true) {
+        if (store_ref) ref.w[name] = qt.f32;
+        entries.push_back({name, std::move(qt)});
+    };
+
+    // Minimal refusal-test GGUFs don't need full layer weights — only metadata + token_embd/output.
+    if (override_n_head > 0 || override_n_embd > 0) {
+        add("token_embd.weight", make_q8_0(N, NV, seed++, 0.2f), false);
+        add("output.weight", make_q8_0(N, NV, seed++, 0.2f), false);
+        return write_synth_gguf(gguf_path, kvs, entries);
+    }
+
+    add("token_embd.weight", make_q8_0(N, NV, seed++, 0.40f));
+    add("output.weight", make_q8_0(N, NV, seed++, 0.15f));
+    if (is_q36) {
+        add("output_norm.weight", make_f32({(uint64_t) N}, seed++, 0.8f, 1.2f));
+    } else {
+        add("output_hc_norm.weight", make_f32({(uint64_t) (HC * N)}, seed++, 0.8f, 1.2f));
+        add("output_hc_down.weight", make_f32({(uint64_t) (HC * N), (uint64_t) LR}, seed++, -0.05f, 0.05f, true));
+        add("output_hc_up.weight", make_f32({(uint64_t) LR, (uint64_t) (HC * N)}, seed++, -0.05f, 0.05f, true));
+    }
+
+    for (int64_t l = 0; l < NL; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        if (is_q36) {
+            add(bp + "attn_norm.weight", make_f32({(uint64_t) N}, seed++, 0.8f, 1.2f));
+            add(bp + "post_attention_norm.weight", make_f32({(uint64_t) N}, seed++, 0.8f, 1.2f));
+        } else {
+            for (const char* p : {"hc_attn_", "hc_ffn_"}) {
+                add(bp + p + "norm.weight", make_f32({(uint64_t) (HC * N)}, seed++, 0.8f, 1.2f));
+                add(bp + p + "down.weight", make_f32({(uint64_t) (HC * N), (uint64_t) LR}, seed++, -0.04f, 0.04f, true));
+                add(bp + p + "up.weight", make_f32({(uint64_t) LR, (uint64_t) (HC * N)}, seed++, -0.04f, 0.04f, true));
+                add(bp + p + "inject.weight", make_f32({(uint64_t) (HC * N), (uint64_t) HC}, seed++, -0.04f, 0.04f, true));
+            }
+        }
+        const bool qsa = ((l + 1) % 4 == 0);
+        if (!qsa) {
+            add(bp + "attn_qkv.weight", make_q8_0(N, C, seed++, 0.025f));
+            add(bp + "attn_gate.weight", make_q8_0(N, ZV, seed++, 0.03f));
+            add(bp + "ssm_out.weight", make_q8_0(ZV, N, seed++, 0.025f));
+            add(bp + "ssm_alpha.weight", make_f32({(uint64_t) N, (uint64_t) HV}, seed++, -0.025f, 0.025f, true));
+            add(bp + "ssm_beta.weight", make_f32({(uint64_t) N, (uint64_t) HV}, seed++, -0.025f, 0.025f, true));
+            add(bp + "ssm_conv1d.weight", make_f32({(uint64_t) DCONV, (uint64_t) C}, seed++, -0.25f, 0.25f));
+            add(bp + "ssm_norm.weight", make_f32({(uint64_t) S}, seed++, 0.8f, 1.2f));
+            add(bp + "ssm_dt.bias", make_f32({(uint64_t) HV}, seed++, -0.5f, 0.5f));
+            add(bp + "ssm_a", make_f32({(uint64_t) HV}, seed++, -0.6f, -0.1f));
+        } else {
+            add(bp + "attn_q.weight", make_q8_0(N, NH * 2 * HD, seed++, 0.025f));
+            add(bp + "attn_k.weight", make_q8_0(N, NKV * HD, seed++, 0.025f));
+            add(bp + "attn_v.weight", make_q8_0(N, NKV * HD, seed++, 0.025f));
+            add(bp + "attn_output.weight", make_q8_0(NH * HD, N, seed++, 0.025f));
+            add(bp + "attn_q_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
+            add(bp + "attn_k_norm.weight", make_f32({(uint64_t) HD}, seed++, 0.8f, 1.2f));
+            if (!is_q36) {
+                add(bp + "indexer.k_proj.weight", make_f32({(uint64_t) N, 128u}, seed++, -0.025f, 0.025f, true));
+                add(bp + "indexer.q_proj.weight", make_f32({(uint64_t) N, 512u}, seed++, -0.025f, 0.025f, true));
+                add(bp + "indexer.k_norm.weight", make_f32({128u}, seed++, 0.8f, 1.2f));
+                add(bp + "indexer.q_norm.weight", make_f32({128u}, seed++, 0.8f, 1.2f));
+            }
+        }
+        add(bp + "ffn_gate_inp.weight", make_f32({(uint64_t) N, (uint64_t) NE}, seed++, -0.025f, 0.025f, true));
+        add(bp + "ffn_gate_inp_shexp.weight", make_f32({(uint64_t) N}, seed++, -0.025f, 0.025f, true));
+        add(bp + "ffn_gate_shexp.weight", make_q8_0(N, NFF_SH, seed++, 0.025f));
+        add(bp + "ffn_up_shexp.weight", make_q8_0(N, NFF_SH, seed++, 0.025f));
+        add(bp + "ffn_down_shexp.weight", make_q8_0(NFF_SH, N, seed++, 0.025f));
+        // Mixed K-quant routed experts matching real UD-Q4_K_XL (Q4_K/Q5_K gate/up + Q5_K/Q6_K down).
+        if ((l & 1) == 0) {
+            add(bp + "ffn_gate_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.025f));
+            add(bp + "ffn_up_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.025f));
+            add(bp + "ffn_down_exps.weight", make_q5_k(NFF, N, NE, seed++, 0.025f));
+        } else {
+            add(bp + "ffn_gate_exps.weight", make_q5_k(N, NFF, NE, seed++, 0.025f));
+            add(bp + "ffn_up_exps.weight", make_q5_k(N, NFF, NE, seed++, 0.025f));
+            add(bp + "ffn_down_exps.weight", make_q6_k(NFF, N, NE, seed++, 0.025f));
+        }
+    }
+
+    // Catch 1 proof: trailing MTP layer blk.4.* with MTP-specific tensors & BF16 weights that MUST be skipped.
+    if (add_mtp_layer) {
+        const std::string mp = "blk." + std::to_string(NL) + ".";
+        add(mp + "nextn.eh_proj.weight", make_q8_0(2 * N, N, seed++, 0.01f), false);
+        add(mp + "nextn.enorm.weight", make_f32({(uint64_t) N}, seed++, 0.9f, 1.1f), false);
+        add(mp + "nextn.hnorm.weight", make_f32({(uint64_t) N}, seed++, 0.9f, 1.1f), false);
+        add(mp + "attn_norm.weight", make_f32({(uint64_t) N}, seed++, 0.9f, 1.1f), false);
+        add(mp + "ffn_gate_inp.weight", make_f32({(uint64_t) N, (uint64_t) NE}, seed++, -0.05f, 0.05f, true), false);
+        add(mp + "ffn_gate_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.05f), false);
+        add(mp + "ffn_up_exps.weight", make_q4_k(N, NFF, NE, seed++, 0.05f), false);
+        add(mp + "ffn_down_exps.weight", make_q5_k(NFF, N, NE, seed++, 0.05f), false);
+    }
+
+    return write_synth_gguf(gguf_path, kvs, entries);
+}
+
+static double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        num += d * d;
+        den += (double) b[i] * (double) b[i];
+    }
+    return std::sqrt(num / std::max(den, 1e-12));
+}
+
+static int argmax_f(const std::vector<float>& v) {
+    int best = 0;
+    for (int i = 1; i < (int) v.size(); ++i) if (v[(size_t) i] > v[(size_t) best]) best = i;
+    return best;
+}
+
+}  // namespace m10b_synth
+
+static void test_m10_multimodel_exec() {
+    sync_check("[m10 multimodel_exec]");
+    std::printf("[m10 multimodel_exec]\n");
+    std::string err;
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "hg_m10b_multimodel_exec";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    // 1. Direct GPU parity check on native_router_topk(256, 8) (compiled Qwen3.6/Qwen4-35B router kernel).
+    {
+        CHECK(strata::kernels::native_router_topk_supported(256, 8), "native_router_topk_supported(256, 8)");
+        const int n_tok = 4, NE = 256, K = 8;
+        std::vector<float> h_log((size_t) n_tok * NE);
+        m10b_synth::Rng rng(0x2568001ull);
+        for (float& v : h_log) v = rng.uniform(-3.0f, 3.0f);
+        float *d_log = nullptr, *d_w = nullptr;
+        int32_t* d_ids = nullptr;
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreate(&st) == cudaSuccess, "router256 stream");
+        CHECK(cudaMalloc(&d_log, h_log.size() * 4) == cudaSuccess &&
+              cudaMalloc(&d_ids, (size_t) n_tok * K * 4) == cudaSuccess &&
+              cudaMalloc(&d_w, (size_t) n_tok * K * 4) == cudaSuccess, "router256 alloc");
+        CHECK(cudaMemcpy(d_log, h_log.data(), h_log.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess, "router256 H2D");
+        strata::kernels::native_router_topk(d_log, d_ids, d_w, NE, K, n_tok, (void*) st);
+        std::vector<int32_t> h_ids((size_t) n_tok * K);
+        std::vector<float> h_w((size_t) n_tok * K);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+              cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(h_w.data(), d_w, h_w.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "router256 D2H");
+        for (int t = 0; t < n_tok; ++t) {
+            const float* row = h_log.data() + t * NE;
+            float mx = row[0];
+            for (int e = 1; e < NE; ++e) if (row[e] > mx) mx = row[e];
+            std::vector<double> p(NE);
+            double s = 0.0;
+            for (int e = 0; e < NE; ++e) { p[e] = std::exp((double) row[e] - (double) mx); s += p[e]; }
+            for (int e = 0; e < NE; ++e) p[e] /= s;
+            std::vector<int> ord(NE);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[a] > p[b]; });
+            double ws = 0.0;
+            for (int k = 0; k < K; ++k) ws += p[ord[k]];
+            const double den = std::max(ws, std::ldexp(1.0, -14));
+            for (int k = 0; k < K; ++k) {
+                CHECK(h_ids[(size_t) t * K + k] == ord[k], "router256 id mismatch t=%d k=%d", t, k);
+                CHECK(std::fabs((double) h_w[(size_t) t * K + k] - p[ord[k]] / den) < 1e-5,
+                      "router256 weight mismatch t=%d k=%d", t, k);
+            }
+        }
+        cudaFree(d_log); cudaFree(d_ids); cudaFree(d_w); cudaStreamDestroy(st);
+    }
+
+    // Helper to execute a full multi-feature verification suite on either Qwen3.6 (is_q36=true) or Qwen4-35B (false).
+    auto run_model_suite = [&](bool is_q36, const char* tag) {
+        const std::filesystem::path gguf_path = tmp / (std::string(tag) + ".gguf");
+        m10b_synth::CpuModel ref;
+        CHECK(m10b_synth::build_synth_model(gguf_path, is_q36, ref, is_q36), "%s: build_synth_model", tag);
+
+        ModelCore mc;
+        ModelCore::Config mcfg;
+        mcfg.native_shards = {gguf_path.string()};
+        mcfg.threads = 4;
+        mcfg.include_ple_key = false;
+        mcfg.host_expert_mode = ModelCore::HostExpertMode::kArena;
+        CHECK(mc.open(mcfg, err), "%s: ModelCore::open failed: %s", tag, err.c_str());
+        if (!mc.loaded()) return;
+
+        const auto& g = mc.geometry();
+        const auto& rg = mc.runtime_geometry();
+        ref.g = g;
+        CHECK(g.family == (is_q36 ? strata::ModelFamily::Qwen35Moe : strata::ModelFamily::Qwen4Exp),
+              "%s: unexpected family", tag);
+        CHECK(rg.n_layers == 4 && rg.n_gdn_layers == 3 && rg.n_kv_layers == 1, "%s: layer counts", tag);
+        CHECK(rg.has_hc == !is_q36 && rg.has_indexer == !is_q36 && rg.gdn_silu_gate == is_q36,
+              "%s: runtime geometry flags", tag);
+        if (is_q36) {
+            // Catch 1 proof: trailing MTP blk.4.* tensors must NOT be in WeightTable.
+            CHECK(mc.weights().find("blk.4.attn_norm.weight") == nullptr &&
+                  mc.weights().find("blk.4.nextn.eh_proj.weight") == nullptr,
+                  "%s: MTP blk.4.* leaked into WeightTable", tag);
+        }
+
+        // Open untouched core pools sized purely from model geometry.
+        VramPool pool;
+        const int64_t pool_mib = 128;
+        CHECK(pool.open(pool_mib << 20, 0, err), "%s: VramPool::open: %s", tag, err.c_str());
+        const KvPageGeometry geo = KvPageGeometry::for_model(g, 64, err);
+        CHECK(err.empty(), "%s: KvPageGeometry::for_model: %s", tag, err.c_str());
+        CHECK(geo.comp_active(kCompIdx) == !is_q36, "%s: kCompIdx active mismatch", tag);
+
+        PagedKvPool kv;
+        CHECK(kv.open(geo, pool, 64, err), "%s: PagedKvPool::open: %s", tag, err.c_str());
+        StreamStatePool states;
+        CHECK(states.open(g, pool, err, true), "%s: StreamStatePool::open: %s", tag, err.c_str());
+
+        CompositionHook hook;
+        CompositionHook::Config hcfg;
+        hcfg.max_cells = 512;
+        hcfg.gdn_bf16 = true;
+        hcfg.use_hits = false;
+        hcfg.pool_threads = 4;
+        hcfg.native_gguf = gguf_path.string();
+        CHECK(hook.open(mc, kv, states, hcfg, err), "%s: CompositionHook::open: %s", tag, err.c_str());
+
+        WideBatchExecutor ex;
+        std::vector<LayerHook*> hooks((size_t) g.n_layers, &hook);
+        CHECK(ex.open((int) g.n_layers, hooks, err), "%s: WideBatchExecutor::open: %s", tag, err.c_str());
+        hook.set_exec_stream(ex.stream());
+
+        const int64_t NV = g.n_vocab;
+        auto run_decode_tokens = [&](int64_t sid, const std::vector<int32_t>& toks,
+                                     std::vector<PageId>& pages, std::vector<std::vector<float>>& out_logits,
+                                     int64_t start_pos = 0) {
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const int64_t pos = start_pos + (int64_t) i;
+                if (pos % geo.page_tokens == 0) {
+                    const int64_t lp = pos / geo.page_tokens;
+                    while ((int64_t) pages.size() < (lp + 1) * geo.n_qsa_layers) {
+                        const PageId p = kv.alloc_page((int) (pages.size() % geo.n_qsa_layers));
+                        CHECK(p != kNoPage, "%s: kv.alloc_page", tag);
+                        pages.push_back(p);
+                    }
+                    CHECK(hook.update_pages(sid, pages, err, ex.stream()), "%s: update_pages: %s", tag, err.c_str());
+                }
+                CompositionHook::WindowRow wr{};
+                wr.stream_id = sid; wr.token = toks[i]; wr.pos = pos; wr.first = (pos == 0); wr.need_logits = true;
+                StepRow sr{};
+                sr.stream_id = sid; sr.tokens = 1; sr.prefix_cells = pos; sr.decode = true;
+                StepBatch batch; batch.rows = {sr};
+                WideBatchExecutor::Stats st;
+                CHECK(hook.begin_window({wr}, ex.stream(), err), "%s: begin_window: %s", tag, err.c_str());
+                CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "%s: ex.run: %s", tag, err.c_str());
+                CHECK(hook.finish_window({wr}, ex.stream(), err), "%s: finish_window: %s", tag, err.c_str());
+                CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: sync", tag);
+                std::vector<float> lg((size_t) NV);
+                CHECK(cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "%s: logits D2H", tag);
+                out_logits.push_back(std::move(lg));
+            }
+        };
+
+        // (a) Independent FP32 CPU reference parity over 8 tokens (also exercises §337 CUDA graph capture + replay).
+        const std::vector<int32_t> short_toks = {7, 42, 13, 199, 5, 88, 127, 201};
+        std::vector<PageId> s0_pages;
+        CHECK(hook.bind_stream(0, {}, err), "%s: bind_stream(0): %s", tag, err.c_str());
+        std::vector<std::vector<float>> gpu_short;
+        run_decode_tokens(0, short_toks, s0_pages, gpu_short);
+
+        ref.reset_state();
+        double max_rl2 = 0.0, min_cos = 1.0;
+        int greedy_matches = 0;
+        for (size_t i = 0; i < short_toks.size(); ++i) {
+            const auto cpu_lg = ref.step(short_toks[i], (int64_t) i);
+            const double rl2 = m10b_synth::rel_l2(gpu_short[i], cpu_lg);
+            if (rl2 > max_rl2) max_rl2 = rl2;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t j = 0; j < cpu_lg.size(); ++j) {
+                dot += (double) gpu_short[i][j] * (double) cpu_lg[j];
+                na += (double) gpu_short[i][j] * (double) gpu_short[i][j];
+                nb += (double) cpu_lg[j] * (double) cpu_lg[j];
+            }
+            const double cos_sim = dot / std::sqrt(std::max(na * nb, 1e-24));
+            if (cos_sim < min_cos) min_cos = cos_sim;
+            const int g_arg = m10b_synth::argmax_f(gpu_short[i]);
+            const int c_arg = m10b_synth::argmax_f(cpu_lg);
+            if (g_arg == c_arg) ++greedy_matches;
+            const double rms = std::sqrt(nb / (double) cpu_lg.size());
+            const double gap = (double) cpu_lg[(size_t) c_arg] - (double) cpu_lg[(size_t) g_arg];
+            CHECK(rl2 < 0.03 && cos_sim > 0.999,
+                  "%s: CPU-vs-GPU rel_l2=%.4f cos=%.6f at tok %zu (max_rl2 0.03, min_cos 0.999)",
+                  tag, rl2, cos_sim, i);
+            CHECK(g_arg == c_arg || gap < 0.05 * rms,
+                  "%s: greedy mismatch beyond near-tie at tok %zu (gpu=%d cpu=%d gap=%.5f rms=%.5f rl2=%.4f)",
+                  tag, i, g_arg, c_arg, gap, rms, rl2);
+        }
+        CHECK(greedy_matches >= 6, "%s: greedy_matches=%d/8 (< 6)", tag, greedy_matches);
+        const auto cen = hook.census();
+        CHECK(cen.captures > 0 && cen.replays > 0 && cen.wait_nodes == 0 && cen.batch_memop_nodes == 0 &&
+              cen.repatch_failures == 0,
+              "%s: §337 graph census cap=%lld rep=%lld wait=%lld spin=%lld repatch_fail=%lld",
+              tag, (long long) cen.captures, (long long) cen.replays, (long long) cen.wait_nodes,
+              (long long) cen.batch_memop_nodes, (long long) cen.repatch_failures);
+        hook.unbind_stream(0);
+        for (PageId p : s0_pages) kv.release_page(p);
+        s0_pages.clear();
+
+        // (b) BulkPrefillPass (70 tokens > 64-token page boundary) vs token-by-token decode.
+        std::vector<int32_t> long_toks(70);
+        for (size_t i = 0; i < long_toks.size(); ++i) long_toks[i] = (int32_t) ((i * 37 + 11) % NV);
+
+        std::vector<PageId> dec_pages;
+        CHECK(hook.bind_stream(1, {}, err), "%s: bind_stream(1): %s", tag, err.c_str());
+        std::vector<std::vector<float>> dec_long;
+        run_decode_tokens(1, long_toks, dec_pages, dec_long);
+
+        std::vector<PageId> pf_pages;
+        for (int64_t lp = 0; lp < 2; ++lp) {
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) {
+                const PageId p = kv.alloc_page((int) qi);
+                CHECK(p != kNoPage, "%s: pf kv.alloc_page", tag);
+                pf_pages.push_back(p);
+            }
+        }
+        CHECK(hook.bind_stream(2, pf_pages, err), "%s: bind_stream(2): %s", tag, err.c_str());
+        CHECK(hook.bulk_open(128, err), "%s: bulk_open: %s", tag, err.c_str());
+        struct BulkCb {
+            int64_t nv;
+            std::vector<float> last_logits;
+            bool called = false;
+        } cb{NV, std::vector<float>((size_t) NV, 0.0f), false};
+        auto on_lg = [](void* ctx, int64_t, const float* lg) {
+            BulkCb* c = (BulkCb*) ctx;
+            cudaMemcpy(c->last_logits.data(), lg, (size_t) c->nv * 4, cudaMemcpyDeviceToHost);
+            c->called = true;
+        };
+        CHECK(hook.bulk_prefill(2, long_toks.data(), (int64_t) long_toks.size(), 0, ex.stream(), err, 0, on_lg, &cb),
+              "%s: bulk_prefill: %s", tag, err.c_str());
+        CHECK(cb.called, "%s: bulk_prefill logits callback did not fire", tag);
+        const double pf_rl2 = m10b_synth::rel_l2(cb.last_logits, dec_long.back());
+        CHECK(pf_rl2 < 0.03 && m10b_synth::argmax_f(cb.last_logits) == m10b_synth::argmax_f(dec_long.back()),
+              "%s: bulk_prefill vs decode mismatch rl2=%.4f (pf=%d dec=%d)",
+              tag, pf_rl2, m10b_synth::argmax_f(cb.last_logits), m10b_synth::argmax_f(dec_long.back()));
+        CHECK(hook.bulk_close(ex.stream(), err), "%s: bulk_close: %s", tag, err.c_str());
+
+        // (c) BasinKV host spill of page 0 + StateIO checkpoint/restore + HOST=true decode at pos 70 (both families!).
+        BasinKvHostArena basin;
+        CHECK(basin.open(geo, 32ll << 20, err, true), "%s: BasinKV::open: %s", tag, err.c_str());
+        hook.set_basin_kv(&basin);
+        const uint64_t key0 = PrefixRadixIndex::seal_key(0, long_toks.data(), geo.page_tokens);
+        long long hslot = -1;
+        uint64_t hgen = 0;
+        bool hit0 = false;
+        CHECK(basin.find_or_alloc(key0, hslot, hgen, hit0) && hslot >= 0 && !hit0, "%s: BasinKV find_or_alloc", tag);
+        std::vector<PageId> page0_vram(pf_pages.begin(), pf_pages.begin() + geo.n_qsa_layers);
+        CHECK(basin.copy_page_from_kv(kv, page0_vram.data(), hslot, (void*) ex.stream(), err),
+              "%s: BasinKV copy_page_from_kv: %s", tag, err.c_str());
+        CHECK(basin.publish_key(key0, hslot, hgen), "%s: BasinKV publish_key", tag);
+        CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: BasinKV sync", tag);
+
+        // Spill page 0 of stream 2 into BasinKV, free its VRAM page, and decode token 70 on BOTH stream 1 (VRAM) and stream 2 (HOST=true).
+        std::vector<PageId> s2_pages = pf_pages;
+        for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) {
+            kv.release_page(s2_pages[(size_t) qi]);
+            s2_pages[(size_t) qi] = kNoPage;
+        }
+        std::vector<int32_t> host_slots = {(int32_t) hslot, -1};
+        CHECK(hook.update_pages_basin(2, s2_pages, host_slots, err, ex.stream()),
+              "%s: update_pages_basin: %s", tag, err.c_str());
+
+        const int32_t tok70 = 77;
+        std::vector<std::vector<float>> vram70, basin70;
+        run_decode_tokens(1, {tok70}, dec_pages, vram70, 70);
+        // Stream 2 already has page 1 mapped; decode token 70 through BasinKV HOST=true.
+        {
+            CompositionHook::WindowRow wr{};
+            wr.stream_id = 2; wr.token = tok70; wr.pos = 70; wr.first = false; wr.need_logits = true;
+            StepRow sr{}; sr.stream_id = 2; sr.tokens = 1; sr.prefix_cells = 70; sr.decode = true;
+            StepBatch batch; batch.rows = {sr};
+            WideBatchExecutor::Stats st;
+            CHECK(hook.begin_window({wr}, ex.stream(), err), "%s: basin begin_window: %s", tag, err.c_str());
+            CHECK(ex.run(batch, StreamDeviceTable{}, st, err), "%s: basin ex.run: %s", tag, err.c_str());
+            CHECK(hook.finish_window({wr}, ex.stream(), err), "%s: basin finish_window: %s", tag, err.c_str());
+            CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: basin sync", tag);
+            std::vector<float> lg((size_t) NV);
+            CHECK(cudaMemcpy(lg.data(), hook.logits_row(0), (size_t) NV * 4, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "%s: basin logits D2H", tag);
+            const double b_rl2 = m10b_synth::rel_l2(lg, vram70[0]);
+            CHECK(b_rl2 < 0.03 && m10b_synth::argmax_f(lg) == m10b_synth::argmax_f(vram70[0]),
+                  "%s: BasinKV HOST=true vs VRAM mismatch rl2=%.4f", tag, b_rl2);
+        }
+
+        // StateIOService save/restore round-trip of stream 2's hybrid boundary (page 0 in BasinKV + state block).
+        {
+            const std::filesystem::path pdir = tmp / (std::string(tag) + "_park");
+            StateIOService sio;
+            StateIOService::Config scfg;
+            scfg.enabled = true;
+            scfg.host_budget_bytes = 32ll << 20;
+            scfg.park_min_tokens = geo.page_tokens;
+            scfg.park_dir = pdir.string();
+            CHECK(sio.open(geo, scfg, err), "%s: StateIOService::open: %s", tag, err.c_str());
+            const int64_t sb = hook.state_bytes(2);
+            std::vector<char> st_buf((size_t) sb);
+            int64_t saved_pos = -1;
+            CHECK(hook.save_state(2, st_buf.data(), &saved_pos, ex.stream()), "%s: save_state", tag);
+            CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess, "%s: save_state sync", tag);
+            char* st_copy = (char*) std::malloc((size_t) sb);
+            std::memcpy(st_copy, st_buf.data(), (size_t) sb);
+            std::vector<uint8_t*> hblocks((size_t) geo.n_qsa_layers, nullptr);
+            const uint64_t gen0 = basin.slot_gen(hslot);
+            for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) {
+                hblocks[(size_t) qi] = (uint8_t*) std::malloc((size_t) geo.page_bytes);
+                CHECK(basin.pack_layer_page(hslot, gen0, (int) qi, hblocks[(size_t) qi]),
+                      "%s: pack_layer_page", tag);
+            }
+            std::vector<PageId> holes((size_t) geo.n_qsa_layers, kNoPage);
+            std::vector<uint64_t> keys((size_t) geo.n_qsa_layers, key0);
+            CHECK(sio.spill_checkpoint(kv, nullptr, holes, keys, geo.page_tokens, st_copy, sb, false,
+                                       geo.page_tokens, std::move(hblocks)),
+                  "%s: spill_checkpoint", tag);
+            sio.drain();
+            StateIOService::Restore res_out;
+            CHECK(sio.lookup_prefix(long_toks, geo.page_tokens, res_out) && res_out.pos_next == geo.page_tokens,
+                  "%s: StateIO lookup_prefix", tag);
+            sio.close();
+            CHECK(sio.census().leaks == 0, "%s: StateIO leaks=%lld", tag, (long long) sio.census().leaks);
+        }
+
+        // Release BasinKV and streams 1 & 2 before C=4 Ping-Pong check.
+        hook.set_basin_kv(nullptr);
+        basin.release(hslot);
+        CHECK(basin.close() == 0, "%s: BasinKV leaks", tag);
+        hook.unbind_stream(1);
+        hook.unbind_stream(2);
+        for (PageId p : dec_pages) if (p != kNoPage) kv.release_page(p);
+        for (PageId p : s2_pages) if (p != kNoPage) kv.release_page(p);
+
+        // (d) C=4 Ping-Pong (Lane A owning + Lane B borrowing with shared_ple=nullptr when !has_ple).
+        {
+            CompositionHook hook_b;
+            CompositionHook::Config bcfg = hcfg;
+            bcfg.shared_pool = hook.expert_pool();
+            bcfg.shared_rope_cos = const_cast<float*>(hook.rope_cos());
+            bcfg.shared_rope_sin = const_cast<float*>(hook.rope_sin());
+            bcfg.shared_ple = nullptr;
+            bcfg.shared_res_svc = hook.residency_service();
+            bcfg.shared_streams = &hook.streams_map();
+            bcfg.window_max_t = 2;
+            CHECK(hook_b.open(mc, kv, states, bcfg, err), "%s: Ping-Pong hook_b::open: %s", tag, err.c_str());
+
+            cudaStream_t sb_str = nullptr;
+            CHECK(cudaStreamCreateWithFlags(&sb_str, cudaStreamNonBlocking) == cudaSuccess, "%s: sb_str", tag);
+            std::vector<std::vector<PageId>> pp_pages(4);
+            for (int sid = 0; sid < 4; ++sid) {
+                for (int64_t qi = 0; qi < geo.n_qsa_layers; ++qi) pp_pages[(size_t) sid].push_back(kv.alloc_page((int) qi));
+                CHECK(hook.bind_stream(10 + sid, pp_pages[(size_t) sid], err), "%s: pp bind %d", tag, sid);
+            }
+            if (cudaEvent_t tev = hook.table_upload_event())
+                CHECK(cudaStreamWaitEvent(sb_str, tev, 0) == cudaSuccess, "%s: sb wait tev", tag);
+
+            StreamDeviceTable dummy;
+            std::vector<float> pp_s0_last((size_t) NV);
+            for (size_t step = 0; step < 3; ++step) {
+                std::vector<CompositionHook::WindowRow> ra, rb;
+                for (int sid = 0; sid < 2; ++sid)
+                    ra.push_back({10 + sid, short_toks[step], (int64_t) step, step == 0, true, false});
+                for (int sid = 2; sid < 4; ++sid)
+                    rb.push_back({10 + sid, short_toks[step], (int64_t) step, step == 0, true, false});
+                CHECK(hook.begin_window(ra, ex.stream(), err), "%s: pp A begin: %s", tag, err.c_str());
+                CHECK(hook_b.begin_window(rb, sb_str, err), "%s: pp B begin: %s", tag, err.c_str());
+                for (int l = 0; l < (int) g.n_layers; ++l) {
+                    hook.execute(l, dummy, ex.stream());
+                    hook_b.execute(l, dummy, sb_str);
+                    hook.fetch(l, dummy, ex.stream());
+                    hook_b.fetch(l, dummy, sb_str);
+                }
+                CHECK(hook.finish_window(ra, ex.stream(), err), "%s: pp A finish: %s", tag, err.c_str());
+                CHECK(hook_b.finish_window(rb, sb_str, err), "%s: pp B finish: %s", tag, err.c_str());
+                CHECK(cudaStreamSynchronize(ex.stream()) == cudaSuccess &&
+                      cudaStreamSynchronize(sb_str) == cudaSuccess, "%s: pp sync", tag);
+                if (step == 2) {
+                    CHECK(cudaMemcpy(pp_s0_last.data(), hook.logits_row(0), (size_t) NV * 4,
+                                     cudaMemcpyDeviceToHost) == cudaSuccess, "%s: pp A logits", tag);
+                    std::vector<float> pp_s2_last((size_t) NV);
+                    CHECK(cudaMemcpy(pp_s2_last.data(), hook_b.logits_row(0), (size_t) NV * 4,
+                                     cudaMemcpyDeviceToHost) == cudaSuccess, "%s: pp B logits", tag);
+                    CHECK(m10b_synth::rel_l2(pp_s0_last, gpu_short[2]) < 0.01 &&
+                          m10b_synth::rel_l2(pp_s2_last, gpu_short[2]) < 0.01 &&
+                          m10b_synth::argmax_f(pp_s0_last) == m10b_synth::argmax_f(gpu_short[2]) &&
+                          m10b_synth::argmax_f(pp_s2_last) == m10b_synth::argmax_f(gpu_short[2]),
+                          "%s: C=4 Ping-Pong parity mismatch (A=%.4f B=%.4f)",
+                          tag, m10b_synth::rel_l2(pp_s0_last, gpu_short[2]),
+                          m10b_synth::rel_l2(pp_s2_last, gpu_short[2]));
+                }
+            }
+            hook_b.close();
+            cudaStreamDestroy(sb_str);
+            for (int sid = 0; sid < 4; ++sid) {
+                hook.unbind_stream(10 + sid);
+                for (PageId p : pp_pages[(size_t) sid]) kv.release_page(p);
+            }
+        }
+
+        ex.close();
+        hook.close();
+        CHECK(states.close() == 0, "%s: StreamStatePool leaks", tag);
+        CHECK(kv.close() == 0, "%s: PagedKvPool leaks", tag);
+        pool.close();
+        mc.close();
+        std::printf("  %s: CPU-ref max_rl2=%.4f min_cos=%.6f greedy=%d/8  bulk_rl2=%.4f  graphs cap=%lld rep=%lld  PASS\n",
+                    tag, max_rl2, min_cos, greedy_matches, pf_rl2, (long long) cen.captures, (long long) cen.replays);
+    };
+
+    // 2. Run Qwen3.6-35B-A3B (qwen35moe) AND Qwen4-35B-A3B (qwen4exp) sequentially in ONE binary.
+    run_model_suite(true, "qwen36_35b_a3b");
+    run_model_suite(false, "qwen4_35b_a3b");
+
+    // 3. Refusal hygiene: unsupported GQA ratio (G=6) and unsupported n_embd (1536) fail fast with zero leaks.
+    {
+        m10b_synth::CpuModel dummy_ref;
+        const std::filesystem::path bad_g = tmp / "bad_g6.gguf";
+        CHECK(m10b_synth::build_synth_model(bad_g, true, dummy_ref, false, 12, 0), "write bad_g6.gguf");
+        ModelCore mc_bad;
+        ModelCore::Config cfg;
+        cfg.native_shards = {bad_g.string()};
+        cfg.include_ple_key = false;
+        std::string berr;
+        CHECK(!mc_bad.open(cfg, berr) && !berr.empty() && berr.find("G=6") != std::string::npos,
+              "expected G=6 refusal, got: '%s'", berr.c_str());
+
+        const std::filesystem::path bad_n = tmp / "bad_n1536.gguf";
+        CHECK(m10b_synth::build_synth_model(bad_n, false, dummy_ref, false, 0, 1536), "write bad_n1536.gguf");
+        cfg.native_shards = {bad_n.string()};
+        berr.clear();
+        CHECK(!mc_bad.open(cfg, berr) && !berr.empty() && berr.find("1536") != std::string::npos,
+              "expected n_embd=1536 refusal, got: '%s'", berr.c_str());
+    }
+
+    std::filesystem::remove_all(tmp, ec);
+    OK("M10-B: multi-model execution (Qwen3.6-35B-A3B + Qwen4-35B-A3B: CPU-ref, graphs, C=4 Ping-Pong, BulkPrefill, BasinKV+StateIO, MTP skip, refusals) verified");
+}
+
 int unit_tests() {
+    setenv("STRATA_IDX_POOL_F16", "1", 1);
     std::printf("== hydragen_v2_core unit ==\n");
     test_geometry();
     test_pool();
@@ -4338,6 +5532,7 @@ int unit_tests() {
     test_m10_runtime_and_update_pages();
     test_m10_direct_gguf();
     test_m10_state_io_ssd_wear();
+    test_m10_multimodel_exec();
     sync_check("the end of the unit suite");
     std::printf("== unit: %s (%d failures) ==\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

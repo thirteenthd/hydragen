@@ -3030,13 +3030,201 @@ void fused_gr_v3_print_resources() {
     one("up T4 pf3", (const void*) gr_up_v3_kernel<1, 4, true, 3>, 0);
 #endif
 }
+// M10-B1: template-specialized hyper-connection read for secondary geometries (Qwen4-35B-A3B: N=2048, HC=4, LR=256).
+// Keeps the compiled Flash-Next (2560, 4, 320) kernels above 100% untouched (zero instruction drift).
+namespace gr_alt {
+
+__device__ __forceinline__ float dot32_q8_0(const uint8_t* blk, const float* x) {
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) acc = fmaf((float) qs[i], x[i], acc);
+    return d * acc;
+}
+
+template <int N_, int HC_>
+__global__ void __launch_bounds__(THREADS) norm_kernel(GrMulti m) {
+    constexpr int D_ = N_ * HC_;
+    const int tk = blockIdx.x;
+    const FusedGrArgs& a = m.a[tk];
+    float* xn = m.xn + (size_t) tk * D_;
+    __shared__ float part[WARPS][HC_];
+    __shared__ float s_rs[HC_];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC_];
+#pragma unroll
+    for (int c = 0; c < HC_; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC_) : 0.0f;
+    float ss[HC_] = {};
+    for (int i = t * 4; i < D_; i += THREADS * 4) {
+        const int c = i / N_, d = i - c * N_;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+            *reinterpret_cast<float4*>(a.R_out + i) = r;
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        const float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC_; ++cc) if (cc == c) ss[cc] += sq;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC_; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC_) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N_ + a.eps);
+        a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int i = t; i < D_; i += THREADS) xn[i] *= s_rs[i / N_];
+}
+
+template <int N_, int HC_, int LR_>
+__global__ void __launch_bounds__(THREADS) down_kernel(GrMulti m) {
+    constexpr int D_ = N_ * HC_;
+    constexpr int DOWN_BLKS = LR_ / WARPS;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const bool inject_block = (int) blockIdx.x == DOWN_BLKS;
+    const int row = inject_block ? warp : (int) blockIdx.x * WARPS + warp;
+    const FusedGrArgs& a0 = m.a[0];
+    if (inject_block && ((a0.w_inject == nullptr && a0.q8_inject == nullptr) || warp >= HC_)) return;
+    if (!inject_block && row >= LR_) return;
+    const uint8_t* q8m = inject_block ? a0.q8_inject : a0.q8_down;
+    const uint16_t* bfm = inject_block ? a0.w_inject : a0.w_down;
+    const float* sqm = (!inject_block) ? a0.s_down : nullptr;
+    float acc[kFusedGrMaxT] = {};
+    if (q8m != nullptr) {
+        const size_t row_bytes = (size_t) (D_ / 32) * 34;
+        const uint8_t* wrow = q8m + (size_t) row * row_bytes;
+        for (int b = lane; b < D_ / 32; b += 32) {
+            const uint8_t* blk = wrow + (size_t) b * 34;
+            for (int tk = 0; tk < m.T; ++tk)
+                acc[tk] += dot32_q8_0(blk, m.xn + (size_t) tk * D_ + (size_t) b * 32);
+        }
+    } else {
+        const bool req8 = (sqm != nullptr);
+        for (int j = lane; j < D_ / 8; j += 32) {
+            const uint4 w = req8 ? ldw<true>(bfm, sqm, (size_t) row * D_ + (size_t) j * 8)
+                                 : __ldg(reinterpret_cast<const uint4*>(bfm + (size_t) row * D_ + (size_t) j * 8));
+            for (int tk = 0; tk < m.T; ++tk)
+                acc[tk] += req8 ? dotw<true>(true, w, m.xn + (size_t) tk * D_ + (size_t) j * 8)
+                                : dot8(w, m.xn + (size_t) tk * D_ + (size_t) j * 8);
+        }
+    }
+    for (int tk = 0; tk < m.T; ++tk) {
+        const float v = warp_sum(acc[tk]);
+        if (lane == 0) {
+            if (inject_block) m.a[tk].inject_out[row] = v;
+            else {
+                const float x = v / (float) HC_;
+                m.a[tk].lo[row] = x / (1.0f + __expf(-x));
+            }
+        }
+    }
+}
+
+template <int N_, int HC_, int LR_>
+__global__ void __launch_bounds__(THREADS) up_kernel(GrMulti m) {
+    constexpr int D_ = N_ * HC_;
+    constexpr int COLS = 32;
+    __shared__ __align__(16) float s_lo[kFusedGrMaxT][LR_];
+    __shared__ float g[kFusedGrMaxT][HC_][COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = (int) blockIdx.x * COLS;
+    for (int tk = 0; tk < m.T; ++tk)
+        for (int k = t; k < LR_; k += THREADS) s_lo[tk][k] = m.a[tk].lo[k];
+    __syncthreads();
+    const FusedGrArgs& a0 = m.a[0];
+    const uint8_t* q8u = a0.q8_up;
+    const uint16_t* bfu = a0.w_up;
+    const float* squ = a0.s_up;
+    const bool req8 = (q8u == nullptr && squ != nullptr);
+    for (int r = warp; r < HC_ * COLS; r += WARPS) {
+        const int c = r / COLS, dd = r - c * COLS, i = c * N_ + d0 + dd;
+        float acc[kFusedGrMaxT] = {};
+        if (q8u != nullptr) {
+            const size_t row_bytes = (size_t) (LR_ / 32) * 34;
+            const uint8_t* wrow = q8u + (size_t) i * row_bytes;
+            for (int b = lane; b < LR_ / 32; b += 32) {
+                const uint8_t* blk = wrow + (size_t) b * 34;
+                for (int tk = 0; tk < m.T; ++tk) acc[tk] += dot32_q8_0(blk, &s_lo[tk][b * 32]);
+            }
+        } else {
+            for (int j = lane; j < LR_ / 8; j += 32) {
+                const uint4 w = req8 ? ldw<true>(bfu, squ, (size_t) i * LR_ + (size_t) j * 8)
+                                     : __ldg(reinterpret_cast<const uint4*>(bfu + (size_t) i * LR_ + (size_t) j * 8));
+                for (int tk = 0; tk < m.T; ++tk)
+                    acc[tk] += req8 ? dotw<true>(true, w, &s_lo[tk][j * 8]) : dot8(w, &s_lo[tk][j * 8]);
+            }
+        }
+        for (int tk = 0; tk < m.T; ++tk) {
+            const float v = warp_sum(acc[tk]);
+            if (lane == 0) g[tk][c][dd] = m.xn[(size_t) tk * D_ + i] * sigmoidf_(v);
+        }
+    }
+    __syncthreads();
+    if (t < COLS) {
+        for (int tk = 0; tk < m.T; ++tk) {
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC_; ++c) s += g[tk][c][t];
+            m.a[tk].mixed[d0 + t] = s / (float) HC_;
+        }
+    }
+}
+
+template <int N_, int HC_, int LR_>
+bool launch_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t st) {
+    constexpr int D_ = N_ * HC_;
+    GrMulti m{};
+    m.xn = xn_scratch;
+    m.T = n_tok;
+    for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+    norm_kernel<N_, HC_><<<(unsigned) n_tok, THREADS, 0, st>>>(m);
+    down_kernel<N_, HC_, LR_><<<(unsigned) (LR_ / WARPS + 1), THREADS, 0, st>>>(m);
+    up_kernel<N_, HC_, LR_><<<(unsigned) (N_ / 32), THREADS, 0, st>>>(m);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "fused_gr_read_multi (alt %dx%dx%d): %s\n", N_, HC_, LR_, cudaGetErrorString(e));
+        std::exit(1);
+    }
+    (void) D_;
+    return false;
+}
+
+}  // namespace gr_alt
+
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
-    if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
+    if (n_tok < 1 || n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
     }
+    const int64_t gn = a[0].n_embd > 0 ? a[0].n_embd : N;
+    const int64_t ghc = a[0].hc > 0 ? a[0].hc : HC;
+    const int64_t glr = a[0].hc_lr > 0 ? a[0].hc_lr : LR;
+    if (gn != N || ghc != HC || glr != LR) {
+        if (gn == 2048 && ghc == 4 && glr == 256) {
+            constexpr int64_t D_alt = 2048 * 4;
+            for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
+                const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
+                gr_alt::launch_slice<2048, 4, 256>(a + c0, ct, xn_scratch + (size_t) c0 * D_alt, (cudaStream_t) stream);
+            }
+            return false;
+        }
+        std::fprintf(stderr, "fused_gr_read_multi: unsupported geometry (%lld, %lld, %lld)\n",
+                     (long long) gn, (long long) ghc, (long long) glr);
+        std::exit(1);
+    }
+    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     bool q8 = false;
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
@@ -3085,7 +3273,8 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
+    return (n_embd == N && hc == HC && hc_lr == LR) ||
+           (n_embd == 2048 && hc == 4 && hc_lr == 256);
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
@@ -3796,6 +3985,7 @@ void fused_gr_persist_init() {
 
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (!hcp::env_on() || n_tok < 1) return false;
+    if (a[0].n_embd > 0 && (a[0].n_embd != N || a[0].hc != HC || a[0].hc_lr != LR)) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;

@@ -308,6 +308,7 @@ gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
     for (int r = 0; r < GDN_RPG; ++r) base[r * rs] = s[r];
 }
 
+template <bool SILU = false>
 __global__ void __launch_bounds__(GDN_S)
 gdn_out_norm_f16_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                         float eps, const float* __restrict__ y, uint16_t* __restrict__ y16, int HV) {
@@ -320,7 +321,9 @@ gdn_out_norm_f16_kernel(const float* __restrict__ z, const float* __restrict__ g
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) GDN_S + eps) * gamma[col] * pf_sigm(z[at]);
+    const float zv = z[at];
+    const float g = SILU ? (zv * pf_sigm(zv)) : pf_sigm(zv);
+    const float v = oc * rsqrtf(ss / (float) GDN_S + eps) * gamma[col] * g;
     y16[at] = pf_hf_sat(v);
 }
 
@@ -413,9 +416,12 @@ void gdn_rec_cols_pipe(float* state, const float* h, const float* gate, const fl
 }
 
 void gdn_out_norm_f16(const float* z, const float* gamma, float eps, const float* y, uint16_t* y16,
-                      int64_t rows, int hv, cudaStream_t s) {
+                      int64_t rows, int hv, cudaStream_t s, bool silu_gate) {
     if (rows <= 0 || hv <= 0) return;
-    gdn_out_norm_f16_kernel<<<dim3((unsigned) rows, (unsigned) hv), GDN_S, 0, s>>>(z, gamma, eps, y, y16, hv);
+    if (silu_gate)
+        gdn_out_norm_f16_kernel<true><<<dim3((unsigned) rows, (unsigned) hv), GDN_S, 0, s>>>(z, gamma, eps, y, y16, hv);
+    else
+        gdn_out_norm_f16_kernel<false><<<dim3((unsigned) rows, (unsigned) hv), GDN_S, 0, s>>>(z, gamma, eps, y, y16, hv);
 }
 
 }  // namespace v2ffn
