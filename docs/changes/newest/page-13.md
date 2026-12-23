@@ -1,9 +1,27 @@
 # HydraGen Change Log — Newest First (Page 13 of 13)
 
-> Entries on this page: **3** (`§332 → §331m`)
+> Entries on this page: **4** (`§332-P1 → §331m`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
+
+---
+
+<!-- entry:start id=entry-332-p1 label=§332-P1 -->
+<a id="entry-332-p1"></a>
+## §332-P1 (Track A) — swap-pass cadence decoupled from decay: the pass cost is not cadence-linear and C1 moves the WRONG way; hard stop
+
+Branch `thirteenthd/cadence-332 @ 79022eab` off `hydragen-v2 @ 401b2087` (`residency_service.cpp/.hpp` only, 52/5): `HYDRAGEN_V2_RES_ADAPT_EVERY` (swap-pass cadence, default 1 = merged law) with the 0.97f usage decay left at EVERY window end; the close line counts the two cadences apart (law decays vs decisions). Default-OFF A/B on the same base: pristine `097eec2a` vs patched `5783405f` unset give sha `07e486ec` and the identical 132-epoch/2107-swap plan; EVERY=4 reads `law decays 132 vs decisions 33` — decay per window, pass every 4th, proven. Units control-identical (-j1 leaves 142 ple_parity + 338 cuda_spill_guard). Design note: the shipped engine COUPLES decay to pass cadence (generate.cpp:14859/:14867/:16635), so 'decay per window' there holds only at --adapt-every 1; this arm deliberately decouples.
+
+Arm `v2-332a-c4` vs the 283 gates (331f column): C1 decode 45.8 vs >=54.45 FAIL (331f 50.9); T=1 host 20.48 vs 18.66 FAIL; T=4 40.11/pool 13.07 PASS; churn 122,405 PASS; census hit 88.73 PASS; C1-wave hit 91.04 -> 83.32; PRIME 1209.2. Invariants green (canary 5/5, RES_VERIFY 0 stride 32, resident==live 20/20, plan_rejects 0, live 3314).
+
+MECHANISM: per-pass cost is NOT constant — 1071 decisions at 6.29 ms/epoch vs 4211 at 1.91 (stage total barely falls, 6123.6 -> 5817.5 ms, so each pass stages ~4x); net saving 0.31 ms/window, not 1.5. The cost moves onto the GPU wait path: T=1 pool 3.27 -> 5.64 and the C1-wave hit falls 7.7 pts because the resident set lags traffic between passes. Churn/swaps gains (122,405; 17.28/win) sit INSIDE 331f's own run spread (125,664-141,520 MiB, 12.6%) — not established improvements. Comparator caveat banked: 331f churn must be read as a band. Secondary: RES_VERIFY samples per decision, so a coarser pass cuts verify coverage 4x.
+
+VERDICT: cadence lever DEAD for C1 — the residency pass is ~1.9 ms of an 18.7 ms T=1 host budget; no setting reaches 54.45 from here. Cadence 8 not run (hard stop + monotone trend). Branch kept unmerged with the knob + split counters as instrumentation. C1 line across passes: 47.2-50.9 at cadence 1.
+
+---
+
+<!-- entry:end -->
 
 ---
 
@@ -1321,5 +1339,5 @@ bulk: restored expert tier: 3314/3792 live slots (5378 MiB), 2911 resident in 16
 
 ---
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

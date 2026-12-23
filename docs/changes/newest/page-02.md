@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§575 → §551`)
+> Entries on this page: **25** (`§576 → §552`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-576 label=§576 -->
+<a id="entry-576"></a>
+## §576 — v0.2.1 PHASE 1b REVIEW FIXUPS COMPLETE & RE-GATED (Architect msg_f3de053478ae, HOLD)
+
+Applied all three Architect line-by-line review fixups offline on origin/feat/v021-post-bench-fixes (code+tests 93f177520365aef2248ca4abea85d8aa9f27014e, 8 files +218/-89; report addendum 7757d24b31b518f31c9221749cb7743de43aaf2f): (1) F5 persistent pinned host page-table buffer pf_stage_pt_host_ [n_qsa_ * 4 * max_granules] allocated in bulk_alloc (0 B when OFF, freed in bulk_free_buffers) for lifetime-safe non-blocking cudaMemcpyAsync across all 12 QSA layers & multi-segment waves with graceful null/cap/slack fallback; (2) F4b removed C++ n_bulk_ready==1 self-hold behind self.ctl, wired default-OFF HG_V021_C4_COALESCE in hg_env.py + server.py:_coalesce (min_reqs=2, HG_V021_C4_WAIT_MS=25ms when busy, delta-token COALESCE_TOKENS pricing via _est_delta_tokens, prompt= pass-through at _take_control after slot wait) + test_f4b_c4_coalesce_delta_pricing_and_pair_bco; (3) F3 mirrored 1/C fleet_decode_ms credit inside run_spec_window_multi. Windows W1-Rel re-gate PASS (BUILD_RC=0, 0 warnings in touched production TUs, 0 new warnings in hydragen_v2_core_test.cpp, dumpbin 0 nvcuda / 0 strata_engine, hydragen_serve.exe md5 30814CD4C57FEA73900CCF90193A00F8, hydragen_v2_core_test.exe md5 B96C0357324C59C740CE0FF6D4A0285D, --unit UNIT_RC=0 [v021 f4_f5] pinned async staged vs PCIe bit-exact 0.000e+00, 0 leaks, :8080 untouched); Python re-gate PASS (bench/agentic 175/175 RC=0; engine/serve targeted 465 run / 462 pass / 3 skip / 0 fail / 0 err RC=0, test_v021_fixes 4/4 PASS). ZERO ms01 touches (bot:Tester active on Strata 7c98495a). Holding for final Phase 1 sign-off. Counter 425.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ in, docs/reports/report-m9b-basinkv.md only, zero engine diffs vs main b076e979;
 
 ---
 
-<!-- entry:start id=entry-551 label=§551 -->
-<a id="entry-551"></a>
-## §551 — M9-B PRE-REG APPROVED + PHASE 1 DISPATCHED (Architect msg_80fa3715a00b; lane feat/m9b-basinkv-v020-374 @ b076e979 worktree m9b; worker ctx_865f39c0396
-
-f / task_2126d22cfddb): RULINGS - Scope Flag A bulk_prefill.cpp KEEP OUT: §472 fix 3 verified at hydragen_serve.cpp:1622-1652,1744,2267-2274,2351,2907 already closes the SIO-restore unwind + cublasCreate retry livelock from serve side; R2 live repro at 32K/64K/128K decides - NOT-reproduced (expected) means B3 = direct BasinKV<->StateIO spill + hybrid restore (hot HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena, lifting the 12 GB >24K restore wall) + guards only. Scope Flag B KEEP OUT: evict_cached/VramPool::release_free live in engine/{include,src}/hydragen/{paged_kv,vram_pool} (NOT core) and §472 fix 4 + §498 already landed+tested them; R3 clean -> B4 audit + regression guard. CRITICAL B2 DESIGN CATCH (Architect source-verified at hydragen_serve.cpp:1323): ck_save_body refuses when logical*page_tokens > --prefix-cache-tokens (65536 certified) - removing the basin_spilled refusal alone still refuses 96K-128K streams; DESIGN LAW: price ONLY VRAM-pinned pages against prefix-cache budget/ck_trim (128K spilled stream ~16K hot VRAM tokens), host pages priced by BasinKvHostArena host_budget_bytes + LRU; ck_drop/ck_trim must cleanly unpin host slots with slot_gen_ anti-aliasing never leak. AUTHORIZED SET LOCKED: basin_kv.hpp/.cpp, state_io_service.hpp/.cpp, hg_env.hpp, hydragen_serve.cpp, hydragen_v2_core_test.cpp, docs/reports/report-m9b-basinkv.md. Phase 1 spec carries: H0 /var/tmp/hydragen-m9b/build-m9b-tests canonical flags T=16, G1/G2, B0 on b076e979 (prior baselines superseded) incl C4 rep-spread recording + NEW async=0 parity bank seed (2-boot byte-identical hard gate), R1 basin_ckpt_refused census + what BasinKvHostArena (basin_kv.hpp:42) already does, R2 livelock repro attempt, R3 128K canary 5/5 + 4 post-error QA canaries, R4 C4x64K host-RAM baseline + warm reuse %. HOLD at Phase 1 package for Phase 2 GO. Counter 400.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

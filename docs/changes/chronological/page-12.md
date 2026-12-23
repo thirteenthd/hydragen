@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§573 → §597`)
 
-[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
 
 ---
@@ -251,5 +251,5 @@ Completed final v0.3.0 pre-release & RC stage Phase 1 offline as 3 clean stacked
 
 ---
 
-[Jump to latest (§600)](../newest/page-01.md#entry-600) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

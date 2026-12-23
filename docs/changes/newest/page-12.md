@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 12 of 13)
 
-> Entries on this page: **25** (`§360 → §332-P1`)
+> Entries on this page: **25** (`§361 → §332-P2`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-361 label=§361 -->
+<a id="entry-361"></a>
+## 361. 349 s3b staged + read-only rescore: census fix alone does NOT clear wave-C6 (errs==0 on bench side); predicate question boarded
+
+S3B STAGED (not armed): m3c_clauses_s3b.py md5 d4606fa77fe3e2bd0e0f03e08e7748c1 built from ratified s3 e0ca3742 by printed cloner clone349_s3b.py md5 9e910c3329e0ccfbb679e897688c0306 (asserts source md5 before writing), 337 -> 350 lines, one edit region (source lines 234-238): grepc(L, ERR OVERLOADED) 1 -> 0, refusal count read from v2 serve admit: census refused_vram + refused_bulk; excuse predicate, status-shape/503-429 mapping, common_integrity, S3 scope all untouched. py_compile OK. Both staged in /var/tmp/m3c-logs/r1/; board scorer paths NOT swapped (board1 :210, board3 :157 still call s3). Timing note from worker: the live chain had already self-stopped at 23:41:44Z before any staging, so the mid-run edit rule was never at risk.
+
+READ-ONLY RESCORE (zero GPU, banked gate4 outputs): clauses-m3c-gate4-s3b-rescore.txt md5 8596be873c07720ec9702d5a9219bc5b, 86 lines, STILL 4 FAILING. wave-C6 now reads census-structured-refusals 32 (28+4) and still FAILs: the ratified excuse branch requires bench errs > 0, and the rig bench STREAMING path receives an admit refusal as a SHORT COMPLETION, not an error, so its errs counter never sees the 32 census refusals. s3b fixes the evidence SOURCE, not the counter that gates the excuse. Clearing C6 needs a second named change to the excuse PREDICATE (e.g. excuse a fill shortfall when census refusals >= number of short streams) - a BAR change, not an evidence-source fix; worker correctly declined to write it unruled. s3b cannot reach wave-C8 (no WAVE line - that is the wedge, ruled at 360). 4C near-misses unaffected by s3b.
+
+BOARDED TO ARCHITECT: the C6 predicate question, with the sequencing observation that the 360 BCO fix may itself change how refusals surface on the re-run (post-fix, admission evaluates the real BGEN and emits its single matched reply, so the bench may see structured errors and errs > 0, letting the ratified s3b excuse fire as-designed). Recommendation: re-run gate4a on the rebuilt binary FIRST (already in the 360 sequence as g349r2-auto-scale); only if C6 still shows fill < 1.0 with errs == 0 and census refusals > 0 does the predicate bar change bind. Deeper bar framing: fill 1.00 at C6/C8 vs designed VRAM-floor refusals under the 16-slot auto posture on a 12 GB card may be a genuine design tension - the pre-registered bar predates seeing the auto posture refuse 28 vram-floor requests at C6. counter 319.
+
+<!-- entry:end -->
 
 ---
 
@@ -1252,23 +1266,5 @@ Branch `thirteenthd/prefix-332` off `hydragen-v2 @ 401b2087`; levers `90348417`,
 
 ---
 
-<!-- entry:start id=entry-332-p1 label=§332-P1 -->
-<a id="entry-332-p1"></a>
-## §332-P1 (Track A) — swap-pass cadence decoupled from decay: the pass cost is not cadence-linear and C1 moves the WRONG way; hard stop
-
-Branch `thirteenthd/cadence-332 @ 79022eab` off `hydragen-v2 @ 401b2087` (`residency_service.cpp/.hpp` only, 52/5): `HYDRAGEN_V2_RES_ADAPT_EVERY` (swap-pass cadence, default 1 = merged law) with the 0.97f usage decay left at EVERY window end; the close line counts the two cadences apart (law decays vs decisions). Default-OFF A/B on the same base: pristine `097eec2a` vs patched `5783405f` unset give sha `07e486ec` and the identical 132-epoch/2107-swap plan; EVERY=4 reads `law decays 132 vs decisions 33` — decay per window, pass every 4th, proven. Units control-identical (-j1 leaves 142 ple_parity + 338 cuda_spill_guard). Design note: the shipped engine COUPLES decay to pass cadence (generate.cpp:14859/:14867/:16635), so 'decay per window' there holds only at --adapt-every 1; this arm deliberately decouples.
-
-Arm `v2-332a-c4` vs the 283 gates (331f column): C1 decode 45.8 vs >=54.45 FAIL (331f 50.9); T=1 host 20.48 vs 18.66 FAIL; T=4 40.11/pool 13.07 PASS; churn 122,405 PASS; census hit 88.73 PASS; C1-wave hit 91.04 -> 83.32; PRIME 1209.2. Invariants green (canary 5/5, RES_VERIFY 0 stride 32, resident==live 20/20, plan_rejects 0, live 3314).
-
-MECHANISM: per-pass cost is NOT constant — 1071 decisions at 6.29 ms/epoch vs 4211 at 1.91 (stage total barely falls, 6123.6 -> 5817.5 ms, so each pass stages ~4x); net saving 0.31 ms/window, not 1.5. The cost moves onto the GPU wait path: T=1 pool 3.27 -> 5.64 and the C1-wave hit falls 7.7 pts because the resident set lags traffic between passes. Churn/swaps gains (122,405; 17.28/win) sit INSIDE 331f's own run spread (125,664-141,520 MiB, 12.6%) — not established improvements. Comparator caveat banked: 331f churn must be read as a band. Secondary: RES_VERIFY samples per decision, so a coarser pass cuts verify coverage 4x.
-
-VERDICT: cadence lever DEAD for C1 — the residency pass is ~1.9 ms of an 18.7 ms T=1 host budget; no setting reaches 54.45 from here. Cadence 8 not run (hard stop + monotone trend). Branch kept unmerged with the knob + split counters as instrumentation. C1 line across passes: 47.2-50.9 at cadence 1.
-
----
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-11.md) · **Page 12 of 13** · [Next ›](page-13.md) · [Last »](page-13.md)

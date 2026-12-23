@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 13)
 
-> Entries on this page: **25** (`§500 → §475`)
+> Entries on this page: **25** (`§501 → §476`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-501 label=§501 -->
+<a id="entry-501"></a>
+## §501 — v0.1.1 SHIPPED
+
+Tester strict zero-fail on f9fc8156 (G2 banks full-64-hex r1==r2 all 4 arms, G3.1 p95 2392.9 ms, 68k FOUND 48.6 s); --no-ff merge 62252446 + annotated tag v0.1.1 + ms01 ff-sync + lane bundle+prune + M7 rebase to 6ef16d45
+
+Tester §500 follow-up all-PASS clause table (19 rows): ARMJSON restore (md5 711134cb -> d786dab4, .predrift backup, line-29-only diff); G2 x_pin/x_up/l_pin/l_up all r1==r2 + banks 8c14097c/5994c3dc FULL 64 hex on f9fc8156; 8 legs clean (n_T 128, prompts 4, nan 0); VERDICT: PASS rc 0 (g2-parity-500.out); G3.1 boot chunk:7168 + engine=0.1.1 verbatim, 1 cell 4096/C1, p50=p95=2392.9 ms <= 2500, ok 1/1 0 errors; G3.2 68k rc=0 48.6 s FOUND 68,296 tok; no-rebuild md5 verified per ARM line; ceremony+rig-safety all arms; addendum f47e1044 docs-only (92 insertions, report only) pushed (origin tip verified, 26,302 B). §498 addendum causality reading SUPERSEDED (harness drift, not the fix). Card 5 DROPPED recorded. COORD EXECUTED PRE-AUTHORIZED CHAIN (§500 GO, conditions a-d verified): merge-window law first (merge-base d12098f8; full diff main..lane = 6 files all §365-authorized: report 375+/0-, CMakeLists exactly the §476 one-line bump, bulk_prefill 28/5, core_test 207/25, hydragen_v2_serve 172/60, paged_kv 30/11; forbidden set none; 4f87526e..f47e1044 = report only); --no-ff merge -> main @ 62252446 pushed; annotated tag v0.1.1 at 62252446 (message carries gated md5s f9fc8156/65088277 + full gate summary) pushed; ms01 ~/hydragen-sync180 ff-synced via github remote (git describe = v0.1.1); lane bundle-then-delete: 43 MB bundle at C:/DevOps/HydraGen-archive/501-prune/lane-v020-stability-m9s-365-501.bundle (--branches=feat full-history; range-spec bundle quirked 'empty' twice despite rev-list 8 - wrapper arg issue, content verified: f47e1044 is ancestor of m7 tip 6ef16d45 inside the bundle); origin + local branch feat/v020-stability-m9s-365 deleted, m9s worktree removed; feat/m7-decode-v020-362 rebased --onto 62252446 (5 commits, clean) 4e00dafc -> 6ef16d45, force-with-lease pushed. Origin now 8 branches + v0.1.1 tag. exp/prefix-332-trim-unit left in place (Card 5 dropped but branch not deleted - no ruling to delete). M7-Cert pre-registration arm table sent to Architect before arming (per §500). COUNTER-CHAIN HOUSEKEEPING: §501 was briefly mis-committed to local main (2481b6bb) when a checkout aborted mid-chain; discarded via reset --hard 62252446 BEFORE any push - origin main never saw it; re-banked here on dev/campaign-ledger. Counter 350.
+
+<!-- entry:end -->
 
 ---
 
@@ -286,15 +298,5 @@ Architect verified engine/serve/server.py parses INFO engine= dynamically (zero 
 
 ---
 
-<!-- entry:start id=entry-475 label=§475 -->
-<a id="entry-475"></a>
-## §475 — OWNER DIRECTIVE: cut v0.1.1 after M9-S lands (stability fixes ship as a patch, not v0.2.0); scope question sent to Architect pre-arm
-
-Landing chain updated: M9-S strict zero-fail + Architect review -> merge-window law -> --no-ff merge into main -> annotated tag v0.1.1 on the merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> rebase feat/m7-decode-v020-362 onto new tip. Version string is compile-defined at engine/CMakeLists.txt:38 (HYDRAGEN_VERSION 0.1.0, read at serve.cpp:4759-4765 INFO line); v0.1.1 requires the one-line bump, which moves the serve binary md5, so the scope amendment (engine/CMakeLists.txt only) + a G3.1 clause (boot INFO line engine=0.1.1) went to the Architect as a question BEFORE any gate boots; worker ctx_785b3a5b4ab0 still coding, un-armed. If approved, directive lands via handoff before harness staging so one binary carries the whole G1-G4 chain and tagged tree == gated binary. Branch label v020 kept (semantic prefix rule); ledger records M9-S lands as v0.1.1. Counter 325.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 13** · [Next ›](page-06.md) · [Last »](page-13.md)

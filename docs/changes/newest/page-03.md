@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 3 of 13)
 
-> Entries on this page: **25** (`§550 → §526`)
+> Entries on this page: **25** (`§551 → §527`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-551 label=§551 -->
+<a id="entry-551"></a>
+## §551 — M9-B PRE-REG APPROVED + PHASE 1 DISPATCHED (Architect msg_80fa3715a00b; lane feat/m9b-basinkv-v020-374 @ b076e979 worktree m9b; worker ctx_865f39c0396
+
+f / task_2126d22cfddb): RULINGS - Scope Flag A bulk_prefill.cpp KEEP OUT: §472 fix 3 verified at hydragen_serve.cpp:1622-1652,1744,2267-2274,2351,2907 already closes the SIO-restore unwind + cublasCreate retry livelock from serve side; R2 live repro at 32K/64K/128K decides - NOT-reproduced (expected) means B3 = direct BasinKV<->StateIO spill + hybrid restore (hot HG_BASINKV_HOT_TOKENS to VRAM, older pages direct to arena, lifting the 12 GB >24K restore wall) + guards only. Scope Flag B KEEP OUT: evict_cached/VramPool::release_free live in engine/{include,src}/hydragen/{paged_kv,vram_pool} (NOT core) and §472 fix 4 + §498 already landed+tested them; R3 clean -> B4 audit + regression guard. CRITICAL B2 DESIGN CATCH (Architect source-verified at hydragen_serve.cpp:1323): ck_save_body refuses when logical*page_tokens > --prefix-cache-tokens (65536 certified) - removing the basin_spilled refusal alone still refuses 96K-128K streams; DESIGN LAW: price ONLY VRAM-pinned pages against prefix-cache budget/ck_trim (128K spilled stream ~16K hot VRAM tokens), host pages priced by BasinKvHostArena host_budget_bytes + LRU; ck_drop/ck_trim must cleanly unpin host slots with slot_gen_ anti-aliasing never leak. AUTHORIZED SET LOCKED: basin_kv.hpp/.cpp, state_io_service.hpp/.cpp, hg_env.hpp, hydragen_serve.cpp, hydragen_v2_core_test.cpp, docs/reports/report-m9b-basinkv.md. Phase 1 spec carries: H0 /var/tmp/hydragen-m9b/build-m9b-tests canonical flags T=16, G1/G2, B0 on b076e979 (prior baselines superseded) incl C4 rep-spread recording + NEW async=0 parity bank seed (2-boot byte-identical hard gate), R1 basin_ckpt_refused census + what BasinKvHostArena (basin_kv.hpp:42) already does, R2 livelock repro attempt, R3 128K canary 5/5 + 4 post-error QA canaries, R4 C4x64K host-RAM baseline + warm reuse %. HOLD at Phase 1 package for Phase 2 GO. Counter 400.
+
+<!-- entry:end -->
 
 ---
 
@@ -274,18 +284,5 @@ PITFALL BANKED: the §519 ms01 toolchain note is INCOMPLETE - certified-lineage 
 
 ---
 
-<!-- entry:start id=entry-526 label=§526 -->
-<a id="entry-526"></a>
-## §526 — M8 REVIEW GO
-
-Architect line-by-line audit of all 8 files at fc2d1fc7 CLEAN (D0-D7 itemized incl capture-safety of every graphed address, S3 crossing predicate at 3 sites, dbg9/dbg12 disproof sound); LIVE ARMS dispatched ctx_f3b0731a2b77 / task_6006bc0faee3 on frozen 2182efff/9fa94ed0, zero rebuild
-
-RULINGS BANKED: (1) Stats::spec_commit_graph_replays stays unit-only until the post-A/B default-ON flip commit (wire into 'hydragen serve spec:' census line then, if S2 wins). (2) Two non-blocking hygiene nits fold into that flip commit: claim_lookahead push r.held_new after successful alloc loop (or pop on partial failure); basin_active_kv_mib optionally sum r.la (<=0.75 MiB transient). (3) S4 LIVE TRAP: hydragen_serve.cpp:4531 gates S4 on E.specpilot && hg_m8_specpilot_solo_on(), E.specpilot defaults OFF -> S4 arm MUST run HG_SPECPILOT=1 with SOLO=1 vs SOLO=0; SOLO alone is a no-op. (4) S1 default-ON rule verbatim (>= +3 pct C1 AND C4 refusals delta 0 AND >= 150 MiB headroom at C=4).
-LIVE SEQUENCE (spec m8_live_spec.md, evidence /var/tmp/m8-logs/live1/): H0-G2 banks 8c14097c/5994c3dc r1==r2 4/4 on 2182efff (hard stop on mismatch) -> B0 (branch binary all toggles off) -> S2 (parity 0.000e+00 + replays>0) -> S3 (parity across 64-tok crossings, leak==0) -> S4 (SPECPILOT=1 x SOLO 1/0 both vs B0) -> S1 A/B (decision inputs measured) -> COMBINED winners (auto-pass >= +10 pct; clean-but-under still reports full breakdown) -> C4 census (0 refusals, no identity req) + 128K all-cells + 0 leaks/spin/null -> ~2-min M7-C forced-refusal wire check (--batch auto C=4 HG_SLA_MAX_MS=1.0, full_latches>0 + §487 wire message + 0 pct 503). HOLD at live breakdown before any default-ON flip or merge. Rig pre-verified: boot ea653ca2, lock free, GPU idle 33.57 W. Counter 375.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 13** · [Next ›](page-04.md) · [Last »](page-13.md)

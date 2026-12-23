@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§525 → §501`)
+> Entries on this page: **25** (`§526 → §502`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-526 label=§526 -->
+<a id="entry-526"></a>
+## §526 — M8 REVIEW GO
+
+Architect line-by-line audit of all 8 files at fc2d1fc7 CLEAN (D0-D7 itemized incl capture-safety of every graphed address, S3 crossing predicate at 3 sites, dbg9/dbg12 disproof sound); LIVE ARMS dispatched ctx_f3b0731a2b77 / task_6006bc0faee3 on frozen 2182efff/9fa94ed0, zero rebuild
+
+RULINGS BANKED: (1) Stats::spec_commit_graph_replays stays unit-only until the post-A/B default-ON flip commit (wire into 'hydragen serve spec:' census line then, if S2 wins). (2) Two non-blocking hygiene nits fold into that flip commit: claim_lookahead push r.held_new after successful alloc loop (or pop on partial failure); basin_active_kv_mib optionally sum r.la (<=0.75 MiB transient). (3) S4 LIVE TRAP: hydragen_serve.cpp:4531 gates S4 on E.specpilot && hg_m8_specpilot_solo_on(), E.specpilot defaults OFF -> S4 arm MUST run HG_SPECPILOT=1 with SOLO=1 vs SOLO=0; SOLO alone is a no-op. (4) S1 default-ON rule verbatim (>= +3 pct C1 AND C4 refusals delta 0 AND >= 150 MiB headroom at C=4).
+LIVE SEQUENCE (spec m8_live_spec.md, evidence /var/tmp/m8-logs/live1/): H0-G2 banks 8c14097c/5994c3dc r1==r2 4/4 on 2182efff (hard stop on mismatch) -> B0 (branch binary all toggles off) -> S2 (parity 0.000e+00 + replays>0) -> S3 (parity across 64-tok crossings, leak==0) -> S4 (SPECPILOT=1 x SOLO 1/0 both vs B0) -> S1 A/B (decision inputs measured) -> COMBINED winners (auto-pass >= +10 pct; clean-but-under still reports full breakdown) -> C4 census (0 refusals, no identity req) + 128K all-cells + 0 leaks/spin/null -> ~2-min M7-C forced-refusal wire check (--batch auto C=4 HG_SLA_MAX_MS=1.0, full_latches>0 + §487 wire message + 0 pct 503). HOLD at live breakdown before any default-ON flip or merge. Rig pre-verified: boot ea653ca2, lock free, GPU idle 33.57 W. Counter 375.
+
+<!-- entry:end -->
 
 ---
 
@@ -314,17 +327,5 @@ SEQUENCING: G1a+G1b now (build+parity); results to Architect BEFORE arming live 
 
 ---
 
-<!-- entry:start id=entry-501 label=§501 -->
-<a id="entry-501"></a>
-## §501 — v0.1.1 SHIPPED
-
-Tester strict zero-fail on f9fc8156 (G2 banks full-64-hex r1==r2 all 4 arms, G3.1 p95 2392.9 ms, 68k FOUND 48.6 s); --no-ff merge 62252446 + annotated tag v0.1.1 + ms01 ff-sync + lane bundle+prune + M7 rebase to 6ef16d45
-
-Tester §500 follow-up all-PASS clause table (19 rows): ARMJSON restore (md5 711134cb -> d786dab4, .predrift backup, line-29-only diff); G2 x_pin/x_up/l_pin/l_up all r1==r2 + banks 8c14097c/5994c3dc FULL 64 hex on f9fc8156; 8 legs clean (n_T 128, prompts 4, nan 0); VERDICT: PASS rc 0 (g2-parity-500.out); G3.1 boot chunk:7168 + engine=0.1.1 verbatim, 1 cell 4096/C1, p50=p95=2392.9 ms <= 2500, ok 1/1 0 errors; G3.2 68k rc=0 48.6 s FOUND 68,296 tok; no-rebuild md5 verified per ARM line; ceremony+rig-safety all arms; addendum f47e1044 docs-only (92 insertions, report only) pushed (origin tip verified, 26,302 B). §498 addendum causality reading SUPERSEDED (harness drift, not the fix). Card 5 DROPPED recorded. COORD EXECUTED PRE-AUTHORIZED CHAIN (§500 GO, conditions a-d verified): merge-window law first (merge-base d12098f8; full diff main..lane = 6 files all §365-authorized: report 375+/0-, CMakeLists exactly the §476 one-line bump, bulk_prefill 28/5, core_test 207/25, hydragen_v2_serve 172/60, paged_kv 30/11; forbidden set none; 4f87526e..f47e1044 = report only); --no-ff merge -> main @ 62252446 pushed; annotated tag v0.1.1 at 62252446 (message carries gated md5s f9fc8156/65088277 + full gate summary) pushed; ms01 ~/hydragen-sync180 ff-synced via github remote (git describe = v0.1.1); lane bundle-then-delete: 43 MB bundle at C:/DevOps/HydraGen-archive/501-prune/lane-v020-stability-m9s-365-501.bundle (--branches=feat full-history; range-spec bundle quirked 'empty' twice despite rev-list 8 - wrapper arg issue, content verified: f47e1044 is ancestor of m7 tip 6ef16d45 inside the bundle); origin + local branch feat/v020-stability-m9s-365 deleted, m9s worktree removed; feat/m7-decode-v020-362 rebased --onto 62252446 (5 commits, clean) 4e00dafc -> 6ef16d45, force-with-lease pushed. Origin now 8 branches + v0.1.1 tag. exp/prefix-332-trim-unit left in place (Card 5 dropped but branch not deleted - no ruling to delete). M7-Cert pre-registration arm table sent to Architect before arming (per §500). COUNTER-CHAIN HOUSEKEEPING: §501 was briefly mis-committed to local main (2481b6bb) when a checkout aborted mid-chain; discarded via reset --hard 62252446 BEFORE any push - origin main never saw it; re-banked here on dev/campaign-ledger. Counter 350.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

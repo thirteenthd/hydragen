@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§399 → §375`)
+> Entries on this page: **25** (`§400 → §376`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-400 label=§400 -->
+<a id="entry-400"></a>
+## §400 — M2-C (§355) Gate 3 RSS FAIL ruled
+
+Option (a) UPGRADED to RssAnon/RssFile/VmLck/VmSwap instrumentation with amended memory bars, banked PRE-ARM; Option (b) MADV_DONTNEED rejected (throws away free page-cache hits); Option (c) rejected. Full G1->G4 re-run with rebuilt binaries
+
+ROOT CAUSE (two VmHWM defects, Architect-verified on ms01): (1) VmHWM conflates kernel-reclaimable clean mmap GGUF pages (RssFile, 100 pct reclaimable at zero swap on a 60 GB host) with non-reclaimable anonymous RAM (RssAnon); (2) hydragen_v2_core_test.cpp:8315 runs the 40 GiB arena reference and 16 GiB hybrid arm in ONE process, so VmHWM latches at ~44,918 MiB from the arena leg forever. Measured G3 phase-1 evidence (frozen): hybrid pinned_mib=16,383 complement_pinned=1 bit-exact 32/32 0.000e+00, peak_rss 44,922 vs arena 44,918, 11/12 clauses PASS.
+MANDATED INSTRUMENTATION (in-set: model_core.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp; zero expert_source.cpp): ProcessMemMiB process_mem_mib() reading VmHWM/RssAnon/RssFile/VmLck/VmSwap from /proc/self/status; census line prints rss_anon_mib= rss_file_mib= vm_lck_mib= alongside peak_rss_mib=. SAMPLING LAW (critical): sample rss_anon/rss_file/vm_lck WHILE ModelCore open, after serving work and strictly BEFORE mc.close(), so teardown free cannot deflate RssAnon.
+AMENDED BARS (pre-ARM verbatim; throughput/parity/integrity bars unchanged): g3.1 peak_rss<=26,000 REPLACED BY rss_anon_mib<=22,000 live-before-close (vs arena live rss_anon ~43-44 GiB contrast) + pinned_mib<=16,448 + vm_swap_mib==0, disclose peak_rss/rss_file. g3.2 pinned_mib==0 rss_anon_mib<=6,000 file_reads>0 32/32 0.000e+00 leaks==0. g3.3 pinned_mib<=16,448 rss_anon_mib<=22,000 MISMATCH==0 plan_rejects==0 leaks==0. G4 armB peak_rss<=31,000 REPLACED BY rss_anon_mib<=30,000 live-before-E.mc.close() (proves >=12 GiB non-reclaimable anonymous RAM saved vs armA-ctl ~43-44 GiB rss_anon) + pinned_mib<=24,640 + swap delta<=16 MiB + ram_reads>0 file_reads>0, disclose peak_rss/rss_file/vm_lck; all >=95 pct throughput + integrity bars verbatim.
+SEQUENCE: fix Gate 3 NaN grep false-positive (match non-zero NaN counts/error lines, not ok: clause text); update g355_parity_check.py for new census fields (mode=arena tier counters still all-zero); rebuild both binaries; re-bank binary + harness md5s; fast Gate 1 -> Gate 2 parity -> Gate 3 g3.1/g3.2/g3.3 -> Gate 4 board under R1 quiesce + bench.lock. Counter 250.
+
+<!-- entry:end -->
 
 ---
 
@@ -381,21 +396,5 @@ SEQUENCE: apply fix (keep zero-cost probe host_reads counter, strip discriminato
 
 ---
 
-<!-- entry:start id=entry-375-2 label=§375 -->
-<a id="entry-375-2"></a>
-## §375 — 353 R3 crash + R4 discriminator
-
-BasinKV wiring PROVEN BIT-EXACT under the V1 control leg; g3.2 red = kernel-family switch at the spill boundary (i8v3 vs v1 not interchangeable on SM86); host-aware i8v3 fix candidate pending Architect ruling
-
-R3 CRASH (probe-side, fixed): the indexer probe's idx_row_view dereferenced the cudaMalloc'd slot_tab from the host (addr2line: mov (%rcx,%rax,4),%eax at +0x1e56e1, PROBE-RC=139). Fixed at a1295c4d by D2H-copying the slot entry + row with bounds vs the real containers. Chain 4c682e83 -> c806371c (R3 discriminators: full prefill logits row compare, indexer host-hit counter, byte compare) -> a1295c4d; 5 files, all inside the §372 set. Worker dispatch note: predecessor ctx_7d5c9dd143e2 fenced by Coordination to clear a crossed queue; live dispatch ctx_8beac3f3bf85.
-R4 SCOREBOARD (verified by Coordination on rig; logs r4-probe-default.log 9536792c5024166cb75cc0226214faf4 / r4-probe-v1.log d6b2b09139bb89dbd7354c89c00ab86e / r4-unit.log 1bd231e84d1c1204a2036be26c161dc1; binaries core_test 4a8d61c012a351928ca475a71dcb9a3c / serve a913c7fa69d047f33e02b431136d5db6 at a1295c4d; harness 15/15 md5sum -c OK, AGG-ARMED a463fa05 unchanged; unit PASS; lock free): DEFAULT leg (reference i8v3 vs spilled v1 HOST=true): g3.1 32/32 0.000e+00; g3.2 prefill row max_abs 1.319e-01 rel_L2 3.099e-02, decode 0/32 max_abs 3.274e+01 rel_L2 1.214, FAIL x2. V1 CONTROL leg (STRATA_PROMPT_ATTN_V1=1, reference on the SAME v1 family): g3.2 prefill row 0.000e+00, decode 32/32 0.000e+00, PROBE PASS 0 failures. Indexer host gather byte-identical: 36,864 rows read back, 30,528 over host pages, 0 mismatched. g3.3 green in both legs (host reads prefill ~1.465e9, indexer host hits 4,271,616 prefill + 319,872 decode). Cross-process raw-row diff (r4_rowdiff.py 1de841e514299305bcc3acc69b44ccb2): i8v3-unspilled vs V1-unspilled prefill rel_L2 8.76e-02 / decode rel_L2 1.03 - the FAMILY gap exceeds the spill gap (3.10e-02 / 1.214); V1-unspilled vs HOST=true-spilled = 0.000e+00 on 248,320 prefill floats and 7,946,240 decode logits.
-VERDICT (Architect's decision tree, control leg decisive): BasinKV spill wiring, host arenas, page-table encoding, indexer host gather and decode host path are ALL proven bit-exact. The sole remaining g3.2 defect is that qsa_prompt_attn.cu:2585 routes any host-arena call to launch<1,false,true> (v1) while unspilled sm80+ defaults to launch_i8v3 - two families, not numerically interchangeable on SM86; the comment at :2604 claims ~1e-7 summation-order difference, measured here it is total divergence from the first decode token. Decode side needs NO change (HOST=true vs false is the same instantiation family, g3.1 bit-exact).
-FIX CANDIDATE (NOT applied, Architect ruling pending): make shipped i8v3 host-aware so the family never changes across the spill boundary - template prompt_attn_i8v3_kernel on HOST; row_of (:1253) tags page<=-2 with kHostRowBit as v1 does at :231; issue() (:1266) stages host rows via 16-byte __ldg + smem store instead of cp_async16 (cp.async cannot read PCIe-mapped host on SM86) and reads host scales at :1269; selection at :2585 calls the HOST instantiation. Same bytes into same smem slots -> MMA order and numerics identical to unspilled i8v3; HOST=false instantiation byte-identical (Gate 2 safe). FILE-SET EXPANSION REQUESTED: SYCL mirror engine/sycl/src/kernels/cuda/qsa_prompt_attn.dp.cpp needs the same treatment (14th file) - Architect authorization required before edit.
-PROCESS: fix-verify runs are not gate scores; after the ruling, engine fix + rebuild both binaries + unit + Gate 3 core fix-verify, then bank new pair + AGG and ARM GO the FULL Gates 1-4 Round-2 re-run. Bars unchanged verbatim.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

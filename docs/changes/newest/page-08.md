@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§424 → §400`)
+> Entries on this page: **25** (`§425 → §401`)
 
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-425 label=§425 -->
+<a id="entry-425"></a>
+## §425 — M5-B (§356) POWER EVENT mid-Gate-2B
+
+ms01 down (coordination-confirmed no ARP/port-22 while gateway+agentserver01 answer = LAN healthy, box down); GATE 2A PASS banked verbatim; §422(b) TRACE-PIN DEFECT FOUND (oracle_route_match 0.0139 vs 1.0000); campaign STOPPED per owner power law pending owner power + PSU/outlet decision
+
+TIP CHAIN (coordination-verified at origin): ff32b6e5 (capture-once + routing pin) -> 7b2fc3f1 (define pin_over) -> 56b11c95 (--m5b-logits-dump) -> 43b83fae (--m5b-no-pin genuine unpinned for Gate 2A) -> a06df57b (fix --m5b-replay-only orphaned file arg - was the first Gate 2A rc=2 usage exit). 7b2fc3f1..a06df57b = core_test.cpp only +29/-4; full diff af06395f..a06df57b = exactly 5 authorized files +1111/-23; forbidden grep 0. MD5s at a06df57b: core_test 3d5f1ed7f44c0d6efc301fb99b61b7b1; serve.cpp.o c1a95a484dd1214e049311a1ab35d1b6 byte-identical to banked base (identity proof holds); serve binary 0be2aff80949884d25f56bca652ea827 (inert-symbol link shift, §383 law).
+GATE 2A PASS (verbatim, RES_ASYNC=0 real unpinned routing --m5b-no-pin, fresh processes, binary 3d5f1ed7, boot 42ceeb65 matched at launch, quiesce OK, lock held): base run-1 EXACT 0/292; base run-2 EXACT 0/292; clause1 base1-vs-base2 'LOGITCMP streams 4 vocab 248320 max_abs 0.000000e+00 rel_L2 0.000000e+00 bit_exact 1 nan 0'; clause2 base-vs-l3 identical LOGITCMP bit_exact 1. CONFIRMS: cudaEventQuery async race is the sole nondeterminism source AND L3 CPU prefetch alters zero bits of math.
+GATE 2B PIN DEFECT (not yet root-caused, rig down): RES_ASYNC=1 trace-pinned: capture a1 rc=0; base pinned rc=0 determinism EXACT 0/292 BUT oracle_route_match 0.0139 (about one window of 72 consumed) pin_over 0; res-tail same 0.0139; res-all starting when box dropped. Pin not consumed across full replay; pin_over==0 rules out shape overflow. Worker's honest note banked: determinism EXACT is NOT evidence the pin worked - teacher-forcing forces tokens independently of the routing pin. Unconfirmed static-analysis candidates (marked as such): (1) pingpong fork-join runs execute() on two lane threads concurrently while pin cursor pin_pos_/pin_matched_ are plain non-atomic process-statics (lost increments); (2) timed windows may drive a decode path that never reaches the execute() pin block. Gate 2A no-pin path unaffected.
+POWER LAW INVOKED: this is a power death with all mitigations in place (page-cache prewarm, settle pauses, board-only arms) during a moderate-load trace-pinned replay. Per owner standing rule: STOP, no relaunch loops, next step is owner-side (power button + PSU/outlet assessment). Worker correctly holding, will expect new boot id (breaker 42ceeb65 breaks), stale ~/g9/bench.lock, and will re-pin + re-verify clamp/driver on return. CLAMP NOTE for next boot: gpu-management.service is enabled and applies -lgc 210,1650 + 260 W at boot (coordination verified live pre-drop: clocks.sm=1650); worker's clocks.max.sm=2100 reading is the hardware-max field, not lock state - no owner sudo needed for the clamp. Rig state at drop: boot 42ceeb65, lock held by g356-gate2 (will be stale), mid-run res-all. Counter 275.
+
+<!-- entry:end -->
 
 ---
 
@@ -327,20 +342,5 @@ FREEZE CHAIN (G3 phase-1): /var/tmp/m2c-logs/g3-phase1-freeze-manifest.txt sha25
 
 ---
 
-<!-- entry:start id=entry-400 label=§400 -->
-<a id="entry-400"></a>
-## §400 — M2-C (§355) Gate 3 RSS FAIL ruled
-
-Option (a) UPGRADED to RssAnon/RssFile/VmLck/VmSwap instrumentation with amended memory bars, banked PRE-ARM; Option (b) MADV_DONTNEED rejected (throws away free page-cache hits); Option (c) rejected. Full G1->G4 re-run with rebuilt binaries
-
-ROOT CAUSE (two VmHWM defects, Architect-verified on ms01): (1) VmHWM conflates kernel-reclaimable clean mmap GGUF pages (RssFile, 100 pct reclaimable at zero swap on a 60 GB host) with non-reclaimable anonymous RAM (RssAnon); (2) hydragen_v2_core_test.cpp:8315 runs the 40 GiB arena reference and 16 GiB hybrid arm in ONE process, so VmHWM latches at ~44,918 MiB from the arena leg forever. Measured G3 phase-1 evidence (frozen): hybrid pinned_mib=16,383 complement_pinned=1 bit-exact 32/32 0.000e+00, peak_rss 44,922 vs arena 44,918, 11/12 clauses PASS.
-MANDATED INSTRUMENTATION (in-set: model_core.hpp/.cpp, hydragen_v2_serve.cpp, hydragen_v2_core_test.cpp; zero expert_source.cpp): ProcessMemMiB process_mem_mib() reading VmHWM/RssAnon/RssFile/VmLck/VmSwap from /proc/self/status; census line prints rss_anon_mib= rss_file_mib= vm_lck_mib= alongside peak_rss_mib=. SAMPLING LAW (critical): sample rss_anon/rss_file/vm_lck WHILE ModelCore open, after serving work and strictly BEFORE mc.close(), so teardown free cannot deflate RssAnon.
-AMENDED BARS (pre-ARM verbatim; throughput/parity/integrity bars unchanged): g3.1 peak_rss<=26,000 REPLACED BY rss_anon_mib<=22,000 live-before-close (vs arena live rss_anon ~43-44 GiB contrast) + pinned_mib<=16,448 + vm_swap_mib==0, disclose peak_rss/rss_file. g3.2 pinned_mib==0 rss_anon_mib<=6,000 file_reads>0 32/32 0.000e+00 leaks==0. g3.3 pinned_mib<=16,448 rss_anon_mib<=22,000 MISMATCH==0 plan_rejects==0 leaks==0. G4 armB peak_rss<=31,000 REPLACED BY rss_anon_mib<=30,000 live-before-E.mc.close() (proves >=12 GiB non-reclaimable anonymous RAM saved vs armA-ctl ~43-44 GiB rss_anon) + pinned_mib<=24,640 + swap delta<=16 MiB + ram_reads>0 file_reads>0, disclose peak_rss/rss_file/vm_lck; all >=95 pct throughput + integrity bars verbatim.
-SEQUENCE: fix Gate 3 NaN grep false-positive (match non-zero NaN counts/error lines, not ok: clause text); update g355_parity_check.py for new census fields (mode=arena tier counters still all-zero); rebuild both binaries; re-bank binary + harness md5s; fast Gate 1 -> Gate 2 parity -> Gate 3 g3.1/g3.2/g3.3 -> Gate 4 board under R1 quiesce + bench.lock. Counter 250.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§600)](page-01.md#entry-600) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
