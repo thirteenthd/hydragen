@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 6 of 13)
 
-> Entries on this page: **25** (`§475 → §451`)
+> Entries on this page: **25** (`§476 → §452`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-476 label=§476 -->
+<a id="entry-476"></a>
+## §476 — ARCHITECT APPROVED v0.1.1 scope pre-arm
+
+CMakeLists.txt:38 one-line HYDRAGEN_VERSION 0.1.0->0.1.1 authorized (sole build-file edit, STRATA_VERSION untouched); G3.1 clause engine=0.1.1 added; two mandatory in-set catches core_test.cpp:1045 assertion and serve.cpp:4653 fallback define; directive delivered to worker msg_28209346d27d while live and un-armed
+
+Architect verified engine/serve/server.py parses INFO engine= dynamically (zero hardcoded 0.1.0), Python serve tests use fixture dicts - no serve/ edits. Census consequence banked: gated serve binary md5 differs from any pre-bump build; gated binary built only after the bump commit is pushed; post-bump md5 re-banked. All other G1-G4 bars verbatim per §472. Lineage correction to the ruling's point 4: origin/hydragen-v2 was DELETED in the §474 flip - main is the sole landing branch (b0c5af8b), no lockstep ff needed; Tester PRs and the feat/m7-decode-v020-362 rebase target main. v0.1.1 tag chain: strict zero-fail + Architect review -> merge-window law -> --no-ff into main -> annotated tag v0.1.1 on merge commit -> ff-sync ms01 -> prune feat/v020-stability-m9s-365 -> m7 rebase. Counter 326.
+
+<!-- entry:end -->
 
 ---
 
@@ -335,19 +347,5 @@ GATES (offline, zero GPU): W1-Rel clean Release+AVX2 build in C:/DevOps/HydraGen
 
 ---
 
-<!-- entry:start id=entry-451 label=§451 -->
-<a id="entry-451"></a>
-## §451 — M6-Win4 (§361) LIVE RTX 3090 VERIFICATION PASS (Architect, SHA256-pinned exes 276949fb..b227 / 362bc5fc..1dbd; Strata
-
-8080 restored loaded=true): 7-P-core auto pool sizing CERTIFIED verbatim in boot log; feat/m6-v010-release-357 @ fe0012dc stays v0.1.0-rc; holding for owner decision on Item 1
-
-LIVE --unit: PASS 0 failures incl [m6win4 pool_threads] ok, clean stderr. BOOT LOG VERIFIED VERBATIM all three runs: 'hydragen v2 pool: workers=7 affinity=auto hybrid=1 (p=8 e=12)'; pool latency 0.124 ms/call (11 workers) -> 0.111-0.113 ms/call (7 pure P-cores).
-TIER-1 SCOREBOARD (RTX 3090 24 GiB, i7-14700K, Qwen3.8-Flash-Next-IQ3_S): All-ON 7P auto tier 18454 MiB/9456 slots --vram-reserve-mib 640: PRIME 1417.7 tok/s (5558 ms), C=1 41.1, C=4 hit 1 refused_bulk under tight 578 MiB WDDM headroom (state_io spilled 4 entries/407.7 MiB cleanly 0 leaks 0 checksum_fails). All-ON + DFlash2 --spec 6 --draft-conf 0.50 (8784 slots, reserve 1280): PRIME 1460.1 (5397 ms), C=1 55.8 tok/s wall 6.07 s (rollbacks 100/126 -> 38/102, replay rows 2431 -> 884 -64 pct; SPEC_GRAPH 5/4896 0 fail; 1 refused_bulk C=4). All-ON + DFlash2 --spec 6 --draft-conf 0.35 (--tier-mib 16384 reserve 1536, 8352 slots): PRIME 1483.3 (5312 ms), C=1 52.7 wall 6.37 s, C=4 fleet 57.5 agg_dec 62.6 avg_ttft 5235 ms canary 4/4 refused 0 leaks 0 pingpong 1/218 DEC_GRAPH 3/13632 SPEC_GRAPH 5/5520 0 fail.
-ARCHITECT RECOMMENDED WINDOWS 24 GB POSTURE: --tier-mib 16384 --vram-reserve-mib 1536 --draft dflash2 --spec 6 --draft-conf 0.50 (zero C=4 refusals + peak 55.8 tok/s C=1). Cumulative Windows-path gain vs 13cf4f4a: C=1 28.7 -> 55.8 tok/s (+94 pct). Producer: Architect (measured on this box). Counter 301.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 13** · [Next ›](page-07.md) · [Last »](page-13.md)

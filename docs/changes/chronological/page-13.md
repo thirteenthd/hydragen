@@ -1,8 +1,8 @@
 # HydraGen Change Log — Oldest First (Chronological) (Page 13 of 13)
 
-> Entries on this page: **4** (`§598 → §601`)
+> Entries on this page: **5** (`§598 → §602`)
 
-[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »
 
 ---
@@ -47,5 +47,15 @@ Completed HydraGen v0.3.1 Phase 2 live certification (including surgical Catches
 
 ---
 
-[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+<!-- entry:start id=entry-602 label=§602 -->
+<a id="entry-602"></a>
+## §602 — 2026-12-23, HYDRAGEN v0.3.2 PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: Throttled zero-sync live runtime census & Monitor Conversation Cache bars (U5 + U6) pushed on feat/v032-monitor-live-census (b85de664) — HOLD for Architect review (Architect handoff msg_7b4f48a3c826)
+
+Completed HydraGen v0.3.2 Phase 1 offline on origin/feat/v032-monitor-live-census (cut from v0.3.1 main @ cfe76251; code commit b85de664932a007110e123973bf100902fc90b32, 10 files +818/-158, ZERO ms01 touches, ms01:8080 production untouched at v0.3.1, local Windows :8080 untouched, ZERO touches to legacy generate.cpp / verify.cpp / src/qwen35/ / CUDA compute kernels / STRATA_VERSION 0.1.60). Delivered U5 + U6: (1) StateIOService (state_io_service.hpp/.cpp): added 4 lightweight thread-safe const live RAM occupancy getters (host_pages_held, host_bytes_held, ram_manifests_held, ram_manifest_bytes_held with mutable manifest_mu_, zero I/O, zero GPU sync) and cleared manifests_/manifest_lru_/manifest_bytes_held_=0 inside StateIOService::close(); (2) hydragen_serve.cpp: added HG_LIVE_CENSUS_MS (default 1500 ms, <=0 disables periodic runtime emission while preserving unconditional shutdown census), extracted shared zero-GPU-sync emit_runtime_census(...) preserving every existing banner literal and field order while appending trailing live-occupancy fields (conversations/ckpt_ram_bytes/pinned_kv_bytes on prefix cache; host_pages_live/host_bytes_live/ram_manifests_live/ram_manifest_bytes_live on state_io), wired throttled dirty-gated emissions across ck_save/ck_drop/ck_adopt/state_io_adopt/basin_spill/end_slot (immediate on first completed request or >=1000 ms)/refusals/active-loop/idle-settle, and snapshotted ck_convs_at_close + ck_ram_bytes_at_close prior to shutdown drain; (3) Monitor scraper & UI (server.py, web/app.js): extended ConvCacheLog (backwards-compatible with legacy v0.1.1-v0.3.1 logs) to track distinct conversations (vram_convs + ram_manifests_live), live RAM bytes (ckpt_ram_bytes + host_bytes_live + ram_manifest_bytes_live when state_io ON; pinned_kv_bytes + ckpt_ram_bytes when OFF), and pinned_kv_live_tokens alongside budget pinned_kv_tokens, updated V2CensusLog to merge live updates while preserving boot arm metadata (basinkv.mode/slot_mib), and enhanced app.js renderConvCache Pinned KV budget display; (4) Version cut & tests: bumped HYDRAGEN_VERSION 0.3.1 -> 0.3.2 (CMakeLists.txt, hydragen_serve.cpp, hydragen_v2_core_test.cpp, README.md), added [v032 state_io_live_stats] C++ unit test and engine/serve/test_v032_live_census.py Python + Node DOM suite, and aligned test_v031_qwen4_gguf.py version check to 0.3.x consistency. Windows W1-Rel (C:/DevOps/HydraGen/build-v032-win-rel, MSVC 19.44.35229, CUDA 13.5.37, sm_86, STRATA_WINDOW_MAX_T=16): BUILD_RC=0, 0 new warnings in touched TUs, dumpbin 0 nvcuda.dll & 0 strata_engine, hydragen_serve.exe (74,319,872 B) MD5 c331e566291f4a1aa582c3ab540a1d55 / SHA256 2532b5243e025ef558a6a77fb87975b937c8bf9d968fef47590ca861f3837c6a, hydragen_v2_core_test.exe (75,164,672 B) MD5 8ce8b7ed9b82b3e76af73d95e036c1ff / SHA256 86ca86502aa1ecca2a0b9f60042ac691a0fbce7e1517f5bb62e65a0ffeacecb8. Local RTX 3090 hydragen_v2_core_test.exe --unit (RES_VERIFY unset): UNIT_RC=0 (0 failures, 48 s), verifying HYDRAGEN_VERSION==0.3.2 and [v032 state_io_live_stats] (disabled, spill, dedup, page/manifest LRU eviction, close()==0, 0 leaks). Offline Python & Node DOM suites: 217/217 PASS (test_monitor 16/16, test_hydragen_monitor_v022 11/11, test_v032_live_census 5/5, test_v030_hybrid_release 6/6, test_v031_qwen4_gguf 4/4, bench/agentic/tests 175/175, node --check app.js rc=0). Phase 1 report committed in docs/reports/report-v032-monitor-live-census.md; holding on origin/feat/v032-monitor-live-census for Architect Phase 1 line-by-line review. Counter 450.
+
+<!-- entry:end -->
+
+---
+
+[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-12.md) · **Page 13 of 13** · Next › · Last »

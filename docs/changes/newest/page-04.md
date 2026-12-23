@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 13)
 
-> Entries on this page: **25** (`§526 → §502`)
+> Entries on this page: **25** (`§527 → §503`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-527 label=§527 -->
+<a id="entry-527"></a>
+## §527 — M8 G2 GATE FAIL at LEG 1 (worker hard-stop, zero perf legs)
+
+frozen M8 builds are STRATA_WINDOW_MAX_T=auto->8 on CUDA vs bank-lineage explicit 16 (m9s cache) - COORD SPEC ERROR (§519 flag set omitted -DSTRATA_WINDOW_MAX_T=16); worker controls airtight: Control A f9fc8156 reproduces §462 banks on this boot (rig/harness/ARMJSON sound), Control B branch binary toggles-off == H0 streams (M8 code innocent); census signature T=16 windows140/mean25.15 vs T=8 156/22.47, decode-graph identical; ruling boarded msg_d6a8326663fb, coord recommends (c') in-place rebuild at T=16 + re-bank md5s + same G2 gate (all historical baselines are T=16 lineage); worker parked, rig clean
+
+PITFALL BANKED: the §519 ms01 toolchain note is INCOMPLETE - certified-lineage Linux builds also require -DSTRATA_WINDOW_MAX_T=16 (auto resolves to 8 on CUDA at engine/CMakeLists.txt:128-148 and silently changes window shape -> token streams -> G2 banks). Any future certified-comparable build must diff its CMakeCache against /var/tmp/hydragen-m9s/build-m9s-tests/CMakeCache.txt before compiling. G2 gate caught exactly what it exists for: harness-identity drift from build config, not code (§500 law vindicated). Counter 376.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,22 +322,5 @@ NEXT: results sent to Architect per §502 sequencing; live A/B (M7-A/M7-B) arms 
 
 ---
 
-<!-- entry:start id=entry-502 label=§502 -->
-<a id="entry-502"></a>
-## §502 — M7-Cert PRE-REGISTRATION TABLE BANKED + Architect APPROVED with 3 locked clarifications; ARM M7-G1a + M7-G1b dispatched
-
-BASE feat/m7-decode-v020-362 @ 6ef16d45 (rebased onto v0.1.1 62252446); baseline = v0.1.1 binary f9fc8156 + §497/§500 board numbers. GATES (bars verbatim from §482 CARD 1, Architect-approved msg_cd53205bf072):
-ARM M7-G1a BUILD (no live-GPU A/B): ms01 Linux tests-ON build of 6ef16d45 (new md5s banked MD5S.txt §M7); Windows W1-Rel zero hydragen-TU warnings; hydragen_v2_core_test --unit rc 0; full-partition failing set stays EXACTLY {cuda_spill_guard, ple_parity}.
-ARM M7-G1b EXPLICIT-OFF PARITY: explicit HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0, restored opt328 ARMJSON harness (g365_parity.py md5 d786dab4, .predrift law), 4 legs x_pin/x_up/l_pin/l_up: banks 8c14097c.../5994c3dc... FULL 64 hex, r1==r2 all arms, n_T 128, 0 NaN, posture census clean.
-ARM M7-A LIVE A/B (FAST_COMBINE, same binary): FAST_COMBINE=1 vs 0 (HIT_PLAN=0 fixed): exact 64-hex sha256_T match 1==0==banks on opt328 battery PLUS multi-T T=1..8 exact 0.000e+00 check; 0 eager_fallbacks / 0 spin_wait_nodes / 0 repatch_failures / 0 leaks both legs; T=1 decode tok/s delta REPORTED (no bar).
-ARM M7-B GATE 2 (HIT_PLAN=1 vs 0, FAST_COMBINE=1): (i) solo parity 64-hex banks match + T=1..8 0.000e+00; (ii) 2-lane HG_PINGPONG=1 HG_RES_ASYNC=1 at C>=4 (hookB executes at T>=4): 0.000e+00 token identity 1 vs 0, hookA/hookB res_dev_ coherent, 0 spin_wait_nodes, 0 eager_fallbacks, 0 leaks; (iii) KILL BAR: undrafted C=1 decode (ignore_eos=1, >=256 tokens, n=3 repeats) HIT_PLAN=1 vs 0 both FAST_COMBINE=1, plus 0/0 reference for total M7 lift; >= +8 pct T=1 decode on 12 GB; full breakdown reported (decode_tok_s, ms/window, gpu_hit ms, pool ms, overlapped/hit_layers, replays); if parity+coherence+C4 clean but lift < +8 pct, HARD STOP to Architect for ruling before any default flip; (iv) C4 zero-regression: fixed-4k-C4 + growth-8k-C4 closed-loop (r=1 warmup=10 min_steady_requests=40) vs v0.1.1 board (0.0 pct refusals, dec/fleet within noise band, 0 leaks).
-FLAG LAW LOCKED (Architect verified 6ef16d45:engine/include/hydragen/hg_env.hpp:141,146): HG_M7A_FAST_COMBINE is ALREADY default-ON (true) on the lane; HG_DEV_HIT_PLAN default-OFF (false). NO extra commit to flip FAST_COMBINE off - explicit env HG_M7A_FAST_COMBINE=0 HG_DEV_HIT_PLAN=0 in G1b all legs + M7-A control leg. Only HIT_PLAN flips default-ON after Gate 2 PASS on Architect sign-off (#4402).
-RIG LAW: ceremony per launch (bench.lock, quiesce load<5+GPU idle, boot-id 046119cf-12b5-4912-9f93-91eb5e55cd34 verbatim, clamp 260.00 W never -pl/-lgc, md5 at ARM line), single runner, robust driver, per-leg filenames, control=self, 1-strike breaker -> bot:Tester. ARMJSON-identity law (§500) applies to every parity arm.
-SEQUENCING: G1a+G1b now (build+parity); results to Architect BEFORE arming live A/B timing (M7-A/M7-B need quiet-GPU window). Counter 351.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 13** · [Next ›](page-05.md) · [Last »](page-13.md)

@@ -2,7 +2,7 @@
 
 > Entries on this page: **25** (`§498 → §522`)
 
-[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
 
 ---
@@ -322,5 +322,5 @@ MERGE CHAIN (coord, per msg_120dfdb36869 pre-auth): --no-ff merge feat/m7c-queue
 
 ---
 
-[Jump to latest (§601)](../newest/page-01.md#entry-601) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](../newest/page-01.md#entry-602) · [Switch to Newest first](../newest/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

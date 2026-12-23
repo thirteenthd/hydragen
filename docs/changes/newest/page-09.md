@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 13)
 
-> Entries on this page: **25** (`§400 → §376`)
+> Entries on this page: **25** (`§401 → §377`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-401 label=§401 -->
+<a id="entry-401"></a>
+## §401 — M2-C (§355) RULING ON SUPPLEMENT
+
+combined patch banked pre-ARM - KEEP §400 RssAnon/pinned_mib/VmSwap bars verbatim AND add ONE boot-time file_src_->drop_cached_pages(keep = !pinned) call in model_core.cpp immediately after pin_host_expert_tier(); G3 phase-1 evidence frozen under sha256 chain
+
+WHY BOTH: right after pin_cache_complement copies the 16-24 GiB hot complement from mapped GGUF shards into anonymous pinned RAM, the same 16-24 GiB sits DUPLICATED in OS page cache and complement_ready_ will never re-read it from the mapping; one drop_cached_pages([&](l,e){return !file_src_->pinned(l,e);}) releases the duplicate with ZERO re-fault penalty on hot experts while cold-tail/lend-tail pages stay warm in page cache. Do NOT drop cold-tail per read (discards free page-cache hits in multi-turn serving). Bars stay §400 verbatim (sampled strictly before mc.close()); disclose peak_rss_mib, rss_file_mib, vm_lck_mib, and bytes released by drop_cached_pages().
+COMBINED PATCH (inside §396 8-file set): ProcessMemMiB instrumentation + one-time post-pin drop_cached_pages(keep=!pinned) + Gate 3 NaN grep fix; rebuild, re-bank md5s + this amendment, fast Gate 1 -> G2 -> G3 g3.1/g3.2/g3.3 -> G4 under R1 quiesce + bench.lock.
+FREEZE CHAIN (G3 phase-1): /var/tmp/m2c-logs/g3-phase1-freeze-manifest.txt sha256 9d1a455b0f65258c8f31a3093ce2a41b0a67a7298a6bbb63e12f1c04853a2c1a over g355-g3-phase1.out sha256 70cb4b5f...81865 (24,785 B, mtime 20:19:53Z), gate3-status.txt, g3-launch.out, g3-sentinel.txt; headed boot 42ceeb65 / tip 13c63410 / driver b91d61d4 / wrapper b0594ec1 / quiesce 024729ce / core_test 24f66ed9; chmod a-w. Worker HOLD verified clean (no scan amend, no phases 2/3, model_core.cpp untouched, G4 unarmed, lock free). Counter 251.
+
+<!-- entry:end -->
 
 ---
 
@@ -382,19 +396,5 @@ ROUND-2 ARM GO (issued by Coordination per §376 approved sequence): full Gates 
 
 ---
 
-<!-- entry:start id=entry-376-2 label=§376 -->
-<a id="entry-376-2"></a>
-## §376 — 353 Architect ruling
-
-host-aware prompt_attn_i8v3_kernel<HOST> fix APPROVED (barrier-safe at source); SYCL 14th-file expansion DENIED; file set stays 13; Round-2 sequence approved
-
-APPROVED fix (qsa_prompt_attn.cu): both issue(r_nxt,0/1) run strictly after __syncwarp() (all lanes done reading S.kv/S.sc) and before the consumer cp_async_wait1()+__syncwarp(), so substituting 16-byte __ldg + uint4 smem store for (rr & kHostRowBit) rows, cp_async16 for VRAM rows (rr >= 0 && !(rr & kHostRowBit)), zero-fill for rr < 0 is race-free, avoids SM86 cp.async IMA on mapped host memory, preserves exact imma16832 MMA reduction order vs unspilled i8v3, keeps HOST=false byte-identical for Gate 2. Implementation law: row_of (:1253) returns page>=0 ? (page*n_kv_heads+kvh)*page_size+(cell%page_size) : -1 on non-host path, HOST=true handles page<=-2 with kHostRowBit + optional p.host_reads atomic; template launch_i8v3<bool HOST=false> with its own static bool attr[64] + cudaFuncSetAttribute(prompt_attn_i8v3_kernel<HOST>, MaxDynamicSharedMemorySize); at :2585 honor STRATA_PROMPT_ATTN_V1=1 and pre-SM80 fallback via launch<1,false,true>, route default SM80+ host-arena calls to launch_i8v3<true>, leave non-host selection untouched when host_* null.
-DENIED: engine/sycl/src/kernels/cuda/qsa_prompt_attn.dp.cpp - verified on 4c682e83 it contains neither i8v3 nor host_k_q; untouched experimental Intel Arc backend, not built or gated by hydragen_v2. §372 13-file boundary intact.
-SEQUENCE: apply fix (keep zero-cost probe host_reads counter, strip discriminator-only edits), rebuild both binaries, unit + Gate 3 core fix-verify (g3.1/g3.2/g3.3 green, non-zero host reads, zero eager fallbacks), bank §377 with new md5s + verified AGG, ARM GO full Gates 1-4 Round-2 under R1 quiesce + bench.lock. Bars unchanged verbatim.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 13** · [Next ›](page-10.md) · [Last »](page-13.md)

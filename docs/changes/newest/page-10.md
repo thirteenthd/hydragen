@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 10 of 13)
 
-> Entries on this page: **25** (`§375 → §387`)
+> Entries on this page: **25** (`§376 → §352`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-376-2 label=§376 -->
+<a id="entry-376-2"></a>
+## §376 — 353 Architect ruling
+
+host-aware prompt_attn_i8v3_kernel<HOST> fix APPROVED (barrier-safe at source); SYCL 14th-file expansion DENIED; file set stays 13; Round-2 sequence approved
+
+APPROVED fix (qsa_prompt_attn.cu): both issue(r_nxt,0/1) run strictly after __syncwarp() (all lanes done reading S.kv/S.sc) and before the consumer cp_async_wait1()+__syncwarp(), so substituting 16-byte __ldg + uint4 smem store for (rr & kHostRowBit) rows, cp_async16 for VRAM rows (rr >= 0 && !(rr & kHostRowBit)), zero-fill for rr < 0 is race-free, avoids SM86 cp.async IMA on mapped host memory, preserves exact imma16832 MMA reduction order vs unspilled i8v3, keeps HOST=false byte-identical for Gate 2. Implementation law: row_of (:1253) returns page>=0 ? (page*n_kv_heads+kvh)*page_size+(cell%page_size) : -1 on non-host path, HOST=true handles page<=-2 with kHostRowBit + optional p.host_reads atomic; template launch_i8v3<bool HOST=false> with its own static bool attr[64] + cudaFuncSetAttribute(prompt_attn_i8v3_kernel<HOST>, MaxDynamicSharedMemorySize); at :2585 honor STRATA_PROMPT_ATTN_V1=1 and pre-SM80 fallback via launch<1,false,true>, route default SM80+ host-arena calls to launch_i8v3<true>, leave non-host selection untouched when host_* null.
+DENIED: engine/sycl/src/kernels/cuda/qsa_prompt_attn.dp.cpp - verified on 4c682e83 it contains neither i8v3 nor host_k_q; untouched experimental Intel Arc backend, not built or gated by hydragen_v2. §372 13-file boundary intact.
+SEQUENCE: apply fix (keep zero-cost probe host_reads counter, strip discriminator-only edits), rebuild both binaries, unit + Gate 3 core fix-verify (g3.1/g3.2/g3.3 green, non-zero host reads, zero eager fallbacks), bank §377 with new md5s + verified AGG, ARM GO full Gates 1-4 Round-2 under R1 quiesce + bench.lock. Bars unchanged verbatim.
+
+<!-- entry:end -->
 
 ---
 
@@ -363,15 +377,5 @@ MERGE AUTHORIZATION: pre-authorized on STRICT ZERO-FAIL FULL PASS (Gates 1-4 all
 
 ---
 
-<!-- entry:start id=entry-387 label=§387 -->
-<a id="entry-387"></a>
-## 387. §351 CLOSED AND MERGED: hydragen-v2 tip b68aa22bc245 (merge of feat/m5a2-pingpong-serve-351 @ 2d32b827, --no-ff); both §350/§351 branches pruned local+origin; ms01 ~/hydragen-sync180 ff-synced; M5-A2 certified
-
-Merge window executed per §384 pre-authorization on the Round-3 strict zero-fail PASS (§386). Report commit scope verified before merge: 2d32b82729c3d79a02ae1e6aafdbd3d9adfd25d3, parent d8b6e4f0, single file docs/reports/report-m5a2.md 212+/0-, blob md5 9e3a15558d2fccaa96eed76e51912690 matching the disclosed value; report spot-checked for honesty (dec median 80.2 does NOT clear 85.0 stated plainly; not-measured list present; all numbers cited to record md5s). hydragen-v2: b8ffec2b -> b68aa22bc245 (--no-ff merge commit, message carries the R1/R2/R3 disclosure and the paired-delta re-anchor basis). Branches pruned local + origin: feat/m5a2-pingpong-serve-351 (tip 2d32b827) and exp/m5a-pingpong-probe-350 (tip c3886d07); worktrees m5a and m5a2 removed. ms01 acceptance tree ~/hydragen-sync180 ff-only synced b8ffec2b -> b68aa22b. §351 shipped surface: HYDRAGEN_V2_PINGPONG (default 0, byte-identical serve at OFF proven vs b8ffec2b comparator, pinned family 8c14097c / unset family 5994c3dc), HYDRAGEN_V2_PINGPONG_MIN_T (default 4, clamped >= 2), two-lane graphed ping-pong decode with zero-copy shared_streams borrow, hook_b 0 B when OFF, plus the §379 2-line engine fix (bulk_prefill.cpp:1496-1497 streams_ -> sm()) and probe print-atomicity repairs. Measured at ON, n=3 paired medians: C4 dec ratio 1.0525, C4 fleet +3.5, C4 wall -5.3 s, PRIME ratio 1.0000, C1 delta +0.1; +22.6 pct at C8 (Arm C STAND); v007 absolutes fleet 75.1 and wall 109.0 clear, dec 80.2 does not clear 85.0 (report-only per §384). Worker ctx_e77134425fb9 released with all records preserved on the rig (/var/tmp/m5a2-logs, /var/tmp/opt351). §351 CLOSED. counter 345.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 13** · [Next ›](page-11.md) · [Last »](page-13.md)

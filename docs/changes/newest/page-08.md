@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 8 of 13)
 
-> Entries on this page: **25** (`§425 → §401`)
+> Entries on this page: **25** (`§426 → §402`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-426 label=§426 -->
+<a id="entry-426"></a>
+## §426 — M5-B (§356) §422(b) PIN DEFECT ROOT-CAUSED (static, arithmetic closes exactly)
+
+the §337 CUDA-graph decode path returns before execute_pre_body, so the host pin block runs only during graph capture - 1920/138240 = 0.0139 = measured oracle_route_match; two fix directions BOARDED to Architect
+
+EVIDENCE CHAIN (composition.cpp, worker static read, runtime confirmation pending rig return): execute() opens :2658; when win_graph_ok_ and the (T,layer) graph is valid it runs launch_graph_layer + post_publish + RETURN at :2723-2725, skipping execute_pre_body (called :2729 only on the eager path). The §422 pin block sits inside execute_pre_body at :3223 (after router, before publish) => never runs on graphed windows. Graph captured once per (T,layer) per hook (capture_graph_key :2702) wrapping the block front; during that single capture the pin cudaMemcpyAsync fires exactly once per layer per hook: 48 layers x 2 hooks x n*K=20 = 1920 entries; 1920/138,240 = 0.0139 EXACTLY the measured match. pin_over==0 because the cursor never approaches pin_total_. The baked graph memcpy keeps a fixed source pointer (pin_ids_ + pin_pos_at_capture) so every replayed window re-copies the same capture-time slice; teacher-forcing forces tokens independently, hence determinism EXACT 0/292 while the routing pin is frozen at one window. Mechanism-design incompatibility: a host-side cursor advanced inside execute_pre_body cannot work under shipped graph-replay decode.
+FIX DIRECTIONS (worker asked for Architect ruling rather than picking unilaterally, kill-bar timing implication): (1) EAGER-FOR-REPLAY: force win_graph_ok_ false while pin armed - fast, proves pin end-to-end, but graphs are part of the shipped decode path so decode_tok_s without graphs is NOT shipped posture, diagnostic only. (2) GRAPH-COMPATIBLE PIN: graph bakes the POINTER not the data - point the graph's pin memcpy at a fixed pinned staging buffer whose contents the harness refills with the current window's captured slice before each window's graph launches; cursor advances per window in the harness; graphs stay ON so Step 3a remains shipped posture; needs a rig cycle to validate. Both inside the §416 5-file set (composition.cpp). Gate 2A unaffected (no-pin path, PASSED bit-exact); Gate 2B untrusted until pin fixed + re-run. Rig still down (owner power pending); tip a06df57b chain already banked §425. Counter 276.
+
+<!-- entry:end -->
 
 ---
 
@@ -328,19 +341,5 @@ ARM GO: G2 parity (re-run vs fresh comparator at new binaries: pinned 8c14097c92
 
 ---
 
-<!-- entry:start id=entry-401 label=§401 -->
-<a id="entry-401"></a>
-## §401 — M2-C (§355) RULING ON SUPPLEMENT
-
-combined patch banked pre-ARM - KEEP §400 RssAnon/pinned_mib/VmSwap bars verbatim AND add ONE boot-time file_src_->drop_cached_pages(keep = !pinned) call in model_core.cpp immediately after pin_host_expert_tier(); G3 phase-1 evidence frozen under sha256 chain
-
-WHY BOTH: right after pin_cache_complement copies the 16-24 GiB hot complement from mapped GGUF shards into anonymous pinned RAM, the same 16-24 GiB sits DUPLICATED in OS page cache and complement_ready_ will never re-read it from the mapping; one drop_cached_pages([&](l,e){return !file_src_->pinned(l,e);}) releases the duplicate with ZERO re-fault penalty on hot experts while cold-tail/lend-tail pages stay warm in page cache. Do NOT drop cold-tail per read (discards free page-cache hits in multi-turn serving). Bars stay §400 verbatim (sampled strictly before mc.close()); disclose peak_rss_mib, rss_file_mib, vm_lck_mib, and bytes released by drop_cached_pages().
-COMBINED PATCH (inside §396 8-file set): ProcessMemMiB instrumentation + one-time post-pin drop_cached_pages(keep=!pinned) + Gate 3 NaN grep fix; rebuild, re-bank md5s + this amendment, fast Gate 1 -> G2 -> G3 g3.1/g3.2/g3.3 -> G4 under R1 quiesce + bench.lock.
-FREEZE CHAIN (G3 phase-1): /var/tmp/m2c-logs/g3-phase1-freeze-manifest.txt sha256 9d1a455b0f65258c8f31a3093ce2a41b0a67a7298a6bbb63e12f1c04853a2c1a over g355-g3-phase1.out sha256 70cb4b5f...81865 (24,785 B, mtime 20:19:53Z), gate3-status.txt, g3-launch.out, g3-sentinel.txt; headed boot 42ceeb65 / tip 13c63410 / driver b91d61d4 / wrapper b0594ec1 / quiesce 024729ce / core_test 24f66ed9; chmod a-w. Worker HOLD verified clean (no scan amend, no phases 2/3, model_core.cpp untouched, G4 unarmed, lock free). Counter 251.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 13** · [Next ›](page-09.md) · [Last »](page-13.md)

@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 13)
 
-> Entries on this page: **25** (`§576 → §552`)
+> Entries on this page: **25** (`§577 → §553`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-577 label=§577 -->
+<a id="entry-577"></a>
+## §577 — FRESH STRATA 7c98495a 4K-128K COMPLETE + v0.2.1 PHASE 2 MS01 LIVE VERIFICATION & A/B COMPLETE (HOLD FOR ARCHITECT DISPOSITION)
+
+bot:Tester completed fresh upstream Strata (7c98495a, engine 0.1.89, md5 0e5631f2) 4K-128K bench/agentic/ comparison on ms01 (6/6 stages rc=0, 6,134 reqs, 2/80 SLO pass vs HydraGen v0.2.0 8/80, 930/930 canaries, 0/64 128k C16 invariance, 116 fixed-128k 400s, Strata 64k/128k C1 prefill 1,765/1,859 tok/s; ms01 clean & lock released). Executed pre-authorized v0.2.1 Phase 2 on ms01 at frozen 7757d24b (build-v021-tests, T=16, hydragen_serve md5 5f743fed8aac89fd120e0cd1fa1edbde / sha256 b5edb7b3..., hydragen_v2_core_test md5 c374e1efdb9cc61ac3b8d9944dcf8633, clamp 260.00 W read-only, boot-id ea653ca2, RES_VERIFY unset verified in /proc/*/environ, 0 source edits; report 1922c283 on origin/feat/v021-post-bench-fixes): (1) G1 PASS RC=0 exact {cuda_spill_guard, ple_parity}, --unit r1=r2=0 rep-diff 0 ([v021 f4_f5] bit-exact 0.000e+00 on ms01); G2 PASS 8/8 exact vs 8c14097c/5994c3dc. (2) Leg A (F1-F4a) ALL PASS: F4a prefix_cache_entries=16 under --batch auto; F2 /v1/models context_length=131072, fixed-128k-C1 context_guard_stops=1 errors=0 (vs 42.9% v0.2.0 / 88.5% Strata) needle=1/1; F1+F3 growth-16k-C4 cache_hit_rate=73.14% (vs 0.0% v0.2.0), physical prefill_tok_s=1,396.42, pure active decode_tok_s=18.40, 0 leaks. (3) Leg B (F5 HG_V021_PF_STAGE_BASIN) STRONG PASS: HG_RES_ASYNC=0 64K & 126K greedy parity 0-bit diff (e4a9fb1c / f968e75d), +0 MiB peak VRAM delta (11,907 vs 11,907 MiB), 0 leaks; shipped HG_RES_ASYNC=1 64K cold pure prefill 1,631.8->2,131.8 tok/s (+30.6%, +20.8% vs Strata 1,765), 64K warm ~2.8K-delta TTFT 3.371->2.036 s (-39.6%), 126K cold pure prefill 1,341.6->2,014.8 tok/s (+50.2%, +8.4% vs Strata 1,859), 18K-128K needles 12/12 FOUND (128K walls 69/40/39s vs 109/100/100s). (4) Leg C (F4b HG_V021_C4_COALESCE) MIXED/FAILS BAR: BCO engaged 2x (4x bco_adopted_full/coprefill_dedup_tokens) and won growth-4k-C4 (tpot_p50 -16.8%, tok/s +10.2%, ttft_p50 +2.2%), but failed <= +10% TTFT p50 bar on growth-16k-C4 (+29.0% r0 / +22.5% r1, cache_hit_rate -4.9/-7.4 pp). ms01 verified clean. Boarded Architect (reply to msg_62f096cc272b) recommending: flip F5 default-ON, keep F1-F4a, archive+prune F4b to exp/v021-f4b-c4-coalesce (zero dead lever code on main), bump 0.2.0->0.2.1, re-gate & tag v0.2.1. Holding. Counter 426.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,15 +257,5 @@ f4e317813 on feat/m9b-basinkv-v020-374 @ f96d6bdc worktree m9b): PHASE 1 ACCEPTE
 
 ---
 
-<!-- entry:start id=entry-552 label=§552 -->
-<a id="entry-552"></a>
-## §552 — M9-B PHASE 1 COMPLETE + BOARDED FOR PHASE 2 GO (worker ctx_865f39c0396f succeeded+released; lane feat/m9b-basinkv-v020-374 @ f96d6bdc verified on orig
-
-in, docs/reports/report-m9b-basinkv.md only, zero engine diffs vs main b076e979; Architect boarded msg_00b8c83a952f): H0+GATES (ms01 boot pin ea653ca2-4f60-4d21-9244-87ba70c4d001, bench.lock released): /var/tmp/hydragen-m9b/build-m9b-tests tree b361cc06 identical to 222c9bee, WINDOW_MAX_T=16 asserted, CMakeCache diff vs m9acorr 18/72 lines ALL path relocations only, serve md5 361bc1e207a967c35ff017d74ec7424d / core_test md5 567f0daf5a6efa6fc397c780cfdb34a8 appended to /var/tmp/m9b-logs/live1/MD5S.txt; G1 PASS exact set {cuda_spill_guard ple_parity} RC=0 unit r1=r2=0 rep-diff 0; G2 PASS 8/8 banks 8c14097c/5994c3dc r1==r2 x4 0 refused/leaks/spin_wait/split_violations. B0 ON b076e979 (shipped async=1 perf; async=0 parity): PRIME 3-boot median 1971.8 tok/s (1966.4/1971.8/1974.7) TTFT 8501 ms; C1 TTFT p50 1784 ms (wall 26.85 s); C4 TTFT p50 5414 ms (wall 67.81 s); needles 12/12; canary 5/5 cross_leaks=0; VRAM peak 11,643 MiB; C4 sustained 3 reps 67.72/75.96/76.58 -> rep spread 8.86 tok/s (11.6 pct, §548 law); NEW B0 PARITY BANK SEED (z0==z0b async=0 byte-identical) ecf23bde38df9086eb6d3f1d4b098ecec6a4044272bb226ae762936d1efb564f. R1/R4 CENSUS: BasinKvHostArena has ZERO content keying and ZERO hit/dup counters; shared-prefix C=4 (12 spill sessions/boot) at 32.5K/65K/126K spilled 3,029/9,120/20,561 pages (2.48/7.48/16.87 GiB D2H, peak host KV 207.5/623.4/1,406.0 MiB), basin_ckpt_refused=29/88/184 (starts immediately >24,576), 0 request refusals, duplicate-D2H factor 12.0x; warm-turn reuse at 32.5K/65K/126K = 0 pct (ck_save :1434 refusal + 12 GB >24K pre-check :1626-1627); host VmRSS ~45.1 GiB (host expert arena dominated) -> B1 >=3x bar clarified to grade BasinKV active-spill host KV + D2H bytes. R2 VERDICT: NOT-REPRODUCED at 32.5K/65K/126K (Stage-2 posture, 0 SIO RESTORE FAIL/branch=alloc/cublasCreate/OOM/#481, 1 transient bulk-headroom admission queued per §487) -> bulk_prefill.cpp stays OUT, B3 = direct BasinKV<->StateIO spill + hybrid restore + guards. R3 VERDICT: CLEAN (5/5 128K canaries + 20/20 tiny QAs thinking-off max_tokens=96, 0 errors/watchdogs/leaks) -> paged_kv/vram_pool stay OUT, B4 = end_slot(error)/unwind audit + unit guard. HOLDING on Architect Phase 2 GO (default-OFF HG_M9B_* B1-B4, exact :1312 VRAM-only prefix budget law, single batch-end W1-Rel + ms01 T=16 + G1 + toggle-OFF G2). Counter 401.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 13** · [Next ›](page-03.md) · [Last »](page-13.md)

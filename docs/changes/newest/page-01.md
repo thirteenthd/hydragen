@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 1 of 13)
 
-> Entries on this page: **25** (`§601 → §577`)
+> Entries on this page: **25** (`§602 → §578`)
 
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
+
+---
+
+<!-- entry:start id=entry-602 label=§602 -->
+<a id="entry-602"></a>
+## §602 — 2026-12-23, HYDRAGEN v0.3.2 PHASE 1 COMPLETE & GATED OFFLINE ON WINDOWS: Throttled zero-sync live runtime census & Monitor Conversation Cache bars (U5 + U6) pushed on feat/v032-monitor-live-census (b85de664) — HOLD for Architect review (Architect handoff msg_7b4f48a3c826)
+
+Completed HydraGen v0.3.2 Phase 1 offline on origin/feat/v032-monitor-live-census (cut from v0.3.1 main @ cfe76251; code commit b85de664932a007110e123973bf100902fc90b32, 10 files +818/-158, ZERO ms01 touches, ms01:8080 production untouched at v0.3.1, local Windows :8080 untouched, ZERO touches to legacy generate.cpp / verify.cpp / src/qwen35/ / CUDA compute kernels / STRATA_VERSION 0.1.60). Delivered U5 + U6: (1) StateIOService (state_io_service.hpp/.cpp): added 4 lightweight thread-safe const live RAM occupancy getters (host_pages_held, host_bytes_held, ram_manifests_held, ram_manifest_bytes_held with mutable manifest_mu_, zero I/O, zero GPU sync) and cleared manifests_/manifest_lru_/manifest_bytes_held_=0 inside StateIOService::close(); (2) hydragen_serve.cpp: added HG_LIVE_CENSUS_MS (default 1500 ms, <=0 disables periodic runtime emission while preserving unconditional shutdown census), extracted shared zero-GPU-sync emit_runtime_census(...) preserving every existing banner literal and field order while appending trailing live-occupancy fields (conversations/ckpt_ram_bytes/pinned_kv_bytes on prefix cache; host_pages_live/host_bytes_live/ram_manifests_live/ram_manifest_bytes_live on state_io), wired throttled dirty-gated emissions across ck_save/ck_drop/ck_adopt/state_io_adopt/basin_spill/end_slot (immediate on first completed request or >=1000 ms)/refusals/active-loop/idle-settle, and snapshotted ck_convs_at_close + ck_ram_bytes_at_close prior to shutdown drain; (3) Monitor scraper & UI (server.py, web/app.js): extended ConvCacheLog (backwards-compatible with legacy v0.1.1-v0.3.1 logs) to track distinct conversations (vram_convs + ram_manifests_live), live RAM bytes (ckpt_ram_bytes + host_bytes_live + ram_manifest_bytes_live when state_io ON; pinned_kv_bytes + ckpt_ram_bytes when OFF), and pinned_kv_live_tokens alongside budget pinned_kv_tokens, updated V2CensusLog to merge live updates while preserving boot arm metadata (basinkv.mode/slot_mib), and enhanced app.js renderConvCache Pinned KV budget display; (4) Version cut & tests: bumped HYDRAGEN_VERSION 0.3.1 -> 0.3.2 (CMakeLists.txt, hydragen_serve.cpp, hydragen_v2_core_test.cpp, README.md), added [v032 state_io_live_stats] C++ unit test and engine/serve/test_v032_live_census.py Python + Node DOM suite, and aligned test_v031_qwen4_gguf.py version check to 0.3.x consistency. Windows W1-Rel (C:/DevOps/HydraGen/build-v032-win-rel, MSVC 19.44.35229, CUDA 13.5.37, sm_86, STRATA_WINDOW_MAX_T=16): BUILD_RC=0, 0 new warnings in touched TUs, dumpbin 0 nvcuda.dll & 0 strata_engine, hydragen_serve.exe (74,319,872 B) MD5 c331e566291f4a1aa582c3ab540a1d55 / SHA256 2532b5243e025ef558a6a77fb87975b937c8bf9d968fef47590ca861f3837c6a, hydragen_v2_core_test.exe (75,164,672 B) MD5 8ce8b7ed9b82b3e76af73d95e036c1ff / SHA256 86ca86502aa1ecca2a0b9f60042ac691a0fbce7e1517f5bb62e65a0ffeacecb8. Local RTX 3090 hydragen_v2_core_test.exe --unit (RES_VERIFY unset): UNIT_RC=0 (0 failures, 48 s), verifying HYDRAGEN_VERSION==0.3.2 and [v032 state_io_live_stats] (disabled, spill, dedup, page/manifest LRU eviction, close()==0, 0 leaks). Offline Python & Node DOM suites: 217/217 PASS (test_monitor 16/16, test_hydragen_monitor_v022 11/11, test_v032_live_census 5/5, test_v030_hybrid_release 6/6, test_v031_qwen4_gguf 4/4, bench/agentic/tests 175/175, node --check app.js rc=0). Phase 1 report committed in docs/reports/report-v032-monitor-live-census.md; holding on origin/feat/v032-monitor-live-census for Architect Phase 1 line-by-line review. Counter 450.
+
+<!-- entry:end -->
 
 ---
 
@@ -241,15 +251,5 @@ Archived F4b (HG_V021_C4_COALESCE, 1922c283) to origin/exp/v021-f4b-c4-coalesce 
 
 ---
 
-<!-- entry:start id=entry-577 label=§577 -->
-<a id="entry-577"></a>
-## §577 — FRESH STRATA 7c98495a 4K-128K COMPLETE + v0.2.1 PHASE 2 MS01 LIVE VERIFICATION & A/B COMPLETE (HOLD FOR ARCHITECT DISPOSITION)
-
-bot:Tester completed fresh upstream Strata (7c98495a, engine 0.1.89, md5 0e5631f2) 4K-128K bench/agentic/ comparison on ms01 (6/6 stages rc=0, 6,134 reqs, 2/80 SLO pass vs HydraGen v0.2.0 8/80, 930/930 canaries, 0/64 128k C16 invariance, 116 fixed-128k 400s, Strata 64k/128k C1 prefill 1,765/1,859 tok/s; ms01 clean & lock released). Executed pre-authorized v0.2.1 Phase 2 on ms01 at frozen 7757d24b (build-v021-tests, T=16, hydragen_serve md5 5f743fed8aac89fd120e0cd1fa1edbde / sha256 b5edb7b3..., hydragen_v2_core_test md5 c374e1efdb9cc61ac3b8d9944dcf8633, clamp 260.00 W read-only, boot-id ea653ca2, RES_VERIFY unset verified in /proc/*/environ, 0 source edits; report 1922c283 on origin/feat/v021-post-bench-fixes): (1) G1 PASS RC=0 exact {cuda_spill_guard, ple_parity}, --unit r1=r2=0 rep-diff 0 ([v021 f4_f5] bit-exact 0.000e+00 on ms01); G2 PASS 8/8 exact vs 8c14097c/5994c3dc. (2) Leg A (F1-F4a) ALL PASS: F4a prefix_cache_entries=16 under --batch auto; F2 /v1/models context_length=131072, fixed-128k-C1 context_guard_stops=1 errors=0 (vs 42.9% v0.2.0 / 88.5% Strata) needle=1/1; F1+F3 growth-16k-C4 cache_hit_rate=73.14% (vs 0.0% v0.2.0), physical prefill_tok_s=1,396.42, pure active decode_tok_s=18.40, 0 leaks. (3) Leg B (F5 HG_V021_PF_STAGE_BASIN) STRONG PASS: HG_RES_ASYNC=0 64K & 126K greedy parity 0-bit diff (e4a9fb1c / f968e75d), +0 MiB peak VRAM delta (11,907 vs 11,907 MiB), 0 leaks; shipped HG_RES_ASYNC=1 64K cold pure prefill 1,631.8->2,131.8 tok/s (+30.6%, +20.8% vs Strata 1,765), 64K warm ~2.8K-delta TTFT 3.371->2.036 s (-39.6%), 126K cold pure prefill 1,341.6->2,014.8 tok/s (+50.2%, +8.4% vs Strata 1,859), 18K-128K needles 12/12 FOUND (128K walls 69/40/39s vs 109/100/100s). (4) Leg C (F4b HG_V021_C4_COALESCE) MIXED/FAILS BAR: BCO engaged 2x (4x bco_adopted_full/coprefill_dedup_tokens) and won growth-4k-C4 (tpot_p50 -16.8%, tok/s +10.2%, ttft_p50 +2.2%), but failed <= +10% TTFT p50 bar on growth-16k-C4 (+29.0% r0 / +22.5% r1, cache_hit_rate -4.9/-7.4 pp). ms01 verified clean. Boarded Architect (reply to msg_62f096cc272b) recommending: flip F5 default-ON, keep F1-F4a, archive+prune F4b to exp/v021-f4b-c4-coalesce (zero dead lever code on main), bump 0.2.0->0.2.1, re-gate & tag v0.2.1. Holding. Counter 426.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (§601)](page-01.md#entry-601) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (§602)](page-01.md#entry-602) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 « First · ‹ Prev · **Page 1 of 13** · [Next ›](page-02.md) · [Last »](page-13.md)
