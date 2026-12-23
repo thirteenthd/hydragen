@@ -29,12 +29,23 @@ class TestM12LoopLoraContracts(unittest.TestCase):
 
     def test_serve_cli_flags_and_protocol_lora_key(self) -> None:
         serve_cpp = _strip_cpp_comments((_HYDRAGEN_SRC / "hydragen_serve.cpp").read_text(encoding="utf-8"))
-        for flag in ("--loop-schedule", "--lora", "--visit-lora"):
+        for flag in ("--loop-schedule", "--layer-schedule", "--lora", "--visit-lora"):
             self.assertIn(f'"{flag}"', serve_cpp, f"missing CLI flag {flag} in hydragen_serve.cpp")
         self.assertIn('eq == "lora"', serve_cpp, "missing per-request lora=<name> protocol parser")
         self.assertIn("HG_LOOP_SCHEDULE", serve_cpp, "missing HG_LOOP_SCHEDULE env fallback")
+        self.assertIn("HG_LAYER_SCHEDULE", serve_cpp, "missing HG_LAYER_SCHEDULE env fallback")
         self.assertIn("HG_VISIT_LORA", serve_cpp, "missing HG_VISIT_LORA env fallback")
         self.assertIn("E.hook_b.set_lora_adapter", serve_cpp, "missing ping-pong hook_b LoRA attachment")
+
+    def test_server_py_forwards_lora_key(self) -> None:
+        import sys
+        if str(_ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(_ENGINE_DIR))
+        from serve.server import StrataEngine
+        self.assertEqual(StrataEngine.sampling_keys({}), "")
+        self.assertIn(" lora=lora1", StrataEngine.sampling_keys({"lora": "lora1"}))
+        self.assertNotIn("lora=", StrataEngine.sampling_keys({"lora": "bad name"}))
+        self.assertNotIn("lora=", StrataEngine.sampling_keys({"lora": ""}))
 
     def test_lora_kernels_have_zero_cublas_and_zero_sync(self) -> None:
         code = _strip_cpp_comments((_HYDRAGEN_SRC / "lora_kernels.cu").read_text(encoding="utf-8"))

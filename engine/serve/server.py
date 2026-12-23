@@ -2132,6 +2132,11 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        # M12-B: per-request LoRA adapter name ("lora": "<name>") -> GEN/BGEN lora=<name>.
+        # Absent or empty sends NOTHING so the shipped default path stays byte-identical.
+        lora = sampling.get("lora")
+        if isinstance(lora, str) and lora and not any(c.isspace() for c in lora):
+            keys += f" lora={lora}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -2688,9 +2693,10 @@ class StrataEngine:
                 rq._strata_preslot = slot
                 rq._strata_co = True
                 total += len(prompt)
-                picked.append((slot, prompt))
-        for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+                picked.append((slot, prompt, getattr(rq, "_strata_lora", None)))
+        for slot, prompt, lora_name in picked:
+            lkey = f" lora={lora_name}" if lora_name else ""
+            self._send(f"BCO {slot}{lkey} {','.join(str(int(t)) for t in prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2763,6 +2769,9 @@ class StrataEngine:
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+        lora_req = (sampling or {}).get("lora")
+        if isinstance(lora_req, str) and lora_req and not any(c.isspace() for c in lora_req):
+            cancel._strata_lora = lora_req
         ok = yield from self._take_control(cancel, len(prompt), new=True,
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
         if not ok:
