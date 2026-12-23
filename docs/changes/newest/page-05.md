@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 5 of 12)
 
-> Entries on this page: **25** (`§487 → §463`)
+> Entries on this page: **25** (`§488 → §464`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-488 label=§488 -->
+<a id="entry-488"></a>
+## §488 — NEEDLE FIX-LEG 12/12 PASS (128k FOUND 123,082 tok 100 s, NEEDLE-RC=0, ALL-DONE failed=0 18
+
+53:33Z) + NATURAL-LEG 68k HANG SIGNAL + runner stuck on obsolete v0a-v3 control killed at 19:08; remaining arms re-dispatched with control=self
+
+Battery math on the natural leg (18:13->18:43 = 5 legs FOUND 18k-58k + full 1500 s timeout) means the 68k leg HUNG ~25 min in natural-EOS posture while the fix leg passed 68k through 128k clean - same binary b983e664, posture difference only. Re-dispatched ctx_3802b39daa8c: (1) single-leg 68k natural re-run with evidence capture (serve log last 100 + gdb thread apply all bt at +5 min) - reproducible hang = HARD STOP to Architect as gate signal; (2) G3.1/G3.3/G3.4/G4-flood with control=self ONLY (v0a-v3 control crashes with m9s config; the runner sat in its boot-retry loop 18:53-19:08 until coord killed pid 1142451); single-runner law + per-leg output filenames unchanged; any null-status flood request = hard stop. Box verified clean after kill (no g365/serve procs, lock free, NEEDLE_EXIT=0). Watcher proc_a7b909d116c5 retired pre-kill. Counter 338.
+
+<!-- entry:end -->
 
 ---
 
@@ -295,18 +307,5 @@ HARNESS DISCLOSURES: board unbound-var abort 20:33Z (no engine launched, lock ha
 
 ---
 
-<!-- entry:start id=entry-463 label=§463 -->
-<a id="entry-463"></a>
-## §463 — §357-B STAGE 2 LIVE
-
-ARM GO landed via follow-up dispatch ctx_903f0cced379 (followUpOf ctx_fe28248ee41f, same Stage-1 worker/terminal); M6-B1 gate1 launched 18:31Z on ms01 (clamp OK, quiesce OK, ctest pass A running); coord duplicate dispatch ctx_bc305aa31021 STOPPED before any ms01 contact
-
-PROCESS INCIDENT (coord error, corrected same minute): the ARM GO handoff to settled ctx_fe28248ee41f had already spawned follow-up ctx_903f0cced379 on the original terminal, but worker-show on the old id showed no handedOnTo flip in my flags-filtered read, so I started a fresh stage-resume worker (ctx_bc305aa31021). The dispatch_inactive error on a reply attempt revealed the live follow-up; duplicate stopped immediately (never touched ms01 or the GPU; only skill loading). Follow-up kept - it carries the full Stage-1 context. Skill orca-bot-orchestration patched with the handedOnTo-check-before-worker-start law.
-WORKER §462 FOLD CONFIRMED via task note (18:31Z): full-64-hex banks staged in parity driver, g357b_clamp.sh per-launch proof wired into all drivers, run.sh R5 engine-envdump added for the B3 feature-env absence proof, all with before/after md5s; one harness path fix at B1 start (clamp copy into m6b-logs; aborted start ran no gate, engine never launched). B1 = tools/gate1_run.sh --full-slow-kernel, expected 1-2 h serial ctest. Counter 313.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-04.md) · **Page 5 of 12** · [Next ›](page-06.md) · [Last »](page-12.md)

@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 8 of 12)
 
-> Entries on this page: **25** (`§412 → §388`)
+> Entries on this page: **25** (`§413 → §389`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-413 label=§413 -->
+<a id="entry-413"></a>
+## §413 — M2-C (§355) Round-4 FINAL frozen set banked + board armed
+
+g355_clauses.py §412 bars md5 8fc34d2ace34ab0690588e143a198435 (1966bbe0 kept a-w as .410; exactly two sites C1>=0.90ctl C4dec>=0.86ctl, other 52 untouched, §406e regex intact, py_compile OK), binaries frozen f5c997af (serve 9ea01a43 / core_test c9f31ff0), Round-3 manifest f80eb742 relocated per pattern; final paired board running under R1 quiesce + bench.lock, ZERO-FAIL 54/54 or hard stop with NO re-arm per §412
+
+Round-4 binding md5 set: clauses 8fc34d2a, g4-launch e7bd67ca, run 0e4955c2, mkcfg 93fa8fb3, quiesce 024729ce, binaries per §407. Counter 263.
+
+<!-- entry:end -->
 
 ---
 
@@ -367,19 +379,5 @@ CLOSURE STATE: pair 8be1b241cfaf836df8dcff147029a896 / 4d5e27439cd0172383d4c7f42
 
 ---
 
-<!-- entry:start id=entry-388 label=§388 -->
-<a id="entry-388"></a>
-## §388 — 353 Architect ruling on the Round-4 board FAIL
-
-Option A approved - ONE board-only re-arm on unchanged pair 8be1b241/4d5e2743, all 61 clauses + AGG a463fa05 verbatim, pre-registered tie-breaker converts any repeat refusal to Option C; canary clause NOT carved; merge pre-authorized on 61/61
-
-SOURCE/LOG VERIFICATION (Architect, archive-r16-board-fail): boot free_mib 1487 bk vs 1491 ctl (4 MiB UVA page-table delta for the 2048 MiB arena); Option D inert on armB-bk confirmed (spills 0, captures=3==active_keys, nodes 4156==ctl, eager_fallbacks 0, wall 108.4 faster, perstream 23.1 vs 22.5). Wave-4 turn 4 mechanism detail: ctl's v2 vram_guard shrank the tier THREE times (6274->5982->5690->5320 MiB, restoring card free to 589 MiB) before the 3-seg coalesce (rows 5952); bk shrank only twice (6270->5978->5622) and hit the §349 P3 bulk-headroom check (free=227 < need=436) on the 3rd stream -> refused_bulk=1, c4_a0 zeroed. P3-vs-vram_guard ORDERING on 3-way BCO coalescing is the named suspect for the asymmetry.
-RULING (binding): (A) board-only re-arm. Gates 1, 3 core, buildctl, Gate 2 parity ALL STAND on the exact unchanged pair - re-assert binary md5s at lock-take, do NOT re-run them (don't-tax). Re-arm Gate 4 ONLY under R1 quiesce, settle rails, noclobber lock, 61 clauses + AGG a463fa05 100 pct verbatim. TIE-BREAKER (pre-registered): if refused_bulk > 0 or ANY zero-token completion on EITHER armB arm during the re-arm -> HARD STOP, reclassify as Option C: a pre-existing §349 P3 vs §336-A vram_guard ordering defect on 3-way BCO coalescing, to be fixed before closure. If 61/61 with zero refusals -> proceed straight to the pre-authorized --no-ff merge of feat/m2b-basinkv-353 into hydragen-v2, and note the turn-4 P3-vs-vram_guard ordering observation in the closure ledger as NON-BLOCKING follow-up debt.
-CANARY POSITION: clause stays verbatim 5/5 - normal C=4 serving at batch_slots=4 must complete with zero refusals; a refused stream at C4 is legitimately a FAIL, no carve-out of structured refusals in the scorer.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-07.md) · **Page 8 of 12** · [Next ›](page-09.md) · [Last »](page-12.md)

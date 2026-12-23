@@ -1,9 +1,22 @@
 # HydraGen Change Log — Newest First (Page 6 of 12)
 
-> Entries on this page: **25** (`§462 → §438`)
+> Entries on this page: **25** (`§463 → §439`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-463 label=§463 -->
+<a id="entry-463"></a>
+## §463 — §357-B STAGE 2 LIVE
+
+ARM GO landed via follow-up dispatch ctx_903f0cced379 (followUpOf ctx_fe28248ee41f, same Stage-1 worker/terminal); M6-B1 gate1 launched 18:31Z on ms01 (clamp OK, quiesce OK, ctest pass A running); coord duplicate dispatch ctx_bc305aa31021 STOPPED before any ms01 contact
+
+PROCESS INCIDENT (coord error, corrected same minute): the ARM GO handoff to settled ctx_fe28248ee41f had already spawned follow-up ctx_903f0cced379 on the original terminal, but worker-show on the old id showed no handedOnTo flip in my flags-filtered read, so I started a fresh stage-resume worker (ctx_bc305aa31021). The dispatch_inactive error on a reply attempt revealed the live follow-up; duplicate stopped immediately (never touched ms01 or the GPU; only skill loading). Follow-up kept - it carries the full Stage-1 context. Skill orca-bot-orchestration patched with the handedOnTo-check-before-worker-start law.
+WORKER §462 FOLD CONFIRMED via task note (18:31Z): full-64-hex banks staged in parity driver, g357b_clamp.sh per-launch proof wired into all drivers, run.sh R5 engine-envdump added for the B3 feature-env absence proof, all with before/after md5s; one harness path fix at B1 start (clamp copy into m6b-logs; aborted start ran no gate, engine never launched). B1 = tools/gate1_run.sh --full-slow-kernel, expected 1-2 h serial ctest. Counter 313.
+
+<!-- entry:end -->
 
 ---
 
@@ -376,22 +389,5 @@ GATES: W1 clean MSVC+CUDA 13.5 build - vcvars64 + Ninja + CMake -DSTRATA_ENABLE_
 
 ---
 
-<!-- entry:start id=entry-438 label=§438 -->
-<a id="entry-438"></a>
-## §438 — M6 (§357) Architect PHASE-A ACCEPTED @ 23bee451 + LOCKED PHASE-B GATE TABLE PRE-REGISTERED (HELD until owner confirms ms01 hardware repaired)
-
-explicit-OFF + legacy-fallback parity CONFIRMED HARD MERGE-BLOCKING; strict zero-fail across B1+B2+B3 required before merge --no-ff + tag v0.1.0
-
-PHASE-A REVIEW VERDICT: clean execution (29 files in-scope, forbidden grep 0, zero ms01 contact, 107 HYDRAGEN_V2_* + 38 STRATA_* migrated, 1538-test A/B zero regressions after catching COALESCE FAKE_BATCH + engine_nice injected-mapping, [m6 hg_env] green under MSVC 14.44); HG_COALESCE_PREFILL default=4 confirmed clean (matches M3-1 validated BCO depth 4).
-LOCKED PHASE-B GATES (binding, pre-ARM):
-- M6-B1 Full Release Gate 1: tools/gate1_run.sh --full-slow-kernel PASS (all 280 tests incl 16 slow_kernel per 2026-12-14 release-cut law; exact failing set {ple_parity, cuda_spill_guard}; [m6 hg_env] PASS on Linux; 0 orphans).
-- M6-B2 HARD MERGE GATE Explicit-OFF & Legacy-Fallback Parity: (a) explicit-OFF arm HG_PINGPONG=0 HG_COALESCE_PREFILL=0 HG_STATE_IO=0 HG_BASINKV=0 --batch 4 reproduces banked af06395f hashes 8c14097c (pinned) + 5994c3dc (unset) BYTE-IDENTICALLY with posture keys pingpong=0 state_io=0 basinkv=0 host_experts=arena coalesce_prefill=0 batch_auto=0; (b) legacy-fallback arm HYDRAGEN_V2_PINGPONG=0 STRATA_COALESCE_PREFILL=0 HYDRAGEN_V2_STATE_IO=0 HYDRAGEN_V2_BASINKV=0 --batch 4 with ZERO HG_* set reproduces 8c14097c + 5994c3dc byte-identically AND emits exactly ONE deprecation warning per legacy var on stderr.
-- M6-B3 Combined All-ON Default v0.1.0 Release Board (ZERO manual feature env vars - shipped defaults only): opt298 (PRIME >= 1900, C4 fleet >= 74.0, C4 wall <= 111.0 s, C4 dec >= 78.0, canary 5/5, cross_leaks 0, fills [1.0,1.0], zero refusals/leaks/MISMATCH/spin/eager); multi-turn churn (6/6 canary, ck_save_ms <= 8.0, 0 checksum fails); 18K-128K needle (12/12 FOUND at full 6,394 MiB tier, peak_vram_kv_mib <= 450); --batch auto flood (0 OOM, structured 503/429); live /health engine=0.1.0 + /metrics hydragen JSON block + batch_auto=1 + Prometheus export check.
-MERGE LAW: only on STRICT ZERO-FAIL across B1+B2+B3 -> merge --no-ff into hydragen-v2 + tag v0.1.0. OWNER DECISION OPEN (Architect Item 1): Windows MSVC 2022 BuildTools 14.44 + CUDA 13.5 + CMake 4.4.3 + Ninja confirmed installed locally -> owner may launch Windows MSVC/CUDA build bring-up on feat/m6-v010-release-357 in parallel during ms01 hardware diagnosis, or hold for ms01 Phase B. Counter 288.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-05.md) · **Page 6 of 12** · [Next ›](page-07.md) · [Last »](page-12.md)

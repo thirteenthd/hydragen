@@ -1,9 +1,24 @@
 # HydraGen Change Log — Newest First (Page 10 of 12)
 
-> Entries on this page: **25** (`§362 → §374`)
+> Entries on this page: **25** (`§363 → §375`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-363-2 label=§363 -->
+<a id="entry-363-2"></a>
+## §363 — 352 churn GEMM ROOT CAUSE = 2-character loop-stride typo in fix (a) at bulk_prefill.cpp
+
+2205; direct fix authorized; Round-3 pre-registered with ZERO bar changes and merge pre-authorized on strict zero-fail
+
+Architect pinpointed, I verified in source: line 2205 reads "for (int64_t base = 0; base < n; base += GB)" while line 2207 sets nb = pf_gdn_tile_nb(n, base, GB, gdn_min_rows). For n=4,144 (=18,480-14,336): base=0 nb=2048 -> base=2048 nb=1984 -> stride adds GB=2048 not nb=1984, landing base=4096 (skipping rows 4032..4095) with final tile 48 < gdn_min_rows=64 -> mm_native_f16 refusal -> "bulk: GDN input cuBLAS GEMM failed" at session-3 turn1. The §358 unit cases (n=2096/4144) tested pf_gdn_tile_nb in isolation and passed; the LOOP STRIDE was never unit-tested - the tile planner was right, the consumer walked it wrong. Architect audited all five mm_native_f16 call sites (:1821,:2211,:2212,:2265,:2535-2540): :2205 is the only tiled mm_native_f16 loop in the file.
+AUTHORIZED FIX (inside §358 set, zero scope expansion): loop becomes "for (int64_t base = 0; base < n; )" with base += nb at the end of the gdn_fast body. Coordination additionally orders a stride-law unit case in hydragen_v2_core_test.cpp (authorized file): tile walk must cover n exactly (sum nb == n, every tile >= gdn_min_rows) for n=4144 and n=18480 - the case class that the Round-2 board drew.
+ROUND-3 PRE-REGISTRATION (verbatim, zero bar changes): full rebuild of BOTH hydragen_v2_serve and hydragen_v2_core_test at the fixed tip; bank updated binary md5s on dev BEFORE arming; single-shot 18,480-token verification first (0 GEMM errors, nb sums to n); full Gates 1-4 re-run with ALL §352+§353+§354+§358 clauses and numeric bars UNCHANGED; pre-authorized --no-ff merge into hydragen-v2 on STRICT ZERO-FAIL (prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger with full R1/R2/R3 disclosures + docs/reports/report-m2a.md, release worker, hand back merged hash + final scoreboard); hard-stop and board on any binding FAIL. Scope stays inside §352 (no split): Arms A+B already cleared every bar in Round-2 (ck_save_ms 6.2 vs ctl 8.4; C4 dec 78.2 / fleet 73.4 / wall 111.7).
+PROCESS NOTE: my read-only root-cause *** order (msg_6f0242b022c8) was superseded by the Architect's source-level pinpoint before the worker reported; per the owner stop-then-send rule I stopped the dispatch before sending the fix directive.
+
+<!-- entry:end -->
 
 ---
 
@@ -356,21 +371,5 @@ PRE-ARM SCORER VALIDATION (coordination requirement): the amended scorer must re
 
 ---
 
-<!-- entry:start id=entry-374 label=§374 -->
-<a id="entry-374"></a>
-## 374. 350 chain r2 COMPLETE: Gate 1-3 PASS (Gate 2 first real 256/256 parity), kill gate GO 1.2272x, ONE binding clause FAIL (u4-vs-2-lane hit identity 3.3933 pp > 2.0 pp), pair-count shortfall disclosed
-
-Chain r2 (lock m5a-chain 08:47:44Z -> 09:18:11Z, boot id aad5bb3d unchanged at every boundary, quiesce rc=0 before every launch, clamp 260.00 W, post-chain runners=0 watchers=0). Posture: tree 9083af3bfaff94be54e075c82317aa5c8262edbb, core_test fa1cba6181b120da37f1e69ffc1fed32, serve e16476727d545a160e0b63d8c4c4bb66 (unchanged across the probe fix), scorer 0a2151c2abb5934f30d05799555d33b9 (lineage bea42f6a -> 2bb2d9b5 floor 55.0 -> 3d091290 group=0 -> 0a2151c2 denominator), chain driver c463a173, prompts 41f5a733.
-GATE 1 PASS 09:09:25Z (failing set exactly {#142 ple_parity, #338 cuda_spill_guard}, unit rc=0, nm clean, engage clauses 1/1). GATE 2 PASS 09:12:37Z, FIRST REAL TOKEN COMPARISON EVER MADE BY THIS PROBE, both tiers: [m5a parity ids] arm A m5a-s2x2 ids 0 1 2 3 arm B m5a-pp2x2 ids 10 11 12 13 paired_by_position 1 counts 4/4; tokens 256/256 exact; final-logits max_abs_diff 0.000e+00; NaN 0; denominator assertions PASS tokens_compared 256 + streams_compared 4/4. g2-bf16.log 727aa69aa7d2b343b214e77b06ba2062, g2-fp32.log 1b4a78c3fb93af05bfafcb216d7cd130. Report-only nt2-vs-nt4 diagnostic: bf16 67/256 (26.17 pct) rel_L2 9.591e-01; fp32 52/256 (20.31 pct) rel_L2 9.529e-01.
-GATE 3 PASS: 0 clauses not PASS across all arms/both logs (spin 0, batch_memop 0, eager_fallbacks 0, repatch_failures 0, hookB_vram_mib 20.0, lost 0 slots, leaks 0).
-GATE 4 scored 09:16:44Z (ctx 8192, 32+256 windows, shipped law owner A 1 owner B 0 one_service 1 cadence 1 max_swaps 384 adapt_law 1 async 0): u4 50.7009 tok/s hit 56.3251; s2x2 46.6501 hit 59.7184; pp2x2 62.2220 hit 59.7184; plan_rejects 0 all arms; live_slots 3744 all; cadence 289/288 all. PASS: hit floor 55.0, plan_rejects, adapt_law identity, |pp2x2-s2x2| 0.0 pp, live_slots, cadence. FAIL (binding): |hit(2-lane) - hit(u4)| <= 2.0 pp at 3.3933 pp. KILL GATE: GO, pp2x2/u4 = 1.2272 (+22.72 pct vs u4, +33.38 pct vs s2x2). Coordination verified decode_tok_s lines directly from the three logs and the ratio arithmetic. g4-u4.log 2e7e32d4e382a9b55cf97187e6bfa108, g4-s2x2.log 372e7f6f85bfaf3c07afd4b985f187dd, g4-pp2x2.log 31a09dc078e1e63bbcfa347a116fd247, chain-status f82e80299f8670194dcf8e1a204cf950, sentinel a6ed6b50dbd1a30f46f030549a7436fc (DONE-M5A-CHAIN).
-VARIANCE FACTS on the FAIL (no ruling): the two 2-lane arms are identical to 4 decimals and s2x2 reproduces the preview value 59.7184 byte-identically; u4 moved 58.0556 (preview) -> 56.3251 (scored) on identical bytes, widening the spread 1.6628 -> 3.3933 pp. The drift is on the u4 arm's trajectory, not the 2-lane side. Tier/residency mismatch is directly EXCLUDED by the PASSing identity clauses (live_slots equal, cadence identity, plan_rejects 0, adapt_law identity).
-PAIR-COUNT SHORTFALL (disclosed by worker, coordination confirmed): 366 pre-registered 3 PAIRED clean-process invocations of u4/s2x2/pp2x2; the chain ran ONE set (single g4-u4/s2x2/pp2x2 logs). The scored GO and the FAIL both rest on a single pair. Bonus report-only arms at ctx 4096 x 8 streams both rc=3 capacity refusal (POOL REFUSED a page at prefill; g4-u8 5292d98a, g4-pp2x4 440c3995), no throughput printed.
-HARNESS GAP (disclosed): m5a_chain.sh:126-127 appends the gate4 scorer table without asserting its exit code, so the binding FAIL did not abort the chain; nothing binding ran after it (both later arms report-only, both refused). Worker offered an rc-assertion patch; coordination GOed harness-only patch with md5 disclosure, NO re-arm pending the Architect ruling on: (1) disposition of the binding identity FAIL given the u4-variance evidence, (2) whether the pre-registered 3-pair requirement must be satisfied (pairs 2-3 would also directly measure u4 run-to-run spread), (3) bonus-arm capacity refusal disposition (report-only). No merge either way per 350 law; GO-to-M5-A2 vs KILL-and-bank is the Architect's call. counter 332.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-09.md) · **Page 10 of 12** · [Next ›](page-11.md) · [Last »](page-12.md)

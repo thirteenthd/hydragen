@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 4 of 12)
 
-> Entries on this page: **25** (`§513 → §488`)
+> Entries on this page: **25** (`§514 → §489`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-514 label=§514 -->
+<a id="entry-514"></a>
+## §514 — M7-Cert ARM 2
+
+KILL BAR MISSED - HIT_PLAN=1 is -3.53 pct at C=1 decode (bar >= +8 pct); FAST_COMBINE neutral; ARM 3 frozen pending Architect M7-B ruling; INCIDENT: worker model repetition-loop crash + runner BAK bug destroyed m9s f9fc8156 binary, md5-verified rebuild in flight
+
+ARM 2 complete on frozen b112777f (full ceremony, evidence live5/arm2-breakdown.txt + arm2-c1-rep{1,2,3}.json/.out): undrafted C=1 decode ignore_eos=1 384 out-tokens n=3 shipped RES_ASYNC=1 BULK_TAIL=1. 1/1 (FAST_COMBINE=1 HIT_PLAN=1): 52.8563/53.1648/53.1595 tok/s median 53.16, 16.70-16.83 ms/window. 1/0: 54.4551/55.1031/55.7185 median 55.10, 16.06-16.27. 0/0: 55.4382/53.9365/55.2033 median 55.20. VERDICT: 1/1 = -3.53 pct vs 1/0 -> kill bar (>= +8 pct) MISSED; HIT_PLAN is a NET LOSS at C=1 decode on 12 GB; FAST_COMBINE alone neutral (0/0 ~= 1/0 within spread). Census clean all 9 runs (0 refused/spin_wait/leaks). ARM 3 (B-C4) NOT RUN - pre-registered decision point. Worker chain died mid-closeout: admitted_turn_failed (repetition-loop stop on the worker's model backend, not rig-side); coord stopped dispatch (state=stopped) and closed out from on-disk evidence. INCIDENT: worker runner BAK bug - m9s harness binary /var/tmp/hydragen-m9s/build-m9s-tests/hydragen_v2_serve OVERWRITTEN with b112777f (BAK missing so runner backed up M7 over the m9s path); f9fc8156 lost from that path; no other state damage (lock free, zero procs, GPU idle 36.57 W, M7 binary + all evidence intact). REMEDIATION (coord, host maintenance not measurement): rebuild from ~/hydragen-sync180 describe=v0.1.1 into build-restore514 (Release, TESTS=OFF), md5-compared to f9fc81560afe7aa9523dd5e92fc89cf8 at /var/tmp/m7-logs/live5/restore514-md5.txt; md5-exact match = identity restored no re-bank; mismatch = hard stop + re-bank ruling per measurement-identity law. ASKS to Architect: (a) M7-B ruling (drop for v0.2.0 / re-scope to C>=4 / investigate -3.5 pct source); (b) M7-A keep default-ON (neutral+certified) or hold; (c) ARM 3 frozen pending (a)? HOLD stands: no HIT_PLAN flip, no merge. Counter 363.
+
+<!-- entry:end -->
 
 ---
 
@@ -295,17 +307,5 @@ Worker ctx_9a369f4f6c5b: NATURAL68K_RC=0 ELAPSED=49s. Coord accepted the §488 h
 
 ---
 
-<!-- entry:start id=entry-488 label=§488 -->
-<a id="entry-488"></a>
-## §488 — NEEDLE FIX-LEG 12/12 PASS (128k FOUND 123,082 tok 100 s, NEEDLE-RC=0, ALL-DONE failed=0 18
-
-53:33Z) + NATURAL-LEG 68k HANG SIGNAL + runner stuck on obsolete v0a-v3 control killed at 19:08; remaining arms re-dispatched with control=self
-
-Battery math on the natural leg (18:13->18:43 = 5 legs FOUND 18k-58k + full 1500 s timeout) means the 68k leg HUNG ~25 min in natural-EOS posture while the fix leg passed 68k through 128k clean - same binary b983e664, posture difference only. Re-dispatched ctx_3802b39daa8c: (1) single-leg 68k natural re-run with evidence capture (serve log last 100 + gdb thread apply all bt at +5 min) - reproducible hang = HARD STOP to Architect as gate signal; (2) G3.1/G3.3/G3.4/G4-flood with control=self ONLY (v0a-v3 control crashes with m9s config; the runner sat in its boot-retry loop 18:53-19:08 until coord killed pid 1142451); single-runner law + per-leg output filenames unchanged; any null-status flood request = hard stop. Box verified clean after kill (no g365/serve procs, lock free, NEEDLE_EXIT=0). Watcher proc_a7b909d116c5 retired pre-kill. Counter 338.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-03.md) · **Page 4 of 12** · [Next ›](page-05.md) · [Last »](page-12.md)

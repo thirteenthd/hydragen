@@ -1,9 +1,23 @@
 # HydraGen Change Log — Newest First (Page 9 of 12)
 
-> Entries on this page: **25** (`§387 → §363`)
+> Entries on this page: **25** (`§388 → §364`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-388 label=§388 -->
+<a id="entry-388"></a>
+## §388 — 353 Architect ruling on the Round-4 board FAIL
+
+Option A approved - ONE board-only re-arm on unchanged pair 8be1b241/4d5e2743, all 61 clauses + AGG a463fa05 verbatim, pre-registered tie-breaker converts any repeat refusal to Option C; canary clause NOT carved; merge pre-authorized on 61/61
+
+SOURCE/LOG VERIFICATION (Architect, archive-r16-board-fail): boot free_mib 1487 bk vs 1491 ctl (4 MiB UVA page-table delta for the 2048 MiB arena); Option D inert on armB-bk confirmed (spills 0, captures=3==active_keys, nodes 4156==ctl, eager_fallbacks 0, wall 108.4 faster, perstream 23.1 vs 22.5). Wave-4 turn 4 mechanism detail: ctl's v2 vram_guard shrank the tier THREE times (6274->5982->5690->5320 MiB, restoring card free to 589 MiB) before the 3-seg coalesce (rows 5952); bk shrank only twice (6270->5978->5622) and hit the §349 P3 bulk-headroom check (free=227 < need=436) on the 3rd stream -> refused_bulk=1, c4_a0 zeroed. P3-vs-vram_guard ORDERING on 3-way BCO coalescing is the named suspect for the asymmetry.
+RULING (binding): (A) board-only re-arm. Gates 1, 3 core, buildctl, Gate 2 parity ALL STAND on the exact unchanged pair - re-assert binary md5s at lock-take, do NOT re-run them (don't-tax). Re-arm Gate 4 ONLY under R1 quiesce, settle rails, noclobber lock, 61 clauses + AGG a463fa05 100 pct verbatim. TIE-BREAKER (pre-registered): if refused_bulk > 0 or ANY zero-token completion on EITHER armB arm during the re-arm -> HARD STOP, reclassify as Option C: a pre-existing §349 P3 vs §336-A vram_guard ordering defect on 3-way BCO coalescing, to be fixed before closure. If 61/61 with zero refusals -> proceed straight to the pre-authorized --no-ff merge of feat/m2b-basinkv-353 into hydragen-v2, and note the turn-4 P3-vs-vram_guard ordering observation in the closure ledger as NON-BLOCKING follow-up debt.
+CANARY POSITION: clause stays verbatim 5/5 - normal C=4 serving at batch_slots=4 must complete with zero refusals; a refused stream at C4 is legitimately a FAIL, no carve-out of structured refusals in the scorer.
+
+<!-- entry:end -->
 
 ---
 
@@ -371,20 +385,5 @@ ROUND-3 ARM GO: full Gates 1-4 on the new pair per §363 verbatim (zero bar chan
 
 ---
 
-<!-- entry:start id=entry-363-2 label=§363 -->
-<a id="entry-363-2"></a>
-## §363 — 352 churn GEMM ROOT CAUSE = 2-character loop-stride typo in fix (a) at bulk_prefill.cpp
-
-2205; direct fix authorized; Round-3 pre-registered with ZERO bar changes and merge pre-authorized on strict zero-fail
-
-Architect pinpointed, I verified in source: line 2205 reads "for (int64_t base = 0; base < n; base += GB)" while line 2207 sets nb = pf_gdn_tile_nb(n, base, GB, gdn_min_rows). For n=4,144 (=18,480-14,336): base=0 nb=2048 -> base=2048 nb=1984 -> stride adds GB=2048 not nb=1984, landing base=4096 (skipping rows 4032..4095) with final tile 48 < gdn_min_rows=64 -> mm_native_f16 refusal -> "bulk: GDN input cuBLAS GEMM failed" at session-3 turn1. The §358 unit cases (n=2096/4144) tested pf_gdn_tile_nb in isolation and passed; the LOOP STRIDE was never unit-tested - the tile planner was right, the consumer walked it wrong. Architect audited all five mm_native_f16 call sites (:1821,:2211,:2212,:2265,:2535-2540): :2205 is the only tiled mm_native_f16 loop in the file.
-AUTHORIZED FIX (inside §358 set, zero scope expansion): loop becomes "for (int64_t base = 0; base < n; )" with base += nb at the end of the gdn_fast body. Coordination additionally orders a stride-law unit case in hydragen_v2_core_test.cpp (authorized file): tile walk must cover n exactly (sum nb == n, every tile >= gdn_min_rows) for n=4144 and n=18480 - the case class that the Round-2 board drew.
-ROUND-3 PRE-REGISTRATION (verbatim, zero bar changes): full rebuild of BOTH hydragen_v2_serve and hydragen_v2_core_test at the fixed tip; bank updated binary md5s on dev BEFORE arming; single-shot 18,480-token verification first (0 GEMM errors, nb sums to n); full Gates 1-4 re-run with ALL §352+§353+§354+§358 clauses and numeric bars UNCHANGED; pre-authorized --no-ff merge into hydragen-v2 on STRICT ZERO-FAIL (prune branch local+origin, ff-sync ms01 ~/hydragen-sync180, close ledger with full R1/R2/R3 disclosures + docs/reports/report-m2a.md, release worker, hand back merged hash + final scoreboard); hard-stop and board on any binding FAIL. Scope stays inside §352 (no split): Arms A+B already cleared every bar in Round-2 (ck_save_ms 6.2 vs ctl 8.4; C4 dec 78.2 / fleet 73.4 / wall 111.7).
-PROCESS NOTE: my read-only root-cause *** order (msg_6f0242b022c8) was superseded by the Architect's source-level pinpoint before the worker reported; per the owner stop-then-send rule I stopped the dispatch before sending the fix directive.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-08.md) · **Page 9 of 12** · [Next ›](page-10.md) · [Last »](page-12.md)

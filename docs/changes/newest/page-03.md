@@ -1,9 +1,21 @@
 # HydraGen Change Log — Newest First (Page 3 of 12)
 
-> Entries on this page: **25** (`§538 → §514`)
+> Entries on this page: **25** (`§539 → §515`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-539 label=§539 -->
+<a id="entry-539"></a>
+## §539 — M9-A PHASE 1 COMPLETE (worker_done ctx_c2dfb934bd2e, released; report ce1c899f docs-only 259 lines on lane, verified vs 5237ee81)
+
+H0 = 5237ee81 (Commit 1) serve fb97e7229f57539b0a5521de2b92c183 sha256 66f4d973... core_test f317c245; WINDOW_MAX_T=16 verified, CMakeCache diff vs m9s = path/python/toolchain deltas + m9s-side GGML_AVX/AVX2 (m8 trees also lacked them, banks still reproduced); G1 PASS failing set exactly {cuda_spill_guard, ple_parity} RC=0 unit rep-diff 0; G2 8/8 token-identical r1==r2 vs both banks VERDICT PASS. B0 PASS: PRIME 2012.6/2010.8/1973.6 (median 2010.8), TTFT p50 C1 1482 ms C4 4132 ms, needles 12/12 at 6394 MiB, sustained C4 refused_bulk/vram/leaks 0, vram peak 11643, remainder probes 7168-row + remainder pass verbatim. SUBSTRATE (c) PROVEN: HG_RES_ASYNC=0 boots byte-identical 9cd50a70a2b147c1cc46006b9f629a2050cbeac5b09fe18eac8e8ecc11d0f57a vs 3/3 async drift hashes. A-GI REPRODUCED 16/16 on 5237ee81 (D0 did NOT fix it): 4 barrier slots x 4 probes HTTP 400 'begin_window: gather_indexer failed', preflight 200s prove 4-simultaneous dispatch is trigger, clean post-burst censuses weigh against stale-CUDA-error and FOR non-sticky launch-time rejection on race-dependent slot_tab/idx_pooled state after coalesce wave (static analysis unconfirmed; root cause needs engine instrumentation). §389 RESOLVED-BY-V0.1.1: refused_bulk 0/5 two boot censuses, zero bulk_open failure lines (v2_bulk_open_recover_once) - §389 coding item SKIPPED per pre-ruling
+
+CLOSEOUT: roadmap substrate block gained (c) + grading law; M8 report provenance addendum pushed to exp/m8-dflash2-lane @ 0213296d (S1 3/6 drift explained, M8 stays closed). Phase 1 package boarded for Phase 2 GO. Phase 2 scope now = A-GI fix (instrumented root-cause first), A-P1, A-P2.3, A-P3 (§389 dropped resolved, P2.1/P2.2 dropped HIP-only, e684 guards only). Counter 388.
+
+<!-- entry:end -->
 
 ---
 
@@ -310,17 +322,5 @@ RULING (msg_2700497be207): (a) M7-B KILL - tele win anatomy: 1/1 saved pool -0.5
 
 ---
 
-<!-- entry:start id=entry-514 label=§514 -->
-<a id="entry-514"></a>
-## §514 — M7-Cert ARM 2
-
-KILL BAR MISSED - HIT_PLAN=1 is -3.53 pct at C=1 decode (bar >= +8 pct); FAST_COMBINE neutral; ARM 3 frozen pending Architect M7-B ruling; INCIDENT: worker model repetition-loop crash + runner BAK bug destroyed m9s f9fc8156 binary, md5-verified rebuild in flight
-
-ARM 2 complete on frozen b112777f (full ceremony, evidence live5/arm2-breakdown.txt + arm2-c1-rep{1,2,3}.json/.out): undrafted C=1 decode ignore_eos=1 384 out-tokens n=3 shipped RES_ASYNC=1 BULK_TAIL=1. 1/1 (FAST_COMBINE=1 HIT_PLAN=1): 52.8563/53.1648/53.1595 tok/s median 53.16, 16.70-16.83 ms/window. 1/0: 54.4551/55.1031/55.7185 median 55.10, 16.06-16.27. 0/0: 55.4382/53.9365/55.2033 median 55.20. VERDICT: 1/1 = -3.53 pct vs 1/0 -> kill bar (>= +8 pct) MISSED; HIT_PLAN is a NET LOSS at C=1 decode on 12 GB; FAST_COMBINE alone neutral (0/0 ~= 1/0 within spread). Census clean all 9 runs (0 refused/spin_wait/leaks). ARM 3 (B-C4) NOT RUN - pre-registered decision point. Worker chain died mid-closeout: admitted_turn_failed (repetition-loop stop on the worker's model backend, not rig-side); coord stopped dispatch (state=stopped) and closed out from on-disk evidence. INCIDENT: worker runner BAK bug - m9s harness binary /var/tmp/hydragen-m9s/build-m9s-tests/hydragen_v2_serve OVERWRITTEN with b112777f (BAK missing so runner backed up M7 over the m9s path); f9fc8156 lost from that path; no other state damage (lock free, zero procs, GPU idle 36.57 W, M7 binary + all evidence intact). REMEDIATION (coord, host maintenance not measurement): rebuild from ~/hydragen-sync180 describe=v0.1.1 into build-restore514 (Release, TESTS=OFF), md5-compared to f9fc81560afe7aa9523dd5e92fc89cf8 at /var/tmp/m7-logs/live5/restore514-md5.txt; md5-exact match = identity restored no re-bank; mismatch = hard stop + re-bank ruling per measurement-identity law. ASKS to Architect: (a) M7-B ruling (drop for v0.2.0 / re-scope to C>=4 / investigate -3.5 pct source); (b) M7-A keep default-ON (neutral+certified) or hold; (c) ARM 3 frozen pending (a)? HOLD stands: no HIT_PLAN flip, no merge. Counter 363.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-02.md) · **Page 3 of 12** · [Next ›](page-04.md) · [Last »](page-12.md)

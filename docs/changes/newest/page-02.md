@@ -1,9 +1,19 @@
 # HydraGen Change Log — Newest First (Page 2 of 12)
 
-> Entries on this page: **25** (`§563 → §539`)
+> Entries on this page: **25** (`§564 → §540`)
 
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
+
+---
+
+<!-- entry:start id=entry-564 label=§564 -->
+<a id="entry-564"></a>
+## §564 — M9-B FULLY CLOSED & MERGED TO MAIN (Architect Step 3 GO msg_362ef728e797): **main b076e979 -> 9db1b16f5e8ccc3e068e4bc6955188de84981df5** (--no-ff merge of feat/m9b-basinkv-v020-374 tip 1c5b027e = Step 3 default-ON flip bd6df1d4 + report addendum P15 1c5b027e)
+
+DEFAULT-ON FLIP (bd6df1d4): hg_m9b_basin_dedup(), hg_m9b_basin_ckpt(), hg_m9b_basin_hybrid_restore() flipped default true in engine/include/hydragen/hg_env.hpp (keeping exact HG_M9B_* names per owner decision + =0 kill-switches preserved) + unset=true / =0=false unit assertions in test_m6_hg_env() (hydragen_v2_core_test.cpp). FINAL POST-FLIP RE-GATE STRICT ZERO-FAIL: Windows W1-Rel targeted BUILD_RC=0 (9/9 steps, 0 owned warnings) + hydragen_v2_core_test.exe --unit PASS (0 failures); ms01 T=16 build (stage-71, 78 steps, WINDOW_MAX_T=16 asserted, boot-id ea653ca2): serve md5 52fc5ed1d775c7cf1c036301c70e2315 (sha256 a0f083ef...), core_test md5 158c36f07bdd6d3ec1e69617e874f601 (sha256 ef63cdcd...) banked in MD5S.txt; G1 PASS (stage-72): exact {cuda_spill_guard ple_parity} RC=0, --unit r1=r2=0 rep-diff 0; DEFAULT-ON G2 PASS (stage-73, all HG_M9B_* UNSET): 8/8 exact vs 8c14097c/5994c3dc, md5 52fc5ed1->52fc5ed1, r1==r2 x4, 0 refused/leaks/spin/split. MERGE & CLEANUP: git diff b076e979..main verified exact 8/8 locked files (+3978/-79, 0 forbidden touches); origin/main pushed; ms01 ~/hydragen-sync180 ff-synced to 9db1b16f; archive bundle C:/DevOps/HydraGen-archive/564-prune/m9b-lane-564.bundle (128,427 B) written; feat/m9b-basinkv-v020-374 deleted origin+local; m9b/m9b-base/m9b-ctrl-b076 worktrees removed. ROADMAP UPDATED (§2): M9-B closeout + Substrate Findings (d) bulk_prefill.cpp:977 break_epoch(2307) refill drop 76.65->58.42 pct & (e) HG_BULK_TAIL=1 tail-chunk vs run_window boundary. NEXT: Stage M9-C 5-min CUDA 12.4+ conditional graph + cuStreamWaitValue32 capability micro-probe (ms01 Linux + Windows WDDM) -> M9-C pre-registration table. Counter 413.
+
+<!-- entry:end -->
 
 ---
 
@@ -247,17 +257,5 @@ offline impl batch 4 items one commit each, perf toggles default OFF HG_M9A_*: (
 
 ---
 
-<!-- entry:start id=entry-539 label=§539 -->
-<a id="entry-539"></a>
-## §539 — M9-A PHASE 1 COMPLETE (worker_done ctx_c2dfb934bd2e, released; report ce1c899f docs-only 259 lines on lane, verified vs 5237ee81)
-
-H0 = 5237ee81 (Commit 1) serve fb97e7229f57539b0a5521de2b92c183 sha256 66f4d973... core_test f317c245; WINDOW_MAX_T=16 verified, CMakeCache diff vs m9s = path/python/toolchain deltas + m9s-side GGML_AVX/AVX2 (m8 trees also lacked them, banks still reproduced); G1 PASS failing set exactly {cuda_spill_guard, ple_parity} RC=0 unit rep-diff 0; G2 8/8 token-identical r1==r2 vs both banks VERDICT PASS. B0 PASS: PRIME 2012.6/2010.8/1973.6 (median 2010.8), TTFT p50 C1 1482 ms C4 4132 ms, needles 12/12 at 6394 MiB, sustained C4 refused_bulk/vram/leaks 0, vram peak 11643, remainder probes 7168-row + remainder pass verbatim. SUBSTRATE (c) PROVEN: HG_RES_ASYNC=0 boots byte-identical 9cd50a70a2b147c1cc46006b9f629a2050cbeac5b09fe18eac8e8ecc11d0f57a vs 3/3 async drift hashes. A-GI REPRODUCED 16/16 on 5237ee81 (D0 did NOT fix it): 4 barrier slots x 4 probes HTTP 400 'begin_window: gather_indexer failed', preflight 200s prove 4-simultaneous dispatch is trigger, clean post-burst censuses weigh against stale-CUDA-error and FOR non-sticky launch-time rejection on race-dependent slot_tab/idx_pooled state after coalesce wave (static analysis unconfirmed; root cause needs engine instrumentation). §389 RESOLVED-BY-V0.1.1: refused_bulk 0/5 two boot censuses, zero bulk_open failure lines (v2_bulk_open_recover_once) - §389 coding item SKIPPED per pre-ruling
-
-CLOSEOUT: roadmap substrate block gained (c) + grading law; M8 report provenance addendum pushed to exp/m8-dflash2-lane @ 0213296d (S1 3/6 drift explained, M8 stays closed). Phase 1 package boarded for Phase 2 GO. Phase 2 scope now = A-GI fix (instrumented root-cause first), A-P1, A-P2.3, A-P3 (§389 dropped resolved, P2.1/P2.2 dropped HIP-only, e684 guards only). Counter 388.
-
-<!-- entry:end -->
-
----
-
-[Jump to latest (#291)](page-01.md#entry-291) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
+[Jump to latest (#292)](page-01.md#entry-292) · [Switch to Oldest first](../chronological/page-01.md) · [Interactive Viewer](../index.html) · [Index](../../CHANGES.md)  
 [« First](page-01.md) · [‹ Prev](page-01.md) · **Page 2 of 12** · [Next ›](page-03.md) · [Last »](page-12.md)
