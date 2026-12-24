@@ -919,7 +919,12 @@ if(STRATA_BUILD_TESTS)
     hip_prefill_fused_iq_q8gu hip_prefill_fused_iq_tq hip_prefill_fused_iq_tqh hip_prefill_fused_moe
     hip_prefill_fused_q36 hip_prefill_mmq_parity host_graph_launch_test hydragen_v2_core_unit
     iq_multi_parity iq_multi_parity_kq_nosub16 iq_multi_parity_kq_nov2k iq_multi_parity_kq_swiglu
-    iq_parity
+    # iq_parity and its fixture generator are registered only when configure finds a python3 with
+    # numpy (engine/cmake/strata_gpu_engine.cmake:741).  iq_parity_fixtures sits with the GPU arm it
+    # feeds, not with the CPU lists: ctest pulls a FIXTURES_SETUP test into any run that includes the
+    # test requiring it, so it appears in the -L gpu set regardless of its own label, and labelling it
+    # cpu would make Gate 1's gpu/cpu partition read one test as dual.
+    iq_parity iq_parity_fixtures
     kv_grow_refused_test kv_host_dma_parity kv_hybrid_parity kv_q4_parity
     kv_q8_parity kv_steps_parity kv_stream_parity kv_window_parity
     lm_kernels_parity mmvf_rows_parity mmvq_il_parity mmvq_il_parity_89table
@@ -956,7 +961,7 @@ if(STRATA_BUILD_TESTS)
     gguf_split_test gp100_prompt_default_test gpu_pause_time_test gpu_report_test
     home_cpus_test host_limits_test i8_expert_rule_test io_priority_test
     iq512_gather_parity_gather iq512_gather_parity_scalar iq_avx1_parity iq_avx2_parity
-    iq_avx2_parity_iq3s_mt1 iq_parity_fixtures isa_guard_check kfd_settle_test kv_grow_rules_test
+    iq_avx2_parity_iq3s_mt1 isa_guard_check kfd_settle_test kv_grow_rules_test
     kv_host_dma_test kva_test loan_rules_test logit_bias_test
     lookup_default_test memory_guard_test message_boundary_test mmq_ids_margin_test
     model_family_test native_arithmetic_parity native_arithmetic_parity_avx native_arithmetic_parity_ggml
