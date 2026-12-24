@@ -2,7 +2,7 @@
 
 **High-concurrency MoE inference on consumer NVIDIA GPUs (12 GB–24 GB VRAM).**
 
-HydraGen `v0.3.2` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
+HydraGen `v0.3.3` is a modular, multi-model C++/CUDA serving engine (`hydragen_serve`) built to run routed-expert MoE models (35B–100B+ total parameters, 131k-token contexts) across multiple simultaneous agentic sessions on a single desktop GPU — Linux and Windows — without multi-GPU clusters or datacenter VRAM.
 
 ---
 

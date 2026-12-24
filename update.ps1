@@ -11,7 +11,7 @@ logs\, or models\.
 
 .EXAMPLE
 .\update.ps1
-.\update.ps1 -Tag v0.3.2
+.\update.ps1 -Tag v0.3.3
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -DryRun
 #>

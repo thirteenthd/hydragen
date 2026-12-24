@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./update.sh
-#   ./update.sh --tag v0.3.2
+#   ./update.sh --tag v0.3.3
 #   ./update.sh --main --no-restart
 #   ./update.sh --dry-run
 set -euo pipefail
