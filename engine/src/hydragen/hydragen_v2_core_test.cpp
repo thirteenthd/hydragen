@@ -541,10 +541,10 @@ static void test_df2_index() {
               "df2p rejects a pack shorter than its header");
     }
     {   // the family gate's named refusals (v0.3.3 Stage A, Rulings 1 and 2)
-        hydragen::Df2PackIndex idx;
         std::string err;
         auto rejects = [&](const std::string& index, const char* what) {
             const std::string blob = pack_of(index);
+            hydragen::Df2PackIndex idx;   // fresh per case: a reused index would mask a missing key
             CHECK(!hydragen::df2_parse_index((const uint8_t*) blob.data(), blob.size(), idx, err), "%s", what);
         };
         // A copy of the valid index with one key rewritten (empty `repl` deletes the key).
@@ -567,6 +567,19 @@ static void test_df2_index() {
                 "df2p rejects a conv_group that does not divide the hidden");
         rejects(mutate("kernel_projection.weight q4_0 640", "kernel_projection.weight q4_0 512"),
                 "df2p rejects kernel_projection rows that disagree with conv_group x hidden");
+        // The parser clears its output (the defect that let two of the refusals above read as passing):
+        // a struct that already holds a good pack's verdict must not carry it into the next parse.
+        hydragen::Df2PackIndex reused;
+        std::string rerr;
+        const std::string good_blob = pack_of(good);
+        CHECK(hydragen::df2_parse_index((const uint8_t*) good_blob.data(), good_blob.size(), reused, rerr),
+              "df2p re-parse of a valid index: %s", rerr.c_str());
+        CHECK(reused.has_block && reused.tensors.size() == 3, "df2p good parse did not fill the index");
+        const std::string no_block = pack_of(mutate("cfg block 8\n", ""));
+        CHECK(!hydragen::df2_parse_index((const uint8_t*) no_block.data(), no_block.size(), reused, rerr),
+              "df2p accepts a missing block key when the index struct was reused");
+        CHECK(reused.tensors.empty() && !reused.has_block && !reused.has_conv_kernel,
+              "df2p left a refused pack's tensors or has_* flags in the index");
     }
 }
 

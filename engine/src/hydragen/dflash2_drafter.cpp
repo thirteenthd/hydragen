@@ -68,6 +68,12 @@ bool mapped(size_t bytes, void** host, void** dev) {
 // ---- the index parser (unit-testable: no GPU, no real pack) ---------------------------------------------------------
 
 bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, std::string& err) {
+    // The parser FILLS the index, it does not decorate one: clear it first, so a caller that reuses the
+    // struct across packs (a retry, a re-open, a unit fixture probing several bad indexes in a row) can
+    // never see a previous pack's tensors or has_* flags leak into this verdict.  Without this reset a
+    // missing required key reads as present and a stale tensor row reads as the pack's own, which is
+    // exactly how two of the family gate's named refusals were proven to pass while never firing.
+    out = Df2PackIndex{};
     if (head_bytes < 12) { err = "df2p: the pack is shorter than its header"; return false; }
     uint32_t hdr[3];
     std::memcpy(hdr, head, 12);
