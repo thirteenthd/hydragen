@@ -52,6 +52,10 @@ struct Df2PackIndex {
     };
     int N = 0, L = 0, NH = 0, NKV = 0, HD = 0, I = 0, window = 0;
     int group = 64, rank = 0, mask_token = 0;
+    // The family law's two fixed counts (v0.3.3 Stage A): the conv is two-tap and the block is Dflash2Drafter::kRows
+    // (== kDf2Rows) rows.  A pack that carries either field must carry the law's value - df2_parse_index refuses any
+    // other - and a pack that leaves the field out takes the law's value, the same default posture conv_group takes.
+    int conv_kernel = 2, block = 8;
     float theta = 1e7f, eps = 1e-6f;
     int64_t vocab = 0;
     std::vector<int> taps;
@@ -63,8 +67,13 @@ struct Df2PackIndex {
     }
 };
 
-/// Parse a DF2P v1 index (the first 12 + index_len bytes of the pack).  Validates the shapes the v2
-/// drafter was written for (32 q heads, 8 kv heads, head_dim 128, rank 256, hidden 2560, L <= 8).
+/// Parse a DF2P v1 index (the first 12 + index_len bytes of the pack).  Validates the accepted DFlash2 family
+/// (v0.3.3 Stage A): hidden N a positive multiple of 512 up to 3072, inter I a positive multiple of 512,
+/// GQA = NH / NKV in {4, 8}, head_dim 128, rank 256, L <= 8, window + 16 <= kRing, the pack's conv_group
+/// against the derived scratch row (dyn_stride = N / 4, half = N / 8), the family law's fixed counts (conv_kernel
+/// == 2, block == kDf2Rows; a pack leaving either out takes the law's value), a non-empty tap list whose
+/// taps.size() * N fits the int range the kernels' tap_n uses, and fc.weight's column count against that tap row
+/// width.  A rejection names the offending field.
 bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, std::string& err);
 
 /// The drafter.  Lifetime: construct, load(pack), bind_native(model.embed(), model.head()) (or
