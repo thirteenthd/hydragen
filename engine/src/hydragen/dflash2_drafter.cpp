@@ -95,8 +95,8 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
             else if (key == "rope_theta") out.theta = (float) std::atof(c);
             else if (key == "eps") out.eps = (float) std::atof(c);
             else if (key == "conv_group") out.group = std::atoi(c);
-            else if (key == "conv_kernel") out.conv_kernel = std::atoi(c);
-            else if (key == "block") out.block = std::atoi(c);
+            else if (key == "conv_kernel") { out.conv_kernel = std::atoi(c); out.has_conv_kernel = true; }
+            else if (key == "block") { out.block = std::atoi(c); out.has_block = true; }
             else if (key == "rank") out.rank = std::atoi(c);
             else if (key == "mask_token") out.mask_token = std::atoi(c);
             else if (key == "vocab") out.vocab = std::atoll(c);
@@ -153,22 +153,54 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
         return false;
     }
     if (out.group <= 0) out.group = 64;
-    // CHECK-style consistency of the derived scratch geometry with the pack's conv group (the law behind the
-    // drafter's dyn_ sizing: dyn_stride = N / 4, half = N / 8).  The conv dynamic projection holds two taps'
-    // group slices at [0, 2*N/group) and the residual convolution's at [N/8, N/8 + 2*N/group) of every N/4-wide
-    // row; a pack whose group does not fit that row is rejected here, not at the convolution.
-    if (out.N % out.group != 0 || 2 * (out.N / out.group) > out.N / 8) {
-        err = "df2p: conv_group=" + std::to_string(out.group) + " does not fit the derived scratch for N=" + std::to_string(out.N) +
-              " (groups=" + std::to_string(out.N / out.group) + ", need 2 * N / group <= N / 8)";
+    // The conv scratch law (Ruling, msg_43c89c18b06d): the drafter's dyn_ row must equal the output width of the
+    // pack's kernel_projection.weight, which is 4 * (N / conv_group) rows - measured on the shipped Flash-Next pack:
+    // layers.0.attention_conv.kernel_projection.weight is 640 x 2560 at conv_group 16, N 2560.  The conv kernels read
+    // two-tap halves of that row at [0, 2*groups) and [2*groups, 4*groups), so dyn_stride = 4 * groups and
+    // dyn_half = 2 * groups with groups = N / conv_group.  At conv_group 16 that is 640 / 320 for Flash-Next and
+    // 512 / 256 for Qwen4-35B-A3B (N 2048); deriving it from N / 4 instead would only be right by coincidence at
+    // conv_group 16 and would misalign every other group, so the group must divide N and the row must stay a
+    // multiple of the 16-wide quant block.
+    if (out.N % out.group != 0) {
+        err = "df2p: conv_group=" + std::to_string(out.group) + " does not divide hidden N=" + std::to_string(out.N);
         return false;
     }
-    // The family law's two fixed counts (v0.3.3 Stage A task 2b): the dynamic convolution is two-tap (df2_conv sums
-    // o < 2; the pack's base_kernel and kernel_projection tensors are laid out for it) and the block is the drafter's
-    // 8 rows (Dflash2Drafter::kRows == kDf2Rows; the graphs capture 1..8 rows and the meta layout is 8 wide).  A pack
-    // that reads either field with anything else is refused here, naming the field and the value read; a pack that
-    // leaves the field out takes the law's value (the struct's default), the same posture conv_group takes.
+    const int conv_groups = out.N / out.group;
+    if ((4 * conv_groups) % 16 != 0) {
+        err = "df2p: conv_group=" + std::to_string(out.group) + " gives a conv row of 4 * (N / conv_group) = " +
+              std::to_string(4 * conv_groups) + ", not a multiple of the 16-wide quant block";
+        return false;
+    }
+    out.dyn_stride = 4 * conv_groups;
+    out.dyn_half = 2 * conv_groups;
+    // The pack's own projection must agree with that row: gemm({kernel_projection}, {dyn_}) writes rows the conv
+    // kernels then read at dyn_stride, so a pack carrying a different width is refused here rather than corrupting
+    // the convolution.
+    for (const char* ap : {"layers.0.attention_conv.kernel_projection.weight", "layers.0.mlp_conv.kernel_projection.weight"}) {
+        if (const auto* kp = out.find(ap)) {
+            if (kp->rows != out.dyn_stride) {
+                err = std::string("df2p: ") + ap + " has " + std::to_string(kp->rows) +
+                      " rows but conv_group=" + std::to_string(out.group) + " x hidden N=" + std::to_string(out.N) +
+                      " implies a dyn row of " + std::to_string(out.dyn_stride) + " (4 * N / conv_group)";
+                return false;
+            }
+        }
+    }
+    // The family law's two fixed counts, REQUIRED (Ruling 1): the dynamic convolution is two-tap (df2_conv sums
+    // o < 2; base_kernel and kernel_projection are laid out for it) and the block is the drafter's 8 rows
+    // (Dflash2Drafter::kRows == kDf2Rows; the graphs capture 1..8 rows and the meta layout is 8 wide).  A pack that
+    // omits either key is refused by name - dflash2_pack.py has always written both and the shipped pack carries
+    // both, so an index without them is hand-edited or foreign, not an old pack to be indulged.
+    if (!out.has_conv_kernel) {
+        err = "df2p: the index carries no conv_kernel key (the family's dynamic convolution is two-tap; a pack must state it)";
+        return false;
+    }
     if (out.conv_kernel != 2) {
         err = "df2p: conv_kernel=" + std::to_string(out.conv_kernel) + " is not 2 (the family's dynamic convolution is two-tap)";
+        return false;
+    }
+    if (!out.has_block) {
+        err = "df2p: the index carries no block key (the drafter captures Dflash2Drafter::kRows rows per block; a pack must state it)";
         return false;
     }
     if (out.block != Dflash2Drafter::kRows) {
@@ -183,6 +215,20 @@ bool df2_parse_index(const uint8_t* head, size_t head_bytes, Df2PackIndex& out, 
     if (out.taps.empty()) {
         err = "df2p: the index lists no taps (the tap-concat projection needs at least one)";
         return false;
+    }
+    // A repeated tap layer (v0.3.3 Stage A, Ruling 2): the engine captures one tap per layer and the tap-concat
+    // projection's width counts the list, so a duplicated entry would leave one captured slice unaccounted for and
+    // another read twice - refused here, naming the layer.
+    {
+        std::vector<int> sorted = out.taps;
+        std::sort(sorted.begin(), sorted.end());
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            if (sorted[i] == sorted[i - 1]) {
+                err = "df2p: the tap list repeats layer " + std::to_string(sorted[i]) + " (taps " +
+                      std::to_string(out.taps.size()) + " entries; each tap must name one distinct trunk layer)";
+                return false;
+            }
+        }
     }
     const int64_t tap_row = (int64_t) out.taps.size() * (int64_t) out.N;
     if (tap_row > (int64_t) INT_MAX) {
@@ -326,10 +372,11 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
-    // The conv scratch geometry derived from the pack's hidden (the law: dyn_stride = N / 4, half = N / 8 -
-    // Flash-Next N=2560 gives 640 / 320, the Qwen4 pack N=2048 gives 512 / 256).  df2_parse_index has already
-    // checked the pack's conv_group against this row, so the sizing trusts nothing it has not verified.
-    const int dyn_stride = idx_.N / 4;
+    // The conv scratch geometry comes from the parsed index (dyn_stride = 4 * (N / conv_group), dyn_half =
+    // 2 * (N / conv_group) - Flash-Next 640 / 320, Qwen4-35B-A3B 512 / 256, both at conv_group 16).  df2_parse_index
+    // derived it once and checked it against the pack's own kernel_projection rows, so the gemm's write stride and
+    // the conv kernels' read stride are the same number by construction.
+    const int dyn_stride = idx_.dyn_stride;
     // nt: the tap count every activation scratch is sized from (v0.3.3 Stage A task 2b).  The four planar-quantization
     // buffers hold up to kRows rows of one tap row - nt * N values: record_context quantizes the tap rows of width
     // taps.size() * N into xqc_/xdc_ and the fc.weight gemm reads n_in columns of them.  The literal 5 they carried
@@ -557,11 +604,11 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
 bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, const RingGeom& g) {
     const int B = kRows, N = idx_.N, NH = idx_.NH, NKV = idx_.NKV, HD = idx_.HD, I = idx_.I;
     (void) HD;   // M6-Win: unused in this recorder (MSVC C4189); the geometry list stays whole
-    // The conv scratch geometry derived from the pack (dyn_stride = N / 4, half = N / 8 - Flash-Next 640 / 320,
-    // Qwen4 512 / 256): the attention / mlp conv dynamic projections write [B][dyn_stride] rows, the input
-    // convolution's two taps sit at [0, 2*N/group) of each row and the residual convolution's at
-    // [half, half + 2*N/group) (df2_parse_index checks the pack's conv_group against that row).
-    const int dyn_stride = N / 4, dyn_half = N / 8;
+    // The conv scratch geometry comes from the parsed index (dyn_stride = 4 * (N / conv_group), dyn_half =
+    // 2 * (N / conv_group) - Flash-Next 640 / 320, Qwen4-35B-A3B 512 / 256, both at conv_group 16): the attention /
+    // mlp conv dynamic projections write [B][dyn_stride] rows, the input convolution's two taps sit at
+    // [0, 2 * N / group) of each row and the residual convolution's at [dyn_half, dyn_half + 2 * N / group).
+    const int dyn_stride = idx_.dyn_stride, dyn_half = idx_.dyn_half;
     try {
         if (rope) sk::df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         embed_(d_meta_ + 24, B, h_, cs);

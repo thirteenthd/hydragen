@@ -53,9 +53,17 @@ struct Df2PackIndex {
     int N = 0, L = 0, NH = 0, NKV = 0, HD = 0, I = 0, window = 0;
     int group = 64, rank = 0, mask_token = 0;
     // The family law's two fixed counts (v0.3.3 Stage A): the conv is two-tap and the block is Dflash2Drafter::kRows
-    // (== kDf2Rows) rows.  A pack that carries either field must carry the law's value - df2_parse_index refuses any
-    // other - and a pack that leaves the field out takes the law's value, the same default posture conv_group takes.
-    int conv_kernel = 2, block = 8;
+    // (== kDf2Rows) rows.  Both are REQUIRED in the index (Ruling 1, msg_43c89c18b06d): df2_parse_index refuses a pack
+    // that omits either one by name, because dflash2_pack.py has always emitted both and the shipped pack carries both,
+    // so a missing key means a hand-edited or foreign index rather than an old pack.
+    int conv_kernel = 0, block = 0;
+    bool has_conv_kernel = false, has_block = false;
+    // The conv scratch geometry, derived once at parse time from the pack's own conv_group (Ruling: the drafter's
+    // dyn_ row must equal kernel_projection.weight's output width, which is 4 * (N / conv_group) rows - 640/320 for
+    // Flash-Next at conv_group 16, 512/256 for Qwen4-35B-A3B, and exact for any accepted group).  Every consumer
+    // reads these instead of re-deriving N / 4, so the gemm's write stride and the conv kernels' read stride cannot
+    // drift apart.
+    int dyn_stride = 0, dyn_half = 0;
     float theta = 1e7f, eps = 1e-6f;
     int64_t vocab = 0;
     std::vector<int> taps;

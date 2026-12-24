@@ -498,9 +498,10 @@ static void test_df2_index() {
     const std::string good =
         "cfg hidden 2560\ncfg layers 5\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
         "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
-        "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+        "cfg vocab 248320\ncfg taps 5,15,25,35,45\ncfg conv_group 16\ncfg conv_kernel 2\ncfg block 8\n"
         "t layers.0.attn.q_proj.weight q4_0 4096 2560 0 5242880\n"
-        "t norm.weight f32 2560 1 5242880 10240\n";
+        "t layers.0.attention_conv.kernel_projection.weight q4_0 640 2560 5242880 921600\n"
+        "t norm.weight f32 2560 1 6164480 10240\n";
     {
         const std::string blob = pack_of(good);
         hydragen::Df2PackIndex idx;
@@ -511,7 +512,11 @@ static void test_df2_index() {
               idx.I == 7680 && idx.window == 2048 && idx.rank == 256 && idx.mask_token == 248077 &&
               idx.vocab == 248320, "df2p cfg scalars");
         CHECK(idx.taps.size() == 5 && idx.taps[0] == 5 && idx.taps[4] == 45, "df2p taps");
-        CHECK(idx.tensors.size() == 2 && idx.data_bytes == 5242880 + 10240, "df2p tensor table");
+        CHECK(idx.conv_kernel == 2 && idx.block == 8 && idx.group == 16, "df2p conv keys present");
+        // The conv scratch law: 4 * (N / conv_group) and half of it, which is the shipped pack's
+        // kernel_projection row width (640 x 2560 at conv_group 16).
+        CHECK(idx.dyn_stride == 640 && idx.dyn_half == 320, "df2p derived conv row (4 * N / conv_group)");
+        CHECK(idx.tensors.size() == 3 && idx.data_bytes == 6164480 + 10240, "df2p tensor table");
         CHECK(idx.find("norm.weight") != nullptr && idx.find("nope") == nullptr, "df2p find");
     }
     {   // the rejections: wrong magic, wrong version, a shape this drafter was not written for
@@ -534,6 +539,34 @@ static void test_df2_index() {
         const std::string trunc = pack_of(good);
         CHECK(!hydragen::df2_parse_index((const uint8_t*) trunc.data(), 8, idx, err),
               "df2p rejects a pack shorter than its header");
+    }
+    {   // the family gate's named refusals (v0.3.3 Stage A, Rulings 1 and 2)
+        hydragen::Df2PackIndex idx;
+        std::string err;
+        auto rejects = [&](const std::string& index, const char* what) {
+            const std::string blob = pack_of(index);
+            CHECK(!hydragen::df2_parse_index((const uint8_t*) blob.data(), blob.size(), idx, err), "%s", what);
+        };
+        // Ruling 1: conv_kernel and block are required, not defaulted.
+        rejects(good.replace(good.find("cfg conv_kernel 2\n"), std::string("cfg conv_kernel 2\n").size(), ""),
+                "df2p rejects an index with no conv_kernel key");
+        rejects(good.replace(good.find("cfg block 8\n"), std::string("cfg block 8\n").size(), ""),
+                "df2p rejects an index with no block key");
+        rejects(good.replace(good.find("cfg conv_kernel 2"), std::string("cfg conv_kernel 2").size(), "cfg conv_kernel 3"),
+                "df2p rejects conv_kernel other than 2");
+        rejects(good.replace(good.find("cfg block 8"), std::string("cfg block 8").size(), "cfg block 16"),
+                "df2p rejects block other than kRows");
+        // Ruling 2: a tap layer cannot be listed twice.
+        rejects(good.replace(good.find("cfg taps 5,15,25,35,45"), std::string("cfg taps 5,15,25,35,45").size(),
+                             "cfg taps 5,15,25,35,35"),
+                "df2p rejects a repeated tap layer");
+        // The conv row law: the group must divide N, and the pack's own kernel_projection must match the row.
+        rejects(good.replace(good.find("cfg conv_group 16"), std::string("cfg conv_group 16").size(), "cfg conv_group 7"),
+                "df2p rejects a conv_group that does not divide the hidden");
+        rejects(good.replace(good.find("kernel_projection.weight q4_0 640"),
+                             std::string("kernel_projection.weight q4_0 640").size(),
+                             "kernel_projection.weight q4_0 512"),
+                "df2p rejects kernel_projection rows that disagree with conv_group x hidden");
     }
 }
 
