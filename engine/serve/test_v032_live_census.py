@@ -233,6 +233,22 @@ class LiveCensusScraperTests(unittest.TestCase):
         self.assertIn('set(HYDRAGEN_VERSION "0.3.2")', cm)
         self.assertIn("project(strata VERSION 0.1.60", cm)
 
+    def test_engine_source_expert_census_reports_the_live_tier_u7(self):
+        """U7 (v0.3.3): the boot banner, the INFO line and the geometry line report the live tier's slot count
+        (E.mc.expert_slots_live()), which is populated with or without --expert-profile.  expert_tier_filled()
+        reads the profile fill, so a Qwen4-35B-A3B boot - which cannot take the shipped profile, read_expert_profile
+        refusing the artifact mismatch - reported 0 experts and left the Monitor's "Experts in VRAM" cell blank
+        even though the expert cache was configured and resident.  The census/telemetry sites must not regress."""
+        engine_dir = Path(__file__).resolve().parents[1]
+        serve_cpp = (engine_dir / "src" / "hydragen" / "hydragen_serve.cpp").read_text(encoding="utf-8")
+        # the boot banner ("expert cache N slots")
+        self.assertIn('std::fprintf(stderr, "expert cache %lld slots\\n", (long long) E.mc.expert_slots_live());',
+                      serve_cpp)
+        # the INFO line (stdout, the protocol pipe) and the geometry line (stderr) both feed expert_slots=
+        self.assertEqual(serve_cpp.count("(long long) E.mc.expert_slots_live(),"), 2)
+        self.assertIn("expert_slots=%lld", serve_cpp)   # the INFO key the wrapper parses is unchanged
+        self.assertNotIn("E.mc.expert_tier_filled()", serve_cpp)
+
     def test_dom_render_live_conv_cache_bars_and_eviction(self):
         node = shutil.which("node")
         if not node:

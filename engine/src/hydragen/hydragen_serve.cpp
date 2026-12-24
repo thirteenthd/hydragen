@@ -5688,7 +5688,11 @@ int main(int argc, char** argv) {
                 "penalty_freq, penalty_presence, min_p, slot_read, hold\n");
     if (o.max_new_default > 0) std::fprintf(stderr, "max-new default: %lld cells\n", (long long) o.max_new_default);
 
-    std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_tier_filled());
+    // U7: the live tier's slot count, not the profile fill.  expert_tier_filled() reads the residents, so a
+    // boot without --expert-profile (the shipped profile is cut for a different artifact and read_expert_profile
+    // refuses the mismatch) prints 0 and the Monitor's "Experts in VRAM" cell goes blank even though the
+    // expert cache is configured and resident.  expert_slots_live() is populated either way.
+    std::fprintf(stderr, "expert cache %lld slots\n", (long long) E.mc.expert_slots_live());
     std::fprintf(stderr, "epoch cache: %s (v2 residency: profile fill, then L4 epoch swap every %lld windows)\n",
                 hc.residency.enabled ? "on" : "off", (long long) hc.residency.epoch_windows);
     // §331: name the armed policy on stderr (stdout is the protocol pipe - §327).  A board that does not print
@@ -5780,7 +5784,10 @@ int main(int argc, char** argv) {
                     "expert_cache_mib=%lld free_mib=%zu batch_auto=%d pingpong=%d state_io=%d basinkv=%d "
                     "host_experts=%s coalesce_prefill=%lld draft_mode=%s spec_pilot=%d\n",
                     HYDRAGEN_VERSION,
-                    (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
+                    // U7: expert_slots_live(), not expert_tier_filled() - a boot without --expert-profile fills
+                    // no slots (the Monitor's "Experts in VRAM" cell went blank on the 0) while the cache is
+                    // configured and resident; the live slot count is populated either way.
+                    (long long) o.max_context, o.batch, (long long) E.mc.expert_slots_live(),
                     (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
                     (int) o.batch_auto, (int) E.pingpong, (int) E.state_io_on, (int) E.basin_on,
                     host_expert_mode_name(E.mc.host_expert_mode()), co_n, draft_mode, (int) E.specpilot);
@@ -5789,7 +5796,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "hydragen serve geometry: context=%lld kv=pages batch_slots=%d expert_slots=%lld "
                      "expert_cache_mib=%lld free_mib=%zu reserve_mib=%lld tier_mib=%lld\n",
-                     (long long) o.max_context, o.batch, (long long) E.mc.expert_tier_filled(),
+                     // U7: the same live slot count as the INFO line above - a boot without --expert-profile
+                     // reports the tier it has, not the zero residents a profile-less fill would show.
+                     (long long) o.max_context, o.batch, (long long) E.mc.expert_slots_live(),
                      (long long) (E.mc.expert_tier_bytes() >> 20), f0 >> 20,
                      (long long) o.reserve_mib, (long long) o.tier_mib);
         std::fflush(stderr);

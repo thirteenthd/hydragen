@@ -370,7 +370,7 @@ function render(m) {
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderParkDisk(m.park_disk);
   if (tab === "monitor") renderHydraGen(m.hydragen);
-  if (tab === "about") renderAbout(eng, hw, st);
+  if (tab === "about") renderAbout(eng, hw, st, m.totals);
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -782,6 +782,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
             live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : avgPrefill != null ? "Prefill · run average" : last ? "Prefill last request" : "Prefill");
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
+  // U7: the expert cache's configured size, read once for the cells that show it.  A boot without
+  // --expert-profile fills no slots (expert_slots reports 0) but the tier is configured and resident:
+  // the cell falls back to the configured size instead of going blank.  No cache at all keeps the old wording.
+  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
   const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
@@ -790,7 +794,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   spark("sp-gpu", h.gpu_util, 100);
   setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
             multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached`
+                  : cacheBytes > 0 ? `${gb(cacheBytes)} GB`
+                  : (st.gpu_note ? "not available on Windows AMD yet" : ""));
   spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
   setMetric("temp", hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C",
             multi ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : "");
@@ -823,8 +829,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
   $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
   $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
-  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
+  // U7: cache configured but no slot count reported -> the configured size stands in for the blank cell;
+  // no cache at all keeps the "–" as before.
+  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB`
+    : cacheBytes > 0 ? `${gb(cacheBytes)} GB` : "–";
   $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
@@ -877,15 +885,40 @@ function projectionText(c) {
          `${single ? ` (layer ${single.replace("single", "")}'s direction)` : ""}. Per chat in Sampling. Its package ` +
          "describes the vector as a refusal-direction projection; measure the speed yourself";
 }
-function renderAbout(eng, hw, st) {
+// U8: the Speculation display.  A HydraGen server names its drafter natively (INFO draft_mode=..., spec_pilot=0/1,
+// with serve's drafting_note beside them); the legacy Strata fields (spec/mtp_max/lookup) stay the fallback for a
+// Strata server.  The live counters (totals.drafts_accepted / totals.drafts_offered) ride along once any draft has
+// been offered or accepted, so a drafter that never moves one stays quiet rather than showing a bare 0 / 0.
+function speculationText(eng, totals) {
+  let text = null;
+  if (eng.draft_mode != null && eng.draft_mode !== "") {
+    const off = eng.draft_mode === "none" || eng.draft_mode === "off";
+    text = eng.drafting_note || (off ? "Drafting: off" : `Drafting: ${eng.draft_mode}`);
+    if (eng.spec_pilot != null) text += ` · SpecPilot ${eng.spec_pilot ? "on" : "off"}`;
+  } else if (eng.spec) {
+    text = `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}`;
+  }
+  const offered = totals && totals.drafts_offered, accepted = totals && totals.drafts_accepted;
+  if (text != null && offered != null && (offered > 0 || (accepted || 0) > 0)) {
+    text += ` · ${fmt(accepted || 0)} / ${fmt(offered)} drafts accepted/offered`;
+  }
+  return text;
+}
+
+function renderAbout(eng, hw, st, totals) {
   const kv = {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit"}[eng.kv] || eng.kv;
   facts($("facts-engine"), [
     ["Model", eng.model],
     ["Engine", eng.version ? `v${eng.version}` : "built from source"],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
-    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
-    ["Speculation", eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
+    // U7: a boot without --expert-profile reports 0 filled slots but the tier is configured and resident:
+    // the configured size stands in for the blank cell; no cache at all keeps the row hidden as before.
+    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)`
+      : (eng.expert_cache_mib || 0) > 0 ? `${gb((eng.expert_cache_mib || 0) * 1048576)} GB` : null],
+    // U8: the HydraGen drafter (draft_mode/drafting_note/spec_pilot) first, the legacy Strata fields as the
+    // fallback, and the live draft counters once any draft has moved (speculationText).
+    ["Speculation", speculationText(eng, totals)],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
