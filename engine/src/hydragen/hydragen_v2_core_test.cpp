@@ -547,25 +547,25 @@ static void test_df2_index() {
             const std::string blob = pack_of(index);
             CHECK(!hydragen::df2_parse_index((const uint8_t*) blob.data(), blob.size(), idx, err), "%s", what);
         };
+        // A copy of the valid index with one key rewritten (empty `repl` deletes the key).
+        auto mutate = [&](const std::string& needle, const std::string& repl) {
+            std::string s = good;
+            const std::string::size_type p = s.find(needle);
+            CHECK(p != std::string::npos, "fixture can find %s to rewrite it", needle.c_str());
+            return s.replace(p, needle.size(), repl);
+        };
         // Ruling 1: conv_kernel and block are required, not defaulted.
-        rejects(good.replace(good.find("cfg conv_kernel 2\n"), std::string("cfg conv_kernel 2\n").size(), ""),
-                "df2p rejects an index with no conv_kernel key");
-        rejects(good.replace(good.find("cfg block 8\n"), std::string("cfg block 8\n").size(), ""),
-                "df2p rejects an index with no block key");
-        rejects(good.replace(good.find("cfg conv_kernel 2"), std::string("cfg conv_kernel 2").size(), "cfg conv_kernel 3"),
-                "df2p rejects conv_kernel other than 2");
-        rejects(good.replace(good.find("cfg block 8"), std::string("cfg block 8").size(), "cfg block 16"),
-                "df2p rejects block other than kRows");
+        rejects(mutate("cfg conv_kernel 2\n", ""), "df2p rejects an index with no conv_kernel key");
+        rejects(mutate("cfg block 8\n", ""), "df2p rejects an index with no block key");
+        rejects(mutate("cfg conv_kernel 2", "cfg conv_kernel 3"), "df2p rejects conv_kernel other than 2");
+        rejects(mutate("cfg block 8", "cfg block 16"), "df2p rejects block other than kRows");
         // Ruling 2: a tap layer cannot be listed twice.
-        rejects(good.replace(good.find("cfg taps 5,15,25,35,45"), std::string("cfg taps 5,15,25,35,45").size(),
-                             "cfg taps 5,15,25,35,35"),
+        rejects(mutate("cfg taps 5,15,25,35,45", "cfg taps 5,15,25,35,35"),
                 "df2p rejects a repeated tap layer");
         // The conv row law: the group must divide N, and the pack's own kernel_projection must match the row.
-        rejects(good.replace(good.find("cfg conv_group 16"), std::string("cfg conv_group 16").size(), "cfg conv_group 7"),
+        rejects(mutate("cfg conv_group 16", "cfg conv_group 7"),
                 "df2p rejects a conv_group that does not divide the hidden");
-        rejects(good.replace(good.find("kernel_projection.weight q4_0 640"),
-                             std::string("kernel_projection.weight q4_0 640").size(),
-                             "kernel_projection.weight q4_0 512"),
+        rejects(mutate("kernel_projection.weight q4_0 640", "kernel_projection.weight q4_0 512"),
                 "df2p rejects kernel_projection rows that disagree with conv_group x hidden");
     }
 }
