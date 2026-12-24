@@ -44,14 +44,14 @@ HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/
 |---|---|
 | `install.sh` / `install.ps1` | First-time install: `.venv`, canonical `T=16` `build-release/hydragen_serve`, model preset resolution, `hydragen.json`, optional systemd user unit |
 | `update.sh` / `update.ps1` | In-place update to the newest `v*` tag (or `--main` / `--tag`), build-before-restart, `/health` gate |
-| `configs/*.json` | Ready-to-customize runtime templates (12 GB IQ3_XXS, 24 GB IQ3_S, 12 GB Qwen4 direct-`--gguf`) |
+| `configs/*.json` | Ready-to-customize runtime templates: `hydragen-12gb-iq3xxs.json`, `hydragen-24gb-iq3s.json`, `hydragen-12gb-qwen4-iq3xxs.json`, `hydragen-24gb-qwen4.json` (the Qwen4 pair loads published 2-shard GGUFs directly with `--gguf`) |
 | `engine/tools/iq_pack.py` | Builds the native pack (`index.txt`, `dense.bin`, `tokenizer/`) from published GGUF shards |
 
 **Inherited from upstream Strata and not part of that path:** `engine/setup.sh`,
 `engine/SETUP.bat`, `engine/START-HERE.bat`, `engine/UPDATE.bat`, `engine/update.sh`,
 `engine/setup.py`, `engine/Dockerfile`, `engine/docker/`, `engine/packaging/`, `engine/metal/`,
 `engine/sycl/`, `engine/tools/test_setup_*.py`. Nothing in the HydraGen installers, shipped
-configs, or `hydragen_serve` invokes them — `engine/serve/test_v033_install_update.py` asserts
+configs, or `hydragen_serve` invokes them — `engine/serve/test_v033_installer_models.py` asserts
 that for the files this lane owns, and model fetching goes through `hf download` +
 `engine/tools/iq_pack.py` instead.
 

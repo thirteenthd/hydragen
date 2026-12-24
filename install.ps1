@@ -141,7 +141,9 @@ if ($Gguf) {
 # refuses a profile that does not match the model, so it ships only with the preset it was cut for.
 if (-not $ExpertProfile) { $ExpertProfile = $ExpertProfileDefault }
 
-# DFlash2 pack auto-discovery: <model-dir>\dflash2\*<family>*.pack, else any .pack there.
+# DFlash2 pack auto-discovery: <model-dir>\dflash2\*<family>*.pack only. A pack from another family
+# would be attached to the wrong trunk and hard-fail the geometry check at boot, so non-standard
+# filenames must come in through -DraftModel instead.
 if (-not $DraftModel -and $Drafter -ne "none") {
   $familyTag = ($ModelName -split '-')[0]
   $cands = @()
@@ -149,10 +151,6 @@ if (-not $DraftModel -and $Drafter -ne "none") {
   if (Test-PathSafe $dflashDir) {
     $cands = @(Get-ChildItem -LiteralPath $dflashDir -Filter "*.pack" -ErrorAction SilentlyContinue |
       Sort-Object Name | Where-Object { $_.Name -like "*$familyTag*" } | ForEach-Object { $_.FullName })
-    if (-not $cands) {
-      $cands = @(Get-ChildItem -LiteralPath $dflashDir -Filter "*.pack" -ErrorAction SilentlyContinue |
-        Sort-Object Name | ForEach-Object { $_.FullName })
-    }
   }
   if ($cands) { $DraftModel = $cands[0] }
 }

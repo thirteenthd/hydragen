@@ -13,6 +13,12 @@
   ],
   "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
   "aliases": ["qwen4-35b-a3b", "hydragen", "default"],
+  "cwd": ".",
+  "log": "./logs/hydragen-serve.log",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "gpu": 0,
+  "open_browser": false,
   "env": {
     "CUDA_MODULE_LOADING": "LAZY"
   }

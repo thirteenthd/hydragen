@@ -196,12 +196,14 @@ fi
 EXPERT_PROFILE="$EXPERT_PROFILE_ARG"
 [ -n "$EXPERT_PROFILE" ] || EXPERT_PROFILE="$EXPERT_PROFILE_DEFAULT"
 
-# DFlash2 pack auto-discovery: <model-dir>/dflash2/*<family>*.pack, else any .pack there.
+# DFlash2 pack auto-discovery: <model-dir>/dflash2/*<family>*.pack only. A pack from another family
+# would be attached to the wrong trunk and hard-fail the geometry check at boot, so non-standard
+# filenames must come in through --draft-model instead.
 DRAFT_MODEL="$DRAFT_MODEL_ARG"
 if [ -z "$DRAFT_MODEL" ] && [ "$DRAFTER" != "none" ]; then
   FAMILY_TAG="${MODEL_NAME%%-*}"          # qwen3.8 | qwen4
   FOUND=""
-  for cand in "$MODEL_DIR/dflash2/"*"$FAMILY_TAG"*.pack "$MODEL_DIR/dflash2/"*.pack; do
+  for cand in "$MODEL_DIR/dflash2/"*"$FAMILY_TAG"*.pack; do
     if [ -f "$cand" ]; then FOUND="$cand"; break; fi
   done
   DRAFT_MODEL="$FOUND"

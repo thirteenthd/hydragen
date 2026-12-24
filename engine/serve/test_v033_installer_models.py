@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -64,6 +65,10 @@ DETECT_ENV = {
     "HYDRAGEN_DETECT_VRAM_MIB": "12288",
     "HYDRAGEN_DETECT_CC": "8.6",
     "HYDRAGEN_DETECT_RAM_MIB": "65536",
+    # Git-Bash/MSYS rewrites POSIX-looking argument values (a --gguf of "/data/x.gguf" arrives as
+    # "C:/Program Files/Git/data/x.gguf"), which would make the passthrough assertions lie.
+    "MSYS_NO_PATHCONV": "1",
+    "MSYS2_ARG_CONV_EXCL": "*",
 }
 # The inherited Strata setup wrappers (kept on owner hold; see docs/UPSTREAM_DELTA.md section 4).
 # Invocation forms only: prose may name them as history, the HydraGen install path may not.
@@ -152,6 +157,34 @@ class InstallerPresetTests(unittest.TestCase):
         r = self._ps(["-DryRun", "-Model", "IQ3_S", "-ModelDir", "Z:\\hg-presets"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("compatibility alias for 'qwen3.8-flash-next-iq3_s'", r.stdout)
+
+    def test_a_foreign_family_dflash2_pack_is_never_attached(self):
+        """A Flash-Next .pack sitting in <model-dir>/dflash2/ must not be picked up by a Qwen4 install.
+
+        ms01 has exactly this layout. Attaching the wrong trunk's pack flips --drafter auto to
+        hybrid and hard-fails the DF2P geometry check at boot.
+        """
+        tmp = Path(tempfile.mkdtemp(prefix="hg-dflash2-"))
+        # install.sh runs under Git Bash, so hand it the POSIX form of the temp dir.
+        msys = re.sub(r"^([A-Za-z]):", lambda m: "/" + m.group(1).lower(), str(tmp).replace("\\", "/"))
+        try:
+            (tmp / "dflash2").mkdir()
+            (tmp / "dflash2" / "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack").write_bytes(b"DF2P")
+            for preset in ("qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-a3b-ud-q4_k_xl"):
+                r = self._bash(["--dry-run", "--model", preset, "--model-dir", msys])
+                self.assertEqual(r.returncode, 0, f"{preset}: {r.stdout}\n{r.stderr}")
+                args = _extract_json_block(r.stdout)["args"]
+                self.assertNotIn("--draft-model", args, f"{preset} attached a foreign-family pack")
+                self.assertEqual(_arg_value(args, "--drafter"), "auto", f"{preset}: auto must stay auto")
+            # Positive control: discovery still works when the pack names the right family.
+            (tmp / "dflash2" / "qwen4-35b-a3b-dflash2.pack").write_bytes(b"DF2P")
+            r = self._bash(["--dry-run", "--model", "qwen4-35b-a3b-ud-iq3_xxs", "--model-dir", msys])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            args = _extract_json_block(r.stdout)["args"]
+            self.assertTrue(str(_arg_value(args, "--draft-model")).endswith("qwen4-35b-a3b-dflash2.pack"), args)
+            self.assertEqual(_arg_value(args, "--drafter"), "hybrid")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_unknown_preset_rejected(self):
         r = self._bash(["--dry-run", "--model", "not-a-model"])
@@ -245,6 +278,20 @@ class ShippedTemplateTests(unittest.TestCase):
             self.assertNotIn("tokenizer", cfg, name)
             self.assertEqual(cfg["aliases"], ["qwen4-35b-a3b", "hydragen", "default"], name)
             self.assertEqual(_arg_value(args, "--vram-reserve-mib"), reserve, name)
+
+    def test_templates_share_one_schema(self):
+        """All four templates carry the same runtime keys; only pack templates add `tokenizer`."""
+        base = None
+        for name in self.NAMES:
+            cfg = json.loads((REPO_ROOT / "configs" / name).read_text(encoding="utf-8"))
+            keys = set(cfg) - {"args"}
+            if base is None:
+                base = keys - {"tokenizer"}
+            self.assertEqual(keys - {"tokenizer"}, base, f"{name} drifted from the template schema")
+            if "--pack" in cfg["args"]:
+                self.assertIn("tokenizer", cfg, f"{name}: pack templates must name a tokenizer dir")
+            else:
+                self.assertNotIn("tokenizer", cfg, f"{name}: direct-GGUF templates read the embedded tokenizer")
 
     def test_pack_templates_keep_their_artifact_profile(self):
         for name in ("hydragen-12gb-iq3xxs.json", "hydragen-24gb-iq3s.json"):
