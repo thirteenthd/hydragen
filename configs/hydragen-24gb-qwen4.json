@@ -1,0 +1,19 @@
+{
+  "exe": "./build-release/hydragen_serve",
+  "args": [
+    "--gguf", "./models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--max-context", "131072",
+    "--batch", "auto",
+    "--vram-reserve-mib", "512",
+    "--prefill-chunk", "7168",
+    "--park", "./park-disk",
+    "--park-budget", "17179869184",
+    "--drafter", "auto",
+    "--spec", "6"
+  ],
+  "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+  "aliases": ["qwen4-35b-a3b", "hydragen", "default"],
+  "env": {
+    "CUDA_MODULE_LOADING": "LAZY"
+  }
+}

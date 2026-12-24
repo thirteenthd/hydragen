@@ -33,3 +33,36 @@ HydraGen started as a concurrency-focused fork of **[Strata](https://github.com/
 
 - The earlier `v0.0.2` Strata-fork campaign (`M-C1`–`M-C10c` CoW parks and disk-tier lineage) is preserved in [archive/](archive/) and recorded chronologically in [CHANGES.md](CHANGES.md).
 - Upstream Strata commit history and licensing remain intact under `engine/` and [NOTICE](../NOTICE).
+
+---
+
+## 4. Setup & Packaging Surface — Supported vs. Inherited
+
+**The only supported HydraGen install/update path** is the repository root:
+
+| Surface | Role |
+|---|---|
+| `install.sh` / `install.ps1` | First-time install: `.venv`, canonical `T=16` `build-release/hydragen_serve`, model preset resolution, `hydragen.json`, optional systemd user unit |
+| `update.sh` / `update.ps1` | In-place update to the newest `v*` tag (or `--main` / `--tag`), build-before-restart, `/health` gate |
+| `configs/*.json` | Ready-to-customize runtime templates (12 GB IQ3_XXS, 24 GB IQ3_S, 12 GB Qwen4 direct-`--gguf`) |
+| `engine/tools/iq_pack.py` | Builds the native pack (`index.txt`, `dense.bin`, `tokenizer/`) from published GGUF shards |
+
+**Inherited from upstream Strata and not part of that path:** `engine/setup.sh`,
+`engine/SETUP.bat`, `engine/START-HERE.bat`, `engine/UPDATE.bat`, `engine/update.sh`,
+`engine/setup.py`, `engine/Dockerfile`, `engine/docker/`, `engine/packaging/`, `engine/metal/`,
+`engine/sycl/`, `engine/tools/test_setup_*.py`. Nothing in the HydraGen installers, shipped
+configs, or `hydragen_serve` invokes them — `engine/serve/test_v033_install_update.py` asserts
+that for the files this lane owns, and model fetching goes through `hf download` +
+`engine/tools/iq_pack.py` instead.
+
+They stay in the tree on owner hold (2026-12-24), and each one is load-bearing for something:
+
+| Kept | Load-bearing because |
+|---|---|
+| `engine/setup.sh`, `SETUP.bat`, `START-HERE.bat`, `UPDATE.bat`, `update.sh` | Still the command that `tools/strata_mcp.py` (6 sites), `tools/strata_bench.py`, `serve/server.py` and `bench.sh` print as the user-runnable setup path, and the Python-bootstrapping entry point (`exec .venv/bin/python setup.py "$@"`). |
+| `engine/setup.py` | Not only an installer — it is the model catalog/pin module imported at runtime by `tools/strata_mcp.py:558` (`MODELS`, `FAMILIES`, `CONTEXTS`), `tools/calibrate.py:121`, `tools/hf_pin_fetch.py:40` and ~10 tool tests. Deleting it degrades the shipped MCP model table. |
+| `engine/packaging/` | Hash-locked wheel locks and python-build-standalone interpreter pins, asserted by `tests/terminal/test_packaging_pins.py` (including the Pillow ≥13 CVE pin). |
+| `engine/docker/`, `engine/Dockerfile` | Pinned by `tests/terminal/test_docker_files.py` and `.github/workflows/docker-images.yml`. |
+| `engine/sycl/` | Wired into the build: `CMakeLists.txt:26-32` (`STRATA_ENABLE_SYCL` → `add_subdirectory(sycl)`). Removing it is a CMake change, which this lane is not allowed to make. |
+| `engine/metal/` | The macOS path `setup.py` hands over to (`metal/setup_mac.py`). |
+| `engine/tools/test_setup_*.py` | They exercise `setup.py`'s CLI, which still exists; dropping them would only remove coverage. |

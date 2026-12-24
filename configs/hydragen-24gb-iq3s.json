@@ -10,7 +10,9 @@
     "--vram-reserve-mib", "512",
     "--prefill-chunk", "7168",
     "--park", "./park-disk",
-    "--park-budget", "17179869184"
+    "--park-budget", "17179869184",
+    "--drafter", "auto",
+    "--spec", "6"
   ],
   "cwd": ".",
   "tokenizer": "./models/packs/iq3_s/tokenizer",
