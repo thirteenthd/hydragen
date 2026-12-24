@@ -6089,6 +6089,10 @@ static void test_m11_spec_adapter() {
                 "cfg hidden 2560\ncfg layers 1\ncfg heads 32\ncfg kv_heads 8\ncfg head_dim 128\ncfg inter 7680\n"
                 "cfg window 2048\ncfg rope_theta 10000000\ncfg eps 1e-6\ncfg rank 256\ncfg mask_token 248077\n"
                 "cfg vocab 248320\ncfg taps 5,15,25,35,45\n"
+                // Ruling 1 (msg_43c89c18b06d) made conv_kernel and block required keys, so this
+                // synthetic index must carry the family's real geometry (conv_group 16, two-tap
+                // conv, block == kRows) to reach the geometry-refusal path the CHECK grades.
+                "cfg conv_group 16\ncfg conv_kernel 2\ncfg block 8\n"
                 "t norm.weight f32 2560 1 0 10240\n";
             uint32_t hdr[3];
             std::memcpy(hdr, "DF2P", 4); hdr[1] = 1; hdr[2] = (uint32_t) idx.size();
