@@ -278,11 +278,11 @@ class LiveCensusScraperTests(unittest.TestCase):
             "conversations %lld ckpt_ram_bytes %lld pinned_kv_bytes %lld",
             "host_pages_live=%lld host_bytes_live=%lld ram_manifests_live=%lld",
             "ram_manifest_bytes_live=%lld",
-            '#define HYDRAGEN_VERSION "0.3.2"',
+            '#define HYDRAGEN_VERSION "0.3.3"',
         ):
             self.assertIn(token, serve_cpp, token)
         cm = (engine_dir / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(HYDRAGEN_VERSION "0.3.2")', cm)
+        self.assertIn('set(HYDRAGEN_VERSION "0.3.3")', cm)
         self.assertIn("project(strata VERSION 0.1.60", cm)
 
     def test_engine_source_expert_census_reports_the_live_tier_u7(self):
