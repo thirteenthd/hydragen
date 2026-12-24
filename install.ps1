@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-HydraGen v0.2.2 first-time installer (Windows 10/11, NVIDIA CUDA).
+HydraGen first-time installer (Windows 10/11, NVIDIA CUDA).
 
 .DESCRIPTION
 Builds the canonical T=16 Release binary (build-release\hydragen_serve.exe) using a
@@ -8,16 +8,30 @@ self-contained Python .venv (pip-installed cmake + ninja), auto-detects GPU VRAM
 CUDA compute capability, and host RAM (docs/TUNING.md Profiles A / B / C), creates
 logs\ + park-disk\, and generates hydragen.json.
 
+Model weights are addressed by preset slug (docs/MODELS.md).  The Qwen3.8-Flash-Next
+presets use the Strata pack layout (--pack / --native / --ple-gguf); the Qwen4-35B-A3B
+presets load the published 2-shard GGUFs directly (--Gguf, v0.3.1, no pack, no external
+tokenizer).  -Gguf PATH overrides a preset for any other model.
+
 .EXAMPLE
 .\install.ps1
-.\install.ps1 -Model IQ3_S -ModelDir D:\Models -Lan
-.\install.ps1 -DownloadModels -ModelDir D:\Models
+.\install.ps1 -Model qwen4-35b-a3b-ud-q4_k_xl -ModelDir D:\Models -Lan
+.\install.ps1 -Model IQ3_S -DownloadModels -ModelDir D:\Models
+.\install.ps1 -Gguf D:\Models\qwen4-35b-a3b\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 .\install.ps1 -DryRun
 #>
 param(
+  [string]$Model = "qwen3.8-flash-next-iq3_xxs",
   [string]$ModelDir = "",
-  [ValidateSet("IQ3_XXS", "IQ3_S")]
-  [string]$Model = "IQ3_XXS",
+  [string]$Gguf = "",
+  [string]$Pack = "",
+  [string]$Tokenizer = "",
+  [string]$ExpertProfile = "",
+  [ValidateSet("auto", "hybrid", "dflash2", "ngram", "none")]
+  [string]$Drafter = "auto",
+  [ValidateRange(1, 8)]
+  [int]$Spec = 6,
+  [string]$DraftModel = "",
   [switch]$DownloadModels,
   [string]$CudaArch = "",
   [string]$HostAddr = "127.0.0.1",
@@ -38,7 +52,110 @@ if (-not [System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir = Join-Path $Rep
 if (-not $ConfigPath) { $ConfigPath = Join-Path $RepoDir "hydragen.json" }
 if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) { $ConfigPath = Join-Path $RepoDir $ConfigPath }
 
-$ModelLower = $Model.ToLowerInvariant()
+# ------------------------------------------------------------------ model preset resolution
+# HfRepo / HfInclude are the published shards; the on-disk layout mirrors docs/MODELS.md and the
+# live ms01 tree: <model-dir>\models\<tier>\<tier>\<shards> for pack presets, and
+# <model-dir>\<ggufRel>\<tier>\<shards> for the direct-GGUF presets.
+$Preset = ""
+$Mode = "pack"            # pack = --pack/--native/--ple-gguf ; gguf = direct --gguf
+$Tier = ""
+$GgufBase = ""            # pack preset: <GgufBase>-0000N-of-00002.gguf
+$GgufRel = ""             # gguf preset: hf --local-dir, relative to ModelDir
+$PackSub = ""
+$ModelName = ""
+$Aliases = @()
+$HfRepo = ""
+$HfInclude = ""
+$ExpertProfileDefault = ""
+
+switch ($Model.ToLowerInvariant()) {
+  { $_ -in @("iq3_xxs", "qwen3.8-flash-next", "qwen3.8-flash-next-iq3_xxs") } {
+    $Preset = "qwen3.8-flash-next-iq3_xxs"; $Mode = "pack"; $Tier = "IQ3_XXS"
+    $GgufBase = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"; $PackSub = "iq3_xxs"
+    $ModelName = "qwen3.8-flash-next-iq3_xxs"; $Aliases = @("qwen3.8-flash-next", "hydragen", "default")
+    $HfRepo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"; $HfInclude = "IQ3_XXS/*"
+    $ExpertProfileDefault = Join-Path $RepoDir "engine\data\expert-profile.bin"
+    break
+  }
+  { $_ -in @("iq3_s", "qwen3.8-flash-next-iq3_s") } {
+    $Preset = "qwen3.8-flash-next-iq3_s"; $Mode = "pack"; $Tier = "IQ3_S"
+    $GgufBase = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S"; $PackSub = "iq3_s"
+    $ModelName = "qwen3.8-flash-next-iq3_s"; $Aliases = @("qwen3.8-flash-next", "hydragen", "default")
+    $HfRepo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"; $HfInclude = "IQ3_S/*"
+    $ExpertProfileDefault = Join-Path $RepoDir "engine\data\expert-profile.bin"
+    break
+  }
+  { $_ -in @("qwen4-35b-a3b", "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-iq3_xxs") } {
+    $Preset = "qwen4-35b-a3b-ud-iq3_xxs"; $Mode = "gguf"; $Tier = "UD-IQ3_XXS"
+    $GgufRel = "models/qwen4-35b-a3b"
+    $ModelName = "qwen4-35b-a3b-ud-iq3_xxs"; $Aliases = @("qwen4-35b-a3b", "hydragen", "default")
+    $HfRepo = "unsloth/Qwen4-35B-A3B-GGUF"; $HfInclude = "UD-IQ3_XXS/*"
+    break
+  }
+  { $_ -in @("qwen4-35b-a3b-ud-q4_k_xl", "qwen4-q4_k_xl") } {
+    $Preset = "qwen4-35b-a3b-ud-q4_k_xl"; $Mode = "gguf"; $Tier = "UD-Q4_K_XL"
+    $GgufRel = "models/qwen4-35b-a3b"
+    $ModelName = "qwen4-35b-a3b-ud-q4_k_xl"; $Aliases = @("qwen4-35b-a3b", "hydragen", "default")
+    $HfRepo = "unsloth/Qwen4-35B-A3B-GGUF"; $HfInclude = "UD-Q4_K_XL/*"
+    break
+  }
+  default {
+    Write-Error "install.ps1: unknown -Model '$Model' (try Get-Help .\install.ps1 -Parameter Model)"
+  }
+}
+
+# The short tier names and family names still resolve, but they are ambiguous now that two model
+# families ship: say which canonical preset they landed on.
+if ($Model.ToLowerInvariant() -ne $Preset) {
+  Write-Host "install.ps1: note: -Model $Model is a compatibility alias for '$Preset'; prefer the full name."
+}
+
+# ------------------------------------------------------------------ resolved model paths
+# Join-Path resolves PSDrive roots, so it throws on a drive letter that does not exist yet
+# (-DryRun -ModelDir D:\Models on a machine with no D:). Build these paths by text instead.
+function Join-Under { param([string]$Root, [string]$Leaf) ($Root.TrimEnd('\', '/') + '\' + $Leaf) }
+function Test-PathSafe { param([string]$Path) try { return [bool](Test-Path -LiteralPath $Path) } catch { return $false } }
+
+$PackDir = Join-Under $ModelDir "packs\$PackSub"
+if (-not $Pack) { $Pack = $PackDir }
+if (-not $Tokenizer) { $Tokenizer = Join-Under $PackDir "tokenizer" }
+$WeightsDir = Join-Under $ModelDir "models\$Tier"
+$GgufDir = Join-Under $WeightsDir $Tier
+if ($Mode -eq "pack") {
+  $NativeGguf = Join-Under $GgufDir "$GgufBase-00001-of-00002.gguf"
+  $PleGguf = Join-Under $GgufDir "$GgufBase-00002-of-00002.gguf"
+} else {
+  $WeightsDir = Join-Under $ModelDir ($GgufRel -replace '/', '\')
+  $NativeGguf = Join-Under (Join-Under $WeightsDir $Tier) "Qwen4-35B-A3B-$Tier-00001-of-00002.gguf"
+  $PleGguf = ""
+}
+if ($Gguf) {
+  $NativeGguf = $Gguf
+  $Mode = "gguf"
+  $PleGguf = ""
+  $WeightsDir = Split-Path -Parent $Gguf
+  $ExpertProfileDefault = ""
+}
+
+# --expert-profile is a per-artifact STRP profile (header n_layers x n_expert): read_expert_profile
+# refuses a profile that does not match the model, so it ships only with the preset it was cut for.
+if (-not $ExpertProfile) { $ExpertProfile = $ExpertProfileDefault }
+
+# DFlash2 pack auto-discovery: <model-dir>\dflash2\*<family>*.pack only. A pack from another family
+# would be attached to the wrong trunk and hard-fail the geometry check at boot, so non-standard
+# filenames must come in through -DraftModel instead.
+if (-not $DraftModel -and $Drafter -ne "none") {
+  $familyTag = ($ModelName -split '-')[0]
+  $cands = @()
+  $dflashDir = Join-Under $ModelDir "dflash2"
+  if (Test-PathSafe $dflashDir) {
+    $cands = @(Get-ChildItem -LiteralPath $dflashDir -Filter "*.pack" -ErrorAction SilentlyContinue |
+      Sort-Object Name | Where-Object { $_.Name -like "*$familyTag*" } | ForEach-Object { $_.FullName })
+  }
+  if ($cands) { $DraftModel = $cands[0] }
+}
+if ($DraftModel -and $Drafter -eq "auto") { $Drafter = "hybrid" }
+
 $BuildDir = Join-Path $RepoDir "build-release"
 $BinPath = Join-Path $BuildDir "hydragen_serve.exe"
 $ParkDir = Join-Path $RepoDir "park-disk"
@@ -122,6 +239,7 @@ if ($RamMib -gt 0 -and $RamMib -lt 56000) {
   $ProfileTag = "$ProfileTag + Profile C (hybrid host experts, pin=$HybridPinMib MiB)"
 }
 
+Write-Host "install.ps1: Model preset -> $Preset ($Mode layout)"
 Write-Host "install.ps1: Hardware sizing -> $ProfileTag"
 if ($GpuName) {
   Write-Host "install.ps1: GPU: $GpuName ($VramMib MiB VRAM, compute_cap=$ComputeCap) -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
@@ -129,6 +247,11 @@ if ($GpuName) {
   Write-Host "install.ps1: GPU VRAM=$VramMib MiB, compute_cap=$ComputeCap -> CUDA arch=$Arch, --vram-reserve-mib=$VramReserveMib"
 }
 Write-Host "install.ps1: Host RAM: $RamMib MiB (hybrid_host_experts=$HybridHost)"
+if ($DraftModel) {
+  Write-Host "install.ps1: Drafter -> --drafter $Drafter --draft-model $DraftModel --spec $Spec"
+} else {
+  Write-Host "install.ps1: Drafter -> --drafter $Drafter --spec $Spec (no DFlash2 pack under $ModelDir\dflash2; auto falls back to the zero-VRAM n-gram leg)"
+}
 
 # ------------------------------------------------------------------ CUDA toolkit lookup
 function Find-CudaToolkit {
@@ -160,36 +283,48 @@ $NvccPath = if ($CudaDir) { Join-Path $CudaDir "bin\nvcc.exe" } else { "nvcc.exe
 function New-HydraGenConfig {
   $mdFwd = $ModelDir -replace '\\', '/'
   $repoFwd = $RepoDir -replace '\\', '/'
-  $ggufDir = "$mdFwd/models/$Model/$Model"
   $envMap = [ordered]@{ "CUDA_MODULE_LOADING" = "LAZY" }
   if ($HybridHost) {
     $envMap["HG_HOST_EXPERT_MODE"] = "hybrid"
     $envMap["HG_HOST_EXPERT_PIN_MIB"] = "$HybridPinMib"
   }
+
+  $argsList = [System.Collections.Generic.List[string]]::new()
+  if ($Mode -eq "pack") { $argsList.Add("--pack"); $argsList.Add(($Pack -replace '\\', '/')) }
+  $argsList.Add("--max-context"); $argsList.Add("131072")
+  $argsList.Add("--batch"); $argsList.Add("auto")
+  if ($Mode -eq "pack") {
+    $argsList.Add("--native"); $argsList.Add(($NativeGguf -replace '\\', '/'))
+    $argsList.Add("--ple-gguf"); $argsList.Add(($PleGguf -replace '\\', '/'))
+  } else {
+    $argsList.Add("--gguf"); $argsList.Add(($NativeGguf -replace '\\', '/'))
+  }
+  if ($ExpertProfile) { $argsList.Add("--expert-profile"); $argsList.Add(($ExpertProfile -replace '\\', '/')) }
+  $argsList.Add("--vram-reserve-mib"); $argsList.Add("$VramReserveMib")
+  $argsList.Add("--prefill-chunk"); $argsList.Add("7168")
+  $argsList.Add("--park"); $argsList.Add(($ParkDir -replace '\\', '/'))
+  $argsList.Add("--park-budget"); $argsList.Add("17179869184")
+  if ($Drafter -ne "none") {
+    $argsList.Add("--drafter"); $argsList.Add($Drafter)
+    if ($DraftModel) { $argsList.Add("--draft-model"); $argsList.Add(($DraftModel -replace '\\', '/')) }
+    $argsList.Add("--spec"); $argsList.Add("$Spec")
+  }
+
   $cfg = [ordered]@{
     "exe" = ($BinPath -replace '\\', '/')
-    "args" = @(
-      "--pack", "$mdFwd/packs/$ModelLower",
-      "--native", "$ggufDir/Qwen3.8-Flash-Next-GSQ-RCO-$Model-00001-of-00002.gguf",
-      "--ple-gguf", "$ggufDir/Qwen3.8-Flash-Next-GSQ-RCO-$Model-00002-of-00002.gguf",
-      "--expert-profile", "$repoFwd/engine/data/expert-profile.bin",
-      "--max-context", "131072",
-      "--batch", "auto",
-      "--vram-reserve-mib", "$VramReserveMib",
-      "--prefill-chunk", "7168",
-      "--park", ($ParkDir -replace '\\', '/'),
-      "--park-budget", "17179869184"
-    )
+    "args" = $argsList.ToArray()
     "cwd" = $repoFwd
-    "tokenizer" = "$mdFwd/packs/$ModelLower/tokenizer"
-    "model_name" = "qwen3.8-flash-next-$ModelLower"
-    "aliases" = @("qwen3.8-flash-next", "hydragen", "default")
+    "model_name" = $ModelName
+    "aliases" = $Aliases
     "log" = ($LogFile -replace '\\', '/')
     "host" = $HostAddr
     "port" = $Port
     "gpu" = 0
     "open_browser" = $false
     "env" = $envMap
+  }
+  if ($Mode -eq "pack") {
+    $cfg["tokenizer"] = ($Tokenizer -replace '\\', '/')
   }
   if ($Lan) {
     $cfg["allowed_hosts"] = @("*")
@@ -223,6 +358,32 @@ $CmakeBuildArgs = @(
   "--parallel", "$(([Environment]::ProcessorCount))"
 )
 
+# ------------------------------------------------------------------ model fetch plan (hf download + iq_pack.py)
+# uvx runs the huggingface_hub CLI as a package, so it needs the `hf` prefix word; a real hf
+# executable does not. Return both parts so the invocation and the printed plan stay identical.
+function Resolve-HfTool {
+  $venvHf = Join-Path $RepoDir ".venv\Scripts\hf.exe"
+  if (Test-Path $venvHf) { return @{ Exe = $venvHf; Pre = @() } }
+  $uvx = Get-Command uvx.exe -ErrorAction SilentlyContinue
+  if ($uvx) { return @{ Exe = $uvx.Source; Pre = @("hf") } }
+  $hf = Get-Command hf.exe -ErrorAction SilentlyContinue
+  if ($hf) { return @{ Exe = $hf.Source; Pre = @() } }
+  return $null
+}
+
+function Write-FetchPlan {
+  $hf = Resolve-HfTool
+  $call = if ($hf) { (($hf.Exe -replace '\\', '/') + ' ' + ($hf.Pre -join ' ')).Trim() } else { "uvx hf" }
+  Write-Host "  1. weights ($HfRepo, $HfInclude):"
+  Write-Host "    $call download $HfRepo --include `"$HfInclude`" --local-dir `"$($WeightsDir -replace '\\', '/')`""
+  if ($Mode -eq "pack") {
+    Write-Host "  2. pack + tokenizer export (seconds to build, no re-download):"
+    Write-Host "    .venv\Scripts\python.exe engine\tools\iq_pack.py --gguf `"$(($NativeGguf -replace '\\', '/'))`" --out `"$(($Pack -replace '\\', '/'))`""
+  } else {
+    Write-Host "  2. no pack needed: v0.3.1 loads the 2-shard GGUF directly and reads the embedded tokenizer."
+  }
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if ($DryRun) {
   Write-Host "=== DRY RUN (no files written, no build executed) ==="
@@ -230,6 +391,10 @@ if ($DryRun) {
   Write-Host ("CMake build: `"{0}`" {1}" -f $VenvCmake, ($CmakeBuildArgs -join " "))
   Write-Host "Generated config ($ConfigPath):"
   (New-HydraGenConfig | ConvertTo-Json -Depth 5) | Write-Host
+  if ($DownloadModels) {
+    Write-Host "Model fetch plan:"
+    Write-FetchPlan
+  }
   exit 0
 }
 
@@ -314,18 +479,36 @@ if ((Test-Path $ConfigPath) -and (-not $OverwriteConfig)) {
 
 # ------------------------------------------------------------------ optional model download
 if ($DownloadModels) {
-  Write-Host "install.ps1: Downloading models ($Model) into $ModelDir ..."
-  cmd /c "`"$(Join-Path $RepoDir 'engine\SETUP.bat')`" --model $Model --data-dir `"$ModelDir`""
-  if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: SETUP.bat failed with exit code $LASTEXITCODE" }
+  $hf = Resolve-HfTool
+  if (-not $hf) {
+    Write-Error "install.ps1: no hf tool. Install it with: .venv\Scripts\pip.exe install -U huggingface_hub (or pip install -U uv for uvx)."
+  }
+  Write-Host "install.ps1: Downloading $HfRepo ($HfInclude) into $WeightsDir ..."
+  New-Item -ItemType Directory -Force -Path $WeightsDir | Out-Null
+  & $hf.Exe @($hf.Pre + @("download", $HfRepo, "--include", $HfInclude, "--local-dir", $WeightsDir))
+  if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: hf download failed with exit code $LASTEXITCODE" }
+  if ($Mode -eq "pack") {
+    if (-not (Test-Path $NativeGguf)) {
+      Write-Error "install.ps1: expected $NativeGguf after the download; check --include '$HfInclude'"
+    }
+    Write-Host "install.ps1: Building the pack with engine\tools\iq_pack.py -> $Pack ..."
+    & $VenvPy (Join-Path $RepoDir "engine\tools\iq_pack.py") --gguf $NativeGguf --out $Pack
+    if ($LASTEXITCODE -ne 0) { Write-Error "install.ps1: iq_pack.py failed with exit code $LASTEXITCODE" }
+  }
 } else {
-  $packPath = Join-Path $ModelDir "packs\$ModelLower"
-  $gguf1 = Join-Path $ModelDir "models\$Model\$Model\Qwen3.8-Flash-Next-GSQ-RCO-$Model-00001-of-00002.gguf"
-  if ((-not (Test-Path $packPath)) -or (-not (Test-Path $gguf1))) {
+  $missing = ""
+  if ($Mode -eq "pack") {
+    if (-not (Test-PathSafe (Join-Under $Pack "tokenizer"))) { $missing = $Pack }
+    if (-not (Test-PathSafe $NativeGguf)) { $missing = $NativeGguf }
+  } else {
+    if (-not (Test-PathSafe $NativeGguf)) { $missing = $NativeGguf }
+  }
+  if ($missing) {
     Write-Host ""
-    Write-Host "install.ps1: Model weights were not found under $ModelDir."
-    Write-Host "  Fetch weights & build the pack with:"
-    Write-Host "    cmd /c engine\SETUP.bat --model $Model --data-dir `"$ModelDir`""
-    Write-Host "  (Or point --pack / --native / --ple-gguf in $ConfigPath at existing files.)"
+    Write-Host "install.ps1: Model weights were not found under $ModelDir (missing: $missing)."
+    Write-Host "  Fetch them with:"
+    Write-FetchPlan
+    Write-Host "  (Or point --pack / --gguf / --tokenizer in $ConfigPath at existing files.)"
   }
 }
 

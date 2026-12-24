@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HydraGen v0.2.2 first-time installer (Linux, NVIDIA CUDA).
+# HydraGen first-time installer (Linux, NVIDIA CUDA).
 #
 # Builds the canonical T=16 Release binary (build-release/hydragen_serve) using a
 # self-contained Python .venv (pip-installed cmake + ninja), auto-detects GPU VRAM,
@@ -7,19 +7,32 @@
 # logs/ + park-disk/, generates hydragen.json, and optionally installs and enables
 # ~/.config/systemd/user/hydragen.service.
 #
+# Model weights are addressed by preset slug (docs/MODELS.md).  The Qwen3.8-Flash-Next
+# presets use the Strata pack layout (--pack / --native / --ple-gguf); the Qwen4-35B-A3B
+# presets load the published 2-shard GGUFs directly (--gguf, v0.3.1, no pack, no
+# external tokenizer).  --gguf PATH overrides a preset for any other model.
+#
 # Usage:
 #   ./install.sh
-#   ./install.sh --model IQ3_S --model-dir /data/models --lan --install-service
-#   ./install.sh --download-models --model-dir /data/models
+#   ./install.sh --model qwen4-35b-a3b-ud-q4_k_xl --model-dir /data/models --lan --install-service
+#   ./install.sh --model IQ3_S --download-models --model-dir /data/models     # legacy tier aliases work
+#   ./install.sh --gguf /data/models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 #   ./install.sh --dry-run
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR"
 
-MODEL="IQ3_XXS"
+MODEL=""
 MODEL_DIR=""
 DOWNLOAD_MODELS=0
+GGUF_ARG=""
+PACK_ARG=""
+TOKENIZER_ARG=""
+EXPERT_PROFILE_ARG=""
+DRAFTER=""
+SPEC=""
+DRAFT_MODEL_ARG=""
 CUDA_ARCH_ARG=""
 HOST="127.0.0.1"
 PORT="8080"
@@ -34,26 +47,48 @@ usage() {
 HydraGen installer (Linux, NVIDIA CUDA)
 
 Options:
-  --model IQ3_XXS|IQ3_S     Model quantization tier (default: IQ3_XXS)
-  --model-dir DIR           Directory for model weights & packs (default: <repo>/models)
-  --download-models         Run engine/setup.sh to download weights & build pack
-  --cuda-arch ARCH          Override CUDA architecture (e.g. 86-real, 89-real, 120-real)
-  --host ADDR               Bind host address (default: 127.0.0.1)
-  --port PORT               Bind HTTP port (default: 8080)
-  --lan                     Bind 0.0.0.0 and set allowed_hosts=["*"]
-  --config PATH             Config JSON output path (default: <repo>/hydragen.json)
-  --overwrite-config        Overwrite existing config instead of preserving user settings
-  --install-service         Write & enable ~/.config/systemd/user/hydragen.service
-  --dry-run                 Print planned CMake commands and config JSON without mutating disk
-  -h, --help                Show this help
+  --model SLUG                Model preset (default: qwen3.8-flash-next-iq3_xxs)
+                                qwen3.8-flash-next-iq3_xxs   pack layout, 12 GB tier
+                                qwen3.8-flash-next-iq3_s     pack layout, 24 GB tier
+                                qwen4-35b-a3b-ud-iq3_xxs     direct --gguf, 2 shards
+                                qwen4-35b-a3b-ud-q4_k_xl     direct --gguf, 2 shards
+                              Legacy tier aliases IQ3_XXS / IQ3_S map to the Qwen3.8-Flash-Next presets.
+  --model-dir DIR             Directory for model weights & packs (default: <repo>/models)
+  --gguf PATH                 Direct GGUF shard 1 of any model (v0.3.1): no pack, no --native
+  --pack DIR                  Override the pack directory a pack-layout preset would use
+  --tokenizer DIR             Override the tokenizer directory a pack-layout preset would use
+  --expert-profile PATH       STRP routing-heat profile (per-artifact). Default: the preset's own
+                              (engine/data/expert-profile.bin for Qwen3.8-Flash-Next, none for Qwen4)
+  --download-models           Fetch the preset's weights with `hf download`, and for pack-layout
+                              presets build the pack with engine/tools/iq_pack.py (no Strata setup)
+  --drafter WORD              auto | hybrid | dflash2 | ngram | none   (default: auto)
+  --spec N                    Speculative verify window, 1..8 (default: 6; --drafter none drops it)
+  --draft-model PATH          DFlash2 .pack for the neural leg (default: auto-discovered under
+                              <model-dir>/dflash2/, else the zero-VRAM n-gram leg)
+  --cuda-arch ARCH            Override CUDA architecture (e.g. 86-real, 89-real, 120-real)
+  --host ADDR                 Bind host address (default: 127.0.0.1)
+  --port PORT                 Bind HTTP port (default: 8080)
+  --lan                       Bind 0.0.0.0 and set allowed_hosts=["*"]
+  --config PATH               Config JSON output path (default: <repo>/hydragen.json)
+  --overwrite-config          Overwrite existing config instead of preserving user settings
+  --install-service           Write & enable ~/.config/systemd/user/hydragen.service
+  --dry-run                   Print planned CMake commands and config JSON without mutating disk
+  -h, --help                  Show this help
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model) MODEL="${2:?--model requires IQ3_XXS or IQ3_S}"; shift 2 ;;
+    --model) MODEL="${2:?--model requires a preset slug (try --help)}"; shift 2 ;;
     --model-dir) MODEL_DIR="${2:?--model-dir requires a directory}"; shift 2 ;;
     --download-models) DOWNLOAD_MODELS=1; shift ;;
+    --gguf) GGUF_ARG="${2:?--gguf requires a GGUF path}"; shift 2 ;;
+    --pack) PACK_ARG="${2:?--pack requires a directory}"; shift 2 ;;
+    --tokenizer) TOKENIZER_ARG="${2:?--tokenizer requires a directory}"; shift 2 ;;
+    --expert-profile) EXPERT_PROFILE_ARG="${2:?--expert-profile requires a STRP profile path}"; shift 2 ;;
+    --drafter) DRAFTER="${2:?--drafter requires auto|hybrid|dflash2|ngram|none}"; shift 2 ;;
+    --spec) SPEC="${2:?--spec requires 1..8}"; shift 2 ;;
+    --draft-model) DRAFT_MODEL_ARG="${2:?--draft-model requires a pack path}"; shift 2 ;;
     --cuda-arch) CUDA_ARCH_ARG="${2:?--cuda-arch requires an arch}"; shift 2 ;;
     --host) HOST="${2:?--host requires an address}"; shift 2 ;;
     --port) PORT="${2:?--port requires a port number}"; shift 2 ;;
@@ -67,13 +102,72 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$MODEL" ] || MODEL="qwen3.8-flash-next-iq3_xxs"
+
+# ------------------------------------------------------------------ model preset resolution
+# HF_REPO / HF_INCLUDE are the published shards; the on-disk layout mirrors docs/MODELS.md
+# and the live ms01 tree: <model-dir>/models/<tier>/<tier>/<shards> for the pack presets,
+# <model-dir>/models/<preset-dir>/<tier>/<shards> for the direct-GGUF presets.
+PRESET=""
+MODE="pack"                 # pack = --pack/--native/--ple-gguf ; gguf = direct --gguf
+TIER=""
+GGUF_BASE=""                # pack preset: <GGUF_BASE>-0000N-of-00002.gguf under models/<TIER>/<TIER>/
+GGUF_REL=""                 # gguf preset: shard 1 lives in <model-dir>/<GGUF_REL>
+PACK_SUB=""
+MODEL_NAME=""
+ALIASES=""
+HF_REPO=""
+HF_INCLUDE=""
+EXPERT_PROFILE_DEFAULT=""   # per-artifact STRP profile; empty = let the engine learn routing
+
 case "$MODEL" in
-  IQ3_XXS|IQ3_S) ;;
-  *) echo "install.sh: --model must be IQ3_XXS or IQ3_S (got '$MODEL')" >&2; exit 2 ;;
+  IQ3_XXS|iq3_xxs|qwen3.8-flash-next|qwen3.8-flash-next-iq3_xxs)
+    PRESET="qwen3.8-flash-next-iq3_xxs"; MODE="pack"; TIER="IQ3_XXS"
+    GGUF_BASE="Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"; PACK_SUB="iq3_xxs"
+    MODEL_NAME="qwen3.8-flash-next-iq3_xxs"; ALIASES="qwen3.8-flash-next hydragen default"
+    HF_REPO="ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"; HF_INCLUDE="IQ3_XXS/*"
+    EXPERT_PROFILE_DEFAULT="$REPO_DIR/engine/data/expert-profile.bin" ;;
+  IQ3_S|iq3_s|qwen3.8-flash-next-iq3_s)
+    PRESET="qwen3.8-flash-next-iq3_s"; MODE="pack"; TIER="IQ3_S"
+    GGUF_BASE="Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S"; PACK_SUB="iq3_s"
+    MODEL_NAME="qwen3.8-flash-next-iq3_s"; ALIASES="qwen3.8-flash-next hydragen default"
+    HF_REPO="ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"; HF_INCLUDE="IQ3_S/*"
+    EXPERT_PROFILE_DEFAULT="$REPO_DIR/engine/data/expert-profile.bin" ;;
+  qwen4-35b-a3b|qwen4-35b-a3b-ud-iq3_xxs|qwen4-iq3_xxs)
+    PRESET="qwen4-35b-a3b-ud-iq3_xxs"; MODE="gguf"; TIER="UD-IQ3_XXS"
+    GGUF_REL="models/qwen4-35b-a3b"
+    MODEL_NAME="qwen4-35b-a3b-ud-iq3_xxs"; ALIASES="qwen4-35b-a3b hydragen default"
+    HF_REPO="unsloth/Qwen4-35B-A3B-GGUF"; HF_INCLUDE="UD-IQ3_XXS/*" ;;
+  qwen4-35b-a3b-ud-q4_k_xl|qwen4-q4_k_xl)
+    PRESET="qwen4-35b-a3b-ud-q4_k_xl"; MODE="gguf"; TIER="UD-Q4_K_XL"
+    GGUF_REL="models/qwen4-35b-a3b"
+    MODEL_NAME="qwen4-35b-a3b-ud-q4_k_xl"; ALIASES="qwen4-35b-a3b hydragen default"
+    HF_REPO="unsloth/Qwen4-35B-A3B-GGUF"; HF_INCLUDE="UD-Q4_K_XL/*" ;;
+  *)
+    echo "install.sh: unknown --model '$MODEL' (try --help)" >&2; exit 2 ;;
 esac
+
+# The short tier names and family names still resolve, but they are ambiguous now that two model
+# families ship: say which canonical preset they landed on.
+if [ "$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')" != "$PRESET" ]; then
+  echo "install.sh: note: '--model $MODEL' is a compatibility alias for '$PRESET'; prefer the full name." >&2
+fi
+
 case "$PORT" in
   ''|*[!0-9]*) echo "install.sh: --port must be a positive integer (got '$PORT')" >&2; exit 2 ;;
 esac
+case "$DRAFTER" in
+  ""|auto|hybrid|dflash2|ngram|none) ;;
+  *) echo "install.sh: --drafter must be auto|hybrid|dflash2|ngram|none (got '$DRAFTER')" >&2; exit 2 ;;
+esac
+if [ -n "$SPEC" ]; then
+  case "$SPEC" in
+    ''|*[!0-9]*) echo "install.sh: --spec must be an integer 1..8 (got '$SPEC')" >&2; exit 2 ;;
+  esac
+  [ "$SPEC" -ge 1 ] && [ "$SPEC" -le 8 ] || { echo "install.sh: --spec must be 1..8 (got '$SPEC')" >&2; exit 2; }
+fi
+[ -n "$DRAFTER" ] || DRAFTER="auto"
+[ -n "$SPEC" ] || SPEC=6
 
 [ -n "$MODEL_DIR" ] || MODEL_DIR="$REPO_DIR/models"
 case "$MODEL_DIR" in /*) ;; *) MODEL_DIR="$REPO_DIR/$MODEL_DIR" ;; esac
@@ -81,7 +175,41 @@ case "$MODEL_DIR" in /*) ;; *) MODEL_DIR="$REPO_DIR/$MODEL_DIR" ;; esac
 [ -n "$CONFIG_PATH" ] || CONFIG_PATH="$REPO_DIR/hydragen.json"
 case "$CONFIG_PATH" in /*) ;; *) CONFIG_PATH="$REPO_DIR/$CONFIG_PATH" ;; esac
 
-MODEL_LOWER="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
+# ------------------------------------------------------------------ resolved model paths
+PACK_DIR="$MODEL_DIR/packs/$PACK_SUB"
+[ -n "$PACK_ARG" ] || PACK_ARG="$PACK_DIR"
+[ -n "$TOKENIZER_ARG" ] || TOKENIZER_ARG="$PACK_DIR/tokenizer"
+WEIGHTS_DIR="$MODEL_DIR/models/$TIER"
+GGUF_SUBDIR="$MODEL_DIR/models/$TIER/$TIER"
+if [ "$MODE" = "pack" ]; then
+  NATIVE_GGUF="$GGUF_SUBDIR/${GGUF_BASE}-00001-of-00002.gguf"
+  PLE_GGUF="$GGUF_SUBDIR/${GGUF_BASE}-00002-of-00002.gguf"
+else
+  WEIGHTS_DIR="$MODEL_DIR/$GGUF_REL"
+  NATIVE_GGUF="$WEIGHTS_DIR/$TIER/Qwen4-35B-A3B-${TIER}-00001-of-00002.gguf"
+  PLE_GGUF=""
+fi
+[ -z "$GGUF_ARG" ] || { NATIVE_GGUF="$GGUF_ARG"; MODE="gguf"; PLE_GGUF=""; WEIGHTS_DIR="$(dirname "$GGUF_ARG")"; EXPERT_PROFILE_DEFAULT=""; }
+
+# --expert-profile is a per-artifact STRP profile (header n_layers x n_expert): read_expert_profile
+# refuses a profile that does not match the model, so it ships only with the preset it was cut for.
+EXPERT_PROFILE="$EXPERT_PROFILE_ARG"
+[ -n "$EXPERT_PROFILE" ] || EXPERT_PROFILE="$EXPERT_PROFILE_DEFAULT"
+
+# DFlash2 pack auto-discovery: <model-dir>/dflash2/*<family>*.pack only. A pack from another family
+# would be attached to the wrong trunk and hard-fail the geometry check at boot, so non-standard
+# filenames must come in through --draft-model instead.
+DRAFT_MODEL="$DRAFT_MODEL_ARG"
+if [ -z "$DRAFT_MODEL" ] && [ "$DRAFTER" != "none" ]; then
+  FAMILY_TAG="${MODEL_NAME%%-*}"          # qwen3.8 | qwen4
+  FOUND=""
+  for cand in "$MODEL_DIR/dflash2/"*"$FAMILY_TAG"*.pack; do
+    if [ -f "$cand" ]; then FOUND="$cand"; break; fi
+  done
+  DRAFT_MODEL="$FOUND"
+fi
+if [ -n "$DRAFT_MODEL" ] && [ "$DRAFTER" = "auto" ]; then DRAFTER="hybrid"; fi
+
 BUILD_DIR="$REPO_DIR/build-release"
 BIN="$BUILD_DIR/hydragen_serve"
 PARK_DIR="$REPO_DIR/park-disk"
@@ -154,6 +282,7 @@ if [ "$RAM_MIB" -gt 0 ] 2>/dev/null && [ "$RAM_MIB" -lt 56000 ] 2>/dev/null; the
   PROFILE_TAG="$PROFILE_TAG + Profile C (hybrid host experts, pin=${HYBRID_PIN_MIB} MiB)"
 fi
 
+echo "install.sh: Model preset -> $PRESET ($MODE layout)"
 echo "install.sh: Hardware sizing -> $PROFILE_TAG"
 if [ -n "$GPU_NAME" ]; then
   echo "install.sh: GPU: $GPU_NAME (${VRAM_MIB} MiB VRAM, compute_cap=${CC:-unknown}) -> CUDA arch=$ARCH, --vram-reserve-mib=$VRAM_RESERVE_MIB"
@@ -161,6 +290,11 @@ else
   echo "install.sh: GPU VRAM=${VRAM_MIB} MiB, compute_cap=${CC:-default} -> CUDA arch=$ARCH, --vram-reserve-mib=$VRAM_RESERVE_MIB"
 fi
 echo "install.sh: Host RAM: ${RAM_MIB} MiB (hybrid_host_experts=$HYBRID_HOST)"
+if [ -n "$DRAFT_MODEL" ]; then
+  echo "install.sh: Drafter -> --drafter $DRAFTER --draft-model $DRAFT_MODEL --spec $SPEC"
+else
+  echo "install.sh: Drafter -> --drafter $DRAFTER --spec $SPEC (no DFlash2 pack under $MODEL_DIR/dflash2; auto falls back to the zero-VRAM n-gram leg)"
+fi
 
 # ------------------------------------------------------------------ CUDA detection
 find_cuda() {
@@ -184,8 +318,17 @@ NVCC_PATH="${CUDA:+$CUDA/bin/nvcc}"
 render_config_json() {
   local pybin="$1"
   HYDRAGEN_CFG_BIN="$BIN" \
-  HYDRAGEN_CFG_MODEL="$MODEL" \
-  HYDRAGEN_CFG_MODEL_LOWER="$MODEL_LOWER" \
+  HYDRAGEN_CFG_MODE="$MODE" \
+  HYDRAGEN_CFG_NATIVE="$NATIVE_GGUF" \
+  HYDRAGEN_CFG_PLE="$PLE_GGUF" \
+  HYDRAGEN_CFG_PACK="$PACK_ARG" \
+  HYDRAGEN_CFG_TOKENIZER="$TOKENIZER_ARG" \
+  HYDRAGEN_CFG_EXPERT_PROFILE="$EXPERT_PROFILE" \
+  HYDRAGEN_CFG_MODEL_NAME="$MODEL_NAME" \
+  HYDRAGEN_CFG_ALIASES="$ALIASES" \
+  HYDRAGEN_CFG_DRAFTER="$DRAFTER" \
+  HYDRAGEN_CFG_SPEC="$SPEC" \
+  HYDRAGEN_CFG_DRAFT_MODEL="$DRAFT_MODEL" \
   HYDRAGEN_CFG_MODEL_DIR="$MODEL_DIR" \
   HYDRAGEN_CFG_REPO="$REPO_DIR" \
   HYDRAGEN_CFG_PARK="$PARK_DIR" \
@@ -200,10 +343,32 @@ render_config_json() {
 import json, os
 
 repo = os.environ["HYDRAGEN_CFG_REPO"]
-md = os.environ["HYDRAGEN_CFG_MODEL_DIR"]
-mdl = os.environ["HYDRAGEN_CFG_MODEL"]
-ml = os.environ["HYDRAGEN_CFG_MODEL_LOWER"]
-gguf = os.path.join(md, "models", mdl, mdl)
+mode = os.environ["HYDRAGEN_CFG_MODE"]
+args = []
+if mode == "pack":
+    args += ["--pack", os.environ["HYDRAGEN_CFG_PACK"]]
+args += ["--max-context", "131072", "--batch", "auto"]
+if mode == "pack":
+    args += ["--native", os.environ["HYDRAGEN_CFG_NATIVE"],
+             "--ple-gguf", os.environ["HYDRAGEN_CFG_PLE"]]
+else:
+    args += ["--gguf", os.environ["HYDRAGEN_CFG_NATIVE"]]
+profile = os.environ["HYDRAGEN_CFG_EXPERT_PROFILE"]
+if profile:
+    args += ["--expert-profile", profile]
+args += ["--vram-reserve-mib", os.environ["HYDRAGEN_CFG_RESERVE"],
+         "--prefill-chunk", "7168",
+         "--park", os.environ["HYDRAGEN_CFG_PARK"],
+         "--park-budget", "17179869184"]
+
+drafter = os.environ["HYDRAGEN_CFG_DRAFTER"]
+if drafter not in ("", "none"):
+    args += ["--drafter", drafter]
+    draft_model = os.environ["HYDRAGEN_CFG_DRAFT_MODEL"]
+    if draft_model:
+        args += ["--draft-model", draft_model]
+    args += ["--spec", os.environ["HYDRAGEN_CFG_SPEC"]]
+
 env_map = {"CUDA_MODULE_LOADING": "LAZY"}
 if os.environ["HYDRAGEN_CFG_HYBRID"] == "1":
     env_map["HG_HOST_EXPERT_MODE"] = "hybrid"
@@ -211,22 +376,10 @@ if os.environ["HYDRAGEN_CFG_HYBRID"] == "1":
 
 cfg = {
     "exe": os.environ["HYDRAGEN_CFG_BIN"],
-    "args": [
-        "--pack", os.path.join(md, "packs", ml),
-        "--native", os.path.join(gguf, f"Qwen3.8-Flash-Next-GSQ-RCO-{mdl}-00001-of-00002.gguf"),
-        "--ple-gguf", os.path.join(gguf, f"Qwen3.8-Flash-Next-GSQ-RCO-{mdl}-00002-of-00002.gguf"),
-        "--expert-profile", os.path.join(repo, "engine", "data", "expert-profile.bin"),
-        "--max-context", "131072",
-        "--batch", "auto",
-        "--vram-reserve-mib", os.environ["HYDRAGEN_CFG_RESERVE"],
-        "--prefill-chunk", "7168",
-        "--park", os.environ["HYDRAGEN_CFG_PARK"],
-        "--park-budget", "17179869184",
-    ],
+    "args": args,
     "cwd": repo,
-    "tokenizer": os.path.join(md, "packs", ml, "tokenizer"),
-    "model_name": f"qwen3.8-flash-next-{ml}",
-    "aliases": ["qwen3.8-flash-next", "hydragen", "default"],
+    "model_name": os.environ["HYDRAGEN_CFG_MODEL_NAME"],
+    "aliases": os.environ["HYDRAGEN_CFG_ALIASES"].split(),
     "log": os.environ["HYDRAGEN_CFG_LOG"],
     "host": os.environ["HYDRAGEN_CFG_HOST"],
     "port": int(os.environ["HYDRAGEN_CFG_PORT"]),
@@ -234,6 +387,8 @@ cfg = {
     "open_browser": False,
     "env": env_map,
 }
+if mode == "pack":
+    cfg["tokenizer"] = os.environ["HYDRAGEN_CFG_TOKENIZER"]
 if os.environ["HYDRAGEN_CFG_LAN"] == "1":
     cfg["allowed_hosts"] = ["*"]
 
@@ -244,7 +399,7 @@ PYEOF
 render_service_unit() {
   cat <<EOF
 [Unit]
-Description=HydraGen Inference Server (Qwen3.8-Flash-Next $MODEL)
+Description=HydraGen Inference Server ($MODEL_NAME)
 After=network-online.target
 Wants=network-online.target
 
@@ -283,6 +438,28 @@ CMAKE_BUILD_CMD=(
   "$REPO_DIR/.venv/bin/cmake" --build "$BUILD_DIR" --target hydragen_serve -j "$(nproc 2>/dev/null || echo 4)"
 )
 
+# ------------------------------------------------------------------ model fetch plan (hf download + iq_pack.py)
+hf_tool() {
+  if [ -x "$REPO_DIR/.venv/bin/hf" ]; then printf '%s' "$REPO_DIR/.venv/bin/hf"
+  elif command -v uvx >/dev/null 2>&1; then printf '%s' "uvx hf"
+  elif command -v hf >/dev/null 2>&1; then printf '%s' "hf"
+  else printf '%s' ""; fi
+}
+
+PACK_OUT="$PACK_ARG"
+print_fetch_plan() {
+  local hf; hf="$(hf_tool)"
+  [ -n "$hf" ] || hf="uvx hf"
+  echo "  1. weights ($HF_REPO, $HF_INCLUDE):"
+  echo "    $hf download $HF_REPO --include \"$HF_INCLUDE\" --local-dir \"$WEIGHTS_DIR\""
+  if [ "$MODE" = "pack" ]; then
+    echo "  2. pack + tokenizer export (seconds to build, no re-download):"
+    echo "    .venv/bin/python engine/tools/iq_pack.py --gguf \"$NATIVE_GGUF\" --out \"$PACK_OUT\""
+  else
+    echo "  2. no pack needed: v0.3.1 loads the 2-shard GGUF directly and reads the embedded tokenizer."
+  fi
+}
+
 # ------------------------------------------------------------------ dry-run exit
 if [ "$DRY_RUN" -eq 1 ]; then
   DRY_PY=""
@@ -299,6 +476,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
     render_config_json "$DRY_PY"
   else
     echo "  (python3 not found on PATH to render preview JSON)"
+  fi
+  if [ "$DOWNLOAD_MODELS" -eq 1 ]; then
+    echo "Model fetch plan:"
+    print_fetch_plan
   fi
   if [ "$INSTALL_SERVICE" -eq 1 ]; then
     echo "Systemd user unit (~/.config/systemd/user/hydragen.service):"
@@ -364,17 +545,31 @@ fi
 
 # ------------------------------------------------------------------ optional model download
 if [ "$DOWNLOAD_MODELS" -eq 1 ]; then
-  echo "install.sh: Downloading models ($MODEL) into $MODEL_DIR ..."
-  bash "$REPO_DIR/engine/setup.sh" --model "$MODEL" --data-dir "$MODEL_DIR"
+  HF="$(hf_tool)"
+  [ -n "$HF" ] || { echo "install.sh: no hf tool. Install it with: .venv/bin/pip install -U huggingface_hub (or pip install -U uv for uvx)." >&2; exit 1; }
+  echo "install.sh: Downloading $HF_REPO ($HF_INCLUDE) into $WEIGHTS_DIR ..."
+  mkdir -p "$WEIGHTS_DIR"
+  # shellcheck disable=SC2086   # hf_tool is intentionally word-split when it is "uvx hf"
+  $HF download "$HF_REPO" --include "$HF_INCLUDE" --local-dir "$WEIGHTS_DIR"
+  if [ "$MODE" = "pack" ]; then
+    [ -f "$NATIVE_GGUF" ] || { echo "install.sh: expected $NATIVE_GGUF after the download; check --include '$HF_INCLUDE'" >&2; exit 1; }
+    echo "install.sh: Building the pack with engine/tools/iq_pack.py -> $PACK_OUT ..."
+    "$REPO_DIR/.venv/bin/python" "$REPO_DIR/engine/tools/iq_pack.py" --gguf "$NATIVE_GGUF" --out "$PACK_OUT"
+  fi
 else
-  PACK_PATH="$MODEL_DIR/packs/$MODEL_LOWER"
-  GGUF1="$MODEL_DIR/models/$MODEL/$MODEL/Qwen3.8-Flash-Next-GSQ-RCO-$MODEL-00001-of-00002.gguf"
-  if [ ! -d "$PACK_PATH" ] || [ ! -f "$GGUF1" ]; then
+  MISSING=""
+  if [ "$MODE" = "pack" ]; then
+    [ -d "$PACK_ARG/tokenizer" ] || MISSING="$PACK_ARG/tokenizer"
+    [ -f "$NATIVE_GGUF" ] || MISSING="$NATIVE_GGUF"
+  else
+    [ -f "$NATIVE_GGUF" ] || MISSING="$NATIVE_GGUF"
+  fi
+  if [ -n "$MISSING" ]; then
     echo ""
-    echo "install.sh: Model weights were not found under $MODEL_DIR."
-    echo "  Fetch weights & build the pack with:"
-    echo "    bash engine/setup.sh --model $MODEL --data-dir \"$MODEL_DIR\""
-    echo "  (Or point --pack / --native / --ple-gguf in $CONFIG_PATH at existing files.)"
+    echo "install.sh: Model weights were not found under $MODEL_DIR (missing: $MISSING)."
+    echo "  Fetch them with:"
+    print_fetch_plan
+    echo "  (Or point --pack / --gguf / --tokenizer in $CONFIG_PATH at existing files.)"
   fi
 fi
 

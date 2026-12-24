@@ -10,7 +10,7 @@
 #
 # Usage:
 #   ./update.sh
-#   ./update.sh --tag v0.2.2
+#   ./update.sh --tag v0.3.2
 #   ./update.sh --main --no-restart
 #   ./update.sh --dry-run
 set -euo pipefail
@@ -32,7 +32,7 @@ HydraGen in-place updater (Linux)
 
 Options:
   --main              Update to origin/main instead of latest v* release tag
-  --tag vX.Y.Z        Update to a specific release tag
+  --tag vX.Y.Z        Update to a specific release tag (default: newest v* tag)
   --force-rebuild     Rebuild hydragen_serve even if HEAD already matches target
   --no-restart        Do not restart hydragen.service after building
   --dry-run           Print resolved target, build plan, and restart plan without mutating disk
@@ -247,11 +247,13 @@ with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
     if r.status == 200:
         d = json.loads(r.read())
         if d.get("loaded") is True:
-            print(d.get("engine") or d.get("version") or "unknown")
+            eng = d.get("engine") or d.get("version") or "unknown"
+            mdl = d.get("model") or ""
+            print(eng + ((" model=" + mdl) if mdl else ""))
 PYEOF
 )"
     if [ -n "$READY_ENGINE" ]; then
-      echo "update.sh: hydragen.service is LIVE (engine=$READY_ENGINE, port=$PORT)."
+      echo "update.sh: hydragen.service is LIVE ($READY_ENGINE, port=$PORT)."
       exit 0
     fi
     sleep 2

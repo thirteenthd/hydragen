@@ -11,7 +11,7 @@ logs\, or models\.
 
 .EXAMPLE
 .\update.ps1
-.\update.ps1 -Tag v0.2.2
+.\update.ps1 -Tag v0.3.2
 .\update.ps1 -Main -ForceRebuild
 .\update.ps1 -DryRun
 #>
@@ -226,5 +226,5 @@ if (-not (Test-Path $BinPath)) { Write-Error "update.ps1: build completed but $B
 
 Write-Host "update.ps1: Update complete at $TargetRef ($ShortSha) -> $BinPath"
 if (-not $NoRestart) {
-  Write-Host "update.ps1: If HydraGen is running, restart your server process to load the updated binary."
+  Write-Host "update.ps1: If HydraGen is running, restart your server process (or its Windows service) to load the updated binary."
 }
