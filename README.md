@@ -83,6 +83,21 @@ Model presets: `qwen3.8-flash-next-iq3_xxs`, `qwen3.8-flash-next-iq3_s` (Strata 
 
 Ready-to-customize config templates also ship in `configs/hydragen-12gb-iq3xxs.json` (Profile A, 12 GB), `configs/hydragen-24gb-iq3s.json` (Profile B, 24 GB), `configs/hydragen-12gb-qwen4-iq3xxs.json` and `configs/hydragen-24gb-qwen4.json` (the same two profiles on published Qwen4-35B-A3B GGUFs, loaded directly with `--gguf`).
 
+### Install with an AI Agent
+
+Prefer an agent? Paste the prompt below into Claude Code, Codex, OpenCode, Cursor, Antigravity, or
+Hermes and it will install and verify HydraGen on your host, following a deterministic playbook
+(pre-flight probe, preset selection, dry-run preview, health-gated launch):
+
+```text
+Read https://raw.githubusercontent.com/thirteenthd/hydragen/main/docs/AGENT_INSTALL.md and follow it
+exactly to install and verify HydraGen on this host. If that URL is unreachable, use the local copy at
+docs/AGENT_INSTALL.md instead. Ask at most one question if the model choice, model directory, or LAN
+binding is unclear, and never use anything outside the repository-root installers.
+```
+
+The playbook is maintained in-repo as [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
+
 ### Manual Build from Source
 
 **Linux:**

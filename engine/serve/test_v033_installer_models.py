@@ -227,7 +227,7 @@ class LegacySetupSeveranceTests(unittest.TestCase):
     def test_no_hydragen_install_surface_invokes_them(self):
         paths = [REPO_ROOT / rel for rel in
                  ("install.sh", "install.ps1", "update.sh", "update.ps1", "README.md",
-                  "docs/MODELS.md", "docs/TUNING.md", "docs/ARCHITECTURE.md")]
+                  "docs/AGENT_INSTALL.md", "docs/MODELS.md", "docs/TUNING.md", "docs/ARCHITECTURE.md")]
         paths += sorted((REPO_ROOT / "configs").glob("*.json"))
         for path in paths:
             if not path.is_file():
@@ -247,6 +247,29 @@ class LegacySetupSeveranceTests(unittest.TestCase):
         self.assertIn("Setup & Packaging Surface", text)
         for tok in ("engine/setup.py", "engine/packaging/", "engine/setup.sh", "engine/START-HERE.bat"):
             self.assertIn(tok, text, f"UPSTREAM_DELTA.md should name {tok!r}")
+
+class AgentInstallPlaybookTests(unittest.TestCase):
+    """docs/AGENT_INSTALL.md: the AI-agent runbook the README links to must exist and cover the gates.
+
+    The severance test above already asserts the doc contains none of the INHERITED_WRAPPERS literal
+    invocation forms; this test keeps the playbook honest about what it must name: the four canonical
+    presets, both dry-run flag spellings, the health/model endpoints, and the per-artifact
+    --expert-profile guardrail.
+    """
+
+    CANONICAL_PRESETS = ("qwen3.8-flash-next-iq3_xxs", "qwen3.8-flash-next-iq3_s",
+                         "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-a3b-ud-q4_k_xl")
+
+    def test_agent_install_doc_and_readme_prompt(self):
+        doc_path = REPO_ROOT / "docs" / "AGENT_INSTALL.md"
+        self.assertTrue(doc_path.is_file(), "docs/AGENT_INSTALL.md must exist")
+        doc = doc_path.read_text(encoding="utf-8")
+        for preset in self.CANONICAL_PRESETS:
+            self.assertIn(preset, doc, f"AGENT_INSTALL.md must name the {preset} preset")
+        for token in ("--dry-run", "-DryRun", "/health", "/v1/models", "--expert-profile"):
+            self.assertIn(token, doc, f"AGENT_INSTALL.md must mention {token!r}")
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/AGENT_INSTALL.md", readme, "README.md must link docs/AGENT_INSTALL.md")
 
 class ShippedTemplateTests(unittest.TestCase):
     """configs/ templates: the drafting posture on every one, and the direct-GGUF shape on Qwen4."""
